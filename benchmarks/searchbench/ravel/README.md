@@ -33,16 +33,18 @@ unset exits non-zero and names it (`sb_require` in `lib.sh`).
 | `RAVEL_SB_SHARDS` | yes | `--shards` for the server, the load, the compaction and the fold |
 | `RAVEL_SB_HTTP_PORT` | yes | Port of the server's HTTP listener, bound on 127.0.0.1 |
 | `RAVEL_SB_STATE_DIR` | yes | Local directory for the adapter's state and evidence (below) |
-| `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log` |
+| `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log`. It must not carry a `--mode` other than `query`, a second `--mode`, `--disable-maintenance`, `--audit-mode`, `--alert-rules-file` or a newline: `start` refuses them. `start` also refuses a `RAVEL_AUDIT_MODE` other than `off` |
 | `RAVEL_SB_START_TIMEOUT` | no | Seconds `start` waits for `check` to pass (default 180) |
-| `RAVEL_SB_SCRATCH_DIR` | no | Local directory for the two-level RLOG merge's level-1 runs (`--scratch-dir`). Without it, compaction refuses a bucket whose merge would decode too many rows per input record, which fails the load. Put it on a local volume with about 1.3 times the largest bucket's input bytes free |
+| `RAVEL_SB_SCRATCH_DIR` | no | Local directory for the two-level RLOG merge's level-1 runs (`--scratch-dir`). Without it, compaction refuses a bucket whose merge would decode too many rows per input record, which fails the load. Put it on a local volume with about 1.3 times the largest bucket's input bytes free. With `RAVEL_SB_COMPACT_BUCKET_CONCURRENCY` at N, every bucket in flight uses this one directory, so size it for about 1.3 times the sum of the N largest buckets' input bytes |
 | `RAVEL_SB_SEAL_WAIT` | no | Seconds `load` may spend waiting between compaction passes while buckets are unsealed (default 5400). The passes themselves do not count against it |
 | `RAVEL_SB_SEAL_POLL` | no | Seconds between those compaction passes (default 60) |
+| `RAVEL_SB_COMPACT_BUCKET_CONCURRENCY` | no | Whole number above 0, passed as `--bucket-concurrency` to `maintain compact-tenant`. Each pass must print the same `bucket_concurrency`, or the load fails. Recorded in `load.json` as `compaction.bucket_concurrency` (null when unset) |
+| `RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES` | no | Whole number above 0, passed as `--merge-cursor-budget-bytes` (per bucket). Needs a `ravel-cli` that has the flag. Each pass must print the same first word of `merge_cursor_budget_bytes`, or the load fails. Recorded in `load.json` as `compaction.cursor_budget_bytes` (null when unset) |
 | `RAVEL_SB_DECLARE_WAIT` | no | Seconds `load` waits for the declared columns to become queryable (default 240) |
 | `RAVEL_SB_CURL_MAX_TIME` | no | Per-request ceiling for `query` and `load`, in seconds (default 3600). The driver's own cap kills `query` sooner |
 
-The verbs also need `curl`, `jq`, `python3` and, for `data-size` and
-`install`, the `aws` CLI. `install` checks all of them.
+The verbs also need `curl`, `jq`, `python3` and, for `data-size`, `install`
+and `load`, the `aws` CLI. `install` checks all of them.
 
 ## Verbs
 
@@ -56,8 +58,23 @@ The verbs also need `curl`, `jq`, `python3` and, for `data-size` and
   under `sys/qualify/`.
 - `start` launches `ravel-server --store s3 --tenant-hash-unkeyed --shards N
   --tenant-token-file <state>/tenant-tokens --listen-http 127.0.0.1:PORT
-  --cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0`,
-  then `RAVEL_SB_SERVER_EXTRA_FLAGS`. It passes no `--cache-dir`, and it leaves
+  --cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0
+  --mode query`, then `RAVEL_SB_SERVER_EXTRA_FLAGS`. Every server runs in
+  `--mode query`, which runs no maintenance loop and no scheduled fold (any other
+  mode can write to the tenant). With the refusals below, a server `start`
+  launches also runs no audit writer and no alert evaluator; the admin fold route
+  (`POST /api/v1/admin/fold`) stays mounted in query mode and the adapter never
+  calls it. `--mode query` is added unless the extra flags
+  already carry it, once, as `--mode query` or `--mode=query`. `start` exits 1,
+  before it writes the token, `server.count` or `stamps.log` or launches
+  anything, when the extra flags carry another mode (`--mode all`,
+  `--mode=maintain`, a trailing `--mode`), more than one mode word, or
+  `--disable-maintenance` (mode all with it still runs the scheduled fold),
+  `--audit-mode` or `--alert-rules-file` in either spelling (`--flag value`,
+  `--flag=value`), a newline in the extra flags, or a `RAVEL_AUDIT_MODE` in the
+  environment that is set and is neither empty nor `off`. Each message names the flag or
+  variable. It
+  prints one line on stderr at each launch naming the mode. It passes no `--cache-dir`, and it leaves
   the catalog cache at its default. The 1 GiB read cache admits only the tail
   sections of log data objects (trailer, footer, FIELD_DIR, PAGE_DIR,
   SKIP_IDX, STREAM_DIR, BLOOM, POSTINGS and KEY_IDX), never a BLOCKS byte or
@@ -68,12 +85,20 @@ The verbs also need `curl`, `jq`, `python3` and, for `data-size` and
   runs with the state directory as its working
   directory. `start` returns once `check` passes. It fails if the server exits
   first or `RAVEL_SB_START_TIMEOUT` passes. A server this state directory
-  already runs is left alone. The bearer token is random, made on the first
+  already runs is left alone when its start record in `stamps.log` (the line
+  for the `server.count` start) shows `mode=query` or `--mode query` in its
+  `extra=` field; otherwise, or when `server.count` or that line is missing,
+  `start` exits 1 and says to run `./stop` first. The bearer token is random, made on the first
   start and kept in `<state>/token`.
 - `stop` sends SIGTERM, waits up to 60 s, then sends SIGKILL. With no server
   running it exits 0.
 - `check` exits 0 when `SELECT 1` on `/api/v1/sql` answers HTTP 200 with
   `"status": "success"`.
+- `load` refuses a tenant that already holds objects (`data-size` not 0, or
+  not measurable), as `install` does, before it restarts the server or runs
+  any `ravel-cli` command that writes: a second copy of every part would be
+  counted twice, and the count check would report it only after the whole
+  load.
 - `load` runs these steps in order, each one to completion:
   1. Sum the row counts that the footers of `$SEARCHBENCH_DATA_DIR/part_*.parquet`
      declare (`parquet_rows.py`, standard library only).
@@ -92,8 +117,9 @@ The verbs also need `curl`, `jq`, `python3` and, for `data-size` and
      otel_logs.mapping.toml` for each file, and require the `rows_written`
      total to equal the footer total.
   4. Run `maintain compact-tenant --max-flush-lifetime 0s --late-commit-fence
-     off` (with `--scratch-dir` when `RAVEL_SB_SCRATCH_DIR` is set), and
-     repeat it every `RAVEL_SB_SEAL_POLL` seconds until it reports
+     off` (with `--scratch-dir` when `RAVEL_SB_SCRATCH_DIR` is set, and with
+     `--bucket-concurrency` and `--merge-cursor-budget-bytes` when their
+     variables are), and repeat it every `RAVEL_SB_SEAL_POLL` seconds until it reports
      `not_sealed: 0`. A bucket seals only after its hour ends plus the
      clock-skew allowance, and `compact-tenant` reports an unsealed bucket as
      `not_sealed` and exits 0, so one pass right after the load can leave
@@ -158,7 +184,7 @@ Every `query` and the load's own count send that window.
 
 | File | Written by | Contents |
 |---|---|---|
-| `stamps.log` | every verb that changes state | One line per install, start (binary, sha256, every flag), ready, load start and load end |
+| `stamps.log` | every verb that changes state | One line per install, start (binary, sha256, `mode=query`, every flag, then the extra flags last), ready, load start and load end |
 | `server-<n>.log` | `start` | The server's own log for its n-th start |
 | `settings-<n>.txt` | `start` | The `resolved` lines of that log: every performance default and cache size the server settled on, and where each came from |
 | `qualify.out` | `install` | `ravel-cli store qualify` output, or the `head-object` answer for `sys/qualification` when the step was skipped |
@@ -166,6 +192,7 @@ Every `query` and the load's own count send that window.
 | `load.json` | `load` | Load start and end, footer rows, `rows_written`, the counted rows, the window, the CPU seconds of the processes `load` ran, and the seconds of each step |
 | `window.json` | `load` | The query window |
 | `stats.jsonl` | `query` | One line per call that reaches the server |
+| `rows.jsonl` | `query` | One line per call the server answers: the rows it returned |
 
 A `stats.jsonl` line carries these fields:
 
@@ -176,7 +203,12 @@ A `stats.jsonl` line carries these fields:
 - `http_status` and `ok`.
 - `rows` (rows returned) and `hits`.
 - The sums over `stats.phases[]` of `s3GetRequests`, `s3GetWireBytes` and
-  `s3ListRequests`.
+  `s3ListRequests`. `s3GetRequests` counts store GET calls.
+- `s3GetHttpRequests`: the sum over `stats.phases[]` of `s3GetHttpRequests`,
+  the store GET calls plus the HTTP requests the server counted beyond one
+  per call (ADR-5171 decision 5). The key is written only when every phase
+  entry of the response carries the figure. A response without it, such as
+  one from a server that predates the field, gets no key, not a 0.
 - `resolveS3GetWireBytes`: the `resolve` phase's `s3GetWireBytes`, which the
   sum above also includes. Those are the catalog's commit-record reads, which a
   cold try after a restart pays and a hot try is served from the catalog
@@ -185,8 +217,40 @@ A `stats.jsonl` line carries these fields:
   0 where the response has none. The sum above also includes these bytes.
   The kit's judge leaves them out of the leak check and compares the hot and
   cold sums of them (ADR-5087 decision 4).
+- `probeTailSectionWireBytes`: the `probe` phase's `tailSectionWireBytes`,
+  or 0 where the response has none. The sum above also includes these bytes
+  (the server counts them in the `scan` phase's `s3GetWireBytes`). The judge
+  treats them as it treats the plan's (issue #5121).
+- `keyIndexS3GetWireBytes`: the `keyIndex` phase's `s3GetWireBytes`, or 0
+  where the response has none. The sum above also includes these bytes. The
+  phase reads KEY_IDX, a tail section, and catalog key-index leaf ranges;
+  neither holds a row, so the judge leaves them out of the leak check and
+  judges their hot over cold ratio on its own (ADR-5087 decision 4 as
+  amended, issue #5132).
 - `segmentsPruned`, summed over `stats.signals[]`, or null where the
   response has none.
+- The figures of the threshold route (ADR-5173 decision 6). Each key is
+  written only when the response carries that figure as a number. A response
+  without one, such as one from a server that predates it, gets no key, not
+  a 0: a 0 would read as a statement that skipped no unit or fetched none.
+  - From `stats.pruning`, under the server's names:
+    `segmentsSkippedByThreshold`, `blocksSkippedByThreshold`,
+    `blocksSkippedBeforeFetch`, `thresholdUnitsFetched`,
+    `thresholdUnitsDecoded` and `unplannedSegmentsOpened`.
+  - From the `scan` entry of `stats.phases`: `scanS3GetWireBytes` (the
+    entry's `s3GetWireBytes`, wire bytes as transferred, which the sum above
+    also includes and which holds the probe phase's tail-section bytes), and
+    the split of them by kind of open, `thresholdUnitWireBytes` with
+    `thresholdUnitGetRequests` and `unplannedWireBytes` with
+    `unplannedGetRequests`.
+  - From the `plan` entry: `planWholeObjectWireBytes`, its
+    `wholeObjectWireBytes`.
+
+A `rows.jsonl` line carries `tag`, `call` (the same counter as the stats line
+of that call), `columns` (the column names) and `rows` (the rows as the
+response carried them, a JSON null for a null). `query` appends one for every
+call the server answers and none for a failed call. The kit's `compare-rows`
+reads them (ADR-5173 decision 3).
 
 ## Mapping
 

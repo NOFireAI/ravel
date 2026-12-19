@@ -22,7 +22,10 @@
 //!   a foreign part before its entries are read, the same fail-closed answer
 //!   as one that will not decode at all.
 //! - **A decoded snapshot entry names the object**: blocked. The ordinary
-//!   lagging-fold case.
+//!   lagging-fold case. A count index (ADR-5255 decision 8) is named by a
+//!   part header's `count_indexes` reference instead, unless the HEAD's
+//!   reference to that part lists the reference's ingest hour in
+//!   `retired_hours`.
 //!
 //! [`SnapshotReachability`] is the per-pass cache that keeps this affordable:
 //! HEAD is read at most once per pass and each covering part at most once, so
@@ -44,6 +47,7 @@ use ravel_types::{Signal, TenantHash};
 use crate::bucket::Bucket;
 use crate::clock::Clock;
 use crate::config::CompactorConfig;
+use crate::count_index_gc::{catalog_ref_object, live_index_refs};
 use crate::error::{MaintainError, Result};
 use crate::read_gate::MaintainReadGate;
 use crate::unnamed_marker::{
@@ -142,6 +146,15 @@ pub(crate) enum SnapshotObject {
         ingest_hour_bucket: u32,
         input_set_hash: [u8; 32],
         part_index: u32,
+    },
+    /// A count index (ADR-5255): named by a part header's `count_indexes`
+    /// reference, not by an entry, and matched on the two 16-hex components
+    /// of its key ([`crate::count_index_gc::index_object`]).
+    CountIndex {
+        shard: u32,
+        ingest_hour_bucket: u32,
+        input_set_hash16: [u8; 8],
+        blake3_16: [u8; 8],
     },
 }
 
@@ -335,6 +348,21 @@ impl SnapshotReachability {
     /// A fresh, empty cache for one sweep pass.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A cache already holding `head` and the decoded `parts` it names, so a
+    /// test can gate against a part shape `decode_part` would refuse to build
+    /// from bytes.
+    #[cfg(test)]
+    pub(crate) fn preloaded(head: SnapshotHead, parts: Vec<(String, DecodedPart)>) -> Self {
+        Self {
+            head: Some(HeadLoad::Present(Box::new(head))),
+            parts: parts
+                .into_iter()
+                .map(|(key, part)| (key, Some(Arc::new(part))))
+                .collect(),
+            ..Self::default()
+        }
     }
 
     /// Decodes HEAD, and hashes and decodes each snapshot part, on `gate`
@@ -759,8 +787,9 @@ impl SnapshotReachability {
     /// (ADR-0020 delete-blocker). HEAD and each covering part are loaded at
     /// most once per pass and cached. HEAD absent -> [`SnapshotGate::Clear`];
     /// HEAD or any covering part unreadable -> fail-closed
-    /// [`SnapshotBlock::Unreadable`]; a decoded entry naming this bucket's
-    /// shard+hour -> [`SnapshotBlock::Named`].
+    /// [`SnapshotBlock::Unreadable`]; a decoded entry, or a part header's
+    /// count-index reference whose hour the part's HEAD reference does not
+    /// retire, naming this bucket's shard+hour -> [`SnapshotBlock::Named`].
     pub(crate) async fn bucket_gate(
         &mut self,
         store: &dyn ObjectStoreBackend,
@@ -817,6 +846,13 @@ impl SnapshotReachability {
                     // delete.
                     if part.entries.iter().any(|e| {
                         e.shard == bucket.shard && e.ingest_hour_bucket == bucket.ingest_hour_bucket
+                    }) {
+                        return Ok(SnapshotGate::Blocked(SnapshotBlock::Named));
+                    }
+                    // A count-index reference names an object under the
+                    // bucket's `cidx/` prefix (ADR-5255 decision 8).
+                    if live_index_refs(part_ref, &part.header.count_indexes).any(|r| {
+                        r.shard == bucket.shard && r.ingest_hour == bucket.ingest_hour_bucket
                     }) {
                         return Ok(SnapshotGate::Blocked(SnapshotBlock::Named));
                     }
@@ -893,6 +929,14 @@ impl SnapshotReachability {
                 let Some(named) = snapshot_object(entry) else {
                     // An entry whose identity fields cannot be read: the same
                     // fail-closed answer an unreadable part gets.
+                    return Ok(SnapshotGate::Blocked(SnapshotBlock::Unreadable));
+                };
+                if wanted.contains(&named) {
+                    return Ok(SnapshotGate::Blocked(SnapshotBlock::Named));
+                }
+            }
+            for reference in live_index_refs(part_ref, &part.header.count_indexes) {
+                let Some(named) = catalog_ref_object(reference) else {
                     return Ok(SnapshotGate::Blocked(SnapshotBlock::Unreadable));
                 };
                 if wanted.contains(&named) {

@@ -39,8 +39,10 @@ use crate::column_stats_resolve::{
     self, ColumnStatsRequest, LoadColumnStatsError, LoadedColumnStats, PartColumnStats,
 };
 use crate::config::CatalogConfig;
+use crate::count_index_groups::CountIndexCarriage;
 use crate::declared_stats::DeclaredColumnStats;
 use crate::error::CatalogError;
+use crate::get_tally::tallied_get;
 use crate::provisioning::ShardGeneration;
 use crate::resolve_timings::{ResolveTimings, between};
 use crate::snapshot::{
@@ -850,6 +852,8 @@ impl Catalog {
         let decoded = DecodedCaches::default();
         decoded.set_max_bytes(config.decoded_cache_max_bytes);
         let (cache, compaction_cache) = RecordCaches::split(config.record_cache_budget);
+        let memory_budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+        cache.set_memory_budget(Arc::clone(&memory_budget));
         Ok(Catalog {
             store,
             config,
@@ -886,7 +890,7 @@ impl Catalog {
             #[cfg(test)]
             column_stats_decode_job_fault: None,
             column_stats_part_ceiling_override: None,
-            memory_budget: Arc::new(ravel_memory::MemoryBudget::unlimited()),
+            memory_budget,
             decode_reserve_retries: Arc::new(AtomicU64::new(0)),
             read_gate: None,
             monotonic_clock: Arc::new(ravel_cpu_gate::InstantClock::new()),
@@ -912,8 +916,14 @@ impl Catalog {
     /// ([`Catalog::column_stats_budget_skips`]). Call it before the catalog
     /// serves a read: parts already cached stay charged to the budget they were
     /// decoded under.
+    ///
+    /// The commit-record and compaction-record caches charge the same budget
+    /// for the bytes each entry holds, and decline an entry the budget has no
+    /// room for (ADR-3513, record-cache charge amendment;
+    /// [`Catalog::commit_record_cache_declined`]).
     #[must_use]
     pub fn with_memory_budget(mut self, budget: Arc<ravel_memory::MemoryBudget>) -> Self {
+        self.cache.set_memory_budget(Arc::clone(&budget));
         self.memory_budget = budget;
         self
     }
@@ -1396,6 +1406,10 @@ impl Catalog {
     /// unconditionally, and its bytes only on success (`got.data.len()`,
     /// mirroring `InstrumentedStore`'s convention that a failed GET moves no
     /// bytes). Call sites never account for themselves.
+    ///
+    /// The HTTP requests the GET issued beyond its first are added to
+    /// `accounting`'s extra GET requests on success and on error (ADR-5171
+    /// decision 2).
     pub(crate) async fn guarded_get(
         &self,
         key: &str,
@@ -1403,7 +1417,7 @@ impl Catalog {
         accounting: &QueryAccounting,
     ) -> Result<GetOutcome, StoreError> {
         let _permits = self.acquire_request_permits(key).await?;
-        let result = self.store.get(key, range).await;
+        let result = tallied_get(accounting, self.store.get(key, range)).await;
         accounting.record_s3_request(AccountedOp::Get);
         if let Ok(got) = &result {
             accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
@@ -2338,6 +2352,23 @@ impl Catalog {
         self.compaction_cache.counters()
     }
 
+    /// Admissions to the commit-record cache declined since the process
+    /// started because this catalog's memory budget
+    /// ([`Catalog::with_memory_budget`]) refused the bytes the entry would
+    /// hold: an entry the resolve then used uncached, or a cached entry's
+    /// derivation (ADR-3513, record-cache charge amendment). Neither fails the
+    /// resolve. Exported as `ravel_catalog_record_cache_declined_total` with
+    /// `cache="commit"`.
+    pub fn commit_record_cache_declined(&self) -> u64 {
+        self.cache.declined()
+    }
+
+    /// [`Catalog::commit_record_cache_declined`] for the L1 compaction-record
+    /// cache; exported with `cache="compaction"`.
+    pub fn compaction_record_cache_declined(&self) -> u64 {
+        self.compaction_cache.declined()
+    }
+
     /// Cumulative decompressed body bytes of the column-statistics objects
     /// [`Catalog::load_column_stats`] decoded (issue #3244): each object's
     /// declared `body_uncompressed_len`, not its wire size, counted once per
@@ -3105,6 +3136,7 @@ impl Catalog {
         // Only when `want_parts`: the window's part handles, and each sealed
         // key's (part, ordinal), recorded by the same insertion gate.
         let mut part_handles = Vec::new();
+        let mut count_indexes = CountIndexCarriage::default();
         let mut part_origin_by_key: Option<HashMap<String, SegmentPartOrigin>> =
             want_parts.then(HashMap::new);
 
@@ -3172,6 +3204,11 @@ impl Catalog {
                     )?;
                     if want_parts {
                         part_handles = window.part_handles();
+                        // ADR-5255 decision 1: count indexes serve logs only.
+                        if signal == Signal::Logs {
+                            count_indexes = window
+                                .count_index_carriage(window_start_hour, snapshot_end_hour)?;
+                        }
                     }
                     // `segments` is empty before this call (the first
                     // population in this branch), so every key it holds
@@ -3425,7 +3462,7 @@ impl Catalog {
                     SegmentOrigin::Recent | SegmentOrigin::TokenResolved => None,
                 })
                 .collect();
-            SnapshotParts::new(part_handles, origin)
+            SnapshotParts::new(part_handles, origin).with_count_indexes(count_indexes)
         });
         Ok((
             Snapshot {
@@ -4117,7 +4154,7 @@ impl Catalog {
             }
         }
 
-        // A version 2 record whose predecessor a live rewrite superseded is
+        // A superseding record whose predecessor a live rewrite superseded is
         // dropped before selection: its parts re-encode the pre-erasure data.
         let dominated =
             erasure_dominated_compaction_records(&compaction_records, &rewrite_records, &prefix)?;
@@ -4130,7 +4167,7 @@ impl Catalog {
         // Overlapping input sets in one bucket (issue #1070): query-time dedup
         // rescues only metrics, so serving both overlapping records' parts
         // returns logs and spans rows twice. Pick one authoritative record per
-        // overlap component, after excluding every record a present version 2
+        // overlap component, after excluding every record a present superseding
         // record supersedes; the excluded records' parts are skipped below and
         // only the AUTHORITATIVE records' inputs join `excluded`, so a loser
         // input no winner names falls through to the raw-L0 pass. Disjoint
@@ -4201,7 +4238,7 @@ impl Catalog {
         // disjoint sets both serve above (harmless); overlapping sets resolved
         // to one authoritative record above (issue #1070). Either way this is
         // an interlock anomaly worth alarming on loudly (docs/catalog-and-mvcc.md
-        // step 3, §3.6 row 11). A record a present version 2 record supersedes,
+        // step 3, §3.6 row 11). A record a present superseding record supersedes,
         // and a compaction record a live rewrite dominates, are expected state
         // until a sweep removes them, not a second input set.
         let input_set_hashes: HashSet<&[u8]> = candidates
@@ -5698,7 +5735,7 @@ impl TokenBucketRecords {
         // covered by a losing record's inputs is satisfied via that loser's
         // parts even though `process_bucket` never serves them, so a snapshot
         // can carry parts from both overlapping records. Pick one
-        // authoritative record per overlap component here too. A version 2
+        // authoritative record per overlap component here too. A superseding
         // record a present one supersedes is excluded the same way, and one a
         // live rewrite dominates is dropped before the selection runs.
         let dominated = erasure_dominated_compaction_records(
@@ -6242,7 +6279,7 @@ fn build_l1_segment_ref(
 /// Maximum length of a `superseded_record_key` chase before the resolver gives
 /// up with a typed error (ADR-0064 decision 3, amended), counted in records
 /// walked. The same bound applies to a rewrite chain, which may pass through
-/// version 2 compaction records, and to a chain of version 2 compaction
+/// superseding compaction records, and to a chain of superseding compaction
 /// records alone (ADR-0066 force 2 amendment). Real chains are one
 /// link per erasure batch or re-encode over a bucket and never approach this; a chain this
 /// long is corruption or a pathological write pattern, refused rather than
@@ -6317,7 +6354,7 @@ fn build_rewrite_l1_segment_ref(
 
 /// One bucket's compaction records as
 /// [`select_authoritative_compaction_records`] resolved them: which records a
-/// present version 2 record supersedes, which lost their overlap component,
+/// present superseding record supersedes, which lost their overlap component,
 /// and how many records the largest component held once the superseded ones
 /// were set aside.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -6339,8 +6376,8 @@ impl<'a> AuthoritativeSelection<'a> {
         self.superseded.iter().chain(self.losing.iter()).copied()
     }
 
-    /// The records a present version 2 record names, directly or down a chain
-    /// of version 2 records.
+    /// The records a present superseding record names, directly or down a chain
+    /// of superseding records.
     pub fn superseded(&self) -> &HashSet<&'a str> {
         &self.superseded
     }
@@ -6351,7 +6388,7 @@ impl<'a> AuthoritativeSelection<'a> {
     }
 
     /// The number of records in the largest overlap component, counted after
-    /// the superseded records were excluded: a predecessor and the version 2
+    /// the superseded records were excluded: a predecessor and the superseding
     /// record that re-encodes it count as one. Zero for an empty bucket.
     pub fn largest_component(&self) -> usize {
         self.largest_component
@@ -6381,7 +6418,7 @@ fn input_identity_set(record: &CompactionRecord) -> HashSet<(&str, u64, u64)> {
         .collect()
 }
 
-/// Refuse a version 2 record whose present predecessor names a different
+/// Refuse a superseding record whose present predecessor names a different
 /// deduplicated input set, as
 /// [`CatalogError::CompactionSupersessionInputMismatch`]. Excluding such a
 /// predecessor would stop covering an input only it names, and the sweep,
@@ -6416,11 +6453,11 @@ where
 }
 
 /// The keys of every record in `records` that a present version 2 compaction
-/// record names in `superseded_record_key`, following chains of version 2
+/// record names in `superseded_record_key`, following chains of superseding
 /// records. A named key that is not present excludes nothing. A present one
-/// whose input set differs from the version 2 record's is a typed error
+/// whose input set differs from the superseding record's is a typed error
 /// ([`check_version_2_inputs`]), never an exclusion. Each chain is walked from
-/// every version 2 record, bounded by [`MAX_REWRITE_SUPERSESSION_DEPTH`]
+/// every superseding record, bounded by [`MAX_REWRITE_SUPERSESSION_DEPTH`]
 /// records and checked for a revisit, so a cycle or an over-deep chain is a
 /// typed error rather than a guess about which record is live.
 fn superseded_by_version_2_records<K, R>(records: &[(K, R)]) -> Result<HashSet<&str>, CatalogError>
@@ -6583,7 +6620,7 @@ fn note_erasure_dominance(outcome: &ErasureDominance<'_>, bucket_prefix: &str) {
 ///   and the rewrite's parts carry every row of those inputs but the erased
 ///   ones. Coverage is per rewrite: inputs covered only by the union of two
 ///   rewrites are not.
-/// - A version 2 record whose predecessor a rewrite record in the same bucket
+/// - A superseding record whose predecessor a rewrite record in the same bucket
 ///   supersedes, directly or through its chain, or whose predecessor is itself
 ///   dominated. Its parts are a re-encode of the pre-erasure predecessor and
 ///   may still hold an erased subject.
@@ -6591,15 +6628,15 @@ fn note_erasure_dominance(outcome: &ErasureDominance<'_>, bucket_prefix: &str) {
 /// A record of either version that no rewrite's chain names, that is not
 /// dominated, and that shares an input with a live rewrite is a conflict,
 /// reported in [`ErasureDominance::conflicts`] and otherwise left to the
-/// selector. A version 2 record carries its predecessor's inputs, so one that
+/// selector. A superseding record carries its predecessor's inputs, so one that
 /// re-encodes a conflicting version 1 record conflicts too, and goes on
 /// conflicting once a sweep has removed that predecessor.
 ///
 /// The predecessor need not be present: once a sweep has removed it, the
-/// rewrite still names it, and the version 2 record stays dominated. The
+/// rewrite still names it, and the superseding record stays dominated. The
 /// rewrite chains are resolved with [`resolve_rewrite_supersession`], so a
 /// cyclic or over-deep chain is the same typed error resolution returns;
-/// `bucket_prefix` names the bucket in it. A version 2 record whose present
+/// `bucket_prefix` names the bucket in it. A superseding record whose present
 /// predecessor names a different input set is refused here too
 /// ([`check_version_2_inputs`]): the selector never sees a dominated record,
 /// so without this check a mismatch would pass whenever a rewrite names the
@@ -6739,14 +6776,14 @@ where
 /// erasure completion gate, so every one of them derives identical bucket
 /// state.
 ///
-/// Supersession is applied first. A version 2 record names, in
+/// Supersession is applied first. A superseding record names, in
 /// `superseded_record_key`, the record it re-encodes; every present record so
 /// named is excluded before any component is formed, following chains of
-/// version 2 records (see [`superseded_by_version_2_records`] for the bound,
+/// superseding records (see [`superseded_by_version_2_records`] for the bound,
 /// the cycle check and the input-equality check, whose failures are this
 /// function's only errors). Left in, a
 /// predecessor and its successor would share every input, form one component,
-/// and the tie-break below could keep the predecessor. A version 2 record whose
+/// and the tie-break below could keep the predecessor. A superseding record whose
 /// own predecessor a rewrite record supersedes is removed by the caller before
 /// this runs ([`erasure_dominated_compaction_records`]).
 ///
@@ -6884,7 +6921,7 @@ where
 ///   `inputs` when set, or -- when `superseded_record_key` is set instead --
 ///   the inputs of the compaction/rewrite record it names, chased through any
 ///   rewrite-of-a-rewrite chain until a record with `inputs` set directly is
-///   reached. A version 2 compaction record on the chain is a link: the chase
+///   reached. A superseding compaction record on the chain is a link: the chase
 ///   continues to the record it names.
 /// - `superseded_records` gains the key of every compaction/rewrite record a
 ///   rewrite superseded as a whole, so the caller can exclude that record's
@@ -6973,7 +7010,7 @@ pub fn resolve_rewrite_supersession(
                 }
                 rewrite.superseded_record_key.as_str()
             }
-            // A version 2 compaction record is a link, not an end: it
+            // A superseding compaction record is a link, not an end: it
             // re-encodes the record it names, whose parts the rewrite also
             // superseded.
             Link::Compaction(compaction) => compaction.superseded_record_key.as_str(),
@@ -6986,7 +7023,7 @@ pub fn resolve_rewrite_supersession(
         if let Some(comp) = compaction_by_key.get(superseded_key) {
             // Exclude its L0 inputs; its parts are already excluded via
             // `superseded_records`. A version 1 record ends the chain; a
-            // version 2 record's predecessor is chased next.
+            // superseding record's predecessor is chased next.
             for input in &comp.inputs {
                 excluded.insert((
                     input.writer_id.clone(),
@@ -8263,6 +8300,7 @@ mod tests {
             drops: Vec::new(),
             created_unix_ns: 0,
             superseded_record_key: superseded_key.to_string(),
+            count_index: None,
         }
     }
 
@@ -8399,6 +8437,7 @@ mod tests {
             parts: Vec::new(),
             created_unix_ns: 0,
             superseded_record_key: superseded_key.to_string(),
+            count_index: None,
         };
         let key = keys::compaction_record_key_for(&record).expect("record key");
         (key, record)
@@ -8418,7 +8457,7 @@ mod tests {
         chain
     }
 
-    /// A two-record cycle of version 2 compaction records is the typed
+    /// A two-record cycle of superseding compaction records is the typed
     /// `RewriteSupersessionCycle` error on `Catalog::resolve`, never a guess
     /// about which record is live and never a hang. Honest hashing makes such
     /// a cycle unconstructable in stored bytes (each key would have to follow
@@ -8510,7 +8549,7 @@ mod tests {
         ));
     }
 
-    /// A version 2 record naming an absent key excludes nothing, and a
+    /// A superseding record naming an absent key excludes nothing, and a
     /// predecessor with its successor count as one record in the largest
     /// overlap component.
     #[test]
@@ -8531,7 +8570,7 @@ mod tests {
         );
     }
 
-    /// The rewrite chase treats a version 2 compaction record as a link: a
+    /// The rewrite chase treats a superseding compaction record as a link: a
     /// rewrite naming C2, which names C1, supersedes both.
     ///
     /// Flipped line: the `if comp.superseded_record_key.is_empty()` return in
@@ -8565,7 +8604,7 @@ mod tests {
         assert_eq!(superseded, HashSet::from([c2_key.clone(), c1_key.clone()]));
         assert_eq!(excluded.len(), 1, "C1 and C2 name the same one input");
 
-        // Dominance reads the same chase: a sibling version 2 record naming C1
+        // Dominance reads the same chase: a sibling superseding record naming C1
         // is dominated because the rewrite reached C1 through C2.
         let (sibling_key, sibling) = bare_compaction(0x40, c1_key);
         let compactions = vec![
@@ -8716,7 +8755,7 @@ mod tests {
         assert!(outcome.conflicts.is_empty(), "{:?}", outcome.conflicts);
     }
 
-    /// A version 2 record whose predecessor is a coverage-dominated version 1
+    /// A superseding record whose predecessor is a coverage-dominated version 1
     /// record is dominated too, and only the version 1 record is attributed to
     /// the rewrite by coverage.
     #[test]
@@ -8740,7 +8779,7 @@ mod tests {
         );
     }
 
-    /// A version 2 record that re-encodes a conflicting version 1 record
+    /// A superseding record that re-encodes a conflicting version 1 record
     /// shares the same inputs with the live rewrite and is not dominated, so
     /// it is a conflict too, and stays one once its predecessor is gone. The
     /// dominated and version 1 outputs are unchanged.
@@ -11731,6 +11770,7 @@ mod tests {
             parts: vec![present_compacted_logs_part()],
             created_unix_ns: start + 3_000,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let compaction_key = keys::compaction_record_key_for(&compaction).expect("key");
         store
@@ -11948,6 +11988,7 @@ mod tests {
             }],
             created_unix_ns: 500_000 * NS_PER_HOUR + 5_000,
             superseded_record_key: superseded_record_key.to_owned(),
+            count_index: None,
         };
         let key = keys::rewrite_record_key_for(&record).expect("rewrite key");
         store
@@ -14453,8 +14494,9 @@ mod tests {
         let tenant = tenant();
         let signal = Signal::Metrics;
 
+        let future = ravel_commit::record::COMPACTION_COUNT_INDEX_FORMAT_VERSION + 1;
         let record = ravel_proto::commit::v1::CompactionRecord {
-            format_version: 3,
+            format_version: future,
             tenant_hash: tenant.0.to_vec(),
             signal: signal::to_proto(signal).into(),
             shard: 0,
@@ -14475,7 +14517,7 @@ mod tests {
         let err = catalog
             .load_and_validate_compaction(&tenant, signal, 0, &key, &accounting)
             .await
-            .expect_err("a version-3 compaction record must be refused, not read as v1");
+            .expect_err("a future-version compaction record must be refused, not read as v1");
         assert!(
             err.to_string().contains("compaction record"),
             "the error names the record kind: {err}"
@@ -14485,7 +14527,7 @@ mod tests {
                 ravel_commit::record::RecordError::UnsupportedRecordFormatVersion {
                     actual,
                     ..
-                } => assert_eq!(actual, 3, "the error carries the version seen"),
+                } => assert_eq!(actual, future, "the error carries the version seen"),
                 other => panic!("expected UnsupportedRecordFormatVersion, got {other:?}"),
             },
             other => panic!("expected CompactionRecordDecode, got {other:?}"),
@@ -14677,6 +14719,82 @@ mod tests {
             RecordCacheTotals::default(),
             "no compaction record was resolved"
         );
+        assert_eq!(
+            catalog.memory_budget().reserved(),
+            896 * RECORDS,
+            "the default unlimited budget's ledger holds the charged bytes"
+        );
+    }
+
+    /// ADR-3513, record-cache charge amendment: the record caches charge the
+    /// budget installed by `with_memory_budget` for exactly what they hold,
+    /// whether it is installed before or after the other builder calls.
+    ///
+    /// RED: drop the `self.cache.set_memory_budget(...)` line from
+    /// `with_memory_budget` and `reserved()` reads 0.
+    #[tokio::test]
+    async fn resolved_records_are_charged_to_the_installed_memory_budget() {
+        const RECORDS: u64 = 10;
+        let store = Arc::new(MemoryStore::new());
+        let (range, now_ns) = publish_record_grid(&store, 1, 1, RECORDS, 500_000).await;
+        for budget_first in [true, false] {
+            let budget = Arc::new(ravel_memory::MemoryBudget::new(1 << 30));
+            let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
+            let catalog = if budget_first {
+                catalog
+                    .with_memory_budget(Arc::clone(&budget))
+                    .with_monotonic_clock(Arc::new(FrozenMono))
+                    .with_decoded_cache_max_bytes(1 << 20)
+            } else {
+                catalog
+                    .with_monotonic_clock(Arc::new(FrozenMono))
+                    .with_decoded_cache_max_bytes(1 << 20)
+                    .with_memory_budget(Arc::clone(&budget))
+            };
+            let snapshot = catalog
+                .resolve(&tenant(), Signal::Metrics, range, &[], now_ns)
+                .await
+                .expect("resolve");
+            assert_eq!(snapshot.segments.len(), RECORDS as usize);
+            assert_eq!(
+                catalog.commit_record_cache_totals().charged_bytes,
+                896 * RECORDS,
+                "budget first: {budget_first}"
+            );
+            assert_eq!(
+                budget.reserved(),
+                896 * RECORDS,
+                "budget first: {budget_first}"
+            );
+        }
+    }
+
+    /// ADR-3513, record-cache charge amendment: on a memory budget with no
+    /// room left, the resolve still returns the record's segment, the cache
+    /// does not hold it, `reserved()` does not move, and the declined counter
+    /// reads 1. The budget's own refusal counters do not move either.
+    ///
+    /// RED: ignore the refused reservation and admit anyway, and the cache
+    /// holds one entry; or fail the resolve on it, and `expect` panics.
+    #[tokio::test]
+    async fn a_full_memory_budget_declines_the_record_and_the_resolve_succeeds() {
+        let store = Arc::new(MemoryStore::new());
+        let (range, now_ns) = publish_record_grid(&store, 1, 1, 1, 500_000).await;
+        let budget = Arc::new(ravel_memory::MemoryBudget::new(1_000));
+        let _holder = budget.reserve(1_000).expect("fills the budget");
+        let catalog = Catalog::new(store.clone(), config(1))
+            .expect("catalog")
+            .with_memory_budget(Arc::clone(&budget));
+        let snapshot = catalog
+            .resolve(&tenant(), Signal::Metrics, range, &[], now_ns)
+            .await
+            .expect("a declined admission fails nothing");
+        assert_eq!(snapshot.segments.len(), 1);
+        assert_eq!(catalog.cache.entry_count(&tenant()), 0);
+        assert_eq!(budget.reserved(), 1_000);
+        assert_eq!(catalog.commit_record_cache_declined(), 1);
+        assert_eq!(catalog.compaction_record_cache_declined(), 0);
+        assert_eq!(budget.accounted_refusals(), 0);
     }
 
     /// Issue #2752: a commit-record GET that fails during the prewarm surfaces
@@ -14791,6 +14909,190 @@ mod tests {
 
         fn capabilities(&self) -> Capabilities {
             self.inner.capabilities()
+        }
+    }
+
+    /// Test-only decorator whose `get` simulates the HTTP requests behind the
+    /// call: it adds `requests(range)` to the request tallies in scope, as an
+    /// adapter's connector does for a split or retried read, then reads from
+    /// `inner`. Every other method delegates unchanged.
+    struct TallyingGetStore<S> {
+        inner: S,
+        requests: fn(&GetRange) -> u64,
+        gets: AtomicU64,
+    }
+
+    impl<S> TallyingGetStore<S> {
+        fn new(inner: S, requests: fn(&GetRange) -> u64) -> Self {
+            TallyingGetStore {
+                inner,
+                requests,
+                gets: AtomicU64::new(0),
+            }
+        }
+
+        /// `get` calls served so far.
+        fn gets(&self) -> u64 {
+            self.gets.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<S: ObjectStoreBackend> ObjectStoreBackend for TallyingGetStore<S> {
+        async fn put(
+            &self,
+            key: &str,
+            data: Bytes,
+            opts: PutOptions,
+        ) -> Result<PutOutcome, StoreError> {
+            self.inner.put(key, data, opts).await
+        }
+
+        async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            for _ in 0..(self.requests)(&range) {
+                ravel_object_store::tally_request();
+                tokio::task::yield_now().await;
+            }
+            self.inner.get(key, range).await
+        }
+
+        async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+            page: Option<PageToken>,
+        ) -> Result<ListPage, StoreError> {
+            self.inner.list(prefix, page).await
+        }
+
+        async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
+            self.inner.list_delimited(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), StoreError> {
+            self.inner.delete(key).await
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    /// The resolve funnel charges the HTTP requests a GET issued beyond its
+    /// first (ADR-5171 decision 2): a GET whose call tallies k adds k - 1 to
+    /// the handle that takes the logical request, on success and on error,
+    /// and leaves the logical request and byte figures as they were.
+    ///
+    /// FLIP: await `self.store.get(key, range)` in `Catalog::guarded_get`
+    /// without `tallied_get` and the first extra-requests assertion reads 0.
+    #[tokio::test]
+    async fn the_resolve_funnel_charges_a_gets_requests_beyond_its_first() {
+        let memory = MemoryStore::new();
+        let key = "t/aaaaaaaaaaaaaaaa/m/c/0000/2026091612/000000000001";
+        memory
+            .put(
+                key,
+                Bytes::from_static(b"0123456789"),
+                PutOptions::default(),
+            )
+            .await
+            .expect("put");
+        // A whole-object read is 4 requests, a ranged one 3.
+        let store = Arc::new(TallyingGetStore::new(memory, |range| match range {
+            GetRange::Full => 4,
+            _ => 3,
+        }));
+        let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
+
+        let accounting = QueryAccounting::new();
+        let got = catalog
+            .guarded_get(key, GetRange::Full, &accounting)
+            .await
+            .expect("the GET succeeds");
+        assert_eq!(&got.data[..], b"0123456789");
+        let snap = accounting.snapshot();
+        assert_eq!(snap.s3_get_extra_requests(), 3, "a call of 4");
+        assert_eq!(snap.s3_requests(AccountedOp::Get), 1);
+        assert_eq!(snap.s3_bytes(AccountedOp::Get), 10);
+
+        catalog
+            .guarded_get(key, GetRange::Range(2, 6), &accounting)
+            .await
+            .expect("the ranged GET succeeds");
+        let snap = accounting.snapshot();
+        assert_eq!(snap.s3_get_extra_requests(), 3 + 2, "and a call of 3");
+        assert_eq!(snap.s3_requests(AccountedOp::Get), 2);
+        assert_eq!(snap.s3_bytes(AccountedOp::Get), 14);
+
+        // A failed GET: the call tallied 3 before the store answered NotFound.
+        let err = catalog
+            .guarded_get(
+                "t/aaaaaaaaaaaaaaaa/m/c/absent",
+                GetRange::Range(0, 1),
+                &accounting,
+            )
+            .await
+            .expect_err("the key is absent");
+        assert!(matches!(err, StoreError::NotFound), "{err:?}");
+        let snap = accounting.snapshot();
+        assert_eq!(
+            snap.s3_get_extra_requests(),
+            3 + 2 + 2,
+            "and the failed call of 3"
+        );
+        assert_eq!(snap.s3_requests(AccountedOp::Get), 3);
+        assert_eq!(
+            snap.s3_bytes(AccountedOp::Get),
+            14,
+            "a failed GET moves no bytes"
+        );
+        assert_eq!(store.gets(), 3);
+        assert_eq!(snap.total_s3_requests(), 3);
+    }
+
+    /// A content-addressed read served from the byte cache issues no store
+    /// call, so it adds no extra request: the cold read charges the GET's
+    /// requests beyond its first, and a hot read of the same ref adds nothing.
+    #[tokio::test]
+    async fn a_byte_cache_hit_adds_no_extra_request() {
+        let memory = MemoryStore::new();
+        let key = "t/aaaaaaaaaaaaaaaa/m/s/part-0000";
+        let body = Bytes::from_static(b"content-addressed part bytes");
+        memory
+            .put(key, body.clone(), PutOptions::default())
+            .await
+            .expect("put");
+        let store = Arc::new(TallyingGetStore::new(memory, |_| 6));
+        let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
+        let tenant = TenantHash([0xAA; 16]);
+        let content_hash = *blake3::hash(&body).as_bytes();
+
+        let accounting = QueryAccounting::new();
+        for (read, cache_hits) in [("cold", 0), ("hot", 1)] {
+            let bytes = catalog
+                .fetch_content_addressed(
+                    &tenant,
+                    key,
+                    &content_hash,
+                    body.len() as u64,
+                    &accounting,
+                )
+                .await
+                .expect("the read succeeds");
+            assert_eq!(bytes, body, "{read}");
+            let snap = accounting.snapshot();
+            assert_eq!(store.gets(), 1, "{read}: one store call in total");
+            assert_eq!(snap.s3_requests(AccountedOp::Get), 1, "{read}");
+            assert_eq!(
+                snap.s3_get_extra_requests(),
+                5,
+                "{read}: the cold call of 6"
+            );
+            assert_eq!(snap.cache_hits, cache_hits, "{read}");
         }
     }
 
@@ -18898,6 +19200,7 @@ mod resolve_memo_tests {
             }],
             created_unix_ns: i64::from(HOUR + 1) * NS_PER_HOUR,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let compaction_key = keys::compaction_record_key_for(&compaction).expect("key");
         store

@@ -7,7 +7,11 @@
 //! trailer and BLOOM. The fix round's tests pin that cap under a finite fetch
 //! memory budget, the refusal fallback, the peak and reuse figures, the `OR`
 //! route and the projection. Issue #5021 adds an OR of `has_word` on the
-//! body, pushed as one `AnyHasWord` arm, to the planned shapes.
+//! body, pushed as one `AnyHasWord` arm, to the planned shapes. Issue #5137
+//! (ADR-5009, 2026-12-14 amendment) adds statements with no content arm whose
+//! block arms the tail sections decide, run through the production session
+//! (`session_run`): Q73's shape, a numeric range alone, and an equality on a
+//! field POSTINGS does not hold; a `ts` window alone keeps its route.
 //!
 //! The fixture: six objects of sixteen blocks of a hundred rows in four row
 //! groups, more objects than the scan's two partitions, every object above
@@ -191,11 +195,25 @@ fn key(n: usize) -> String {
     format!("logs/has-word-plan-{n}.rlog")
 }
 
+/// Which attributes a fixture's objects carry and index in POSTINGS.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// `region` and `zone` the same on every row, no POSTINGS section.
+    Plain,
+    /// [`mixed_attrs`], with `region` indexed in POSTINGS.
+    Mixed,
+    /// [`mixed_attrs`], with `region` and `zone` indexed under a
+    /// `postings_max_distinct` of 1: `region`'s two values drop it from
+    /// POSTINGS, and the section holds `zone` alone.
+    Capped,
+}
+
 async fn write_object(
     store: &dyn ObjectStoreBackend,
     n: usize,
-    mixed: bool,
+    kind: Kind,
 ) -> (SegmentRef, Vec<u8>) {
+    let mixed = kind != Kind::Plain;
     let records: Vec<LogRecord> = (0..BLOCKS_PER_OBJECT)
         .flat_map(|b| (0..ROWS_PER_BLOCK).map(move |i| record(n, b, i, mixed)))
         .collect();
@@ -203,6 +221,11 @@ async fn write_object(
         RlogConfig {
             block_target_records: ROWS_PER_BLOCK,
             group_target_blocks: BLOCKS_PER_GROUP,
+            postings_max_distinct: if kind == Kind::Capped {
+                1
+            } else {
+                RlogConfig::default().postings_max_distinct
+            },
             ..RlogConfig::default()
         },
         ObjectIdentity {
@@ -213,8 +236,12 @@ async fn write_object(
             writer_seq: n as u64 + 1,
         },
     );
-    if mixed {
-        w = w.with_indexed_fields(vec!["region".to_string()]);
+    match kind {
+        Kind::Plain => {}
+        Kind::Mixed => w = w.with_indexed_fields(vec!["region".to_string()]),
+        Kind::Capped => {
+            w = w.with_indexed_fields(vec!["region".to_string(), "zone".to_string()]);
+        }
     }
     for r in &records {
         w.push(r.clone()).expect("push");
@@ -410,6 +437,27 @@ impl Layout {
         self.plan_sections[4]
     }
 
+    /// What a tail plan with a `suffix`-byte probe reads when it places the
+    /// four directories, BLOOM only when `bloom` is set and POSTINGS only when
+    /// `postings` is set and the object holds it: the probe, then each placed
+    /// section the probe does not wholly hold.
+    fn tail_plan_bytes(&self, suffix: u64, bloom: bool, postings: bool) -> u64 {
+        let probe_start = self.size - suffix;
+        let mut placed: Vec<(u64, u64)> = self.plan_sections[..4].to_vec();
+        if bloom {
+            placed.push(self.bloom());
+        }
+        if postings && let Some(p) = self.postings {
+            placed.push(p);
+        }
+        suffix
+            + placed
+                .iter()
+                .filter(|(start, _)| *start < probe_start)
+                .map(|(_, len)| len)
+                .sum::<u64>()
+    }
+
     /// The tail reads, as `(GETs, bytes)`, of a scan that carries this
     /// object's footer and directories but not its tail bytes: the footer and
     /// trailer after the last section, then BLOOM.
@@ -473,20 +521,20 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    build_fixture(false).await
+    build_fixture(Kind::Plain).await
 }
 
 /// The fixture with `grp` and a per-group `region` on every row.
 async fn fixture_mixed() -> Fixture {
-    build_fixture(true).await
+    build_fixture(Kind::Mixed).await
 }
 
-async fn build_fixture(mixed: bool) -> Fixture {
+async fn build_fixture(kind: Kind) -> Fixture {
     let inner = Arc::new(MemoryStore::new());
     let mut segments = Vec::new();
     let mut layouts = BTreeMap::new();
     for n in 0..OBJECTS {
-        let (seg, bytes) = write_object(inner.as_ref(), n, mixed).await;
+        let (seg, bytes) = write_object(inner.as_ref(), n, kind).await;
         layouts.insert(seg.data_object_key.clone(), Layout::new(&bytes));
         segments.push(seg);
     }
@@ -1033,10 +1081,12 @@ async fn has_word_plan_reads_no_blocks_bytes_uncached() {
     }
 }
 
-/// A statement that is not `has_word`-only keeps its route: a `has_word` arm
-/// AND-ed with a `LIKE` (a `Contains` arm) still plans through the
-/// whole-object fallback, counted in `plan_full_reads`, and so does an
-/// attribute equality (a POSTINGS prune).
+/// A statement with a `Contains` arm keeps the whole-object plan: a
+/// `has_word` arm AND-ed with a `LIKE` still plans through the whole-object
+/// fallback, counted in `plan_full_reads`, and so does a `LIKE` beside an
+/// attribute equality. An attribute equality alone (a POSTINGS prune) was
+/// pinned here too until ADR-5009's 2026-12-14 amendment moved it to the
+/// tail plan (`an_attribute_equality_without_postings_answers_exactly`).
 #[tokio::test]
 async fn non_has_word_statements_keep_their_route() {
     let fx = fixture().await;
@@ -1045,7 +1095,10 @@ async fn non_has_word_statements_keep_their_route() {
             "has_word with LIKE",
             "has_word(body, 'error') AND region LIKE '%eu%'",
         ),
-        ("attribute equality", "attrs['zone'] = 'a'"),
+        (
+            "LIKE beside an attribute equality",
+            "region LIKE '%eu%' AND attrs['zone'] = 'a'",
+        ),
     ] {
         let sql = format!("SELECT COUNT(*) FROM logs WHERE {predicate}");
         let planned = run(&fx, Route::Planned, &sql).await;
@@ -1804,7 +1857,7 @@ async fn split_run(fx: &Fixture, filters: &[Expr]) -> (PhaseAccountingSnapshot, 
 
 /// The `plan` entry of `stats.phases` as the SQL endpoint renders it.
 fn plan_entry(phases: &PhaseAccountingSnapshot) -> serde_json::Value {
-    ravel_sql::stats_json::phase_costs_json(phases)
+    ravel_sql::stats_json::phase_costs_json(&(*phases).into())
         .into_iter()
         .find(|e| e["phase"] == "plan")
         .expect("a plan entry")
@@ -1950,7 +2003,7 @@ async fn plan_bytes_split_into_tail_whole_and_bridged() {
         tail + whole + bridged,
         "the three figures sum to the plan's wire bytes"
     );
-    for other in ravel_sql::stats_json::phase_costs_json(&phases) {
+    for other in ravel_sql::stats_json::phase_costs_json(&phases.into()) {
         if other["phase"] != "plan" {
             assert!(
                 other.get("bridgedWireBytes").is_none(),
@@ -2122,4 +2175,305 @@ async fn a_body_match_keeps_the_plan_route() {
         assert!(!rows.is_empty(), "{label}");
         assert_eq!(rows, sorted_rows(&whole.batches), "{label}");
     }
+}
+
+/// Issue #5137's `ts` window: block 2 of object 0 (ts 201) to block 2 of
+/// object 5 (ts 8,300), so objects 0 and 5 overlap it in part and objects 1
+/// to 4 lie inside it.
+const WINDOW: &str = "ts BETWEEN TIMESTAMP '1970-01-01 00:00:00.000000201' \
+     AND TIMESTAMP '1970-01-01 00:00:00.000008300'";
+
+/// The blocks of every object [`WINDOW`] overlaps: blocks 2 to 15 of object
+/// 0, all sixteen of objects 1 to 4 and blocks 0 to 2 of object 5.
+const WINDOW_BLOCKS: usize = 14 + 4 * BLOCKS_PER_OBJECT + 3;
+
+/// The rows of row group 0 (`region = 'us-east'`) inside [`WINDOW`]: blocks
+/// 2 and 3 of object 0, blocks 0 to 3 of objects 1 to 4 and blocks 0 to 2 of
+/// object 5, a hundred rows each.
+const US_EAST_BLOCKS: usize = 2 + 4 * BLOCKS_PER_GROUP + 3;
+
+/// One statement through the session the SQL endpoint plans logs statements
+/// in ([`ravel_sql::build_session`]: its optimizer rules, the TopK threshold
+/// confirmation among them), over a logs provider with its own per-phase
+/// accounting, so the `stats.phases` figures are this statement's alone.
+struct SessionRun {
+    batches: Vec<RecordBatch>,
+    phases: PhaseAccountingSnapshot,
+    /// Every data-object GET, in issue order.
+    gets: Vec<Get>,
+    plan_full_reads: usize,
+    blocks_scanned: usize,
+    unplanned: usize,
+    /// The physical plan, rendered.
+    display: String,
+}
+
+async fn session_run(fx: &Fixture, route: Route, sql: &str) -> SessionRun {
+    use datafusion::physical_plan::displayable;
+    use ravel_sql::{
+        CeilingBreach, SessionPrincipal, SessionTable, SpillDecision, TenantDelegatingPool,
+        TenantMemoryAccountant, build_session,
+    };
+    let fetcher = log_fetcher(fx, route);
+    for seg in &fx.snapshot.segments {
+        assert_eq!(
+            seg.object_size > fetcher.plan_whole_object_bound(),
+            route == Route::Planned,
+            "{} sits on the route's side of the whole-object bound",
+            seg.data_object_key
+        );
+    }
+    let accounting = PhaseAccounting::new();
+    let provider = LogsTableProvider::new(fx.snapshot.clone(), TENANT, fetcher, accounting.clone())
+        .with_declared_columns(declared());
+    let pool = Arc::new(TenantDelegatingPool::new(
+        1 << 30,
+        TenantMemoryAccountant::new(1 << 30),
+        CeilingBreach::new(),
+        QueryAccounting::new(),
+    ));
+    let config = SqlConfig {
+        engine: EngineConfig {
+            fetch_concurrency: PARTITIONS,
+            sql_partition_count: Some(PARTITIONS),
+            ..EngineConfig::default()
+        },
+        ..SqlConfig::default()
+    };
+    let ctx = build_session(
+        &config,
+        pool,
+        SessionTable::Logs(Arc::new(provider)),
+        false,
+        SpillDecision::Disabled,
+        &SessionPrincipal::without_capabilities(TENANT),
+    )
+    .expect("session");
+    let plan = ctx
+        .sql(sql)
+        .await
+        .expect("plan")
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+    fx.store.take();
+    let batches = collect(Arc::clone(&plan), ctx.task_ctx())
+        .await
+        .expect("collect");
+    let gets: Vec<Get> = fx
+        .store
+        .take()
+        .into_iter()
+        .filter(|g| fx.layouts.contains_key(&g.key))
+        .collect();
+    let scan = find_scan(&plan);
+    assert_eq!(
+        scan.properties().output_partitioning().partition_count(),
+        PARTITIONS
+    );
+    SessionRun {
+        batches,
+        phases: accounting.snapshot(),
+        gets,
+        plan_full_reads: sum_metric(&scan, "plan_full_reads"),
+        blocks_scanned: sum_metric(&scan, "blocks_scanned"),
+        unplanned: sum_metric(&scan, "segments_unplanned"),
+        display: displayable(plan.as_ref()).indent(true).to_string(),
+    }
+}
+
+/// The rendered data rows, header excluded, in result order.
+fn ordered_rows(batches: &[RecordBatch]) -> Vec<String> {
+    pretty_format_batches(batches)
+        .expect("render")
+        .to_string()
+        .lines()
+        .filter(|l| l.starts_with("| "))
+        .skip(1)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Asserts that `run` planned every object from its tail sections: no plan
+/// GET reads BLOCKS, `plan_full_reads` is 0, and the `plan` entry of
+/// `stats.phases` reports `tail` tail-section bytes in every plan GET, and no
+/// whole-object or bridged byte or GET. Returns the entry's three byte
+/// figures.
+fn assert_tail_plan(fx: &Fixture, label: &str, run: &SessionRun, tail: u64) -> (u64, u64, u64) {
+    let plan_requests = run.phases.plan.s3_requests(AccountedOp::Get);
+    assert!(
+        plan_requests >= OBJECTS as u64,
+        "{label}: one probe per object"
+    );
+    for g in &run.gets[..plan_requests as usize] {
+        let l = &fx.layouts[&g.key];
+        assert!(
+            g.end <= l.blocks.0 || l.blocks.1 <= g.start,
+            "{label}: plan GET {g:?} reads BLOCKS"
+        );
+    }
+    assert_eq!(run.plan_full_reads, 0, "{label}: plan_full_reads");
+    assert_eq!(run.unplanned, 0, "{label}: every object planned");
+    let entry = plan_entry(&run.phases);
+    let figures = (
+        entry["tailSectionWireBytes"].as_u64().expect("tail bytes"),
+        entry["wholeObjectWireBytes"].as_u64().expect("whole bytes"),
+        entry["bridgedWireBytes"].as_u64().expect("bridged bytes"),
+    );
+    eprintln!(
+        "[{label}] plan: tailSectionWireBytes {} in {} GETs, wholeObjectWireBytes {}, \
+         bridgedWireBytes {}, wholeObjectGetRequests {}",
+        figures.0,
+        entry["tailSectionGetRequests"],
+        figures.1,
+        figures.2,
+        entry["wholeObjectGetRequests"],
+    );
+    assert_eq!(figures, (tail, 0, 0), "{label}: the plan's wire bytes");
+    assert_eq!(entry["wholeObjectGetRequests"], 0, "{label}");
+    assert_eq!(entry["bridgedGetRequests"], 0, "{label}");
+    assert_eq!(entry["tailSectionGetRequests"], plan_requests, "{label}");
+    assert_eq!(entry["s3GetWireBytes"], tail, "{label}");
+    figures
+}
+
+/// Issue #5137 (ADR-5009, 2026-12-14 amendment): SearchBench Q73's shape, an
+/// equality on a declared `Str` column beside a `ts` window, with and without
+/// `ORDER BY ts DESC LIMIT k`, plans every object above the whole-object
+/// bound from its tail sections: the probe, the four directories and
+/// POSTINGS, which decides the equality, and no BLOOM, since no arm reads it.
+/// The `stats.phases` `plan` entry carries no whole-object or bridged byte.
+/// The rows and the blocks scanned are the whole-object route's.
+#[tokio::test]
+async fn q73_shape_plans_from_the_tail_sections() {
+    let fx = fixture_mixed().await;
+    let suffix = fx.suffix();
+    let tail: u64 = fx
+        .layouts
+        .values()
+        .map(|l| l.tail_plan_bytes(suffix, false, true))
+        .sum();
+    assert!(
+        fx.layouts.values().all(|l| l.postings.is_some()),
+        "fixture: every object holds POSTINGS"
+    );
+    let filter = format!("region = 'us-east' AND {WINDOW}");
+    let unordered = format!("SELECT ts, region, severity_text, body FROM logs WHERE {filter}");
+    let topk = format!("{unordered} ORDER BY ts DESC LIMIT 100");
+
+    let planned = session_run(&fx, Route::Planned, &unordered).await;
+    let whole = session_run(&fx, Route::WholeObject, &unordered).await;
+    assert_eq!(whole.unplanned, OBJECTS, "the reference opens every object");
+    assert_tail_plan(&fx, "Q73 without ORDER BY", &planned, tail);
+    let rows = sorted_rows(&planned.batches);
+    assert_eq!(rows.len(), US_EAST_BLOCKS * ROWS_PER_BLOCK);
+    assert_eq!(rows, sorted_rows(&whole.batches), "the same rows");
+    assert_eq!(
+        (planned.blocks_scanned, whole.blocks_scanned),
+        (US_EAST_BLOCKS, US_EAST_BLOCKS),
+        "both routes scan the blocks POSTINGS and the window keep"
+    );
+
+    let planned = session_run(&fx, Route::Planned, &topk).await;
+    let whole = session_run(&fx, Route::WholeObject, &topk).await;
+    assert!(
+        planned.display.contains("topk_threshold=ts DESC"),
+        "the TopK threshold is confirmed: {}",
+        planned.display
+    );
+    assert_tail_plan(&fx, "Q73 ORDER BY ts DESC LIMIT 100", &planned, tail);
+    let rows = ordered_rows(&planned.batches);
+    assert_eq!(rows.len(), 100);
+    // Rows only: under a confirmed threshold how many blocks each route skips
+    // depends on how the partitions interleave.
+    assert_eq!(rows, ordered_rows(&whole.batches), "the same rows in order");
+}
+
+/// Issue #5137: a statement whose only block arm is a numeric range plans
+/// from the tail sections, the probe and the four directories, with neither
+/// BLOOM nor POSTINGS, and answers as the whole-object route does.
+#[tokio::test]
+async fn a_numeric_range_alone_plans_from_the_tail_sections() {
+    let fx = fixture_mixed().await;
+    let suffix = fx.suffix();
+    let tail: u64 = fx
+        .layouts
+        .values()
+        .map(|l| l.tail_plan_bytes(suffix, false, false))
+        .sum();
+    let sql = "SELECT ts, body FROM logs WHERE grp >= 3";
+    let planned = session_run(&fx, Route::Planned, sql).await;
+    let whole = session_run(&fx, Route::WholeObject, sql).await;
+    assert_tail_plan(&fx, "grp >= 3", &planned, tail);
+    let rows = sorted_rows(&planned.batches);
+    assert_eq!(rows.len(), OBJECTS * BLOCKS_PER_GROUP * ROWS_PER_BLOCK);
+    assert_eq!(rows, sorted_rows(&whole.batches), "the same rows");
+    assert_eq!(
+        (planned.blocks_scanned, whole.blocks_scanned),
+        (OBJECTS * BLOCKS_PER_GROUP, OBJECTS * BLOCKS_PER_GROUP),
+        "both routes scan row group 3 alone"
+    );
+}
+
+/// Issue #5137: an attribute equality on a field POSTINGS does not hold
+/// still answers exactly on the tail plan. On the capped fixture `region`'s
+/// two values put it past `postings_max_distinct`, so the section holds only
+/// `zone`; the plan places it, the reader finds no entry for `region` and
+/// skips the prune, and every block of the window survives: the survivor set
+/// widens to the window's blocks, never narrows, and the rows are the
+/// whole-object route's.
+#[tokio::test]
+async fn an_attribute_equality_without_postings_answers_exactly() {
+    let fx = build_fixture(Kind::Capped).await;
+    assert!(
+        fx.layouts.values().all(|l| l.postings.is_some()),
+        "fixture: every object holds POSTINGS, for zone"
+    );
+    let suffix = fx.suffix();
+    let tail: u64 = fx
+        .layouts
+        .values()
+        .map(|l| l.tail_plan_bytes(suffix, false, true))
+        .sum();
+    let sql = format!("SELECT ts, region, body FROM logs WHERE region = 'us-east' AND {WINDOW}");
+    let planned = session_run(&fx, Route::Planned, &sql).await;
+    let whole = session_run(&fx, Route::WholeObject, &sql).await;
+    assert_tail_plan(&fx, "region equality dropped from POSTINGS", &planned, tail);
+    let rows = sorted_rows(&planned.batches);
+    assert_eq!(rows.len(), US_EAST_BLOCKS * ROWS_PER_BLOCK);
+    assert_eq!(rows, sorted_rows(&whole.batches), "the same rows");
+    assert_eq!(
+        (planned.blocks_scanned, whole.blocks_scanned),
+        (WINDOW_BLOCKS, WINDOW_BLOCKS),
+        "with no POSTINGS entry every block in the window survives"
+    );
+}
+
+/// Issue #5137: a statement with no block-decision arm keeps the route
+/// `LogQuery::is_block_predicate_free` gives it. A `ts` window alone that
+/// overlaps objects 0 and 5 in part plans those two through the whole-object
+/// fallback, as before the tail plan was widened, while the four objects it
+/// holds whole take the predicate-free fast path. Taking the tail plan for it
+/// would move `plan_full_reads` to 0.
+#[tokio::test]
+async fn a_ts_window_alone_keeps_its_route() {
+    let fx = fixture_mixed().await;
+    let sql = format!("SELECT ts, body FROM logs WHERE {WINDOW}");
+    let planned = session_run(&fx, Route::Planned, &sql).await;
+    let whole = session_run(&fx, Route::WholeObject, &sql).await;
+    let entry = plan_entry(&planned.phases);
+    eprintln!(
+        "[ts window alone] plan_full_reads {}, plan: tail {} whole {} bridged {}",
+        planned.plan_full_reads,
+        entry["tailSectionWireBytes"],
+        entry["wholeObjectWireBytes"],
+        entry["bridgedWireBytes"],
+    );
+    assert_eq!(
+        planned.plan_full_reads, 2,
+        "objects 0 and 5 plan through the whole-object fallback"
+    );
+    let rows = sorted_rows(&planned.batches);
+    assert_eq!(rows.len(), WINDOW_BLOCKS * ROWS_PER_BLOCK);
+    assert_eq!(rows, sorted_rows(&whole.batches), "the same rows");
 }

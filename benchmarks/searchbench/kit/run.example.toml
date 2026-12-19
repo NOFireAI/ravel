@@ -61,6 +61,20 @@ shards = 8
 # whitespace, a quote, a backslash, $ or a backtick is refused. Default none.
 # server_extra_flags = ["--fetch-concurrency", "64"]
 
+# Optional: compaction settings the load passes to maintain compact-tenant
+# (--bucket-concurrency, 1 to 64, and --merge-cursor-budget-bytes, 1 to
+# 1099511627776). Unset, compact-tenant uses its own defaults. The budget is
+# per bucket and is not divided: N buckets may hold N times it. It needs a
+# ravel_sha at or after the commit that added --merge-cursor-budget-bytes. The
+# part target stays at the lease cap only while the budget is just under host
+# budget / N less 12,582,912,000 (integer division costs a few bytes); on
+# m8gd.4xlarge at 3 buckets the largest such budget is 8,767,341,901. Above it
+# the parts get smaller. Every bucket in flight writes its level-1 runs to the
+# same scratch directory, so at N buckets it needs room for about 1.3 times the
+# N largest buckets' input bytes (see RAVEL_SB_SCRATCH_DIR in the adapter README).
+# compact_bucket_concurrency = 3
+# compact_cursor_budget_bytes = 8700000000
+
 # Optional: hours after boot at which the box powers off whatever is running
 # (it terminates on shutdown). Default 24, 1 to 48.
 # max_hours = 24

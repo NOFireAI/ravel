@@ -32,9 +32,10 @@ use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message as _;
 use ravel_catalog::{DeclaredColumnType, DeclaredTypedColumn, TenantConfig, TenantLifecycleState};
 use ravel_ingest::{
-    AdmissionController, AdmissionLimits, CountLimit, FlushPhase, IngestByteBudget,
-    IngestByteBudgetLimit, IngestConfig, IngestRouter, LogIngestRouter, PendingAckBudget,
-    RateLimit, SpanIngestRouter, SystemClock,
+    AdmissionController, AdmissionLimits, CountLimit, FlushPhase, IndexedFieldsOverlay,
+    IngestByteBudget, IngestByteBudgetLimit, IngestConfig, IngestRouter, LogIngestRouter,
+    NoIndexedFields, PendingAckBudget, RateLimit, SpanIngestRouter, SystemClock,
+    buffer_memory_backstop_bytes,
 };
 use ravel_logseg::{LogStreamId, RlogConfig, RlogReader};
 use ravel_object_store::memory::MemoryStore;
@@ -46,6 +47,7 @@ use ravel_server::cpu_gates::CpuGates;
 use ravel_server::ingest_byte_metrics::IngestByteMetrics;
 use ravel_server::ingest_concurrency::{IngestConcurrencyController, IngestConcurrencyLimit};
 use ravel_server::ipcrypt::IpcryptPolicy;
+use ravel_server::logs_direct::{DirectDecode, FallbackReason};
 use ravel_server::normalize_reject_metrics::NormalizeRejectMetrics;
 use ravel_server::otlp_http::{GatewayState, INGEST_MODE_HEADER};
 use ravel_types::{Signal, TenantId};
@@ -110,14 +112,159 @@ pub const GROUPED_ROWS_PER_OBJECT_BAND: (f64, f64) = (2_000.0, 10_000.0);
 /// rows per size-triggered object.
 pub const CLUSTER_ROWS_PER_OBJECT_BAND: (f64, f64) = (5_000.0, 20_000.0);
 
-/// Expected process CPU per line for the cluster shape at the default flags,
-/// in µs. The runs of 2026-12-07 recorded in
-/// benchmarks/logs-ingest-cpu/README.md measured 33.17 to 35.66; the band
-/// leaves at least 12% on each side of that range for a shared host.
-pub const CLUSTER_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (27.0, 40.0);
+/// The CPU model the bands below are stated for, as `/proc/cpuinfo` names it.
+/// The same commit measured 23% to 24% less CPU per line on this model than
+/// on an AMD EPYC 7R13 (the Cause section of the file below), a gap twice the
+/// 12% the bands leave, so a run on another model can fall outside a band
+/// with a healthy tree.
+pub const CPU_BAND_MODEL: &str = "AMD EPYC 9R14";
 
-/// The same for the grouped shape, measured at 13.18 to 14.09 in those runs.
-pub const GROUPED_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (11.0, 16.0);
+/// Process CPU per line, in µs, (min, max) over the nine cluster repetitions
+/// of benchmarks/logs-ingest-cpu/band-2026-12-16.md at the default flags, on
+/// `CPU_BAND_MODEL`.
+pub const CLUSTER_MEASURED_CPU_US_PER_LINE: (f64, f64) = (17.81, 17.95);
+
+/// The same for the nine grouped repetitions of that file.
+pub const GROUPED_MEASURED_CPU_US_PER_LINE: (f64, f64) = (7.63, 7.82);
+
+/// Expected process CPU per line for the cluster shape at the default flags
+/// on `CPU_BAND_MODEL`, in µs:the range measured on 2026-12-16 in
+/// benchmarks/logs-ingest-cpu/band-2026-12-16.md, with min x 0.88 rounded
+/// down and max x 1.12 rounded up to a 0.5 µs step.
+pub const CLUSTER_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (15.5, 20.5);
+
+/// The same for the grouped shape, from the grouped range of that file by
+/// the same rule.
+pub const GROUPED_EXPECTED_CPU_US_PER_LINE: (f64, f64) = (6.5, 9.0);
+
+/// The CPU model the `cpu_tasks` remainder bands below were measured on, as
+/// `/proc/cpuinfo` names it. Not `CPU_BAND_MODEL`: the host available for the
+/// run was an EPYC 7R13.
+pub const CPU_REMAINDER_BAND_MODEL: &str = "AMD EPYC 7R13 Processor";
+
+/// The `cpu_tasks` remainder per line, in µs, (min, max) over the three
+/// cluster stage-timing repetitions of
+/// benchmarks/logs-ingest-cpu/cpu-partition.md, on `CPU_REMAINDER_BAND_MODEL`.
+pub const CLUSTER_MEASURED_CPU_REMAINDER_US_PER_LINE: (f64, f64) = (0.140, 0.178);
+
+/// The same for the three grouped repetitions of that file.
+pub const GROUPED_MEASURED_CPU_REMAINDER_US_PER_LINE: (f64, f64) = (0.065, 0.073);
+
+/// The cluster shape's `cpu_tasks` remainder band, in µs per line: the
+/// measured min x 0.88 rounded down and max x 1.12 rounded up to a 0.5 µs
+/// step, the rule of the process CPU bands.
+pub const CLUSTER_EXPECTED_CPU_REMAINDER_US_PER_LINE: (f64, f64) = (0.0, 0.5);
+
+/// The same for the grouped shape.
+pub const GROUPED_EXPECTED_CPU_REMAINDER_US_PER_LINE: (f64, f64) = (0.0, 0.5);
+
+/// The note printed when a stage-timing run checks the `cpu_tasks` remainder
+/// against a shape band on a CPU model other than
+/// `CPU_REMAINDER_BAND_MODEL`, or on one that could not be read; `None`
+/// otherwise, and when `--cpu-remainder-band` replaced the shape's band.
+pub fn cpu_remainder_band_model_note(
+    shape: RequestShape,
+    band_overridden: bool,
+    stage_timing: bool,
+    host_model: Option<&str>,
+) -> Option<String> {
+    if band_overridden || !stage_timing || host_model == Some(CPU_REMAINDER_BAND_MODEL) {
+        return None;
+    }
+    let band = match shape {
+        RequestShape::Cluster => CLUSTER_EXPECTED_CPU_REMAINDER_US_PER_LINE,
+        RequestShape::Grouped => GROUPED_EXPECTED_CPU_REMAINDER_US_PER_LINE,
+    };
+    let host = match host_model {
+        Some(model) => format!("this host's CPU model is {model}"),
+        None => "this host's CPU model is unknown".to_string(),
+    };
+    Some(format!(
+        "note: the {} shape's cpu_tasks remainder band [{}, {}] µs/line was measured on the \
+         {CPU_REMAINDER_BAND_MODEL}; {host}, so cpu_tasks_remainder_in_band may fail a healthy run",
+        shape.name(),
+        band.0,
+        band.1
+    ))
+}
+
+/// The note printed when `--enforce-cpu-band` is combined with a flag the
+/// shape's CPU band was not measured under; `None` when nothing needs saying.
+pub fn cpu_band_flags_note(
+    shape: RequestShape,
+    enforce_cpu_band: bool,
+    gzip: bool,
+    declare_typed_columns: bool,
+    stage_timing: bool,
+) -> Option<String> {
+    if !enforce_cpu_band {
+        return None;
+    }
+    let flags: Vec<&str> = [
+        (gzip, "--gzip"),
+        (declare_typed_columns, "--declare-typed-columns"),
+        (stage_timing, "the stage-timing feature"),
+    ]
+    .into_iter()
+    .filter_map(|(set, name)| set.then_some(name))
+    .collect();
+    if flags.is_empty() {
+        return None;
+    }
+    let (lo, hi) = shape.expected_cpu_us_per_line();
+    Some(format!(
+        "note: the {} shape's CPU band [{lo}, {hi}] µs/line is stated for the default \
+         flags; runs with {} were not measured against it, so --enforce-cpu-band may \
+         fail a healthy run",
+        shape.name(),
+        flags.join(" and ")
+    ))
+}
+
+/// The first `model name` of a `/proc/cpuinfo` text; `None` when there is
+/// none or it is empty.
+pub fn cpu_model_from_cpuinfo(cpuinfo: &str) -> Option<String> {
+    cpuinfo.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        let value = value.trim();
+        (key.trim() == "model name" && !value.is_empty()).then(|| value.to_string())
+    })
+}
+
+/// The host's CPU model: `/proc/cpuinfo` on Linux, `None` on any other
+/// platform or when it cannot be read.
+pub fn host_cpu_model() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|text| cpu_model_from_cpuinfo(&text))
+}
+
+/// The note printed when `--enforce-cpu-band` runs on a CPU model other than
+/// `CPU_BAND_MODEL`, or on one that could not be read; `None` otherwise.
+/// Information only: enforcement is unchanged.
+pub fn cpu_band_model_note(
+    shape: RequestShape,
+    enforce_cpu_band: bool,
+    host_model: Option<&str>,
+) -> Option<String> {
+    if !enforce_cpu_band || host_model == Some(CPU_BAND_MODEL) {
+        return None;
+    }
+    let (lo, hi) = shape.expected_cpu_us_per_line();
+    let host = match host_model {
+        Some(model) => format!("this host's CPU model is {model}"),
+        None => "this host's CPU model is unknown".to_string(),
+    };
+    Some(format!(
+        "note: the {} shape's CPU band [{lo}, {hi}] µs/line is stated for the {CPU_BAND_MODEL}; \
+         {host}, and the same code measured 23% to 24% less CPU per line on it than on an AMD \
+         EPYC 7R13, so --enforce-cpu-band may fail a healthy run",
+        shape.name()
+    ))
+}
 
 /// Whether every value lies inside the inclusive band.
 pub fn inside_band((lo, hi): (f64, f64), values: &[f64]) -> bool {
@@ -186,6 +333,10 @@ pub struct ShapeBands {
     pub records_per_resource_logs: (f64, f64),
     /// Resource attributes on every `ResourceLogs`.
     pub resource_attrs: usize,
+    /// The band, in µs per line, the `cpu_tasks` account's remainder (process
+    /// CPU minus the five task rows) must fall in. `None` leaves the
+    /// `cpu_tasks_remainder_in_band` check not evaluated for the shape.
+    pub cpu_remainder_us_per_line: Option<(f64, f64)>,
 }
 
 /// The cluster shape at 2,000 lines over 5,000 streams: about 1,648
@@ -194,6 +345,7 @@ pub const CLUSTER_BANDS: ShapeBands = ShapeBands {
     streams_per_request: (1_500, 1_800),
     records_per_resource_logs: (1.0, 2.0),
     resource_attrs: 2,
+    cpu_remainder_us_per_line: Some(CLUSTER_EXPECTED_CPU_REMAINDER_US_PER_LINE),
 };
 
 /// The grouped shape: 50 streams of 40 records in every request.
@@ -201,6 +353,7 @@ pub const GROUPED_BANDS: ShapeBands = ShapeBands {
     streams_per_request: (50, 50),
     records_per_resource_logs: (40.0, 41.0),
     resource_attrs: RESOURCE_ATTRS,
+    cpu_remainder_us_per_line: Some(GROUPED_EXPECTED_CPU_REMAINDER_US_PER_LINE),
 };
 
 #[derive(Clone, Debug)]
@@ -235,6 +388,11 @@ pub struct FixtureConfig {
     /// Test hook, cluster shape: wrap every record in its own
     /// `ResourceLogs`, repeating the resource attributes per record.
     pub resource_logs_per_record: bool,
+    /// Cluster shape: set each record's observed time to its event time.
+    /// Off, the server stores the request's wall-clock ingest time as the
+    /// observed time, so two runs of the same requests store different
+    /// object bytes; the byte comparison turns it on.
+    pub observed_time: bool,
 }
 
 impl FixtureConfig {
@@ -260,6 +418,7 @@ impl FixtureConfig {
             one_stream: false,
             stream_subset: None,
             resource_logs_per_record: false,
+            observed_time: false,
         }
     }
 
@@ -1116,6 +1275,7 @@ fn cluster_request(
         }
         let record = LogRecord {
             time_unix_nano: ts as u64,
+            observed_time_unix_nano: if config.observed_time { ts as u64 } else { 0 },
             severity_number: level.1,
             severity_text: level.0.to_string(),
             body: Some(AnyValue {
@@ -1256,6 +1416,29 @@ impl Fixture {
         records.pop();
         encode_body(self.config.gzip, &req)
     }
+
+    /// Request `i` with an array value added to its first record's
+    /// attributes, encoded as sent. The direct-decode walker bails on it
+    /// (`structured_value`) and the row path stores it. Test hook for a
+    /// forced fallback.
+    pub fn body_with_array_attribute(&self, i: usize) -> anyhow::Result<Bytes> {
+        let mut req = self.decode_request(i)?;
+        let record = req
+            .resource_logs
+            .first_mut()
+            .and_then(|rl| rl.scope_logs.first_mut())
+            .and_then(|sl| sl.log_records.first_mut())
+            .ok_or_else(|| anyhow!("request {i} has no records"))?;
+        record.attributes.push(kv(
+            "forced_fallback",
+            any_value::Value::ArrayValue(opentelemetry_proto::tonic::common::v1::ArrayValue {
+                values: vec![AnyValue {
+                    value: Some(any_value::Value::IntValue(1)),
+                }],
+            }),
+        ));
+        encode_body(self.config.gzip, &req)
+    }
 }
 
 fn request_slots(config: &FixtureConfig, i: usize) -> Vec<usize> {
@@ -1389,6 +1572,9 @@ pub struct TestHooks {
     pub lose_one_commit: bool,
     /// Build a fixture inside the timed window.
     pub build_fixture_in_timer: bool,
+    /// Send request 0 with an array attribute value the direct-decode walker
+    /// bails on.
+    pub array_attribute_in_first_request: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1399,10 +1585,60 @@ pub struct RunConfig {
     /// Overrides `IngestConfig::max_flush_delay`; every other flush setting
     /// is the server default.
     pub max_flush_delay: Option<Duration>,
+    /// Overrides `IngestConfig::target_bytes` on the log router only.
+    pub target_bytes: Option<usize>,
+    /// Ceiling of the shared ingest byte budget; `None` or zero leaves it
+    /// unlimited.
+    pub max_ingest_buffer_bytes: Option<u64>,
     pub rows_per_object_band: (f64, f64),
+    /// Whether the caller passed the band explicitly; `validate` decides on
+    /// this, not on the band's value.
+    pub rows_per_object_band_given: bool,
     /// Requests the single-thread replay decodes, projects and normalizes.
     pub replay_requests: usize,
+    /// `--logs-direct-decode`: the gateway state's logs handler walks each
+    /// request straight into columnar pieces.
+    pub direct_decode: bool,
+    /// For a byte comparison only: the log router on a pinned clock and a
+    /// seeded writer id source, as ravel-server's direct-decode differential
+    /// test builds it. `None` is the server's `SystemClock` and OS entropy.
+    pub pinned_writer: Option<PinnedWriter>,
+    /// Overrides the shape's `cpu_tasks` remainder band, in µs per line.
+    pub cpu_remainder_band: Option<(f64, f64)>,
+    /// Overrides the write gate's permit count (default: the host's
+    /// derivation from its cores).
+    pub write_permits: Option<usize>,
+    /// Overrides the write gate's inline floor in bytes (default: the
+    /// server's 1 MiB).
+    pub write_inline_floor_bytes: Option<u64>,
+    /// Called around the process CPU reads of the timed window.
+    pub probe: Option<Arc<dyn WindowProbe>>,
     pub hooks: TestHooks,
+}
+
+/// A caller's hook on the timed window: `start` runs just before the first
+/// process CPU read and `end` just after the last, so a profiler or counter
+/// the caller starts and stops there covers the same span as the process CPU
+/// figure.
+pub trait WindowProbe: Send + Sync + std::fmt::Debug {
+    fn start(&self);
+    fn end(&self);
+}
+
+/// A log router clock reading and writer id seed that two runs share, so
+/// the same records cut into the same flushes store the same object bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedWriter {
+    pub clock_ns: i64,
+    pub rng_seed: u64,
+}
+
+struct PinnedClock(i64);
+
+impl ravel_ingest::Clock for PinnedClock {
+    fn now_ns(&self) -> i64 {
+        self.0
+    }
 }
 
 impl Default for RunConfig {
@@ -1412,10 +1648,61 @@ impl Default for RunConfig {
             mode: Mode::Strict,
             declare_typed_columns: false,
             max_flush_delay: None,
+            target_bytes: None,
+            max_ingest_buffer_bytes: None,
             rows_per_object_band: RequestShape::Cluster.rows_per_object_band(),
+            rows_per_object_band_given: false,
             replay_requests: 200,
+            direct_decode: false,
+            pinned_writer: None,
+            cpu_remainder_band: None,
+            write_permits: None,
+            write_inline_floor_bytes: None,
+            probe: None,
             hooks: TestHooks::default(),
         }
+    }
+}
+
+/// A `RunConfig` combination the bench refuses to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunConfigError {
+    /// `target_bytes` is set while the rows-per-object band is still the
+    /// shape default, which is stated against `DEFAULT_TARGET_BYTES`.
+    TargetBytesWithDefaultBand { target_bytes: usize },
+    /// `target_bytes` is zero, which would seal whatever is buffered on every
+    /// flush tick.
+    ZeroTargetBytes,
+}
+
+impl std::fmt::Display for RunConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunConfigError::TargetBytesWithDefaultBand { target_bytes } => write!(
+                f,
+                "--target-bytes {target_bytes} needs an explicit --rows-per-object-band: the \
+                 default band is stated against 8 MiB"
+            ),
+            RunConfigError::ZeroTargetBytes => write!(f, "--target-bytes must be non-zero"),
+        }
+    }
+}
+
+impl std::error::Error for RunConfigError {}
+
+impl RunConfig {
+    /// Refuses a zero `target_bytes`, and a `target_bytes` override whose
+    /// rows-per-object band was not given explicitly.
+    pub fn validate(&self) -> Result<(), RunConfigError> {
+        if let Some(target_bytes) = self.target_bytes {
+            if target_bytes == 0 {
+                return Err(RunConfigError::ZeroTargetBytes);
+            }
+            if !self.rows_per_object_band_given {
+                return Err(RunConfigError::TargetBytesWithDefaultBand { target_bytes });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1462,10 +1749,20 @@ fn unlimited_admission() -> Arc<AdmissionController> {
     ))
 }
 
+fn budget_limit(cfg: &RunConfig) -> IngestByteBudgetLimit {
+    match cfg.max_ingest_buffer_bytes {
+        Some(n) if n > 0 => IngestByteBudgetLimit::Bounded(n),
+        _ => IngestByteBudgetLimit::Unlimited,
+    }
+}
+
 fn ingest_config(cfg: &RunConfig) -> anyhow::Result<IngestConfig> {
     let mut config = IngestConfig::default();
     if let Some(delay) = cfg.max_flush_delay {
         config.max_flush_delay = delay;
+    }
+    if let Some(target) = cfg.target_bytes {
+        config.target_bytes = target;
     }
     config
         .validate()
@@ -1474,14 +1771,26 @@ fn ingest_config(cfg: &RunConfig) -> anyhow::Result<IngestConfig> {
 }
 
 /// Gateway state built as `ravel_server::start` builds it for logs: default
-/// ingest config, the host's write gate, no admission or budget limit.
+/// ingest config, the write gate at `permits`, no admission limit. The one byte
+/// budget, shared by the three routers and the gateway state, is returned
+/// for the readout. `direct` is `--logs-direct-decode`, set where `start`
+/// sets it: on the one `NormalizeRejectMetrics` every surface and `/metrics`
+/// share, which is returned for the direct-decode counters.
 fn gateway_state(
     store: Arc<dyn ObjectStoreBackend>,
     config: IngestConfig,
-) -> (Arc<GatewayState>, Arc<LogIngestRouter>) {
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let gate = CpuGates::new(CpuGatePermits::derive(cores)).write;
-    let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Unlimited);
+    limit: IngestByteBudgetLimit,
+    direct: DirectDecode,
+    pinned: Option<PinnedWriter>,
+    permits: CpuGatePermits,
+) -> (
+    Arc<GatewayState>,
+    Arc<LogIngestRouter>,
+    Arc<IngestByteBudget>,
+    Arc<NormalizeRejectMetrics>,
+) {
+    let gate = CpuGates::new(permits).write;
+    let budget = IngestByteBudget::shared(limit);
     let metrics_router = IngestRouter::new(
         IngestConfig::default(),
         store.clone(),
@@ -1491,15 +1800,26 @@ fn gateway_state(
     )
     .with_budget(budget.clone())
     .with_write_gate(gate.clone());
-    let log_router = Arc::new(
-        LogIngestRouter::new(
+    let log_router = match pinned {
+        None => LogIngestRouter::new(
             config,
             store.clone(),
             Arc::new(SystemClock),
             Arc::new(PendingAckBudget::new(0)),
-        )
-        .with_budget(budget.clone())
-        .with_write_gate(gate.clone()),
+        ),
+        Some(p) => LogIngestRouter::with_rng(
+            config,
+            store.clone(),
+            Arc::new(PinnedClock(p.clock_ns)),
+            Arc::new(IndexedFieldsOverlay::new(Arc::new(NoIndexedFields))),
+            Arc::new(ravel_commit::rng::SeededRng::new(p.rng_seed)),
+            Arc::new(PendingAckBudget::new(0)),
+        ),
+    };
+    let log_router = Arc::new(
+        log_router
+            .with_budget(budget.clone())
+            .with_write_gate(gate.clone()),
     );
     let span_router = SpanIngestRouter::new(
         IngestConfig::default(),
@@ -1510,7 +1830,7 @@ fn gateway_state(
     .with_budget(budget.clone())
     .with_write_gate(gate.clone());
     let admission = unlimited_admission();
-    let normalize_metrics = Arc::new(NormalizeRejectMetrics::new());
+    let normalize_metrics = Arc::new(NormalizeRejectMetrics::with_logs_direct_decode(direct));
     let state = Arc::new(GatewayState {
         tenant_resolver: Arc::new(FixedTenant),
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
@@ -1546,17 +1866,29 @@ fn gateway_state(
             store: store.clone(),
             recovery: None,
             provisioning: None,
-            normalize_metrics,
+            normalize_metrics: normalize_metrics.clone(),
             budget: budget.clone(),
             ipcrypt: IpcryptPolicy::disabled(),
         },
         admission,
-        budget,
+        budget: budget.clone(),
         ingest_concurrency: IngestConcurrencyController::shared(IngestConcurrencyLimit::Unlimited),
         ingest_byte_metrics: Arc::new(IngestByteMetrics::new()),
         write_gate: Some(gate),
     });
-    (state, log_router)
+    (state, log_router, budget, normalize_metrics)
+}
+
+/// The direct-decode counters as `/metrics` renders them
+/// (`render_logs_direct_decode_families`): read from the same
+/// `LogsDirectDecode` the renderer reads, every fallback reason in render
+/// order, zeros included.
+fn direct_decode_counters(metrics: &NormalizeRejectMetrics) -> (u64, Vec<(&'static str, u64)>) {
+    let direct = metrics.logs_direct();
+    let fallbacks = FallbackReason::all()
+        .map(|reason| (reason.as_str(), direct.fallbacks(reason)))
+        .collect();
+    (direct.direct_requests(), fallbacks)
 }
 
 async fn declare_typed_columns(
@@ -1596,6 +1928,12 @@ pub enum Source {
     FlushPhase,
     /// This harness timing a public call on one thread, thread CPU clock.
     Replay,
+    /// `LogIngestRouter::stage_timings().cpu_snapshot()`, thread CPU summed
+    /// over every sample, in place on the threads that did the work.
+    InPlaceCpu,
+    /// This harness reading the thread CPU clock around every poll of each
+    /// request future, summed over all client tasks. Needs no feature.
+    HandlerPoll,
     NotAvailable(&'static str),
 }
 
@@ -1605,14 +1943,16 @@ impl Source {
             Source::StageClock => "existing stage clock (stage-timing)",
             Source::FlushPhase => "existing flush-phase histogram",
             Source::Replay => "bench wrapper around a public call (replay)",
+            Source::InPlaceCpu => "in-place CPU clock (stage-timing)",
+            Source::HandlerPoll => "bench poll clock around each request future",
             Source::NotAvailable(_) => "not available",
         }
     }
 
-    fn clock(&self) -> &'static str {
+    pub fn clock(&self) -> &'static str {
         match self {
             Source::StageClock | Source::FlushPhase => "wall",
-            Source::Replay => "thread_cpu",
+            Source::Replay | Source::InPlaceCpu | Source::HandlerPoll => "thread_cpu",
             Source::NotAvailable(_) => "none",
         }
     }
@@ -1638,27 +1978,203 @@ impl StageFigure {
 
 /// Every stage the report names, in pipeline order. Each appears exactly
 /// once in a report.
-pub const EXPECTED_STAGES: [&str; 20] = [
+pub const EXPECTED_STAGES: [&str; 40] = [
     "request_decode",
     "projection",
     "normalize",
     "stream_admission",
+    "handler_poll_cpu",
     "admit",
     "route",
     "buffer_merge",
+    "buffer_merge_cpu",
     "declared_stats_fold",
+    "declared_stats_fold_cpu",
     "flush_permit_wait",
     "flush_resolve",
-    "flush_batch_build",
     "encode",
     "encode_bloom",
-    "encode_writer_sections",
     "flush_encode_phase",
     "content_hash",
+    "content_hash_cpu",
     "put",
+    "put_cpu",
     "commit_build",
+    "commit_build_cpu",
     "commit_publish",
+    "commit_publish_cpu",
     "flush_total",
+    "shard_actor_cpu",
+    "flush_task_cpu",
+    "encode_job_cpu",
+    "page_tasks_cpu",
+    "encode_row_sort_cpu",
+    "encode_pivot_cpu",
+    "enc_sort_group_cpu",
+    "enc_column_build_cpu",
+    "enc_page_encode_cpu",
+    "enc_group_layout_cpu",
+    "enc_section_zstd_cpu",
+    "enc_bloom_cpu",
+    "enc_postings_cpu",
+    "enc_skip_key_idx_cpu",
+    "enc_framing_cpu",
+];
+
+/// Each in-place CPU row, the `LogCpuStage` name it reads and its note, one
+/// per stage.
+pub const CPU_STAGE_ROWS: [(&str, &str, &str); 21] = [
+    (
+        "shard_actor_cpu",
+        "shard_actor",
+        "every poll of the shard actor task",
+    ),
+    (
+        "flush_task_cpu",
+        "flush_task",
+        "every poll of a flush task, encode job carved out",
+    ),
+    (
+        "encode_job_cpu",
+        "encode_job",
+        "the encode job closure, content hash included",
+    ),
+    (
+        "page_tasks_cpu",
+        "page_tasks",
+        "page encode jobs run off the encode job's thread",
+    ),
+    (
+        "buffer_merge_cpu",
+        "buffer_merge",
+        "nested in shard_actor_cpu",
+    ),
+    (
+        "encode_row_sort_cpu",
+        "encode_row_sort",
+        "nested in encode_job_cpu",
+    ),
+    (
+        "encode_pivot_cpu",
+        "encode_pivot",
+        "nested in encode_job_cpu, row sort excluded",
+    ),
+    (
+        "declared_stats_fold_cpu",
+        "declared_stats_fold",
+        "nested in encode_job_cpu; typed columns only",
+    ),
+    (
+        "content_hash_cpu",
+        "content_hash",
+        "nested in encode_job_cpu, blake3",
+    ),
+    (
+        "put_cpu",
+        "put",
+        "nested in flush_task_cpu, every poll of the PUT",
+    ),
+    (
+        "commit_build_cpu",
+        "commit_build",
+        "nested in flush_task_cpu",
+    ),
+    (
+        "commit_publish_cpu",
+        "commit_publish",
+        "nested in flush_task_cpu, every poll of the PUT",
+    ),
+    (
+        "enc_sort_group_cpu",
+        "enc_sort_group",
+        "nested in encode_job_cpu, writer section",
+    ),
+    (
+        "enc_column_build_cpu",
+        "enc_column_build",
+        "nested in encode_job_cpu, writer section",
+    ),
+    (
+        "enc_page_encode_cpu",
+        "enc_page_encode",
+        "nested in encode_job_cpu, writer section",
+    ),
+    (
+        "enc_group_layout_cpu",
+        "enc_group_layout",
+        "nested in encode_job_cpu, writer section",
+    ),
+    (
+        "enc_section_zstd_cpu",
+        "enc_section_zstd",
+        "nested in encode_job_cpu, writer section",
+    ),
+    (
+        "enc_bloom_cpu",
+        "enc_bloom",
+        "nested in encode_job_cpu, writer section",
+    ),
+    (
+        "enc_postings_cpu",
+        "enc_postings",
+        "nested in encode_job_cpu, writer section",
+    ),
+    (
+        "enc_skip_key_idx_cpu",
+        "enc_skip_key_idx",
+        "nested in encode_job_cpu, writer section",
+    ),
+    (
+        "enc_framing_cpu",
+        "enc_framing",
+        "nested in encode_job_cpu, writer section",
+    ),
+];
+
+/// The rows that read zero samples in a run without typed attribute columns:
+/// the declared-statistics fold records only for a tenant that has them.
+/// `page_tasks_cpu` may also read zero where no flush reached the write
+/// gate's page tasks; the `cpu_tasks` check, not the stage check, requires
+/// its samples.
+const FOLD_ROWS: [&str; 2] = ["declared_stats_fold", "declared_stats_fold_cpu"];
+
+/// The rows the row pivot records. The direct decode hands the encode job
+/// columnar pieces, so a run with `--direct-decode` has no pivot to time.
+const DIRECT_PIVOT_ROWS: [&str; 2] = ["encode_row_sort_cpu", "encode_pivot_cpu"];
+
+/// The four task rows besides `handler_poll_cpu`, plus it: the rows of the
+/// `cpu_tasks` account.
+pub const CPU_TASK_ROWS: [&str; 5] = [
+    "handler_poll_cpu",
+    "shard_actor_cpu",
+    "flush_task_cpu",
+    "encode_job_cpu",
+    "page_tasks_cpu",
+];
+
+/// The rows nested in `encode_job_cpu`, summed against it.
+pub const ENCODE_JOB_ROWS: [&str; 13] = [
+    "encode_row_sort_cpu",
+    "encode_pivot_cpu",
+    "declared_stats_fold_cpu",
+    "enc_sort_group_cpu",
+    "enc_column_build_cpu",
+    "enc_page_encode_cpu",
+    "enc_group_layout_cpu",
+    "enc_section_zstd_cpu",
+    "enc_bloom_cpu",
+    "enc_postings_cpu",
+    "enc_skip_key_idx_cpu",
+    "enc_framing_cpu",
+    "content_hash_cpu",
+];
+
+/// The replay rows, summed against `handler_poll_cpu`.
+pub const HANDLER_ACCOUNT_ROWS: [&str; 4] = [
+    "request_decode",
+    "projection",
+    "normalize",
+    "stream_admission",
 ];
 
 #[derive(Clone, Debug)]
@@ -1667,6 +2183,24 @@ pub struct RunReport {
     pub gzip: bool,
     pub declare_typed_columns: bool,
     pub max_flush_delay_ms: u64,
+    /// Whether the run overrode the flush delay (`--flush-delay-ms`).
+    pub flush_delay_set: bool,
+    /// The log router's `IngestConfig::target_bytes` for the run.
+    pub target_bytes: usize,
+    /// The byte budget ceiling; `None` when unlimited.
+    pub budget_limit_bytes: Option<u64>,
+    /// The log router's per-buffer memory backstop, as
+    /// `ravel_ingest::buffer_memory_backstop_bytes` resolves it for this run's
+    /// config and budget; a number for an unlimited budget too.
+    pub backstop_bytes: usize,
+    /// Write gate permits the run used.
+    pub write_permits: usize,
+    /// Write gate inline floor in bytes the run used.
+    pub write_inline_floor_bytes: u64,
+    /// Highest estimated in-flight bytes the shared budget held.
+    pub budget_peak_bytes: u64,
+    /// Requests the shared budget shed at its ceiling.
+    pub budget_sheds: u64,
     pub clients: usize,
     pub requests: usize,
     pub http_failures: usize,
@@ -1688,12 +2222,50 @@ pub struct RunReport {
     pub wall_ns: u64,
     pub fixture_builds_in_timed_region: u64,
     pub stages: Vec<StageFigure>,
+    /// Whether this build carried the in-place CPU clock.
+    pub stage_timing: bool,
+    /// The `cpu_tasks` remainder band in µs per line: the run's override, else
+    /// the shape's; `None` leaves the check not evaluated.
+    pub cpu_remainder_band: Option<(f64, f64)>,
+    /// Whether `--cpu-remainder-band` set `cpu_remainder_band`, as opposed to
+    /// the shape's own band.
+    pub cpu_remainder_band_given: bool,
+    /// The fixture's seed.
+    pub seed: u64,
+    /// Whether the run overrode `target_bytes` (`--target-bytes`).
+    pub target_bytes_set: bool,
+    /// Whether the run overrode the write gate's permit count.
+    pub write_permits_set: bool,
+    /// Whether the run overrode the write gate's inline floor.
+    pub write_inline_floor_set: bool,
     pub rows_per_object_band: (f64, f64),
     pub loadavg_before: String,
     pub loadavg_after: String,
+    /// Whether the gateway state ran with `--logs-direct-decode` on.
+    pub direct_decode: bool,
+    /// `ravel_ingest_logs_direct_decode_requests_total` after the run.
+    pub direct_requests: u64,
+    /// `ravel_ingest_logs_direct_decode_fallbacks_total` by `reason` after the
+    /// run, every reason `/metrics` renders, zeros included.
+    pub direct_fallbacks: Vec<(&'static str, u64)>,
+    /// blake3 of every stored data object, per shard, sorted.
+    pub object_hashes: Vec<Vec<[u8; 32]>>,
 }
 
 impl RunReport {
+    pub fn direct_fallbacks_total(&self) -> u64 {
+        self.direct_fallbacks.iter().map(|(_, n)| n).sum()
+    }
+
+    /// The count under one fallback reason label; `None` when `/metrics`
+    /// renders no such reason.
+    pub fn direct_fallbacks_for(&self, reason: &str) -> Option<u64> {
+        self.direct_fallbacks
+            .iter()
+            .find(|(r, _)| *r == reason)
+            .map(|(_, n)| *n)
+    }
+
     pub fn cpu_us_per_line(&self) -> f64 {
         self.process_cpu_ns as f64 / self.lines_sent.max(1) as f64 / 1_000.0
     }
@@ -1706,12 +2278,15 @@ impl RunReport {
         self.lines_stored as f64 / self.objects_written.max(1) as f64
     }
 
-    /// The measured stage with the largest per-line figure, nested stages
-    /// (`encode_bloom`) and the flush-total envelope left out.
+    /// The measured stage with the largest per-line figure. Left out: the
+    /// nested stage `encode_bloom`, the `flush_total` envelope, and every
+    /// `*_cpu` row (the task rows, which are envelopes, and the rows nested
+    /// in them), so the ranking covers the stage set earlier reports ranked.
     pub fn largest_stage(&self) -> Option<&StageFigure> {
         self.stages
             .iter()
             .filter(|s| !matches!(s.name, "encode_bloom" | "flush_total"))
+            .filter(|s| !s.name.ends_with("_cpu"))
             .filter(|s| s.us_per_line().is_some())
             .max_by(|a, b| {
                 a.us_per_line()
@@ -1727,11 +2302,17 @@ pub fn run(
     builds: &FixtureBuilds,
     cfg: &RunConfig,
 ) -> anyhow::Result<RunReport> {
+    cfg.validate()?;
     let ingest = ingest_config(cfg)?;
+    let target_bytes = ingest.target_bytes;
+    let backstop_bytes = buffer_memory_backstop_bytes(&ingest, budget_limit(cfg));
     let max_flush_delay_ms = ingest.max_flush_delay.as_millis() as u64;
     let mut bodies = fixture.bodies.clone();
     if cfg.hooks.drop_one_line {
         bodies[0] = fixture.body_without_last_line(0)?;
+    }
+    if cfg.hooks.array_attribute_in_first_request {
+        bodies[0] = fixture.body_with_array_attribute(0)?;
     }
     let bodies = Arc::new(bodies);
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1750,6 +2331,14 @@ pub fn run(
         gzip: fixture.config.gzip,
         declare_typed_columns: cfg.declare_typed_columns,
         max_flush_delay_ms,
+        flush_delay_set: cfg.max_flush_delay.is_some(),
+        target_bytes,
+        budget_limit_bytes: timed.budget_limit_bytes,
+        backstop_bytes,
+        write_permits: timed.write_permits,
+        write_inline_floor_bytes: timed.write_inline_floor_bytes,
+        budget_peak_bytes: timed.budget_peak_bytes,
+        budget_sheds: timed.budget_sheds,
         clients: cfg.clients,
         requests: fixture.bodies.len(),
         http_failures: timed.http_failures,
@@ -1769,9 +2358,22 @@ pub fn run(
         wall_ns: timed.wall_ns,
         fixture_builds_in_timed_region: timed.fixture_builds_in_timed_region,
         stages,
+        stage_timing: cfg!(feature = "stage-timing"),
+        cpu_remainder_band: cfg
+            .cpu_remainder_band
+            .or(fixture.config.bands.cpu_remainder_us_per_line),
+        cpu_remainder_band_given: cfg.cpu_remainder_band.is_some(),
+        seed: fixture.config.seed,
+        target_bytes_set: cfg.target_bytes.is_some(),
+        write_permits_set: cfg.write_permits.is_some(),
+        write_inline_floor_set: cfg.write_inline_floor_bytes.is_some(),
         rows_per_object_band: cfg.rows_per_object_band,
         loadavg_before,
         loadavg_after,
+        direct_decode: cfg.direct_decode,
+        direct_requests: timed.direct_requests,
+        direct_fallbacks: timed.direct_fallbacks,
+        object_hashes: timed.readback.object_hashes,
     })
 }
 
@@ -1783,12 +2385,17 @@ struct Readback {
     shards_with_data: u32,
     hash_cpu_ns: u64,
     hashed_lines: u64,
+    /// blake3 of every data object, per shard, sorted.
+    object_hashes: Vec<Vec<[u8; 32]>>,
 }
 
 #[derive(Default)]
 struct StageClockTotals {
     /// (samples, total_ns) by stage name.
     by_name: Vec<(&'static str, u64, u64)>,
+    /// (samples, thread-CPU total_ns) by `LogCpuStage` name; a stage that
+    /// recorded nothing reads (0, 0).
+    cpu_by_name: Vec<(&'static str, u64, u64)>,
 }
 
 impl StageClockTotals {
@@ -1798,18 +2405,34 @@ impl StageClockTotals {
             .find(|(n, _, _)| *n == name)
             .map(|(_, s, t)| (*s, *t))
     }
+
+    fn get_cpu(&self, name: &str) -> Option<(u64, u64)> {
+        self.cpu_by_name
+            .iter()
+            .find(|(n, _, _)| *n == name)
+            .map(|(_, s, t)| (*s, *t))
+    }
 }
 
 struct Timed {
+    write_permits: usize,
+    write_inline_floor_bytes: u64,
     http_failures: usize,
     process_cpu_ns: u64,
     wall_ns: u64,
     fixture_builds_in_timed_region: u64,
     router_shards: u32,
     readback: Readback,
+    budget_limit_bytes: Option<u64>,
+    budget_peak_bytes: u64,
+    budget_sheds: u64,
     stage_clock: Option<StageClockTotals>,
     /// (samples, sum_ns) by flush phase.
     flush_phases: Vec<(FlushPhase, u64, u64)>,
+    direct_requests: u64,
+    direct_fallbacks: Vec<(&'static str, u64)>,
+    /// (polls, thread CPU ns) over every request future.
+    handler_poll: (u64, u64),
 }
 
 async fn timed_run(
@@ -1823,14 +2446,39 @@ async fn timed_run(
     if cfg.declare_typed_columns {
         declare_typed_columns(store.as_ref(), fixture.config.shape).await?;
     }
-    let (state, router) = gateway_state(store.clone(), ingest);
+    let limit = budget_limit(cfg);
+    let direct = if cfg.direct_decode {
+        DirectDecode::On
+    } else {
+        DirectDecode::Off
+    };
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut permits = CpuGatePermits::derive(cores);
+    if let Some(write) = cfg.write_permits {
+        permits.write = write;
+    }
+    if let Some(floor) = cfg.write_inline_floor_bytes {
+        permits.write_inline_floor_bytes = floor;
+    }
+    let (state, router, budget, normalize_metrics) = gateway_state(
+        store.clone(),
+        ingest,
+        limit,
+        direct,
+        cfg.pinned_writer,
+        permits,
+    );
     let app = ravel_server::otlp_http::router(state);
     let next = Arc::new(AtomicUsize::new(0));
     let failures = Arc::new(AtomicUsize::new(0));
+    let poll_clock = Arc::new(PollClock::default());
     let gzip = fixture.config.gzip;
     let mode = cfg.mode;
 
     let builds_before = builds.count();
+    if let Some(probe) = &cfg.probe {
+        probe.start();
+    }
     let cpu_before = process_cpu_ns();
     let started = Instant::now();
     let mut clients = Vec::with_capacity(cfg.clients.max(1));
@@ -1839,6 +2487,7 @@ async fn timed_run(
         let bodies = bodies.clone();
         let next = next.clone();
         let failures = failures.clone();
+        let poll_clock = poll_clock.clone();
         clients.push(tokio::spawn(async move {
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
@@ -1852,7 +2501,7 @@ async fn timed_run(
                     req = req.header(INGEST_MODE_HEADER, "buffered");
                 }
                 let ok = match req.body(Body::from(body.clone())) {
-                    Ok(req) => match app.clone().oneshot(req).await {
+                    Ok(req) => match PollCpu::new(&poll_clock, app.clone().oneshot(req)).await {
                         Ok(resp) => resp.status().is_success(),
                         Err(_) => false,
                     },
@@ -1873,6 +2522,9 @@ async fn timed_run(
     router.flush_all().await;
     let wall_ns = started.elapsed().as_nanos() as u64;
     let process_cpu_ns = process_cpu_ns().saturating_sub(cpu_before);
+    if let Some(probe) = &cfg.probe {
+        probe.end();
+    }
     let fixture_builds_in_timed_region = builds.count() - builds_before;
 
     let snapshot = router.metrics_snapshot();
@@ -1884,20 +2536,79 @@ async fn timed_run(
         })
         .collect();
     let stage_clock = stage_clock_totals(&router);
+    let (direct_requests, direct_fallbacks) = direct_decode_counters(&normalize_metrics);
     if cfg.hooks.lose_one_commit {
         lose_one_commit(store.as_ref(), fixture.config.shards).await?;
     }
     let readback = readback(store.as_ref(), fixture.config.shards).await?;
     Ok(Timed {
+        write_permits: permits.write,
+        write_inline_floor_bytes: permits.write_inline_floor_bytes,
         http_failures: failures.load(Ordering::Relaxed),
         process_cpu_ns,
         wall_ns,
         fixture_builds_in_timed_region,
         router_shards: router.shard_count(),
         readback,
+        budget_limit_bytes: budget.ceiling(),
+        budget_peak_bytes: budget.peak_bytes(),
+        budget_sheds: budget.shed_total(),
         stage_clock,
         flush_phases,
+        direct_requests,
+        direct_fallbacks,
+        handler_poll: poll_clock.totals(),
     })
+}
+
+/// Thread CPU and poll count summed over every `PollCpu` future of a run.
+#[derive(Default)]
+struct PollClock {
+    polls: AtomicU64,
+    cpu_ns: AtomicU64,
+}
+
+impl PollClock {
+    /// (polls, thread CPU ns).
+    fn totals(&self) -> (u64, u64) {
+        (
+            self.polls.load(Ordering::Relaxed),
+            self.cpu_ns.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Reads the thread CPU clock before and after every poll of `F` and adds
+/// the difference to a `PollClock`. Work `F` hands to other tasks or threads
+/// is not on the polling thread and is not counted.
+struct PollCpu<'a, F> {
+    clock: &'a PollClock,
+    inner: std::pin::Pin<Box<F>>,
+}
+
+impl<'a, F: std::future::Future> PollCpu<'a, F> {
+    fn new(clock: &'a PollClock, inner: F) -> Self {
+        PollCpu {
+            clock,
+            inner: Box::pin(inner),
+        }
+    }
+}
+
+impl<F: std::future::Future> std::future::Future for PollCpu<'_, F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let before = thread_cpu_ns();
+        let out = self.inner.as_mut().poll(cx);
+        let spent = thread_cpu_ns().saturating_sub(before);
+        self.clock.polls.fetch_add(1, Ordering::Relaxed);
+        self.clock.cpu_ns.fetch_add(spent, Ordering::Relaxed);
+        out
+    }
 }
 
 #[cfg(feature = "stage-timing")]
@@ -1908,6 +2619,7 @@ fn stage_clock_totals(router: &LogIngestRouter) -> Option<StageClockTotals> {
         LogStage::Admit,
         LogStage::Route,
         LogStage::Merge,
+        LogStage::DeclaredStatFold,
         LogStage::Encode,
         LogStage::Bloom,
     ]
@@ -1921,7 +2633,22 @@ fn stage_clock_totals(router: &LogIngestRouter) -> Option<StageClockTotals> {
         )
     })
     .collect();
-    Some(StageClockTotals { by_name })
+    let cpu = router.stage_timings().cpu_snapshot();
+    let cpu_by_name = ravel_ingest::LogCpuStage::ALL
+        .into_iter()
+        .map(|stage| {
+            let t = cpu.get(stage);
+            (
+                stage.name(),
+                t.map_or(0, |t| t.samples),
+                t.map_or(0, |t| t.total_ns),
+            )
+        })
+        .collect();
+    Some(StageClockTotals {
+        by_name,
+        cpu_by_name,
+    })
 }
 
 #[cfg(not(feature = "stage-timing"))]
@@ -1968,6 +2695,7 @@ async fn readback(store: &dyn ObjectStoreBackend, shards: u32) -> anyhow::Result
         shards_with_data: 0,
         hash_cpu_ns: 0,
         hashed_lines: 0,
+        object_hashes: vec![Vec::new(); shards as usize],
     };
     let mut all_streams = HashSet::new();
     for shard in 0..shards {
@@ -2002,6 +2730,7 @@ async fn readback(store: &dyn ObjectStoreBackend, shards: u32) -> anyhow::Result
                     record.object_key
                 );
             }
+            out.object_hashes[shard as usize].push(*hash.as_bytes());
             let dirs = RlogReader::decode_directories(&data, &RlogConfig::default())
                 .map_err(|e| anyhow!("directories of {}: {e:?}", record.object_key))?;
             for entry in dirs.stream_dir().entries() {
@@ -2009,6 +2738,7 @@ async fn readback(store: &dyn ObjectStoreBackend, shards: u32) -> anyhow::Result
             }
         }
         out.streams_per_shard[shard as usize] = shard_streams.len();
+        out.object_hashes[shard as usize].sort_unstable();
         all_streams.extend(shard_streams);
     }
     out.streams = all_streams.len();
@@ -2116,7 +2846,28 @@ fn stage_figures(timed: &Timed, replay: &Replay, lines_sent: u64) -> Vec<StageFi
             note,
         }
     };
-    vec![
+    let cpu = |row: &'static str| {
+        let (_, stage, note) = CPU_STAGE_ROWS
+            .iter()
+            .copied()
+            .find(|(r, _, _)| *r == row)
+            .unwrap_or((row, row, "unknown row"));
+        match &timed.stage_clock {
+            Some(totals) => {
+                let (samples, total) = totals.get_cpu(stage).unwrap_or((0, 0));
+                StageFigure {
+                    name: row,
+                    source: Source::InPlaceCpu,
+                    samples,
+                    total_ns: Some(total),
+                    basis_lines: lines_sent,
+                    note,
+                }
+            }
+            None => missing(row, "build with --features stage-timing"),
+        }
+    };
+    let figures: Vec<StageFigure> = [
         replayed(
             "request_decode",
             replay.decode_ns,
@@ -2133,12 +2884,21 @@ fn stage_figures(timed: &Timed, replay: &Replay, lines_sent: u64) -> Vec<StageFi
             replay.admission_ns,
             "check_stream_creation_rate + admit_streams",
         ),
+        StageFigure {
+            name: "handler_poll_cpu",
+            source: Source::HandlerPoll,
+            samples: timed.handler_poll.0,
+            total_ns: Some(timed.handler_poll.1),
+            basis_lines: lines_sent,
+            note: "polls of the request future; one sample per poll",
+        },
         clock("admit", "admit", "router byte-budget charge"),
         clock("route", "route", "includes the channel-send wait"),
-        clock("buffer_merge", "merge", "includes the declared-stats fold"),
-        missing(
+        clock("buffer_merge", "merge", "excludes the declared-stats fold"),
+        clock(
             "declared_stats_fold",
-            "runs inside buffer_merge with no clock of its own",
+            "declared_stat_fold",
+            "typed attribute columns only; cut out of encode",
         ),
         phase(
             "flush_permit_wait",
@@ -2150,20 +2910,12 @@ fn stage_figures(timed: &Timed, replay: &Replay, lines_sent: u64) -> Vec<StageFi
             FlushPhase::Resolve,
             "tenant config resolve",
         ),
-        missing(
-            "flush_batch_build",
-            "flush_rows_batch runs inside the encode clock with none of its own",
-        ),
         clock(
             "encode",
             "encode",
-            "batch build + RLOG writer; hash excluded",
+            "batch build + RLOG writer; hash and fold excluded",
         ),
         clock("encode_bloom", "bloom", "nested inside encode"),
-        missing(
-            "encode_writer_sections",
-            "finish_with_stats on the ingest path returns no section split",
-        ),
         phase(
             "flush_encode_phase",
             FlushPhase::Encode,
@@ -2194,6 +2946,23 @@ fn stage_figures(timed: &Timed, replay: &Replay, lines_sent: u64) -> Vec<StageFi
             "flush task spawn to ack fan-out",
         ),
     ]
+    .into_iter()
+    .chain(CPU_STAGE_ROWS.iter().map(|(row, _, _)| cpu(row)))
+    .collect();
+    order_stages(figures)
+}
+
+/// Orders figures by each name's index in `EXPECTED_STAGES`, unknown names
+/// last. Nothing is dropped or merged, so `stage_figures_once` still sees a
+/// row the producer emitted twice or one it should not have emitted.
+pub fn order_stages(mut figures: Vec<StageFigure>) -> Vec<StageFigure> {
+    figures.sort_by_key(|f| {
+        EXPECTED_STAGES
+            .iter()
+            .position(|name| *name == f.name)
+            .unwrap_or(usize::MAX)
+    });
+    figures
 }
 
 // ---------------------------------------------------------------------------
@@ -2243,6 +3012,9 @@ pub struct Account {
     pub total_name: &'static str,
     pub total_clock: &'static str,
     pub total_ns_per_line: u64,
+    /// Why the account was not evaluated: its rows come from a clock this
+    /// build does not have. A skipped account reports no problems.
+    pub skipped: Option<&'static str>,
 }
 
 impl Account {
@@ -2255,6 +3027,9 @@ impl Account {
     /// Why the account does not reconcile; empty when it does.
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if self.skipped.is_some() {
+            return out;
+        }
         for row in &self.rows {
             if row.clock != self.row_clock {
                 out.push(format!(
@@ -2315,18 +3090,32 @@ fn account(
         total_name: total.0,
         total_clock: total.1,
         total_ns_per_line: ns_per_line(total.2),
+        skipped: None,
     }
 }
 
-/// The run's two stage accounts: thread-CPU rows against process CPU, and
-/// flush-phase wall rows against the wall-clock flush envelope.
-pub fn accounts(r: &RunReport) -> Vec<Account> {
-    let flush_total = r
-        .stages
+fn stage_us_per_line(r: &RunReport, name: &str) -> f64 {
+    r.stages
         .iter()
-        .find(|s| s.name == "flush_total")
+        .find(|s| s.name == name)
         .and_then(StageFigure::us_per_line)
-        .unwrap_or(0.0);
+        .unwrap_or(0.0)
+}
+
+/// The run's five stage accounts: thread-CPU rows against process CPU,
+/// flush-phase wall rows against the wall-clock flush envelope, the five
+/// task rows against process CPU, the rows nested in the encode job against
+/// the encode job, and the replay rows against the handler poll clock. The
+/// two accounts that read the in-place CPU clock are skipped in a report from
+/// a build without stage-timing.
+pub fn accounts(r: &RunReport) -> Vec<Account> {
+    let flush_total = stage_us_per_line(r, "flush_total");
+    let in_place = |mut a: Account| {
+        if !r.stage_timing {
+            a.skipped = Some("build with --features stage-timing");
+        }
+        a
+    };
     vec![
         account(
             r,
@@ -2341,6 +3130,35 @@ pub fn accounts(r: &RunReport) -> Vec<Account> {
             "wall",
             &FLUSH_ACCOUNT_ROWS,
             ("flush_total", "wall", flush_total),
+        ),
+        in_place(account(
+            r,
+            "cpu_tasks",
+            "thread_cpu",
+            &CPU_TASK_ROWS,
+            ("process_cpu", "process_cpu", r.cpu_us_per_line()),
+        )),
+        in_place(account(
+            r,
+            "encode_job",
+            "thread_cpu",
+            &ENCODE_JOB_ROWS,
+            (
+                "encode_job_cpu",
+                "thread_cpu",
+                stage_us_per_line(r, "encode_job_cpu"),
+            ),
+        )),
+        account(
+            r,
+            "handler",
+            "thread_cpu",
+            &HANDLER_ACCOUNT_ROWS,
+            (
+                "handler_poll_cpu",
+                "thread_cpu",
+                stage_us_per_line(r, "handler_poll_cpu"),
+            ),
         ),
     ]
 }
@@ -2368,6 +3186,7 @@ pub fn account_json(a: &Account) -> Value {
         "total_clock": a.total_clock,
         "total_ns_per_line": a.total_ns_per_line,
         "remainder_ns_per_line": a.remainder_ns_per_line(),
+        "not_evaluated": a.skipped,
     })
 }
 
@@ -2378,8 +3197,13 @@ pub fn account_table(a: &Account) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
-        "account {}: {} rows against {} ({})",
-        a.name, a.row_clock, a.total_name, a.total_clock
+        "account {}: {} rows against {} ({}){}",
+        a.name,
+        a.row_clock,
+        a.total_name,
+        a.total_clock,
+        a.skipped
+            .map_or_else(String::new, |why| format!(" not evaluated: {why}"))
     );
     for r in &a.rows {
         let _ = writeln!(s, "  {:<22} {:>10} {}", r.name, us(r.ns_per_line), r.clock);
@@ -2404,12 +3228,22 @@ pub struct Check {
     pub name: &'static str,
     pub ok: bool,
     pub detail: String,
+    /// False when the check could not run on this report; `ok` is then true
+    /// and `detail` starts with "not evaluated" and says why.
+    pub evaluated: bool,
 }
 
 /// The run's pass/fail checks. A failing check makes the bench exit non-zero.
 pub fn checks(r: &RunReport) -> Vec<Check> {
     let mut out = Vec::new();
-    let mut push = |name, ok, detail: String| out.push(Check { name, ok, detail });
+    let mut push = |name, ok, detail: String| {
+        out.push(Check {
+            name,
+            ok,
+            detail,
+            evaluated: true,
+        })
+    };
     push(
         "http_failures_zero",
         r.http_failures == 0,
@@ -2449,8 +3283,11 @@ pub fn checks(r: &RunReport) -> Vec<Check> {
         let hits: Vec<&StageFigure> = r.stages.iter().filter(|s| s.name == name).collect();
         match hits.as_slice() {
             [one] => {
+                let may_be_empty = (FOLD_ROWS.contains(&name) && !r.declare_typed_columns)
+                    || name == "page_tasks_cpu"
+                    || (r.direct_decode && DIRECT_PIVOT_ROWS.contains(&name));
                 if !matches!(one.source, Source::NotAvailable(_))
-                    && (one.samples == 0 || one.us_per_line().is_none())
+                    && ((one.samples == 0 && !may_be_empty) || one.us_per_line().is_none())
                 {
                     stage_problems.push(format!("{name} measured but empty"));
                 }
@@ -2489,6 +3326,19 @@ pub fn checks(r: &RunReport) -> Vec<Check> {
         r.objects_written > 0 && rpo >= lo && rpo <= hi,
         format!("{rpo:.0} rows/object, band [{lo:.0}, {hi:.0}]"),
     );
+    push(
+        "budget_sheds_zero",
+        r.budget_sheds == 0,
+        format!("{} requests shed at the byte budget", r.budget_sheds),
+    );
+    push(
+        "budget_peak_positive",
+        r.lines_stored == 0 || r.budget_peak_bytes > 0,
+        format!(
+            "peak {} bytes with {} lines stored",
+            r.budget_peak_bytes, r.lines_stored
+        ),
+    );
     let f = &r.fixture_stats;
     let b = &r.bands;
     let (s_min, s_med, s_max) = f.streams_per_request_min_median_max();
@@ -2525,7 +3375,482 @@ pub fn checks(r: &RunReport) -> Vec<Check> {
             f.resource_attr_counts, b.resource_attrs
         ),
     );
+    let expected_direct = if r.direct_decode {
+        r.requests as u64
+    } else {
+        0
+    };
+    push(
+        "direct_requests_match_mode",
+        r.direct_requests == expected_direct,
+        format!(
+            "{} direct-path requests, expected {expected_direct} (direct decode {})",
+            r.direct_requests,
+            if r.direct_decode { "on" } else { "off" }
+        ),
+    );
+    let nonzero: Vec<String> = r
+        .direct_fallbacks
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(reason, n)| format!("{reason} {n}"))
+        .collect();
+    push(
+        "direct_fallbacks_zero",
+        nonzero.is_empty(),
+        if nonzero.is_empty() {
+            format!("0 fallbacks over {} reasons", r.direct_fallbacks.len())
+        } else {
+            format!("fallbacks: {}", nonzero.join(", "))
+        },
+    );
+    out.push(cpu_tasks_check(r));
+    out.push(encode_job_check(r));
     out
+}
+
+fn not_evaluated(name: &'static str, why: String) -> Check {
+    Check {
+        name,
+        ok: true,
+        detail: format!("not evaluated: {why}"),
+        evaluated: false,
+    }
+}
+
+fn account_named(r: &RunReport, name: &str) -> Option<Account> {
+    accounts(r).into_iter().find(|a| a.name == name)
+}
+
+/// Why the run could not have produced a `page_tasks_cpu` sample, when it
+/// could not. A page task needs a permit beside the one the flush's own job
+/// holds, so fewer than two write permits rule it out. Only a flush whose
+/// input reaches the write gate's inline floor splits into page jobs, and a
+/// flush input is bounded by the buffer memory backstop, so a backstop under
+/// the floor rules it out too. The flush's size is set by the trigger that
+/// fired: a `target_bytes` under the floor keeps every size-triggered flush
+/// inline, and a set flush delay may age-seal buffers under the floor, so
+/// neither run can be held to the row.
+fn page_tasks_impossible(r: &RunReport) -> Option<String> {
+    if r.write_permits < 2 {
+        return Some(format!(
+            "{} write permit(s): a page task needs a permit besides the flush job's own",
+            r.write_permits
+        ));
+    }
+    if (r.backstop_bytes as u64) < r.write_inline_floor_bytes {
+        return Some(format!(
+            "buffer backstop {} bytes is below the write gate inline floor {} bytes, \
+             so every flush encodes inline",
+            r.backstop_bytes, r.write_inline_floor_bytes
+        ));
+    }
+    if (r.target_bytes as u64) < r.write_inline_floor_bytes {
+        return Some(format!(
+            "target bytes {} is below the write gate inline floor {} bytes, \
+             so size-triggered flushes encode inline",
+            r.target_bytes, r.write_inline_floor_bytes
+        ));
+    }
+    if r.flush_delay_set {
+        return Some(format!(
+            "flush delay set to {} ms: age-sealed flushes may stay under the write gate \
+             inline floor {} bytes",
+            r.max_flush_delay_ms, r.write_inline_floor_bytes
+        ));
+    }
+    None
+}
+
+/// The configuration the shape remainder bands were measured under
+/// (cpu-partition.md): strict mode, 32 clients, 2,000,000 lines, seed 0x4956.
+const MEASURED_CLIENTS: usize = 32;
+const MEASURED_LINES: u64 = 2_000_000;
+const MEASURED_SEED: u64 = 0x4956;
+
+/// Why the shape's `cpu_tasks` remainder band does not apply to this run,
+/// when it does not. The remainder is runtime and scheduler CPU that no task
+/// row reads, so it moves with the client count, the run's length, the
+/// request encoding and every flush or write gate setting; the band was
+/// measured with none of them changed. Every differing setting is named in
+/// one reason. Repetitions are exempt: they change the sample count, not the
+/// work of one run. A band set with `--cpu-remainder-band` is the caller's
+/// choice for their run, so it is never waived here. A `--paired` run's arms
+/// are the measured configuration with `--direct-decode` off and on, so the
+/// `direct_decode` setting covers its on arm.
+fn cpu_remainder_band_unmeasured(r: &RunReport) -> Option<String> {
+    if r.cpu_remainder_band_given {
+        return None;
+    }
+    let mut differs = Vec::new();
+    if r.mode != Mode::Strict {
+        differs.push(format!("mode {} (measured: strict)", r.mode.name()));
+    }
+    if r.clients != MEASURED_CLIENTS {
+        differs.push(format!(
+            "{} clients (measured: {MEASURED_CLIENTS})",
+            r.clients
+        ));
+    }
+    if r.lines_sent != MEASURED_LINES {
+        differs.push(format!(
+            "{} lines (measured: {MEASURED_LINES})",
+            r.lines_sent
+        ));
+    }
+    if r.seed != MEASURED_SEED {
+        differs.push(format!("seed {:#x} (measured: {MEASURED_SEED:#x})", r.seed));
+    }
+    for (set, name) in [
+        (r.gzip, "--gzip"),
+        (r.declare_typed_columns, "--declare-typed-columns"),
+        (r.direct_decode, "--direct-decode"),
+        (r.flush_delay_set, "--flush-delay-ms"),
+        (r.target_bytes_set, "--target-bytes"),
+        (r.budget_limit_bytes.is_some(), "--max-ingest-buffer-bytes"),
+        (r.write_permits_set, "a write permit override"),
+        (r.write_inline_floor_set, "a write inline floor override"),
+    ] {
+        if set {
+            differs.push(format!("{name} (measured: unset)"));
+        }
+    }
+    if differs.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "the shape's remainder band was measured with strict mode, {MEASURED_CLIENTS} \
+         clients, {MEASURED_LINES} lines, seed {MEASURED_SEED:#x} and no other flag; this run \
+         differs in {}",
+        differs.join(", ")
+    ))
+}
+
+/// The five task rows partition process CPU: each must be measured with
+/// samples, the rows must not sum above process CPU, and what they leave
+/// must fall in the shape's band.
+///
+/// `page_tasks_cpu` is the exception. `GatedPageEncode::execute` spawns at
+/// most `min(jobs - 1, free permits)` page tasks and the flush thread drains
+/// the same queue, so a healthy run can see every task find it empty. The
+/// bench reads no counter of split flushes or page jobs: the stage figures
+/// count only the jobs that ran off the flush thread, and
+/// `FlushInputBytes` records a flush's input size, which says whether a flush
+/// was eligible to split and not whether a task won a job. So a present row
+/// with no samples is reported as not evaluated, and only a row missing from
+/// the report fails.
+fn cpu_tasks_check(r: &RunReport) -> Check {
+    const NAME: &str = "cpu_tasks_remainder_in_band";
+    if !r.stage_timing {
+        return not_evaluated(NAME, "build with --features stage-timing".to_string());
+    }
+    let Some((lo, hi)) = r.cpu_remainder_band else {
+        return not_evaluated(
+            NAME,
+            format!("no remainder band is set for the {} shape", r.shape.name()),
+        );
+    };
+    let unmeasured = cpu_remainder_band_unmeasured(r);
+    if let Some(why) = page_tasks_impossible(r) {
+        let detail = match unmeasured {
+            Some(unmeasured) => format!("{why}; {unmeasured}"),
+            None => why,
+        };
+        return not_evaluated(NAME, detail);
+    }
+    let mut problems = Vec::new();
+    let mut page_tasks_empty = false;
+    for name in CPU_TASK_ROWS {
+        match r.stages.iter().find(|s| s.name == name) {
+            Some(s)
+                if name == "page_tasks_cpu"
+                    && !matches!(s.source, Source::NotAvailable(_))
+                    && (s.samples == 0 || s.us_per_line().is_none()) =>
+            {
+                page_tasks_empty = true;
+            }
+            None => problems.push(format!("{name} missing")),
+            Some(s) if matches!(s.source, Source::NotAvailable(_)) => {
+                problems.push(format!("{name} not available"));
+            }
+            Some(s) if s.samples == 0 || s.us_per_line().is_none() => {
+                problems.push(format!("{name} has no samples"));
+            }
+            Some(_) => {}
+        }
+    }
+    let Some(account) = account_named(r, "cpu_tasks") else {
+        return Check {
+            name: NAME,
+            ok: false,
+            detail: "no cpu_tasks account".to_string(),
+            evaluated: true,
+        };
+    };
+    let remainder = account.remainder_ns_per_line();
+    let remainder_us = remainder as f64 / 1_000.0;
+    if remainder < 0 {
+        problems.push(format!(
+            "rows sum {} µs/line above process CPU {}",
+            us(account.sum_ns_per_line),
+            us(account.total_ns_per_line)
+        ));
+    }
+    if unmeasured.is_none() && (remainder_us < lo || remainder_us > hi) {
+        problems.push(format!("remainder outside [{lo}, {hi}]"));
+    }
+    if problems.is_empty() && (page_tasks_empty || unmeasured.is_some()) {
+        let mut reasons = Vec::new();
+        if page_tasks_empty {
+            reasons.push(
+                "page_tasks_cpu has no samples: no page task won a job from the flush thread"
+                    .to_string(),
+            );
+        }
+        reasons.extend(unmeasured);
+        return not_evaluated(NAME, reasons.join("; "));
+    }
+    Check {
+        name: NAME,
+        ok: problems.is_empty(),
+        detail: format!(
+            "remainder {} µs/line, band [{lo}, {hi}]{}{}",
+            signed_us(remainder),
+            if problems.is_empty() { "" } else { ": " },
+            problems.join("; ")
+        ),
+        evaluated: true,
+    }
+}
+
+/// The rows nested in the encode job must not sum above the job.
+fn encode_job_check(r: &RunReport) -> Check {
+    const NAME: &str = "encode_job_rows_within_parent";
+    if !r.stage_timing {
+        return not_evaluated(NAME, "build with --features stage-timing".to_string());
+    }
+    let Some(account) = account_named(r, "encode_job") else {
+        return Check {
+            name: NAME,
+            ok: false,
+            detail: "no encode_job account".to_string(),
+            evaluated: true,
+        };
+    };
+    let mut problems: Vec<String> = account
+        .rows
+        .iter()
+        .filter(|row| row.clock == "missing")
+        .map(|row| format!("{} missing", row.name))
+        .collect();
+    let remainder = account.remainder_ns_per_line();
+    if remainder < 0 {
+        problems.push("rows sum above encode_job_cpu".to_string());
+    }
+    Check {
+        name: NAME,
+        ok: problems.is_empty(),
+        detail: format!(
+            "rows {} µs/line of encode_job_cpu {}, remainder {}{}{}",
+            us(account.sum_ns_per_line),
+            us(account.total_ns_per_line),
+            signed_us(remainder),
+            if problems.is_empty() { "" } else { ": " },
+            problems.join("; ")
+        ),
+        evaluated: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paired direct-decode comparison
+// ---------------------------------------------------------------------------
+
+/// The one-minute load average from `/proc/loadavg`.
+pub fn load1() -> Option<f64> {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// The one-minute load average above which a paired round waits: half of the
+/// host's CPUs.
+pub fn load_ceiling() -> f64 {
+    std::thread::available_parallelism().map_or(1, |n| n.get()) as f64 / 2.0
+}
+
+/// The median of `values`; `None` when empty.
+pub fn median_of(values: &[f64]) -> Option<f64> {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    match n {
+        0 => None,
+        _ if n % 2 == 1 => Some(sorted[n / 2]),
+        _ => Some((sorted[n / 2 - 1] + sorted[n / 2]) / 2.0),
+    }
+}
+
+/// Process CPU per line of the two arms of a paired run, round by round.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PairedSummary {
+    pub rounds: usize,
+    pub off_median: f64,
+    pub on_median: f64,
+    /// Off minus on within each round: median, min and max over the rounds.
+    pub saving_median: f64,
+    pub saving_min: f64,
+    pub saving_max: f64,
+    /// Off minus on as a percentage of that round's off figure, median.
+    pub saving_pct_median: f64,
+}
+
+/// `None` unless both arms have the same, non-zero number of rounds.
+pub fn paired_summary(off: &[f64], on: &[f64]) -> Option<PairedSummary> {
+    if off.is_empty() || off.len() != on.len() {
+        return None;
+    }
+    let saving: Vec<f64> = off.iter().zip(on).map(|(a, b)| a - b).collect();
+    let pct: Vec<f64> = off
+        .iter()
+        .zip(&saving)
+        .map(|(a, s)| s / a * 100.0)
+        .collect();
+    Some(PairedSummary {
+        rounds: off.len(),
+        off_median: median_of(off)?,
+        on_median: median_of(on)?,
+        saving_median: median_of(&saving)?,
+        saving_min: saving.iter().copied().fold(f64::INFINITY, f64::min),
+        saving_max: saving.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        saving_pct_median: median_of(&pct)?,
+    })
+}
+
+/// Data objects whose bytes one run stored and the other did not, by blake3
+/// hash, per shard: the size of the two runs' symmetric difference.
+pub fn object_hash_mismatches(a: &RunReport, b: &RunReport) -> u64 {
+    let shards = a.object_hashes.len().max(b.object_hashes.len());
+    let empty = Vec::new();
+    let mut mismatches = 0u64;
+    for shard in 0..shards {
+        let mut x = a.object_hashes.get(shard).unwrap_or(&empty).clone();
+        let mut y = b.object_hashes.get(shard).unwrap_or(&empty).clone();
+        x.sort_unstable();
+        y.sort_unstable();
+        let (mut i, mut j) = (0, 0);
+        while i < x.len() && j < y.len() {
+            match x[i].cmp(&y[j]) {
+                std::cmp::Ordering::Equal => {
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Less => {
+                    mismatches += 1;
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    mismatches += 1;
+                    j += 1;
+                }
+            }
+        }
+        mismatches += (x.len() - i + y.len() - j) as u64;
+    }
+    mismatches
+}
+
+/// The figures the paired mode reports, each once, by the name `--expect`
+/// takes.
+pub const PAIRED_FIGURES: [&str; 8] = [
+    "off_cpu_us_per_line",
+    "on_cpu_us_per_line",
+    "saving_us_per_line",
+    "saving_min_us_per_line",
+    "saving_max_us_per_line",
+    "saving_pct",
+    "object_hash_mismatches",
+    "objects_compared",
+];
+
+/// Bands the paired mode checks whatever `--expect` says: the two arms'
+/// objects are byte-equal, and there was at least one object to compare.
+pub const PAIRED_BUILT_IN_BANDS: [(&str, (f64, f64)); 2] = [
+    ("object_hash_mismatches", (0.0, 0.0)),
+    ("objects_compared", (1.0, f64::INFINITY)),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Figure {
+    pub name: String,
+    pub value: f64,
+}
+
+/// The paired mode's figures, in `PAIRED_FIGURES` order. `objects_compared`
+/// is the off arm's object count in the byte-equality run.
+pub fn paired_figures(
+    s: &PairedSummary,
+    hash_mismatches: u64,
+    objects_compared: u64,
+) -> Vec<Figure> {
+    let values = [
+        s.off_median,
+        s.on_median,
+        s.saving_median,
+        s.saving_min,
+        s.saving_max,
+        s.saving_pct_median,
+        hash_mismatches as f64,
+        objects_compared as f64,
+    ];
+    PAIRED_FIGURES
+        .iter()
+        .zip(values)
+        .map(|(name, value)| Figure {
+            name: name.to_string(),
+            value,
+        })
+        .collect()
+}
+
+/// One band applied to the figure of its name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FigureCheck {
+    pub figure: String,
+    pub band: (f64, f64),
+    /// How many figures of that name were reported.
+    pub present: usize,
+    pub value: Option<f64>,
+    pub ok: bool,
+}
+
+/// Every band against the figure of its name: present exactly once and
+/// inside the band, ends included.
+pub fn figure_band_checks(figures: &[Figure], bands: &[(String, (f64, f64))]) -> Vec<FigureCheck> {
+    bands
+        .iter()
+        .map(|(name, (lo, hi))| {
+            let hits: Vec<f64> = figures
+                .iter()
+                .filter(|f| &f.name == name)
+                .map(|f| f.value)
+                .collect();
+            let value = match hits.as_slice() {
+                [one] => Some(*one),
+                _ => None,
+            };
+            FigureCheck {
+                figure: name.clone(),
+                band: (*lo, *hi),
+                present: hits.len(),
+                value,
+                ok: value.is_some_and(|v| v >= *lo && v <= *hi),
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2546,12 +3871,29 @@ pub fn stage_json(s: &StageFigure) -> Value {
 }
 
 pub fn report_json(r: &RunReport) -> Value {
+    let direct_fallbacks: serde_json::Map<String, Value> = r
+        .direct_fallbacks
+        .iter()
+        .map(|(reason, n)| (reason.to_string(), json!(n)))
+        .collect();
+    let stages: Vec<Value> = r.stages.iter().map(stage_json).collect();
+    let account_rows: Vec<Value> = accounts(r).iter().map(account_json).collect();
+    let check_rows: Vec<Value> = checks(r)
+        .iter()
+        .map(|c| json!({"name": c.name, "ok": c.ok, "evaluated": c.evaluated, "detail": c.detail}))
+        .collect();
     json!({
         "shape": r.shape.name(),
         "mode": r.mode.name(),
         "gzip": r.gzip,
         "declare_typed_columns": r.declare_typed_columns,
         "max_flush_delay_ms": r.max_flush_delay_ms,
+        "flush_delay_set": r.flush_delay_set,
+        "target_bytes": r.target_bytes,
+        "budget_limit_bytes": r.budget_limit_bytes,
+        "backstop_bytes": r.backstop_bytes,
+        "budget_peak_bytes": r.budget_peak_bytes,
+        "budget_sheds": r.budget_sheds,
         "clients": r.clients,
         "requests": r.requests,
         "http_failures": r.http_failures,
@@ -2572,9 +3914,12 @@ pub fn report_json(r: &RunReport) -> Value {
         "largest_stage": r.largest_stage().map(|s| s.name),
         "loadavg_before": r.loadavg_before,
         "loadavg_after": r.loadavg_after,
-        "stages": r.stages.iter().map(stage_json).collect::<Vec<_>>(),
-        "accounts": accounts(r).iter().map(account_json).collect::<Vec<_>>(),
-        "checks": checks(r).iter().map(|c| json!({"name": c.name, "ok": c.ok, "detail": c.detail})).collect::<Vec<_>>(),
+        "direct_decode": r.direct_decode,
+        "direct_requests": r.direct_requests,
+        "direct_fallbacks": direct_fallbacks,
+        "stages": stages,
+        "accounts": account_rows,
+        "checks": check_rows,
     })
 }
 
@@ -2604,6 +3949,35 @@ pub fn report_table(r: &RunReport) -> String {
         r.streams_stored,
         r.streams_per_shard,
         r.shards_with_data
+    );
+    let _ = writeln!(
+        s,
+        "target_bytes {} | backstop {} bytes | budget limit {} peak {} bytes sheds {}",
+        r.target_bytes,
+        r.backstop_bytes,
+        r.budget_limit_bytes
+            .map_or_else(|| "unlimited".to_string(), |n| format!("{n} bytes")),
+        r.budget_peak_bytes,
+        r.budget_sheds
+    );
+    let nonzero: Vec<String> = r
+        .direct_fallbacks
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(reason, n)| format!("{reason} {n}"))
+        .collect();
+    let _ = writeln!(
+        s,
+        "direct decode {} | direct-path requests {} of {} | fallbacks {} ({})",
+        if r.direct_decode { "on" } else { "off" },
+        r.direct_requests,
+        r.requests,
+        r.direct_fallbacks_total(),
+        if nonzero.is_empty() {
+            "every reason 0".to_string()
+        } else {
+            nonzero.join(", ")
+        }
     );
     let _ = writeln!(
         s,
@@ -2640,7 +4014,11 @@ pub fn report_table(r: &RunReport) -> String {
             s,
             "check {:<34} {} {}",
             c.name,
-            if c.ok { "ok  " } else { "FAIL" },
+            match (c.evaluated, c.ok) {
+                (false, _) => "n/e ",
+                (true, true) => "ok  ",
+                (true, false) => "FAIL",
+            },
             c.detail
         );
     }

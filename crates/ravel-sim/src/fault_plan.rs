@@ -166,9 +166,9 @@ pub struct FaultSchedule {
     /// The scripted plan the driver wraps only around `compact_bucket`
     ///: a partial write on the L1 write path and a missing-object
     /// blip on the L0 read path. Isolated to the compaction phase by the
-    /// dedicated [`FaultStore`] the driver builds from it, and recovered by the
-    /// driver's idempotent re-run, so a single firing surfaces a typed
-    /// retryable error the re-run absorbs.
+    /// dedicated [`FaultStore`] the driver builds from it. `compact_bucket`'s
+    /// own part PUT retry absorbs a single partial write; the missing object
+    /// surfaces a typed error the driver's idempotent re-run absorbs.
     ///
     /// [`FaultStore`]: ravel_object_store::fault::FaultStore
     pub compact_plan: FaultPlan,
@@ -365,9 +365,11 @@ fn generate_fold_fault(rng: &mut rand::rngs::StdRng) -> (FaultPlan, (Op, FaultKi
 /// with the seed, keeping the draw deterministic. Every rule is
 /// retryable-once (`Occurrence::Nth(1)`):
 /// the driver wraps the compaction and sweep entry points in a bounded
-/// idempotent re-run, so each fault surfaces a typed error on the first
-/// attempt and the re-run recovers to an equivalent result (the
-/// recover-or-typed-error invariant).
+/// idempotent re-run, so the not-found, list and delete faults surface a typed
+/// error on the first attempt and the re-run recovers to an equivalent result
+/// (the recover-or-typed-error invariant). The partial write never reaches the
+/// re-run: `compact_bucket` retries a part PUT itself, up to
+/// [`ravel_maintain::build::PART_PUT_MAX_ATTEMPTS`] attempts.
 ///
 /// Phase isolation is by construction, not by key matching: the driver builds
 /// one [`FaultStore`] from `compact_plan` used only around `compact_bucket`
@@ -384,8 +386,11 @@ fn generate_compaction_faults(
     // object on the L0 read path.
     let mut compact_plan = FaultPlan::empty();
     // Partial write: the connection drops before the L1 part lands, so the
-    // object stays invisible (`put` is not applied). Surfaces as a retryable
-    // `Transient`; the re-run rewrites the content-addressed part.
+    // object stays invisible (`put` is not applied). The part PUT fails with a
+    // retryable `Transient`, and `compact_bucket`'s second attempt at the same
+    // PUT lands it, so this rule does not exercise the driver's re-run.
+    // `tests/compaction_phase_faults.rs` covers that with a fault that
+    // outlasts the in-bucket retry.
     compact_plan = compact_plan.with_rule(
         Rule::new(Op::Put, ScriptedFault::PartialWriteThenError)
             .with_key_contains(L1_SUBSTR)

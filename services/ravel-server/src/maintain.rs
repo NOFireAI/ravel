@@ -117,7 +117,9 @@ use ravel_maintain::{
     sweep_unreferenced_catalog_objects, write_memo_snapshot,
 };
 use ravel_object_store::{ObjectStoreBackend, PutOptions, StoreError};
-use ravel_proto::commit::v1::{ErasureCompletion, ErasureDeferralCause, ErasureRequest};
+use ravel_proto::commit::v1::{
+    ErasureBucketDrop, ErasureCompletion, ErasureDeferralCause, ErasureRequest, RewriteRecord,
+};
 use ravel_types::{Signal, TenantHash};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -201,6 +203,52 @@ fn signal_index(signal: Signal) -> usize {
         other => {
             unreachable!("maintenance safety metrics only track MAINTAINED_SIGNALS, got {other:?}")
         }
+    }
+}
+
+/// What one unit's most recent retention and compaction pass left waiting
+/// for compaction. Kept only while that is at least one bucket.
+#[derive(Debug, Clone, Copy)]
+struct UnitBacklog {
+    /// [`MaintainReport::compaction_backlog_buckets`].
+    buckets: u64,
+    /// [`MaintainReport::compaction_backlog_oldest_plannable_from_ns`].
+    oldest_plannable_from_ns: i64,
+    /// Whether a pass of the cycle in progress reported this entry. An entry
+    /// still unreported when the cycle ends is dropped.
+    reported_this_cycle: bool,
+}
+
+/// One signal's compaction backlog as
+/// [`MaintenanceSafetyMetrics::compaction_backlog`] reads it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactionBacklogReading {
+    /// Buckets waiting for compaction, summed over this process's units.
+    pub buckets: u64,
+    /// When the oldest of them became plannable
+    /// ([`ravel_maintain::late_commit::plannable_from_ns`]), in unix
+    /// nanoseconds. `None` when nothing waits.
+    pub oldest_plannable_from_ns: Option<i64>,
+}
+
+impl CompactionBacklogReading {
+    /// How long the oldest waiting bucket has been plannable at `now_ns`,
+    /// floored at 0, and `0` when nothing waits. Computed by the reader, so
+    /// the age follows the reader's clock between maintenance passes
+    /// instead of holding the value a pass measured.
+    pub fn oldest_age_ns(&self, now_ns: i64) -> i64 {
+        self.oldest_plannable_from_ns
+            .map_or(0, |at| now_ns.saturating_sub(at).max(0))
+    }
+}
+
+/// The earlier of two optional instants, for folding
+/// [`MaintainReport::compaction_backlog_oldest_plannable_from_ns`] across
+/// reports: `None` only when both are.
+fn earlier_of(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (one, None) | (None, one) => one,
     }
 }
 
@@ -293,6 +341,18 @@ pub struct MaintenanceSafetyMetrics {
     /// this process observed, so a later unit with a smaller lag must not lower
     /// it and units must not add together.
     retention_lag_ns_accum: [AtomicI64; MAINTAINED_SIGNALS.len()],
+    /// The compaction backlog (issue #3853): one entry per unit whose most
+    /// recent pass left a bucket waiting. Unlike the accumulator pairs above
+    /// it has no cycle-end swap: [`Self::record_unit_backlog`] replaces a
+    /// unit's entry when that unit's pass returns, so a reader sees the pass
+    /// at once, and a unit the cycle has not reached yet keeps the entry its
+    /// last pass left. [`Self::publish_scan_cycle`] drops the entries no pass
+    /// of the finished cycle reported. Backs
+    /// `ravel_maintain_compaction_backlog_buckets` and
+    /// `ravel_maintain_compaction_backlog_oldest_age_seconds`. The lock is
+    /// never held across an await.
+    compaction_backlog_units:
+        parking_lot::Mutex<std::collections::HashMap<(TenantHash, Signal, u32), UnitBacklog>>,
     /// The published count of units whose retention/compaction scan failed, or
     /// that a failed provisioning or shard-generation read skipped, in the most
     /// recent completed cycle (issue #2073), paired with
@@ -897,6 +957,54 @@ impl MaintenanceSafetyMetrics {
         self.retention_lag_ns[signal_index(signal)].load(Ordering::Relaxed)
     }
 
+    /// The compaction backlog of `signal` (issue #3853), both figures read
+    /// under one lock so they describe the same set of units: the buckets
+    /// each unit's most recent pass left waiting
+    /// ([`MaintainReport::compaction_backlog_buckets`], which lists what is
+    /// counted), summed over this process's units, and the earliest instant
+    /// one of them became plannable.
+    ///
+    /// A unit's figures are replaced when its pass returns
+    /// ([`record_unit_backlog`](Self::record_unit_backlog)), not when the
+    /// cycle ends, so a bucket a pass compacted leaves this reading when
+    /// that pass returns and a unit the cycle in progress has not reached
+    /// keeps its last pass's figures. A unit no pass of a finished cycle
+    /// reported (a failed scan, a unit this process no longer owns) is
+    /// dropped when that cycle ends
+    /// ([`publish_scan_cycle`](Self::publish_scan_cycle)).
+    pub fn compaction_backlog(&self, signal: Signal) -> CompactionBacklogReading {
+        let units = self.compaction_backlog_units.lock();
+        let mut reading = CompactionBacklogReading::default();
+        for unit in units
+            .iter()
+            .filter_map(|((_, unit_signal, _), unit)| (*unit_signal == signal).then_some(unit))
+        {
+            reading.buckets = reading.buckets.saturating_add(unit.buckets);
+            reading.oldest_plannable_from_ns = Some(
+                reading
+                    .oldest_plannable_from_ns
+                    .map_or(unit.oldest_plannable_from_ns, |at| {
+                        at.min(unit.oldest_plannable_from_ns)
+                    }),
+            );
+        }
+        reading
+    }
+
+    /// [`CompactionBacklogReading::buckets`] of
+    /// [`compaction_backlog`](Self::compaction_backlog). Backs
+    /// `ravel_maintain_compaction_backlog_buckets`.
+    pub fn compaction_backlog_buckets(&self, signal: Signal) -> u64 {
+        self.compaction_backlog(signal).buckets
+    }
+
+    /// [`CompactionBacklogReading::oldest_age_ns`] of
+    /// [`compaction_backlog`](Self::compaction_backlog) at `now_ns`. Backs
+    /// `ravel_maintain_compaction_backlog_oldest_age_seconds`.
+    pub fn compaction_backlog_oldest_age_ns(&self, signal: Signal, now_ns: i64) -> i64 {
+        self.compaction_backlog(signal).oldest_age_ns(now_ns)
+    }
+
     /// The age, in nanoseconds, of the oldest erasure request of `signal` that
     /// this process's most recent completed maintenance cycle left pending:
     /// the clock read once after the completion step, less the request's
@@ -1179,6 +1287,39 @@ impl MaintenanceSafetyMetrics {
         self.claims_skipped[index].fetch_add(report.claim_skipped as u64, Ordering::Relaxed);
     }
 
+    /// The compaction backlog one unit's pass just reported, replacing what
+    /// that unit's previous pass left. The tick calls it as soon as the pass
+    /// returns, while the cycle's other units may still be running or
+    /// waiting their turn, so [`compaction_backlog`](Self::compaction_backlog)
+    /// holds each unit as its last returned pass left it.
+    ///
+    /// A pass that left nothing waiting removes the unit's entry.
+    pub fn record_unit_backlog(
+        &self,
+        tenant: TenantHash,
+        signal: Signal,
+        shard: u32,
+        report: &MaintainReport,
+    ) {
+        let key = (tenant, signal, shard);
+        let mut units = self.compaction_backlog_units.lock();
+        match report.compaction_backlog_oldest_plannable_from_ns {
+            Some(oldest_plannable_from_ns) if report.compaction_backlog_buckets > 0 => {
+                units.insert(
+                    key,
+                    UnitBacklog {
+                        buckets: report.compaction_backlog_buckets as u64,
+                        oldest_plannable_from_ns,
+                        reported_this_cycle: true,
+                    },
+                );
+            }
+            _ => {
+                units.remove(&key);
+            }
+        }
+    }
+
     /// Clear the L0-pending accumulator at the top of a maintenance cycle.
     /// Pairs with [`publish_scan_cycle`](Self::publish_scan_cycle), which must
     /// run at the end of that same cycle; between the two the published gauge
@@ -1194,12 +1335,19 @@ impl MaintenanceSafetyMetrics {
     /// interval work feeds, keep the last full pass's totals, so the
     /// [`publish_scan_cycle`](Self::publish_scan_cycle) closing a scan pass
     /// republishes those totals instead of zeroing the gauges.
+    ///
+    /// At either scope it also marks every unit's compaction backlog entry
+    /// as not yet reported, changing no figure a reader sees: the cycle's
+    /// passes replace the entries one unit at a time.
     pub fn begin_scan_cycle_scoped(&self, scope: PassScope) {
         for accum in &self.l0_records_pending_accum {
             accum.store(0, Ordering::Relaxed);
         }
         for accum in &self.retention_lag_ns_accum {
             accum.store(0, Ordering::Relaxed);
+        }
+        for unit in self.compaction_backlog_units.lock().values_mut() {
+            unit.reported_this_cycle = false;
         }
         for accum in &self.units_scan_failed_accum {
             accum.store(0, Ordering::Relaxed);
@@ -1256,6 +1404,12 @@ impl MaintenanceSafetyMetrics {
         {
             published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
         }
+        // The compaction backlog was already replaced unit by unit. What is
+        // left is a unit no pass of this cycle reported: its scan failed, or
+        // this process no longer owns it.
+        self.compaction_backlog_units
+            .lock()
+            .retain(|_, unit| unit.reported_this_cycle);
         for (published, accum) in self
             .erasure_oldest_pending_age_ns
             .iter()
@@ -2709,6 +2863,14 @@ pub async fn run_discovery_cycle_scoped<C: Clock + Clone + 'static>(
         total.l0_records_pending += report.l0_records_pending;
         total.lag_bound_gets += report.lag_bound_gets;
         total.retention_lag_ns = total.retention_lag_ns.max(report.retention_lag_ns);
+        total.compaction_backlog_buckets += report.compaction_backlog_buckets;
+        total.compaction_backlog_oldest_age_ns = total
+            .compaction_backlog_oldest_age_ns
+            .max(report.compaction_backlog_oldest_age_ns);
+        total.compaction_backlog_oldest_plannable_from_ns = earlier_of(
+            total.compaction_backlog_oldest_plannable_from_ns,
+            report.compaction_backlog_oldest_plannable_from_ns,
+        );
         total.retention_objects_deleted += report.retention_objects_deleted;
     }
 
@@ -3309,20 +3471,25 @@ pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
             units,
             move |(shard, owned, mut unit_memo)| async move {
                 let scan = if owned {
-                    Some(
-                        scan_and_maintain_with_memo(
-                            &mut unit_memo,
-                            store,
-                            clock_ref,
-                            compactor,
-                            retention,
-                            hold_ref,
-                            *tenant,
-                            signal,
-                            shard,
-                        )
-                        .await,
+                    let scan = scan_and_maintain_with_memo(
+                        &mut unit_memo,
+                        store,
+                        clock_ref,
+                        compactor,
+                        retention,
+                        hold_ref,
+                        *tenant,
+                        signal,
+                        shard,
                     )
+                    .await;
+                    // Here rather than with the accounting after the fan-out
+                    // joins: the backlog gauges must not wait for the pair's
+                    // other units, each of which can run for many minutes.
+                    if let Ok(report) = &scan {
+                        safety.record_unit_backlog(*tenant, signal, shard, report);
+                    }
+                    Some(scan)
                 } else {
                     None
                 };
@@ -3471,6 +3638,10 @@ pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
                         claims_acquired = report.claims_acquired,
                         claims_stolen = report.claims_stolen,
                         lag_bound_gets = report.lag_bound_gets,
+                        // Buckets left waiting for compaction and how long the
+                        // oldest has been plannable (issue #3853).
+                        compaction_backlog_buckets = report.compaction_backlog_buckets,
+                        compaction_backlog_oldest_age_ns = report.compaction_backlog_oldest_age_ns,
                         // Expired buckets waiting on their unnamed-since
                         // marker (ADR-1133), and this pass's marker writes.
                         blocked_by_pinned_window = report.blocked_by_pinned_window,
@@ -3493,6 +3664,14 @@ pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
                     total.l0_records_pending += report.l0_records_pending;
                     total.lag_bound_gets += report.lag_bound_gets;
                     total.retention_lag_ns = total.retention_lag_ns.max(report.retention_lag_ns);
+                    total.compaction_backlog_buckets += report.compaction_backlog_buckets;
+                    total.compaction_backlog_oldest_age_ns = total
+                        .compaction_backlog_oldest_age_ns
+                        .max(report.compaction_backlog_oldest_age_ns);
+                    total.compaction_backlog_oldest_plannable_from_ns = earlier_of(
+                        total.compaction_backlog_oldest_plannable_from_ns,
+                        report.compaction_backlog_oldest_plannable_from_ns,
+                    );
                     total.retention_objects_deleted += report.retention_objects_deleted;
                     deleted += report.retention_objects_deleted;
                 }
@@ -4377,6 +4556,20 @@ struct ErasureRewritePass {
     /// equals the union of the values of `blocked_by_head`, and is kept as
     /// the pass-level set the tick sends.
     refold_hours: std::collections::BTreeSet<u32>,
+    /// Every gathered bucket except those whose gather determined that they
+    /// list no rewrite record, in shard then hour order, with the heads the
+    /// gather determined. [`erasure_rewrite_chains`] walks these once per
+    /// pass for the `bucket_drops` of the requests it completes.
+    rewrite_heads: Vec<BucketRewriteHeads>,
+}
+
+/// One gathered bucket and the keys of the rewrite records heading its
+/// chains ([`ravel_maintain::erasure_rewrite::GatheredErasureCompletion::heads`]),
+/// or `None` when the gather did not determine them.
+#[derive(Debug, PartialEq, Eq)]
+struct BucketRewriteHeads {
+    bucket: Bucket,
+    heads: Option<Vec<String>>,
 }
 
 impl ErasureRewritePass {
@@ -4671,6 +4864,14 @@ async fn erasure_rewrite_pass(
             .collect();
         sights.retain_gathered(&heads);
     }
+    pass.rewrite_heads = gathered
+        .iter()
+        .filter(|found| !found.heads_determined() || !found.heads().is_empty())
+        .map(|found| BucketRewriteHeads {
+            bucket: *found.bucket(),
+            heads: found.heads_determined().then(|| found.heads().to_vec()),
+        })
+        .collect();
     pass
 }
 
@@ -4720,19 +4921,20 @@ fn tally_claim(pass: &mut ErasureRewritePass, claim: Option<ravel_maintain::Clai
 /// identifier, which is the entire reason `.dreq` and `.done` are separate
 /// objects.
 ///
-/// `bucket_drops` is left empty: the authoritative per-bucket dropped counts
-/// are durable in each bucket's own `RewriteRecord.drops`, and
-/// `ErasureRewriteOutcome` does not surface them to a driver (the live-record
-/// resolution that would read them back is private to ravel-maintain).
-/// Fabricating zeroes here would put wrong counts in a permanent audit record,
-/// so the field stays empty until ravel-maintain returns real ones; flagged as
-/// a follow-up.
+/// `bucket_drops` is the list [`erasure_bucket_drops`] read for the request:
+/// one entry per bucket the pass reached whose rewrite chain has a record
+/// naming the request in its `drops`, including a bucket where it named it
+/// with `dropped_count` 0, whether or not the gather determined that bucket's
+/// heads. The caller writes no `.done` when it could not walk every such
+/// chain. A bucket with no such record is not listed, and an empty list names
+/// no bucket.
 async fn write_erasure_completion(
     store: &dyn ObjectStoreBackend,
     now_ns: i64,
     tenant: &TenantHash,
     signal: Signal,
     request: &ErasureRequest,
+    bucket_drops: Vec<ErasureBucketDrop>,
 ) -> Result<bool, MaintainError> {
     let completion = ErasureCompletion {
         format_version: ravel_commit::erasure::FORMAT_VERSION,
@@ -4740,7 +4942,7 @@ async fn write_erasure_completion(
         signal: ravel_commit::signal::to_proto(signal) as i32,
         request_id: request.request_id.clone(),
         predicate_hash: erasure_predicate_hash(request).to_vec(),
-        bucket_drops: Vec::new(),
+        bucket_drops,
         requested_unix_ns: request.created_unix_ns,
         // A completion can never precede its own request in the durable
         // record (the codec rejects that pair outright), so a backwards or
@@ -4758,6 +4960,228 @@ async fn write_erasure_completion(
         Ok(_) => Ok(true),
         Err(StoreError::AlreadyExists) => Ok(false),
         Err(err) => Err(err.into()),
+    }
+}
+
+/// One bucket's rewrite chains, each the record keys from a head down to the
+/// last rewrite record the walk read.
+#[derive(Debug, PartialEq, Eq)]
+struct BucketRewriteChains {
+    shard: u32,
+    ingest_hour_bucket: u32,
+    chains: Vec<Vec<String>>,
+}
+
+/// Walk the rewrite chains of every bucket in `buckets` once, for the
+/// `bucket_drops` of every request the pass completes, reading each rewrite
+/// record into `cache`.
+///
+/// A bucket whose gather did not determine its heads (a retention tombstone,
+/// a bucket not yet judgeable) is listed once, with the same listing of the
+/// bucket's commit prefix the gather takes, and its heads are the listed
+/// rewrite records no other listed one names as superseded. Every listed
+/// rewrite record has to lie on a walked chain.
+///
+/// From each head the walk follows `superseded_record_key` while it names a
+/// rewrite record, and stops at a compaction record or raw L0 inputs. Each
+/// key has to be a rewrite record key of the bucket, and each record read has
+/// to sit at the key [`keys::verify_rewrite_record_key`] reconstructs from
+/// it. A superseded generation already swept ends its chain.
+///
+/// Any of these is an error, and the caller writes no `.done` this pass: a
+/// failed LIST or GET, a missing head, an undecodable record, a key outside
+/// the bucket or not matching its record, a chain that returns to a record
+/// it already passed, a listed record on no chain.
+async fn erasure_rewrite_chains(
+    store: &dyn ObjectStoreBackend,
+    buckets: &[BucketRewriteHeads],
+    cache: &mut std::collections::HashMap<String, RewriteRecord>,
+) -> Result<Vec<BucketRewriteChains>, MaintainError> {
+    let mut out = Vec::with_capacity(buckets.len());
+    for entry in buckets {
+        let bucket = &entry.bucket;
+        let (heads, listed) = match &entry.heads {
+            Some(heads) => (heads.clone(), Vec::new()),
+            None => {
+                let listing = ravel_maintain::read::list_bucket(store, bucket).await?;
+                for key in &listing.rewrite_record_keys {
+                    read_chain_record(store, bucket, key, true, cache).await?;
+                }
+                let superseded: HashSet<&str> = listing
+                    .rewrite_record_keys
+                    .iter()
+                    .filter_map(|key| cache.get(key))
+                    .map(|record| record.superseded_record_key.as_str())
+                    .collect();
+                let heads: Vec<String> = listing
+                    .rewrite_record_keys
+                    .iter()
+                    .filter(|key| !superseded.contains(key.as_str()))
+                    .cloned()
+                    .collect();
+                (heads, listing.rewrite_record_keys)
+            }
+        };
+        let mut chains = Vec::with_capacity(heads.len());
+        for head in heads {
+            let mut chain: Vec<String> = Vec::new();
+            let mut key = head;
+            let mut is_head = true;
+            loop {
+                if chain.contains(&key) {
+                    return Err(MaintainError::Invariant(format!(
+                        "erasure completion: the rewrite chain below {} returns to {key}",
+                        chain.first().map_or("", String::as_str)
+                    )));
+                }
+                if !read_chain_record(store, bucket, &key, is_head, cache).await? {
+                    break;
+                }
+                let next = cache
+                    .get(&key)
+                    .map(|record| record.superseded_record_key.clone())
+                    .unwrap_or_default();
+                chain.push(key);
+                if next.is_empty() || keys::parse_rewrite_record_key(&next).is_err() {
+                    break;
+                }
+                key = next;
+                is_head = false;
+            }
+            chains.push(chain);
+        }
+        if let Some(unreached) = listed
+            .iter()
+            .find(|key| !chains.iter().any(|chain| chain.contains(key)))
+        {
+            return Err(MaintainError::Invariant(format!(
+                "erasure completion: rewrite record {unreached} lies on no chain from a head"
+            )));
+        }
+        out.push(BucketRewriteChains {
+            shard: bucket.shard,
+            ingest_hour_bucket: bucket.ingest_hour_bucket,
+            chains,
+        });
+    }
+    Ok(out)
+}
+
+/// Read the rewrite record at `key` of `bucket` into `cache` unless it is
+/// there. Returns false only for a record below a head that is gone (a swept
+/// generation); any other failure is an error.
+async fn read_chain_record(
+    store: &dyn ObjectStoreBackend,
+    bucket: &Bucket,
+    key: &str,
+    is_head: bool,
+    cache: &mut std::collections::HashMap<String, RewriteRecord>,
+) -> Result<bool, MaintainError> {
+    let in_bucket = keys::parse_rewrite_record_key(key).is_ok_and(|parsed| {
+        parsed.tenant_hash == bucket.tenant_hash
+            && parsed.signal == bucket.signal
+            && parsed.shard == bucket.shard
+            && parsed.ingest_hour_bucket == bucket.ingest_hour_bucket
+    });
+    if !in_bucket {
+        return Err(MaintainError::Invariant(format!(
+            "erasure completion: rewrite chain key {key} is not a rewrite record of shard {} \
+             hour {}",
+            bucket.shard, bucket.ingest_hour_bucket
+        )));
+    }
+    // After the bucket check, so a key another bucket cached this pass is
+    // still refused here.
+    if cache.contains_key(key) {
+        return Ok(true);
+    }
+    let body = match store.get(key, ravel_object_store::GetRange::Full).await {
+        Ok(got) => got.data,
+        Err(StoreError::NotFound) if !is_head => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    let record = ravel_commit::erasure::decode_rewrite(&body)?;
+    keys::verify_rewrite_record_key(&record, key).map_err(|err| {
+        MaintainError::Invariant(format!(
+            "erasure completion: rewrite record at {key} does not match its key: {err}"
+        ))
+    })?;
+    cache.insert(key.to_string(), record);
+    Ok(true)
+}
+
+/// The `bucket_drops` of `request_id`'s completion: one [`ErasureBucketDrop`]
+/// for each bucket of `buckets` with a record on one of its chains naming the
+/// request in its `drops`, in the order of `buckets`. Request ids compare in
+/// the spelling [`canonical_erasure_request_id`] gives, as the gather
+/// compares them.
+///
+/// A record naming the request with 0 still lists the bucket, as
+/// `RewriteRecord.drops` records a request that matched nothing as applied.
+///
+/// `dropped_count` counts each chain once and live siblings once: it is the
+/// largest, over the bucket's chains, of the sum of the request's `drops`
+/// entries along that chain. Along one chain each generation reads what the
+/// one it supersedes left, so their drops are disjoint and add up; a later
+/// generation names a request an earlier one already applied with 0, so the
+/// head alone would undercount. Two live siblings (ADR-0064 section 4) each
+/// read their own input and drop from it, and when they supersede the same
+/// record or the same raw inputs those are the same records, so their counts
+/// for the request are equal and adding them would count each record twice.
+/// Siblings over different inputs may each have dropped records the other
+/// did not read, and no record says how many, so there the figure is a lower
+/// bound. So is a chain whose superseded generation was already swept, as
+/// the walk ends there.
+fn erasure_bucket_drops(
+    signal: Signal,
+    buckets: &[BucketRewriteChains],
+    cache: &std::collections::HashMap<String, RewriteRecord>,
+    request_id: &str,
+) -> Result<Vec<ErasureBucketDrop>, MaintainError> {
+    let wanted = canonical_erasure_request_id(request_id);
+    let mut out = Vec::new();
+    for bucket in buckets {
+        let mut named = false;
+        let mut dropped: u64 = 0;
+        for chain in &bucket.chains {
+            let mut along: u64 = 0;
+            for key in chain {
+                let record = cache.get(key).ok_or_else(|| {
+                    MaintainError::Invariant(format!(
+                        "erasure completion: rewrite record {key} on a walked chain was not read"
+                    ))
+                })?;
+                for drop in &record.drops {
+                    if canonical_erasure_request_id(&drop.request_id) == wanted {
+                        named = true;
+                        along = along.checked_add(drop.dropped_count).ok_or_else(|| {
+                            MaintainError::Invariant(format!(
+                                "dropped_count sum for request {request_id} overflows u64 in {key}"
+                            ))
+                        })?;
+                    }
+                }
+            }
+            dropped = dropped.max(along);
+        }
+        if named {
+            out.push(ErasureBucketDrop {
+                signal: ravel_commit::signal::to_proto(signal) as i32,
+                shard: bucket.shard,
+                ingest_hour_bucket: bucket.ingest_hour_bucket,
+                dropped_count: dropped,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// A request id in one spelling for comparison: the hyphenated lowercase form
+/// when it parses as a UUID, else as written.
+fn canonical_erasure_request_id(id: &str) -> String {
+    match Uuid::parse_str(id) {
+        Ok(uuid) => uuid.hyphenated().to_string(),
+        Err(_) => id.to_string(),
     }
 }
 
@@ -5061,6 +5485,14 @@ pub(crate) async fn run_erasure_pass(
                 } else {
                     std::collections::HashMap::new()
                 };
+                // Walked once for every request this pass completes; a failure
+                // withholds every `.done` of the pass.
+                let mut rewrite_cache = std::collections::HashMap::new();
+                let rewrite_chains = if completing.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    erasure_rewrite_chains(store, &pass.rewrite_heads, &mut rewrite_cache).await
+                };
                 for entry in completing {
                     let _verdict = served_now.get(&entry.request.request_id).copied().flatten();
                     ravel_invariant::inv_always_if_known!(
@@ -5080,12 +5512,39 @@ pub(crate) async fn run_erasure_pass(
                             ("tenant", tenant.to_hex()),
                         ])
                     );
+                    let bucket_drops = match &rewrite_chains {
+                        Ok(chains) => erasure_bucket_drops(
+                            signal,
+                            chains,
+                            &rewrite_cache,
+                            &entry.request.request_id,
+                        )
+                        .map_err(|err| err.to_string()),
+                        Err(err) => Err(err.to_string()),
+                    };
+                    let bucket_drops = match bucket_drops {
+                        Ok(drops) => drops,
+                        Err(err) => {
+                            tracing::warn!(
+                                tenant = %tenant.to_hex(),
+                                signal = ?signal,
+                                request_id = %entry.request.request_id,
+                                error = %err,
+                                "maintenance: erasure completion could not determine every \
+                                 rewrite record naming the request in the buckets the pass \
+                                 reached; no .done written, the request stays pending and is \
+                                 retried next tick"
+                            );
+                            continue;
+                        }
+                    };
                     match write_erasure_completion(
                         store,
                         clock.now_ns(),
                         tenant,
                         signal,
                         &entry.request,
+                        bucket_drops,
                     )
                     .await
                     {
@@ -5640,6 +6099,7 @@ pub(crate) fn test_membership() -> MaintainMembership {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::invariant_test_support::{capturing, evaluations, scoped_mutant};
     use ravel_commit::publish::RetryPolicy;
     use ravel_commit::record::NewCommitRecord;
     use ravel_commit::{keys, publish, record};
@@ -7576,7 +8036,7 @@ mod tests {
 
         assert!(store.get(&unreferenced_leaf, GetRange::Full).await.is_err());
         assert!(store.get(&referenced_leaf, GetRange::Full).await.is_ok());
-        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(&safety);
+        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(&safety, 0);
         assert_eq!(
             snapshot.catalog_objects_deleted,
             vec![
@@ -8239,6 +8699,7 @@ mod tests {
             }],
             created_unix_ns: 20,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         ravel_commit::erasure::validate_rewrite(&record).expect("forged rewrite is valid");
         let key = keys::rewrite_record_key_for(&record).expect("rewrite record key");
@@ -10215,9 +10676,16 @@ mod tests {
         .await;
         assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
         assert!(
-            write_erasure_completion(store.as_ref(), t1, &tenant, Signal::Metrics, &r1)
-                .await
-                .expect("put R1's .done"),
+            write_erasure_completion(
+                store.as_ref(),
+                t1,
+                &tenant,
+                Signal::Metrics,
+                &r1,
+                Vec::new()
+            )
+            .await
+            .expect("put R1's .done"),
             "the t1 tick wrote no .done of its own"
         );
 
@@ -10251,9 +10719,16 @@ mod tests {
             "R2's record supersedes R1's"
         );
         assert!(
-            write_erasure_completion(store.as_ref(), t2, &tenant, Signal::Metrics, &r2)
-                .await
-                .expect("put R2's .done")
+            write_erasure_completion(
+                store.as_ref(),
+                t2,
+                &tenant,
+                Signal::Metrics,
+                &r2,
+                Vec::new()
+            )
+            .await
+            .expect("put R2's .done")
         );
 
         let r3 = submit_windowed_request(
@@ -10750,6 +11225,781 @@ mod tests {
         assert!(store.get(&pending, GetRange::Full).await.is_err());
     }
 
+    /// Publish one sealed metrics L0 at `(shard, hour)` holding one sample per
+    /// subject at `event_ts_ns`, ingested inside `hour`.
+    async fn publish_metrics_bucket(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantId,
+        shard: u32,
+        hour: u32,
+        event_ts_ns: i64,
+        subjects: &[&str],
+    ) {
+        let tenant_hash = tenant.hash();
+        let ingest_ts_ns = i64::from(hour) * TEST_NS_PER_HOUR + 1_000;
+        let mut series: Vec<SeriesInput> = subjects
+            .iter()
+            .map(|subject| {
+                let labels = subject_labels(subject);
+                SeriesInput {
+                    series_id: SeriesId::compute(tenant, "http_requests", &labels)
+                        .expect("series id"),
+                    labels,
+                    samples: vec![Sample {
+                        ts_ns: event_ts_ns,
+                        value: 1.0,
+                    }],
+                }
+            })
+            .collect();
+        series.sort_by_key(|s| s.series_id);
+
+        let writer_id = Uuid::from_u128(9_500 + u128::from(shard) * 1_000 + u128::from(hour));
+        let written = SegmentWriter::write(
+            series,
+            SegmentIdentity {
+                tenant_hash: tenant_hash.0,
+                shard,
+                writer_id: writer_id.to_string(),
+                writer_epoch: 1,
+                writer_seq: 1,
+            },
+            IngestBounds {
+                min_ingest_ts_ns: ingest_ts_ns,
+                max_ingest_ts_ns: ingest_ts_ns,
+            },
+        )
+        .expect("write segment");
+
+        let rec = record::build(NewCommitRecord {
+            tenant_hash,
+            signal: Signal::Metrics,
+            shard,
+            writer_id,
+            writer_epoch: 1,
+            writer_seq: 1,
+            object_size: written.bytes.len() as u64,
+            content_hash: written.summary.blake3,
+            sample_count: written.summary.sample_count,
+            series_count: written.summary.series_count,
+            min_event_ts_ns: written.summary.min_event_ts_ns,
+            max_event_ts_ns: written.summary.max_event_ts_ns,
+            min_ingest_ts_ns: ingest_ts_ns,
+            max_ingest_ts_ns: ingest_ts_ns,
+            segment_format_version: 1,
+            created_unix_ns: ingest_ts_ns,
+            ingest_hour_bucket: hour,
+        })
+        .expect("valid commit record");
+
+        let data_key = keys::reconstruct_data_key(&rec).expect("data key");
+        store
+            .put(&data_key, written.bytes, PutOptions::default())
+            .await
+            .expect("put data object");
+        publish::publish(store, &rec, &RetryPolicy::default())
+            .await
+            .expect("publish");
+    }
+
+    /// Every `RewriteRecord` present in `(tenant, Metrics, shard, hour)`,
+    /// decoded, in key order.
+    async fn rewrite_records_in(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        shard: u32,
+        hour: u32,
+    ) -> Vec<ravel_proto::commit::v1::RewriteRecord> {
+        let prefix = keys::commit_shard_hour_prefix(tenant, Signal::Metrics, shard, hour)
+            .expect("bucket prefix");
+        let mut keys_found: Vec<String> = list_all(store, &prefix)
+            .await
+            .expect("list bucket")
+            .into_iter()
+            .map(|meta| meta.key)
+            .filter(|key| key.contains("/rw."))
+            .collect();
+        keys_found.sort();
+        let mut out = Vec::with_capacity(keys_found.len());
+        for key in keys_found {
+            let got = store.get(&key, GetRange::Full).await.expect("get rewrite");
+            out.push(ravel_commit::erasure::decode_rewrite(&got.data).expect("decode rewrite"));
+        }
+        out
+    }
+
+    /// The `.done` of `request_id`, read and decoded through ravel-commit's
+    /// own `decode_completion`, with its stored bytes.
+    async fn read_completion(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        request_id: Uuid,
+    ) -> (ErasureCompletion, bytes::Bytes) {
+        let key =
+            keys::erasure_completion_key(tenant, Signal::Metrics, request_id).expect("done key");
+        let got = store
+            .get(&key, GetRange::Full)
+            .await
+            .expect("the .done is written");
+        let completion =
+            ravel_commit::erasure::decode_completion(&got.data).expect("decode_completion");
+        (completion, got.data)
+    }
+
+    fn bucket_drop(shard: u32, hour: u32, dropped_count: u64) -> ErasureBucketDrop {
+        ErasureBucketDrop {
+            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+            shard,
+            ingest_hour_bucket: hour,
+            dropped_count,
+        }
+    }
+
+    /// Run `run_erasure_pass` once over `shards` shards at `clock`.
+    async fn erasure_tick(
+        store: &dyn ObjectStoreBackend,
+        clock: &ravel_maintain::FixedClock,
+        tenant: &TenantHash,
+        shards: u32,
+        memo: &mut MaintainMemo,
+    ) {
+        run_erasure_pass(
+            store,
+            clock,
+            &CompactorConfig::default(),
+            &ravel_maintain::NoLeases,
+            tenant,
+            Signal::Metrics,
+            shards,
+            memo,
+            &MaintenanceSafetyMetrics::default(),
+        )
+        .await;
+    }
+
+    /// A clock past the seal bound of the ack hour [`TEST_ERASURE_NOW_NS`]
+    /// opens, so the derived ack bucket is sealed and empty.
+    fn sealed_erasure_clock() -> (ravel_maintain::FixedClock, i64) {
+        let ack_hour = TEST_ERASURE_NOW_NS / TEST_NS_PER_HOUR;
+        let now_ns =
+            (ack_hour + 1) * TEST_NS_PER_HOUR + CompactorConfig::default().seal_margin_ns() + 1;
+        (ravel_maintain::FixedClock::new(now_ns), now_ns)
+    }
+
+    /// Issue #5140: the `.done` names exactly the buckets whose rewrite
+    /// records name the request, with each bucket's dropped count.
+    ///
+    /// Four buckets over two shards and two hours, one windowed request for
+    /// the subject. (0, 1) and (1, 2) hold the subject and a bystander inside
+    /// the window; (0, 2) holds only the bystander inside the window, so its
+    /// rewrite names the request with `dropped_count` 0; (1, 1) holds only the
+    /// bystander, outside the window, so no rewrite names the request there.
+    /// Listing runs at page size 2.
+    #[tokio::test]
+    async fn completion_names_each_bucket_a_rewrite_record_names_the_request_for() {
+        let store = Arc::new(MemoryStore::with_page_size(2));
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        let both = [TEST_ERASED_SUBJECT, TEST_SURVIVING_SUBJECT];
+        let in_window = |hour: i64| hour * TEST_NS_PER_HOUR + 1_000;
+        publish_metrics_bucket(store.as_ref(), &tenant_id, 0, 1, in_window(1), &both).await;
+        publish_metrics_bucket(store.as_ref(), &tenant_id, 1, 2, in_window(2), &both).await;
+        publish_metrics_bucket(
+            store.as_ref(),
+            &tenant_id,
+            0,
+            2,
+            in_window(2),
+            &[TEST_SURVIVING_SUBJECT],
+        )
+        .await;
+        publish_metrics_bucket(
+            store.as_ref(),
+            &tenant_id,
+            1,
+            1,
+            50 * TEST_NS_PER_HOUR,
+            &[TEST_SURVIVING_SUBJECT],
+        )
+        .await;
+
+        let request_id = Uuid::from_u128(0x5140);
+        submit_windowed_erasure_request(
+            store.as_ref(),
+            &tenant,
+            Signal::Metrics,
+            request_id,
+            TEST_ERASED_SUBJECT,
+            TEST_ERASURE_NOW_NS,
+            (TEST_NS_PER_HOUR, 3 * TEST_NS_PER_HOUR),
+        )
+        .await;
+
+        let (clock, now_ns) = sealed_erasure_clock();
+        let mut memo = MaintainMemo::with_default_interval();
+        erasure_tick(store.as_ref(), &clock, &tenant, 2, &mut memo).await;
+        crate::erasure_e2e::fold_once(store.clone(), &tenant, Signal::Metrics, 2, now_ns).await;
+        erasure_tick(store.as_ref(), &clock, &tenant, 2, &mut memo).await;
+
+        // The fixture's premise, read off the rewrite records themselves.
+        let named = |records: &[ravel_proto::commit::v1::RewriteRecord]| -> Vec<u64> {
+            records
+                .iter()
+                .flat_map(|r| r.drops.iter())
+                .filter(|d| d.request_id == request_id.to_string())
+                .map(|d| d.dropped_count)
+                .collect()
+        };
+        assert_eq!(
+            named(&rewrite_records_in(store.as_ref(), &tenant, 0, 1).await),
+            vec![1]
+        );
+        assert_eq!(
+            named(&rewrite_records_in(store.as_ref(), &tenant, 1, 2).await),
+            vec![1]
+        );
+        assert_eq!(
+            named(&rewrite_records_in(store.as_ref(), &tenant, 0, 2).await),
+            vec![0]
+        );
+        assert!(
+            rewrite_records_in(store.as_ref(), &tenant, 1, 1)
+                .await
+                .is_empty(),
+            "the out-of-window bucket is not rewritten"
+        );
+
+        let (completion, _) = read_completion(store.as_ref(), &tenant, request_id).await;
+        assert_eq!(
+            completion.bucket_drops,
+            vec![
+                bucket_drop(0, 1, 1),
+                bucket_drop(0, 2, 0),
+                bucket_drop(1, 2, 1)
+            ],
+            "one entry per bucket whose rewrite record names the request, in shard then hour \
+             order; the out-of-window bucket (1, 1) is absent"
+        );
+    }
+
+    /// Issue #5140: a bucket rewritten twice for one request is named once,
+    /// with the count summed over the chain. The second rewrite, for a
+    /// second request, names the first request again with `dropped_count` 0,
+    /// so the head alone would report 0.
+    #[tokio::test]
+    async fn completion_names_a_twice_rewritten_bucket_once() {
+        let store = Arc::new(MemoryStore::with_page_size(2));
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        publish_metrics_bucket(
+            store.as_ref(),
+            &tenant_id,
+            0,
+            1,
+            TEST_NS_PER_HOUR + 1_000,
+            &[TEST_ERASED_SUBJECT, TEST_SURVIVING_SUBJECT],
+        )
+        .await;
+
+        let first = Uuid::from_u128(0x5141);
+        let second = Uuid::from_u128(0x5142);
+        submit_erasure_request(
+            store.as_ref(),
+            &tenant,
+            Signal::Metrics,
+            first,
+            TEST_ERASED_SUBJECT,
+            TEST_ERASURE_NOW_NS,
+        )
+        .await;
+        let (clock, now_ns) = sealed_erasure_clock();
+        let mut memo = MaintainMemo::with_default_interval();
+        erasure_tick(store.as_ref(), &clock, &tenant, 1, &mut memo).await;
+        let done_key = keys::erasure_completion_key(&tenant, Signal::Metrics, first).expect("key");
+        assert!(
+            store.get(&done_key, GetRange::Full).await.is_err(),
+            "the first request is still pending when the second arrives"
+        );
+
+        submit_erasure_request(
+            store.as_ref(),
+            &tenant,
+            Signal::Metrics,
+            second,
+            TEST_SURVIVING_SUBJECT,
+            TEST_ERASURE_NOW_NS,
+        )
+        .await;
+        erasure_tick(store.as_ref(), &clock, &tenant, 1, &mut memo).await;
+        crate::erasure_e2e::fold_once(store.clone(), &tenant, Signal::Metrics, 1, now_ns).await;
+        erasure_tick(store.as_ref(), &clock, &tenant, 1, &mut memo).await;
+
+        let records = rewrite_records_in(store.as_ref(), &tenant, 0, 1).await;
+        assert_eq!(records.len(), 2, "the bucket was rewritten twice");
+        let later = records
+            .iter()
+            .find(|r| !r.superseded_record_key.is_empty())
+            .expect("the second rewrite supersedes the first");
+        let first_in_later: Vec<u64> = later
+            .drops
+            .iter()
+            .filter(|d| d.request_id == first.to_string())
+            .map(|d| d.dropped_count)
+            .collect();
+        assert_eq!(
+            first_in_later,
+            vec![0],
+            "the later rewrite names the first at 0"
+        );
+
+        let (completion, _) = read_completion(store.as_ref(), &tenant, first).await;
+        assert_eq!(completion.bucket_drops, vec![bucket_drop(0, 1, 1)]);
+        let (completion, _) = read_completion(store.as_ref(), &tenant, second).await;
+        assert_eq!(completion.bucket_drops, vec![bucket_drop(0, 1, 1)]);
+    }
+
+    /// Issue #5140: a `.done` with `bucket_drops` filled decodes through
+    /// ravel-commit's `decode_completion` and re-encodes to the stored bytes.
+    #[tokio::test]
+    async fn completion_with_bucket_drops_round_trips_through_decode_completion() {
+        let store = Arc::new(MemoryStore::new());
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        publish_metrics_bucket(
+            store.as_ref(),
+            &tenant_id,
+            0,
+            1,
+            TEST_NS_PER_HOUR + 1_000,
+            &[TEST_ERASED_SUBJECT, TEST_SURVIVING_SUBJECT],
+        )
+        .await;
+        let request_id = Uuid::from_u128(0x5143);
+        submit_erasure_request(
+            store.as_ref(),
+            &tenant,
+            Signal::Metrics,
+            request_id,
+            TEST_ERASED_SUBJECT,
+            TEST_ERASURE_NOW_NS,
+        )
+        .await;
+        let (clock, now_ns) = sealed_erasure_clock();
+        let mut memo = MaintainMemo::with_default_interval();
+        erasure_tick(store.as_ref(), &clock, &tenant, 1, &mut memo).await;
+        crate::erasure_e2e::fold_once(store.clone(), &tenant, Signal::Metrics, 1, now_ns).await;
+        erasure_tick(store.as_ref(), &clock, &tenant, 1, &mut memo).await;
+
+        let (completion, stored) = read_completion(store.as_ref(), &tenant, request_id).await;
+        assert_eq!(completion.bucket_drops, vec![bucket_drop(0, 1, 1)]);
+        assert_eq!(completion.request_id, request_id.to_string());
+        assert_eq!(
+            ravel_commit::erasure::encode_completion(&completion),
+            stored,
+            "decode then encode reproduces the stored bytes"
+        );
+    }
+
+    /// Write a retention tombstone into bucket `(shard, hour)` of the metrics
+    /// signal, as the retention sweep does.
+    async fn write_metrics_tombstone(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        shard: u32,
+        hour: u32,
+    ) {
+        let key = keys::retention_tombstone_key(tenant, Signal::Metrics, shard, hour).expect("key");
+        let tombstone = ravel_proto::commit::v1::RetentionTombstone {
+            format_version: record::FORMAT_VERSION,
+            tenant_hash: tenant.0.to_vec(),
+            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+            shard,
+            ingest_hour_bucket: hour,
+            retired_at_ns: TEST_ERASURE_NOW_NS,
+            retention_window_ns: 1,
+            record_count_observed: 2,
+        };
+        store
+            .put(
+                &key,
+                record::encode_tombstone(&tombstone),
+                PutOptions::create_if_absent(),
+            )
+            .await
+            .expect("put tombstone");
+    }
+
+    fn done_exists_key(tenant: &TenantHash, request_id: Uuid) -> String {
+        keys::erasure_completion_key(tenant, Signal::Metrics, request_id).expect("done key")
+    }
+
+    /// Bucket (0, 1) holding the erased subject and a bystander, one request
+    /// for the subject, and one tick: the bucket is rewritten for the request,
+    /// which is still pending, then retention-tombstoned. Listing runs at page
+    /// size 2. Returns the store, tenant, request id, clock and memo.
+    async fn rewritten_then_tombstoned(
+        request: u128,
+    ) -> (
+        Arc<MemoryStore>,
+        TenantHash,
+        Uuid,
+        ravel_maintain::FixedClock,
+        MaintainMemo,
+    ) {
+        let store = Arc::new(MemoryStore::with_page_size(2));
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        publish_metrics_bucket(
+            store.as_ref(),
+            &tenant_id,
+            0,
+            1,
+            TEST_NS_PER_HOUR + 1_000,
+            &[TEST_ERASED_SUBJECT, TEST_SURVIVING_SUBJECT],
+        )
+        .await;
+        let request_id = Uuid::from_u128(request);
+        submit_erasure_request(
+            store.as_ref(),
+            &tenant,
+            Signal::Metrics,
+            request_id,
+            TEST_ERASED_SUBJECT,
+            TEST_ERASURE_NOW_NS,
+        )
+        .await;
+        let (clock, _) = sealed_erasure_clock();
+        let mut memo = MaintainMemo::with_default_interval();
+        erasure_tick(store.as_ref(), &clock, &tenant, 1, &mut memo).await;
+        assert!(
+            store
+                .get(&done_exists_key(&tenant, request_id), GetRange::Full)
+                .await
+                .is_err(),
+            "the request is still pending after the rewrite tick"
+        );
+        let named: Vec<u64> = rewrite_records_in(store.as_ref(), &tenant, 0, 1)
+            .await
+            .iter()
+            .flat_map(|r| r.drops.iter())
+            .filter(|d| d.request_id == request_id.to_string())
+            .map(|d| d.dropped_count)
+            .collect();
+        assert_eq!(named, vec![1], "the rewrite names the request with 1");
+        write_metrics_tombstone(store.as_ref(), &tenant, 0, 1).await;
+        (store, tenant, request_id, clock, memo)
+    }
+
+    /// Issue #5140: a bucket rewritten for the request and retention-
+    /// tombstoned before the request completes is listed with its exact
+    /// count. The gather does not determine a tombstoned bucket's heads, so
+    /// the completion lists the bucket to find them.
+    #[tokio::test]
+    async fn completion_lists_a_bucket_tombstoned_after_its_rewrite() {
+        let (store, tenant, request_id, clock, mut memo) = rewritten_then_tombstoned(0x5144).await;
+        erasure_tick(store.as_ref(), &clock, &tenant, 1, &mut memo).await;
+        let (completion, _) = read_completion(store.as_ref(), &tenant, request_id).await;
+        assert_eq!(completion.bucket_drops, vec![bucket_drop(0, 1, 1)]);
+    }
+
+    /// Issue #5140: a failed GET of the tombstoned bucket's rewrite record
+    /// withholds the `.done` for that tick, and the next tick writes it with
+    /// the full list.
+    #[tokio::test]
+    async fn completion_withholds_the_done_while_a_bucket_head_is_unreadable() {
+        let (store, tenant, request_id, clock, mut memo) = rewritten_then_tombstoned(0x5145).await;
+        let rewrite_prefix = format!(
+            "{}rw.",
+            keys::commit_shard_hour_prefix(&tenant, Signal::Metrics, 0, 1).expect("prefix")
+        );
+        let faulted = FaultStore::new(
+            Arc::clone(&store),
+            FaultPlan::empty().with_rule(
+                Rule::new(
+                    Op::Get,
+                    ScriptedFault::Transient("rewrite record down".into()),
+                )
+                .with_key_contains(rewrite_prefix),
+            ),
+        );
+        erasure_tick(&faulted, &clock, &tenant, 1, &mut memo).await;
+        assert_eq!(
+            faulted.fault_count(Op::Get, ravel_object_store::fault::FaultKind::Transient),
+            1,
+            "the completion's GET of the rewrite record faulted"
+        );
+        assert!(
+            store
+                .get(&done_exists_key(&tenant, request_id), GetRange::Full)
+                .await
+                .is_err(),
+            "no .done while a bucket's rewrite chain could not be read"
+        );
+
+        erasure_tick(store.as_ref(), &clock, &tenant, 1, &mut memo).await;
+        let (completion, _) = read_completion(store.as_ref(), &tenant, request_id).await;
+        assert_eq!(completion.bucket_drops, vec![bucket_drop(0, 1, 1)]);
+    }
+
+    /// Issue #5140: a bucket whose rewrite record names only another request
+    /// is not listed. Request A's window is hour 1 and B's hour 2, so (0, 1)
+    /// is rewritten for A alone and (0, 2) for B alone.
+    #[tokio::test]
+    async fn completion_lists_no_bucket_rewritten_only_for_another_request() {
+        let store = Arc::new(MemoryStore::with_page_size(2));
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        let both = [TEST_ERASED_SUBJECT, TEST_SURVIVING_SUBJECT];
+        publish_metrics_bucket(
+            store.as_ref(),
+            &tenant_id,
+            0,
+            1,
+            TEST_NS_PER_HOUR + 1_000,
+            &both,
+        )
+        .await;
+        publish_metrics_bucket(
+            store.as_ref(),
+            &tenant_id,
+            0,
+            2,
+            2 * TEST_NS_PER_HOUR + 1_000,
+            &both,
+        )
+        .await;
+        let a = Uuid::from_u128(0x5146);
+        let b = Uuid::from_u128(0x5147);
+        for (id, hour) in [(a, 1), (b, 2)] {
+            submit_windowed_erasure_request(
+                store.as_ref(),
+                &tenant,
+                Signal::Metrics,
+                id,
+                TEST_ERASED_SUBJECT,
+                TEST_ERASURE_NOW_NS,
+                (hour * TEST_NS_PER_HOUR, (hour + 1) * TEST_NS_PER_HOUR),
+            )
+            .await;
+        }
+        let (clock, now_ns) = sealed_erasure_clock();
+        let mut memo = MaintainMemo::with_default_interval();
+        erasure_tick(store.as_ref(), &clock, &tenant, 1, &mut memo).await;
+        crate::erasure_e2e::fold_once(store.clone(), &tenant, Signal::Metrics, 1, now_ns).await;
+        erasure_tick(store.as_ref(), &clock, &tenant, 1, &mut memo).await;
+
+        let applied = |records: &[ravel_proto::commit::v1::RewriteRecord]| -> Vec<String> {
+            records
+                .iter()
+                .flat_map(|r| r.drops.iter())
+                .map(|d| d.request_id.clone())
+                .collect()
+        };
+        assert_eq!(
+            applied(&rewrite_records_in(store.as_ref(), &tenant, 0, 1).await),
+            vec![a.to_string()]
+        );
+        assert_eq!(
+            applied(&rewrite_records_in(store.as_ref(), &tenant, 0, 2).await),
+            vec![b.to_string()]
+        );
+        let (completion, _) = read_completion(store.as_ref(), &tenant, a).await;
+        assert_eq!(completion.bucket_drops, vec![bucket_drop(0, 1, 1)]);
+        let (completion, _) = read_completion(store.as_ref(), &tenant, b).await;
+        assert_eq!(completion.bucket_drops, vec![bucket_drop(0, 2, 1)]);
+    }
+
+    /// A valid rewrite record of metrics bucket `(0, 1)` superseding either
+    /// `inputs` or `superseded`, with `drops`, and its key.
+    fn chain_record(
+        tenant: &TenantHash,
+        inputs: &[(&str, u64)],
+        superseded: &str,
+        drops: &[(&str, u64)],
+    ) -> (String, RewriteRecord) {
+        let inputs: Vec<ravel_proto::commit::v1::CompactionInputIdentity> = inputs
+            .iter()
+            .map(
+                |(writer, seq)| ravel_proto::commit::v1::CompactionInputIdentity {
+                    writer_id: (*writer).to_string(),
+                    writer_epoch: 1,
+                    writer_seq: *seq,
+                },
+            )
+            .collect();
+        let mut applied: Vec<String> = drops.iter().map(|(id, _)| (*id).to_string()).collect();
+        applied.sort();
+        let input_set_hash = ravel_commit::erasure::compute_rewrite_input_set_hash(
+            &inputs,
+            Some(superseded),
+            &applied,
+        );
+        let record = RewriteRecord {
+            format_version: ravel_commit::erasure::FORMAT_VERSION,
+            tenant_hash: tenant.0.to_vec(),
+            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
+            shard: 0,
+            ingest_hour_bucket: 1,
+            inputs,
+            input_set_hash: input_set_hash.to_vec(),
+            parts: Vec::new(),
+            drops: drops
+                .iter()
+                .map(|(id, count)| ravel_proto::commit::v1::RewriteDrop {
+                    request_id: (*id).to_string(),
+                    dropped_count: *count,
+                })
+                .collect(),
+            created_unix_ns: TEST_ERASURE_NOW_NS,
+            superseded_record_key: superseded.to_string(),
+            count_index: None,
+        };
+        let key = keys::rewrite_record_key_for(&record).expect("rewrite key");
+        ravel_commit::erasure::decode_rewrite(&ravel_commit::erasure::encode_rewrite(&record))
+            .expect("the test record is valid");
+        (key, record)
+    }
+
+    async fn put_chain_record(store: &dyn ObjectStoreBackend, key: &str, record: &RewriteRecord) {
+        store
+            .put(
+                key,
+                ravel_commit::erasure::encode_rewrite(record),
+                PutOptions::create_if_absent(),
+            )
+            .await
+            .expect("put rewrite record");
+    }
+
+    /// Issue #5140: two live sibling rewrites of one bucket over the same raw
+    /// inputs both name request R with 2, and a later generation above one of
+    /// them names R with 0. R's `dropped_count` is 2: each chain's sum is 2,
+    /// and the siblings dropped the same records. S, applied only by the
+    /// later generation, gets that generation's count. Listing runs at page
+    /// size 2, through both the listed and the gathered heads.
+    #[tokio::test]
+    async fn sibling_rewrites_count_the_request_once() {
+        let store = MemoryStore::with_page_size(2);
+        let tenant = TenantId::new("acme").hash();
+        let r = Uuid::from_u128(0x5148).to_string();
+        let s = Uuid::from_u128(0x5149).to_string();
+        let t = Uuid::from_u128(0x514a).to_string();
+        let inputs = [("w", 1), ("w", 2)];
+        let (a_key, a) = chain_record(&tenant, &inputs, "", &[(&r, 2)]);
+        let (b_key, b) = chain_record(&tenant, &inputs, "", &[(&r, 2), (&t, 4)]);
+        let (c_key, c) = chain_record(&tenant, &[], &a_key, &[(&r, 0), (&s, 3)]);
+        for (key, record) in [(&a_key, &a), (&b_key, &b), (&c_key, &c)] {
+            put_chain_record(&store, key, record).await;
+        }
+        let bucket = Bucket::new(tenant, Signal::Metrics, 0, 1);
+        let mut heads = vec![b_key.clone(), c_key.clone()];
+        heads.sort();
+
+        for given in [None, Some(heads.clone())] {
+            let mut cache = std::collections::HashMap::new();
+            let chains = erasure_rewrite_chains(
+                &store,
+                &[BucketRewriteHeads {
+                    bucket,
+                    heads: given,
+                }],
+                &mut cache,
+            )
+            .await
+            .expect("chains");
+            let mut walked = chains[0].chains.clone();
+            walked.sort();
+            let mut expected = vec![vec![b_key.clone()], vec![c_key.clone(), a_key.clone()]];
+            expected.sort();
+            assert_eq!(walked, expected);
+            let drops = |id: &str| erasure_bucket_drops(Signal::Metrics, &chains, &cache, id);
+            assert_eq!(drops(&r).expect("r"), vec![bucket_drop(0, 1, 2)]);
+            assert_eq!(drops(&s).expect("s"), vec![bucket_drop(0, 1, 3)]);
+            assert_eq!(drops(&t).expect("t"), vec![bucket_drop(0, 1, 4)]);
+            assert_eq!(
+                drops(&Uuid::from_u128(0x514b).to_string()).expect("other"),
+                Vec::new()
+            );
+        }
+    }
+
+    /// Issue #5140: request ids compare in canonical spelling, as the gather
+    /// compares them: a record naming R uppercase without hyphens counts for
+    /// R, and so does R asked for in that spelling.
+    #[tokio::test]
+    async fn bucket_drops_match_a_non_canonical_request_id() {
+        let store = MemoryStore::with_page_size(2);
+        let tenant = TenantId::new("acme").hash();
+        let r = Uuid::from_u128(0x514c);
+        let odd = r.simple().to_string().to_uppercase();
+        let (key, record) = chain_record(&tenant, &[("w", 1)], "", &[(&odd, 5)]);
+        put_chain_record(&store, &key, &record).await;
+        let mut cache = std::collections::HashMap::new();
+        let chains = erasure_rewrite_chains(
+            &store,
+            &[BucketRewriteHeads {
+                bucket: Bucket::new(tenant, Signal::Metrics, 0, 1),
+                heads: None,
+            }],
+            &mut cache,
+        )
+        .await
+        .expect("chains");
+        for asked in [r.to_string(), odd.clone()] {
+            assert_eq!(
+                erasure_bucket_drops(Signal::Metrics, &chains, &cache, &asked).expect("drops"),
+                vec![bucket_drop(0, 1, 5)],
+                "asked as {asked}"
+            );
+        }
+    }
+
+    /// Issue #5140: the chain walk checks every key. A record whose own
+    /// fields name another key, and a head outside the bucket, each end the
+    /// walk as an error, which withholds the `.done`.
+    #[tokio::test]
+    async fn rewrite_chain_walk_refuses_a_key_its_record_or_bucket_does_not_match() {
+        let store = MemoryStore::with_page_size(2);
+        let tenant = TenantId::new("acme").hash();
+        let r = Uuid::from_u128(0x514d).to_string();
+        let (_, record) = chain_record(&tenant, &[("w", 1)], "", &[(&r, 1)]);
+        let misplaced =
+            keys::rewrite_record_key(&tenant, Signal::Metrics, 0, 1, "00000000000000aa")
+                .expect("key");
+        put_chain_record(&store, &misplaced, &record).await;
+        let bucket = Bucket::new(tenant, Signal::Metrics, 0, 1);
+        let mut cache = std::collections::HashMap::new();
+        let err = erasure_rewrite_chains(
+            &store,
+            &[BucketRewriteHeads {
+                bucket,
+                heads: None,
+            }],
+            &mut cache,
+        )
+        .await
+        .expect_err("a record at a key it does not reconstruct is refused");
+        assert!(err.to_string().contains("does not match its key"), "{err}");
+
+        let elsewhere =
+            keys::rewrite_record_key(&tenant, Signal::Metrics, 0, 2, "00000000000000bb")
+                .expect("key");
+        let err = erasure_rewrite_chains(
+            &store,
+            &[BucketRewriteHeads {
+                bucket,
+                heads: Some(vec![elsewhere]),
+            }],
+            &mut cache,
+        )
+        .await
+        .expect_err("a head outside the bucket is refused");
+        assert!(
+            err.to_string().contains("is not a rewrite record of"),
+            "{err}"
+        );
+    }
+
     /// Submit one erasure request exactly as `ravel-cli erase submit` does: a
     /// validated `ErasureRequest` written `CreateIfAbsent` to its `.dreq` key.
     /// Returns the key.
@@ -10761,6 +12011,21 @@ mod tests {
         subject: &str,
         now_ns: i64,
     ) -> String {
+        submit_windowed_erasure_request(store, tenant, signal, request_id, subject, now_ns, (0, 0))
+            .await
+    }
+
+    /// [`submit_erasure_request`] with the event-time window
+    /// `(window_start_ns, window_end_ns)`.
+    async fn submit_windowed_erasure_request(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        signal: Signal,
+        request_id: Uuid,
+        subject: &str,
+        now_ns: i64,
+        window: (i64, i64),
+    ) -> String {
         let request = ErasureRequest {
             format_version: ravel_commit::erasure::FORMAT_VERSION,
             tenant_hash: tenant.0.to_vec(),
@@ -10771,8 +12036,8 @@ mod tests {
                 key: TEST_SUBJECT_LABEL.to_string(),
                 value: subject.to_string(),
             }],
-            window_start_ns: 0,
-            window_end_ns: 0,
+            window_start_ns: window.0,
+            window_end_ns: window.1,
             reason: "dsar".to_string(),
         };
         ravel_commit::erasure::validate_request(&request).expect("valid request");
@@ -11135,7 +12400,7 @@ mod tests {
             store.get(&dreq_key, GetRange::Full).await.is_ok(),
             "the .dreq outlives its horizon while the input its rewrite superseded is held"
         );
-        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(&safety);
+        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(&safety, 0);
         let held: Vec<(Signal, u64)> = snapshot
             .signals
             .iter()
@@ -13353,7 +14618,13 @@ mod tests {
     /// what makes a gauge test speak about the sample an operator's alert
     /// rule reads.
     fn rendered_metrics(safety: &MaintenanceSafetyMetrics) -> String {
-        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(safety);
+        rendered_metrics_at(safety, 0)
+    }
+
+    /// [`rendered_metrics`] for a scrape at `now_ns`, the instant the
+    /// compaction backlog's oldest age is measured to.
+    fn rendered_metrics_at(safety: &MaintenanceSafetyMetrics, now_ns: i64) -> String {
+        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(safety, now_ns);
         crate::metrics::render(
             crate::config::Mode::Maintain,
             &StoreMetricsSnapshot::default(),
@@ -13505,6 +14776,576 @@ mod tests {
             safety.retention_lag_ns(Signal::Metrics),
             30_000_000_000,
             "a later, smaller cycle maximum replaces the old one"
+        );
+    }
+
+    /// One unit's pass report as far as the compaction backlog reads it:
+    /// `buckets` left waiting, the oldest plannable since
+    /// `oldest_plannable_from_ns`.
+    fn backlog_report(buckets: usize, oldest_plannable_from_ns: Option<i64>) -> MaintainReport {
+        MaintainReport {
+            compaction_backlog_buckets: buckets,
+            compaction_backlog_oldest_plannable_from_ns: oldest_plannable_from_ns,
+            ..Default::default()
+        }
+    }
+
+    /// `(buckets, oldest age in ns)` of `signal`'s compaction backlog as a
+    /// scrape at `now_ns` reads it.
+    fn backlog_at(safety: &MaintenanceSafetyMetrics, signal: Signal, now_ns: i64) -> (u64, i64) {
+        let reading = safety.compaction_backlog(signal);
+        assert_eq!(
+            (
+                safety.compaction_backlog_buckets(signal),
+                safety.compaction_backlog_oldest_age_ns(signal, now_ns)
+            ),
+            (reading.buckets, reading.oldest_age_ns(now_ns)),
+            "the two per-figure accessors agree with the paired reading"
+        );
+        (reading.buckets, reading.oldest_age_ns(now_ns))
+    }
+
+    const BACKLOG_SECOND_NS: i64 = 1_000_000_000;
+    /// The scrape instant the synthetic backlog tests measure ages to.
+    const BACKLOG_NOW_NS: i64 = 1_700_000_000 * BACKLOG_SECOND_NS;
+
+    /// The compaction backlog reads the SUM of its units' bucket counts and
+    /// the age of the single oldest bucket among them, in seconds, and reads
+    /// 0 and 0 once every unit's pass leaves nothing waiting (issue #3853).
+    /// Two metrics units at 3 buckets, 11,220 s and 2 buckets, 4,020 s read 5
+    /// and 11,220.
+    #[test]
+    fn compaction_backlog_sums_the_units_and_ages_the_oldest_bucket() {
+        let tenant = TenantId::new("acme").hash();
+        let safety = MaintenanceSafetyMetrics::default();
+        let backlog = |signal| backlog_at(&safety, signal, BACKLOG_NOW_NS);
+        assert_eq!(backlog(Signal::Metrics), (0, 0), "nothing recorded yet");
+
+        safety.begin_scan_cycle();
+        for (shard, buckets, age_s) in [(0, 3, 11_220), (1, 2, 4_020)] {
+            safety.record_unit_backlog(
+                tenant,
+                Signal::Metrics,
+                shard,
+                &backlog_report(buckets, Some(BACKLOG_NOW_NS - age_s * BACKLOG_SECOND_NS)),
+            );
+        }
+        safety.publish_scan_cycle();
+        assert_eq!(
+            backlog(Signal::Metrics),
+            (5, 11_220 * BACKLOG_SECOND_NS),
+            "the count sums the units and the age is the older unit's"
+        );
+        assert_eq!(backlog(Signal::Logs), (0, 0));
+
+        let body = rendered_metrics_at(&safety, BACKLOG_NOW_NS);
+        for sample in [
+            "ravel_maintain_compaction_backlog_buckets{mode=\"maintain\",signal=\"metrics\"} 5\n",
+            "ravel_maintain_compaction_backlog_oldest_age_seconds{mode=\"maintain\",signal=\"metrics\"} 11220\n",
+            "ravel_maintain_compaction_backlog_buckets{mode=\"maintain\",signal=\"logs\"} 0\n",
+            "ravel_maintain_compaction_backlog_oldest_age_seconds{mode=\"maintain\",signal=\"logs\"} 0\n",
+        ] {
+            assert!(body.contains(sample), "missing {sample:?}:\n{body}");
+        }
+
+        // A scan-scope cycle whose passes leave nothing waiting reads 0 and 0.
+        safety.begin_scan_cycle_scoped(PassScope::Scan);
+        for shard in [0, 1] {
+            safety.record_unit_backlog(tenant, Signal::Metrics, shard, &backlog_report(0, None));
+        }
+        safety.publish_scan_cycle();
+        assert_eq!(backlog(Signal::Metrics), (0, 0));
+        let body = rendered_metrics_at(&safety, BACKLOG_NOW_NS);
+        for sample in [
+            "ravel_maintain_compaction_backlog_buckets{mode=\"maintain\",signal=\"metrics\"} 0\n",
+            "ravel_maintain_compaction_backlog_oldest_age_seconds{mode=\"maintain\",signal=\"metrics\"} 0\n",
+        ] {
+            assert!(body.contains(sample), "missing {sample:?}:\n{body}");
+        }
+    }
+
+    /// Issue #3853: a unit's backlog is read as soon as its pass returns,
+    /// while the cycle's other units have not run, and the age is measured
+    /// at the scrape, so it advances with the clock between passes.
+    ///
+    /// The previous cycle left unit 0 one bucket, plannable for 9,000 s. In
+    /// this cycle unit 0's pass compacts it and leaves a younger one,
+    /// plannable for A = 1,800 s when the pass returns. Before unit 1's pass
+    /// and before the cycle ends, a scrape reads 1 bucket at 1,800 s, and
+    /// one 1,020 s later reads 2,820 s. Unit 1's pass then adds 2 buckets,
+    /// the oldest plannable for 4,000 s.
+    #[test]
+    fn a_units_backlog_is_read_when_its_pass_returns_and_ages_with_the_clock() {
+        let s = BACKLOG_SECOND_NS;
+        let tenant = TenantId::new("acme").hash();
+        let safety = MaintenanceSafetyMetrics::default();
+        let cycle_1_end = BACKLOG_NOW_NS;
+
+        safety.begin_scan_cycle();
+        safety.record_unit_backlog(
+            tenant,
+            Signal::Metrics,
+            0,
+            &backlog_report(1, Some(cycle_1_end - 9_000 * s)),
+        );
+        safety.record_unit_backlog(tenant, Signal::Metrics, 1, &backlog_report(0, None));
+        safety.publish_scan_cycle();
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, cycle_1_end),
+            (1, 9_000 * s)
+        );
+
+        // Cycle 2 opens 600 s later. Opening it changes no figure.
+        let pass_0_end = cycle_1_end + 600 * s;
+        safety.begin_scan_cycle();
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, pass_0_end),
+            (1, 9_600 * s),
+            "a unit the cycle has not reached keeps its last pass's bucket, aged to the scrape"
+        );
+
+        safety.record_unit_backlog(
+            tenant,
+            Signal::Metrics,
+            0,
+            &backlog_report(1, Some(pass_0_end - 1_800 * s)),
+        );
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, pass_0_end),
+            (1, 1_800 * s),
+            "mid-cycle, the pass that just returned is what a scrape reads"
+        );
+        let between_passes = pass_0_end + 1_020 * s;
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, between_passes),
+            (1, 2_820 * s),
+            "a scrape between passes reads the age advanced by the clock"
+        );
+        let body = rendered_metrics_at(&safety, between_passes);
+        for sample in [
+            "ravel_maintain_compaction_backlog_buckets{mode=\"maintain\",signal=\"metrics\"} 1\n",
+            "ravel_maintain_compaction_backlog_oldest_age_seconds{mode=\"maintain\",signal=\"metrics\"} 2820\n",
+        ] {
+            assert!(body.contains(sample), "missing {sample:?}:\n{body}");
+        }
+
+        safety.record_unit_backlog(
+            tenant,
+            Signal::Metrics,
+            1,
+            &backlog_report(2, Some(between_passes - 4_000 * s)),
+        );
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, between_passes),
+            (3, 4_000 * s),
+            "the second unit's pass adds its buckets and its older bucket"
+        );
+        safety.publish_scan_cycle();
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, between_passes),
+            (3, 4_000 * s),
+            "ending the cycle drops nothing a pass of it reported"
+        );
+    }
+
+    /// A unit whose pass compacted everything it had waiting leaves the
+    /// backlog when that pass returns, before the cycle ends. A unit no pass
+    /// of the cycle reported (its scan failed) keeps its figures until the
+    /// cycle ends and is dropped then.
+    #[test]
+    fn a_drained_unit_leaves_at_its_pass_and_an_unreported_one_at_cycle_end() {
+        let s = BACKLOG_SECOND_NS;
+        let now = BACKLOG_NOW_NS;
+        let tenant = TenantId::new("acme").hash();
+        let safety = MaintenanceSafetyMetrics::default();
+
+        safety.begin_scan_cycle();
+        safety.record_unit_backlog(
+            tenant,
+            Signal::Logs,
+            0,
+            &backlog_report(2, Some(now - 7_000 * s)),
+        );
+        safety.record_unit_backlog(
+            tenant,
+            Signal::Logs,
+            1,
+            &backlog_report(1, Some(now - 5_000 * s)),
+        );
+        safety.publish_scan_cycle();
+        assert_eq!(backlog_at(&safety, Signal::Logs, now), (3, 7_000 * s));
+
+        safety.begin_scan_cycle();
+        safety.record_unit_backlog(tenant, Signal::Logs, 0, &backlog_report(0, None));
+        assert_eq!(
+            backlog_at(&safety, Signal::Logs, now),
+            (1, 5_000 * s),
+            "the drained unit's buckets leave mid-cycle, when its pass returns"
+        );
+        safety.record_scan_failed(Signal::Logs);
+        assert_eq!(
+            backlog_at(&safety, Signal::Logs, now),
+            (1, 5_000 * s),
+            "a unit whose scan failed keeps its last figures while the cycle runs"
+        );
+        safety.publish_scan_cycle();
+        assert_eq!(
+            backlog_at(&safety, Signal::Logs, now),
+            (0, 0),
+            "and is dropped when the cycle ends without a report for it"
+        );
+    }
+
+    /// Passes every request through to `inner`, and while armed reads the
+    /// metrics compaction backlog the first time a request lists under
+    /// `trigger_prefix`: once on the clock as that request found it, then
+    /// again after moving the clock forward by `elapsed_ns`. With one unit
+    /// at a time and `trigger_prefix` the second shard's commit prefix, that
+    /// request is the second shard's pass starting, so both readings are
+    /// taken between the two passes of one cycle.
+    struct BetweenPassesProbe<S> {
+        inner: S,
+        trigger_prefix: String,
+        safety: Arc<MaintenanceSafetyMetrics>,
+        clock: FixedClock,
+        elapsed_ns: i64,
+        armed: std::sync::atomic::AtomicBool,
+        readings: parking_lot::Mutex<Vec<BetweenPassesReading>>,
+    }
+
+    /// What [`BetweenPassesProbe`] read: `(buckets, oldest age in ns)` when
+    /// the second pass started and after the clock moved, and the scrape
+    /// body at that later instant.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct BetweenPassesReading {
+        at_pass_end: (u64, i64),
+        after_elapsed: (u64, i64),
+        body_after_elapsed: String,
+    }
+
+    impl<S> BetweenPassesProbe<S> {
+        fn observe(&self, prefix: &str) {
+            if !prefix.starts_with(&self.trigger_prefix)
+                || !self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return;
+            }
+            let at_pass_end = backlog_at(&self.safety, Signal::Metrics, self.clock.now_ns());
+            self.clock.set(self.clock.now_ns() + self.elapsed_ns);
+            let now_ns = self.clock.now_ns();
+            self.readings.lock().push(BetweenPassesReading {
+                at_pass_end,
+                after_elapsed: backlog_at(&self.safety, Signal::Metrics, now_ns),
+                body_after_elapsed: rendered_metrics_at(&self.safety, now_ns),
+            });
+        }
+
+        /// Arm the probe for one cycle and return what it read last time.
+        fn rearm(&self) -> Option<BetweenPassesReading> {
+            self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.readings.lock().pop()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<S: ObjectStoreBackend> ObjectStoreBackend for BetweenPassesProbe<S> {
+        async fn put(
+            &self,
+            key: &str,
+            data: bytes::Bytes,
+            opts: PutOptions,
+        ) -> Result<ravel_object_store::PutOutcome, ravel_object_store::StoreError> {
+            self.inner.put(key, data, opts).await
+        }
+
+        async fn get(
+            &self,
+            key: &str,
+            range: GetRange,
+        ) -> Result<ravel_object_store::GetOutcome, ravel_object_store::StoreError> {
+            self.inner.get(key, range).await
+        }
+
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<ravel_object_store::ObjectMeta, ravel_object_store::StoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+            page: Option<ravel_object_store::PageToken>,
+        ) -> Result<ravel_object_store::ListPage, ravel_object_store::StoreError> {
+            self.observe(prefix);
+            self.inner.list(prefix, page).await
+        }
+
+        async fn list_delimited(
+            &self,
+            prefix: &str,
+        ) -> Result<ravel_object_store::DelimitedList, ravel_object_store::StoreError> {
+            self.observe(prefix);
+            self.inner.list_delimited(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), ravel_object_store::StoreError> {
+            self.inner.delete(key).await
+        }
+
+        fn capabilities(&self) -> ravel_object_store::Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    /// When [`held_bucket_fixture`]'s clock stands, which is when the first
+    /// pass over its bucket runs: 1,700,000,001 s.
+    const HELD_PASS_NS: i64 = 1_700_000_001 * BACKLOG_SECOND_NS;
+    /// The fixture's bucket became plannable 7,500 s after the epoch, so at
+    /// [`HELD_PASS_NS`] it has been plannable for A = 1,699,992,501 s.
+    const HELD_AGE_NS: i64 = 1_699_992_501 * BACKLOG_SECOND_NS;
+    /// How far the fixture's probe moves the clock between its two readings.
+    const HELD_ELAPSED_NS: i64 = 1_020 * BACKLOG_SECOND_NS;
+
+    /// Tenant `acme` with one compactable hour-0 metrics bucket on shard 0
+    /// whose claim another attempt holds on a 3 s lease, so a pass at
+    /// [`HELD_PASS_NS`] leaves the bucket waiting; shard 1 holds nothing. The
+    /// store is a [`BetweenPassesProbe`], not yet armed, that reads the
+    /// gauges when shard 1's pass starts.
+    struct HeldBucketFixture {
+        store: BetweenPassesProbe<MemoryStore>,
+        clock: FixedClock,
+        tenant: TenantHash,
+        config: CompactorConfig,
+        safety: Arc<MaintenanceSafetyMetrics>,
+    }
+
+    async fn held_bucket_fixture() -> HeldBucketFixture {
+        const S: i64 = BACKLOG_SECOND_NS;
+        const LEASE: std::time::Duration = std::time::Duration::from_secs(3);
+        const PLANNABLE_FROM_NS: i64 = 7_500 * S;
+        let written_ns = HELD_PASS_NS - S;
+
+        let inner = MemoryStore::new();
+        inner.set_clock_ms((written_ns / 1_000_000) as u64);
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        for seq in 1..=2 {
+            publish_compactable_input(&inner, &tenant_id, 0, seq).await;
+        }
+        let clock = FixedClock::new(written_ns);
+        let waiting = Bucket::new(tenant, Signal::Metrics, 0, 0);
+        let holder = ravel_maintain::claim_guard::ClaimGuard::new(
+            &waiting,
+            &ClaimParticipant::new(
+                Uuid::from_u128(0xC1A1),
+                Arc::new(clock.clone()) as Arc<dyn Clock>,
+            ),
+            ravel_fleet::claim::ClaimConfig {
+                lease_duration: LEASE,
+                ..ravel_fleet::claim::ClaimConfig::default()
+            },
+            None,
+        );
+        assert!(matches!(
+            holder.acquire(&inner).await.expect("holder acquires"),
+            ravel_maintain::claim_guard::Acquire::Acquired
+        ));
+
+        let config = CompactorConfig {
+            coordination: Coordination::On,
+            claim_min_input_bytes: 1,
+            claim_lease_duration: LEASE,
+            ..CompactorConfig::default()
+        };
+        assert_eq!(
+            ravel_maintain::late_commit::plannable_from_ns(&waiting, &config),
+            PLANNABLE_FROM_NS,
+            "hour 0 ends at 3,600 s and the default seal margin is 3,900 s"
+        );
+        assert_eq!(HELD_PASS_NS - PLANNABLE_FROM_NS, HELD_AGE_NS);
+        clock.set(HELD_PASS_NS);
+        let safety = Arc::new(MaintenanceSafetyMetrics::default());
+        let store = BetweenPassesProbe {
+            inner,
+            trigger_prefix: keys::commit_shard_prefix(&tenant, Signal::Metrics, 1).expect("prefix"),
+            safety: Arc::clone(&safety),
+            clock: clock.clone(),
+            elapsed_ns: HELD_ELAPSED_NS,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            readings: parking_lot::Mutex::new(Vec::new()),
+        };
+        HeldBucketFixture {
+            store,
+            clock,
+            tenant,
+            config,
+            safety,
+        }
+    }
+
+    /// Issue #3853, through the real tick: a cycle of two shard passes, one
+    /// at a time, over [`held_bucket_fixture`]. Shard 0's pass leaves its
+    /// bucket waiting at age A = 1,699,992,501 s.
+    ///
+    /// Between the two passes, before the cycle ends, a scrape reads 1
+    /// bucket at A, and one 1,020 s later reads A + 1,020 s. Ending the
+    /// cycle changes neither figure. In the next cycle the lease has run out,
+    /// shard 0's pass steals the claim and compacts, and the scrape between
+    /// its passes already reads 0 and 0.
+    #[tokio::test]
+    async fn the_backlog_gauges_are_current_between_the_shard_passes_of_one_cycle() {
+        const S: i64 = BACKLOG_SECOND_NS;
+        const ELAPSED_NS: i64 = HELD_ELAPSED_NS;
+        const AGE_NS: i64 = HELD_AGE_NS;
+        let HeldBucketFixture {
+            store,
+            clock,
+            tenant,
+            config,
+            safety,
+        } = held_bucket_fixture().await;
+        let retention = RetentionConfig::default();
+        let ownership = MaintenanceOwnershipMetrics::new(DEFAULT_STALLED_AFTER_INTERVALS);
+        let mut memo = MaintainMemo::with_default_interval();
+        // One unit at a time, so shard 1's pass starts after shard 0's ended.
+        let worker = WorkerSet::new(0, Duration::from_secs(60), 3, 1);
+        let live = worker.solo_live_set();
+
+        // Cycle 1: the claim is held, so shard 0's pass leaves its bucket.
+        let pass_0_ns = HELD_PASS_NS;
+        assert_eq!(clock.now_ns(), pass_0_ns);
+        assert_eq!(store.rearm(), None);
+        safety.begin_scan_cycle();
+        let first = run_tick_with_clock(
+            &clock, &store, &tenant, &config, &retention, 2, &mut memo, &safety, &ownership,
+            &worker, &live,
+        )
+        .await;
+        assert_eq!(
+            (first.claim_skipped, first.compacted),
+            (1, 0),
+            "the held claim leaves the bucket waiting"
+        );
+        let between = store.rearm().expect("shard 1's pass listed its prefix");
+        assert_eq!(
+            between.at_pass_end,
+            (1, AGE_NS),
+            "between the cycle's two passes the gauges read the pass that just returned"
+        );
+        assert_eq!(
+            between.after_elapsed,
+            (1, AGE_NS + ELAPSED_NS),
+            "a scrape between passes reads the age advanced by the clock"
+        );
+        for sample in [
+            "ravel_maintain_compaction_backlog_buckets{mode=\"maintain\",signal=\"metrics\"} 1\n",
+            "ravel_maintain_compaction_backlog_oldest_age_seconds{mode=\"maintain\",signal=\"metrics\"} 1699993521\n",
+        ] {
+            assert!(
+                between.body_after_elapsed.contains(sample),
+                "missing {sample:?}:\n{}",
+                between.body_after_elapsed
+            );
+        }
+        safety.publish_scan_cycle();
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, clock.now_ns()),
+            (1, AGE_NS + ELAPSED_NS),
+            "ending the cycle changes neither figure"
+        );
+
+        // Cycle 2, 600 s on and long past the 3 s lease: shard 0's pass steals
+        // the claim and compacts, and the bucket leaves the gauges when that
+        // pass returns.
+        clock.set(pass_0_ns + ELAPSED_NS + 600 * S);
+        safety.begin_scan_cycle();
+        let second = run_tick_with_clock(
+            &clock, &store, &tenant, &config, &retention, 2, &mut memo, &safety, &ownership,
+            &worker, &live,
+        )
+        .await;
+        assert_eq!((second.compacted, second.claim_skipped), (1, 0));
+        let between = store.rearm().expect("shard 1's pass listed its prefix");
+        assert_eq!(
+            (between.at_pass_end, between.after_elapsed),
+            ((0, 0), (0, 0)),
+            "a bucket compacted mid-cycle is gone before the cycle ends"
+        );
+        safety.publish_scan_cycle();
+        assert_eq!(backlog_at(&safety, Signal::Metrics, clock.now_ns()), (0, 0));
+    }
+
+    /// A unit this process stopped owning keeps its backlog while the cycle
+    /// that no longer scans it runs, and leaves when that cycle ends. Alone,
+    /// the worker leaves [`held_bucket_fixture`]'s shard 0 bucket waiting in
+    /// cycle 1. Before cycle 2 a peer joins that outweighs it for shard 0,
+    /// so cycle 2 scans shard 1 only: the scrape taken as that pass starts
+    /// still reads 1 bucket, aged to the scrape, and the end of the cycle
+    /// drops it to 0 and 0.
+    #[tokio::test]
+    async fn a_unit_this_process_stopped_owning_leaves_the_backlog_when_the_cycle_ends() {
+        const S: i64 = BACKLOG_SECOND_NS;
+        let HeldBucketFixture {
+            store,
+            clock,
+            tenant,
+            config,
+            safety,
+        } = held_bucket_fixture().await;
+        let retention = RetentionConfig::default();
+        let ownership = MaintenanceOwnershipMetrics::new(DEFAULT_STALLED_AFTER_INTERVALS);
+        let mut memo = MaintainMemo::with_default_interval();
+        let worker = pinned_worker();
+        let alone = worker.solo_live_set();
+        let with_peer = vec![PINNED_WORKER_ID, PINNED_PEER_ID];
+        assert_eq!(
+            [0, 1].map(|shard| worker.owns_unit(&with_peer, &tenant, Signal::Metrics, shard)),
+            [false, true],
+            "the peer takes shard 0 and leaves shard 1"
+        );
+
+        safety.begin_scan_cycle();
+        let first = run_tick_with_clock(
+            &clock, &store, &tenant, &config, &retention, 2, &mut memo, &safety, &ownership,
+            &worker, &alone,
+        )
+        .await;
+        safety.publish_scan_cycle();
+        assert_eq!(first.claim_skipped, 1);
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, clock.now_ns()),
+            (1, HELD_AGE_NS)
+        );
+
+        clock.set(HELD_PASS_NS + 600 * S);
+        assert_eq!(store.rearm(), None, "the probe was not armed in cycle 1");
+        safety.begin_scan_cycle();
+        let second = run_tick_with_clock(
+            &clock, &store, &tenant, &config, &retention, 2, &mut memo, &safety, &ownership,
+            &worker, &with_peer,
+        )
+        .await;
+        assert_eq!(
+            (second.claim_skipped, second.compacted),
+            (0, 0),
+            "shard 0 is the peer's now, so no pass of this process read its bucket"
+        );
+        let during = store.rearm().expect("shard 1's pass listed its prefix");
+        assert_eq!(
+            (during.at_pass_end, during.after_elapsed),
+            (
+                (1, HELD_AGE_NS + 600 * S),
+                (1, HELD_AGE_NS + 600 * S + HELD_ELAPSED_NS)
+            ),
+            "while the cycle runs the unit keeps its last pass's bucket, aged to the scrape"
+        );
+        safety.publish_scan_cycle();
+        assert_eq!(
+            backlog_at(&safety, Signal::Metrics, clock.now_ns()),
+            (0, 0),
+            "the cycle ended without a pass over the unit"
         );
     }
 
@@ -13798,44 +15639,6 @@ mod tests {
 
     const REFRESH_FAILURE_SWEEPS_NOTHING: &str = "gc: a failed hold refresh sweeps nothing";
 
-    /// Selects mutant `name` on this thread until the returned guard drops;
-    /// `None` outside the invariants build, where no mutant is compiled in.
-    fn scoped_lifecycle_mutant(name: &'static str) -> Option<Box<dyn std::any::Any>> {
-        let guard: std::cell::RefCell<Option<Box<dyn std::any::Any>>> = Default::default();
-        let _ = name;
-        ravel_invariant::inv_sometimes!(
-            {
-                let scoped = ravel_invariant::mutant::scoped(name).expect("a registered mutant");
-                *guard.borrow_mut() = Some(Box::new(scoped) as Box<dyn std::any::Any>);
-                true
-            },
-            "ravel-server maintain test: a mutant is scoped",
-            ""
-        );
-        guard.into_inner()
-    }
-
-    /// `(condition, details)` of every captured evaluation of `message` whose
-    /// details mention `needle`; empty outside the invariants build.
-    fn captured(message: &'static str, needle: &str) -> Vec<(bool, String)> {
-        let found = std::cell::RefCell::new(Vec::new());
-        let _ = (message, needle);
-        ravel_invariant::inv_sometimes!(
-            {
-                found.borrow_mut().extend(
-                    ravel_invariant::capture::evaluations_of(message)
-                        .into_iter()
-                        .filter(|e| e.details.contains(needle))
-                        .map(|e| (e.condition, e.details)),
-                );
-                true
-            },
-            "ravel-server maintain test: evaluations are read",
-            ""
-        );
-        found.into_inner()
-    }
-
     /// What [`tick_with_deletable_work_under_a_failed_refresh`] observed.
     struct FailedRefreshTick {
         /// Superseded data objects deleted, summed over the three ticks.
@@ -13957,7 +15760,7 @@ mod tests {
             refresh_faults: store
                 .fault_count(Op::List, ravel_object_store::fault::FaultKind::Transient),
             refresh_failures: safety.legal_hold_refresh_failures(),
-            evaluations: captured(REFRESH_FAILURE_SWEEPS_NOTHING, &tenant.to_hex()),
+            evaluations: evaluations(REFRESH_FAILURE_SWEEPS_NOTHING, &tenant.to_hex()),
         }
     }
 
@@ -13980,7 +15783,7 @@ mod tests {
             observed.superseded_data_deleted, 0,
             "a failed hold refresh deletes nothing, though both inputs are deletable"
         );
-        if ravel_invariant::EVALUATES {
+        if capturing() {
             let on_failed_refresh = observed
                 .evaluations
                 .iter()
@@ -14023,7 +15826,7 @@ mod tests {
             observed.superseded_data_deleted, 1,
             "the failed batch keeps its input, the healthy one deletes its own"
         );
-        if ravel_invariant::EVALUATES {
+        if capturing() {
             assert!(
                 observed.evaluations.iter().all(|(held, _)| *held),
                 "RefreshFailureNeverSweeps holds per batch: {:?}",
@@ -14038,7 +15841,7 @@ mod tests {
     /// deletes the two inputs, and the property evaluates false.
     #[tokio::test]
     async fn refresh_failure_is_no_hold_mutant_makes_refresh_failure_never_sweeps_false() {
-        let Some(_mutant) = scoped_lifecycle_mutant("lifecycle/refresh-failure-is-no-hold") else {
+        let Some(_mutant) = scoped_mutant("lifecycle/refresh-failure-is-no-hold") else {
             return;
         };
         let observed = tick_with_deletable_work_under_a_failed_refresh("refresh-mutant").await;
@@ -14050,6 +15853,9 @@ mod tests {
             observed.superseded_data_deleted, 2,
             "the mutant sweeps both inputs under the failed refresh"
         );
+        if !capturing() {
+            return;
+        }
         assert!(
             observed.evaluations.iter().any(|(held, _)| !held),
             "RefreshFailureNeverSweeps must evaluate false under the mutant: {:?}",
@@ -14156,7 +15962,7 @@ mod tests {
             surviving,
             refresh_faults: store
                 .fault_count(Op::List, ravel_object_store::fault::FaultKind::Transient),
-            evaluations: captured(REFRESH_FAILURE_SWEEPS_NOTHING, &tenant.to_hex()),
+            evaluations: evaluations(REFRESH_FAILURE_SWEEPS_NOTHING, &tenant.to_hex()),
         }
     }
 
@@ -14175,7 +15981,7 @@ mod tests {
             observed.surviving, 3,
             "the commit record, data object and tombstone survive"
         );
-        if ravel_invariant::EVALUATES {
+        if capturing() {
             let on_failed_refresh = observed
                 .evaluations
                 .iter()
@@ -14200,7 +16006,7 @@ mod tests {
     /// the sweep's deletes, and the property evaluates false.
     #[tokio::test]
     async fn refresh_failure_is_no_hold_mutant_trips_on_a_retention_sweep() {
-        let Some(_mutant) = scoped_lifecycle_mutant("lifecycle/refresh-failure-is-no-hold") else {
+        let Some(_mutant) = scoped_mutant("lifecycle/refresh-failure-is-no-hold") else {
             return;
         };
         let observed = retention_tick_under_a_failed_refresh("retention-refresh-mutant").await;
@@ -14213,6 +16019,9 @@ mod tests {
             "the sweep deletes the commit record, the data object and the tombstone"
         );
         assert_eq!(observed.surviving, 0, "the bucket is gone");
+        if !capturing() {
+            return;
+        }
         assert!(
             observed.evaluations.iter().any(|(held, _)| !held),
             "RefreshFailureNeverSweeps must evaluate false under the mutant: {:?}",
@@ -18165,7 +19974,7 @@ mod alert_retention_tests {
                 meta.key
             );
         }
-        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(&safety);
+        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(&safety, 0);
         assert_eq!(
             snapshot.unmaintained_superseded,
             vec![

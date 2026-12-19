@@ -375,6 +375,12 @@ pub fn derive_record_cache_process_max_bytes(memory_budget_bytes: u64) -> u64 {
 /// caches, from a cache that keeps at least [`Self::floor_bytes_per_cache`]
 /// after giving it up. When no cache can give one up, the floors win and the
 /// total stays above the budget.
+///
+/// This budget is not a reservation. Each entry, with or without it, reserves
+/// its charge on the catalog's memory budget
+/// ([`Catalog::with_memory_budget`](crate::Catalog::with_memory_budget)) while
+/// it is held, and is declined when that budget refuses (ADR-3513,
+/// record-cache charge amendment).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordCacheBudget {
     /// The process-wide charge the eviction holds both caches of every
@@ -485,7 +491,8 @@ pub const DEFAULT_MAX_CATALOG_LIST_REQUESTS: u64 = 100_000;
 /// still produces one oversized (but decode-cap-bounded) part.
 pub const DEFAULT_SNAPSHOT_PART_MAX_ENTRIES: usize = 250_000;
 /// Default `fold_bucket_concurrency`: the number of per-(shard, hour) bucket
-/// discovery LISTs a single fold keeps in flight at once (ADR-0063 section 3,
+/// discovery LISTs a single fold keeps in flight at once, and the number of
+/// one bucket's L0 commit-record GETs it keeps in flight (ADR-0063 section 3,
 /// mirroring the resolve path's in-flight bound). 8 matches the resolve
 /// path's fan-out order without saturating a small backend.
 pub const DEFAULT_FOLD_BUCKET_CONCURRENCY: usize = 8;
@@ -785,8 +792,10 @@ pub struct CatalogConfig {
     /// accumulates past it. Default [`DEFAULT_SNAPSHOT_PART_MAX_ENTRIES`].
     pub snapshot_part_max_entries: usize,
     /// Number of per-(shard, hour) bucket discovery LISTs the fold keeps in
-    /// flight at once (ADR-0063 section 3). Bounds the fold's concurrent
-    /// discovery I/O, mirroring the resolve path's in-flight semaphore.
+    /// flight at once, and of one bucket's L0 commit-record GETs (ADR-0063
+    /// section 3); the records merge in listing order. Bounds the fold's
+    /// concurrent discovery and record I/O, mirroring the resolve path's
+    /// in-flight semaphore.
     /// Default [`DEFAULT_FOLD_BUCKET_CONCURRENCY`].
     pub fold_bucket_concurrency: usize,
     /// Whether the fold builds per-part key-index leaves (`.kidx`, ADR-2707

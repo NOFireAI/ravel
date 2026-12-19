@@ -851,6 +851,52 @@ async fn f1_scatter_reads_a_whole_group_ahead_and_publishes_the_two_level_bytes(
         pair.candidate.run.report.block_read.requests, inputs,
         "one block read per input"
     );
+    // The encode's sections and its bloom staging counts, each on the line
+    // exactly once. The sections lie inside the encode tasks' time.
+    let sections = ENCODE_SECTION_FIELDS.map(|field| log_field_once(&built, field));
+    let section_sum: u64 = sections.iter().sum();
+    let encode_ns = log_field_once(&built, "encode_ns");
+    assert!(
+        section_sum > 0 && section_sum <= encode_ns,
+        "{section_sum} ns of sections in {encode_ns} ns: {built}"
+    );
+    let [keys, cached, probes, staged, hashed] =
+        BLOOM_STAGING_FIELDS.map(|field| log_field_once(&built, field));
+    assert_eq!(keys, cached + probes, "a key is cached or probed: {built}");
+    assert!(staged > 0 && staged <= probes, "{built}");
+    assert_eq!(hashed, staged, "every staged key is hashed once: {built}");
+    // The unit CPU budget's fields beside them, each once and 0 with the
+    // budget off.
+    assert_eq!(cpu_fields(&built), [0, 0, 0, 0], "{built}");
+}
+
+/// The route line's encode section fields, one per `EncodeSections` field.
+const ENCODE_SECTION_FIELDS: [&str; 9] = [
+    "encode_sections_sort_group_ns",
+    "encode_sections_column_build_ns",
+    "encode_sections_page_encode_ns",
+    "encode_sections_group_layout_ns",
+    "encode_sections_section_zstd_ns",
+    "encode_sections_bloom_ns",
+    "encode_sections_postings_ns",
+    "encode_sections_skip_key_idx_ns",
+    "encode_sections_framing_ns",
+];
+
+/// The route line's bloom staging fields, in `BloomStaging` field order.
+const BLOOM_STAGING_FIELDS: [&str; 5] = [
+    "bloom_keys",
+    "bloom_keys_cached",
+    "bloom_probes",
+    "bloom_staged",
+    "bloom_hashed",
+];
+
+/// [`log_field`], for a field the line must carry exactly once.
+fn log_field_once(line: &str, name: &str) -> u64 {
+    let times = line.matches(&format!(" {name}=")).count();
+    assert_eq!(times, 1, "{name} appears {times} times in {line}");
+    log_field(line, name)
 }
 
 /// F2 through the L8 cross. Under one-byte group memory the low window
@@ -1574,7 +1620,8 @@ async fn f1_share_route_abandoned_after_the_spill_is_widened_next() {
         crate::compact::UnitPacing::new(clock.clone())
             .with_admission(0.001 / 3_600.0, Some(8))
             .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
-                crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+                // A quarter: 2 of 8 cores.
+                0.25,
                 crate::cpu_share::DEFAULT_INGEST_IDLE,
                 activity,
             )),
@@ -2024,4 +2071,353 @@ async fn scatter_windows_charge_at_most_the_budget_and_one_fragment() {
         assert!(tracked <= budget + largest, "{name}: {built}");
         assert_eq!(tracked, case.peak_window_tracked_bytes, "{name}: {built}");
     }
+}
+
+/// The four unit CPU budget fields of a route line, each of which the line
+/// carries exactly once: `cpu_budget_cores`, `cpu_peak_running`,
+/// `cpu_wait_ns` and `cpu_busy_ns`.
+fn cpu_fields(line: &str) -> [u64; 4] {
+    [
+        "cpu_budget_cores",
+        "cpu_peak_running",
+        "cpu_wait_ns",
+        "cpu_busy_ns",
+    ]
+    .map(|name| log_field_once(line, name))
+}
+
+/// The encode's bloom staging counts of a route line, after checking that
+/// the line carries each of them, each encode section field and
+/// `spill_carry_inputs` exactly once, and that the sections ran and lie
+/// inside the encode tasks' time.
+fn encode_fields(line: &str) -> [u64; 5] {
+    let section_sum: u64 = ENCODE_SECTION_FIELDS
+        .map(|field| log_field_once(line, field))
+        .iter()
+        .sum();
+    let encode_ns = log_field_once(line, "encode_ns");
+    assert!(
+        section_sum > 0 && section_sum <= encode_ns,
+        "{section_sum} ns of sections in {encode_ns} ns: {line}"
+    );
+    log_field_once(line, "spill_carry_inputs");
+    BLOOM_STAGING_FIELDS.map(|field| log_field_once(line, field))
+}
+
+/// F2 built by the route on a unit share of 3 cores with no CPU budget,
+/// then under [`CompactorConfig::rlog_unit_cpu_budget`] on shares of 3 cores
+/// and of 1: the three legs leave the same objects, byte for byte. The
+/// route's line carries the four budget fields once each, all 0 with no
+/// budget, and with one the share as `cpu_budget_cores`, a peak at or under
+/// it (exactly 1 on a share of 1) and the time its steps ran. Each leg's
+/// line also carries the encode section and bloom staging fields once each,
+/// and the staging counts are the same in the three legs.
+#[tokio::test]
+async fn f2_scatter_under_a_unit_cpu_budget_publishes_the_same_bytes_and_logs_its_figures() {
+    let fixture = f2();
+    let route = CompactorConfig {
+        rlog_scatter_route: true,
+        ..f2_config(&fixture).await
+    };
+    assert!(!route.rlog_unit_cpu_budget, "the budget is off by default");
+    let budgeted = CompactorConfig {
+        rlog_unit_cpu_budget: true,
+        ..route.clone()
+    };
+    let on = |cores: usize| Knobs {
+        cores: Some(cores),
+        ..Knobs::default()
+    };
+    let built = |leg: &Leg| {
+        assert_eq!(leg.run.report.scatter_rows, unit_rows(&fixture));
+        leg.run.line("scatter route built the unit")
+    };
+
+    let off = leg(&fixture, &route, fresh_scratch("scatter-cpu-off"), on(3)).await;
+    let line = built(&off);
+    assert_eq!(cpu_fields(&line), [0, 0, 0, 0], "{line}");
+    let staging = encode_fields(&line);
+    assert!(staging[0] > 0, "the encodes staged bloom keys: {line}");
+    let reference = snapshot(&off.store).await;
+    assert!(reference.len() > fixture.len(), "the unit was published");
+
+    for cores in [3usize, 1] {
+        let name = format!("scatter-cpu-on-{cores}");
+        let leg = leg(&fixture, &budgeted, fresh_scratch(&name), on(cores)).await;
+        let line = built(&leg);
+        let [budget, peak, _wait_ns, busy_ns] = cpu_fields(&line);
+        assert_eq!(budget, cores as u64, "{name}: {line}");
+        assert!((1..=budget).contains(&peak), "{name}: {line}");
+        if cores == 1 {
+            assert_eq!(peak, 1, "{name}: {line}");
+        }
+        assert!(busy_ns > 0, "{name}: {line}");
+        assert_eq!(encode_fields(&line), staging, "{name}: {line}");
+        println!(
+            "{name}: budget {budget}, peak {peak}, {} objects",
+            reference.len()
+        );
+        let objects = snapshot(&leg.store).await;
+        assert_eq!(
+            objects.keys().collect::<Vec<_>>(),
+            reference.keys().collect::<Vec<_>>(),
+            "{name}: the same keys"
+        );
+        for (key, bytes) in &reference {
+            assert!(objects.get(key) == Some(bytes), "{name}: {key} differs");
+        }
+    }
+}
+
+/// The two on-CPU fields of a route line, each of which the line carries
+/// exactly once: `cpu_busy_oncpu_ns` and `cpu_idle_busy_oncpu_ns`.
+fn cpu_oncpu_fields(line: &str) -> [u64; 2] {
+    ["cpu_busy_oncpu_ns", "cpu_idle_busy_oncpu_ns"].map(|name| log_field_once(line, name))
+}
+
+/// Issue #5202: F2 built by the route on a unit share of 2 of 8 cores with
+/// 4 spill workers, under the budget and
+/// [`CompactorConfig::rlog_unit_cpu_idle_cores`], so through the route's own
+/// `UnitCpu::for_unit_with_idle`, on a process whose CPU source the test
+/// sets. With the source measuring the cores busy, the route asks it and no
+/// step runs on the idle tier: the line's idle peak, idle wall time and idle
+/// on-CPU time are 0, beside 6 idle cores. With it measuring 6 idle cores,
+/// steps run there. With no budget the two on-CPU fields are 0. The line
+/// carries `cpu_busy_oncpu_ns` and `cpu_idle_busy_oncpu_ns` once each; on
+/// Linux each tier that ran steps reports on-CPU time above 0 and no more
+/// than its wall time plus 1 ms of skew between the thread CPU clock and
+/// the monotonic clock. The three legs leave the same objects.
+#[tokio::test]
+async fn f2_scatter_idle_tier_follows_the_measured_cpu_and_logs_on_cpu_time() {
+    let source = crate::unit_cpu::FakeCpuSource::reporting(0);
+    let (process, _own_process) = crate::unit_cpu::ProcessCpu::scoped_with_source(Arc::clone(
+        &source,
+    )
+        as Arc<dyn crate::unit_cpu::CpuSource>);
+    let fixture = f2();
+    let route = CompactorConfig {
+        rlog_scatter_route: true,
+        unit_concurrency: 4,
+        ..f2_config(&fixture).await
+    };
+    let knobs = || Knobs {
+        cores: Some(8),
+        tuning: scatter::RouteTuning {
+            spill_workers: Some(4),
+            ..scatter::RouteTuning::default()
+        },
+        ..Knobs::default()
+    };
+    let built = |leg: &Leg| {
+        assert_eq!(leg.run.report.scatter_rows, unit_rows(&fixture));
+        leg.run.line("scatter route built the unit")
+    };
+
+    let off = leg(
+        &fixture,
+        &route,
+        fresh_scratch("scatter-oncpu-off"),
+        knobs(),
+    )
+    .await;
+    let line = built(&off);
+    assert_eq!(cpu_oncpu_fields(&line), [0, 0], "{line}");
+    let reference = snapshot(&off.store).await;
+    assert!(reference.len() > fixture.len(), "the unit was published");
+    let same_objects = |name: &str, objects: &BTreeMap<String, Bytes>| {
+        assert_eq!(
+            objects.keys().collect::<Vec<_>>(),
+            reference.keys().collect::<Vec<_>>(),
+            "{name}: the same keys"
+        );
+        for (key, bytes) in &reference {
+            assert!(objects.get(key) == Some(bytes), "{name}: {key} differs");
+        }
+    };
+    // Each tier that ran steps spent some of its wall time on a CPU, up to
+    // the skew between the two clocks.
+    let on_cpu_within_wall = |name: &str, line: &str, oncpu: u64, wall: u64| {
+        assert!(oncpu <= wall + 1_000_000, "{name}: {line}");
+        if cfg!(target_os = "linux") {
+            assert!(oncpu > 0, "{name}: {line}");
+        }
+    };
+
+    let on_idle = CompactorConfig {
+        rlog_unit_cpu_budget: true,
+        rlog_unit_cpu_idle_cores: true,
+        ..route.clone()
+    };
+    let name = "scatter-oncpu-measured-busy";
+    let busy = leg(&fixture, &on_idle, fresh_scratch(name), knobs()).await;
+    let line = built(&busy);
+    let [budget, peak, _wait_ns, busy_ns] = cpu_fields(&line);
+    assert_eq!((budget, peak), (2, 2), "{name}: {line}");
+    assert_eq!(cpu_idle_fields(&line), [6, 0, 0], "{name}: {line}");
+    let [oncpu_ns, idle_oncpu_ns] = cpu_oncpu_fields(&line);
+    on_cpu_within_wall(name, &line, oncpu_ns, busy_ns);
+    assert_eq!(idle_oncpu_ns, 0, "{name}: {line}");
+    assert!(
+        source.asked() > 0,
+        "{name}: the route never asked the source"
+    );
+    assert_eq!(process.snapshot().idle_peak_running, 0, "{name}");
+    same_objects(name, &snapshot(&busy.store).await);
+
+    source.set(6000);
+    let name = "scatter-oncpu-measured-idle";
+    let idle = leg(&fixture, &on_idle, fresh_scratch(name), knobs()).await;
+    let line = built(&idle);
+    let [budget, peak, _wait_ns, busy_ns] = cpu_fields(&line);
+    assert_eq!((budget, peak), (2, 2), "{name}: {line}");
+    let [idle_cores, idle_peak, idle_busy_ns] = cpu_idle_fields(&line);
+    assert_eq!(idle_cores, 6, "{name}: {line}");
+    assert!((1..=6).contains(&idle_peak), "{name}: {line}");
+    let [oncpu_ns, idle_oncpu_ns] = cpu_oncpu_fields(&line);
+    on_cpu_within_wall(name, &line, oncpu_ns, busy_ns);
+    on_cpu_within_wall(name, &line, idle_oncpu_ns, idle_busy_ns);
+    same_objects(name, &snapshot(&idle.store).await);
+    println!(
+        "{name}: share {busy_ns} ns wall, {oncpu_ns} ns on-CPU; idle {idle_busy_ns} ns wall, \
+         {idle_oncpu_ns} ns on-CPU"
+    );
+}
+
+/// The three idle tier fields of a route line, each of which the line
+/// carries exactly once: `cpu_idle_cores`, `cpu_idle_peak_running` and
+/// `cpu_idle_busy_ns`.
+fn cpu_idle_fields(line: &str) -> [u64; 3] {
+    [
+        "cpu_idle_cores",
+        "cpu_idle_peak_running",
+        "cpu_idle_busy_ns",
+    ]
+    .map(|name| log_field_once(line, name))
+}
+
+/// F2 built by the route on a unit share of 2 of 8 cores (four units at
+/// once), with 4 spill workers: with no CPU budget, under the budget alone,
+/// and under the budget with
+/// [`CompactorConfig::rlog_unit_cpu_idle_cores`], and with that setting and
+/// no budget. The four legs leave the same objects, byte for byte. The
+/// route's line carries the three idle fields once each: all 0 in the legs
+/// with the setting or the budget off, and in the leg with both on 6 idle
+/// cores (the 8 usable less the share of 2, the most the unit could hold),
+/// a peak from 1 to 6 and the time steps ran under idle permits, beside a
+/// share of 2 whose peak is 2. The legs count on a process of their own,
+/// where the unit is alone: its permits of both tiers peak at 8 at most,
+/// and every idle step started with fewer than 8 held.
+#[tokio::test]
+async fn f2_scatter_on_idle_cores_publishes_the_same_bytes_and_logs_its_figures() {
+    let (process, _own_process) = crate::unit_cpu::ProcessCpu::scoped();
+    let fixture = f2();
+    let route = CompactorConfig {
+        rlog_scatter_route: true,
+        unit_concurrency: 4,
+        ..f2_config(&fixture).await
+    };
+    assert!(
+        !route.rlog_unit_cpu_idle_cores,
+        "idle cores are off by default"
+    );
+    let knobs = || Knobs {
+        cores: Some(8),
+        tuning: scatter::RouteTuning {
+            spill_workers: Some(4),
+            ..scatter::RouteTuning::default()
+        },
+        ..Knobs::default()
+    };
+    let built = |leg: &Leg| {
+        assert_eq!(leg.run.report.scatter_rows, unit_rows(&fixture));
+        leg.run.line("scatter route built the unit")
+    };
+
+    let off = leg(&fixture, &route, fresh_scratch("scatter-idle-off"), knobs()).await;
+    let line = built(&off);
+    assert_eq!(cpu_fields(&line), [0, 0, 0, 0], "{line}");
+    assert_eq!(cpu_idle_fields(&line), [0, 0, 0], "{line}");
+    let reference = snapshot(&off.store).await;
+    assert!(reference.len() > fixture.len(), "the unit was published");
+    let same_objects = |name: &str, objects: &BTreeMap<String, Bytes>| {
+        assert_eq!(
+            objects.keys().collect::<Vec<_>>(),
+            reference.keys().collect::<Vec<_>>(),
+            "{name}: the same keys"
+        );
+        for (key, bytes) in &reference {
+            assert!(objects.get(key) == Some(bytes), "{name}: {key} differs");
+        }
+    };
+
+    let idle_alone = CompactorConfig {
+        rlog_unit_cpu_idle_cores: true,
+        ..route.clone()
+    };
+    let name = "scatter-idle-without-budget";
+    let alone = leg(&fixture, &idle_alone, fresh_scratch(name), knobs()).await;
+    let line = built(&alone);
+    assert_eq!(cpu_fields(&line), [0, 0, 0, 0], "{name}: {line}");
+    assert_eq!(cpu_idle_fields(&line), [0, 0, 0], "{name}: {line}");
+    same_objects(name, &snapshot(&alone.store).await);
+
+    let budgeted = CompactorConfig {
+        rlog_unit_cpu_budget: true,
+        ..route.clone()
+    };
+    let name = "scatter-idle-budget-alone";
+    let share_only = leg(&fixture, &budgeted, fresh_scratch(name), knobs()).await;
+    let line = built(&share_only);
+    let [budget, peak, _wait_ns, busy_ns] = cpu_fields(&line);
+    assert_eq!((budget, peak), (2, 2), "{name}: {line}");
+    assert!(busy_ns > 0, "{name}: {line}");
+    assert_eq!(cpu_idle_fields(&line), [0, 0, 0], "{name}: {line}");
+    same_objects(name, &snapshot(&share_only.store).await);
+
+    let on_idle = CompactorConfig {
+        rlog_unit_cpu_idle_cores: true,
+        ..budgeted.clone()
+    };
+    let before = process.snapshot();
+    assert!(
+        (1..=2).contains(&before.peak_running),
+        "the budgeted leg ran on its share: {before:?}"
+    );
+    assert_eq!(
+        (before.idle_peak_running, before.idle_start_peak),
+        (0, 0),
+        "no leg so far has an idle tier: {before:?}"
+    );
+    let name = "scatter-idle-on";
+    let idle = leg(&fixture, &on_idle, fresh_scratch(name), knobs()).await;
+    let line = built(&idle);
+    let [budget, peak, _wait_ns, busy_ns] = cpu_fields(&line);
+    assert_eq!((budget, peak), (2, 2), "{name}: {line}");
+    assert!(busy_ns > 0, "{name}: {line}");
+    let [idle_cores, idle_peak, idle_busy_ns] = cpu_idle_fields(&line);
+    assert_eq!(idle_cores, 6, "{name}: {line}");
+    assert!((1..=6).contains(&idle_peak), "{name}: {line}");
+    assert!(idle_busy_ns > 0, "{name}: {line}");
+    same_objects(name, &snapshot(&idle.store).await);
+    let counted = process.snapshot();
+    // The unit is alone on its process. An idle step starts with both
+    // share permits held, so as the third at least, and below 8.
+    assert!(
+        (idle_peak..=6).contains(&(counted.idle_peak_running as u64)),
+        "{name}: {counted:?} beside {line}"
+    );
+    assert!(
+        (3..=8).contains(&counted.idle_start_peak),
+        "{name}: {counted:?}"
+    );
+    assert!(
+        (counted.idle_start_peak..=8).contains(&counted.peak_running),
+        "{name}: {counted:?}"
+    );
+    assert_eq!((counted.running, counted.idle_running), (0, 0), "{name}");
+    println!(
+        "{name}: share {budget} peak {peak}, idle {idle_cores} peak {idle_peak}, process \
+         {counted:?}, {} objects",
+        reference.len()
+    );
 }

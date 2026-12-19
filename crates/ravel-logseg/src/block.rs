@@ -95,8 +95,6 @@ pub type ColumnIdSet = std::collections::HashSet<u32, BuildHasherDefault<ColumnI
 /// Only for keys a tenant cannot choose (column ids, dictionary codes, stream
 /// refs, indices); tenant-keyed maps keep SipHash (#3228).
 pub(crate) type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
-/// Only for keys a tenant cannot choose; see [`FastMap`] and #3228.
-pub(crate) type FastSet<K> = std::collections::HashSet<K, foldhash::fast::RandomState>;
 
 /// The type of a dynamic attribute column, as resolved from FIELD_DIR. Fixed
 /// columns (ids 0..=9) carry no plan; their types are implicit.
@@ -168,14 +166,37 @@ pub struct BlockWriteOut {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BlockStrValues {
     pub column_id: u32,
-    /// The block's distinct values, strictly ascending.
-    pub sorted: Vec<Vec<u8>>,
-    /// Per present value in row order, its index into `sorted`.
+    /// The block's distinct values, strictly ascending, end to end in one
+    /// buffer.
+    pub sorted: Vec<u8>,
+    /// Per distinct value in that order, its end offset in `sorted`.
+    pub sorted_ends: Vec<usize>,
+    /// Per present value in row order, its index among the distinct values.
     pub ids: Vec<u32>,
-    /// The block chose a plain page under [`PageChoice::Estimated`]: `sorted`
-    /// and `ids` are empty and the column keeps its per-block pages for the
-    /// whole row group.
+    /// The block chose a plain page under [`PageChoice::Estimated`]: `sorted`,
+    /// `sorted_ends` and `ids` are empty and the column keeps its per-block
+    /// pages for the whole row group.
     pub plain: bool,
+}
+
+impl BlockStrValues {
+    /// A column in dictionary shape: `sorted` its distinct values, strictly
+    /// ascending, and `ids` each present value's index into them.
+    pub fn dict(column_id: u32, sorted: &[&[u8]], ids: Vec<u32>) -> Self {
+        let mut bytes = Vec::with_capacity(sorted.iter().map(|v| v.len()).sum());
+        let mut ends = Vec::with_capacity(sorted.len());
+        for v in sorted {
+            bytes.extend_from_slice(v);
+            ends.push(bytes.len());
+        }
+        BlockStrValues {
+            column_id,
+            sorted: bytes,
+            sorted_ends: ends,
+            ids,
+            plain: false,
+        }
+    }
 }
 
 /// How a block picks each i64 and string page's encoding (ADR-3492 decision
@@ -394,17 +415,17 @@ impl Stager {
     }
 
     fn push_str_values(&mut self, column_id: u32, shape: &StrShape<'_>) {
-        self.str_values.push(BlockStrValues {
+        self.str_values.push(BlockStrValues::dict(
             column_id,
-            sorted: shape.sorted.iter().map(|v| v.to_vec()).collect(),
-            ids: shape.ids.iter().map(|&i| i as u32).collect(),
-            plain: false,
-        });
+            &shape.sorted,
+            shape.ids.iter().map(|&i| i as u32).collect(),
+        ));
     }
 
     /// Lays the sealed pages out in staging order.
     fn finish(self) -> StagedPages {
-        let mut payload = Vec::new();
+        let stored: usize = self.pages.iter().map(|p| p.page.stored.len()).sum();
+        let mut payload = Vec::with_capacity(stored);
         let descs = self
             .pages
             .iter()
@@ -564,14 +585,23 @@ impl PageEncodeJob {
     /// Seals this job's pages, as a serial encode would seal them.
     pub fn run(self) -> PageEncodeDone {
         let (zstd_level, choice) = (self.zstd_level, self.choice);
+        #[cfg(feature = "stage-timing")]
+        let cpu_start = crate::stage_cpu::thread_cpu_ns();
+        let columns = self
+            .columns
+            .into_iter()
+            .map(|c| c.encode(zstd_level, choice))
+            .collect();
+        #[cfg(all(test, feature = "stage-timing"))]
+        crate::stage_cpu::job_ran();
         PageEncodeDone {
             block: self.block,
             index: self.index,
-            columns: self
-                .columns
-                .into_iter()
-                .map(|c| c.encode(zstd_level, choice))
-                .collect(),
+            columns,
+            #[cfg(feature = "stage-timing")]
+            cpu_ns: crate::stage_cpu::thread_cpu_ns().saturating_sub(cpu_start),
+            #[cfg(feature = "stage-timing")]
+            thread: std::thread::current().id(),
         }
     }
 
@@ -594,6 +624,12 @@ pub struct PageEncodeDone {
     block: u64,
     index: usize,
     columns: Vec<ColumnPages>,
+    /// CPU time of the thread that ran the job, over the job's encode.
+    #[cfg(feature = "stage-timing")]
+    pub(crate) cpu_ns: u64,
+    /// The thread that ran the job.
+    #[cfg(feature = "stage-timing")]
+    pub(crate) thread: std::thread::ThreadId,
 }
 
 /// Runs a block's page encode jobs, on whatever threads the caller chooses,
@@ -711,9 +747,15 @@ fn assemble_pages(
         }
         *slot = Some(d.columns);
     }
-    let mut payload = Vec::new();
-    let mut descs = Vec::new();
-    let mut str_values = Vec::new();
+    let (mut pages, mut stored, mut dict_entries) = (0usize, 0usize, 0usize);
+    for c in slots.iter().flatten().flatten() {
+        pages += c.pages.len();
+        stored += c.pages.iter().map(|p| p.stored.len()).sum::<usize>();
+        dict_entries += c.str_values.len();
+    }
+    let mut payload = Vec::with_capacity(stored);
+    let mut descs = Vec::with_capacity(pages);
+    let mut str_values = Vec::with_capacity(dict_entries);
     for (index, columns) in slots.into_iter().enumerate() {
         let columns = columns
             .ok_or_else(|| LogSegError::PageEncode(format!("job {index} never returned")))?;
@@ -2307,6 +2349,16 @@ impl PlainColumn {
         }
     }
 
+    /// The value buffer, the offsets and the presence, for a search over the
+    /// whole page.
+    pub(crate) fn page(&self) -> crate::body_match::ValuePage<'_, u32> {
+        crate::body_match::ValuePage {
+            values: self.values.bytes(),
+            offsets: &self.offsets,
+            present: Some(&self.present),
+        }
+    }
+
     /// Every present row's bytes, in row order.
     pub(crate) fn present_cells(&self) -> impl Iterator<Item = &[u8]> {
         self.offsets
@@ -2330,6 +2382,33 @@ impl PlainColumn {
 }
 
 impl StrColumn {
+    /// A per-block dictionary column over `entries`, one id per row, `None`
+    /// for an absent row. Test constructor.
+    #[cfg(test)]
+    pub(crate) fn dict_with_absent_for_test(
+        entries: &[Vec<u8>],
+        ids: &[Option<u32>],
+    ) -> Result<Self, LogSegError> {
+        Self::dict_over_for_test(Arc::new(DictValues::from_entries(entries)?), ids)
+    }
+
+    /// A per-block dictionary column over the shared `values`, one id per
+    /// row, `None` for an absent row, so several blocks can share one
+    /// dictionary as a row group's blocks do. Test constructor.
+    #[cfg(test)]
+    pub(crate) fn dict_over_for_test(
+        values: Arc<DictValues>,
+        ids: &[Option<u32>],
+    ) -> Result<Self, LogSegError> {
+        let present: Vec<bool> = ids.iter().map(Option::is_some).collect();
+        Ok(StrColumn::Dict(DictColumn::new(
+            values,
+            &present,
+            ids.iter().flatten().copied().collect(),
+            false,
+        )?))
+    }
+
     /// A per-block dictionary column over `entries`, one id per row, every
     /// row present, built as the decode builds one. Test constructor.
     #[cfg(test)]
@@ -3139,6 +3218,15 @@ impl DecodedBlock {
             int_values_buffers: 0,
             str_cells_validated: 0,
         }
+    }
+
+    /// A block of `record_count` rows holding only string column
+    /// `column_id`, for tests that need cells the writer does not produce.
+    #[cfg(test)]
+    pub(crate) fn with_str_column(record_count: usize, column_id: u32, col: StrColumn) -> Self {
+        let mut block = Self::with_i64_columns(record_count, Vec::new());
+        block.str_cols.insert(column_id, col);
+        block
     }
 
     /// The dictionary form of string column `column_id`: its shared dictionary
@@ -5762,6 +5850,10 @@ mod tests {
                     str_values: Vec::new(),
                 })
                 .collect(),
+            #[cfg(feature = "stage-timing")]
+            cpu_ns: 0,
+            #[cfg(feature = "stage-timing")]
+            thread: std::thread::current().id(),
         }
     }
 

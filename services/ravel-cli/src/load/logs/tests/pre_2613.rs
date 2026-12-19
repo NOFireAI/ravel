@@ -124,7 +124,13 @@ enum Dealer {
 }
 
 /// Open the stride cursors `load` would open over `pq` for `dealer`.
-fn open_for(pq: &Path, batch_rows: usize, read_cursors: usize, dealer: Dealer) -> StrideCursors {
+fn open_for(
+    pq: &Path,
+    batch_rows: usize,
+    read_cursors: usize,
+    dealer: Dealer,
+    columns: &[String],
+) -> StrideCursors {
     let input = FileInput { path: pq };
     let metadata = read_input_metadata(&input).expect("read metadata");
     let row_group_lens = row_group_row_counts(&metadata);
@@ -140,6 +146,7 @@ fn open_for(pq: &Path, batch_rows: usize, read_cursors: usize, dealer: Dealer) -
         k,
         batch_rows,
         reader_rows,
+        columns,
     )
     .expect("cursors");
     StrideCursors {
@@ -168,9 +175,17 @@ fn dealt_batches(
     skip_rows: u64,
     dealer: Dealer,
 ) -> Vec<Vec<i64>> {
-    let mut state = open_for(pq, batch_rows, read_cursors, dealer);
-    state.skip_rows = skip_rows;
     let metadata = read_input_metadata(&FileInput { path: pq }).expect("read metadata");
+    // Every column: the dealt rows are identified by `seq`, which no mapping
+    // reads.
+    let columns: Vec<String> = metadata
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect();
+    let mut state = open_for(pq, batch_rows, read_cursors, dealer, &columns);
+    state.skip_rows = skip_rows;
     let total_rows: u64 = row_group_row_counts(&metadata).iter().sum();
     // Generous: every round deals a row or retires a cursor, unless the
     // live-cursor count exceeds `batch_rows` and some shares are zero.
@@ -325,7 +340,13 @@ proptest! {
 async fn rlog_objects_match_the_pre_2613_dealer() {
     let (_dir, pq, m) = uneven_row_group_fixture();
     for (batch_rows, read_cursors) in [(1000usize, 4usize), (333, 5), (1000, 3), (700, 1)] {
-        let mut state = open_for(&pq, batch_rows, read_cursors, Dealer::Pre2613Reference);
+        let mut state = open_for(
+            &pq,
+            batch_rows,
+            read_cursors,
+            Dealer::Pre2613Reference,
+            &m.source_columns(),
+        );
         let mut reference = Vec::new();
         loop {
             let spans = match pre_2613_reference_collect_spans(&mut state, batch_rows) {

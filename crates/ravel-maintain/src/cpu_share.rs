@@ -20,8 +20,12 @@ use std::time::Duration;
 use crate::clock::Clock;
 
 /// The default share of the usable cores a process that also ingests gives
-/// its compaction units: a quarter, rounded up to whole cores.
-pub const DEFAULT_MAINTAIN_CPU_SHARE: f64 = 0.25;
+/// its compaction units: three eighths, rounded up to whole cores, so 3 of 8.
+/// On 8 vCPU nodes ingesting 120,000 log lines/s, a share of 3 cores
+/// compacted each full hour in 2,977 to 3,044 s where a share of 2 took 3,587
+/// to 3,668 s (issue #3853 comment 7691181615); no other node size was
+/// measured.
+pub const DEFAULT_MAINTAIN_CPU_SHARE: f64 = 0.375;
 
 /// The smallest share accepted.
 pub const MIN_MAINTAIN_CPU_SHARE: f64 = 0.1;
@@ -83,18 +87,19 @@ pub enum CpuShareReason {
     IdleWidening,
     /// No policy is installed, as in `--mode maintain`: the whole machine.
     MaintainMode,
-    /// Ingest was active, but a lone unit's estimate fits the admission limit
-    /// at no grant on the share's cores: the least cores above the share at
-    /// which it fits, or the whole machine when it fits at none and cannot
-    /// take the scatter route.
+    /// Ingest was active, a lone unit's estimate fits the admission limit at
+    /// no grant on the share's cores, and the unit cannot take the scatter
+    /// route: the least cores above the share at which it fits, or the whole
+    /// machine when it fits at none.
     DeadlineWidening,
     /// Ingest was active, a lone unit's estimate fits the admission limit at
-    /// no core count up to the whole machine, and the route is available to
-    /// it (switched on and configured, with no route refusal and no
+    /// no grant on the share's cores, and the route is available to it
+    /// (switched on and configured, with no route refusal and no
     /// `share_route` lifetime abandon recorded for its bucket): the share's
-    /// cores, alone. The merge calls the route there when the unit's
-    /// geometry sends it to the two-level merge, and the route's own checks
-    /// decide whether the route builds it.
+    /// cores, alone, whether or not a count above the share would fit. The
+    /// merge calls the route there when the unit's geometry sends it to the
+    /// two-level merge, and the route's own checks decide whether the route
+    /// builds it.
     ShareRoute,
 }
 
@@ -273,10 +278,43 @@ mod tests {
         assert_eq!(share_cores(0.25, 5), 2);
         assert_eq!(share_cores(0.25, 16), 4);
         assert_eq!(share_cores(0.25, 4), 1);
+        assert_eq!(share_cores(0.25, 2), 1);
         assert_eq!(share_cores(0.25, 1), 1);
         assert_eq!(share_cores(0.3, 10), 3);
         assert_eq!(share_cores(0.1, 4), 1);
         assert_eq!(share_cores(1.0, 8), 8);
+    }
+
+    /// Three eighths rounds up to whole cores: 3 of 8, and on the other
+    /// sizes 1 of 1, 1 of 2, 2 of 4, 2 of 5 and 6 of 16.
+    #[test]
+    fn share_cores_rounds_three_eighths_up() {
+        for (usable, want) in [(1, 1), (2, 1), (4, 2), (5, 2), (8, 3), (16, 6)] {
+            assert_eq!(share_cores(0.375, usable), want, "0.375 of {usable} cores");
+        }
+    }
+
+    /// The default share is exactly 0.375.
+    #[test]
+    fn the_default_share_is_three_eighths() {
+        assert_eq!(
+            DEFAULT_MAINTAIN_CPU_SHARE.to_bits(),
+            0.375_f64.to_bits(),
+            "the default share is 0.375"
+        );
+    }
+
+    /// The default share gives 3 of 8 cores, and 1 of 1, 1 of 2, 2 of 4, 2
+    /// of 5 and 6 of 16.
+    #[test]
+    fn the_default_share_gives_three_of_eight_cores() {
+        for (usable, want) in [(1, 1), (2, 1), (4, 2), (5, 2), (8, 3), (16, 6)] {
+            assert_eq!(
+                share_cores(DEFAULT_MAINTAIN_CPU_SHARE, usable),
+                want,
+                "the default share of {usable} cores"
+            );
+        }
     }
 
     #[test]

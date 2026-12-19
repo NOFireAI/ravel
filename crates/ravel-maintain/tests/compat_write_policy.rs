@@ -313,14 +313,11 @@ async fn a_refused_compaction_counts_as_no_run_and_the_pass_continues() {
     );
 }
 
-/// An erasure rewrite whose rewrite-record version is not writable is
-/// refused before its claim, its build and every PUT, and its request stays
-/// pending with no `.done`.
-#[tokio::test]
-async fn erasure_refuses_an_unwritable_active_version_and_leaves_the_request_pending() {
-    let store = Arc::new(MemoryStore::new());
-    seed_two_inputs(store.as_ref()).await;
-    write_compat(store.as_ref(), vec![family(FAMILY_REWRITE_RECORD, 2)]).await;
+/// Put one pending erasure request for the `victim` series of the common
+/// bucket and return its id with the pending list the rewrite takes.
+async fn pending_victim_request(
+    store: &dyn ObjectStoreBackend,
+) -> (Uuid, Vec<ravel_maintain::PendingErasureRequest>) {
     let request_id = Uuid::from_u128(0x4245);
     let request = ErasureRequest {
         format_version: 1,
@@ -347,11 +344,72 @@ async fn erasure_refuses_an_unwritable_active_version_and_leaves_the_request_pen
         )
         .await
         .expect("put the request");
-    let pending =
-        pending_erasure_requests(store.as_ref(), &tenant_hash(), ravel_types::Signal::Metrics)
-            .await
-            .expect("list pending");
+    let pending = pending_erasure_requests(store, &tenant_hash(), ravel_types::Signal::Metrics)
+        .await
+        .expect("list pending");
     assert_eq!(pending.len(), 1);
+    (request_id, pending)
+}
+
+/// `rewrite-record` is a content-versioned ceiling (ADR-5255 decision 6): an
+/// erasure rewrite under it active at 2 writes a version 1 record, since it
+/// carries no count index, and owes the bucket no fence.
+#[tokio::test]
+async fn rewrite_record_active_2_index_off_writes_v1() {
+    let store = Arc::new(MemoryStore::new());
+    seed_two_inputs(store.as_ref()).await;
+    write_compat(
+        store.as_ref(),
+        vec![
+            family(FAMILY_RSEG, u32::from(VERSION_V7)),
+            family(FAMILY_COMPACTION_RECORD, 3),
+            family(FAMILY_REWRITE_RECORD, 1),
+        ],
+    )
+    .await;
+    provision(store.as_ref()).await;
+    activate(store.as_ref(), FAMILY_REWRITE_RECORD, 2).await;
+    let (_, pending) = pending_victim_request(store.as_ref()).await;
+    let config = config_with(policy_over(store.clone(), ManualClock::at(T0)).await);
+    let mut memo = MaintainMemo::with_default_interval();
+
+    erasure_rewrite_bucket(
+        store.as_ref(),
+        &FixedClock::new(sealed_now_ns()),
+        &config,
+        &NoLeases,
+        &bucket(),
+        &pending,
+        &mut memo,
+    )
+    .await
+    .expect("rewrites under rewrite-record active at 2");
+
+    let listing = read::list_bucket(store.as_ref(), &bucket())
+        .await
+        .expect("list");
+    assert_eq!(listing.rewrite_record_keys.len(), 1, "one rewrite record");
+    let written =
+        erasure::decode_rewrite(&get_full(store.as_ref(), &listing.rewrite_record_keys[0]).await)
+            .expect("decode the rewrite record");
+    assert_eq!(written.format_version, erasure::FORMAT_VERSION);
+    assert_eq!(written.count_index, None);
+    assert_eq!(
+        provisioned_compat_epoch(store.as_ref()).await,
+        0,
+        "a ceiling owes no fence"
+    );
+}
+
+/// An erasure rewrite whose rewrite-record active version is one this build
+/// cannot write (3; it writes 1 and 2) is refused before its claim, its
+/// build and every PUT, and its request stays pending with no `.done`.
+#[tokio::test]
+async fn rewrite_record_writer_refuses_unknown_active_version() {
+    let store = Arc::new(MemoryStore::new());
+    seed_two_inputs(store.as_ref()).await;
+    write_compat(store.as_ref(), vec![family(FAMILY_REWRITE_RECORD, 3)]).await;
+    let (request_id, pending) = pending_victim_request(store.as_ref()).await;
     let policy = policy_over(store.clone(), ManualClock::at(T0)).await;
     let config = config_with(policy);
     let mut memo = MaintainMemo::with_default_interval();
@@ -374,7 +432,7 @@ async fn erasure_refuses_an_unwritable_active_version_and_leaves_the_request_pen
     assert!(
         matches!(
             refused_under(&err, FAMILY_REWRITE_RECORD),
-            CompatRunRefusal::Compat(CompatRefusal::ActiveVersionNotWritable { active: 2, .. })
+            CompatRunRefusal::Compat(CompatRefusal::ActiveVersionNotWritable { active: 3, .. })
         ),
         "{err:?}"
     );
@@ -976,10 +1034,10 @@ async fn reencodable_bucket(store: &dyn ObjectStoreBackend) {
         .expect("stamp the record below target");
 }
 
-/// Force 2 writes a version 2 compaction record only when
-/// `compaction-record` is active at 2. At the baseline it is refused with a
-/// typed error before its claim and every PUT; once activated the same
-/// bucket re-encodes and its new record is version 2.
+/// Force 2 needs `compaction-record` active at 2 or more (at 3,
+/// `force2_runs_with_compaction_record_active_3`). At the baseline it is
+/// refused with a typed error before its claim and every PUT; once activated
+/// at 2 the same bucket re-encodes and its new record is version 2.
 #[tokio::test]
 async fn force2_needs_compaction_record_active_at_2() {
     let store = Arc::new(MemoryStore::new());
@@ -1038,6 +1096,54 @@ async fn force2_needs_compaction_record_active_at_2() {
         new_record.format_version,
         record::COMPACTION_SUPERSEDING_FORMAT_VERSION
     );
+}
+
+/// Force 2 under `compaction-record` active at 3, the activation `didx` needs
+/// (ADR-5255 decision 6), still runs: its record carries no count index, so
+/// it is version 2 by content, below the ceiling.
+#[tokio::test]
+async fn force2_runs_with_compaction_record_active_3() {
+    let store = Arc::new(MemoryStore::new());
+    reencodable_bucket(store.as_ref()).await;
+    write_compat(store.as_ref(), vec![family(FAMILY_COMPACTION_RECORD, 1)]).await;
+    activate(store.as_ref(), FAMILY_COMPACTION_RECORD, 2).await;
+    activate(store.as_ref(), FAMILY_COMPACTION_RECORD, 3).await;
+    let config = CompactorConfig {
+        reencode_writer_enabled: true,
+        ..config_with(policy_over(store.clone(), ManualClock::at(T0)).await)
+    };
+
+    let outcome = reencode_compaction_parts(
+        store.as_ref(),
+        &FixedClock::new(sealed_now_ns()),
+        &config,
+        &bucket(),
+    )
+    .await
+    .expect("re-encodes under compaction-record active at 3");
+
+    let ReencodeOutcome::Reencoded {
+        superseded_record_key,
+        ..
+    } = outcome
+    else {
+        panic!("expected Reencoded, got {outcome:?}");
+    };
+    let listing = read::list_bucket(store.as_ref(), &bucket())
+        .await
+        .expect("list");
+    let new_key = listing
+        .compaction_record_keys
+        .iter()
+        .find(|k| **k != superseded_record_key)
+        .expect("a new record");
+    let new_record =
+        record::decode_compaction(&get_full(store.as_ref(), new_key).await).expect("decode");
+    assert_eq!(
+        new_record.format_version,
+        record::COMPACTION_SUPERSEDING_FORMAT_VERSION
+    );
+    assert_eq!(new_record.count_index, None);
 }
 
 /// A force 2 bucket run checks, before its claim, that the walk's target is

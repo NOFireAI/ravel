@@ -184,7 +184,7 @@ bounds and failure classes.
 
 | Tool | Notes | Output blocks used | Bounds | Failure classes |
 | --- | --- | --- | --- | --- |
-| `ravel_capabilities` | `tools.enabled` lists the query catalog's served tools, and `tools.catalogued` any it declares without serving (empty in this build). The six Ravel Agents tools appear in `tools/list` only, not in either list | `data` | none; reads no data | `unauthorized`, `invalid_argument`, `internal` |
+| `ravel_capabilities` | `tools.enabled` lists the query catalog's served tools, then the six Ravel Agents tools when the server serves them; without them it names none of the six. `tools.catalogued` lists any query tool the catalog declares without serving (empty in this build) | `data` | none; reads no data | `unauthorized`, `invalid_argument`, `internal` |
 | `ravel_describe_data` | `signal` is `metrics`, `logs` or `traces`. The committed row count is an upper bound, summed from commit records before duplicate collapse and pending erasure | `data` (`kind`, `name`, `value` rows: `table`, `column`, `indexed_key`, `family`), `scope`, `visibility`, `coverage`, `accuracy` (`exact: false` on page one, for the row count), `presentation`, `budget` | 100 metric families per page; the schema declares no budget input, and a page is bounded by `max_response_bytes`, 512 KiB default, 256 KiB floor | `unauthorized` (the credential resolves to no tenant), `invalid_argument` (a `signal` outside the three, an argument the tool cannot use, an `evidence_ref`), `budget_exceeded` (a catalog decode the memory budget refused, or a window too wide to resolve), `unavailable` (a storage or catalog fault, a failed metric metadata read, the server at its concurrent-query limit, an audit event not made durable), `deadline` (the call's deadline elapsed), `cursor_expired`, `cursor_invalid` (a cursor refused under [Cursor rules](#cursor-rules)), `internal` (corrupt stored catalog data) |
 | `ravel_find_labels` | A call carrying neither a `selector` nor a `label_name` is refused, whatever its `filter`. See [Which list `ravel_find_labels` returns](#which-list-ravel_find_labels-returns) | `data`, `scope`, `coverage`, `presentation` | at most 2,000 segments admitted for resolution, fewer when the effective `max_segments` is lower; `max_response_bytes` 512 KiB default, 256 KiB floor. No `max_rows`: a page is bounded by bytes, and a page cut short reports through `presentation.bytes_cap_hit` and `presentation.rows_omitted` | `unauthorized` (the credential resolves to no tenant), `missing_argument` (no `time_range`, or neither `selector` nor `label_name`), `invalid_argument` (an empty `selector`, `label_name` or `filter`, an `evidence_ref`, a selector that does not parse), `unsupported` (a selector that is not a bare vector selector, or one with an `@` modifier or `or`-grouped matchers; a stored object outside this build's reader window), `budget_exceeded` (a budget or memory refusal of the series resolution; see [Failure classes](#failure-classes)), `deadline` (the call's deadline elapsed), `unavailable` (a storage fault, partial coverage, the server at its concurrent-query limit, an audit event not made durable), `internal` (corrupt stored data) |
 | `ravel_explain_query` | SQL only: see [Explaining a statement](#explaining-a-statement) | `data` (effective schema as `data.columns`, zero rows), `scope`, `visibility`, `budget` (the estimate beside `effective`), `plan` (a text block that the explain tool alone populates) | compares the estimate against the effective budget | `unauthorized`, `missing_argument`, `invalid_argument`, `validation`, `unsupported` (a statement the SQL engine cannot plan), `budget_estimate_exceeds_ceiling`, `budget_exceeded` (a server ceiling the snapshot resolve passed, such as `max_segments`), `deadline`, `unavailable`, `internal` |
@@ -882,6 +882,21 @@ Which figures are JSON strings and which are JSON numbers:
 
 A tool section below names any other string-encoded field its own `data`
 carries, such as the PromQL samples' `ts_ns`.
+
+`presentation.max_rows` and `budget.effective.max_rows` report a row cap only
+where the tool applied one:
+
+| Answer | `presentation.max_rows` | `budget.effective.max_rows` |
+| --- | --- | --- |
+| `ravel_query_sql`, `ravel_query_promql`, `ravel_search_logs`, `ravel_get_trace`, `ravel_analyze_timeseries` | the call's effective `max_rows` | the same value |
+| `ravel_capabilities`, `ravel_find_labels`, `ravel_explain_query` | 0 | absent |
+| `ravel_describe_data` | 100, its metric families per page; the table, column and indexed key rows are not counted against it | absent |
+| any refused or failed call | 0 | absent |
+
+The `budgets` row of `ravel_capabilities` still lists `max_rows`, the value the
+tools that apply it would run under.
+[Ravel Agents tools](#ravel-agents-tools) states the same rule for the agents
+tools.
 
 `accuracy.lower_bound_count` is reserved and always `false`; no tool sets
 it. A `COUNT` over `logs` or `spans` can include a row an at-least-once

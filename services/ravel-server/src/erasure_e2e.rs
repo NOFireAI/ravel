@@ -60,6 +60,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use crate::Cli;
+use crate::invariant_test_support::{capturing, evaluations, scoped_mutant};
 use crate::maintain::{MaintenanceOwnershipMetrics, MaintenanceSafetyMetrics, run_tick_with_clock};
 use crate::query::{build_app_state, build_catalog};
 use crate::store::build_cache;
@@ -753,45 +754,6 @@ async fn metrics_erasure_reaches_query_cache_rewrite_and_physical_absence() {
     }
 }
 
-/// Selects mutant `name` on this thread until the returned guard drops;
-/// `None` outside the invariants build, where no mutant is compiled in (the
-/// `inv_sometimes!` body, and so the reference to `ravel_invariant::mutant`,
-/// is dropped without the feature).
-fn scoped_mutant(name: &'static str) -> Option<Box<dyn std::any::Any>> {
-    let guard: std::cell::RefCell<Option<Box<dyn std::any::Any>>> = Default::default();
-    let _ = name;
-    ravel_invariant::inv_sometimes!(
-        {
-            let scoped = ravel_invariant::mutant::scoped(name).expect("a registered mutant");
-            *guard.borrow_mut() = Some(Box::new(scoped) as Box<dyn std::any::Any>);
-            true
-        },
-        "ravel-server test: a mutant is scoped",
-        ""
-    );
-    guard.into_inner()
-}
-
-/// `(is_violation, details)` of every captured evaluation of `message`; empty
-/// outside the invariants build.
-fn captured_evaluations(message: &'static str) -> Vec<(bool, String)> {
-    let found = std::cell::RefCell::new(Vec::new());
-    let _ = message;
-    ravel_invariant::inv_sometimes!(
-        {
-            found.borrow_mut().extend(
-                ravel_invariant::capture::evaluations_of(message)
-                    .into_iter()
-                    .map(|e| (e.is_violation(), e.details)),
-            );
-            true
-        },
-        "ravel-server test: evaluations are read",
-        ""
-    );
-    found.into_inner()
-}
-
 /// Counts the PUTs and GETs a test cares about, by exact key, and forwards
 /// every call to the store it wraps.
 struct KeyCountingStore {
@@ -1051,6 +1013,7 @@ async fn forge_partial_rewrite(
         }],
         created_unix_ns: 20,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     ravel_commit::erasure::validate_rewrite(&record).expect("forged rewrite is valid");
     let key = keys::rewrite_record_key_for(&record).expect("rewrite record key");
@@ -1284,26 +1247,25 @@ async fn completion_waits_for_the_served_set() {
             "once no in-scope bucket serves the subject and HEAD moved, the completion is written"
         );
         assert_eq!(store.puts_of(&done_key), 1, "exactly one .done PUT");
-        // Pass 3 reads the record as pass 2 did; the invariants build's
-        // served-set re-read runs both reads again.
+        // Pass 3 reads the record as pass 2 did, once more to fill the
+        // completion's bucket_drops, and the invariants build's served-set
+        // re-read runs both gate reads again.
         assert_eq!(
             store.gets_of(&rewrite_key) - rewrite_gets,
-            pass_one_rewrite_gets + 1 + 2 * u64::from(ravel_invariant::EVALUATES),
-            "pass 3 reads hour 0's rewrite record as pass 2 did, plus the evidence's re-read"
+            pass_one_rewrite_gets + 1 + 1 + 2 * u64::from(ravel_invariant::EVALUATES),
+            "pass 3 reads hour 0's rewrite record as pass 2 did, plus the bucket_drops read and \
+             the evidence's re-read"
         );
 
-        if ravel_invariant::EVALUATES {
-            let found: Vec<(bool, String)> = captured_evaluations(COMPLETION_NOT_SERVED)
-                .into_iter()
-                .filter(|(_, details)| details.contains(&request_id.to_string()))
-                .collect();
+        if capturing() {
+            let found = evaluations(COMPLETION_NOT_SERVED, &request_id.to_string());
             assert_eq!(
                 found.len(),
                 1,
                 "the one completion write is judged against the re-read served set: {found:?}"
             );
             assert!(
-                found.iter().all(|(violation, _)| !violation),
+                found.iter().all(|(held, _)| *held),
                 "CompletionImpliesNoPreRewriteExposure never evaluates false on the shipped \
                  gate: {found:?}"
             );
@@ -1324,12 +1286,12 @@ async fn completion_waits_for_the_served_set() {
         "the complete-ignores-served-set mutant writes .done while the second input still serves \
          the subject"
     );
-    let found: Vec<(bool, String)> = captured_evaluations(COMPLETION_NOT_SERVED)
-        .into_iter()
-        .filter(|(_, details)| details.contains(&request_id.to_string()))
-        .collect();
+    if !capturing() {
+        return;
+    }
+    let found = evaluations(COMPLETION_NOT_SERVED, &request_id.to_string());
     assert!(
-        found.iter().any(|(violation, _)| *violation),
+        found.iter().any(|(held, _)| !held),
         "CompletionImpliesNoPreRewriteExposure must evaluate false under the mutant: {found:?}"
     );
 }
@@ -1398,18 +1360,14 @@ async fn mutant_completion_over_the_unsealed_ack_hour_is_judged() {
         object_exists(&store, &done_key).await,
         "the mutant writes .done while the ack-open hour still serves the subject"
     );
-    let of_request = |message: &'static str| -> Vec<(bool, String)> {
-        captured_evaluations(message)
-            .into_iter()
-            .filter(|(_, details)| details.contains(&mutant_id.to_string()))
-            .collect()
-    };
+    if !capturing() {
+        return;
+    }
+    let of_request = |message| evaluations(message, &mutant_id.to_string());
     let open = of_request(COMPLETION_OPEN_BUCKETS_JUDGED);
     assert_eq!(
-        open.iter()
-            .map(|(violation, _)| *violation)
-            .collect::<Vec<_>>(),
-        vec![true],
+        open.iter().map(|(held, _)| *held).collect::<Vec<_>>(),
+        vec![false],
         "CompletionCoversEveryBucketOpenAtRequest judges the mutant's one .done write and \
          evaluates false: {open:?}"
     );
@@ -1417,11 +1375,8 @@ async fn mutant_completion_over_the_unsealed_ack_hour_is_judged() {
     // served-set evidence, so that property holds for the same write.
     let served = of_request(COMPLETION_NOT_SERVED);
     assert_eq!(
-        served
-            .iter()
-            .map(|(violation, _)| *violation)
-            .collect::<Vec<_>>(),
-        vec![false],
+        served.iter().map(|(held, _)| *held).collect::<Vec<_>>(),
+        vec![true],
         "CompletionImpliesNoPreRewriteExposure judges the same write and holds: {served:?}"
     );
 }
@@ -1496,14 +1451,16 @@ async fn mutant_completion_over_a_bucket_inside_the_skew_allowance_is_judged() {
         object_exists(&store, &done_key).await,
         "the mutant writes .done over the block"
     );
-    let open: Vec<bool> = captured_evaluations(COMPLETION_OPEN_BUCKETS_JUDGED)
+    if !capturing() {
+        return;
+    }
+    let open: Vec<bool> = evaluations(COMPLETION_OPEN_BUCKETS_JUDGED, &mutant_id.to_string())
         .into_iter()
-        .filter(|(_, details)| details.contains(&mutant_id.to_string()))
-        .map(|(violation, _)| violation)
+        .map(|(held, _)| held)
         .collect();
     assert_eq!(
         open,
-        vec![true],
+        vec![false],
         "CompletionCoversEveryBucketOpenAtRequest counts the bucket inside the skew allowance"
     );
 }
@@ -4636,8 +4593,9 @@ mod fold_race {
         // The figures of the pass before the first-sight condition, over this
         // fixture: pass 1 rewrites six buckets (one LIST of the shard's hours
         // and one rewrite record PUT a shard and a bucket), pass 2 writes the
-        // `.done`; the capture build's evidence lists and reads each bucket
-        // again on pass 2.
+        // `.done` after one GET of each bucket's rewrite record for its
+        // `bucket_drops`; the capture build's evidence lists and reads each
+        // bucket again on pass 2.
         let figure = |op: &str, kind: &str, n: usize| ((op.to_string(), kind.to_string()), n);
         let expected_data: [BTreeMap<(String, String), usize>; 2] = [
             BTreeMap::from([
@@ -4650,7 +4608,7 @@ mod fold_race {
                 figure("put", "c", 6),
             ]),
             BTreeMap::from([
-                figure("get", "c", 30 + 24 * evidence),
+                figure("get", "c", 30 + 6 + 24 * evidence),
                 figure("get", "del", 2),
                 figure("list", "c", 18 + 12 * evidence),
                 figure("list", "del", 2),
@@ -5435,7 +5393,7 @@ mod fold_race {
     /// The four catalog-wait samples of each maintained signal, as `/metrics`
     /// renders them for `safety`.
     fn rendered_catalog_waits(safety: &MaintenanceSafetyMetrics) -> Vec<String> {
-        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(safety);
+        let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(safety, 0);
         let body = crate::metrics::render(
             crate::config::Mode::Maintain,
             &ravel_object_store::instrument::StoreMetricsSnapshot::default(),

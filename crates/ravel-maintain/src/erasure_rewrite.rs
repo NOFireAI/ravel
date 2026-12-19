@@ -500,8 +500,8 @@ async fn get_rewrite_record(store: &dyn ObjectStoreBackend, key: &str) -> Result
 /// not a common proto type).
 #[derive(Debug, Clone)]
 enum LiveRecordBody {
-    Compaction(CompactionRecord),
-    Rewrite(RewriteRecord),
+    Compaction(Box<CompactionRecord>),
+    Rewrite(Box<RewriteRecord>),
 }
 
 impl LiveRecordBody {
@@ -557,11 +557,11 @@ async fn resolve_live_record(
     let mut decoded: Vec<(String, LiveRecordBody)> = Vec::new();
     for key in &listing.compaction_record_keys {
         let record = get_compaction_record(store, key).await?;
-        decoded.push((key.clone(), LiveRecordBody::Compaction(record)));
+        decoded.push((key.clone(), LiveRecordBody::Compaction(Box::new(record))));
     }
     for key in &listing.rewrite_record_keys {
         let record = get_rewrite_record(store, key).await?;
-        decoded.push((key.clone(), LiveRecordBody::Rewrite(record)));
+        decoded.push((key.clone(), LiveRecordBody::Rewrite(Box::new(record))));
     }
     select_live_record(decoded, &bucket_prefix_for_error(bucket))
 }
@@ -594,14 +594,14 @@ fn select_live_record(
     let compactions: Vec<(&str, &CompactionRecord)> = decoded
         .iter()
         .filter_map(|(key, body)| match body {
-            LiveRecordBody::Compaction(r) => Some((key.as_str(), r)),
+            LiveRecordBody::Compaction(r) => Some((key.as_str(), r.as_ref())),
             LiveRecordBody::Rewrite(_) => None,
         })
         .collect();
     let rewrites: Vec<(&str, &RewriteRecord)> = decoded
         .iter()
         .filter_map(|(key, body)| match body {
-            LiveRecordBody::Rewrite(r) => Some((key.as_str(), r)),
+            LiveRecordBody::Rewrite(r) => Some((key.as_str(), r.as_ref())),
             LiveRecordBody::Compaction(_) => None,
         })
         .collect();
@@ -2006,6 +2006,30 @@ fn checked_sample_sum(counts: impl Iterator<Item = u64>) -> Result<u64> {
     Ok(sum)
 }
 
+/// Refuse a rewrite record whose content version is above the
+/// `rewrite-record` ceiling the run fixed at its start. The run start already
+/// refused an active version this build cannot write; this catches a record
+/// that carries a count index while `rewrite-record` is active at 1, which the
+/// `didx` activation order rules out. No run, or a run that does not cover
+/// the family, checks nothing.
+fn check_rewrite_record_ceiling(
+    run: Option<&crate::compat_policy::CompatRun>,
+    content_version: u32,
+) -> Result<()> {
+    let family = ravel_catalog::compat::FAMILY_REWRITE_RECORD;
+    let Some(active) = run.and_then(|run| run.ceiling(family).or_else(|| run.version(family)))
+    else {
+        return Ok(());
+    };
+    if content_version > u32::from(active) {
+        return Err(MaintainError::Invariant(format!(
+            "a rewrite record of version {content_version} is above the {family} ceiling, \
+             active at {active}"
+        )));
+    }
+    Ok(())
+}
+
 /// Conservation gate ([`MaintainError::ErasureConservationViolation`],
 /// ADR-0064 decision 3 point 4) plus assembly and `CreateIfAbsent` publish of
 /// one bucket's `RewriteRecord`, structurally mirroring
@@ -2126,8 +2150,8 @@ pub async fn publish_rewrite_record(
     );
 
     let signal = ravel_commit::signal::to_proto(bucket.signal) as i32;
-    let record = RewriteRecord {
-        format_version: 1,
+    let mut record = RewriteRecord {
+        format_version: 0,
         tenant_hash: bucket.tenant_hash.0.to_vec(),
         signal,
         shard: bucket.shard,
@@ -2138,7 +2162,10 @@ pub async fn publish_rewrite_record(
         drops: build.drops,
         created_unix_ns: now,
         superseded_record_key,
+        count_index: None,
     };
+    erasure::stamp_rewrite_format_version(&mut record);
+    check_rewrite_record_ceiling(config.compat_run.as_ref(), record.format_version)?;
 
     let record_key = keys::rewrite_record_key_for(&record)?;
     let payload = record.encode_to_vec();
@@ -2567,16 +2594,20 @@ pub async fn erasure_rewrite_bucket(
         return Ok(ErasureRewriteOutcome::AlreadyApplied);
     }
 
-    // ADR-4233 decision 3: the part and record versions are fixed here, before
-    // the claim. A refusal leaves the request pending, as any failed pass does.
+    // ADR-4233 decision 3: the part version and the rewrite-record ceiling are
+    // fixed here, before the claim. A refusal leaves the request pending, as
+    // any failed pass does. `rewrite-record` is a content-versioned ceiling
+    // (ADR-5255 decision 6): the record is written at the version its content
+    // needs, so its activation owes the bucket no fence.
     let compat_run = match crate::compat_policy::part_family(bucket.signal) {
         Some(part) => {
-            crate::compat_policy::begin_bucket_run(
+            crate::compat_policy::begin_bucket_run_with_ceilings(
                 store,
                 config,
                 bucket,
                 "erasure rewrite",
-                &[part, ravel_catalog::compat::FAMILY_REWRITE_RECORD],
+                &[part],
+                &[ravel_catalog::compat::FAMILY_REWRITE_RECORD],
             )
             .await?
         }
@@ -3627,9 +3658,18 @@ async fn gather_head_chains(
         if targets.is_empty() {
             continue;
         }
+        // ADR-4747 rule 1 gains no clause for count indexes (ADR-5255
+        // decision 8): the entry check covers a superseded record's index,
+        // because the fold writes a part's index references from the same
+        // live records as its entries.
+        let objects = group
+            .objects
+            .into_iter()
+            .filter(|o| !matches!(o, SnapshotObject::CountIndex { .. }))
+            .collect();
         chains.push(HeadChain {
             ingest_hour_bucket: group.ingest_hour_bucket,
-            objects: group.objects,
+            objects,
             targets,
         });
     }
@@ -9253,6 +9293,7 @@ mod tests {
             parts: vec![live_part(0xc1)],
             created_unix_ns: 1,
             superseded_record_key: String::new(),
+            count_index: None,
         }
     }
 
@@ -9294,6 +9335,7 @@ mod tests {
             }],
             created_unix_ns: 10,
             superseded_record_key: superseded_key.to_string(),
+            count_index: None,
         }
     }
 
@@ -9397,8 +9439,8 @@ mod tests {
             ..version_2_record(&c1, "a")
         };
         let decoded = vec![
-            ("a".to_string(), LiveRecordBody::Compaction(a)),
-            ("b".to_string(), LiveRecordBody::Compaction(b)),
+            ("a".to_string(), LiveRecordBody::Compaction(Box::new(a))),
+            ("b".to_string(), LiveRecordBody::Compaction(Box::new(b))),
         ];
         match select_live_record(decoded, "prefix/") {
             Err(MaintainError::Invariant(message)) => {
@@ -9415,8 +9457,14 @@ mod tests {
     #[test]
     fn a_rewrite_cycle_is_a_typed_error() {
         let decoded = vec![
-            ("a".to_string(), LiveRecordBody::Rewrite(rewrite_over("b"))),
-            ("b".to_string(), LiveRecordBody::Rewrite(rewrite_over("a"))),
+            (
+                "a".to_string(),
+                LiveRecordBody::Rewrite(Box::new(rewrite_over("b"))),
+            ),
+            (
+                "b".to_string(),
+                LiveRecordBody::Rewrite(Box::new(rewrite_over("a"))),
+            ),
         ];
         match select_live_record(decoded, "prefix/") {
             Err(MaintainError::Invariant(message)) => {
@@ -9433,8 +9481,8 @@ mod tests {
         let c1 = version_1_record(vec![live_input(1), live_input(2)]);
         let c3 = version_1_record(vec![live_input(2), live_input(3)]);
         let decoded = vec![
-            ("c1".to_string(), LiveRecordBody::Compaction(c1)),
-            ("c3".to_string(), LiveRecordBody::Compaction(c3)),
+            ("c1".to_string(), LiveRecordBody::Compaction(Box::new(c1))),
+            ("c3".to_string(), LiveRecordBody::Compaction(Box::new(c3))),
         ];
         match select_live_record(decoded, "prefix/") {
             Err(MaintainError::MultipleLiveRecords { live_keys, .. }) => {
@@ -9464,11 +9512,14 @@ mod tests {
         let decoded = vec![
             (
                 "c1".to_string(),
-                LiveRecordBody::Compaction(version_1_record(vec![live_input(1), live_input(2)])),
+                LiveRecordBody::Compaction(Box::new(version_1_record(vec![
+                    live_input(1),
+                    live_input(2),
+                ]))),
             ),
             (
                 "rw".to_string(),
-                LiveRecordBody::Rewrite(raw_rewrite_over(&[1, 2])),
+                LiveRecordBody::Rewrite(Box::new(raw_rewrite_over(&[1, 2]))),
             ),
         ];
         match select_live_record(decoded, "prefix/") {
@@ -9485,15 +9536,18 @@ mod tests {
         let decoded = vec![
             (
                 "c1".to_string(),
-                LiveRecordBody::Compaction(version_1_record(vec![live_input(1), live_input(2)])),
+                LiveRecordBody::Compaction(Box::new(version_1_record(vec![
+                    live_input(1),
+                    live_input(2),
+                ]))),
             ),
             (
                 "c3".to_string(),
-                LiveRecordBody::Compaction(version_1_record(vec![live_input(3)])),
+                LiveRecordBody::Compaction(Box::new(version_1_record(vec![live_input(3)]))),
             ),
             (
                 "rw".to_string(),
-                LiveRecordBody::Rewrite(raw_rewrite_over(&[1])),
+                LiveRecordBody::Rewrite(Box::new(raw_rewrite_over(&[1]))),
             ),
         ];
         match select_live_record(decoded, "prefix/") {

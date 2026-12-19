@@ -1175,6 +1175,7 @@ pub(crate) mod tests {
                 SqlError::Shared {
                     class: ErrorClass::BudgetExceeded,
                     message: "query materialized too many samples: 9 exceeds max 8".to_string(),
+                    detail: "query materialized too many samples: 9 exceeds max 8".to_string(),
                 },
                 BUDGET,
             ),

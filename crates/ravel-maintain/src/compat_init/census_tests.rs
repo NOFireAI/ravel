@@ -540,6 +540,67 @@ async fn every_census_kind_adopts_in_window_and_refuses_out_of_window() {
     assert_eq!(run_census(store).await.expect("restored").adopted, adopted);
 }
 
+/// The census read set includes the count-index record versions this build
+/// decodes (ADR-5255 decision 5): a version 3 compaction record and a version
+/// 2 rewrite record, each at its pre-index key, are adopted at those
+/// versions, not reported outside the read set.
+#[tokio::test]
+async fn census_adopts_count_index_record_versions() {
+    let (mem, [compaction_key, rewrite_key, _]) = folded_store().await;
+    let store = mem.as_ref();
+    let index = commitproto::CountIndexRef {
+        kind: 1,
+        container_version: 1,
+        blake3: vec![0xc1; 32],
+        size: 64,
+    };
+
+    let mut compaction =
+        record::decode_compaction(&get_bytes(store, &compaction_key).await).expect("compaction");
+    compaction.count_index = Some(index.clone());
+    record::stamp_compaction_format_version(&mut compaction);
+    assert_eq!(
+        keys::compaction_record_key_for(&compaction).expect("key"),
+        compaction_key
+    );
+    put(
+        store,
+        &compaction_key,
+        record::encode_compaction(&compaction),
+    )
+    .await;
+
+    let mut rewrite =
+        erasure::decode_rewrite(&get_bytes(store, &rewrite_key).await).expect("rewrite");
+    rewrite.count_index = Some(index);
+    erasure::stamp_rewrite_format_version(&mut rewrite);
+    assert_eq!(
+        keys::rewrite_record_key_for(&rewrite).expect("key"),
+        rewrite_key
+    );
+    put(store, &rewrite_key, erasure::encode_rewrite(&rewrite)).await;
+
+    let census = run_census(store)
+        .await
+        .expect("v3 compaction and v2 rewrite records are in the read set");
+    let versions = |family: &str| -> Vec<(u32, u64)> {
+        census
+            .adopted
+            .iter()
+            .filter(|((f, _), _)| f == family)
+            .map(|((_, version), count)| (*version, *count))
+            .collect()
+    };
+    assert_eq!(
+        versions(FAMILY_COMPACTION_RECORD),
+        vec![(record::COMPACTION_COUNT_INDEX_FORMAT_VERSION, 1)]
+    );
+    assert_eq!(
+        versions(FAMILY_REWRITE_RECORD),
+        vec![(erasure::REWRITE_COUNT_INDEX_FORMAT_VERSION, 1)]
+    );
+}
+
 /// An in-window RLOG or RSPAN object is checked through its footer: the
 /// trailer-sized suffix GET names a footer range, and the census issues that
 /// second GET. Failing exactly the second GET on the key fails the census.

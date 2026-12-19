@@ -41,8 +41,8 @@
 #               sha256
 #   round-N     ravel/benchmark.sh from the clone, with --index for round 1
 #               only, writing results/round-N.json and its .results.log;
-#               both, the driver's log and the adapter's stats.jsonl lines
-#               written during the round go to out/round-N.*
+#               both, the driver's log and the adapter's stats.jsonl and
+#               rows.jsonl lines written during the round go to out/round-N.*
 #   rows        after round 1: SELECT count(*) FROM logs through the adapter
 #               (start, check, query, stop) into out/rows.txt
 #   slice       after round 1, smoke datasets only: the sha256 of the slice
@@ -108,6 +108,18 @@ toml() {
   sbkit get "$RUN_TOML" "$1"
 }
 
+# toml_opt KEY: the value, or nothing when run.toml leaves the key out
+# (sbkit get exits 3); any other failure fails the step.
+toml_opt() {
+  local v code=0
+  v="$(sbkit get "$RUN_TOML" "$1")" || code=$?
+  case "$code" in
+    0) printf '%s' "$v" ;;
+    3) ;;
+    *) return "$code" ;;
+  esac
+}
+
 # step NAME CMD...: run CMD as step NAME, stamping start, end and wall seconds;
 # a failure ends the run through fail_run.
 step() {
@@ -143,6 +155,8 @@ load_config() {
   REPO_URL="$(toml repo_url)" || return 1
   EXTRA_FLAGS="$(toml server_extra_flags | tr '\n' ' ')" || return 1
   EXTRA_FLAGS="${EXTRA_FLAGS% }"
+  COMPACT_BUCKET_CONCURRENCY="$(toml_opt compact_bucket_concurrency)" || return 1
+  COMPACT_CURSOR_BUDGET_BYTES="$(toml_opt compact_cursor_budget_bytes)" || return 1
   SB_URL="$(sbkit const SEARCHBENCH_URL)" || return 1
   SB_SHA="$(sbkit const SEARCHBENCH_SHA)" || return 1
   CORPUS_URI="$(sbkit const CORPUS_URI)" || return 1
@@ -265,18 +279,23 @@ a = sys.argv[2:]
 d = dict(zip(a[0::2], a[1::2]))
 d["rounds"] = int(d["rounds"])
 d["corpus_sha256"] = d["corpus_sha256"] or None
+for k in ("compact_bucket_concurrency", "compact_cursor_budget_bytes"):
+    d[k] = int(d[k]) if d[k] else None
 json.dump(d, open(sys.argv[1], "w"), indent=2, sort_keys=True)
 ' "$OUT/environment.json" run_id "$RUN_ID" dataset "$DATASET" rounds "$ROUNDS" \
     instance_type "$itype" instance_id "$iid" availability_zone "$az" ami "$ami" \
     rustc "$rustc_v" uname "$(uname -a)" ravel_sha "$RAVEL_SHA" searchbench_sha "$SB_SHA" \
-    corpus_sha256 "$CORPUS_SHA256" server_extra_flags "$EXTRA_FLAGS" || return 1
+    corpus_sha256 "$CORPUS_SHA256" server_extra_flags "$EXTRA_FLAGS" \
+    compact_bucket_concurrency "$COMPACT_BUCKET_CONCURRENCY" \
+    compact_cursor_budget_bytes "$COMPACT_CURSOR_BUDGET_BYTES" || return 1
 }
 
 # run_round N: the driver, unchanged, from the adapter's directory.
 run_round() {
-  local n="$1" before=0 after index=()
+  local n="$1" before=0 rows_before=0 after index=()
   [ "$n" = 1 ] && index=(--index)
   [ -f "$STATE_DIR/stats.jsonl" ] && before="$(wc -l <"$STATE_DIR/stats.jsonl")"
+  [ -f "$STATE_DIR/rows.jsonl" ] && rows_before="$(wc -l <"$STATE_DIR/rows.jsonl")"
   (
     cd "$SB_DIR/ravel" || exit 1
     export RAVEL_SB_SERVER_BIN="$BIN_DIR/ravel-server" RAVEL_SB_CLI_BIN="$BIN_DIR/ravel-cli"
@@ -284,6 +303,8 @@ run_round() {
     export RAVEL_SB_SHARDS="$SHARDS" RAVEL_SB_HTTP_PORT="$HTTP_PORT" RAVEL_SB_STATE_DIR="$STATE_DIR"
     export RAVEL_SB_SCRATCH_DIR="$SB_ROOT/scratch"
     [ -z "$EXTRA_FLAGS" ] || export RAVEL_SB_SERVER_EXTRA_FLAGS="$EXTRA_FLAGS"
+    [ -z "$COMPACT_BUCKET_CONCURRENCY" ] || export RAVEL_SB_COMPACT_BUCKET_CONCURRENCY="$COMPACT_BUCKET_CONCURRENCY"
+    [ -z "$COMPACT_CURSOR_BUDGET_BYTES" ] || export RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES="$COMPACT_CURSOR_BUDGET_BYTES"
     export SEARCHBENCH_DATA_DIR="$DATA_DIR" SEARCHBENCH_DATASET="$DATASET" SEARCHBENCH_CPU=on
     export SEARCHBENCH_RESULTS="results/round-$n.json" SEARCHBENCH_PYTHON="$VENV/bin/python"
     [ "$DATASET" != otel_logs_1b ] || export SEARCHBENCH_SKIP_DOWNLOAD=yes
@@ -301,6 +322,14 @@ run_round() {
   else
     : >"$OUT/round-$n.stats.jsonl"
   fi
+  # The rows the adapter recorded during this round, for compare-rows.
+  after=0
+  [ -f "$STATE_DIR/rows.jsonl" ] && after="$(wc -l <"$STATE_DIR/rows.jsonl")"
+  if [ "$after" -gt "$rows_before" ]; then
+    sed -n "$((rows_before + 1)),${after}p" "$STATE_DIR/rows.jsonl" >"$OUT/round-$n.rows.jsonl" || return 1
+  else
+    : >"$OUT/round-$n.rows.jsonl"
+  fi
 }
 
 count_rows() {
@@ -311,7 +340,12 @@ count_rows() {
     export RAVEL_SB_SHARDS="$SHARDS" RAVEL_SB_HTTP_PORT="$HTTP_PORT" RAVEL_SB_STATE_DIR="$STATE_DIR"
     export RAVEL_SB_SCRATCH_DIR="$SB_ROOT/scratch"
     [ -z "$EXTRA_FLAGS" ] || export RAVEL_SB_SERVER_EXTRA_FLAGS="$EXTRA_FLAGS"
-    ./start >/dev/null 2>&1 || true
+    local start_rc=0
+    ./start >/dev/null || start_rc=$?
+    if [ "$start_rc" -ne 0 ]; then
+      say "./start exited $start_rc; not waiting for the server"
+      exit "$start_rc"
+    fi
     local i ok=0
     for i in $(seq 1 120); do
       if ./check >/dev/null 2>&1; then ok=1; break; fi

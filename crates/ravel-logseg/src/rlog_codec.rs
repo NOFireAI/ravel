@@ -601,25 +601,43 @@ pub fn shape_candidates(shape: &StrShape<'_>) -> Vec<(Enc, Vec<u8>)> {
     ordered_string_candidates(shape.sorted.len(), shape.ids.len(), dict, plain)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Map probes [`string_shape_if_dict`] has made on this thread.
+    static SHAPE_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The `Estimated` choice for a string page (ADR-3492 decision 1): the
 /// [`StrShape`] of `values` when the dictionary heuristic ranks the dictionary
 /// candidate first, `None` when it ranks plain first. Distinct values are
 /// found with a hash map that gives up once they pass half the page, and only
-/// the distinct values are sorted, so the shape equals [`string_shape`].
+/// the distinct values are sorted, so the shape equals [`string_shape`]. A
+/// value equal to the one before it takes that value's id without a map
+/// probe, so a page probes at most once per run of equal values.
 pub fn string_shape_if_dict<'a>(values: &[&'a [u8]]) -> Option<StrShape<'a>> {
     let limit = values.len() / 2;
     let mut index: HashMap<&[u8], u32> = HashMap::new();
     let mut first_seen: Vec<&'a [u8]> = Vec::new();
     let mut seen_ids: Vec<u32> = Vec::with_capacity(values.len());
+    let mut last: Option<(&[u8], u32)> = None;
     for &v in values {
-        let next = first_seen.len() as u32;
-        let id = *index.entry(v).or_insert_with(|| {
-            first_seen.push(v);
-            next
-        });
-        if first_seen.len() > limit {
-            return None;
-        }
+        let id = match last {
+            Some((prev, id)) if prev == v => id,
+            _ => {
+                #[cfg(test)]
+                SHAPE_PROBES.set(SHAPE_PROBES.get() + 1);
+                let next = first_seen.len() as u32;
+                let id = *index.entry(v).or_insert_with(|| {
+                    first_seen.push(v);
+                    next
+                });
+                if first_seen.len() > limit {
+                    return None;
+                }
+                last = Some((v, id));
+                id
+            }
+        };
         seen_ids.push(id);
     }
     if !dict_is_worth_it(first_seen.len(), values.len()) {
@@ -1175,5 +1193,40 @@ mod tests {
         assert_eq!(string_shape_if_dict(&high), None);
         let plain = plain_strings_page(high.iter().copied());
         assert!(plain.len() < dict_strings_page(&string_shape(&high)).len());
+    }
+
+    /// [`string_shape_if_dict`] of `values` and the map probes it made.
+    fn shape_and_probes<'a>(values: &[&'a [u8]]) -> (Option<StrShape<'a>>, u64) {
+        SHAPE_PROBES.set(0);
+        let shape = string_shape_if_dict(values);
+        (shape, SHAPE_PROBES.get())
+    }
+
+    #[test]
+    fn shape_check_probes_the_map_once_per_run_of_equal_values() {
+        // 4,096 values in 16 runs of 256 over 8 services, each value its own
+        // allocation: a service holds two runs that are not neighbours.
+        let clustered: Vec<Vec<u8>> = (0..4096)
+            .map(|i| format!("service-{}", (i / 256) % 8).into_bytes())
+            .collect();
+        let clustered: Vec<&[u8]> = clustered.iter().map(Vec::as_slice).collect();
+        let (shape, probes) = shape_and_probes(&clustered);
+        assert_eq!(probes, 16, "one probe per run");
+        assert_eq!(shape, Some(string_shape(&clustered)));
+
+        // The same values with no two neighbours equal: one probe per value.
+        let spread: Vec<Vec<u8>> = (0..4096)
+            .map(|i| format!("service-{}", i % 8).into_bytes())
+            .collect();
+        let spread: Vec<&[u8]> = spread.iter().map(Vec::as_slice).collect();
+        let (shape, probes) = shape_and_probes(&spread);
+        assert_eq!(probes, 4096, "one probe per value");
+        assert_eq!(shape, Some(string_shape(&spread)));
+
+        // Nine distinct values in a page of 10: the check gives up at the
+        // probe that finds distinct value 6, the 7th row, and the repeated
+        // second row made no probe.
+        let mixed: Vec<&[u8]> = vec![b"a", b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h", b"i"];
+        assert_eq!(shape_and_probes(&mixed), (None, 6));
     }
 }

@@ -210,6 +210,23 @@ fn assert_is_the_exported_record(record: &ravel_logseg::LogRecord, body: &str, t
     assert_eq!(route.1, AttrValue::Str("/checkout".to_string()));
 }
 
+/// The value of the one sample in a `/metrics` body whose series is exactly
+/// `series`; `None` when no line carries it. Panics on a second line.
+fn sample_value(body: &str, series: &str) -> Option<u64> {
+    let mut values = body.lines().filter_map(|line| {
+        line.strip_prefix(series)
+            .and_then(|rest| rest.strip_prefix(' '))
+            .map(|value| value.trim().parse::<u64>().expect("an integer sample"))
+    });
+    let value = values.next();
+    assert!(values.next().is_none(), "{series} rendered more than once");
+    value
+}
+
+/// A server started with no `--logs-direct-decode` (ADR-5213 amendment,
+/// issue #5226) writes an OTLP/HTTP log request on the direct path: the
+/// durable record is the exported one, and `/metrics` counts the request
+/// on `ravel_ingest_logs_direct_decode_requests_total` with no fallback.
 #[tokio::test]
 async fn http_export_round_trips_to_a_durable_rlog_object() {
     let (running, store) = start_test_server().await;
@@ -249,6 +266,31 @@ async fn http_export_round_trips_to_a_durable_rlog_object() {
     let records = scan_durable_log_records(store.as_ref()).await;
     assert_eq!(records.len(), 1, "expected exactly one durable log record");
     assert_is_the_exported_record(&records[0], "checkout completed", ts_ns);
+
+    let scraped = client
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .expect("scrape completes")
+        .text()
+        .await
+        .expect("scrape body");
+    assert_eq!(
+        sample_value(
+            &scraped,
+            "ravel_ingest_logs_direct_decode_requests_total{mode=\"all\"}"
+        ),
+        Some(1),
+        "the default server takes the direct path"
+    );
+    let fallbacks: Vec<&str> = scraped
+        .lines()
+        .filter(|line| line.starts_with("ravel_ingest_logs_direct_decode_fallbacks_total{"))
+        .collect();
+    assert!(!fallbacks.is_empty(), "the fallback family is rendered");
+    for line in fallbacks {
+        assert!(line.ends_with(" 0"), "no fallback expected: {line}");
+    }
 
     running.shutdown().await.expect("graceful shutdown");
 }

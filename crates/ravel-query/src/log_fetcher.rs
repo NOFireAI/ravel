@@ -59,14 +59,16 @@ use crate::config::EngineConfigError;
 use crate::erasure::ErasurePredicate;
 use crate::fetcher::{MAX_PAGE_RANGE_GETS_PER_L0_SEGMENT, ReadCache, bound_runs, gate_not_run};
 use crate::key_index_route::{KeySet, KeySetError, LeafRangeReader, LeafReadError};
-use crate::phase_accounting::{PhaseAccounting, PhaseWireByteCounter, PlanWireSplit, QueryPhase};
+use crate::phase_accounting::{
+    PhaseAccounting, PhaseWireByteCounter, PlanWireSplit, QueryPhase, WireKind,
+};
 use crate::refetch::{RefetchScope, note_get};
 use crate::reserved_bytes::attach_reservation;
 use crate::span_fetcher::{KeyIndexPruning, key_idx_frame_decompressed_len};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use ravel_cache::{CacheKey, ReadOutcome, SingleFlightError};
-use ravel_catalog::{KEY_INDEX_SET_PROBE_MAX_RUNS, SegmentLevel, SegmentRef};
+use ravel_catalog::{KEY_INDEX_SET_PROBE_MAX_RUNS, SegmentLevel, SegmentRef, tallied_get};
 use ravel_cpu_gate::{CpuGateError, JobSize, ReadGate, ReadSite};
 use ravel_logseg::block::NumStat;
 use ravel_logseg::decoded_cache::{DecodedCacheAttach, DecodedColumnCache};
@@ -447,21 +449,26 @@ impl LogQuery {
     }
 
     /// Whether a plan pass can name this query's surviving blocks from tail
-    /// sections alone (ADR-5009 decision 1 and its 2026-12-13 amendment): the
-    /// content list holds one or more `has_word` arms as
-    /// [`plan_has_word_only`](Self::plan_has_word_only) defines them and
-    /// nothing else, and every prune-only arm is one the skip index or
-    /// POSTINGS decides: a [`Predicate::NumRange`], a [`Predicate::NumNotEq`]
-    /// or an [`Predicate::Equals`] on an attribute (a declared `Str`/`Bytes`
-    /// column's equality, or `attrs['k'] = 'v'`). Stream-attribute arms
-    /// (resolved through STREAM_DIR) and KEY_IDX arms are allowed.
+    /// sections alone (ADR-5009 decision 1, its 2026-12-13 amendment and its
+    /// 2026-12-14 amendment): every content arm is a `has_word` arm as
+    /// [`plan_has_word_only`](Self::plan_has_word_only) defines them, every
+    /// prune-only arm is one the skip index or POSTINGS decides (a
+    /// [`Predicate::NumRange`], a [`Predicate::NumNotEq`] or an
+    /// [`Predicate::Equals`] on an attribute: a declared `Str`/`Bytes`
+    /// column's equality, or `attrs['k'] = 'v'`), and the query carries at
+    /// least one block-decision arm: a `has_word` content arm, a prune-only
+    /// arm, a stream-attribute arm (resolved through STREAM_DIR) or a KEY_IDX
+    /// arm. The content list may be empty.
     ///
     /// For such a query `RlogReader::scan_blocks` reads SKIP_IDX, PAGE_DIR,
-    /// STREAM_DIR, FIELD_DIR, BLOOM and, for an attribute equality, POSTINGS,
-    /// and no BLOCKS byte, so the plan places those sections
-    /// ([`FilterSections::for_query`]) and runs that prune on them. A content
-    /// arm of any other kind (a `Contains`, an `Equals` on the body) keeps the
-    /// whole-object plan.
+    /// STREAM_DIR and FIELD_DIR, BLOOM only for a `has_word` content arm,
+    /// POSTINGS only for an attribute equality, and no BLOCKS byte, so the
+    /// plan places those sections ([`FilterSections::for_query`]) and runs
+    /// that prune on them. A content arm of any other kind (a `Contains`, an
+    /// `Equals` on the body) keeps the whole-object plan. A query with no
+    /// block-decision arm at all (only the ts window, or only pending
+    /// erasure) is not accepted here: its route is the one
+    /// [`is_block_predicate_free`](Self::is_block_predicate_free) decides.
     ///
     /// Destructures `Self` by name for the reason
     /// [`is_block_predicate_free`](Self::is_block_predicate_free) does.
@@ -482,15 +489,21 @@ impl LogQuery {
             ts_min_ns: _,
             ts_max_ns: _,
             // Resolved through STREAM_DIR into a `StreamIn` arm.
-            stream_attrs: _,
+            stream_attrs,
             content,
             prune,
+            // Filters decoded rows; it decides no block.
             erasure: _,
             // Probed in KEY_IDX before the directories are read.
-            key_equals: _,
-            key_in: _,
+            key_equals,
+            key_in,
         } = self;
-        !content.is_empty() && content.iter().all(has_word_only) && prune.iter().all(tail_decided)
+        let block_decision = !content.is_empty()
+            || !prune.is_empty()
+            || !stream_attrs.is_empty()
+            || !key_equals.is_empty()
+            || key_in.is_some();
+        block_decision && content.iter().all(has_word_only) && prune.iter().all(tail_decided)
     }
 }
 
@@ -1710,14 +1723,17 @@ impl LogSegmentFetcher {
                             "GetLimiter semaphore closed unexpectedly".to_string(),
                         ))
                     })?;
-                    self.store
-                        .get(key, GetRange::Range(start, end))
-                        .in_get_phase(phase.into())
-                        .await
-                        .map_err(store_error)?
+                    accounting.record_s3_request(AccountedOp::Get);
+                    tallied_get(
+                        accounting,
+                        self.store
+                            .get(key, GetRange::Range(start, end))
+                            .in_get_phase(phase.into()),
+                    )
+                    .await
+                    .map_err(store_error)?
                 };
                 let len = got.data.len() as u64;
-                accounting.record_s3_request(AccountedOp::Get);
                 accounting.add_s3_bytes(AccountedOp::Get, len);
                 self.wire_bytes.record(phase, len);
                 note_get(
@@ -1727,6 +1743,7 @@ impl LogSegmentFetcher {
                     len,
                     got.total_size,
                     phase,
+                    WireKind::WholeObject,
                 );
                 Ok::<_, LogFetchError>((got, reservation))
             }
@@ -1912,6 +1929,13 @@ impl LogSegmentFetcher {
     #[must_use]
     pub fn has_cache(&self) -> bool {
         self.cache.is_some()
+    }
+
+    /// The store this fetcher reads from, uncached, for a reader of the same
+    /// bucket's other objects (the count-index reader's `.cidx` GETs).
+    #[must_use]
+    pub fn store(&self) -> &Arc<dyn ObjectStoreBackend> {
+        &self.store
     }
 
     /// The object-size threshold above which a tenant-aware fetch reads only
@@ -2205,20 +2229,23 @@ impl LogSegmentFetcher {
                                 "GetLimiter semaphore closed unexpectedly".to_string(),
                             ),
                         })?;
-                self.store
-                    .get(key, GetRange::Full)
-                    .in_get_phase(ReadPhases::SCAN.blocks.into())
-                    .await
-                    .map_err(|source| LogFetchError::Store {
-                        key: key.to_string(),
-                        source,
-                    })
+                accounting.record_s3_request(AccountedOp::Get);
+                tallied_get(
+                    accounting,
+                    self.store
+                        .get(key, GetRange::Full)
+                        .in_get_phase(ReadPhases::SCAN.blocks.into()),
+                )
+                .await
+                .map_err(|source| LogFetchError::Store {
+                    key: key.to_string(),
+                    source,
+                })
             }
             .instrument(fetch_span.clone())
             .await?;
             let total_size = got.total_size;
             let bytes = attach_reservation(got.data, reservation);
-            accounting.record_s3_request(AccountedOp::Get);
             accounting.add_s3_bytes(AccountedOp::Get, bytes.len() as u64);
             // #913: a data read, so the whole object's wire bytes are the
             // scan phase's (`ReadPhases::SCAN.blocks`).
@@ -2231,6 +2258,7 @@ impl LogSegmentFetcher {
                 bytes.len() as u64,
                 total_size,
                 ReadPhases::SCAN.blocks,
+                WireKind::WholeObject,
             );
             // This funnel issues exactly one whole-object GET per call.
             fetch_span.record("s3_requests", 1u64);
@@ -2419,6 +2447,111 @@ impl LogSegmentFetcher {
                 tenant_hash,
                 query,
                 columns,
+                ProbePhase::Scan,
+                accounting,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let key = &seg_ref.data_object_key;
+        let span = decode_span();
+        let (scan, block_job_bytes) = self
+            .open_scan_on_gate(
+                key,
+                &bytes,
+                query,
+                columns,
+                None,
+                false,
+                &[],
+                true,
+                accounting,
+                &span,
+            )
+            .await?;
+        Ok(Some(self.scan_handle(
+            key,
+            bytes,
+            scan,
+            block_job_bytes,
+            query,
+            span,
+            accounting,
+        )))
+    }
+
+    /// [`scan_accounted_with_tenant`](Self::scan_accounted_with_tenant), with
+    /// an above-threshold ranged read restricted to `blocks`, whole-object
+    /// block indices, ascending (the count-index shortcut's verify and edge
+    /// blocks, ADR-5255 decision 9). The open is the same pruned open over the
+    /// object, so the scan's survivor list, its
+    /// [`next_block_index`](LogSegmentScan::next_block_index) and
+    /// `stats().blocks_total` are the whole object's, whatever `blocks` holds.
+    /// Only `blocks`' pages are fetched, so the caller skips every other
+    /// survivor ([`skip_next_block`](LogSegmentScan::skip_next_block)):
+    /// decoding one addresses pages this never brought, a typed `Corrupt`
+    /// error. At or below the threshold, and when the coverage crossover
+    /// fires, the whole object is read.
+    pub async fn scan_accounted_with_tenant_blocks(
+        &self,
+        seg_ref: &SegmentRef,
+        tenant_hash: TenantHash,
+        query: &LogQuery,
+        columns: &ColumnSelection,
+        blocks: &[usize],
+        accounting: &QueryAccounting,
+    ) -> Result<Option<LogSegmentScan>, LogFetchError> {
+        let result = self
+            .scan_accounted_with_tenant_blocks_unsettled(
+                seg_ref,
+                tenant_hash,
+                query,
+                columns,
+                blocks,
+                accounting,
+            )
+            .await;
+        let result = self
+            .settle_version_refusal(seg_ref, ReadPhases::SCAN.metadata, accounting, result)
+            .await;
+        if let Ok(Some(_)) = &result {
+            accounting.add_segments_opened(1);
+        }
+        result
+    }
+
+    /// The body of
+    /// [`scan_accounted_with_tenant_blocks`](Self::scan_accounted_with_tenant_blocks),
+    /// before [`settle_version_refusal`](Self::settle_version_refusal).
+    async fn scan_accounted_with_tenant_blocks_unsettled(
+        &self,
+        seg_ref: &SegmentRef,
+        tenant_hash: TenantHash,
+        query: &LogQuery,
+        columns: &ColumnSelection,
+        blocks: &[usize],
+        accounting: &QueryAccounting,
+    ) -> Result<Option<LogSegmentScan>, LogFetchError> {
+        // `survivors: blocks` names no other owner, so the ranged read keeps
+        // only `blocks` as candidates and the crossover weighs only them.
+        let owned = OwnedBlocks {
+            blocks,
+            survivors: blocks,
+            dirs: None,
+        };
+        let Some((bytes, _blocks_read, _)) = self
+            .tenant_bytes_with_footer(
+                seg_ref,
+                tenant_hash,
+                query,
+                columns,
+                None,
+                None,
+                None,
+                Some(owned),
+                None,
+                None,
                 ProbePhase::Scan,
                 accounting,
             )
@@ -2795,9 +2928,9 @@ impl LogSegmentFetcher {
             // Fallback: a predicate the skip index cannot decide (a `has_word`/`equals`
             // content arm with only a per-block bloom, an attribute-equality POSTINGS
             // prune, a stream filter), or an object at or below
-            // `plan_whole_object_bound`. `plan_segment_keyed` plans from BLOOM
-            // instead (ADR-5009 decision 1 and its 2026-12-13 amendment) only a
-            // query that passes `LogQuery::plan_from_tail_sections`, on an object
+            // `plan_whole_object_bound`. `plan_segment_keyed` plans from the
+            // tail sections instead (ADR-5009 decision 1 and its amendments)
+            // only a query that passes `LogQuery::plan_from_tail_sections`, on an object
             // above the bound whose
             // event span is ordered and overlaps the window. Such a query reaches
             // this fallback only for an object at or under the bound or with an
@@ -2960,13 +3093,14 @@ impl LogSegmentFetcher {
     /// other segment, and every query with no arm, is planned by
     /// `plan_segment` over the query without its arms, with nothing
     /// restricted, except a query the tail sections decide
-    /// ([`plans_from_blooms`](Self::plans_from_blooms): `has_word` arms, alone
-    /// or beside numeric, attribute-equality, stream-attribute or key arms) on
-    /// an object above
+    /// ([`plans_from_blooms`](Self::plans_from_blooms): `has_word`, numeric,
+    /// attribute-equality, stream-attribute or key arms, at least one and
+    /// nothing else) on an object above
     /// [`plan_whole_object_bound`](Self::plan_whole_object_bound) whose span
     /// is ordered and overlaps the window (ADR-5009 decision 1). That one is
-    /// planned from the footer probe, the four directories and BLOOM, with no
-    /// BLOCKS byte read: its survivors are the reader's own prune, nothing is
+    /// planned from the footer probe, the four directories and the filter
+    /// sections its arms read (BLOOM for `has_word`, POSTINGS for an
+    /// attribute equality), with no BLOCKS byte read: its survivors are the reader's own prune, nothing is
     /// restricted, and the tail bytes it read are returned in
     /// [`KeyedSegmentPlan::sections`] for the scan to place. The probe's reads
     /// are charged to `key_index_accounting`, the rest to `plan_accounting`.
@@ -3189,10 +3323,11 @@ impl LogSegmentFetcher {
 
     /// Whether [`plan_segment_keyed`](Self::plan_segment_keyed) plans
     /// `seg_ref` from its tail sections rather than reading it whole
-    /// (ADR-5009 decision 1 and its 2026-12-13 amendment): the query's block
-    /// predicate is `has_word` arms with only tail-decided prune, stream and
-    /// KEY_IDX arms beside them ([`LogQuery::plan_from_tail_sections`]) and
-    /// the object is above
+    /// (ADR-5009 decision 1 and its 2026-12-13 and 2026-12-14 amendments):
+    /// the query's block predicate is `has_word` content arms, tail-decided
+    /// prune arms, stream-attribute arms and KEY_IDX arms, at least one of
+    /// them and nothing else, the content list possibly empty
+    /// ([`LogQuery::plan_from_tail_sections`]), and the object is above
     /// [`plan_whole_object_bound`](Self::plan_whole_object_bound). The caller
     /// still requires an ordered span that overlaps the query window. A query
     /// with KEY_IDX arms probes KEY_IDX first; unless an arm is absent it then
@@ -3491,6 +3626,66 @@ impl LogSegmentFetcher {
             .await;
         self.settle_version_refusal(seg_ref, QueryPhase::Plan, accounting, result)
             .await
+    }
+
+    /// SKIP_IDX of `seg_ref` alone, for a reader that wants the per-block
+    /// bounds and counts and no block: the count-index reader
+    /// (`crate::count_index_read`). Read at every object size, charged to the
+    /// plan phase on `accounting`.
+    ///
+    /// Above [`Self::block_range_threshold`] it is the ranged read of the
+    /// footer and SKIP_IDX ([`BlockRangeFetcher::fetch_skip_index`]). At or
+    /// below it, where that ranged read's precondition does not hold, it is
+    /// a whole-object read through the funnel the scan's own whole-object
+    /// read uses (`whole_object_bytes`), with SKIP_IDX decoded from
+    /// those bytes. Either way a refusal of an
+    /// out-of-window trailer version is settled against the content hash as
+    /// on every other open path ([`Self::settle_version_refusal`]), so a
+    /// genuine object of another version is
+    /// [`LogFetchError::UnsupportedVersion`], not corruption.
+    pub async fn fetch_skip_index_any_size(
+        &self,
+        seg_ref: &SegmentRef,
+        tenant_hash: TenantHash,
+        accounting: &QueryAccounting,
+    ) -> Result<SkipIndex, LogFetchError> {
+        let result = if seg_ref.object_size > self.block_range_threshold {
+            self.block_range
+                .fetch_skip_index(seg_ref, tenant_hash, accounting)
+                .await
+                .map(|(skip, _)| skip)
+        } else {
+            self.skip_index_of_whole(seg_ref, tenant_hash, accounting)
+                .await
+        };
+        self.settle_version_refusal(seg_ref, QueryPhase::Plan, accounting, result)
+            .await
+    }
+
+    /// The at-or-below-threshold arm of
+    /// [`fetch_skip_index_any_size`](Self::fetch_skip_index_any_size).
+    async fn skip_index_of_whole(
+        &self,
+        seg_ref: &SegmentRef,
+        tenant_hash: TenantHash,
+        accounting: &QueryAccounting,
+    ) -> Result<SkipIndex, LogFetchError> {
+        let key = seg_ref.data_object_key.as_str();
+        let bytes = self
+            .whole_object_bytes(seg_ref, tenant_hash, QueryPhase::Plan, accounting)
+            .await?;
+        let footer = footer::open_source(&bytes).map_err(|source| corrupt(key, source))?;
+        let desc = *footer
+            .section(kind::SKIP_IDX)
+            .ok_or_else(|| corrupt(key, LogSegError::Corrupted("missing SKIP_IDX".into())))?;
+        let stored = bytes
+            .read(desc.offset, desc.len)
+            .map_err(|source| corrupt(key, source))?;
+        let raw = self
+            .block_range
+            .decode_section_on_gate(key, &stored, &desc, accounting)
+            .await?;
+        SkipIndex::decode(&raw, MAX_BLOCKS).map_err(|source| corrupt(key, source))
     }
 
     /// The body of the public method of the same name, before
@@ -4079,7 +4274,9 @@ impl LogSegmentFetcher {
     /// [`tenant_bytes_with_footer`](Self::tenant_bytes_with_footer) and by the
     /// predicate-free full-window whole-segment path
     /// ([`scan_whole_accounted_with_tenant`](Self::scan_whole_accounted_with_tenant),
-    /// #693 part 3), which reads the whole object in one GET regardless of size.
+    /// #693 part 3), which reads the whole object in one GET regardless of size,
+    /// and by the at-or-below-threshold arm of
+    /// [`fetch_skip_index_any_size`](Self::fetch_skip_index_any_size).
     ///
     /// `phase` is the [`QueryPhase`] the GET's WIRE bytes are charged to
     /// (#913). This read exists to obtain block data, so its caller passes
@@ -4209,18 +4406,21 @@ impl LogSegmentFetcher {
                                 "GetLimiter semaphore closed unexpectedly".to_string(),
                             ),
                         })?;
-                self.store
-                    .get(key, GetRange::Full)
-                    .in_get_phase(phase.into())
-                    .await
-                    .map_err(|source| LogFetchError::Store {
-                        key: key.to_string(),
-                        source,
-                    })
+                accounting.record_s3_request(AccountedOp::Get);
+                tallied_get(
+                    accounting,
+                    self.store
+                        .get(key, GetRange::Full)
+                        .in_get_phase(phase.into()),
+                )
+                .await
+                .map_err(|source| LogFetchError::Store {
+                    key: key.to_string(),
+                    source,
+                })
             }
             .instrument(fetch_span.clone())
             .await?;
-            accounting.record_s3_request(AccountedOp::Get);
             accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
             self.wire_bytes.record(phase, got.data.len() as u64);
             note_get(
@@ -4230,6 +4430,7 @@ impl LogSegmentFetcher {
                 got.data.len() as u64,
                 got.total_size,
                 phase,
+                WireKind::WholeObject,
             );
             fetch_span.record("s3_requests", 1u64);
             fetch_span.record("s3_bytes", got.data.len() as u64);
@@ -4249,12 +4450,14 @@ impl LogSegmentFetcher {
                             "GetLimiter semaphore closed unexpectedly".to_string(),
                         )
                     })?;
-                    let got = self
-                        .store
-                        .get(key, GetRange::Full)
-                        .in_get_phase(phase.into())
-                        .await?;
                     accounting.record_s3_request(AccountedOp::Get);
+                    let got = tallied_get(
+                        accounting,
+                        self.store
+                            .get(key, GetRange::Full)
+                            .in_get_phase(phase.into()),
+                    )
+                    .await?;
                     accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
                     self.wire_bytes.record(phase, got.data.len() as u64);
                     note_get(
@@ -4264,6 +4467,7 @@ impl LogSegmentFetcher {
                         got.data.len() as u64,
                         got.total_size,
                         phase,
+                        WireKind::WholeObject,
                     );
                     Ok(got.data)
                 })
@@ -4988,7 +5192,7 @@ pub const DEFAULT_LOG_COALESCE_GAP: u64 = 64 * 1024;
 /// block/chunk-run GETs -- ~5.46 GETs/object measured on q20, on objects that
 /// held STREAM_DIR and FIELD_DIR at the front), so it cannot save enough bytes
 /// to pay for itself until the object exceeds this many request-costs. 5 x 1.8
-/// MiB ~= 8.9 MiB reproduces q20's measured whole-object break-even.
+/// MiB ~= 9.0 MiB reproduces q20's measured whole-object break-even.
 ///
 /// This is ADR-0904's derived crossover. The cost-based projection break-even
 /// does not use it: [`crate::resolve_logs_fetch`] sets that one at three
@@ -5632,15 +5836,15 @@ impl LogSegmentFetcher {
                     ),
                 })?;
             accounting.record_s3_request(AccountedOp::Get);
-            let got = self
-                .store
-                .get(key, range)
-                .in_get_phase(phase.into())
-                .await
-                .map_err(|source| LogFetchError::Store {
-                    key: key.to_string(),
-                    source,
-                })?;
+            let got = tallied_get(
+                accounting,
+                self.store.get(key, range).in_get_phase(phase.into()),
+            )
+            .await
+            .map_err(|source| LogFetchError::Store {
+                key: key.to_string(),
+                source,
+            })?;
             accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
             self.wire_bytes.record(phase, got.data.len() as u64);
             note_get(
@@ -5650,6 +5854,7 @@ impl LogSegmentFetcher {
                 got.data.len() as u64,
                 got.total_size,
                 phase,
+                WireKind::Other,
             );
             check_extent_len(key, got.data.len(), len)?;
             return Ok(attach_reservation(got.data, reservation));
@@ -5661,11 +5866,11 @@ impl LogSegmentFetcher {
                     StoreError::Transient("GetLimiter semaphore closed unexpectedly".to_string())
                 })?;
                 accounting.record_s3_request(AccountedOp::Get);
-                let got = self
-                    .store
-                    .get(key, range)
-                    .in_get_phase(phase.into())
-                    .await?;
+                let got = tallied_get(
+                    accounting,
+                    self.store.get(key, range).in_get_phase(phase.into()),
+                )
+                .await?;
                 accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
                 self.wire_bytes.record(phase, got.data.len() as u64);
                 note_get(
@@ -5675,6 +5880,7 @@ impl LogSegmentFetcher {
                     got.data.len() as u64,
                     got.total_size,
                     phase,
+                    WireKind::Other,
                 );
                 if got.data.len() as u64 != len {
                     return Err(crate::fetcher::CacheFetchError::Corrupt {
@@ -5811,7 +6017,8 @@ pub(crate) enum PlanKeys<'a> {
     /// A tier-2 `Blocks` answer: no KEY_IDX byte is read.
     Known(&'a [u32]),
     /// No key restriction: a tail-decided query with no KEY_IDX arm
-    /// ([`LogQuery::plan_from_tail_sections`], ADR-5009 decision 1), planned
+    /// ([`LogQuery::plan_from_tail_sections`], ADR-5009 decision 1 and its
+    /// amendments), planned
     /// from the directories and the filter sections its arms need, whose tail
     /// bytes are carried.
     Unrestricted,
@@ -6234,6 +6441,25 @@ enum ExtentClass {
     /// [`BlockRangeFetcher::settle_probe`] admits it once the footer the
     /// same read produced shows the range shares no byte with BLOCKS.
     Probe,
+}
+
+impl WireKind {
+    /// What a cache-routed read of `[start, start + len)` of an
+    /// `object_size`-byte object holds, for the probe wire split (issue
+    /// #5121): [`WireKind::WholeObject`] when it covers the object,
+    /// [`WireKind::TailSection`] when the footer placed it clear of BLOCKS
+    /// ([`ExtentClass::Tail`]), and [`WireKind::Other`] otherwise, which takes
+    /// in every [`ExtentClass::Probe`] read shorter than the object: its
+    /// footer is not yet parsed.
+    fn of_extent(class: ExtentClass, start: u64, len: u64, object_size: u64) -> Self {
+        if object_size > 0 && start == 0 && len >= object_size {
+            WireKind::WholeObject
+        } else if class == ExtentClass::Tail {
+            WireKind::TailSection
+        } else {
+            WireKind::Other
+        }
+    }
 }
 
 impl ExtentClass {
@@ -6893,11 +7119,14 @@ impl BlockRangeFetcher {
     /// on [`Self::phase_wire_byte_counter`] (#913). Every GET this fetcher
     /// issues passes through here, so the per-phase totals and the
     /// `QueryAccounting` GET total are written from one place and cannot drift.
+    /// `kind` is what the read holds, for the statement's probe wire split
+    /// (issue #5121); it is recorded only for a [`QueryPhase::Probe`] GET.
     async fn store_get(
         &self,
         key: &str,
         range: GetRange,
         phase: QueryPhase,
+        kind: WireKind,
         accounting: &QueryAccounting,
     ) -> Result<GetOutcome, LogFetchError> {
         let _permit = self
@@ -6910,16 +7139,16 @@ impl BlockRangeFetcher {
                     "GetLimiter semaphore closed unexpectedly".to_string(),
                 ),
             })?;
-        let got = self
-            .store
-            .get(key, range)
-            .in_get_phase(phase.into())
-            .await
-            .map_err(|source| LogFetchError::Store {
-                key: key.to_string(),
-                source,
-            })?;
         accounting.record_s3_request(AccountedOp::Get);
+        let got = tallied_get(
+            accounting,
+            self.store.get(key, range).in_get_phase(phase.into()),
+        )
+        .await
+        .map_err(|source| LogFetchError::Store {
+            key: key.to_string(),
+            source,
+        })?;
         accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
         self.wire_bytes.record(phase, got.data.len() as u64);
         note_get(
@@ -6929,6 +7158,7 @@ impl BlockRangeFetcher {
             got.data.len() as u64,
             got.total_size,
             phase,
+            kind,
         );
         Ok(got)
     }
@@ -6938,15 +7168,17 @@ impl BlockRangeFetcher {
     /// [`LogFetchError::EtagChanged`] (ADR-0107 decision 1), never silently
     /// mixed data. The first live GET of a sequence establishes the pin (see
     /// [`EtagPin`]).
+    #[allow(clippy::too_many_arguments)]
     async fn store_get_pinned(
         &self,
         key: &str,
         range: GetRange,
         phase: QueryPhase,
+        kind: WireKind,
         pin: &EtagPin,
         accounting: &QueryAccounting,
     ) -> Result<GetOutcome, LogFetchError> {
-        let got = self.store_get(key, range, phase, accounting).await?;
+        let got = self.store_get(key, range, phase, kind, accounting).await?;
         pin.check(key, &got.etag)?;
         Ok(got)
     }
@@ -7039,10 +7271,11 @@ impl BlockRangeFetcher {
         if let Some(primed) = pin.primed_extent(start, len) {
             return Ok(primed);
         }
+        let kind = WireKind::of_extent(class, start, len, seg_ref.object_size);
         let key = seg_ref.data_object_key.as_str();
         let Some(cache) = &self.cache else {
             let got = self
-                .store_get_pinned(key, range, phase, pin, accounting)
+                .store_get_pinned(key, range, phase, kind, pin, accounting)
                 .await?;
             check_extent_len(key, got.data.len(), len)?;
             return Ok((got.data, ReadOutcome::Fetched));
@@ -7056,7 +7289,7 @@ impl BlockRangeFetcher {
             }
             accounting.record_cache_miss();
             let got = self
-                .store_get_pinned(key, range, phase, pin, accounting)
+                .store_get_pinned(key, range, phase, kind, pin, accounting)
                 .await?;
             check_extent_len(key, got.data.len(), len)?;
             return Ok((got.data, ReadOutcome::Fetched));
@@ -7067,7 +7300,7 @@ impl BlockRangeFetcher {
         let (bytes, outcome) = cache
             .get_or_fetch(cache_key, accounting.access_intent(), || async move {
                 let got = self
-                    .store_get_pinned(key, range, phase, pin, accounting)
+                    .store_get_pinned(key, range, phase, kind, pin, accounting)
                     .await
                     .map_err(to_cache_error)?;
                 check_extent_len(key, got.data.len(), len).map_err(to_cache_error)?;
@@ -8517,7 +8750,13 @@ impl BlockRangeFetcher {
         // cache key would have to claim a length too).
         if seg_ref.object_size == 0 {
             let got = self
-                .store_get(key, GetRange::Full, phases.blocks, accounting)
+                .store_get(
+                    key,
+                    GetRange::Full,
+                    phases.blocks,
+                    WireKind::WholeObject,
+                    accounting,
+                )
                 .await?;
             stats.probe_gets = 1;
             stats.whole_object = true;
@@ -10319,7 +10558,7 @@ impl BlockRangeFetcher {
             .filter(|_| self.admits(ExtentClass::Data));
         let Some(cache) = admitting else {
             let got = self
-                .store_get_pinned(key, range, phase, pin, accounting)
+                .store_get_pinned(key, range, phase, WireKind::Other, pin, accounting)
                 .await?;
             let blocks = split_run(key, run.abs_start, &got.data, &blocks)?;
             return Ok(RunOutcome {
@@ -10359,7 +10598,7 @@ impl BlockRangeFetcher {
         let lead_bytes = cache
             .fetch_peeked(lead_key, intent, || async {
                 let got = self
-                    .store_get_pinned(key, range, phase, pin, accounting)
+                    .store_get_pinned(key, range, phase, WireKind::Other, pin, accounting)
                     .await
                     .map_err(to_cache_error)?;
                 let split =
@@ -10431,6 +10670,7 @@ impl BlockRangeFetcher {
                             key,
                             GetRange::Range(ext.abs_start, ext.abs_end()),
                             phase,
+                            WireKind::Other,
                             pin,
                             accounting,
                         )
@@ -14967,6 +15207,158 @@ mod assembly_buffer_tests {
 }
 
 #[cfg(test)]
+mod plan_from_tail_sections_tests {
+    //! Which queries `LogQuery::plan_from_tail_sections` accepts (ADR-5009
+    //! decision 1 and its 2026-12-13 and 2026-12-14 amendments).
+
+    use super::*;
+    use crate::erasure::ErasurePredicate;
+    use ravel_logseg::FieldType;
+
+    fn query() -> LogQuery {
+        LogQuery::new(0, 1_000)
+    }
+
+    fn has_word() -> Predicate {
+        Predicate::HasWord {
+            field: FieldSel::Body,
+            word: "error".into(),
+        }
+    }
+
+    fn attr_eq() -> Predicate {
+        Predicate::Equals {
+            field: FieldSel::Attr("service.name".into()),
+            value: AttrValue::Str("cart".into()),
+        }
+    }
+
+    fn num_range() -> Predicate {
+        Predicate::NumRange {
+            field: FieldSel::Attr("code".into()),
+            ty: FieldType::I64,
+            min: Some(0),
+            max: Some(10),
+        }
+    }
+
+    fn contains() -> Predicate {
+        Predicate::Contains {
+            key: "region".into(),
+            needle: "eu".into(),
+            negated: false,
+        }
+    }
+
+    fn key_arm() -> KeyEquals {
+        KeyEquals::new(
+            "request.id",
+            KeyType::Str,
+            ravel_logseg::key_index::key8_str("r2"),
+        )
+    }
+
+    /// A block-decision arm with no content arm plans from the tail: an
+    /// attribute equality (Q73's shape), a numeric range, a numeric
+    /// not-equal, a stream-attribute arm, a KEY_IDX arm, and the equality
+    /// beside the range.
+    #[test]
+    fn a_block_decision_arm_without_content_is_accepted() {
+        let accepted = [
+            ("attribute equality", query().with_prune(attr_eq())),
+            ("numeric range", query().with_prune(num_range())),
+            (
+                "numeric not-equal",
+                query().with_prune(Predicate::NumNotEq {
+                    field: FieldSel::Attr("code".into()),
+                    value: 3,
+                }),
+            ),
+            (
+                "stream attribute",
+                query().with_stream_attr(StreamAttrEquals::new(
+                    "service.name",
+                    AttrValue::Str("cart".into()),
+                )),
+            ),
+            ("KEY_IDX arm", query().with_key_equals(key_arm())),
+            (
+                "equality and range",
+                query().with_prune(attr_eq()).with_prune(num_range()),
+            ),
+        ];
+        for (label, q) in accepted {
+            assert!(q.content.is_empty(), "{label}: no content arm");
+            assert!(q.plan_from_tail_sections(), "{label}");
+        }
+    }
+
+    /// A query with no block-decision arm keeps the route
+    /// `is_block_predicate_free` gives it: the ts window alone, and the ts
+    /// window with only pending erasure.
+    #[test]
+    fn no_block_decision_arm_is_refused() {
+        let bare = query();
+        assert!(bare.is_block_predicate_free());
+        assert!(!bare.plan_from_tail_sections(), "ts window alone");
+        let erased = query().with_erasure(vec![ErasurePredicate::new(
+            vec![("user".into(), "u1".into())],
+            0,
+            0,
+        )]);
+        assert!(!erased.plan_from_tail_sections(), "pending erasure alone");
+    }
+
+    /// Any content arm that is not `has_word` keeps the whole-object plan,
+    /// with or without a block-decision arm beside it; `has_word` beside the
+    /// equality is accepted as before.
+    #[test]
+    fn a_non_has_word_content_arm_is_refused() {
+        assert!(
+            !query()
+                .with_prune(attr_eq())
+                .with_content(contains())
+                .plan_from_tail_sections(),
+            "Contains beside an attribute equality"
+        );
+        assert!(
+            !query().with_content(contains()).plan_from_tail_sections(),
+            "Contains alone"
+        );
+        assert!(
+            !query()
+                .with_content(Predicate::Equals {
+                    field: FieldSel::Body,
+                    value: AttrValue::Str("x".into()),
+                })
+                .plan_from_tail_sections(),
+            "Equals on the body"
+        );
+        assert!(
+            query()
+                .with_prune(attr_eq())
+                .with_content(has_word())
+                .plan_from_tail_sections(),
+            "has_word beside an attribute equality"
+        );
+    }
+
+    /// A prune-only arm the tail sections do not decide keeps the
+    /// whole-object plan, with no content arm too.
+    #[test]
+    fn a_prune_arm_the_tail_does_not_decide_is_refused() {
+        assert!(
+            !query()
+                .with_prune(Predicate::Equals {
+                    field: FieldSel::Body,
+                    value: AttrValue::Str("x".into()),
+                })
+                .plan_from_tail_sections()
+        );
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tail_section_placement_tests {
     //! Which tail sections the scan over a ranged open reads, and which the
@@ -16590,16 +16982,29 @@ mod read_gate_tests {
     /// records the one open: one under plan, none on the key-index handle the
     /// probe's KEY_IDX read is charged to.
     ///
+    /// The `Contains` arm keeps the statement off the tail plan, which a
+    /// KEY_IDX arm alone now takes (ADR-5009, 2026-12-14 amendment).
+    ///
     /// FLIP: also counting in the `Unkeyed` arm before the hand-off reads
     /// `left: (2, 0), right: (1, 0)`.
     #[tokio::test]
     async fn a_declined_key_probe_hands_off_one_open_under_plan() {
         let (fetcher, seg_ref) = keyed_fixture().await;
-        let query = LogQuery::new(i64::MIN, i64::MAX).with_key_equals(KeyEquals::new(
-            "user.id",
-            KeyType::Str,
-            ravel_logseg::key_index::key8_str("u1"),
-        ));
+        let query = LogQuery::new(i64::MIN, i64::MAX)
+            .with_key_equals(KeyEquals::new(
+                "user.id",
+                KeyType::Str,
+                ravel_logseg::key_index::key8_str("u1"),
+            ))
+            .with_content(Predicate::Contains {
+                key: "region".into(),
+                needle: "eu".into(),
+                negated: false,
+            });
+        assert!(
+            !query.plan_from_tail_sections(),
+            "the Contains arm keeps the unkeyed route"
+        );
         let plan = QueryAccounting::new();
         let key_index = QueryAccounting::new();
         let keyed = fetcher
@@ -18512,6 +18917,78 @@ mod owned_block_plan_tests {
         }
     }
 
+    /// Issue #5121: a partition's open of the front-gap object with no carried
+    /// footer, wired as the SQL logs scan wires it, issues two probe-labelled
+    /// GETs. Its suffix probe is charged before the footer that locates
+    /// BLOCKS is parsed, so the statement's probe wire split counts it as
+    /// other bytes; its front-pair GET reads STREAM_DIR, the pad and FIELD_DIR,
+    /// all clear of BLOCKS by the parsed footer, so it is tail-section bytes.
+    /// The block run is the scan's and in none of the figures, and the three
+    /// byte figures sum to the fetcher's probe wire bytes.
+    ///
+    /// Fails against counting every probe read as tail (two tail GETs) and
+    /// against counting none as tail (tail 0).
+    #[tokio::test]
+    async fn an_open_splits_its_probe_reads_into_tail_and_other() {
+        const PAD: u64 = 64;
+        let fx = front_pair_gap_fixture(PAD as usize).await;
+        let parsed = footer::open(&fx.object).expect("footer");
+        let stream = parsed.section(kind::STREAM_DIR).expect("STREAM_DIR");
+        let field = parsed.section(kind::FIELD_DIR).expect("FIELD_DIR");
+        let suffix = fx
+            .fetcher
+            .block_range
+            .effective_suffix_len(fx.seg.object_size);
+        let statement = PhaseAccounting::new();
+        let fetcher = fx
+            .fetcher
+            .clone()
+            .with_refetch_scope(statement.refetch_scope(QueryPhase::Scan, None));
+        let owned = [4usize, 5, 6, 7];
+        fetcher
+            .block_range
+            .fetch_object_with_footer_subset(
+                &fx.seg,
+                TENANT,
+                i64::MIN,
+                i64::MAX,
+                &[],
+                &ColumnSelection::fixed_only(),
+                None,
+                ReadPhases::SCAN,
+                Some(OwnedBlocks {
+                    blocks: &owned,
+                    survivors: &EVERY_BLOCK,
+                    dirs: None,
+                }),
+                None,
+                None,
+                FilterSections::ALL,
+                statement.scan(),
+            )
+            .await
+            .expect("open");
+        let split = statement.snapshot().probe_wire;
+        assert_eq!(
+            split,
+            crate::ProbeWireSplit {
+                tail_section_bytes: stream.len + PAD + field.len,
+                tail_section_gets: 1,
+                whole_object_bytes: 0,
+                whole_object_gets: 0,
+                other_bytes: suffix,
+                other_gets: 1,
+            }
+        );
+        let wire = fetcher.phase_wire_byte_counter().snapshot();
+        assert_eq!(split.total_bytes(), wire.phase(QueryPhase::Probe));
+        assert_eq!(split.total_gets(), wire.phase_requests(QueryPhase::Probe));
+        assert!(
+            wire.phase(QueryPhase::Scan) > 0,
+            "the block run is the scan's"
+        );
+    }
+
     /// A stream-attribute filter resolves against the carried STREAM_DIR: on an
     /// object with STREAM_DIR ahead of BLOCKS ([`front_directory_order_fixture`]) the
     /// open's ranged fetch places no front section, so reading STREAM_DIR out
@@ -19148,6 +19625,62 @@ mod version_refusal_tests {
         out
     }
 
+    /// Issue #5129: the hash re-read's GET failing is one request and zero
+    /// bytes on the refusing read's handle. Unfaulted, a ranged plan's suffix
+    /// probe and its one-chunk re-read are two GETs, of `PROBE` bytes and the
+    /// object's size; failing the re-read leaves two requests and the probe's
+    /// bytes.
+    ///
+    /// Fails against Ok-only charging (one request) and against charging the
+    /// re-read's requested range on failure (the object's size appears).
+    #[tokio::test]
+    async fn a_failed_hash_reread_is_one_request_and_no_bytes() {
+        use ravel_object_store::fault::{
+            FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+        };
+        let (store, seg, _) = stamped(true).await;
+        let size = seg.object_size;
+        let q = LogQuery::new(0, 10);
+        let gets = |acc: &QueryAccounting| {
+            let snap = acc.snapshot();
+            (
+                snap.s3_requests(AccountedOp::Get),
+                snap.s3_bytes(AccountedOp::Get),
+            )
+        };
+
+        let reference = QueryAccounting::new();
+        let err = ranged(Arc::clone(&store))
+            .plan_segment(&seg, TENANT, &q, &reference)
+            .await
+            .err()
+            .expect("refused");
+        assert!(
+            matches!(err, LogFetchError::UnsupportedVersion { .. }),
+            "{err:?}"
+        );
+        assert_eq!(gets(&reference), (2, PROBE + size));
+
+        let plan = FaultPlan::default().with_rule(
+            Rule::new(Op::Get, ScriptedFault::Permanent("injected".into()))
+                .with_key_contains(KEY)
+                .with_occurrence(Occurrence::Nth(2)),
+        );
+        let fault = Arc::new(FaultStore::new(store, plan));
+        let failed = QueryAccounting::new();
+        let err = LogSegmentFetcher::new(fault.clone())
+            .with_block_range_threshold(0)
+            .with_projection_break_even_bytes(Some(0))
+            .with_suffix_len(PROBE)
+            .plan_segment(&seg, TENANT, &q, &failed)
+            .await
+            .err()
+            .expect("the re-read fails");
+        assert!(matches!(err, LogFetchError::Store { .. }), "{err:?}");
+        assert_eq!(fault.fault_count(Op::Get, FaultKind::Permanent), 1);
+        assert_eq!(gets(&failed), (2, PROBE));
+    }
+
     /// The footer probe the ranged cost tests read first: wide enough to hold
     /// the trailer, narrower than the object, so the open is a ranged one.
     const PROBE: u64 = 64;
@@ -19287,6 +19820,90 @@ mod version_refusal_tests {
         let want = (2, PROBE + seg.object_size);
         assert_eq!(wire(&f), only(ReadPhases::SCAN.metadata, want.0, want.1));
         assert_eq!(pooled_gets(&acc), want);
+    }
+
+    /// Issue #5121: the hash re-read is a whole-object probe read, so the
+    /// statement's probe wire split counts it as whole-object bytes, never as
+    /// tail-section bytes, and the suffix probe before it, charged before any
+    /// footer was parsed, as other bytes. The three byte figures sum to the
+    /// fetcher's probe wire bytes.
+    ///
+    /// Fails against counting every probe read as tail (tail would be the
+    /// probe plus the object), and against counting the re-read as other.
+    #[tokio::test]
+    async fn the_hash_reread_is_whole_object_in_the_probe_wire_split() {
+        let (store, seg, _) = stamped(true).await;
+        let statement = PhaseAccounting::new();
+        let f = ranged(store).with_refetch_scope(statement.refetch_scope(QueryPhase::Scan, None));
+        let err = f
+            .scan_accounted_with_tenant(
+                &seg,
+                TENANT,
+                &LogQuery::new(0, 10),
+                &ColumnSelection::all(),
+                statement.scan(),
+            )
+            .await
+            .err()
+            .expect("refused");
+        assert!(
+            matches!(err, LogFetchError::UnsupportedVersion { .. }),
+            "{err:?}"
+        );
+        let split = statement.snapshot().probe_wire;
+        assert_eq!(
+            split,
+            crate::ProbeWireSplit {
+                tail_section_bytes: 0,
+                tail_section_gets: 0,
+                whole_object_bytes: seg.object_size,
+                whole_object_gets: 1,
+                other_bytes: PROBE,
+                other_gets: 1,
+            }
+        );
+        let wire = f.phase_wire_byte_counter().snapshot();
+        assert_eq!(split.total_bytes(), wire.phase(QueryPhase::Probe));
+        assert_eq!(split.total_gets(), wire.phase_requests(QueryPhase::Probe));
+    }
+
+    /// The hash re-read charges the HTTP requests its GET issued beyond the
+    /// first (ADR-5171 decision 2). The plan's suffix probe is one request
+    /// here and the re-read's bounded range is 4, so the 3 extra requests are
+    /// the re-read's alone.
+    ///
+    /// FLIP: await the re-read's `store.get` in `settle_version_refusal`
+    /// without `tallied_get` and the extra requests read 0.
+    #[tokio::test]
+    async fn the_hash_reread_charges_its_requests_beyond_the_first() {
+        use crate::tally_test_support::TallyingStore;
+
+        let (store, seg, _) = stamped(true).await;
+        let store = Arc::new(TallyingStore::new(store, |_, range| match range {
+            GetRange::Range(..) => 4,
+            GetRange::Full | GetRange::Suffix(_) => 1,
+        }));
+        let acc = QueryAccounting::new();
+        let err = LogSegmentFetcher::new(store.clone())
+            .with_block_range_threshold(0)
+            .with_projection_break_even_bytes(Some(0))
+            .with_suffix_len(PROBE)
+            .plan_segment(&seg, TENANT, &LogQuery::new(0, 10), &acc)
+            .await
+            .err()
+            .expect("refused");
+        assert!(
+            matches!(err, LogFetchError::UnsupportedVersion { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            store.calls_by_kind(),
+            (0, 1, 1),
+            "the suffix probe and the one-chunk re-read: {:?}",
+            store.calls()
+        );
+        assert_eq!(pooled_gets(&acc), (2, PROBE + seg.object_size));
+        assert_eq!(acc.snapshot().s3_get_extra_requests(), 3);
     }
 
     /// The planner's probe is a plan-phase read, so its hash re-read is too.
@@ -20829,5 +21446,380 @@ mod refetch_whole_object_tests {
         assert_eq!(snap.scan.s3_requests(AccountedOp::Get), 1);
         assert_eq!(snap.scan.cache_hits, 3, "the cache served the re-reads");
         assert_eq!(snap.refetch, crate::RefetchCounts::default());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod failed_get_accounting_tests {
+    //! Issue #5129: an RLOG GET that fails is charged one request and no bytes
+    //! on the handle of the phase that issued it, and records nothing in the
+    //! statement's re-fetch tracker. One test per GET site class: the
+    //! whole-object read (uncached and through the read cache), the
+    //! untenanted whole-object fetch, the ranged footer probe, the ranged
+    //! BLOCKS read, the key-index leaf range and the version re-read.
+
+    use super::plan_block_stats_tests::RangeRecordingStore;
+    use super::*;
+    use ravel_catalog::SegmentLevel;
+    use ravel_logseg::writer::ObjectIdentity;
+    use ravel_logseg::{RlogWriter, stream_attrs_bytes};
+    use ravel_object_store::PutOptions;
+    use ravel_object_store::fault::{
+        FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+    };
+    use ravel_object_store::memory::MemoryStore;
+    use ravel_types::logstream::log_stream_id;
+    use uuid::Uuid;
+
+    use crate::PhaseAccountingSnapshot;
+
+    const TENANT: TenantHash = TenantHash([6u8; 16]);
+    const KEY: &str = "t/failed.rlog";
+
+    fn object() -> Vec<u8> {
+        let identity = ObjectIdentity {
+            tenant_hash: TENANT.0,
+            shard: 0,
+            writer_id: [3u8; 16],
+            writer_epoch: 1,
+            writer_seq: 1,
+        };
+        let resource = vec![("service.name".to_string(), AttrValue::Str("svc".into()))];
+        let mut w = RlogWriter::new(RlogConfig::default(), identity);
+        w.push(LogRecord {
+            stream_id: log_stream_id(&resource, "scope", "1.0", &[]),
+            stream_attrs: stream_attrs_bytes(&resource, "scope", "1.0", &[]),
+            ts_ns: 0,
+            observed_ts_ns: 0,
+            severity_num: 9,
+            severity_text: "INFO".into(),
+            body: "hello world".into(),
+            trace_id: None,
+            span_id: None,
+            flags: 0,
+            attrs: Vec::new(),
+        })
+        .expect("push");
+        w.finish().expect("finish")
+    }
+
+    fn seg_ref(size: u64) -> SegmentRef {
+        SegmentRef {
+            data_object_key: KEY.to_string(),
+            object_size: size,
+            min_event_ts_ns: 0,
+            max_event_ts_ns: 0,
+            ingest_hour_bucket: 0,
+            sample_count: 1,
+            series_count: 0,
+            shard: 0,
+            content_hash: [8u8; 32],
+            writer_id: Uuid::from_u128(3),
+            writer_epoch: 1,
+            writer_seq: 1,
+            created_unix_ns: 0,
+            level: SegmentLevel::L0,
+            segment_format_version: u32::from(footer::VERSION),
+            declared_column_stats: Default::default(),
+        }
+    }
+
+    async fn memory_with(bytes: &[u8]) -> Arc<MemoryStore> {
+        let store = Arc::new(MemoryStore::new());
+        store
+            .put(KEY, Bytes::copy_from_slice(bytes), PutOptions::default())
+            .await
+            .expect("put");
+        store
+    }
+
+    /// A store whose `nth` GET of [`KEY`] fails permanently.
+    async fn failing_nth(bytes: &[u8], nth: u64) -> Arc<FaultStore<Arc<MemoryStore>>> {
+        let plan = FaultPlan::default().with_rule(
+            Rule::new(Op::Get, ScriptedFault::Permanent("injected".into()))
+                .with_key_contains(KEY)
+                .with_occurrence(Occurrence::Nth(nth)),
+        );
+        Arc::new(FaultStore::new(memory_with(bytes).await, plan))
+    }
+
+    fn gets(snap: &QueryAccountingSnapshot) -> (u64, u64) {
+        (
+            snap.s3_requests(AccountedOp::Get),
+            snap.s3_bytes(AccountedOp::Get),
+        )
+    }
+
+    /// The ranged open the BLOCKS and footer tests drive: every read is a
+    /// range, the suffix probe holds the whole footer, and no coverage
+    /// promotion turns the BLOCKS read into a whole-object one.
+    fn ranged(store: Arc<dyn ObjectStoreBackend>, obj: &[u8]) -> LogSegmentFetcher {
+        let trailer = &obj[obj.len() - footer::TRAILER_LEN..];
+        let footer_len = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+        LogSegmentFetcher::new(Arc::clone(&store))
+            .with_block_range_threshold(0)
+            .with_block_range(
+                BlockRangeFetcher::new(store)
+                    .with_suffix_len(u64::from(footer_len) + footer::TRAILER_LEN as u64)
+                    .with_whole_object_threshold(0)
+                    .with_coverage_threshold(2.0),
+            )
+    }
+
+    /// Opens a ranged scan of [`KEY`] on the statement's scan handle and
+    /// decodes every block.
+    async fn ranged_scan(
+        f: &LogSegmentFetcher,
+        seg: &SegmentRef,
+        statement: &PhaseAccounting,
+    ) -> Result<(), LogFetchError> {
+        let mut scan = f
+            .scan_accounted_with_tenant(
+                seg,
+                TENANT,
+                &LogQuery::new(i64::MIN, i64::MAX),
+                &ColumnSelection::all(),
+                statement.scan(),
+            )
+            .await?
+            .expect("relevant");
+        while scan.next_block()?.is_some() {}
+        Ok(())
+    }
+
+    async fn whole_scan(
+        f: &LogSegmentFetcher,
+        seg: &SegmentRef,
+        statement: &PhaseAccounting,
+    ) -> Result<(), LogFetchError> {
+        f.scan_whole_accounted_with_tenant(
+            seg,
+            TENANT,
+            &LogQuery::new(i64::MIN, i64::MAX),
+            &ColumnSelection::all(),
+            statement.scan(),
+        )
+        .await?
+        .expect("relevant");
+        Ok(())
+    }
+
+    fn range_len(range: &GetRange, size: u64) -> u64 {
+        match *range {
+            GetRange::Full => size,
+            GetRange::Range(start, end) => end - start,
+            GetRange::Suffix(n) => n.min(size),
+        }
+    }
+
+    /// Whole-object read, with and without the read cache: the first scan's
+    /// GET fails and is charged one request and zero bytes to the scan handle;
+    /// the second scan's GET returns the object. The tracker sees only the
+    /// second, so it records no re-fetch.
+    ///
+    /// Fails against charging on the Ok path only (the first scan reads 0
+    /// requests), against charging the requested length on failure (the first
+    /// scan reads `size` bytes), and against noting the failed range in the
+    /// tracker (the second scan reads as a `size`-byte re-fetch).
+    #[tokio::test]
+    async fn a_failed_whole_object_get_is_one_request_and_no_bytes() {
+        let bytes = object();
+        let size = bytes.len() as u64;
+        assert!(
+            size < DEFAULT_LOG_WHOLE_OBJECT_THRESHOLD,
+            "whole-object path"
+        );
+        for cached in [false, true] {
+            let fault = failing_nth(&bytes, 1).await;
+            let mut f = LogSegmentFetcher::new(fault.clone());
+            if cached {
+                f = f.with_cache(Arc::new(ravel_cache::Cache::new(
+                    ravel_cache::CacheLimits::new(16 * 1024 * 1024, 100, 16 * 1024 * 1024),
+                )));
+            }
+            let statement = PhaseAccounting::new();
+            let f = f.with_refetch_scope(statement.refetch_scope(QueryPhase::Scan, None));
+            let seg = seg_ref(size);
+
+            let err = whole_scan(&f, &seg, &statement).await;
+            assert!(
+                err.is_err(),
+                "cached {cached}: the injected failure surfaces"
+            );
+            assert_eq!(
+                fault.fault_count(Op::Get, FaultKind::Permanent),
+                1,
+                "cached {cached}: the fault fired"
+            );
+            let failed = statement.snapshot();
+            assert_eq!(gets(&failed.scan), (1, 0), "cached {cached}");
+            assert_eq!(failed.pooled().total_s3_requests(), 1, "cached {cached}");
+
+            whole_scan(&f, &seg, &statement).await.expect("second scan");
+            let snap = statement.snapshot();
+            assert_eq!(gets(&snap.scan), (2, size), "cached {cached}");
+            assert_eq!(
+                snap.refetch,
+                crate::RefetchCounts::default(),
+                "cached {cached}: a failed GET is not a fetch"
+            );
+        }
+    }
+
+    /// The untenanted `fetch_accounted` funnel: its failed whole-object GET
+    /// reaches the caller's handle as one request and zero bytes.
+    #[tokio::test]
+    async fn a_failed_fetch_accounted_get_is_one_request_and_no_bytes() {
+        let bytes = object();
+        let size = bytes.len() as u64;
+        let fault = failing_nth(&bytes, 1).await;
+        let f = LogSegmentFetcher::new(fault.clone());
+        let seg = seg_ref(size);
+        let query = LogQuery::new(i64::MIN, i64::MAX);
+
+        let caller = QueryAccounting::new();
+        assert!(f.fetch_accounted(&seg, &query, &caller).await.is_err());
+        assert_eq!(fault.fault_count(Op::Get, FaultKind::Permanent), 1);
+        assert_eq!(gets(&caller.snapshot()), (1, 0));
+
+        f.fetch_accounted(&seg, &query, &caller)
+            .await
+            .expect("second fetch")
+            .expect("relevant");
+        assert_eq!(gets(&caller.snapshot()), (2, size));
+    }
+
+    /// The reference ranged scan: the ranges it reads, in order, and its
+    /// figures. Asserts the fixture's shape: the last GET is the only BLOCKS
+    /// read (the wire counter's one scan-phase request, of that range's
+    /// length).
+    async fn ranged_reference(bytes: &[u8]) -> (Vec<GetRange>, PhaseAccountingSnapshot) {
+        let size = bytes.len() as u64;
+        let recording = Arc::new(RangeRecordingStore::new(memory_with(bytes).await));
+        let f = ranged(recording.clone(), bytes);
+        let statement = PhaseAccounting::new();
+        ranged_scan(&f, &seg_ref(size), &statement)
+            .await
+            .expect("reference scan");
+        let ranges = recording.ranges();
+        assert!(ranges.len() >= 2, "a probe and a BLOCKS read: {ranges:?}");
+        assert!(
+            ranges.iter().all(|r| !matches!(r, GetRange::Full)),
+            "every read is ranged: {ranges:?}"
+        );
+        let wire = f.phase_wire_byte_counter().snapshot();
+        assert_eq!(wire.phase_requests(QueryPhase::Scan), 1, "one BLOCKS read");
+        let last = range_len(ranges.last().expect("a GET"), size);
+        assert_eq!(wire.phase(QueryPhase::Scan), last, "the last GET is BLOCKS");
+        (ranges, statement.snapshot())
+    }
+
+    /// Ranged BLOCKS read: the scan's last GET, the only BLOCKS range, fails.
+    /// The attempt is charged every GET the reference issued, and every byte
+    /// but that range's. A second scan on the same fetcher re-reads the ranges
+    /// the attempt fetched, which are re-fetches, and the BLOCKS range, which
+    /// is not: the failed GET fetched nothing.
+    ///
+    /// Fails against Ok-only charging (one request short), against charging
+    /// the requested length on failure (the BLOCKS range's bytes appear), and
+    /// against noting the failed range (the re-fetch figures gain that range).
+    #[tokio::test]
+    async fn a_failed_blocks_range_is_one_request_and_no_bytes() {
+        let bytes = object();
+        let size = bytes.len() as u64;
+        let (ranges, reference) = ranged_reference(&bytes).await;
+        let n = ranges.len() as u64;
+        let (ref_gets, ref_bytes) = gets(&reference.scan);
+        assert_eq!(ref_gets, n, "every reference GET is on the scan handle");
+        let blocks_len = range_len(ranges.last().expect("a GET"), size);
+
+        let fault = failing_nth(&bytes, n).await;
+        let statement = PhaseAccounting::new();
+        let f = ranged(fault.clone(), &bytes)
+            .with_refetch_scope(statement.refetch_scope(QueryPhase::Scan, None));
+        let seg = seg_ref(size);
+        assert!(ranged_scan(&f, &seg, &statement).await.is_err());
+        assert_eq!(fault.fault_count(Op::Get, FaultKind::Permanent), 1);
+        let failed = statement.snapshot();
+        assert_eq!(gets(&failed.scan), (n, ref_bytes - blocks_len));
+        assert_eq!(failed.refetch, crate::RefetchCounts::default());
+
+        ranged_scan(&f, &seg, &statement)
+            .await
+            .expect("second scan");
+        let snap = statement.snapshot();
+        assert_eq!(gets(&snap.scan), (2 * n, 2 * ref_bytes - blocks_len));
+        assert_eq!(
+            snap.refetch.phase_bytes(QueryPhase::Scan),
+            ref_bytes - blocks_len,
+            "only the ranges the failed attempt fetched are re-fetched"
+        );
+        assert_eq!(snap.refetch.phase_gets(QueryPhase::Scan), n - 1);
+    }
+
+    /// Ranged footer probe: the scan's first GET fails, so the attempt is one
+    /// request and zero bytes, and the retry re-fetches nothing.
+    ///
+    /// Fails against Ok-only charging (zero requests), against charging the
+    /// suffix length on failure, and against noting the failed suffix (the
+    /// retry's probe reads as a re-fetch).
+    #[tokio::test]
+    async fn a_failed_footer_probe_is_one_request_and_no_bytes() {
+        let bytes = object();
+        let size = bytes.len() as u64;
+        let (ranges, reference) = ranged_reference(&bytes).await;
+        let n = ranges.len() as u64;
+        let (_, ref_bytes) = gets(&reference.scan);
+
+        let fault = failing_nth(&bytes, 1).await;
+        let statement = PhaseAccounting::new();
+        let f = ranged(fault.clone(), &bytes)
+            .with_refetch_scope(statement.refetch_scope(QueryPhase::Scan, None));
+        let seg = seg_ref(size);
+        assert!(ranged_scan(&f, &seg, &statement).await.is_err());
+        assert_eq!(fault.fault_count(Op::Get, FaultKind::Permanent), 1);
+        assert_eq!(gets(&statement.snapshot().scan), (1, 0));
+
+        ranged_scan(&f, &seg, &statement)
+            .await
+            .expect("second scan");
+        let snap = statement.snapshot();
+        assert_eq!(gets(&snap.scan), (n + 1, ref_bytes));
+        assert_eq!(snap.refetch, crate::RefetchCounts::default());
+    }
+
+    /// Key-index leaf range, uncached and cached: a failed read is one
+    /// key-index request and zero bytes, and the retry is no re-fetch.
+    #[tokio::test]
+    async fn a_failed_leaf_range_is_one_request_and_no_bytes() {
+        let bytes = object();
+        for cached in [false, true] {
+            let fault = failing_nth(&bytes, 1).await;
+            let mut f = LogSegmentFetcher::new(fault.clone());
+            if cached {
+                f = f.with_cache(Arc::new(ravel_cache::Cache::new(
+                    ravel_cache::CacheLimits::new(16 * 1024 * 1024, 100, 16 * 1024 * 1024),
+                )));
+            }
+            let statement = PhaseAccounting::new();
+            let f = f.with_refetch_scope(statement.refetch_scope(QueryPhase::Scan, None));
+            let read = || f.read_leaf_range(KEY, [8u8; 32], TENANT, 4, 16, statement.key_index());
+            assert!(read().await.is_err(), "cached {cached}");
+            assert_eq!(fault.fault_count(Op::Get, FaultKind::Permanent), 1);
+            assert_eq!(
+                gets(&statement.snapshot().key_index),
+                (1, 0),
+                "cached {cached}"
+            );
+            read().await.expect("second read");
+            let snap = statement.snapshot();
+            assert_eq!(gets(&snap.key_index), (2, 16), "cached {cached}");
+            assert_eq!(
+                snap.refetch,
+                crate::RefetchCounts::default(),
+                "cached {cached}"
+            );
+        }
     }
 }

@@ -1,0 +1,1708 @@
+//! S1c (issue #5263, ADR-5255 decision 11) on MemoryStore fixtures: the
+//! shipping count-index builder runs inside a real compaction of each
+//! output's rows, and its counts are compared with the unbounded census of
+//! the parts that compaction published.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::process::Command;
+
+use bytes::Bytes;
+use ravel_bench::token_census::count_index::ExpectRows;
+use ravel_bench::token_census::s1c::{
+    ExpectIndexed, ExpectRoute, S1cCell, S1cCellName, S1cError, S1cGates, S1cGeometry, S1cOutput,
+    S1cOverrides, S1cParts, S1cPartsKind, S1cResult, S1cRoute, S1cSource, SEED_SPILL_ROWS,
+    SeededOutput, ServerHost, derive_default_server_parts, exactness_mismatches, part_closing_row,
+    run_output, s1c_complete, s1c_decide, s1c_figure_names, s1c_figures, seed_output,
+};
+use ravel_bench::token_census::{Decision, Figure, OutputKey, figure};
+use ravel_codec::bloom::VALUE_MEMO_BYTES;
+use ravel_codec::count_index::{CountStream, MIN_SHARE_BYTES, merge_scratch_bytes};
+use ravel_logseg::footer::{SortBucketWidth, SortDescriptor, SortKeyColumn, SortKeyType};
+use ravel_logseg::key_index::KeyType;
+use ravel_logseg::{AttrValue, BloomScope, LogRecord, ObjectIdentity, RlogConfig, RlogWriter};
+use ravel_maintain::{CountIndexReport, MergeMemoryTracker, RequestLedger};
+use ravel_object_store::{GetRange, ObjectStoreBackend, list_all};
+use ravel_types::declared_stats::DeclaredStatType;
+use ravel_types::{TenantHash, TenantId};
+
+const HOUR: u32 = 495_000;
+const NS_PER_HOUR: i64 = 3_600_000_000_000;
+
+fn tenant() -> TenantHash {
+    TenantId::new("s1c-fixture").hash()
+}
+
+/// splitmix64's finalizer: distinct inputs give distinct, poorly
+/// compressible tokens.
+fn mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Row `n`'s body: `error` in every third row, `payment` in every seventh,
+/// eight tokens no other row holds.
+fn body(n: u64) -> String {
+    let mut b = String::new();
+    if n.is_multiple_of(3) {
+        b.push_str("error ");
+    }
+    if n.is_multiple_of(7) {
+        b.push_str("payment ");
+    }
+    b.push_str("request");
+    for k in 0..8 {
+        b.push_str(&format!(" z{:016x}", mix(n * 8 + k)));
+    }
+    b
+}
+
+fn rows_holding(rows: std::ops::Range<u64>, every: u64) -> u64 {
+    rows.filter(|n| n % every == 0).count() as u64
+}
+
+/// Row `n` of a fixture: stream `n % streams`, at `n` µs into `hour`, with
+/// a string attribute `k` and an i64 attribute `status`.
+fn row(n: u64, hour: u32, streams: u64) -> LogRecord {
+    use ravel_types::logstream::log_stream_id;
+    let resource = vec![(
+        "service.name".to_string(),
+        AttrValue::Str(format!("svc{}", n % streams)),
+    )];
+    let base = i64::from(hour) * NS_PER_HOUR;
+    LogRecord {
+        stream_id: log_stream_id(&resource, "s1c", "1", &[]),
+        stream_attrs: ravel_logseg::stream_attrs_bytes(&resource, "s1c", "1", &[]),
+        ts_ns: base + n as i64 * 1_000,
+        observed_ts_ns: base + n as i64 * 1_000,
+        severity_num: 9,
+        severity_text: "INFO".into(),
+        body: body(n),
+        trace_id: None,
+        span_id: None,
+        flags: 0,
+        attrs: vec![
+            ("k".to_string(), AttrValue::Str(format!("k{}", n % 5))),
+            ("status".to_string(), AttrValue::I64((n % 7) as i64)),
+        ],
+    }
+}
+
+/// One RLOG object of `rows`, 64 rows to a block, so its blocks are not the
+/// blocks compaction writes; `with` configures the writer.
+fn object_of(
+    rows: Vec<LogRecord>,
+    seq: u64,
+    with: impl FnOnce(RlogWriter) -> RlogWriter,
+) -> Vec<u8> {
+    let cfg = RlogConfig {
+        block_target_records: 64,
+        ..RlogConfig::default()
+    };
+    let mut w = with(RlogWriter::new(
+        cfg,
+        ObjectIdentity {
+            tenant_hash: tenant().0,
+            shard: 0,
+            writer_id: [0x51; 16],
+            writer_epoch: 1,
+            writer_seq: seq,
+        },
+    ));
+    for r in rows {
+        w.push(r).expect("push");
+    }
+    w.finish().expect("finish")
+}
+
+/// One RLOG object of rows `rows` over four streams.
+fn object(rows: std::ops::Range<u64>, hour: u32, seq: u64) -> Vec<u8> {
+    object_of(rows.map(|n| row(n, hour, 4)).collect(), seq, |w| w)
+}
+
+/// `objects` as served objects keyed `prefix-<n>`, with no declared column.
+fn sources(prefix: &str, objects: Vec<Vec<u8>>) -> Vec<(S1cSource, Bytes)> {
+    objects
+        .into_iter()
+        .enumerate()
+        .map(|(n, b)| {
+            (
+                S1cSource {
+                    key: format!("{prefix}-{n}"),
+                    declared: Vec::new(),
+                },
+                Bytes::from(b),
+            )
+        })
+        .collect()
+}
+
+fn geometry(name: &str, stored_target_bytes: u64, budget_bytes: u64) -> S1cGeometry {
+    let dir = std::env::temp_dir().join(format!("ravel-s1c-test-{}-{name}", std::process::id()));
+    S1cGeometry {
+        parts: S1cParts::Cli,
+        budget_bytes,
+        memory_target_bytes: 256 << 20,
+        memory_target_source: "test",
+        stored_target_bytes,
+        scratch_dir: dir,
+        seed_input_rows: 1_000,
+        seed_spill_rows: SEED_SPILL_ROWS,
+        level2_workers: None,
+        overrides: S1cOverrides::default(),
+        grant: None,
+    }
+}
+
+/// The gates of a decision taken as a cell would be: 5 repeats, a cell
+/// named, W2 pinned, every output expected single-level and on it, and no
+/// output's input order in doubt.
+fn gates<'a>(
+    expect_rows: &'a [ExpectRows],
+    expect_indexed: &'a [ExpectIndexed],
+    budget_bytes: u64,
+    parts: S1cPartsKind,
+) -> S1cGates<'a> {
+    S1cGates {
+        expect_rows,
+        expect_indexed,
+        budget_bytes,
+        parts,
+        part_closings: Vec::new(),
+        repeat: 5,
+        cell: Some(S1cCellName::A),
+        expect_route: ExpectRoute::Single,
+        route_mismatches: Vec::new(),
+        level2_workers: Some(2),
+        order_offenders: Vec::new(),
+        not_built: Vec::new(),
+    }
+}
+
+const ROWS_PER_OUTPUT: u64 = 4_000;
+/// Parts close on the stored-target probe at this size, so an output's
+/// 4,000 rows land in more than 16 one-block parts: a token one row holds is
+/// then under the 1/16 rule.
+const STORED_TARGET: u64 = 16 << 10;
+
+/// Output `i` of the small tenant: rows `i * 4000 ..` in two source objects.
+fn output_objects(i: u64) -> Vec<Vec<u8>> {
+    let start = i * ROWS_PER_OUTPUT;
+    let mid = start + ROWS_PER_OUTPUT / 2;
+    let hour = HOUR + i as u32;
+    vec![
+        object(start..mid, hour, 2 * i + 1),
+        object(mid..start + ROWS_PER_OUTPUT, hour, 2 * i + 2),
+    ]
+}
+
+async fn run(i: u64, g: &S1cGeometry, tokens: &[String], repeat: usize) -> (S1cOutput, u64) {
+    let key = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: HOUR + i as u32,
+    };
+    let objects = sources(&format!("source-{i}"), output_objects(i));
+    let live = objects.iter().map(|(_, b)| b.len() as u64).sum();
+    let seeded = seed_output(tenant(), key, g, &objects).await.expect("seed");
+    let out = run_output(&seeded, g, tokens, repeat)
+        .await
+        .expect("run output");
+    (out, live)
+}
+
+fn tokens() -> Vec<String> {
+    vec!["error".to_string(), "payment".to_string()]
+}
+
+fn expect_rows(outputs: u64) -> Vec<ExpectRows> {
+    let all = 0..outputs * ROWS_PER_OUTPUT;
+    vec![
+        ExpectRows {
+            token: "error".into(),
+            rows: rows_holding(all.clone(), 3),
+        },
+        ExpectRows {
+            token: "payment".into(),
+            rows: rows_holding(all, 7),
+        },
+    ]
+}
+
+fn value(figs: &[Figure], name: &str) -> f64 {
+    figure(figs, name).unwrap_or_else(|| panic!("{name} absent or repeated: {figs:?}"))
+}
+
+/// Two outputs at the default budget, parts closed by the stored-target
+/// probe: every indexed term's counts equal the census's, no output is
+/// abandoned, `error` and `payment` are indexed in both and their indexed
+/// rows sum to the registered totals, every figure is present once, and the
+/// cell is GO. The CPU row is a timing: the run measured one pair per
+/// repeat, and the decision is taken with the pairs pinned equal so the
+/// test does not depend on this box's noise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_exact_on_a_small_tenant() {
+    let g = geometry("exact", STORED_TARGET, 160 << 20);
+    let toks = tokens();
+    let mut outputs = Vec::new();
+    let mut live_bytes = 0;
+    for i in 0..2 {
+        let (o, live) = run(i, &g, &toks, 2).await;
+        live_bytes += live;
+        outputs.push(o);
+    }
+    for o in &outputs {
+        assert_eq!(o.result, S1cResult::Indexed, "{}", o.line());
+        assert_eq!(o.mismatches, 0, "{}", o.line());
+        assert_eq!(o.rows, ROWS_PER_OUTPUT);
+        assert!(o.blocks > 16 && o.parts == o.blocks, "{}", o.line());
+        assert!(o.probe_closed_parts > 0, "{}", o.line());
+        assert_eq!((o.cpu_on_s.len(), o.cpu_off_s.len()), (2, 2));
+        assert!(o.index_bytes > 0 && o.indexed_terms > 0, "{}", o.line());
+        assert!(o.peak_staged_bytes > 0, "{}", o.line());
+        assert!(
+            o.terms
+                .iter()
+                .all(|t| t.indexed && t.rows == t.rows_indexed)
+        );
+    }
+    let mut cell = S1cCell {
+        geometry: g.clone(),
+        live_bytes,
+        outputs,
+    };
+    for o in &mut cell.outputs {
+        o.cpu_on_s = vec![1.0, 1.0];
+        o.cpu_off_s = vec![1.0, 1.0];
+    }
+    let expects = expect_rows(2);
+    let indexed = vec![ExpectIndexed {
+        token: "error".into(),
+        outputs: 2,
+    }];
+    let figs = s1c_figures(&cell, &toks, &expects);
+    assert!(s1c_complete(&figs, &toks, &expects), "{figs:?}");
+    assert_eq!(figs.len(), s1c_figure_names(&toks, &expects).len());
+    assert_eq!(value(&figs, "s1c_exactness_mismatches"), 0.0);
+    assert_eq!(value(&figs, "s1c_error_outputs_indexed"), 2.0);
+    assert_eq!(value(&figs, "s1c_error_rows_scanned"), 0.0);
+    assert_eq!(
+        value(&figs, "s1c_expect_rows.error"),
+        expects[0].rows as f64
+    );
+    assert_eq!(
+        value(&figs, "s1c_expect_rows.payment"),
+        expects[1].rows as f64
+    );
+    assert_eq!(value(&figs, "s1c_abandoned_outputs"), 0.0);
+    assert_eq!(value(&figs, "s1c_unindexed_blocks"), 0.0);
+    assert!(value(&figs, "s1c_ci_share") <= 0.02, "{figs:?}");
+    assert!(value(&figs, "s1c_tracked_peak_max") <= (160u64 << 20) as f64);
+    assert_eq!(value(&figs, "s1c_order_out_of_hour_rows"), 0.0);
+    assert_eq!(value(&figs, "s1c_order_fallback_rows"), 0.0);
+    let mut cell_gates = gates(&expects, &indexed, g.budget_bytes, S1cPartsKind::Cli);
+    cell_gates.route_mismatches = cell.route_mismatches(ExpectRoute::Single);
+    cell_gates.order_offenders = cell.order_offenders();
+    let (lines, decision) = s1c_decide(&figs, &cell_gates);
+    assert_eq!(decision, Some(Decision::Go), "{lines:#?}");
+    assert!(
+        lines.contains(
+            &"ci_decide s1c.order GO s1c_order_out_of_hour_rows=0 s1c_order_fallback_rows=0 \
+              (GO each <= 1 per mille of every output's rows, above is between, no STOP)"
+                .to_string()
+        ),
+        "{lines:#?}"
+    );
+    assert_eq!(lines.last().map(String::as_str), Some("s1c_decide GO"));
+}
+
+/// An output whose rows carry an observed time a loader set to their
+/// historical event time, spread over four hours around the output's ingest
+/// hour: its inputs are cut by event time, not ingest order. The seed counts
+/// the 3,000 of 4,000 rows ordered outside the hour, the figure reports them,
+/// and the order row makes a cell that is otherwise GO between, not STOP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn out_of_hour_rows_make_order_experimental() {
+    let g = geometry("order", STORED_TARGET, 160 << 20);
+    let step = 4 * NS_PER_HOUR / ROWS_PER_OUTPUT as i64;
+    let start = (i64::from(HOUR) - 2) * NS_PER_HOUR;
+    let historical = |range: std::ops::Range<u64>| -> Vec<LogRecord> {
+        range
+            .map(|n| {
+                let mut r = row(n, HOUR, 4);
+                r.ts_ns = start + n as i64 * step;
+                r.observed_ts_ns = r.ts_ns;
+                r
+            })
+            .collect()
+    };
+    let half = ROWS_PER_OUTPUT / 2;
+    let objects = sources(
+        "historical",
+        vec![
+            object_of(historical(0..half), 1, |w| w),
+            object_of(historical(half..ROWS_PER_OUTPUT), 2, |w| w),
+        ],
+    );
+    let live = objects.iter().map(|(_, b)| b.len() as u64).sum();
+    let key = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: HOUR,
+    };
+    let seeded = seed_output(tenant(), key, &g, &objects)
+        .await
+        .expect("seed");
+    assert_eq!(seeded.out_of_hour_rows, 3_000);
+    assert_eq!(seeded.ts_fallback_rows, 0);
+    let toks = tokens();
+    let mut out = run_output(&seeded, &g, &toks, 1).await.expect("run");
+    assert_eq!(out.mismatches, 0, "{}", out.line());
+    assert!(
+        out.line()
+            .contains(" ts_fallback_rows=0 out_of_hour_rows=3000 "),
+        "{}",
+        out.line()
+    );
+    out.cpu_on_s = vec![1.0];
+    out.cpu_off_s = vec![1.0];
+    let cell = S1cCell {
+        geometry: g.clone(),
+        live_bytes: live,
+        outputs: vec![out],
+    };
+    let expects = expect_rows(1);
+    let figs = s1c_figures(&cell, &toks, &expects);
+    assert!(s1c_complete(&figs, &toks, &expects), "{figs:?}");
+    assert_eq!(value(&figs, "s1c_order_out_of_hour_rows"), 3_000.0);
+    assert_eq!(value(&figs, "s1c_order_fallback_rows"), 0.0);
+    assert_eq!(
+        cell.order_offenders(),
+        vec![format!("0/{HOUR}=3000:0/4000")]
+    );
+    let mut cell_gates = gates(&expects, &[], g.budget_bytes, S1cPartsKind::Cli);
+    cell_gates.route_mismatches = cell.route_mismatches(ExpectRoute::Single);
+    cell_gates.order_offenders = cell.order_offenders();
+    let (lines, decision) = s1c_decide(&figs, &cell_gates);
+    assert_eq!(decision, Some(Decision::Experimental), "{lines:#?}");
+    assert!(
+        lines.contains(&format!(
+            "ci_decide s1c.order EXPERIMENTAL s1c_order_out_of_hour_rows=3000 \
+             s1c_order_fallback_rows=0 (GO each <= 1 per mille of every output's rows, above \
+             is between, no STOP; inputs cut by event time, not ingest order, in: \
+             0/{HOUR}=3000:0/4000)"
+        )),
+        "{lines:#?}"
+    );
+    // Every other row is GO: the order row alone keeps the cell from going.
+    let others: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.starts_with("ci_decide ") && !l.starts_with("ci_decide s1c.order "))
+        .filter(|l| !l.contains(" GO "))
+        .collect();
+    assert!(others.is_empty(), "{lines:#?}");
+}
+
+/// A budget whose staging room fills on the first part abandons the
+/// output's index. The output then counts as not indexed in every coverage
+/// row: its `error` rows are all scanned and still sum to the total, and its
+/// blocks are the census's, not the abandoned builder's `total_blocks`,
+/// which counts only the blocks committed before it gave up. Abandonment is
+/// between on CLI parts and STOP with server parts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_counts_an_abandoned_output_as_not_indexed() {
+    // After the filter's fifth, the merge scratch and one encode's value
+    // memo, about 3 KiB of the one builder's share is left for staging.
+    let budget = (merge_scratch_bytes(1) + VALUE_MEMO_BYTES) * 5 / 4 + 4 * 1024;
+    let g = geometry("abandon", STORED_TARGET, budget);
+    let toks = tokens();
+    let (o, live) = run(0, &g, &toks, 1).await;
+    assert!(
+        matches!(o.result, S1cResult::Abandoned { .. }),
+        "{}",
+        o.line()
+    );
+    let total_blocks = o.abandoned_total_blocks.expect("total_blocks kept");
+    assert!(total_blocks < o.blocks, "{total_blocks} vs {}", o.line());
+    assert_eq!((o.index_bytes, o.indexed_terms), (0, 0));
+    let cell = S1cCell {
+        geometry: g.clone(),
+        live_bytes: live,
+        outputs: vec![o.clone()],
+    };
+    let expects = expect_rows(1);
+    let figs = s1c_figures(&cell, &toks, &expects);
+    assert!(s1c_complete(&figs, &toks, &expects));
+    assert_eq!(value(&figs, "s1c_abandoned_outputs"), 1.0);
+    assert_eq!(value(&figs, "s1c_outputs_indexed"), 0.0);
+    assert_eq!(value(&figs, "s1c_error_outputs_indexed"), 0.0);
+    assert_eq!(value(&figs, "s1c_error_rows_indexed"), 0.0);
+    assert_eq!(
+        value(&figs, "s1c_error_rows_scanned"),
+        expects[0].rows as f64
+    );
+    assert_eq!(
+        value(&figs, "s1c_expect_rows.error"),
+        expects[0].rows as f64
+    );
+    assert_eq!(value(&figs, "s1c_unindexed_blocks"), o.blocks as f64);
+    assert_eq!(value(&figs, "s1c_index_bytes"), 0.0);
+    let indexed = vec![ExpectIndexed {
+        token: "error".into(),
+        outputs: 1,
+    }];
+    let (lines, _) = s1c_decide(
+        &figs,
+        &gates(&expects, &indexed, g.budget_bytes, S1cPartsKind::Cli),
+    );
+    assert!(
+        lines.contains(
+            &"ci_decide s1c.abandoned EXPERIMENTAL s1c_abandoned_outputs=1 \
+              (GO 0, any is between (CLI parts))"
+                .to_string()
+        ),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.contains(
+            &"ci_decide s1c.outputs_indexed.error EXPERIMENTAL s1c_error_outputs_indexed=0 \
+              (GO >= 1, fewer is between, no STOP)"
+                .to_string()
+        ),
+        "{lines:#?}"
+    );
+    let (lines, decision) = s1c_decide(
+        &figs,
+        &gates(&expects, &indexed, g.budget_bytes, S1cPartsKind::Server),
+    );
+    assert_eq!(decision, Some(Decision::Stop), "{lines:#?}");
+}
+
+/// One per-block count changed in the compared output, or one `rows_total`,
+/// is a mismatch against the census, and the cell is STOP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_flags_a_mismatch() {
+    let g = geometry("mismatch", STORED_TARGET, 160 << 20);
+    let toks = tokens();
+    let (mut o, live) = run(0, &g, &toks, 1).await;
+    assert_eq!(o.mismatches, 0, "{}", o.line());
+    let clean = o.index.clone().expect("indexed");
+
+    // A count moved one row up: df and rows_total unchanged, the counts not.
+    let mut counted = clean.clone();
+    let t = &mut counted.terms[0];
+    let mut pairs: Vec<(u64, u64)> = t.counts.iter().map(|p| p.unwrap()).collect();
+    pairs[0].1 += 1;
+    t.rows_total += 1;
+    t.counts = CountStream::from_counts(pairs).unwrap();
+    assert_eq!(
+        exactness_mismatches(&counted, &o.census_passing, o.blocks).unwrap(),
+        1
+    );
+    // rows_total alone.
+    let mut rows = clean.clone();
+    rows.terms[1].rows_total += 1;
+    assert_eq!(
+        exactness_mismatches(&rows, &o.census_passing, o.blocks).unwrap(),
+        1
+    );
+
+    o.index = Some(counted);
+    o.recheck().unwrap();
+    assert_eq!(o.mismatches, 1);
+    o.cpu_on_s = vec![1.0];
+    o.cpu_off_s = vec![1.0];
+    let cell = S1cCell {
+        geometry: g.clone(),
+        live_bytes: live,
+        outputs: vec![o],
+    };
+    let expects = expect_rows(1);
+    let figs = s1c_figures(&cell, &toks, &expects);
+    assert_eq!(value(&figs, "s1c_exactness_mismatches"), 1.0);
+    let (lines, decision) = s1c_decide(
+        &figs,
+        &gates(&expects, &[], g.budget_bytes, S1cPartsKind::Cli),
+    );
+    assert_eq!(decision, Some(Decision::Stop), "{lines:#?}");
+    assert!(
+        lines.contains(
+            &"ci_decide s1c.exactness STOP s1c_exactness_mismatches=1 (GO 0, STOP any)".to_string()
+        ),
+        "{lines:#?}"
+    );
+}
+
+/// A figure left out or printed twice fails completeness, and the decision
+/// is missing rather than taken without it.
+#[test]
+fn s1c_missing_figure_fails() {
+    let toks = tokens();
+    let expects = expect_rows(1);
+    let names = s1c_figure_names(&toks, &expects);
+    let full: Vec<Figure> = names
+        .iter()
+        .map(|n| Figure {
+            name: n.clone(),
+            value: Some(0.0),
+            noisy: false,
+        })
+        .collect();
+    assert!(s1c_complete(&full, &toks, &expects));
+    for gated in [
+        "s1c_ci_share",
+        "s1c_exactness_mismatches",
+        "s1c_expect_rows.error",
+    ] {
+        let missing: Vec<Figure> = full.iter().filter(|f| f.name != gated).cloned().collect();
+        assert!(!s1c_complete(&missing, &toks, &expects), "{gated}");
+        let (lines, decision) = s1c_decide(
+            &missing,
+            &gates(&expects, &[], 160 << 20, S1cPartsKind::Cli),
+        );
+        assert_eq!(decision, None, "{gated}: {lines:#?}");
+        let mut twice = full.clone();
+        twice.push(full.iter().find(|f| f.name == gated).unwrap().clone());
+        assert!(!s1c_complete(&twice, &toks, &expects), "{gated}");
+        let (_, decision) = s1c_decide(&twice, &gates(&expects, &[], 160 << 20, S1cPartsKind::Cli));
+        assert_eq!(decision, None, "{gated}");
+    }
+    // A reported-only figure missing still fails the run.
+    let missing: Vec<Figure> = full
+        .iter()
+        .filter(|f| f.name != "s1c_peak_staged_bytes")
+        .cloned()
+        .collect();
+    assert!(!s1c_complete(&missing, &toks, &expects));
+    let mut valueless = full.clone();
+    valueless[0].value = None;
+    assert!(!s1c_complete(&valueless, &toks, &expects));
+}
+
+/// The binary's --s1c run on its fixture tenant prints the stamps, one
+/// `s1c_output` line per output and every figure line exactly once, then the
+/// gated rows and the cell decision, and exits 0 although the fixture's
+/// share makes it STOP: S1c is report-only.
+#[test]
+fn s1c_fixture_run_prints_every_figure_once_and_exits_zero_on_stop() {
+    let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("token_census_s1c_{}.json", std::process::id()));
+    let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+        .args(["--fixture", "--s1c", "--repeat", "1"])
+        .args(["--term", "ERROR", "--expect-rows", "error=4"])
+        .args(["--expect-indexed", "error=2", "--server-parts"])
+        .arg("--out")
+        .arg(&out_path)
+        .output()
+        .expect("run token_census");
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    let count = |prefix: &str| lines.iter().filter(|l| l.starts_with(prefix)).count();
+    assert_eq!(count("stamp "), 1, "{stdout}");
+    assert_eq!(count("s1c_stamp geometry=server_parts "), 1, "{stdout}");
+    // Each output's line once, on stdout only.
+    assert_eq!(count("s1c_output "), 3, "{stdout}");
+    assert_eq!(
+        stderr.lines().filter(|l| l.contains("s1c_output")).count(),
+        0,
+        "{stderr}"
+    );
+    assert_eq!(count("s1c_input_settings shard="), 3, "{stdout}");
+    // W2 not pinned: the warning once, and the stamp says where W2 came from.
+    assert_eq!(
+        count("s1c_warning --level2-workers not given"),
+        1,
+        "{stdout}"
+    );
+    let stamp = lines
+        .iter()
+        .find(|l| l.starts_with("s1c_stamp "))
+        .expect("s1c_stamp");
+    for field in [
+        " level2_workers=derived ",
+        " w2_source=derived_on_census_host ",
+        " seed_input_cut=time ",
+        " seed_input_rows=65536 ",
+        " input_settings=copied_from_served_objects ",
+        " config_overrides=none ",
+        " min_compaction_inputs=1 ",
+        " expect_route=any ",
+        " cell=none",
+    ] {
+        assert!(stamp.contains(field), "{field}: {stamp}");
+    }
+    assert_eq!(
+        count("ci_decide s1c.cell EXPERIMENTAL cell=none "),
+        1,
+        "{stdout}"
+    );
+    assert_eq!(
+        count("ci_decide s1c.cpu EXPERIMENTAL s1c_build_cpu_us_per_row="),
+        1,
+        "{stdout}"
+    );
+    // No --level2-workers and no --expect-route: neither can go.
+    assert_eq!(
+        count("ci_decide s1c.w2 EXPERIMENTAL w2_source=derived_on_census_host "),
+        1,
+        "{stdout}"
+    );
+    assert_eq!(
+        count("ci_decide s1c.route EXPERIMENTAL expect_route=any "),
+        1,
+        "{stdout}"
+    );
+    let expects = vec![ExpectRows {
+        token: "error".into(),
+        rows: 4,
+    }];
+    let toks = vec!["error".to_string()];
+    for name in s1c_figure_names(&toks, &expects) {
+        let prefix = format!("figure {name} ");
+        let hits: Vec<&&str> = lines.iter().filter(|l| l.starts_with(&prefix)).collect();
+        assert_eq!(hits.len(), 1, "{name}: {stdout}");
+        assert!(!hits[0].ends_with(" missing"), "{name}: {stdout}");
+    }
+    for row in [
+        "ci_decide s1c.exactness GO ",
+        "ci_decide s1c.expect_rows.error GO ",
+        "ci_decide s1c.outputs_indexed.error GO ",
+        "ci_decide s1c.ci_share STOP ",
+        "ci_decide s1c.tracked_peak GO ",
+        "ci_decide s1c.cpu ",
+        "ci_decide s1c.abandoned GO ",
+        "ci_decide s1c.not_built GO s1c_not_built_outputs=0 ",
+        "s1c_band s1c_not_built_outputs ",
+        // The fixture tenant's rows carry observed times in hour 0 and sit in
+        // hour-1 outputs: every one is ordered outside its output's hour.
+        "ci_decide s1c.order EXPERIMENTAL s1c_order_out_of_hour_rows=5 s1c_order_fallback_rows=0 ",
+        "figure s1c_order_out_of_hour_rows 5",
+        "figure s1c_order_fallback_rows 0",
+        "s1c_band w2 ",
+        "s1c_band order ",
+    ] {
+        assert_eq!(count(row), 1, "{row}: {stdout}");
+    }
+    assert_eq!(count("s1c_decide STOP"), 1, "{stdout}");
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).expect("report")).expect("json");
+    assert_eq!(report["complete"], true);
+    assert_eq!(report["decision"], "STOP");
+    assert_eq!(report["cell"]["outputs"].as_array().map(Vec::len), Some(3));
+}
+
+/// Streams in the ingest-shaped fixture: every one is active throughout the
+/// hour, interleaved row by row.
+const STREAMS: u64 = 32;
+const INTERLEAVED_ROWS: u64 = STREAMS * 1_000;
+
+/// The ingest-shaped output as compaction served it: two stream-sorted parts,
+/// the first holding streams 0..16 over the whole hour, the second 16..32.
+fn interleaved_parts() -> Vec<(S1cSource, Bytes)> {
+    let hour = HOUR;
+    let (low, high): (Vec<u64>, Vec<u64>) =
+        (0..INTERLEAVED_ROWS).partition(|n| n % STREAMS < STREAMS / 2);
+    sources(
+        "interleaved",
+        vec![
+            object_of(
+                low.into_iter().map(|n| row(n, hour, STREAMS)).collect(),
+                1,
+                |w| w,
+            ),
+            object_of(
+                high.into_iter().map(|n| row(n, hour, STREAMS)).collect(),
+                2,
+                |w| w,
+            ),
+        ],
+    )
+}
+
+/// The compactor settings that let a 32,000-row output reach the route a
+/// census-sized one reaches at the defaults: a read ceiling that forces the
+/// cursor merge, no decoded-row floor, and ranges of 4,000 records.
+fn two_level_geometry(name: &str, level2_workers: Option<usize>) -> S1cGeometry {
+    let mut g = geometry(name, 128 << 10, 160 << 20);
+    g.memory_target_bytes = 512 << 10;
+    g.level2_workers = level2_workers;
+    g.overrides = S1cOverrides {
+        merge_resident_ceiling_bytes: Some(16 << 20),
+        geometry_floor_decoded_rows: Some(0),
+        rlog_range_records: Some(4_000),
+        level1_workers: Some(1),
+        rlog_run_memory_target_bytes: Some(1 << 20),
+    };
+    g
+}
+
+async fn seed_interleaved(g: &S1cGeometry) -> SeededOutput {
+    let key = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: HOUR,
+    };
+    seed_output(tenant(), key, g, &interleaved_parts())
+        .await
+        .expect("seed")
+}
+
+/// A seeder that holds more decoded rows than its spill threshold encodes
+/// the largest open inputs aside and reads them back when it writes them:
+/// the inputs it writes are byte-identical to those of a seeder that never
+/// spilled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_spilled_inputs_are_the_unspilled_inputs() {
+    let whole = seed_interleaved(&geometry("nospill", STORED_TARGET, 160 << 20)).await;
+    assert_eq!(whole.spills, 0);
+    let mut g = geometry("spill", STORED_TARGET, 160 << 20);
+    g.seed_spill_rows = 5_000;
+    let spilled = seed_interleaved(&g).await;
+    assert!(spilled.spills > 0);
+    let mut keys = Vec::new();
+    for s in [&whole, &spilled] {
+        let listed: Vec<String> = list_all(&s.store, "")
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|m| m.key)
+            .collect();
+        keys.push(listed);
+    }
+    let (a, b) = (&keys[0], &keys[1]);
+    assert_eq!(a.len() as u64, 2 * whole.inputs);
+    assert_eq!(a, b);
+}
+
+/// Inputs cut by ingest time from stream-sorted parts each hold all 32
+/// streams, as ingest flushes do, so the geometry check sees each stream's
+/// cursor decode every input's blocks and routes the output to two levels.
+/// Every input holds exactly 1,000 rows. Dealt round robin from the
+/// stream-sorted rows, an input would hold a few adjacent streams and the
+/// output would stay single-level.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_time_cut_inputs_reach_the_two_level_route() {
+    let g = two_level_geometry("route", None);
+    let seeded = seed_interleaved(&g).await;
+    assert_eq!(seeded.rows, INTERLEAVED_ROWS);
+    assert_eq!(seeded.inputs, INTERLEAVED_ROWS / 1_000);
+    assert_eq!(seeded.input_rows_max, 1_000);
+    // Every seeded input spans every stream.
+    let mut inputs = 0;
+    for meta in list_all(&seeded.store, "").await.expect("list") {
+        let got = seeded
+            .store
+            .get(&meta.key, GetRange::Full)
+            .await
+            .expect("get");
+        // Commit records are not RLOG objects.
+        let Ok(ftr) = ravel_logseg::footer::open(&got.data) else {
+            continue;
+        };
+        inputs += 1;
+        assert_eq!(ftr.stream_count, STREAMS, "{}", meta.key);
+        assert_eq!(ftr.record_count, 1_000, "{}", meta.key);
+    }
+    assert_eq!(inputs, seeded.inputs);
+    let out = run_output(&seeded, &g, &tokens(), 1).await.expect("run");
+    assert_eq!(out.route, S1cRoute::TwoLevel, "{}", out.line());
+    assert!(out.line().contains(" route=two-level "), "{}", out.line());
+    assert_eq!(out.result, S1cResult::Indexed, "{}", out.line());
+    assert_eq!(out.mismatches, 0, "{}", out.line());
+    let cell = S1cCell {
+        geometry: g.clone(),
+        live_bytes: 1,
+        outputs: vec![out],
+    };
+    assert!(cell.route_mismatches(ExpectRoute::TwoLevel).is_empty());
+    assert_eq!(
+        cell.route_mismatches(ExpectRoute::Single),
+        vec![format!("0/{HOUR}=two-level")]
+    );
+    let stamp = cell.stamp_line(1, ExpectRoute::TwoLevel);
+    assert!(stamp.contains(" two_level_outputs=1 "), "{stamp}");
+    assert!(stamp.contains(" min_compaction_inputs=1 "), "{stamp}");
+    assert!(stamp.contains(" expect_route=two-level "), "{stamp}");
+}
+
+/// A pinned W2 is the level-2 worker count the compactor runs, one builder
+/// each, and the stamp says it came from the flag. The pin is chosen to
+/// differ from what the compactor derives on this host, so a run that
+/// dropped the pin would show the derived count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_pinned_level2_workers_reach_the_builders() {
+    let derived_g = two_level_geometry("w2-derived", None);
+    let seeded = seed_interleaved(&derived_g).await;
+    let derived = run_output(&seeded, &derived_g, &tokens(), 1)
+        .await
+        .expect("run");
+    assert_eq!(derived.route, S1cRoute::TwoLevel, "{}", derived.line());
+    let pin = if derived.builders > 1 {
+        derived.builders - 1
+    } else {
+        2
+    };
+    let g = two_level_geometry("w2", Some(pin as usize));
+    let out = run_output(&seeded, &g, &tokens(), 1).await.expect("run");
+    assert_eq!(out.route, S1cRoute::TwoLevel, "{}", out.line());
+    assert_ne!(out.builders, derived.builders, "{}", out.line());
+    assert_eq!(out.builders, pin, "{}", out.line());
+    assert_eq!(out.mismatches, 0, "{}", out.line());
+    let cell = S1cCell {
+        geometry: g.clone(),
+        live_bytes: 1,
+        outputs: vec![out],
+    };
+    let stamp = cell.stamp_line(1, ExpectRoute::Any);
+    assert!(
+        stamp.contains(&format!(" level2_workers={pin} w2_source=flag ")),
+        "{stamp}"
+    );
+    assert!(
+        stamp.contains(&format!(" builders_per_output={pin} ")),
+        "{stamp}"
+    );
+}
+
+/// Each published part of a two-level output is restaged at the builder
+/// share its level-2 worker had, the merge budget over W2, not the whole
+/// budget: with W2 pinned to 2, `restage_share_bytes` is half the budget.
+/// The budget is chosen so that half of it still clears the builder's
+/// minimum, where a whole-budget restage would read twice as large.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_two_level_parts_restage_at_the_worker_share() {
+    let g = two_level_geometry("restage-share", Some(2));
+    assert!(g.budget_bytes / 2 > MIN_SHARE_BYTES);
+    let seeded = seed_interleaved(&g).await;
+    let out = run_output(&seeded, &g, &tokens(), 1).await.expect("run");
+    assert_eq!(out.route, S1cRoute::TwoLevel, "{}", out.line());
+    assert_eq!(out.builders, 2, "{}", out.line());
+    assert_eq!(
+        out.restage_share_bytes,
+        g.budget_bytes / 2,
+        "{}",
+        out.line()
+    );
+    assert_eq!(out.mismatches, 0, "{}", out.line());
+    assert!(
+        out.line()
+            .ends_with(&format!(" restage_share_bytes={}", g.budget_bytes / 2)),
+        "{}",
+        out.line()
+    );
+}
+
+/// Each repeat's index-on CPU, the figure the CPU row is taken from, is its
+/// compaction's process CPU plus encoding the `.cidx` object, which took a
+/// non-zero time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_cpu_includes_the_index_encode() {
+    let g = geometry("encode", STORED_TARGET, 160 << 20);
+    let (o, _) = run(0, &g, &tokens(), 2).await;
+    assert_eq!(o.result, S1cResult::Indexed, "{}", o.line());
+    assert_eq!(o.cpu_on_s.len(), 2);
+    assert_eq!(o.compaction_cpu_on_s.len(), 2);
+    assert_eq!(o.encode_cpu_s.len(), 2);
+    for r in 0..2 {
+        let (on, compaction, encode) = (o.cpu_on_s[r], o.compaction_cpu_on_s[r], o.encode_cpu_s[r]);
+        assert!(encode > 0.0, "{:?}", o.encode_cpu_s);
+        assert_eq!(
+            on.to_bits(),
+            (compaction + encode).to_bits(),
+            "{on} {compaction} {encode}"
+        );
+    }
+    assert!(o.index_bytes > 0);
+}
+
+fn clustered() -> SortDescriptor {
+    SortDescriptor {
+        bucket_width: SortBucketWidth::OneHour,
+        key_columns: vec![SortKeyColumn {
+            name: "k".into(),
+            ty: SortKeyType::Str,
+        }],
+    }
+}
+
+/// A served object written the way a tenant with settings compacts: `k`
+/// with a POSTINGS entry and a KEY_IDX field, a sort descriptor on `k` at
+/// generation 3, and a bloom over the text columns only.
+fn configured(rows: std::ops::Range<u64>, seq: u64, sort: Option<SortDescriptor>) -> Vec<u8> {
+    object_of(rows.map(|n| row(n, HOUR, 4)).collect(), seq, |w| {
+        w.with_indexed_fields(vec!["k".into()])
+            .with_key_index_fields(vec![("k".into(), KeyType::Str)])
+            .with_sort_descriptor(sort, 3)
+            .with_bloom_scope(BloomScope::Text)
+    })
+}
+
+/// What compaction learns from its inputs is read from the served objects
+/// and every seeded input is written with it: POSTINGS field, KEY_IDX field,
+/// sort descriptor and generation, bloom scope, and the declared column on
+/// each input's commit record. Written with the default settings, the inputs
+/// would carry none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_seeded_inputs_carry_the_served_settings() {
+    let g = geometry("settings", STORED_TARGET, 160 << 20);
+    let declared = vec![("status".to_string(), DeclaredStatType::I64)];
+    let objects: Vec<(S1cSource, Bytes)> = [
+        configured(0..2_000, 1, Some(clustered())),
+        configured(2_000..4_000, 2, Some(clustered())),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(n, b)| {
+        (
+            S1cSource {
+                key: format!("configured-{n}"),
+                declared: declared.clone(),
+            },
+            Bytes::from(b),
+        )
+    })
+    .collect();
+    let key = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: HOUR,
+    };
+    let seeded = seed_output(tenant(), key, &g, &objects)
+        .await
+        .expect("seed");
+    let s = &seeded.settings;
+    assert_eq!(s.sort_descriptor, Some(clustered()));
+    assert_eq!(s.clustering_generation, 3);
+    assert_eq!(s.indexed_fields, vec!["k".to_string()]);
+    assert_eq!(s.key_index_fields, vec![("k".to_string(), KeyType::Str)]);
+    assert_eq!(s.bloom_scope, BloomScope::Text);
+    assert_eq!(s.declared, declared);
+
+    let (mut inputs, mut records) = (0, 0);
+    for meta in list_all(&seeded.store, "").await.expect("list") {
+        let got = seeded
+            .store
+            .get(&meta.key, GetRange::Full)
+            .await
+            .expect("get");
+        if let Ok(ftr) = ravel_logseg::footer::open(&got.data) {
+            inputs += 1;
+            assert_eq!(ftr.sort_descriptor, Some(clustered()), "{}", meta.key);
+            assert_eq!(ftr.clustering_generation, 3, "{}", meta.key);
+            let fields = ravel_logseg::key_index::key_index_fields(&ftr, |r| {
+                Ok::<_, ravel_logseg::LogSegError>(
+                    got.data[r.start as usize..r.end as usize].to_vec(),
+                )
+            })
+            .expect("key_idx");
+            assert_eq!(fields, vec![("k".to_string(), KeyType::Str)]);
+        } else if let Ok(rec) = ravel_commit::record::decode(&got.data) {
+            records += 1;
+            let covered = ravel_commit::declared_stats::read_commit_record(&rec);
+            let names: Vec<&str> = covered.covered().iter().map(|c| c.name()).collect();
+            assert_eq!(names, ["status"], "{}", meta.key);
+        }
+    }
+    assert_eq!((inputs, records), (seeded.inputs, seeded.inputs));
+
+    let out = run_output(&seeded, &g, &tokens(), 1).await.expect("run");
+    assert_eq!(out.mismatches, 0, "{}", out.line());
+    let line = out.settings_line();
+    for field in [
+        " indexed_fields=k ",
+        " key_index_fields=k:Str ",
+        " declared_columns=status:I64 ",
+        " sort_descriptor=OneHour/k:Str ",
+        " clustering_generation=3 ",
+        " bloom_scope=text",
+    ] {
+        assert!(line.contains(field), "{field}: {line}");
+    }
+}
+
+/// Served objects of one output that disagree on the sort descriptor cannot
+/// be reproduced by one set of inputs: the seed refuses with the setting
+/// named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1c_refuses_a_setting_it_cannot_reproduce() {
+    let g = geometry("refuse", STORED_TARGET, 160 << 20);
+    let objects = sources(
+        "mixed",
+        vec![
+            configured(0..2_000, 1, Some(clustered())),
+            configured(2_000..4_000, 2, None),
+        ],
+    );
+    let key = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: HOUR,
+    };
+    let err = seed_output(tenant(), key, &g, &objects)
+        .await
+        .err()
+        .expect("refused");
+    match &err {
+        S1cError::Setting {
+            setting, object, ..
+        } => {
+            assert_eq!(*setting, "sort_descriptor");
+            assert_eq!(object, "mixed-1");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(err.to_string().contains("sort_descriptor"), "{err}");
+}
+
+/// --cell presets the registered rows: on the fixture tenant `--cell A`
+/// gates `error` and `payment` against A's totals, so the cell cannot go,
+/// and the stamp names the cell. Giving --cell with an expectation of its
+/// own is refused before anything runs.
+#[test]
+fn s1c_cell_presets_the_rows_and_refuses_overrides() {
+    let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("token_census_s1c_cell_{}.json", std::process::id()));
+    let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+        .args(["--fixture", "--s1c", "--repeat", "1", "--cell", "A"])
+        .args(["--level2-workers", "2", "--expect-route", "any"])
+        .arg("--out")
+        .arg(&out_path)
+        .output()
+        .expect("run token_census");
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    let count = |prefix: &str| lines.iter().filter(|l| l.starts_with(prefix)).count();
+    for prefix in [
+        "figure s1c_expect_rows.error ",
+        "figure s1c_expect_rows.payment ",
+        "figure s1c_error_outputs_indexed ",
+        "ci_decide s1c.expect_rows.error STOP s1c_expect_rows.error=4 (GO = 93638388,",
+        "ci_decide s1c.expect_rows.payment STOP ",
+        "ci_decide s1c.outputs_indexed.error EXPERIMENTAL ",
+        "ci_decide s1c.cell GO cell=A ",
+        "ci_decide s1c.w2 GO level2_workers=2 w2_source=flag",
+        "ci_decide s1c.route EXPERIMENTAL expect_route=any ",
+        "s1c_decide STOP",
+    ] {
+        assert_eq!(count(prefix), 1, "{prefix}: {stdout}");
+    }
+    assert_eq!(count("s1c_warning"), 0, "{stdout}");
+    let stamp = lines
+        .iter()
+        .find(|l| l.starts_with("s1c_stamp "))
+        .expect("s1c_stamp");
+    assert!(stamp.contains(" geometry=cli_parts "), "{stamp}");
+    assert!(
+        stamp.contains(" level2_workers=2 w2_source=flag "),
+        "{stamp}"
+    );
+    assert!(stamp.ends_with(" cell=A"), "{stamp}");
+
+    for extra in [
+        &["--expect-rows", "error=4"][..],
+        &["--expect-indexed", "error=1"][..],
+        &["--server-parts"][..],
+        &["--default-server-parts"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+            .args(["--fixture", "--s1c", "--cell", "A2"])
+            .args(extra)
+            .output()
+            .expect("run token_census");
+        assert_eq!(out.status.code(), Some(2), "{extra:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("cannot be used with"),
+            "{extra:?}: {stderr}"
+        );
+    }
+}
+
+const GIB: u64 = 1 << 30;
+
+/// The calibration host: a ravel-server started with default flags on an
+/// n2d-standard-8 logged this host profile at startup (image at main
+/// e47511ee2, 2026-12-17).
+fn calibration_host() -> ServerHost {
+    ServerHost {
+        cores: 8,
+        mem_total_bytes: Some(33_658_269_696),
+        mem_available_bytes: Some(32_392_822_784),
+        own_rss_bytes: Some(20_791_296),
+        cgroup_limit_bytes: None,
+        flags: vec!["cores", "mem_total", "mem_available", "rss", "cgroup_limit"],
+    }
+}
+
+/// The figures that server logged, the oracle of the tests below.
+const LOGGED_MEMORY_BUDGET: u64 = 30_266_130_432;
+const LOGGED_MERGE_BUDGET: u64 = 8_791_293_952;
+const LOGGED_WRITER_OFF_TARGET: u64 = 274_727_936;
+/// 20 GiB, `merge_cursor_budget_bytes`: a route unit's grant at `k = 1`.
+const ROUTE_CEILING: u64 = 21_474_836_480;
+/// The writer-on target: the logged merge budget less 4 x 160 MiB is
+/// 8,120,205,312, and `/ 8 / 4` is 253,756,416, under the 256 MiB floor.
+const WRITER_ON_TARGET: u64 = 268_435_456;
+
+/// The default-server derivation on the calibration host gives the figures
+/// that server logged: a `derived-available` memory budget of
+/// 30,266,130,432 and, with the index writer off, a part target of
+/// 274,727,936 bound by the memory share of a merge budget of 8,791,293,952
+/// over 4 merges. With the writer on, 4 x 160 MiB is deducted first and the
+/// target is the 256 MiB floor. A host model that takes `MemTotal` less the
+/// reserve and ignores `MemAvailable` derives 313,623,424 on this host, and
+/// 335,544,320 on one of exactly 32 GiB.
+#[test]
+fn calibration_host_derives_the_logged_targets() {
+    let d = derive_default_server_parts(calibration_host()).expect("derives");
+    assert_eq!(d.memory_budget_bytes, LOGGED_MEMORY_BUDGET);
+    assert_eq!(d.memory_budget_source, "derived-available");
+    assert_eq!(d.unit_concurrency, 4);
+    assert_eq!(d.merge_memory_budget_bytes, Some(LOGGED_MERGE_BUDGET));
+    assert_eq!(d.writer_off_target_bytes, LOGGED_WRITER_OFF_TARGET);
+    assert_eq!(d.writer_off_target_bound, "memory_share");
+    assert_eq!(d.count_index_deduction_bytes, 4 * (160 << 20));
+    assert_eq!(d.memory_target_bytes, WRITER_ON_TARGET);
+    assert_eq!(d.memory_target_bound, "floor");
+    assert_eq!(d.stored_target_bytes, WRITER_ON_TARGET);
+    assert_eq!(
+        (d.steady_plan.reason.label(), d.steady_plan.cores),
+        ("share", 3)
+    );
+    assert_eq!(d.steady_plan.usable_cores, 8);
+    assert!(d.scatter_route_available);
+
+    let g = S1cGeometry::default_server(calibration_host(), std::env::temp_dir(), None)
+        .expect("derives");
+    assert_eq!(g.memory_target_bytes, WRITER_ON_TARGET);
+    assert_eq!(g.stored_target_bytes, WRITER_ON_TARGET);
+    assert_eq!(g.name(), "default_server_parts");
+
+    let total_only = ServerHost {
+        mem_available_bytes: None,
+        own_rss_bytes: None,
+        ..calibration_host()
+    };
+    let d = derive_default_server_parts(total_only.clone()).expect("derives");
+    assert_eq!(d.writer_off_target_bytes, 313_623_424);
+    let d = derive_default_server_parts(ServerHost {
+        mem_total_bytes: Some(32 * GIB),
+        ..total_only
+    })
+    .expect("derives");
+    assert_eq!(d.writer_off_target_bytes, 335_544_320);
+}
+
+/// Seeded inputs whose commit records price the unit as `inputs` of `rows`
+/// rows and `bytes` stored bytes each.
+fn priced_as(mut seeded: SeededOutput, inputs: usize, rows: u64, bytes: u64) -> SeededOutput {
+    seeded.input_records = vec![rows; inputs];
+    seeded.input_object_sizes = vec![bytes; inputs];
+    seeded
+}
+
+/// On the calibration host a steady-state unit of 117,000,000 rows fits the
+/// admission limit at no grant, so the server holds it alone on its CPU
+/// share for the scatter route: the logged `share_route`, a core share of 3
+/// and a unit concurrency of 1, with the whole 20 GiB cursor budget as its
+/// ceiling. A first-hour unit of 3,000 rows fits at `k = 3`: the logged
+/// `share`, a core share of 1 and a unit concurrency of 3. `config()` runs
+/// each output on its grant: the concurrency, the ceiling and a CPU plan
+/// whose core share the merge divides into W1 and W2. The cell geometry
+/// with no grant keeps the server's configured concurrency of 4 and a
+/// quarter of the budget, which is what a run that ignored admission would
+/// use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_server_runs_each_output_on_its_admission_grant() {
+    let g = S1cGeometry::default_server(calibration_host(), std::env::temp_dir(), None)
+        .expect("derives");
+    let tracker = MergeMemoryTracker::new();
+    let (report, ledger) = (CountIndexReport::new(), RequestLedger::new());
+    let ungranted = g.config(true, &report, &tracker, &ledger);
+    assert_eq!(ungranted.unit_concurrency, 4);
+    assert_eq!(
+        ungranted.merge_resident_ceiling_bytes,
+        Some(ROUTE_CEILING / 4)
+    );
+    assert!(ungranted.unit_pacing.is_none());
+
+    let key = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: HOUR,
+    };
+    let seeded = seed_output(tenant(), key, &g, &sources("granted", output_objects(0)))
+        .await
+        .expect("seed");
+    let census_cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let route = priced_as(seeded, 117, 1_000_000, 60_000_000);
+    if census_cores < 3 {
+        let e = g
+            .for_output(&route)
+            .expect_err("fewer census cores than the grant");
+        assert!(e.contains("W1 and W2 would derive on other cores"), "{e}");
+        return;
+    }
+    let og = g.for_output(&route).expect("grant");
+    let grant = og.grant.clone().expect("grant");
+    assert_eq!(grant.reason, "share_route", "{grant:?}");
+    assert_eq!(
+        (grant.core_share, grant.unit_concurrency),
+        (3, 1),
+        "{grant:?}"
+    );
+    assert_eq!(
+        (grant.plan_cores, grant.usable_cores, grant.ceiling_bytes),
+        (3, 8, ROUTE_CEILING)
+    );
+    assert!(grant.forced && grant.estimate_secs > grant.limit_secs);
+    let cfg = og.config(true, &report, &tracker, &ledger);
+    assert_eq!(cfg.unit_concurrency, 1);
+    assert_eq!(cfg.merge_resident_ceiling_bytes, Some(ROUTE_CEILING));
+    assert_eq!(S1cGeometry::run_core_share(&cfg), 3);
+    assert_eq!(cfg.level2_workers, None);
+    assert!(!cfg.rlog_scatter_route);
+    assert_eq!(cfg.rlog_memory_target_bytes(), WRITER_ON_TARGET);
+    assert_eq!(cfg.rlog_stored_target_bytes(), WRITER_ON_TARGET);
+    assert_eq!(og.w2_source(), "derived_from_server_grant");
+    assert_eq!(og.w2_warning(), None);
+
+    let first_hour = priced_as(route, 3, 1_000, 100_000);
+    let og = g.for_output(&first_hour).expect("grant");
+    let grant = og.grant.clone().expect("grant");
+    assert_eq!(grant.reason, "share", "{grant:?}");
+    assert_eq!(
+        (grant.core_share, grant.unit_concurrency),
+        (1, 3),
+        "{grant:?}"
+    );
+    let cfg = og.config(true, &report, &tracker, &ledger);
+    assert_eq!(cfg.unit_concurrency, 3);
+    assert_eq!(cfg.merge_resident_ceiling_bytes, Some(ROUTE_CEILING / 3));
+    assert_eq!(S1cGeometry::run_core_share(&cfg), 1);
+}
+
+/// A two-level output whose stored target is its memory target: every
+/// published part closed on the memory target or at its range's end, and
+/// the part-closing row is GO. The merge's tracker counts more
+/// memory-target closes than there are published parts, because level 1's
+/// scratch runs close at their run target too, so a band on the tracker's
+/// count would read STOP on these parts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_level_published_parts_close_on_the_memory_target() {
+    let mut g = two_level_geometry("closing-two-level", None);
+    g.stored_target_bytes = g.memory_target_bytes;
+    let seeded = seed_interleaved(&g).await;
+    let out = run_output(&seeded, &g, &tokens(), 1).await.expect("run");
+    let _ = std::fs::remove_dir_all(&g.scratch_dir);
+    assert_eq!(out.route, S1cRoute::TwoLevel, "{}", out.line());
+    assert_eq!(out.probes_run, 0, "{}", out.line());
+    assert_eq!(out.probe_closed_parts, 0, "{}", out.line());
+    assert!(out.memory_closed_parts > 0, "{}", out.line());
+    assert_eq!(
+        out.memory_closed_parts + out.end_closed_parts,
+        out.parts,
+        "{}",
+        out.line()
+    );
+    assert!(
+        out.tracker_memory_target_flushes > out.parts,
+        "{}",
+        out.line()
+    );
+    let cell = S1cCell {
+        geometry: g.clone(),
+        live_bytes: 1,
+        outputs: vec![out],
+    };
+    let (line, d) = part_closing_row(&cell.part_closings());
+    assert_eq!(d, Decision::Go, "{line}");
+}
+
+/// A single-level output large enough for several ranges at a range quantum
+/// of 1,000 records: each range's last part closes at its end, so it has
+/// more than one end-closed part, and no part closed on a probe, so the
+/// part-closing row is GO. The same output with a stored target under its
+/// parts' size closes parts on probes, and the row is STOP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_level_output_of_several_ranges_through_the_band() {
+    let mut g = geometry("closing-ranges", 32 << 10, 160 << 20);
+    g.memory_target_bytes = 32 << 10;
+    g.overrides.rlog_range_records = Some(1_000);
+    let (out, _) = run(0, &g, &tokens(), 1).await;
+    assert_eq!(out.route, S1cRoute::Single, "{}", out.line());
+    assert!(out.ranges > 1, "{}", out.line());
+    assert!(out.end_closed_parts > 1, "{}", out.line());
+    assert!(out.memory_closed_parts > 0, "{}", out.line());
+    assert_eq!(out.probe_closed_parts, 0, "{}", out.line());
+    assert_eq!(
+        out.tracker_memory_target_flushes,
+        out.memory_closed_parts,
+        "{}",
+        out.line()
+    );
+    let (line, d) = part_closing_row(&[S1cCell {
+        geometry: g.clone(),
+        live_bytes: 1,
+        outputs: vec![out],
+    }
+    .part_closings()
+    .remove(0)]);
+    assert_eq!(d, Decision::Go, "{line}");
+
+    let mut probe = geometry("closing-probe", STORED_TARGET, 160 << 20);
+    probe.overrides.rlog_range_records = Some(1_000);
+    let (out, _) = run(0, &probe, &tokens(), 1).await;
+    assert!(out.probe_closed_parts > 0, "{}", out.line());
+    let cell = S1cCell {
+        geometry: probe,
+        live_bytes: 1,
+        outputs: vec![out],
+    };
+    let (line, d) = part_closing_row(&cell.part_closings());
+    assert_eq!(d, Decision::Stop, "{line}");
+}
+
+/// Rows of the padded fixture, each carrying a 1 MiB byte attribute, so an
+/// output's decoded rows pass the server's smallest derived memory target
+/// (its 256 MiB floor) twice.
+const PADDED_ROWS: u64 = 600;
+const PAD_BYTES: usize = 1 << 20;
+
+fn padded_objects() -> Vec<(S1cSource, Bytes)> {
+    let row = |n: u64| {
+        let mut r = row(n, HOUR, 4);
+        r.attrs
+            .push(("pad".to_string(), AttrValue::Bytes(vec![0; PAD_BYTES])));
+        r
+    };
+    sources(
+        "padded",
+        (0..3u64)
+            .map(|k| {
+                let rows = (k * PADDED_ROWS / 3..(k + 1) * PADDED_ROWS / 3).map(row);
+                object_of(rows.collect(), k + 1, |w| {
+                    w.with_bloom_scope(BloomScope::Text)
+                })
+            })
+            .collect(),
+    )
+}
+
+async fn padded_run(g: &S1cGeometry) -> S1cCell {
+    let key = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: HOUR,
+    };
+    let objects = padded_objects();
+    let live = objects.iter().map(|(_, b)| b.len() as u64).sum();
+    let seeded = seed_output(tenant(), key, g, &objects).await.expect("seed");
+    drop(objects);
+    let out = run_output(&seeded, g, &tokens(), 1)
+        .await
+        .expect("run output");
+    S1cCell {
+        geometry: g.clone(),
+        live_bytes: live,
+        outputs: vec![out],
+    }
+}
+
+fn padded_geometry(mut g: S1cGeometry) -> S1cGeometry {
+    g.seed_input_rows = 200;
+    g.seed_spill_rows = 64;
+    g
+}
+
+/// A census run at `--default-server-parts` on the calibration host, where
+/// the writer-on memory target is the 256 MiB floor: the padded output's
+/// parts close on the memory target, every one but the last, and no
+/// stored-target probe runs, so the part-closing row is GO. The output runs
+/// on the grant of a 600-row unit, `k = 3` on the share, and the stamp
+/// carries both server targets and that grant. The same output at
+/// `--server-parts` closes parts on probes, and the row is STOP there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_server_parts_close_on_the_memory_target() {
+    let dir = |name: &str| {
+        std::env::temp_dir().join(format!("ravel-s1c-test-{}-{name}", std::process::id()))
+    };
+    let g = padded_geometry(
+        S1cGeometry::default_server(calibration_host(), dir("default-server"), None)
+            .expect("derives"),
+    );
+    assert_eq!(g.memory_target_bytes, WRITER_ON_TARGET);
+    let cell = padded_run(&g).await;
+    let o = &cell.outputs[0];
+    assert_eq!(o.rows, PADDED_ROWS, "{}", o.line());
+    assert_eq!(o.mismatches, 0, "{}", o.line());
+    assert!(o.parts >= 3, "{}", o.line());
+    assert_eq!(o.probes_run, 0, "{}", o.line());
+    assert_eq!(o.probe_closed_parts, 0, "{}", o.line());
+    assert_eq!(o.memory_closed_parts, o.parts - 1, "{}", o.line());
+    assert_eq!(o.end_closed_parts, 1, "{}", o.line());
+    let closings = cell.part_closings();
+    let (line, d) = part_closing_row(&closings);
+    assert_eq!(d, Decision::Go, "{line}");
+    assert!(
+        line.starts_with(&format!(
+            "ci_decide s1c.part_closing GO probe_closed_parts=0 memory_closed_parts={} \
+             end_closed_parts=1 parts={} outputs=1 probes_run=0 ",
+            o.parts - 1,
+            o.parts
+        )),
+        "{line}"
+    );
+    let stamp = cell.stamp_line(1, ExpectRoute::Any);
+    for field in [
+        " geometry=default_server_parts ".to_string(),
+        format!(" memory_target_bytes={WRITER_ON_TARGET} "),
+        format!(" stored_target_bytes={WRITER_ON_TARGET} "),
+        " scatter_route=off_divergent_from_server ".to_string(),
+        " unit_concurrency=3 ".to_string(),
+        " w2_source=derived_from_server_grant ".to_string(),
+        format!(" server_memory_target_writer_off_bytes={LOGGED_WRITER_OFF_TARGET} "),
+        format!(" server_memory_target_writer_on_bytes={WRITER_ON_TARGET} "),
+        " grant_reason=share grant_plan_cores=3 grant_usable_cores=8 \
+         grant_unit_concurrency=3 "
+            .to_string(),
+        " probe_closed_parts=0 ".to_string(),
+    ] {
+        assert!(stamp.contains(&field), "{field}: {stamp}");
+    }
+    let _ = std::fs::remove_dir_all(dir("default-server"));
+}
+
+/// The calibration host as `--server-host-*` flags.
+fn calibration_flags() -> Vec<String> {
+    [
+        "--server-host-cores",
+        "8",
+        "--server-host-mem-total-bytes",
+        "33658269696",
+        "--server-host-mem-available-bytes",
+        "32392822784",
+        "--server-host-rss-bytes",
+        "20791296",
+        "--server-host-cgroup-limit-bytes",
+        "none",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// On a census host with fewer than 3 cores, the calibration grant plans
+/// more cores than the host has, and a default-server run is refused before
+/// any output runs. Asserts that refusal and returns true, so the caller
+/// stops; returns false on a host with 3 or more cores.
+fn census_cores_below_grant(out: &std::process::Output) -> bool {
+    let census_cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    if census_cores >= 3 {
+        return false;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "a {census_cores}-core host ran the grant"
+    );
+    assert!(
+        stderr.contains("W1 and W2 would derive on other cores"),
+        "{stderr}"
+    );
+    true
+}
+
+/// The binary at `--default-server-parts` with the calibration host's
+/// flags: the stamp names the geometry, the host it was given, the server's
+/// budget and both memory targets, the divergent scatter route and each
+/// output's grant; the band and the part-closing row are printed once, GO
+/// on the fixture tenant, whose outputs are one part each. The flag
+/// conflicts with `--server-parts` and with a cell, and a host flag without
+/// the geometry is refused.
+#[test]
+fn default_server_parts_flag_stamps_the_server_derivation() {
+    let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("token_census_s1c_ds_{}.json", std::process::id()));
+    let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+        .args([
+            "--fixture",
+            "--s1c",
+            "--repeat",
+            "1",
+            "--default-server-parts",
+        ])
+        .args(calibration_flags())
+        .arg("--out")
+        .arg(&out_path)
+        .output()
+        .expect("run token_census");
+    if census_cores_below_grant(&out) {
+        return;
+    }
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    let count = |prefix: &str| lines.iter().filter(|l| l.starts_with(prefix)).count();
+    let target = WRITER_ON_TARGET;
+    let stamp = lines
+        .iter()
+        .find(|l| l.starts_with("s1c_stamp "))
+        .expect("s1c_stamp");
+    assert_eq!(
+        count("s1c_stamp geometry=default_server_parts "),
+        1,
+        "{stdout}"
+    );
+    for field in [
+        format!(" memory_target_bytes={target} memory_target_source=derived "),
+        format!(" stored_target_bytes={target} scatter_route=off_divergent_from_server "),
+        " unit_concurrency=3 level2_workers=derived w2_source=derived_from_server_grant "
+            .to_string(),
+        " server_host_cores=8 server_host_mem_total_bytes=33658269696 \
+         server_host_mem_available_bytes=32392822784 server_host_rss_bytes=20791296 \
+         server_host_cgroup_limit_bytes=none \
+         server_host_flags=cores,mem_total,mem_available,rss,cgroup_limit "
+            .to_string(),
+        format!(
+            " server_memory_budget_bytes={LOGGED_MEMORY_BUDGET} \
+             server_memory_budget_source=derived-available server_unit_concurrency=4 \
+             server_merge_memory_budget_bytes={LOGGED_MERGE_BUDGET} \
+             server_memory_target_writer_off_bytes={LOGGED_WRITER_OFF_TARGET} \
+             server_memory_target_writer_off_bound=memory_share \
+             server_count_index_deduction_bytes=671088640 \
+             server_memory_target_writer_on_bytes={target} \
+             server_memory_target_writer_on_bound=floor "
+        ),
+        " server_plan_reason=share server_plan_cores=3 server_usable_cores=8 ".to_string(),
+        format!(
+            " grant_reason=share grant_plan_cores=3 grant_usable_cores=8 \
+             grant_unit_concurrency=3 grant_ceiling_bytes={} grant_core_share=1 \
+             grant_forced=false",
+            ROUTE_CEILING / 3
+        ),
+    ] {
+        assert!(stamp.contains(&field), "{field}: {stamp}");
+    }
+    assert_eq!(count("s1c_warning"), 0, "{stdout}");
+    assert_eq!(
+        count("ci_decide s1c.w2 GO w2_source=derived_from_server_grant "),
+        1,
+        "{stdout}"
+    );
+    assert_eq!(count("s1c_band part_closing GO "), 1, "{stdout}");
+    assert_eq!(
+        count(
+            "ci_decide s1c.part_closing GO probe_closed_parts=0 memory_closed_parts=0 \
+             end_closed_parts=3 parts=3 outputs=3 probes_run=0 "
+        ),
+        1,
+        "{stdout}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("s1c_output ")
+                && l.contains(" grant_reason=share grant_plan_cores=3 "))
+            .count(),
+        3,
+        "{stdout}"
+    );
+    assert_eq!(
+        count("s1c_band s1c_abandoned_outputs GO 0 STOP any with --server-parts or"),
+        1,
+        "{stdout}"
+    );
+
+    // No part-closing row on the other geometries.
+    let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+        .args(["--fixture", "--s1c", "--repeat", "1", "--server-parts"])
+        .arg("--out")
+        .arg(&out_path)
+        .output()
+        .expect("run token_census");
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(!stdout.contains("part_closing GO"), "{stdout}");
+    assert!(!stdout.contains("s1c.part_closing"), "{stdout}");
+
+    for (args, want) in [
+        (
+            &["--default-server-parts", "--server-parts"][..],
+            "cannot be used with",
+        ),
+        (
+            &["--cell", "A3", "--default-server-parts"][..],
+            "cannot be used with",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+            .args(["--fixture", "--s1c"])
+            .args(args)
+            .output()
+            .expect("run token_census");
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(want), "{args:?}: {stderr}");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+        .args(["--fixture", "--s1c", "--repeat", "1"])
+        .args(["--server-host-cores", "8"])
+        .arg("--out")
+        .arg(&out_path)
+        .output()
+        .expect("run token_census");
+    assert_ne!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--server-host-cores applies only to --default-server-parts"),
+        "{stderr}"
+    );
+}
+
+/// `--cell A3` runs A2's expectations at the default-server geometry: the
+/// stamp names it and the cell, and the part-closing row is gated.
+#[test]
+fn cell_a3_runs_at_the_default_server_geometry() {
+    let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("token_census_s1c_a3_{}.json", std::process::id()));
+    let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+        .args(["--fixture", "--s1c", "--repeat", "1", "--cell", "A3"])
+        .args(calibration_flags())
+        .arg("--out")
+        .arg(&out_path)
+        .output()
+        .expect("run token_census");
+    if census_cores_below_grant(&out) {
+        return;
+    }
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    let count = |prefix: &str| lines.iter().filter(|l| l.starts_with(prefix)).count();
+    let stamp = lines
+        .iter()
+        .find(|l| l.starts_with("s1c_stamp "))
+        .expect("s1c_stamp");
+    assert!(stamp.contains(" geometry=default_server_parts "), "{stamp}");
+    assert!(stamp.ends_with(" cell=A3"), "{stamp}");
+    for prefix in [
+        "ci_decide s1c.expect_rows.error STOP s1c_expect_rows.error=4 (GO = 93638388,",
+        "ci_decide s1c.abandoned GO s1c_abandoned_outputs=0 (GO 0, STOP any (server parts))",
+        "ci_decide s1c.part_closing GO ",
+        "ci_decide s1c.cell GO cell=A3 ",
+    ] {
+        assert_eq!(count(prefix), 1, "{prefix}: {stdout}");
+    }
+}

@@ -11,7 +11,7 @@ use crate::conformance::{Property, run_conformance_suite_with_seeder};
 use crate::s3::connector::{self, ObservedStoreTime, S3HttpConnector};
 use crate::{
     GetRange, InstrumentedStore, ObjectStoreBackend, PageToken, Pin, PutMode, PutOptions,
-    StoreError, StoreMetrics, StoreOp, Version,
+    RequestTally, StoreError, StoreMetrics, StoreOp, Version,
 };
 
 const BUCKET: &str = "ravel-fake";
@@ -1333,25 +1333,79 @@ async fn requests_to_another_host_are_not_store_attempts() {
             .expect("request")
     };
 
-    connector::scope(StoreOp::Get, async {
-        let elsewhere = client
-            .execute(request(format!("{}/token/k", token_endpoint.endpoint())))
-            .await;
-        assert!(elsewhere.is_ok(), "{elsewhere:?}");
-        assert_eq!(metrics.snapshot().op(StoreOp::Get).attempts, 0);
-        assert_eq!(store_time.latest(), None);
+    let tally = RequestTally::new();
+    tally
+        .scope(connector::scope(StoreOp::Get, async {
+            let elsewhere = client
+                .execute(request(format!("{}/token/k", token_endpoint.endpoint())))
+                .await;
+            assert!(elsewhere.is_ok(), "{elsewhere:?}");
+            assert_eq!(metrics.snapshot().op(StoreOp::Get).attempts, 0);
+            assert_eq!(tally.requests(), 0, "nor a tallied request");
+            assert_eq!(store_time.latest(), None);
 
-        let to_store = client
-            .execute(request(format!("{}/{BUCKET}/k", store_fake.endpoint())))
-            .await;
-        assert!(to_store.is_ok(), "{to_store:?}");
-    })
-    .await;
+            let to_store = client
+                .execute(request(format!("{}/{BUCKET}/k", store_fake.endpoint())))
+                .await;
+            assert!(to_store.is_ok(), "{to_store:?}");
+        }))
+        .await;
 
     assert_eq!(token_endpoint.requests().len(), 1);
     assert_eq!(store_fake.requests().len(), 1);
     assert_eq!(metrics.snapshot().op(StoreOp::Get).attempts, 1);
+    assert_eq!(tally.requests(), 1);
     assert_eq!(store_time.latest(), Some(store_fake.date_unix_ns()));
+}
+
+/// A read fills the caller's request tally (ADR-5171 decision 1): one request
+/// for a full, bounded or suffix read on any of the three read methods, and
+/// one more when the first attempt is answered 503 and retried.
+#[tokio::test]
+async fn a_get_fills_the_request_tally() {
+    let fake = fake().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = GcsStore::with_metrics(fake.config(), Arc::clone(&metrics)).expect("store");
+    fake.insert_object("t/k", &b"0123456789"[..]);
+    let (_, pin) = store.pin_of("t/k").await.expect("pin_of");
+    let get_attempts = || metrics.snapshot().op(StoreOp::Get).attempts;
+
+    for range in [GetRange::Full, GetRange::Range(2, 5), GetRange::Suffix(3)] {
+        fake.clear_requests();
+        let attempts_before = get_attempts();
+        let tally = RequestTally::new();
+        tally.scope(store.get("t/k", range)).await.expect("get");
+        assert_eq!(tally.requests(), 1, "{range:?}");
+        assert_eq!(fake.requests().len(), 1, "{range:?}");
+        assert_eq!(get_attempts() - attempts_before, 1, "{range:?}");
+    }
+
+    fake.clear_requests();
+    let with_pin = RequestTally::new();
+    with_pin
+        .scope(store.get_with_pin("t/k", GetRange::Full))
+        .await
+        .expect("get_with_pin");
+    assert_eq!(with_pin.requests(), 1);
+    let pinned = RequestTally::new();
+    pinned
+        .scope(store.get_pinned("t/k", GetRange::Full, &pin))
+        .await
+        .expect("get_pinned");
+    assert_eq!(pinned.requests(), 1);
+    assert_eq!(fake.requests().len(), 2);
+
+    fake.clear_requests();
+    fake.fail_next(503, 1);
+    let attempts_before = get_attempts();
+    let retried = RequestTally::new();
+    retried
+        .scope(store.get("t/k", GetRange::Full))
+        .await
+        .expect("one 503 is retried");
+    assert_eq!(retried.requests(), 2, "the 503 and the retry");
+    assert_eq!(fake.requests().len(), 2);
+    assert_eq!(get_attempts() - attempts_before, 2);
 }
 
 fn paged_store(fake: &FakeGcs, page_size: usize) -> GcsStore {

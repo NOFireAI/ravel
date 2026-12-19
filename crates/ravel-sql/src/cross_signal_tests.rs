@@ -1363,10 +1363,16 @@ async fn stats_signals_sum_to_totals_per_phase() {
         let samples_fields = rendered_fields(&samples_json[index]);
         let logs_fields = rendered_fields(&logs_json[index]);
         let total_fields = rendered_fields(&total[index]);
-        // Fourteen figures per phase, the two re-fetch figures and the HEAD
-        // count among them; the plan entry adds the six plan wire split
-        // fields.
-        let fields = if *phase == QueryPhase::Plan { 20 } else { 14 };
+        // Fifteen figures per phase, the two re-fetch figures, the HEAD
+        // count and `s3GetHttpRequests` among them; the plan entry adds the
+        // six plan wire split fields, the probe entry the six probe wire
+        // split fields, and the scan entry the four fields of its unit and
+        // unplanned split.
+        let fields = match phase {
+            QueryPhase::Plan | QueryPhase::Probe => 21,
+            QueryPhase::Scan => 19,
+            _ => 15,
+        };
         assert_eq!(
             total_fields.len(),
             fields,
@@ -2273,6 +2279,73 @@ async fn io_report_counts_a_retried_get_in_its_phase_and_as_retried() {
         totals.requests() - totals.retried_requests
     );
     assert_eq!(outcome.io_report.would_exceed, Vec::new());
+}
+
+/// Issue #5129, the logs twin of the test above: the RLOG data GET fails once
+/// with a NotFound blip, the statement retries, and `stats.ioShape` counts
+/// both data GETs in the phase that issued them, the failed one with no wire
+/// bytes, and the failed one again in the retried figures. Every request the
+/// store saw is in the totals. Fails against the logs fetcher charging a GET
+/// only once it returned: the scan phase reads one data GET and the totals
+/// one request fewer than the store saw.
+#[tokio::test]
+async fn io_report_counts_a_failed_rlog_get_in_its_phase_and_as_retried() {
+    let tenant = TenantId::new("io-report-rlog-retry".to_string());
+    let tenant_hash = tenant.hash();
+    let memory = MemoryStore::new();
+    let data_key =
+        publish_log_records(&memory, tenant_hash, Signal::Logs, 1, &logs_at(&[0, 100])).await;
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(Op::Get, ScriptedFault::NotFoundBlip)
+            .with_key_contains(data_key.clone())
+            .with_occurrence(Occurrence::Nth(1)),
+    );
+    let store: FixtureStore = Arc::new(InstrumentedStore::new(FaultStore::new(memory, plan)));
+    let (log, executor) = recorded(store.clone(), SqlConfig::default());
+    let outcome = executor
+        .execute(
+            tenant_hash,
+            &sql_request("SELECT ts FROM logs ORDER BY ts", WINDOW),
+        )
+        .await
+        .expect("the retry recovers the statement");
+
+    assert_eq!(
+        store.inner().fault_count(Op::Get, FaultKind::NotFoundBlip),
+        1,
+        "the injected NotFound fired"
+    );
+    assert_eq!(outcome.stats.attempts, 2);
+    assert_eq!(i64_column(&outcome.output, "ts"), vec![0, 100]);
+    assert_eq!(log.requests_containing(&data_key).len(), 2);
+    use ravel_query::QueryPhase;
+    let data_phase = outcome.io_report.shape.phases[QueryPhase::Scan.index()];
+    assert_eq!(
+        data_phase.get_requests, 2,
+        "the failed data GET and its retry"
+    );
+    assert_eq!(data_phase.retried_requests, 1, "the failed one, discarded");
+    assert_eq!(
+        data_phase.retried_wire_bytes, 0,
+        "the failed GET moved no bytes"
+    );
+    let totals = outcome.io_report.shape.totals;
+    assert_eq!(
+        totals.requests(),
+        log.requests().len() as u64,
+        "every request the store saw: {:?}",
+        log.requests()
+    );
+    // `stats.phases` reports the succeeding attempt, whose one data GET
+    // returned the object.
+    use ravel_types::accounting::AccountedOp;
+    let scan = outcome.phase_accounting.scan;
+    assert_eq!(scan.s3_requests(AccountedOp::Get), 1);
+    assert_eq!(scan.s3_bytes(AccountedOp::Get), data_phase.wire_bytes);
+    assert_eq!(
+        outcome.phase_accounting.pooled().total_s3_requests(),
+        totals.requests() - totals.retried_requests
+    );
 }
 
 /// Five commit records in one shard listed at two keys per page: the commit

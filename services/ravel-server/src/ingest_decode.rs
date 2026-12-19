@@ -196,6 +196,29 @@ impl OtlpBody {
         }
     }
 
+    /// Runs `f` over the body's bytes without consuming them: a contiguous
+    /// body as one slice, a gzip body as its retained inflate chunks, in
+    /// order. Allocates one slice reference per chunk.
+    pub(crate) fn with_request_bytes<R>(
+        &self,
+        f: impl FnOnce(ravel_otlp::logs_direct::RequestBytes<'_>) -> R,
+    ) -> R {
+        use ravel_otlp::logs_direct::RequestBytes;
+        match self {
+            Self::Contiguous(body) => f(RequestBytes::Contiguous(body)),
+            Self::Chunked(body) => {
+                let chunks: Vec<&[u8]> = body
+                    .chunks
+                    .get(body.cursor..)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(Bytes::as_ref)
+                    .collect();
+                f(RequestBytes::Chunks(&chunks))
+            }
+        }
+    }
+
     /// Bytes left to decode.
     #[cfg(test)]
     fn remaining(&self) -> usize {
@@ -380,6 +403,27 @@ fn gate_failure_response(err: CpuGateError) -> Response {
     (status, format!("gzip inflate failed: {err}")).into_response()
 }
 
+/// The answer to a gzip body that could not be inflated: 429 for a budget
+/// shed, 413 past the decompressed cap, 400 for a malformed stream.
+fn gzip_error_response(err: GzipDecodeError) -> Response {
+    match err {
+        GzipDecodeError::Shed => ingest_buffer_budget_shed_response(),
+        GzipDecodeError::TooLarge => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "decompressed OTLP body exceeds {} bytes",
+                MAX_DECOMPRESSED_OTLP_BODY_BYTES
+            ),
+        )
+            .into_response(),
+        GzipDecodeError::Invalid(detail) => (
+            StatusCode::BAD_REQUEST,
+            format!("invalid gzip body: {detail}"),
+        )
+            .into_response(),
+    }
+}
+
 /// HTTP 415 for an unsupported `Content-Encoding`, naming what is supported so
 /// the gap is legible rather than a mystery (ADR-0084 decision 1).
 fn unsupported_encoding_response() -> Response {
@@ -472,30 +516,7 @@ pub(crate) async fn admit_and_decode_body(
             };
             let (chunks, decode_charge) = match inflated {
                 Ok(result) => result,
-                Err(GzipDecodeError::Shed) => {
-                    return Err(Box::new(ingest_buffer_budget_shed_response()));
-                }
-                Err(GzipDecodeError::TooLarge) => {
-                    return Err(Box::new(
-                        (
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            format!(
-                                "decompressed OTLP body exceeds {} bytes",
-                                MAX_DECOMPRESSED_OTLP_BODY_BYTES
-                            ),
-                        )
-                            .into_response(),
-                    ));
-                }
-                Err(GzipDecodeError::Invalid(detail)) => {
-                    return Err(Box::new(
-                        (
-                            StatusCode::BAD_REQUEST,
-                            format!("invalid gzip body: {detail}"),
-                        )
-                            .into_response(),
-                    ));
-                }
+                Err(err) => return Err(Box::new(gzip_error_response(err))),
             };
             let decompressed = ChunkedBody::new(chunks);
             let decompressed_len = decompressed.remaining() as u64;
@@ -514,6 +535,42 @@ pub(crate) async fn admit_and_decode_body(
                 .ingest_byte_metrics
                 .record_wire_bytes(tenant, signal, wire_len);
             Ok((OtlpBody::Chunked(decompressed), decode_charge))
+        }
+    }
+}
+
+/// The OTLP protobuf bytes of a request [`admit_and_decode_body`] already
+/// admitted, decoded again from its wire `body` for a second decode: the
+/// logs direct path's fallback after `submit_pieces` handed its pieces back,
+/// once the chunks of the first inflate were released (ADR-5213 decision 5).
+/// Nothing is charged to the tenant's byte rate or recorded as wire bytes
+/// again. A gzip body is inflated again on the write gate with a fresh
+/// per-chunk budget charge, returned as [`admit_and_decode_body`] returns it,
+/// and its failures answer as there: a budget the inflate no longer fits is
+/// shed with 429.
+pub(crate) async fn redecode_body(
+    state: &GatewayState,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<(OtlpBody, Vec<IngestByteCharge>), Box<Response>> {
+    match parse_content_encoding(headers) {
+        ContentCoding::Unsupported => Err(Box::new(unsupported_encoding_response())),
+        ContentCoding::Identity => Ok((OtlpBody::Contiguous(body), Vec::new())),
+        ContentCoding::Gzip => {
+            let inflated = match inflate_gzip_gated(
+                state.write_gate.as_deref(),
+                body,
+                Arc::clone(&state.budget),
+            )
+            .await
+            {
+                Ok(inflated) => inflated,
+                Err(err) => return Err(Box::new(gate_failure_response(err))),
+            };
+            match inflated {
+                Ok((chunks, charges)) => Ok((OtlpBody::Chunked(ChunkedBody::new(chunks)), charges)),
+                Err(err) => Err(Box::new(gzip_error_response(err))),
+            }
         }
     }
 }

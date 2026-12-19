@@ -191,6 +191,8 @@ enable counts against the 8 % cap.
 
 ### 3. The term pack: direction fixed, format undecided (not authorized)
 
+(Decision 1 measured STOP, so the condition below is not met. The gate and the
+direction that replace it are in the ADR-5165 direction amendment below.)
 If and only if Decision 1 passes on every corpus it measures (the 1B tenant, HDFS and BGL), a follow-up ADR proposes one
 derived object per compaction output, under the format-change procedure. This
 ADR fixes the constraints that ADR must meet, so the census measures the right
@@ -230,12 +232,18 @@ Ordering the follow-up ADR must keep: readers, sweeper protection before and
 after fold, mixed-version tests, retention, holds and erasure rebuild ship
 before any writer is enabled (#855's rule).
 
+(The follow-up is ADR-5255. It carries the folded reference in the `.csnap`
+part header rather than a HEAD part field, and provides no `repack`; see the
+ADR-5255 format amendment below.)
+
 ### 4. The query contract any index must keep (authorized as a contract)
 
 A statement's resolved snapshot is partitioned **once** into covered and
 uncovered objects:
 
 - coverage is decided per object, and a pack is valid or invalid as a whole.
+  (Narrowed by the ADR-5165 coverage amendment below: coverage is per object
+  and term, and a term the pack does not hold is uncovered, never zero.)
   A pack is valid when every object it lists is served by the snapshot with
   the listed content hash, the reader supports the pack's version and
   tokenizer version, and every range the reader consumes validates. An object
@@ -262,6 +270,9 @@ uncovered objects:
 - AND, overlapping OR, minimum-should-match, phrases and time-window edges use
   exact row sets where present, otherwise verify candidate rows against
   bodies. Phrase order is always verified against bodies.
+
+(Validity is narrowed, and the erasure refusal is stated on event-time
+bounds; see the ADR-5255 format amendment below.)
 
 #### Worked example
 
@@ -309,12 +320,15 @@ flowchart TB
 The late row is counted once in every variant because no pack lists `L`.
 The worst case costs what today's scan costs for `P`; the best case reads no
 body page of `P`.
+(Under the ADR-5165 coverage amendment below, the best case and the table's
+last row need `K` to hold `error`; one more variant is worked there.)
 
 ### 5. Restore: diagnosable now (authorized)
 
 1. A plan whose every listed commit record is late returns a distinct outcome
    `AllInputsLate { count }`, logs one warning per bucket per pass, and a
-   shipped alert rule fires within one pass. The fence stays on.
+   shipped alert rule fires within one pass. The fence stays on. (See the
+   compaction minimum amendment below for the one exception to the warning.)
 2. GCS listings report the object's `timeCreated` as the store stamp. This
    stops metadata edits from re-stamping a record. It does not recover a
    copied object's source stamp: a copy creates a new object.
@@ -428,7 +442,9 @@ Each gets a dated amendment section in the named ADR, per
 
 - No format, proto, key layout or HEAD change lands under this ADR.
 - The term pack, restore provenance, commit summaries and receipt anchors each
-  need their own ADR, written only after the gate named for them.
+  need their own ADR, written only after the gate named for them. (For the
+  term pack, see the ADR-5165 direction amendment below: the follow-up ADR is
+  for a count-only index, and its gate is S1b.)
 - #849, #855, #858 and #944 stay open; the term-pack ADR, if it comes, takes
   them over and states which of their forks it resolves.
 - Rollout: Decisions 2, 5, 7 and 8 ship behind no flag where they change only
@@ -437,3 +453,160 @@ Each gets a dated amendment section in the named ADR, per
   Rollback for each is a revert; none writes data a revert cannot read.
 - A failed gate stops its branch only. The evidence, the fallback and what
   would justify revisiting it are recorded on the epic.
+
+## Amendment (2026-12-14, #5150): the compaction minimum on the all-late warn
+
+<!-- amendment-applies: sections="Decision" pointer="compaction minimum amendment" -->
+
+Decision 5.1's "one warning per bucket per pass" holds for every bucket with
+late records, with one exception the implementation added: a compaction plan
+for a bucket whose every record is late but fewer than
+`min_compaction_inputs` logs only the per-record debug lines and reports
+`BelowMinInputs`, because that bucket would not compact on time either. The
+migration and erasure rewrite passes keep the all-late warn for every
+all-late bucket. ADR-4561's all-inputs-late amendment, item 2, states the
+same rule.
+
+## Amendment (ADR-5165, 2026-12-15): the follow-up index is count-only over a bounded vocabulary
+
+<!-- amendment-applies: sections="3. The term pack: direction fixed, format undecided (not authorized)|Consequences" pointer="ADR-5165 direction amendment" -->
+<!-- amendment-supersedes: phrase="If and only if Decision 1 passes on every corpus it measures" pointer="ADR-5165 direction amendment" -->
+
+Decision 1's census ran and measured STOP (#5071 comment 7686554221). The
+base index is 20.44 % of live bytes on the 1B tenant and 21.80 % and 21.81 %
+on the two BGL cells, against the 12 % stop line. The two HDFS cells, at
+10.92 % and 10.94 %, are experimental. Decision 3 opens with a condition, a
+pass on every corpus, and that condition is not met. The term pack as
+decision 3 frames it, with a dictionary of every body token, block postings,
+counts and locators, is not proposed.
+
+ADR-5165 replaces that opening condition and narrows the direction. The rest
+of decision 3 stands.
+
+- **Direction.** A follow-up format ADR proposes exact per-block row counts
+  for a bounded vocabulary, and no wider structure. Per compaction output the
+  vocabulary is the body tokens held by more than 1/16 of the output's
+  blocks, at most 4,096 of them by block frequency. The index holds no
+  postings, locators or row sets for any other term. A term outside the
+  vocabulary takes the bloom-guided scan.
+- **Gate.** That ADR is written only if S1b is in its GO band in every cell,
+  the 1B corpus at server-default part size included. S1b's cells, figures
+  and bands were registered on #5165 before any run, and ADR-5165 decisions 5
+  and 6 copy them. Decision 1's lines (8 % and 12 %, 2.5 and 4 µs/row) stay
+  as the ceiling for every layer a format would enable.
+- **Kept as written.** The five constraints of decision 3 (derived and
+  rebuildable, bound to its inputs, carried by existing records, validated
+  per range read, one framework), the frozen boundaries the follow-up ADR has
+  to resolve, and the ordering rule that readers and sweeper protection ship
+  before any writer. Where decisions 3 and 4, the worked example and the
+  Consequences say "pack", they now mean the count index's object.
+- **The tokenizer version.** Decision 3 binds a pack to "the tokenizer
+  version". Production code has no such identifier, and the follow-up ADR has
+  to define one (ADR-5165 decision 7).
+- **The carrier.** One derived object per compaction output stays the
+  default. S1b also reports the size of counts carried inside each object. A
+  follow-up ADR that chooses that carrier amends decision 3 itself (ADR-5165
+  decision 8).
+
+Measured basis for the direction (#5165 comment 7722863220): everything the
+census encodes for the terms that pass the 1/16 test, before the cap, is
+0.400 % of live bytes on the 1B tenant, 0.811 % and 0.817 % on HDFS, and
+2.172 % and 2.176 % on BGL.
+
+If S1b's kill rule fires (ADR-5165 decision 6), no index ADR is written and
+objective 1 of epic #5060 is reworded to the scan path. The measured scan
+floor for that path is in ADR-5165 decision 1.
+
+In Consequences, "the term pack" in the second bullet and "the term-pack ADR"
+in the third now name the count-index ADR.
+
+## Amendment (ADR-5165, 2026-12-15): coverage is per object and term
+
+<!-- amendment-applies: sections="4. The query contract any index must keep (authorized as a contract)" pointer="ADR-5165 coverage amendment" -->
+<!-- amendment-supersedes: phrase="coverage is decided per object" pointer="ADR-5165 coverage amendment" -->
+
+Decision 4 decides coverage per object. That is enough for an index that
+holds every term. The index of the direction amendment above holds a bounded
+vocabulary, so a valid pack can list an object and still hold no count for
+the statement's term. Decision 4 is narrowed as follows.
+
+- **Validity is unchanged.** A pack is valid or invalid as a whole, by the
+  rule in decision 4's first bullet. A pack built under another tokenizer
+  version is `incompatible`, as that rule says.
+- **Coverage is per (object, term).** An object is covered for a (column,
+  token class, term) only when exactly one valid pack lists it and that
+  pack's vocabulary holds the term.
+- **A term the pack does not hold is uncovered.** The objects the pack lists
+  are scanned for that term as today. The fallback is counted under a sixth
+  reason, `unindexed`. The five reasons of decision 4 describe a pack;
+  `unindexed` describes a term in a valid pack.
+- **Never zero.** A term absent from a pack's vocabulary is never answered as
+  zero rows for the pack's objects. The vocabulary is chosen by block
+  frequency under a cap, so absence says nothing about rows.
+- **One partition.** The snapshot is still partitioned once per statement.
+  For a count over one term, each object comes out covered, uncovered for the
+  term, or uncovered. Rows from the index and rows from the scan are summed,
+  and no block is answered by both.
+- **The count shortcut.** It applies to a `count(*)` whose filter is
+  `has_word` of one single-token word, alone or with a range on `ts`. The
+  `ts` range is applied as the statement's window, and the count comes from
+  the index for blocks wholly inside it. The index has no row sets, so
+  decision 4's last bullet always takes its second branch: AND, overlapping
+  OR, minimum-should-match, phrases and window-edge blocks are verified
+  against bodies.
+- **Unchanged.** The pending-erasure rule, the cost of all-or-nothing
+  validity, the `overlapping` rule, and the objects that are uncovered by
+  construction.
+
+Measured basis (#5165 comment 7722863220): on the kept 1B tenant `error`
+passes the 1/16 test in 6 of 8 compaction outputs. In the other two it is in
+639 of 52,404 blocks and 106 of 10,867. One statement therefore mixes outputs
+that are covered for `error` with outputs that are not, in one snapshot.
+Answering the two as zero would drop the rows of 745 blocks that hold `error`
+(derived: 639 + 106).
+
+One more variant of the worked example. `K` is valid, lists `P`, and does not
+hold `error` in its vocabulary. `E` is pending, as in the first row.
+
+| variant | what the snapshot serves | path | rows counted |
+|---|---|---|---|
+| `K` valid, `error` not in its vocabulary | `P`, `L` | `P` uncovered for `error`, reason `unindexed`; scanned through its blooms; `E` filters `r2`; `L` scanned | 2 + 1 = **3** |
+
+The worked example's last row (no erasure pending, `K` counts `b0` 2 and
+`b5` 1 with zero body reads on `P`) holds only when `K` holds `error`.
+Otherwise `P` is scanned and the answer is the same 4.
+
+## Amendment (ADR-5255, 2026-12-16): the count index's format decisions
+
+<!-- amendment-applies: sections="3. The term pack: direction fixed, format undecided (not authorized)|4. The query contract any index must keep (authorized as a contract)" pointer="ADR-5255 format amendment" -->
+
+ADR-5255 (Accepted 2026-12-16) is the follow-up format ADR that decision 3
+and the ADR-5165 direction amendment call for. It resolves decision 3's
+frozen boundaries and changes three things in decisions 3 and 4.
+
+- **Decision 3, the carrier.** The publishing record names the index
+  (`CompactionRecord` field 12 at version 3, `RewriteRecord` field 12 at
+  version 2). The folded reference goes in the `.csnap` part header, not in
+  a HEAD part field, so no HEAD version is raised. A HEAD field would be
+  read by every resolve and would need HEAD version 3, which ADR-0118
+  claims. The key is under a new `cidx/` prefix, not under `l1/`. The
+  `sys/compat` family is `didx`, for a derived-index container that `.kidx`
+  and `.npost` may later join under their own ADRs.
+- **Decision 3, `repack`.** ADR-5255 provides no rebuild and no index-only
+  repack. An immutable record cannot gain a reference, and the existing
+  force-2 re-encode cannot rebuild an index (ADR-5255 decision 8). An
+  output without a valid index scans until retention or a rewrite run for
+  another reason replaces it. The owner accepted that loss on 2026-12-16,
+  and a rebuild and repack ADR is on the backlog after S3.
+- **Decision 4, validity, narrowed.** An index is valid only when the set
+  of L1 objects the snapshot serves for its (shard, ingest hour) equals the
+  set it lists. A served object it does not list makes it `stale`. That
+  replaces "it is not a reason to reject the pack" for this index.
+- **Decision 4, pending erasure.** The refusal is stated on event-time
+  bounds: an output is refused when a listed `.dreq` satisfies
+  `bucket_may_overlap` for its live event-time bounds, which is the
+  rewrite's own bucket selection. "Every shard-hour its window overlaps"
+  reads that way for this index, because an erasure window is on event
+  time.
+
+Refs: #5255

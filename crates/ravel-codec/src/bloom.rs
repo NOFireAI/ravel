@@ -36,6 +36,70 @@ const RECENT_KEY_BITS: u32 = 9;
 const RECENT_VALUE_BITS: u32 = 8;
 /// `RecentSlot::len` of a slot that holds nothing (an empty token is a key).
 const EMPTY_SLOT: u8 = u8::MAX;
+/// Token bytes one value-memo slot holds: each distinct token of the cached
+/// value as a length byte and its bytes. A value of at most [`RECENT_MAX`]
+/// bytes has at most 32 tokens, and an ASCII one fits in `RECENT_MAX + 1`
+/// bytes; the rest is room for case folds that grow a token.
+const MEMO_BYTES: usize = 2 * RECENT_MAX;
+/// One value-memo slot: the bytes used, or [`MEMO_NONE`], then the tokens.
+const MEMO_SLOT_BYTES: usize = 1 + MEMO_BYTES;
+/// The used-bytes byte of a value-memo slot that holds no token list.
+const MEMO_NONE: u8 = u8::MAX;
+/// Heap bytes of one builder's value memo, allocated whole on the first value
+/// a sink-taking call caches and freed by `finish`: what a count index charges
+/// per encode in flight for it.
+pub const VALUE_MEMO_BYTES: u64 = (MEMO_SLOT_BYTES << RECENT_VALUE_BITS) as u64;
+
+/// Receives a text value's word tokens, in the order the tokenizer emits
+/// them, for the count index of docs/adrs/5255-persistent-count-index.md
+/// decision 7 ("One tokenization, counts before dedup").
+pub trait TokenSink {
+    fn token(&mut self, token: &[u8]);
+}
+
+/// The distinct tokens of one value, collected for its value-memo slot.
+struct MemoList {
+    used: usize,
+    fits: bool,
+    bytes: [u8; MEMO_BYTES],
+}
+
+impl MemoList {
+    fn new() -> Self {
+        MemoList {
+            used: 0,
+            fits: true,
+            bytes: [0; MEMO_BYTES],
+        }
+    }
+
+    /// Adds `token` unless it is already listed; a list that runs out of room
+    /// stops fitting and is not memoized.
+    fn add(&mut self, token: &[u8]) {
+        if !self.fits || memo_tokens(&self.bytes[..self.used]).any(|t| t == token) {
+            return;
+        }
+        let end = self.used + 1 + token.len();
+        if end > MEMO_BYTES {
+            self.fits = false;
+            return;
+        }
+        self.bytes[self.used] = token.len() as u8;
+        self.bytes[self.used + 1..end].copy_from_slice(token);
+        self.used = end;
+    }
+}
+
+/// The tokens of a memo list: a length byte, then that many bytes, repeated.
+fn memo_tokens(mut list: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let (&len, rest) = list.split_first()?;
+        let len = usize::from(len).min(rest.len());
+        let (token, rest) = rest.split_at(len);
+        list = rest;
+        Some(token)
+    })
+}
 
 /// One direct-mapped front-cache slot: a column id and up to [`RECENT_MAX`]
 /// bytes. `staged` marks, in the value cache, that the value's exact bytes
@@ -222,7 +286,10 @@ fn get_bit(bits: &[u8], bit: u64) -> bool {
 pub struct StagingCounts {
     /// `insert_text` and `insert_text_str` calls.
     pub texts: u64,
-    /// Of `texts`, those the value front cache answered without tokenizing.
+    /// Of `texts`, those that staged nothing because the value front cache
+    /// held the value with every key the call stages. A call that finds its
+    /// value cached without the exact bytes stages those, and is not counted
+    /// here although it does not tokenize either.
     pub texts_skipped: u64,
     /// `insert` calls, from callers and from `insert_text`.
     pub keys: u64,
@@ -280,16 +347,24 @@ pub struct StagingCounts {
 /// `recent_values`, 256 slots of recently staged text values (see
 /// [`BloomBuilder::insert_text`]). Each slot is a [`RecentSlot`] of 72 bytes
 /// (a 4-byte column id, a length byte, a flag byte and 64 key bytes), so the
-/// two add exactly `(512 + 256) * 72 = 55,296` bytes per builder, whatever
-/// the key count. They are allocated on the first insert and freed when
-/// `finish` starts, so the per-key peak above is unchanged. The struct itself
-/// grows by two `Vec` headers and the six `u64` of [`StagingCounts`],
-/// `2 * 24 + 48 = 96` bytes. The staging phase's bound therefore grows by
-/// a fixed 55,392 bytes, whatever the key count. A key slot only ever holds
+/// two add at most `(512 + 256) * 72 = 55,296` bytes per builder, whatever
+/// the key count. `recent_keys` is allocated on the first key, and
+/// `recent_values` on the first text value, of at most [`RECENT_MAX`] bytes;
+/// longer ones bypass the caches. Both are freed when `finish` starts, so the
+/// per-key peak above is unchanged. The struct itself grows by two `Vec`
+/// headers and the six `u64` of [`StagingCounts`], `2 * 24 + 48 = 96` bytes.
+/// The staging phase's bound therefore grows by 55,392 bytes, whatever the key
+/// count. A key slot only ever holds
 /// a key already in `staged`; a value slot holds a value whose token keys
 /// are in `staged`, flagged with whether its exact bytes are too. A hit
 /// compares the full bytes, so a cache can skip only work that would stage
 /// nothing new; a miss falls through to `staged`.
+///
+/// The token-sink calls ([`BloomBuilder::insert_text_sink`]) add a value memo
+/// beside `recent_values`: per slot, the distinct tokens of the value cached
+/// there, in [`MEMO_SLOT_BYTES`] (129) bytes, so `256 * 129 = 33,024` bytes
+/// allocated on the first value such a call caches, and one more `Vec` header
+/// inline. A builder no sink-taking call reaches never allocates it.
 ///
 /// `staged` hashes with std's SipHash `RandomState`: it holds tenant-chosen
 /// tokens (owner decision on issue #3228). The hasher does not change which
@@ -304,11 +379,16 @@ pub struct BloomBuilder {
     /// Distinct `(column_id, token)` keys.
     staged: StagedKeys,
     /// Keys known to be in `staged`, `1 << RECENT_KEY_BITS` slots once the
-    /// first key arrives.
+    /// first key of at most [`RECENT_MAX`] bytes arrives.
     recent_keys: Vec<RecentSlot>,
-    /// Text values whose keys are all in `staged`, `1 << RECENT_VALUE_BITS`
-    /// slots once the first value arrives.
+    /// Text values whose token keys are all in `staged`,
+    /// `1 << RECENT_VALUE_BITS` slots once the first value of at most
+    /// [`RECENT_MAX`] bytes arrives.
     recent_values: Vec<RecentSlot>,
+    /// One [`MEMO_SLOT_BYTES`] slot per `recent_values` slot: the distinct
+    /// tokens of the value cached there, which a token sink replays on a hit.
+    /// Allocated on the first text value a sink-taking call caches.
+    memo: Vec<u8>,
     counts: StagingCounts,
 }
 
@@ -498,6 +578,7 @@ impl BloomBuilder {
             staged: StagedKeys::new(),
             recent_keys: Vec::new(),
             recent_values: Vec::new(),
+            memo: Vec::new(),
             counts: StagingCounts::default(),
         }
     }
@@ -610,7 +691,125 @@ impl BloomBuilder {
         }
         if let Some(i) = slot {
             self.recent_values[i].set(column_id, value, exact);
+            if let Some(used) = self.memo.get_mut(i * MEMO_SLOT_BYTES) {
+                *used = MEMO_NONE;
+            }
         }
+    }
+
+    /// [`BloomBuilder::insert_text`] that also hands each word token of
+    /// `value` to `sink`, in tokenizer order and repeats included, before the
+    /// key cache and the staged set see it (docs/adrs/5255-persistent-count-index.md
+    /// decision 7). When the value front cache holds `value`, the value is not
+    /// tokenized for the bloom, and `sink` gets the distinct tokens memoized
+    /// for that slot instead; a slot with no memo (its list did not fit, or a
+    /// sink-less call cached it) tokenizes `value` for `sink` alone. The keys
+    /// staged are those `insert_text` stages.
+    pub fn insert_text_sink(
+        &mut self,
+        column_id: u32,
+        value: &[u8],
+        exact_max: usize,
+        sink: &mut dyn TokenSink,
+    ) {
+        self.insert_text_sink_with(column_id, value, exact_max, sink, |v| {
+            std::str::from_utf8(v).ok()
+        });
+    }
+
+    /// [`BloomBuilder::insert_text_sink`] for a caller that already holds a
+    /// `str`.
+    pub fn insert_text_str_sink(
+        &mut self,
+        column_id: u32,
+        value: &str,
+        exact_max: usize,
+        sink: &mut dyn TokenSink,
+    ) {
+        self.insert_text_sink_with(column_id, value.as_bytes(), exact_max, sink, |_| {
+            Some(value)
+        });
+    }
+
+    fn insert_text_sink_with<'v>(
+        &mut self,
+        column_id: u32,
+        value: &'v [u8],
+        exact_max: usize,
+        sink: &mut dyn TokenSink,
+        text: impl Fn(&'v [u8]) -> Option<&'v str>,
+    ) {
+        self.counts.texts += 1;
+        let exact = value.len() <= exact_max;
+        let slot = if value.len() <= RECENT_MAX {
+            if self.recent_values.is_empty() {
+                self.recent_values = vec![RecentSlot::EMPTY; 1 << RECENT_VALUE_BITS];
+            }
+            if self.memo.is_empty() {
+                self.memo = vec![MEMO_NONE; MEMO_SLOT_BYTES << RECENT_VALUE_BITS];
+            }
+            let i = recent_index(column_id, value, RECENT_VALUE_BITS);
+            if self.recent_values[i].holds(column_id, value) {
+                if !self.replay_memo(i, sink)
+                    && let Some(s) = text(value)
+                {
+                    for_each_token(s, |tok| sink.token(tok));
+                }
+                let cached = &self.recent_values[i];
+                if cached.staged || !exact {
+                    self.counts.texts_skipped += 1;
+                    return;
+                }
+                self.insert(column_id, value);
+                self.recent_values[i].staged = true;
+                return;
+            }
+            Some(i)
+        } else {
+            None
+        };
+        let mut list = MemoList::new();
+        if let Some(s) = text(value) {
+            for_each_token(s, |tok| {
+                sink.token(tok);
+                if slot.is_some() {
+                    list.add(tok);
+                }
+                self.insert(column_id, tok);
+            });
+        }
+        if exact {
+            self.insert(column_id, value);
+        }
+        if let Some(i) = slot {
+            self.recent_values[i].set(column_id, value, exact);
+            let at = i * MEMO_SLOT_BYTES;
+            if let Some(memo) = self.memo.get_mut(at..at + MEMO_SLOT_BYTES) {
+                if list.fits {
+                    memo[0] = list.used as u8;
+                    memo[1..1 + list.used].copy_from_slice(&list.bytes[..list.used]);
+                } else {
+                    memo[0] = MEMO_NONE;
+                }
+            }
+        }
+    }
+
+    /// Hands `sink` the token list memoized for value slot `i`; false when the
+    /// slot holds none.
+    fn replay_memo(&self, i: usize, sink: &mut dyn TokenSink) -> bool {
+        let at = i * MEMO_SLOT_BYTES;
+        let Some(slot) = self.memo.get(at..at + MEMO_SLOT_BYTES) else {
+            return false;
+        };
+        let used = slot[0];
+        if used == MEMO_NONE {
+            return false;
+        }
+        for tok in memo_tokens(&slot[1..1 + usize::from(used)]) {
+            sink.token(tok);
+        }
+        true
     }
 
     /// Sizes the filter for a ~1% false-positive rate at the staged distinct
@@ -638,10 +837,12 @@ impl BloomBuilder {
             staged,
             recent_keys,
             recent_values,
+            memo,
             counts: _,
         } = self;
         drop(recent_keys);
         drop(recent_values);
+        drop(memo);
         let StagedKeys {
             bytes,
             slots,
@@ -1419,7 +1620,12 @@ mod front_cache_tests {
         assert_eq!(mine, oracle);
         let mut builder = BloomBuilder::new(17);
         apply_new(&mut builder, &ops);
-        assert_eq!(builder.staging_counts().texts_skipped, 0);
+        let counts = builder.staging_counts();
+        assert_eq!(
+            (counts.texts_skipped, counts.keys),
+            (0, 3),
+            "not counted as skipped, and its two tokens are not staged again"
+        );
         let entry = builder.finish();
         assert!(
             BloomView::parse(&entry)
@@ -1463,7 +1669,14 @@ mod front_cache_tests {
                 * std::mem::size_of::<RecentSlot>()
         };
         let mut builder = BloomBuilder::new(0);
-        assert_eq!(cache_bytes(&builder), 0, "nothing until the first insert");
+        builder.insert(1, &[b'k'; RECENT_MAX + 1]);
+        assert_eq!(cache_bytes(&builder), 0, "a longer key allocates neither");
+        builder.insert_text(1, &[b'v'; RECENT_MAX + 1], EXACT_MAX);
+        assert_eq!(
+            cache_bytes(&builder),
+            512 * 72,
+            "a longer value allocates only the key cache, for its token"
+        );
         builder.insert_text(1, b"first value", EXACT_MAX);
         assert_eq!(cache_bytes(&builder), 55_296);
         for i in 0..20_000u32 {
@@ -1897,3 +2110,7 @@ mod staged_keys_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod token_sink_tests;

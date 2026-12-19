@@ -681,6 +681,86 @@ async fn metrics_render_the_unknown_section_hold_apart_from_out_of_window() {
     running.shutdown().await.expect("graceful shutdown");
 }
 
+/// ADR-5060 decision 5.1: the AllInputsLate bucket counter reaches a maintain
+/// process's scrape with its HELP and TYPE once and one `mode="maintain"`
+/// sample per maintained signal, each reading its own library counter.
+#[tokio::test]
+async fn metrics_render_the_all_inputs_late_bucket_counter_per_signal() {
+    let running = start_test_server(Mode::Maintain, u64::MAX, false).await;
+    let body = scrape(&running).await;
+    let family = "ravel_maintain_all_inputs_late_buckets_total";
+    let help = format!(
+        "# HELP {family} Buckets a maintenance pass did not compact because every commit \
+         record in them, at least the compaction minimum, is stamped at or after the bucket's \
+         late-commit cutoff (outcome AllInputsLate), by signal, counted each time a pass plans \
+         such a bucket, since process start (ADR-4561, ADR-5060 decision 5.1). The maintain \
+         loop plans an hour outside the head and retention-tail zones again once \
+         --maintain-interior-reverify (6 h by default) has passed since its last plan, or \
+         sooner after a restart or an erasure on it, so such a bucket is counted on the first \
+         pass and then about once per re-verify interval."
+    );
+    assert_eq!(
+        body.matches(&help).count(),
+        1,
+        "{family} HELP once:\n{body}"
+    );
+    assert_eq!(
+        body.matches(&format!("# TYPE {family} counter\n")).count(),
+        1,
+        "{family} TYPE once:\n{body}"
+    );
+    for (signal, label) in [
+        (ravel_types::Signal::Metrics, "metrics"),
+        (ravel_types::Signal::Logs, "logs"),
+        (ravel_types::Signal::Spans, "spans"),
+    ] {
+        let value = ravel_maintain::all_inputs_late_buckets_total(signal);
+        let series = format!("{family}{{mode=\"maintain\",signal=\"{label}\"}} {value}\n");
+        assert_eq!(body.matches(&series).count(), 1, "{series}:\n{body}");
+    }
+    assert_eq!(
+        body.matches(&format!("\n{family}{{")).count(),
+        3,
+        "{family} renders one series per maintained signal:\n{body}"
+    );
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// Issue #3853: both compaction backlog gauges reach a maintain process's
+/// scrape, each with one HELP and one gauge TYPE line and one
+/// `{mode="maintain",signal}` sample per maintained signal. The store is
+/// empty, so every sample reads 0.
+#[tokio::test]
+async fn metrics_render_the_compaction_backlog_gauges_per_signal() {
+    let running = start_test_server(Mode::Maintain, u64::MAX, false).await;
+    let body = scrape(&running).await;
+    for family in [
+        "ravel_maintain_compaction_backlog_buckets",
+        "ravel_maintain_compaction_backlog_oldest_age_seconds",
+    ] {
+        assert_eq!(
+            body.matches(&format!("# HELP {family} ")).count(),
+            1,
+            "{family} HELP once:\n{body}"
+        );
+        assert_eq!(
+            body.matches(&format!("# TYPE {family} gauge\n")).count(),
+            1,
+            "{family} TYPE once:\n{body}"
+        );
+        for label in ["metrics", "logs", "spans"] {
+            let series = format!("{family}{{mode=\"maintain\",signal=\"{label}\"}} 0\n");
+            assert_eq!(body.matches(&series).count(), 1, "{series}:\n{body}");
+        }
+        assert_eq!(
+            body.matches(&format!("\n{family}{{")).count(),
+            3,
+            "{family} renders one series per maintained signal:\n{body}"
+        );
+    }
+    running.shutdown().await.expect("graceful shutdown");
+}
+
 /// The held catalog object gauge's HELP line says which legal holds pause an
 /// erasure: a hold scoped to catalog keys only pauses neither the rewrite, the
 /// refold nor the request's `.done`, and a hold that also covers the bucket's
@@ -816,6 +896,7 @@ async fn publish_fat_bucket(
         }],
         created_unix_ns: start + 60_000_000_000,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let key =
         ravel_commit::keys::compaction_record_key_for(&compaction).expect("compaction record key");
@@ -1057,6 +1138,7 @@ async fn metrics_render_the_record_cache_counter_families() {
         "ravel_catalog_record_cache_hits_total",
         "ravel_catalog_record_cache_misses_total",
         "ravel_catalog_record_cache_evictions_total",
+        "ravel_catalog_record_cache_declined_total",
     ] {
         let header = format!("# TYPE {family} counter");
         assert_eq!(
@@ -1064,6 +1146,13 @@ async fn metrics_render_the_record_cache_counter_families() {
             1,
             "{header} exactly once"
         );
+    }
+    // The server's unlimited process budget never refuses an admission.
+    for cache in ["commit", "compaction"] {
+        let line = format!(
+            "ravel_catalog_record_cache_declined_total{{mode=\"query\",cache=\"{cache}\"}} 0"
+        );
+        assert_eq!(body.lines().filter(|l| *l == line).count(), 1, "{line}");
     }
     running.shutdown().await.expect("graceful shutdown");
 }

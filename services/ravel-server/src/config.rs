@@ -166,7 +166,7 @@ pub enum StoreKind {
 /// decision D7), as (clap id, flag): every `--s3-*` store flag, and the S3
 /// control-plane features with no GCS or Azure implementation. A defaulted
 /// value is never a refusal.
-const GCS_REFUSED_FLAGS: [(&str, &str); 15] = [
+const GCS_REFUSED_FLAGS: [(&str, &str); 16] = [
     ("s3_endpoint", "--s3-endpoint"),
     ("s3_allow_http", "--s3-allow-http"),
     ("s3_bucket", "--s3-bucket"),
@@ -182,6 +182,7 @@ const GCS_REFUSED_FLAGS: [(&str, &str); 15] = [
     ),
     ("s3_upload_integrity", "--s3-upload-integrity"),
     ("s3_request_stored_checksum", "--s3-request-stored-checksum"),
+    ("s3_max_whole_read_bytes", "--s3-max-whole-read-bytes"),
     ("s3_kms_key", "--s3-kms-key"),
     ("tenant_kms_config", "--tenant-kms-config"),
     ("require_bucket_protection", "--require-bucket-protection"),
@@ -1320,15 +1321,20 @@ pub struct Cli {
 
     /// The share of the usable cores the maintenance loop's compaction units
     /// may use together while this process ingests (`--mode all`; issue
-    /// #3853), rounded up to whole cores: the default 0.25 gives 2 of 8. A
-    /// unit derives its spill, range, encode and level worker counts from its
-    /// part of the share, and at most as many units as the share has cores
-    /// run at once. A logs or audit unit whose estimate fits its limit at no
-    /// grant on the share runs alone on the least core count above the share
-    /// at which it fits, or, when it fits at none, on the share's cores where
-    /// the scatter route can take it (the default) and on the whole machine
-    /// where it cannot (`--no-maintain-rlog-scatter`, or no scratch
-    /// directory). The share needs unit admission: with
+    /// #3853), rounded up to whole cores: the default 0.375 gives 3 of 8, 2
+    /// of 4 and 6 of 16, and was measured on 8 cores only; 0.25 gives the 2
+    /// of 8 that was the default before. A unit derives its spill, range,
+    /// encode and level worker counts from its part of the share, and at most
+    /// as many units as the share has cores run at once. A logs or audit unit
+    /// whose estimate fits its limit at no grant on the share stays alone on
+    /// the share's cores where the scatter route can take it (the default).
+    /// Where it cannot (`--no-maintain-rlog-scatter`, no scratch directory,
+    /// a stored-size segment target below the memory split target, or a
+    /// bucket for which admission remembers a route refusal or a lifetime
+    /// abandon of a `share_route` run), it runs alone on the least
+    /// core count above the share at which it fits, or on the whole machine
+    /// when it fits at none. The share
+    /// needs unit admission: with
     /// `--no-maintain-unit-admission` it is off, and a value below 1.0 given
     /// with that flag is refused at startup. 1.0 gives the units the whole
     /// machine, as before. `--mode maintain` ignores it and always uses the
@@ -1340,6 +1346,57 @@ pub struct Cli {
         value_parser = parse_maintain_cpu_share
     )]
     pub maintain_cpu_share: f64,
+
+    /// Bound the CPU-bound steps of a logs or audit compaction unit that the
+    /// scatter route builds to the unit's cores (issue #3853). The spill's
+    /// input decodes and group pushes, and the build's entry listings,
+    /// scratch reads, window steps, part encodes and part read-backs, each
+    /// hold one permit of as many as the unit has cores, and the window step
+    /// runs on the blocking pool, not on an async worker thread. Off by
+    /// default: with the budget on, the build of the unit it was sized on is
+    /// predicted, not measured, to take 393 to 459 s where it took 263 s,
+    /// and unit admission does not price that. The unit's "scatter route
+    /// built the unit" line reports `cpu_budget_cores` (0 when off),
+    /// `cpu_peak_running`, `cpu_wait_ns`, `cpu_busy_ns` (the steps' wall
+    /// time) and `cpu_busy_oncpu_ns` (their threads' on-CPU time over the
+    /// same intervals; 0 off Linux and with the budget off). A unit the
+    /// two-level merge builds takes no budget.
+    #[arg(long)]
+    pub maintain_unit_cpu_budget: bool,
+
+    /// Let a compaction unit under `--maintain-unit-cpu-budget` also run its
+    /// steps on the cores above its share, at low priority (issue #3853).
+    /// A step that finds every permit of the unit's cores taken may take an
+    /// idle permit, which the process hands out only while both of these
+    /// hold. The steps running under every budgeted unit, on their own
+    /// cores and on idle ones, are fewer than the usable cores. And the
+    /// process's measured CPU leaves at least one idle core beyond the idle
+    /// permits held: the process's CPU from /proc/self/stat over a 250 ms
+    /// window, less the ravel-maint-cpu-N threads' own CPU, is taken from
+    /// the capacity, and a further core is taken off for each share step
+    /// more running now than when that window began. A share step counts
+    /// from its first instruction on its thread to its return, not from when
+    /// its permit was handed out. The capacity is the physical cores that
+    /// the CPUs of the process's affinity mask sit on, capped by the usable
+    /// cores (so by a cgroup CPU quota, floored to whole cores). A window
+    /// whose reads are more than two windows apart gives no measurement,
+    /// and until the first window ends no idle permit is handed out. Off
+    /// Linux the CPU is not measured: units run on their own cores alone,
+    /// as with this flag off, and no pool is started. An idle step runs on
+    /// a pool of `ravel-maint-cpu-N` threads that set themselves to nice 19.
+    /// A part encode or read-back that does so takes no read gate permit.
+    /// Nothing reserves the idle cores, so a unit is still planned and
+    /// priced on its own cores alone. The unit's "scatter route built the
+    /// unit" line reports `cpu_idle_cores`, the usable cores less the unit's
+    /// cores (0 when off or off Linux): an upper bound on the idle permits
+    /// the unit could hold, shared with the units beside it. The measured
+    /// capacity, at most the owned physical cores, caps the tier below it.
+    /// The line also reports `cpu_idle_peak_running`,
+    /// `cpu_idle_busy_ns` and `cpu_idle_busy_oncpu_ns`. Requires
+    /// `--maintain-unit-cpu-budget`: without it the process is refused at
+    /// startup. Off by default.
+    #[arg(long)]
+    pub maintain_unit_cpu_idle_cores: bool,
 
     /// Seconds without an ingest request after which compaction units
     /// started later may use the whole machine (`--mode all`; issue #3853).
@@ -1930,6 +1987,23 @@ pub struct ObjectStoreArgs {
         action = clap::ArgAction::Set,
     )]
     pub s3_request_stored_checksum: bool,
+
+    /// The whole-object read cap under `--store s3`, in bytes. A read of a
+    /// whole object at or under it is one GET; a larger object is read as
+    /// `ceil(size / cap)` GETs, and such a split read is not checksum-verified
+    /// (it is counted in `ravel_store_get_unverified_total`). A ranged read is
+    /// not split. Refused at startup below 1048576 (1 MiB), zero included, and
+    /// above 67200000, which is what the 20-second S3 request timeout less 6
+    /// seconds carries at 4.8 MB/s and admits the default, 67108864 (64 MiB).
+    /// Ignored under `--store memory`; refused when passed under `--store gcs`
+    /// or `--store azure`.
+    #[arg(
+        long = "s3-max-whole-read-bytes",
+        env = "RAVEL_S3_MAX_WHOLE_READ_BYTES",
+        value_name = "BYTES",
+        default_value_t = ravel_object_store::s3::DEFAULT_MAX_WHOLE_READ_BYTES,
+    )]
+    pub s3_max_whole_read_bytes: usize,
 
     /// Single-key SSE-KMS (ADR-0062 decision 1c): every PUT this process
     /// makes through the default store is encrypted with this KMS key ARN,
@@ -2794,6 +2868,19 @@ pub struct SqlArgs {
     #[arg(long, env = "RAVEL_SQL_SCAN_DECODE_INLINE")]
     pub sql_scan_decode_inline: bool,
 
+    /// Answer `SELECT count(*) FROM logs WHERE has_word(body, '<word>')`,
+    /// alone or ANDed with a `ts` range, from the count index (ADR-5255
+    /// decisions 9 and 12): outputs the index covers are counted from it,
+    /// reading the block index and edge blocks of objects that straddle the
+    /// `ts` window; outputs with a pending erasure read their in-window
+    /// blocks that hold the word and apply the erasure; every other output
+    /// falls back to the scan. Answers equal the scan's. Off by default,
+    /// which plans every statement as before. Meaningful only in a build
+    /// with the `sql` feature; inert
+    /// otherwise.
+    #[arg(long, env = "RAVEL_COUNT_INDEX_READS")]
+    pub count_index_reads: bool,
+
     /// Bounded ephemeral SQL spill (ADR-0954, amended by issue #2416). `auto`
     /// (default) spills an exactness-eligible query that exceeds its memory
     /// pool to the first configured source: the
@@ -3514,6 +3601,31 @@ pub struct IngestArgs {
     /// they did before ADR-0069).
     #[arg(long = "idle-tenant-state-ttl", value_name = "DURATION")]
     pub idle_tenant_state_ttl: Option<String>,
+
+    /// Decode OTLP/HTTP log requests (`POST /v1/logs`) straight into
+    /// columnar pieces, one per shard, instead of a protobuf message tree and
+    /// normalized rows (ADR-5213). On by default; pass
+    /// `--logs-direct-decode=false` to write every request on the row path.
+    /// The bare flag means `true`. The request's bytes are
+    /// walked once: an identity body as one slice, a gzip body as its inflate
+    /// chunks. A request the walk does not take is written on the row path
+    /// from the same bytes: a malformed body (its 400 is prost's), any record
+    /// normalization would reject or convert, an array or key-value
+    /// attribute value, a tenant with IPCrypt rules, or a piece over the
+    /// writer's dynamic-column cap. So is a walked request whose tenant's
+    /// shard count moved before its pieces were submitted. Each fallback counts on
+    /// `ravel_ingest_logs_direct_decode_fallbacks_total{reason}`, and each
+    /// request written as pieces on
+    /// `ravel_ingest_logs_direct_decode_requests_total`. gRPC logs and every
+    /// other signal are unchanged.
+    #[arg(
+        long = "logs-direct-decode",
+        num_args = 0..=1,
+        default_value_t = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+    )]
+    pub logs_direct_decode: bool,
 }
 
 /// The MCP endpoint.
@@ -3843,11 +3955,12 @@ pub struct CacheArgs {
     /// actively queried, the floors win and the caches hold up to 18,000,000
     /// bytes per tenant, above the budget.
     ///
-    /// The budget is the fourth hard carve of the process memory budget,
-    /// beside `--cache-max-bytes`, `--catalog-cache-max-bytes` and
-    /// `--column-stats-cache-max-bytes`: it comes out of the shared SQL and
-    /// fetch remainder, and startup refuses a combination of the four that
-    /// reaches the memory budget. Unset, it derives at 2% of the memory
+    /// The budget is not carved from the process memory budget: the caches
+    /// charge the shared SQL and fetch memory budget for the bytes they hold,
+    /// and decline an entry when it has no room left
+    /// (`ravel_catalog_record_cache_declined_total`), so an empty cache leaves
+    /// that memory to queries. Startup refuses a value above the shared
+    /// remainder (`memory_remainder_bytes`). Unset, it derives at 2% of the memory
     /// budget and never below 90,000,000 bytes, except on a memory budget
     /// below 900,000,000 bytes, where it is 10%; when the memory budget is
     /// unknown there is no process-wide budget, and each tenant's caches are
@@ -5154,6 +5267,10 @@ pub struct QueryBudgets {
     /// their blocks inline rather than on the read CPU gate (issue #2795).
     /// Reaches [`crate::query::build_sql_state_with_parquet`]. Default `false`.
     pub sql_scan_decode_inline: bool,
+    /// `--count-index-reads`: plan eligible `has_word` counts over the count
+    /// index (ADR-5255 decision 12). Reaches
+    /// `ravel_sql::SqlConfig::count_index_reads`. Default `false`.
+    pub count_index_reads: bool,
     /// `--cache-bulk-scan-min-bytes`: the read-bytes threshold at or above
     /// which a filtered `logs` statement sent as SQL text reads as a bulk
     /// scan once its last successful execution read that much (ADR-3072's
@@ -5283,6 +5400,7 @@ impl Default for QueryBudgets {
             sql_parallel_final_aggregation: true,
             sql_bucketed_final_aggregation: false,
             sql_scan_decode_inline: false,
+            count_index_reads: false,
             sql_cache_bulk_scan_min_bytes: None,
             logs_block_range_threshold: None,
             logs_request_cost_bytes: None,
@@ -6397,6 +6515,12 @@ pub struct ResolvedPerformanceDefaults {
     /// `ravel_catalog::MIN_RECORD_CACHE_PROCESS_BYTES`. `None` when the budget
     /// is unknown, under [`Self::cache_disabled`], and in a mode outside the
     /// budget: no process-wide budget, and the per-tenant bound decides.
+    ///
+    /// Not a hard carve (ADR-3513, record-cache charge amendment): it is not
+    /// in [`Self::memory_hard_caps_bytes`], and the caches reserve the bytes
+    /// they hold on the shared budget [`Self::memory_remainder_bytes`] sizes.
+    /// An explicit value above that remainder is refused at startup
+    /// ([`Self::check_record_cache_budget`]).
     pub record_cache_max_bytes: Option<u64>,
     /// Reaches `SqlConfig::max_query_bytes`. Never above
     /// [`Self::sql_tenant_max_bytes`].
@@ -6533,7 +6657,8 @@ pub struct PerformanceSources {
     pub catalog_cache_max_bytes: &'static str,
     pub column_stats_cache_max_bytes: &'static str,
     /// [`ResolvedPerformanceDefaults::record_cache_max_bytes`]'s:
-    /// [`PERF_SOURCE_FLAG`], [`PERF_SOURCE_BUDGET_CARVE`],
+    /// [`PERF_SOURCE_FLAG`], [`PERF_SOURCE_DERIVED`] (a share of the known
+    /// budget, charged to the shared remainder rather than carved),
     /// [`PERF_SOURCE_FALLBACK`] when the budget is unknown (no process-wide
     /// budget), or [`PERF_SOURCE_NOT_APPLICABLE`] under `--disable-cache` and
     /// in a mode outside the budget.
@@ -6955,10 +7080,11 @@ pub fn resolve_performance_defaults(
     // A mode outside the budget is charged nothing either: its caches are
     // never read through, so an explicit ceiling there bounds no memory.
     // ADR-3513, process-wide budget amendment: one byte budget over both
-    // record caches of every tenant, the fourth hard carve. Derived only from
-    // a known budget; with the budget unknown, under --disable-cache, or in a
-    // mode outside the budget there is none, and the per-tenant bound decides
-    // as before.
+    // record caches of every tenant. Derived only from a known budget; with
+    // the budget unknown, under --disable-cache, or in a mode outside the
+    // budget there is none, and the per-tenant bound decides as before. Not a
+    // carve (record-cache charge amendment): the caches reserve what they
+    // hold on the shared budget, so it stays out of the hard caps below.
     let (record_cache_max_bytes, record_cache_source) = match flags.record_cache_max_bytes {
         _ if flags.disable_cache || flags.memory_budget_not_applicable => {
             (None, PERF_SOURCE_NOT_APPLICABLE)
@@ -6968,7 +7094,7 @@ pub fn resolve_performance_defaults(
             Some(ravel_catalog::derive_record_cache_process_max_bytes(
                 memory_budget_bytes,
             )),
-            PERF_SOURCE_BUDGET_CARVE,
+            PERF_SOURCE_DERIVED,
         ),
         None => (None, PERF_SOURCE_FALLBACK),
     };
@@ -6979,7 +7105,6 @@ pub fn resolve_performance_defaults(
         cache_max_bytes
             .saturating_add(catalog_cache_max_bytes)
             .saturating_add(column_stats_cache_max_bytes)
-            .saturating_add(record_cache_max_bytes.unwrap_or(0))
     };
     let memory_remainder_bytes = memory_budget_bytes.saturating_sub(memory_hard_caps_bytes);
 
@@ -7137,11 +7262,8 @@ pub struct MemoryBudgetExceeded {
     pub catalog_cache_max_bytes: u64,
     /// The resolved column-statistics cache ceiling (ADR-1413 decision 5).
     pub column_stats_cache_max_bytes: u64,
-    /// The resolved process-wide record-cache budget (ADR-3513), `0` when
-    /// there is none.
-    pub record_cache_max_bytes: u64,
     /// `cache_max_bytes + catalog_cache_max_bytes +
-    /// column_stats_cache_max_bytes + record_cache_max_bytes`.
+    /// column_stats_cache_max_bytes`.
     pub hard_caps_total: u64,
     /// The budget the three hard caps were checked against.
     pub memory_budget_bytes: u64,
@@ -7152,13 +7274,12 @@ impl std::fmt::Display for MemoryBudgetExceeded {
         write!(
             f,
             "cache_max_bytes ({}) + catalog_cache_max_bytes ({}) + \
-             column_stats_cache_max_bytes ({}) + catalog_record_cache_max_bytes ({}) = {} \
+             column_stats_cache_max_bytes ({}) = {} \
              bytes leaves no strictly positive remainder of memory_budget_bytes ({} bytes) \
              for the shared SQL/fetch memory budget; ",
             self.cache_max_bytes,
             self.catalog_cache_max_bytes,
             self.column_stats_cache_max_bytes,
-            self.record_cache_max_bytes,
             self.hard_caps_total,
             self.memory_budget_bytes
         )?;
@@ -7179,15 +7300,40 @@ impl std::fmt::Display for MemoryBudgetExceeded {
             )
         } else {
             f.write_str(
-                "lower --cache-max-bytes, --catalog-cache-max-bytes, \
-                 --column-stats-cache-max-bytes or --catalog-record-cache-max-bytes, or raise \
-                 the host's available memory",
+                "lower --cache-max-bytes, --catalog-cache-max-bytes or \
+                 --column-stats-cache-max-bytes, or raise the host's available memory",
             )
         }
     }
 }
 
 impl std::error::Error for MemoryBudgetExceeded {}
+
+/// Startup refuses an explicit `--catalog-record-cache-max-bytes` above
+/// [`ResolvedPerformanceDefaults::memory_remainder_bytes`] (ADR-3513,
+/// record-cache charge amendment): the record caches charge the shared budget
+/// that remainder sizes, so a larger budget for them could never be held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordCacheBudgetAboveRemainder {
+    /// The explicit `--catalog-record-cache-max-bytes`.
+    pub record_cache_max_bytes: u64,
+    /// The shared SQL/fetch remainder it exceeds.
+    pub memory_remainder_bytes: u64,
+}
+
+impl std::fmt::Display for RecordCacheBudgetAboveRemainder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "--catalog-record-cache-max-bytes ({}) is above the shared SQL/fetch memory \
+             remainder (memory_remainder_bytes, {} bytes) the record caches charge: lower \
+             --catalog-record-cache-max-bytes to at most {}, or leave it unset to derive it",
+            self.record_cache_max_bytes, self.memory_remainder_bytes, self.memory_remainder_bytes
+        )
+    }
+}
+
+impl std::error::Error for RecordCacheBudgetAboveRemainder {}
 
 /// Startup refuses a derived `memory_budget_bytes` below
 /// [`MIN_DERIVED_MEMORY_BUDGET_BYTES`] (ADR-1170, small-host reserve
@@ -7292,12 +7438,32 @@ impl ResolvedPerformanceDefaults {
                 cache_max_bytes: self.cache_max_bytes,
                 catalog_cache_max_bytes: self.catalog_cache_max_bytes,
                 column_stats_cache_max_bytes: self.column_stats_cache_max_bytes,
-                record_cache_max_bytes: self.record_cache_max_bytes.unwrap_or(0),
                 hard_caps_total: self.memory_hard_caps_bytes,
                 memory_budget_bytes: self.memory_budget_bytes,
             });
         }
         Ok(())
+    }
+
+    /// Refuse an explicit `--catalog-record-cache-max-bytes` above
+    /// [`Self::memory_remainder_bytes`] (ADR-3513, record-cache charge
+    /// amendment). A derived budget is never refused here: it is a share of
+    /// the memory budget, and the caches decline what the shared budget has no
+    /// room for. Under `--disable-cache` and in `--mode gateway` there is no
+    /// process-wide budget to check.
+    pub fn check_record_cache_budget(&self) -> Result<(), RecordCacheBudgetAboveRemainder> {
+        match self.record_cache_max_bytes {
+            Some(record_cache_max_bytes)
+                if self.sources.record_cache_max_bytes == PERF_SOURCE_FLAG
+                    && record_cache_max_bytes > self.memory_remainder_bytes =>
+            {
+                Err(RecordCacheBudgetAboveRemainder {
+                    record_cache_max_bytes,
+                    memory_remainder_bytes: self.memory_remainder_bytes,
+                })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Refuse a derived budget below [`MIN_DERIVED_MEMORY_BUDGET_BYTES`]
@@ -7443,8 +7609,9 @@ impl ResolvedPerformanceDefaults {
             source = self.sources.column_stats_cache_max_bytes,
             "performance default resolved"
         );
-        // ADR-3513, process-wide budget amendment: the fourth hard carve, or
-        // `none` when there is no process-wide budget.
+        // ADR-3513, process-wide budget amendment: the record caches' budget,
+        // charged to the shared remainder rather than carved (record-cache
+        // charge amendment), or `none` when there is no process-wide budget.
         match self.record_cache_max_bytes {
             Some(value) => tracing::info!(
                 setting = "catalog_record_cache_max_bytes",
@@ -9224,6 +9391,15 @@ impl Cli {
         }
     }
 
+    /// `--logs-direct-decode` as the switch `start` takes.
+    pub fn logs_direct_decode(&self) -> crate::logs_direct::DirectDecode {
+        if self.ingest.logs_direct_decode {
+            crate::logs_direct::DirectDecode::On
+        } else {
+            crate::logs_direct::DirectDecode::Off
+        }
+    }
+
     /// Resolve the per-query S3 request budget (ADR-0075). An explicit
     /// `--max-s3-requests` is used verbatim; otherwise the budget is DERIVED
     /// from `--shards` and the ingest pipeline's actually-configured flush
@@ -9369,6 +9545,7 @@ impl Cli {
             sql_parallel_final_aggregation: self.sql.sql_parallel_final_aggregation,
             sql_bucketed_final_aggregation: self.sql.sql_bucketed_final_aggregation,
             sql_scan_decode_inline: self.sql.sql_scan_decode_inline,
+            count_index_reads: self.sql.count_index_reads,
             sql_cache_bulk_scan_min_bytes: self.cache.cache_bulk_scan_min_bytes,
             logs_block_range_threshold: self.query.logs_block_range_threshold,
             logs_request_cost_bytes: self.query.logs_request_cost_bytes,
@@ -10118,6 +10295,15 @@ impl Cli {
                  workers from the whole machine while this process ingests"
             );
         }
+        if self.maintain_unit_cpu_idle_cores && !self.maintain_unit_cpu_budget {
+            anyhow::bail!(
+                "--maintain-unit-cpu-idle-cores requires --maintain-unit-cpu-budget: the idle \
+                 cores are a second tier of the unit CPU budget, and without the budget a \
+                 compaction unit's steps are not bounded at all"
+            );
+        }
+        config.rlog_unit_cpu_budget = self.maintain_unit_cpu_budget;
+        config.rlog_unit_cpu_idle_cores = self.maintain_unit_cpu_idle_cores;
         self.apply_maintain_scratch(&mut config)?;
         tracing::info!(
             setting = "rlog_l1_part_memory_target_bytes",
@@ -10344,6 +10530,7 @@ impl Cli {
                     self.object_store.s3_endpoint.as_deref(),
                     self.object_store.s3_allow_http,
                 )?;
+                self.resolve_s3_max_whole_read_bytes()?;
             }
             StoreKind::Gcs => {
                 crate::store::resolve_gcs_allow_http(self.object_store.gcs_endpoint.as_deref())?;
@@ -11320,6 +11507,7 @@ impl Cli {
         let resolved = resolve_performance_defaults(host, self.performance_flags()?);
         resolved.check_memory_budget_minimum(host)?;
         resolved.check_memory_budget()?;
+        resolved.check_record_cache_budget()?;
         self.check_cache_admission_size(&resolved)?;
         Ok(resolved)
     }
@@ -11440,13 +11628,45 @@ impl Cli {
 
     /// The HTTP client config `--store s3` builds its store with:
     /// [`ravel_object_store::s3::S3HttpConfig::default`] plus
-    /// `--s3-upload-integrity` and `--s3-request-stored-checksum`.
+    /// `--s3-upload-integrity`, `--s3-request-stored-checksum` and
+    /// `--s3-max-whole-read-bytes`. The cap is passed as given:
+    /// [`Self::resolve_s3_max_whole_read_bytes`] is what refuses a value out
+    /// of bounds, and the store clamps one that reaches it anyway.
     pub fn s3_http_config(&self) -> ravel_object_store::s3::S3HttpConfig {
         ravel_object_store::s3::S3HttpConfig {
             upload_integrity: self.object_store.s3_upload_integrity.mode(),
             request_stored_checksum: self.object_store.s3_request_stored_checksum,
+            max_whole_read_bytes: self.object_store.s3_max_whole_read_bytes,
             ..Default::default()
         }
+    }
+
+    /// `--s3-max-whole-read-bytes`, or the startup error for a value outside
+    /// its bounds. The lower bound is
+    /// [`ravel_object_store::s3::MIN_WHOLE_READ_BYTES`]. The upper bound is
+    /// [`ravel_object_store::s3::S3HttpConfig::max_whole_read_bytes_limit`] of
+    /// [`Self::s3_http_config`], so it follows that config's request timeout,
+    /// which no flag sets: it is the 20-second default's 67200000 bytes.
+    pub fn resolve_s3_max_whole_read_bytes(&self) -> anyhow::Result<usize> {
+        let bytes = self.object_store.s3_max_whole_read_bytes;
+        let min = ravel_object_store::s3::MIN_WHOLE_READ_BYTES;
+        let http = self.s3_http_config();
+        let max = http.max_whole_read_bytes_limit();
+        if bytes < min {
+            anyhow::bail!(
+                "--s3-max-whole-read-bytes {bytes} is below the minimum of {min} bytes (1 MiB). \
+                 Pass a value from {min} to {max}, or drop the flag."
+            );
+        }
+        if bytes > max {
+            anyhow::bail!(
+                "--s3-max-whole-read-bytes {bytes} is above the maximum of {max} bytes: one \
+                 request of that size does not fit the {}-second S3 request timeout less 6 \
+                 seconds at 4.8 MB/s. Pass a value from {min} to {max}, or drop the flag.",
+                http.request_timeout.as_secs()
+            );
+        }
+        Ok(bytes)
     }
 
     /// Load and validate `--parquet-profiles` (ADR-2040 decision D1) through
@@ -13213,7 +13433,8 @@ mod tests {
                 grouped(min * 100 / ravel_catalog::RECORD_CACHE_PROCESS_MAX_MEMORY_PERCENT),
                 ravel_catalog::RECORD_CACHE_PROCESS_MAX_MEMORY_PERCENT
             ),
-            "the fourth hard carve".to_owned(),
+            "not carved from the process memory budget".to_owned(),
+            "Startup refuses a value above the shared remainder".to_owned(),
             "Startup refuses `0`".to_owned(),
             "in `--mode gateway`".to_owned(),
         ] {
@@ -13226,24 +13447,25 @@ mod tests {
 
     /// The process-wide record-cache budget (ADR-3513, process-wide budget
     /// amendment) derives at 2% of a known memory budget, never below
-    /// 90,000,000 bytes, reaches `QueryBudgets`, and is the fourth hard cap:
-    /// the reference host's 30,064,771,072-byte budget gives 601,295,421, and
-    /// the hard caps grow by exactly that. Unknown memory, `--disable-cache`
-    /// and `--mode gateway` give none; the flag wins verbatim.
+    /// 90,000,000 bytes, reaches `QueryBudgets`, and is not a hard cap
+    /// (record-cache charge amendment): the reference host's
+    /// 30,064,771,072-byte budget gives 601,295,421, and the hard caps are
+    /// the three cache ceilings alone. Unknown memory, `--disable-cache` and
+    /// `--mode gateway` give none; the flag wins verbatim.
     ///
-    /// RED: leave `record_cache_max_bytes` out of `memory_hard_caps_bytes` and
-    /// the hard-caps assertion reads 601,295,421 short.
+    /// RED: add `record_cache_max_bytes` back into `memory_hard_caps_bytes`
+    /// and the hard-caps assertion reads 601,295,421 high.
     #[test]
-    fn process_record_cache_budget_derives_and_is_a_hard_carve() {
+    fn process_record_cache_budget_derives_and_is_not_a_carve() {
         let derived = resolve_performance_defaults(reference_host(), PerformanceFlags::default());
         assert_eq!(derived.memory_budget_bytes, 30_064_771_072);
         assert_eq!(derived.record_cache_max_bytes, Some(601_295_421));
+        assert_eq!(derived.sources.record_cache_max_bytes, PERF_SOURCE_DERIVED);
         assert_eq!(
             derived.memory_hard_caps_bytes,
             derived.cache_max_bytes
                 + derived.catalog_cache_max_bytes
                 + derived.column_stats_cache_max_bytes
-                + 601_295_421
         );
         assert_eq!(
             derived.memory_remainder_bytes,
@@ -13303,41 +13525,109 @@ mod tests {
         );
     }
 
-    /// Startup refuses a process-wide record-cache budget that, with the
-    /// three cache carves, reaches the memory budget, and names the flag.
+    /// Startup refuses an explicit process-wide record-cache budget above the
+    /// shared remainder, naming the flag and the remainder, and accepts one
+    /// equal to it (ADR-3513, record-cache charge amendment). On a 1 GB
+    /// budget the three cache carves are 32%, 320,000,000 bytes, so the
+    /// remainder is 680,000,000.
+    ///
+    /// RED: keep the record-cache budget in `memory_hard_caps_bytes` (the
+    /// fourth carve) and 680,000,000 reaches the budget with the carves, so
+    /// the equal value is refused as `MemoryBudgetExceeded`; drop
+    /// `check_record_cache_budget` from `resolve_performance` and
+    /// 680,000,001 starts.
     #[test]
-    fn process_record_cache_budget_counts_in_the_startup_refusal() {
-        let cli = Cli::try_parse_from([
-            "ravel-server",
-            "--memory-budget-bytes",
-            "1000000000",
-            "--catalog-record-cache-max-bytes",
-            "700000000",
-        ])
-        .expect("flags parse");
-        let err = cli
+    fn an_explicit_record_cache_budget_above_the_remainder_is_refused() {
+        let parse = |record_cache: &str| {
+            Cli::try_parse_from([
+                "ravel-server",
+                "--memory-budget-bytes",
+                "1000000000",
+                "--catalog-record-cache-max-bytes",
+                record_cache,
+            ])
+            .expect("flags parse")
+        };
+        let at = parse("680000000")
             .resolve_performance(reference_host())
-            .expect_err("320 MB of carves plus 700 MB reach a 1 GB budget");
-        let exceeded = err
-            .downcast_ref::<MemoryBudgetExceeded>()
-            .expect("typed MemoryBudgetExceeded error");
-        assert_eq!(exceeded.record_cache_max_bytes, 700_000_000);
+            .expect("a budget equal to the remainder starts");
+        assert_eq!(at.memory_hard_caps_bytes, 320_000_000);
+        assert_eq!(at.memory_remainder_bytes, 680_000_000);
+        assert_eq!(at.record_cache_max_bytes, Some(680_000_000));
+
+        let err = parse("680000001")
+            .resolve_performance(reference_host())
+            .expect_err("one byte above the remainder is refused");
+        let refused = err
+            .downcast_ref::<RecordCacheBudgetAboveRemainder>()
+            .expect("typed RecordCacheBudgetAboveRemainder error");
         assert_eq!(
-            exceeded.hard_caps_total,
-            exceeded.cache_max_bytes
-                + exceeded.catalog_cache_max_bytes
-                + exceeded.column_stats_cache_max_bytes
-                + 700_000_000
+            *refused,
+            RecordCacheBudgetAboveRemainder {
+                record_cache_max_bytes: 680_000_001,
+                memory_remainder_bytes: 680_000_000,
+            }
         );
-        let message = exceeded.to_string();
-        assert!(
-            message.contains("catalog_record_cache_max_bytes (700000000)"),
-            "{message}"
-        );
-        assert!(
-            message.contains("--catalog-record-cache-max-bytes"),
-            "{message}"
-        );
+        let message = refused.to_string();
+        for needle in [
+            "--catalog-record-cache-max-bytes (680000001)",
+            "memory_remainder_bytes, 680000000 bytes",
+        ] {
+            assert!(message.contains(needle), "{needle:?}: {message}");
+        }
+    }
+
+    /// Issue #5247: on the ClickBench kit's 25,769,803,776-byte memory budget
+    /// against a loopback store, the shared remainder and the derived SQL
+    /// pools are the figures the three cache carves alone leave, whether the
+    /// record-cache budget derives (2%, 515,396,075) or is set explicitly.
+    /// The carves are 24% (6,184,752,906), 5% (1,288,490,188) and 2%
+    /// (515,396,075), 7,988,639,169 in all, so the remainder is
+    /// 17,781,164,607; the reference host's 50%-of-`MemTotal` SQL pools
+    /// (16,106,127,360) are capped at 90% of it, 16,003,048,146.
+    ///
+    /// RED: carve the record-cache budget (`memory_hard_caps_bytes` including
+    /// it) and the remainder reads 17,265,768,532 and the pools
+    /// 15,539,191,678; drop it from the hard caps but still subtract it from
+    /// the remainder the SQL pools are capped against and the pools read
+    /// 15,539,191,678.
+    #[test]
+    fn the_clickbench_kit_budget_leaves_the_sql_pools_the_record_caches_do_not_carve() {
+        let kit = [
+            "--memory-budget-bytes",
+            "25769803776",
+            "--store",
+            "s3",
+            "--s3-endpoint",
+            "http://127.0.0.1:9000",
+        ];
+        let explicit: Vec<&str> = kit
+            .iter()
+            .copied()
+            .chain(["--catalog-record-cache-max-bytes", "515396075"])
+            .collect();
+        for args in [&kit[..], &explicit[..]] {
+            let resolved = cli(args)
+                .resolve_performance(reference_host())
+                .expect("performance defaults resolve");
+            assert_eq!(resolved.memory_budget_bytes, 25_769_803_776, "{args:?}");
+            assert_eq!(resolved.cache_max_bytes, 6_184_752_906, "{args:?}");
+            assert_eq!(resolved.catalog_cache_max_bytes, 1_288_490_188, "{args:?}");
+            assert_eq!(
+                resolved.column_stats_cache_max_bytes, 515_396_075,
+                "{args:?}"
+            );
+            assert_eq!(
+                resolved.record_cache_max_bytes,
+                Some(515_396_075),
+                "{args:?}"
+            );
+            assert_eq!(resolved.memory_hard_caps_bytes, 7_988_639_169, "{args:?}");
+            assert_eq!(resolved.memory_remainder_bytes, 17_781_164_607, "{args:?}");
+            assert_eq!(resolved.sql_tenant_max_bytes, 16_003_048_146, "{args:?}");
+            assert_eq!(resolved.sql_max_query_bytes, 16_003_048_146, "{args:?}");
+            assert!(resolved.sql_pools_remainder_capped, "{args:?}");
+        }
     }
 
     /// Startup refuses the process-wide flag at `0`, beside `--disable-cache`
@@ -16009,10 +16299,12 @@ mod tests {
         assert_eq!(resolved.column_stats_cache_max_bytes, 601_295_421);
         // The process-wide record-cache budget's 2% (ADR-3513), truncated.
         assert_eq!(resolved.record_cache_max_bytes, Some(601_295_421));
-        // All four hard caps together, and what the derivation leaves for the
-        // shared SQL/fetch MemoryBudget accountant: budget = hard_caps + remainder.
-        assert_eq!(resolved.memory_hard_caps_bytes, 10_222_022_163);
-        assert_eq!(resolved.memory_remainder_bytes, 19_842_748_909);
+        // The three hard caps together (the record-cache budget charges the
+        // remainder instead of carving it), and what the derivation leaves for
+        // the shared SQL/fetch MemoryBudget accountant: budget = hard_caps +
+        // remainder.
+        assert_eq!(resolved.memory_hard_caps_bytes, 9_620_726_742);
+        assert_eq!(resolved.memory_remainder_bytes, 20_444_044_330);
         assert_eq!(resolved.sql_max_query_bytes, 16_106_127_360);
         assert_eq!(resolved.sql_tenant_max_bytes, 16_106_127_360);
         assert_eq!(resolved.max_segments, 1_000_000);
@@ -16071,16 +16363,17 @@ mod tests {
         assert_eq!(resolved.catalog_cache_max_bytes, 322_122_547);
         // Column-statistics cache is 2% of the same budget, truncated.
         assert_eq!(resolved.column_stats_cache_max_bytes, 128_849_018);
-        // So is the process-wide record-cache budget (ADR-3513).
+        // So is the process-wide record-cache budget (ADR-3513), which is
+        // charged to the remainder rather than carved from it.
         assert_eq!(resolved.record_cache_max_bytes, Some(128_849_018));
-        assert_eq!(resolved.memory_hard_caps_bytes, 2_190_433_319);
-        assert_eq!(resolved.memory_remainder_bytes, 4_252_017_625);
+        assert_eq!(resolved.memory_hard_caps_bytes, 2_061_584_301);
+        assert_eq!(resolved.memory_remainder_bytes, 4_380_866_643);
         // The 50%-of-total derived figure (4,294,967,296) exceeds
         // SQL_POOL_REMAINDER_CAP_PERCENT of the remainder above, so
         // ADR-1170, amended by issue #2367 item 3, caps both pools down to
-        // 90% of 4,252,017,625, truncated.
-        assert_eq!(resolved.sql_max_query_bytes, 3_826_815_862);
-        assert_eq!(resolved.sql_tenant_max_bytes, 3_826_815_862);
+        // 90% of 4,380,866,643, truncated.
+        assert_eq!(resolved.sql_max_query_bytes, 3_942_779_978);
+        assert_eq!(resolved.sql_tenant_max_bytes, 3_942_779_978);
         assert!(resolved.sql_pools_remainder_capped);
         // The two host-independent rules do not shrink with the host: a
         // segment-count cap and a deadline are not resident bytes.
@@ -16302,7 +16595,6 @@ mod tests {
             cache_max_bytes: 8 * 1024 * 1024 * 1024,
             catalog_cache_max_bytes: 8 * 1024 * 1024 * 1024,
             column_stats_cache_max_bytes: 0,
-            record_cache_max_bytes: 0,
             hard_caps_total: 16 * 1024 * 1024 * 1024,
             memory_budget_bytes: 14 * 1024 * 1024 * 1024,
         };
@@ -16872,13 +17164,15 @@ mod tests {
         );
     }
 
-    /// `memory_hard_caps_bytes` is the exact sum of the three cache caps and
-    /// the process-wide record-cache budget, and `0` under `--disable-cache`,
-    /// which builds none of the caches and runs no process-wide budget.
+    /// `memory_hard_caps_bytes` is the exact sum of the three cache caps, not
+    /// counting the process-wide record-cache budget (ADR-3513, record-cache
+    /// charge amendment), and `0` under `--disable-cache`, which builds none
+    /// of the caches.
     ///
     /// Prove-the-test: leave `column_stats_cache_max_bytes` out of the
-    /// hard-caps sum and the derived row reads 9,620,726,742 against
-    /// 10,222,022,163 and the flagged row 11,000 against 15,000.
+    /// hard-caps sum and the derived row reads 9,019,431,321 against
+    /// 9,620,726,742 and the flagged row 3,000 against 7,000; add the
+    /// record-cache budget back and they read 10,222,022,163 and 15,000.
     #[test]
     fn hard_caps_are_the_exact_sum_of_the_three_caches() {
         let derived = resolved_from(&cli(&[]));
@@ -16886,8 +17180,8 @@ mod tests {
         assert_eq!(derived.catalog_cache_max_bytes, 1_503_238_553);
         assert_eq!(derived.column_stats_cache_max_bytes, 601_295_421);
         assert_eq!(derived.record_cache_max_bytes, Some(601_295_421));
-        assert_eq!(derived.memory_hard_caps_bytes, 10_222_022_163);
-        assert_eq!(derived.memory_remainder_bytes, 19_842_748_909);
+        assert_eq!(derived.memory_hard_caps_bytes, 9_620_726_742);
+        assert_eq!(derived.memory_remainder_bytes, 20_444_044_330);
 
         let flagged = resolved_from(&cli(&[
             "--cache-max-bytes",
@@ -16899,8 +17193,8 @@ mod tests {
             "--catalog-record-cache-max-bytes",
             "8000",
         ]));
-        assert_eq!(flagged.memory_hard_caps_bytes, 15_000);
-        assert_eq!(flagged.memory_remainder_bytes, 30_064_756_072);
+        assert_eq!(flagged.memory_hard_caps_bytes, 7_000);
+        assert_eq!(flagged.memory_remainder_bytes, 30_064_764_072);
 
         let disabled = resolved_from(&cli(&["--disable-cache"]));
         assert_eq!(disabled.column_stats_cache_max_bytes, 601_295_421);
@@ -16909,10 +17203,10 @@ mod tests {
     }
 
     /// The startup refusal counts the column-statistics cap: caps of
-    /// 400,000,000 + 300,000,000 and a 100,000,000-byte record-cache budget
-    /// against a 1,000,000,000-byte budget leave room on their own, and a
-    /// 200,000,000-byte column-statistics cap brings the sum to exactly the
-    /// budget, which refuses. One byte less starts with a 1-byte remainder.
+    /// 400,000,000 + 400,000,000 against a 1,000,000,000-byte budget leave
+    /// room on their own, and a 200,000,000-byte column-statistics cap brings
+    /// the sum to exactly the budget, which refuses. One byte less starts
+    /// with a 1-byte remainder.
     ///
     /// Prove-the-test: leave `column_stats_cache_max_bytes` out of the
     /// hard-caps sum and `expect_err` panics on `Ok` (800,000,000 is below
@@ -16925,9 +17219,7 @@ mod tests {
             "--cache-max-bytes",
             "400000000",
             "--catalog-cache-max-bytes",
-            "300000000",
-            "--catalog-record-cache-max-bytes",
-            "100000000",
+            "400000000",
         ];
         let two_caps = cli(&[&base[..], &["--column-stats-cache-max-bytes", "0"]].concat())
             .resolve_performance(reference_host())
@@ -16941,9 +17233,8 @@ mod tests {
             .downcast_ref::<MemoryBudgetExceeded>()
             .expect("typed MemoryBudgetExceeded error");
         assert_eq!(exceeded.cache_max_bytes, 400_000_000);
-        assert_eq!(exceeded.catalog_cache_max_bytes, 300_000_000);
+        assert_eq!(exceeded.catalog_cache_max_bytes, 400_000_000);
         assert_eq!(exceeded.column_stats_cache_max_bytes, 200_000_000);
-        assert_eq!(exceeded.record_cache_max_bytes, 100_000_000);
         assert_eq!(exceeded.hard_caps_total, 1_000_000_000);
         assert_eq!(exceeded.memory_budget_bytes, 1_000_000_000);
         let message = exceeded.to_string();
@@ -17184,8 +17475,8 @@ mod tests {
     /// ADR-2023 the two flags bound their own cache independently, so both
     /// must be set explicitly to make their sum exceed half the reference
     /// host's 30,064,771,072-byte budget. The column-statistics cap is set
-    /// to 0, so the total is the two flags and the record-cache budget's
-    /// derived 601,295,421 (ADR-3513).
+    /// to 0, so the total is the two flags; the record-cache budget is not a
+    /// hard cap (ADR-3513, record-cache charge amendment).
     ///
     /// Prove-the-test: replace `self.memory_hard_caps_bytes >=
     /// self.memory_budget_bytes` in `check_memory_budget` with `false` and
@@ -17213,15 +17504,14 @@ mod tests {
         assert_eq!(exceeded.cache_max_bytes, 20_000_000_000);
         assert_eq!(exceeded.catalog_cache_max_bytes, 20_000_000_000);
         assert_eq!(exceeded.column_stats_cache_max_bytes, 0);
-        assert_eq!(exceeded.record_cache_max_bytes, 601_295_421);
-        assert_eq!(exceeded.hard_caps_total, 40_601_295_421);
+        assert_eq!(exceeded.hard_caps_total, 40_000_000_000);
         assert_eq!(exceeded.memory_budget_bytes, 30_064_771_072);
 
         // Every figure an operator needs to act on the refusal is in the
         // message itself, not just the typed struct.
         let message = exceeded.to_string();
         assert!(message.contains("20000000000"));
-        assert!(message.contains("40601295421"));
+        assert!(message.contains("40000000000"));
         assert!(message.contains("30064771072"));
     }
 
@@ -17259,11 +17549,9 @@ mod tests {
             "--cache-max-bytes",
             &half.to_string(),
             "--catalog-cache-max-bytes",
-            &(half - 1_000).to_string(),
+            &half.to_string(),
             "--column-stats-cache-max-bytes",
             "0",
-            "--catalog-record-cache-max-bytes",
-            "1000",
         ])
         .expect("flags parse");
         let err = cli
@@ -17897,8 +18185,8 @@ mod tests {
         for (setting, value) in [
             ("memory_budget_bytes", "30064771072"),
             ("memory_overhead_reserve_bytes", "2147483648"),
-            ("memory_hard_caps_bytes", "10222022163"),
-            ("memory_remainder_bytes", "19842748909"),
+            ("memory_hard_caps_bytes", "9620726742"),
+            ("memory_remainder_bytes", "20444044330"),
             ("column_stats_cache_max_bytes", "601295421"),
             ("catalog_record_cache_max_bytes", "601295421"),
         ] {
@@ -19848,6 +20136,47 @@ mod tests {
         Cli::try_parse_from(argv).expect("flags parse")
     }
 
+    /// ADR-5213 amendment (issue #5226): with no `--logs-direct-decode` on
+    /// the command line, `start` gets [`crate::logs_direct::DirectDecode::On`].
+    #[test]
+    fn logs_direct_decode_is_on_by_default() {
+        assert_eq!(
+            cli(&[]).logs_direct_decode(),
+            crate::logs_direct::DirectDecode::On
+        );
+    }
+
+    /// The bare flag and `=true` keep direct decode on.
+    #[test]
+    fn bare_logs_direct_decode_flag_is_on() {
+        for args in [
+            &["--logs-direct-decode"][..],
+            &["--logs-direct-decode=true"],
+        ] {
+            assert_eq!(
+                cli(args).logs_direct_decode(),
+                crate::logs_direct::DirectDecode::On,
+                "{args:?}"
+            );
+        }
+    }
+
+    /// `--logs-direct-decode=false` (or with the value as its own argument)
+    /// is the operator's way back to the row path.
+    #[test]
+    fn logs_direct_decode_false_turns_it_off() {
+        for args in [
+            &["--logs-direct-decode=false"][..],
+            &["--logs-direct-decode", "false"],
+        ] {
+            assert_eq!(
+                cli(args).logs_direct_decode(),
+                crate::logs_direct::DirectDecode::Off,
+                "{args:?}"
+            );
+        }
+    }
+
     /// `--sql-spill` parses `auto` (the default) and `off`, refuses every
     /// other word, and reaches [`QueryBudgets::sql_spill`] beside the
     /// resolved memory budget the `--cache-dir` ceiling is capped against
@@ -20084,7 +20413,7 @@ mod tests {
     }
 
     /// Issue #3853: the maintenance CPU share. `--mode all`, the default,
-    /// installs a quarter share that widens after 60 s without ingest;
+    /// installs a share of 0.375 that widens after 60 s without ingest;
     /// `--maintain-cpu-share` sets the fraction from 0.1 to 1; `--mode
     /// maintain` and an `all` process with the loop off install none.
     #[test]
@@ -20097,8 +20426,9 @@ mod tests {
                 .cpu_share()
                 .map(ravel_maintain::cpu_share::CpuSharePolicy::fraction)
         };
-        assert_eq!(share(&[]), Some(0.25));
-        assert_eq!(share(&["--mode", "all"]), Some(0.25));
+        assert_eq!(share(&[]), Some(0.375));
+        assert_eq!(share(&["--mode", "all"]), Some(0.375));
+        assert_eq!(share(&["--maintain-cpu-share", "0.25"]), Some(0.25));
         assert_eq!(share(&["--maintain-cpu-share", "0.5"]), Some(0.5));
         assert_eq!(share(&["--maintain-cpu-share", "1.0"]), Some(1.0));
         assert_eq!(share(&["--maintain-cpu-share", "0.1"]), Some(0.1));
@@ -20132,10 +20462,101 @@ mod tests {
         }
     }
 
-    /// Issue #3853: under the `all` share of 2 of 8 cores a maintenance
-    /// fan-out runs at most 2 `(signal, shard)` units at once and the
-    /// planned units derive from 2 cores; `--mode maintain` and a share of
-    /// 1.0 keep the configured 4 and the 8 host cores.
+    /// Issue #3853: a server given no `--maintain-cpu-share` resolves a share
+    /// of exactly 0.375, and a unit planned under it on 8 cores gets 3.
+    #[test]
+    fn maintain_cpu_share_defaults_to_three_of_eight() {
+        assert_eq!(
+            cli(&[]).maintain_cpu_share.to_bits(),
+            0.375_f64.to_bits(),
+            "the parsed default --maintain-cpu-share is 0.375"
+        );
+        let config = compactor(&[]).expect("compactor config resolves");
+        let pacing = config.unit_pacing.expect("pacing installed");
+        let policy = pacing.cpu_share().expect("a share beside ingest");
+        assert_eq!(
+            policy.fraction().to_bits(),
+            0.375_f64.to_bits(),
+            "the resolved default share is 0.375"
+        );
+        let plan = policy.plan(8);
+        assert_eq!(
+            (plan.cores, plan.usable_cores, plan.reason.label()),
+            (3, 8, "share"),
+            "the default share plans 3 of 8 cores"
+        );
+    }
+
+    /// Issue #3853: the unit CPU budget is off unless
+    /// `--maintain-unit-cpu-budget` is given, in `--mode all` and in `--mode
+    /// maintain`, and the flag reaches the compactor's config.
+    #[test]
+    fn maintain_unit_cpu_budget_is_off_unless_the_flag_is_given() {
+        for mode in ["all", "maintain"] {
+            let off = compactor(&["--mode", mode]).expect("resolve");
+            assert!(!off.rlog_unit_cpu_budget, "--mode {mode}");
+            let on = compactor(&["--mode", mode, "--maintain-unit-cpu-budget"]).expect("resolve");
+            assert!(on.rlog_unit_cpu_budget, "--mode {mode}");
+        }
+        assert!(!cli(&[]).maintain_unit_cpu_budget);
+        let err = Cli::try_parse_from(["ravel-server", "--maintain-unit-cpu-budget", "true"])
+            .expect_err("the flag takes no value");
+        assert!(err.to_string().contains("unexpected argument"), "{err}");
+    }
+
+    /// Issue #3853: the idle cores are off unless
+    /// `--maintain-unit-cpu-idle-cores` is given beside
+    /// `--maintain-unit-cpu-budget`, in `--mode all` and in `--mode
+    /// maintain`, and both flags reach the compactor's config. The idle
+    /// flag without the budget flag is refused when the config is resolved,
+    /// which `main` does at startup, with a message naming both flags.
+    #[test]
+    fn maintain_unit_cpu_idle_cores_need_the_unit_cpu_budget() {
+        for mode in ["all", "maintain"] {
+            let off = compactor(&["--mode", mode]).expect("resolve");
+            assert!(
+                !off.rlog_unit_cpu_budget && !off.rlog_unit_cpu_idle_cores,
+                "--mode {mode}: both are off by default"
+            );
+            let budget =
+                compactor(&["--mode", mode, "--maintain-unit-cpu-budget"]).expect("resolve");
+            assert!(
+                budget.rlog_unit_cpu_budget && !budget.rlog_unit_cpu_idle_cores,
+                "--mode {mode}: the budget flag alone leaves the idle cores off"
+            );
+            let both = compactor(&[
+                "--mode",
+                mode,
+                "--maintain-unit-cpu-budget",
+                "--maintain-unit-cpu-idle-cores",
+            ])
+            .expect("resolve");
+            assert!(
+                both.rlog_unit_cpu_budget && both.rlog_unit_cpu_idle_cores,
+                "--mode {mode}"
+            );
+            let refused = compactor(&["--mode", mode, "--maintain-unit-cpu-idle-cores"])
+                .expect_err("the idle flag needs the budget flag");
+            assert_eq!(
+                refused.to_string(),
+                "--maintain-unit-cpu-idle-cores requires --maintain-unit-cpu-budget: the idle \
+                 cores are a second tier of the unit CPU budget, and without the budget a \
+                 compaction unit's steps are not bounded at all",
+                "--mode {mode}"
+            );
+        }
+        let defaults = cli(&[]);
+        assert!(!defaults.maintain_unit_cpu_budget && !defaults.maintain_unit_cpu_idle_cores);
+        let err = Cli::try_parse_from(["ravel-server", "--maintain-unit-cpu-idle-cores", "true"])
+            .expect_err("the flag takes no value");
+        assert!(err.to_string().contains("unexpected argument"), "{err}");
+    }
+
+    /// Issue #3853: under the default `all` share of 3 of 8 cores a
+    /// maintenance fan-out runs at most 3 `(signal, shard)` units at once and
+    /// the planned units derive from 3 cores, and under a share of 0.25 it is
+    /// 2 and 2; `--mode maintain` and a share of 1.0 keep the configured 4
+    /// and the 8 host cores.
     #[test]
     fn maintain_cpu_share_bounds_the_fan_out_only_in_all() {
         use ravel_maintain::compact::UnitPacing;
@@ -20161,7 +20582,8 @@ mod tests {
                 plan.reason.label(),
             )
         };
-        assert_eq!(on_eight(&[]), (2, 2, "share"));
+        assert_eq!(on_eight(&[]), (3, 3, "share"));
+        assert_eq!(on_eight(&["--maintain-cpu-share", "0.25"]), (2, 2, "share"));
         assert_eq!(on_eight(&["--mode", "maintain"]), (4, 8, "maintain_mode"));
         assert_eq!(on_eight(&["--maintain-cpu-share", "1.0"]), (4, 8, "share"));
         assert_eq!(on_eight(&["--maintain-cpu-share", "0.5"]), (4, 4, "share"));
@@ -20175,7 +20597,7 @@ mod tests {
     /// `--no-maintain-unit-admission` and the default share, an `all`
     /// process installs no share policy and logs one warn line saying the
     /// share is off because admission is; with admission on it installs the
-    /// quarter and logs no such line. An explicit `--maintain-cpu-share`
+    /// default and logs no such line. An explicit `--maintain-cpu-share`
     /// below 1.0 with `--no-maintain-unit-admission` is refused at startup,
     /// naming both flags; 1.0 with it, and any share with admission on, start.
     #[test]
@@ -20198,7 +20620,7 @@ mod tests {
             (share, off_lines)
         };
         assert_eq!(resolve(&["--no-maintain-unit-admission"]), (None, 1));
-        assert_eq!(resolve(&[]), (Some(0.25), 0));
+        assert_eq!(resolve(&[]), (Some(0.375), 0));
         assert_eq!(
             resolve(&[
                 "--no-maintain-unit-admission",
@@ -21645,7 +22067,11 @@ mod tests {
     /// against the built binary in `tests/gcs_flag_refusal_binary.rs`.
     #[test]
     fn gcs_store_refuses_every_passed_s3_flag() {
-        let cases: [(&str, &[&str]); 16] = [
+        let cases: [(&str, &[&str]); 17] = [
+            (
+                "--s3-max-whole-read-bytes",
+                &["--s3-max-whole-read-bytes", "67108864"],
+            ),
             ("--s3-endpoint", &["--s3-endpoint", "http://127.0.0.1:9000"]),
             ("--s3-allow-http", &["--s3-allow-http"]),
             ("--s3-bucket", &["--s3-bucket", "b"]),
@@ -21860,7 +22286,11 @@ mod tests {
     /// `tests/azure_flag_refusal_binary.rs`.
     #[test]
     fn azure_store_refuses_every_passed_s3_and_gcs_flag() {
-        let cases: [(&str, &[&str]); 18] = [
+        let cases: [(&str, &[&str]); 19] = [
+            (
+                "--s3-max-whole-read-bytes",
+                &["--s3-max-whole-read-bytes", "67108864"],
+            ),
             ("--s3-endpoint", &["--s3-endpoint", "http://127.0.0.1:9000"]),
             ("--s3-allow-http", &["--s3-allow-http"]),
             ("--s3-bucket", &["--s3-bucket", "b"]),
@@ -25753,6 +26183,86 @@ mod tests {
         );
     }
 
+    /// `--s3-max-whole-read-bytes` reaches the `S3HttpConfig` the store is
+    /// built from, and its default is the library's, 64 MiB. Nothing else in
+    /// that config moves with it.
+    #[test]
+    fn s3_max_whole_read_bytes_reaches_the_http_config() {
+        let default = cli(&["--store", "s3"]);
+        assert_eq!(
+            default.object_store.s3_max_whole_read_bytes,
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            default.s3_http_config().max_whole_read_bytes,
+            ravel_object_store::s3::S3HttpConfig::default().max_whole_read_bytes
+        );
+        assert_eq!(
+            default.resolve_s3_max_whole_read_bytes().expect("default"),
+            64 * 1024 * 1024
+        );
+        default.validate().expect("the default cap validates");
+
+        for (value, bytes) in [
+            ("1048576", 1024 * 1024),
+            ("41943040", 40 * 1024 * 1024),
+            ("67108864", 64 * 1024 * 1024),
+            ("67200000", 67_200_000),
+        ] {
+            let set = cli(&["--store", "s3", "--s3-max-whole-read-bytes", value]);
+            let http = set.s3_http_config();
+            assert_eq!(http.max_whole_read_bytes, bytes, "{value}");
+            assert_eq!(
+                http.effective_max_whole_read_bytes(),
+                bytes,
+                "{value}: an accepted value is the cap the store uses, unclamped"
+            );
+            assert_eq!(
+                set.resolve_s3_max_whole_read_bytes().expect(value),
+                bytes,
+                "{value}"
+            );
+            set.validate().expect(value);
+            assert_eq!(http.request_timeout, Duration::from_secs(20), "{value}");
+            assert!(http.request_stored_checksum, "{value}");
+        }
+    }
+
+    /// Zero, a value under 1 MiB and a value above what the request timeout
+    /// carries are each refused at startup by `Cli::validate`, with an error
+    /// naming the flag, the value and the bound it broke.
+    #[test]
+    fn s3_max_whole_read_bytes_out_of_bounds_is_refused_at_startup() {
+        for (value, bound) in [
+            ("0", "below the minimum of 1048576 bytes"),
+            ("1048575", "below the minimum of 1048576 bytes"),
+            ("67200001", "above the maximum of 67200000 bytes"),
+            ("268435456", "above the maximum of 67200000 bytes"),
+        ] {
+            let err = cli(&["--store", "s3", "--s3-max-whole-read-bytes", value])
+                .validate()
+                .expect_err(value);
+            let message = err.to_string();
+            assert!(
+                message.contains(&format!("--s3-max-whole-read-bytes {value} is {bound}")),
+                "{value}: got {message}"
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["ravel-server", "--s3-max-whole-read-bytes", "8MiB"]).is_err(),
+            "a value that is not a byte count is refused at parse time"
+        );
+    }
+
+    /// Like every other `--s3-*` flag, the cap is ignored under
+    /// `--store memory`: a stray exported value cannot refuse the start.
+    #[test]
+    fn s3_max_whole_read_bytes_is_ignored_under_store_memory() {
+        cli(&["--store", "memory", "--s3-max-whole-read-bytes", "0"])
+            .validate()
+            .expect("--store memory ignores the S3 read cap");
+    }
+
     /// Both checksum flags are ignored under `--store memory`, like every
     /// other `--s3-*` flag: a stray exported value cannot refuse the start.
     #[test]
@@ -25858,9 +26368,10 @@ mod tests {
     /// `derived-available` budget of 27,775,004,672 B, a loopback store's
     /// fetcher cache is `floor(budget * 24 / 100)` = 6,666,001,121 B, the
     /// catalog cache keeps its 5% (1,388,750,233 B), the column-statistics
-    /// cache its 2% (555,500,093 B), the process-wide record-cache budget its
-    /// 2% (555,500,093 B), and the remainder the SQL pools and logs fetches
-    /// share is 18,609,253,132 B. A remote S3 endpoint on the same
+    /// cache its 2% (555,500,093 B), and the remainder the SQL pools, logs
+    /// fetches and record caches share is 19,164,753,225 B (the record caches'
+    /// 2% budget, 555,500,093 B, is charged to it, not carved from it). A
+    /// remote S3 endpoint on the same
     /// host keeps the 25% carve, 6,943,751,168 B, and the same 555,500,093 B
     /// column-statistics cap.
     /// The startup line for `cache_max_bytes` names the loopback value and
@@ -25898,15 +26409,14 @@ mod tests {
         assert_eq!(resolved.catalog_cache_max_bytes, 1_388_750_233);
         assert_eq!(resolved.column_stats_cache_max_bytes, 555_500_093);
         assert_eq!(resolved.record_cache_max_bytes, Some(555_500_093));
-        assert_eq!(resolved.memory_hard_caps_bytes, 9_165_751_540);
-        assert_eq!(resolved.memory_remainder_bytes, 18_609_253_132);
+        assert_eq!(resolved.memory_hard_caps_bytes, 8_610_251_447);
+        assert_eq!(resolved.memory_remainder_bytes, 19_164_753_225);
         assert_eq!(
             resolved.memory_remainder_bytes,
             AVAILABLE_ADR_EXPECTED_BUDGET_BYTES
                 - resolved.cache_max_bytes
                 - resolved.catalog_cache_max_bytes
                 - resolved.column_stats_cache_max_bytes
-                - 555_500_093
         );
 
         let (captured, _guard) = capture_events(tracing::Level::INFO);
@@ -25928,7 +26438,7 @@ mod tests {
             lines
                 .iter()
                 .any(|l| l.contains("setting=\"memory_remainder_bytes\"")
-                    && l.contains("value=18609253132")),
+                    && l.contains("value=19164753225")),
             "the remainder line must carry the remainder left by the 24% carve, lines: {lines:?}"
         );
         drop(lines);
@@ -25945,7 +26455,7 @@ mod tests {
         assert_eq!(resolved.cache_max_bytes, 6_943_751_168);
         assert_eq!(resolved.sources.cache_max_bytes, PERF_SOURCE_BUDGET_CARVE);
         assert_eq!(resolved.column_stats_cache_max_bytes, 555_500_093);
-        assert_eq!(resolved.memory_remainder_bytes, 18_331_503_085);
+        assert_eq!(resolved.memory_remainder_bytes, 18_887_003_178);
     }
 
     /// Under a finite cgroup limit the pre-amendment derivation is
@@ -26216,8 +26726,8 @@ mod tests {
     /// `--sql-max-query-bytes` then raised past the cap is not reported as
     /// capped: the logged value is the raised one. The explicit
     /// `--cache-max-bytes` is the earlier 40% loopback carve, which with the
-    /// catalog, column-statistics and record-cache carves leaves a remainder
-    /// of 14,165,252,385 whose 90% (12,748,727,146) is below the derived
+    /// catalog and column-statistics carves leaves a remainder
+    /// of 14,720,752,478 whose 90% (13,248,677,230) is below the derived
     /// 16,451,897,344 tenant pool, so the cap binds before the raise.
     ///
     /// Prove-the-test: drop the `tenant_remainder_capped = false` in the
@@ -26252,11 +26762,11 @@ mod tests {
         ])
         .resolve_performance(host)
         .expect("performance defaults resolve");
-        assert_eq!(unraised.memory_remainder_bytes, 14_165_252_385);
-        assert_eq!(unraised.sql_tenant_max_bytes, 12_748_727_146);
+        assert_eq!(unraised.memory_remainder_bytes, 14_720_752_478);
+        assert_eq!(unraised.sql_tenant_max_bytes, 13_248_677_230);
         assert!(unraised.sql_tenant_max_bytes_remainder_capped);
 
-        assert_eq!(resolved.memory_remainder_bytes, 14_165_252_385);
+        assert_eq!(resolved.memory_remainder_bytes, 14_720_752_478);
         assert_eq!(resolved.sql_tenant_max_bytes, 20_000_000_000);
         assert!(resolved.sql_tenant_max_bytes_raised);
         assert!(!resolved.sql_tenant_max_bytes_remainder_capped);
@@ -26378,7 +26888,7 @@ mod tests {
         assert_eq!(resolved.column_stats_cache_max_bytes, 21_474_836);
         // 2% is below the 90 MB minimum, which is below 10% of the budget.
         assert_eq!(resolved.record_cache_max_bytes, Some(90_000_000));
-        assert_eq!(resolved.memory_remainder_bytes, 640_144_441);
+        assert_eq!(resolved.memory_remainder_bytes, 730_144_441);
         assert!(resolved.cache_max_bytes > 0);
         assert!(resolved.catalog_cache_max_bytes > 0);
         assert!(resolved.column_stats_cache_max_bytes > 0);
@@ -26451,8 +26961,8 @@ mod tests {
             let cache = budget / 4;
             let catalog = budget * 5 / 100;
             let column_stats = budget * 2 / 100;
-            let record = (budget * 2 / 100).max(90_000_000u64.min(budget / 10));
-            let remainder = budget - cache - catalog - column_stats - record;
+            // The record-cache budget is charged to the remainder, not carved.
+            let remainder = budget - cache - catalog - column_stats;
             let pool = (total / 2).min(remainder * 9 / 10);
             let label = format!("MemTotal {total}, MemAvailable {available}, RSS {own_rss}");
             assert_eq!(
@@ -26468,7 +26978,7 @@ mod tests {
             );
             assert_eq!(
                 resolved.memory_hard_caps_bytes,
-                cache + catalog + column_stats + record,
+                cache + catalog + column_stats,
                 "{label}"
             );
             assert_eq!(resolved.memory_remainder_bytes, remainder, "{label}");

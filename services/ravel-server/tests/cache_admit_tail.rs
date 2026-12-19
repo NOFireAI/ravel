@@ -12,19 +12,20 @@
 //! admitted key's offset and length, so the test can list what was admitted.
 //!
 //! A `has_word` statement plans each object from its tail sections and scans
-//! BLOCKS ranges; an equality on the undeclared `zone` attribute makes the
-//! plan read BLOCKS bytes itself. Each runs twice. Under `tail` the second
+//! BLOCKS ranges; a `ts` window alone that cuts into the first and last
+//! objects makes the plan read BLOCKS bytes itself. Each runs twice. Under `tail` the second
 //! `has_word` run is served its long-tail objects' tail extents from the cache,
 //! fetches each short-tail object's probe again and still fetches every BLOCKS
-//! byte, and the second equality run fetches every plan BLOCKS byte again.
+//! byte, and the second partial-window run fetches every plan BLOCKS byte again.
 
 #![cfg(feature = "sql")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -35,8 +36,12 @@ use ravel_commit::{keys, publish, record};
 use ravel_logseg::footer::{self, kind};
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{AttrValue, LogRecord, RlogConfig, RlogWriter, stream_attrs_bytes};
+use ravel_object_store::get_latency::{GetPhase, current_phase};
 use ravel_object_store::memory::MemoryStore;
-use ravel_object_store::{ObjectStoreBackend, PutOptions};
+use ravel_object_store::{
+    Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
+    ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError,
+};
 use ravel_query::http::StaticBearerTokenResolver;
 use ravel_server::Cli;
 use ravel_server::config::HostProfile;
@@ -57,7 +62,13 @@ const BLOCKS_PER_GROUP: usize = 4;
 const TOKEN: &str = "acme-token";
 
 const HAS_WORD: &str = "SELECT ts, body FROM logs WHERE has_word(body, 'timeout') ORDER BY ts";
-const UNDECLARED_EQUALITY: &str = "SELECT COUNT(*) FROM logs WHERE attrs['zone'] = 'a'";
+/// A `ts` window alone, from ts 201 in object 0 to ts 9,500 in object 5: no
+/// block-decision arm, so those two objects, which it overlaps in part, plan
+/// through the whole-object fallback and read BLOCKS bytes. An attribute
+/// equality plans from tail sections (ADR-5009, 2026-12-14 amendment) and
+/// reads none.
+const PARTIAL_WINDOW: &str = "SELECT COUNT(*) FROM logs WHERE ts BETWEEN \
+     TIMESTAMP '1970-01-01 00:00:00.000000201' AND TIMESTAMP '1970-01-01 00:00:00.000009500'";
 
 /// See `build_sql_state`'s default `SystemClock`: a clock frozen at
 /// [`NOW_NS`] keeps the epoch-start window an ordinary four hours.
@@ -126,8 +137,87 @@ fn log_record(n: usize, b: usize, i: usize, words: usize) -> LogRecord {
     }
 }
 
-/// One published object: its size and BLOCKS extent.
+/// One store GET: the key, the absolute `[start, end)` it returned, and the
+/// latency phase the fetcher issued it under.
+#[derive(Clone, Debug)]
+struct Get {
+    key: String,
+    start: u64,
+    end: u64,
+    phase: GetPhase,
+}
+
+/// A store that records every successful GET, delegating everything to
+/// `inner`.
+#[derive(Clone)]
+struct RecordingStore {
+    inner: Arc<MemoryStore>,
+    gets: Arc<Mutex<Vec<Get>>>,
+}
+
+impl RecordingStore {
+    /// The GETs recorded so far, leaving the log empty.
+    fn take(&self) -> Vec<Get> {
+        std::mem::take(&mut *self.gets.lock().expect("lock"))
+    }
+}
+
+#[async_trait]
+impl ObjectStoreBackend for RecordingStore {
+    async fn put(&self, k: &str, d: bytes::Bytes, o: PutOptions) -> Result<PutOutcome, StoreError> {
+        self.inner.put(k, d, o).await
+    }
+    async fn get(&self, k: &str, r: GetRange) -> Result<GetOutcome, StoreError> {
+        let phase = current_phase();
+        let got = self.inner.get(k, r).await?;
+        let len = got.data.len() as u64;
+        let start = match r {
+            GetRange::Full => 0,
+            GetRange::Range(start, _) => start,
+            GetRange::Suffix(_) => got.total_size - len,
+        };
+        self.gets.lock().expect("lock").push(Get {
+            key: k.to_string(),
+            start,
+            end: start + len,
+            phase,
+        });
+        Ok(got)
+    }
+    async fn put_multipart<'a>(
+        &'a self,
+        k: &str,
+    ) -> Result<Box<dyn MultipartUpload + 'a>, StoreError> {
+        self.inner.put_multipart(k).await
+    }
+    async fn head(&self, k: &str) -> Result<ObjectMeta, StoreError> {
+        self.inner.head(k).await
+    }
+    async fn list(&self, p: &str, t: Option<PageToken>) -> Result<ListPage, StoreError> {
+        self.inner.list(p, t).await
+    }
+    async fn list_after(
+        &self,
+        p: &str,
+        start_after: Option<&str>,
+        t: Option<PageToken>,
+    ) -> Result<ListPage, StoreError> {
+        self.inner.list_after(p, start_after, t).await
+    }
+    async fn list_delimited(&self, p: &str) -> Result<DelimitedList, StoreError> {
+        self.inner.list_delimited(p).await
+    }
+    async fn delete(&self, k: &str) -> Result<(), StoreError> {
+        self.inner.delete(k).await
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+/// One published object: its data key, size and BLOCKS extent.
 struct Published {
+    key: String,
     size: u64,
     blocks: (u64, u64),
 }
@@ -181,10 +271,7 @@ async fn publish_object(
     let content_hash: [u8; 32] = *blake3::hash(&bytes).as_bytes();
     let parsed = footer::open(&bytes).expect("footer");
     let blocks = parsed.section(kind::BLOCKS).expect("BLOCKS section");
-    let published = Published {
-        size: bytes.len() as u64,
-        blocks: (blocks.offset, blocks.offset + blocks.len),
-    };
+    let blocks = (blocks.offset, blocks.offset + blocks.len);
 
     let rec = record::build(NewCommitRecord {
         tenant_hash,
@@ -207,6 +294,11 @@ async fn publish_object(
     })
     .expect("valid log commit record");
     let data_key = keys::reconstruct_data_key(&rec).expect("data key");
+    let published = Published {
+        key: data_key.clone(),
+        size: bytes.len() as u64,
+        blocks,
+    };
     store
         .put(&data_key, bytes::Bytes::from(bytes), PutOptions::default())
         .await
@@ -225,7 +317,22 @@ async fn server(
     cache_dir: &Path,
     words: &[usize],
 ) -> (Router, BTreeMap<[u8; 32], Published>) {
-    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let (app, objects, _) = recording_server(flags, cache_dir, words).await;
+    (app, objects)
+}
+
+/// [`server`] over a [`RecordingStore`], returned so a test can read every GET
+/// the statements issue.
+async fn recording_server(
+    flags: &[&str],
+    cache_dir: &Path,
+    words: &[usize],
+) -> (Router, BTreeMap<[u8; 32], Published>, RecordingStore) {
+    let recording = RecordingStore {
+        inner: Arc::new(MemoryStore::new()),
+        gets: Arc::default(),
+    };
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(recording.clone());
     let tenant = TenantId::new("acme");
     let mut objects = BTreeMap::new();
     for (n, &words) in words.iter().enumerate() {
@@ -304,7 +411,8 @@ async fn server(
     )
     .expect("sql state");
     sql_state.clock = Arc::new(FixedClock);
-    (ravel_server::sql::router(sql_state), objects)
+    recording.take();
+    (ravel_server::sql::router(sql_state), objects, recording)
 }
 
 async fn post_sql(app: &Router, query: &str) -> Value {
@@ -354,9 +462,14 @@ fn phase(value: &Value, name: &str, field: &str) -> u64 {
 
 /// Every key the cache's disk tier holds, as `(content_hash, offset, len)`,
 /// read from the entry file names (`<tenant>-<content>-<offset>-<len>.rvc`).
+/// Empty when the namespace directory does not exist: nothing was admitted.
 fn admitted_keys(cache_dir: &Path) -> Vec<([u8; 32], u64, u64)> {
     let mut keys = Vec::new();
-    for shard in std::fs::read_dir(cache_dir.join("store")).expect("store namespace") {
+    let shards = match std::fs::read_dir(cache_dir.join("store")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return keys,
+        shards => shards.expect("store namespace"),
+    };
+    for shard in shards {
         let shard = shard.expect("shard entry").path();
         if !shard.is_dir() {
             continue;
@@ -427,6 +540,18 @@ async fn cache_admit_tail_serves_tails_and_never_blocks() {
             object.blocks
         );
     }
+    // Precondition: every probe window has one length. The objects whose scan
+    // is served its window from the cache, rather than carried from the plan,
+    // can differ between the runs (issue #5145), so the scan's cache-served
+    // figure compares across runs only when the windows are equal.
+    let windows: BTreeSet<u64> = objects
+        .values()
+        .map(|o| {
+            let (start, end) = o.probe();
+            end - start
+        })
+        .collect();
+    assert_eq!(windows.len(), 1, "probe windows {windows:?}");
 
     let first = post_sql(&app, HAS_WORD).await;
     let second = post_sql(&app, HAS_WORD).await;
@@ -472,8 +597,8 @@ async fn cache_admit_tail_serves_tails_and_never_blocks() {
     );
 
     // A plan that reads BLOCKS bytes itself pays them again on the repeat.
-    let first = post_sql(&app, UNDECLARED_EQUALITY).await;
-    let second = post_sql(&app, UNDECLARED_EQUALITY).await;
+    let first = post_sql(&app, PARTIAL_WINDOW).await;
+    let second = post_sql(&app, PARTIAL_WINDOW).await;
     assert_eq!(first["rows"], second["rows"]);
     let first_whole = phase(&first, "plan", "wholeObjectWireBytes");
     assert!(first_whole > 0, "the plan reads BLOCKS bytes: {first}");
@@ -563,12 +688,148 @@ async fn cache_admit_all_serves_blocks_on_the_repeat() {
         "{second}"
     );
 
-    let first = post_sql(&app, UNDECLARED_EQUALITY).await;
-    let second = post_sql(&app, UNDECLARED_EQUALITY).await;
+    let first = post_sql(&app, PARTIAL_WINDOW).await;
+    let second = post_sql(&app, PARTIAL_WINDOW).await;
     assert!(phase(&first, "plan", "wholeObjectWireBytes") > 0, "{first}");
     assert_eq!(
         phase(&second, "plan", "wholeObjectWireBytes"),
         0,
         "{second}"
+    );
+}
+
+/// Issue #5121 under `tail`, on objects whose tail sections are shorter than
+/// the probe window: the plan's suffix probe reaches into BLOCKS and is not
+/// admitted, the objects past the plan's carry cap re-read tail sections
+/// (BLOOM and the footer region) live in the scan's probe-labelled reads, and
+/// those reads are admitted. The cold statement's probe entry reports exactly
+/// those GETs as tail-section bytes, each clear of BLOCKS, with no
+/// whole-object or other byte, and each is admitted. The hot statement is
+/// served them from the cache and fetches no tail byte of those objects; it
+/// reads live only the tails of an object the cold statement carried, whose
+/// tails were never fetched clear of BLOCKS (the carried set is scheduling-
+/// dependent, issue #5145), and its probe entry reports exactly those GETs.
+/// The hot scan entry's GET bytes fall by exactly the cold probe tail bytes
+/// less the hot ones, which is the drop the searchbench judge exempts.
+///
+/// Fails against counting no probe read as tail (cold tail 0, every byte in
+/// `otherWireBytes`), and against admitting none of the scan's tail reads
+/// (a cold probe GET has no admitted key).
+#[tokio::test]
+async fn cache_admit_tail_splits_probe_tail_sections_out() {
+    let cache_dir = tempfile::tempdir().expect("tempdir");
+    let (app, objects, store) = recording_server(
+        &["--cache-admit", "tail"],
+        cache_dir.path(),
+        &[SHORT_TAIL_WORDS; OBJECTS],
+    )
+    .await;
+    for object in objects.values() {
+        let (start, end) = object.probe();
+        assert!(
+            object.reaches_blocks(start, end - start),
+            "precondition: every probe reaches into BLOCKS"
+        );
+    }
+    let by_key: BTreeMap<&str, &Published> =
+        objects.values().map(|o| (o.key.as_str(), o)).collect();
+    // The data-object GETs the fetcher issued under the probe latency phase,
+    // which on a scan are its metadata reads (no KEY_IDX is declared here).
+    let probe_gets = |gets: Vec<Get>| -> Vec<Get> {
+        gets.into_iter()
+            .filter(|g| g.phase == GetPhase::Probe && by_key.contains_key(g.key.as_str()))
+            .collect()
+    };
+
+    let first = post_sql(&app, HAS_WORD).await;
+    let cold = probe_gets(store.take());
+    let second = post_sql(&app, HAS_WORD).await;
+    let hot = probe_gets(store.take());
+    assert_eq!(first["rows"], second["rows"]);
+
+    assert!(!cold.is_empty(), "precondition: the cold scan reads tails");
+    for g in &cold {
+        let object = by_key[g.key.as_str()];
+        assert!(
+            !object.reaches_blocks(g.start, g.end - g.start),
+            "probe GET {g:?} lies clear of BLOCKS {:?}",
+            object.blocks
+        );
+    }
+    let cold_bytes: u64 = cold.iter().map(|g| g.end - g.start).sum();
+    assert_eq!(
+        phase(&first, "probe", "s3GetWireBytes"),
+        0,
+        "the scan handle, not the probe handle, counts these GETs: {first}"
+    );
+    for (field, want) in [
+        ("tailSectionWireBytes", cold_bytes),
+        ("tailSectionGetRequests", cold.len() as u64),
+        ("wholeObjectWireBytes", 0),
+        ("wholeObjectGetRequests", 0),
+        ("otherWireBytes", 0),
+        ("otherGetRequests", 0),
+    ] {
+        assert_eq!(phase(&first, "probe", field), want, "cold {field}: {first}");
+    }
+
+    // Every tail extent the cold scan fetched was admitted under its own key.
+    let hash_of: BTreeMap<&str, [u8; 32]> = objects
+        .iter()
+        .map(|(hash, o)| (o.key.as_str(), *hash))
+        .collect();
+    let admitted: BTreeSet<([u8; 32], u64, u64)> =
+        admitted_keys(cache_dir.path()).into_iter().collect();
+    for g in &cold {
+        assert!(
+            admitted.contains(&(hash_of[g.key.as_str()], g.start, g.end - g.start)),
+            "cold probe GET {g:?} is admitted"
+        );
+    }
+
+    // Which objects carry their plan's tail bytes into the scan is the first
+    // `--sql-partition-count` to complete their plan read, in an order the
+    // disk tier's blocking lookups decide, so the hot statement may carry a
+    // different set. An object the cold statement carried had its tails
+    // fetched only in its plan probe, which reaches BLOCKS and is not
+    // admitted, so a hot scan that does not carry it reads them live. An
+    // object the cold scan read its tails for is served them from the cache.
+    let cold_objects: BTreeSet<&str> = cold.iter().map(|g| g.key.as_str()).collect();
+    let hot_objects: BTreeSet<&str> = hot.iter().map(|g| g.key.as_str()).collect();
+    assert!(
+        hot_objects.is_disjoint(&cold_objects),
+        "the hot scan's tails come from the cache for every object the cold scan admitted: \
+         hot {hot:?}, cold {cold:?}"
+    );
+    assert!(
+        hot_objects.len() <= OBJECTS - cold_objects.len(),
+        "only objects the cold statement carried are read live: hot {hot:?}, cold {cold:?}"
+    );
+    for g in &hot {
+        let object = by_key[g.key.as_str()];
+        assert!(
+            !object.reaches_blocks(g.start, g.end - g.start),
+            "hot probe GET {g:?} lies clear of BLOCKS {:?}",
+            object.blocks
+        );
+    }
+    let hot_bytes: u64 = hot.iter().map(|g| g.end - g.start).sum();
+    for (field, want) in [
+        ("tailSectionWireBytes", hot_bytes),
+        ("tailSectionGetRequests", hot.len() as u64),
+        ("wholeObjectWireBytes", 0),
+        ("otherWireBytes", 0),
+    ] {
+        assert_eq!(
+            phase(&second, "probe", field),
+            want,
+            "hot {field}: {second}"
+        );
+    }
+    assert_eq!(
+        phase(&first, "scan", "s3GetWireBytes") - phase(&second, "scan", "s3GetWireBytes"),
+        cold_bytes - hot_bytes,
+        "the hot scan's drop is the cold probe tail bytes less the hot ones: \
+         first {first}, second {second}"
     );
 }

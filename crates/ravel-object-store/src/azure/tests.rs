@@ -17,7 +17,7 @@ use crate::conformance::{Property, run_conformance_suite_with_seeder};
 use crate::s3::SigningClock;
 use crate::{
     Etag, GetRange, InstrumentedStore, ObjectMeta, ObjectStoreBackend, PageToken, Pin, PutMode,
-    PutOptions, StoreError, StoreMetrics, StoreOp, Version, is_addressable_key,
+    PutOptions, RequestTally, StoreError, StoreMetrics, StoreOp, Version, is_addressable_key,
 };
 
 const ACCOUNT: &str = "ravelfake";
@@ -1543,6 +1543,91 @@ async fn attempts_and_observed_store_time_are_recorded() {
     assert_eq!(attempts(StoreOp::Delete), 1);
     assert_eq!(fake.requests().len(), 9, "every attempt counted, no more");
     assert_eq!(metrics.get_unverified(), 1, "the full read only");
+}
+
+/// A read fills the caller's request tally (ADR-5171 decision 1). A full or
+/// bounded read is one request. A suffix read is two, the HEAD that learns
+/// the size and the bounded GET, and four when an overwrite between them
+/// sends it round again. Construction's Get Account Information request runs
+/// outside any operation, so it is no attempt and no tallied request.
+#[tokio::test]
+async fn a_get_fills_the_request_tally() {
+    let fake = fake().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let construction = RequestTally::new();
+    let store = construction
+        .scope(AzureStore::with_metrics(
+            fake.config(),
+            Arc::clone(&metrics),
+        ))
+        .await
+        .expect("store");
+    assert_eq!(fake.requests().len(), 1, "Get Account Information");
+    assert_eq!(construction.requests(), 0);
+    fake.insert_blob("t/k", &b"0123456789"[..]);
+    let (_, pin) = store.pin_of("t/k").await.expect("pin_of");
+    let get_attempts = || metrics.snapshot().op(StoreOp::Get).attempts;
+
+    // (the read, the requests it issues)
+    for (range, issued) in [
+        (GetRange::Full, &["GET"][..]),
+        (GetRange::Range(2, 5), &["GET"][..]),
+        (GetRange::Suffix(3), &["HEAD", "GET"][..]),
+    ] {
+        let requests = issued.len() as u64;
+
+        fake.clear_requests();
+        let attempts_before = get_attempts();
+        let tally = RequestTally::new();
+        tally.scope(store.get("t/k", range)).await.expect("get");
+        assert_eq!(tally.requests(), requests, "{range:?}: get");
+        assert_eq!(methods(&blob_requests(&fake, "t/k")), issued, "{range:?}");
+        assert_eq!(get_attempts() - attempts_before, requests, "{range:?}");
+
+        fake.clear_requests();
+        let with_pin = RequestTally::new();
+        with_pin
+            .scope(store.get_with_pin("t/k", range))
+            .await
+            .expect("get_with_pin");
+        assert_eq!(with_pin.requests(), requests, "{range:?}: get_with_pin");
+        assert_eq!(methods(&blob_requests(&fake, "t/k")), issued, "{range:?}");
+
+        fake.clear_requests();
+        let pinned = RequestTally::new();
+        pinned
+            .scope(store.get_pinned("t/k", range, &pin))
+            .await
+            .expect("get_pinned");
+        assert_eq!(pinned.requests(), requests, "{range:?}: get_pinned");
+        assert_eq!(methods(&blob_requests(&fake, "t/k")), issued, "{range:?}");
+    }
+
+    fake.replace_after_head("t/k", Bytes::from_static(b"abcdefghijklmnop"));
+    fake.clear_requests();
+    let attempts_before = get_attempts();
+    let raced = RequestTally::new();
+    let read = raced
+        .scope(store.get("t/k", GetRange::Suffix(4)))
+        .await
+        .expect("the second round reads the new blob");
+    assert_eq!(read.data, Bytes::from_static(b"mnop"));
+    assert_eq!(raced.requests(), 4);
+    assert_eq!(
+        methods(&blob_requests(&fake, "t/k")),
+        ["HEAD", "GET", "HEAD", "GET"]
+    );
+    assert_eq!(get_attempts() - attempts_before, 4);
+
+    fake.clear_requests();
+    fake.fail_next(503, 1);
+    let retried = RequestTally::new();
+    retried
+        .scope(store.get("t/k", GetRange::Full))
+        .await
+        .expect("one 503 is retried");
+    assert_eq!(retried.requests(), 2, "the 503 and the retry");
+    assert_eq!(fake.requests().len(), 2);
 }
 
 /// A stand-in Microsoft Entra ID token endpoint on its own loopback port: it

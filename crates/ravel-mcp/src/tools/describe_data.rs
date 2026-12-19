@@ -737,6 +737,24 @@ mod tests {
         assert!(backend.described.borrow().is_empty());
     }
 
+    /// The call's `max_rows` is neither applied nor reported: asking for 2
+    /// rows returns all five, beside the 100-family page size.
+    ///
+    /// FLIP: reporting the call's `max_rows` as `presentation.max_rows`
+    /// gives 2 beside five rows.
+    #[test]
+    fn the_calls_max_rows_is_neither_applied_nor_reported() {
+        let key = key();
+        let mut ctx = test_context(&key);
+        ctx.budgets.max_rows = 2;
+        let backend = stub(vec![outcome(&names(0..3), false, ctx.now_ns)]);
+        let envelope = call(json!({"signal": "metrics"}), &ctx, &backend);
+        assert_eq!(envelope.status, Status::Ok);
+        assert_eq!(envelope.data.rows.len(), 5);
+        assert_eq!(envelope.presentation.max_rows, 100);
+        assert_eq!(envelope.budget.effective.0.get("max_rows"), None);
+    }
+
     /// FLIP: a body that minted whenever the page held `FAMILIES_PER_PAGE`
     /// families, rather than when the read saw a family after the page,
     /// returns a cursor to a page that would be empty.

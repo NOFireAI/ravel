@@ -25,6 +25,13 @@
 //! neither record cache admits anything, with or without a process-wide
 //! budget, so every read falls through to a store GET.
 //!
+//! Each record-cache entry also holds a memory
+//! [`Reservation`](ravel_memory::Reservation) for its charge on the process
+//! memory budget, and an entry that budget refuses is declined
+//! ([`RecordCaches`]). The memory budget only admits or declines an entry;
+//! eviction holds the caches to the byte budgets above, and nothing evicts a
+//! record-cache entry for memory pressure.
+//!
 //! The decoded-output caches ([`DecodedCache`], holding snapshot parts and
 //! name postings) are bounded differently, because each of their entries
 //! carries the memory [`Reservation`](ravel_memory::Reservation) for its own
@@ -45,8 +52,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use ravel_cpu_gate::MonotonicClock;
+use ravel_memory::{MemoryBudget, Reservation};
 use ravel_proto::catalog::v1::SnapshotHead;
 use ravel_proto::commit::v1::{CommitRecord, CompactionRecord};
 use ravel_types::accounting::QueryAccounting;
@@ -156,12 +164,25 @@ struct RecordEntry {
     /// Size of the raw object this was decoded from, captured at insert so a
     /// hit never re-derives it (see the module docs on accounting).
     bytes: u64,
-    /// What this entry is charged against the tenant's byte budget
-    /// ([`commit_entry_resident_bytes`] and [`L0_DERIVED_SLOT_BYTES`] at
-    /// admission, plus [`l0_derived_resident_bytes`] once `derived` is
-    /// filled); not what a hit reports.
-    resident_bytes: u64,
+    /// The reservation on the process memory budget for what this entry was
+    /// charged at admission ([`commit_entry_resident_bytes`] and
+    /// [`L0_DERIVED_SLOT_BYTES`]). Dropped with the entry, so leaving the
+    /// cache releases exactly the bytes it was charged.
+    charge: Reservation,
+    /// The reservation for [`l0_derived_resident_bytes`] once `derived` is
+    /// filled.
+    derived_charge: Option<Reservation>,
     use_tick: u64,
+}
+
+impl RecordEntry {
+    /// What this entry is charged against the byte budgets: the sizes of the
+    /// reservations it holds; not what a hit reports.
+    fn resident_bytes(&self) -> u64 {
+        self.charge
+            .size()
+            .saturating_add(self.derived_charge.as_ref().map_or(0, Reservation::size))
+    }
 }
 
 #[derive(Default)]
@@ -197,15 +218,23 @@ impl TenantCache {
         Some(hit)
     }
 
-    /// Admit `record` at recency `tick` and return what it is charged. A key
+    /// Admit `record` at recency `tick`, holding `charge` (reserved for
+    /// [`commit_entry_admitted_bytes`]), and return what it is charged. A key
     /// already held keeps its stored value (records are immutable), has its
-    /// recency refreshed, and is charged nothing more. Eviction is the
-    /// caller's ([`RecordCaches::settle`]).
-    fn insert(&mut self, key: String, record: Arc<CommitRecord>, bytes: u64, tick: u64) -> u64 {
+    /// recency refreshed, and is charged nothing more: `charge` is dropped,
+    /// releasing it. Eviction is the caller's ([`RecordCaches::settle`]).
+    fn insert(
+        &mut self,
+        key: String,
+        record: Arc<CommitRecord>,
+        bytes: u64,
+        tick: u64,
+        charge: Reservation,
+    ) -> u64 {
         if self.touch(&key, tick).is_some() {
             return 0;
         }
-        let resident_bytes = commit_entry_admitted_bytes(&key, &record);
+        let resident_bytes = charge.size();
         self.charged_bytes = self.charged_bytes.saturating_add(resident_bytes);
         self.entries.insert(
             key.clone(),
@@ -213,7 +242,8 @@ impl TenantCache {
                 record,
                 derived: None,
                 bytes,
-                resident_bytes,
+                charge,
+                derived_charge: None,
                 use_tick: tick,
             },
         );
@@ -221,15 +251,17 @@ impl TenantCache {
         resident_bytes
     }
 
-    /// Store `derived` in the entry holding `record` under `key` and return
-    /// what it adds to the charge. Adds nothing when `key` was evicted, holds
-    /// a different decode of the record, or already carries a derivation,
-    /// since then nothing new is held.
+    /// Store `derived` in the entry holding `record` under `key`, holding
+    /// `charge` (reserved for [`l0_derived_resident_bytes`] of it), and return
+    /// what it adds to the charge. Adds nothing, and drops `charge`, when
+    /// `key` was evicted, holds a different decode of the record, or already
+    /// carries a derivation, since then nothing new is held.
     fn store_derivation(
         &mut self,
         key: &str,
         record: &Arc<CommitRecord>,
         derived: L0Derived,
+        charge: Reservation,
     ) -> u64 {
         let Some(entry) = self.entries.get_mut(key) else {
             return 0;
@@ -237,9 +269,9 @@ impl TenantCache {
         if !Arc::ptr_eq(&entry.record, record) || entry.derived.is_some() {
             return 0;
         }
-        let derived_bytes = l0_derived_resident_bytes(&derived);
+        let derived_bytes = charge.size();
         entry.derived = Some(derived);
-        entry.resident_bytes = entry.resident_bytes.saturating_add(derived_bytes);
+        entry.derived_charge = Some(charge);
         self.charged_bytes = self.charged_bytes.saturating_add(derived_bytes);
         derived_bytes
     }
@@ -257,12 +289,15 @@ impl Partition for TenantCache {
     fn lru(&self) -> Option<(u64, u64)> {
         note_partition_inspection();
         let (tick, key) = self.by_use.first_key_value()?;
-        Some((*tick, self.entries.get(key).map_or(0, |e| e.resident_bytes)))
+        Some((
+            *tick,
+            self.entries.get(key).map_or(0, |e| e.resident_bytes()),
+        ))
     }
 
     fn pop_lru(&mut self) -> Option<u64> {
         let (_, key) = self.by_use.pop_first()?;
-        let freed = self.entries.remove(&key).map_or(0, |e| e.resident_bytes);
+        let freed = self.entries.remove(&key).map_or(0, |e| e.resident_bytes());
         self.charged_bytes = self.charged_bytes.saturating_sub(freed);
         Some(freed)
     }
@@ -351,6 +386,10 @@ struct SideCounters {
     misses: AtomicU64,
     evictions_tenant_ceiling: AtomicU64,
     evictions_process_budget: AtomicU64,
+    /// Admissions declined because the process memory budget refused their
+    /// reservation: an entry the resolve then used uncached, or the
+    /// derivation of a cached commit entry. Neither fails the resolve.
+    declined: AtomicU64,
 }
 
 impl SideCounters {
@@ -361,6 +400,10 @@ impl SideCounters {
             evictions_tenant_ceiling: self.evictions_tenant_ceiling.load(Ordering::Relaxed),
             evictions_process_budget: self.evictions_process_budget.load(Ordering::Relaxed),
         }
+    }
+
+    fn declined(&self) -> u64 {
+        self.declined.load(Ordering::Relaxed)
     }
 }
 
@@ -506,10 +549,23 @@ impl RecordCachesState {
 /// is held from admission to the end of that eviction, so when the lock is
 /// released the total is inside the budget, or no partition can give up an
 /// entry without going below its floor.
+///
+/// Every entry is also charged to the process memory budget (ADR-3513,
+/// record-cache charge amendment): each admission reserves the entry's charge
+/// with [`MemoryBudget::reserve_best_effort`] before it takes the lock, and the
+/// entry holds that [`Reservation`], so it is released, for exactly the bytes
+/// charged, whenever the entry leaves (either eviction, prefix invalidation,
+/// tenant removal). A refused reservation declines the entry and counts it in
+/// its cache's declined count ([`RecordCache::declined`],
+/// [`CompactionRecordCache::declined`]); floors do not exempt an entry.
+/// Nothing here evicts for memory pressure.
 pub(crate) struct RecordCaches {
     state: Mutex<RecordCachesState>,
     budget: Option<RecordCacheBudget>,
     counters: [SideCounters; 2],
+    /// The process memory budget entries are charged to; unlimited until
+    /// [`RecordCaches::set_memory_budget`].
+    memory: RwLock<Arc<MemoryBudget>>,
 }
 
 impl RecordCaches {
@@ -521,6 +577,7 @@ impl RecordCaches {
             )),
             budget,
             counters: Default::default(),
+            memory: RwLock::new(Arc::new(MemoryBudget::unlimited())),
         });
         (
             RecordCache {
@@ -532,6 +589,24 @@ impl RecordCaches {
 
     fn counters(&self, side: Side) -> &SideCounters {
         &self.counters[side as usize]
+    }
+
+    /// Charge every later admission to `memory`. Entries already held keep
+    /// the reservation they were admitted under.
+    pub(crate) fn set_memory_budget(&self, memory: Arc<MemoryBudget>) {
+        *self.memory.write() = memory;
+    }
+
+    /// Reserve `bytes` on the process memory budget for an admission, or
+    /// `None` when it refuses. Called before the state lock is taken, so the
+    /// budget is never asked for bytes under it; never runs the budget's
+    /// evictor and counts no refusal on the budget.
+    fn charge(&self, bytes: u64) -> Option<Reservation> {
+        self.memory.read().reserve_best_effort(bytes).ok()
+    }
+
+    fn note_declined(&self, side: Side) {
+        self.counters(side).declined.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Whether the caller's per-tenant entry and byte bound applies.
@@ -714,7 +789,9 @@ impl RecordCache {
     /// Admit `record` for `tenant` and evict back inside the bounds (see
     /// [`RecordCaches`]). `capacity` and `max_bytes` are the tenant's own
     /// bound; a `capacity` of `0` admits nothing, with or without a
-    /// process-wide budget.
+    /// process-wide budget. When the process memory budget refuses the
+    /// entry's charge, the entry is declined (a key already held only has its
+    /// recency refreshed).
     pub(crate) fn insert(
         &self,
         tenant: TenantHash,
@@ -727,14 +804,31 @@ impl RecordCache {
         if capacity == 0 {
             return;
         }
+        let charge = self
+            .shared
+            .charge(commit_entry_admitted_bytes(&key, &record));
         let mut state = self.shared.state.lock();
         let tick = state.tick();
+        let Some(charge) = charge else {
+            let held = state.reindexing(Side::Commit, &tenant, |state| {
+                state
+                    .commit
+                    .get_mut(&tenant)
+                    .and_then(|c| c.touch(&key, tick))
+                    .is_some()
+            });
+            drop(state);
+            if !held {
+                self.shared.note_declined(Side::Commit);
+            }
+            return;
+        };
         let added = state.reindexing(Side::Commit, &tenant, |state| {
             state
                 .commit
                 .entry(tenant)
                 .or_default()
-                .insert(key, record, bytes, tick)
+                .insert(key, record, bytes, tick, charge)
         });
         if added == 0 {
             return;
@@ -746,6 +840,8 @@ impl RecordCache {
 
     /// Keep `derived` with the cached `record` it was derived from (see
     /// [`TenantCache::store_derivation`]), and evict back inside the bounds.
+    /// When the process memory budget refuses the derivation's charge, the
+    /// derivation is declined and the entry keeps its record alone.
     pub(crate) fn store_derivation(
         &self,
         tenant: &TenantHash,
@@ -755,12 +851,25 @@ impl RecordCache {
         capacity: usize,
         max_bytes: u64,
     ) {
+        let charge = self.shared.charge(l0_derived_resident_bytes(&derived));
         let mut state = self.shared.state.lock();
+        let Some(charge) = charge else {
+            let would_store = state.commit.get(tenant).is_some_and(|cache| {
+                cache
+                    .entries
+                    .get(key)
+                    .is_some_and(|e| Arc::ptr_eq(&e.record, record) && e.derived.is_none())
+            });
+            drop(state);
+            if would_store {
+                self.shared.note_declined(Side::Commit);
+            }
+            return;
+        };
         let added = state.reindexing(Side::Commit, tenant, |state| {
-            state
-                .commit
-                .get_mut(tenant)
-                .map_or(0, |cache| cache.store_derivation(key, record, derived))
+            state.commit.get_mut(tenant).map_or(0, |cache| {
+                cache.store_derivation(key, record, derived, charge)
+            })
         });
         if added == 0 {
             return;
@@ -812,6 +921,13 @@ impl RecordCache {
         &self.shared
     }
 
+    /// Charge later admissions to both record caches, this view's and the
+    /// compaction view sharing its store, to `memory`
+    /// ([`RecordCaches::set_memory_budget`]).
+    pub(crate) fn set_memory_budget(&self, memory: Arc<MemoryBudget>) {
+        self.shared.set_memory_budget(memory);
+    }
+
     /// Drop every cached record for `tenant` whose key starts with `prefix`.
     /// The tombstone-observation invalidation trigger ADR-0010 §10 promises:
     /// when a resolver lists a bucket's retention tombstone, the bucket's
@@ -827,7 +943,7 @@ impl RecordCache {
             let mut dropped: u64 = 0;
             cache.entries.retain(|k, entry| {
                 if k.starts_with(prefix) {
-                    dropped = dropped.saturating_add(entry.resident_bytes);
+                    dropped = dropped.saturating_add(entry.resident_bytes());
                     false
                 } else {
                     true
@@ -850,6 +966,12 @@ impl RecordCache {
     /// Hits, misses and evictions since the process started.
     pub(crate) fn counters(&self) -> RecordCacheCounters {
         self.shared.counters(Side::Commit).snapshot()
+    }
+
+    /// Admissions to this cache the process memory budget declined since the
+    /// process started (see [`RecordCaches`]).
+    pub(crate) fn declined(&self) -> u64 {
+        self.shared.counters(Side::Commit).declined()
     }
 
     /// Drop the whole per-tenant outer-map entry for `tenant` (ADR-0069
@@ -953,6 +1075,10 @@ fn compaction_entry_resident_bytes(key: &str, record: &CompactionRecord) -> u64 
         + 2 * key.len() as u64
         + record.tenant_hash.len() as u64
         + record.input_set_hash.len() as u64
+        + record
+            .count_index
+            .as_ref()
+            .map_or(0, |index| index.blake3.len() as u64)
         + inputs
         + parts
 }
@@ -962,10 +1088,18 @@ struct CompactionEntry {
     /// Size of the raw object this was decoded from, for the accounting a hit
     /// records (see the module docs); not what eviction charges.
     bytes: u64,
-    /// What this entry is charged against the tenant's byte budget
-    /// ([`compaction_entry_resident_bytes`]).
-    resident_bytes: u64,
+    /// The reservation on the process memory budget for what this entry is
+    /// charged against the byte budgets ([`compaction_entry_resident_bytes`]).
+    /// Dropped with the entry, so leaving the cache releases exactly the bytes
+    /// it was charged.
+    charge: Reservation,
     use_tick: u64,
+}
+
+impl CompactionEntry {
+    fn resident_bytes(&self) -> u64 {
+        self.charge.size()
+    }
 }
 
 #[derive(Default)]
@@ -996,18 +1130,27 @@ impl CompactionTenantCache {
     /// compaction record can hold thousands of inputs and so cost hundreds of
     /// times what an ordinary commit-record entry does. Eviction is the
     /// caller's ([`RecordCaches::settle`]).
-    fn insert(&mut self, key: String, record: Arc<CompactionRecord>, bytes: u64, tick: u64) -> u64 {
+    /// `charge` is the reservation for that charge, dropped (released) when
+    /// the key is already held.
+    fn insert(
+        &mut self,
+        key: String,
+        record: Arc<CompactionRecord>,
+        bytes: u64,
+        tick: u64,
+        charge: Reservation,
+    ) -> u64 {
         if self.touch(&key, tick).is_some() {
             return 0;
         }
-        let resident_bytes = compaction_entry_resident_bytes(&key, &record);
+        let resident_bytes = charge.size();
         self.charged_bytes = self.charged_bytes.saturating_add(resident_bytes);
         self.entries.insert(
             key.clone(),
             CompactionEntry {
                 record,
                 bytes,
-                resident_bytes,
+                charge,
                 use_tick: tick,
             },
         );
@@ -1028,12 +1171,15 @@ impl Partition for CompactionTenantCache {
     fn lru(&self) -> Option<(u64, u64)> {
         note_partition_inspection();
         let (tick, key) = self.by_use.first_key_value()?;
-        Some((*tick, self.entries.get(key).map_or(0, |e| e.resident_bytes)))
+        Some((
+            *tick,
+            self.entries.get(key).map_or(0, |e| e.resident_bytes()),
+        ))
     }
 
     fn pop_lru(&mut self) -> Option<u64> {
         let (_, key) = self.by_use.pop_first()?;
-        let freed = self.entries.remove(&key).map_or(0, |e| e.resident_bytes);
+        let freed = self.entries.remove(&key).map_or(0, |e| e.resident_bytes());
         self.charged_bytes = self.charged_bytes.saturating_sub(freed);
         Some(freed)
     }
@@ -1116,14 +1262,31 @@ impl CompactionRecordCache {
         if capacity == 0 {
             return;
         }
+        let charge = self
+            .shared
+            .charge(compaction_entry_resident_bytes(&key, &record));
         let mut state = self.shared.state.lock();
         let tick = state.tick();
+        let Some(charge) = charge else {
+            let held = state.reindexing(Side::Compaction, &tenant, |state| {
+                state
+                    .compaction
+                    .get_mut(&tenant)
+                    .and_then(|c| c.touch(&key, tick))
+                    .is_some()
+            });
+            drop(state);
+            if !held {
+                self.shared.note_declined(Side::Compaction);
+            }
+            return;
+        };
         let added = state.reindexing(Side::Compaction, &tenant, |state| {
             state
                 .compaction
                 .entry(tenant)
                 .or_default()
-                .insert(key, record, bytes, tick)
+                .insert(key, record, bytes, tick, charge)
         });
         if added == 0 {
             return;
@@ -1145,7 +1308,7 @@ impl CompactionRecordCache {
             let mut dropped: u64 = 0;
             cache.entries.retain(|k, entry| {
                 if k.starts_with(prefix) {
-                    dropped = dropped.saturating_add(entry.resident_bytes);
+                    dropped = dropped.saturating_add(entry.resident_bytes());
                     false
                 } else {
                     true
@@ -1192,6 +1355,12 @@ impl CompactionRecordCache {
     /// Hits, misses and evictions since the process started.
     pub(crate) fn counters(&self) -> RecordCacheCounters {
         self.shared.counters(Side::Compaction).snapshot()
+    }
+
+    /// Admissions to this cache the process memory budget declined since the
+    /// process started (see [`RecordCaches`]).
+    pub(crate) fn declined(&self) -> u64 {
+        self.shared.counters(Side::Compaction).declined()
     }
 
     /// Drop the whole per-tenant outer-map entry for `tenant` (ADR-0069
@@ -2912,6 +3081,81 @@ mod tests {
         );
     }
 
+    /// ADR-3513, record-cache charge amendment: a derivation is charged to the
+    /// process memory budget with its entry, and eviction to the per-tenant
+    /// entry cap releases the record's and the derivation's reservations
+    /// together. A derivation the budget refuses is declined: the entry keeps
+    /// its record alone and the declined counter counts it.
+    ///
+    /// RED: release only the record's reservation on eviction and
+    /// `reserved()` stays `derived_bytes` high after the cap evicts.
+    #[test]
+    fn a_derivation_is_charged_and_released_with_its_entry() {
+        let cache = RecordCache::default();
+        let tenant = TenantHash([32; 16]);
+        let record = Arc::new(record_with_valid_stamps([32; 16], 4));
+        let derived_bytes = l0_derived_resident_bytes(&derived_of(&record));
+        let admitted = commit_entry_admitted_bytes("m/c/0/1/a.cmt", &record);
+        let memory = Arc::new(ravel_memory::MemoryBudget::new(
+            2 * admitted + derived_bytes,
+        ));
+        cache.set_memory_budget(Arc::clone(&memory));
+        cache.insert(
+            tenant,
+            "m/c/0/1/a.cmt".to_string(),
+            record.clone(),
+            1,
+            1,
+            UNBOUNDED_BYTES,
+        );
+        cache.store_derivation(
+            &tenant,
+            "m/c/0/1/a.cmt",
+            &record,
+            derived_of(&record),
+            1,
+            UNBOUNDED_BYTES,
+        );
+        assert_eq!(memory.reserved(), admitted + derived_bytes);
+        assert_eq!(cache.charged_bytes(&tenant), admitted + derived_bytes);
+
+        // The cap of one evicts a.cmt, record and derivation together.
+        cache.insert(
+            tenant,
+            "m/c/0/1/b.cmt".to_string(),
+            record.clone(),
+            1,
+            1,
+            UNBOUNDED_BYTES,
+        );
+        assert!(!cache.contains(&tenant, "m/c/0/1/a.cmt"));
+        assert_eq!(cache.counters().evictions_tenant_ceiling, 1);
+        assert_eq!(memory.reserved(), admitted);
+        assert_eq!(cache.charged_bytes(&tenant), admitted);
+
+        // Leave less than the derivation's charge free: it is declined.
+        let _holder = memory.reserve(admitted + 1).expect("fits");
+        cache.store_derivation(
+            &tenant,
+            "m/c/0/1/b.cmt",
+            &record,
+            derived_of(&record),
+            1,
+            UNBOUNDED_BYTES,
+        );
+        assert_eq!(cache.declined(), 1);
+        assert_eq!(cache.charged_bytes(&tenant), admitted);
+        assert_eq!(memory.reserved(), 2 * admitted + 1);
+        let accounting = QueryAccounting::new();
+        assert!(
+            cache
+                .get_cached(&tenant, "m/c/0/1/b.cmt", &accounting)
+                .expect("the record stays")
+                .derived
+                .is_none()
+        );
+    }
+
     /// A derivation is kept only by the entry holding the very decode it was
     /// derived from, and only once: one derived from an evicted-and-refetched
     /// decode, or a second store racing the first, charges nothing.
@@ -2972,7 +3216,26 @@ mod tests {
             parts: Vec::new(),
             created_unix_ns: 0,
             superseded_record_key: String::new(),
+            count_index: None,
         }
+    }
+
+    /// A record that names a count index is charged for its hash bytes.
+    #[test]
+    fn compaction_entry_charge_counts_the_count_index() {
+        let key = "m/c/0/0/abc.cmp";
+        let plain = compaction_record([20; 16], 0);
+        let mut indexed = plain.clone();
+        indexed.count_index = Some(ravel_proto::commit::v1::CountIndexRef {
+            kind: 1,
+            container_version: 1,
+            blake3: vec![7; 32],
+            size: 4096,
+        });
+        assert_eq!(
+            compaction_entry_resident_bytes(key, &indexed),
+            compaction_entry_resident_bytes(key, &plain) + 32
+        );
     }
 
     /// The charge is the sum of what the entry actually holds, so a record
@@ -3627,6 +3890,7 @@ mod tests {
                 entry_count: 0,
                 entries_uncompressed_len: 0,
                 min_hour: 0,
+                count_indexes: Vec::new(),
             },
             entries: vec![],
         }
@@ -5684,7 +5948,137 @@ mod process_budget_tests {
                     shared.charged_total(),
                     shared.partitions().iter().map(|(_, _, charged, _)| charged).sum::<u64>()
                 );
+                prop_assert_eq!(shared.memory.read().reserved(), shared.charged_total());
             }
         }
+    }
+
+    /// ADR-3513, record-cache charge amendment: the process memory budget's
+    /// `reserved()` is the caches' charged total after every admission, and
+    /// every way an entry leaves (eviction under the process budget, prefix
+    /// invalidation, tenant removal) lowers both by exactly the bytes the
+    /// entry was charged.
+    ///
+    /// Tenant A holds commit entries a0 (plain, `e`), a1 (wide, `w`) and a2
+    /// (`e`) and compaction entry c0 (`x`); tenant B holds b0 (`e`). That is
+    /// the whole process budget, floor 0. B then admits b1 (`w`), which
+    /// evicts a0 and a1, the two least recently used. Invalidating A's `a`
+    /// prefix drops a2, removing A's compaction partition drops c0, and
+    /// removing B's commit partition drops b0 and b1.
+    ///
+    /// RED: release nothing on eviction (drop `charge` out of the entries and
+    /// leak it) and `reserved()` after b1 reads `e + w` high; release the
+    /// 900-byte planning rate per entry instead of the charge and it reads
+    /// `e + w - 1,800` off.
+    #[test]
+    fn the_memory_budget_holds_exactly_the_charged_bytes_through_every_exit() {
+        let a = TenantHash([0x41; 16]);
+        let b = TenantHash([0x42; 16]);
+        let e = entry_bytes();
+        let w = commit_entry_admitted_bytes(&key('a', 1), &wide_record(a, 10));
+        let x = compaction_entry_resident_bytes(&key('c', 0), &compaction(a, 3));
+        assert_eq!(
+            (e, w, x),
+            (542, 1_862, 606),
+            "the charges this test rests on"
+        );
+        let process_max = 3 * e + w + x;
+        let (commits, compactions) = RecordCaches::split(Some(budget(process_max, 0)));
+        let memory = Arc::new(MemoryBudget::new(1 << 30));
+        commits.set_memory_budget(Arc::clone(&memory));
+        let ledger = |expected: u64| {
+            assert_eq!(commits.shared().charged_total(), expected, "charged total");
+            assert_eq!(memory.reserved(), expected, "reserved on the budget");
+        };
+
+        let admit = |tenant: TenantHash, k: String, record: Arc<CommitRecord>| {
+            commits.insert(tenant, k, record, 1, TENANT_CAPACITY, TENANT_MAX_BYTES);
+        };
+        admit(a, key('a', 0), record(a));
+        admit(a, key('a', 1), wide_record(a, 10));
+        admit(a, key('a', 2), record(a));
+        compactions.insert(
+            a,
+            key('c', 0),
+            compaction(a, 3),
+            1,
+            TENANT_CAPACITY,
+            TENANT_MAX_BYTES,
+        );
+        admit(b, key('b', 0), record(b));
+        ledger(3 * e + w + x);
+        // Admitting a key already held charges nothing more.
+        admit(b, key('b', 0), record(b));
+        ledger(3 * e + w + x);
+
+        admit(b, key('b', 1), wide_record(b, 10));
+        assert!(!commits.contains(&a, &key('a', 0)));
+        assert!(!commits.contains(&a, &key('a', 1)));
+        assert!(commits.contains(&a, &key('a', 2)));
+        assert_eq!(commits.counters().evictions_process_budget, 2);
+        ledger(2 * e + w + x);
+
+        commits.invalidate_prefix(&a, "a");
+        assert_eq!(commits.entry_count(&a), 0);
+        ledger(e + w + x);
+
+        assert!(compactions.evict_tenant(&a));
+        ledger(e + w);
+
+        assert!(commits.evict_tenant(&b));
+        ledger(0);
+        assert_eq!(commits.declined(), 0);
+        assert_eq!(compactions.declined(), 0);
+    }
+
+    /// A budget with no room left declines the entry: nothing is cached,
+    /// `reserved()` does not move, the declined counter counts it, and a key
+    /// already held is only touched, not counted. Floors do not exempt an
+    /// entry: the partition is empty, far below its floor.
+    ///
+    /// RED: admit without reserving (or ignore the refusal) and the entry is
+    /// held with the budget unchanged; skip the count and `declined` reads 0.
+    #[test]
+    fn a_full_memory_budget_declines_the_entry_and_counts_it() {
+        let a = TenantHash([0x43; 16]);
+        let e = entry_bytes();
+        let x = compaction_entry_resident_bytes(&key('c', 0), &compaction(a, 3));
+        let (commits, compactions) = RecordCaches::split(Some(budget(100 * e, 10 * e)));
+        assert!(x >= e, "after one commit entry neither fits: {e}, {x}");
+        let memory = Arc::new(MemoryBudget::new(2 * e - 1));
+        commits.set_memory_budget(Arc::clone(&memory));
+
+        insert(&commits, a, key('k', 0));
+        assert!(commits.contains(&a, &key('k', 0)));
+        assert_eq!(memory.reserved(), e);
+
+        insert(&commits, a, key('k', 1));
+        compactions.insert(
+            a,
+            key('c', 0),
+            compaction(a, 3),
+            1,
+            TENANT_CAPACITY,
+            TENANT_MAX_BYTES,
+        );
+        assert!(!commits.contains(&a, &key('k', 1)));
+        assert_eq!(compactions.entry_count(&a), 0);
+        assert_eq!(memory.reserved(), e, "a declined entry reserves nothing");
+        assert_eq!(commits.shared().charged_total(), e);
+        assert_eq!(commits.declined(), 1);
+        assert_eq!(compactions.declined(), 1);
+        assert_eq!(
+            memory.accounted_refusals(),
+            0,
+            "a declined entry is not a refusal on the budget"
+        );
+
+        // Fill the budget so the held key's own charge would be refused too:
+        // re-admitting it refreshes it and counts nothing.
+        let _holder = memory.reserve(e - 1).expect("the rest of the budget");
+        insert(&commits, a, key('k', 0));
+        assert!(commits.contains(&a, &key('k', 0)));
+        assert_eq!(commits.declined(), 1);
+        assert_eq!(memory.reserved(), 2 * e - 1);
     }
 }

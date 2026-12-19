@@ -1836,6 +1836,7 @@ mod tests {
             stored_target: shape.memory_target,
             range: shape.range,
             stop: None,
+            count_index: None,
         };
         let mut open: Option<LogStreamId> = None;
         for r in records {
@@ -1919,6 +1920,7 @@ mod tests {
                 true,
                 true,
                 &meta.declared_accum,
+                None,
                 None,
             )
             .await

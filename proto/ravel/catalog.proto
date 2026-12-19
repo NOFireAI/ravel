@@ -21,6 +21,27 @@ message SnapshotPartHeader {
   // hour-partitioned" sentinel. decode_part additionally validates
   // entry.ingest_hour_bucket >= min_hour and min_hour <= watermark_hour.
   uint32 min_hour = 8;
+  // Additive, ADR-5255 decision 5, with no csnap or HEAD version bump. One
+  // reference per live compaction or rewrite record in this part that
+  // carries CountIndexRef (field 12), copied by the fold from that record
+  // when it encodes the part, and carried with the part when the part is not
+  // re-encoded. Strictly sorted by (ingest_hour, shard, input_set_hash), one
+  // per record, each naming a record a level-1 entry of this part comes
+  // from; decode_part refuses a part that breaks this. A part an older fold
+  // wrote has none.
+  repeated CountIndexCatalogRef count_indexes = 9;
+}
+
+// A folded copy of a record's CountIndexRef, bound to that record by its
+// bucket and input_set_hash (ADR-5255 decisions 4 and 5).
+message CountIndexCatalogRef {
+  uint32 shard = 1;
+  uint32 ingest_hour = 2;
+  bytes input_set_hash = 3;      // 32, the carrying record's input_set_hash
+  uint32 kind = 4;
+  uint32 container_version = 5;
+  bytes blake3 = 6;              // 32, of the .cidx object's full bytes
+  uint64 size = 7;
 }
 
 message SnapshotEntry {
@@ -333,4 +354,38 @@ message KeyIndexLeafHeader {
   repeated uint64 uncovered_entry_ordinals = 12;  // each below part_entry_count
   uint64 body_len = 13;             // stored body bytes after dir_crc32c
   uint32 entry_kind = 14;  // 0 entry, 1 posting; non-zero only at version 3
+}
+
+// What a derived index is bound to (ADR-5255 decision 3). A reader that does
+// not know the value treats the index as incompatible.
+enum DerivedIndexBindingKind {
+  DERIVED_INDEX_BINDING_KIND_UNSPECIFIED = 0;
+  // The ordered data objects listed in the index's OBJECTS section.
+  DERIVED_INDEX_BINDING_KIND_DATA_OBJECTS = 1;
+}
+
+// The token class a derived index counts. A reader that does not know the
+// value treats the index as incompatible.
+enum DerivedIndexTokenClass {
+  DERIVED_INDEX_TOKEN_CLASS_UNSPECIFIED = 0;
+  // Word tokens of the normative tokenizer (docs/log-segment-format.md
+  // "Tokenizer").
+  DERIVED_INDEX_TOKEN_CLASS_WORD = 1;
+}
+
+// Header of a derived-index object (didx container, `.cidx` key), under the
+// prefix's header_crc32c (ADR-5255 decisions 3 and 4). Layout and validation:
+// docs/catalog-and-mvcc.md, "Derived-index objects".
+message DerivedIndexHeader {
+  bytes tenant_hash = 1;        // 16
+  uint32 signal = 2;            // same enum domain as CommitRecord
+  uint32 shard = 3;
+  uint32 ingest_hour = 4;       // unix hours
+  bytes input_set_hash = 5;     // 32, the publishing record's input_set_hash
+  DerivedIndexBindingKind binding_kind = 6;
+  string column_id = 7;         // "body"
+  DerivedIndexTokenClass token_class = 8;
+  uint32 tokenizer_rules = 9;   // ravel_codec::tokenizer::TOKENIZER_ID.rules
+  bytes tokenizer_tables = 10;  // 16, TOKENIZER_ID.tables
+  bytes objects_digest = 11;    // 32, blake3 of the OBJECTS section's bytes
 }

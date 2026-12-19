@@ -93,14 +93,14 @@ const GUIDE_FILE: &str = concat!(
 /// no longer resolves) would otherwise leave every assertion below passing
 /// vacuously over an empty set. Adding a rule that names a new metric fails
 /// here until this number is updated.
-const EXPECTED_METRIC_NAMES: usize = 43;
+const EXPECTED_METRIC_NAMES: usize = 44;
 
 /// Groups and alert rules in the shipped file, counted off the parsed
 /// structure. Pinned for the same reason as the name count: a file that lost
 /// a group, or a group that lost a rule, must fail rather than shrink the
 /// scan. `deploy/README.md` states both figures.
 const EXPECTED_GROUPS: usize = 9;
-const EXPECTED_ALERTS: usize = 37;
+const EXPECTED_ALERTS: usize = 38;
 
 /// Rules transcribed from a troubleshooting-table row that states no
 /// duration, so they carry no `for:` and say so in an `as_documented`
@@ -141,8 +141,8 @@ const DASHBOARD_FILE: &str = concat!(
 /// nothing. `deploy/README.md` states the row and name figures.
 const EXPECTED_DASHBOARD_ROWS: usize = 6;
 const EXPECTED_DASHBOARD_PANELS: usize = 37;
-const EXPECTED_DASHBOARD_TARGETS: usize = 116;
-const EXPECTED_DASHBOARD_METRIC_NAMES: usize = 119;
+const EXPECTED_DASHBOARD_TARGETS: usize = 117;
+const EXPECTED_DASHBOARD_METRIC_NAMES: usize = 120;
 
 /// Families the dashboard graphs that no shipped rule alerts on.
 ///
@@ -1263,6 +1263,51 @@ fn store_probe_stalled_rule_is_one_unguarded_staleness_comparison() {
          expression already fires on a 0 reading, so a `> 0` guard term would \
          exclude coverage instead of buying any"
     );
+}
+
+/// The maintain loop memoizes an `AllInputsLate` bucket, so after the first
+/// pass it counts the bucket once per `--maintain-interior-reverify`, on the
+/// next pass after the interval, which starts at most one default
+/// `--maintain-interval-secs` plus 10% jitter after the pass before it ends.
+/// The rule's window covers that gap with margin, and its `for:` is no longer
+/// than one default pass interval.
+#[test]
+fn all_inputs_late_rule_window_spans_the_reverify_cadence() {
+    use clap::Parser;
+
+    let groups = shipped_rule_groups();
+    let rules: Vec<_> = groups
+        .iter()
+        .flat_map(|group| group.rules.iter())
+        .filter(|rule| rule.name == "RavelMaintainAllInputsLateBuckets")
+        .collect();
+    assert_eq!(
+        rules.len(),
+        1,
+        "exactly one RavelMaintainAllInputsLateBuckets"
+    );
+    assert_eq!(
+        rules[0].expr,
+        "increase(ravel_maintain_all_inputs_late_buckets_total[6h15m]) > 0"
+    );
+    assert_eq!(rules[0].fires_after.as_deref(), Some("5m"));
+
+    const WINDOW_SECS: i64 = 6 * 3600 + 15 * 60;
+    const FOR_SECS: u64 = 5 * 60;
+    let cli = ravel_server::Cli::try_parse_from(["ravel-server"]).expect("default flags parse");
+    let interval_secs = cli.maintain_interval_secs;
+    let jittered_secs = i64::try_from(interval_secs + interval_secs / 10).expect("interval");
+    let reverify_secs = ravel_maintain::config::DEFAULT_INTERIOR_REVERIFY_NS / 1_000_000_000;
+    assert_eq!(
+        (reverify_secs, interval_secs),
+        (6 * 3600, 300),
+        "the defaults"
+    );
+    assert!(
+        WINDOW_SECS > reverify_secs + jittered_secs,
+        "the window must hold the next count after a re-verify interval"
+    );
+    assert!(FOR_SECS <= interval_secs, "for: within one pass");
 }
 
 /// The shipped dashboard is held to the same standard as the shipped rule

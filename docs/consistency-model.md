@@ -269,6 +269,27 @@ Buffered mode (opt-in per request, named "buffered"):
   "Catalog snapshot staleness" below). What it does change is when the floor
   gets its say, since a lag refusal returns before the floor is read, which is
   why case two states the enforced and the bypass passes separately.
+- A buffered log write can also be refused after the router returned
+  success, at merge into its shard buffer, when that buffer holds the other
+  layout (row-major against columnar) and the row side has to be converted
+  (ADR-5213 decision 6). The conversion refuses the write only on a stream
+  conflict, `StreamIdCollision` (two `stream_attrs` blobs for one stream id
+  within the row side, or across the two layouts), or when the row side
+  cannot be converted, `SegmentBuild` (a record past one batch's `u32` value
+  offsets, or any `try_from_rows` failure; `convert_row_side` in
+  crates/ravel-ingest/src/log_shard.rs). The buffer keeps what it held and
+  the write's lines are not stored. The loss is visible, never silent: the
+  lines are counted by reason in the log metrics snapshot's
+  `lines_refused_without_waiter` (`stream_collision_within_rows`,
+  `stream_collision_across_shapes`, `conversion_limit`; tests
+  `a_buffered_cross_shape_stream_conflict_is_refused_and_counted` and
+  `a_buffered_within_rows_stream_conflict_is_refused_and_counted`) and the
+  refusal is logged at WARN (`refuse_merge` in the same file). A strict
+  write refused the same way is answered with the error and not counted
+  there (`a_strict_write_refused_at_conversion_is_answered_and_not_counted`).
+  `/metrics` renders the field as
+  `ravel_ingest_lines_refused_without_waiter_total{signal="logs",reason}`
+  (test `lines_refused_without_waiter_render_on_metrics`).
 - Strict mode does not share the buffered loss exposure, because a strict
   write is acked only after its flush commits and an abandoned flush returns a
   retryable error instead. A strict write co-resident with stalled prefixes
@@ -763,10 +784,14 @@ onward routes with the new count. Guarantees:
   closes before the rows arrive, leaves them with the shard that held them,
   which retries. A hand-back a target accepted is written unless the target's
   actor panics before writing it, which loses its buffer as any shard death
-  does, or the rows cannot merge into the target's buffer (a metrics series
-  id already buffered under another label set, or log records in the other
-  buffer layout, row-major against columnar), which drops them with an
-  ERROR. A shard closes its mailbox before its shutdown flush and absorbs
+  does, or the rows cannot merge into the target's buffer, which drops them
+  with an ERROR: a metrics series id already buffered under another label
+  set, or, for log records in the other buffer layout (row-major against
+  columnar), which are otherwise converted and merged (ADR-5213 decision 6),
+  a stream conflict or a row side that cannot be converted. Those log lines
+  are counted by reason in `lines_refused_without_waiter`, rendered on
+  `/metrics` as `ravel_ingest_lines_refused_without_waiter_total`, as a
+  refused buffered write's are (see Buffered mode above). A shard closes its mailbox before its shutdown flush and absorbs
   every hand-back still queued into the buffers that flush writes.
   Nor does a late flush write under an hour its routing generation does not
   own (ADR-1642 generation-mismatch amendment): when one generation owns the pinned hour alone and routes

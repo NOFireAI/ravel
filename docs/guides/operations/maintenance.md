@@ -153,7 +153,9 @@ visible:
 | Flag | Default | What to change it for |
 |---|---|---|
 | `--maintain-interval-secs` | `300` | The pause after a pass that compacted nothing, and the least time between two passes that run the per-interval work; see [how passes are paced](#how-passes-are-paced). `0` is refused at startup. |
-| `--maintain-cpu-share` | `0.25` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests. Raise it on a node with CPU to spare beyond its ingest peak; `1.0` gives the units the whole machine, as before. A logs or audit unit that cannot meet its deadline on the share runs alone on the least cores that let it ([deadline widening](#deadline-widening)). The share needs unit admission: with `--no-maintain-unit-admission` it is off, and a value below 1.0 given with that flag is refused at startup. Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
+| `--maintain-cpu-share` | `0.375` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests: 3 of 8 at the default. Raise it on a node with CPU to spare beyond its ingest peak; `0.25` gives the 2 of 8 that was the default before, and `1.0` gives the units the whole machine. A logs or audit unit that cannot meet its deadline on the share stays alone on the share's cores when it can take the scatter route (the default); one that cannot take the route runs alone on the least cores that let it ([deadline widening](#deadline-widening)). The share needs unit admission: with `--no-maintain-unit-admission` it is off, and a value below 1.0 given with that flag is refused at startup. Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
+| `--maintain-unit-cpu-budget` | off | Bounds the CPU-bound steps of a logs or audit unit the scatter route builds to the unit's core share, and runs the build's window step on the blocking pool. Off by default: a budgeted build is predicted, not measured, to take longer, and unit admission does not price that. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-unit-cpu-idle-cores` | off | Lets a unit under `--maintain-unit-cpu-budget` also run steps on the cores above its share, on threads at nice 19, while the budgeted units of the process together hold fewer permits than there are usable cores and the process's measured CPU leaves at least one physical core idle beyond the idle permits already held. Off Linux the CPU is not measured, so no idle permit is handed out and no step runs above the share. Refused at startup without `--maintain-unit-cpu-budget`. Nothing reserves those cores, so watch the compaction backlog. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
 | `--maintain-ingest-idle-secs` | `60` | How long an `all` process must see no ingest request before units planned after that may use the whole machine. `0` is refused at startup: it would widen every unit while ingest runs; `--maintain-cpu-share 1.0` turns the share off. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
 | `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. Every unit then starts at once with 1/m of the budget and cores, as before, and an `all` process holds no [CPU share](#the-maintenance-cpu-share), since nothing prices a unit to widen it past the share; startup logs a warn line saying so, and refuses `--maintain-cpu-share` below 1.0 given with this flag. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
@@ -274,17 +276,49 @@ rate fell to 98,000 at the 110,000 step and 8.5 million lines were dropped
 while compaction units ran with workers derived from all 8 cores; between
 units, ingest tracked its target up to 160,000 with none dropped (measured
 2026-12-09). So while an `all` process ingests, its compaction units
-together get `--maintain-cpu-share` of the usable cores, default 0.25. The
+together get `--maintain-cpu-share` of the usable cores, default 0.375. The
 share is the fraction times the usable cores, rounded up to whole cores and
-at least 1: 2 of 8, 4 of 16, 1 of 4. The usable cores are the process's
-available parallelism (`std::thread::available_parallelism`). On the same
-node, a build that held every unit to the share's 2 cores moved the first
+at least 1: at the default, 3 of 8, 6 of 16, 2 of 4 and 1 of 2. The default
+was chosen from runs on 8-core nodes only (see
+[the default share](#the-default-share) below); on every other size it is
+what the rounding gives, and nothing was measured there. The usable cores
+are the process's available parallelism
+(`std::thread::available_parallelism`). On the same node, a build that held
+every unit to a share of 2 cores (0.25, the default then) moved the first
 ingest dip from about 110,000 to about 135,000 lines per second (measured
 2026-12-10). This release holds fewer units there: a unit that fits its
-admission limit on the share runs on it, but one that does not runs past it
-under [deadline widening](#deadline-widening), and ingest competes with
-that unit for the extra cores while it runs. No run measured ingest
-against this release's widening.
+admission limit on the share runs on it, and so does one that does not but
+can take the scatter route. A unit that fits on the share at no grant and
+cannot take the route runs past it under
+[deadline widening](#deadline-widening), and ingest competes with that unit
+for the extra cores while it runs.
+
+A run on three 8-core nodes at the default settings measured ingest against
+widening (2026-12-18), at 150,000, 160,000 and 170,000 log lines/s, each
+with an ingest ramp into its first hour. The ramp hour's units were small
+enough that some fit the 2,160 s limit on 4 or 8 cores but not on the
+share's 3, and the build measured, whose admission searched upward before
+it asked about the route, widened them though they could take the route. Lines dropped were counted by the load writer over the window that
+held the ramp hour's compaction (measured):
+
+| Rate | Ramp-hour units | Lines dropped |
+|---|---|---|
+| 150,000 lines/s | 3 `share_route` on 3 cores, 1 `deadline_widening` on 8 | 5,931,200, all in the scrapes from 01:20:20 to 01:22:40Z; the 8-core unit ran from 01:17:21 to 01:22:30Z, and the `share_route` units before and after it dropped none |
+| 160,000 lines/s | 4 `deadline_widening` on 4 cores | 13,745,328, in four bursts, one at the end of each widened unit |
+| 170,000 lines/s | 4 `share` on 3 cores (they fit the limit there) | 0 |
+
+Every ramp-hour unit in that run was built by the scatter route, and
+widening bought it little: the 8-core unit built about 16% faster than the
+`share_route` units on 3 cores on the same node (one unit, measured).
+Admission had priced these units at 2,164 to 2,615 s on the share, about
+seven times what they took, because it prices the two-level merge and the
+route built them. So a unit that can take the route is now held on the
+share's cores instead of widened. Whether that leaves ingest drop-free at
+150,000 lines/s is predicted, not measured. Holding a unit on the share is
+not enough by itself: in the same 150,000 lines/s arm, one full-hour unit
+shed ingest in the last 7 minutes of its build while planned on the
+share's 3 cores, with the unit CPU budget off (measured). No run measured
+ingest against a widened unit that cannot take the route.
 
 The share applies where a unit derives work from cores:
 
@@ -297,9 +331,10 @@ The share applies where a unit derives work from cores:
   units, and each tenant tick's fan-out starts at most that many `(signal,
   shard)` units at once, sweeps and metrics and spans units included, never
   more than `--maintain-unit-concurrency`. The fan-out takes its bound when
-  it starts and keeps it until it ends. With the defaults on 8 cores, two
-  units run at once on one core each, or one alone on two, or one alone on
-  more under [deadline widening](#deadline-widening).
+  it starts and keeps it until it ends. With the defaults on 8 cores, up to
+  three units run at once on one core each, or one alone on three, or one
+  that cannot take the scatter route alone on more under
+  [deadline widening](#deadline-widening).
 
 **Ingesting and idle.** Every ingest request that asks the process-wide
 in-flight ingest limit for a permit records the time it asked, whether the
@@ -339,31 +374,67 @@ share), `usable_cores`, `unit_concurrency` (the units its core share was
 divided among) and its own `unit_core_share`. The two-level merge and
 scatter route plan lines carry `cpu_share_reason` and `cpu_share_cores` too.
 
+#### The default share
+
+The default of 0.375 comes from one comparison. Two 8-core nodes
+(n2d-standard-8) each ingested 120,000 log lines/s for 7 hours with buffered
+acknowledgements, each into its own empty bucket, one at a share of 2 of 8
+cores (`--maintain-cpu-share 0.25`, the default then) and one at 3 of 8
+(`0.375`), measured 2026-12-14. An hour at that rate is 432,000,000 rows.
+
+- At 2 of 8, each full hour of about 432 million rows took 3,587 to 3,668 s
+  to compact, 117,800 to 120,400 rows/s. That is 99.6 to 101.9% of the hour
+  the rows arrived in, and the backlog grew by about a minute an hour.
+- At 3 of 8, each full hour took 2,977 to 3,044 s, 141,900 to 145,100
+  rows/s. That is 82.7 to 84.6% of the hour, and every hour was compacted
+  before the next became eligible.
+- Ingest was unaffected on both nodes: stored over sent was at least 0.998
+  in each 5-minute window and no line was dropped. The process's CPU use,
+  as a 10-minute maximum, was 6.28 of 8 cores at 2 of 8 and 7.16 at 3 of 8.
+
+Of the two shares measured, 0.375 is the one at which compaction kept up
+with that rate. Both runs were on 8-core nodes at one ingest rate. On other
+sizes the default gives what the rounding gives: 2 cores of 4 where 0.25
+gave 1, 6 of 16 where 0.25 gave 4, and 1 of 2 as before. Neither ingest nor
+compaction was measured on those sizes. Raise `--maintain-cpu-share` if a
+node's compaction backlog grows while it ingests with no idle periods, and
+lower it if ingest falls short while units run. `--maintain-cpu-share 0.25`
+restores the share that was the default before.
+
 #### Deadline widening
 
 The share is a ceiling that a unit's deadline can raise, by the least amount
-that meets it. Admission (on by default, and required by the share) prices
-each logs or audit unit with the model in [Compaction lifetime: deadline
-checks and unit
+that meets it, for a unit that cannot take the scatter route. Admission (on
+by default, and required by the share) prices each logs or audit unit with
+the model in [Compaction lifetime: deadline checks and unit
 admission](#compaction-lifetime-deadline-checks-and-unit-admission). When a
 unit planned under the share fits the admission limit (2,160 s by default)
 at no grant on the share's cores, and no other admitted unit is running,
-admission adds one core at a time, from one above the share up to the usable
-cores, and plans the unit alone, with the whole merge budget, on the first
-count at which its estimate fits. When it fits at none:
+admission first asks whether the unit can take the
+[scatter route](#one-pass-scatter-route-on-by-default-in-ravel-server):
 
-- If the unit cannot take the [scatter route](#one-pass-scatter-route-on-by-default-in-ravel-server),
-  it is admitted alone on the whole machine, as it was before the share.
-  That is the case with `--no-maintain-rlog-scatter`, and with no scratch
-  directory (`--no-maintain-scratch-dir`, or a default directory that
-  could not be established at startup).
 - If it can, which is the default, it is admitted alone on the share's
-  cores, with the whole merge budget and reason `share_route`. "Can" is
-  what admission knows before it reads the unit: the route is on, the
-  process has a scratch directory, the stored-size segment target is not
-  below the memory split target, and admission remembers neither a route
-  refusal nor a lifetime abandon of a `share_route` run for the bucket (it
+  cores, with the whole merge budget and reason `share_route`, whether or
+  not a core count above the share would fit. "Can" is what admission
+  knows before it reads the unit: the route is on, the process has a
+  scratch directory, the stored-size segment target is not below the
+  memory split target, and admission remembers neither a route refusal
+  nor a lifetime abandon of a `share_route` run for the bucket (it
   remembers 256 buckets, and forgets the one it added first).
+- If it cannot, admission adds one core at a time, from one above the share
+  up to the usable cores, and plans the unit alone, with the whole merge
+  budget and reason `deadline_widening`, on the first count at which its
+  estimate fits. When it fits at none, it is admitted alone on the whole
+  machine, as it was before the share. A unit cannot take the route with
+  `--no-maintain-rlog-scatter`, with no scratch directory
+  (`--no-maintain-scratch-dir`, or a default directory that could not be
+  established at startup), with a stored-size segment target below the
+  memory split target, and in a bucket for which admission remembers a
+  route refusal or a lifetime abandon of a `share_route` run.
+
+Admission runs the same upward search for a unit it holds on the share, only
+to report it: the plan line's `deadline_fits` says whether some count above
+the share would have fit.
 
 "Can take the route" does not mean the route builds the unit. That is
 decided when the unit merges. The merge calls the route only for a unit
@@ -390,18 +461,25 @@ the share's cores, so a second unit beside it would pass the share. Units
 admission does not cover (metrics and spans compaction, sweeps) keep running
 beside it within the fan-out's bound.
 
-On an 8-core node at the default share of 2 while ingest is active, a unit
-of run D's shape (117,000,000 rows) whose stream estimate a previous attempt
-measured is predicted at 3,871 s alone on the share's 2 cores (run D's own
-row in the calibration table below), 2,614 s on 3 and 1,986 s on 4, so it
-runs alone on 4, with or without the route. On a first attempt no stream
-estimate is known, level 2 is priced at one worker, and the same unit fits
-at no core count (5,808 s on 2, 4,433 s on all 8). Without the route it runs
-alone on the whole machine, as before the share, and ingest on that node
-competes with it for CPU while it runs. With the route its first attempt is
-planned on the share's 2 cores, and it is built there only when the route's
-own checks pass. Its estimate check does not refuse a unit of this size
-that reaches it with no time elapsed.
+On an 8-core node at a share of 2 (`--maintain-cpu-share 0.25`) while ingest
+is active, a unit of run D's shape (117,000,000 rows) whose stream estimate
+a previous attempt measured is predicted at 3,871 s alone on the share's 2
+cores (run D's own row in the calibration table below), 2,614 s on 3 and
+1,986 s on 4. With the route, the default, it is held alone on the share's
+2 cores with reason `share_route` and `deadline_fits` `true`; without it, it
+runs alone on 4. At the default share of 3 the same predictions apply:
+2,614 s alone on the share's 3 cores is past the 2,160 s limit and 1,986 s
+on 4 is not, so with the route it is held on the share's 3 cores, and
+without it the search, which starts one core above the share, ends at 4
+(predicted). On a
+first attempt no stream estimate is known, level 2 is priced at one worker,
+and the same unit fits at no core count (5,808 s on 2, 4,433 s on all 8).
+Without the route it runs alone on the whole machine, as before the share,
+and ingest on that node competes with it for CPU while it runs. With the
+route its first attempt is planned on the share's cores, and it is built
+there only when the route's own checks pass. At a share of 2 the route's
+estimate check does not refuse a unit of this size that reaches it with no
+time elapsed.
 
 The route's own estimate check prices the route's spill and build with the
 route model in [Compaction lifetime: deadline checks and unit
@@ -418,21 +496,24 @@ merge on the share's cores, and its bucket's next attempt is planned
 without the route; that is the intended outcome for a unit the route's
 estimate says cannot finish on the share.
 
-An hour of 120,000 log lines/s is 432,000,000 rows, four units of
-108,000,000 rows when four shards hold it evenly. The route's check does
-not refuse such a unit on a share of 2. On a share of 2 of 8 cores under
-that ingest rate the route built five units of 61,378,050 to 105,493,203
-rows at about 90,000 rows/s, counting each unit's plan, spill and build
-(measured 2026-12-12). At that rate a 108,000,000 row unit takes 1,200 s,
-and four of them, built one at a time as `share_route` units are, take
-4,800 s, longer than the hour they arrive in. That is arithmetic on the
-measured rate, not a measured backlog. Weigh it when you choose
-`--maintain-cpu-share` for a node that ingests at such a rate with no idle
-periods.
+With `--maintain-unit-cpu-budget` the check prices the unit with the
+budgeted route model of that section instead, which at 2 spill workers on a
+share of 2 takes 16.6 microseconds per row: 108,000,000 rows are predicted
+at 1,793 s, 117,000,000 at 1,942 s and 348,000,000 at 5,777 s, and the
+check refuses from 216,867,470 rows. Without the flag, the default, none of
+the figures in the paragraph above change.
+
+The route's worker counts and row figures in the paragraph above are those
+of a share of 2. They were not recomputed for the default share of 3. An hour
+of 120,000 log lines/s is 432,000,000 rows, four units of 108,000,000 rows
+when four shards hold it evenly, and the route's check does not refuse such
+a unit on a share of 2. [The default share](#the-default-share) has the
+measured time to compact such hours at shares of 2 and 3.
 
 `ravel_maintain_compaction_deadline_widened_total` counts the units planned
-`deadline_widening`, one per admitted attempt. It does not count a
-`share_route` unit. It does count an attempt planned `deadline_widening`
+`deadline_widening`, one per admitted attempt: units that cannot take the
+scatter route. It does not count a `share_route` unit, whether or not a
+count above the share would have fit. It does count an attempt planned `deadline_widening`
 after a route refusal or a lifetime abandon of a `share_route` run. So a
 `share_route` run the lifetime abandons shows as one count in
 `ravel_maintain_compaction_deadline_abandoned_total`, under the reason of
@@ -444,10 +525,13 @@ line,
 (the share's), `share_estimate_secs` and `widened_estimate_secs` (the
 estimates at each), and `deadline_fits`, which is `false` for a unit that
 fit at no count and took the whole machine. A `share_route` unit's line
-carries `share_cores`, `share_estimate_secs` and `deadline_fits` `false`.
-Both kinds of unit that fit at no count also log the warn line
-`compaction admitted a unit whose estimate passes the admission limit even
-with the whole merge budget, because no other unit is running`.
+carries `share_cores`, `share_estimate_secs` and `deadline_fits`: `true`
+when some count above the share would have fit, so the unit was held on
+the share because it can take the route, and `false` when none would. Every
+forced admit also logs the warn line `compaction admitted a unit whose
+estimate passes the admission limit even with the whole merge budget,
+because no other unit is running`: a unit widened to the whole machine, and
+every `share_route` unit, `deadline_fits` `true` or `false`.
 
 What the share does not bound:
 
@@ -950,7 +1034,7 @@ ravel-cli maintain compact-bucket --tenant <t> --signal <metrics|logs|spans> \
 
 ravel-cli maintain compact-tenant --tenant <t> --signal <metrics|logs|spans> \
   [--shards <n>] [--from-hour <n>] [--to-hour <n>] [--bucket-concurrency <n>] \
-  [--dry-run] [--no-claim] \
+  [--merge-cursor-budget-bytes <n>] [--dry-run] [--no-claim] \
   [--scratch-dir <path>] [--scratch-max-bytes <n>] [--level1-workers <n>]
 ```
 
@@ -1009,11 +1093,36 @@ records, which only the Maintain policy grants (see
   names the tenant. With both, the two must agree.
 
 `--bucket-concurrency N` runs up to N buckets at once and is refused at 0.
-`--bucket-concurrency 1`, the default, is the fully sequential walk. Each
-concurrent bucket gets a per-bucket share of the merge cursor budget, the
-whole budget divided by N. The memory envelope of an N-bucket run therefore
-stays inside one host. A merge that no longer fits its share fails closed with
-a typed budget-exceeded error and does not grow past the share.
+`--bucket-concurrency 1`, the default, is the fully sequential walk. Without
+`--merge-cursor-budget-bytes`, each concurrent bucket gets a per-bucket share
+of the 20 GiB default merge cursor budget, the budget divided by N, and that
+share is also the bucket's resident ceiling. The memory envelope of an
+N-bucket run therefore stays inside one host. A merge that no longer fits its
+budget fails closed with a typed `MergeCursorBudgetExceeded` error and does
+not grow past it. At N = 3 the share is 7,158,278,826 bytes. On one measured
+run at N = 3, five of the eight buckets of a one billion row tenant failed
+closed this way, needing 7,161,308,010 to 7,167,732,927 bytes each (the
+measured run of 2026-12-15 on the one billion row corpus).
+
+`--merge-cursor-budget-bytes B` sets each bucket's merge cursor budget and
+resident ceiling to B. B is per bucket and never divided by
+`--bucket-concurrency`, so N buckets at once may hold N times B. The log part
+target derivation deducts N times B from the host's memory, so a large B
+makes log parts smaller (see
+[L1 segment size](#l1-segment-size) below). B is refused at
+0, and when N times B exceeds the host's memory less the overhead reserve;
+both refusals come before any store request, including the tenancy read and
+the key-epoch bootstrap `--tenant-kms-config` adds. When the host memory cannot be read, the
+host check is skipped and only 0 is refused. The report prints the value each bucket runs
+with on one line, after `input_read_concurrency`:
+
+```text
+merge_cursor_budget_bytes: 8700000000 (flag, per bucket)
+merge_cursor_budget_bytes: 7158278826 (default 21474836480 / 3)
+```
+
+The first is `--merge-cursor-budget-bytes 8700000000`; the second is the
+default at `--bucket-concurrency 3`, with the flag unset.
 
 **`--max-flush-lifetime` on either command is a safety override, not a tuning
 knob.** Use it only for a tenant known to be quiescent, such as one whose bulk
@@ -1129,7 +1238,7 @@ such an error, not a refusal.
 | `column_pairs` | The unit holds more distinct dynamic column `(name, type)` pairs than the writer's column cap. |
 | `carry_over_budget` | A stream would carry more than the window budget into its next window. |
 | `worker_memory` | One worker of the spill or the build does not fit the merge's resident ceiling, or a configured `level2_workers` count does not. `detail` names the stage, the workers and the bytes they need. |
-| `estimate_over_lifetime` | With unit admission on, the elapsed time plus the route's own estimate (`rows * 13.1 / min(spill workers, share) + rows * 7.6 / min(range workers, share)` microseconds, the route model of the deadline section below), at the route's spill and range worker counts, passes `max_compaction_lifetime`. `detail` names the worker counts and both times in milliseconds. |
+| `estimate_over_lifetime` | With unit admission on, the elapsed time plus the route's own estimate (`rows * 13.1 / min(spill workers, share) + rows * 7.6 / min(range workers, share)` microseconds, the route model of the deadline section below), at the route's spill and range worker counts, passes `max_compaction_lifetime`. Under `--maintain-unit-cpu-budget` the estimate is that section's budgeted model, `rows * 13.1 / min(spill workers, share) + rows * 20.1 / share` microseconds. `detail` names the worker counts and both times in milliseconds. |
 
 The spill writes one fragment per stream per group of inputs, so a unit whose
 groups each hold one or two inputs can write well past its stored bytes. On
@@ -1137,8 +1246,10 @@ the test fixtures it wrote 2 to 3 times. Measured on 2026-12-07 with zstd
 scratch pieces: a real shard-hour of the logs benchmark (117.5 million
 records) wrote 1.62 times its stored bytes and a synthetic bucket of the same
 width 3.3 times. Scratch pieces are lz4 now, which are larger: the synthetic
-bucket wrote 5.2 times, and the real shard-hour is predicted, not measured,
-at about 2.3 to 2.6 times. The default need
+bucket wrote 5.2 times. Measured on 2026-12-14 with lz4 pieces at the
+default 256 MiB group memory, 14 real shard-hour units of 65 to 145 million
+rows each wrote 1.985 to 2.015 times their stored bytes
+(`benchmarks/rlog-compaction/scatter-scratch-def6-2026-12-14.md`). The default need
 of 3 times admits the real-hour shape with margin; a unit that writes past it,
 such as the synthetic bucket, is refused as `scratch_need` and built by the
 two-level merge.
@@ -1187,31 +1298,212 @@ encoding segments. The batch of rows between them is not tracked while it
 fills, and is handed on at the end of each window. A window can pass its
 budget by its last fragment and a segment its target by its last row.
 
+**Encode sections.** The `scatter route built the unit` line also splits
+`encode_ns` by section of the segment encode and reports what the segments'
+block bloom filters staged. It carries these fields in every build, with no
+cargo feature, and each is summed over the unit's segments. The section
+times are wall time on the encode task, as `encode_ns` is, not CPU time.
+They cover a segment's encode from the start of its build to its footer and
+trailer, so their sum is at most `encode_ns`.
+
+| Field | What it counts |
+|---|---|
+| `encode_sections_sort_group_ns` | Time merging the stream directory, gathering each row's fixed columns, building the clustering key values, sorting the rows and cutting the blocks. |
+| `encode_sections_column_build_ns` | Time assigning the dynamic columns, building `attrs_raw`, materializing each block's rows, and releasing the per-row arrays. |
+| `encode_sections_page_encode_ns` | Time staging, choosing and sealing each block's pages. The pages' zstd is counted here. |
+| `encode_sections_group_layout_ns` | Time in the row-group dictionary decision, with the sealing and zstd of its pages, and in page placement. |
+| `encode_sections_section_zstd_ns` | Time in zstd over the sections a reader fetches whole: STREAM_DIR, FIELD_DIR, SKIP_IDX and PAGE_DIR. No page's zstd is counted here. |
+| `encode_sections_bloom_ns` | Time building each block's bloom filter and encoding the BLOOM section. |
+| `encode_sections_postings_ns` | Time in the POSTINGS term pass over each block, the field table, and the section encode with its zstd. |
+| `encode_sections_skip_key_idx_ns` | Time building and encoding SKIP_IDX and encoding and placing KEY_IDX. |
+| `encode_sections_framing_ns` | Time in each block's time-range and stream-range bookkeeping, the STREAM_DIR, FIELD_DIR and PAGE_DIR encodes, the placement of every section, and the footer and trailer. |
+| `bloom_keys` | Keys offered to the block blooms: one for each word token of a text value a bloom tokenized, and one more for such a value of at most 64 bytes, which is also inserted whole. A repeat of a value that the bloom's cache of recent values still holds for the same column is not tokenized again and offers no key. |
+| `bloom_keys_cached` | Of `bloom_keys`, the keys a bloom's cache of recently staged keys answered. |
+| `bloom_probes` | Probes of the blooms' staged key sets: `bloom_keys` less `bloom_keys_cached`. |
+| `bloom_staged` | Of `bloom_probes`, the keys that were new to their block and were staged. A block has a bloom of its own, so a key that occurs in several blocks is staged once in each. |
+| `bloom_hashed` | Keys hashed when the blooms were built. A bloom hashes each key it staged once, so this equals `bloom_staged`. |
+
+To time the sections the encode reads a monotonic clock once when a
+segment's build starts and once at each section boundary: 22 reads for a
+segment, 6 more for each of its blocks, and 2 more when the segment carries
+a POSTINGS section. No read is per row. The two-level merge's lines do not
+carry these fields.
+
+**The unit CPU budget (off by default).** The worker counts above bound how
+many workers a unit starts, not how many threads it keeps busy. Each range
+worker reads its windows, orders and cuts them, and keeps its own closed
+segments encoding, so a unit planned on 3 cores can use more than 3. One unit
+of 68,539,087 rows, planned at 3 range workers and 3 encode tasks on a share
+of 3 cores, used about 5.2 cores over a 263 s build, and ingest at 140,000
+and at 160,000 log lines/s on that 8-vCPU node dropped lines during every
+unit's build (measured 2026-12-14).
+
+`--maintain-unit-cpu-budget` gives each unit the route builds as many
+permits as its core share. Each CPU-bound step holds one permit while it
+runs and waits when none is free: in the spill, each input's decode and each
+group's push to scratch; in the build, each range worker's entry listing, each
+window's scratch read, each window step (order, append and cut), each
+segment's encode and each segment's read-back before its PUT. With the flag,
+the window step also runs on the blocking pool instead of on an async worker
+thread. Store requests, opening and finishing a scratch extent and the
+spill's read-ahead hold no permit, and neither does a unit the two-level
+merge builds. The first input of a worker's next group, when the worker
+fetched it ahead (read-ahead in the spill, below), is fetched with no permit
+and decoded under one, like any other input. A segment's encode takes its
+permit before the encode section times above start, so those times leave out
+the wait for a permit. The segments published are the same bytes with the
+flag and without it.
+
+The flag is off by default because a budgeted build takes longer. The build
+of the unit above is predicted, not measured, at 393 to 459 s under a budget
+of 3, against the 263 s it took. With the flag on, the route's
+`estimate_over_lifetime` check uses the budgeted route model of the
+compaction lifetime section below, which prices a build on its share's cores
+(459 s for that unit); with the flag off the check is unchanged. Unit
+admission prices a unit with the two-level estimate either way and does not
+allow for the longer build. No run has measured a budgeted build or ingest
+beside one. Under the budget alone the steps run at the priority they ran at
+before.
+
+The `scatter route built the unit` line reports the budget:
+
+| Field | Meaning |
+|---|---|
+| `cpu_budget_cores` | The unit's permits, its core share. 0 with the flag off, and then the four fields below are 0 too. |
+| `cpu_peak_running` | The most of those permits held at once, at most `cpu_budget_cores`. |
+| `cpu_wait_ns` | The time steps waited for a permit, summed over the steps. Near zero, no step waited for a core. |
+| `cpu_busy_ns` | The time the steps ran under those permits, summed over the steps. It leaves out the wait for a permit, for a blocking thread and for the read gate. |
+| `cpu_busy_oncpu_ns` | The time the threads those steps ran on spent on a CPU, over the same intervals as `cpu_busy_ns`, from each thread's CPU clock. It is at most `cpu_busy_ns` up to the skew between the two clocks, and the gap is the time the steps were runnable or blocked but off a CPU. 0 off Linux. |
+
+**Idle cores above the share.** A budgeted unit leaves idle whatever cores
+neither it nor ingest uses. `--maintain-unit-cpu-idle-cores`, given with
+`--maintain-unit-cpu-budget`, lets a unit use those cores at low priority.
+The idle cores are counted in physical cores, not vCPUs (below), so on a
+node with SMT there can be none to use: the node above has 8 vCPUs on 4
+physical cores, ingest at 140,000 log lines/s uses about 3.7 vCPU, and a
+unit busy on its share of 3 uses 3 more. The measured load holds both, so
+the idle figure is 4 - 3 - 3.7, below zero, read as none: the flag hands
+out no idle permit there. An hour ingested at that rate took 4,103 s to
+compact. On a host of 8 cores without SMT, the same unit busy on its share
+of 3 beside ingest using 2 cores leaves 8 - 3 - 2 = 3 cores idle, so the
+unit can take up to 3 idle permits, and 6 permits held stay below the 8
+usable cores.
+Without `--maintain-unit-cpu-budget` the server refuses to start:
+
+```text
+--maintain-unit-cpu-idle-cores requires --maintain-unit-cpu-budget: the idle cores are a second tier of the unit CPU budget, and without the budget a compaction unit's steps are not bounded at all
+```
+
+With both flags a step that finds every permit of its unit's share taken
+may take an idle permit instead. The idle permits belong to the process and
+not to a unit: one is handed out only while both of these hold.
+
+- The permits held by every budgeted unit of the process, share and idle
+  together, are fewer than the usable cores. Four units with a share of 2
+  each on 8 usable cores, the share `--maintain-unit-concurrency 4` gives a
+  unit that is planned on the whole machine, hold 8 permits when each keeps
+  both of its share permits busy, and no idle permit is handed out. One such
+  unit running alone reports a `cpu_idle_cores` of 6.
+- The process's measured CPU leaves at least one idle core beyond the idle
+  permits already held. The process reads its own CPU time from
+  `/proc/self/stat` over a 250 ms window, less the CPU the
+  `ravel-maint-cpu-N` threads used, and takes it from its capacity: the
+  physical cores that the CPUs in its affinity mask sit on (from
+  `/sys/devices/system/cpu/cpu<N>/topology/thread_siblings_list`), capped by
+  the usable cores, so by a cgroup CPU quota floored to whole cores. A
+  process owning all 8 vCPUs of 4 SMT cores has a capacity of 4; one under a
+  quota of 4 cores on a 64-vCPU, 32-core host has 4, as does one pinned to
+  one vCPU of each of 4 cores. The figure then loses one core for each share
+  step more running now than when its window began, since the window counted
+  a step that started inside it for at most part of its length. A share step
+  counts from its start on the thread it runs on to its return, not from
+  when its permit was handed out: steps that return and are replaced inside
+  the window take nothing off, as the window already counted the CPU of
+  their slots, and a permit handed out before the window began whose step
+  waited at the read gate counts once the step starts. Until the first
+  window ends there is no figure, and a window whose two reads are more than
+  two windows apart, after a stretch with no idle request, gives none
+  either: no idle permit is handed out without one. With the affinity mask or the topology unreadable
+  the capacity is the usable cores, and the process logs that once.
+
+A step that is refused waits for a permit of its share or for an idle
+permit, whichever comes first, and asks again when any permit is given back
+and once per 250 ms window.
+
+The process does not bound the share's permits: a step takes a free permit
+of its unit's share as it does under the budget alone. So when a unit
+starts steps on its share while other units hold idle permits, more steps
+than usable cores can run until those idle steps return. No idle permit is
+handed out while they do.
+
+A step under an idle permit runs on a pool of threads named
+`ravel-maint-cpu-N`, which the first unit with idle cores starts, with as
+many threads as there are usable cores, each with a 2 MiB stack. On Linux
+each of those threads sets itself to nice 19, so ingest and queries are
+meant to win any core they also want. On other systems the process cannot
+measure its CPU, so a unit gets no idle tier and the pool is not started:
+every step waits for a permit of its share, as under the budget alone, and
+`cpu_idle_cores` is 0. A segment's
+encode or read-back that runs this way takes no read gate permit, so it
+cannot hold one a query is waiting for. A step that gets a permit of the
+share runs as it does under the budget alone. The segments published are
+the same bytes with the flag and without it.
+
+The route's line reports the idle tier:
+
+| Field | Meaning |
+|---|---|
+| `cpu_idle_cores` | An upper bound, shared with the other units: the usable cores less the unit's core share. The measured capacity, at most the physical cores the process owns, caps the idle tier below it, and the units running beside it draw on the same cores, so it is not what the unit gets. 0 with the flag off, off Linux, and for a unit planned on every usable core. |
+| `cpu_idle_peak_running` | The most idle permits the unit held at once. 0 beside a `cpu_idle_cores` above 0 means no step found its share's permits all taken while the process had room, or every such step found the measured CPU without an idle core. |
+| `cpu_idle_busy_ns` | The time the unit's steps ran under idle permits, summed over the steps. `cpu_busy_ns` beside it counts only the steps under the share's permits. |
+| `cpu_idle_busy_oncpu_ns` | The time the threads of the steps under idle permits spent on a CPU, over the same intervals as `cpu_idle_busy_ns`. The gap to `cpu_idle_busy_ns` is the time those steps were runnable or blocked but off a CPU, which at nice 19 includes waiting for cores other work held. 0 off Linux. |
+
+Nothing reserves the idle cores. The route's estimate prices a budgeted unit
+on its share alone, and how much a unit gets above it depends on what
+ingest, queries and the other units leave. So watch the compaction backlog
+and not these fields to know whether compaction keeps up:
+`ravel_maintain_compaction_backlog_buckets` and
+`ravel_maintain_compaction_backlog_oldest_age_seconds` (see "Measuring the
+compaction backlog" below). Alert on the oldest age. No run has measured a build on
+idle cores, or ingest beside one, and both flags stay off by default until
+one has.
+
 **Read-ahead in the spill.** A spill worker reads its inputs one group at a
 time, a group being the consecutive inputs whose decode estimates fit the
-group memory. While the worker decodes one input it keeps the GETs of the
-group's next inputs in flight, so their fetch time runs beside the decode
-instead of after it. The first input of a group is waited for with
-nothing to decode; a later input is waited for only for the part of its
-fetch that the decodes before it did not cover. The read-ahead issues the
-same GETs, one per row group, each once: it changes when they are sent, not
-how many or how many bytes. Two limits bound it, and the core share is not
-one of them:
+group memory less the largest input's fetched bytes. While the worker
+decodes one input it keeps the GETs of the group's next inputs in flight,
+so their fetch time runs beside the decode instead of after it. Once the
+GETs of its group are all sent, the worker also claims its next group and
+fetches that group's first input, so that fetch runs beside the rest of
+the current group. A group whose first input was not fetched that way
+starts by waiting for it with nothing to decode: each worker's first
+group, the last groups of the unit (one fewer than the spill workers,
+which stay unclaimed for whichever worker is free first), and a group
+whose first input the memory limit below holds back. Any other input is
+waited for only for the part of its fetch that the work before it did not
+cover. A group claimed that way stays with its worker. The read-ahead
+issues the same GETs, one per row group, each once: it changes when they
+are sent, not how many or how many bytes. Two limits bound it, and the
+core share is not one of them:
 
 - **Requests.** A worker has at most `input_read_concurrency` GETs in
-  flight, the input it is waiting for included. That compactor setting is 32
-  by default and `ravel-server` has no flag for it.
-- **Memory.** A worker reads ahead only inside its current group, and
-  fetches an input ahead only when the input's fetched bytes are no more
-  than the decode estimate the group memory already counts for it. The
-  bytes held ahead take room the sizing above already counts, so
-  read-ahead reserves no memory, changes neither the worker count nor the
-  group memory, and refuses no unit. A smaller ceiling gives a smaller
-  group memory, shorter groups and less read-ahead, and none for a group of
-  one input.
+  flight, the input it is waiting for and the next group's first input
+  included. That compactor setting is 32 by default and `ravel-server` has
+  no flag for it.
+- **Memory.** Inside its current group a worker fetches an input ahead
+  only when the input's fetched bytes are no more than the decode estimate
+  the group memory already counts for it. It fetches the next group's
+  first input only under the same condition and only when those bytes,
+  added to the current group's estimates, fit the group memory; groups are
+  cut short of the group memory by the largest input's fetched bytes to
+  leave that room. So read-ahead reserves no memory past the group
+  memory, changes neither the worker count nor the group memory, and
+  refuses no unit. A smaller ceiling gives a smaller group memory, shorter
+  groups and less read-ahead inside a group, and none for a group of one
+  input.
 
 A spill worker that stops partway through a group drops the requests it had
-in flight and releases the bytes it held ahead.
+in flight, the next group's included, and releases the bytes it held ahead.
 
 The `scatter spill wrote the unit's rows to scratch` line reports what the
 read-ahead did:
@@ -1220,13 +1512,14 @@ read-ahead did:
 |---|---|
 | `spill_wall_ns` | The spill's wall time. |
 | `fetch_wait_ns` | The time the workers waited for a GET while they had nothing to decode, summed over the workers, so it can reach `spill_wall_ns` times the worker count. Near that product the spill is waiting on the store; near zero it is bound by decode. |
-| `read_ahead_inputs_max` | The most inputs any one worker had fetched, or in flight, ahead of the input it was decoding or waiting for. 0 when no input was fetched ahead, as when every group holds one input. |
-| `read_ahead_bytes_peak` | The most fetched bytes any one worker held for such inputs at once. Each input enters it at no more than its decode estimate, and a group's estimates fit `group_memory_bytes`. |
+| `read_ahead_inputs_max` | The most inputs any one worker had fetched, or in flight, ahead of the input it was decoding or waiting for, the next group's first input included. 0 when no input was fetched ahead. |
+| `read_ahead_bytes_peak` | The most fetched bytes any one worker held for such inputs at once. Each input enters it at no more than its decode estimate. A group of two or more inputs has estimates that fit `group_memory_bytes`, and the next group's first input enters only while its bytes fit there beside them. |
+| `spill_carry_inputs` | The groups whose first input a worker requested ahead, while it still worked on the group before. `groups` less this figure is the groups that started with their first input not yet requested. |
 
 `inputs` over `groups` on the same line is the average group length. The
-`scatter route built the unit` line repeats the four figures as
-`spill_wall_ns`, `spill_fetch_wait_ns`, `read_ahead_inputs_max` and
-`read_ahead_bytes_peak`. The route model's spill constant of the
+`scatter route built the unit` line repeats the five figures as
+`spill_wall_ns`, `spill_fetch_wait_ns`, `read_ahead_inputs_max`,
+`read_ahead_bytes_peak` and `spill_carry_inputs`. The route model's spill constant of the
 compaction lifetime section below was measured before the spill read ahead,
 so the route's `estimate_over_lifetime` check is expected to overestimate
 the spill by whatever fetch wait the read-ahead removes. No run has
@@ -1421,9 +1714,11 @@ The three terms inside `min` are the memory share, the claim lease and the
 ceiling. The 256 MiB floor is applied last.
 
 - The merge cursor budget is the memory that a merge can hold in its cursors
-  on top of the segment that it builds. It is 20 GiB by default, and no
-  shipped flag changes it. The derivation subtracts it so that the segment
-  does not get memory that the cursors already claim.
+  on top of the segment that it builds. It is 20 GiB by default.
+  `compact-tenant --merge-cursor-budget-bytes B` sets it per bucket, and the
+  derivation then subtracts `B * --bucket-concurrency`. The derivation
+  subtracts it so that the segment does not get memory that the cursors
+  already claim.
 - The lease term keeps the segment small enough to encode and upload inside
   the claim lease. The server's startup check assumes 10 MiB/s and warns when
   the lease is under twice the transfer time. A lease of 300 s allows
@@ -1440,7 +1735,7 @@ The inputs differ between the server and `ravel-cli`:
 |---|---|---|
 | Host memory | Its effective memory: `MemTotal` lowered to a cgroup limit, from the same detector that `ravel-cli` calls. | `MemTotal` from `/proc/meminfo`, lowered to a cgroup memory limit when one is set (`sysctl hw.memsize` on macOS). |
 | Concurrent merges | `--maintain-unit-concurrency` | `--bucket-concurrency` (1 for `compact-bucket`) |
-| Cursor budget | Deducted once. At a unit concurrency above 1 the server therefore undercounts what that many concurrent merges can hold in their cursors. | `compact-tenant` splits the one 20 GiB cursor budget between its concurrent buckets, so the whole 20 GiB is deducted whatever `--bucket-concurrency` is. |
+| Cursor budget | Deducted once. At a unit concurrency above 1 the server therefore undercounts what that many concurrent merges can hold in their cursors. | Without `--merge-cursor-budget-bytes`, `compact-tenant` splits the one 20 GiB cursor budget between its concurrent buckets, so the whole 20 GiB is deducted whatever `--bucket-concurrency` is. With `--merge-cursor-budget-bytes B`, each bucket holds B undivided and `B * --bucket-concurrency` is deducted. |
 
 Worked figures, from a segment of 256 MiB being about 32k rows and 2.1 MB
 stored on the 104-column schema below and scaled linearly from there:
@@ -1461,7 +1756,10 @@ The 256 MiB floor binds while the budget is at most 2 GiB per concurrent
 merge:
 
 - `compact-bucket` keeps 256 MiB up to a 24 GiB host.
-- `compact-tenant` keeps it up to `22 GiB + 2 GiB * --bucket-concurrency`.
+- `compact-tenant` without `--merge-cursor-budget-bytes` keeps it up to
+  `22 GiB + 2 GiB * --bucket-concurrency`.
+- `compact-tenant --merge-cursor-budget-bytes B` keeps it up to
+  `2 GiB + (B + 2 GiB) * --bucket-concurrency`.
 - A server at the default `--maintain-unit-concurrency` of 4 keeps it up to a
   30 GiB host.
 - A lease too short for 256 MiB (under about 51 s) still gets 256 MiB. The
@@ -1470,7 +1768,8 @@ merge:
 To get bigger log segments, raise one of the three things that the derivation
 reads: the host's memory, the claim lease, or the flags. Set the claim lease
 with `--maintain-claim-lease` on the server. The CLI takes the compactor's
-default. There is no flag for the cursor budget.
+default. A smaller `--merge-cursor-budget-bytes` on `compact-tenant` leaves
+more of the budget to the parts, and a larger one leaves less.
 
 When you set the larger target by hand, give `compact-bucket` and
 `compact-tenant` both flags. `--l1-part-memory-target-bytes` above 256 MiB
@@ -1750,11 +2049,11 @@ Units that fit at `k = m` all start at once with `budget / m` and
 `cores / m`, as without admission. With admission off every unit runs that
 way, on the whole machine, since an `all` process then holds no CPU share.
 Under [the maintenance CPU share](#the-maintenance-cpu-share), `cores` is
-the share's cores and `m` is at most that many, and a unit that fits at no
-`k` there starts alone on the least cores above the share at which it fits
-([deadline widening](#deadline-widening)); when it fits at none, it starts
-on the whole machine, or on the share's cores when it can take the scatter
-route.
+the share's cores and `m` is at most that many. A unit that fits at no `k`
+there starts alone on the share's cores when it can take the scatter route
+([deadline widening](#deadline-widening)). When it cannot, it starts alone
+on the least cores above the share at which it fits, or on the whole
+machine when it fits at none.
 
 The estimate is
 
@@ -1805,6 +2104,32 @@ of it. Worker counts other than 2 and a node with no ingest load are
 predicted, not measured. Admission prices a unit with the two-level
 estimate above whether or not the route will build it.
 
+Under `--maintain-unit-cpu-budget`, and only then, the check prices the
+route with a budgeted model, whose build term is over the share's cores
+and not the range workers:
+
+```text
+budgeted_route_secs = rows * s / min(Ws, share) + rows * c / share
+s = 13.1   spill worker-microseconds per row   (as above)
+c = 20.1   build core-microseconds per row     (measured 20.09)
+```
+
+A core-microsecond is the time the build's steps ran, summed over the
+threads that ran them. The build constant is one unit's read, order, append,
+cut and encode times, 1,376.7 s together over 68,539,087 rows, rounded up,
+measured on 2026-12-14 on a share of 3 of 8 cores. Changes to the segment
+encode merged since are predicted, not measured, to lower it to about 18.0
+to 19.1. The build term is the build's whole CPU cost spread over the
+share's cores, which is what a build takes under the budget when it keeps
+its permits busy. It counts no core above the share, with
+`--maintain-unit-cpu-idle-cores` or without it. No budgeted build has been
+measured against it. Every build measured so far ran with no budget, on
+more threads than its share has cores, and finished sooner than the
+budgeted model says: the 68,539,087 row unit's build is priced at 459.2 s
+and took 263 s, and the five units above are priced at 1,018.9 s to
+1,751.2 s for spill and build and measured 611.6 s to 1,053.0 s, 0.60 to
+0.62 of it. That is why the budgeted model is not used with the flag off.
+
 The two-level model's calibration runs (ravel-server 0.37.0, real logs
 data, one shard-hour per unit; a count marked * was not reported and is the
 value taken):
@@ -1838,17 +2163,22 @@ four such units take longer than an hour.
 
 That conclusion holds where units are planned on the whole machine: in
 `--mode maintain`, and in an `all` process whose ingest has been idle for
-`--maintain-ingest-idle-secs`. On the same 8-core node in the default `all`
-mode while ingest is active, the units share 2 cores (predicted, stream
-estimate known): `k = 2` gives each unit 1 core and 7,641 s, and a lone unit
-on the share's 2 cores is run D's own row, 3,871 s, both past the limit.
-[Deadline widening](#deadline-widening) then plans each unit alone on 4
-cores, 1,986 s each, one at a time, so four such units take at least
+`--maintain-ingest-idle-secs`. On the same 8-core node in `all` mode at a
+share of 2 (`--maintain-cpu-share 0.25`) while ingest is active, the units
+share 2 cores (predicted, stream estimate known): `k = 2` gives each unit 1
+core and 7,641 s, and a lone unit on the share's 2 cores is run D's own row,
+3,871 s, both past the limit. Where the units cannot take the scatter
+route, [deadline widening](#deadline-widening) then plans each unit alone
+on 4 cores, 1,986 s each, one at a time, so four such units take at least
 7,942 s (4 x 1,985.6 s) end to end, against about 5,705 s on the whole
-machine. A first attempt, with no stream estimate known, fits at no core
-count and runs alone on all 8 with the whole budget, as on a node without
-the share, unless it can take the scatter route, which holds it on the
-share's 2 cores.
+machine. Where they can, the default, each unit is held alone on the
+share's cores instead. At the default share of 3 a lone unit on the
+share's cores is predicted at 2,614 s, also past the limit; it is held on
+the share's cores when it can take the route and widened to 4 cores the
+same way when it cannot (predicted). A first attempt, with no stream
+estimate known, fits at no core count and runs alone on all 8 with the whole
+budget, as on a node without the share, unless it can take the scatter
+route, which holds it on the share's cores.
 
 Admission is visible in three gauges:
 `ravel_maintain_compaction_admission_granted_units` (the last `k`
@@ -2031,8 +2361,16 @@ already holds one.
 What you see:
 
 - `ravel_maintain_late_commit_records_total{signal}` counts the late records
-  each plan left out, and a warn line names each one. A late record stays in
-  its bucket, so every pass that plans the bucket counts it again.
+  each plan left out. Each plan that leaves records out logs one warn line
+  for the bucket with their count, and a debug line names each record's key.
+  A bucket whose every record is late and that holds fewer than
+  `min_compaction_inputs` of them gets only the debug lines.
+  A late record stays in its bucket, so every pass that plans the bucket
+  counts it again.
+- `ravel_maintain_all_inputs_late_buckets_total{signal}` counts the buckets a
+  maintenance pass did not compact because every commit record in them is
+  late, each time a pass plans one; see
+  [a bucket whose every commit record is late](#a-bucket-whose-every-commit-record-is-late).
 - `ravel_maintain_store_clock_unobserved_total{signal}` counts the plans that
   got no store clock reading. Those plans rely on this process's clock alone.
   The S3 adapter reads the store's clock from every response, so this counter
@@ -2070,8 +2408,8 @@ bucket whose commit records were all written after it sealed:
 - a store restored or copied by a path that gives every object a new
   `LastModified`.
 
-With the fence on, such a bucket is never compacted, and every pass counts
-all of its records as late. Run the affected shard's maintenance once with the
+With the fence on, such a bucket is never compacted, and every pass that
+plans it counts all of its records as late. Run the affected shard's maintenance once with the
 flag, after the writers for those hours are gone, then go back to the
 default.
 
@@ -2089,13 +2427,178 @@ ravel-cli erase status --tenant <name> --signal <signal>
 `erase status` prints the matchers and window of a `PENDING` request only.
 For a `COMPLETED` request it prints the request id, the times and the
 per-bucket dropped counts, so take the matchers and window from your own
-record of the original `erase submit`. After the request lines it can print
-one legal-hold notice for the tenant and signal; see
+record of the original `erase submit`. The counts list one line per bucket
+whose rewrite chain has a record naming the request, retention-tombstoned
+buckets included, and 0 where the request's window reached the bucket but
+matched nothing. A bucket the window did not reach is not listed. The
+maintain loop writes no `.done` until it has read every such chain, so a
+failed read keeps the request pending for another pass rather than shortening
+the list. Each count is the records dropped along the bucket's chain of
+rewrites, summed over its generations; two live sibling rewrites of one
+bucket count once, as the larger of their chains. The count can read low
+when a superseded generation was already swept or the siblings read
+different inputs. A completion written by an older server lists no bucket.
+After the request lines it can print one legal-hold notice for the tenant
+and signal; see
 [Catalog objects under a hold](#catalog-objects-under-a-hold). After the run, resubmit every
 `COMPLETED` request with `ravel-cli erase submit` and those same matchers and
 window, so a new rewrite covers the L1 segments. If you have no record of a
 completed request's matchers, keep the fence on for that tenant: its late
 buckets stay uncompacted, which costs read performance, not correctness.
+
+### A bucket whose every commit record is late
+
+When every commit record a bucket lists is late, and there are at least
+as many as the compaction minimum (`min_compaction_inputs`, 2 by default),
+its compaction reports the outcome `AllInputsLate` with the number of late
+records. A bucket that is merely small still reports `BelowMinInputs`, and
+so does an all-late bucket with fewer records than the minimum, since it
+would not compact on time either; its count is then the late records. Such
+a below-minimum bucket logs no warn line from its compaction pass, only the
+debug line for each late record. The minimum applies to the compaction
+pass's warn only: a migration or erasure-rewrite plan of the same bucket
+still logs its one all-late warn line. Neither shape adds to `ravel_maintain_l0_records_pending`: a record
+the fence left out is not waiting on a flush. With
+the fence on, an `AllInputsLate` bucket does not compact. That is
+the late-commit fence working as designed: the records are still served,
+kept by the sweep, held by a legal hold and expired by retention.
+
+What you see:
+
+- Each time a pass plans the bucket, the maintain log carries one warn line
+  for it, naming `tenant_hash`, `signal`, `shard`, `ingest_hour_bucket` and
+  `late_commit_records`, the count. The key of each late record is logged
+  at debug.
+- `ravel_maintain_all_inputs_late_buckets_total{signal}` rises by one each
+  time a pass plans the bucket. The loop remembers the bucket like any other
+  that has nothing to do: an hour outside the newest hours and the retention
+  tail is planned on the first pass and then again once
+  `--maintain-interior-reverify` (6 h by default) has passed, or sooner
+  after a restart or an erasure on it. So a bucket that stays late counts
+  about once per re-verify interval, and a restore that leaves every sealed
+  hour late does not re-list the whole tenant on every pass.
+- The shipped alert `RavelMaintainAllInputsLateBuckets` fires when that
+  counter increased in the last 6 h 15 min: one default re-verify interval,
+  plus one default pass interval of 300 s with its 10% jitter, plus margin
+  for scrapes and pass time. Its `for:` is 5 minutes, one pass at the
+  default `--maintain-interval-secs` of 300, so it fires within one pass of
+  the first count and stays firing while the bucket stays late. If you
+  raise either flag, widen the window to match.
+- `ravel-cli maintain compact-bucket` prints `outcome: AllInputsLate`, and
+  `compact-tenant` prints `outcome=AllInputsLate late_commit_records=<n>`
+  for the bucket and counts it under `below_min`.
+
+Likely causes:
+
+- The store was copied or restored by a path that gives every object a new
+  `LastModified`. Every commit record the copy wrote is stamped at the time
+  of the copy, so every bucket whose cutoff had passed before the copy
+  reports `AllInputsLate`.
+- A writer's clock runs far behind the store's. It writes commit records
+  into an hour whose cutoff the store's clock has already passed.
+
+Safe responses:
+
+- Do not delete the commit records to clear the alert. They are how
+  readers find the data, which is still served.
+- For a writer clock, fix the clock. The buckets it already wrote stay late.
+- To compact the affected buckets, follow the fence-off procedure in
+  [commit records that land after the seal](#commit-records-that-land-after-the-seal),
+  including its check for completed erasure requests: run the affected
+  shards' maintenance once with `--late-commit-fence off` after the writers
+  for those hours are gone, resubmit every completed erasure request, then
+  go back to the default. A compacted bucket reports `AlreadyCompacted`
+  and stops counting. If you have no record of a completed request's
+  matchers, keep the fence on: the buckets stay uncompacted, which costs
+  read performance, not correctness.
+
+### Whether compaction keeps up
+
+Two gauges on `/metrics` say how far compaction is behind. Each process that
+runs maintenance keeps them, by signal, and updates one (tenant, shard)
+unit's part of them when that unit's pass returns, without waiting for the
+maintenance cycle to complete:
+
+- `ravel_maintain_compaction_backlog_buckets{signal}` is the number of
+  shard-hour buckets the units' most recent passes evaluated and left
+  waiting for compaction.
+- `ravel_maintain_compaction_backlog_oldest_age_seconds{signal}` is how many
+  seconds the oldest of those buckets has been plannable at the scrape. It
+  is 0 when the backlog is empty.
+
+A bucket becomes plannable at the end of its ingest hour plus
+`max_flush_lifetime` plus `clock_skew_allowance`. Under the late-commit fence,
+which is on by default, that instant is truncated to a whole second and the
+60 s settle allowance is added. With 1 h and 5 m for the two margins that is
+1 h 6 m after the hour ends, or 1 h 5 m with `--late-commit-fence off`. The
+age is the clock at the scrape minus that instant.
+
+Read them like this: an oldest age above 3,600 s, or a count that rises from
+one cycle to the next, means compaction is not keeping up. A shard that takes
+writes gains one bucket an hour, so a bucket still waiting an hour after it
+became plannable means hours arrive faster than they are merged. Alert on the
+oldest age. The count can be lower than the number of buckets that are
+waiting (see the limits below), so do not compare it with a fixed threshold
+such as the shard count.
+
+The count comes from what each pass already found. A pass issues no store
+request for it. A bucket the pass evaluated, past its plannable instant, is
+counted when:
+
+- admission deferred its unit
+  (`ravel_maintain_compaction_admission_deferred_total`);
+- its run was abandoned without publishing, at a deadline check
+  (`ravel_maintain_compaction_deadline_abandoned_total`) or because its
+  record set changed under the run;
+- another attempt holds its claim, or took the claim mid-merge
+  (`ravel_maintain_claims_skipped_total`,
+  `ravel_maintain_claims_lost_total`).
+
+A bucket is not counted when it is not sealed yet, when the pass compacted
+it, when it is already compacted, holds a rewrite record or a tombstone, is
+below `min_compaction_inputs` (see `ravel_maintain_l0_records_pending`), or
+has every commit record late. It is not counted when it is held for an input
+outside the reader window or with unknown section kinds, or refused for its
+merge geometry, its scratch, a reader bound, the format floor or the
+`sys/compat` write policy: more compaction time does not clear those. An
+expired bucket is retention's, not compaction's.
+
+Limits:
+
+- The age is computed at every scrape, so it advances between passes and
+  through a long cycle. Which buckets are counted, and so which bucket is the
+  oldest, changes only when a unit's pass returns.
+- A bucket a pass compacted stays counted until that pass returns. If it was
+  the oldest, the age goes on rising for it until then, which is at most the
+  length of one unit's pass.
+- A unit the cycle in progress has not reached yet keeps the figures of its
+  pass in the previous cycle, so no unit's count is older than that: at most
+  the previous cycle, the wait between the two and the part of this cycle
+  that has run. A bucket is counted only after a pass evaluated it and left it
+  waiting, so an hour that became plannable since its unit's last pass is
+  not in the count, and does not set the age, until that unit's next pass
+  returns. The age then starts from the bucket's plannable instant, not from
+  the pass.
+- The count covers only the buckets a pass evaluated. Once a pass defers an
+  hour it reads no later hour of that shard, and an hour it did not read is
+  not counted, whether it is compacted or waiting. While a deferral stops a
+  shard's pass early, the count is therefore a lower bound on what that pass
+  would have counted had it gone on to the later hours: a shard stuck on one
+  deferred hour reports that hour and nothing for the hours behind it,
+  however many are waiting. The oldest age does not have this limit: the
+  deferred hour is counted and is older than every hour behind it.
+- Two kinds of bucket stay counted on what the process last knew: a unit
+  deferred again before its reads, and a bucket on a claim hold. Each is
+  counted until a pass reads it, even if another process has published the
+  bucket.
+- A unit whose scan failed keeps its last figures until the cycle ends and
+  adds nothing after that; see `ravel_maintain_units_scan_failed`. The same
+  holds for a unit this process stopped owning.
+- Both are per process. Across maintain replicas, sum the bucket counts and
+  take the largest age.
+
+`ravel-cli maintain backlog`, below, reads the store instead and reports
+rows for one tenant.
 
 ### Measuring the compaction backlog
 
@@ -2164,9 +2667,16 @@ and no GET.
 This differs from `ravel_maintain_l0_records_pending`. That gauge counts L0
 commit records, not rows, and only in sealed buckets the compactor left
 because they hold fewer than `min_compaction_inputs` records, summed over
-every tenant and shard one maintenance process owns. It is zero for a bucket
+every tenant and shard one maintenance process owns. It leaves out records
+the late-commit fence left out of the plan, so a bucket whose every record
+is late adds 0. It is zero for a bucket
 the compactor would compact this tick, and for an unsealed bucket. `maintain backlog` counts rows for one tenant in every hour,
 whatever the threshold, and splits them by state.
+
+It also differs from the two gauges under
+[Whether compaction keeps up](#whether-compaction-keeps-up). Those count
+buckets, not rows, over every tenant and shard one maintenance process
+scanned, from what its passes found, and they cost no store request.
 
 Three commit records of 5, 7 and 11 rows, one compaction record naming the
 first two, 90 s after the hour sealed. The third record is stranded: the
@@ -2286,7 +2796,7 @@ What an operator sees:
 - A bucket whose listing holds fewer than `min_compaction_inputs` L0 records
   is never read by compaction, so an object of this kind alone in such a bucket
   is not counted or warned. It is counted in
-  `ravel_maintain_l0_records_pending` like any other L0 record.
+  `ravel_maintain_l0_records_pending` like any other on-time L0 record.
 
 No maintenance path rewrites the object. Retention expiry deletes it with the
 rest of its bucket. There is no supported manual procedure to remove or repair
@@ -2926,9 +3436,16 @@ not a version they write. A compaction record is written at the version
 its content needs: version 1 for a plain compaction, version 2 only for a
 `--reencode-compaction-parts` run. Compaction and `migrate` are refused
 (`active_version_not_writable`) when `compaction-record` is active at a
-version this build cannot write. Activating `compaction-record` at 2 does
-not make a plain compaction write version 2 records, and it owes the
-bucket no fence.
+version this build cannot write. Activating `compaction-record` at 2 or 3
+does not make a plain compaction write version 2 or 3 records, and a plain
+compaction owes the bucket no fence for it. A `--reencode-compaction-parts`
+run started on its own writes `compaction-record` rather than taking it as
+a ceiling, so it raises the bucket's fence as described above. The erasure
+rewrite treats `rewrite-record` the same
+way: it writes version 1 rewrite records, since none carries a count index
+yet, is refused (`active_version_not_writable`) when `rewrite-record` is
+active at a version this build cannot write (it writes 1 and 2), and owes
+no fence when `rewrite-record` is activated.
 
 Two more refusals apply to migration:
 
@@ -2936,7 +3453,7 @@ Two more refusals apply to migration:
   active version (`target_not_active`), before it lists anything.
 - `migrate --reencode-compaction-parts` writes version 2 compaction
   records, so it is refused unless the `compaction-record` family is active
-  at 2 (`compaction_record_not_active`).
+  at 2 or 3 (`compaction_record_not_active`).
 
 `ravel_maintain::background_migrate_unit` is the background form of
 `migrate`: one budgeted walk toward the family's active version, for one
@@ -3497,10 +4014,12 @@ under the Admin credential, the `ravel-cli` default. Every subcommand takes
 | 4 | Pending: resumable work is unfinished. `activate`'s fence walk stopped, or `certify` stopped on its budget or has a finalization waiting for a late-write pass. Rerun the same command. |
 | 5 | Refused: a precondition the operator must fix, and `sys/compat` was not changed. The reason is printed. |
 
-On this release only `compaction-record` has a writable version above its
-baseline (2, for `--reencode-compaction-parts`); `rseg`, `rlog` and `rspan`
-each write one version, so `compat activate` refuses each of them with
-`NotWritable` (exit 5).
+On this release three families have a writable version above their
+baseline: `compaction-record` (2, for `--reencode-compaction-parts`, and
+3), `rewrite-record` (2) and `didx` (1). Activating them follows the order
+in [Activating the count index](#activating-the-count-index-didx). `rseg`,
+`rlog` and `rspan` each write one version, so `compat activate` refuses
+each of them with `NotWritable` (exit 5).
 
 The procedure, for family F from version N to N+1:
 
@@ -3551,7 +4070,8 @@ The procedure, for family F from version N to N+1:
    The command runs a census of every tenant's config, provisioning
    records, catalog objects, bucket records and data trailers, and on a
    clean result creates `sys/compat` at this build's baseline versions
-   with `compat_epoch` 0, `P`, and the version histogram it found. It
+   (a family whose baseline is 0, `didx`, gets no entry) with
+   `compat_epoch` 0, `P`, and the version histogram it found. It
    lists only `t/<tenant>/`, so objects under `quarantine/` are not
    checked. An identical existing record is a no-op.
 
@@ -3666,15 +4186,24 @@ The procedure, for family F from version N to N+1:
      flag and its residual), `WriterRolesCannotReadCompat` (a missing
      `--writer-roles-can-read-compat`; the reason names the flag and its
      residual), `RecordAbsent` (run step 3 first),
-     `FamilyNotInRecord` (`sys/compat` has no entry for the family),
-     `NotWritable` (this build does not write the requested version), or
+     `FamilyNotInRecord` (`sys/compat` has no entry for the family, and the
+     family is not a baseline-0 family this build knows, whose first
+     activation inserts its entry), `ZeroTarget` (`--version 0`),
+     `NotWritable` (this build does not write the requested version),
      `NotAboveActive` or `VersionJump` (the version is not exactly one
-     above the active version; no step lowers a version).
+     above the active version; no step lowers a version), or
+     `PrerequisiteNotActive` (another family must be activated first; the
+     reason names the step, see
+     [Activating the count index](#activating-the-count-index-didx)).
    - 1: a store or `sys/compat` fault, or `Contended`: all 8 attempts
      lost the conditional write or met a retryable store error. Rerun.
 
    The JSON report carries `family`, `active_write_version`,
-   `stamp_ahead_of_clock_ns` and `fence_walk` (`tenants`,
+   `stamp_ahead_of_clock_ns`, `binary_rollback_limit` (the text of the
+   rollback limit an activation of `compaction-record` at 3 reaches, on the
+   run that activates it and on a rerun that resumes its pending fence
+   walk, also printed as a `binary rollback limit:` line, and `null` for
+   every other run) and `fence_walk` (`tenants`,
    `buckets_raised`, `buckets_already_fenced`, `buckets_unprovisioned`,
    `leases_created`, `leases_replaced`, `leases_already_parked`,
    `complete`, `fence_complete_unix_ns`, `failure`). A non-null
@@ -3853,6 +4382,66 @@ The procedure, for family F from version N to N+1:
     state, and refuses a store that has `sys/tenancy` but no `sys/compat`
     (see [Retired-reader startup gate](#retired-reader-startup-gate)).
     Rolling back from it to the release that reads both versions is safe.
+
+### Activating the count index (`didx`)
+
+The `didx` family governs the logs count index's derived-index container. Its baseline
+is 0, which means "write no index": `compat init` writes no entry for it,
+so `compat status` lists no `didx` family on a store until it is
+activated, and an existing store's `init` sees no difference. This release
+writes no index whatever the family's state: no writer builds one until a
+later release wires one, behind both the `didx` activation
+and that release's `count_index_build` switch. Activating `didx` here
+records the decision and changes nothing any writer emits.
+
+`compat activate --family didx --version 1` refuses with
+`PrerequisiteNotActive` (exit 5) unless `compaction-record` is active at 3
+or more and `rewrite-record` at 2 or more, because only those record
+versions can name an index. `compat activate --family rewrite-record
+--version 2` refuses the same way unless `compaction-record` is active at 3
+or more: a build older than this release writes only `rewrite-record` 1,
+so with `rewrite-record` active at 2 it would refuse every erasure rewrite,
+and that must not happen before the rollback limit below. Each refusal
+names the next step to run as a full `compat activate --family F --version
+N` command. Each activation moves one version, so the order, with the
+usual attestation flags on every command, is below. Read the binary
+rollback limit after the table before you run the `compaction-record 3`
+step.
+
+| Step | What writers emit afterwards |
+|---|---|
+| Install this release on every role | version 1 and 2 records, no index |
+| `compat activate --family compaction-record --version 2`, if it is at 1 | unchanged: a plain compaction writes version 1, a `--reencode-compaction-parts` run version 2 |
+| `compat activate --family compaction-record --version 3` | unchanged: no record carries an index yet |
+| `compat activate --family rewrite-record --version 2` | unchanged: an erasure rewrite still writes version 1 |
+| `compat activate --family didx --version 1` | unchanged in this release; a release with the writer wired writes version 3 compaction records with an index when its build switch is on |
+
+The first `didx` activation inserts the family's entry at version 1.
+`compat activate` refuses `--version 0` for any family (`ZeroTarget`), and
+an older build that activates another family keeps the `didx` entry.
+
+**Binary rollback stops at `compaction-record` 3, before the first index.**
+From `compat activate --family compaction-record --version 3` on, a build
+older than this release cannot write the active version and refuses to
+publish compaction records (`ActiveVersionNotWritable`); once a version 3
+record exists it also refuses to read it. Activation cannot be lowered, so
+no step undoes either. The command prints this limit when it activates 3,
+and again when a rerun resumes that activation's pending fence walk
+(`outcome` `resumed-pending-walk`), as text and as `binary_rollback_limit`
+in `--json`. So:
+
+1. Before that activation, rollback below this release is an ordinary
+   binary rollback: nothing this release wrote is outside what the older
+   build reads.
+2. From that activation on, roll forward only. In a release with the
+   writer wired, turn its `count_index_reads` and `count_index_build`
+   switches off first, which returns every statement to the scan and stops
+   new indexes, then ship a release at or above this one that carries the
+   fix.
+
+A force 2 re-encode (`--reencode-compaction-parts`) runs with
+`compaction-record` active at 2 or 3, so this activation order does not
+stop the RLOG migration it exists for.
 
 ### A writer below a recorded format floor
 

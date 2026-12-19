@@ -365,8 +365,8 @@ sets the flag for every cluster that it reconciles, because the custom
 resource has no development or staging profile field. Create every bucket
 that a `RavelCluster` points at with Object Lock enabled, versioning on, and
 the sanctioned lifecycle rules. If you do not, its pods refuse to start. The
-dev bucket Jobs in `deploy/k8s/floci.yaml` and `deploy/k8s/rustfs.yaml`, and
-the compose `createbucket` one-shots, create such a bucket. It has one enabled
+dev bucket Job in `deploy/k8s/rustfs.yaml` and the compose `createbucket`
+one-shots create such a bucket. It has one enabled
 rule over the whole bucket with `ExpiredObjectDeleteMarker`, `NoncurrentDays`
 1 and `AbortIncompleteMultipartUpload` after 7 days.
 
@@ -1325,9 +1325,9 @@ the GitHub Container Registry on every `vX.Y.Z` release tag, for
 an SBOM and build provenance.
 
 ```sh
-docker pull ghcr.io/nofireai/ravel-server:0.37.0
-docker pull ghcr.io/nofireai/ravel-operator:0.37.0
-docker pull ghcr.io/nofireai/ravel-ingest-router:0.37.0
+docker pull ghcr.io/nofireai/ravel-server:0.38.1
+docker pull ghcr.io/nofireai/ravel-operator:0.38.1
+docker pull ghcr.io/nofireai/ravel-ingest-router:0.38.1
 ```
 
 | Tag | Moves? |
@@ -1336,7 +1336,7 @@ docker pull ghcr.io/nofireai/ravel-ingest-router:0.37.0
 | `X.Y`, `X`, `latest` | Yes, to the newest matching release. |
 | `@sha256:...` digest | Never. Pin by digest when you need an immutable reference. |
 
-The quickstart pins `ghcr.io/nofireai/ravel-server:0.37.0`; set `RAVEL_IMAGE`
+The quickstart pins `ghcr.io/nofireai/ravel-server:0.38.1`; set `RAVEL_IMAGE`
 to override it.
 
 ### Verifying signatures
@@ -1348,12 +1348,12 @@ no pre-shared key:
 
 ```sh
 cosign verify \
-  --certificate-identity 'https://github.com/NOFireAI/ravel/.github/workflows/publish-images.yml@refs/tags/v0.37.0' \
+  --certificate-identity 'https://github.com/NOFireAI/ravel/.github/workflows/publish-images.yml@refs/tags/v0.38.1' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  ghcr.io/nofireai/ravel-server:0.37.0
+  ghcr.io/nofireai/ravel-server:0.38.1
 ```
 
-Replace `v0.37.0` and `0.37.0` with the release you verify. The tag in
+Replace `v0.38.1` and `0.38.1` with the release you verify. The tag in
 `--certificate-identity` must be the exact tag that produced the image.
 
 ## Background

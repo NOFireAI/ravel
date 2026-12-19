@@ -154,8 +154,8 @@ that the store can check the body against:
 
 - An object written with `--s3-upload-integrity off` (or before upload
   checksums were on) or with `sha256`.
-- An object larger than one request body (8 MiB by default), which is read in
-  several responses.
+- An object larger than the whole-read cap (`--s3-max-whole-read-bytes`,
+  64 MiB by default), which is read in several responses.
 - An endpoint that does not return stored checksums.
 - Every full-object read of a process started with
   `--s3-request-stored-checksum=false`.
@@ -174,10 +174,15 @@ other backend, the three control-plane counters read 0.
 ### Ingest pipelines (`ravel_ingest_*`)
 
 Labels: `mode` and `signal`. The `signal` label carries `metrics`, `logs`, or
-`spans`. `ravel_ingest_rerouted_flushes_total` also carries `reason`, and
+`spans`. `ravel_ingest_rerouted_flushes_total`,
+`ravel_ingest_lines_refused_without_waiter_total` and
+`ravel_ingest_log_piece_merges_refused_total` also carry `reason`, and
 `ravel_ingest_flush_phase_seconds` and `ravel_ingest_strict_ack_seconds` also
 carry `phase`; select one phase before summing either, since their `total` and
-`request` phases already contain the others.
+`request` phases already contain the others. The two
+`ravel_ingest_logs_direct_decode_*` families carry no `signal`: they count
+OTLP/HTTP log requests process-wide, by `mode`, and the fallbacks family by
+`reason` too.
 
 | Metric | Meaning |
 |---|---|
@@ -196,6 +201,12 @@ carry `phase`; select one phase before summing either, since their `total` and
 | `ravel_ingest_acks_ok_total` | Strict-mode waiters acked with a commit token. |
 | `ravel_ingest_acks_err_total` | Strict-mode waiters acked with a write error. |
 | `ravel_ingest_collisions_total` | Batches rejected for a series or stream identity collision. |
+| `ravel_ingest_lines_refused_without_waiter_total` | Log lines a shard buffer refused at merge with no waiting request to answer (a buffered-mode write, or records another shard handed back), by `reason`: `stream_collision_within_rows`, `stream_collision_across_shapes` or `conversion_limit`. Those lines are dropped. A strict write refused the same way is answered with the error and not counted here. |
+| `ravel_ingest_log_piece_merges_total` | Merges a log shard buffer made of a run of small columnar pieces once the run reached a mark, 4,096 rows or 4 MiB of buffered estimate. Stays at 0 while no run reaches a mark or a rule refuses every run that does. Only runs of submitted pieces are counted: pieces handed back between shards form runs of their own, which merge but are not counted. |
+| `ravel_ingest_log_piece_merge_inputs_total` | Columnar pieces folded into those merges. Divided by `ravel_ingest_log_piece_merges_total`, it is pieces per merge. |
+| `ravel_ingest_log_piece_merges_refused_total` | Runs of small columnar pieces that reached a mark and were left unmerged, by `reason`: `dictionary` (a piece carries column dictionaries), `two_blobs` (two pieces give one stream id different attribute blobs), `directory_bytes` (the merged batch would hold more column directory and bitmap bytes than the pieces, as with pieces of disjoint columns) or `copy_cost` (the merge would copy more than 64 rows and cells per column instance it removes, as with pieces of few dense columns). Every reason renders, from 0. A run that never reaches a mark is not counted, nor a run refused only for malformed input. Only runs of submitted pieces are counted: pieces handed back between shards form runs of their own, which merge but are not counted. |
+| `ravel_ingest_logs_direct_decode_requests_total` | OTLP/HTTP log requests `--logs-direct-decode` wrote as columnar pieces, counted when the router accepted the pieces, before the write is acknowledged. Stays at 0 under `--logs-direct-decode=false`. |
+| `ravel_ingest_logs_direct_decode_fallbacks_total` | OTLP/HTTP log requests `--logs-direct-decode` handed to the row path, by `reason`: the walker's bail reason, `shard_count_mismatch` (the tenant's shard count moved between the walk and the submit) or `piece_filter` (the active-stream cap filter could not rebuild a piece). Every reason renders, from 0. Stays at 0 under `--logs-direct-decode=false`. |
 | `ravel_ingest_shard_deaths_total` | Shard-actor deaths observed by the router. What a death means differs by signal (the `signal` label). On `signal="metrics"` the router respawns, so the counter counts every death including each respawned incarnation and can exceed the shard count. A low steady rate there is transient respawn recovery, because the respawn budget decays to zero after a shard runs a whole `max_flush_lifetime` without dying, so deaths spread that far apart never accumulate into a condemnation, and a sustained climb on one shard is a poison-pill input. On `signal="logs"` and `signal="spans"` the routers never respawn, so a death is already a condemnation: it is counted once per shard per live generation, never more, and the matching `ravel_ingest_shards_condemned_total` sample moves on the same death. Any increase on those two signals is permanent shard loss, not recovery. |
 | `ravel_ingest_shards_condemned_total` | Shards condemned and no longer accepting writes, counted at most once per shard per live generation and bounded by the live generation count times the shard count, not the shard count: under resharding each generation condemns a shard index independently. The threshold differs by signal (the `signal` label): the metrics pipeline condemns a shard only after it exhausts its respawn budget within one decay window, while the logs and spans pipelines never respawn and so condemn on the first shard-actor death. Any nonzero value means the process reports `/readyz` 503, which sheds traffic but does not replace the process. It stays condemned until someone rolls it. Alert on `> 0`. |
 | `ravel_ingest_partial_writes_total` | Multi-shard strict writes the router observed committing on some shards and then failing on a sibling. The client received an error that is retryable when and only when the sibling's failure was, and the durable tokens reach it only where the transport can carry them (the OTLP, remote-write, and OTAP gateways log the durable count instead). A rising figure means retries can be re-ingesting data that already committed (see the consistency model's partial multi-shard commit section). |
@@ -233,6 +244,8 @@ absent, not zero:
 | Family | Series it carries | Reason |
 |---|---|---|
 | `ravel_ingest_collisions_total` | No `signal="spans"` series. | Spans derive no identity that can collide. |
+| `ravel_ingest_lines_refused_without_waiter_total` | Only `signal="logs"`, every reason from zero. | Only the log router counts these refusals. |
+| The three `ravel_ingest_log_piece_merge*` families | Only `signal="logs"`, every refusal reason from zero. | Only log shard buffers merge columnar pieces. |
 | `ravel_ingest_idempotency_lookup_failures_total` | Only `signal="logs"` and `signal="spans"`. | Metrics requests take no idempotency key. |
 | `ravel_ingest_idempotency_newer_marker_refusals_total` | Only `signal="logs"` and `signal="spans"`. | Metrics requests take no idempotency key. |
 | The two exemplar families | Only `signal="metrics"`. | Exemplars ride on metric points. |
@@ -402,6 +415,34 @@ POSTINGS index drops almost nothing and the scans read most blocks. Either
 the queries use predicates that the index cannot serve, or the index does not
 discriminate for this workload.
 
+### Count-index reads (`ravel_logs_count_index_outputs_total`)
+
+Labels: `mode`, `signal="logs"` and `reason`. With `--count-index-reads`
+on, each `has_word` count the shortcut answers adds one per output of the
+statement (one (shard, ingest hour) group of compacted objects with a
+served object the statement's `ts` window does not exclude) under the
+reason that output took. An output whose served objects all lie outside
+the window is not read and adds nothing.
+
+| Metric | Labels | HELP text |
+|---|---|---|
+| `ravel_logs_count_index_outputs_total` | `mode`, `signal`, `reason` (`missing`, `corrupt`, `stale`, `overlapping`, `incompatible`, `unindexed`, `erasure_pending`, `covered`, `not_collected`, `reservation_refused`) | Count-index outputs of has_word counts, by outcome: covered answered from the index, erasure_pending verified against bodies, any other reason fell back to the scan. |
+
+A `covered` output reads no body page when none of its objects straddles
+the statement's `ts` window. A straddling object's SKIP_IDX is read, as a
+whole-object GET when the object is at or below the block-range threshold,
+and its edge blocks are read and decoded. `erasure_pending` outputs read
+every block inside the window whose count for the word is non-zero, and
+drop the rows the pending erasures erase over the merged resource, scope
+and record view. Every other reason is a fallback to the scan for that
+output. A rising `stale` or `missing` share means the indexes lag
+compaction; `reservation_refused` means the statement's memory pool
+refused a `.cidx` read. One statement's figures come back in the
+response's `stats.countIndex` ([query engine
+reference](../query-engine.md)). The test
+`q01_zero_body_pages_through_sql_handler` asserts the counter on `/metrics`
+and the stats on the response.
+
 ### Catalog integrity (`ravel_catalog_*`)
 
 Labels: `mode`.
@@ -424,6 +465,7 @@ Labels: `mode`.
 | `ravel_catalog_record_cache_hits_total{cache}` | Counter, one sample per record cache, labelled as above. Lookups the cache answered, summed across every tenant. |
 | `ravel_catalog_record_cache_misses_total{cache}` | Counter, one sample per record cache, labelled as above. Lookups the cache could not answer, summed across every tenant. On the resolve path each commit-record miss is followed by one GET of the record. This is the counter that shows an unfolded tail past the record-cache budget: once warm, a query misses only the commits published since the previous query, so misses per query that stay above that (and climb as the tail grows) mean the caches do not hold the tail and every query re-reads the rest. Raise `--catalog-record-cache-max-bytes`, or `--catalog-record-cache-max-bytes-per-tenant` where it is set (see the [caching guide](caching.md)). |
 | `ravel_catalog_record_cache_evictions_total{cache,reason}` | Counter, one sample per record cache and reason. Entries the cache evicted, summed across every tenant: `reason="tenant_ceiling"` to hold one tenant inside its per-tenant bound, `reason="process_budget"` to hold every tenant inside the process-wide `--catalog-record-cache-max-bytes`. Tombstone invalidation and the idle-tenant sweep drop entries without counting here. |
+| `ravel_catalog_record_cache_declined_total{cache}` | Counter, one sample per record cache, labelled as above. Admissions declined because the shared memory budget (`ravel_memory_budget_bytes`) had no room for the bytes the entry would hold, summed across every tenant: the resolve used the record uncached and failed nothing. A commit entry's derivation declined the same way counts too. A rising count means the shared budget is full when the caches admit, so the misses that follow are re-read from the store. |
 | `ravel_catalog_decode_reserve_retries_total` | Catalog decode reservations retried after the decoded-output caches dropped entries to make room. Moves only when the process memory budget refuses a catalog decode reservation that dropping cached entries could admit. It reads 0 where that budget is unlimited (`gateway` mode, or a host whose memory size is unknown and no `--memory-budget-bytes` is set), and a refusal the host-memory gate makes never moves it. |
 | `ravel_catalog_decoded_cache_memory_evictions_total` | Decoded snapshot-part and name-postings cache entries the catalog dropped for a reservation the process memory budget refused, one per entry dropped. Two paths move it: the budget's pressure evictor, for a refusal from any consumer (a SQL scan, a fetcher, a live reader or a catalog decode) by the ledger limit or the host-memory gate, and the catalog's own retry of a decode the ledger limit refused, the retry `ravel_catalog_decode_reserve_retries_total` counts. The pressure evictor drops only entries no query holds and does not count a held entry it skips. It reads 0 where that budget is unlimited (`gateway` mode, or a host whose memory size is unknown and no `--memory-budget-bytes` is set) unless the decoded column-block cache is on there and the host-memory gate refuses a reservation while unheld entries are cached. |
 | `ravel_catalog_decoded_cache_byte_bound_evictions_total` | Decoded snapshot-part and name-postings cache entries the catalog dropped, least recently used first across every tenant, to keep the two caches together within their byte bound: 1% of the process memory budget. Not counted in `ravel_catalog_decoded_cache_memory_evictions_total`. Reads 0 where that budget is unlimited (`gateway` mode, or a host whose memory size is unknown and no `--memory-budget-bytes` is set), since no bound is set there. |
@@ -1015,8 +1057,8 @@ family renders only in a process started with `--tenant-hash-key-file`: an
 unkeyed process cannot authenticate the record, installs no write policy, and
 omits the whole family. `family` is one of `rseg`, `rlog`, `rspan`,
 `catalog-head`, `csnap`, `npost`, `cstat`, `kidx`, `commit-record`,
-`compaction-record`, `rewrite-record`, `retention-tombstone`, or `other` for a
-family only a newer release knows.
+`compaction-record`, `rewrite-record`, `retention-tombstone`, `didx`, or
+`other` for a family only a newer release knows.
 
 | Metric | Meaning |
 |---|---|
@@ -1360,7 +1402,7 @@ Labels: `mode` and `signal`, with ten exceptions. No series carries a
 | `ravel_maintain_retention_unaddressable_held_buckets_total` | Tombstoned buckets the retention sweep kept because its verifying listing found a key under the bucket's commit or `l1/` prefix that the store cannot address, counted once per bucket per pass and summed over every signal. It must not stay nonzero: inspect the keys under the bucket's prefixes, which the sweep's warning names. |
 | `ravel_maintain_buckets_held_out_of_window_total` | Buckets compaction left uncompacted because an input object's format version is outside this build's reader window and its bytes match its commit record's content hash, counted once per bucket per pass and summed over every signal. Later hours still compact, the bucket is retried every pass, and the unit is not counted as stalled. An input whose bytes do not match its content hash is corruption and fails the scan instead. The counter resets on restart, so alert on an increase, not on a level: a rising total means an upgrade is unfinished, and rolling back does not clear it. See [maintenance](operations/maintenance.md#an-input-outside-this-builds-reader-window). |
 | `ravel_maintain_buckets_held_unknown_section_total` | Buckets compaction left uncompacted because an input object carries a section kind this build does not know, which a rewrite would drop, counted once per bucket per pass and summed over every signal; not counted in `ravel_maintain_buckets_held_out_of_window_total`. Nothing is written for the bucket, later hours still compact, and the bucket is retried every pass. A rising total means a newer release wrote the object: the bucket compacts once a build that knows the section kind runs here. See [maintenance](operations/maintenance.md#an-input-with-section-kinds-this-build-does-not-know). |
-| `ravel_maintain_l0_records_pending` | Gauge. L0 commit records sitting below `min_compaction_inputs` in a sealed bucket, by signal, summed over every tenant and shard this process maintains. |
+| `ravel_maintain_l0_records_pending` | Gauge. L0 commit records sitting below `min_compaction_inputs` in a sealed bucket, by signal, summed over every tenant and shard this process maintains. A record the late-commit fence left out of the plan is not counted, so a bucket whose every record is late adds 0. |
 | `ravel_maintain_objects_deleted_total` | Objects the sweep physically deleted, by `kind`: `superseded_records_deleted`, `superseded_data_deleted`, `unreferenced_parts_deleted`, `quarantine_reaped`. |
 | `ravel_maintain_catalog_objects_deleted_total` | Unreferenced catalog objects the catalog sweep physically deleted past the protection horizon, by `kind`: `csnap` (snapshot parts), `npost` (name postings), `cstat` (column statistics), `kidx` (key-index leaves), `other` (any other key under the catalog's `snap/` and `idx/` prefixes). `kidx` also counts the leaves a fold superseded by re-encoding their part, so it rises in normal operation. The fold builds leaves by default; `--no-fold-key-index-leaves` (ravel-server) and `--no-key-index-leaves` (`ravel-cli catalog fold`) turn the build off, and a logs tenant that declares no key-index field gets no leaves either way, so `key_index (field 8): ABSENT` in `ravel-cli catalog inspect` is normal there. A part sealed before the build was on keeps showing `ABSENT` until a fold re-encodes it or `ravel-cli catalog fold --rebuild-key-index` attaches its leaves without re-encoding it, so `ABSENT` alone says nothing. What points at a fold or sweeper that predates key-index leaves is `ABSENT` on a part that a fold with the setting on has re-encoded since, while `kidx` rises; such parts are scanned until a fold re-encodes them again or the rebuild runs. A fold that re-encodes a part with the setting off drops the refs the rebuild attached, so rerun the rebuild after one. See [catalog and MVCC](../catalog-and-mvcc.md#per-part-key-index-leaves-adr-2707). |
 | `ravel_maintain_catalog_objects_held_by_legal_hold` | Gauge. Catalog objects under the catalog's `snap/` and `idx/` prefixes that the catalog HEAD does not name, older than the protection horizon, that the catalog sweep kept because of a legal hold, by signal, summed over the (tenant, signal) pairs swept in this process's most recent completed cycle, so sum across maintain replicas. A pair with no catalog HEAD adds 0. A pair whose sweep failed, or whose tick did not reach the sweep (a failed legal-hold refresh), adds nothing that cycle. A hold scoped to catalog keys only pauses neither the erasure rewrite, the refold nor the request's `.done`; a hold that also covers the bucket's commit records, as a whole-tenant scope does, pauses the rewrite and the `.done`. Under either hold the figure stays up for as long as the hold does, and no alert ships for it. [Catalog objects under a hold](operations/maintenance.md#catalog-objects-under-a-hold) in the maintenance guide describes the gauge in full. The sweep's INFO line, `maintenance: unreferenced catalog object sweep pass complete`, gives the figure per tenant as `held_by_legal_hold`. `ravel-cli erase status` gives a per-tenant figure with no age gate, so it can read higher. See [deletion and GC](../deletion-and-gc.md). |
@@ -1386,7 +1428,8 @@ Labels: `mode` and `signal`, with ten exceptions. No series carries a
 | `ravel_maintain_superseded_groups_held_by_legal_hold_total` | Supersession chain groups the superseded-input sweep skipped whole because a legal hold protects a key in them, by signal, counted once per pass that skips them. Also carries `signal="alerts"`, which reads zero today for the same reason, and `signal="audit"`. |
 | `ravel_maintain_dreq_held_by_superseded_inputs_total` | Erasure requests (`.dreq`) the erasure-request sweep kept past their protection horizon, by signal, counted once per tick that keeps them. The sweep decides from its own observing pass of the superseded-input sweep, which deletes nothing and covers every hour and every chain whatever its age. It keeps a `.dreq` when that pass held a chain group naming the request, or when it held a chain it could not walk to the end anywhere in the signal, which keeps every `.dreq` past its horizon. When the group is held because the live HEAD names an object in it, the tick queues that group's hour for the scheduled fold of the pair; a process with no scheduled fold logs a WARN naming the hours (its message contains `no refold route`) and does not count the request on `ravel_maintain_erasure_requests_without_refold_route_total`. A fold that re-lists the hour does not release the `.dreq` on its own: it stays counted here at least until a deleting sweep has walked the chain and the pinned-query window has passed. It also keeps a `.dreq` while a commit record the store stamped after its bucket's late-commit cutoff may hold the subject: a bucket holds such a record, with or without a retention tombstone, and the request's window may overlap its event times. |
 | `ravel_maintain_quarantine_reaped_total` | Objects physically deleted from the quarantine prefix past the quarantine horizon, by signal. |
-| `ravel_maintain_late_commit_records_total` | Commit records that a compaction, migration or raw-L0 erasure rewrite plan left out because the store stamped them at or after their bucket's late-commit cutoff (the hour's end plus `max_flush_lifetime` plus `clock_skew_allowance`), by signal. Each plan that leaves a record out counts it once, and a warn line names its key. A record left out is still served and kept, so it is counted again by every pass that plans its bucket. Nonzero means a commit PUT reached the store after the seal margin, or a bucket's records were rebuilt or re-stamped. See [troubleshooting](operations/troubleshooting.md#late-commit-records). |
+| `ravel_maintain_late_commit_records_total` | Commit records that a compaction, migration or raw-L0 erasure rewrite plan left out because the store stamped them at or after their bucket's late-commit cutoff (the hour's end plus `max_flush_lifetime` plus `clock_skew_allowance`), by signal. Each plan that leaves records out counts each once and logs one warn line for the bucket with their count, except a compaction plan of a bucket whose every record is late and that holds fewer than `min_compaction_inputs` of them (the minimum applies to the compaction pass only: a migration or erasure-rewrite plan of such a bucket still logs its warn line); a debug line names each key. A record left out is still served and kept, so it is counted again by every pass that plans its bucket. Nonzero means a commit PUT reached the store after the seal margin, or a bucket's records were rebuilt or re-stamped. See [troubleshooting](operations/troubleshooting.md#late-commit-records). |
+| `ravel_maintain_all_inputs_late_buckets_total` | Buckets a maintenance pass did not compact because every commit record in them, at least `min_compaction_inputs` of them, is stamped at or after the bucket's late-commit cutoff (outcome `AllInputsLate`), by signal, counted each time a pass plans such a bucket. The maintain loop remembers the bucket, so an hour outside the newest hours and the retention tail is counted on the first pass and then again once `--maintain-interior-reverify` (6 h by default) has passed, or sooner after a restart or an erasure on it. The records are still served. The shipped alert `RavelMaintainAllInputsLateBuckets` fires on it. See [maintenance](operations/maintenance.md#a-bucket-whose-every-commit-record-is-late). |
 | `ravel_maintain_store_clock_unobserved_total` | Compaction, migration and erasure rewrite plans that found no reading of the object store's clock, so they judged the late-commit cutoff on this process's clock alone, by signal. It stays at zero against a store adapter that reports the response `Date`. A rise means the fence relies on this process's clock not running ahead of the store's. |
 
 [Troubleshooting](operations/troubleshooting.md) gives the alert rules and the

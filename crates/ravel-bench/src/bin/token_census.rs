@@ -10,23 +10,40 @@
 //! `(shard, ingest_hour_bucket)` pair get their own index, outputs ordered by
 //! shard then hour, and one output's builders are finished and dropped before
 //! the next starts. Tenant figures sum over outputs; peak memory is the
-//! largest output's. Each object is read whole once per repeat. Prints one stamp line,
-//! one `figure` line per figure and one `query` line per `--term`, and writes a
-//! JSON report.
+//! largest output's. The base index pass also splits its layers by term and
+//! encodes the count index of each output from its postings (issue #5165), in
+//! a phase whose CPU is taken out of that pass's. After an output's passes,
+//! with their builders dropped, the bounded count index builder reads the
+//! output's objects twice more (a sketch pass and an exact pass), and its
+//! counts are checked against the base pass's. Each object is read whole three
+//! times per repeat. Prints one stamp line, one `figure` line per figure, one
+//! `query` line per `--term`, the ADR-5165 bands and one count index decision
+//! line per cell, and writes a JSON report.
 //!
 //! A CPU-per-row figure that is negative or not finite is printed with a
-//! `noisy` marker. Exit codes: 0 when every figure is present exactly once and
+//! `noisy` marker. Exit codes: 0 when every figure is present exactly once,
 //! the gate does not refuse (it refuses only when `base_index_share` is within
-//! the stop bound and `build_cpu_us_per_row` is noisy), 1 otherwise or on any
-//! error.
+//! the stop bound and `build_cpu_us_per_row` is noisy), every count index
+//! count compared equal and every `--expect-rows` total equals its term's
+//! indexed plus unindexed rows, 1 otherwise or on any error.
+//!
+//! `--s1c` runs S1c (issue #5263, ADR-5255 decision 11) instead, over the same
+//! served outputs: `ravel_bench::token_census::s1c` describes it. It prints a
+//! stamp, an `s1c_stamp` line, an `s1c_output` line per output, its figures,
+//! bands, a `ci_decide` line per gated row and an `s1c_decide` line. It is
+//! report-only: exit 0 whatever the decision, 1 on an error or a figure
+//! missing or printed twice.
 
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
+use ravel_bench::token_census::count_index::{
+    self, BoundedCiBuilder, BoundedRun, CiRule, ExpectRows, bounded_mismatches,
+};
 use ravel_bench::token_census::{
-    self, Census, CensusBuilder, CensusConfig, CensusUnit, Figure, QueryAnswer, complete,
-    figure_line, figures, gate,
+    self, Census, CensusBuilder, CensusConfig, CensusUnit, Figure, OutputKey, QueryAnswer,
+    RowSetClass, complete, figure_line, figures, gate, query_tokens, s1c,
 };
 use ravel_bench::token_census_tenant::{
     FIXTURE_NOW_NS, Served, ShardSource, publish_fixture, resolve_served,
@@ -83,6 +100,102 @@ struct Args {
     /// Print GO, EXPERIMENTAL or STOP against ADR-5060 decision 1's gate.
     #[arg(long)]
     decide: bool,
+    /// Cells per row of the bounded count index builder's sketch, rounded up
+    /// to a power of two; the sketch holds four rows of 4-byte counts. Refused
+    /// above 2^30.
+    #[arg(long, default_value_t = count_index::CI_SKETCH_WIDTH)]
+    ci_sketch_width: usize,
+    /// A registered row total for one token, TOKEN=N (repeatable): figure 6
+    /// holds only when the token's indexed plus unindexed rows equal N, and
+    /// the token must also be given as --term.
+    #[arg(long = "expect-rows", value_parser = count_index::parse_expect_rows)]
+    expect_rows: Vec<ExpectRows>,
+    /// Run S1c (ADR-5255 decision 11) instead of the census: each output's
+    /// rows re-compacted with the shipping count-index builder on, compared
+    /// with the census of the parts it published. --repeat is the number of
+    /// index-on and index-off compaction pairs the CPU figure is the median
+    /// of.
+    #[arg(long)]
+    s1c: bool,
+    /// With --s1c, TOKEN=N (repeatable): the outputs that must index TOKEN for
+    /// its coverage row to go; fewer is between.
+    #[arg(long = "expect-indexed", value_parser = s1c::parse_expect_indexed, requires = "s1c")]
+    expect_indexed: Vec<s1c::ExpectIndexed>,
+    /// With --s1c, the server-parts geometry: parts close on the
+    /// stored-target probe at 5,500,000 bytes, and any abandoned output is
+    /// STOP. Without it, the CLI geometry, where any abandonment is between.
+    #[arg(long, requires = "s1c")]
+    server_parts: bool,
+    /// With --s1c, the default-server geometry: the RLOG memory target
+    /// ravel-server derives at startup with default flags and the count-index
+    /// writer on, on the host the --server-host-* flags describe, with the
+    /// stored target equal to it; each output runs on the admission grant
+    /// that server gives a unit of its size while it ingests. The scatter
+    /// route stays off, unlike that server's. Any abandoned output is STOP.
+    #[arg(long, requires = "s1c", conflicts_with = "server_parts")]
+    default_server_parts: bool,
+    /// With --default-server-parts, the server host's MemTotal in bytes; the
+    /// census host's without it.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    server_host_mem_total_bytes: Option<u64>,
+    /// With --default-server-parts, the server host's MemAvailable in bytes;
+    /// the census host's without it.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    server_host_mem_available_bytes: Option<u64>,
+    /// With --default-server-parts, the server process's resident set at
+    /// startup in bytes; the census process's without it.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    server_host_rss_bytes: Option<u64>,
+    /// With --default-server-parts, the server's cgroup memory limit in
+    /// bytes, or none for no finite limit; the census host's without it.
+    #[arg(long, value_parser = s1c::parse_cgroup_limit)]
+    server_host_cgroup_limit_bytes: Option<s1c::CgroupLimit>,
+    /// With --default-server-parts, the server host's usable cores, which
+    /// the CPU share, the admission grant and W1 and W2 derive from; the
+    /// census host's without it.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    server_host_cores: Option<u64>,
+    /// With --s1c, one of ADR-5255's cells (A, A2, A3, C1, C2, C3, D1, D2,
+    /// D3): sets that cell's registered --expect-rows and --expect-indexed (A,
+    /// A2 and A3) and its part geometry (--server-parts for A2, C2 and D2,
+    /// --default-server-parts for A3, C3 and D3), which then cannot be given.
+    /// Without --cell no run decides GO.
+    #[arg(
+        long,
+        value_parser = s1c::parse_cell,
+        requires = "s1c",
+        conflicts_with_all = [
+            "expect_rows",
+            "expect_indexed",
+            "server_parts",
+            "default_server_parts"
+        ]
+    )]
+    cell: Option<s1c::S1cCellPreset>,
+    /// With --s1c, the level-2 worker count W2 every two-level output runs
+    /// with: the production value for the cell's geometry. Without it, W2 is
+    /// derived by the compactor: on --default-server-parts from each
+    /// output's server grant, otherwise on the census host's cores, and a
+    /// warning line says so.
+    #[arg(long, requires = "s1c", value_parser = clap::value_parser!(u64).range(1..))]
+    level2_workers: Option<u64>,
+    /// With --s1c, the route every output should take: single, two-level or
+    /// any. An output on another route makes the cell between, never STOP,
+    /// and is listed.
+    #[arg(long, requires = "s1c", value_parser = s1c::parse_expect_route)]
+    expect_route: Option<s1c::ExpectRoute>,
+    /// With --s1c, the rows of ingest-time order each seeded L0 input holds.
+    #[arg(
+        long,
+        requires = "s1c",
+        default_value_t = s1c::SEED_INPUT_ROWS as u64,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    input_rows: u64,
+    /// With --s1c, the directory the two-level merge writes its level-1 runs
+    /// under (a per-process subdirectory is made in it).
+    #[arg(long, requires = "s1c")]
+    s1c_scratch_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -113,6 +226,24 @@ struct Stamp {
     peak_tracked_bytes_sum: u64,
     profile: &'static str,
     cpu_clock: &'static str,
+    /// The bounded count index builder's sketch row width.
+    ci_sketch_width: usize,
+    /// True when the process high-water was reset before each output's
+    /// bounded build (`/proc/self/clear_refs`); false when it could not be,
+    /// and `ci_bounded_process_hwm_bytes` is the process's since start.
+    ci_hwm_reset: bool,
+}
+
+/// One output's bounded count index build.
+#[derive(Clone, Copy, Debug, Serialize)]
+struct CiGroup {
+    output: OutputKey,
+    terms_passing: u64,
+    candidates: u64,
+    peak_tracked_bytes: u64,
+    /// The process's resident high-water over this output's bounded build.
+    process_hwm_bytes: Option<u64>,
+    mismatches: u64,
 }
 
 #[derive(Serialize)]
@@ -127,6 +258,11 @@ struct Report<'a> {
     queries: &'a [QueryAnswer],
     objects: &'a [token_census::ObjectEntry],
     groups: &'a [token_census::UnitFigures],
+    ci_groups: &'a [CiGroup],
+    ci_terms: &'a [count_index::CiTermFigures],
+    ci_expect_rows: &'a [count_index::ExpectCheck],
+    ci_decisions: &'a [String],
+    ci_exact: bool,
 }
 
 const CPU_CLOCK: &str = "CLOCK_PROCESS_CPUTIME_ID around each object's decode, tokenize, \
@@ -134,10 +270,17 @@ const CPU_CLOCK: &str = "CLOCK_PROCESS_CPUTIME_ID around each object's decode, t
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
+    // S1c runs compaction, whose level-2 workers and encodes run as tasks.
+    let rt = if args.s1c {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    };
+    let rt = match rt {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("error: runtime: {e}");
@@ -166,6 +309,28 @@ fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
 async fn run(args: &Args) -> Result<bool, String> {
     if args.repeat == 0 {
         return Err("--repeat must be at least 1".into());
+    }
+    let sketch_width = count_index::sketch_width(args.ci_sketch_width)?;
+    let mut expected_seen = std::collections::BTreeSet::new();
+    for e in &args.expect_rows {
+        if !expected_seen.insert(&e.token) {
+            return Err(format!(
+                "--expect-rows names the token {:?} twice; name each token once",
+                e.token
+            ));
+        }
+    }
+    // Each single token names its count index figures, so two --term values
+    // with the same token would print each of them twice.
+    let mut tokens_seen = std::collections::BTreeSet::new();
+    for t in &args.terms {
+        if let Some(tok) = count_index::single_token(t)
+            && !tokens_seen.insert(tok)
+        {
+            return Err(format!(
+                "--term {t:?} is the same token as an earlier --term; name each token once"
+            ));
+        }
     }
     let (store, tenant, now_ns): (Arc<dyn ObjectStoreBackend>, TenantHash, i64) = if args.fixture {
         let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
@@ -210,24 +375,71 @@ async fn run(args: &Args) -> Result<bool, String> {
         largest.0,
         largest.1
     );
+    if args.s1c {
+        return run_s1c(args, store, tenant, &served, &outputs).await;
+    }
 
     // Sides: decode only, decode and tokenize, base index, and, with row
     // sets on, the index with row sets.
     let sides = if args.row_sets { 4 } else { 3 };
     let mut cpu: [Vec<f64>; 4] = Default::default();
     let mut kept: Option<Census> = None;
+    let mut bounded = BoundedRun::default();
+    let mut ci_groups: Vec<CiGroup> = Vec::new();
+    let mut hwm_reset = true;
+    let (mut hwm_max, mut hwm_missing) = (0u64, outputs.is_empty());
     for pass in 0..args.repeat {
         let mut spent = [0.0f64; 4];
+        let mut ci_spent = 0.0f64;
         let mut built = Vec::with_capacity(outputs.len());
+        let mut groups = Vec::with_capacity(outputs.len());
         // One output at a time: its builders and object bytes are dropped
         // before the next output starts, so memory is bounded by the largest.
         for (key, segs) in &outputs {
-            let census = census_output(store.as_ref(), segs, args, pass, &mut spent).await?;
+            let (census, group, reset) = census_output(
+                store.as_ref(),
+                *key,
+                segs,
+                args,
+                pass,
+                &mut spent,
+                &mut ci_spent,
+            )
+            .await?;
+            hwm_reset &= reset;
             built.push((*key, census));
+            groups.push(group);
+        }
+        bounded.cpu_s.push(ci_spent);
+        for g in &groups {
+            match g.process_hwm_bytes {
+                Some(b) => hwm_max = hwm_max.max(b),
+                None => hwm_missing = true,
+            }
+        }
+        if pass == 0 {
+            ci_groups = groups;
+        } else if groups.iter().zip(&ci_groups).any(|(a, b)| {
+            (
+                a.terms_passing,
+                a.candidates,
+                a.peak_tracked_bytes,
+                a.mismatches,
+            ) != (
+                b.terms_passing,
+                b.candidates,
+                b.peak_tracked_bytes,
+                b.mismatches,
+            )
+        }) {
+            return Err(format!(
+                "pass {pass}'s bounded count index differs from pass 0's"
+            ));
         }
         let census = Census::combine(built);
         if let Some(prev) = &kept
             && (prev.layers != census.layers
+                || prev.splits != census.splits
                 || prev.row_sets != census.row_sets
                 || prev.distinct_term_blocks != census.distinct_term_blocks)
         {
@@ -240,6 +452,15 @@ async fn run(args: &Args) -> Result<bool, String> {
     }
     let census = kept.ok_or("no pass ran")?;
     let [decode_cpu, tokenize_cpu, index_cpu, row_set_cpu] = &cpu;
+    bounded.process_hwm_bytes = (!hwm_missing).then_some(hwm_max);
+    bounded.candidates_total = ci_groups.iter().map(|g| g.candidates).sum();
+    bounded.candidates_max = ci_groups.iter().map(|g| g.candidates).max().unwrap_or(0);
+    bounded.peak_tracked_bytes = ci_groups
+        .iter()
+        .map(|g| g.peak_tracked_bytes)
+        .max()
+        .unwrap_or(0);
+    bounded.mismatches = ci_groups.iter().map(|g| g.mismatches).sum();
 
     let (git, arch, nproc, mem_total_kib) = token_census::host();
     let largest = census.largest_unit();
@@ -269,12 +490,15 @@ async fn run(args: &Args) -> Result<bool, String> {
             "release"
         },
         cpu_clock: CPU_CLOCK,
+        ci_sketch_width: sketch_width,
+        ci_hwm_reset: hwm_reset,
     };
     println!(
         "stamp git={} arch={} nproc={} mem_total_kib={} tenant={} shard_count={} \
          shard_generations={} shard_source={} watermark_hour={} pending_erasure={} objects={} \
          objects_l0={} objects_l1={} live_bytes={} unit={} groups={} largest_group_rows={} \
-         largest_group_objects={} peak_tracked_bytes_sum={} profile={}",
+         largest_group_objects={} peak_tracked_bytes_sum={} profile={} ci_sketch_width={} \
+         ci_hwm_reset={}",
         stamp.git,
         stamp.arch,
         stamp.nproc,
@@ -294,7 +518,9 @@ async fn run(args: &Args) -> Result<bool, String> {
         stamp.largest_group_rows,
         stamp.largest_group_objects,
         stamp.peak_tracked_bytes_sum,
-        stamp.profile
+        stamp.profile,
+        stamp.ci_sketch_width,
+        stamp.ci_hwm_reset,
     );
 
     let figs = figures(
@@ -304,6 +530,7 @@ async fn run(args: &Args) -> Result<bool, String> {
         tokenize_cpu,
         index_cpu,
         args.row_sets.then_some(row_set_cpu.as_slice()),
+        &bounded,
     );
     for f in &figs {
         println!("{}", figure_line(f));
@@ -311,7 +538,20 @@ async fn run(args: &Args) -> Result<bool, String> {
     for q in &census.queries {
         println!("{}", query_line(q));
     }
-    let ok = complete(&figs, args.row_sets);
+    let ok = complete(&figs, args.row_sets, &query_tokens(&census));
+    for line in count_index::band_lines() {
+        println!("{line}");
+    }
+    let ci_expect_rows = count_index::expect_checks(&census.count_index, &args.expect_rows);
+    for check in &ci_expect_rows {
+        println!("{}", check.line());
+    }
+    let ci_decisions =
+        count_index::decision_lines(&figs, &census.count_index, &bounded, &ci_expect_rows);
+    for line in &ci_decisions {
+        println!("{line}");
+    }
+    let ci_exact = count_index::exact(&census.count_index, &bounded, &ci_expect_rows);
     let (decision, refused) = match gate(&figs) {
         Ok(d) => (d, None),
         Err(e) => (None, Some(e)),
@@ -350,32 +590,342 @@ async fn run(args: &Args) -> Result<bool, String> {
         queries: &census.queries,
         objects: &census.objects,
         groups: &census.units,
+        ci_groups: &ci_groups,
+        ci_terms: &census.count_index.terms,
+        ci_expect_rows: &ci_expect_rows,
+        ci_decisions: &ci_decisions,
+        ci_exact,
     };
     let json = serde_json::to_string_pretty(&report).map_err(|e| format!("report: {e}"))?;
     std::fs::write(&args.out, json).map_err(|e| format!("write {}: {e}", args.out.display()))?;
     if !ok {
         println!("incomplete: a figure is missing or repeated");
     }
-    Ok(ok && refused.is_none())
+    if !ci_exact {
+        println!(
+            "inexact: a bounded count index count differs from the full census's, an indexed \
+             output's index rows differ from the census's, or a term's indexed and unindexed \
+             rows differ from its --expect-rows total"
+        );
+    }
+    Ok(ok && refused.is_none() && ci_exact)
+}
+
+#[derive(Serialize)]
+struct S1cReport<'a> {
+    stamp: &'a str,
+    s1c_stamp: &'a str,
+    cell: &'a s1c::S1cCell,
+    tokens: &'a [String],
+    expect_rows: &'a [ExpectRows],
+    expect_indexed: &'a [s1c::ExpectIndexed],
+    figures: &'a [Figure],
+    complete: bool,
+    decision: Option<token_census::Decision>,
+    decide_lines: &'a [String],
+}
+
+/// The server host the --server-host-* flags describe, each field the census
+/// host's own reading where its flag is not given.
+fn server_host(args: &Args) -> Result<s1c::ServerHost, String> {
+    let mut host = s1c::ServerHost::census_host();
+    if let Some(c) = args.server_host_cores {
+        host.cores = usize::try_from(c).map_err(|_| "--server-host-cores past usize")?;
+        host.flags.push("cores");
+    }
+    if let Some(b) = args.server_host_mem_total_bytes {
+        host.mem_total_bytes = Some(b);
+        host.flags.push("mem_total");
+    }
+    if let Some(b) = args.server_host_mem_available_bytes {
+        host.mem_available_bytes = Some(b);
+        host.flags.push("mem_available");
+    }
+    if let Some(b) = args.server_host_rss_bytes {
+        host.own_rss_bytes = Some(b);
+        host.flags.push("rss");
+    }
+    if let Some(s1c::CgroupLimit(limit)) = args.server_host_cgroup_limit_bytes {
+        host.cgroup_limit_bytes = limit;
+        host.flags.push("cgroup_limit");
+    }
+    Ok(host)
+}
+
+/// S1c over the served outputs: one stamp line, the cell's S1c stamp, one
+/// `s1c_output` line per output, one `figure` line per figure, the bands, a
+/// `ci_decide` line per gated row and the cell's `s1c_decide` line. True
+/// when every figure is present exactly once, whatever the decision.
+async fn run_s1c(
+    args: &Args,
+    store: Arc<dyn ObjectStoreBackend>,
+    tenant: TenantHash,
+    served: &Served,
+    outputs: &[(OutputKey, Vec<&SegmentRef>)],
+) -> Result<bool, String> {
+    let root = args
+        .s1c_scratch_dir
+        .clone()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("ravel-s1c-{}", std::process::id()));
+    // --cell conflicts with the flags it sets, so a cell's expectations are
+    // its preset's or none.
+    let (expect_rows, expect_indexed, parts) = match &args.cell {
+        Some(p) => (p.expect_rows.clone(), p.expect_indexed.clone(), p.parts),
+        None => (
+            args.expect_rows.clone(),
+            args.expect_indexed.clone(),
+            if args.default_server_parts {
+                s1c::S1cPartsKind::DefaultServer
+            } else if args.server_parts {
+                s1c::S1cPartsKind::Server
+            } else {
+                s1c::S1cPartsKind::Cli
+            },
+        ),
+    };
+    let host_flags: Vec<&str> = [
+        (
+            args.server_host_mem_total_bytes.is_some(),
+            "--server-host-mem-total-bytes",
+        ),
+        (
+            args.server_host_mem_available_bytes.is_some(),
+            "--server-host-mem-available-bytes",
+        ),
+        (
+            args.server_host_rss_bytes.is_some(),
+            "--server-host-rss-bytes",
+        ),
+        (
+            args.server_host_cgroup_limit_bytes.is_some(),
+            "--server-host-cgroup-limit-bytes",
+        ),
+        (args.server_host_cores.is_some(), "--server-host-cores"),
+    ]
+    .into_iter()
+    .filter_map(|(set, flag)| set.then_some(flag))
+    .collect();
+    if !host_flags.is_empty() && parts != s1c::S1cPartsKind::DefaultServer {
+        return Err(format!(
+            "{} applies only to --default-server-parts or a cell that sets it (A3, C3, D3)",
+            host_flags.join(", ")
+        ));
+    }
+    let level2_workers = args
+        .level2_workers
+        .map(|w| usize::try_from(w).map_err(|_| "--level2-workers past usize"))
+        .transpose()?;
+    let mut geometry = match parts {
+        s1c::S1cPartsKind::DefaultServer => {
+            s1c::S1cGeometry::default_server(server_host(args)?, root.clone(), level2_workers)?
+        }
+        s1c::S1cPartsKind::Server | s1c::S1cPartsKind::Cli => s1c::S1cGeometry::production(
+            parts == s1c::S1cPartsKind::Server,
+            ravel_maintain::detect_host_memory_total_bytes(),
+            root.clone(),
+            level2_workers,
+        ),
+    };
+    geometry.seed_input_rows =
+        usize::try_from(args.input_rows).map_err(|_| "--input-rows past usize")?;
+    let expect_route = args.expect_route.unwrap_or(s1c::ExpectRoute::Any);
+    let mut seen = std::collections::BTreeSet::new();
+    for e in &expect_indexed {
+        if !seen.insert(&e.token) {
+            return Err(format!(
+                "--expect-indexed names the token {:?} twice; name each token once",
+                e.token
+            ));
+        }
+    }
+    let tokens = s1c::s1c_tokens(&args.terms, &expect_rows, &expect_indexed);
+    let keyed: Vec<(OutputKey, Vec<s1c::S1cSource>)> = outputs
+        .iter()
+        .map(|(k, segs)| {
+            let sources = segs
+                .iter()
+                .map(|s| s1c::S1cSource {
+                    key: s.data_object_key.clone(),
+                    declared: s
+                        .declared_column_stats
+                        .as_slice()
+                        .iter()
+                        .map(|d| (d.name().to_string(), d.declared_type()))
+                        .collect(),
+                })
+                .collect();
+            (*k, sources)
+        })
+        .collect();
+    let cell = s1c::run_cell(
+        tenant,
+        &keyed,
+        served.live_bytes(),
+        &geometry,
+        &tokens,
+        args.repeat,
+        s1c::store_getter(store),
+    )
+    .await;
+    // The scratch root is a cache; a failed removal is reported, not fatal.
+    if let Err(e) = std::fs::remove_dir_all(&root)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("note: scratch {} not removed: {e}", root.display());
+    }
+    let cell = cell.map_err(|e| e.to_string())?;
+
+    let (git, arch, nproc, mem_total_kib) = token_census::host();
+    let stamp = format!(
+        "stamp git={git} arch={arch} nproc={nproc} mem_total_kib={mem_total_kib} tenant={} \
+         shard_count={} shard_generations={} shard_source={} watermark_hour={} \
+         pending_erasure={} objects={} objects_l0={} objects_l1={} live_bytes={} groups={} \
+         profile={}",
+        tenant.to_hex(),
+        served.shard_count,
+        served.shard_generations,
+        served.shard_source.name(),
+        opt(served.watermark_hour),
+        served.pending_erasure,
+        served.segments.len(),
+        served.objects_l0,
+        served.objects_l1,
+        served.live_bytes(),
+        outputs.len(),
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+    );
+    println!("{stamp}");
+    if let Some(w) = geometry.w2_warning() {
+        println!("{w}");
+    }
+    let s1c_stamp = format!(
+        "{} cell={}",
+        cell.stamp_line(args.repeat, expect_route),
+        args.cell
+            .as_ref()
+            .map_or_else(|| "none".to_string(), |p| format!("{:?}", p.cell))
+    );
+    println!("{s1c_stamp}");
+    for o in &cell.outputs {
+        println!("{}", o.line());
+        println!("{}", o.settings_line());
+    }
+    let figs = s1c::s1c_figures(&cell, &tokens, &expect_rows);
+    for f in &figs {
+        println!("{}", figure_line(f));
+    }
+    for line in s1c::s1c_band_lines(geometry.budget_bytes, parts) {
+        println!("{line}");
+    }
+    let gates = s1c::S1cGates {
+        expect_rows: &expect_rows,
+        expect_indexed: &expect_indexed,
+        budget_bytes: geometry.budget_bytes,
+        parts,
+        part_closings: cell.part_closings(),
+        repeat: args.repeat,
+        cell: args.cell.as_ref().map(|p| p.cell),
+        expect_route,
+        route_mismatches: cell.route_mismatches(expect_route),
+        level2_workers: geometry.level2_workers,
+        order_offenders: cell.order_offenders(),
+        not_built: cell.not_built(),
+    };
+    let (decide_lines, decision) = s1c::s1c_decide(&figs, &gates);
+    for line in &decide_lines {
+        println!("{line}");
+    }
+    let ok = s1c::s1c_complete(&figs, &tokens, &expect_rows);
+    let report = S1cReport {
+        stamp: &stamp,
+        s1c_stamp: &s1c_stamp,
+        cell: &cell,
+        tokens: &tokens,
+        expect_rows: &expect_rows,
+        expect_indexed: &expect_indexed,
+        figures: &figs,
+        complete: ok,
+        decision,
+        decide_lines: &decide_lines,
+    };
+    let json = serde_json::to_string_pretty(&report).map_err(|e| format!("report: {e}"))?;
+    std::fs::write(&args.out, json).map_err(|e| format!("write {}: {e}", args.out.display()))?;
+    if !ok {
+        println!("incomplete: a figure is missing or repeated");
+    }
+    Ok(ok)
+}
+
+/// Resets the process's resident high-water mark to its current resident
+/// set; false when the kernel refuses or has no such file.
+fn reset_hwm() -> bool {
+    std::fs::write("/proc/self/clear_refs", "5").is_ok()
+}
+
+/// The process's resident high-water mark (`VmHWM`), in bytes.
+fn vm_hwm_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
+    let kib: u64 = line
+        .trim_start_matches("VmHWM:")
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kib * 1024)
+}
+
+/// The object `seg` names, read whole and checked against the snapshot's size.
+async fn get_object(
+    store: &dyn ObjectStoreBackend,
+    seg: &SegmentRef,
+) -> Result<bytes::Bytes, String> {
+    let key = &seg.data_object_key;
+    let got = store
+        .get(key, GetRange::Full)
+        .await
+        .map_err(|e| format!("get {key}: {e}"))?;
+    if got.data.len() as u64 != seg.object_size {
+        return Err(format!(
+            "{key}: read {} bytes, the snapshot names {}",
+            got.data.len(),
+            seg.object_size
+        ));
+    }
+    Ok(got.data)
 }
 
 /// One compaction output's census in pass `pass`: every side's builder over
 /// `segs`, each object GET once and its bytes dropped before the next, the
 /// builders finished and dropped before returning. Adds each side's CPU to
-/// `spent`; returns the base index census with the row-set pass's row sets.
+/// `spent`; returns the base index census with the row-set pass's row sets,
+/// the output's bounded count index build (its CPU added to `ci_spent`), and
+/// whether the process high-water was reset before that build.
 async fn census_output(
     store: &dyn ObjectStoreBackend,
+    output: OutputKey,
     segs: &[&SegmentRef],
     args: &Args,
     pass: usize,
     spent: &mut [f64; 4],
-) -> Result<Census, String> {
+    ci_spent: &mut f64,
+) -> Result<(Census, CiGroup, bool), String> {
     let cfg = RlogConfig::default();
+    // The base index pass splits its layers and encodes the count index; the
+    // row-set pass does neither.
     let index_cfg = |row_sets: bool| CensusConfig {
         indexing: true,
         tokenize: false,
         row_sets,
         keep_encoded: false,
+        splits: !row_sets,
+        count_index: !row_sets,
         query_terms: args.terms.clone(),
     };
     let sides = if args.row_sets { 4 } else { 3 };
@@ -392,31 +942,23 @@ async fn census_output(
     }
     for seg in segs {
         let key = &seg.data_object_key;
-        let got = store
-            .get(key, GetRange::Full)
-            .await
-            .map_err(|e| format!("get {key}: {e}"))?;
-        if got.data.len() as u64 != seg.object_size {
-            return Err(format!(
-                "{key}: read {} bytes, the snapshot names {}",
-                got.data.len(),
-                seg.object_size
-            ));
-        }
+        let data = get_object(store, seg).await?;
         // Rotate which pass meets the bytes first, so none always runs on a
         // cold cache.
         for step in 0..sides {
             let side = (pass + step) % sides;
             let t0 = process_cpu_s();
-            token_census::census_object(&mut builders[side], key, &got.data, &cfg)?;
+            token_census::census_object(&mut builders[side], key, &data, &cfg)?;
             spent[side] += process_cpu_s() - t0;
         }
     }
     let mut done = Vec::with_capacity(sides);
     for (side, b) in builders.into_iter().enumerate() {
         let t0 = process_cpu_s();
-        done.push(b.finish()?);
-        spent[side] += process_cpu_s() - t0;
+        let (census, report_s) = b.finish_timed(&mut process_cpu_s)?;
+        // The split and count index phase is report work, not index work.
+        spent[side] += process_cpu_s() - t0 - report_s;
+        done.push(census);
     }
     let row_set_pass = if args.row_sets { done.pop() } else { None };
     let mut census = done.pop().ok_or("no index pass")?;
@@ -431,7 +973,47 @@ async fn census_output(
         }
         census.row_sets = rs.row_sets;
     }
-    Ok(census)
+    drop(done);
+
+    // The bounded count index build, alone: every other builder of this
+    // output is dropped, and the high-water is reset, so its peak is its own.
+    let reset = reset_hwm();
+    let t0 = process_cpu_s();
+    let mut b = BoundedCiBuilder::new(CiRule::APPROVED, args.ci_sketch_width)?;
+    *ci_spent += process_cpu_s() - t0;
+    for exact_pass in [false, true] {
+        if exact_pass {
+            let t0 = process_cpu_s();
+            b.start_exact()?;
+            *ci_spent += process_cpu_s() - t0;
+        }
+        for seg in segs {
+            let data = get_object(store, seg).await?;
+            let t0 = process_cpu_s();
+            count_index::bounded_object(&mut b, &seg.data_object_key, &data, &cfg)?;
+            *ci_spent += process_cpu_s() - t0;
+        }
+    }
+    let t0 = process_cpu_s();
+    let built = b.finish()?;
+    *ci_spent += process_cpu_s() - t0;
+    let process_hwm_bytes = vm_hwm_bytes();
+    if (built.rows, built.blocks) != (census.rows, census.blocks) {
+        return Err(format!(
+            "the bounded count index saw {} rows in {} blocks, the census {} in {}",
+            built.rows, built.blocks, census.rows, census.blocks
+        ));
+    }
+    let mismatches = bounded_mismatches(&built, &census.count_index);
+    let group = CiGroup {
+        output,
+        terms_passing: built.terms_passing,
+        candidates: built.candidates,
+        peak_tracked_bytes: built.peak_tracked_bytes,
+        process_hwm_bytes,
+        mismatches,
+    };
+    Ok((census, group, reset))
 }
 
 fn query_line(q: &QueryAnswer) -> String {
@@ -441,7 +1023,22 @@ fn query_line(q: &QueryAnswer) -> String {
             token,
             blocks,
             rows,
-        } => format!("query {term:?} token={token:?} blocks={blocks} rows={rows}"),
+            scan_floor_bytes,
+            units,
+        } => {
+            let classes: Vec<String> = RowSetClass::ALL
+                .iter()
+                .map(|c| {
+                    let n = units.iter().filter(|u| u.class == *c).count();
+                    format!("units.{}={n}", c.name())
+                })
+                .collect();
+            format!(
+                "query {term:?} token={token:?} blocks={blocks} rows={rows} \
+                 scan_floor_bytes={scan_floor_bytes} {}",
+                classes.join(" ")
+            )
+        }
         QueryAnswer::TokenizesToNothing { term } => {
             format!("query {term:?} tokenizes to nothing; not counted")
         }

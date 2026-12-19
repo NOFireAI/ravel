@@ -25,11 +25,11 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::catalog::FindLabelsInput;
-use crate::envelope::{Cell, Envelope, Failure, FailureClass, NextStep};
+use crate::envelope::{AnyJson, Cell, Envelope, Failure, FailureClass, NextStep};
 use crate::service::QueryBackend;
 
 use super::ToolContext;
-use super::capabilities::refused_with;
+use super::capabilities::{refused_with, uncapped_ceilings};
 
 /// D6's segment bound for label resolution. The effective `max_segments` can
 /// lower it and never raise it.
@@ -159,11 +159,13 @@ fn plan(args: Value, ctx: &ToolContext<'_>) -> Result<Plan, Refusal> {
 
 /// Filter, then cap: the order that keeps a page complete for its filter.
 /// The page cap is `max_response_bytes` alone, so `presentation.max_rows` is
-/// 0, the value a tool that applies no row cap reports. Rows that do not fit
-/// are counted in `presentation.rows_omitted` with `bytes_cap_hit`, and
-/// `data.row_count` is the full match count.
+/// 0 and `budget.effective` carries no `max_rows`, as for every tool that
+/// applies no row cap. Rows that do not fit are counted in
+/// `presentation.rows_omitted` with `bytes_cap_hit`, and `data.row_count` is
+/// the full match count.
 fn finish(mut envelope: Envelope, plan: &Plan, ctx: &ToolContext<'_>) -> Envelope {
     envelope.presentation.max_rows = 0;
+    envelope.budget.effective = AnyJson(uncapped_ceilings(ctx));
     if let Some(filter) = &plan.filter {
         envelope.data.rows.retain(
             |row| matches!(row.first(), Some(Cell::Str(text)) if text.contains(filter.as_str())),
@@ -230,7 +232,7 @@ mod tests {
     use super::*;
     use crate::cursor::{CURSOR_KEY_LEN, CursorKey};
     use crate::envelope::{Column, Status};
-    use crate::tools::tests::{Stub, block_on, test_context};
+    use crate::tools::tests::{Stub, assert_no_row_cap, block_on, test_context};
 
     const WINDOW: &str = r#"{"start_ns": "1000", "end_ns": "2000"}"#;
 
@@ -255,6 +257,8 @@ mod tests {
         // The server's metadata envelope arrives carrying the effective
         // `max_rows`, 200 by default.
         envelope.presentation.max_rows = 200;
+        envelope.budget.effective =
+            AnyJson(json!({"max_rows": 200, "max_response_bytes": 524_288}));
         envelope
     }
 
@@ -388,13 +392,14 @@ mod tests {
     /// the 256 KiB floor, and the page is a prefix of the matches whose
     /// length plus `presentation.rows_omitted` is the match count, with
     /// `bytes_cap_hit` set. `max_rows` is 1 and cuts nothing, and the
-    /// envelope reports `presentation.max_rows` as 0.
+    /// envelope reports no row cap.
     ///
     /// FLIP: capping first fits a prefix of all 40,000 values, so the page
     /// is about half as long and its length plus `rows_omitted` is not
     /// 20,000; applying `max_rows` leaves one row.
-    /// FLIP: leaving the backend's `presentation.max_rows` in place reports
-    /// 200, a page bound that did not apply.
+    /// FLIP: leaving the backend's `presentation.max_rows` or
+    /// `budget.effective` in place reports 200, a page bound that did not
+    /// apply.
     #[test]
     fn the_filter_runs_before_the_page_cap() {
         let values: Vec<String> = (0..20_000)
@@ -421,7 +426,7 @@ mod tests {
         assert!(page.len() > 1);
         assert!(envelope.presentation.bytes_cap_hit);
         assert!(!envelope.presentation.row_cap_hit);
-        assert_eq!(envelope.presentation.max_rows, 0);
+        assert_no_row_cap(&envelope);
         assert_eq!(
             page.len() as u64 + envelope.presentation.rows_omitted,
             20_000

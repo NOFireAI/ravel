@@ -1658,7 +1658,9 @@ bytes.
   8 vCPU (comments 7455624886 and 7455939326). It covers everything the
   process holds while the unit runs: the largest stream's ordering window
   (S2), the input reads in prefetch (as built, the row groups of a spill
-  worker's read window; see the spill read-ahead amendment below), the
+  worker's read window; see the spill read-ahead amendment below; and of
+  its carry, the next group's first input; see the spill carry amendment
+  below), the
   in-flight part encoders, the
   spill buffers that batch fragment writes, and allocator and runtime
   overhead. It is a target, not a bound the route enforces: it is not
@@ -1667,7 +1669,8 @@ bytes.
   `MergeMemoryTracker` and the same unit ceiling `U` as the other routes
   only the categories that tracker already accounts: fetched block bytes
   (the input reads in prefetch; what the spill fetches ahead and what
-  bounds it is in the spill read-ahead amendment below), decoded
+  bounds it is in the spill read-ahead amendment below, and for the next
+  group's first input in the spill carry amendment below), decoded
   residency (the ordering window's
   fragments held for the stream being emitted), and the writer's buffer
   estimate (each in-flight part encoder). Spill buffers and allocator
@@ -1854,7 +1857,9 @@ range worker's share `U / W` and `P` the memory split target.
   largest input alone passes `U`, the route refuses with `worker_memory`
   for the spill stage. (That count prices decoded bytes only. The fetched
   bytes a worker holds beside them, and why reading ahead adds no term to
-  it, are in the spill read-ahead amendment below.)
+  it, are in the spill read-ahead amendment below. The spill carry
+  amendment below cuts the groups at that group memory less the largest
+  input's fetched bytes; the count and the group memory are as here.)
 - **The after-plan estimate.** The sized counts can be lower than the core
   share, so the estimate of issue #4927 at those counts can pass the
   lifetime where it did not before (the route lifetime model amendment
@@ -1939,12 +1944,14 @@ correction's "Measured after the route was built" bullet move.
   factor rose 1.59 times at 256 MiB groups (5.213 over 3.275) and 1.40
   times at 4 GiB groups (3.148 over 2.245). The shard-hour's factor is
   expected to rise by a similar ratio, to about 2.3 to 2.6 times; that
-  range is predicted, not measured.
+  range is predicted, not measured. (Measured since, at 1.985 to 2.015
+  times: see the real shard-hour scratch amendment below.)
 
 An operator sizing the scratch the route needs, the scratch volume and
 `--maintain-scratch-max-bytes`, sizes from the lz4 factors, and for a real
 hour allows for the 1.62 rising by a similar ratio until it is measured
-again. Every factor here is above D2's 1.3, so at the default need the
+again (it has been: see the real shard-hour scratch amendment below, which
+keeps sizing at the 300 percent need). Every factor here is above D2's 1.3, so at the default need the
 route still refuses such a unit with `scratch_need` (at the 130 percent
 default this amendment had; the scatter default amendment below sets
 300).
@@ -2594,8 +2601,10 @@ pieces and is predicted, not re-measured, at 2.3 to 2.6 times with lz4
 pieces, and the synthetic bucket spilled 5.213 times at 256 MiB groups.
 300 is chosen to admit the real-hour shape with margin and still refuse the
 synthetic worst case: a spill that writes past 3 times its stored bytes is
-refused as `scratch_need` and the two-level merge builds the unit. If a real
-hour spills more than the prediction, the cost is the spill work the route
+refused as `scratch_need` and the two-level merge builds the unit. (The
+real hour has been measured since, at 1.985 to 2.015 times: see the real
+shard-hour scratch amendment below.) If a real hour spills more than the
+prediction, the cost is the spill work the route
 discards before that refusal, not a wrong or missing output. The two-level
 merge keeps D2's 130 percent: its `scratch_need_percent` in
 `crates/ravel-maintain/src/rlog.rs` does not read the knob (the F10 case of
@@ -2857,7 +2866,10 @@ model (`estimate_route_secs` and `route_estimate_past_lifetime` in
 and build after its plan:
 
 `rows x 13.1 / min(Ws, share) + rows x 7.6 / min(Wr, share)`
-microseconds, with `Ws` and `Wr` the spill and range worker counts and each
+microseconds (for a unit under the unit CPU budget, and for no other, the
+idle cores amendment below prices the build as `rows x 20.1 / share`
+instead), with `Ws`
+and `Wr` the spill and range worker counts and each
 divisor at least 1. The constants
 (`ROUTE_MODEL_SPILL_WORKER_US_PER_ROW`, `ROUTE_MODEL_BUILD_WORKER_US_PER_ROW`)
 are worker-microseconds per input row, wall seconds times workers over
@@ -2919,7 +2931,8 @@ between units ingest tracked its target up to 160,000 with none dropped.
 (`--mode all` without `--disable-maintenance`), with unit admission on,
 installs a CPU share policy on its unit pacing. While it ingests, its units together may use
 `--maintain-cpu-share` of the usable cores, a fraction from 0.1 to 1,
-default 0.25, rounded up to whole cores and at least 1
+default 0.25 (0.375 since the default share amendment below),
+rounded up to whole cores and at least 1
 (`ravel_maintain::cpu_share::share_cores`): 2 of 8, 4 of 16, 1 of 4. The usable
 cores are the host's available parallelism, as before. A plan below the
 whole machine bounds two things:
@@ -2955,7 +2968,8 @@ most of the machine. A quarter leaves three quarters to ingest and queries,
 rounding up keeps at least one core for compaction on any host so the
 backlog still moves, and on 8 cores it gives the units two cores: two units
 at a time on one core each, or one alone on two. Only the quarter was measured; no
-other fraction was.
+other fraction was. (The default share amendment below measures three
+eighths beside the quarter and moves the default there.)
 
 **Idle widening.** Every call to the process-wide in-flight ingest limit,
 admitted or shed, records the time of an ingest request: each OTLP HTTP,
@@ -2986,7 +3000,9 @@ estimate there also passes the lifetime, when it merges in two levels,
 stopped by the after-plan estimate check on every tick of a node that never
 goes idle: the share lowers the size at which a unit joins that class by the
 core ratio. Widening straight to the whole machine would bring back the
-ingest loss the share removes.
+ingest loss the share removes. (Since the route-first amendment below, a
+unit that can take the scatter route is held on the share instead, and
+only a unit that cannot take it is widened.)
 
 **The share route.** A unit that fits at no count up to the whole machine
 but can take the scatter route is force-admitted alone on the share's
@@ -3058,7 +3074,10 @@ route lifetime model amendment decides: it prices the route's spill and
 build with that amendment's route model at the route's worker counts. On a
 share of 2 with a budget that does not hold them lower those are 2 spill
 and 2 range workers (the ravel-maintain test
-`route_plan_sizes_from_the_cpu_share`), 10.35 microseconds per row. With no
+`route_plan_sizes_from_the_cpu_share`), 10.35 microseconds per row (16.6
+for a unit under the unit CPU budget, which the idle cores amendment below
+prices with a second model; this paragraph's figures are those with the
+budget off). With no
 time elapsed before the check, 108,000,000 rows finish at 1,117.8 s and
 117,000,000 rows at 1,210.95 s, inside the 3,600 s lifetime, and the route
 proceeds; 348,000,000 rows finish at 3,601.8 s and the route refuses them.
@@ -3085,13 +3104,18 @@ seconds, about 90,000 rows/s (measured 2026-12-12, issue #3853 comment
 four of them, built one at a time as `share_route` units are, take 4,800 s,
 longer than the hour they arrive in (arithmetic on the measured rate; no
 run has measured that backlog). That is an input to the choice of the
-share's default, and this amendment does not change it.
+share's default, and this amendment does not change it. (The default share
+amendment below measures the backlog at 2 and at 3 of 8 cores and changes
+the default.)
 
-On 8 cores at the default share, a unit of run D's shape (117,000,000 rows)
+On 8 cores at the default share (0.25 here, 2 cores; see the default share
+amendment below), a unit of run D's shape (117,000,000 rows)
 with its stream estimate known is predicted at 3,870.6 s alone on the
 share's 2 cores, 2,614.0 s on 3 and 1,985.6 s on 4, and is planned on 4
 (predicted, pinned by the ravel-maintain test
-`deadline_widening_plans_run_d_at_the_least_cores_that_fit`). Admission
+`deadline_widening_plans_run_d_at_the_least_cores_that_fit`; since the
+route-first amendment below, only when it cannot take the scatter route,
+and on the share's 2 cores with reason `share_route` when it can). Admission
 prices level 2 at one worker until an earlier attempt of the bucket has
 measured its stream estimate, and at that price the same unit fits at no
 count (5,807.6 s on 2, 4,432.9 s on 8). Its first attempt runs on the whole
@@ -3100,7 +3124,8 @@ reason `share_route` when it can (pinned by the ravel-maintain tests
 `without_the_route_a_unit_that_fits_nowhere_takes_the_whole_machine` and
 `share_route_holds_a_first_attempt_on_the_share_when_no_count_fits`). When
 the merge calls the route for it there, the route's lifetime check does not
-refuse 117,000,000 rows with no time elapsed (1,210.95 s, above), so the
+refuse 117,000,000 rows with no time elapsed (1,210.95 s, above; 1,942.2 s
+for a unit under the unit CPU budget, the idle cores amendment below), so the
 route builds the unit on those 2 cores when its other checks pass too.
 After a route refusal, or after a lifetime abandon of the
 `share_route` run, its next attempt runs on the whole machine
@@ -3134,16 +3159,22 @@ holds a unit there when it fits at the share, or when it fits at no count
 and can take the scatter route. A unit that fits only above the share runs
 past it, as does one that fits at no count and cannot take the route, and
 ingest competes with that unit for the extra cores while it runs. No run
-has measured ingest against deadline widening.
+has measured ingest against deadline widening. (The route-first amendment
+below records the run that did.)
 
 **Consequences.** Compaction in a default-mode process is slower while it
-ingests, and its backlog drains mostly in idle periods. A unit's admission
+ingests, and its backlog drains mostly in idle periods (written for the
+0.25 default; the default share amendment below has the measured hours at
+both shares). A unit's admission
 estimate is priced at its share of the share's cores, so a large unit is
 more often admitted alone at k = 1. One that fits at no grant on the share
-is widened to the least cores at which it fits. Only one that fits at no
+is widened to the least cores at which it fits (only when it cannot take
+the scatter route, since the route-first amendment below). Only one that fits at no
 count up to the whole machine is admitted with an estimate past the limit:
 on the share's cores when it can take the scatter route, else on the whole
-machine. The deadline checks end it if it overruns the lifetime, as before
+machine. (Since the route-first amendment below, a unit that can take the
+scatter route is admitted on the share's cores past the limit whether or
+not a higher count fits.) The deadline checks end it if it overruns the lifetime, as before
 (predicted, not measured), and a `share_route` unit they end is planned
 without the route on its next attempt. Not bounded by the share: worker counts set by flag, encode
 tasks multiplied across range workers, the one closed part a level-2 worker
@@ -3236,7 +3267,9 @@ it cannot overlap the two, whatever the fetch costs.
 1. **The window.** Inside the group it holds, a spill worker keeps a window
    of the inputs after the one it is decoding, in canonical order, with
    their row group GETs issued. The first input of a group is fetched with
-   nothing to decode. The workers claim groups from one shared counter, so
+   nothing to decode. (No longer always: the spill carry amendment below
+   has a worker claim its next group early and fetch that input ahead.)
+   The workers claim groups from one shared counter, so
    a worker does not know its next group while it works on one, and that
    group's inputs are not counted in this group's memory. The window does
    not reach past its group.
@@ -3266,7 +3299,9 @@ it cannot overlap the two, whatever the fetch costs.
    it. The spill's sizing, `W` and `G`, is unchanged. A smaller `U` gives a
    smaller `G`, shorter groups and a shorter window, down to none for a
    group of one input. An input over its estimate is fetched once it is the
-   current input. Nothing is refused.
+   current input. Nothing is refused. (The spill carry amendment below
+   keeps `W` and `G` and cuts the groups at `G` less the largest input's
+   fetched bytes.)
 5. **A stopped worker.** A worker checks the level's stop token and the
    spill's first error before it hands each input to its decode, as well as
    before each group. A worker that stops or fails inside a group drops its
@@ -3344,3 +3379,1045 @@ In `crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`,
 `f1_scatter_reads_a_whole_group_ahead_and_publishes_the_two_level_bytes`:
 60 inputs in one group with 59 ahead publish the two-level merge's
 objects, with one block read per input.
+
+## Amendment (2026-12-14): the default share amendment, the default CPU share is 3 of 8 cores (#3853)
+
+<!-- amendment-applies: sections="Amendment (2026-12-11): the CPU share amendment, compaction yields cores to ingest in the default mode (#3853)" pointer="default share amendment" -->
+<!-- amendment-supersedes: phrase="default 0.25" pointer="default share amendment" -->
+<!-- amendment-supersedes: phrase="Only the quarter was measured" pointer="default share amendment" -->
+
+The CPU share amendment set the default of `--maintain-cpu-share` to a
+quarter, 2 of 8 cores, with the quarter the one fraction measured. It
+recorded one input to the choice of the default and did not act on it: its
+arithmetic said an hour of 120,000 log lines/s takes longer than an hour to
+compact on 2 cores, and no run had measured that backlog.
+
+**Decision.** The default of `--maintain-cpu-share` is 0.375
+(`ravel_maintain::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE`), 3 of 8 cores.
+The rest of the CPU share amendment stands as written: the rounding, the two
+things a limited plan bounds, idle widening, deadline widening, the share
+route and the share's need for unit admission. `--maintain-cpu-share 0.25`
+gives the share that was the default.
+
+**Why: the measurement.** Two n2d-standard-8 nodes ran in parallel on `main`
+at 54acb48bd. Each ingested 120,000 log lines/s into GCS for 7 hours with
+buffered acknowledgements, on its own empty bucket. One ran the default
+share of the time, 2 of 8 cores, and the other `--maintain-cpu-share 0.375`,
+3 of 8 (measured 2026-12-14, issue #3853 comment 7691181615). A full hour at
+that rate is about 432 million rows.
+
+| Figure | Band at 2 of 8 cores | Band at 3 of 8 cores | Source |
+|---|---|---|---|
+| Wall time to compact one full hour | 3,587 to 3,668 s | 2,977 to 3,044 s | measured 2026-12-14, issue #3853 comment 7691181615 |
+| Rows compacted per second over a full hour | 117,800 to 120,400 | 141,900 to 145,100 | measured 2026-12-14, issue #3853 comment 7691181615 |
+| Compaction time over the 3,600 s the hour arrived in | 99.6 to 101.9% | 82.7 to 84.6% | the wall times of the first row over 3,600, measured 2026-12-14, issue #3853 comment 7691181615 |
+| Stored lines over sent lines, per 5-minute window | at least 0.998 | at least 0.998 | measured 2026-12-14, issue #3853 comment 7691181615 |
+| Lines dropped | 0 | 0 | measured 2026-12-14, issue #3853 comment 7691181615 |
+| Process CPU, 10-minute maximum, of 8 cores | 6.28 | 7.16 | measured 2026-12-14, issue #3853 comment 7691181615 |
+
+At 2 of 8 the backlog grew by about a minute an hour. At 3 of 8 every hour
+was compacted before the next became eligible, with 15.4 to 17.3% of the
+hour to spare (100% less the third row). Ingest was unaffected on both
+nodes. Of the two shares measured, three eighths is the one at which
+compaction kept up, so it is the default.
+
+The measured hours at 2 of 8 took less than the 4,800 s of the CPU share
+amendment's arithmetic, which priced four units at the route's measured
+90,000 rows/s. This amendment does not explain the difference. Both say the
+same thing about a share of 2 at that rate: compaction does not gain on
+ingest.
+
+**Not measured.** Both runs were on 8 vCPU nodes at one ingest rate. No node
+of another size was measured, and the default changes what such a node
+gives compaction, since `share_cores` rounds up:
+
+| Usable cores | Share's cores at 0.25 | Share's cores at 0.375 |
+|---|---|---|
+| 1 | 1 | 1 |
+| 2 | 1 | 1 |
+| 4 | 1 | 2 |
+| 5 | 2 | 2 |
+| 8 | 2 | 3 |
+| 16 | 4 | 6 |
+
+(Pinned by the ravel-maintain tests `share_cores_rounds_a_quarter_up` and
+`share_cores_rounds_three_eighths_up`.) A 4-core node gives compaction half
+its cores while it ingests, where it gave a quarter, and whether ingest
+holds there is not known. The measurement held one rate for 7 hours. It did
+not repeat the ingest ramp of the CPU share amendment's Measured effect
+table, so it does not give the ingest rate at which the stored rate first
+falls short at 3 of 8.
+
+**Consequences.** On 8 cores a default-mode process that ingests plans its
+units on 3 cores and starts at most 3 `(signal, shard)` units at once, where
+it was 2 and 2 (the ravel-server test
+`maintain_cpu_share_bounds_the_fan_out_only_in_all`). The process used more
+of the node in the measurement, a 10-minute maximum of 7.16 of 8 cores
+against 6.28.
+
+The CPU share amendment's worked figures for a share of 2 stay true of a
+share of 2, which is no longer the default: the route's worker counts and
+lifetime figures at 2 spill and 2 range workers, and the run D walk-through.
+They were not recomputed for a share of 3, with one exception that follows
+from figures already pinned. A unit of run D's shape with its stream
+estimate known is predicted at 2,614.0 s alone on 3 cores, past the 2,160 s
+limit, and at 1,985.6 s on 4, so under the default share it is planned on 4
+cores by deadline widening, as it was under a share of 2 (predicted; the
+estimates are pinned by `deadline_widening_plans_run_d_at_the_least_cores_that_fit`,
+and the search from one core above the share is
+`decide_admission_under_plan`). Since the route-first amendment below that
+holds only when the unit cannot take the scatter route; when it can, it is
+held on the share's 3 cores with reason `share_route`.
+
+**Tests.** In `crates/ravel-maintain/src/cpu_share.rs`,
+`the_default_share_is_three_eighths` pins the constant's bits and
+`the_default_share_gives_three_of_eight_cores` pins the table's third
+column through the constant. In
+`services/ravel-server/src/config.rs`,
+`maintain_cpu_share_defaults_to_three_of_eight` pins that a server given no
+flag resolves a share of exactly 0.375 and plans 3 of 8 cores. The
+ravel-maintain pacing tests of the CPU share amendment run at a share of
+0.25 stated in the test, not at the default, so they keep pinning what that
+amendment says about a share of 2.
+
+## Amendment (2026-12-14): the spill carry amendment, a spill worker fetches its next group's first input ahead (#3853)
+
+<!-- amendment-applies: sections="Amendment (2026-12-06): the scatter route amendment, one decode and one encode per row for unkeyed buckets (#4937)|Correction (2026-12-07): the #4982 correction, the scatter route's workers fit the ceiling|Amendment (2026-12-13): the spill read-ahead amendment, a spill worker fetches its group's next inputs while it decodes (#3853)" pointer="spill carry amendment" -->
+<!-- amendment-supersedes: phrase="The first input of a group is fetched with nothing to decode" pointer="spill carry amendment" -->
+
+The spill read-ahead amendment keeps a worker's read window inside the
+group it holds, so each group's first input was fetched with no decode
+running. S5 and that amendment describe the spill's fetches that way. This
+amendment has a worker claim its next group before it is done with the
+current one and fetch that group's first input ahead, and it corrects both
+descriptions.
+
+**Why.** With the read window in place, a full-hour unit at 3 spill workers
+still reported a fetch wait of about 15 ms per input, about 144 s summed
+over its workers (`spill_fetch_wait_ns`; issue #3853 comment 7691181615).
+About one input in six is a group's first, and a group's first input is
+waited for over its whole GET, about 78 ms: about 1,600 groups make about
+125 s of the 144 s. One input's decode takes about 94 ms, longer than the
+GET, so a GET issued one decode earlier has landed by the time its input
+is needed. The figures are that comment's. None was measured again for
+this amendment.
+
+**Decision.** `crates/ravel-maintain/src/rlog/scatter_spill.rs`:
+
+1. **The carry.** A worker claims the next unclaimed group from the shared
+   counter and admits that group's first input once all of these hold: its
+   window has issued every GET of its own group, it holds no such input
+   already, one of its `input_read_concurrency` GETs is free, it is not
+   stopped, and rules 4 and 5 allow it. Admitting the input charges its
+   fetched bytes and issues its row group GETs as the cap allows. That
+   input is the worker's carry. A worker holds one at most. When the
+   worker has pushed its group, the window of the claimed group starts
+   with the carried input as its first, its GETs landed or still in
+   flight and its charge moved to the window.
+2. **Polling.** The carry's GETs are polled in the loop that polls the
+   decode and the window's GETs, the window's first, and beside the
+   group's push, which the worker is otherwise parked on.
+3. **The request cap.** The carry's GETs count against
+   `input_read_concurrency` with the window's, so a worker still has at
+   most that many in flight, the count the claim renewal spacing allows
+   for. A landed row group of the carry counts toward that spacing as one
+   of the window's does.
+4. **The byte rule.** An input is carried only while `raw <= estimate`
+   for it, as for an input ahead inside a group, and `group_estimate + raw
+   <= G`, where `group_estimate` sums the estimates of the group the
+   worker holds and `G` is the group memory. To leave that room the group
+   plan cuts groups at `G - R` instead of `G`, where `R` is the largest
+   fetched bytes of any one input of the unit. A group still holds at
+   least one input, so a group of one input priced over `G - R` can leave
+   less than the next input's fetched bytes, and that input is then not
+   carried. `W` and `G` are sized as before. An input with no row group to
+   fetch is not carried.
+5. **Which groups.** A worker claims a group ahead only when it may carry
+   the group's first input; any other group stays on the shared counter
+   for the worker that asks next. The last `W - 1` groups are never
+   claimed ahead: with as many groups as workers each worker takes one,
+   where a worker claiming ahead would take two and leave another worker
+   with none. A group claimed ahead stays with its worker even when
+   another worker runs out of groups first. A fixed queue of groups per
+   worker was rejected: it gives up that balancing for every group, where
+   the carry gives it up for one group per worker at a time.
+6. **A stopped worker.** A worker that stops or fails drops its carry with
+   its window: the carry's GETs in flight are dropped unfinished, its
+   landed row groups are freed and its charge is released. A carry GET
+   that fails while the worker pushes a group fails the worker once the
+   push has returned its state.
+7. **Figures.** The `scatter spill wrote the unit's rows to scratch` line
+   and the `scatter route built the unit` line gain `spill_carry_inputs`,
+   the inputs admitted to a carry. `read_ahead_inputs_max` and
+   `read_ahead_bytes_peak` count a worker's carry with the inputs ahead in
+   its window.
+8. **The route model.** `ROUTE_MODEL_SPILL_WORKER_US_PER_ROW` stays 13.1,
+   measured before the read window and before the carry. It is
+   recalibrated from a run, not from the prediction below.
+
+**Predicted effect.** No run has measured the carry yet.
+
+| figure | value | source |
+|---|---|---|
+| fetch wait per input with the read window | about 15 ms | issue #3853 comment 7691181615 |
+| fetch wait summed over the workers, a full-hour unit at 3 spill workers | about 144 s | issue #3853 comment 7691181615 |
+| groups in that unit | about 1,600 | issue #3853 comment 7691181615 |
+| one row group GET | about 78 ms | issue #3853 comment 7691181615 |
+| one input's decode | about 94 ms | issue #3853 comment 7691181615 |
+| wait on group-first inputs | about 125 s of worker time, about 42 s of wall at 3 workers | predicted: 1,600 groups at 78 ms, and that over 3 |
+| fetch wait left when every group's first input is carried and has landed in time | about 19 s | predicted: 144 s less 125 s |
+
+The last row is a floor, not an expectation. Each worker's first group,
+the last `W - 1` groups and any input the byte rule refuses keep their
+wait, and a carry admitted late in a short group can still be in flight
+when its group starts. `spill_carry_inputs` over `groups` on a unit's
+spill line says how many groups were carried, and `fetch_wait_ns` what
+wait was left.
+
+**Unchanged.** The spill issues the same GETs, one per row group holding a
+candidate block, each once, for the same bytes. The cap on GETs in flight,
+the core share, `W`, `G`, the scratch need percentage and the route
+model's constants are as they were, and the route publishes the same
+bytes. Three things change besides when a GET is issued. Groups are cut at
+`G - R`, so a unit can be cut into more groups, and so more fragments,
+than before; the scratch bytes at the new cut were not measured. A group
+claimed ahead is bound to its worker. And a worker's tracked peak can rise
+by its carry's fetched bytes, which rule 4 holds within `G` together with
+the group's estimates. As before the carry, a group of one input holds its
+own fetched bytes beside its whole estimate, so its tracked peak can pass
+`G` by those bytes with or without a carry.
+
+**Tests.** In `crates/ravel-maintain/src/rlog/scatter_spill.rs`, over six
+inputs of one row group and one estimate each unless stated:
+
+- `a_worker_fetches_the_next_groups_first_input_while_it_decodes`: hold
+  gates on the store's GETs, one worker, groups of two inputs. Inputs 0, 1
+  and 2 are held before any is released. With the runtime's one blocking
+  thread parked so that input 1's decode cannot finish, the only GET held
+  is input 2's, the next group's first. A worker with no carry holds none
+  there. Two inputs are carried over the three groups.
+- `the_next_groups_first_fetch_overlaps_on_the_clock`: one-input groups,
+  each GET a 40 ms delay on a paused clock. The spill's wall time and
+  fetch wait are exactly 3 delays, 120 ms, with five inputs carried, where
+  a worker with no carry takes 6 delays, 240 ms. At
+  `input_read_concurrency` 1 it takes exactly 6 delays and the store never
+  has two GETs in flight.
+- `a_group_is_claimed_ahead_only_while_a_get_is_free` and
+  `the_request_cap_spans_the_window_and_the_carry`: at a cap of 2 over
+  groups of two inputs, the next group's first input is neither fetched
+  nor charged while both GETs are in flight; and 41 inputs of 120 row
+  groups in 11 groups at a cap of 3 keep at most 3 GETs in flight, with
+  each row group fetched once, 10 inputs carried and the tracked peak
+  within the group memory.
+- `an_input_is_carried_within_its_estimate_and_the_share` and
+  `an_input_over_its_estimate_is_not_carried`: the byte rule as a table,
+  and an input priced one byte under its fetched bytes, which is not
+  carried: four inputs carried in exactly 4 delays where five take 3.
+- `the_group_share_bounds_the_inputs_read_ahead`: a group memory of `k`
+  estimates and `R` cuts groups of `k` inputs and carries 1, 2 and 5
+  inputs at `k` of 4, 2 and 1; one of 4 estimates cuts groups of 3; one of
+  a single estimate carries nothing. The tracked peak is within the group
+  memory for groups of two or more inputs.
+- `the_carry_is_fetched_while_its_worker_pushes`: with the worker's push
+  held inside the scratch allowance, the carry's released GET reaches the
+  store.
+- `a_worker_leaves_the_last_groups_to_the_other_workers`: three workers
+  over three groups each write fragments and carry nothing.
+- `a_stop_drops_the_carry_and_its_charges` and
+  `a_failed_carry_get_fails_the_spill_and_releases_its_charges`: the
+  level's stop token set, or the carry's GET failed by the store, with
+  three GETs in flight. The tracker's live terms return to zero and the
+  GETs still gated never reach the store.
+
+The differential tests of
+`crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`
+are unchanged and compare the route's objects with the two-level merge's.
+Their settings include group memories that cut several groups per worker:
+one run of them with a temporary marker at the admission (2026-12-14)
+admitted 115 inputs to a carry. No test pins that count.
+
+## Amendment (2026-12-14): the unit CPU budget amendment, a route unit's CPU-bound steps can be bounded to its core share (#3853)
+
+<!-- amendment-applies: none reason="adds a setting that is off by default; with it off every step runs where the earlier amendments say it runs, and no earlier wording is retired" -->
+
+The CPU share amendment bounds a unit through the worker counts the scatter
+route derives from the unit's core share: the spill's workers, the build's
+`W` range workers and its `E` encode tasks. Those counts do not bound the
+threads the workers keep busy at once. Each range worker reads its windows on
+the blocking pool, runs its window step (order, append and cut) on its own
+task, and keeps its own closed parts encoding on the read gate. A unit
+planned on 3 cores can therefore run more than 3 CPU-bound steps at a time.
+
+**Why: the measurement.** An 8 vCPU node at the default share of 3 cores
+ingested at 140,000 and at 160,000 log lines/s. It dropped lines during the
+build stage of every compaction unit and during the spill of none (measured
+2026-12-14, issue #3853 comment 7708324800). The figures of one unit's
+`scatter route built the unit` line:
+
+| Figure | Value | Source |
+|---|---|---|
+| Rows | 68,539,087 | measured 2026-12-14, issue #3853 comment 7708324800 |
+| Plan | `range_workers=3`, `encode_tasks=3`, `encode_task_bound="cores"` | measured 2026-12-14, issue #3853 comment 7708324800 |
+| Build wall time | 263 s | measured 2026-12-14, issue #3853 comment 7708324800 |
+| `encode_ns` | 923.3 s, 3.5 cores over the build | measured 2026-12-14, issue #3853 comment 7708324800; the cores are 923.3 over 263 |
+| `read_ns`, `order_ns`, `append_ns` and `cut_ns` together | 453.4 s, 1.7 cores over the build | measured 2026-12-14, issue #3853 comment 7708324800; the cores are 453.4 over 263 |
+| The two together | 1,376.7 s, about 5.2 cores against a share of 3 | the two rows above, summed |
+| Build wall time under a budget of 3 permits | 393 to 459 s | predicted, not measured: the planning read for issue #3853 (fleet task a0fd3a82) |
+
+The 459 s is the 1,376.7 s of the sixth row over 3 cores. The 393 s is the
+planning read's lower figure, which this amendment does not derive again.
+
+**Decision.**
+
+B1. *The setting.* `CompactorConfig::rlog_unit_cpu_budget`, default `false`,
+which `ravel-server` sets from `--maintain-unit-cpu-budget`. When it is set,
+a unit the scatter route takes has a budget of as many permits as the core
+share its plan was derived from (`RoutePlan::new`), at least 1. The spill
+and the build draw on the one budget.
+
+B2. *What holds a permit.* Each of these steps holds one permit for as long
+as it runs, and waits when none is free:
+
+- in the spill, each input's decode, and each group's partition and push to
+  the scratch extents. An input a worker fetched ahead as its next group's
+  carry (the spill carry amendment above) is decoded as that group's first
+  input, by the same step as any other input, so its decode holds a permit
+  too;
+- in the build, each range worker's entry listing, each window's scratch read,
+  each window step (order, append and cut), each part's encode, and each
+  part's read-back (its footer and content hash, before the PUT). The encode
+  is the `RlogWriter::finish_compacted_with_encode_stats` call, which also
+  returns the part's encode section times and bloom staging counts.
+
+B3. *Where the steps run.* With the budget on, the window step runs on
+tokio's blocking pool. With it off it runs on the range worker's own task,
+as before. The spill's steps, the entry listings and the scratch reads run
+on the blocking pool either way. An encode and a read-back take their permit
+before they ask the read gate (ADR-1702) and give it back once the gate has
+returned, so the gate runs at most the budget's count of the unit's jobs at
+once. A part under the gate's inline floor, and every part of a compactor
+with no read gate, still encodes on its encode task's thread and is read
+back on its range worker's, as before, with the permit held.
+
+B4. *What holds none.* Object store requests, opening, finishing and
+dropping a scratch extent, releasing scratch, the window plan's replay
+(`plan_windows`) and the spill's read-ahead, its carry's GETs included, take
+no permit. A worker polls its carry's GETs while its group's push waits for
+a permit and while the push runs. A unit the route refuses is built by the
+two-level merge, which takes none either.
+
+B5. *The same parts.* The window step is one function with the budget on
+and off. It stops at the first batch whose cut closes a part, so the part is
+queued behind the worker's encoding parts, and its tracker charges are made,
+before the rows after it are cut. The published parts, their order and their
+bytes are those of the route with no budget.
+
+B6. *Failures.* A step that returns an error fails the unit with that error,
+as with no budget. A panic in an entry listing, a scratch read or a window
+step resumes in the range worker that asked for it. A panic in a spill step
+is the invariant error a panicked scratch task already was, and a panic in
+an encode is the read gate's error, as before. The step's permit is given
+back in each case.
+
+B7. *The fields.* The `scatter route built the unit` line carries four
+fields, all 0 with the budget off:
+
+| Field | Meaning |
+|---|---|
+| `cpu_budget_cores` | The budget's permits. 0 with the budget off. |
+| `cpu_peak_running` | The most permits held at once. |
+| `cpu_wait_ns` | The time callers waited for a permit, summed over the waits that got one. |
+| `cpu_busy_ns` | The time the steps ran, summed over the steps. A step is timed from its first instruction on the thread that runs it, so the wait for a permit, for a blocking thread and for the read gate is not in it. |
+
+**Not in this amendment.** The route model's constants and
+`estimate_route_secs` stand as the route lifetime model amendment left them.
+They were measured on builds with no budget, so with the budget on the model
+does not price the longer build the table's last row predicts, and the
+route's `estimate_over_lifetime` check and unit admission are expected to
+price a budgeted unit short (the idle cores amendment below gives the
+route's check a second model for a unit under the budget, a build's CPU
+cost over its share; unit admission is still expected to price one short,
+and with the budget off the constants and `estimate_route_secs` stand).
+Thread priority is unchanged: a budgeted step
+runs at the priority of the pool it runs on (the idle cores amendment below
+adds a second tier of permits whose steps run at low priority, and which
+changes what B3 says of the read gate and what B7's fields count). The
+default stays off until a follow-up moves the steps to low-priority
+threads.
+
+**Not measured.** No run has measured the budget: not a build's wall time
+under it, and not whether ingest still drops lines during a budgeted build.
+
+**Tests.** In `crates/ravel-maintain/src/unit_cpu.rs`,
+`wait_and_busy_are_exact_for_two_steps_contending_for_one_core` pins
+`cpu_wait_ns` and `cpu_busy_ns` on an injected clock, and
+`no_more_steps_run_at_once_than_the_budget_has_cores`,
+`a_panicking_step_gives_its_permit_back` and
+`a_dropped_waiter_takes_no_permit` pin the permits. In
+`crates/ravel-maintain/src/rlog/scatter_build.rs`,
+`a_budget_of_three_runs_three_steps_at_once_and_no_budget_runs_more` builds
+at `W` 3 and `E` 3 with each worker's first encode held inside its body, and
+a count taken inside the steps themselves peaks at exactly 3 under a budget
+of 3 and above 3 with none;
+`the_read_gate_runs_no_more_of_a_units_encodes_than_its_budget` pins B3's
+bound on the gate;
+`a_budget_of_one_runs_one_step_at_a_time_and_builds_the_same_parts` pins B5
+across no budget and budgets of 3 and 1;
+`a_window_step_stopped_by_a_part_close_resumes_where_it_stopped` pins it for
+a window of 20,000 rows whose step stops at a part close and is taken up
+again, and pins B3's first two sentences on a one-thread runtime, where
+every window step runs on the range worker's thread with no budget and no
+step does under one; and
+`a_failed_or_panicking_step_fails_the_build_and_gives_its_permit_back` pins
+B6 for the build. In `crates/ravel-maintain/src/rlog/scatter_spill.rs`,
+`a_budget_of_two_runs_two_spill_steps_at_once_and_no_budget_runs_more` and
+`a_failed_or_panicking_spill_step_fails_the_spill_and_gives_its_permit_back`
+pin B2 and B6 for the spill, and
+`a_carried_inputs_decode_runs_under_the_unit_budget` pins B2 for a carried
+input: 4 workers under a budget of 2 over 41 one-input groups carry at
+least one input (34 in one run on 2026-12-14; the test asserts more than 0),
+the budget hands out exactly 82 permits for the 41 decodes and 41 pushes,
+and the most steps at once is exactly 2. The scatter differential test
+`f2_scatter_under_a_unit_cpu_budget_publishes_the_same_bytes_and_logs_its_figures`
+compares every object a unit leaves with no budget and under budgets of 3
+and 1, and pins B7's fields. In each of its three legs the line also carries
+every `encode_sections_*_ns` field, the five bloom staging counts and
+`spill_carry_inputs` exactly once, and the staging counts are equal across
+the legs;
+`f1_scatter_reads_a_whole_group_ahead_and_publishes_the_two_level_bytes`
+checks the four budget fields once each, all 0, beside the encode fields on
+a line with the budget off. In `services/ravel-server/src/config.rs`,
+`maintain_unit_cpu_budget_is_off_unless_the_flag_is_given` pins B1's default
+and the flag.
+
+## Amendment (2026-12-15): the real shard-hour scratch amendment, a real shard-hour spills about 2 times its stored bytes with lz4 pieces (#4976)
+
+<!-- amendment-applies: sections="Amendment (2026-12-09): the lz4 scratch amendment, scatter scratch factors with lz4 pieces (#4976)|Amendment (2026-12-11): the scatter default amendment, the route on by default with scratch defaults (#3853)" pointer="real shard-hour scratch amendment" -->
+
+The lz4 scratch amendment left the real shard-hour's factor with lz4
+pieces unmeasured and predicted it at about 2.3 to 2.6 times, from the
+1.62 times measured with zstd pieces. The scatter default amendment chose
+the 300 percent need on that prediction. This amendment records the
+measurement and changes no decision.
+
+Every unit the scatter route built in the def6 ceiling runs wrote 1.985 to
+2.015 times its inputs' stored bytes to scratch. That is 14 units of 65 to
+145 million rows, on one logs-benchmark corpus at 140,000 and 160,000
+lines/s, with the default 256 MiB group memory. The factor is the spill
+line's `scratch_bytes` over the route line's `stored_bytes`. Source:
+`benchmarks/rlog-compaction/scatter-scratch-def6-2026-12-14.md`.
+
+The measured factor is below the predicted range. It is also below the
+300 percent need, with a third of the need to spare, so no unit was
+refused as `scratch_need`. The 300 percent default stands:
+- it admits the measured real hours with margin;
+- it refuses the synthetic bucket's 5.213 times at 256 MiB groups, which
+  then takes the two-level merge.
+
+The measured factor is what a unit writes, not what admission requires.
+The route admits a unit only when its 300 percent need is free, and
+otherwise refuses it as `scratch_headroom`. The scratch volume and
+`--maintain-scratch-max-bytes` are therefore still sized at 3 times the
+largest unit's stored input bytes. A volume sized at the measured 2 times
+would make the route refuse every unit at admission.
+
+## Amendment (2026-12-14): the idle cores amendment, a route unit may run above its share on idle low-priority cores (#3853)
+
+<!-- amendment-applies: sections="Amendment (2026-12-12): the route lifetime model amendment, the scatter route's lifetime check prices the route (#3853)|Amendment (2026-12-11): the CPU share amendment, compaction yields cores to ingest in the default mode (#3853)|Amendment (2026-12-14): the unit CPU budget amendment, a route unit's CPU-bound steps can be bounded to its core share (#3853)" pointer="idle cores amendment" -->
+<!-- amendment-supersedes: phrase="price a budgeted unit short" pointer="idle cores amendment" -->
+
+The unit CPU budget amendment holds a route unit's CPU-bound steps to its
+core share. That keeps the unit off the cores ingest needs, and it leaves
+idle whatever cores neither of them uses.
+
+**Why: the figures.** They are the ones this change was specified from, on
+the 8 vCPU node of the unit CPU budget amendment at its default share of 3
+cores:
+
+| Figure | Value | Source |
+|---|---|---|
+| Ingest cost | 26 to 27 core-microseconds per log line | issue #3853 comments 7708324800, 7711001564 and 7708833018 |
+| Compaction cost | 24 to 28 core-microseconds per row | issue #3853 comments 7708324800, 7711001564 and 7708833018 |
+| Cores ingest needs at 140,000 log lines/s | about 3.7 | the first row times 140,000: 3.64 to 3.78 |
+| Cores left idle beside ingest and a unit on its share | about 1.3 of 8 vCPUs; no physical core of 4 under the measured idle CPU amendment | 8 less 3.7 less 3 |
+| Time to compact an hour ingested at 140,000 log lines/s | 4,103 s, against the 3,600 s it arrives in | issue #3853 comments 7708324800, 7711001564 and 7708833018 |
+
+**Decision.**
+
+I1. *The setting.* `CompactorConfig::rlog_unit_cpu_idle_cores`, default
+`false`, which `ravel-server` sets from `--maintain-unit-cpu-idle-cores`. It
+acts only on a unit that has a CPU budget (B1): with
+`rlog_unit_cpu_budget` off it changes nothing. `ravel-server` refuses to
+start with `--maintain-unit-cpu-idle-cores` and no
+`--maintain-unit-cpu-budget`, with a message naming both flags.
+
+I2. *Two tiers.* With the setting on, a unit's budget has two tiers. The
+share's permits are B1's, per unit and unchanged. The idle tier has no
+permits of its own: the process bounds it. The process counts the permits
+held under every budgeted unit, of either tier (`ProcessCpu` in
+`crates/ravel-maintain/src/unit_cpu.rs`), and hands out an idle permit only
+while that count is below the usable cores (and, since the measured idle
+CPU amendment below, only while the process's measured CPU leaves an idle
+physical core beyond the idle permits held). A unit whose share is every
+usable core has no idle tier. A step of B2 that asks while a share permit
+of its unit is free takes it. One that finds none free takes an idle permit
+when the process's count allows one. One that is refused waits for a share
+permit of its unit or for the count to allow an idle permit, whichever
+comes first. A step holds one permit, of one tier, for as long as it runs.
+
+A per-unit count of idle permits, the usable cores less the share for each
+unit, was specified first and rejected in review. Four units with a share
+of 2 each on 8 cores would each have had 6 idle permits beside the 8 share
+permits they hold together, and the pool of I3 would have run up to 6
+low-priority steps beside 8 at the default priority.
+
+The process bounds the idle tier only. A share permit is handed out as B1
+says, whatever the process's count is, so a share step does not wait for
+an idle step, which runs at low priority. The cost is that the count can pass
+the usable cores: when a unit starts steps on its share while other units
+hold idle permits, more permits than usable cores are held until those idle
+steps return, by at most the share permits taken since. No idle permit is
+handed out while the count is at or above the usable cores. A share permit
+given back while a step of its unit waits goes to that step and stays
+counted in between.
+
+I3. *Where an idle step runs.* On the process's maintenance CPU pool
+(`MaintainCpuPool` in `crates/ravel-maintain/src/unit_cpu.rs`): threads
+named `ravel-maint-cpu-N`, started once, by the first unit that has an idle
+tier, as many as there are usable cores and at least 1, whatever that
+unit's share is. The permits of I2 bound the work and not the threads, so a
+thread with no job waits on the pool's queue; each is started with a stack
+of 2 MiB (`MAINTAIN_CPU_STACK_BYTES`). On Linux each
+thread sets its own nice value to 19 before it takes a job, through
+`rustix::process::setpriority_process`, with no `unsafe` code; on Linux that
+call applies to the calling thread. On any other target the nice value is
+left as it is, and the pool runs its jobs at the priority its threads
+started with (but no idle permit is handed out off Linux since the measured
+idle CPU amendment, so there the pool runs no step). The pool owns its
+threads for the life of the process and
+never borrows one of tokio's blocking pool: an unprivileged thread cannot
+lower its nice value again (the planning read for issue #3853, fleet task
+a0fd3a82; no test here checks it), and the blocking pool also runs the
+write gate's ingest encodes (ADR-1702). A thread that cannot set its
+priority takes no job, and when none can the unit runs on its share alone
+and the process logs a warning. Units that run at once share the one pool.
+A step that holds an idle permit can wait for a pool thread when the pool
+started fewer threads than it asked for; that wait is in none of I7's
+figures. A step
+under a share permit runs where B3 says, at the priority of the pool it
+runs on.
+
+I4. *The read gate.* A part's encode or read-back that holds an idle permit
+runs on the maintenance CPU pool and does not ask the read gate, so it
+holds no gate permit a query could use while it runs at nice 19. One that
+holds a share permit is a read gate job, as B3 says.
+ADR-1702's idle-tier amendment records the same from the gate's side. The
+gate's inline floor does not apply on the idle tier: a part under the floor
+that holds an idle permit is encoded on the pool.
+
+I5. *The same parts.* Which tier a step runs under changes where it runs
+and nothing it computes. The published parts, their order and their bytes
+are those of the route with no budget.
+
+I6. *Failures.* A step that returns an error fails the unit with that
+error. A panic in a step under an idle permit resumes in the task that
+asked for it (`UnitCpuPermit::run`): for an entry listing, a scratch read, a
+window step or a read-back that is the range worker, and for an encode it
+is the encode's task, from which the range worker that lands the part
+resumes it. So an idle-tier encode that panics panics its range worker,
+where a share-tier one is the read gate's error (B6). A panic in a spill
+step is the invariant error of B6 on either tier. The pool's thread
+outlives a panicking step and the step's permit is given back.
+
+I7. *The fields.* The `scatter route built the unit` line carries three
+more fields, all 0 with the setting off (five since the measured idle CPU
+amendment, which adds `cpu_idle_busy_oncpu_ns` and, beside B7's
+`cpu_busy_ns`, `cpu_busy_oncpu_ns`):
+
+| Field | Meaning |
+|---|---|
+| `cpu_idle_cores` | The usable cores less the unit's share: the most idle permits the unit could hold at once, an upper bound it shares with every other budgeted unit of the process and not a count reserved for it. 0 with the setting off, with no budget, and for a unit whose share is every usable core. |
+| `cpu_idle_peak_running` | The most idle permits the unit held at once. |
+| `cpu_idle_busy_ns` | The time the unit's steps ran under an idle permit, summed over the steps, timed as `cpu_busy_ns` is. |
+
+With an idle tier, B7's `cpu_peak_running` and `cpu_busy_ns` count the
+share's permits and the steps under them only, and `cpu_wait_ns` is the
+wait for a permit of either tier.
+
+I8. *The route model under the budget.* For a unit under the unit CPU
+budget (B1), and for no other, the route's lifetime check
+(`route_estimate_past_lifetime`) prices the spill and build with a second
+model, `estimate_budgeted_route_secs`:
+
+`rows x 13.1 / min(Ws, share) + rows x 20.1 / share`
+
+microseconds, each divisor at least 1. `Ws` is the spill worker count, and
+the range worker count does not enter it. The spill term is the route
+lifetime model amendment's. With the budget off, which is the default, the
+check prices a unit with that amendment's model, `estimate_route_secs`,
+`rows x 13.1 / min(Ws, share) + rows x 7.6 / min(Wr, share)`, and this
+amendment changes neither its constants nor any figure it gives. The budget
+chooses the model: the idle cores setting of I1 does not. The budgeted build
+constant, `ROUTE_MODEL_BUDGETED_BUILD_CORE_US_PER_ROW`, stands beside the
+default model's `ROUTE_MODEL_BUILD_WORKER_US_PER_ROW` and is the CPU time
+of one measured build over its rows:
+
+| Figure | Value | Source |
+|---|---|---|
+| Rows | 68,539,087 | measured 2026-12-14, issue #3853 comment 7708324800 |
+| `read_ns` | 255.8 s | measured 2026-12-14, issue #3853 comment 7708324800 |
+| `order_ns` | 16.3 s | measured 2026-12-14, issue #3853 comment 7708324800 |
+| `append_ns` | 153.1 s | measured 2026-12-14, issue #3853 comment 7708324800 |
+| `cut_ns` | 28.2 s | measured 2026-12-14, issue #3853 comment 7708324800 |
+| `encode_ns` | 923.3 s | measured 2026-12-14, issue #3853 comment 7708324800 |
+| The five together | 1,376.7 core-seconds | the five rows above, summed |
+| Per row | 20.09 core-microseconds, 20.1 rounded up to one decimal | 1,376.7 over 68,539,087 |
+| Per row after the encode changes of pull requests #5152, #5160 and #5161, merged since | about 18.0 to 19.1 core-microseconds | predicted, not measured |
+
+The budgeted model prices a unit on its share only. The idle cores are not
+reserved for it, so no part of the estimate counts them. Its build term
+gives the measured build 459.2 s, the 1,376.7 core-seconds over 3 cores
+rounded as the constant is, and that build took 263 s with no budget. A
+build with no budget runs more steps at once than its share has cores (the
+unit CPU budget amendment's measurement), so it finishes sooner than the
+budgeted term says: 263 s is 0.57 of 459.2 s. The five units of the route
+lifetime model amendment's table, also built with no budget, are priced by
+the budgeted model at 1,018.9 s to 1,751.2 s for their spill and build, and
+measured 0.60 to 0.62 of that. No build under the budget has been measured
+against the term, which is why it applies to a budgeted unit alone: every
+measured build ran with no budget, and the default model is the one fitted
+to builds of that kind.
+
+A finding this amendment reports and does not act on: the default model's
+build term gives the measured build 68,539,087 x 7.6 / 3 = 173.6 s at its 3
+range workers on a share of 3, and the build took 263 s.
+
+Under the budget, at 2 spill workers on a share of 2 (16.6 microseconds per
+row), 108,000,000 rows finish at 1,792.8 s and 117,000,000 at 1,942.2 s
+with no time elapsed, and the check refuses from 216,867,470 rows. With the
+budget off at 2 spill and 2 range workers on that share it refuses from
+347,826,087, as before. So the route takes a unit of 280,000,000 rows with
+the budget off and refuses it as `estimate_over_lifetime` with the budget
+on. Under the budget the 109,822,045 row unit is priced at 1,823.0 s after
+its plan, and at 8 spill workers on 8 cores (4.15 microseconds per row)
+348,000,000 rows finish at 1,444.2 s. The budgeted build term is not the
+larger of the two at every worker count: at 1 range worker on a share of 3
+it is 20.1 / 3 = 6.7 microseconds per row against the default model's 7.6.
+Unit admission and `estimate_unit_wall_secs` keep the two-level model, with
+the budget on or off.
+
+**Predicted effect.** No run has measured the idle tier.
+
+| Figure | Value | Source |
+|---|---|---|
+| Ingest rate one 8 vCPU node sustains with its compaction keeping up, idle cores on, at the pre-C2 compaction cost | 138,000 to 152,000 log lines/s | predicted, issue #3853 comment 7708833018, whose label "pre-C2" is |
+| The same after C2 | 144,000 to 169,000 log lines/s | predicted, issue #3853 comment 7708833018 |
+
+**Not measured.** A build's wall time with idle cores on, whether ingest
+still drops lines beside one, and how much of the idle tier a unit gets
+while the node ingests. A nice 19 thread is meant to get little of a core
+that threads at the default priority also want, so the idle tier
+guarantees a unit nothing: the compaction backlog is what tells an
+operator whether it is enough (the operations guide names the two gauges
+to watch).
+
+**Defaults.** `--maintain-unit-cpu-budget` and
+`--maintain-unit-cpu-idle-cores` both stay off, and with both off the
+route's lifetime check prices a unit as it did before this amendment (I8).
+A benchmark of ingest beside compaction with both on decides whether either
+default changes; this amendment changes neither.
+
+**Tests.** In `crates/ravel-maintain/src/unit_cpu.rs`, on Linux,
+`an_idle_step_runs_at_nice_19_on_a_pool_thread_and_a_share_step_does_not`
+reads the nice value back with `rustix::process::getpriority_process`: 19 in
+a step under an idle permit, on a thread named `ravel-maint-cpu-N`, and the
+value the test started with (0 in the run of 2026-12-14) in four steps
+under share permits, on a tokio worker and on the test's thread.
+`a_step_takes_an_idle_permit_only_when_no_share_permit_is_free` pins I2 for
+one unit of 2 on 5 usable cores, with the permits held on both tiers and
+the room left on the process checked after every grant, and a share permit
+given back to a waiter still counted before the waiter holds it.
+`two_units_of_two_on_six_cores_run_six_steps_at_once_and_never_seven` pins
+I2 across units: two units of 2 on 6 usable cores, every step held inside
+its body, run 6 steps at once, 2 share permits per unit and 2 idle permits
+in all, a fourth step of each unit is refused, and the process's count and
+a count taken inside the steps both peak at exactly 6 over the run. Against
+a per-unit idle count that test fails with 8 permits held.
+`four_units_of_two_on_eight_cores_start_an_idle_step_only_below_eight` pins
+the case the per-unit count was rejected for: with the 8 share permits held
+every unit's third step is refused, one idle step starts once 7 are held,
+and the count peaks at 8.
+`a_share_step_is_not_refused_by_idle_steps_that_started_before_it` pins
+what I2 does not bound: a unit of 2 on 6 cores holds 2 share and 4 idle
+permits, a second unit's 2 share permits make 8, and the next idle permit
+is handed out only when 5 are held.
+`busy_time_is_counted_on_the_tier_a_step_ran_under` pins I7's two busy
+figures on an injected clock;
+`a_panicking_idle_step_gives_its_permit_back_and_keeps_its_thread` pins I6
+for `UnitCpuPermit::run` and the pool's thread;
+`an_idle_step_logs_to_its_callers_dispatcher` pins the tracing dispatcher;
+and `a_units_idle_cores_are_the_usable_cores_above_its_share` pins I7's
+`cpu_idle_cores` and I3's thread count, 8 for a first unit with a share of
+7 of 8 cores. In `crates/ravel-maintain/src/rlog/scatter_build.rs`,
+`a_budget_of_two_with_three_idle_cores_runs_five_steps_at_once_and_never_six`
+builds with five range workers under a share of 2, alone on a process of 5
+usable cores, each
+worker's first encode held inside its body: a count taken inside the steps
+peaks at exactly 5, the share's permits at exactly 2 and the idle tier's at
+exactly 3, and under a budget of 2 with no idle tier the count peaks at 2
+and the idle figures are 0; both publish the row path's parts.
+`an_encode_under_an_idle_permit_is_no_read_gate_job` pins I4: with five
+encodes held, the read gate's running count peaks at exactly 2, and its
+compaction jobs plus the encodes and read-backs that ran under idle permits
+(38 of 66 in the run of 2026-12-14; the test asserts at least 3) are two
+per part. The scatter differential test
+`f2_scatter_on_idle_cores_publishes_the_same_bytes_and_logs_its_figures`
+compares every object a unit leaves with no budget, with the idle setting
+and no budget, under the budget alone and under both, and pins I7's
+fields: on a share of 2 of 8 cores `cpu_idle_cores` is 6, and the unit,
+alone on its process, starts each idle step with fewer than 8 permits
+held. In `crates/ravel-maintain/src/compact.rs`,
+`budgeted_route_model_build_term_is_the_measured_units_core_cost`,
+`budgeted_route_model_prices_the_five_measured_units`,
+`budgeted_route_model_follows_the_spill_workers_and_the_share`,
+`budgeted_route_check_admits_the_measured_unit`,
+`budgeted_route_check_refuses_a_unit_past_its_lifetime_by_size`,
+`budgeted_route_check_refuses_a_unit_past_its_lifetime_by_elapsed_time` and
+`budgeted_route_lifetime_check_at_the_share_for_the_benchmark_units` pin
+I8's budgeted model, and
+`the_unit_cpu_budget_alone_moves_the_route_check_to_the_budgeted_model`
+pins which model the check uses: on 280,000,000 rows it does not refuse
+with the budget off and refuses with it on, with the idle cores setting on
+and off. The route lifetime model amendment's tests there
+(`route_model_reproduces_the_five_measured_units`,
+`route_model_follows_worker_counts_and_share`,
+`route_check_admits_the_measured_unit`,
+`route_check_refuses_a_unit_past_its_lifetime_by_size`,
+`route_check_refuses_a_unit_past_its_lifetime_by_elapsed_time` and
+`route_lifetime_check_at_the_share_for_the_benchmark_units`) run with the
+budget off and pin the default model's figures as that amendment states
+them. In
+`services/ravel-server/src/config.rs`,
+`maintain_unit_cpu_idle_cores_need_the_unit_cpu_budget` pins I1.
+
+## Amendment (2026-12-15): the measured idle CPU amendment, the idle tier admits a step only on measured idle physical cores (#5202)
+
+<!-- amendment-applies: sections="Amendment (2026-12-14): the idle cores amendment, a route unit may run above its share on idle low-priority cores (#3853)" pointer="measured idle CPU amendment" -->
+<!-- amendment-supersedes: phrase="the pool runs its jobs at the priority its threads started with" pointer="measured idle CPU amendment" -->
+<!-- amendment-supersedes: phrase="carries three more fields" pointer="measured idle CPU amendment" -->
+
+The idle cores amendment bounds the idle tier by a count of permits alone.
+Ingest holds no permit, so its load was invisible to that count: on the
+8-vCPU, 4-core node of the def7 run, ingest used about 4 vCPU while units
+held up to 5 idle permits, and one unit's idle steps ran 1,984 s of wall
+time for 524 s on a CPU (issue #5202). ADR-5213 decision 10 puts this fix
+in scope as task T9, before the cluster run. Both flags stay off by
+default; this amendment changes nothing at default configuration.
+
+**Decision.**
+
+M1. *A second condition.* The process (`ProcessCpu` in
+`crates/ravel-maintain/src/unit_cpu.rs`) hands out an idle permit only
+while I2's count allows one and its CPU source measures at least one idle
+core more than the idle permits already held, over every budget. A step
+asks the source only when it finds no share permit of its unit free; a
+waiter asks again when a permit is given back and once per 250 ms window.
+With the budget or the idle setting off, no step asks.
+
+M2. *The measurement.* On Linux the source (`ProcSelfCpu`) reads the
+process's user and system time from `/proc/self/stat`, less the time of the
+`ravel-maint-cpu-N` threads from `/proc/self/task/<tid>/stat`, over the
+window between two reads on the process's monotonic clock, at least 250 ms
+apart. It measures the process and not the node, since the usable cores
+are the process's and nice 19 orders threads only within one cgroup. A
+read more than two windows after the last one starts a new window and
+gives no measurement, so no figure averages a stretch with no ask. Until
+two reads a window apart have succeeded there is no measurement, and with
+none no idle permit is handed out.
+
+M3. *Share steps the figure has not seen.* The figure lags: a share step
+that started after its window began ran for at most part of that window.
+The process counts the share steps running, each from its first
+instruction on the thread it runs on to its return or unwind, not from
+when its permit was handed out, and the source records that count with
+each read it takes. Before the comparison of M1, the figure loses one core
+for each share step more running now than when the window began:
+max(0, running now - running at the window's start). Steps that return and
+are replaced inside the window take nothing off, since the window already
+counted their slots' CPU, and a permit handed out before the window began
+whose step waits at the read gate or in the blocking pool's queue counts
+once its step starts. Idle permits need no such step: the figure leaves
+the pool's threads out, and M1 already counts every idle permit held.
+
+M4. *Capacity.* The idle CPU is the capacity less the measured load. The
+capacity is the physical cores that the CPUs of the process's affinity
+mask (`sched_getaffinity`) sit on, one per distinct
+`/sys/devices/system/cpu/cpu<N>/topology/thread_siblings_list`, capped by
+the usable cores. The usable cores are `available_parallelism`, the lower
+of the mask's CPUs and the cgroup CPU quota floored to whole cores (at
+least 1), so the cap is the quota: 4 on a host of 8 vCPUs on 4 cores that the process owns whole, 4
+under a quota of 4 cores on a 64-vCPU, 32-core host, and 4 for a mask of
+one vCPU on each of 4 cores. A nice-19 step on the SMT sibling of a busy
+core takes execution units from the thread beside it, which nice cannot
+arbitrate, so siblings are not counted twice. With the mask or the topology
+unreadable the capacity is the usable cores, logged once.
+
+M5. *Off Linux.* The source (`NoCpuSource`) measures nothing, so a unit is
+built with no idle tier and the pool of I3 is not started: every step
+waits for a share permit, as under the budget alone, and `cpu_idle_cores`
+is 0.
+
+M6. *The fields.* Each timed step also records its thread's on-CPU time
+from `CLOCK_THREAD_CPUTIME_ID`, read inside its wall interval. The
+`scatter route built the unit` line carries `cpu_busy_oncpu_ns` beside
+`cpu_busy_ns` and `cpu_idle_busy_oncpu_ns` beside `cpu_idle_busy_ns`, all
+0 with no budget and off Linux. A step's on-CPU time is at most its wall
+time up to the skew between the two clocks.
+
+**Consequence.** On the 8-vCPU, 4-core node at the default share of 3, the
+capacity is 4 cores. An idle request comes only when the unit's 3 share
+permits are all held. With its 3 CPU-bound share steps running through the
+window, the measured load holds them and ingest, and M3 takes nothing more
+off: the idle CPU is about 4 - 3 - 3.7 for ingest at 140,000 log lines/s,
+below zero, read as none, so no idle permit is handed out while ingest runs
+at that rate. The predicted ingest rates in the idle cores amendment's
+Predicted effect table assumed about 1.3 idle vCPUs and do not hold under
+M4. On a host of 8 cores that are not SMT siblings, the same unit beside
+ingest using 2 cores leaves about 8 - 3 - 2 = 3 idle cores, so up to 3
+idle permits, with 6 permits held against I2's 8 usable cores.
+
+**Tests.** In `crates/ravel-maintain/src/unit_cpu.rs`:
+`no_idle_permit_while_the_cpu_source_reports_the_cores_busy` and
+`idle_permits_stop_at_the_measured_idle_capacity_not_at_the_usable_cores_less_the_share`
+pin M1; `a_waiting_step_takes_an_idle_permit_once_the_source_measures_one`
+the window re-ask; `a_budget_with_no_idle_tier_never_asks_the_cpu_source`
+the flags off;
+`the_proc_source_measures_the_process_less_its_idle_tier_threads_on_physical_cores`
+and `the_host_source_measures_this_process` M2's arithmetic and the host
+read; `a_read_more_than_two_windows_after_the_last_gives_no_idle_permit` the
+window bound, and it fails with the bound removed;
+`share_steps_started_since_the_window_began_count_against_the_measured_idle_cpu`,
+`share_steps_replaced_inside_the_window_take_no_core_off_the_measured_idle_cpu`
+and `a_share_permit_handed_out_before_the_window_counts_once_its_step_starts`
+pin M3, the last two failing against a count of share permits handed out
+since the window began, and
+`the_share_steps_running_return_to_zero_once_every_step_returns` its
+count;
+`capacity_is_the_physical_cores_of_the_affinity_mask_capped_by_the_usable_cores`
+pins M4 on fixture topologies;
+`a_process_that_cannot_measure_its_cpu_hands_out_no_idle_permit` and
+`a_process_that_cannot_measure_its_cpu_builds_no_idle_tier` pin M5;
+and `a_step_reports_its_on_cpu_time_beside_its_wall_time` pins M6. The
+scatter differential test
+`f2_scatter_idle_tier_follows_the_measured_cpu_and_logs_on_cpu_time` pins
+M1 and M6 through the route's own line.
+
+## Amendment (2026-12-18): the route-first amendment, a unit that can take the scatter route is held on the share, not widened (#5325)
+
+<!-- amendment-applies: sections="Amendment (2026-12-11): the CPU share amendment, compaction yields cores to ingest in the default mode (#3853)|Amendment (2026-12-14): the default share amendment, the default CPU share is 3 of 8 cores (#3853)" pointer="route-first amendment" -->
+
+The CPU share amendment widens a unit planned under the share past the
+share when it fits at no grant on the share's cores but fits on more: the
+least count above the share at which a lone unit fits, with reason
+`deadline_widening`. It holds a unit on the share for the scatter route
+(`share_route`) only when the unit fits at no count up to the whole
+machine. It said that no run had measured ingest against deadline
+widening. This amendment records the run that did, and changes which of
+the two a unit that can take the route gets.
+
+**Why: the measurement.** Three n2d-standard-8 nodes ran image
+`def9-2bb8c46f2` on default settings at 150,000, 160,000 and 170,000 log
+lines/s, each with an ingest ramp into its first hour (measured 2026-12-18,
+issue #5316 comment 7830812017). The ramp hour held fewer rows than a full
+hour, so its units were small enough that some fit the 2,160 s limit on 4
+or 8 cores but not on the share's 3. Lines dropped are the load writer's
+`logbench_lines_dropped_total` increments over 01:05 to 01:35Z, the window
+that held the ramp hour's compaction, scraped every 20 s. Each arm held its
+target through the window: sent and dropped lines together came to about 149,900,
+160,100 and 169,983 lines/s over 01:11 to 01:35Z.
+
+| Arm | Ramp-hour units | Lines dropped, 01:05 to 01:35Z | Source |
+|---|---|---|---|
+| 150,000 lines/s | 3 `share_route` on 3 cores, 1 `deadline_widening` on 8 | 5,931,200, all in the scrapes from 01:20:20 to 01:22:40; the 8-core unit ran from 01:17:21 to 01:22:30, and the `share_route` units before and after it dropped none | measured 2026-12-18, issue #5329 |
+| 160,000 lines/s | 4 `deadline_widening` on 4 cores | 13,745,328, in four bursts, each from 2 to 3 minutes before one widened unit's built line to the scrape after it | measured 2026-12-18, issue #5329 |
+| 170,000 lines/s | 4 `share` on 3 cores (they fit the limit there) | 0 | measured 2026-12-18, issue #5329 |
+
+Every burst fell in the last minutes of a widened unit, where the route
+builds its parts. The build runs `encode_tasks` per range worker, and both
+counts follow the unit's cores (the CPU share amendment lists encode tasks
+across range workers among what the share does not bound): 3 range workers
+with 3 encode tasks each on the share's 3 cores, 4 with 4 on 4 cores, and 8
+with 7 on 8 cores, from the units' built lines.
+
+Widening bought the units little. Each was built by the scatter route,
+and the time from its plan line to the route's "built the unit" line was:
+
+| Units | Rows per unit | Planned to built | Rows per second | Source |
+|---|---|---|---|---|
+| 150k arm, `share_route`, 3 cores (3 units) | 57,978,136 to 58,868,434 | 365.0 to 375.4 s | 156,828 to 158,829 | measured 2026-12-18, issue #5328 |
+| 160k arm, `deadline_widening`, 4 cores (4 units) | 48,724,719 to 50,715,606 | 303.6 to 325.5 s | 155,806 to 160,511 | measured 2026-12-18, issue #5328 |
+| 150k arm, `deadline_widening`, 8 cores (1 unit) | 56,558,945 | 308.6 s | 183,268 | measured 2026-12-18, issue #5328 |
+| 170k arm, `share`, 3 cores (4 units) | 38,924,156 to 40,515,641 | 264.4 to 283.8 s | 142,756 to 147,223 | measured 2026-12-18, issue #5328 |
+
+On the 150k node, the 8-core unit built at 183,268 rows/s against 156,828
+to 158,829 for the `share_route` units on 3 cores before and after it,
+about 16% faster, and it was the only unit of the hour during which ingest
+dropped lines. Across nodes, the 160k node's units on 4 cores built at the
+same rate as the 150k node's on 3; the two nodes ingested at different
+rates, so that comparison is weaker. Admission had priced these units at 2,164 to 2,615 s on the share
+(their `share_estimate_secs`), about seven times what they took, because it
+prices the two-level merge and the route built them (issue #5328 tracks the
+estimate). So the deadline that widening protected was not at risk, and
+the cores it took were the ones ingest needed.
+
+**Decision.** In `decide_admission_under_plan`, a unit planned under the
+share (reason `share`, a limited plan) that fits at no grant on the share's
+cores, with no other admitted unit running, is decided by whether it can
+take the scatter route, the same `route` the CPU share amendment's share
+route reads (`rlog::scatter_route_available`, and no `route_refused` or
+`share_route_abandoned` record on the bucket's learned state):
+
+```mermaid
+flowchart TD
+    A[unit planned under the share fits at no grant on the share's cores] --> B{can take the scatter route?}
+    B -- yes --> C["share_route: force-admitted alone on the share's cores, k = 1"]
+    B -- no --> D{fits at a count above the share?}
+    D -- yes --> E["deadline_widening: the least count that fits"]
+    D -- no --> F["deadline_widening: the whole machine, fits false"]
+```
+
+1. It can take the route: it is force-admitted alone on the share's cores
+   at `k = 1` with the whole merge budget, with reason `share_route`,
+   whether or not a count above the share would fit. This was the CPU share
+   amendment's path for a unit that fits at no count; it is now the path
+   for every unit that can take the route.
+2. It cannot: unchanged. Admission searches upward from one core above the
+   share for the least count at which a lone unit fits and plans it there
+   with reason `deadline_widening`, and a unit that fits at no count is
+   force-admitted on the whole machine.
+
+The upward search still runs for a unit held on the share, only to report
+it: the plan line's `deadline_fits` says whether some count above the share
+would have fit, as it does for a widened unit, so a reader can tell a unit
+held on the share by this amendment (`share_route` with `deadline_fits`
+true) from one that fit nowhere (`deadline_fits` false). Such a unit is
+admitted with an estimate past the admission limit, so it logs the same
+warn line as every forced admit.
+`ravel_maintain_compaction_deadline_widened_total` keeps its meaning, the
+units planned `deadline_widening`, and so no longer counts a unit that can
+take the route. Nothing else in the CPU share amendment changes: idle
+widening, a unit that fits at some grant on the share, the exclusivity of
+a widened or `share_route` unit, and the two learned records.
+
+**Why the learned records are enough.** The CPU share amendment's reason
+for widening was a unit that fits only above the share and would be
+stopped on every tick of a node that never goes idle. A unit held on the
+share that the route then cannot build is covered by the two records that
+amendment already keeps. A refusal by the route is recorded
+(`route_refused`), and the first lifetime abandon of a `share_route` run is
+recorded (`share_route_abandoned`). Either sends the bucket's next attempt
+down path 2. So the cost of holding a unit on the share is at most one
+attempt that does not finish, for a unit the route refuses or that
+overruns its lifetime there. The route's own lifetime check prices the
+route with the route model, so it refuses a unit that cannot finish on the
+share's cores before the unit spends its lifetime.
+
+**Rejected: gate widening on ingest load.** Issue #5325 asked for widening
+to stop while ingest is under load. A unit planned with reason `share` is
+already one planned while ingest was active, within the last
+`--maintain-ingest-idle-secs`; a process idle longer gets idle widening
+first. A load gate would therefore need a second state, "active and
+loaded", read from a signal this crate does not have (the ingest
+admission's pending bytes or the memory gate, in ravel-ingest and
+ravel-server), a threshold no run has calibrated, and a decision taken once
+at plan time for a unit that then runs for minutes while the load moves.
+In the measurement above, widening a route unit bought at most 16% of its
+build time and cost ingest millions of lines at each rate measured, so the
+simpler rule removes the cause without a new signal.
+
+**Rejected: widen only when the share estimate passes the lifetime.**
+Comparing the share estimate with the whole lifetime rather than the
+admission limit would have held the measured units on the share, since
+2,615 s is under 3,600 s. It keeps the decision on an estimate seven times
+high for route units, so a larger route unit would still be widened for
+a deadline it was not at risk of missing. It also changes what the
+admission limit means for units that cannot take the route, which the
+measurement says nothing about.
+
+**Rejected here, tracked separately: price route units with the route
+model.** With an estimate that matched the route, the measured units would
+have fit at the share and been planned `share`. That fixes admission's
+deferrals too, and is issue #5328. It needs admission to know, before the
+merge, whether a unit's geometry sends it to the two-level merge and
+whether the route's merge-time checks will pass. This amendment does not
+depend on it.
+
+**Consequences.**
+
+- On an 8-core node at the default share, every unit planned while ingest
+  is active that can take the route is planned on the share's 3 cores, and
+  its workers and encode tasks are derived from 3. The CPU share
+  amendment's list of what the share does not bound still applies, so this
+  bounds the work the unit starts, not the CPU it uses. Whether that
+  leaves ingest drop-free at 150,000 lines/s is predicted from the tables
+  above, not measured; a rerun at that rate is the acceptance for issue
+  #5329.
+- This amendment alone may not reach that. In the same 150,000 lines/s arm,
+  one full-hour unit of eight shed ingest in the last 7 minutes of its build
+  while planned on the share's 3 cores, with 3 range workers of 3 encode
+  tasks each and the unit CPU budget off (`cpu_budget_cores=0`, the
+  default), so holding a unit on the share is not enough by itself (issue
+  #5326 comment 7832760498). Whether bounding the build's CPU to the share
+  with `--maintain-unit-cpu-budget` removes that burst is measured there
+  before any default changes.
+- A route unit that would have fit on 4 cores and not on 3 takes about as
+  long as before, by the table above. One that would have fit only on more
+  cores than that takes longer, by up to the 16% the single 8-core unit
+  measured (predicted from one unit).
+- Still widened while ingest is active: a unit that cannot take the route,
+  either because the route is off (`--no-maintain-rlog-scatter`, no
+  scratch directory, or a configuration the route's first check rejects)
+  or because its bucket holds a route refusal or a
+  `share_route` abandon. (`ravel-cli maintain` turns the route off but
+  installs no unit pacing, so its units are planned under no share and
+  never widened.) No run has measured ingest
+  against those units; a load gate for them stays open (rejected above
+  for route units only).
+- A unit held on the share whose geometry merges in one level, or that
+  the route refuses, runs that merge on the share's cores. If it overruns
+  its lifetime the abandon is recorded and its next attempt is widened, so
+  one attempt can be lost where the CPU share amendment would have widened
+  it at once (predicted; no run has measured it).
+
+**Tests.** In `crates/ravel-maintain/src/compact.rs`:
+
+- `a_ramp_hour_route_unit_is_held_on_the_share`: a limited plan of 3 of 8
+  cores, an estimate of 2,226.0 s at 3 cores and 2,095.2 s at 4 (the 160k
+  arm's first ramp-hour unit), the 2,160 s limit. With `route` true the
+  decision is a forced admit at `grant_for(budget, 3, 1)` with widening
+  `share_cores` 3, `cores` 3, `route` true and `fits` true, and the plan is
+  reason `share_route` on 3 cores. With `route` false it is a
+  `deadline_widening` admit on 4 cores, `fits` true. With ingest idle past
+  the idle period the plan is `idle_widening` on 8 and no widening is
+  attempted.
+- `deadline_widening_plans_run_d_at_the_least_cores_that_fit` keeps run
+  D's figures for `route` false and no longer asserts that the route makes
+  no difference: with `route` true run D is held on the share's cores with
+  reason `share_route` and `fits` true.
+- `share_route_holds_a_first_attempt_on_the_share_when_no_count_fits`: its
+  last unit, run D with its stream estimate known and the route available,
+  is held on the share with reason `share_route`, where it was widened to
+  4.
+- Unchanged, since each unit they plan either is priced with `route` false
+  (the route off, no scratch root, or a learned refusal or abandon) or fits
+  at no count up to the whole machine, where the rule was already
+  `share_route`:
+  `without_the_route_a_unit_that_fits_nowhere_takes_the_whole_machine`,
+  `a_route_refusal_prices_the_next_attempt_without_the_route`,
+  `a_share_route_abandon_is_kept_until_the_bucket_is_forgotten` and
+  `a_share_route_unit_stopped_by_the_after_plan_estimate_is_widened_next`.
+  `a_deadline_widened_unit_runs_alone` and
+  `a_deadline_widened_unit_logs_its_cores_and_estimates` keep passing only
+  if their configuration has no scratch root, so the route is unavailable;
+  the task that implements this amendment checks that and, where it has
+  one, prices the unit with `route` false explicitly.

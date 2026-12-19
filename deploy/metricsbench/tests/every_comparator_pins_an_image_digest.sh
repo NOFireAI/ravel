@@ -59,7 +59,7 @@
 #      run`, `docker container create`) are matched too, as are global flags
 #      between `docker` and its subcommand. A backslash line continuation is
 #      joined before matching, since the image commonly sits on a line after
-#      the `docker run` token (ci.yml's RustFS and floci starts), and a line
+#      the `docker run` token (ci.yml's RustFS and Azurite starts), and a line
 #      inside a here-doc body (publish-images.yml's release-notes template,
 #      which contains a literal `docker pull ...` example for humans, not an
 #      invocation this job runs) is skipped. Every invocation on a logical
@@ -175,7 +175,7 @@ QUICKSTART_EXPECTED_PINNED_COUNT=6
 # rather than a third-party one: excluded from category 4 by exact string
 # match, not by pattern, so a typo'd variable reference does not silently
 # slip through as "exempt".
-RAVEL_IMAGE_VAR_REF='${RAVEL_IMAGE:-ghcr.io/nofireai/ravel-server:0.37.0}'
+RAVEL_IMAGE_VAR_REF='${RAVEL_IMAGE:-ghcr.io/nofireai/ravel-server:0.38.1}'
 
 # Category 5 scans every workflow under .github/workflows, the same glob
 # category 3 uses for action refs. A fixed file list would leave a workflow
@@ -197,7 +197,9 @@ RAVEL_IMAGE_VAR_REF='${RAVEL_IMAGE:-ghcr.io/nofireai/ravel-server:0.37.0}'
 # RustFS container and ran deploy/metricsbench/run.sh against the compose
 # stack instead (issue #940). Raised 12->13 when ci.yml's
 # object-store-contract job started the Azurite emulator (ADR-4158 D8).
-RUN_IMAGE_EXPECTED_COUNT=13
+# Lowered 13->12 when that job stopped starting its second fake-S3
+# container (issue #5287).
+RUN_IMAGE_EXPECTED_COUNT=12
 
 # Of those, the number that must carry a digest pin: every reference except
 # the three shell-variable exemptions below. Update deliberately alongside
@@ -206,8 +208,9 @@ RUN_IMAGE_EXPECTED_COUNT=13
 # all of which were digest pinned. Lowered 9->7 with the two telemetrygen
 # runs above, both digest pinned. Lowered 7->6 with metricsbench-nightly.yml's
 # RustFS run above, which was digest pinned. Raised 6->7 with the Azurite
-# run above, which is digest pinned.
-RUN_IMAGE_EXPECTED_PINNED_COUNT=7
+# run above, which is digest pinned. Lowered 7->6 with the second fake-S3
+# container run above, which was digest pinned.
+RUN_IMAGE_EXPECTED_PINNED_COUNT=6
 
 # The exact text of an extracted image argument (same stripping as the
 # extraction below: the whitespace-delimited token itself, quotes included
@@ -238,18 +241,18 @@ RUN_IMAGE_VAR_REF_RESOLVED='"$ref"'
 # assertion to notice -- same rationale as category 5's `find` call.
 
 # Exact number of `image:` lines across every deploy/k8s manifest: rustfs.yaml
-# (rustfs, aws-cli), floci.yaml (floci, curlimages/curl), and the three
-# local-tag example/operator manifests below: examples/ravelcluster-dev.yaml
-# and operator/operator.yaml, which kind loads, and
+# (rustfs, aws-cli), and the three local-tag example/operator manifests
+# below: examples/ravelcluster-dev.yaml and operator/operator.yaml, which kind
+# loads, and
 # examples/ravelcluster-azure.yaml, whose `ravel-server:latest` is a
 # placeholder for a pinned release image. Update deliberately if a manifest
 # gains, loses, or repoints an `image:` line.
-K8S_EXPECTED_IMAGE_COUNT=7
+K8S_EXPECTED_IMAGE_COUNT=5
 
-# Of those seven, the number that must carry a digest pin: every reference
+# Of those five, the number that must carry a digest pin: every reference
 # except the two kind-loaded local-tag exemptions below. Update deliberately
 # alongside K8S_EXPECTED_IMAGE_COUNT.
-K8S_EXPECTED_PINNED_COUNT=4
+K8S_EXPECTED_PINNED_COUNT=2
 
 # The exact text of a stripped `image:` reference (same stripping as
 # IMAGE_REFS above) that is a locally built image loaded into the kind
@@ -569,7 +572,7 @@ if [ "$workflow_scan_count" -gt 0 ]; then
   # A run: block is shell, not YAML, so a `docker run ...` line is scanned by
   # joining a trailing backslash continuation onto the next physical line
   # before matching (the image commonly lands on a later line than the
-  # `docker run` token itself: ci.yml's RustFS and floci starts). A line
+  # `docker run` token itself: ci.yml's RustFS and Azurite starts). A line
   # inside a here-doc body is skipped outright: publish-images.yml writes a
   # `docker pull ...` example into release notes for a human to read, which
   # is data this job emits, not a command this job runs. A `<<<` here-string

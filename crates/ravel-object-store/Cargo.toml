@@ -17,6 +17,11 @@ futures = { workspace = true }
 rand = { workspace = true }
 tracing = { workspace = true }
 crc32c = { workspace = true }
+# CRC-64/NVME for the read-side verification in
+# crates/ravel-object-store/src/s3/checksum.rs, which digests the entire body
+# of a full-object read that came back with a stored
+# `x-amz-checksum-crc64nvme`.
+crc-fast = { workspace = true }
 # S3 returns a stored upload checksum base64-encoded in `x-amz-checksum-*`;
 # the read-side verification in crates/ravel-object-store/src/s3/checksum.rs
 # (ADR-1696 decision 2) decodes it before recomputing the digest.

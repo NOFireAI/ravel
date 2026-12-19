@@ -358,6 +358,7 @@ async fn transient_store_failures_at_startup_delay_it_and_the_server_then_serves
         None,
         heartbeat,
         ravel_server::ipcrypt::IpcryptPolicy::disabled(),
+        ravel_server::logs_direct::DirectDecode::Off,
         retry,
     );
     let (started, marker_retries) = drive(startup, &clock, &mut slept_rx, async |retry| {

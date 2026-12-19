@@ -1,12 +1,25 @@
 #!/usr/bin/env bash
 # Start ravel-server (sql feature) against the configured store and return once
-# ./check passes. A server this state directory already runs is left alone.
+# ./check passes. A server this state directory already runs is left alone,
+# provided its start record shows --mode query.
+#
+# Every server runs in --mode query: it serves queries and runs no maintenance
+# loop and no scheduled fold; any other mode can write to the tenant. The flag is
+# added unless RAVEL_SB_SERVER_EXTRA_FLAGS already carries --mode query. Before
+# anything is written, start refuses: any other --mode, --disable-maintenance,
+# --audit-mode (the audit writer puts audit objects and commit records under the
+# tenant), --alert-rules-file (the alert evaluator writes), a value of
+# RAVEL_AUDIT_MODE other than off, and a newline in RAVEL_SB_SERVER_EXTRA_FLAGS
+# (only its first line would be checked and passed, yet all of it is stamped).
+# A server started this way runs no maintenance loop, no scheduled fold, no
+# audit writer and no alert evaluator. The admin fold route (POST
+# /api/v1/admin/fold) stays mounted in query mode; the adapter never calls it.
 #
 # Every start writes server-<n>.log (the server's own startup and run log) and
 # settings-<n>.txt (that log's "resolved" lines, ANSI colour removed: each
 # performance default and cache size the server settled on, and its source),
 # and appends one line to stamps.log: the binary, its sha256 and the full flag
-# list.
+# list (mode=query is its own field; extra= stays last).
 set -uo pipefail
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -15,9 +28,62 @@ sb_state
 sb_store_env
 [ -x "$RAVEL_SB_SERVER_BIN" ] || sb_die "RAVEL_SB_SERVER_BIN is not executable: $RAVEL_SB_SERVER_BIN"
 
-if [ -n "$(sb_server_pid)" ]; then
-  exit 0
+running="$(sb_server_pid)"
+if [ -n "$running" ]; then
+  cur="$(cat "$RAVEL_SB_STATE_DIR/server.count" 2>/dev/null)" || cur=""
+  stamp=""
+  if [[ "$cur" =~ ^[0-9]+$ ]]; then
+    stamp="$(grep " start n=$cur " "$RAVEL_SB_STATE_DIR/stamps.log" 2>/dev/null | tail -n 1)" || stamp=""
+  fi
+  recorded=""
+  case "$stamp" in
+    *" extra="*) recorded="$(printf '%s' "${stamp#* extra=}" | sed 's/\\ / /g')" ;;
+  esac
+  case " $stamp " in
+    *" mode=query "*) exit 0 ;;
+  esac
+  case " $recorded " in
+    *" --mode query "*) exit 0 ;;
+  esac
+  sb_die "the running server pid $running was not started in query mode (no mode=query or --mode query in its start record for n=${cur:-unknown}); run ./stop first"
 fi
+
+case "${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" in
+  *$'\n'*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS holds a newline: only its first line would be checked and passed, so the flags checked, passed and stamped would differ" ;;
+esac
+if [ -n "${RAVEL_AUDIT_MODE+set}" ] && [ "${RAVEL_AUDIT_MODE}" != off ] && [ -n "${RAVEL_AUDIT_MODE}" ]; then
+  sb_die "RAVEL_AUDIT_MODE is '$RAVEL_AUDIT_MODE': the server reads it as --audit-mode, and an audit writes audit objects and commit records under the tenant; unset it or set it to off"
+fi
+
+extra=()
+if [ -n "${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" ]; then
+  read -r -a extra <<<"$RAVEL_SB_SERVER_EXTRA_FLAGS"
+fi
+# Every server runs in --mode query. Another mode, or --disable-maintenance
+# (which still leaves the scheduled fold running in mode all), would let the
+# server write to the tenant.
+have_mode=0
+want_value=0
+for w in ${extra[@]+"${extra[@]}"}; do
+  if [ "$want_value" = 1 ]; then
+    want_value=0
+    [ "$w" = query ] || sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '--mode $w': the adapter starts servers only in --mode query because any other mode can write to the tenant"
+    continue
+  fi
+  case "$w" in
+    --mode)
+      have_mode=$((have_mode + 1))
+      want_value=1
+      ;;
+    --mode=query) have_mode=$((have_mode + 1)) ;;
+    --mode=*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': the adapter starts servers only in --mode query because any other mode can write to the tenant" ;;
+    --audit-mode | --audit-mode=*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': the adapter refuses --audit-mode with any value, off included, because a server with the audit on writes audit objects and commit records under the tenant; leave the flag out (the audit is off by default)" ;;
+    --alert-rules-file | --alert-rules-file=*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': the alert evaluator writes to the tenant" ;;
+    --disable-maintenance | --disable-maintenance=*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': the adapter starts servers only in --mode query because any other mode can write to the tenant" ;;
+  esac
+done
+[ "$want_value" = 0 ] || sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS ends in '--mode' with no value: the adapter starts servers only in --mode query because any other mode can write to the tenant"
+[ "$have_mode" -le 1 ] || sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries $have_mode mode words: the adapter starts servers only in --mode query because any other mode can write to the tenant"
 
 state="$RAVEL_SB_STATE_DIR"
 if [ ! -s "$state/token" ]; then
@@ -37,10 +103,7 @@ flags=(--store s3 --tenant-hash-unkeyed --shards "$RAVEL_SB_SHARDS"
   --tenant-token-file "$state/tenant-tokens"
   --listen-http "127.0.0.1:$RAVEL_SB_HTTP_PORT"
   --cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0)
-extra=()
-if [ -n "${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" ]; then
-  read -r -a extra <<<"$RAVEL_SB_SERVER_EXTRA_FLAGS"
-fi
+[ "$have_mode" = 1 ] || flags+=(--mode query)
 
 server_bin="$RAVEL_SB_SERVER_BIN"
 [[ "$server_bin" == /* ]] || server_bin="$PWD/$server_bin"
@@ -53,10 +116,11 @@ log="$state/server-$n.log"
 # The server runs from the state directory: a cwd-relative default, such as
 # its SQL spill directory, lands there and not in the adapter's directory.
 cd "$state" || sb_die "cannot enter $state"
+printf 'ravel adapter: starting ravel-server in --mode query (no maintenance loop, no scheduled fold)\n' >&2
 nohup "$server_bin" "${flags[@]}" ${extra[@]+"${extra[@]}"} </dev/null >"$log" 2>&1 &
 pid=$!
 printf '%s\n' "$pid" >"$state/server.pid"
-printf '%s start n=%s pid=%s bin=%s sha256=%s flags=%q extra=%q\n' \
+printf '%s start n=%s pid=%s bin=%s sha256=%s mode=query flags=%q extra=%q\n' \
   "$(sb_utc_now)" "$n" "$pid" "$server_bin" "$sha" "${flags[*]}" \
   "${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" >>"$state/stamps.log"
 

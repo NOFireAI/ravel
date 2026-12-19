@@ -1286,8 +1286,11 @@ cause is one of these:
 - a bucket whose records were rebuilt or re-stamped after it sealed.
 
 Maintenance leaves each such record out of its plans and keeps it,
-so nothing is lost and queries still return its rows. A warn
-line names each record's key.
+so nothing is lost and queries still return its rows. One warn
+line per bucket names the count, and a debug line names each
+record's key. A compaction plan for a bucket whose every record is
+late but fewer than the compaction minimum logs only the debug
+lines; the migration and erasure passes still warn for it.
 
 **Confirm.** For one bucket, `ravel-cli maintain status --tenant <t> --signal
 <s> --shard <n> --hour <n>` prints `late_commit_records`. Every pass that

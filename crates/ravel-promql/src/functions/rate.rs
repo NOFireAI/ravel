@@ -381,16 +381,13 @@ fn instant_value(samples: &[Sample], is_rate: bool) -> Option<f64> {
 /// increase/decrease asymmetry is irate-only.
 ///
 /// An exponential-schema sample paired with a custom-buckets one is a
-/// separate case `copy_to_scale` cannot bridge (a custom-buckets operand
-/// reports a schema sentinel far outside the exponential range, and rescaling
-/// the other operand to it overflows the bucket-index shift). Prometheus
-/// refuses to combine the two: `irate` treats the mismatch as a reset (`Sub`
+/// separate case `copy_to_scale` refuses to bridge. Prometheus also refuses
+/// to combine the two: `irate` treats the mismatch as a reset (`Sub`
 /// never runs, the later histogram is returned alone) and `idelta` (which
 /// always subtracts) has no reset escape, so it returns no value at all,
 /// alongside [`mixed_exponential_custom_schemas_warning`]. Detect this before
-/// `min_scale`/`copy_to_scale` are ever computed, not by hardening
-/// `copy_to_scale`'s shift arithmetic: even a bounded shift would silently
-/// combine bucket layouts Prometheus does not consider comparable.
+/// `min_scale`/`copy_to_scale` are ever computed: `copy_to_scale`'s error
+/// drops the pair, which is not the reset `irate` has to answer.
 ///
 /// A pair whose samples both use custom buckets but carry different boundaries
 /// is a case that schema-type check cannot see: both sides hold
@@ -450,21 +447,21 @@ pub(crate) fn instant_value_hist(
         // Prometheus' `instantValue` shape: subtract unless the pair is a
         // reset. The `schema_type_mismatch` short-circuit stays ahead of it
         // because an explicit `No`/`Gauge` hint would otherwise send an
-        // exponential/custom-buckets pair into `copy_to_scale`, whose
-        // bucket-index shift cannot bridge the custom-buckets sentinel.
+        // exponential/custom-buckets pair into `copy_to_scale`, whose refusal
+        // would drop the element instead of returning the later histogram.
         let is_reset = schema_type_mismatch || last.detect_reset(previous);
         if !is_reset {
             let min_scale = previous.scale.min(last.scale);
-            result = result.copy_to_scale(min_scale);
-            result.sub_assign(&previous.copy_to_scale(min_scale));
+            result = result.copy_to_scale(min_scale).ok()?;
+            result.sub_assign(&previous.copy_to_scale(min_scale).ok()?);
         }
     } else {
         // idelta always subtracts (no reset escape at all) once a schema-type
         // mismatch has been ruled out above; the schema-increase/decrease
         // asymmetry above is irate-only.
         let min_scale = previous.scale.min(last.scale);
-        result = result.copy_to_scale(min_scale);
-        result.sub_assign(&previous.copy_to_scale(min_scale));
+        result = result.copy_to_scale(min_scale).ok()?;
+        result.sub_assign(&previous.copy_to_scale(min_scale).ok()?);
     }
     result.counter_reset_hint = ResetHint::Gauge;
     if is_rate {

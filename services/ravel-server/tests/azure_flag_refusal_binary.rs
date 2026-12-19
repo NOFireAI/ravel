@@ -32,7 +32,12 @@ const AZURE_STORE: [&str; 6] = [
 /// for a flag that has none) and a value the flag parses. Several values
 /// equal the flag's default: the refusal reads where a value came from, not
 /// what it is.
-const REFUSED_UNDER_AZURE: [(&str, &str, &str); 17] = [
+const REFUSED_UNDER_AZURE: [(&str, &str, &str); 18] = [
+    (
+        "--s3-max-whole-read-bytes",
+        "RAVEL_S3_MAX_WHOLE_READ_BYTES",
+        "67108864",
+    ),
     (
         "--s3-endpoint",
         "RAVEL_S3_ENDPOINT",

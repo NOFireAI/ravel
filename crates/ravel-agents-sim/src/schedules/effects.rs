@@ -1019,9 +1019,8 @@ fn crashes(out: &ScheduleOutcome) -> usize {
 }
 
 /// Run each worker alone under its own seeded script, every lease past its
-/// grace before the next. Two workers polling at once can reach the
-/// takeover race [`takeover_retried_on_fresh_head_fences_a_live_turn`]
-/// pins, so the batches hand work over one worker at a time. Returns the
+/// grace before the next. The batches' pinned totals are measured on this
+/// hand-over; [`concurrent_pollers`] runs two workers at once. Returns the
 /// last outcome and the crashes across all of them.
 fn relay(rig: &Rig, seed: u64, workers: Vec<Actor>) -> (ScheduleOutcome, usize) {
     let mut last = None;
@@ -1441,32 +1440,39 @@ fn versions(seed: u64) -> Totals {
 }
 
 /// Two inputs, two workers polling at once, nobody killed and the clock
-/// never moved, so no lease runs out. Returns the turns that ended fenced
-/// `OwnershipLost`.
-fn concurrent_pollers(seed: u64) -> usize {
+/// never moved, so no lease runs out. Returns the turns that committed, the
+/// turns that ended fenced `OwnershipLost`, and the HEAD conflicts.
+fn concurrent_pollers(seed: u64) -> (usize, usize, u64) {
     let rig = Rig::new(FaultPlan::empty());
     create_with_inputs(&rig, 2);
     let ends = Ends::default();
     let w1 = stepper(&rig, "w1", 10, PI, 2, &ends);
     let w2 = stepper(&rig, "w2", 20, PI, 2, &ends);
     run(&rig, seed, seeded(seed, 2, 80, 0), vec![w1, w2]).expect("schedule");
-    ends.all().iter().filter(|(_, e)| *e == Ended::Lost).count()
+    let ends = ends.all();
+    let count = |ended| ends.iter().filter(|(_, e)| *e == ended).count();
+    (
+        count(Ended::Committed),
+        count(Ended::Lost),
+        rig.publish_totals().1,
+    )
 }
 
-/// Suspected defect in the runtime's takeover. `takeover_due` reads a HEAD
-/// whose owner holds no active turn; the owner then begins one, the
-/// takeover's CAS conflicts, and the store's publish loop applies
-/// `Takeover` again to the fresh HEAD. The kernel checks only the observed
-/// epoch, which `BeginTurn` does not move, so the takeover lands on a live
-/// turn whose lease never ran out and its owner is fenced `OwnershipLost`.
-/// `Coordinator::takeover_due` documents the takeover as allowed only
-/// while the owner holds no active turn or its lease and grace ran out.
-/// 25 of the 64 batch seeds reach it with no fault at all; this is the
-/// first.
+/// `takeover_due` reads a HEAD whose owner holds no active turn; the owner
+/// then begins one and the takeover's CAS conflicts. The store's retry of
+/// the takeover is refused on the fresh HEAD, because the active turn is not
+/// the one the takeover observed, so the live turn commits.
 #[test]
-#[ignore = "suspected defect #3415: a takeover re-applied after a lost CAS fences a live turn"]
-fn takeover_retried_on_fresh_head_fences_a_live_turn() {
-    assert_eq!(concurrent_pollers(0x5eed_0001), 0);
+fn takeover_retried_on_fresh_head_leaves_a_live_turn_alone() {
+    let mut conflicts = 0;
+    for seed in seeds() {
+        let (committed, lost, conflicted) = concurrent_pollers(seed);
+        assert_eq!((committed, lost), (2, 0), "seed {seed}");
+        conflicts += conflicted;
+    }
+    if Batch::from_env().is_default() {
+        assert!(conflicts > 0, "no seed raced a HEAD write");
+    }
 }
 
 #[test]

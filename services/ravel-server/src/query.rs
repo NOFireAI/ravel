@@ -28,6 +28,11 @@ use crate::ServerConfig;
 /// query path can supply, so both server-owned handlers report exactly that,
 /// and the divergence between the estimate and the actual stays computable from
 /// the response as well as from `/metrics`.
+///
+/// `s3GetRequests` counts store GET calls. `s3GetHttpRequests` (ADR-5171
+/// decision 4) is that count plus the HTTP requests the snapshot's charge
+/// sites counted beyond one per call, a field the PromQL shape does not
+/// carry.
 pub fn accounting_stats_json(
     accounting: &QueryAccountingSnapshot,
     peak_asked_intermediate_bytes: u64,
@@ -36,6 +41,9 @@ pub fn accounting_stats_json(
     serde_json::json!({
         "accounting": {
             "s3GetRequests": accounting.s3_requests(AccountedOp::Get),
+            "s3GetHttpRequests": accounting
+                .s3_requests(AccountedOp::Get)
+                .saturating_add(accounting.s3_get_extra_requests()),
             "s3GetBytes": accounting.s3_bytes(AccountedOp::Get),
             "s3ListRequests": accounting.s3_requests(AccountedOp::List),
             "s3ListBytes": accounting.s3_bytes(AccountedOp::List),
@@ -417,7 +425,8 @@ pub fn build_catalog_for_server(
                 .per_tenant_ceiling
                 .then_some(sizing.cache_capacity_per_tenant),
             "catalog record caches sized: one process-wide budget over both caches of every \
-             tenant, carved from the process memory budget; past tenant_floors_held actively \
+             tenant, charged to the shared memory budget for the bytes the caches hold, not \
+             carved from it; past tenant_floors_held actively \
              queried tenants the floors win and the caches hold up to \
              floor_bytes_per_tenant per tenant, above the budget"
         ),
@@ -1950,6 +1959,10 @@ fn build_sql_state_inner(
         // metric registrations.
         segment_timing: SqlConfig::default().segment_timing,
         aggregate_reserve_ahead: SqlConfig::default().aggregate_reserve_ahead,
+        // ADR-5255 decision 12: off here; `--count-index-reads` turns it on
+        // through `SqlExecutor::set_count_index_reads` once this state is
+        // built.
+        count_index_reads: false,
     }
     .with_spill_resolved(
         spill.off,

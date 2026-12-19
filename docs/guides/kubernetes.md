@@ -86,13 +86,13 @@ leaves the cluster running so you can look at it.
 | `RAVEL_SERVER_IMAGE` | `ravel-server:kind-dev` | Server image tag. |
 | `RAVEL_OPERATOR_IMAGE` | `ravel-operator:kind-dev` | Operator image tag. |
 | `RAVEL_SKIP_IMAGE_BUILD` | `0` | `1` skips `docker build` and uses the two tags as-is; they must already exist in the local docker daemon. This is how CI reuses the binaries `scripts/build-prebuilt-binaries.sh` builds. |
-| `RAVEL_FAKE_S3_BACKEND` | `floci` | `floci` or `rustfs`. |
+| `RAVEL_FAKE_S3_BACKEND` | `rustfs` | `rustfs` is the only accepted value; any other value is refused before the cluster is touched. |
 | `RAVEL_TENANT_NAME` | `demo-tenant` | Tenant to provision. |
 | `RAVEL_TENANT_TOKEN` | `demo-token` | Its bearer token. |
 
 ### The fake S3 backend
 
-`deploy/k8s/floci.yaml` and `deploy/k8s/rustfs.yaml` are the same shape: a
+The fake S3 backend is RustFS. `deploy/k8s/rustfs.yaml` holds a
 single-replica Deployment, a Service, and a bucket-create Job. The operator
 starts every `ravel-server` pod with `--require-bucket-protection`, so the
 Job creates a protected bucket:
@@ -111,19 +111,14 @@ so the Job runs again on a reused cluster. A backend pod can still hold a
 bucket from an older manifest, created without Object Lock. That bucket fails
 the read-back. Delete the pod to start from an empty store.
 
-floci is the default. The `floci_contract` test in the object-store crate
-gates it. In CI, that test runs the full object-store contract suite plus the
-mandatory capability and multipart probes against a real floci.
+The `rustfs_contract` test in the object-store crate gates the backend. The
+object-store-contract CI job runs it, the full object-store contract suite
+plus the multipart proofs, against a real RustFS on every change to the
+object-store area.
 
-RustFS is the named fallback. If a floci release stops satisfying that
-contract, set `RAVEL_FAKE_S3_BACKEND=rustfs` to switch the whole environment
-to RustFS. The object-store-contract CI job runs the full contract suite
-against RustFS on every change. Ravel maintains both manifests.
-
-Use neither backend for anything but development. There is no persistent
-volume, so the bucket lives in the pod's ephemeral filesystem and is gone when
-the pod restarts. floci also accepts any credentials without verifying
-request signatures.
+Use this backend for development only. There is no persistent volume, so the
+bucket lives in the pod's ephemeral filesystem and is gone when the pod
+restarts.
 
 ### Secrets
 
@@ -613,9 +608,11 @@ Each path computes its need before it reads its first block and refuses the
 unit, naming the need and the free space, when the directory cannot hold
 it:
 
-- The scatter route needs 300 percent of the unit's stored input bytes. A
-  real logs shard-hour spilled 1.62 times its stored bytes with zstd pieces
-  and is predicted, not measured, at 2.3 to 2.6 times with lz4 pieces. A
+- The scatter route needs 300 percent of the unit's stored input bytes.
+  Real logs shard-hours spilled 1.985 to 2.015 times their stored bytes
+  with lz4 pieces at the default 256 MiB group memory (measured
+  2026-12-14,
+  `benchmarks/rlog-compaction/scatter-scratch-def6-2026-12-14.md`). A
   unit the route refuses, at admission or by writing past that need, falls
   back to the two-level merge.
 - The two-level merge needs 130 percent. A unit it cannot admit either is
@@ -1088,7 +1085,7 @@ The operator refuses a spec whose rendered pods cannot start in the same way,
 before it creates anything. A plaintext `http://` `spec.storage.s3.endpoint`
 whose host is not loopback, with `spec.storage.s3.allowHttp` unset, reports
 `Degraded=True` with reason `PlaintextS3Endpoint` and a message naming the
-field to set. A cluster that pointed at an in-cluster RustFS or floci by
+field to set. A cluster that pointed at an in-cluster RustFS by
 Service name before the endpoint rule changed is in this state after an
 upgrade. Set `allowHttp: true` to accept plaintext, or move the endpoint to
 `https://`.

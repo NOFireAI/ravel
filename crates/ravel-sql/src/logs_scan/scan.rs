@@ -203,6 +203,95 @@ pub(super) fn refuse_unreadable_version(seg: &SegmentRef) -> Result<(), SqlError
     }))
 }
 
+/// The kind of open a unit's reads are reported under on the scan entry
+/// (ADR-5173 decision 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnitKind {
+    /// A planned unit opened under a confirmed TopK: the units
+    /// [`BlockMetrics::threshold_units_fetched`] counts.
+    ThresholdUnit,
+    /// An unplanned unit ([`OwnedSeg::unplanned`]), with or without a TopK.
+    Unplanned,
+    /// Every other open: a fast-path segment, a prefetch, and a planned unit
+    /// of a scan with no confirmed TopK. Its bytes are in no split figure.
+    Other,
+}
+
+/// One partition's tallies of what its unit opens read, by kind (ADR-5173
+/// decision 6): two children of the scan entry's handle
+/// ([`QueryAccounting::child`]).
+///
+/// An open of a [`UnitKind::ThresholdUnit`] or [`UnitKind::Unplanned`] unit,
+/// a row-path reopen and a retried open included, is called with its kind's
+/// child, so each of its charges lands on the child and on the scan entry in
+/// the same call. The scan entry is therefore charged as it was before the
+/// tallies existed, and no charge waits for an open to return or for a unit
+/// to end. An open of [`UnitKind::Other`] is called with the scan entry's
+/// handle itself.
+///
+/// The four split figures are each child's GET wire bytes and GET calls,
+/// which [`LogsScanExec`]'s `metrics()` reads from the children when it is
+/// asked ([`UnitTallies::publish`]): wire bytes as transferred, the bytes a
+/// coalesced range bridged included and cache-served bytes excluded, and
+/// store GET calls, each counted as the scan entry's `s3GetWireBytes` and
+/// `s3GetRequests` count it. Both are inside those two figures. The scan
+/// entry's GET bytes in neither child are those of its other opens: a
+/// fast-path segment, and a planned unit of a scan with no confirmed TopK.
+#[derive(Clone, Debug)]
+pub(super) struct UnitTallies {
+    partition: usize,
+    /// The opens of the units [`BlockMetrics::threshold_units_fetched`]
+    /// counts.
+    threshold_units: QueryAccounting,
+    /// The opens of the units [`BlockMetrics::unplanned_segments`] counts.
+    unplanned: QueryAccounting,
+}
+
+impl UnitTallies {
+    /// Tallies for `partition`, forwarding to `scan`, the scan entry's handle
+    /// ([`PhaseAccounting::scan`]).
+    pub(super) fn new(scan: &QueryAccounting, partition: usize) -> Self {
+        UnitTallies {
+            partition,
+            threshold_units: scan.child(),
+            unplanned: scan.child(),
+        }
+    }
+
+    /// The handle an open of a unit of `kind` is called with; `scan` is the
+    /// handle these tallies forward to.
+    fn handle(&self, kind: UnitKind, scan: &QueryAccounting) -> QueryAccounting {
+        match kind {
+            UnitKind::ThresholdUnit => self.threshold_units.clone(),
+            UnitKind::Unplanned => self.unplanned.clone(),
+            UnitKind::Other => scan.clone(),
+        }
+    }
+
+    /// Adds the four split figures to `set` as this partition's counters,
+    /// each read from its child as it stands now.
+    pub(super) fn publish(&self, set: &mut MetricsSet) {
+        let get = AccountedOp::Get;
+        let (units, unplanned) = (self.threshold_units.snapshot(), self.unplanned.snapshot());
+        for (name, value) in [
+            (METRIC_THRESHOLD_UNIT_WIRE_BYTES, units.s3_bytes(get)),
+            (METRIC_THRESHOLD_UNIT_GET_REQUESTS, units.s3_requests(get)),
+            (METRIC_UNPLANNED_WIRE_BYTES, unplanned.s3_bytes(get)),
+            (METRIC_UNPLANNED_GET_REQUESTS, unplanned.s3_requests(get)),
+        ] {
+            let count = Count::new();
+            count.add(usize::try_from(value).unwrap_or(usize::MAX));
+            set.push(Arc::new(Metric::new(
+                MetricValue::Count {
+                    name: name.into(),
+                    count,
+                },
+                Some(self.partition),
+            )));
+        }
+    }
+}
+
 type OpenFuture = Pin<Box<dyn Future<Output = DFResult<Option<LogSegmentScan>>> + Send>>;
 
 /// Fetch one segment's bytes and open its pruned, column-projected scan
@@ -221,6 +310,7 @@ type OpenFuture = Pin<Box<dyn Future<Output = DFResult<Option<LogSegmentScan>>> 
 /// typed error rather than silently scanning without the cross-check (issue
 /// #2417), since a caller that could reach this function without it is a bug
 /// in this module, not a runtime condition to tolerate.
+#[allow(clippy::too_many_arguments)]
 fn open_segment_subset(
     ctx: Arc<PartitionCtx>,
     seg: SegmentRef,
@@ -229,6 +319,7 @@ fn open_segment_subset(
     footer: Option<LogFooter>,
     whole_object: Option<CarriedWholeObject>,
     dirs: Option<Arc<CarriedDirs>>,
+    reads: QueryAccounting,
 ) -> OpenFuture {
     Box::pin(async move {
         refuse_unreadable_version(&seg)?;
@@ -248,7 +339,7 @@ fn open_segment_subset(
                 dirs.as_ref().and_then(|c| c.sections.as_ref()),
                 whole_object,
                 dirs.as_ref().map(|c| &c.dirs),
-                ctx.phase_accounting.scan(),
+                &reads,
             )
             .await
             .map_err(SqlError::from)?;
@@ -276,7 +367,11 @@ fn open_segment_subset(
 /// the plan bound (ADR-2677 decision 2), which has one owner and no plan: the
 /// open prunes blocks from the directory the whole read holds, and the caller takes
 /// the survivor list from [`LogSegmentScan::survivor_block_indices`].
-fn open_segment_whole(ctx: Arc<PartitionCtx>, seg: SegmentRef) -> OpenFuture {
+fn open_segment_whole(
+    ctx: Arc<PartitionCtx>,
+    seg: SegmentRef,
+    reads: QueryAccounting,
+) -> OpenFuture {
     Box::pin(async move {
         refuse_unreadable_version(&seg)?;
         let mut scan = ctx
@@ -286,7 +381,7 @@ fn open_segment_whole(ctx: Arc<PartitionCtx>, seg: SegmentRef) -> OpenFuture {
                 ctx.tenant_hash,
                 &ctx.query,
                 &ctx.columns,
-                ctx.phase_accounting.scan(),
+                &reads,
             )
             .await
             .map_err(SqlError::from)?;
@@ -313,7 +408,11 @@ fn open_segment_whole(ctx: Arc<PartitionCtx>, seg: SegmentRef) -> OpenFuture {
 /// out, in both entry points alike, and records the survivor list; a
 /// content list of only `Contains` and `BodyMatch` arms is evaluated per row
 /// by the reader in both alike.
-fn open_segment_ranged(ctx: Arc<PartitionCtx>, seg: SegmentRef) -> OpenFuture {
+fn open_segment_ranged(
+    ctx: Arc<PartitionCtx>,
+    seg: SegmentRef,
+    reads: QueryAccounting,
+) -> OpenFuture {
     Box::pin(async move {
         refuse_unreadable_version(&seg)?;
         let mut scan = ctx
@@ -323,7 +422,7 @@ fn open_segment_ranged(ctx: Arc<PartitionCtx>, seg: SegmentRef) -> OpenFuture {
                 ctx.tenant_hash,
                 &ctx.query,
                 &ctx.columns,
-                ctx.phase_accounting.scan(),
+                &reads,
             )
             .await
             .map_err(SqlError::from)?;
@@ -337,11 +436,16 @@ fn open_segment_ranged(ctx: Arc<PartitionCtx>, seg: SegmentRef) -> OpenFuture {
 
 /// One segment's open on the whole-segment fast path, routed by
 /// [`PartitionCtx::open_by_column_chunk`].
-fn open_segment_fast(ctx: Arc<PartitionCtx>, seg: SegmentRef, by_column_chunk: bool) -> OpenFuture {
+fn open_segment_fast(
+    ctx: Arc<PartitionCtx>,
+    seg: SegmentRef,
+    by_column_chunk: bool,
+    reads: QueryAccounting,
+) -> OpenFuture {
     if by_column_chunk {
-        open_segment_ranged(ctx, seg)
+        open_segment_ranged(ctx, seg, reads)
     } else {
-        open_segment_whole(ctx, seg)
+        open_segment_whole(ctx, seg, reads)
     }
 }
 
@@ -1293,7 +1397,12 @@ impl LogScanStream {
                     break;
                 };
                 let ordinal = next.ordinal;
-                let open = open_segment_fast(Arc::clone(&self.ctx), next.seg.clone(), true);
+                let open = open_segment_fast(
+                    Arc::clone(&self.ctx),
+                    next.seg.clone(),
+                    true,
+                    self.unit_handle(UnitKind::Other),
+                );
                 slot.prefetched.push_back(Prefetch {
                     owned: next,
                     issued: Instant::now(),
@@ -1477,6 +1586,7 @@ impl LogScanStream {
                     Arc::clone(&self.ctx),
                     seg,
                     self.current_by_chunk,
+                    self.unit_handle(self.unit_kind()),
                 ))
             }
             Reopen::Rows { skip } => {
@@ -1519,11 +1629,12 @@ impl LogScanStream {
     /// list, footer and directories, with the carried whole object `take()`n,
     /// so it is consumed at most once by construction.
     fn row_reopen(&mut self, seg: SegmentRef) -> OpenFuture {
+        let reads = self.unit_handle(self.unit_kind());
         if self.fast_whole_segment {
             let by_chunk = self.ctx.open_by_column_chunk(&seg);
-            open_segment_fast(Arc::clone(&self.ctx), seg, by_chunk)
+            open_segment_fast(Arc::clone(&self.ctx), seg, by_chunk, reads)
         } else if self.current_unplanned {
-            open_segment_whole(Arc::clone(&self.ctx), seg)
+            open_segment_whole(Arc::clone(&self.ctx), seg, reads)
         } else {
             open_segment_subset(
                 Arc::clone(&self.ctx),
@@ -1533,8 +1644,34 @@ impl LogScanStream {
                 self.current_footer.clone(),
                 self.current_whole_object.take(),
                 self.current_dirs.clone(),
+                reads,
             )
         }
+    }
+
+    /// The kind the current unit's reads are reported under: read once the
+    /// unit's [`Self::current_unplanned`] is set, and the same for every
+    /// open of the unit, since nothing it reads changes while the unit is
+    /// current. The planned arm is the condition
+    /// [`BlockMetrics::threshold_units_fetched`] counts a unit on.
+    fn unit_kind(&self) -> UnitKind {
+        if self.fast_whole_segment {
+            UnitKind::Other
+        } else if self.current_unplanned {
+            UnitKind::Unplanned
+        } else if self.topk.is_some() {
+            UnitKind::ThresholdUnit
+        } else {
+            UnitKind::Other
+        }
+    }
+
+    /// The handle an open of a unit of `kind` is called with
+    /// ([`UnitTallies::handle`]): the scan entry's own, or a child of it
+    /// that charges it in the same call.
+    fn unit_handle(&self, kind: UnitKind) -> QueryAccounting {
+        self.unit_tallies
+            .handle(kind, self.ctx.phase_accounting.scan())
     }
 
     /// Whether the shared plan pass already recorded the open of the segment
@@ -1606,7 +1743,17 @@ impl LogScanStream {
             first_row: 0,
         });
         self.block_cursor += 1;
+        self.count_unit_decoded();
         Ok(range)
+    }
+
+    /// A block of the current unit was decoded: count the unit once in
+    /// [`BlockMetrics::threshold_units_decoded`] if it is one of
+    /// [`BlockMetrics::threshold_units_fetched`].
+    fn count_unit_decoded(&mut self) {
+        if std::mem::take(&mut self.threshold_unit_undecoded) {
+            self.blocks.threshold_units_decoded.add(1);
+        }
     }
 
     /// Emit the next row-path batch out of `pending`, moving the reservation
@@ -2146,6 +2293,7 @@ impl LogScanStream {
                     {
                         this.unit_rows = rows;
                         this.unit_rows_base = this.blocks.rows_consumed.value();
+                        this.threshold_unit_undecoded = false;
                         this.current_seg = Some(seg);
                         this.current_seg_ordinal = ordinal;
                         this.current_indices = Vec::new();
@@ -2207,30 +2355,43 @@ impl LogScanStream {
                         None => this.queue.as_ref().and_then(|queue| queue.take_next()),
                     };
                     match next {
-                        Some(OwnedSeg {
-                            seg,
-                            ordinal,
-                            rows,
-                            indices,
-                            survivors,
-                            footer,
-                            whole_object,
-                            dirs,
-                            unplanned,
-                            footer_counted,
-                        }) => {
-                            // ADR-2677 decision 6: a segment whose every row
-                            // is beyond the TopK threshold is not opened for
-                            // its blocks.
-                            if topk_bound(this.topk.as_ref()).is_some_and(|bound| {
-                                bound.excludes(seg.min_event_ts_ns, seg.max_event_ts_ns)
-                            }) {
+                        Some(owned) => {
+                            // ADR-5173 decision 2: a unit whose own pair the
+                            // TopK's current bound excludes is not opened.
+                            // Its rows count as consumed here, once, and the
+                            // unit is dropped, not handed back.
+                            if topk_bound(this.topk.as_ref())
+                                .is_some_and(|bound| owned.excluded_by(bound))
+                            {
                                 this.blocks.segments_skipped_by_threshold.add(1);
-                                this.blocks.rows_consumed.add(rows_usize(rows));
+                                this.blocks
+                                    .blocks_skipped_before_fetch
+                                    .add(owned.indices.len());
+                                this.blocks.rows_consumed.add(rows_usize(owned.rows));
                                 continue;
                             }
+                            let OwnedSeg {
+                                seg,
+                                ordinal,
+                                rows,
+                                pair: _,
+                                indices,
+                                survivors,
+                                footer,
+                                whole_object,
+                                dirs,
+                                unplanned,
+                                footer_counted,
+                            } = owned;
                             this.unit_rows = rows;
                             this.unit_rows_base = this.blocks.rows_consumed.value();
+                            // A planned unit is the one opened as a subset,
+                            // below.
+                            this.threshold_unit_undecoded =
+                                this.topk.is_some() && !this.fast_whole_segment && !unplanned;
+                            if this.threshold_unit_undecoded {
+                                this.blocks.threshold_units_fetched.add(1);
+                            }
                             this.current_seg = Some(seg.clone());
                             this.current_seg_ordinal = ordinal;
                             this.current_indices = indices.clone();
@@ -2259,6 +2420,7 @@ impl LogScanStream {
                             this.blocks.segments_opened.add(1);
                             this.open_started = Some(Instant::now());
                             this.mark_segment("seg_open_start_offset");
+                            let reads = this.unit_handle(this.unit_kind());
                             // Whole-segment fast path reads the object in one GET
                             // (#693 part 3), or by column chunk when the projection
                             // is narrow enough to pay for the extra round trips
@@ -2279,6 +2441,7 @@ impl LogScanStream {
                                     Arc::clone(&this.ctx),
                                     seg,
                                     by_chunk,
+                                    reads,
                                 ))
                             } else if unplanned {
                                 // ADR-2677 decision 2: one whole-object read,
@@ -2291,6 +2454,7 @@ impl LogScanStream {
                                 LogScanState::Opening(open_segment_whole(
                                     Arc::clone(&this.ctx),
                                     seg,
+                                    reads,
                                 ))
                             } else {
                                 // `take()`, not the moved-in value directly: this
@@ -2307,6 +2471,7 @@ impl LogScanStream {
                                     footer,
                                     whole_object,
                                     open_dirs,
+                                    reads,
                                 ))
                             };
                         }
@@ -2587,6 +2752,7 @@ impl LogScanStream {
                             // row-ref cursor moves with it, so a fallback
                             // re-opens at the same surviving-block position.
                             this.block_cursor += 1;
+                            this.count_unit_decoded();
                             // The decoded block, whether or not a row survived,
                             // is already charged in `resident`: the job that
                             // decoded it resized that charge from the previous
@@ -2769,6 +2935,118 @@ impl LogScanStream {
 impl RecordBatchStream for LogScanStream {
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
+    }
+}
+
+#[cfg(test)]
+mod unit_tallies_tests {
+    //! ADR-5173 decision 6: an open charges the scan entry as it reads,
+    //! whatever its unit's kind, and the split figures are read from the
+    //! two kinds' own tallies.
+
+    use super::*;
+    use ravel_types::accounting::AccessIntent;
+
+    /// One GET of `bytes` wire bytes, with the figures beside it that an
+    /// open's fetch and its scan's decode also charge.
+    fn read(handle: &QueryAccounting, bytes: u64) {
+        handle.record_s3_request(AccountedOp::Get);
+        handle.add_s3_bytes(AccountedOp::Get, bytes);
+        handle.add_s3_get_extra_requests(2);
+        handle.record_cache_miss();
+        handle.add_decompressed_bytes(3 * bytes);
+        handle.add_page_bytes_fetched(5 * bytes);
+        handle.add_page_bytes_decoded(4 * bytes);
+        handle.observe_intermediate_bytes(7 * bytes);
+    }
+
+    /// The four split figures as `metrics()` publishes them, in the order
+    /// threshold-unit bytes and GETs, unplanned bytes and GETs, with the
+    /// partitions they are labelled with.
+    fn published(tallies: &UnitTallies) -> ([usize; 4], Vec<Option<usize>>) {
+        let mut set = MetricsSet::new();
+        tallies.publish(&mut set);
+        let partitions = set.iter().map(|m| m.partition()).collect();
+        let sum = |name: &str| set.sum_by_name(name).map_or(0, |v| v.as_usize());
+        (
+            [
+                sum(METRIC_THRESHOLD_UNIT_WIRE_BYTES),
+                sum(METRIC_THRESHOLD_UNIT_GET_REQUESTS),
+                sum(METRIC_UNPLANNED_WIRE_BYTES),
+                sum(METRIC_UNPLANNED_GET_REQUESTS),
+            ],
+            partitions,
+        )
+    }
+
+    /// With every open's handle still held, as during an open in flight, the
+    /// scan entry holds each read the moment it is charged, exactly as a
+    /// handle charged directly does, and the published figures hold the two
+    /// kinds' GETs and nothing of an open of neither kind.
+    ///
+    /// Fails against a tally that is a handle of its own added to the scan
+    /// entry later: the first comparison with `direct` finds the scan entry
+    /// without the read.
+    #[test]
+    fn a_read_of_any_kind_is_on_the_scan_entry_at_once_and_in_its_own_tally() {
+        let scan = QueryAccounting::new();
+        let direct = QueryAccounting::new();
+        // What the entry holds from an earlier read.
+        read(&scan, 1_000);
+        read(&direct, 1_000);
+        let tallies = UnitTallies::new(&scan, 3);
+        assert_eq!(published(&tallies).0, [0, 0, 0, 0]);
+
+        let unit = tallies.handle(UnitKind::ThresholdUnit, &scan);
+        let unplanned = tallies.handle(UnitKind::Unplanned, &scan);
+        let other = tallies.handle(UnitKind::Other, &scan);
+        for (handle, bytes) in [
+            (&unit, 100),
+            (&unplanned, 30),
+            (&other, 7),
+            (&unit, 50),
+            (&unplanned, 4),
+        ] {
+            read(handle, bytes);
+            read(&direct, bytes);
+            assert_eq!(
+                scan.snapshot(),
+                direct.snapshot(),
+                "after a read of {bytes}"
+            );
+        }
+        assert_eq!(
+            published(&tallies),
+            ([150, 2, 34, 2], vec![Some(3); 4]),
+            "with every handle still held"
+        );
+
+        // A second open of a unit of the same kind adds to the same tally,
+        // and dropping the handles changes nothing.
+        read(&tallies.handle(UnitKind::ThresholdUnit, &scan), 1);
+        read(&direct, 1);
+        drop((unit, unplanned, other));
+        assert_eq!(scan.snapshot(), direct.snapshot());
+        assert_eq!(published(&tallies).0, [151, 3, 34, 2]);
+    }
+
+    /// An open of any kind reads under the statement's access intent.
+    #[test]
+    fn a_handle_of_any_kind_carries_the_scan_entrys_access_intent() {
+        let scan = QueryAccounting::new();
+        scan.set_access_intent(AccessIntent::BulkScan);
+        let tallies = UnitTallies::new(&scan, 0);
+        for kind in [
+            UnitKind::ThresholdUnit,
+            UnitKind::Unplanned,
+            UnitKind::Other,
+        ] {
+            assert_eq!(
+                tallies.handle(kind, &scan).access_intent(),
+                AccessIntent::BulkScan,
+                "{kind:?}"
+            );
+        }
     }
 }
 

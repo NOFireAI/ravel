@@ -21,7 +21,9 @@
 //! 3. With the worker counts known,
 //!    [`crate::compact::route_estimate_past_lifetime`] (issues #4927,
 //!    #3853): a unit the route's own model
-//!    ([`crate::compact::estimate_route_secs`]) says cannot publish inside
+//!    ([`crate::compact::estimate_route_secs`], or
+//!    [`crate::compact::estimate_budgeted_route_secs`] for a unit under
+//!    [`CompactorConfig::rlog_unit_cpu_budget`]) says cannot publish inside
 //!    its lifetime at these counts refuses. The check records no abandon on the run's deadline, so the
 //!    two-level merge's own after-plan estimate check, at its own worker
 //!    counts, decides whether the unit runs or is abandoned.
@@ -83,6 +85,7 @@ use crate::config::CompactorConfig;
 use crate::error::{MaintainError, Result};
 use crate::rlog_scratch_extent::{ExtentError, ExtentReader, ScratchAllowance};
 use crate::scratch_root::ScratchRoot;
+use crate::unit_cpu::UnitCpu;
 
 /// Why the scatter route declined a unit, which the two-level merge then
 /// builds. Every variant is decided before the route's first part PUT.
@@ -455,6 +458,13 @@ struct RoutePlan {
     window_budget_bytes: u64,
     worker_share_bytes: u64,
     range_bound: WorkerBound,
+    /// The unit's CPU budget of `share` permits under
+    /// [`CompactorConfig::rlog_unit_cpu_budget`], else none, with an idle
+    /// tier under [`CompactorConfig::rlog_unit_cpu_idle_cores`], bounded
+    /// over every budgeted unit of the process at the usable cores and at
+    /// the idle CPU the process measures (issue #5202). The
+    /// spill and the build take their permits from this one budget.
+    cpu: UnitCpu,
 }
 
 impl RoutePlan {
@@ -486,7 +496,8 @@ impl RoutePlan {
         tuning: &RouteTuning,
         largest_input: u64,
     ) -> std::result::Result<Self, ScatterRefusal> {
-        let share = config.unit_core_share(usable_cores());
+        let usable = usable_cores();
+        let share = config.unit_core_share(usable);
         let ceiling = config.merge_resident_ceiling();
         let spill_configured = SpillConfigured {
             workers: config.rlog_scatter_spill_workers,
@@ -519,6 +530,11 @@ impl RoutePlan {
         } else {
             WorkerBound::Memory
         };
+        let cpu = match (config.rlog_unit_cpu_budget, config.rlog_unit_cpu_idle_cores) {
+            (true, true) => UnitCpu::for_unit_with_idle(share, usable),
+            (true, false) => UnitCpu::for_unit(share),
+            (false, _) => UnitCpu::off(),
+        };
         Ok(RoutePlan {
             share,
             spill: SpillParams {
@@ -527,6 +543,7 @@ impl RoutePlan {
                 column_pair_cap: tuning
                     .column_pair_cap
                     .unwrap_or(RlogConfig::default().max_dynamic_columns),
+                cpu: cpu.clone(),
                 ..SpillParams::for_unit(config)
             },
             spill_bound,
@@ -539,6 +556,7 @@ impl RoutePlan {
                 .unwrap_or(build.window_budget_bytes),
             worker_share_bytes: build.worker_share_bytes,
             range_bound: build.bound,
+            cpu,
         })
     }
 }
@@ -770,6 +788,7 @@ struct SpillRead {
     fetch_wait_ns: u64,
     read_ahead_inputs_max: usize,
     read_ahead_bytes_peak: u64,
+    carry_inputs: usize,
 }
 
 /// What one route run inside its scratch unit ended with: the parts, the
@@ -885,6 +904,9 @@ pub(super) async fn scatter_merge(
             if let Some(ledger) = &config.request_ledger {
                 ledger.record_scatter_rows(unit_rows);
             }
+            let cpu = plan.cpu.snapshot();
+            let cpu_idle = plan.cpu.idle_snapshot();
+            let cpu_oncpu = plan.cpu.oncpu_snapshot();
             tracing::info!(
                 signal = ?unit.bucket.signal,
                 shard = unit.bucket.shard,
@@ -918,11 +940,35 @@ pub(super) async fn scatter_merge(
                 spill_fetch_wait_ns = spill_read.fetch_wait_ns,
                 read_ahead_inputs_max = spill_read.read_ahead_inputs_max,
                 read_ahead_bytes_peak = spill_read.read_ahead_bytes_peak,
+                spill_carry_inputs = spill_read.carry_inputs,
                 read_ns = stats.read_ns,
                 order_ns = stats.order_ns,
                 append_ns = stats.append_ns,
                 cut_ns = stats.cut_ns,
                 encode_ns = stats.encode_ns,
+                encode_sections_sort_group_ns = stats.encode.sections.sort_group_ns,
+                encode_sections_column_build_ns = stats.encode.sections.column_build_ns,
+                encode_sections_page_encode_ns = stats.encode.sections.page_encode_ns,
+                encode_sections_group_layout_ns = stats.encode.sections.group_layout_ns,
+                encode_sections_section_zstd_ns = stats.encode.sections.section_zstd_ns,
+                encode_sections_bloom_ns = stats.encode.sections.bloom_ns,
+                encode_sections_postings_ns = stats.encode.sections.postings_ns,
+                encode_sections_skip_key_idx_ns = stats.encode.sections.skip_key_idx_ns,
+                encode_sections_framing_ns = stats.encode.sections.framing_ns,
+                bloom_keys = stats.encode.bloom.keys,
+                bloom_keys_cached = stats.encode.bloom.keys_cached,
+                bloom_probes = stats.encode.bloom.probes,
+                bloom_staged = stats.encode.bloom.staged,
+                bloom_hashed = stats.encode.bloom.hashed,
+                cpu_budget_cores = cpu.cores,
+                cpu_peak_running = cpu.peak_running,
+                cpu_wait_ns = cpu.wait_ns,
+                cpu_busy_ns = cpu.busy_ns,
+                cpu_busy_oncpu_ns = cpu_oncpu.busy_ns,
+                cpu_idle_cores = cpu_idle.cores,
+                cpu_idle_peak_running = cpu_idle.peak_running,
+                cpu_idle_busy_ns = cpu_idle.busy_ns,
+                cpu_idle_busy_oncpu_ns = cpu_oncpu.idle_busy_ns,
                 "scatter route built the unit"
             );
             Ok(ScatterOutcome::Built(merged))
@@ -1013,6 +1059,7 @@ async fn run_in_unit(
         fetch_wait_ns: spilled.fetch_wait_ns,
         read_ahead_inputs_max: spilled.read_ahead_inputs_max,
         read_ahead_bytes_peak: spilled.read_ahead_bytes_peak,
+        carry_inputs: spilled.carry_inputs,
     };
     let readers: Arc<[ExtentReader]> = spilled.readers.into();
     let checked = crate::compact::check_run_deadline(config, DeadlineAbandonReason::BetweenLevels)
@@ -1042,6 +1089,7 @@ async fn run_in_unit(
         costs: Some(Arc::new(spilled.fragment_costs)),
         width_ns: 1,
         max_open_heads: usize::MAX,
+        cpu: plan.cpu.clone(),
         #[cfg(test)]
         encode_hold: None,
     };
@@ -1104,6 +1152,7 @@ async fn run_in_unit(
             parts: built.parts,
             input_record_count: unit_rows,
             output_record_count: built.stats.rows,
+            count_index: None,
         },
         Box::new(built.stats),
         windows,

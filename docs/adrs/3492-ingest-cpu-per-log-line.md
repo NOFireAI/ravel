@@ -182,6 +182,8 @@ of it instead of cloning them. Two further steps follow:
   that).
   Folding it there needs that decision amended, and only after the shared
   blob stops per-record memory growing with stream width.
+  The fold is taken on the direct OTLP/HTTP logs path only; rows keep the
+  separate projection walk (see the direct OTLP log decode amendment below).
 
 The OTLP gRPC logs path uses the same tonic types and the same normalize, so
 it gets the change unchanged.
@@ -199,6 +201,9 @@ The vendored files live under `crates/ravel-otlp/`, not under the frozen
 fields. HTTP and gRPC then both decode into the vendored types, so normalize
 keeps one input type. The wire format and the set of accepted requests are
 unchanged.
+
+D3b's vendored protos are not built; see the direct OTLP log decode
+amendment below.
 
 ### D4. The tokenizer stops allocating per token
 
@@ -525,6 +530,8 @@ and no `abandoned_*` counter (`a_failed_page_job_fails_the_flush_retryably`).
 D1, D2, D3a's move and shared stream blob, and D4 to D8 are built. D3a's
 fold of the label-projection walk into the normalize pass is not, and stays
 gated on ADR-2708 decision 2; D3b is not built either, and is cut (d) below.
+(The direct OTLP log decode amendment below takes the fold on the direct
+path and drops D3b.)
 This amendment records where the CPU and the strict ack go in the code as
 built at main 7726a95ea (not current `main`), and the order of the next cuts.
 It changes no decision above; each cut below is adopted on the same rule as
@@ -625,11 +632,14 @@ cheaper:
    OTLP straight into a columnar batch and buffers it on the shard's existing
    columnar path, which needs a router entry that takes the request's
    pending-ack permit and per-row admission over stream refs.
+   (a2) is adopted for clean OTLP/HTTP log requests, built by a walker over
+   the wire bytes (see the direct OTLP log decode amendment below).
 2. (b) reserve and reuse buffers so the request and flush paths stop
    regrowing vectors.
 3. (c) a faster hasher for in-memory maps. A persisted hash, such as the bloom
    hash, is a frozen format and stays as it is.
-4. (d) zero-copy OTLP decode, which is D3b.
+4. (d) zero-copy OTLP decode, which is D3b. It is not built; the walker
+   of (a2) replaces it (see the direct OTLP log decode amendment below).
 
 The text index (about 13%) is left out: a cheaper index changes what queries
 can use, so it needs its own decision.
@@ -685,3 +695,33 @@ check no longer limits how long the cost lasts. On the logs-benchmark
 hour the measured L1 cost is 0.6%. The 10% exit bound was measured on the
 ingest benchmark corpus, so it is not a ceiling on other tenants; their L1
 cost from `Estimated` is not measured.
+
+## Amendment (2026-12-15): the direct OTLP log decode amendment (ADR-5213, #5213)
+
+<!-- amendment-applies: sections="D3. Decode and normalize stop copying strings|Amendment (2026-10-31): the 2026-10-31 baseline amendment (#3533, #3557)" pointer="direct OTLP log decode amendment" -->
+<!-- amendment-supersedes: phrase="(d) zero-copy OTLP decode, which is D3b" pointer="direct OTLP log decode amendment" -->
+
+ADR-5213 (epic #5213) adopts cut (a2) of the 2026-10-31 baseline amendment
+for one input and drops cut (d). It changes no persistent format.
+
+- **Cut (a2) is adopted for clean OTLP/HTTP log requests.** A walker reads
+  the protobuf wire bytes once, where prost decodes today. It appends each
+  cell to one `ColumnarLogBatch` piece per shard, and the shard buffers the
+  pieces on its columnar path. So (a2) is built from the wire bytes, not by
+  normalizing a prost request into a batch. A request the walker cannot
+  take as sent bails before any side effect and runs today's prost path
+  (ADR-5213 decision 2). gRPC logs stay on prost. A server flag selects the
+  path, off by default until ADR-5213's cluster run (decision 8).
+- **D3b is not built, and neither is cut (d).** Vendored protos with
+  borrowed strings remove the string copies at decode only. The message
+  tree, the rows and `try_from_rows` stay (ADR-5213, Rejected
+  alternatives). The walker removes those as well.
+- **D3a's projection fold is taken on the direct path only.** The walker
+  sums the label projection while it walks, with the same total and limit.
+  `charge_projected_labels` takes the charge once the pieces exist (see
+  ADR-2708's direct OTLP log decode amendment). Rows keep the separate
+  projection walk before normalization. That covers gRPC logs and every
+  request that bails.
+- **What it measured.** Stage 0 on main measured a saving of 2.67 µs/line
+  for identity bodies and 3.63 µs/line for gzip: 17.7% and 20.9% of the
+  decode-to-object stage on the bench host (#5213 comment 7734732453).

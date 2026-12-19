@@ -30,6 +30,7 @@ use uuid::Uuid;
 use crate::cache::{CachedHead, HeadCacheBounds};
 use crate::catalog::Catalog;
 use crate::charged::{Charged, ChargedPart, ChargedPostings};
+use crate::count_index_groups::{CountIndexCarriage, CountIndexCarriageBuilder};
 use crate::declared_stats::{self, DeclaredColumnStats};
 use crate::error::CatalogError;
 use crate::fold::head_object_key;
@@ -218,6 +219,48 @@ impl SnapshotWindow {
             slot.insert(segment_ref);
         }
         Ok(())
+    }
+
+    /// The count-index references and the level-1 content hashes of every
+    /// loaded part for `[lower_hour, upper_hour]` (ADR-5255 decision 9 steps
+    /// 1 and 2), from the headers and entries already decoded: no store
+    /// request. An hour any loaded part's HEAD ref lists in `retired_hours`
+    /// is not collected, as [`Self::extract_into`] skips its entries. The
+    /// hashes are taken before event-time and name pruning.
+    pub(crate) fn count_index_carriage(
+        &self,
+        lower_hour: u32,
+        upper_hour: u32,
+    ) -> Result<CountIndexCarriage, CatalogError> {
+        let mut builder = CountIndexCarriageBuilder::new(lower_hour, upper_hour);
+        for part_ref in &self.part_refs {
+            builder.retire(&part_ref.retired_hours);
+        }
+        for part in &self.parts {
+            builder.add_refs(part.header.count_indexes.iter());
+            let entries = &part.entries;
+            let start = entries.partition_point(|e| e.ingest_hour_bucket < lower_hour);
+            let end = entries.partition_point(|e| e.ingest_hour_bucket <= upper_hour);
+            for entry in &entries[start..end] {
+                if entry.level != 1 || !builder.collects(entry.ingest_hour_bucket) {
+                    continue;
+                }
+                let content_hash: [u8; 32] =
+                    entry.content_hash.as_slice().try_into().map_err(|_| {
+                        CatalogError::FieldMismatch {
+                            key: format!(
+                                "snapshot entry (level 1, shard {}, hour {})",
+                                entry.shard, entry.ingest_hour_bucket
+                            ),
+                            field: "content_hash",
+                            expected: "32 bytes".to_string(),
+                            actual: format!("{} bytes", entry.content_hash.len()),
+                        }
+                    })?;
+                builder.add_l1(entry.shard, entry.ingest_hour_bucket, content_hash);
+            }
+        }
+        Ok(builder.build())
     }
 
     /// One handle per loaded part, in this window's part order (ADR-3692

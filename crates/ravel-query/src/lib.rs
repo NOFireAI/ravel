@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod cache_correctness;
 mod config;
+pub mod count_index_read;
 mod dedup_order;
 mod diagnostic;
 pub mod distrib;
@@ -48,6 +49,11 @@ pub use diagnostic::{
     MAX_DIAGNOSTIC_RECORD_BYTES, NoopQueryDiagnosticSink, QueryDiagnosticGuard,
     QueryDiagnosticRecord, QueryDiagnosticSink, QueryEndpoint, parse_query_id, query_id_hex,
 };
+/// Test support only: a store that simulates the HTTP requests behind a GET
+/// call (ADR-5171), built only with the `test-support` feature.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod tally_test_support;
 /// Test and bench support only: the sample fold's R5 measurement hooks
 /// (issue #4530), built only with the `test-support` feature.
 #[cfg(any(test, feature = "test-support"))]
@@ -77,7 +83,7 @@ pub use log_fetcher::{
 };
 pub use phase_accounting::{
     PhaseAccounting, PhaseAccountingSnapshot, PhaseWireByteCounter, PhaseWireByteCounts,
-    PlanWireSplit, QueryPhase,
+    PlanWireSplit, ProbeWireSplit, QueryPhase, WireKind,
 };
 pub use query_admission::{
     QueryAdmissionController, QueryConcurrencyLimit, QueryPermit, QueryRejected,

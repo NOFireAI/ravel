@@ -792,7 +792,9 @@ it:
   estimate.
 - `compaction`, RLOG: each part's encode, both the stored-target probe's and
   the closing one, sized by the part's stored-size estimate, and the part's
-  footer read-back with its content hash, sized by the object.
+  footer read-back with its content hash, sized by the object. (An encode
+  or read-back that a scatter route unit runs on its idle cores is not a
+  gate job: see the idle-tier amendment below.)
 - `compaction`, RSPAN: each block's decode, sized by its raw bytes, and each
   part's encode with its footer read-back and content hash, sized by the
   part's record estimate.
@@ -1145,3 +1147,51 @@ catalog's own eviction pass and retry under the rules the earlier
 amendments give. The byte bound and its two counters are unchanged.
 ADR-1170's pressure-evictor counter amendment (2026-11-10, issue #4015)
 gives the counter rules in full and names the tests that pin them.
+
+## Amendment (2026-12-14): the idle-tier amendment, compaction encodes on idle low-priority cores leave the read gate (issue #3853)
+
+<!-- amendment-applies: sections="Amendment (2026-10-10): the write path and maintenance on the gates (issue #2669)" pointer="idle-tier amendment" -->
+
+Task 10 of the #2669 amendment runs each RLOG part's encode, and its footer
+read-back with its content hash, on the read gate at the `compaction` site.
+ADR-3853's idle cores amendment gives a unit the scatter route builds a
+second tier of CPU permits (`CompactorConfig::rlog_unit_cpu_idle_cores`,
+`--maintain-unit-cpu-idle-cores`, off by default). A step that holds one of
+those idle permits runs on the maintenance CPU pool, whose threads set
+themselves to nice 19 on Linux.
+
+**Decision.** A part encode or read-back that holds an idle permit is not a
+read gate job. It runs on the maintenance CPU pool, asks the gate for no
+permit, and is counted at the `compaction` site neither as a job nor as an
+inline run. The gate's inline floor is not consulted for it. An encode or
+read-back that holds one of the unit's share permits is a gate job exactly
+as Task 10 says, and so is every one with the setting off, of a unit with
+no CPU budget, and of the two-level merge.
+
+**Why.** Queries and maintenance share the read gate's permits. A gate job
+runs on tokio's blocking pool at the priority of every other blocking
+thread. A thread at nice 19 is meant to get little of a core that threads
+at the default priority also want (the scheduler's behaviour, which no
+test here measures), so a job there can take far longer than its work
+while ingest and queries keep the machine busy. Holding a gate permit
+through that time would keep the permit from a query for as long. Off the
+gate, the job holds only its idle permit, which no query takes.
+
+**What still bounds these jobs.** The process's bound on idle permits: one
+is handed out only while the permits held under every budgeted unit, of
+either tier, are fewer than the usable cores (ADR-3853, idle cores
+amendment, I2). The pool's
+threads are its own, neither tokio workers nor blocking threads, so a job
+there takes no thread the gates' jobs or the runtime use. No gated
+maintenance unit carries a byte charge (Task 10), so leaving the gate drops
+no memory accounting.
+
+**Tests.** In `crates/ravel-maintain/src/rlog/scatter_build.rs`,
+`an_encode_under_an_idle_permit_is_no_read_gate_job` builds a unit with five
+range workers under a share of 2 on 5 usable cores and holds five encodes
+inside their bodies. The gate's running count, read as each step enters,
+peaks at exactly 2 while 5 steps run, and the `compaction` site's jobs plus
+the encodes and read-backs that ran under idle permits are two per part,
+with no inline run. With no idle tier every encode and read-back is a gate
+job, which `the_read_gate_runs_no_more_of_a_units_encodes_than_its_budget`
+pins as before.

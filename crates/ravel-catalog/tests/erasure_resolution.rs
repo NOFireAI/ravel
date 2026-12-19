@@ -144,6 +144,7 @@ async fn put_compaction_record(
         parts,
         created_unix_ns,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let key = keys::compaction_record_key_for(&record).expect("record key");
     store
@@ -208,6 +209,7 @@ fn build_rewrite(
         drops,
         created_unix_ns,
         superseded_record_key: superseded_key.unwrap_or("").to_string(),
+        count_index: None,
     }
 }
 

@@ -44,7 +44,8 @@ operator; wiring it into a cluster is this epic's work. Whether floci's
 S3 implements Ravel's mandatory capability set (conditional PUT for
 create_if_absent, cas_version, suffix range GET, multipart) is
 unverified. That is the largest open risk in this design and is handled
-explicitly in decision 8.
+explicitly in decision 8. (floci has since been dropped: see the RustFS-only
+fake S3 amendment below.)
 
 CI is 7 jobs on `ubuntu-latest`; a `free-disk-space` composite action
 exists for disk-hungry jobs.
@@ -208,6 +209,8 @@ exists for disk-hungry jobs.
    capabilities are reported upstream, and floci adoption becomes a
    follow-up gated on the same contract test going green. The epic does
    not block on floci.
+   (Decisions 5 to 8 no longer name the fake S3 backend that ships: see
+   the RustFS-only fake S3 amendment below.)
 
 9. **Documentation**, in the same commits as the behavior: a new
    `docs/guides/kubernetes.md` (operator install, CRD field reference,
@@ -533,7 +536,8 @@ downtime; subsequent reconciles are stable.
 - The epic's outcome is independent of floci: worst case the
   environment ships on MinIO and floci lands later behind the contract
   test from decision 8, which remains the permanent gate for any
-  backend swap.
+  backend swap. (RustFS is now the only fake S3 backend: see the
+  RustFS-only fake S3 amendment below.)
 - `v1alpha1` makes no compatibility promise; the CRD schema can change
   without conversion webhooks until it is promoted.
 - The operator provisions no buckets outside the dev Job; production
@@ -697,3 +701,28 @@ passes, so a sidecar restarted during a Pod Identity agent outage shorter
 than the credential's remaining life keeps passing its probe and retries in
 place with its capped backoff, instead of being killed by the probe after
 two minutes and restarted with its backoff reset.
+
+## Amendment (2026-12-16, #5287): the RustFS-only fake S3 amendment
+
+<!-- amendment-applies: sections="Context|Decision|Consequences" pointer="RustFS-only fake S3 amendment" -->
+
+RustFS replaced floci as the default and only fake S3 backend of the kind
+development environment and the k8s CI lane (issue #5287). Decision 6's
+`floci.yaml` and decision 8's floci capability gate are retired:
+`deploy/k8s/floci.yaml`, the `floci_contract` test and the floci steps of the
+`object-store-contract` CI job are removed. `scripts/kind-up.sh` deploys
+`deploy/k8s/rustfs.yaml` and refuses any `RAVEL_FAKE_S3_BACKEND` value other
+than `rustfs`. Where decisions 5 and 7 name floci as a plain-HTTP endpoint and
+as a consumer of runner disk, RustFS now takes that place.
+
+The reason: `object-store-contract` is a required job, and it started floci
+with a `docker run` of a Docker Hub image. On 2026-12-16 that pull failed
+repeatedly on runners and blocked every merge. floci existed only as the kind
+environment's backend, while RustFS already passed the full contract suite in
+the same job, pulled from ghcr.io, and `scripts/kind-up.sh` already supported
+it.
+
+Decision 8's rule that the kind backend must pass the contract in that job
+stands, now through `rustfs_contract`: the full contract suite and the
+multipart proofs. The per-flag `Capabilities::mandatory()` probe that only
+`floci_contract` ran is removed with it.

@@ -27,6 +27,10 @@ pub struct SpansLoadReport {
     pub skip_rows_requested: u64,
     /// The file's total row count, read from the Parquet footer.
     pub file_total_rows: u64,
+    /// Root columns in the input file, read from the Parquet footer.
+    pub input_columns_total: u64,
+    /// Root columns the load decoded, as [`LoadReport::input_columns_read`].
+    pub input_columns_read: u64,
     /// One token per shard acked, across every batch, in submission order.
     pub tokens: Vec<CommitToken>,
     /// Attributes dropped for a value over the OTLP value-length cap, or for an
@@ -1142,6 +1146,8 @@ pub(super) async fn load_spans_into_lane(
     // One sequential cursor, as on the metrics path: a failed load's landed
     // rows stay a file prefix, which is what makes the printed resume offset
     // mean anything.
+    let source_columns = mapping.source_columns();
+    let input_columns = InputColumns::of(&metadata, &source_columns);
     let mut cursors = open_stride_cursors(
         &input,
         &metadata,
@@ -1149,6 +1155,7 @@ pub(super) async fn load_spans_into_lane(
         1,
         batch_rows,
         batch_rows,
+        &source_columns,
     )?;
     let Some(cursor) = cursors.pop() else {
         return Err(LoadError::Setup(
@@ -1161,6 +1168,8 @@ pub(super) async fn load_spans_into_lane(
     report.rows_skipped = skip_rows.min(total_rows);
     report.skip_rows_requested = skip_rows;
     report.file_total_rows = total_rows;
+    report.input_columns_total = input_columns.total;
+    report.input_columns_read = input_columns.read;
 
     let mut state = SpansDecodeState {
         cursor,

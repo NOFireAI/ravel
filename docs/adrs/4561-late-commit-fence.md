@@ -104,7 +104,9 @@ For a bucket of hour `H` under configuration `config`:
    compact-bucket`, `compact-tenant` and `migrate` set `Enforce` unless
    `--late-commit-fence off` is given.
 8. **R8, visibility.** Each plan that leaves a late record out logs its key
-   at warn and counts it in `ravel_maintain_late_commit_records_total{signal}`.
+   at warn (since the all-inputs-late amendment below, at debug with one
+   warn per bucket) and counts it in
+   `ravel_maintain_late_commit_records_total{signal}`.
    `ravel-cli maintain status --hour` prints `late_commit_records` beside
    `l0_commit_records`. `maintain migrate` names a bucket whose remaining
    below-target commit records are late under `not_migrated` as
@@ -234,7 +236,9 @@ The design document compares each in full; in short:
   by a re-stamping copy) is never compacted under `Enforce`: every plan
   counts all its records as late and plans nothing. The operator runs that
   shard's maintenance once with `--late-commit-fence off` after its writers
-  are gone. This is loud (counter and warn per key) and reversible.
+  are gone. This is loud (counter and warn per key; one warn per bucket
+  and a bucket counter and alert since the all-inputs-late amendment below)
+  and reversible.
 - **A late L0 stays raw for the life of its bucket.** An erasure request
   whose window overlaps it stays blocked at the completion gate, which reads
   every record (R6), and raises the deadline alarm. A format floor stays
@@ -420,3 +424,59 @@ and this check refuses nothing in `all --disable-maintenance`, `gateway` and
 test pins it: it expects the refusal for `--mode all` and acceptance for
 `--mode all --disable-maintenance` and `--mode query`. The cutoff rule, the
 fence and the escape (`--late-commit-fence off`) are unchanged.
+
+## Amendment (2026-12-14, #5069): the all-inputs-late amendment
+
+<!-- amendment-applies: sections="Decision|Consequences" pointer="all-inputs-late amendment" -->
+<!-- amendment-supersedes: phrase="logs its key" pointer="all-inputs-late amendment" -->
+<!-- amendment-supersedes: phrase="warn per key" pointer="all-inputs-late amendment" -->
+
+ADR-5060 decision 5.1 makes a bucket that the fence holds back whole
+diagnosable, and its table of amended documents names this ADR. A store
+copied or restored by a path that re-stamps objects leaves every sealed
+bucket in that state at once, and R8's warn line per late key turned one
+such bucket of 114,255 records into 457,020 log lines while the plan
+reported the ordinary `BelowMinInputs { count: 0 }`.
+
+1. **Outcome.** A compaction plan whose listing holds at least
+   `min_compaction_inputs` commit records, every one late (R2), returns
+   `CompactionOutcome::AllInputsLate { count }`, `count` being the late
+   records. It is decided from the same cutoff R3 plans under, before any
+   claim or PUT, so what compacts is unchanged and the fence stays on. An
+   all-late bucket with fewer records than the minimum would not compact on
+   time either and returns `BelowMinInputs { count }` with its late records
+   as the count. `ravel-cli maintain compact-bucket` and `compact-tenant`
+   print the outcome.
+2. **Log.** R8 changes: each plan that leaves late records out logs one warn
+   line for the bucket, naming the tenant hash, signal, shard, hour and
+   count, and logs each late record's key at debug. A bucket whose every
+   record is late gets its own warn message, except in the compaction pass
+   for a bucket below `min_compaction_inputs`: that bucket returns
+   `BelowMinInputs` and would not compact on time either, so its compaction
+   plan logs only the debug lines and it adds nothing to
+   `ravel_maintain_l0_records_pending` (#5150). The migration and erasure
+   rewrite passes, where the compaction minimum means nothing, keep the
+   all-late warn for every all-late bucket. The counter R8 names is
+   unchanged.
+3. **Counter.** `ravel_maintain_all_inputs_late_buckets_total{mode,signal}`
+   counts an `AllInputsLate` bucket each time a maintenance pass plans it.
+   The maintain memo (ADR-0065 decision 3) records the bucket like a bucket
+   below the compaction threshold, so an interior hour is planned on the
+   first pass and again once `--maintain-interior-reverify` (6 h by
+   default) has passed, or sooner after a restart or an erasure that
+   invalidates it. Planning it on every pass instead would re-list every
+   sealed bucket of a restored tenant on every pass.
+4. **Alert.** The shipped rule `RavelMaintainAllInputsLateBuckets` fires on
+   `increase(ravel_maintain_all_inputs_late_buckets_total[6h15m]) > 0` with
+   `for: 5m`. The window spans one default re-verify interval (6 h) and one
+   default pass interval with its jitter (330 s), with 9 min 30 s of margin
+   for scrapes and pass time, so the alert fires within one pass of the
+   first count and stays firing while the bucket stays late and passes stay
+   inside that margin. The window and `for:` are pinned by
+   `all_inputs_late_rule_window_spans_the_reverify_cadence`
+   (`services/ravel-server/tests/shipped_rules_name_emitted_metrics.rs`).
+
+Tests (`crates/ravel-maintain/tests/late_commit_fence.rs`):
+`all_late_bucket_reports_all_inputs_late_once`,
+`all_inputs_late_needs_the_minimum_of_late_records` and
+`the_memo_replans_an_all_inputs_late_bucket_at_the_reverify_interval`.

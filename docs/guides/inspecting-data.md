@@ -249,6 +249,9 @@ bloom_coverage (3 column(s)):
   column_id=4 name=severity_text kind=fixed
   column_id=5 name=body kind=fixed
   column_id=11 name=svc kind=str
+page_dir (1 row_group(s)):
+  row_group[0] first_block=0 block_count=2 chunks=9
+  row_groups 1, blocks 2, group_target_blocks implied >= 2
 ```
 
 Field by field:
@@ -351,6 +354,12 @@ Field by field:
   attribute column). The default scope covers `body`, `severity_text`, and
   every string attribute column. A word or equality predicate on a column that
   the list omits is never bloom-pruned.
+- `page_dir`: the row groups decoded from PAGE_DIR after validating chunk
+  extents against BLOCKS, total block count against SKIP_IDX and the footer,
+  and dictionary page column types. Prints one `row_group[i]` line per group
+  with its `first_block`, `block_count`, and column `chunks` count, followed by
+  a summary line giving `row_groups`, total `blocks`, and the implied
+  `group_target_blocks` lower bound (`>= max block_count`).
 - `key_idx`: printed only when the object has a KEY_IDX section. The header
   line gives the section's `version` byte (2 from a current RLOG writer,
   whose keys follow the reader's resolution of declared fields; 1 on an older
@@ -729,6 +738,97 @@ With `--entries` the command also prints one line per entry: its bucket,
 field, the command also checks that their slices tile the whole `key8`
 range and agree on the uncovered entries. A truncated, corrupt or
 disagreeing leaf fails with the specific reason and prints no report.
+
+## `inspect cidx`
+
+The command reads a count-index object (`.cidx`) the way a query
+reader does: one read of the object's last 64 KiB, then any earlier range
+the parse asks for, as when OBJECTS does not fit in that read.
+
+```sh
+ravel-cli inspect cidx --term Error \
+  "t/1111.../l/cidx/0003/20260910T09/2222....d37a....cidx"
+```
+
+```
+object_size: 499
+container_version: 1
+kind: 1
+grammar_version: 1
+tenant_hash: 11111111111111111111111111111111
+signal: 2
+shard: 3
+ingest_hour: 496953
+input_set_hash: 2222222222222222222222222222222222222222222222222222222222222222
+binding_kind: 1
+column_id: body
+token_class: 1
+tokenizer_id: rules=1 tables=3424b0933bf5263e3b45f4e83bb19fea
+key_binding: matches the key on tenant, signal, shard, hour, input_set_hash; blake3 not checked without --verify
+objects: 2
+  object content_hash=71e0a99173564931c0b8acc52d2685a8e39c64dc52e3d02390fdac2a12b155cb block_count=2
+  object content_hash=1a0d12016999e47689dae5744d2b8c1903faf7ca2886a658150083100ef2c8ee block_count=2
+total_blocks: 4
+rule: CI(1/16, 4096)
+builder_budget_bytes: 1048576
+builder_id: inspect-test
+term_count: 4
+dict_blocks: 1
+read: tail [0, 499)
+term_input: "Error" folds to "error"
+term "error": df=2 rows_total=5
+  block=0 rows=2
+  block=2 rows=3
+```
+
+- The `read:` lines list every ranged read the command issued, in order:
+  `tail`, then `need_more` when the parse asked for more, then the
+  `dict_block` and `payload` reads `--term` needs, the `dict` read `--top`
+  needs and the `head` read `--verify` needs. A range already held is not
+  read again: each later read fetches only the bytes no earlier read
+  returned, so `--verify` after `--term` skips the DICT block and payload
+  the lookup fetched.
+- The key check. For a store key, the command rebuilds the key from the
+  header's tenant hash, signal, shard, ingest hour and `input_set_hash`
+  and compares it with the key given, segment by segment. Without
+  `--verify` it compares every segment except the blake3 one; with
+  `--verify` it compares that one too, against the blake3 of the bytes it
+  read. A mismatch exits 3 and names the segment, for example
+  `key does not match the header binding: segment shard: key has "0004",
+  the header gives "0003"`. When `--verify` finds the object corrupt, its
+  blake3 cannot match the key's blake3 segment, so the command keeps the
+  whole verify report and records the key's mismatch as a second finding:
+  a `key_binding: MISMATCH: segment blake3: ...` line after the
+  `verify: FAILED` line, `key_check.mismatch` with `--json`, exit 3. A
+  local file has no key, so its binding is not checked against one, and the
+  `key_binding:` line says so and lists the fields not checked: tenant,
+  signal, shard, hour, input_set_hash, blake3.
+- `--term WORD` folds the word with the tokenizer, the way `has_word` folds
+  its argument: lowercased, non-word characters split off, cut to 64 bytes.
+  The `term_input:` line shows the folded term, which is what the dictionary
+  is searched for. A word that folds to no token, or to more than one, is a
+  usage error (exit 2). The block numbers count over every covered object's
+  blocks in OBJECTS order. A term with no dictionary entry prints
+  `no entry for "TERM"`. The index holds entries only for the terms its rule
+  chose (the `rule:` line), so no entry does not mean the term occurs in no
+  row.
+- `--top N` reads the whole DICT section and prints the N terms with the
+  highest df, ties by term bytes, each with its df and rows_total, under a
+  `top_terms: N` line.
+- `--verify` reads the rest of the object, prints its blake3 and one
+  `crc32c` line per checked range (trailer, header, directory and the five
+  sections), then decodes every DICT block and payload. `--expect-blake3 HEX`
+  compares the blake3 with the one a reference carries.
+- `--json` prints the same report as one JSON object. A failure that leaves
+  no report (a corrupt tail, an incompatible object, a key mismatch, a usage
+  error) prints `{"error": ..., "exit_code": N}` instead.
+
+Exit codes: 0 done, 1 any other error (I/O, store), 2 a usage error, 3 a corrupt
+object (the typed reason names the section) or a key that differs from the
+header's binding, 4 an incompatible one (a
+container version, kind, grammar version, binding kind, column, token class
+or tokenizer this build does not read), and 5 a blake3 that differs from
+`--expect-blake3`.
 
 ## `idem inspect`
 

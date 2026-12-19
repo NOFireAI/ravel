@@ -144,6 +144,14 @@ fields exist before it builds on them.
 The `resolve` exemption and the LIMIT-without-ORDER-BY exemption stay as
 ADR-4991 states them.
 
+The probe phase's tail-section bytes and the keyIndex phase's bytes are
+exempt too, and the tail-cache assertion is judged per phase (see the
+keyIndex and per-phase ratio amendment below).
+
+The scan phase's bytes are left out of the comparison for a `ts`-ordered
+TopK that skipped units before their fetch, and only for it (see the
+threshold-scan text below).
+
 ### 5. Reuse inside one statement is not a leak
 
 A cold try starts from an empty cache after a server restart. Within that
@@ -256,3 +264,102 @@ bytes:
 The Consequences bands are unchanged by this amendment. They stay predicted
 until T4, which re-registers them against the measured state before it
 runs.
+
+## Amendment (2026-12-14): the keyIndex and per-phase ratio amendment, keyIndex bytes exempt and the tail-cache ratio judged per phase
+
+<!-- amendment-applies: sections="4. The leak check keeps its purpose, on the bytes it is about" pointer="keyIndex and per-phase ratio amendment" -->
+
+Issue #5132. Decision 4 counts the scan, probe, keyIndex and fetch phases as
+data and asserts one tail-cache ratio over the common set. As the judge
+ships after #5121 and #5132, three things change.
+
+- **The keyIndex phase's bytes are exempt.** The keyIndex phase reads an
+  object's KEY_IDX section (its prefix and at most one bucket per arm), a
+  tail section by decision 1's list, and, on the SQL logs scan's tier-2
+  route, ranges of the catalog's immutable key-index leaves. Neither holds a
+  row, and both are read through the query read cache when one is set.
+  Since #5096 the searchbench adapter declares a `service.name` key index
+  before the load, so Q73, Q76, Q80 and Q81 read KEY_IDX in the keyIndex
+  phase, and issue #5132 reports their other data bytes as small: counted
+  as data, a hot try served those bytes from the tail cache would read as a
+  leak. The adapter writes the phase's
+  `s3GetWireBytes` as `keyIndexS3GetWireBytes` on each stats line, and the
+  judge subtracts them from data bytes as it subtracts the plan and probe
+  phases' tail-section bytes (the probe's since #5121). Data bytes are
+  therefore a try's S3 wire bytes less its resolve, plan tail-section,
+  probe tail-section and keyIndex bytes.
+- **The tail-cache ratio is judged per phase.** Pooled, a large phase the
+  cache served dilutes a small one it did not: a plan phase that reads
+  300,000 bytes cold and 300,000 on every hot try, beside a probe phase
+  that reads 6,000,000 cold and 0 hot, pools to 0.048 and passes the 5%
+  bound. The judge reports `hot_tail_section_ratio_plan`,
+  `hot_tail_section_ratio_probe` and `hot_tail_section_ratio_keyindex`, each
+  bounded at 5% on a 1B run. A phase whose cold and hot sums are both 0 is
+  not applicable, neither a pass nor a failure; a phase whose cold sum is 0
+  while its hot sum is not fails as not computable, since the hot tries read
+  tail bytes the cold tries did not; a run where every phase's cold sum is 0
+  fails as not computable. The pooled ratio is printed as a report line and is
+  never judged.
+- **The known remaining gaps.** Issue #5133 tracks tail sections the judge
+  still counts as data: the fetch phase's tail reads and a suffix probe the
+  scan issues. While a hot try reads no more of those bytes than
+  `leak_ratio` of its cold try's, which holds when the cache serves them,
+  they can only over-flag a leak, never hide one. A gap read live on every
+  try, such as a suffix probe that shares a byte with BLOCKS and so is not
+  admitted (the suffix-probe amendment above, issue #5115), adds the same
+  bytes to both tries and dilutes the drop instead. A LEAK on a TopK or
+  late-materialization statement is inspected per phase before it is
+  believed.
+
+The Consequences row for hot tail-section bytes now holds per phase. Every
+band stays predicted until T4.
+
+## Amendment (2026-12-16): the threshold-scan text, a TopK that skips units is compared without its scan bytes
+
+<!-- amendment-applies: sections="4. The leak check keeps its purpose, on the bytes it is about" pointer="threshold-scan text" -->
+
+ADR-5173, "Changes to other ADRs", applied by its task T5 (issue #5173).
+Decision 4 counts the scan phase's `s3GetWireBytes` as data on every
+statement. For one kind of statement that no longer says anything about a
+cache.
+
+A `ts`-ordered TopK that skips units before their fetch (ADR-5173)
+reads a number of units that depends on how its partitions interleave
+before the bound tightens: between `n` and `n + 2 x P`. Its scan bytes
+therefore differ between tries with no cache involved; for Q73 (`n` =
+88, `P` = 32) two honest tries can stand at 88 / 152 = 0.58, under the
+check's 0.9. When a statement's stats line reports
+`segmentsSkippedByThreshold` or `blocksSkippedBeforeFetch` above 0 on
+either try being compared, so that a skipped unit of any kind counts,
+an unplanned whole object included,
+`judge` leaves the scan entry's `s3GetWireBytes` out of both tries'
+data bytes, and nothing else. The plan phase's whole-object and
+bridged-gap bytes and the fetch phase's bytes stay in the comparison
+as this decision states them, so the plan phase is still not exempted
+wholesale and neither is the statement. Such a statement is not
+counted in `leak_unchecked`. It is counted in `leak_scan_exempt`, with
+a 1B band of [0, 24]: Q68 to Q75 over 3 rounds. The key is the stats
+line and not the SQL text, so a statement that stops skipping units
+returns to the full check on its own. The caches are configured per
+server, so a scan-phase leak would still show on the statements the
+check covers in full.
+
+As the judge ships it:
+
+- The adapter writes the scan entry's `s3GetWireBytes` on each stats line as
+  `scanS3GetWireBytes`, and the two counters under their own names, each
+  only when the response carries it.
+- The exemption is decided per pair of compared tries. A hot try whose own
+  line and whose cold try's line both report no skipped unit gets the full
+  check, even when another try of the same statement skipped some.
+- The probe phase's tail-section bytes are counted inside the scan entry's
+  `s3GetWireBytes` and are already exempt (the keyIndex and per-phase ratio
+  amendment above), so the judge takes them off once: the bytes this text
+  leaves out are `scanS3GetWireBytes` less `probeTailSectionWireBytes`.
+- A compared line that reports a skipped unit and carries no
+  `scanS3GetWireBytes`, or one below its probe tail-section bytes, is an
+  error. A missing figure is not 0.
+- `leak_scan_exempt` counts one per statement per round, as `leak_unchecked`
+  does.
+
+The band is predicted until ADR-5173's T6 re-measures.

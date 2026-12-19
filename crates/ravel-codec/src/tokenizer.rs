@@ -6,9 +6,81 @@
 //! match), so the two can never disagree about what a "word" is.
 
 use std::ops::ControlFlow;
+use std::sync::OnceLock;
 
 /// Byte cap on a single token (docs/log-segment-format.md constant).
-const TOKEN_MAX_BYTES: usize = 64;
+pub const TOKEN_MAX_BYTES: usize = 64;
+
+/// Identifies the tokenizer a derived index was built under (ADR-5255
+/// decision 2). An index stamped with a different identifier is incompatible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TokenizerId {
+    /// Version of the rules in docs/log-segment-format.md "Tokenizer".
+    pub rules: u16,
+    /// First 16 bytes of [`tables_digest`]: the Unicode answers the
+    /// tokenizer uses.
+    pub tables: [u8; 16],
+}
+
+/// The identifier of this tokenizer.
+///
+/// `rules` moves when any rule of docs/log-segment-format.md "Tokenizer"
+/// changes: the split, the fold, the dropped marks, or the 64-byte
+/// truncation. `tables` moves when [`tables_digest`] changes: it hashes every
+/// scalar value's alphanumeric answer and filtered lowercase, so it also moves
+/// on a fold change for a character the tokenizer never folds;
+/// `tokenizer_tables_digest_matches_constant` fails until it is moved, and
+/// `tokenizer_rules_pin` fails when output changes under the same `rules`.
+pub const TOKENIZER_ID: TokenizerId = TokenizerId {
+    rules: 1,
+    tables: [
+        0x34, 0x24, 0xb0, 0x93, 0x3b, 0xf5, 0x26, 0x3e, 0x3b, 0x45, 0xf4, 0xe8, 0x3b, 0xb1, 0x9f,
+        0xea,
+    ],
+};
+
+/// Whether `c` is a word character. The one split answer the Unicode path
+/// uses, and the one [`tables_digest`] hashes.
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric()
+}
+
+/// The characters word character `c` contributes to its token: its full
+/// lowercase mapping with every non-word character dropped. The one fold
+/// answer the Unicode path uses, and the one [`tables_digest`] hashes.
+fn fold_char(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase().filter(|&lc| is_word_char(lc))
+}
+
+/// First 16 bytes of a blake3 digest over every Unicode scalar value `c`, in
+/// ascending order, of `c` as `u32` little-endian, `is_word_char(c)` as one
+/// byte, and the UTF-8 bytes of `fold_char(c)`.
+///
+/// The folded bytes carry no length, yet the stream is unambiguous: they hold
+/// no zero byte (NUL is not a word character) while every following `c`, a
+/// known value, has a zero high byte.
+pub fn tables_digest() -> [u8; 16] {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 4];
+    for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+        hasher.update(&u32::from(c).to_le_bytes());
+        hasher.update(&[u8::from(is_word_char(c))]);
+        for lc in fold_char(c) {
+            hasher.update(lc.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    out
+}
+
+/// Whether [`tables_digest`] on this build equals [`TOKENIZER_ID`]`.tables`.
+/// Computed once per process; a `false` means the toolchain's Unicode
+/// answers differ from the ones the constant was taken under.
+pub fn tokenizer_id_matches_runtime() -> bool {
+    static MATCHES: OnceLock<bool> = OnceLock::new();
+    *MATCHES.get_or_init(|| tables_digest() == TOKENIZER_ID.tables)
+}
 
 /// Tokens of `text`: lowercase words split on any non-alphanumeric character.
 ///
@@ -118,17 +190,15 @@ fn unicode_tokens<B>(text: &str, f: &mut impl FnMut(&[u8]) -> ControlFlow<B>) ->
     // rest of the word is consumed but not appended.
     let mut truncated = false;
     for ch in text.chars() {
-        if ch.is_alphanumeric() {
+        if is_word_char(ch) {
             if truncated {
                 continue;
             }
-            for lc in ch.to_lowercase() {
-                // Full case mapping can emit a non-alphanumeric character
-                // (U+0130 lowercases to 'i' + U+0307 COMBINING DOT ABOVE).
-                // Drop it so every emitted character stays alphanumeric.
-                if !lc.is_alphanumeric() {
-                    continue;
-                }
+            // Full case mapping can emit a non-alphanumeric character
+            // (U+0130 lowercases to 'i' + U+0307 COMBINING DOT ABOVE);
+            // `fold_char` drops it so every emitted character stays
+            // alphanumeric.
+            for lc in fold_char(ch) {
                 let w = lc.len_utf8();
                 if len + w > TOKEN_MAX_BYTES {
                     truncated = true;
@@ -174,6 +244,65 @@ mod tests {
             for_each_token(s, |t| out.push(t.to_vec()));
         }
         out
+    }
+
+    fn owned(want: &[&str]) -> Vec<Vec<u8>> {
+        want.iter().map(|t| t.as_bytes().to_vec()).collect()
+    }
+
+    /// ADR-5255 decision 2: the constant equals the digest of this build's
+    /// Unicode answers.
+    #[test]
+    fn tokenizer_tables_digest_matches_constant() {
+        assert_eq!(tables_digest(), TOKENIZER_ID.tables);
+        assert_eq!(TOKENIZER_ID.rules, 1);
+    }
+
+    #[test]
+    fn tokenizer_id_matches_runtime_true() {
+        assert!(tokenizer_id_matches_runtime());
+        assert!(tokenizer_id_matches_runtime());
+    }
+
+    /// ADR-5255 decision 2: fixed inputs and their exact token sequences
+    /// under `rules` 1. A change here moves `TOKENIZER_ID.rules`.
+    #[test]
+    fn tokenizer_rules_pin() {
+        let x65 = format!("{}Y", "x".repeat(64));
+        let ab200 = "Ab".repeat(100);
+        let e200 = "É".repeat(100);
+        let cjk201 = "世".repeat(67);
+        let cases: Vec<(&str, Vec<Vec<u8>>)> = vec![
+            (
+                "GET /api/v1?x=1 timeout",
+                owned(&["get", "api", "v1", "x", "1", "timeout"]),
+            ),
+            ("HeLLo WoRLD_42", owned(&["hello", "world", "42"])),
+            (
+                "\u{0130}stanbul \u{0130}STANBUL \u{0130}",
+                owned(&["istanbul", "istanbul", "i"]),
+            ),
+            (
+                "e\u{0301}te cafe\u{0301}\u{0300}s",
+                owned(&["e", "te", "cafe", "s"]),
+            ),
+            (
+                "日本語のテキスト、中文 ＡＢＣ",
+                owned(&["日本語のテキスト", "中文", "ａｂｃ"]),
+            ),
+            (&x65, vec![vec![b'x'; 64]]),
+            (&ab200, owned(&[&"ab".repeat(32)])),
+            (&e200, owned(&[&"é".repeat(32)])),
+            (&cjk201, owned(&[&"世".repeat(21)])),
+            ("", Vec::new()),
+        ];
+        for (input, want) in &cases {
+            assert_eq!(&toks(input), want, "{input:?}");
+            assert_eq!(&bytes_toks(input.as_bytes()), want, "{input:?}");
+        }
+        assert_eq!(bytes_toks(b"ok \xff fine"), Vec::<Vec<u8>>::new());
+        assert_eq!(bytes_toks(b"ok caf\xc3"), Vec::<Vec<u8>>::new());
+        assert_eq!(bytes_toks(b""), Vec::<Vec<u8>>::new());
     }
 
     #[test]

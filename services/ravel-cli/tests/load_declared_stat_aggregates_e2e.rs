@@ -1318,12 +1318,12 @@ async fn migrated_world(stamps: DeclaredStatAggregates) -> (World, String) {
     (w, String::from_utf8(out).expect("utf8 report"))
 }
 
-/// The force 2 successor (format version 2) the migrate walk wrote.
+/// The force 2 successor (the superseding record) the migrate walk wrote.
 async fn reencoded_record(store: &KeyCountingStore) -> CompactionRecord {
     let mut successors: Vec<CompactionRecord> = compaction_records(store, EMIT_TENANT)
         .await
         .into_iter()
-        .filter(|r| r.format_version == 2)
+        .filter(|r| !r.superseded_record_key.is_empty())
         .collect();
     assert_eq!(successors.len(), 1, "one force 2 successor");
     successors.remove(0)

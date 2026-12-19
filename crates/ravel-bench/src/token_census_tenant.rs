@@ -392,6 +392,7 @@ async fn put_compaction(
         }],
         created_unix_ns: NS_PER_HOUR + 20_000,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let part_key =
         keys::reconstruct_l1_part_key(&rec, &rec.parts[0]).map_err(|e| format!("part key: {e}"))?;

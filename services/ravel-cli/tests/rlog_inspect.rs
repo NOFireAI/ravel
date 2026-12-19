@@ -136,7 +136,8 @@ fn rlog_inspect_output_matches_golden_fixture() {
         expected.contains("name=SKIP_IDX")
             && expected.contains("name=PAGE_DIR")
             && expected.contains("stream_dir")
-            && expected.contains("field_dir"),
+            && expected.contains("field_dir")
+            && expected.contains("page_dir ("),
         "the golden fixture stopped exercising a section listing"
     );
 }
@@ -579,6 +580,237 @@ fn corrupt_key_idx_prints_typed_error_not_panic() {
         "expected the typed KEY_IDX corruption text on stderr, got: {stderr}"
     );
     assert!(!stderr.contains("panicked"), "inspector panicked: {stderr}");
+}
+
+/// Six sorted blocks at `group_target_blocks` (one record per block).
+fn build_six_block_object(group_target_blocks: usize) -> Vec<u8> {
+    let cfg = RlogConfig {
+        block_target_records: 1,
+        group_target_blocks,
+        ..RlogConfig::default()
+    };
+    let identity = ObjectIdentity {
+        tenant_hash: [0xabu8; 16],
+        shard: 3,
+        writer_id: [0xcdu8; 16],
+        writer_epoch: 7,
+        writer_seq: 42,
+    };
+    let mut w = RlogWriter::new(cfg, identity);
+    for i in 0..6i64 {
+        w.push(rec(1, 100 + i * 10, 9, "get /api ok", "api", 200 + i))
+            .expect("push");
+    }
+    w.finish().expect("finish")
+}
+
+/// A six-block object written at `group_target_blocks: 4` inspects with two
+/// row groups whose block counts are 4 and 2 (#3275).
+#[test]
+fn rlog_inspect_prints_page_dir_two_groups_for_six_blocks_at_target_four() {
+    let bytes = build_six_block_object(4);
+    let stdout = inspect_stdout(&bytes, "page-dir-two-groups");
+    let page_dir_block = block(&stdout, "page_dir ");
+    assert_eq!(
+        page_dir_block,
+        [
+            "page_dir (2 row_group(s)):",
+            "  row_group[0] first_block=0 block_count=4 chunks=9",
+            "  row_group[1] first_block=4 block_count=2 chunks=9",
+            "  row_groups 2, blocks 6, group_target_blocks implied >= 4",
+        ]
+    );
+}
+
+/// A six-block object written inside a single row group inspects as `row_groups 1`
+/// (#3275).
+#[test]
+fn rlog_inspect_prints_page_dir_one_group() {
+    let bytes = build_six_block_object(8);
+    let stdout = inspect_stdout(&bytes, "page-dir-one-group");
+    let page_dir_block = block(&stdout, "page_dir ");
+    assert_eq!(
+        page_dir_block,
+        [
+            "page_dir (1 row_group(s)):",
+            "  row_group[0] first_block=0 block_count=6 chunks=9",
+            "  row_groups 1, blocks 6, group_target_blocks implied >= 6",
+        ]
+    );
+}
+
+/// A flipped PAGE_DIR byte fails the whole-section crc and surfaces as a typed
+/// error with a non-zero exit, never a panic.
+#[test]
+fn corrupt_page_dir_prints_typed_error_not_panic() {
+    let good = build_object();
+    let footer = ravel_logseg::footer::open(&good).expect("known-good object opens");
+    let desc = footer
+        .section(ravel_logseg::footer::kind::PAGE_DIR)
+        .expect("object has a PAGE_DIR section");
+    let flip_at = desc.offset as usize + (desc.len as usize / 2);
+    let mut corrupt = good.clone();
+    assert!(
+        flip_at < corrupt.len(),
+        "flip offset lands inside the object"
+    );
+    corrupt[flip_at] ^= 0xFF;
+
+    let path = temp_path("corrupt-page-dir");
+    std::fs::write(&path, &corrupt).expect("writes corrupt object");
+    let output = run_inspect(&path);
+    let _ = std::fs::remove_file(&path);
+
+    assert!(
+        !output.status.success(),
+        "a corrupt PAGE_DIR must not be reported as successfully inspected"
+    );
+    let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
+    assert!(
+        stderr.contains("failed to read page directory section") && stderr.contains("crc mismatch"),
+        "expected the typed PAGE_DIR corruption text on stderr, got: {stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "inspector panicked: {stderr}");
+}
+
+/// Runs `rlog inspect` on `bytes` and asserts a non-zero exit with no panic,
+/// returning `stderr`.
+fn inspect_stderr_err(bytes: &[u8], tag: &str) -> String {
+    let path = temp_path(tag);
+    std::fs::write(&path, bytes).expect("writes object");
+    let output = run_inspect(&path);
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        !output.status.success(),
+        "expected ravel-cli rlog inspect ({tag}) to fail"
+    );
+    let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
+    assert!(!stderr.contains("panicked"), "inspector panicked: {stderr}");
+    stderr
+}
+
+/// Re-encodes `good`'s `PAGE_DIR` after `mutate` and appends it with a valid
+/// section CRC so post-CRC validation checks run against the modified directory.
+fn rewrite_page_dir(
+    good: &[u8],
+    mutate: impl FnOnce(&mut ravel_logseg::page_dir::PageDir),
+) -> Vec<u8> {
+    use ravel_logseg::footer::{self, kind};
+    use ravel_logseg::page_dir::PageDir;
+
+    let mut f = footer::open(good).expect("known-good object opens");
+    let desc = f.section(kind::PAGE_DIR).expect("PAGE_DIR section");
+    let raw =
+        ravel_logseg::read_section(good, desc, &RlogConfig::default()).expect("read PAGE_DIR");
+    let mut dir = PageDir::decode(&raw).expect("decode PAGE_DIR");
+    mutate(&mut dir);
+    let encoded = dir.encode();
+
+    let n = good.len();
+    let footer_len = u32::from_le_bytes(good[n - 16..n - 12].try_into().expect("4 bytes")) as usize;
+    let footer_start = n - 16 - footer_len;
+    let mut out = good[..footer_start].to_vec();
+    out.extend_from_slice(&encoded);
+
+    let pd = f
+        .sections
+        .iter_mut()
+        .find(|s| s.kind == kind::PAGE_DIR)
+        .expect("PAGE_DIR descriptor");
+    pd.offset = footer_start as u64;
+    pd.len = encoded.len() as u64;
+    pd.uncomp_len = encoded.len() as u64;
+    pd.comp = footer::COMP_NONE;
+    pd.crc32c = crc32c::crc32c(&encoded);
+    footer::write_footer_and_trailer(&mut out, &f);
+    out
+}
+
+/// A PAGE_DIR carrying a row-group dictionary page on a non-string column
+/// (`code`, column_id 10, `i64`) passes decode and extent checks, then fails
+/// `validate_dict_columns` just as `RlogReader` does.
+#[test]
+fn non_string_dict_column_in_page_dir_prints_typed_error_not_panic() {
+    use ravel_logseg::encoding::Enc;
+    use ravel_logseg::page_dir::PageEntry;
+
+    let bad = rewrite_page_dir(&build_object(), |dir| {
+        let group = &mut dir.groups[0];
+        let block_count = group.block_count;
+        let code_chunk = group
+            .chunks
+            .iter_mut()
+            .find(|c| c.column_id == 10)
+            .expect("column 10 (code) chunk");
+        code_chunk.offset = 0;
+        code_chunk.pages = vec![
+            PageEntry {
+                block: block_count,
+                enc: Enc::DictPage,
+                comp: 0,
+                len: 0,
+                uncomp_len: 0,
+                crc32c: 0,
+            },
+            PageEntry {
+                block: 0,
+                enc: Enc::DictIds,
+                comp: 0,
+                len: 0,
+                uncomp_len: 0,
+                crc32c: 0,
+            },
+        ];
+    });
+
+    let stderr = inspect_stderr_err(&bad, "bad-page-dir-dict");
+    assert!(
+        stderr.contains("failed to validate page directory")
+            && stderr.contains("is not a string column"),
+        "expected typed dict-column validation error on stderr, got: {stderr}"
+    );
+}
+
+/// A PAGE_DIR whose block count disagrees with `SKIP_IDX` fails with a typed
+/// error rather than printing partial geometry.
+#[test]
+fn page_dir_block_count_mismatch_prints_typed_error_not_panic() {
+    let bad = rewrite_page_dir(&build_object(), |dir| {
+        let group = &mut dir.groups[0];
+        group.block_count = 1;
+        for chunk in &mut group.chunks {
+            chunk.pages.retain(|p| p.block == 0);
+        }
+        group.chunks.retain(|c| !c.pages.is_empty());
+    });
+
+    let stderr = inspect_stderr_err(&bad, "bad-page-dir-blocks");
+    assert!(
+        stderr.contains("page directory covers 1 blocks but skip index has 2"),
+        "expected block-count mismatch error on stderr, got: {stderr}"
+    );
+}
+
+/// A PAGE_DIR chunk extent pointing past `BLOCKS` fails `validate_extents`
+/// with a typed error.
+#[test]
+fn page_dir_extent_past_blocks_prints_typed_error_not_panic() {
+    let good = build_object();
+    let blocks_len = ravel_logseg::footer::open(&good)
+        .expect("opens")
+        .section(ravel_logseg::footer::kind::BLOCKS)
+        .expect("BLOCKS")
+        .len;
+    let bad = rewrite_page_dir(&good, |dir| {
+        dir.groups[0].chunks[0].offset = blocks_len + 1;
+    });
+
+    let stderr = inspect_stderr_err(&bad, "bad-page-dir-extent");
+    assert!(
+        stderr.contains("failed to validate page directory")
+            && stderr.contains("past BLOCKS length"),
+        "expected extent-overflow error on stderr, got: {stderr}"
+    );
 }
 
 /// Regenerates `tests/fixtures/rlog_inspect.txt` after a deliberate format

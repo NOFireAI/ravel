@@ -59,6 +59,9 @@ pub struct ToolContext<'a> {
     /// The process-local MAC key cursors and evidence references are minted
     /// and redeemed with (D5).
     pub cursor_key: &'a CursorKey,
+    /// Whether this deployment serves the Ravel Agents tools
+    /// ([`agents::AGENTS_TOOLS`]) beside the query catalog.
+    pub agents_served: bool,
 }
 
 /// A tool call that never reaches a result envelope.
@@ -491,7 +494,18 @@ mod tests {
             budgets: McpRequestBudgets::default()
                 .clamp(&EngineConfig::default(), &McpBudgetConfig::default()),
             cursor_key: key,
+            agents_served: false,
         }
+    }
+
+    /// The envelope of a call that applied no row cap: `presentation.max_rows`
+    /// is 0, and `budget.effective` reports the other ceilings but no
+    /// `max_rows`.
+    pub(crate) fn assert_no_row_cap(envelope: &Envelope) {
+        assert_eq!(envelope.presentation.max_rows, 0);
+        let effective = &envelope.budget.effective.0;
+        assert!(effective["max_response_bytes"].is_u64(), "{effective}");
+        assert_eq!(effective.get("max_rows"), None, "{effective}");
     }
 
     /// Drive a future that is ready on its first poll, so this crate needs no
@@ -508,6 +522,24 @@ mod tests {
         {
             Poll::Ready(output) => output,
             Poll::Pending => panic!("dispatch awaited; no tool in this build reads a store"),
+        }
+    }
+
+    /// A refused call cut no rows, so no tool's refusal reports a row cap,
+    /// whether or not the tool applies one when it answers.
+    ///
+    /// FLIP: building a refusal's `budget.effective` from `budget_ceilings`
+    /// reports a `max_rows` of 2 for every tool.
+    #[test]
+    fn no_refusal_reports_a_row_cap() {
+        let key = CursorKey::from_process_secret([7u8; CURSOR_KEY_LEN]);
+        let mut ctx = test_context(&key);
+        ctx.budgets.max_rows = 2;
+        for tool in tool_catalog() {
+            let args = serde_json::json!({"evidence_ref": "e"});
+            let envelope = block_on(dispatch(&tool.name, args, &ctx, &NoBackend)).expect("routes");
+            assert_eq!(envelope.status, crate::envelope::Status::Error);
+            assert_no_row_cap(&envelope);
         }
     }
 

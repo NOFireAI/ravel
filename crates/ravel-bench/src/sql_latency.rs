@@ -718,7 +718,9 @@ pub struct RunAccounting {
     /// by the reconciliation's exact-sum check rather than asserted to zero:
     /// the catalog snapshot resolve issues its commit-record GETs through
     /// `ravel-catalog`, which has no per-phase channel, so the residual is
-    /// never zero on a real statement. Attributing those resolve GETs is epic
+    /// never zero on a real statement. RLOG GETs that failed or were dropped
+    /// mid-flight land here too: the phase accounting counts them when issued,
+    /// the per-phase wire counter only when they return. Attributing those resolve GETs is epic
     /// #996 workstream E; when it lands this residual shrinks toward zero and
     /// the reconciliation needs no change.
     ///
@@ -3170,7 +3172,7 @@ mod tests {
     use super::*;
     use crate::harness::DelayedGetStore;
     use crate::sql_corpus::Modification;
-    use ravel_catalog::{AbsentPolicy, validate_or_adopt};
+    use ravel_catalog::{AbsentPolicy, append_generation, validate_or_adopt};
     use ravel_object_store::memory::MemoryStore;
 
     fn empty_store() -> Arc<dyn ObjectStoreBackend> {
@@ -4358,6 +4360,124 @@ mod tests {
             report.dataset.object_count, 5,
             "run_tenant resolves both shards from the provisioning record"
         );
+    }
+
+    /// A resharded tenant with generation 0 at 2 shards and generation 1 active
+    /// at or before `now_hour` with 4 shards resolves `shard_ceiling` (4), not
+    /// `gens[0].shard_count` (2), so objects on shards only the ceiling scans
+    /// are included in `object_count` (issue #685).
+    #[tokio::test]
+    async fn tenant_lane_resharded_tenant_scans_shard_ceiling() {
+        let store = empty_store();
+        let tenant = TenantId::new("resharded-tenant");
+        let th = tenant.hash();
+        write_shard_objects(&store, &tenant, 0, 2).await;
+        write_shard_objects(&store, &tenant, 1, 1).await;
+
+        validate_or_adopt(
+            store.as_ref(),
+            &th,
+            Signal::Logs,
+            2,
+            0,
+            AbsentPolicy::CreateFromConfig,
+        )
+        .await
+        .expect("write generation 0 provisioning record");
+        // `append_generation` requires `activation_hour > now_hour`; pass
+        // `now_ns = 0` and `activation_hour = 2` so generation 1 is active
+        // when `run_tenant` measures at `NOW_NS` (`now_hour == 4`).
+        append_generation(store.as_ref(), &th, Signal::Logs, 4, 2, 0)
+            .await
+            .expect("append generation 1 provisioning record");
+
+        // Write shard 3 after generation 0 adoption: `validate_or_adopt` refuses
+        // `shard_count: 2` with `AdoptionWouldHideData` if shard 3 already has
+        // objects.
+        write_shard_objects(&store, &tenant, 3, 3).await;
+
+        let cfg = tenant_cfg(&store, "resharded-tenant", None, 0);
+        let report = run_tenant(&cfg).await.expect("tenant lane runs");
+        assert_eq!(
+            report.dataset.object_count, 6,
+            "run_tenant scans the shard ceiling (4), not generation 0 (2)"
+        );
+
+        let override_ok = run_tenant(&tenant_cfg(&store, "resharded-tenant", Some(4), 0))
+            .await
+            .expect("matching --shards 4 ceiling succeeds");
+        assert_eq!(
+            override_ok.dataset.object_count, 6,
+            "matching --shards override scans all 6 objects across 4 shards"
+        );
+
+        let err = run_tenant(&tenant_cfg(&store, "resharded-tenant", Some(2), 0))
+            .await
+            .expect_err("--shards 2 disagrees with ceiling 4");
+        match err.downcast_ref::<TenantLaneError>() {
+            Some(TenantLaneError::ShardCountDisagreement {
+                requested, ceiling, ..
+            }) => {
+                assert_eq!((*requested, *ceiling), (2, 4));
+            }
+            other => panic!("expected ShardCountDisagreement, got {other:?}"),
+        }
+    }
+
+    /// A resharded tenant whose shard count later decreases (generation 0 at
+    /// 4, generation 1 at 2 with `activation_hour = 1`) keeps a monotonic
+    /// `shard_ceiling` of 4 at `NOW_NS` (`now_hour == 4`, past the 3-hour
+    /// `DEFAULT_SCAN_SLACK_HOURS` window where `scan_count` drops to 2), so
+    /// earlier objects on shard 3 remain scanned.
+    #[tokio::test]
+    async fn tenant_lane_resharded_decrease_keeps_monotonic_shard_ceiling() {
+        let store = empty_store();
+        let tenant = TenantId::new("resharded-down-tenant");
+        let th = tenant.hash();
+        write_shard_objects(&store, &tenant, 0, 2).await;
+        write_shard_objects(&store, &tenant, 3, 3).await;
+
+        validate_or_adopt(
+            store.as_ref(),
+            &th,
+            Signal::Logs,
+            4,
+            0,
+            AbsentPolicy::CreateFromConfig,
+        )
+        .await
+        .expect("write generation 0 provisioning record");
+        // `activation_hour = 1` retires generation 0 past the 3-hour slack
+        // window at `NOW_NS` (`now_hour == 4`), distinguishing `shard_ceiling`
+        // (4) from both `scan_count` and the newest active generation (2).
+        append_generation(store.as_ref(), &th, Signal::Logs, 2, 1, 0)
+            .await
+            .expect("append generation 1 provisioning record");
+
+        let report = run_tenant(&tenant_cfg(&store, "resharded-down-tenant", None, 0))
+            .await
+            .expect("tenant lane runs");
+        assert_eq!(
+            report.dataset.object_count, 5,
+            "monotonic shard_ceiling (4) still scans shard 3 after decrease to 2"
+        );
+
+        let override_ok = run_tenant(&tenant_cfg(&store, "resharded-down-tenant", Some(4), 0))
+            .await
+            .expect("matching --shards 4 ceiling succeeds");
+        assert_eq!(override_ok.dataset.object_count, 5);
+
+        let err = run_tenant(&tenant_cfg(&store, "resharded-down-tenant", Some(2), 0))
+            .await
+            .expect_err("--shards 2 disagrees with monotonic ceiling 4");
+        match err.downcast_ref::<TenantLaneError>() {
+            Some(TenantLaneError::ShardCountDisagreement {
+                requested, ceiling, ..
+            }) => {
+                assert_eq!((*requested, *ceiling), (2, 4));
+            }
+            other => panic!("expected ShardCountDisagreement, got {other:?}"),
+        }
     }
 
     /// A resolve that finds zero objects is a fail-closed error naming what it

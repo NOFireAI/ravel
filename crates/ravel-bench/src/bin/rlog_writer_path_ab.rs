@@ -107,6 +107,27 @@ struct Args {
     /// Parts the thread-count arm encodes in parallel under the columnar arm.
     #[arg(long, default_value_t = 1)]
     threads: usize,
+    /// Rows per run the feed arm gathers on its own before appending it to
+    /// its emit batch. At least 1.
+    #[arg(long, default_value_t = 8)]
+    feed_run_rows: usize,
+    /// `MIN,MAX`: exit 1 unless `feed_ratio` appears exactly once in the
+    /// report and lies in the closed band. Without it the figure is reported
+    /// and not checked.
+    #[arg(long, value_parser = parse_band)]
+    expect_feed_ratio: Option<(f64, f64)>,
+}
+
+fn parse_band(s: &str) -> Result<(f64, f64), String> {
+    let (lo, hi) = s
+        .split_once(',')
+        .ok_or_else(|| format!("band {s:?}, want MIN,MAX"))?;
+    let lo: f64 = lo.trim().parse().map_err(|e| format!("band min: {e}"))?;
+    let hi: f64 = hi.trim().parse().map_err(|e| format!("band max: {e}"))?;
+    if !lo.is_finite() || !hi.is_finite() || lo > hi {
+        return Err(format!("band {s:?}, want finite MIN <= MAX"));
+    }
+    Ok((lo, hi))
 }
 
 fn parse_page_choice(s: &str) -> Result<PageChoice, String> {
@@ -359,6 +380,7 @@ struct RecoveredSettings {
 type Decoder<'a> = &'a dyn Fn(&str, Vec<u8>) -> Result<DecodedPart, String>;
 type Recoverer<'a> = &'a dyn Fn(&DecodedPart, &WriterFlags) -> Result<RecoveredSettings, String>;
 type Gatherer<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<ColumnarLogBatch>, String>;
+type Feeder<'a> = &'a dyn Fn(&[u8], usize) -> Result<Vec<ColumnarLogBatch>, String>;
 type Encoder<'a> = &'a dyn Fn(&PartSettings, Input) -> Result<Vec<u8>, String>;
 
 /// Reads the footer of `bytes` and decodes every record.
@@ -397,6 +419,46 @@ fn gather_part(bytes: &[u8]) -> Result<Vec<ColumnarLogBatch>, String> {
                     .map_err(|e| format!("gather: {e}"))?,
             );
         }
+    }
+    Ok(out)
+}
+
+/// Rows the feed arm's emit batch holds before it is handed to the writer.
+const FEED_EMIT_ROWS: usize = 8192;
+
+/// The columnar feed model of issue #5201: decodes every block of `bytes` to a
+/// `RowBlock`, splits its rows into consecutive runs of `run_rows`, gathers each
+/// run on its own and appends it to an emit batch. The emit batch is handed
+/// over (pushed to the result) once it holds [`FEED_EMIT_ROWS`] rows or more,
+/// and at the end of the part. The runs come from one source in order.
+fn feed_part(bytes: &[u8], run_rows: usize) -> Result<Vec<ColumnarLogBatch>, String> {
+    if run_rows == 0 {
+        return Err("feed run rows must be at least 1".into());
+    }
+    let read_cfg = RlogConfig::default();
+    let reader = RlogReader::new(bytes, &read_cfg).map_err(|e| format!("open: {e}"))?;
+    let mut scan = reader
+        .scan_blocks(&Predicate::And(Vec::new()), &[], &ColumnSelection::all())
+        .map_err(|e| format!("scan_blocks: {e}"))?;
+    let mut out = Vec::new();
+    let mut emit = ColumnarLogBatch::new();
+    while let Some(block) = scan
+        .next_row_block(bytes)
+        .map_err(|e| format!("next_row_block: {e}"))?
+    {
+        let mut at = 0;
+        while at < block.len() {
+            let end = (at + run_rows).min(block.len());
+            let run = block.gather(at..end).map_err(|e| format!("gather: {e}"))?;
+            emit.append(&run).map_err(|e| format!("append: {e}"))?;
+            at = end;
+            if emit.num_rows >= FEED_EMIT_ROWS {
+                out.push(std::mem::replace(&mut emit, ColumnarLogBatch::new()));
+            }
+        }
+    }
+    if emit.num_rows > 0 {
+        out.push(emit);
     }
     Ok(out)
 }
@@ -489,11 +551,18 @@ enum Arm {
     Columnar,
     ColumnarDict,
     Gather,
+    Feed,
 }
 
-const ARM_COUNT: usize = 4;
+const ARM_COUNT: usize = 5;
 
-const ARMS: [Arm; ARM_COUNT] = [Arm::Row, Arm::Columnar, Arm::ColumnarDict, Arm::Gather];
+const ARMS: [Arm; ARM_COUNT] = [
+    Arm::Row,
+    Arm::Columnar,
+    Arm::ColumnarDict,
+    Arm::Gather,
+    Arm::Feed,
+];
 
 impl Arm {
     fn name(self) -> &'static str {
@@ -502,6 +571,7 @@ impl Arm {
             Arm::Columnar => "columnar",
             Arm::ColumnarDict => "columnar_dict",
             Arm::Gather => "gather",
+            Arm::Feed => "feed",
         }
     }
 
@@ -511,6 +581,7 @@ impl Arm {
             Arm::Columnar => 1,
             Arm::ColumnarDict => 2,
             Arm::Gather => 3,
+            Arm::Feed => 4,
         }
     }
 }
@@ -606,7 +677,7 @@ struct Sample {
     encode_wall_s: f64,
     /// Thread CPU of building the arm's input from the decoded rows: zero for
     /// the row arm (a clone, untimed), the `ColumnarLogBatch` build for the
-    /// columnar arms.
+    /// columnar arms, the decode, per-run gather and append of the feed arm.
     build_cpu_s: f64,
 }
 
@@ -623,6 +694,10 @@ struct PartResult {
     decode_gather_cpu_s: f64,
     /// Rows the gather decode produced.
     gathered_records: u64,
+    /// Rows the feed arm's first repetition handed to the writer.
+    fed_records: u64,
+    /// Rows per run the feed arm used.
+    feed_run_rows: usize,
     /// Thread CPU of settings recovery, including the POSTINGS probe encode.
     settings_cpu_s: f64,
     samples: [Vec<Sample>; ARM_COUNT],
@@ -658,6 +733,7 @@ fn build_input(
 ) -> Result<Input, String> {
     match arm {
         Arm::Gather => Ok(Input::Batches(gathered.to_vec())),
+        Arm::Feed => Err("the feed arm's input is built by measure_part".into()),
         Arm::Row => Ok(Input::Rows(records.to_vec())),
         Arm::Columnar => ColumnarLogBatch::try_from_records(records)
             .map(|b| Input::Batch(Box::new(b)))
@@ -769,6 +845,9 @@ fn replay_page_zstd(bytes: &[u8], footer: &LogFooter, level: i32) -> Result<(f64
 struct Steps<'a> {
     decode: Decoder<'a>,
     gather: Gatherer<'a>,
+    feed: Feeder<'a>,
+    /// Rows per run of the feed arm.
+    feed_run_rows: usize,
     recover: Recoverer<'a>,
     encode: Encoder<'a>,
     cpu: &'a dyn Fn() -> f64,
@@ -812,12 +891,21 @@ fn measure_part(
     #[cfg(feature = "stage-timing")]
     let mut sections: Vec<SectionSample> = Vec::new();
     let mut mismatches: Vec<Mismatch> = Vec::new();
+    let mut fed_records = 0u64;
     for rep in 0..repetitions {
         for k in 0..ARMS.len() {
             let arm = ARMS[(rep + k) % ARMS.len()];
             let b0 = cpu();
-            let input =
-                build_input(arm, &part.records, &gathered).map_err(|e| format!("{name}: {e}"))?;
+            let input = if arm == Arm::Feed {
+                let batches = (steps.feed)(&part.original, steps.feed_run_rows)
+                    .map_err(|e| format!("{name}: {e}"))?;
+                if rep == 0 {
+                    fed_records = batches.iter().map(|b| b.num_rows as u64).sum();
+                }
+                Input::Batches(batches)
+            } else {
+                build_input(arm, &part.records, &gathered).map_err(|e| format!("{name}: {e}"))?
+            };
             let build_cpu_s = if matches!(arm, Arm::Row | Arm::Gather) {
                 0.0
             } else {
@@ -885,6 +973,8 @@ fn measure_part(
             decode_cpu_s,
             decode_gather_cpu_s,
             gathered_records,
+            fed_records,
+            feed_run_rows: steps.feed_run_rows,
             settings_cpu_s,
             samples,
             variations,
@@ -1326,6 +1416,13 @@ fn report(
             "gather decode produced {gathered_records} rows, the measured parts' footers sum to {footer_records}"
         ));
     }
+    let fed_records: u64 = parts.iter().map(|p| p.fed_records).sum();
+    if fed_records != totals.footer_records {
+        failures.push(format!(
+            "feed arm handed the writer {fed_records} rows, the input parts' footers sum to {}",
+            totals.footer_records
+        ));
+    }
     let (sections, section_failures) = encode_sections_report(parts);
     failures.extend(section_failures);
     let threads = threads.map(|t| {
@@ -1365,6 +1462,7 @@ fn report(
                     Arm::Columnar => "ColumnarLogBatch::try_from_records + RlogWriter::push_columnar",
                     Arm::ColumnarDict => "ColumnarLogBatch::try_from_records + with_dictionaries + RlogWriter::push_columnar",
                     Arm::Gather => "BlockScan::next_row_block + RowBlock::gather per block + RlogWriter::push_columnar per batch",
+                    Arm::Feed => "BlockScan::next_row_block + RowBlock::gather per run of --feed-run-rows rows + ColumnarLogBatch::append into an emit batch + RlogWriter::push_columnar per 8192 rows",
                 },
                 "parts": reached,
                 "records": records,
@@ -1379,6 +1477,23 @@ fn report(
         .collect();
     let decode_rebuild_us =
         parts.iter().map(|p| p.decode_cpu_s).sum::<f64>() * 1e6 / footer_records.max(1) as f64;
+    let feed_records = processed[Arm::Feed.index()];
+    let feed_window = per_record_us(parts, Arm::Feed, feed_records, |s| s.build_cpu_s);
+    let feed_encode = per_record_us(parts, Arm::Feed, feed_records, |s| s.encode_cpu_s);
+    let row_encode = per_record_us(parts, Arm::Row, processed[Arm::Row.index()], |s| {
+        s.encode_cpu_s
+    });
+    let median = |v: &Value| v["median"].as_f64();
+    let feed_ratio = match (
+        median(&feed_window),
+        median(&feed_encode),
+        median(&row_encode),
+    ) {
+        (Some(w), Some(e), Some(r)) if r + decode_rebuild_us > 0.0 => {
+            json!((w + e) / (decode_rebuild_us + r))
+        }
+        _ => Value::Null,
+    };
     let doc = json!({
         "tool": "rlog_writer_path_ab",
         "issue": 3853,
@@ -1402,6 +1517,11 @@ fn report(
         "decode_rebuild_us_per_record": decode_rebuild_us,
         "decode_gather_us_per_record": parts.iter().map(|p| p.decode_gather_cpu_s).sum::<f64>() * 1e6 / footer_records.max(1) as f64,
         "gathered_records": gathered_records,
+        "feed_run_rows": parts.first().map(|p| p.feed_run_rows),
+        "feed_records": fed_records,
+        "feed_decode_gather_append_us_per_record": feed_window,
+        "feed_encode_us_per_record": feed_encode,
+        "feed_ratio": feed_ratio,
         "settings_recovery_thread_cpu_us_per_record": parts.iter().map(|p| p.settings_cpu_s).sum::<f64>() * 1e6 / footer_records.max(1) as f64,
         "arms": arms,
         "variations": variations_report(parts),
@@ -1417,6 +1537,49 @@ fn report(
         "failures": failures,
     });
     (doc, failures)
+}
+
+/// Every value stored under a `feed_ratio` key anywhere in `doc`.
+fn feed_ratio_figures<'a>(doc: &'a Value, out: &mut Vec<&'a Value>) {
+    match doc {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if k == "feed_ratio" {
+                    out.push(v);
+                }
+                feed_ratio_figures(v, out);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| feed_ratio_figures(v, out)),
+        _ => {}
+    }
+}
+
+/// The `--expect-feed-ratio` check: `feed_ratio` must be present exactly once
+/// in `doc`, numeric, and inside the closed band `(min, max)`.
+fn check_feed_ratio(doc: &Value, band: (f64, f64)) -> Result<f64, String> {
+    let mut found = Vec::new();
+    feed_ratio_figures(doc, &mut found);
+    match found.as_slice() {
+        [] => Err("feed_ratio missing from the report".into()),
+        [one] => {
+            let r = one
+                .as_f64()
+                .ok_or_else(|| format!("feed_ratio is {one}, not a number"))?;
+            if r.is_finite() && r >= band.0 && r <= band.1 {
+                Ok(r)
+            } else {
+                Err(format!(
+                    "feed_ratio {r:.4} outside the expected band {},{}",
+                    band.0, band.1
+                ))
+            }
+        }
+        many => Err(format!(
+            "feed_ratio appears {} times in the report",
+            many.len()
+        )),
+    }
 }
 
 fn host_info() -> Value {
@@ -1477,6 +1640,17 @@ fn print_table(doc: &Value) {
         "decode rebuild {:.3} us/record  decode gather {:.3} us/record",
         doc["decode_rebuild_us_per_record"].as_f64().unwrap_or(0.0),
         doc["decode_gather_us_per_record"].as_f64().unwrap_or(0.0)
+    );
+    let _ = writeln!(
+        out,
+        "feed run rows {}: decode+gather+append {:.3} us/record  encode {:.3} us/record  feed_ratio {}",
+        doc["feed_run_rows"],
+        m(&doc["feed_decode_gather_append_us_per_record"]),
+        m(&doc["feed_encode_us_per_record"]),
+        match doc["feed_ratio"].as_f64() {
+            Some(r) => format!("{r:.4}"),
+            None => "missing".to_string(),
+        },
     );
     for v in doc["variations"].as_array().into_iter().flatten() {
         let _ = writeln!(
@@ -1797,6 +1971,8 @@ fn run(
 const PRODUCTION_STEPS: Steps<'static> = Steps {
     decode: &decode_part,
     gather: &gather_part,
+    feed: &feed_part,
+    feed_run_rows: 8,
     recover: &part_settings,
     encode: &encode,
     cpu: &thread_cpu_s,
@@ -1834,10 +2010,22 @@ fn row_stop_message(part: &PartResult) -> String {
     }
 }
 
+fn validate_feed_run_rows(n: usize) -> Result<(), String> {
+    if n == 0 {
+        Err("--feed-run-rows must be at least 1".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn main() {
     let args = Args::parse();
     if args.repetitions == 0 || args.threads == 0 {
         eprintln!("--repetitions and --threads must be at least 1");
+        std::process::exit(2);
+    }
+    if let Err(e) = validate_feed_run_rows(args.feed_run_rows) {
+        eprintln!("{e}");
         std::process::exit(2);
     }
     let flags = WriterFlags::from_args(&args);
@@ -1872,8 +2060,12 @@ fn main() {
         eprintln!("input: {e}");
         std::process::exit(2);
     });
-    let (results, mismatches) = run(parts.clone(), &flags, args.repetitions, PRODUCTION_STEPS)
-        .unwrap_or_else(|e| {
+    let steps = Steps {
+        feed_run_rows: args.feed_run_rows,
+        ..PRODUCTION_STEPS
+    };
+    let (results, mismatches) =
+        run(parts.clone(), &flags, args.repetitions, steps).unwrap_or_else(|e| {
             eprintln!("measure: {e}");
             std::process::exit(1);
         });
@@ -1901,7 +2093,14 @@ fn main() {
     {
         eprintln!("{}", row_stop_message(r));
     }
-    if !failures.is_empty() {
+    let mut band_failed = false;
+    if let Some(band) = args.expect_feed_ratio
+        && let Err(e) = check_feed_ratio(&doc, band)
+    {
+        eprintln!("FAIL {e}");
+        band_failed = true;
+    }
+    if !failures.is_empty() || band_failed {
         std::process::exit(1);
     }
 }
@@ -1911,6 +2110,16 @@ fn main() {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// Drops the encode-sections unattributed-share failure, which compares
+    /// wall-clock times and a loaded runner can trip on its own (#5123), for
+    /// tests that pin something other than that timing claim.
+    fn without_wall_share(failures: Vec<String>) -> Vec<String> {
+        failures
+            .into_iter()
+            .filter(|f| !f.contains("of the measured encode unattributed"))
+            .collect()
+    }
 
     fn flags() -> WriterFlags {
         WriterFlags {
@@ -1958,6 +2167,116 @@ mod tests {
         for arm in [Arm::Columnar, Arm::ColumnarDict, Arm::Gather] {
             assert!(results.iter().all(|r| r.samples[arm.index()].len() == 1));
         }
+    }
+
+    #[test]
+    fn feed_arm_reproduces_published_parts_exactly() {
+        let parts = small_fixture();
+        let n = parts.len();
+        let expected: u64 = input_totals(&parts).expect("totals").footer_records;
+        for run_rows in [1, 8, 8192] {
+            let steps = Steps {
+                feed_run_rows: run_rows,
+                ..PRODUCTION_STEPS
+            };
+            let (results, mismatches) = run(parts.clone(), &flags(), 1, steps).expect("run");
+            assert_eq!(results.len(), n, "run rows {run_rows}");
+            let feed: Vec<&Mismatch> = mismatches.iter().filter(|m| m.arm == Arm::Feed).collect();
+            assert!(feed.is_empty(), "run rows {run_rows}: {feed:?}");
+            assert!(
+                results
+                    .iter()
+                    .all(|r| r.samples[Arm::Feed.index()].len() == 1),
+                "run rows {run_rows}"
+            );
+            let fed: u64 = results.iter().map(|r| r.fed_records).sum();
+            assert_eq!(fed, expected, "run rows {run_rows}");
+            for r in &results {
+                assert_eq!(r.fed_records, r.footer_records, "run rows {run_rows}");
+            }
+        }
+    }
+
+    /// The emit batch is handed over at 8192 rows: a part past that size
+    /// yields a full batch and a partial last one.
+    #[test]
+    fn feed_emit_batches_split_at_8192_rows() {
+        let part = fixture_parts(FixtureShape {
+            inputs: 6,
+            records: 1_500,
+            part_memory_target_bytes: 1 << 30,
+        })
+        .expect("fixture parts");
+        let (_, bytes) = part.first().expect("one part");
+        let records = footer::open(bytes).expect("footer").record_count as usize;
+        assert!(records > FEED_EMIT_ROWS, "part holds {records} rows");
+        let batches = feed_part(bytes, 8).expect("feed");
+        let sizes: Vec<usize> = batches.iter().map(|b| b.num_rows).collect();
+        assert_eq!(sizes.iter().sum::<usize>(), records);
+        assert!(
+            sizes[..sizes.len() - 1]
+                .iter()
+                .all(|&n| n >= FEED_EMIT_ROWS)
+        );
+        assert!(sizes.len() >= 2, "{sizes:?}");
+    }
+
+    #[test]
+    fn feed_ratio_band_refuses_a_missing_duplicated_or_outside_figure() {
+        let band = (0.74, 0.88);
+        let missing = json!({"parts": 1});
+        assert!(
+            check_feed_ratio(&missing, band)
+                .expect_err("missing")
+                .contains("missing")
+        );
+        let null = json!({"feed_ratio": null});
+        assert!(check_feed_ratio(&null, band).is_err());
+        let duplicated = json!({"feed_ratio": 0.8, "nested": {"feed_ratio": 0.8}});
+        assert!(
+            check_feed_ratio(&duplicated, band)
+                .expect_err("duplicated")
+                .contains("2 times")
+        );
+        for outside in [0.73, 0.89] {
+            let doc = json!({ "feed_ratio": outside });
+            assert!(
+                check_feed_ratio(&doc, band)
+                    .expect_err("outside")
+                    .contains("outside")
+            );
+        }
+        for inside in [0.74, 0.8, 0.88] {
+            let doc = json!({ "feed_ratio": inside });
+            assert_eq!(check_feed_ratio(&doc, band), Ok(inside));
+        }
+        // The real document carries the figure exactly once.
+        let parts = small_fixture();
+        let totals = input_totals(&parts).expect("totals");
+        let (results, mismatches) = measure(parts);
+        let (doc, _) = report(
+            &results,
+            &mismatches,
+            totals,
+            Value::Null,
+            &flags(),
+            1,
+            None,
+        );
+        let r = check_feed_ratio(&doc, (0.0, f64::MAX)).expect("present once");
+        assert!(r > 0.0);
+        assert!(check_feed_ratio(&doc, (r + 1.0, r + 2.0)).is_err());
+        assert_eq!(parse_band("0.74,0.88"), Ok((0.74, 0.88)));
+        assert!(parse_band("0.9,0.1").is_err());
+        assert!(parse_band("0.9").is_err());
+    }
+
+    #[test]
+    fn feed_run_rows_zero_is_refused() {
+        assert!(validate_feed_run_rows(0).is_err());
+        assert!(validate_feed_run_rows(1).is_ok());
+        let part = small_fixture().remove(0).1;
+        assert!(feed_part(&part, 0).is_err());
     }
 
     /// A 3,000-record part written with every setting the footer and
@@ -2028,6 +2347,7 @@ mod tests {
             1,
             None,
         );
+        let failures = without_wall_share(failures);
         assert!(failures.is_empty(), "{failures:?}");
     }
 
@@ -2170,6 +2490,8 @@ mod tests {
         let steps = Steps {
             decode: &costly_decode,
             gather: &gather_part,
+            feed: &feed_part,
+            feed_run_rows: 8,
             recover: &costly_settings,
             encode: &encode,
             cpu: &virtual_cpu,
@@ -2194,6 +2516,8 @@ mod tests {
         let steps = Steps {
             decode: &costly_decode,
             gather: &gather_part,
+            feed: &feed_part,
+            feed_run_rows: 8,
             recover: &part_settings,
             encode: &encode,
             cpu: &virtual_cpu,
@@ -2269,6 +2593,8 @@ mod tests {
         let steps = Steps {
             decode: &costly_decode,
             gather: &costly_gather,
+            feed: &feed_part,
+            feed_run_rows: 8,
             recover: &part_settings,
             encode: &costly_encode,
             cpu: &virtual_cpu,
@@ -2357,12 +2683,15 @@ mod tests {
     #[cfg(feature = "stage-timing")]
     #[test]
     fn negative_section_row_fails_the_report() {
+        // This test pins the negative-row failure only (#5123).
         let (mut results, mismatches) = measure(small_fixture());
         assert!(mismatches.is_empty(), "{mismatches:?}");
         let (_, failures) = encode_sections_report(&results);
+        let failures = without_wall_share(failures);
         assert!(failures.is_empty(), "{failures:?}");
         results[0].sections[0].replay_dict_s += 1e3;
         let (doc, failures) = encode_sections_report(&results);
+        let failures = without_wall_share(failures);
         assert_eq!(failures.len(), 1, "{failures:?} {doc}");
         assert!(
             failures[0].contains("page_encoding_and_page_choice"),
@@ -2408,6 +2737,7 @@ mod tests {
                 1,
                 Some(&t),
             );
+            let failures = without_wall_share(failures);
             assert!(failures.is_empty(), "{failures:?}");
         }
         let short = ThreadsResult {
@@ -2424,16 +2754,26 @@ mod tests {
     #[cfg(feature = "stage-timing")]
     #[test]
     fn section_shares_sum_to_the_encode() {
-        let parts = small_fixture();
-        let (results, mismatches) = run(parts, &flags(), 3, PRODUCTION_STEPS).expect("run");
-        assert!(mismatches.is_empty(), "{mismatches:?}");
-        let (doc, failures) = encode_sections_report(&results);
-        assert!(failures.is_empty(), "{failures:?} {doc}");
-        let unattributed = doc["unattributed_pct"].as_f64().expect("unattributed");
-        assert!(
-            (0.0..=MAX_UNATTRIBUTED_PCT).contains(&unattributed),
-            "unattributed {unattributed} %"
-        );
+        // The unattributed share compares wall-clock times, which a loaded
+        // runner can push over the bound on one measurement (#5123). A real
+        // overrun fails every attempt; noise rarely spoils three in a row.
+        const ATTEMPTS: usize = 3;
+        let mut attempt = 0;
+        let (results, doc) = loop {
+            attempt += 1;
+            let (results, mismatches) =
+                run(small_fixture(), &flags(), 3, PRODUCTION_STEPS).expect("run");
+            assert!(mismatches.is_empty(), "{mismatches:?}");
+            let (doc, failures) = encode_sections_report(&results);
+            let unattributed = doc["unattributed_pct"].as_f64().expect("unattributed");
+            if failures.is_empty() && (0.0..=MAX_UNATTRIBUTED_PCT).contains(&unattributed) {
+                break (results, doc);
+            }
+            assert!(
+                attempt < ATTEMPTS,
+                "after {ATTEMPTS} attempts: {failures:?}, unattributed {unattributed} % {doc}"
+            );
+        };
         let rows = doc["rows"].as_array().expect("rows");
         assert_eq!(rows.len(), 9);
         let total: f64 = rows

@@ -11,7 +11,9 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ADAPTER="$HERE/ravel"
+# SB_TEST_ADAPTER_DIR points the cases at another copy of the adapter, to show
+# a case failing against a broken one.
+ADAPTER="${SB_TEST_ADAPTER_DIR:-$HERE/ravel}"
 QUERIES="$ADAPTER/queries.sql"
 TMP="$(mktemp -d)"
 STUB_PID=""
@@ -166,7 +168,7 @@ rows_tag() { grep -oE '^SEARCHBENCH_ROWS=[0-9]+$' "$TMP/err" | cut -d= -f2; }
 last_stats() { tail -n 1 "$STATE/stats.jsonl"; }
 requests() { find "$STUB" -name 'request-*.json' | wc -l | tr -d ' '; }
 
-PHASES='"stats":{"phases":[{"phase":"resolve","s3GetRequests":2,"s3GetWireBytes":100,"s3ListRequests":1},{"phase":"plan","s3GetRequests":4,"s3GetWireBytes":70,"s3ListRequests":0,"tailSectionWireBytes":20,"tailSectionGetRequests":3,"wholeObjectWireBytes":40,"wholeObjectGetRequests":1,"bridgedWireBytes":10,"bridgedGetRequests":1},{"phase":"scan","s3GetRequests":3,"s3GetWireBytes":50,"s3ListRequests":0}],"signals":[{"table":"logs","segments":9,"segmentsPruned":4,"phases":[]}]}'
+PHASES='"stats":{"phases":[{"phase":"resolve","s3GetRequests":2,"s3GetHttpRequests":2,"s3GetWireBytes":100,"s3ListRequests":1},{"phase":"plan","s3GetRequests":4,"s3GetHttpRequests":9,"s3GetWireBytes":70,"s3ListRequests":0,"tailSectionWireBytes":20,"tailSectionGetRequests":3,"wholeObjectWireBytes":40,"wholeObjectGetRequests":1,"bridgedWireBytes":10,"bridgedGetRequests":1},{"phase":"probe","s3GetRequests":0,"s3GetHttpRequests":0,"s3GetWireBytes":0,"s3ListRequests":0,"tailSectionWireBytes":15,"tailSectionGetRequests":2,"wholeObjectWireBytes":25,"wholeObjectGetRequests":1,"otherWireBytes":5,"otherGetRequests":1},{"phase":"keyIndex","s3GetRequests":1,"s3GetHttpRequests":1,"s3GetWireBytes":30,"s3ListRequests":0},{"phase":"scan","s3GetRequests":3,"s3GetHttpRequests":7,"s3GetWireBytes":50,"s3ListRequests":0}],"signals":[{"table":"logs","segments":9,"segmentsPruned":4,"phases":[]}]}'
 
 q01="$(stmt Q01)"
 respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},'"$PHASES"'}'
@@ -185,13 +187,26 @@ check "query count: appends one stats line" eq "$(wc -l <"$STATE/stats.jsonl" | 
 check "query count: stats line carries tag, task, hits and rows" \
   eq "$(last_stats | jq -c '[.tag, .task, .hits, .rows, .ok, .http_status, .call]')" '["Q01","count",42,1,true,200,1]'
 check "query count: stats line sums the phases and segmentsPruned" \
-  eq "$(last_stats | jq -c '[.s3GetRequests, .s3GetWireBytes, .s3ListRequests, .segmentsPruned]')" '[9,220,1,4]'
+  eq "$(last_stats | jq -c '[.s3GetRequests, .s3GetWireBytes, .s3ListRequests, .segmentsPruned]')" '[10,250,1,4]'
+# ADR-5171 decision 5. Catches: s3GetRequests' sum (10) written under the
+# HTTP key, or one phase's figure (the plan's 9) taken for the statement's.
+# The phases carry 2, 9, 0, 1 and 7.
+check "query count: stats line sums s3GetHttpRequests over the phases" \
+  eq "$(last_stats | jq -c '.s3GetHttpRequests')" '19'
 check "query count: stats line keeps the resolve phase's bytes apart" \
   eq "$(last_stats | jq -c '.resolveS3GetWireBytes')" '100'
 # Catches: the plan phase's whole s3GetWireBytes (70) or its whole-object
 # bytes (40) taken as its tail-section bytes.
 check "query count: stats line carries the plan phase's tail-section bytes" \
   eq "$(last_stats | jq -c '.planTailSectionWireBytes')" '20'
+# Catches: the plan phase's tail-section bytes (20), or the probe phase's
+# whole-object (25) or other (5) bytes, taken as the probe's tail-section bytes.
+check "query count: stats line carries the probe phase's tail-section bytes" \
+  eq "$(last_stats | jq -c '.probeTailSectionWireBytes')" '15'
+# Catches: the keyIndex phase's bytes left off the stats line, or another
+# phase's (the scan's 50, the plan's 70) taken as the keyIndex phase's.
+check "query count: stats line carries the keyIndex phase's wire bytes" \
+  eq "$(last_stats | jq -c '.keyIndexS3GetWireBytes')" '30'
 check "query count: stats elapsed equals the timing line" \
   eq "$(awk -v a="$(last_stats | jq -r .elapsed)" -v b="$(last_err)" 'BEGIN { print ((a + 0 == b + 0) ? "same" : a " vs " b) }')" same
 
@@ -219,13 +234,82 @@ respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"I
 run_query "$q01"
 check "query count: a plan phase with no tail-section split writes 0 tail-section bytes" \
   eq "$(last_stats | jq -c '.planTailSectionWireBytes')" '0'
+check "query count: a response with no probe phase writes 0 probe tail-section bytes" \
+  eq "$(last_stats | jq -c '.probeTailSectionWireBytes')" '0'
+check "query count: a response with no keyIndex phase writes 0 keyIndex bytes" \
+  eq "$(last_stats | jq -c '.keyIndexS3GetWireBytes')" '0'
+# ADR-5171 decision 5. Catches: a server that does not report HTTP GET
+# requests recorded as a statement that sent none. The response above carries
+# s3GetRequests 1 and no s3GetHttpRequests.
+check "query count: a response with no s3GetHttpRequests writes no such key, not 0" \
+  eq "$(last_stats | jq -c '[has("s3GetHttpRequests"), .s3GetRequests]')" '[false,1]'
 
+# Catches: a partial sum (5) over the phases that carry the figure.
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"plan","s3GetRequests":1,"s3GetHttpRequests":5,"s3GetWireBytes":5},{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}]}}'
+run_query "$q01"
+check "query count: s3GetHttpRequests on some phases only writes no such key, not their sum" \
+  eq "$(last_stats | jq -c '[has("s3GetHttpRequests"), .s3GetRequests]')" '[false,3]'
+
+# Catches: an adapter that tests each phase for the key's presence and not for
+# a number, which sums 5 and null to 5.
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"plan","s3GetRequests":1,"s3GetHttpRequests":5,"s3GetWireBytes":5},{"phase":"scan","s3GetRequests":2,"s3GetHttpRequests":null,"s3GetWireBytes":9}]}}'
+run_query "$q01"
+check "query count: a phase whose s3GetHttpRequests is null writes no such key" \
+  eq "$(last_stats | jq -c '[has("s3GetHttpRequests"), .s3GetRequests]')" '[false,3]'
+
+# ADR-5173 decision 6: the threshold route's counters and byte figures. Every
+# value below differs from every other, so a key holding its neighbour's
+# figure fails. Catches: the statement's summed s3GetWireBytes (700) or the
+# plan entry's (70) written as the scan entry's (530); the plan entry's
+# tail-section bytes (20) written as its whole-object bytes (43).
+TOPK_STATS='"stats":{"phases":[{"phase":"resolve","s3GetRequests":2,"s3GetHttpRequests":2,"s3GetWireBytes":100,"s3ListRequests":1},{"phase":"plan","s3GetRequests":4,"s3GetHttpRequests":9,"s3GetWireBytes":70,"s3ListRequests":0,"tailSectionWireBytes":20,"wholeObjectWireBytes":43},{"phase":"scan","s3GetRequests":3,"s3GetHttpRequests":7,"s3GetWireBytes":530,"s3ListRequests":0,"thresholdUnitWireBytes":310,"thresholdUnitGetRequests":11,"unplannedWireBytes":170,"unplannedGetRequests":5}],"pruning":{"blocksSkippedByThreshold":13,"segmentsSkippedByThreshold":2,"blocksSkippedBeforeFetch":59,"thresholdUnitsFetched":61,"thresholdUnitsDecoded":47,"unplannedSegmentsOpened":89}}'
+TOPK_KEYS='[.segmentsSkippedByThreshold, .blocksSkippedByThreshold, .blocksSkippedBeforeFetch, .thresholdUnitsFetched, .thresholdUnitsDecoded, .unplannedSegmentsOpened, .scanS3GetWireBytes, .thresholdUnitWireBytes, .thresholdUnitGetRequests, .unplannedWireBytes, .unplannedGetRequests, .planWholeObjectWireBytes]'
+TOPK_HAS='[has("segmentsSkippedByThreshold"), has("blocksSkippedByThreshold"), has("blocksSkippedBeforeFetch"), has("thresholdUnitsFetched"), has("thresholdUnitsDecoded"), has("unplannedSegmentsOpened"), has("scanS3GetWireBytes"), has("thresholdUnitWireBytes"), has("thresholdUnitGetRequests"), has("unplannedWireBytes"), has("unplannedGetRequests"), has("planWholeObjectWireBytes")]'
+respond 200 '{"status":"success","data":{"columns":[{"name":"ts","type":"Timestamp"},{"name":"body","type":"Utf8"}],"rows":[[3,"c"],[2,"b"]]},'"$TOPK_STATS"'}'
+run_query "$(stmt Q70)"
+check "query recent: stats line carries the threshold counters, the scan entry's bytes and split, and the plan's whole-object bytes" \
+  eq "$(last_stats | jq -c "$TOPK_KEYS")" '[2,13,59,61,47,89,530,310,11,170,5,43]'
+check "query recent: the statement's summed wire bytes stay beside the scan entry's" \
+  eq "$(last_stats | jq -c '[.s3GetWireBytes, .scanS3GetWireBytes]')" '[700,530]'
+
+# Catches: 0 written for a figure the response does not carry, which reads as
+# a statement that skipped no unit, fetched none and opened no object. The
+# response has a scan entry and a plan entry and nothing else of the twelve.
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"plan","s3GetRequests":1,"s3GetWireBytes":5},{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}]}}'
+run_query "$q01"
+check "query count: a response with no threshold figure writes the scan entry's bytes and none of the other keys, not 0" \
+  eq "$(last_stats | jq -c "[$TOPK_HAS, .scanS3GetWireBytes]")" '[[false,false,false,false,false,false,true,false,false,false,false,false],9]'
+# Catches: a key written for a figure that is present and not a number, and a
+# scan-entry figure read from the phases when the response has no scan entry.
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"plan","s3GetRequests":1,"s3GetWireBytes":5,"wholeObjectWireBytes":null}],"pruning":{"thresholdUnitsFetched":null,"thresholdUnitsDecoded":7,"blocksSkippedBeforeFetch":"3"}}}'
+run_query "$q01"
+check "query count: a null or string figure and a missing scan entry write no key; the one numeric counter is written" \
+  eq "$(last_stats | jq -c "[$TOPK_HAS, .thresholdUnitsDecoded]")" '[[false,false,false,false,true,false,false,false,false,false,false,false],7]'
+
+# The rows of every answered call, for kit/compare-rows. Catches: the count
+# recorded and the rows dropped, a line keyed by another call than the stats
+# line's, and cells rewritten the way stdout escapes them (a tab, a null).
+rows_before="$(wc -l <"$STATE/rows.jsonl" | tr -d ' ')"
+respond 200 '{"status":"success","data":{"columns":[{"name":"ts","type":"Timestamp"},{"name":"body","type":"Utf8"}],"rows":[[3,"c\tx"],[2,null],[1,"a"]]},'"$PHASES"'}'
+run_query "$(stmt Q68)"
+check "query recent: appends one rows line" \
+  eq "$(($(wc -l <"$STATE/rows.jsonl") - rows_before))" 1
+check "query recent: the rows line carries the tag, the columns and the cells as the response had them" \
+  eq "$(tail -n 1 "$STATE/rows.jsonl" | jq -c '[.tag, .columns, .rows]')" '["Q68",["ts","body"],[[3,"c\tx"],[2,null],[1,"a"]]]'
+check "query recent: the rows line and the stats line carry the same call counter" \
+  eq "$(tail -n 1 "$STATE/rows.jsonl" | jq -c .call)" "$(last_stats | jq -c .call)"
+check "query: one rows line per answered call so far" \
+  eq "$(wc -l <"$STATE/rows.jsonl" | tr -d ' ')" "$(jq -c 'select(.ok)' "$STATE/stats.jsonl" | wc -l | tr -d ' ')"
+
+rows_before="$(wc -l <"$STATE/rows.jsonl" | tr -d ' ')"
 respond 400 '{"status":"error","errorType":"bad_data","error":"unknown column nosuch"}'
 run_query "$q01"
+check "query 4xx: appends no rows line" eq "$(wc -l <"$STATE/rows.jsonl" | tr -d ' ')" "$rows_before"
 check "query 4xx: exits non-zero" test "$RC" -ne 0
 check "query 4xx: stderr carries the server's message" grep -q 'unknown column nosuch' "$TMP/err"
 check "query 4xx: prints no SEARCHBENCH_ROWS" eq "$(rows_tag)" ""
 check "query 4xx: stats line marks the call failed" eq "$(last_stats | jq -c '[.ok, .http_status]')" '[false,400]'
+check "query 4xx: stats line carries no s3GetHttpRequests" eq "$(last_stats | jq -c 'has("s3GetHttpRequests")')" 'false'
 
 respond 503 '{"status":"error","errorType":"unavailable","error":"over capacity"}'
 run_query "$q01"
@@ -310,6 +394,9 @@ RC=0
 RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
   RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
   "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+# start returns once the stub answers SELECT 1, which can be before the
+# launched fake server has written its argv: wait for the file, bounded.
+for _ in $(seq 1 50); do [ -s "$TMP/argv-start" ] && break; sleep 0.1; done
 check "start: launches the server with the argv recorded" eval '[ "$RC" = 0 ] && [ -s "$TMP/argv-start" ]'
 check "start: passes --cache-admit tail, a non-zero --cache-max-bytes and --decoded-cache-max-bytes 0" \
   tail_cache_argv "$TMP/argv-start"
@@ -331,6 +418,183 @@ else
   printf 'skip start hash refusal: running as root, which reads any file\n'
 fi
 
+# --- start: query mode only ---------------------------------------------------
+# mode_argv FILE passes when the argv in FILE (one argument per line) holds
+# the word --mode exactly once and the next word is query, or holds --mode=query
+# once and no other mode word.
+mode_argv() {
+  awk '
+    prev == "--mode" { nval++; val = $0 }
+    $0 == "--mode" { nmode++ }
+    $0 ~ /^--mode=/ { neq++; eqval = $0 }
+    { prev = $0 }
+    END {
+      ok = (nmode == 1 && neq == 0 && nval == 1 && val == "query") \
+        || (nmode == 0 && neq == 1 && eqval == "--mode=query")
+      exit !ok
+    }' "$1"
+}
+printf -- '--store\ns3\n' >"$TMP/argv-nomode"
+printf -- '--mode\nall\n' >"$TMP/argv-modeall"
+printf -- '--mode\nquery\n--mode\nquery\n' >"$TMP/argv-modetwice"
+printf -- '--mode\nquery\n' >"$TMP/argv-modeq"
+check "mode_argv: the check refuses an argv with no --mode" eval '! mode_argv "$TMP/argv-nomode"'
+check "mode_argv: the check refuses --mode all" eval '! mode_argv "$TMP/argv-modeall"'
+check "mode_argv: the check refuses --mode twice" eval '! mode_argv "$TMP/argv-modetwice"'
+check "mode_argv: the check accepts --mode query once" mode_argv "$TMP/argv-modeq"
+
+# start_extra EXTRA: ./start with RAVEL_SB_SERVER_EXTRA_FLAGS=EXTRA and the
+# argv-server fake; exit code in RC, stderr in $TMP/err. A started server's
+# argv is waited for, bounded.
+start_extra() {
+  rm -f "$TMP/argv-start"
+  RC=0
+  RAVEL_SB_SERVER_EXTRA_FLAGS="$1" RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t \
+    RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 \
+    RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+  if [ "$RC" = 0 ]; then
+    for _ in $(seq 1 50); do [ -s "$TMP/argv-start" ] && break; sleep 0.1; done
+  fi
+}
+# last_stamp: the last " start " line of stamps.log.
+last_stamp() { grep ' start n=' "$STATE/stamps.log" | tail -n 1; }
+n_starts() { grep -c ' start n=' "$STATE/stamps.log" 2>/dev/null || true; }
+"$ADAPTER/stop"
+
+start_extra ""
+check "start: with no extra flags passes --mode query exactly once" \
+  eval '[ "$RC" = 0 ] && [ "$(grep -cx -- --mode "$TMP/argv-start")" = 1 ] && mode_argv "$TMP/argv-start" \
+    && last_stamp | grep -q " mode=query " && grep -q -- "--mode query" "$TMP/err"'
+check "start: the stamp puts mode=query between sha256= and flags=, and extra= last" \
+  eval 'last_stamp | grep -qE " sha256=[0-9a-f]+ mode=query flags=.+ extra=[^ ]*\$"'
+"$ADAPTER/stop"
+
+start_extra "--mode query --store-get-concurrency 8"
+check "start: --mode query in the extra flags is not added twice" \
+  eval '[ "$RC" = 0 ] && [ "$(grep -cx -- --mode "$TMP/argv-start")" = 1 ] && mode_argv "$TMP/argv-start"'
+check "start: the stamp's extra= field still reads the flags as given" \
+  eval '[ "$(last_stamp | sed "s/.* extra=//; s/\\\\ / /g")" = "--mode query --store-get-concurrency 8" ]'
+"$ADAPTER/stop"
+
+start_extra "--mode=query"
+check "start: --mode=query in the extra flags starts with no second mode word" \
+  eval '[ "$RC" = 0 ] && [ "$(grep -c -- "^--mode" "$TMP/argv-start")" = 1 ] && mode_argv "$TMP/argv-start"'
+"$ADAPTER/stop"
+
+for refused in "--mode all" "--mode=all" "--mode maintain" "--base x --mode" "--disable-maintenance" \
+  "--disable-maintenance=true" "--mode query --mode all"; do
+  count_before="$(cat "$STATE/server.count")"
+  starts_before="$(n_starts)"
+  rm -f "$STATE/server.pid"
+  start_extra "$refused"
+  check "start: refuses extra flags '$refused'" \
+    eval '[ "$RC" = 1 ] && grep -q RAVEL_SB_SERVER_EXTRA_FLAGS "$TMP/err" && [ ! -e "$STATE/server.pid" ] \
+      && [ ! -e "$TMP/argv-start" ] && [ "$(cat "$STATE/server.count")" = "$count_before" ] \
+      && [ "$(n_starts)" = "$starts_before" ]'
+done
+
+# Refusals in a fresh state directory: the shared one holds a token and a
+# count from earlier starts, so a refusal that wrote them first would pass
+# there. A refused start leaves the directory empty. ENVSET is one NAME=VALUE
+# for the server's environment, or "-" for none.
+unset RAVEL_AUDIT_MODE
+fresh_n=0
+start_fresh() {
+  local extra="$1" envset="$2"
+  fresh_n=$((fresh_n + 1))
+  FRESH="$TMP/fresh-$fresh_n"
+  rm -f "$TMP/argv-start"
+  RC=0
+  if [ "$envset" = - ]; then envset="RAVEL_SB_UNRELATED=1"; fi
+  env "$envset" RAVEL_SB_STATE_DIR="$FRESH" RAVEL_SB_SERVER_EXTRA_FLAGS="$extra" \
+    RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+    RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k \
+    RAVEL_SB_S3_SECRET_KEY=s "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+  if [ "$RC" = 0 ]; then
+    for _ in $(seq 1 50); do [ -s "$TMP/argv-start" ] && break; sleep 0.1; done
+  fi
+}
+# refused_fresh WHAT: exit 1, WHAT named on stderr, nothing launched, and the
+# state directory holds no file at all (no token, tenant-tokens, server.count,
+# server.pid, stamps.log or log).
+refused_fresh() {
+  [ "$RC" = 1 ] && grep -q -- "$1" "$TMP/err" && [ ! -e "$TMP/argv-start" ] \
+    && [ -z "$(ls -A "$FRESH")" ]
+}
+refuse_case() {
+  local label="$1" extra="$2" envset="$3" named="$4"
+  start_fresh "$extra" "$envset"
+  check "start: refuses $label in a fresh state directory, names $named, writes no file" refused_fresh "$named"
+}
+refuse_case "--audit-mode required" "--audit-mode required" - "--audit-mode"
+refuse_case "--audit-mode=best-effort" "--audit-mode=best-effort" - "--audit-mode"
+refuse_case "--audit-mode=off" "--audit-mode=off" - "--audit-mode"
+refuse_case "a trailing --audit-mode" "--store-get-concurrency 8 --audit-mode" - "--audit-mode"
+refuse_case "--alert-rules-file /x" "--alert-rules-file /x" - "--alert-rules-file"
+refuse_case "--alert-rules-file=/x" "--alert-rules-file=/x" - "--alert-rules-file"
+refuse_case "--mode all" "--mode all" - "RAVEL_SB_SERVER_EXTRA_FLAGS"
+refuse_case "--disable-maintenance" "--disable-maintenance" - "RAVEL_SB_SERVER_EXTRA_FLAGS"
+refuse_case "RAVEL_AUDIT_MODE=required" "" RAVEL_AUDIT_MODE=required "RAVEL_AUDIT_MODE"
+refuse_case "RAVEL_AUDIT_MODE=best-effort" "" RAVEL_AUDIT_MODE=best-effort "RAVEL_AUDIT_MODE"
+refuse_case "RAVEL_AUDIT_MODE=on" "--store-get-concurrency 8" RAVEL_AUDIT_MODE=on "RAVEL_AUDIT_MODE"
+refuse_case "a newline in the extra flags" "$(printf -- '--mode query\n--store-get-concurrency 8')" - "newline"
+refuse_case "a newline that hides a second mode" "$(printf -- '--mode query\n--mode all')" - "newline"
+for ok_env in "RAVEL_AUDIT_MODE=off" "RAVEL_AUDIT_MODE=" "-"; do
+  start_fresh "--store-get-concurrency 8" "$ok_env"
+  check "start: accepts the audit environment [$ok_env] and launches in query mode" \
+    eval '[ "$RC" = 0 ] && mode_argv "$TMP/argv-start" && [ -s "$FRESH/token" ] && [ -s "$FRESH/server.count" ]'
+  RAVEL_SB_STATE_DIR="$FRESH" "$ADAPTER/stop"
+done
+
+# The kit reads a start's extra= field back with kit/lanes.sh lines 145 to 150
+# (stamp from stamps.log, then the sed that undoes printf %q's escaped spaces);
+# the same parsing is applied to the stamp the real start writes.
+lanes_extra="--mode query --tag k=v --note a=b"
+start_fresh "$lanes_extra" -
+check "start: writes a stamp for flags that hold spaces and equals signs" eval '[ "$RC" = 0 ]'
+n="$(cat "$FRESH/server.count")"
+stamp="$(grep " start n=$n " "$FRESH/stamps.log" 2>/dev/null | tail -n 1)" || stamp=""
+recorded="$(printf '%s' "${stamp#* extra=}" | sed 's/\\ / /g')"
+check "start: the extra= field round-trips through the kit's stamp parsing" eq "$recorded" "$lanes_extra"
+case " $recorded " in
+  *" --mode query "*) ok "start: the kit's --mode query test accepts the real stamp" ;;
+  *) bad "start: the kit's --mode query test accepts the real stamp" "recorded [$recorded]" ;;
+esac
+RAVEL_SB_STATE_DIR="$FRESH" "$ADAPTER/stop"
+
+# A running server whose start record shows no query mode is refused.
+start_extra ""
+check "start: starts for the already-running cases" eval '[ "$RC" = 0 ]'
+n="$(cat "$STATE/server.count")"
+starts_before="$(n_starts)"
+stamps_before="$(wc -l <"$STATE/stamps.log")"
+RC=0
+RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+  RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
+  "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "start: a running server with a mode=query record is left alone and writes no stamp" \
+  eval '[ "$RC" = 0 ] && [ "$(wc -l <"$STATE/stamps.log")" = "$stamps_before" ]'
+cp "$STATE/stamps.log" "$TMP/stamps.keep"
+sed -i.bak "/ start n=$n /s/ mode=query / /; /\\ start n=$n /s/ extra=.*/ extra=''/" "$STATE/stamps.log" && rm -f "$STATE/stamps.log.bak"
+pid_before="$(cat "$STATE/server.pid")"
+RC=0
+RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+  RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
+  "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "start: a running server not in query mode is refused, names ./stop, stays alive" \
+  eval '[ "$RC" = 1 ] && grep -q "\./stop" "$TMP/err" && grep -q "pid $pid_before" "$TMP/err" \
+    && kill -0 "$pid_before" 2>/dev/null'
+rm -f "$STATE/server.count"
+RC=0
+RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+  RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
+  "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "start: a running server with no server.count is refused" \
+  eval '[ "$RC" = 1 ] && grep -q "\./stop" "$TMP/err"'
+printf '%s\n' "$n" >"$STATE/server.count"
+cp "$TMP/stamps.keep" "$STATE/stamps.log"
+"$ADAPTER/stop"
+
 # load checks what its last steps need before it ingests anything.
 mkdir -p "$TMP/loaddata"
 cp "$HERE/testdata/upstream-tags.txt" "$TMP/loaddata/part_000.parquet"
@@ -342,6 +606,60 @@ RC=0
   RAVEL_SB_S3_SECRET_KEY=s SEARCHBENCH_DATA_DIR="$TMP/loaddata" "$ADAPTER/load") >"$TMP/out" 2>"$TMP/err" || RC=$?
 check "load: refuses an unset RAVEL_SB_SERVER_BIN before calling ravel-cli" \
   eval '[ "$RC" = 1 ] && grep -q RAVEL_SB_SERVER_BIN "$TMP/err" && [ ! -e "$TMP/loadcli.calls" ]'
+
+# load and install refuse a tenant that holds objects, before they stop, start
+# or call ravel-cli. A copy of the adapter carries stub data-size, stop, start
+# and parquet_rows.py that log their calls; ravel-cli is a stub that logs and
+# fails.
+RF="$TMP/refuse"
+mkdir -p "$RF/adapter" "$RF/bin"
+cp "$ADAPTER"/* "$RF/adapter/"
+printf '#!/bin/sh\necho "$0" >>"%s/calls"\nexit 0\n' "$RF" >"$RF/adapter/stop"
+printf '#!/bin/sh\necho "$0" >>"%s/calls"\nexit 0\n' "$RF" >"$RF/adapter/start"
+printf 'print(1)\n' >"$RF/adapter/parquet_rows.py"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/cli.calls"\nexit 1\n' "$RF" >"$RF/cli"
+printf '#!/bin/sh\nexit 0\n' >"$RF/bin/aws"
+printf '#!/bin/sh\nexit 0\n' >"$RF/bin/curl"
+printf '#!/bin/sh\nexit 0\n' >"$RF/bin/jq"
+chmod +x "$RF"/adapter/stop "$RF"/adapter/start "$RF/cli" "$RF"/bin/*
+# refuse_run VERB MODE: MODE is a size to print, or "fail" for a data-size that exits 1.
+refuse_run() {
+  rm -f "$RF/calls" "$RF/cli.calls"
+  rm -rf "$RF/state"
+  mkdir -p "$RF/state"
+  printf 'tok\n' >"$RF/state/token"
+  if [ "$2" = fail ]; then
+    printf '#!/bin/sh\necho boom >&2\nexit 1\n' >"$RF/adapter/data-size"
+  else
+    printf '#!/bin/sh\necho %s\n' "$2" >"$RF/adapter/data-size"
+  fi
+  chmod +x "$RF/adapter/data-size"
+  RC=0
+  (PATH="$RF/bin:$PATH" RAVEL_SB_CLI_BIN="$RF/cli" RAVEL_SB_SERVER_BIN="$RF/cli" RAVEL_SB_TENANT=t \
+    RAVEL_SB_SHARDS=1 RAVEL_SB_HTTP_PORT=1 RAVEL_SB_BUCKET=b RAVEL_SB_REGION=r \
+    RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
+    RAVEL_SB_STATE_DIR="$RF/state" SEARCHBENCH_DATA_DIR="$TMP/loaddata" "$RF/adapter/$1") \
+    >"$TMP/out" 2>"$TMP/err" || RC=$?
+}
+refused_before_work() {
+  [ "$RC" = 1 ] && [ ! -e "$RF/cli.calls" ] && [ ! -e "$RF/calls" ]
+}
+refuse_run load 12345
+check "load: a tenant holding 12345 bytes is refused with install's message" \
+  eval 'grep -qxF "ravel adapter: tenant t already holds 12345 bytes in s3://b; load into a fresh RAVEL_SB_TENANT" "$TMP/err"'
+check "load: a non-empty tenant exits 1 with no ravel-cli call and no stop or start" refused_before_work
+refuse_run load fail
+check "load: a data-size that fails is a refusal, not an empty tenant" \
+  eval 'grep -q "cannot measure the tenant" "$TMP/err"'
+check "load: a failing data-size exits 1 with no ravel-cli call and no stop or start" refused_before_work
+refuse_run load 0
+check "load: a tenant of 0 bytes proceeds to the declaration step" \
+  eval '[ "$(grep -c -- "^--store s3 --tenant-hash-unkeyed typed-attr-column set t " "$RF/cli.calls")" = 1 ] && [ "$(wc -l <"$RF/cli.calls" | tr -d " ")" = 1 ]'
+check "load: a tenant of 0 bytes draws no refusal" eval '! grep -q "already holds" "$TMP/err"'
+refuse_run install 12345
+check "install: a tenant holding 12345 bytes is refused with the same message" \
+  eval 'grep -qxF "ravel adapter: tenant t already holds 12345 bytes in s3://b; load into a fresh RAVEL_SB_TENANT" "$TMP/err"'
+check "install: a non-empty tenant exits 1 before stop, start or ravel-cli" refused_before_work
 
 check "parquet_rows.py: a file with no Parquet trailer is an error, not a count" eval '
   ! python3 -I "$ADAPTER/parquet_rows.py" "$QUERIES" >"$TMP/out" 2>"$TMP/err" \
@@ -450,6 +768,145 @@ report "$CMP/report-1" 5 1
 report "$CMP/report-2" 3 0
 FAKE_SLEEP=2 RAVEL_SB_SEAL_WAIT=1 run_compact
 check "compaction: a pass longer than RAVEL_SB_SEAL_WAIT does not use up the wait" eq "$RC" 0
+
+# The flags: neither variable set means neither flag, byte for byte.
+reset_compact
+report "$CMP/report-1" 5 0
+run_compact
+check "compaction: with neither variable set the argv names neither flag" \
+  eq "$(cat "$CMP/argv")" \
+  "--store s3 --tenant-hash-unkeyed maintain compact-tenant --tenant t --signal logs --shards 4 --max-flush-lifetime 0s --late-commit-fence off"
+
+reset_compact
+report "$CMP/report-1" 5 1
+report "$CMP/report-2" 3 0
+for f in "$CMP/report-1" "$CMP/report-2"; do
+  printf 'bucket_concurrency: 3\nmerge_cursor_budget_bytes: 8700000000 (flag, per bucket)\n' >>"$f"
+done
+RAVEL_SB_COMPACT_BUCKET_CONCURRENCY=3 RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES=8700000000 run_compact
+check "compaction: the concurrency and budget variables become flags" \
+  eval '[ "$RC" = 0 ] && [ "$(cat "$CMP/calls")" = 2 ] && [ "$(wc -l <"$CMP/argv" | tr -d " ")" = 2 ] \
+    && [ "$(grep -c -- " --bucket-concurrency 3 --merge-cursor-budget-bytes 8700000000\$" "$CMP/argv")" = 2 ]'
+
+# creq_run BUCKET_LINE BUDGET_LINE [VAR=VALUE...]: one pass whose report ends
+# with the given lines (empty: omitted), the request in the variables.
+creq_run() {
+  local b="$1" m="$2"
+  shift 2
+  reset_compact
+  report "$CMP/report-1" 5 0
+  [ -z "$b" ] || printf '%s\n' "$b" >>"$CMP/report-1"
+  [ -z "$m" ] || printf '%s\n' "$m" >>"$CMP/report-1"
+  env "$@" bash -c '
+    cd "$1" && export RAVEL_SB_CLI_BIN="$1/ravel-cli" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=4 RAVEL_SB_SEAL_POLL=0 FAKE_DIR="$1"
+    . "$2/lib.sh"; sb_compact_until_sealed "$1"' _ "$CMP" "$ADAPTER" >"$TMP/out" 2>"$TMP/err" && RC=0 || RC=$?
+}
+creq_run "bucket_concurrency: 1" "" RAVEL_SB_COMPACT_BUCKET_CONCURRENCY=3
+check "compaction: a pass that printed another bucket_concurrency fails the load" eq "$RC" 1
+check "compaction: the message names the printed and the requested concurrency" \
+  grep -q 'bucket_concurrency: 1, requested 3' "$TMP/err"
+creq_run "" "merge_cursor_budget_bytes: 100 (flag, per bucket)" RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES=8700000000
+check "compaction: a pass that printed another budget fails the load" eq "$RC" 1
+check "compaction: the message names the printed and the requested budget" \
+  grep -q 'merge_cursor_budget_bytes: 100 (flag, per bucket), requested 8700000000' "$TMP/err"
+creq_run "" "" RAVEL_SB_COMPACT_BUCKET_CONCURRENCY=3
+check "compaction: a pass with no bucket_concurrency line fails the load" eq "$RC" 1
+check "compaction: says the line is missing" grep -q 'carries bucket_concurrency 0 times' "$TMP/err"
+creq_run "" "" RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES=5
+check "compaction: a pass with no merge_cursor_budget_bytes line fails the load" eq "$RC" 1
+for bad in abc 0 00 -1 1.5 "3 4"; do
+  creq_run "bucket_concurrency: 3" "" "RAVEL_SB_COMPACT_BUCKET_CONCURRENCY=$bad"
+  check "compaction: a concurrency of '$bad' is refused before any pass" \
+    eval '[ "$RC" = 1 ] && [ ! -e "$CMP/calls" ] && grep -q RAVEL_SB_COMPACT_BUCKET_CONCURRENCY "$TMP/err"'
+done
+creq_run "" "" RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES=big
+check "compaction: a non-numeric budget is refused before any pass" \
+  eval '[ "$RC" = 1 ] && [ ! -e "$CMP/calls" ] && grep -q RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES "$TMP/err"'
+
+# The default poll: a stub sleep first on PATH records its argument.
+mkdir -p "$CMP/bin"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/sleeps"\n' "$CMP" >"$CMP/bin/sleep"
+chmod +x "$CMP/bin/sleep"
+reset_compact
+rm -f "$CMP/sleeps"
+report "$CMP/report-1" 5 1
+report "$CMP/report-2" 3 0
+RC=0
+(
+  export PATH="$CMP/bin:$PATH" RAVEL_SB_CLI_BIN="$CMP/ravel-cli" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=4 FAKE_DIR="$CMP"
+  unset RAVEL_SB_SEAL_POLL
+  . "$ADAPTER/lib.sh"
+  sb_compact_until_sealed "$CMP"
+) >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "compaction: the seal poll defaults to 60 s" \
+  eval '[ "$RC" = 0 ] && [ "$(cat "$CMP/sleeps")" = 60 ]'
+
+# --- sb_load_json -------------------------------------------------------------
+# The load.json document, from fixed values: compared byte for byte, so key
+# order, indentation and number formatting are pinned.
+printf '{"start": 1758585600, "end": 1796744503}\n' >"$TMP/lj-window.json"
+cat >"$TMP/lj-want.json" <<'WANT'
+{
+  "load_start": 1758585000,
+  "load_end": 1758589000.5,
+  "files": 3,
+  "rows_expected": 300,
+  "rows_written": 301,
+  "rows_counted": 302,
+  "window": {
+    "start": 1758585600,
+    "end": 1796744503
+  },
+  "load_process_cpu_seconds": 12.345,
+  "compaction": {
+    "passes": 2,
+    "buckets_compacted": 4,
+    "buckets_below_min": 1,
+    "bucket_concurrency": 3,
+    "cursor_budget_bytes": 8700000000
+  },
+  "phases": {
+    "ingest": 10.5,
+    "compact": 20.25,
+    "seal_wait": 30,
+    "fold": 40.125,
+    "declare": 1.5,
+    "declared_visible": 2.5,
+    "verify": 3.5
+  }
+}
+WANT
+lj_call() {
+  (
+    # shellcheck source=ravel/lib.sh disable=SC1091
+    . "$ADAPTER/lib.sh"
+    # Read by sb_load_json.
+    # shellcheck disable=SC2034
+    load_start=1758585000 load_end=1758589000.5 files=3 expected=300 written=301 counted=302
+    # shellcheck disable=SC2034
+    cpu=12.345 ingest_s=10.5 fold_s=40.125 declare_s=1.5 visible_s=2.5 verify_s=3.5
+    # shellcheck disable=SC2034
+    SB_COMPACT_S=20.25 SB_SEAL_WAIT_S=30 SB_COMPACT_PASSES=2 SB_COMPACTED=4 SB_BELOW_MIN=1
+    # shellcheck disable=SC2034
+    SB_COMPACT_BUCKET_CONCURRENCY="${LJ_CONC-3}" SB_COMPACT_CURSOR_BUDGET_BYTES="${LJ_BUDGET-8700000000}"
+    [ -z "${1:-}" ] || unset "$1"
+    sb_load_json "$TMP/lj-window.json"
+  )
+}
+lj_call >"$TMP/lj-got.json" 2>"$TMP/lj-err"
+check "sb_load_json: prints the exact load.json document" \
+  cmp "$TMP/lj-got.json" "$TMP/lj-want.json"
+check "sb_load_json: an integer stays an integer and a fractional stays fractional" \
+  eval '[ "$(jq -c "[.files, .load_end, .phases.seal_wait, .compaction.passes]" "$TMP/lj-got.json")" = "[3,1758589000.5,30,2]" ]'
+for v in load_start load_end files expected written counted cpu ingest_s fold_s declare_s visible_s verify_s \
+  SB_COMPACT_S SB_SEAL_WAIT_S SB_COMPACT_PASSES SB_COMPACTED SB_BELOW_MIN \
+  SB_COMPACT_BUCKET_CONCURRENCY SB_COMPACT_CURSOR_BUDGET_BYTES; do
+  check "sb_load_json: fails with $v unset" eval '! lj_call "$v" >"$TMP/lj-out" 2>/dev/null'
+done
+
+LJ_CONC= LJ_BUDGET= lj_call >"$TMP/lj-null.json" 2>"$TMP/lj-err"
+check "sb_load_json: compaction.bucket_concurrency and cursor_budget_bytes are null when not requested" \
+  eval '[ "$(jq -c "[.compaction.bucket_concurrency, .compaction.cursor_budget_bytes]" "$TMP/lj-null.json")" = "[null,null]" ]'
 
 # --- load-cpu-usage -----------------------------------------------------------
 # Reads /proc/<pid>/stat, so it runs where /proc exists (CI's Linux runners).

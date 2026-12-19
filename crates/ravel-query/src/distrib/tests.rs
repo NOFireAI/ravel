@@ -69,6 +69,8 @@ use crate::span_fetcher::{SpanFetchError, SpanRow, SpanSegmentFetcher};
 use crate::timings::TestClock;
 use ravel_cpu_gate::MonotonicClock;
 
+mod extra_get_requests;
+
 const NS: i64 = 1_000_000;
 pub(super) const TENANT: TenantHash = TenantHash([7u8; 16]);
 /// The deadline a test fan-out carries: never reached on either clock, and a
@@ -5907,9 +5909,9 @@ fn signal_request(segments: &[SegmentRef], signal: Signal) -> pb::FetchRequest {
 /// the metric path does.
 ///
 /// The oracle is what fetching that first segment alone costs through the same
-/// `LogSegmentFetcher` over a clean store. The GET the fault answered adds
-/// nothing to either counter: the fetcher records a request and its bytes once
-/// the store has served them, so a refused GET is charged for neither.
+/// `LogSegmentFetcher` over a clean store. The GET the fault answered is one
+/// more request and no byte: the fetcher counts a GET once issued and its
+/// bytes once the store has served them (issue #5129).
 ///
 /// Mutation proof: RED against the reverted line. Dropping
 /// `.with_spend(&accounting, &stats)` from the fetch-error site in
@@ -5984,18 +5986,20 @@ fn failed_log_slice_reports_the_segments_it_already_paid_for() {
             "the failure summary carries the bytes the first log segment really \
              moved; the refused GET transferred none"
         );
+        // Was `oracle.total_s3_requests()` while the logs fetcher counted a
+        // GET only once it returned; the refused GET is now one request.
         assert_eq!(
             response.accounting.total_s3_requests(),
-            oracle.total_s3_requests(),
-            "and the requests that served them; the refused GET is charged for \
-             neither bytes nor a request on this path"
+            oracle.total_s3_requests() + 1,
+            "the requests that served them, plus the refused GET, charged as a \
+             request and no bytes"
         );
     });
 }
 
 /// The worker half of issue #1723 on the Spans path, on the same terms as
-/// [`failed_log_slice_reports_the_segments_it_already_paid_for`], except that
-/// the span fetcher counts a GET once issued, so the refused GET is one more
+/// [`failed_log_slice_reports_the_segments_it_already_paid_for`]: the span
+/// fetcher also counts a GET once issued, so the refused GET is one more
 /// request and no byte.
 ///
 /// Mutation proof: RED against the reverted line. Dropping

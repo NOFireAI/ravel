@@ -27,9 +27,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[cfg(test)]
 use prost::Message;
-use ravel_commit::erasure::{
-    compute_compaction_input_set_hash, compute_superseding_compaction_input_set_hash,
-};
 use ravel_commit::keys::{self, KeyError};
 use ravel_commit::record::{self, RecordError};
 use ravel_object_store::{GetRange, ObjectMeta, ObjectStoreBackend, StoreError};
@@ -488,13 +485,14 @@ struct SupersedingRecords {
 /// GET and decode every compaction and rewrite record in `objects`, skipping
 /// every other key.
 ///
-/// Each compaction record's hash is recomputed for its own format_version
-/// before a single input is trusted to supersede an L0 commit record: the
-/// version 1 hash over `inputs` for a version 1 record, the version 2 hash
-/// over `inputs` and `superseded_record_key` for a version 2 record. A
-/// mismatch under that per-version rule means the record is corrupt or
-/// forged, and failing loud here is what makes `catalog verify` notice instead
-/// of silently under-checking real L0 entries.
+/// Each compaction record's hash is recomputed from its own content before a
+/// single input is trusted to supersede an L0 commit record: the plain hash
+/// over `inputs` when `superseded_record_key` is empty, the superseding hash
+/// over `inputs` and `superseded_record_key` when it is set, whatever the
+/// record's format_version (ADR-5255 decision 5; `count_index` is in neither
+/// preimage). A mismatch means the record is corrupt or forged, and failing
+/// loud here is what makes `catalog verify` notice instead of silently
+/// under-checking real L0 entries.
 async fn load_superseding_records(
     store: &dyn ObjectStoreBackend,
     objects: &[ObjectMeta],
@@ -531,11 +529,7 @@ async fn load_superseding_records(
                 source,
             }
         })?;
-        let computed = if rec.format_version == record::COMPACTION_SUPERSEDING_FORMAT_VERSION {
-            compute_superseding_compaction_input_set_hash(&rec.inputs, &rec.superseded_record_key)
-        } else {
-            compute_compaction_input_set_hash(&rec.inputs)
-        };
+        let computed = record::expected_compaction_input_set_hash(&rec);
         if rec.input_set_hash.as_slice() != computed.as_slice() {
             return Err(SealDivergenceError::CompactionInputSetHashMismatch {
                 key: object.key.clone(),
@@ -711,6 +705,7 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
+    use ravel_commit::erasure::compute_compaction_input_set_hash;
     use ravel_commit::publish::{self, RetryPolicy};
     use ravel_commit::record::NewCommitRecord;
     use ravel_object_store::PutOptions;
@@ -858,6 +853,7 @@ mod tests {
             parts: vec![part],
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         }
     }
 
@@ -1295,6 +1291,113 @@ mod tests {
         }
     }
 
+    /// `record` with a count-index reference (field 12) and its version
+    /// stamped by content: version 3, at the key the record had without it.
+    fn with_count_index(mut record: CompactionRecord) -> CompactionRecord {
+        record.count_index = Some(ravel_proto::commit::v1::CountIndexRef {
+            kind: 1,
+            container_version: 1,
+            blake3: vec![0xc1; 32],
+            size: 64,
+        });
+        record::stamp_compaction_format_version(&mut record);
+        record
+    }
+
+    /// Copy every object of `seed` into a fresh store, add `record`, fold and
+    /// run the check, so each case sees the same L0 objects.
+    async fn seal_divergence_over(
+        seed: &MemoryStore,
+        tenant: &str,
+        now: i64,
+        record: &CompactionRecord,
+    ) -> (
+        String,
+        Result<Option<SealDivergenceReport>, SealDivergenceError>,
+    ) {
+        let store = Arc::new(MemoryStore::new());
+        for meta in ravel_object_store::list_all(seed, "")
+            .await
+            .expect("list seed")
+        {
+            let data = seed
+                .get(&meta.key, GetRange::Full)
+                .await
+                .expect("get seed object")
+                .data;
+            store
+                .put(&meta.key, data, PutOptions::create_if_absent())
+                .await
+                .expect("copy seed object");
+        }
+        let key = put_compaction_record(store.as_ref(), record).await;
+        fold(store.clone(), tenant, now).await;
+        let result = verify_seal_divergence(
+            store.as_ref(),
+            &test_catalog(),
+            &TenantId::new(tenant).hash(),
+            Signal::Metrics,
+        )
+        .await;
+        (key, result)
+    }
+
+    /// The hash rule keys on `superseded_record_key`, not on format_version
+    /// (ADR-5255 decision 5): a v3 and a v2 superseding record of the same
+    /// predecessor sit at the same key and pass the same checks with the same
+    /// report, and so do a v3 and a v1 plain record of the same inputs.
+    #[tokio::test]
+    async fn seal_divergence_keys_on_content() {
+        let seed = MemoryStore::new();
+        let tenant = "keys-on-content";
+        let now = 600_000 * NS_PER_HOUR;
+        let created = now - SEALED_AGE_NS;
+        let hour = u32::try_from(created / NS_PER_HOUR).expect("fits u32");
+        let l0 = publish_segment(&seed, tenant, 1, created).await;
+        let plain = compaction_record(tenant, hour, &[&l0], created);
+        let superseding = superseding_compaction_record(plain.clone());
+
+        let v3_superseding = with_count_index(superseding.clone());
+        assert_eq!(
+            v3_superseding.format_version,
+            record::COMPACTION_COUNT_INDEX_FORMAT_VERSION
+        );
+        let (v2_key, v2) = seal_divergence_over(&seed, tenant, now, &superseding).await;
+        let (v3_key, v3) = seal_divergence_over(&seed, tenant, now, &v3_superseding).await;
+        assert_eq!(v3_key, v2_key);
+        let v2 = v2.expect("v2 passes").expect("HEAD");
+        let v3 = v3.expect("v3 superseding passes").expect("HEAD");
+        assert!(!v3.has_divergence());
+        assert_eq!(v3.snapshot_entry_count, 1, "the L1 part is counted");
+        assert_eq!(
+            v3.sealed_record_count, 0,
+            "the v3 record's input is excluded"
+        );
+        assert_eq!(v3, v2);
+
+        let v3_plain = with_count_index(plain.clone());
+        let (v1_key, v1) = seal_divergence_over(&seed, tenant, now, &plain).await;
+        let (v3_plain_key, v3_plain) = seal_divergence_over(&seed, tenant, now, &v3_plain).await;
+        assert_eq!(v3_plain_key, v1_key);
+        let v1 = v1.expect("v1 passes").expect("HEAD");
+        let v3_plain = v3_plain.expect("v3 plain passes").expect("HEAD");
+        assert!(!v3_plain.has_divergence());
+        assert_eq!(v3_plain.sealed_record_count, 0);
+        assert_eq!(v3_plain, v1);
+
+        // A v3 plain record whose stored hash is not the plain hash of its
+        // inputs is refused by the recompute, exactly as a v1 record is.
+        let mut forged = with_count_index(plain);
+        forged.input_set_hash[0] ^= 0x01;
+        let (forged_key, forged) = seal_divergence_over(&seed, tenant, now, &forged).await;
+        match forged.expect_err("a forged v3 plain hash must not pass") {
+            SealDivergenceError::CompactionInputSetHashMismatch { key, .. } => {
+                assert_eq!(key, forged_key);
+            }
+            other => panic!("expected CompactionInputSetHashMismatch, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn absent_head_returns_none() {
         let store = Arc::new(MemoryStore::new());
@@ -1558,6 +1661,7 @@ mod tests {
                 .collect(),
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let key = keys::rewrite_record_key_for(&record).expect("rewrite key");
         store

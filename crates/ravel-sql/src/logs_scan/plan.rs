@@ -148,6 +148,11 @@ struct PlannedBlocks {
     /// Per entry of `groups`, its [`group_max_key`]: the order
     /// [`global_order`] sorts the group in under a descending TopK.
     group_max_ts: Vec<i64>,
+    /// Per entry of `groups`, its [`group_pair`]: what a confirmed TopK's
+    /// bound is tested against before a unit holding the group is opened
+    /// ([`OwnedSeg::pair`]). Not the sort keys above, whose sentinels order a
+    /// group and bound nothing.
+    group_pairs: Vec<Option<(i64, i64)>>,
     /// Per entry of `groups`, the sum of its blocks' skip-index
     /// `record_count`: the rows a unit holding that group stands for
     /// ([`OwnedSeg::rows`]).
@@ -183,14 +188,11 @@ impl PlannedBlocks {
         let groups = row_groups(dealt.unwrap_or(&indices), dirs.page_dir());
         let l0 = &dirs.skip_index().l0;
         let bounds = |block: usize| l0.get(block).map(|e| (e.min_ts, e.max_ts));
-        let group_min_ts = groups
-            .iter()
-            .map(|group| group_key(group, bounds))
-            .collect();
-        let group_max_ts = groups
-            .iter()
-            .map(|group| group_max_key(group, bounds))
-            .collect();
+        let GroupBounds {
+            min_keys: group_min_ts,
+            max_keys: group_max_ts,
+            pairs: group_pairs,
+        } = GroupBounds::of(&groups, bounds);
         let group_rows = groups
             .iter()
             .map(|group| {
@@ -206,6 +208,7 @@ impl PlannedBlocks {
             groups,
             group_min_ts,
             group_max_ts,
+            group_pairs,
             group_rows,
             carried: CarrySlot::new(
                 CarriedDirs {
@@ -215,6 +218,26 @@ impl PlannedBlocks {
                 },
                 whole_object,
             ),
+        }
+    }
+}
+
+/// What a segment's per-block `ts` bounds say about each of its row groups:
+/// the two sort keys and the pair, each one entry per group.
+struct GroupBounds {
+    min_keys: Vec<i64>,
+    max_keys: Vec<i64>,
+    pairs: Vec<Option<(i64, i64)>>,
+}
+
+impl GroupBounds {
+    /// The keys and pairs of `groups` (whole-object block indices), read
+    /// through `bounds`, a block's skip-index level-0 `(min_ts, max_ts)`.
+    fn of(groups: &[Vec<usize>], bounds: impl Fn(usize) -> Option<(i64, i64)> + Copy) -> Self {
+        GroupBounds {
+            min_keys: groups.iter().map(|g| group_key(g, bounds)).collect(),
+            max_keys: groups.iter().map(|g| group_max_key(g, bounds)).collect(),
+            pairs: groups.iter().map(|g| group_pair(g, bounds)).collect(),
         }
     }
 }
@@ -480,15 +503,16 @@ async fn compute_fast_path_verdict(
                 return Ok::<(usize, u64, bool), SqlError>((idx, bytes, false));
             }
             let plan = ctx.phase_accounting.plan();
-            let reads = QueryAccounting::new();
-            reads.set_access_intent(plan.access_intent());
+            // A child of the plan entry's handle: the read charges the plan
+            // entry as it happens, and the child keeps this read's own
+            // figures for the wire split below.
+            let reads = plan.child();
             let read = ctx
                 .plan_fetcher()
                 .block_range_fetcher()
                 .fetch_plan_directories(seg, ctx.tenant_hash, &reads)
                 .await;
             let charged = reads.snapshot();
-            plan.merge_snapshot(&charged);
             let (footer, dirs, fetch) = read.map_err(SqlError::from)?;
             ctx.phase_accounting
                 .add_plan_wire(&fetch.plan_wire_split(&charged));
@@ -575,20 +599,45 @@ type PlanSegmentResult = Option<(
     Option<CarriedWholeObject>,
 )>;
 
+/// The direction of the scan's confirmed `ts` TopK when the scan is on the
+/// threshold route of ADR-5173: `topk` is that direction
+/// ([`LogsScanExec::topk_direction`]) and a read cache is wired
+/// (`stripe_blocks`). `None` off the route. It is the one test of the route
+/// in the plan: [`PlanCounts::assemble`] publishes in [`global_order`]
+/// exactly when it is `Some`, and [`skips_sub_bound_plans`] reads the same
+/// answer. [`LogsScanExec::whole_segment_fast_path`] reads it too, so the
+/// refusal that sends a scan to the plan and the plan agree on the route.
+pub(super) fn threshold_route(
+    stripe_blocks: bool,
+    topk: Option<TopKDirection>,
+) -> Option<TopKDirection> {
+    topk.filter(|_| stripe_blocks)
+}
+
 /// Whether this scan opens its segments at or under
 /// [`LogSegmentFetcher::plan_whole_object_bound`] unplanned (ADR-2677
-/// decision 2): true when the scan holds at least `target_partitions` of them
-/// that are relevant to the query window ([`may_skip_plan`]). A keyed query
+/// decision 2). `sub_bound` is the count of them that are relevant to the
+/// query window ([`may_skip_plan`]). A keyed query
 /// counts the ones above the block-range threshold too: the plan pass probes
 /// their KEY_IDX instead of planning them, and leaves unplanned every one the
 /// probe does not drop. Counted over the whole segment list
 /// once, inside the shared plan pass, so every partition routes every segment
 /// the same way.
 ///
-/// An unplanned segment has one owner, so with fewer such segments than
-/// partitions the unplanned route would leave partitions idle that the planned
-/// route stripes blocks over when a read cache is wired (ADR-0102). Those
-/// scans keep planning every segment.
+/// Off the threshold route (`threshold_route` false) the answer is yes when
+/// `sub_bound` is at least `target_partitions`. An unplanned segment has one
+/// owner, so with fewer such segments than partitions the unplanned route
+/// would leave partitions idle that the planned route stripes blocks over
+/// when a read cache is wired (ADR-0102). Those scans keep planning every
+/// segment.
+///
+/// On the threshold route ([`threshold_route`]) the answer is yes whenever the
+/// scan holds one such segment, whatever `target_partitions` is (ADR-5173
+/// decision 1): a plan of such a segment would read it whole before the TopK
+/// has a bound that could exclude its catalog span. The unit still has one
+/// owner, so a queue of fewer units than partitions leaves the other
+/// partitions without one. With no such segment there is nothing to leave
+/// unplanned and the answer is no, as off the route.
 ///
 /// A segment the tier-2 router pruned is never opened, and one it answered
 /// with a block set above the whole-object bound is planned, so neither
@@ -598,6 +647,7 @@ fn skips_sub_bound_plans(
     segments: &[SegmentRef],
     routes: &[Option<SegmentRoute>],
     target_partitions: usize,
+    threshold_route: bool,
 ) -> bool {
     let sub_bound = segments
         .iter()
@@ -612,7 +662,12 @@ fn skips_sub_bound_plans(
                 )
         })
         .count();
-    sub_bound >= target_partitions.max(1)
+    let needed = if threshold_route {
+        1
+    } else {
+        target_partitions.max(1)
+    };
+    sub_bound >= needed
 }
 
 /// Whether the tier-2 router's answer for `seg` takes it off the unplanned
@@ -848,7 +903,13 @@ async fn compute_plan_counts(
     let mut unplanned = vec![false; segments.len()];
     let mut probed = vec![false; segments.len()];
     let mut key_index = KeyIndexPruning::default();
-    let skip_sub_bound = skips_sub_bound_plans(ctx, segments, routes, plan_concurrency);
+    let skip_sub_bound = skips_sub_bound_plans(
+        ctx,
+        segments,
+        routes,
+        plan_concurrency,
+        threshold_route(stripe_blocks, topk).is_some(),
+    );
     for (idx, seg) in segments.iter().enumerate() {
         // Refuse an unreadable version BEFORE the plan probe, not after. This
         // is a second entry point into the fetch layer alongside the three
@@ -879,7 +940,8 @@ async fn compute_plan_counts(
         // ADR-2677 decision 2: at or under the bound the plan would read the
         // object whole only to count its survivors, so the scan reads it once
         // instead, when the scan has enough such segments to fill its
-        // partitions (see `skips_sub_bound_plans`).
+        // partitions, or is on the threshold route (see
+        // `skips_sub_bound_plans`).
         // ADR-2707 decision 5: a keyed one above the block-range threshold is
         // probed here instead, and left unplanned unless a key is absent.
         let probe_only = blocks.is_none() && skip_sub_bound && may_skip_plan(ctx, seg);
@@ -904,13 +966,14 @@ async fn compute_plan_counts(
             let read = if probe_only {
                 // The probe reads the footer and nothing else on the plan
                 // handle, so every plan byte it moves is a tail-section byte.
-                let probe = QueryAccounting::new();
-                probe.set_access_intent(plan.access_intent());
+                // It charges a child of that handle: the plan entry holds
+                // each read as it happens, and the child this probe's own
+                // figures for the wire split.
+                let probe = plan.child();
                 let read = fetcher
                     .probe_segment_keyed(seg, ctx.tenant_hash, plan_query, &probe, key_index)
                     .await;
                 let probed = probe.snapshot();
-                plan.merge_snapshot(&probed);
                 ctx.phase_accounting
                     .add_plan_wire(&BlockRangeStats::default().plan_wire_split(&probed));
                 read.map(PlanPassRead::Probed)
@@ -1134,7 +1197,7 @@ impl PlanCounts {
         stripe_blocks: bool,
         topk: Option<TopKDirection>,
     ) -> Self {
-        let global = topk.filter(|_| stripe_blocks).map(|direction| {
+        let global = threshold_route(stripe_blocks, topk).map(|direction| {
             (
                 direction,
                 global_order(&segs, &unplanned, segments, direction),
@@ -1292,6 +1355,7 @@ impl PlanCounts {
                 if blocks == UnitBlocks::Unplanned {
                     return Some(OwnedSeg {
                         rows: seg.sample_count,
+                        pair: Some(catalog_span(&seg)),
                         seg,
                         ordinal: seg_idx,
                         indices: Vec::new(),
@@ -1305,7 +1369,7 @@ impl PlanCounts {
                 }
                 let unit = self.segs.get(seg_idx)?.as_ref()?;
                 let planned = unit.planned.as_ref()?;
-                let (indices, rows) = match blocks {
+                let (indices, rows, pair) = match blocks {
                     UnitBlocks::Groups(run) => (
                         run.iter()
                             .filter_map(|&pos| planned.groups.get(pos))
@@ -1315,16 +1379,25 @@ impl PlanCounts {
                         run.iter()
                             .filter_map(|&pos| planned.group_rows.get(pos))
                             .sum(),
+                        union_pairs(
+                            run.iter()
+                                .map(|&pos| planned.group_pairs.get(pos).copied().flatten()),
+                        ),
                     ),
-                    UnitBlocks::Unplanned | UnitBlocks::All => {
-                        (planned.groups.concat(), planned.group_rows.iter().sum())
-                    }
+                    // The segment-granular unit of a scan with no read cache
+                    // is tested on its catalog span, as a whole segment is.
+                    UnitBlocks::Unplanned | UnitBlocks::All => (
+                        planned.groups.concat(),
+                        planned.group_rows.iter().sum(),
+                        Some(catalog_span(&seg)),
+                    ),
                 };
                 let Carry { dirs, whole_object } = planned.carried.take();
                 Some(OwnedSeg {
                     seg,
                     ordinal: seg_idx,
                     rows,
+                    pair,
                     indices,
                     survivors: Some(Arc::clone(&planned.indices)),
                     footer: unit.footer.clone(),
@@ -1511,6 +1584,37 @@ fn group_max_key(group: &[usize], bounds: impl Fn(usize) -> Option<(i64, i64)>) 
         .unwrap_or(i64::MAX)
 }
 
+/// The pair of a row group whose blocks are `group` (ADR-5173 decision 1):
+/// the least stored minimum and the greatest stored maximum `ts` of its
+/// blocks, read through `bounds` as [`group_key`] reads them. `None` when any
+/// block has no bounds or inverted ones, and for an empty group: the bounded
+/// blocks alone say nothing about the rows of the others, so such a group
+/// carries no pair.
+fn group_pair(group: &[usize], bounds: impl Fn(usize) -> Option<(i64, i64)>) -> Option<(i64, i64)> {
+    union_pairs(
+        group
+            .iter()
+            .map(|&block| bounds(block).filter(|(min, max)| min <= max)),
+    )
+}
+
+/// The least minimum and the greatest maximum over `pairs`, or `None` when
+/// there are none or any of them is `None`.
+fn union_pairs(pairs: impl IntoIterator<Item = Option<(i64, i64)>>) -> Option<(i64, i64)> {
+    let mut union: Option<(i64, i64)> = None;
+    for pair in pairs {
+        let (min, max) = pair?;
+        union = Some(union.map_or((min, max), |(lo, hi)| (lo.min(min), hi.max(max))));
+    }
+    union
+}
+
+/// A segment's catalog `ts` span, the pair of a unit that is the whole
+/// segment.
+fn catalog_span(seg: &SegmentRef) -> (i64, i64) {
+    (seg.min_event_ts_ns, seg.max_event_ts_ns)
+}
+
 /// One unit of [`global_order`]: a row group of a planned segment (`group` is
 /// its position into the segment's [`PlannedBlocks::groups`]), or an unplanned
 /// segment (`group` is `None`). Fields are in ascending sort order.
@@ -1652,6 +1756,14 @@ pub(super) struct OwnedSeg {
     /// otherwise. Its partition counts them as consumed once it finishes the
     /// unit, however many of them it decoded.
     pub(super) rows: u64,
+    /// The `ts` values a confirmed TopK's bound is tested against before this
+    /// unit is opened (ADR-5173 decision 1, [`Self::excluded_by`]). For a run
+    /// of row groups, the least stored minimum and the greatest stored
+    /// maximum of the blocks in `indices`, and `None` when one of them has no
+    /// stored bounds or inverted ones. For a unit that is a whole segment
+    /// (unplanned, the fast path's, or the planned route's without a read
+    /// cache), the segment's catalog span.
+    pub(super) pair: Option<(i64, i64)>,
     pub(super) indices: Vec<usize>,
     /// The segment's whole surviving-block list this query's plan produced
     /// (ascending whole-object block indices), of which `indices` is this
@@ -1685,6 +1797,16 @@ pub(super) struct OwnedSeg {
     /// segment, or an unplanned one the KEY_IDX probe read), so the scan's
     /// open of this unit records none (issue #3745).
     pub(super) footer_counted: bool,
+}
+
+impl OwnedSeg {
+    /// Whether `bound` proves that no row of this unit can still enter the
+    /// TopK, so the unit need not be opened: [`TsBound::excludes`] on
+    /// [`Self::pair`]. A unit with no pair is not excluded, and neither is
+    /// one whose pair is inverted or touches the bound.
+    pub(super) fn excluded_by(&self, bound: TsBound) -> bool {
+        self.pair.is_some_and(|(min, max)| bound.excludes(min, max))
+    }
 }
 
 /// Groups `indices` (a segment's surviving whole-object block indices,
@@ -1742,6 +1864,7 @@ pub(super) fn owned_whole_segments(
                 seg: seg.clone(),
                 ordinal: seg_idx,
                 rows: seg.sample_count,
+                pair: Some(catalog_span(seg)),
                 indices: Vec::new(),
                 survivors: None,
                 footer: None,
@@ -2331,12 +2454,31 @@ mod unit_queue_tests {
     /// 5), against taking an inverted block's `min` at face value (`[1, 7]`
     /// would key 5), and against leaving bound-less blocks out of the minimum
     /// (`[9, 100]` would key 9).
+    ///
+    /// The planned segment's pairs come from the plan's own read of level 0
+    /// ([`PlannedBlocks::restricted`]), by each block's number in the object:
+    /// the survivors 1, 2, 3, 4, 9 and 100 sit at positions 0 to 5 of the
+    /// survivor list, so a read by position gives `(0, 2)`, `(3, 3)`,
+    /// `(4, 4)` and `(5, 5)`, and fails the pairs and the published units'
+    /// pairs below.
     #[test]
     fn group_keys_are_the_least_block_minimum_and_boundless_blocks_lead() {
         let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+        let dirs = dirs();
+        let stored: Vec<(i64, i64)> = dirs
+            .skip_index()
+            .l0
+            .iter()
+            .map(|e| (e.min_ts, e.max_ts))
+            .collect();
+        assert_eq!(
+            stored,
+            (0..BLOCKS as i64).map(|ts| (ts, ts)).collect::<Vec<_>>(),
+            "block b of the fixture object holds the one row at ts b"
+        );
         let planned = PlannedBlocks::new(
             vec![1, 2, 3, 4, 9, 100],
-            dirs(),
+            dirs,
             budget.reserve(0).expect("reserve"),
         );
         assert_eq!(
@@ -2344,6 +2486,44 @@ mod unit_queue_tests {
             vec![vec![1, 2, 3], vec![4], vec![9], vec![100]]
         );
         assert_eq!(planned.group_min_ts, vec![1, 4, 9, i64::MIN]);
+        let pairs = vec![Some((1, 3)), Some((4, 4)), Some((9, 9)), None];
+        assert_eq!(
+            planned.group_pairs, pairs,
+            "each group's pair is read at its blocks' numbers in the object"
+        );
+
+        // The pair each published unit carries to the take, under a
+        // descending TopK, which publishes every row group alone.
+        let refs = vec![seg_ref("a")];
+        let counts = PlanCounts::assemble(
+            vec![Some(PlannedUnit {
+                planned: Some(planned),
+                stats: ScanStats::default(),
+                footer: None,
+            })],
+            vec![false],
+            0,
+            KeyIndexPruning::default(),
+            &refs,
+            true,
+            Some(TopKDirection::Descending),
+        );
+        let mut published: Vec<_> = counts
+            .publish(&refs, &[0], true, 1)
+            .iter()
+            .map(|owned| (owned.indices.clone(), owned.pair))
+            .collect();
+        published.sort();
+        assert_eq!(
+            published,
+            vec![
+                (vec![1, 2, 3], Some((1, 3))),
+                (vec![4], Some((4, 4))),
+                (vec![9], Some((9, 9))),
+                (vec![100], None),
+            ],
+            "a unit's pair is its own blocks' bounds"
+        );
 
         let bounds = |block: usize| match block {
             1 => Some((5, 6)),
@@ -3400,6 +3580,185 @@ mod unit_queue_tests {
         assert_eq!(record.next(key(0)), 0, "a dropped scan counts from zero");
     }
 
+    // ---- the unit's pair (ADR-5173 decision 1) ---------------------------
+
+    /// `planned` with its keys and pairs read through `bounds` instead of
+    /// the fixture object's skip index, by the function the plan reads them
+    /// with ([`GroupBounds::of`]). Every block of the fixture object carries
+    /// ordered bounds, so an absent or inverted level-0 entry is injected
+    /// here.
+    fn rebound(planned: &mut PlannedBlocks, bounds: impl Fn(usize) -> Option<(i64, i64)> + Copy) {
+        let GroupBounds {
+            min_keys,
+            max_keys,
+            pairs,
+        } = GroupBounds::of(&planned.groups, bounds);
+        planned.group_min_ts = min_keys;
+        planned.group_max_ts = max_keys;
+        planned.group_pairs = pairs;
+    }
+
+    /// A planned segment surviving `indices` of the fixture object whose
+    /// blocks carry the synthetic `bounds`.
+    fn planned_seg_bounded(
+        indices: Vec<usize>,
+        bounds: impl Fn(usize) -> Option<(i64, i64)> + Copy,
+        budget: &Arc<ravel_memory::MemoryBudget>,
+    ) -> Option<PlannedUnit> {
+        let mut planned = PlannedBlocks::new(indices, dirs(), budget.reserve(0).expect("reserve"));
+        rebound(&mut planned, bounds);
+        Some(PlannedUnit {
+            planned: Some(planned),
+            stats: ScanStats::default(),
+            footer: None,
+        })
+    }
+
+    /// Every bound a TopK can publish at the values where an exclusion could
+    /// flip: both ends of `i64` and each of `around` with its neighbours.
+    fn every_bound(around: &[i64]) -> Vec<TsBound> {
+        let mut ts = vec![i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX];
+        for &t in around {
+            ts.extend([t.saturating_sub(1), t, t.saturating_add(1)]);
+        }
+        ts.into_iter()
+            .flat_map(|t| [TsBound::Ceiling(t), TsBound::Floor(t)])
+            .collect()
+    }
+
+    /// Segment 0 is planned with all twelve blocks surviving, three row
+    /// groups of four, over synthetic level-0 entries: group 0's blocks are
+    /// bounded `10..=19`, `20..=29`, `12..=13`, `5..=6`; group 1's block 5
+    /// has no entry; group 2's block 9 has an inverted one. Segment 1 is
+    /// unplanned with an inverted catalog span, segment 2 unplanned with an
+    /// ordered one.
+    ///
+    /// Group 0's unit carries `(5, 29)` and is excluded exactly by a floor
+    /// above 29 or a ceiling below 5. Group 1's and group 2's units carry no
+    /// pair, the inverted segment carries its inverted span, and none of the
+    /// three is excluded under any bound in either direction, at one
+    /// partition (where an ascending deal merges segment 0's groups into
+    /// runs) and at three.
+    ///
+    /// Fails against a pair folded over the bounded blocks only (group 1
+    /// carries `(30, 60)` and a floor of 61 excludes it) and against a sort
+    /// key's sentinel handed over as the pair's other end (group 1 carries
+    /// `(30, i64::MAX)` and every ceiling below 30 excludes it).
+    #[test]
+    fn a_unit_with_an_unbounded_block_is_never_excluded() {
+        let bounds = |block: usize| match block {
+            0 => Some((10, 19)),
+            1 => Some((20, 29)),
+            2 => Some((12, 13)),
+            3 => Some((5, 6)),
+            4 => Some((30, 39)),
+            5 => None,
+            6 => Some((40, 49)),
+            7 => Some((50, 60)),
+            8 => Some((70, 79)),
+            9 => Some((95, 85)),
+            10 => Some((80, 89)),
+            11 => Some((90, 99)),
+            _ => None,
+        };
+        let bounds_to_try = every_bound(&[5, 29, 30, 39, 40, 60, 70, 79, 85, 95, 99, 200, 300]);
+        for (ascending, n) in [(false, 1), (false, 3), (true, 1), (true, 3)] {
+            let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+            let refs = vec![
+                seg_ref("planned"),
+                SegmentRef {
+                    min_event_ts_ns: 300,
+                    max_event_ts_ns: 200,
+                    ..seg_ref("inverted")
+                },
+                SegmentRef {
+                    min_event_ts_ns: 200,
+                    max_event_ts_ns: 300,
+                    ..seg_ref("ordered")
+                },
+            ];
+            let segs = vec![
+                planned_seg_bounded((0..BLOCKS).collect(), bounds, &budget),
+                None,
+                None,
+            ];
+            let direction = if ascending {
+                TopKDirection::Ascending
+            } else {
+                TopKDirection::Descending
+            };
+            let counts = PlanCounts::assemble(
+                segs,
+                vec![false, true, true],
+                0,
+                KeyIndexPruning::default(),
+                &refs,
+                true,
+                Some(direction),
+            );
+            let units = counts.publish(&refs, &[0, 1, 2], true, n);
+            let case = format!("ascending={ascending} partitions={n}");
+            let mut seen_groups = Vec::new();
+            for owned in &units {
+                let never = |why: &str| {
+                    for &bound in &bounds_to_try {
+                        assert!(
+                            !owned.excluded_by(bound),
+                            "{case}: {why} must be fetched under {bound:?}, pair {:?}",
+                            owned.pair
+                        );
+                    }
+                };
+                match (owned.ordinal, owned.unplanned) {
+                    (1, true) => {
+                        assert_eq!(owned.pair, Some((300, 200)), "{case}: the span as stored");
+                        never("an unplanned unit with an inverted span");
+                    }
+                    (2, true) => {
+                        assert_eq!(owned.pair, Some((200, 300)), "{case}");
+                        assert!(owned.excluded_by(TsBound::Floor(301)), "{case}");
+                        assert!(!owned.excluded_by(TsBound::Floor(300)), "{case}: a tie");
+                        assert!(owned.excluded_by(TsBound::Ceiling(199)), "{case}");
+                        assert!(!owned.excluded_by(TsBound::Ceiling(200)), "{case}: a tie");
+                    }
+                    (0, false) => {
+                        seen_groups.push(owned.indices.clone());
+                        if owned.indices == group(0) {
+                            assert_eq!(
+                                owned.pair,
+                                Some((5, 29)),
+                                "{case}: least min, greatest max"
+                            );
+                            assert!(owned.excluded_by(TsBound::Floor(30)), "{case}");
+                            assert!(!owned.excluded_by(TsBound::Floor(29)), "{case}: a tie");
+                            assert!(owned.excluded_by(TsBound::Ceiling(4)), "{case}");
+                            assert!(!owned.excluded_by(TsBound::Ceiling(5)), "{case}: a tie");
+                        } else {
+                            assert_eq!(
+                                owned.pair, None,
+                                "{case}: a unit owning block 5 or block 9 has no pair: {:?}",
+                                owned.indices
+                            );
+                            never("a unit with an absent or inverted block");
+                        }
+                    }
+                    other => panic!("{case}: unexpected unit {other:?}"),
+                }
+            }
+            // The cases cover a unit of group 0 alone and units holding the
+            // unbounded groups, alone and merged.
+            let expected = match (ascending, n) {
+                // Keys: group 0 at 5, groups 1 and 2 at `i64::MIN`, so the
+                // two lead, and one partition's deal merges all three in
+                // position order only where positions ascend.
+                (true, 1) => vec![[group(1), group(2)].concat(), group(0)],
+                (true, _) => vec![group(1), group(2), group(0)],
+                (false, _) => vec![group(1), group(2), group(0)],
+            };
+            assert_eq!(seen_groups, expected, "{case}: segment 0's units");
+        }
+    }
+
     #[derive(Clone, Debug)]
     enum Shape {
         Irrelevant,
@@ -3519,8 +3878,287 @@ mod unit_queue_tests {
         (groups, units)
     }
 
+    /// What a block's level-0 entry stores about its rows.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Stored {
+        Ordered,
+        Absent,
+        Inverted,
+    }
+
+    /// One block: two rows, at `lo` and `lo + width`, and its level-0 entry.
+    #[derive(Clone, Copy, Debug)]
+    struct BlockSpec {
+        lo: i64,
+        width: i64,
+        stored: Stored,
+    }
+
+    impl BlockSpec {
+        fn hi(self) -> i64 {
+            self.lo + self.width
+        }
+
+        fn entry(self) -> Option<(i64, i64)> {
+            match self.stored {
+                Stored::Ordered => Some((self.lo, self.hi())),
+                Stored::Absent => None,
+                Stored::Inverted => Some((self.hi() + 1, self.lo)),
+            }
+        }
+    }
+
+    /// One segment of twelve blocks: planned with `survivors`, or unplanned.
+    /// Its catalog span covers every block's rows unless `inverted_span`.
+    #[derive(Clone, Debug)]
+    struct SegSpec {
+        blocks: Vec<BlockSpec>,
+        survivors: Option<Vec<usize>>,
+        inverted_span: bool,
+    }
+
+    impl SegSpec {
+        fn span(&self) -> (i64, i64) {
+            let min = self.blocks.iter().map(|b| b.lo).min().unwrap_or(0);
+            let max = self.blocks.iter().map(|b| b.hi()).max().unwrap_or(0);
+            if self.inverted_span {
+                (max + 1, min)
+            } else {
+                (min, max)
+            }
+        }
+
+        fn rows(&self, blocks: &[usize]) -> Vec<i64> {
+            blocks
+                .iter()
+                .flat_map(|&b| [self.blocks[b].lo, self.blocks[b].hi()])
+                .collect()
+        }
+    }
+
+    fn seg_spec() -> impl Strategy<Value = SegSpec> {
+        let block = (
+            -20i64..60,
+            0i64..6,
+            prop_oneof![
+                6 => Just(Stored::Ordered),
+                1 => Just(Stored::Absent),
+                1 => Just(Stored::Inverted),
+            ],
+        )
+            .prop_map(|(lo, width, stored)| BlockSpec { lo, width, stored });
+        (
+            proptest::collection::vec(block, BLOCKS),
+            proptest::option::weighted(0.7, proptest::collection::btree_set(0..BLOCKS, 1..=BLOCKS)),
+            proptest::bool::weighted(0.15),
+        )
+            .prop_map(|(blocks, survivors, inverted_span)| SegSpec {
+                blocks,
+                survivors: survivors.map(|s| s.into_iter().collect()),
+                inverted_span,
+            })
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// A take under a TopK bound, as the scan makes it
+        /// ([`OwnedSeg::excluded_by`] on the bound current at the take),
+        /// over segments whose blocks carry any level-0 entries, absent and
+        /// inverted ones included, in any group size, survivor set, partition
+        /// count and mode, with the queue ordered in one direction and the
+        /// bound in either. The bound at each take is absent or any value no
+        /// tighter than the `k`-th best row fetched so far, so it can loosen
+        /// from one take to the next.
+        ///
+        /// Every surviving block is in exactly one taken unit, and so is
+        /// every unplanned segment: a unit is fetched once or excluded once.
+        /// A unit's pair is the least minimum and greatest maximum of its
+        /// own blocks' entries, absent when one of them is absent or
+        /// inverted, or the stored catalog span for an unplanned segment and
+        /// on the route that publishes a segment whole. A unit is excluded
+        /// exactly when its pair is ordered and strictly beyond the bound,
+        /// and no excluded unit holds one of the best `k` rows of the scan.
+        ///
+        /// Fails against a floor tested against the pair's minimum (a unit
+        /// that straddles the floor is excluded while it holds a row of the
+        /// answer) and against an exclusion decided from the unit's sort key
+        /// (in a queue ordered ascending the key is the unit's minimum, and
+        /// a floor above it excludes a unit whose maximum is in the answer).
+        #[test]
+        fn every_unit_is_fetched_once_or_excluded_once(
+            specs in proptest::collection::vec(seg_spec(), 1..5),
+            group_blocks in prop_oneof![Just(1usize), Just(2), Just(3), Just(4), Just(6)],
+            stripe in any::<bool>(),
+            order_ascending in any::<bool>(),
+            bound_ascending in any::<bool>(),
+            reversed in any::<bool>(),
+            n in 1usize..6,
+            k in 1usize..12,
+            slack in proptest::collection::vec(proptest::option::weighted(0.85, 0i64..4), 1..8),
+        ) {
+            let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+            let dirs = dirs_grouped(group_blocks);
+            let refs: Vec<SegmentRef> = specs
+                .iter()
+                .enumerate()
+                .map(|(s, spec)| {
+                    let (min, max) = spec.span();
+                    SegmentRef {
+                        min_event_ts_ns: min,
+                        max_event_ts_ns: max,
+                        ..seg_ref(&format!("seg{s}"))
+                    }
+                })
+                .collect();
+            let segs: Vec<Option<PlannedUnit>> = specs
+                .iter()
+                .map(|spec| {
+                    spec.survivors.clone().map(|indices| {
+                        let mut planned = PlannedBlocks::new(
+                            indices,
+                            Arc::clone(&dirs),
+                            budget.reserve(0).expect("reserve"),
+                        );
+                        rebound(&mut planned, |b| spec.blocks.get(b).and_then(|block| block.entry()));
+                        PlannedUnit {
+                            planned: Some(planned),
+                            stats: ScanStats::default(),
+                            footer: None,
+                        }
+                    })
+                })
+                .collect();
+            let unplanned = specs.iter().map(|spec| spec.survivors.is_none()).collect();
+            let direction = if order_ascending {
+                TopKDirection::Ascending
+            } else {
+                TopKDirection::Descending
+            };
+            let counts = PlanCounts::assemble(
+                segs,
+                unplanned,
+                0,
+                KeyIndexPruning::default(),
+                &refs,
+                stripe,
+                Some(direction),
+            );
+            let mut order: Vec<usize> = (0..specs.len()).collect();
+            if reversed {
+                order.reverse();
+            }
+            let queue = UnitQueue::new(counts.publish(&refs, &order, stripe, n));
+
+            // (segment, blocks, excluded) per take.
+            let mut decisions: Vec<(usize, Vec<usize>, bool)> = Vec::new();
+            let mut fetched: Vec<i64> = Vec::new();
+            while let Some(owned) = queue.take_next() {
+                let spec = &specs[owned.ordinal];
+                let blocks: Vec<usize> = if owned.unplanned {
+                    (0..BLOCKS).collect()
+                } else {
+                    owned.indices.clone()
+                };
+                let pair = if owned.unplanned || !stripe {
+                    Some(spec.span())
+                } else {
+                    blocks
+                        .iter()
+                        .map(|&b| spec.blocks[b])
+                        .try_fold(None, |acc: Option<(i64, i64)>, block| {
+                            (block.stored == Stored::Ordered).then(|| {
+                                let (min, max) = acc.unwrap_or((block.lo, block.hi()));
+                                Some((min.min(block.lo), max.max(block.hi())))
+                            })
+                        })
+                        .flatten()
+                };
+                prop_assert_eq!(owned.pair, pair, "segment {} blocks {:?}", owned.ordinal, blocks);
+
+                let bound = slack[decisions.len() % slack.len()].and_then(|slack| {
+                    let mut best = fetched.clone();
+                    best.sort_unstable();
+                    if bound_ascending {
+                        best.get(k - 1).map(|&t| TsBound::Ceiling(t + slack))
+                    } else {
+                        best.reverse();
+                        best.get(k - 1).map(|&t| TsBound::Floor(t - slack))
+                    }
+                });
+                let excluded = bound.is_some_and(|bound| owned.excluded_by(bound));
+                let beyond = match (bound, pair) {
+                    (Some(TsBound::Floor(t)), Some((min, max))) => min <= max && max < t,
+                    (Some(TsBound::Ceiling(t)), Some((min, max))) => min <= max && min > t,
+                    _ => false,
+                };
+                prop_assert_eq!(
+                    excluded,
+                    beyond,
+                    "segment {} blocks {:?} pair {:?} under {:?}",
+                    owned.ordinal,
+                    blocks,
+                    pair,
+                    bound
+                );
+                if !excluded {
+                    fetched.extend(spec.rows(&blocks));
+                }
+                decisions.push((owned.ordinal, blocks, excluded));
+            }
+            prop_assert!(queue.take_next().is_none());
+
+            for (s, spec) in specs.iter().enumerate() {
+                let mine: Vec<&Vec<usize>> =
+                    decisions.iter().filter(|d| d.0 == s).map(|d| &d.1).collect();
+                match &spec.survivors {
+                    None => prop_assert_eq!(mine.len(), 1, "unplanned segment {}", s),
+                    Some(survivors) => {
+                        for b in 0..BLOCKS {
+                            let holders = mine.iter().filter(|blocks| blocks.contains(&b)).count();
+                            prop_assert_eq!(
+                                holders,
+                                usize::from(survivors.contains(&b)),
+                                "segment {} block {}",
+                                s,
+                                b
+                            );
+                        }
+                        prop_assert!(mine.iter().all(|blocks| !blocks.is_empty()));
+                    }
+                }
+            }
+
+            let mut all: Vec<i64> = decisions
+                .iter()
+                .flat_map(|d| specs[d.0].rows(&d.1))
+                .collect();
+            all.sort_unstable();
+            if !bound_ascending {
+                all.reverse();
+            }
+            match all.get(k - 1) {
+                None => prop_assert!(
+                    decisions.iter().all(|d| !d.2),
+                    "fewer than {} rows, nothing is excluded",
+                    k
+                ),
+                Some(&cut) => {
+                    for (s, blocks, _) in decisions.iter().filter(|d| d.2) {
+                        for row in specs[*s].rows(blocks) {
+                            prop_assert!(
+                                if bound_ascending { row > cut } else { row < cut },
+                                "segment {} blocks {:?} is excluded and holds {}, the cut is {}",
+                                s,
+                                blocks,
+                                row,
+                                cut
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         /// Whatever the plan's shape, mode, partition count, publication
         /// direction (issue #3192) and the order partitions happen to take
@@ -3953,6 +4591,138 @@ mod carried_directory_reservation_tests {
         assert_eq!(
             (s.deferred_set_estimate_bytes, s.deferred_served),
             (Some(expected), true)
+        );
+    }
+
+    /// ADR-5173 decision 1: two sub-bound segments at a plan concurrency of 3,
+    /// fewer than partitions. On the threshold route (a confirmed `ts` TopK in
+    /// either direction and a read cache) both are left unplanned and the
+    /// plan pass issues no GET. With no TopK, or with a TopK and no read
+    /// cache, the partition-count rule stands and both are planned. A scan on
+    /// the route with no sub-bound segment plans every segment, and its
+    /// serve-if-fits verdict is the one it has off the route.
+    ///
+    /// FLIP: keying the rule on `stripe_blocks` alone leaves both unplanned
+    /// with no TopK; keying it on `topk` alone leaves both unplanned with no
+    /// read cache; answering yes at a count of 0 withholds the last scan.
+    #[tokio::test]
+    async fn sub_bound_segments_are_unplanned_at_every_count_on_the_threshold_route() {
+        use ravel_logseg::decoded_cache::DecodedColumnCache;
+
+        let store = Arc::new(MemoryStore::new());
+        let mut segments = Vec::new();
+        for seq in [31u64, 32] {
+            let obj = object(seq, 1);
+            let key = format!("t/route{seq}.rlog");
+            store
+                .put(&key, bytes::Bytes::from(obj.clone()), PutOptions::default())
+                .await
+                .expect("put");
+            segments.push(seg_ref(&key, &obj, 1, seq));
+        }
+        let cache = Arc::new(DecodedColumnCache::new(1 << 30, None));
+        let ctx = |fetcher: LogSegmentFetcher| PartitionCtx {
+            fetcher: fetcher.with_decoded_cache(Arc::clone(&cache)),
+            tenant_hash: TENANT,
+            query: LogQuery::new(0, 100).with_content(Predicate::Contains {
+                key: "k".into(),
+                needle: "row".into(),
+                negated: false,
+            }),
+            columns: ColumnSelection::all(),
+            projected_fraction: 1.0,
+            phase_accounting: PhaseAccounting::new(),
+            budget: ScanBudget::unlimited(&PhaseAccounting::new()),
+            serve_deferred: Default::default(),
+            key_index_route: None,
+        };
+        let sub_bound = || ctx(LogSegmentFetcher::new(store.clone()));
+        assert!(
+            segments
+                .iter()
+                .all(|seg| !sub_bound().fetcher.plans_segment(seg)),
+            "both segments are sub-bound"
+        );
+        let plan_gets = |ctx: &PartitionCtx| {
+            ctx.phase_accounting
+                .snapshot()
+                .phase(ravel_query::QueryPhase::Plan)
+                .s3_requests(ravel_types::accounting::AccountedOp::Get)
+        };
+
+        for direction in [TopKDirection::Ascending, TopKDirection::Descending] {
+            let on_route = sub_bound();
+            let counts = compute_plan_counts(
+                &on_route,
+                &RoutesCell::new(),
+                &segments,
+                3,
+                true,
+                Some(direction),
+            )
+            .await
+            .expect("plan counts");
+            assert!(
+                counts.is_unplanned(0) && counts.is_unplanned(1),
+                "{direction:?}: unplanned on the route"
+            );
+            assert!(counts.segs[0].is_none() && counts.segs[1].is_none());
+            assert_eq!((counts.full_reads, plan_gets(&on_route)), (0, 0));
+            let units = counts.publish(&segments, &[0, 1], true, 3);
+            assert_eq!(units.len(), 2, "{direction:?}: one unit per segment");
+            for unit in &units {
+                assert!(unit.unplanned);
+                assert_eq!(unit.pair, Some(catalog_span(&unit.seg)));
+            }
+            assert!(!counts.serves_deferred(), "an unplanned scan is withheld");
+        }
+
+        // Off the route, by either condition, the count rule stands: 2 < 3.
+        for (stripe_blocks, topk) in [
+            (true, None),
+            (false, Some(TopKDirection::Descending)),
+            (false, Some(TopKDirection::Ascending)),
+            (false, None),
+        ] {
+            let off_route = sub_bound();
+            let counts = compute_plan_counts(
+                &off_route,
+                &RoutesCell::new(),
+                &segments,
+                3,
+                stripe_blocks,
+                topk,
+            )
+            .await
+            .expect("plan counts");
+            let case = format!("stripe_blocks {stripe_blocks}, topk {topk:?}");
+            assert!(
+                !counts.is_unplanned(0) && !counts.is_unplanned(1),
+                "{case}: planned off the route"
+            );
+            assert_eq!(counts.full_reads, 2, "{case}: each read whole in the plan");
+            assert!(counts.serves_deferred(), "{case}");
+        }
+
+        // On the route with no sub-bound segment the answer is no.
+        let above = ctx(LogSegmentFetcher::new(store.clone())
+            .with_block_range_threshold(1)
+            .with_projection_break_even_bytes(Some(1)));
+        assert!(segments.iter().all(|seg| above.fetcher.plans_segment(seg)));
+        let counts = compute_plan_counts(
+            &above,
+            &RoutesCell::new(),
+            &segments,
+            3,
+            true,
+            Some(TopKDirection::Descending),
+        )
+        .await
+        .expect("plan counts");
+        assert!(!counts.is_unplanned(0) && !counts.is_unplanned(1));
+        assert!(
+            counts.serves_deferred(),
+            "a scan that plans every segment is served"
         );
     }
 
@@ -4550,9 +5320,14 @@ mod carried_directory_reservation_tests {
     /// overflow a one-column dynamic budget: every block carries an `attrs_raw`
     /// page, so the columnar drain falls back to a row-path reopen.
     fn overflow_object(seq: u64) -> Vec<u8> {
+        overflow_object_grouped(seq, 4)
+    }
+
+    /// [`overflow_object`] in row groups of `group_blocks` blocks.
+    fn overflow_object_grouped(seq: u64, group_blocks: usize) -> Vec<u8> {
         let cfg = RlogConfig {
             block_target_records: 1,
-            group_target_blocks: 4,
+            group_target_blocks: group_blocks,
             max_dynamic_columns: 1,
             ..RlogConfig::default()
         };
@@ -5015,6 +5790,58 @@ mod carried_directory_reservation_tests {
             metric_total(&exec, "segments_opened"),
             6,
             "each segment opened once per row group"
+        );
+    }
+
+    /// A unit whose only decode is the row-path fallback block counts as
+    /// decoded (ADR-5173 decision 6). Two identical segments of one-block row
+    /// groups whose every block carries an `attrs_raw` page, one partition
+    /// under a confirmed ascending `ts` TopK whose filter never publishes:
+    /// the segments' row groups alternate in the global order, so each of
+    /// the 22 surviving blocks is a unit of its own. Its columnar attempt
+    /// falls back, the reopened scan takes the block on the row path
+    /// (`LogScanState::RowFallbackBlock`) and the unit ends there, so no
+    /// unit has a block decoded on the columnar path or by the `Rows` state.
+    ///
+    /// Fails against counting a unit as decoded on the columnar and `Rows`
+    /// states only (22 units fetched, none decoded).
+    #[tokio::test]
+    async fn a_unit_decoded_only_by_the_row_fallback_block_counts_as_decoded() {
+        let store = Arc::new(MemoryStore::new());
+        let mut segments = Vec::new();
+        for seq in 1..=2u64 {
+            let key = format!("t/fallback{seq}.rlog");
+            let obj = overflow_object_grouped(seq, 1);
+            segments.push(put_segment(&store, &key, &obj, seq, 0).await);
+        }
+        // The window starts after each segment's first block, so no segment is
+        // contained in it and the planned route runs.
+        let (exec, read) = sole_partition_topk_scan(&store, &segments, 1, BLOCKS as i64).await;
+        let units = 2 * (BLOCKS - 1);
+        assert_eq!(read, units);
+        let counts = exec.counts.get().expect("planned");
+        assert_eq!(
+            counts.units(&[], true, 1),
+            (1..BLOCKS)
+                .flat_map(|block| {
+                    (0..2).map(move |seg| (seg, UnitBlocks::Groups(vec![block - 1])))
+                })
+                .collect::<Vec<_>>(),
+            "every surviving block is a unit of its own"
+        );
+        assert_eq!(metric_total(&exec, "segments_opened"), units);
+        assert_eq!(
+            metric_total(&exec, "reopens"),
+            units,
+            "every unit's one block fell back to the row path"
+        );
+        assert_eq!(
+            (
+                metric_total(&exec, "threshold_units_fetched"),
+                metric_total(&exec, "threshold_units_decoded"),
+            ),
+            (units, units),
+            "each unit is fetched once and its fallback block counts it as decoded"
         );
     }
 

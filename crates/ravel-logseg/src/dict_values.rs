@@ -275,6 +275,16 @@ impl DictValues {
         matches!(self.region, Region::Text(_))
     }
 
+    /// Every entry's bytes in one buffer with their offsets, entry `k`
+    /// spanning `offsets[k]..offsets[k + 1]`, for a search over all of them.
+    pub(crate) fn page(&self) -> crate::body_match::ValuePage<'_, i32> {
+        crate::body_match::ValuePage {
+            values: self.region.bytes(),
+            offsets: &self.offsets,
+            present: None,
+        }
+    }
+
     /// Entry `k`'s bytes, or `None` when `k` is out of range.
     pub fn entry(&self, k: usize) -> Option<&[u8]> {
         let (a, b) = span(&self.offsets, k)?;

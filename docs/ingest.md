@@ -538,9 +538,20 @@ write, so it, not the WARN, is the signal to alert on.
 
 A hand-back a target accepted is written unless the target's actor panics
 before writing it, which loses its buffer as any shard death does, or the rows
-cannot merge into the target's buffer (a metrics series id already buffered
-under another label set, or log records in the other buffer layout, row-major
-against columnar), which drops them with an ERROR. Each shard actor closes its
+cannot merge into the target's buffer, which drops them with an ERROR. For
+metrics that is a series id already buffered under another label set. Log
+records in the other buffer layout (row-major against columnar) are converted
+and merged (ADR-5213 decision 6), and are refused only on a stream conflict
+(two `stream_attrs` blobs for one stream id within the row side or across the
+two layouts) or when the row side cannot be converted (a record past one
+batch's `u32` value offsets, or any `try_from_rows` failure; `rows_to_batches`
+in crates/ravel-ingest/src/log_shard.rs). The refused lines are counted by
+reason in the log metrics snapshot's `lines_refused_without_waiter`
+(`stream_collision_within_rows`, `stream_collision_across_shapes`,
+`conversion_limit`; test `a_refused_hand_back_is_counted`) and logged at
+ERROR (`absorb_records` in the same file). `/metrics` renders that field as
+`ravel_ingest_lines_refused_without_waiter_total{signal="logs",reason}`
+(test `lines_refused_without_waiter_render_on_metrics`). Each shard actor closes its
 mailbox when it takes `Shutdown`, before its teardown flush, and absorbs every
 hand-back still queued, so its teardown flush writes those rows; a send after
 the close fails as closed, which for a generation-mismatch hand-back makes the
@@ -1439,6 +1450,122 @@ parts are produced the same way they are for metrics, and a catalog-based
 read over log objects works from them. Ingest durability never depended on
 it either way (a commit token resolves to its commit record directly).
 
+### Direct decode of OTLP/HTTP logs (`--logs-direct-decode`, ADR-5213)
+
+`--logs-direct-decode` (on by default since ADR-5213's default-on
+amendment; `--logs-direct-decode=false` turns it off) makes
+`POST /v1/logs` skip the protobuf message tree and the normalized rows. Its handler walks the request
+bytes once with `ravel_otlp::logs_direct::walk_logs` into one
+`ColumnarLogBatch` piece per shard, and the router takes the pieces through
+`LogIngestRouter::submit_pieces`. gRPC logs and every other signal keep the
+row path. The code is `services/ravel-server/src/logs_direct.rs`,
+`export_logs` in `otlp_http.rs` and `handle_export_logs_walked` in
+`logs_ingest.rs`. With the flag on, a request goes through these steps in
+order:
+
+1. Layer 2 admits and decodes the body as on the row path
+   (`admit_and_decode_body`): an identity body stays one slice, and a gzip
+   body is inflated into chunks under the per-chunk inflate charge. One
+   `now_ns()` reading (otlp_http.rs:368) serves the walk, the write and both
+   fallbacks.
+2. The tenant's IPCrypt rule set is looked up first. A set that is not
+   empty, or that cannot be resolved, bails before any byte is walked
+   (`walk_request`). Otherwise the walk runs over the slice or over the
+   inflate chunks (otlp_http.rs:371). The pieces are split for the shard
+   count the router's cached route view gives (`peek_shard_count`), or for
+   its configured `--shards` when no fresh view is cached. Each piece is
+   built under a cap of 1000 distinct dynamic columns, the writer's
+   `max_dynamic_columns` (`RlogConfig::default()`, which `flush_rlog_config`
+   keeps; pinned by `counters_count_per_reason`).
+3. The inflate chunks and their charge are released (otlp_http.rs:378-379)
+   before the projection charge is taken.
+4. The prelude the row path runs: the clock floor, the idempotency key, the
+   recovery manifest, the provisioning record and the marker lookup
+   (logs_ingest.rs:844).
+5. `charge_projected_labels` on the walker's projected total, with the row
+   path's total and limit (logs_ingest.rs:854). A shed answers 429, as on
+   the row path.
+6. Stream admission, once, over `Walked::candidate_streams()`
+   (logs_ingest.rs:858). The rows of every stream the active-stream cap
+   turned away are removed from the pieces (`retain_admitted`,
+   logs_ingest.rs:884) and counted as partial success.
+7. The projection charge is released (logs_ingest.rs:896).
+8. `submit_pieces` with the request's pending-ack permit
+   (logs_ingest.rs:899). The router validates every piece in full and
+   charges `est_columnar_bytes`, which equals the row path's
+   `est_record_bytes` for the same records.
+
+A request the walk does not take runs the row path on the same bytes, the
+inflate chunks still held. The walk does not take a malformed body (the
+400 is still prost's text), any record normalization would reject or
+convert, an array or key-value attribute value, a non-string body, a tenant
+with IPCrypt rules, or a piece over the column cap. `BailReason` in
+crates/ravel-otlp/src/logs_direct.rs lists every case. Two more cases hand
+a walked request to the row path:
+
+- `submit_pieces` returns the pieces and the permit because the tenant's
+  route view gives another shard count than the one they were split for
+  (`shard_count_mismatch`). The gzip body is inflated again, under a fresh
+  charge released after decode, and the rows are written with the
+  admission result step 6 already decided, so no stream is admitted twice.
+- Removing a cap-rejected stream's rows from a piece fails
+  (`piece_filter`). The kept rows are a subset of a piece the walker built,
+  so no request is known to reach this case.
+
+Each fallback counts once on
+`ravel_ingest_logs_direct_decode_fallbacks_total{reason}`, whose labels are
+the walker's `BailReason::as_str` values plus `shard_count_mismatch` and
+`piece_filter`. A request whose pieces `submit_pieces` took counts on
+`ravel_ingest_logs_direct_decode_requests_total`. The `/metrics` handler
+renders both families whether the flag is on or off
+(`render_logs_direct_decode_families` in metrics.rs), every reason
+included; test `direct_decode_fallbacks_render_per_reason_on_metrics` pins
+the per-reason values.
+
+With the flag on and off, the same requests get the same status, commit
+token and response body, store the same object keys and bytes, and leave
+the byte budget's `in_flight_bytes`, `peak_bytes` and `shed_total` and the
+tenant's admission usage the same. This is pinned for these requests: clean
+identity and gzip requests, a request the walk bails on, malformed identity
+and gzip bodies, and a request the stream cap admits in part, each in
+buffered and strict-arrival mode
+(`logs_direct_decode_on_and_off_agree_end_to_end`), and a gzip request
+whose shard count moved before submit
+(`a_shard_count_moved_before_submit_falls_back_to_the_same_objects`).
+
+A buffer that holds rows and receives pieces, or the reverse, converts its
+row side (ADR-5213 decision 6; see the hand-back paragraph above). Lines such a merge
+refuses with no waiting request to answer render on `/metrics` as
+`ravel_ingest_lines_refused_without_waiter_total{signal="logs",reason}`
+with the reasons `stream_collision_within_rows`,
+`stream_collision_across_shapes` and `conversion_limit` (test
+`lines_refused_without_waiter_render_on_metrics`).
+
+A columnar shard buffer merges the small pieces at its end (ADR-5213's
+coalesced pieces amendment; the code is ravel-ingest's `log_coalesce.rs`
+and `log_shard.rs`). A small batch is one under 4,096 rows and under 4 MiB
+of buffered estimate (`COALESCE_MARK_ROWS` and `COALESCE_MARK_BYTES`,
+log_coalesce.rs:35 and :40). The buffer tracks the run of small batches at its end (`PieceTail`),
+and when a pushed batch takes a run of two or more batches to either mark,
+`merge_batches` replaces the run with one batch holding the same rows in
+the same order (log_coalesce.rs:84-113). The merge is skipped, and the run
+left as it is, when an input carries column dictionaries
+(log_coalesce.rs:194), when the run names one stream with two blobs
+(log_coalesce.rs:211), when the merged batch would hold more column
+directory and validity bitmap bytes than its inputs (log_coalesce.rs:272),
+or when it would copy more than 64 rows and cells per column instance it
+removes (`COALESCE_COPY_PER_COLUMN`, log_coalesce.rs:47 and :276). A row
+write to a columnar buffer starts a new run after the batches it converts
+to (log_shard.rs:955), as does a conversion of
+buffered rows (log_shard.rs:997 and :1017); a flush moves the buffer out,
+and the next write starts a new one. The merge sees only the buffer's
+batches (`PieceTail::pushed` takes the batch list, log_shard.rs:1003), so
+no merge touches the buffer's other fields (log_shard.rs:844-856): its
+waiters and byte charges stay one entry per write, and its oldest-arrival
+clock stays the reading of the earliest write it holds. Every waiter is
+answered by the flush that stores its rows, and every charge is refunded
+when that flush completes or fails.
+
 ## Span pipeline
 
 Spans run a third parallel pipeline on the same terms (ADR-0041):
@@ -1822,7 +1949,11 @@ The gateway holds that charge through protobuf decode and releases it once decod
 has consumed and freed the chunks -- prost copies them into owned structs -- before
 the router takes its own buffered charge, so a single request's inflate charge and
 buffered charge never coexist (the gauge counts concurrent inflate buffers, not one
-request's bytes twice). The identity (uncompressed) path allocates
+request's bytes twice). With `--logs-direct-decode` on, a logs request's
+charge is held through the direct walk instead, which reads the same chunks,
+and released once the pieces exist, before the projection charge ("Direct
+decode of OTLP/HTTP logs" above); a request the walk bails on keeps it
+through protobuf decode as before. The identity (uncompressed) path allocates
 no transient inflate buffer
 and takes no gateway charge; its decoded body is bounded by the 16 MiB body
 limit and `--max-inflight-ingest-requests` (term 2 below).

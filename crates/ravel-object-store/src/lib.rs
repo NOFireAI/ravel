@@ -14,6 +14,7 @@ pub mod get_latency;
 pub mod instrument;
 pub mod kms_routing;
 pub mod memory;
+pub mod request_tally;
 pub mod s3;
 pub mod scheduling;
 pub mod scratch;
@@ -34,6 +35,12 @@ pub use instrument::{
 /// tenant writes to lazily-built, cached per-tenant [`s3::S3Store`]s while every
 /// read and non-tenant key delegates to the default store.
 pub use kms_routing::{KmsRoutingStore, routes_through_tenant_key};
+
+/// How many HTTP requests one store call issued (ADR-5171 decision 1): a
+/// caller wraps the call's future in [`RequestTally::scope`] and reads
+/// [`RequestTally::requests`] when it returns. [`tally_request`] is what adds
+/// to it.
+pub use request_tally::{RequestTally, tally_request};
 
 /// Two-class request scheduling (ADR-0070 decision 1): [`ClassedStore`] hands
 /// out foreground/background handles sharing one [`RequestScheduler`], with

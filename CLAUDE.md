@@ -193,7 +193,10 @@ whenever one of those six is in scope, matching CI's two `invariants` legs
 (one per feature set, on separate runners). An
 `invariants-services` lane runs the capture and mutants clippy and tests for
 ravel-server and ravel-cli whenever either is in scope, matching CI's
-`invariants-services` job. Both depend on each of the six and on
+`invariants-services` job. The lane also runs the server library tests with
+Antithesis and mutants enabled and capture off (merge tier and CI only).
+The Linux job checks the server's test targets with all its own features
+selected in isolation. Both services depend on each of the six and on
 ravel-query, so a run scoped to any of those runs it too, into the same
 `target/`.
 gates.sh also runs a `-p ravel-cli --features sql-explain` clippy and test

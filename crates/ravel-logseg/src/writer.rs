@@ -14,14 +14,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ravel_types::logstream::{AttrValue, LogStreamId, canonical_attr_bytes};
 
-#[cfg(doc)]
+#[cfg(any(doc, feature = "stage-timing"))]
 use crate::block::PageEncodeJob;
 use crate::block::{
     BlockEncoder, BlockStrDict, BlockStrValues, BlockWriteOut, BorrowedBlockInput, CellRef,
-    ColumnPlan, FastMap, FastSet, PageChoice, PageEncodeExecutor, RunCell,
+    ColumnPlan, FastMap, PageChoice, PageEncodeExecutor, RunCell,
 };
-use crate::bloom::BloomBuilder;
-use crate::columnar_batch::{ColumnarLogBatch, DynCells, DynColumn};
+use crate::bloom::{BloomBuilder, TokenSink};
+use crate::columnar_batch::{ColumnarLogBatch, DynCells, DynColumn, StrColumnDict};
 use crate::encoding::Enc;
 use crate::error::LogSegError;
 use crate::field_dir::{FieldDir, FieldEntry};
@@ -161,6 +161,23 @@ pub struct RlogWriter {
     str_cell_rewrite: Option<StrCellRewrite>,
 }
 
+/// Receives the body column's word tokens for a count index
+/// (docs/adrs/5255-persistent-count-index.md decision 7, "One tokenization,
+/// counts before dedup"), through [`RlogWriter::finish_compacted_with_token_sink`].
+///
+/// For each block of the object, in block order: `begin_block`, then for each
+/// of the block's rows `begin_row` followed by that row's body tokens through
+/// [`TokenSink::token`], then `end_block`. A row's tokens come in tokenizer
+/// order with repeats, except on a value front-cache hit, where they are the
+/// distinct tokens memoized for the cached value
+/// ([`BloomBuilder::insert_text_sink`]). With token blooms off the writer
+/// tokenizes each body once for the sink alone.
+pub trait BodyTokenSink: TokenSink {
+    fn begin_block(&mut self);
+    fn begin_row(&mut self);
+    fn end_block(&mut self);
+}
+
 /// Which string columns BLOOM covers (ADR-2135 decision 5). A column outside
 /// the scope is left off the section's covered-column list and no filter holds
 /// a key for it, so a reader scans it instead of pruning on it.
@@ -240,13 +257,106 @@ pub struct WriteStats {
     pub bloom_blocks: u32,
 }
 
-/// Wall time of one columnar encode, split by section
-/// ([`RlogWriter::finish_compacted_with_sections`]). Every instant between the
-/// columnar build's entry and its footer write is charged to exactly one
-/// field, so the fields sum to that window. What sits outside it (writer
-/// construction, `push_columnar`'s validation, the routing in `build`) is in
-/// no field. The row path fills nothing.
-#[cfg(feature = "stage-timing")]
+/// What one encode cost, beside its [`WriteStats`]
+/// ([`RlogWriter::finish_compacted_with_encode_stats`], and with the
+/// `stage-timing` feature `RlogWriter::finish_with_encode_stats` and
+/// `RlogWriter::finish_with_encode_stats_on`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EncodeStats {
+    /// Wall time (`Instant`) of the encode split by section. A row-major
+    /// writer leaves it at zero.
+    pub sections: EncodeSections,
+    /// What the object's block blooms staged, summed over its blocks.
+    pub bloom: BloomStaging,
+    /// The writer thread's CPU time (`ClockId::ThreadCPUTime`) split by the
+    /// same sections, lapped at the same boundaries as [`Self::sections`]. A
+    /// page job the writer thread ran itself is inside `page_encode_ns`; a
+    /// job another thread ran is in no section, only in
+    /// [`Self::page_jobs_off_thread_cpu_ns`]. A row-major writer leaves it at
+    /// zero.
+    #[cfg(feature = "stage-timing")]
+    pub sections_cpu: EncodeSections,
+    /// Page encode jobs that ran on a thread other than the writer's.
+    #[cfg(feature = "stage-timing")]
+    pub page_jobs_off_thread: u64,
+    /// The CPU time those jobs measured on their own threads, summed. It is
+    /// outside every section of [`Self::sections_cpu`].
+    #[cfg(feature = "stage-timing")]
+    pub page_jobs_off_thread_cpu_ns: u64,
+}
+
+impl EncodeStats {
+    /// Adds another encode to this sum.
+    pub fn add(&mut self, o: &EncodeStats) {
+        self.sections.add(&o.sections);
+        self.bloom.add(&o.bloom);
+        #[cfg(feature = "stage-timing")]
+        {
+            self.sections_cpu.add(&o.sections_cpu);
+            self.page_jobs_off_thread = self
+                .page_jobs_off_thread
+                .saturating_add(o.page_jobs_off_thread);
+            self.page_jobs_off_thread_cpu_ns = self
+                .page_jobs_off_thread_cpu_ns
+                .saturating_add(o.page_jobs_off_thread_cpu_ns);
+        }
+    }
+}
+
+/// The staging counts of an object's block blooms, summed over every block
+/// of the object. A block has its own `BloomBuilder`, so a key present in
+/// `b` blocks is staged, and hashed, `b` times.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BloomStaging {
+    /// Keys offered to the builders (`StagingCounts::keys`): one per word
+    /// token of each text value a builder tokenized, plus one per such value
+    /// short enough to be inserted whole. A value the builder's value front
+    /// cache answers offers none.
+    pub keys: u64,
+    /// Of `keys`, those a builder's key front cache answered
+    /// (`StagingCounts::keys_cached`).
+    pub keys_cached: u64,
+    /// Probes of the builders' staged sets (`StagingCounts::probes`).
+    pub probes: u64,
+    /// Of `probes`, those that staged a new key (`StagingCounts::staged`).
+    pub staged: u64,
+    /// Keys the builders' finish hashed: each block's `staged` read when its
+    /// builder is finished, which hashes every staged key once.
+    pub hashed: u64,
+}
+
+impl BloomStaging {
+    /// Adds one block's builder, read as its `finish` is about to run.
+    fn add_block(&mut self, c: crate::bloom::StagingCounts) {
+        self.keys += c.keys;
+        self.keys_cached += c.keys_cached;
+        self.probes += c.probes;
+        self.staged += c.staged;
+        self.hashed += c.staged;
+    }
+
+    /// Adds another object's counts to this sum.
+    pub fn add(&mut self, o: &BloomStaging) {
+        self.keys = self.keys.saturating_add(o.keys);
+        self.keys_cached = self.keys_cached.saturating_add(o.keys_cached);
+        self.probes = self.probes.saturating_add(o.probes);
+        self.staged = self.staged.saturating_add(o.staged);
+        self.hashed = self.hashed.saturating_add(o.hashed);
+    }
+}
+
+/// Time of one columnar encode, split by section: wall time in
+/// [`EncodeStats::sections`] and, with the `stage-timing` feature, the writer
+/// thread's CPU time in `EncodeStats::sections_cpu`. Every instant between the columnar
+/// build's entry and its footer write is charged to exactly one field, so the
+/// fields sum to that window. What sits outside it (writer construction,
+/// `push_columnar`'s validation, the routing in `build`) is in no field. The
+/// row path fills nothing.
+///
+/// The clock is read once when the build starts and once at each section
+/// boundary. Six boundaries fall inside every block's iteration, because a
+/// block's column build, page encode, POSTINGS term pass and bloom run one
+/// after another; none falls inside a row.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EncodeSections {
     /// Stream directory merge, the per-row gather of the fixed columns out of
@@ -278,6 +388,54 @@ pub struct EncodeSections {
     pub framing_ns: u64,
 }
 
+impl EncodeSections {
+    /// Every section with its field name, in declaration order.
+    pub fn fields(&self) -> [(&'static str, u64); 9] {
+        [
+            ("sort_group_ns", self.sort_group_ns),
+            ("column_build_ns", self.column_build_ns),
+            ("page_encode_ns", self.page_encode_ns),
+            ("group_layout_ns", self.group_layout_ns),
+            ("section_zstd_ns", self.section_zstd_ns),
+            ("bloom_ns", self.bloom_ns),
+            ("postings_ns", self.postings_ns),
+            ("skip_key_idx_ns", self.skip_key_idx_ns),
+            ("framing_ns", self.framing_ns),
+        ]
+    }
+
+    /// The sum of every section: the columnar build's whole window.
+    pub fn total_ns(&self) -> u64 {
+        self.fields()
+            .iter()
+            .fold(0u64, |sum, (_, ns)| sum.saturating_add(*ns))
+    }
+
+    /// Adds another encode's sections to this sum.
+    pub fn add(&mut self, o: &EncodeSections) {
+        let EncodeSections {
+            sort_group_ns,
+            column_build_ns,
+            page_encode_ns,
+            group_layout_ns,
+            section_zstd_ns,
+            bloom_ns,
+            postings_ns,
+            skip_key_idx_ns,
+            framing_ns,
+        } = *o;
+        self.sort_group_ns = self.sort_group_ns.saturating_add(sort_group_ns);
+        self.column_build_ns = self.column_build_ns.saturating_add(column_build_ns);
+        self.page_encode_ns = self.page_encode_ns.saturating_add(page_encode_ns);
+        self.group_layout_ns = self.group_layout_ns.saturating_add(group_layout_ns);
+        self.section_zstd_ns = self.section_zstd_ns.saturating_add(section_zstd_ns);
+        self.bloom_ns = self.bloom_ns.saturating_add(bloom_ns);
+        self.postings_ns = self.postings_ns.saturating_add(postings_ns);
+        self.skip_key_idx_ns = self.skip_key_idx_ns.saturating_add(skip_key_idx_ns);
+        self.framing_ns = self.framing_ns.saturating_add(framing_ns);
+    }
+}
+
 /// The section a [`SectionClock`] lap is charged to.
 #[derive(Clone, Copy, Debug)]
 enum Section {
@@ -292,29 +450,85 @@ enum Section {
     Framing,
 }
 
-/// A running clock that charges the time since its previous lap to the named
-/// section, so no instant is charged twice.
-#[cfg(feature = "stage-timing")]
-struct SectionClock {
-    last: std::time::Instant,
-    sections: EncodeSections,
+/// Whether a columnar build reads the section clock.
+#[derive(Clone, Copy, Debug)]
+enum SectionTiming {
+    On,
+    Off,
 }
 
-#[cfg(feature = "stage-timing")]
+impl SectionTiming {
+    /// The timing of an entry point that returns no [`EncodeStats`]: on only
+    /// with the `stage-timing` feature.
+    fn unread() -> Self {
+        if cfg!(feature = "stage-timing") {
+            SectionTiming::On
+        } else {
+            SectionTiming::Off
+        }
+    }
+}
+
+/// A running clock that charges the time since its previous lap to the named
+/// section, so no instant is charged twice. A clock that is off reads no
+/// time and charges nothing.
+///
+/// With the `stage-timing` feature a clock that is on also reads the
+/// writer thread's CPU clock at each lap and charges it to the same section
+/// of `sections_cpu`. Those reads are not counted by `clock_reads`.
+struct SectionClock {
+    last: Option<std::time::Instant>,
+    sections: EncodeSections,
+    #[cfg(feature = "stage-timing")]
+    last_cpu: u64,
+    #[cfg(feature = "stage-timing")]
+    sections_cpu: EncodeSections,
+}
+
 impl SectionClock {
-    fn start() -> Self {
+    fn start(timing: SectionTiming) -> Self {
+        let last = matches!(timing, SectionTiming::On).then(Self::now);
         SectionClock {
-            last: std::time::Instant::now(),
+            #[cfg(feature = "stage-timing")]
+            last_cpu: if last.is_some() {
+                crate::stage_cpu::thread_cpu_ns()
+            } else {
+                0
+            },
+            last,
             sections: EncodeSections::default(),
+            #[cfg(feature = "stage-timing")]
+            sections_cpu: EncodeSections::default(),
         }
     }
 
+    fn now() -> std::time::Instant {
+        #[cfg(test)]
+        clock_reads::count();
+        std::time::Instant::now()
+    }
+
     fn lap(&mut self, section: Section) {
-        let now = std::time::Instant::now();
-        let ns = u64::try_from(now.duration_since(self.last).as_nanos()).unwrap_or(u64::MAX);
-        self.last = now;
-        let s = &mut self.sections;
-        let slot = match section {
+        let Some(last) = self.last else {
+            return;
+        };
+        let now = Self::now();
+        let ns = u64::try_from(now.duration_since(last).as_nanos()).unwrap_or(u64::MAX);
+        self.last = Some(now);
+        let slot = Self::slot(&mut self.sections, section);
+        *slot = slot.saturating_add(ns);
+        #[cfg(feature = "stage-timing")]
+        {
+            let cpu = crate::stage_cpu::thread_cpu_ns();
+            let cpu_ns = cpu.saturating_sub(self.last_cpu);
+            self.last_cpu = cpu;
+            let slot = Self::slot(&mut self.sections_cpu, section);
+            *slot = slot.saturating_add(cpu_ns);
+        }
+    }
+
+    fn slot(s: &mut EncodeSections, section: Section) -> &mut u64 {
+        match section {
             Section::SortGroup => &mut s.sort_group_ns,
             Section::ColumnBuild => &mut s.column_build_ns,
             Section::PageEncode => &mut s.page_encode_ns,
@@ -324,22 +538,52 @@ impl SectionClock {
             Section::Postings => &mut s.postings_ns,
             Section::SkipKeyIdx => &mut s.skip_key_idx_ns,
             Section::Framing => &mut s.framing_ns,
-        };
-        *slot = slot.saturating_add(ns);
+        }
     }
 }
 
-/// Without `stage-timing` the clock reads no time and holds nothing.
-#[cfg(not(feature = "stage-timing"))]
-struct SectionClock;
+/// A caller's executor, with the page jobs it ran off the writer's thread
+/// counted as their results come back.
+#[cfg(feature = "stage-timing")]
+struct OffThreadPages<'e> {
+    inner: &'e mut dyn PageEncodeExecutor,
+    writer: std::thread::ThreadId,
+    jobs: u64,
+    cpu_ns: u64,
+}
 
-#[cfg(not(feature = "stage-timing"))]
-impl SectionClock {
-    fn start() -> Self {
-        SectionClock
+#[cfg(feature = "stage-timing")]
+impl PageEncodeExecutor for OffThreadPages<'_> {
+    fn execute(
+        &mut self,
+        jobs: Vec<PageEncodeJob>,
+    ) -> Result<Vec<crate::block::PageEncodeDone>, LogSegError> {
+        let done = self.inner.execute(jobs)?;
+        for d in done.iter().filter(|d| d.thread != self.writer) {
+            self.jobs = self.jobs.saturating_add(1);
+            self.cpu_ns = self.cpu_ns.saturating_add(d.cpu_ns);
+        }
+        Ok(done)
+    }
+}
+
+/// The section clock's reads on this thread, for the test that pins how
+/// many one encode makes.
+#[cfg(test)]
+mod clock_reads {
+    use std::cell::Cell;
+
+    thread_local! {
+        static READS: Cell<u64> = const { Cell::new(0) };
     }
 
-    fn lap(&mut self, _section: Section) {}
+    pub(super) fn count() {
+        READS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn take() -> u64 {
+        READS.with(Cell::take)
+    }
 }
 
 /// The maximum byte length of a string value inserted into the bloom by exact
@@ -543,7 +787,9 @@ impl RlogWriter {
     /// ([`WriteStats`]) not otherwise recoverable from the object bytes.
     pub fn finish_with_stats(self) -> Result<(Vec<u8>, WriteStats), LogSegError> {
         let layout = self.layout();
-        self.build(0, Vec::new(), 0, layout, BlockEncoder::Inline)
+        let timing = SectionTiming::unread();
+        self.build(0, Vec::new(), 0, layout, BlockEncoder::Inline, timing)
+            .map(|(bytes, stats, _)| (bytes, stats))
     }
 
     /// Like [`RlogWriter::finish`], but each block's column pages are sealed by
@@ -561,7 +807,59 @@ impl RlogWriter {
         executor: &mut dyn PageEncodeExecutor,
     ) -> Result<(Vec<u8>, WriteStats), LogSegError> {
         let layout = self.layout();
-        self.build(0, Vec::new(), 0, layout, BlockEncoder::Jobs(executor))
+        let timing = SectionTiming::unread();
+        self.build(
+            0,
+            Vec::new(),
+            0,
+            layout,
+            BlockEncoder::Jobs(executor),
+            timing,
+        )
+        .map(|(bytes, stats, _)| (bytes, stats))
+    }
+
+    /// Like [`RlogWriter::finish_with_stats`], plus what the encode cost
+    /// ([`EncodeStats`]): wall and writer-thread CPU time by section, and the
+    /// blooms' staging counts. The bytes are those of [`RlogWriter::finish`].
+    #[cfg(feature = "stage-timing")]
+    pub fn finish_with_encode_stats(
+        self,
+    ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
+        let layout = self.layout();
+        let timing = SectionTiming::unread();
+        self.build(0, Vec::new(), 0, layout, BlockEncoder::Inline, timing)
+    }
+
+    /// Like [`RlogWriter::finish_with_encode_stats`], with the page encode of
+    /// [`RlogWriter::finish_on`]. A page job `executor` ran on a thread other
+    /// than this one is counted in [`EncodeStats::page_jobs_off_thread`] and
+    /// its CPU in [`EncodeStats::page_jobs_off_thread_cpu_ns`]; a job run on
+    /// this thread is already inside the `page_encode_ns` CPU section.
+    #[cfg(feature = "stage-timing")]
+    pub fn finish_with_encode_stats_on(
+        self,
+        executor: &mut dyn PageEncodeExecutor,
+    ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
+        let layout = self.layout();
+        let timing = SectionTiming::unread();
+        let mut counted = OffThreadPages {
+            inner: executor,
+            writer: std::thread::current().id(),
+            jobs: 0,
+            cpu_ns: 0,
+        };
+        let (bytes, stats, mut encode) = self.build(
+            0,
+            Vec::new(),
+            0,
+            layout,
+            BlockEncoder::Jobs(&mut counted),
+            timing,
+        )?;
+        encode.page_jobs_off_thread = counted.jobs;
+        encode.page_jobs_off_thread_cpu_ns = counted.cpu_ns;
+        Ok((bytes, stats, encode))
     }
 
     /// The row-group layout this writer's configuration asks for.
@@ -575,7 +873,7 @@ impl RlogWriter {
 
     /// Routes to the row or columnar build pipeline. A writer is one or the
     /// other for its lifetime (ADR-0109 decision 5), and both produce the same
-    /// bytes for the same records.
+    /// bytes for the same records. `timing` reaches a columnar build only.
     fn build(
         self,
         level: u32,
@@ -583,21 +881,32 @@ impl RlogWriter {
         part_index: u32,
         layout: Layout,
         encoder: BlockEncoder<'_>,
-    ) -> Result<(Vec<u8>, WriteStats), LogSegError> {
-        self.build_sections(level, input_set_hash, part_index, layout, encoder)
-            .map(|(bytes, stats, _)| (bytes, stats))
+        timing: SectionTiming,
+    ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
+        self.build_with_sink(
+            level,
+            input_set_hash,
+            part_index,
+            layout,
+            encoder,
+            timing,
+            None,
+        )
     }
 
-    /// [`RlogWriter::build`], with the section clock of a columnar build (one
-    /// that was never lapped for a row build).
-    fn build_sections(
+    /// [`Self::build`], handing each row's body tokens to `sink` when one is
+    /// given ([`BodyTokenSink`]).
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_sink(
         self,
         level: u32,
         input_set_hash: Vec<u8>,
         part_index: u32,
         layout: Layout,
         encoder: BlockEncoder<'_>,
-    ) -> Result<(Vec<u8>, WriteStats, SectionClock), LogSegError> {
+        timing: SectionTiming,
+        sink: Option<&mut dyn BodyTokenSink>,
+    ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
         // A config whose dynamic-column budget could assign an id past the
         // decoder's cap writes objects that cannot be read back. Refuse it here,
         // before any column is assigned, against the same shared cap the decoder
@@ -618,10 +927,19 @@ impl RlogWriter {
                 layout,
                 cluster,
                 encoder,
+                timing,
+                sink,
             );
         }
-        self.build_object(level, input_set_hash, part_index, layout, cluster, encoder)
-            .map(|(bytes, stats)| (bytes, stats, SectionClock::start()))
+        self.build_object(
+            level,
+            input_set_hash,
+            part_index,
+            layout,
+            cluster,
+            encoder,
+            sink,
+        )
     }
 
     /// Produces the whole object as an L1 compacted part, stamping the caller's
@@ -663,12 +981,57 @@ impl RlogWriter {
             part_index,
             layout,
             BlockEncoder::Inline,
+            SectionTiming::unread(),
+        )
+        .map(|(bytes, stats, _)| (bytes, stats))
+    }
+
+    /// [`RlogWriter::finish_compacted_with_stats`] that hands every row's body
+    /// tokens to `sink` ([`BodyTokenSink`]). The object's bytes are those of
+    /// `finish_compacted_with_stats`.
+    pub fn finish_compacted_with_token_sink(
+        self,
+        level: u32,
+        input_set_hash: Vec<u8>,
+        part_index: u32,
+        sink: &mut dyn BodyTokenSink,
+    ) -> Result<(Vec<u8>, WriteStats), LogSegError> {
+        let layout = self.layout();
+        self.build_with_sink(
+            level,
+            input_set_hash,
+            part_index,
+            layout,
+            BlockEncoder::Inline,
+            SectionTiming::unread(),
+            Some(sink),
+        )
+        .map(|(bytes, stats, _)| (bytes, stats))
+    }
+
+    /// Like [`RlogWriter::finish_compacted_with_stats`], plus what the encode
+    /// cost ([`EncodeStats`]): its wall time split by section, which a
+    /// columnar writer times here in every build, and its blooms' staging
+    /// counts. The bytes are those of [`RlogWriter::finish_compacted`].
+    pub fn finish_compacted_with_encode_stats(
+        self,
+        level: u32,
+        input_set_hash: Vec<u8>,
+        part_index: u32,
+    ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
+        let layout = self.layout();
+        self.build(
+            level,
+            input_set_hash,
+            part_index,
+            layout,
+            BlockEncoder::Inline,
+            SectionTiming::On,
         )
     }
 
-    /// Like [`RlogWriter::finish_compacted_with_stats`], plus the wall time of
-    /// a columnar encode split by section ([`EncodeSections`]). A row-major
-    /// writer returns every section at zero.
+    /// [`RlogWriter::finish_compacted_with_encode_stats`], returning the
+    /// sections alone. A row-major writer returns every section at zero.
     #[cfg(feature = "stage-timing")]
     pub fn finish_compacted_with_sections(
         self,
@@ -676,15 +1039,8 @@ impl RlogWriter {
         input_set_hash: Vec<u8>,
         part_index: u32,
     ) -> Result<(Vec<u8>, WriteStats, EncodeSections), LogSegError> {
-        let layout = self.layout();
-        self.build_sections(
-            level,
-            input_set_hash,
-            part_index,
-            layout,
-            BlockEncoder::Inline,
-        )
-        .map(|(bytes, stats, clock)| (bytes, stats, clock.sections))
+        self.finish_compacted_with_encode_stats(level, input_set_hash, part_index)
+            .map(|(bytes, stats, encode)| (bytes, stats, encode.sections))
     }
 
     /// The shared object-building pipeline behind [`RlogWriter::finish`] and
@@ -692,6 +1048,7 @@ impl RlogWriter {
     /// two are the footer's compaction-identity fields; every section is built
     /// identically, so identical records plus identical identity yield
     /// byte-identical output regardless of which entry point was used.
+    #[allow(clippy::too_many_arguments)]
     fn build_object(
         self,
         level: u32,
@@ -700,7 +1057,8 @@ impl RlogWriter {
         layout: Layout,
         cluster: Option<ClusterOrder>,
         mut encoder: BlockEncoder<'_>,
-    ) -> Result<(Vec<u8>, WriteStats), LogSegError> {
+        mut sink: Option<&mut dyn BodyTokenSink>,
+    ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
         if self.records.is_empty() {
             return Err(LogSegError::LimitExceeded("empty object".into()));
         }
@@ -999,6 +1357,7 @@ impl RlogWriter {
 
         let mut blocks = BlocksBuilder::new(layout);
         let mut bloom_entries: Vec<Vec<u8>> = Vec::new();
+        let mut bloom_staging = BloomStaging::default();
         #[cfg(feature = "stage-timing")]
         let mut bloom_total_ns: u64 = 0;
         #[cfg(feature = "stage-timing")]
@@ -1120,9 +1479,29 @@ impl RlogWriter {
             #[cfg(feature = "stage-timing")]
             let bloom_start = std::time::Instant::now();
             let mut builder = BloomBuilder::new(self.cfg.bloom_seed);
-            if self.token_blooms {
+            if let Some(s) = sink.as_deref_mut() {
+                s.begin_block();
+            }
+            if self.token_blooms || sink.is_some() {
                 for row in block_rows {
-                    builder.insert_text_str(COL_BODY, &row.body, EXACT_BLOOM_MAX);
+                    let body = row.body.as_str();
+                    match (self.token_blooms, sink.as_deref_mut()) {
+                        (true, None) => builder.insert_text_str(COL_BODY, body, EXACT_BLOOM_MAX),
+                        (true, Some(s)) => {
+                            s.begin_row();
+                            builder.insert_text_str_sink(COL_BODY, body, EXACT_BLOOM_MAX, s);
+                        }
+                        // No bloom to share the tokenization with: tokenize
+                        // the body once for the sink alone.
+                        (false, Some(s)) => {
+                            s.begin_row();
+                            crate::tokenizer::for_each_token(body, |tok| s.token(tok));
+                        }
+                        (false, None) => {}
+                    }
+                    if !self.token_blooms {
+                        continue;
+                    }
                     builder.insert_text_str(COL_SEVERITY_TEXT, &row.severity_text, EXACT_BLOOM_MAX);
                     for (cid, v) in &row.columns {
                         if let ColumnValue::Str(bytes) = v
@@ -1133,7 +1512,11 @@ impl RlogWriter {
                     }
                 }
             }
+            if let Some(s) = sink.as_deref_mut() {
+                s.end_block();
+            }
             bloom_probe::record(&builder);
+            bloom_staging.add_block(builder.staging_counts());
             bloom_entries.push(builder.finish_exact());
             #[cfg(feature = "stage-timing")]
             {
@@ -1368,6 +1751,16 @@ impl RlogWriter {
                 #[cfg(feature = "stage-timing")]
                 bloom_blocks,
             },
+            EncodeStats {
+                sections: EncodeSections::default(),
+                bloom: bloom_staging,
+                #[cfg(feature = "stage-timing")]
+                sections_cpu: EncodeSections::default(),
+                #[cfg(feature = "stage-timing")]
+                page_jobs_off_thread: 0,
+                #[cfg(feature = "stage-timing")]
+                page_jobs_off_thread_cpu_ns: 0,
+            },
         ))
     }
 
@@ -1390,6 +1783,7 @@ impl RlogWriter {
     /// the output byte-identical (decision 7). The
     /// merged-view and `attrs_raw` derivations stay per row exactly as the row
     /// path's do; only the value gather and the column-id probe change shape.
+    #[allow(clippy::too_many_arguments)]
     fn build_object_columnar(
         self,
         level: u32,
@@ -1398,8 +1792,10 @@ impl RlogWriter {
         layout: Layout,
         cluster: Option<ClusterOrder>,
         mut encoder: BlockEncoder<'_>,
-    ) -> Result<(Vec<u8>, WriteStats, SectionClock), LogSegError> {
-        let mut clock = SectionClock::start();
+        timing: SectionTiming,
+        mut sink: Option<&mut dyn BodyTokenSink>,
+    ) -> Result<(Vec<u8>, WriteStats, EncodeStats), LogSegError> {
+        let mut clock = SectionClock::start(timing);
         let run_batches = &self.batches;
         let total_rows: usize = run_batches.iter().map(RunLogBatch::num_rows).sum();
         if total_rows == 0 {
@@ -1525,8 +1921,6 @@ impl RlogWriter {
         }
         let dynamic_columns_used = columns.len() as u32;
         let dynamic_columns_overflowed = distinct_total.saturating_sub(columns.len()) as u32;
-        let ty_of_column: FastMap<u32, FieldType> =
-            columns.iter().map(|(_, ty, id)| (*id, *ty)).collect();
         let plan_of_cid: FastMap<u32, usize> = columns
             .iter()
             .enumerate()
@@ -1734,7 +2128,10 @@ impl RlogWriter {
         // folds into `attrs_raw` at the place its expansion has: a cell-tier
         // column of its `(name, type)` holds it there, else it follows every
         // cell-tier column.
-        let mut g_overflow: Vec<Vec<(String, AttrValue)>> = vec![Vec::new(); total_rows];
+        //
+        // `g_overflow` is one list per row once some row overflows and empty
+        // until then (`overflow_row`); `g_attrs_raw` follows it.
+        let mut g_overflow: Vec<Vec<(String, AttrValue)>> = Vec::new();
         let mut g_est_dyn: Vec<usize> = vec![0; total_rows];
         for (bi, b) in batches.iter().enumerate() {
             let base = bases[bi];
@@ -1743,7 +2140,8 @@ impl RlogWriter {
                 let in_budget = column_lookup(&column_of, &c.name, c.field_type.to_u8()).is_some();
                 if let (false, Some(rc)) = (in_budget, t.cell_run[ci]) {
                     t.for_each_cell(Some(c), rc, |row, cells, slot| {
-                        g_overflow[base + row].push((c.name.clone(), cells.value(slot)?));
+                        overflow_row(&mut g_overflow, total_rows, base + row)
+                            .push((c.name.clone(), cells.value(slot)?));
                         Ok(())
                     })?;
                     continue;
@@ -1759,7 +2157,8 @@ impl RlogWriter {
                     if in_budget {
                         g_est_dyn[grow] += c.cells.estimate(cell);
                     } else {
-                        g_overflow[grow].push((c.name.clone(), c.cells.value(cell)?));
+                        overflow_row(&mut g_overflow, total_rows, grow)
+                            .push((c.name.clone(), c.cells.value(cell)?));
                     }
                 }
             }
@@ -1767,7 +2166,8 @@ impl RlogWriter {
                 if t.meta[rc].column_id.is_none() {
                     let name = t.batch.run_columns()[rc].name();
                     t.for_each_cell(None, rc, |row, cells, slot| {
-                        g_overflow[base + row].push((name.to_string(), cells.value(slot)?));
+                        overflow_row(&mut g_overflow, total_rows, base + row)
+                            .push((name.to_string(), cells.value(slot)?));
                         Ok(())
                     })?;
                 }
@@ -1799,15 +2199,20 @@ impl RlogWriter {
             for (row, extras) in b.residual_attrs.iter().enumerate() {
                 let grow = base + row;
                 for (k, v) in extras {
-                    g_overflow[grow].push((k.clone(), v.clone()));
+                    overflow_row(&mut g_overflow, total_rows, grow).push((k.clone(), v.clone()));
                 }
             }
         }
-        let mut g_attrs_raw: Vec<Option<Vec<u8>>> = vec![None; total_rows];
-        for grow in 0..total_rows {
-            if !g_overflow[grow].is_empty() {
-                check_attrs_raw_decodable(&g_overflow[grow])?;
-                g_attrs_raw[grow] = Some(canonical_attr_bytes(&g_overflow[grow]));
+        // Each overflowing row's `attrs_raw` bytes: one slot per row, or
+        // empty when no row overflows.
+        let mut g_attrs_raw: Vec<Option<Vec<u8>>> = Vec::new();
+        if !g_overflow.is_empty() {
+            g_attrs_raw.resize(total_rows, None);
+            for (raw, overflow) in g_attrs_raw.iter_mut().zip(&g_overflow) {
+                if !overflow.is_empty() {
+                    check_attrs_raw_decodable(overflow)?;
+                    *raw = Some(canonical_attr_bytes(overflow));
+                }
             }
         }
         drop(g_overflow);
@@ -1874,22 +2279,29 @@ impl RlogWriter {
                     let Some(d) = b.dyn_col_dicts.get(ci).and_then(Option::as_ref) else {
                         continue;
                     };
+                    // A value already in the object dictionary is found
+                    // through its borrowed bytes; only a new value is copied.
                     let mut intern = |val: &[u8]| -> u32 {
+                        if let Some(&gid) = interners[pi].get(val) {
+                            return gid;
+                        }
                         let next = global_dict[pi].len() as u32;
-                        *interners[pi].entry(val.to_vec()).or_insert_with(|| {
-                            global_dict[pi].push(val.to_vec());
-                            next
-                        })
+                        interners[pi].insert(val.to_vec(), next);
+                        global_dict[pi].push(val.to_vec());
+                        next
                     };
+                    // The object id of each of this column's own dictionary
+                    // entries, probed the first time a cell names the entry.
+                    let mut local_gid: Vec<Option<u32>> = vec![None; d.distinct.len()];
                     let Some(rc) = tiers[bi].cell_run[ci] else {
                         let mut slot = 0usize;
                         for row in 0..b.num_rows {
                             if !c.validity.get(row) {
                                 continue;
                             }
-                            let val = &d.distinct[d.ids[slot] as usize];
+                            let gid = intern_local(&mut local_gid, d, d.ids[slot], &mut intern);
                             slot += 1;
-                            col_dict_ids[pi][base + row] = Some(intern(val));
+                            col_dict_ids[pi][base + row] = Some(gid);
                         }
                         continue;
                     };
@@ -1923,9 +2335,10 @@ impl RlogWriter {
                                     if !c.validity.get(row) {
                                         continue;
                                     }
-                                    let val = &d.distinct[d.ids[slot] as usize];
+                                    let gid =
+                                        intern_local(&mut local_gid, d, d.ids[slot], &mut intern);
                                     slot += 1;
-                                    col_dict_ids[pi][base + row] = Some(intern(val));
+                                    col_dict_ids[pi][base + row] = Some(gid);
                                 }
                             }
                         }
@@ -1964,7 +2377,7 @@ impl RlogWriter {
             let mut est = 40usize;
             est += g_body[grow].len();
             est += g_sevtext[grow].len();
-            if let Some(raw) = &g_attrs_raw[grow] {
+            if let Some(raw) = g_attrs_raw.get(grow).and_then(Option::as_ref) {
                 est += raw.len();
             }
             est += g_est_dyn[grow];
@@ -2000,6 +2413,7 @@ impl RlogWriter {
         let mut last_blk: FastMap<u32, u32> = FastMap::default();
         let mut blocks = BlocksBuilder::new(layout);
         let mut bloom_entries: Vec<Vec<u8>> = Vec::new();
+        let mut bloom_staging = BloomStaging::default();
         #[cfg(feature = "stage-timing")]
         let mut bloom_total_ns: u64 = 0;
         #[cfg(feature = "stage-timing")]
@@ -2060,6 +2474,49 @@ impl RlogWriter {
         // One block's bloom-fed cell values per dynamic column, indexed like
         // `cell_bloom`, in block row order; emptied by each block's bloom.
         let mut bloom_cells: Vec<Vec<&[u8]>> = vec![Vec::new(); columns.len()];
+        // Per dictionary-path Str column the bloom covers, indexed by plan:
+        // for each object dictionary entry, one past the last block whose
+        // bloom took it. Empty for every other column.
+        let mut dict_bloomed: Vec<Vec<u32>> = vec![Vec::new(); num_plans];
+        if self.token_blooms {
+            for (pi, (_, ty, cid)) in columns.iter().enumerate() {
+                if plan_uses_dict[pi]
+                    && matches!(ty, FieldType::Str)
+                    && bloom_skip.binary_search(cid).is_err()
+                {
+                    dict_bloomed[pi] = vec![0; global_dict[pi].len()];
+                }
+            }
+        }
+        // One block's present cells per dynamic column, and whether a stat
+        // winner names the column, both indexed like `cell_bloom`; and the
+        // block's plans, in column id order.
+        let mut blk_col_cells: Vec<u64> = vec![0; columns.len()];
+        let mut blk_col_stat: Vec<bool> = vec![false; columns.len()];
+        let mut plans: Vec<ColumnPlan> = Vec::new();
+        // One block's column-major fixed inputs, gathered by the sort
+        // permutation. `refill` empties each before it fills it, so a block
+        // reads nothing the block before it gathered.
+        let mut ts_v: Vec<i64> = Vec::new();
+        let mut obs_v: Vec<i64> = Vec::new();
+        let mut sref_v: Vec<u32> = Vec::new();
+        let mut sev_v: Vec<u8> = Vec::new();
+        let mut flags_v: Vec<u32> = Vec::new();
+        let mut sevtext_v: Vec<&[u8]> = Vec::new();
+        let mut body_v: Vec<&[u8]> = Vec::new();
+        let mut trace_present_v: Vec<bool> = Vec::new();
+        let mut trace_vals_v: Vec<&[u8]> = Vec::new();
+        let mut span_present_v: Vec<bool> = Vec::new();
+        let mut span_vals_v: Vec<&[u8]> = Vec::new();
+        let mut raw_present_v: Vec<bool> = Vec::new();
+        let mut raw_vals_v: Vec<&[u8]> = Vec::new();
+        // One block's dictionary ids, one per block row for each
+        // dictionary-path plan, plan after plan; `str_dicts_v` slices it.
+        let mut blk_dict_ids: Vec<Option<u32>> = Vec::new();
+        // The allocation of `str_dicts_v` between blocks. It holds no entry:
+        // a block's entries borrow `blk_dict_ids`, which the next block
+        // rewrites.
+        let mut str_dicts_spare: Vec<Option<BlockStrDict<'static>>> = Vec::new();
         clock.lap(Section::SortGroup);
 
         for (blk_idx, span) in spans.iter().enumerate() {
@@ -2248,76 +2705,110 @@ impl RlogWriter {
                 plan.seal_block(blk_idx_u32);
             }
 
-            // Present columns and their FIELD_DIR occurrence counts.
-            let mut present_cols: BTreeSet<u32> = BTreeSet::new();
+            // Present columns, their FIELD_DIR occurrence and block counts,
+            // and the block's plans: every column with a cell or a stat
+            // winner here, in column id order, which is `columns` order.
+            blk_col_cells.fill(0);
+            blk_col_stat.fill(false);
             for (cid, _) in &blk_cells {
-                present_cols.insert(*cid);
-                *col_present.entry(*cid).or_insert(0) += 1;
+                if let Some(cells) =
+                    blk_col_cells.get_mut(cid.wrapping_sub(FIRST_DYNAMIC_COL) as usize)
+                {
+                    *cells += 1;
+                }
             }
             for r in &blk_runs {
-                present_cols.insert(r.column_id);
-                *col_present.entry(r.column_id).or_insert(0) += r.rows.len() as u64;
+                if let Some(cells) =
+                    blk_col_cells.get_mut(r.column_id.wrapping_sub(FIRST_DYNAMIC_COL) as usize)
+                {
+                    *cells += r.rows.len() as u64;
+                }
             }
-            let mut plan_cols: BTreeSet<u32> = present_cols.clone();
             for (cid, _) in &blk_stat {
-                plan_cols.insert(*cid);
+                if let Some(stat) =
+                    blk_col_stat.get_mut(cid.wrapping_sub(FIRST_DYNAMIC_COL) as usize)
+                {
+                    *stat = true;
+                }
             }
-            let plans: Vec<ColumnPlan> = plan_cols
-                .iter()
-                .map(|cid| ColumnPlan {
-                    column_id: *cid,
-                    ty: ty_of_column[cid],
-                })
-                .collect();
+            plans.clear();
+            for (((_, ty, cid), &cells), &stat) in
+                columns.iter().zip(&blk_col_cells).zip(&blk_col_stat)
+            {
+                if cells > 0 {
+                    *col_present.entry(*cid).or_insert(0) += cells;
+                    *col_blocks.entry(*cid).or_insert(0) += 1;
+                }
+                if cells > 0 || stat {
+                    plans.push(ColumnPlan {
+                        column_id: *cid,
+                        ty: *ty,
+                    });
+                }
+            }
 
             // Column-major fixed inputs, gathered by the sort permutation.
-            let ts_v: Vec<i64> = block_rows.iter().map(|&g| g_ts[g]).collect();
-            let obs_v: Vec<i64> = block_rows.iter().map(|&g| g_obs[g]).collect();
-            let sref_v: Vec<u32> = block_rows.iter().map(|&g| g_stream_ref[g]).collect();
-            let sev_v: Vec<u8> = block_rows.iter().map(|&g| g_sev[g]).collect();
-            let flags_v: Vec<u32> = block_rows.iter().map(|&g| g_flags[g]).collect();
-            let sevtext_v: Vec<&[u8]> = block_rows.iter().map(|&g| g_sevtext[g]).collect();
-            let body_v: Vec<&[u8]> = block_rows.iter().map(|&g| g_body[g]).collect();
-            let trace_present_v: Vec<bool> =
-                block_rows.iter().map(|&g| g_trace[g].is_some()).collect();
-            let trace_vals_v: Vec<&[u8]> = block_rows.iter().filter_map(|&g| g_trace[g]).collect();
-            let span_present_v: Vec<bool> =
-                block_rows.iter().map(|&g| g_span[g].is_some()).collect();
-            let span_vals_v: Vec<&[u8]> = block_rows.iter().filter_map(|&g| g_span[g]).collect();
-            let raw_present_v: Vec<bool> = block_rows
-                .iter()
-                .map(|&g| g_attrs_raw[g].is_some())
-                .collect();
-            let raw_vals_v: Vec<&[u8]> = block_rows
-                .iter()
-                .filter_map(|&g| g_attrs_raw[g].as_deref())
-                .collect();
+            refill(&mut ts_v, block_rows.iter().map(|&g| g_ts[g]));
+            refill(&mut obs_v, block_rows.iter().map(|&g| g_obs[g]));
+            refill(&mut sref_v, block_rows.iter().map(|&g| g_stream_ref[g]));
+            refill(&mut sev_v, block_rows.iter().map(|&g| g_sev[g]));
+            refill(&mut flags_v, block_rows.iter().map(|&g| g_flags[g]));
+            refill(&mut sevtext_v, block_rows.iter().map(|&g| g_sevtext[g]));
+            refill(&mut body_v, block_rows.iter().map(|&g| g_body[g]));
+            refill(
+                &mut trace_present_v,
+                block_rows.iter().map(|&g| g_trace[g].is_some()),
+            );
+            refill(
+                &mut trace_vals_v,
+                block_rows.iter().filter_map(|&g| g_trace[g]),
+            );
+            refill(
+                &mut span_present_v,
+                block_rows.iter().map(|&g| g_span[g].is_some()),
+            );
+            refill(
+                &mut span_vals_v,
+                block_rows.iter().filter_map(|&g| g_span[g]),
+            );
+            refill(
+                &mut raw_present_v,
+                block_rows
+                    .iter()
+                    .map(|&g| g_attrs_raw.get(g).is_some_and(Option::is_some)),
+            );
+            refill(
+                &mut raw_vals_v,
+                block_rows
+                    .iter()
+                    .filter_map(|&g| g_attrs_raw.get(g).and_then(|raw| raw.as_deref())),
+            );
 
-            // Owned per-block dict ids (one Option<index> per block row) for
-            // every dict-path plan, referenced by `str_dicts_v` below.
-            let str_dict_ids_v: Vec<Option<Vec<Option<u32>>>> = plans
-                .iter()
-                .map(|p| {
-                    let plan_idx = plan_of_cid[&p.column_id];
-                    plan_uses_dict[plan_idx].then(|| {
-                        block_rows
-                            .iter()
-                            .map(|&g| col_dict_ids[plan_idx][g])
-                            .collect()
-                    })
-                })
-                .collect();
-            let str_dicts_v: Vec<Option<BlockStrDict>> = plans
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let plan_idx = plan_of_cid[&p.column_id];
-                    str_dict_ids_v[i].as_ref().map(|ids| BlockStrDict {
+            // Every dict-path plan's ids, one Option<index> per block row,
+            // then each plan's slice of them for `str_dicts_v`.
+            blk_dict_ids.clear();
+            for p in &plans {
+                let plan_idx = plan_of_cid[&p.column_id];
+                if plan_uses_dict[plan_idx] {
+                    blk_dict_ids.extend(block_rows.iter().map(|&g| col_dict_ids[plan_idx][g]));
+                }
+            }
+            let mut str_dicts_v: Vec<Option<BlockStrDict<'_>>> =
+                recycle(std::mem::take(&mut str_dicts_spare));
+            let mut ids_rest: &[Option<u32>] = &blk_dict_ids;
+            for p in &plans {
+                let plan_idx = plan_of_cid[&p.column_id];
+                str_dicts_v.push(if plan_uses_dict[plan_idx] {
+                    let (ids, rest) = ids_rest.split_at(block_rows.len());
+                    ids_rest = rest;
+                    Some(BlockStrDict {
                         dict: &global_dict[plan_idx],
                         ids,
                     })
-                })
-                .collect();
+                } else {
+                    None
+                });
+            }
 
             let input = BorrowedBlockInput {
                 n: block_rows.len(),
@@ -2348,6 +2839,7 @@ impl RlogWriter {
                 self.cfg.zstd_level,
                 self.cfg.page_choice,
             )?;
+            str_dicts_spare = recycle(str_dicts_v);
             clock.lap(Section::PageEncode);
 
             // POSTINGS over each row's merged-view indexed terms, in its own
@@ -2391,11 +2883,32 @@ impl RlogWriter {
             #[cfg(feature = "stage-timing")]
             let bloom_start = std::time::Instant::now();
             let mut builder = BloomBuilder::new(self.cfg.bloom_seed);
-            if self.token_blooms {
+            if let Some(s) = sink.as_deref_mut() {
+                s.begin_block();
+            }
+            if self.token_blooms || sink.is_some() {
                 for &g in block_rows {
-                    insert_text(&mut builder, COL_BODY, g_body[g]);
-                    insert_text(&mut builder, COL_SEVERITY_TEXT, g_sevtext[g]);
+                    let body = g_body[g];
+                    match (self.token_blooms, sink.as_deref_mut()) {
+                        (true, None) => insert_text(&mut builder, COL_BODY, body),
+                        (true, Some(s)) => {
+                            s.begin_row();
+                            insert_text_sink(&mut builder, COL_BODY, body, s);
+                        }
+                        // No bloom to share the tokenization with: tokenize
+                        // the body once for the sink alone.
+                        (false, Some(s)) => {
+                            s.begin_row();
+                            crate::tokenizer::for_each_token_bytes(body, |tok| s.token(tok));
+                        }
+                        (false, None) => {}
+                    }
+                    if self.token_blooms {
+                        insert_text(&mut builder, COL_SEVERITY_TEXT, g_sevtext[g]);
+                    }
                 }
+            }
+            if self.token_blooms {
                 // String-column bloom from the block's borrowed cells, fed
                 // column by column in block row order. The builder stages a
                 // set of distinct keys, so this sets the same bits as the row
@@ -2443,10 +2956,14 @@ impl RlogWriter {
                     {
                         continue;
                     }
-                    let mut seen: FastSet<u32> = FastSet::default();
+                    let bloomed = &mut dict_bloomed[plan_idx];
                     for &g in block_rows {
+                        // An entry with no mark is fed every time: the bloom
+                        // stages a set, so a repeat sets no new bit.
                         if let Some(gid) = col_dict_ids[plan_idx][g]
-                            && seen.insert(gid)
+                            && bloomed.get_mut(gid as usize).is_none_or(|mark| {
+                                std::mem::replace(mark, blk_idx_u32 + 1) != blk_idx_u32 + 1
+                            })
                         {
                             insert_text(
                                 &mut builder,
@@ -2457,7 +2974,11 @@ impl RlogWriter {
                     }
                 }
             }
+            if let Some(s) = sink.as_deref_mut() {
+                s.end_block();
+            }
             bloom_probe::record(&builder);
+            bloom_staging.add_block(builder.staging_counts());
             bloom_entries.push(builder.finish_exact());
             #[cfg(feature = "stage-timing")]
             {
@@ -2475,9 +2996,6 @@ impl RlogWriter {
                 first_blk.entry(g_stream_ref[g]).or_insert(blk_idx_u32);
                 last_blk.insert(g_stream_ref[g], blk_idx_u32);
             }
-            for cid in &present_cols {
-                *col_blocks.entry(*cid).or_insert(0) += 1;
-            }
 
             clock.lap(Section::Framing);
             blocks.push(out);
@@ -2486,7 +3004,24 @@ impl RlogWriter {
 
         // Everything per row is read for the last time in or before the loop
         // above: the gathered row arrays, the permutation, the dictionaries
-        // and their per-row ids, and the per-batch column metadata.
+        // and their per-row ids, and the per-batch column metadata. The
+        // block's fixed-input buffers go first: `raw_vals_v` borrows
+        // `g_attrs_raw`.
+        drop(ts_v);
+        drop(obs_v);
+        drop(sref_v);
+        drop(sev_v);
+        drop(flags_v);
+        drop(sevtext_v);
+        drop(body_v);
+        drop(trace_present_v);
+        drop(trace_vals_v);
+        drop(span_present_v);
+        drop(span_vals_v);
+        drop(raw_present_v);
+        drop(raw_vals_v);
+        drop(blk_dict_ids);
+        drop(dict_bloomed);
         drop(perm);
         drop(g_ts);
         drop(g_obs);
@@ -2718,7 +3253,16 @@ impl RlogWriter {
                 #[cfg(feature = "stage-timing")]
                 bloom_blocks,
             },
-            clock,
+            EncodeStats {
+                sections: clock.sections,
+                bloom: bloom_staging,
+                #[cfg(feature = "stage-timing")]
+                sections_cpu: clock.sections_cpu,
+                #[cfg(feature = "stage-timing")]
+                page_jobs_off_thread: 0,
+                #[cfg(feature = "stage-timing")]
+                page_jobs_off_thread_cpu_ns: 0,
+            },
         ))
     }
 }
@@ -2944,6 +3488,56 @@ struct DynColMeta {
 /// keep every probe going through it so no call site reconstructs an owned key.
 fn column_lookup(column_of: &ColumnIndex, name: &str, ty_byte: u8) -> Option<u32> {
     column_of.get(&ty_byte).and_then(|m| m.get(name)).copied()
+}
+
+/// Replaces `buf`'s contents with `items`, on the allocation it already has
+/// when that is large enough.
+fn refill<T>(buf: &mut Vec<T>, items: impl Iterator<Item = T>) {
+    buf.clear();
+    buf.extend(items);
+}
+
+/// An empty `Vec` on `v`'s allocation, for elements that differ from `v`'s in
+/// lifetime only. The standard library collects a `Vec`'s own iterator in
+/// place when the two element types have one layout; were it to stop, this
+/// would return a `Vec` with no allocation, which is still correct.
+fn recycle<A, B>(mut v: Vec<A>) -> Vec<B> {
+    v.clear();
+    v.into_iter().filter_map(|_| None).collect()
+}
+
+/// Row `grow`'s overflow attributes. The per-row table is built on its first
+/// use, so an object with no overflowing row holds none.
+fn overflow_row(
+    g_overflow: &mut Vec<Vec<(String, AttrValue)>>,
+    total_rows: usize,
+    grow: usize,
+) -> &mut Vec<(String, AttrValue)> {
+    if g_overflow.is_empty() {
+        g_overflow.resize_with(total_rows, Vec::new);
+    }
+    &mut g_overflow[grow]
+}
+
+/// The object dictionary id of entry `local` of a batch column's dictionary.
+/// `local_gid` holds one slot per entry of `dict.distinct`; `intern` is
+/// called the first time an entry is asked for, so the object dictionary
+/// takes its values in the order the column's cells first name them.
+fn intern_local(
+    local_gid: &mut [Option<u32>],
+    dict: &StrColumnDict,
+    local: u32,
+    intern: &mut impl FnMut(&[u8]) -> u32,
+) -> u32 {
+    let local = local as usize;
+    match local_gid[local] {
+        Some(gid) => gid,
+        None => {
+            let gid = intern(&dict.distinct[local]);
+            local_gid[local] = Some(gid);
+            gid
+        }
+    }
 }
 
 /// Whether a stream-level-only attribute `(name, ty)` earns a dynamic column
@@ -3993,6 +4587,24 @@ fn insert_text(builder: &mut BloomBuilder, column_id: u32, bytes: &[u8]) {
     }
 }
 
+/// [`insert_text`] that also hands each token to `sink`, before the builder's
+/// caches see it ([`BloomBuilder::insert_text_sink`]).
+fn insert_text_sink(
+    builder: &mut BloomBuilder,
+    column_id: u32,
+    bytes: &[u8],
+    sink: &mut dyn BodyTokenSink,
+) {
+    if bytes.len() <= EXACT_BLOOM_MAX {
+        builder.insert_text_sink(column_id, bytes, EXACT_BLOOM_MAX, sink);
+    } else {
+        crate::tokenizer::for_each_token_bytes(bytes, |tok| {
+            sink.token(tok);
+            builder.insert(column_id, tok);
+        });
+    }
+}
+
 /// The order an object's distinct `(name, type)` pairs take dynamic column ids
 /// in ([`RlogConfig::chunk_order`]): the pairs named in `chunk_order` first, by
 /// their position there and then by type byte, then the rest in `distinct`'s
@@ -4443,7 +5055,8 @@ impl BlocksBuilder {
     /// column from the decision for the rest of the group.
     ///
     /// A value id outside the block's distinct values drops the column from
-    /// the decision and is `Corrupted`.
+    /// the decision and is `Corrupted`. So does a distinct value whose end
+    /// offset is past the block's value bytes or before the value's start.
     fn intern(&mut self, block: usize, values: BlockStrValues) -> Result<(), LogSegError> {
         let slot = self
             .str_group
@@ -4457,23 +5070,47 @@ impl BlocksBuilder {
             *slot = None;
             return Ok(());
         }
-        let mut local = Vec::with_capacity(values.sorted.len());
-        for value in values.sorted {
-            let next = col.interner.len() as u32;
-            let len = value.len();
-            let gid = *col.interner.entry(value).or_insert_with(|| {
-                col.bytes += len;
-                self.str_bytes += len;
-                next
-            });
+        // A value the group already holds is found through the block's own
+        // bytes; only a new one is copied.
+        let mut local: Vec<u32> = Vec::with_capacity(values.sorted_ends.len());
+        let mut start = 0usize;
+        for &end in &values.sorted_ends {
+            let Some(value) = values.sorted.get(start..end) else {
+                self.str_bytes -= col.bytes;
+                *slot = None;
+                return Err(LogSegError::Corrupted(format!(
+                    "row-group dictionary for column {}: block {block} has a distinct value \
+                     at {start}..{end} of its {} value bytes",
+                    values.column_id,
+                    values.sorted.len()
+                )));
+            };
+            start = end;
+            let gid = match col.interner.get(value) {
+                Some(&gid) => gid,
+                None => {
+                    let next = col.interner.len() as u32;
+                    col.interner.insert(value.to_vec(), next);
+                    col.bytes += value.len();
+                    self.str_bytes += value.len();
+                    next
+                }
+            };
             local.push(gid);
         }
-        let gids: Option<Vec<u32>> = values
-            .ids
-            .iter()
-            .map(|&i| local.get(i as usize).copied())
-            .collect();
-        let Some(gids) = gids else {
+        // The block's ids become its group ids in place.
+        let mut gids = values.ids;
+        let mut past = false;
+        for id in &mut gids {
+            match local.get(*id as usize) {
+                Some(&gid) => *id = gid,
+                None => {
+                    past = true;
+                    break;
+                }
+            }
+        }
+        if past {
             self.str_bytes -= col.bytes;
             *slot = None;
             return Err(LogSegError::Corrupted(format!(
@@ -4482,7 +5119,7 @@ impl BlocksBuilder {
                 values.column_id,
                 local.len()
             )));
-        };
+        }
         col.present += gids.len() as u64;
         let id_bytes = DICT_ID_BYTES * gids.len();
         col.bytes += id_bytes;
@@ -4955,12 +5592,7 @@ mod group_dict_decision {
             max_stream_ref: 0,
             str_values: columns
                 .iter()
-                .map(|&column_id| BlockStrValues {
-                    column_id,
-                    sorted: vec![b"xy".to_vec()],
-                    ids: vec![0; ROWS],
-                    plain: false,
-                })
+                .map(|&column_id| BlockStrValues::dict(column_id, &[b"xy"], vec![0; ROWS]))
                 .collect(),
         }
     }
@@ -5103,6 +5735,50 @@ mod group_dict_decision {
             encs(&dir, B),
             vec![Enc::DictPage, Enc::DictIds, Enc::DictIds]
         );
+    }
+
+    /// A distinct value that ends past the block's value bytes fails the
+    /// build as `Corrupted`, and the column keeps its plain pages.
+    ///
+    /// Wrong implementation this rules out, shown failing: the value read
+    /// as empty (the build succeeds).
+    #[test]
+    fn distinct_value_past_the_block_bytes_fails_the_build() {
+        let mut bad = block();
+        bad.str_values[0].sorted_ends[0] = 3;
+        let mut b = builder();
+        b.push(bad);
+        b.push(block());
+        assert_eq!(
+            corrupted(b.finish_checked()),
+            "row-group dictionary for column 20: block 0 has a distinct value at 0..3 of its 2 value bytes"
+        );
+
+        let mut bad = block();
+        bad.str_values[0].sorted_ends[0] = 3;
+        let mut b = builder();
+        b.push(bad);
+        b.push(block());
+        let (_, _, dir) = b.finish();
+        assert_eq!(encs(&dir, A), vec![Enc::Plain, Enc::Plain]);
+        assert_eq!(
+            encs(&dir, B),
+            vec![Enc::DictPage, Enc::DictIds, Enc::DictIds]
+        );
+    }
+
+    /// `recycle` hands back the allocation it was given, with nothing in it.
+    ///
+    /// Wrong implementation this rules out, shown failing: a fresh `Vec`
+    /// (capacity 0).
+    #[test]
+    fn recycle_keeps_the_allocation_and_no_element() {
+        let text = String::from("held");
+        let mut held: Vec<Option<&str>> = Vec::with_capacity(16);
+        held.push(Some(text.as_str()));
+        let spare: Vec<Option<&str>> = recycle(held);
+        assert!(spare.is_empty());
+        assert_eq!(spare.capacity(), 16);
     }
 
     /// A held group id past the column's dictionary, set on the builder's own
@@ -6746,6 +7422,258 @@ mod tests {
         assert_eq!(stats.postings_distinct_max, 0);
         assert_eq!(stats.dynamic_columns_used, 1);
         assert_eq!(stats.dynamic_columns_overflowed, 0);
+    }
+
+    /// A columnar encode asked for its [`EncodeStats`] reads the section
+    /// clock once at its start, 21 times at boundaries outside the block
+    /// loop and 6 times in each block, and twice more when the writer has
+    /// indexed fields (the POSTINGS encode and its placement). A row-major
+    /// encode reads it not at all, and an entry point that returns no
+    /// `EncodeStats` only with the `stage-timing` feature.
+    #[test]
+    fn section_clock_reads_are_fixed_per_object_plus_six_per_block() {
+        #[derive(Clone, Copy)]
+        enum Finish {
+            EncodeStats,
+            Compacted,
+            Flush,
+        }
+        let recs: Vec<LogRecord> = (0..30).map(|i| base_record(0, i)).collect();
+        let columnar = |block_target_records: usize, indexed: bool| {
+            let cfg = RlogConfig {
+                block_target_records,
+                ..RlogConfig::default()
+            };
+            let mut w = RlogWriter::new(cfg, identity());
+            if indexed {
+                w = w.with_indexed_fields(vec!["service.name".to_string()]);
+            }
+            w.push_columnar(ColumnarLogBatch::from_records(&recs))
+                .expect("push_columnar");
+            w
+        };
+        let reads = |w: RlogWriter, finish: Finish| {
+            clock_reads::take();
+            let bytes = match finish {
+                Finish::EncodeStats => w
+                    .finish_compacted_with_encode_stats(1, vec![0u8; 32], 0)
+                    .map(|(bytes, _, _)| bytes),
+                Finish::Compacted => w.finish_compacted(1, vec![0u8; 32], 0),
+                Finish::Flush => w.finish(),
+            }
+            .expect("finish");
+            let blocks = crate::footer::open(&bytes).expect("open").block_count;
+            (blocks, clock_reads::take())
+        };
+        assert_eq!(
+            reads(columnar(3, false), Finish::EncodeStats),
+            (10, 22 + 6 * 10)
+        );
+        assert_eq!(
+            reads(columnar(5, false), Finish::EncodeStats),
+            (6, 22 + 6 * 6)
+        );
+        assert_eq!(
+            reads(columnar(3, true), Finish::EncodeStats),
+            (10, 24 + 6 * 10)
+        );
+        let unread = if cfg!(feature = "stage-timing") {
+            22 + 6 * 10
+        } else {
+            0
+        };
+        for finish in [Finish::Compacted, Finish::Flush] {
+            assert_eq!(reads(columnar(3, false), finish), (10, unread));
+        }
+
+        let cfg = RlogConfig {
+            block_target_records: 3,
+            ..RlogConfig::default()
+        };
+        let mut row = RlogWriter::new(cfg, identity());
+        for r in &recs {
+            row.push(r.clone()).expect("push");
+        }
+        assert_eq!(reads(row, Finish::EncodeStats), (10, 0));
+    }
+
+    /// Fake CPU the writer thread's executor charges on each call.
+    #[cfg(feature = "stage-timing")]
+    const WRITER_CPU_PER_CALL: u64 = 7_000_003;
+    /// Fake CPU each page job charges to the thread that runs it.
+    #[cfg(feature = "stage-timing")]
+    const JOB_CPU: u64 = 1_009;
+
+    /// 30 records at `block_target_records: 3`: ten blocks, each below
+    /// `PAGE_JOB_FLOOR` pages, so one page job per block.
+    #[cfg(feature = "stage-timing")]
+    fn cpu_fixture() -> RlogWriter {
+        let recs: Vec<LogRecord> = (0..30).map(|i| base_record(0, i)).collect();
+        let cfg = RlogConfig {
+            block_target_records: 3,
+            ..RlogConfig::default()
+        };
+        let mut w = RlogWriter::new(cfg, identity());
+        w.push_columnar(ColumnarLogBatch::from_records(&recs))
+            .expect("push_columnar");
+        w
+    }
+
+    /// Runs `w` through [`RlogWriter::finish_with_encode_stats_on`] with an
+    /// executor that charges [`WRITER_CPU_PER_CALL`] fake CPU to the writer
+    /// thread on each call and runs every job on a spawned thread whose jobs
+    /// charge [`JOB_CPU`] each. Returns the result and the (calls, jobs) the
+    /// executor saw.
+    #[cfg(feature = "stage-timing")]
+    fn finish_spawned(w: RlogWriter) -> ((Vec<u8>, WriteStats, EncodeStats), (u64, u64)) {
+        use crate::block::PageEncodeDone;
+        let (mut calls, mut jobs_seen) = (0u64, 0u64);
+        let mut spawned = |jobs: Vec<PageEncodeJob>| -> Result<Vec<PageEncodeDone>, LogSegError> {
+            calls += 1;
+            jobs_seen += jobs.len() as u64;
+            crate::stage_cpu::advance_test_cpu_ns(WRITER_CPU_PER_CALL);
+            std::thread::spawn(|| {
+                crate::stage_cpu::set_test_job_cpu_ns(JOB_CPU);
+                jobs.into_iter().map(PageEncodeJob::run).collect()
+            })
+            .join()
+            .map_err(|_| LogSegError::PageEncode("job thread panicked".into()))
+        };
+        let out = w
+            .finish_with_encode_stats_on(&mut spawned)
+            .expect("finish_with_encode_stats_on");
+        (out, (calls, jobs_seen))
+    }
+
+    /// With `stage-timing`, `sections_cpu` is read from the writer thread's
+    /// CPU clock, not the wall clock, a page job another thread ran is counted
+    /// off-thread with that thread's CPU, one the writer thread ran is not,
+    /// and none of it changes a byte.
+    #[cfg(feature = "stage-timing")]
+    #[test]
+    fn cpu_sections_follow_the_cpu_clock_and_leave_bytes_identical() {
+        use crate::block::PageEncodeDone;
+        use crate::stage_cpu::{set_test_cpu_ns, set_test_job_cpu_ns};
+
+        set_test_cpu_ns(0);
+        let plain = cpu_fixture().finish().expect("finish");
+
+        let (inline, _, inline_encode) = cpu_fixture()
+            .finish_with_encode_stats()
+            .expect("finish_with_encode_stats");
+        assert_eq!(inline, plain);
+        assert_eq!(inline_encode.sections_cpu, EncodeSections::default());
+        assert_ne!(inline_encode.sections.total_ns(), 0);
+        assert_eq!(inline_encode.page_jobs_off_thread, 0);
+        assert_eq!(inline_encode.page_jobs_off_thread_cpu_ns, 0);
+
+        let ((spawned, _, encode), (calls, jobs)) = finish_spawned(cpu_fixture());
+        assert_eq!(spawned, plain);
+        assert_eq!((calls, jobs), (10, 10), "one job per block, ten blocks");
+        let advance = WRITER_CPU_PER_CALL * calls;
+        assert_eq!(encode.sections_cpu.total_ns(), advance);
+        assert_eq!(
+            encode.sections_cpu,
+            EncodeSections {
+                page_encode_ns: advance,
+                ..EncodeSections::default()
+            },
+            "the executor call is inside the page encode section"
+        );
+        assert_ne!(encode.sections.total_ns(), advance);
+        assert_eq!(encode.page_jobs_off_thread, jobs);
+        assert_eq!(encode.page_jobs_off_thread_cpu_ns, JOB_CPU * jobs);
+
+        // Jobs run on the writer thread: their CPU is inside page_encode_ns
+        // and none of it is counted again off-thread.
+        set_test_job_cpu_ns(JOB_CPU);
+        let (mut calls, mut jobs) = (0u64, 0u64);
+        let mut here = |js: Vec<PageEncodeJob>| -> Result<Vec<PageEncodeDone>, LogSegError> {
+            calls += 1;
+            jobs += js.len() as u64;
+            crate::stage_cpu::advance_test_cpu_ns(WRITER_CPU_PER_CALL);
+            Ok(js.into_iter().map(PageEncodeJob::run).collect())
+        };
+        let (same, _, encode) = cpu_fixture()
+            .finish_with_encode_stats_on(&mut here)
+            .expect("finish_with_encode_stats_on");
+        set_test_job_cpu_ns(0);
+        assert_eq!(same, plain);
+        assert_eq!((calls, jobs), (10, 10));
+        assert_eq!(
+            encode.sections_cpu,
+            EncodeSections {
+                page_encode_ns: WRITER_CPU_PER_CALL * calls + JOB_CPU * jobs,
+                ..EncodeSections::default()
+            }
+        );
+        assert_eq!(encode.page_jobs_off_thread, 0);
+        assert_eq!(encode.page_jobs_off_thread_cpu_ns, 0);
+    }
+
+    /// A row-major writer times no section, by either clock.
+    #[cfg(feature = "stage-timing")]
+    #[test]
+    fn a_row_major_writer_reports_no_cpu_sections() {
+        crate::stage_cpu::set_test_cpu_ns(0);
+        let row = || {
+            let cfg = RlogConfig {
+                block_target_records: 3,
+                ..RlogConfig::default()
+            };
+            let mut w = RlogWriter::new(cfg, identity());
+            for i in 0..30 {
+                w.push(base_record(0, i)).expect("push");
+            }
+            w
+        };
+        let (_, _, inline) = row().finish_with_encode_stats().expect("finish");
+        assert_eq!(inline.sections, EncodeSections::default());
+        assert_eq!(inline.sections_cpu, EncodeSections::default());
+        let ((_, _, spawned), (_, jobs)) = finish_spawned(row());
+        assert_eq!(jobs, 10);
+        assert_eq!(spawned.sections, EncodeSections::default());
+        assert_eq!(spawned.sections_cpu, EncodeSections::default());
+        assert_eq!(spawned.page_jobs_off_thread, jobs);
+        assert_eq!(spawned.page_jobs_off_thread_cpu_ns, JOB_CPU * jobs);
+    }
+
+    /// The CPU-counting entry point refuses a short result set with the same
+    /// typed error as [`RlogWriter::finish_on`].
+    #[cfg(feature = "stage-timing")]
+    #[test]
+    fn encode_stats_on_refuses_an_executor_that_drops_a_result() {
+        use crate::block::PageEncodeDone;
+        let mut short = |jobs: Vec<PageEncodeJob>| -> Result<Vec<PageEncodeDone>, LogSegError> {
+            Ok(jobs.into_iter().skip(1).map(PageEncodeJob::run).collect())
+        };
+        let err = cpu_fixture()
+            .finish_with_encode_stats_on(&mut short)
+            .expect_err("a missing result must fail");
+        assert!(
+            matches!(&err, LogSegError::PageEncode(m) if m == "0 results for 1 jobs"),
+            "{err:?}"
+        );
+    }
+
+    /// [`EncodeStats::add`] sums the CPU fields as it sums the wall ones.
+    #[cfg(feature = "stage-timing")]
+    #[test]
+    fn encode_stats_add_sums_the_cpu_fields() {
+        let one = EncodeStats {
+            sections_cpu: EncodeSections {
+                bloom_ns: 3,
+                ..EncodeSections::default()
+            },
+            page_jobs_off_thread: 2,
+            page_jobs_off_thread_cpu_ns: 5,
+            ..EncodeStats::default()
+        };
+        let mut sum = one;
+        sum.add(&one);
+        assert_eq!(sum.sections_cpu.bloom_ns, 6);
+        assert_eq!(sum.page_jobs_off_thread, 4);
+        assert_eq!(sum.page_jobs_off_thread_cpu_ns, 10);
     }
 
     /// `bloom_blocks` counts one block per bloom sample, no more, no fewer

@@ -105,6 +105,10 @@ span. Each signal projects what its own normalizer copies:
 | logs | `LogIngestLimits` | `LogRejection::ResolvedLabelBytesExceeded` | per record: resource and scope stream attributes plus record attributes, each with the per-label overhead | `rejected_log_records` | `crate::logs_ingest::handle_export_logs` |
 | traces | `SpanIngestLimits` | `SpanRejection::ResolvedLabelBytesExceeded` | per span: merged resource attributes plus span attributes, each with the per-label overhead | `rejected_spans` | `crate::traces_ingest::handle_export_traces` |
 
+On the direct OTLP/HTTP logs path the logs projection is summed during the
+walk, and the pieces are built before the charge (see the direct OTLP log
+decode amendment below).
+
 The rule for every row is the same: the projection counts every attribute
 byte the normalizer would copy for that unit, so a projection that undercounts
 the normalizer's real allocation is a defect, not a tuning choice. The logs
@@ -132,6 +136,9 @@ handler named in the table, before normalization, and released just before the r
 takes its own charge, the same non-coexistence rule the decode charge follows
 (`services/ravel-server/src/otlp_http.rs:736-740`). A shed returns the existing
 429 / `RESOURCE_EXHAUSTED`. This covers HTTP and gRPC in one place.
+On the direct OTLP/HTTP logs path the charge is taken once the pieces exist
+and is still released before the router's charge (see the direct OTLP log
+decode amendment below).
 
 The rejection is a whole-request partial success (HTTP 200 with
 `rejected_data_points`), as `TooManyDataPoints` and `TooManyExplodedPoints`
@@ -613,3 +620,40 @@ the maintain seal is handled on the maintenance side: with the late-commit
 fence on, compaction, the migrate primitive and the raw-L0 erasure rewrite
 leave a commit record stamped at or after the bucket's cutoff out of their
 plans and keep it (ADR-4561).
+
+## Amendment (2026-12-15): the direct OTLP log decode amendment (ADR-5213, #5213)
+
+<!-- amendment-applies: sections="D2. OTLP requests are bounded by projected resolved-label bytes (#2710)" pointer="direct OTLP log decode amendment" -->
+
+ADR-5213 (epic #5213) adds a direct path for clean OTLP/HTTP log requests:
+a walker reads the wire bytes once and builds one columnar piece per shard,
+with no prost message tree and no normalized rows. It changes D2 for that
+path only. Metrics, traces, gRPC logs and every logs request that bails to
+prost keep D2 as written.
+
+- **The projection is summed during the walk.** It uses the same total and
+  the same `max_resolved_label_bytes_per_request` limit as the separate
+  projection walk. A request over the limit bails, and the prost path
+  refuses it as today (ADR-5213 decision 2).
+- **The charge is taken once the pieces exist.** `charge_projected_labels`
+  takes the projection charge after the walk, not before the records are
+  built. A shed is still 429. The charge is still released before the
+  router takes its own charge. For a gzip body the inflate charge is
+  released before the projection charge is taken, in today's order
+  (ADR-0069's direct OTLP log decode amendment). An identity body has no
+  inflate charge. So the budget a request holds is the same with the
+  direct path on and off (ADR-5213 decision 5).
+- **The bound on the pieces built before the charge.** D2 bounds a request
+  before normalization allocates. The direct path allocates its pieces
+  during the walk, before the charge, so a different bound replaces D2's
+  for them (ADR-5213, Consequences): a request's pieces hold at most its
+  wire bytes, plus 4 bytes per cell, plus the per-column overhead that the
+  walker's distinct-column cap bounds. The walked bytes are themselves
+  capped as today: `MAX_REQUEST_BODY_BYTES` (16 MiB) for an identity body
+  and `MAX_DECOMPRESSED_OTLP_BODY_BYTES` (64 MiB) for an inflated gzip body
+  (ADR-0069, 2026-09-07 amendment). Test
+  `pieces_hold_at_most_the_documented_bound` (crates/ravel-otlp) pins this
+  bound. Test `a_shed_projection_allocates_nothing_near_the_label_bytes`
+  (services/ravel-server/tests/label_charge_allocations.rs) pins both
+  orders: the row path's charge before normalization, and the direct path's
+  charge after the walk.

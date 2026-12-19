@@ -442,6 +442,7 @@ async fn decode_object_hashes(
         cursor_count,
         batch_rows,
         reader_rows,
+        &mapping.source_columns(),
     )
     .expect("cursors");
     let state = StrideCursors {
@@ -622,7 +623,7 @@ fn undealt_rows_per_round(
     batch_rows: usize,
     k: usize,
 ) -> Vec<Vec<usize>> {
-    let (_dir, pq, _m) = sorted_by_shard_fixture(groups, group_rows);
+    let (_dir, pq, m) = sorted_by_shard_fixture(groups, group_rows);
     let input = FileInput { path: &pq };
     let metadata = read_input_metadata(&input).expect("read metadata");
     let row_group_lens = row_group_row_counts(&metadata);
@@ -634,6 +635,7 @@ fn undealt_rows_per_round(
         k,
         batch_rows,
         reader_batch_rows(batch_rows, k),
+        &m.source_columns(),
     )
     .expect("cursors");
     let mut state = StrideCursors {

@@ -48,7 +48,7 @@ cannot read it deletes nothing. The batches are a superseded chain group, a
 retention bucket, a shard's orphan quarantine moves, a shard's quarantine
 purges, a signal's erasure-request (`.dreq`) deletes, a signal's catalog
 object deletes, a signal's idempotency-marker deletes, a shard's unreferenced
-`l1/` part deletes, an alert retention pass's deletes and one hour of
+`l1/` part and `cidx/` count-index deletes, an alert retention pass's deletes and one hour of
 query-audit retention deletes. Planning earlier in the pass reads the tick's
 hold snapshot, except the erasure-request sweep's chain-hold observation,
 which joins the snapshot with one re-read of its own ("The hold is read off
@@ -186,9 +186,9 @@ own parameters, not gaps a correctly declared config leaves open.
 |---|---|---|---|
 | orphan (first implementation, ADR-0010 §11; batched re-verify and breaker, ADR-0048 decisions 4-5; quarantine, ADR-0058 amendment) | data object with no commit record | age > grace + max_flush_lifetime (default 1 h); record absence re-verified by one fresh LIST shared by every candidate in the pass; the mass-orphan circuit breaker not tripped (or deliberately overridden). A candidate that clears these is moved to `quarantine/`, not deleted | object last_modified |
 | quarantine reaper (ADR-0058 amendment) | a `quarantine/<original key>/q<ns>` object an orphan pass moved out of the live keyspace | age since the quarantine timestamp embedded in the key > quarantine_horizon (default 7 days); a key whose `/q<ns>` segment does not parse is skipped, never deleted | quarantine key's own `/q<ns>` timestamp |
-| superseded input (ADR-0018, HEAD-reachability gate ADR-0020) | L0 commit records + data objects named in a compaction or rewrite record's input list; a whole superseded predecessor record together with the parts it names, whether a rewrite record or a version 2 compaction record supersedes it; an erasure-dominated version 2 compaction record with its parts, in the chain group of the rewrite that dominates it; an erasure-dominated version 1 compaction record (one a single live rewrite's effective inputs cover in full) with its parts, in the rewrite's chain group, or the group over a raw-L0 rewrite's own inputs, ahead of the chain's own records | now >= record.created_unix_ns + protection_horizon, for the rewrite or version 2 record the chain group is entered from, or for the newest dominated version 1 record the group holds when that is newer; the live catalog HEAD snapshot names none of the objects the delete would remove (delete blocker, see below); the unnamed-since marker keyed by that record matches it and `observed_unix_ns + max_query_duration + head_cache_ttl + 4 * clock_skew_allowance <= now` (pinned-query window, see below); no legal hold on any key of the chain group. The group's objects are deleted, then its marker; the record the group is entered from is not in the group | compaction, rewrite or version 2 record created_unix_ns; for the window, the marker's observed_unix_ns |
-| unreferenced part | `l1/` object referenced by no compaction record in its bucket | a compaction record OR a retention tombstone exists for the bucket (a tombstone makes future compaction impossible, so a record-less part can never be re-referenced); age > grace + max_compaction_lifetime; the branch condition (non-reference, or record-absent-and-tombstoned) re-verified immediately before delete | part last_modified |
-| retention (ADR-0019, HEAD-reachability gate ADR-0020) | everything in a tombstoned bucket, tombstone deleted last | now >= tombstone.retired_at_ns + protection_horizon; the live catalog HEAD snapshot names no object inside the bucket (delete blocker, see below); the bucket's unnamed-since marker matches the tombstone and `observed_unix_ns + max_query_duration + head_cache_ttl + 4 * clock_skew_allowance <= now` (pinned-query window, see below); bucket LIST-verified empty, then the marker deleted, before the tombstone itself is deleted | tombstone retired_at_ns; for the window, the marker's observed_unix_ns |
+| superseded input (ADR-0018, HEAD-reachability gate ADR-0020) | L0 commit records + data objects named in a compaction or rewrite record's input list; a whole superseded predecessor record together with the parts it names, whether a rewrite record or a version 2 compaction record supersedes it; an erasure-dominated version 2 compaction record with its parts, in the chain group of the rewrite that dominates it; an erasure-dominated version 1 compaction record (one a single live rewrite's effective inputs cover in full) with its parts, in the rewrite's chain group, or the group over a raw-L0 rewrite's own inputs, ahead of the chain's own records; with each record's parts, the count index its field 12 names (ADR-5255 decision 8) | now >= record.created_unix_ns + protection_horizon, for the rewrite or version 2 record the chain group is entered from, or for the newest dominated version 1 record the group holds when that is newer; the live catalog HEAD snapshot names none of the objects the delete would remove (delete blocker, see below; a count index is named by a part header's `count_indexes` reference whose hour that part's HEAD reference does not list in `retired_hours`); the unnamed-since marker keyed by that record matches it and `observed_unix_ns + max_query_duration + head_cache_ttl + 4 * clock_skew_allowance <= now` (pinned-query window, see below); no legal hold on any key of the chain group. The group's objects are deleted, then its marker; the record the group is entered from is not in the group | compaction, rewrite or version 2 record created_unix_ns; for the window, the marker's observed_unix_ns |
+| unreferenced part | `l1/` object, or `cidx/<shard>/<ingest_hour>/` count index (ADR-5255 decision 8), referenced by no compaction or rewrite record in its bucket (an index is referenced by a record's field 12) | a compaction record OR a retention tombstone exists for the bucket (a tombstone makes future compaction impossible, so a record-less part can never be re-referenced); age > grace + max_compaction_lifetime; the branch condition (non-reference, or record-absent-and-tombstoned) re-verified immediately before delete | part last_modified |
+| retention (ADR-0019, HEAD-reachability gate ADR-0020) | everything in a tombstoned bucket, every key a LIST of its `cidx/<shard>/<ingest_hour>/` prefix finds included, named by a record or not, tombstone deleted last | now >= tombstone.retired_at_ns + protection_horizon; the live catalog HEAD snapshot names no object inside the bucket, by an entry or by a part header's `count_indexes` reference whose hour that part's HEAD reference does not list in `retired_hours` (delete blocker, see below); the bucket's unnamed-since marker matches the tombstone and `observed_unix_ns + max_query_duration + head_cache_ttl + 4 * clock_skew_allowance <= now` (pinned-query window, see below); bucket LIST-verified empty (its commit prefix holds only the tombstone, and its `l1/` and `cidx/` prefixes nothing), then the marker deleted, before the tombstone itself is deleted | tombstone retired_at_ns; for the window, the marker's observed_unix_ns |
 | orphan unnamed-since marker (ADR-1133 decision 6) | `t/<tenant_hash>/<signal>/maint/unn/<shard>/<ingest_hour>/<stem>.unn` whose tombstone or record is gone | run by every deleting pass that gated a retention or superseded candidate, and by every full sweep pass (`sweep_shard`), per shard, as one signal-wide LIST of `maint/unn/` spanning every shard (the gate's LIST when that pass already ran one) plus one anchor HEAD for each listed marker the pass did not gate, write or delete; the anchor the key names is absent; `observed_unix_ns` older than `protection_horizon` on the sweeper's clock; a key that does not parse as a marker key is counted and skipped, never deleted, and a body that does not decode is counted and left; an anchor HEAD, marker GET or marker DELETE that fails is counted and the reap moves on to the next key | the marker's observed_unix_ns |
 | idempotency marker (ADR-0051 §5; logs and spans only, run once per signal rather than per shard) | `t/<tenant_hash>/<signal>/idem/<keyhash32>.<ingest_hour>.idm` marker object | marker's `<ingest_hour>` older than `now_hour - idem_dedup_window_hours - IDEM_MARKER_FORWARD_SKEW_TOLERANCE_HOURS`; a key that fails to parse as `<keyhash32>.<ingest_hour>.idm` is skipped, never deleted | marker key's own `<ingest_hour>` |
 | alert retention (ADR-1688; tombstone-free, alerts shard only, see "Alert signal retention" below) | an L0 commit record under the tenant's alerts commit prefix, then the data object it names | `alert_retention_window_ns` nonzero; the tenant's alert state memo readable and its watermark hour (clamped to the sweeper's own hour) at or above the expiry floor's hour; the record's ingest hour strictly below that watermark; max_event_ts older than now - window and now >= created_unix_ns + protection_horizon; its max_event_ts not the `ts_ns` of any record the memo holds; the legal-hold lease check clear | record max_event_ts and created_unix_ns |
@@ -657,13 +657,78 @@ than deletes, so even a forced pass keeps the recovery window.
   query over it keeps resolving normally. That is the deliberate trade
   against the alternative, a permanently failing query.
 
+## Count indexes (ADR-5255 decision 8)
+
+A count index lives at
+`t/<tenant_hash>/<signal>/cidx/<shard>/<ingest_hour>/<input_set_hash16>.<blake3_16>.cidx`,
+a sibling of `l1/`, and is named by the compaction or rewrite record that
+publishes it (record field 12). It is deleted by the rules that delete the
+output's parts, each extended to that one key; there is no rule of its own.
+Count indexes exist for the logs signal only (ADR-5255 decision 1), so every
+`cidx/` LIST below runs on the logs signal and on no other: alerts, audit,
+metrics, profiles and spans issue the requests they did before.
+
+- **Unreferenced.** The unreferenced-part rule lists `cidx/` beside `l1/`
+  and deletes an index key no record in its bucket names, under the same
+  conditions as a part: a record or a retention tombstone in the bucket, an
+  age above `grace + max_compaction_lifetime`, and the branch re-verified
+  before the delete. This covers a crash between the index PUT and the
+  record, and the loser of two builders of one bucket. A key under `cidx/`
+  that does not parse as `<ingest_hour>/<16 hex>.<16 hex>.cidx` is logged and
+  skipped by this rule. Retention deletes any key under a tombstoned
+  bucket's `cidx/<shard>/<ingest_hour>/` prefix, whatever its name.
+- **Superseded.** The superseded-input rule deletes a superseded record's
+  index in the same chain group as the record's parts, after them and before
+  the record. The HEAD-reachability blocker reads the `count_indexes`
+  references of the live part headers as well as their entries. A reference
+  whose ingest hour the HEAD's reference to that part lists in
+  `retired_hours` is not counted, as resolve does not count that hour's
+  entries.
+- **Retention.** Retention LISTs `cidx/<shard>/<ingest_hour>/` and deletes
+  every key there, whether a record names it or not, after the L1 segments and
+  before the tombstone. The verifying LIST before the tombstone delete
+  includes that prefix, so a crash after the record delete leaves the index
+  for the next pass to find by LIST rather than by a record.
+- **Legal hold.** Index deletes go in the same delete batches the hold gate
+  checks: the retention bucket, the superseded chain group and the shard's
+  unreferenced-part batch. A hold over the bucket's `cidx/` prefix holds the
+  whole retention bucket and the whole chain group. The prefixes
+  `shard_hold_scopes` returns (and `ravel-cli hold` writes for a shard) are
+  `l0/`, `c/` and `l1/` only, and holds already written keep that form. A
+  shard hold protects that shard's count indexes through the `l1/` prefix
+  check: the unreferenced-part rule judges an index by its own key and by the
+  `l1/<shard>/<ingest_hour>/` prefix of the same tenant, signal, shard and
+  hour, in the pass snapshot and in the batch's re-read, and a hold on either
+  keeps it. The retention bucket and the chain group are held through the
+  tombstone, records and parts beside the index.
+- **Erasure completion.** ADR-4747 rule 1 gains no clause: completion's HEAD
+  check reads entries only, and the fold writes a part's index references
+  from the same live records as its entries. `.done` does not wait for the
+  old index's physical deletion (ADR-4747 rule 2).
+
+Deletion bounds (ADR-5255 decision 8, amending ADR-4747 decision (e)):
+
+| Stale index | Deleted by | Bound |
+|---|---|---|
+| Named by a superseded compaction or rewrite record | the superseded-input rule, with that record's parts | `.done` + `protection_horizon` + up to two full sweeps (row 1's bound) |
+| Unreferenced (a crash before its record, or a builder race's loser) | the unreferenced-part rule | `max(T_write + grace + max_compaction_lifetime, T_first_record) + S_full`, where `S_full` is the full-pass interval (`DEFAULT_INTERIOR_REVERIFY_NS`, 6 h); about 31 h after the write at the defaults (24 h grace + 1 h `max_compaction_lifetime` + 6 h, derived in ADR-5255) |
+
+No writer emits index objects or records with field 12 yet (ADR-5255
+decision 12 orders readers and protection first). The server's maintain
+loop and the `ravel-cli` maintain commands run these rules today, so on a
+store written by this build the logs `cidx/` prefixes are empty, the extra
+LISTs find nothing and no delete outcome changes; that changes once the writer
+lands.
+
 ## Retention sweep order
 
 - Retention sweep deletes in a fixed order: L0 commit records, compaction
-  records, L0 data objects, L1 segments, the bucket's unnamed-since marker,
+  records, L0 data objects, L1 segments, count indexes (every key under
+  `cidx/<shard>/<hour>/`), the bucket's unnamed-since marker,
   then the tombstone last. The marker and the tombstone go only after a
-  verifying LIST of both `c/<shard>/<hour>/` (must contain only the
-  tombstone by then) and `l1/<shard>/<hour>/` (must be empty). Any
+  verifying LIST of `c/<shard>/<hour>/` (must contain only the
+  tombstone by then), `l1/<shard>/<hour>/` and `cidx/<shard>/<hour>/` (both
+  must be empty). Any
   residue found by that LIST: leave the marker and the tombstone in place
   and retry on the next pass. The marker sits under `maint/`, outside the
   bucket's commit prefix, so that LIST never sees it. Expiry evaluation reuses the bucket's already-decoded
@@ -1143,11 +1208,25 @@ marker (ADR-2993, erasure amendment):
 
   **A completion record's bucket list is informational only.** No part of this
   rule reads `bucket_drops`: not the hold decision, and not the scope of the
-  observation. The field is optional on the wire, is written empty by the
-  production completion writer, and a writer that does populate it is not
-  obliged to enumerate every bucket it touched, so a present list can be
-  partial. Narrowing either the decision or the observation by such a list
-  would release the filter over a bucket the request did touch. The
+  observation. The field is optional on the wire and completions written by
+  older servers carry it empty. The production completion writer lists every
+  bucket its pass reached whose rewrite chain has a record naming the
+  request, including a bucket whose heads the completion gather did not
+  determine (a retention-tombstoned bucket, or one not yet judgeable): it
+  lists such a bucket once more to find them. When it cannot walk every such
+  chain (a LIST or GET fails, or a record's key does not match the record or
+  the bucket) it writes no `.done` that pass, and the request stays pending.
+  Request ids compare in canonical UUID spelling, as the completion gather
+  compares them. Each entry's `dropped_count` is the largest, over the
+  bucket's chains, of the request's drops summed along one chain: the
+  generations of one chain drop disjoint records, while two live sibling
+  rewrites over the same superseded record or raw inputs drop the same
+  ones, so a sibling set counts once. The count is a lower bound where the
+  siblings read different inputs, and where a superseded generation was
+  already swept. A bucket whose rewrite records retention has already
+  deleted has no chain left and is not listed. Narrowing either the decision
+  or the observation by the list would still be wrong: an empty list from an
+  older server names no bucket, though the request did touch some. The
   observation is therefore always whole-signal: one listing of the commit
   keyspace enumerates the signal's shards, and every shard is observed across
   every hour. A shard with no commit key holds nothing, so that scope costs

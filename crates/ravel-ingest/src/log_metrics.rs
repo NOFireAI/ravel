@@ -106,6 +106,24 @@ pub struct LogIngestMetrics {
     /// which `ravel-server` renders on `/metrics` as
     /// `ravel_compat_publish_refused_total` (#4301).
     compat_publish_refused: CompatRefusalCounters,
+    /// Lines of a write with no waiter to answer that a shard buffer refused at
+    /// merge, by [`LinesRefusedReason`] (ADR-5213 decision 6): a buffered-mode
+    /// write, or records another shard handed back. A strict write refused at
+    /// merge is answered with the error and not counted here. Read through
+    /// the snapshot's `lines_refused_without_waiter` field, which
+    /// `ravel-server` renders on `/metrics` as
+    /// `ravel_ingest_lines_refused_without_waiter_total` (#5223).
+    lines_refused_without_waiter: [AtomicU64; LinesRefusedReason::ALL.len()],
+    /// Merges a shard buffer made of a run of small columnar pieces
+    /// (`log_coalesce`, issue #5304). Read through the snapshot's
+    /// `piece_merges` field.
+    piece_merges: AtomicU64,
+    /// Pieces folded into those merges, so pieces per merge is
+    /// `piece_merge_inputs / piece_merges`.
+    piece_merge_inputs: AtomicU64,
+    /// Runs past a coalesce mark whose merge a rule refused, by
+    /// [`PieceMergeRefusal`]. A run that never reaches a mark is not counted.
+    piece_merges_refused: [AtomicU64; PieceMergeRefusal::ALL.len()],
     /// Flushes abandoned because the input could not be turned into a durable
     /// object at all: the RLOG build, data-key derivation, or commit-record
     /// build failed ([`crate::LogWriteError::SegmentBuild`]). A client
@@ -391,6 +409,11 @@ pub struct LogIngestMetricsSnapshot {
     pub abandoned_stale_provisioning: u64,
     /// Publishes the `sys/compat` activation policy refused, by reason.
     pub compat_publish_refused: CompatRefusalSnapshot,
+    /// Lines a shard buffer refused at merge from a write with no waiter, by
+    /// reason (ADR-5213 decision 6).
+    pub lines_refused_without_waiter: LinesRefusedSnapshot,
+    /// Piece merges made and refused in shard buffers (issue #5304).
+    pub piece_merges: PieceMergesSnapshot,
     pub abandoned_input_rejected: u64,
     /// Flushes whose write gate encode returned no result (the job panicked
     /// or was cancelled). Not an `abandoned_*` cause.
@@ -524,6 +547,146 @@ pub struct LogIngestMetricsSnapshot {
     /// [`crate::FlushPhase`] and [`crate::StrictAckPhase`] for what each phase
     /// spans.
     pub latency: LogLatencySnapshot,
+}
+
+/// Why a shard buffer refused a write at merge, when a buffer holding one
+/// shape received the other and its row side had to be converted (ADR-5213
+/// decision 6 and its row-side check clarification). The label a refused
+/// line of a write with no waiter is counted under. A strict write refused
+/// the same way is answered with the error and counted under no label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LinesRefusedReason {
+    /// Two records of the row side carry different `stream_attrs` for one
+    /// stream id: the row flush's own check, run before the conversion.
+    StreamCollisionWithinRows,
+    /// The incoming side's `stream_attrs` for a stream id differs from the
+    /// buffered side's.
+    StreamCollisionAcrossShapes,
+    /// The row side's conversion failed: one record holds more value bytes
+    /// than one converted batch's `u32` offsets address, or
+    /// `ColumnarLogBatch::try_from_rows` refused any batch of the conversion.
+    /// Every such failure is labelled here.
+    ConversionLimit,
+}
+
+impl LinesRefusedReason {
+    pub const ALL: [LinesRefusedReason; 3] = [
+        LinesRefusedReason::StreamCollisionWithinRows,
+        LinesRefusedReason::StreamCollisionAcrossShapes,
+        LinesRefusedReason::ConversionLimit,
+    ];
+
+    /// The `reason` label value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LinesRefusedReason::StreamCollisionWithinRows => "stream_collision_within_rows",
+            LinesRefusedReason::StreamCollisionAcrossShapes => "stream_collision_across_shapes",
+            LinesRefusedReason::ConversionLimit => "conversion_limit",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            LinesRefusedReason::StreamCollisionWithinRows => 0,
+            LinesRefusedReason::StreamCollisionAcrossShapes => 1,
+            LinesRefusedReason::ConversionLimit => 2,
+        }
+    }
+}
+
+/// Point-in-time copy of the lines refused without a waiter, one field per
+/// [`LinesRefusedReason`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinesRefusedSnapshot {
+    pub stream_collision_within_rows: u64,
+    pub stream_collision_across_shapes: u64,
+    pub conversion_limit: u64,
+}
+
+impl LinesRefusedSnapshot {
+    /// The count under `reason`.
+    pub fn get(&self, reason: LinesRefusedReason) -> u64 {
+        match reason {
+            LinesRefusedReason::StreamCollisionWithinRows => self.stream_collision_within_rows,
+            LinesRefusedReason::StreamCollisionAcrossShapes => self.stream_collision_across_shapes,
+            LinesRefusedReason::ConversionLimit => self.conversion_limit,
+        }
+    }
+
+    /// Every reason's count summed.
+    pub fn total(&self) -> u64 {
+        LinesRefusedReason::ALL.iter().map(|&r| self.get(r)).sum()
+    }
+}
+
+/// The rule that refused a merge of a run of small columnar pieces in a shard
+/// buffer (`log_coalesce`). The label a refused run is counted under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PieceMergeRefusal {
+    /// A piece of the run carries column dictionaries.
+    Dictionary,
+    /// Two pieces of the run carry different stream attributes for one stream
+    /// id.
+    TwoBlobs,
+    /// The merged batch would hold more column directory and bitmap bytes
+    /// than the pieces.
+    DirectoryBytes,
+    /// The merge would copy more rows and cells per column instance it
+    /// removes than the coalesce copy budget allows.
+    CopyCost,
+}
+
+impl PieceMergeRefusal {
+    pub const ALL: [PieceMergeRefusal; 4] = [
+        PieceMergeRefusal::Dictionary,
+        PieceMergeRefusal::TwoBlobs,
+        PieceMergeRefusal::DirectoryBytes,
+        PieceMergeRefusal::CopyCost,
+    ];
+
+    /// The `reason` label value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PieceMergeRefusal::Dictionary => "dictionary",
+            PieceMergeRefusal::TwoBlobs => "two_blobs",
+            PieceMergeRefusal::DirectoryBytes => "directory_bytes",
+            PieceMergeRefusal::CopyCost => "copy_cost",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            PieceMergeRefusal::Dictionary => 0,
+            PieceMergeRefusal::TwoBlobs => 1,
+            PieceMergeRefusal::DirectoryBytes => 2,
+            PieceMergeRefusal::CopyCost => 3,
+        }
+    }
+}
+
+/// Point-in-time copy of the piece merge counters (issue #5304).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PieceMergesSnapshot {
+    /// Merges made.
+    pub merges: u64,
+    /// Pieces folded into those merges.
+    pub inputs: u64,
+    pub refused_dictionary: u64,
+    pub refused_two_blobs: u64,
+    pub refused_directory_bytes: u64,
+    pub refused_copy_cost: u64,
+}
+
+impl PieceMergesSnapshot {
+    /// The runs refused under `reason`.
+    pub fn refused(&self, reason: PieceMergeRefusal) -> u64 {
+        match reason {
+            PieceMergeRefusal::Dictionary => self.refused_dictionary,
+            PieceMergeRefusal::TwoBlobs => self.refused_two_blobs,
+            PieceMergeRefusal::DirectoryBytes => self.refused_directory_bytes,
+            PieceMergeRefusal::CopyCost => self.refused_copy_cost,
+        }
+    }
 }
 
 /// One shard's flush count split by the trigger that opened each flush (issue
@@ -732,6 +895,52 @@ impl LogIngestMetrics {
     pub(crate) fn record_abandoned_queue_deadline(&self) {
         self.abandoned_queue_deadline
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `lines` of a write with no waiter refused at merge for `reason`.
+    pub(crate) fn record_lines_refused_without_waiter(
+        &self,
+        reason: LinesRefusedReason,
+        lines: u64,
+    ) {
+        self.lines_refused_without_waiter[reason.index()].fetch_add(lines, Ordering::Relaxed);
+    }
+
+    /// A merge of `inputs` pieces made in a shard buffer.
+    pub(crate) fn record_piece_merge(&self, inputs: usize) {
+        self.piece_merges.fetch_add(1, Ordering::Relaxed);
+        self.piece_merge_inputs
+            .fetch_add(inputs as u64, Ordering::Relaxed);
+    }
+
+    /// A run past a coalesce mark whose merge `reason` refused.
+    pub(crate) fn record_piece_merge_refused(&self, reason: PieceMergeRefusal) {
+        self.piece_merges_refused[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn piece_merges_snapshot(&self) -> PieceMergesSnapshot {
+        let refused = |reason: PieceMergeRefusal| {
+            self.piece_merges_refused[reason.index()].load(Ordering::Relaxed)
+        };
+        PieceMergesSnapshot {
+            merges: self.piece_merges.load(Ordering::Relaxed),
+            inputs: self.piece_merge_inputs.load(Ordering::Relaxed),
+            refused_dictionary: refused(PieceMergeRefusal::Dictionary),
+            refused_two_blobs: refused(PieceMergeRefusal::TwoBlobs),
+            refused_directory_bytes: refused(PieceMergeRefusal::DirectoryBytes),
+            refused_copy_cost: refused(PieceMergeRefusal::CopyCost),
+        }
+    }
+
+    fn lines_refused_without_waiter_snapshot(&self) -> LinesRefusedSnapshot {
+        let read = |reason: LinesRefusedReason| {
+            self.lines_refused_without_waiter[reason.index()].load(Ordering::Relaxed)
+        };
+        LinesRefusedSnapshot {
+            stream_collision_within_rows: read(LinesRefusedReason::StreamCollisionWithinRows),
+            stream_collision_across_shapes: read(LinesRefusedReason::StreamCollisionAcrossShapes),
+            conversion_limit: read(LinesRefusedReason::ConversionLimit),
+        }
     }
 
     /// A write refused at admission, or a flush refused at permit grant,
@@ -1047,6 +1256,8 @@ impl LogIngestMetrics {
             abandoned_hour_bound: self.abandoned_hour_bound.load(Ordering::Relaxed),
             abandoned_stale_provisioning: self.abandoned_stale_provisioning.load(Ordering::Relaxed),
             compat_publish_refused: self.compat_publish_refused.snapshot(),
+            lines_refused_without_waiter: self.lines_refused_without_waiter_snapshot(),
+            piece_merges: self.piece_merges_snapshot(),
             abandoned_input_rejected: self.abandoned_input_rejected.load(Ordering::Relaxed),
             flush_gate_faults: self.flush_gate_faults.load(Ordering::Relaxed),
             buffered_bytes_total: self.buffered_bytes_total.load(Ordering::Relaxed),

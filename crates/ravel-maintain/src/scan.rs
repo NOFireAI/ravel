@@ -20,6 +20,8 @@ use crate::compact::{ClaimedCompaction, CompactionOutcome, compact_bucket};
 use crate::config::{CompactorConfig, NS_PER_HOUR, RetentionConfig};
 use crate::erasure_rewrite::ErasureFirstSights;
 use crate::error::{MaintainError, Result};
+use crate::late_commit::plannable_from_ns;
+use crate::publish::PublishOutcome;
 use crate::reachability::MarkerStats;
 use crate::retention::{
     ObservedExpiry, RetentionOutcome, RewriteBound, RewriteBoundRead, SnapshotBlock,
@@ -43,8 +45,8 @@ const CURSOR_TAG: u8 = 1;
 pub struct ScanReport {
     /// Buckets newly compacted this pass.
     pub compacted: usize,
-    /// Sealed buckets found already done (already-compacted, tombstoned, or
-    /// below the input threshold).
+    /// Sealed buckets found already done (already-compacted, tombstoned,
+    /// below the input threshold, or with every commit record late).
     pub already_done: usize,
     /// Buckets skipped because they are not yet sealed (scan stops there).
     pub not_sealed: usize,
@@ -196,6 +198,15 @@ pub async fn scan_and_compact(
                     highest_done = Some(hour);
                 }
             }
+            // Done for the cursor, as before ADR-5060 decision 5.1 named it,
+            // and counted apart so the stranded bucket is visible.
+            CompactionOutcome::AllInputsLate { .. } => {
+                crate::late_commit::count_all_inputs_late(signal);
+                report.already_done += 1;
+                if first_held.is_none() {
+                    highest_done = Some(hour);
+                }
+            }
         }
     }
 
@@ -219,8 +230,9 @@ pub struct MaintainReport {
     /// Buckets compacted this pass (retention left them live and they were
     /// eligible).
     pub compacted: usize,
-    /// Buckets already compacted / below the input threshold (retention left
-    /// them live, compaction found nothing to do).
+    /// Buckets already compacted, below the input threshold or with every
+    /// commit record late (retention left them live, compaction found nothing
+    /// to do).
     pub already_done: usize,
     /// Buckets skipped because not yet sealed.
     pub not_sealed: usize,
@@ -293,8 +305,10 @@ pub struct MaintainReport {
     pub head_tail_hours: Vec<u32>,
     /// L0 commit records this pass found sealed but still below
     /// `min_compaction_inputs` ([`CompactionOutcome::BelowMinInputs`]'s own
-    /// `count`), summed over every such bucket. These records sit live and
-    /// unswept until either a later flush pushes their bucket over the
+    /// `count`), summed over every such bucket, less any bucket whose every
+    /// listed commit record is late (ADR-4561): those are fenced, not waiting
+    /// on a flush, and count 0 as an `AllInputsLate` bucket does. These
+    /// records sit live and unswept until either a later flush pushes their bucket over the
     /// threshold or retention expires the bucket outright; this is the only
     /// L0-record count compaction exposes without an extra listing, so it is
     /// the figure `ravel_maintain_l0_records_pending` renders (issue #1729).
@@ -375,6 +389,90 @@ pub struct MaintainReport {
     /// tombstones, one per delete the store accepted. [`Self::retired`] counts
     /// buckets, not objects.
     pub retention_objects_deleted: usize,
+    /// Buckets this pass evaluated and left waiting for a compaction this
+    /// build can run: live under retention, past the instant a pass may plan
+    /// them ([`crate::late_commit::plannable_from_ns`]) and without a
+    /// compaction record of this pass. Counted from the pass's own outcomes,
+    /// with no store request of its own. It is the figure
+    /// `ravel_maintain_compaction_backlog_buckets` sums (issue #3853).
+    ///
+    /// Counted, each bucket once:
+    /// - a run that ended [`crate::publish::PublishOutcome::Abandoned`]: one
+    ///   admission deferred, one past `max_compaction_lifetime`, or one whose
+    ///   record set changed under it. [`Self::compacted`] counts these too;
+    /// - a bucket under [`Self::claim_skipped`] or [`Self::claim_cancelled`]:
+    ///   another attempt holds its claim, or the claim object is unreadable,
+    ///   and this process has seen no compaction record for it. One skipped
+    ///   on a claim hold is not read, so it stays counted until the hold ends
+    ///   even if the holder published.
+    ///
+    /// Not counted: a bucket under [`Self::not_sealed`], one compacted this
+    /// pass (published or converged), one under [`Self::already_done`],
+    /// [`Self::held_out_of_window`], [`Self::held_unknown_section`],
+    /// [`Self::geometry_unsupported`], [`Self::held_reader_bound`],
+    /// [`Self::skipped_terminal`] or [`Self::retired`], and one a format-floor
+    /// or `sys/compat` refusal left alone.
+    ///
+    /// Not counted either: an hour the pass did not evaluate because
+    /// admission deferred an earlier hour of the shard. The pass neither
+    /// lists nor reads those hours, so the count leaves out however many of
+    /// them are waiting: it is then a lower bound on what this pass would
+    /// have counted had it gone on to evaluate them. The deferred hour is
+    /// counted, and it is older than each hour behind it, so
+    /// [`Self::compaction_backlog_oldest_age_ns`] does not depend on them.
+    pub compaction_backlog_buckets: usize,
+    /// How long the oldest bucket under [`Self::compaction_backlog_buckets`]
+    /// has been plannable, in nanoseconds: the pass's clock, read once when
+    /// its bucket loop ends, minus that bucket's
+    /// [`crate::late_commit::plannable_from_ns`], floored at 0. `0` when the
+    /// backlog is empty.
+    pub compaction_backlog_oldest_age_ns: i64,
+    /// The instant the oldest bucket under
+    /// [`Self::compaction_backlog_buckets`] became plannable
+    /// ([`crate::late_commit::plannable_from_ns`]), in unix nanoseconds:
+    /// the instant [`Self::compaction_backlog_oldest_age_ns`] is measured
+    /// from. `None` when the backlog is empty.
+    /// `ravel_maintain_compaction_backlog_oldest_age_seconds` renders the
+    /// scrape's clock minus this instant.
+    pub compaction_backlog_oldest_plannable_from_ns: Option<i64>,
+}
+
+/// The buckets one maintain pass evaluated and left waiting for compaction,
+/// as the instants they became plannable
+/// ([`crate::late_commit::plannable_from_ns`]).
+#[derive(Debug, Default)]
+struct CompactionBacklog {
+    waiting: Vec<i64>,
+}
+
+impl CompactionBacklog {
+    /// The backlog's bucket count, the age of its oldest bucket at `end_ns`
+    /// and the instant that bucket became plannable: `(0, 0, None)` when
+    /// nothing waits.
+    fn close(self, end_ns: i64) -> (usize, i64, Option<i64>) {
+        let count = self.waiting.len();
+        let oldest = self.waiting.into_iter().min();
+        let age_ns = oldest.map_or(0, |at| end_ns.saturating_sub(at).max(0));
+        (count, age_ns, oldest)
+    }
+}
+
+/// Whether a bucket retention left live is waiting for a compaction this
+/// build can run: its run abandoned without publishing, or another attempt
+/// holds or took its claim. A bucket the memo holds as refused is not.
+fn awaits_compaction(
+    compaction: &Option<ClaimedCompaction>,
+    claim_deferred: bool,
+    geometry_refused: bool,
+) -> bool {
+    match compaction {
+        Some(ClaimedCompaction::Ran(CompactionOutcome::Compacted { publish, .. })) => {
+            *publish == PublishOutcome::Abandoned
+        }
+        Some(ClaimedCompaction::SkippedClaimed(_) | ClaimedCompaction::Cancelled { .. }) => true,
+        Some(ClaimedCompaction::Ran(_)) => false,
+        None => claim_deferred && !geometry_refused,
+    }
 }
 
 /// The claim hold a skipped bucket earns, as the injected clock reads it: the
@@ -854,7 +952,9 @@ pub enum TerminalState {
     Compacted,
     /// Sealed, below `min_compaction_inputs`, retention left it live: a sealed
     /// bucket's input set is frozen, so it can never reach the threshold and
-    /// will never compact; only a later retention expiry can change it.
+    /// will never compact; only a later retention expiry can change it. Also
+    /// the state of a [`CompactionOutcome::AllInputsLate`] bucket, which has
+    /// no on-time input to compact.
     BelowThreshold,
     /// Tombstoned and physically swept empty ("tombstone-swept-empty"): the
     /// bucket holds nothing further to do. (It normally also vanishes from the
@@ -2055,6 +2155,13 @@ fn classify_terminal(
                 Some(CompactionOutcome::BelowMinInputs { .. }) => {
                     Some(TerminalState::BelowThreshold)
                 }
+                // Every commit record is late (ADR-5060 decision 5.1): a sealed
+                // bucket with no on-time input, memoized like one below the
+                // threshold so it is re-planned, and counted again, at the
+                // interior re-verify cadence rather than on every pass.
+                Some(CompactionOutcome::AllInputsLate { .. }) => {
+                    Some(TerminalState::BelowThreshold)
+                }
                 // Just compacted this tick: re-verify next tick to reach the stable
                 // AlreadyCompacted state before memoizing it.
                 Some(CompactionOutcome::Compacted { .. }) => None,
@@ -2185,6 +2292,7 @@ pub async fn scan_and_maintain_with_memo(
     let mut reach = SnapshotReachability::new().with_read_gate(config.read_gate.clone());
 
     let mut report = MaintainReport::default();
+    let mut backlog = CompactionBacklog::default();
     let mut shard_deferred = false;
     for hour in hours {
         let key: BucketKey = (tenant_hash, signal, shard, hour);
@@ -2222,12 +2330,13 @@ pub async fn scan_and_maintain_with_memo(
         }
         // Admission deferred an earlier hour's unit in this pass (issue
         // #4927): this hour is neither listed nor read, for retention or
-        // compaction, and a later pass tries the deferred hour first.
+        // compaction, and a later pass tries the deferred hour first. Its
+        // state is unknown here, so it is not counted as backlog either.
         if shard_deferred {
             continue;
         }
-
         let bucket = Bucket::new(tenant_hash, signal, shard, hour);
+
         // A memoised exact expiry supersedes any tombstone bound, so the
         // rewrite-record GETs that sharpen that bound are skipped, and so are
         // they once an earlier pass has read their answer.
@@ -2240,6 +2349,9 @@ pub async fn scan_and_maintain_with_memo(
             RewriteBound::Read(&mut bound_read)
         };
         let mut swept_objects = 0usize;
+        // Whether the compaction plan's own listing found every commit record
+        // late: such a bucket's records are fenced, not pending a flush.
+        let mut plan_all_late = false;
         let (retention_outcome, observed_expiry, compaction, acquisition, refused) =
             if claim_deferred || geometry_refused {
                 let (outcome, expiry) = retention_sweep_bucket_observed(
@@ -2256,18 +2368,21 @@ pub async fn scan_and_maintain_with_memo(
                 .await?;
                 (outcome, expiry, None, None, None)
             } else {
-                maintain_bucket_observed(
-                    &mut reach,
-                    store,
-                    clock,
-                    config,
-                    retention_window_ns,
-                    lease,
-                    &bucket,
-                    rewrite_bound,
-                    &mut swept_objects,
-                )
-                .await?
+                let (observed, all_late) =
+                    crate::late_commit::observe_compaction_all_late(maintain_bucket_observed(
+                        &mut reach,
+                        store,
+                        clock,
+                        config,
+                        retention_window_ns,
+                        lease,
+                        &bucket,
+                        rewrite_bound,
+                        &mut swept_objects,
+                    ))
+                    .await;
+                plan_all_late = all_late;
+                observed?
             };
         shard_deferred = matches!(
             compaction,
@@ -2352,7 +2467,13 @@ pub async fn scan_and_maintain_with_memo(
                 )) => report.geometry_unsupported += 1,
                 Some(ClaimedCompaction::Ran(CompactionOutcome::BelowMinInputs { count })) => {
                     report.already_done += 1;
-                    report.l0_records_pending += count;
+                    if !plan_all_late {
+                        report.l0_records_pending += count;
+                    }
+                }
+                Some(ClaimedCompaction::Ran(CompactionOutcome::AllInputsLate { .. })) => {
+                    crate::late_commit::count_all_inputs_late(signal);
+                    report.already_done += 1;
                 }
                 Some(ClaimedCompaction::Ran(
                     CompactionOutcome::AlreadyCompacted
@@ -2392,6 +2513,9 @@ pub async fn scan_and_maintain_with_memo(
             retention_outcome,
             RetentionOutcome::NoPolicy | RetentionOutcome::NotSealed | RetentionOutcome::NotExpired
         );
+        if retention_left_live && awaits_compaction(&compaction, claim_deferred, geometry_refused) {
+            backlog.waiting.push(plannable_from_ns(&bucket, config));
+        }
 
         // Update the memo from this fresh, authoritative evaluation: remember a
         // newly terminal bucket, and forget one that transitioned away from a
@@ -2422,13 +2546,29 @@ pub async fn scan_and_maintain_with_memo(
                 memo.mark_terminal(key, state, now);
                 // Carry this evaluation's below-threshold population on the
                 // entry so the ticks that skip the bucket can still add it.
-                if let Some(CompactionOutcome::BelowMinInputs { count }) = ran {
-                    memo.set_l0_records_pending(&key, count);
+                match ran {
+                    Some(CompactionOutcome::BelowMinInputs { count }) if !plan_all_late => {
+                        memo.set_l0_records_pending(&key, count);
+                    }
+                    // The pass counts no pending record for either all-late
+                    // shape.
+                    Some(
+                        CompactionOutcome::BelowMinInputs { .. }
+                        | CompactionOutcome::AllInputsLate { .. },
+                    ) => {
+                        memo.set_l0_records_pending(&key, 0);
+                    }
+                    _ => {}
                 }
             }
             None => memo.forget(&key),
         }
     }
+    (
+        report.compaction_backlog_buckets,
+        report.compaction_backlog_oldest_age_ns,
+        report.compaction_backlog_oldest_plannable_from_ns,
+    ) = backlog.close(clock.now_ns());
 
     // The orphan-marker rule (ADR-1133 decision 6) runs on a pass that gated a
     // candidate, reusing that pass's marker LIST.
@@ -4250,6 +4390,7 @@ mod invalidate_tests {
             }],
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         store
             .put(

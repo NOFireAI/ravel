@@ -30,7 +30,8 @@ use ravel_types::accounting::{AccessIntent, AccountedOp};
 use serde_json::{Value as Json, json};
 
 use crate::{
-    DecodedCacheStats, IntentCacheCounts, KeyIndexStats, SignalStats, SqlStats, StatementCacheStats,
+    DecodedCacheStats, IntentCacheCounts, KeyIndexStats, PhaseCosts, SignalStats, SqlStats,
+    StatementCacheStats,
 };
 
 /// One entry per [`QueryPhase`], in [`QueryPhase::ALL`] order, each phase
@@ -45,13 +46,44 @@ use crate::{
 /// The three byte figures sum to the plan's RLOG plan-read bytes, which are
 /// its `s3GetWireBytes` unless the statement also loaded a logs `.cstat`.
 ///
+/// The `probe` entry carries the probe-labelled RLOG GETs split the same way
+/// (issue #5121, [`ravel_query::ProbeWireSplit`]), under the same
+/// `tailSectionWireBytes`/`tailSectionGetRequests` and
+/// `wholeObjectWireBytes`/`wholeObjectGetRequests` names, with
+/// `otherWireBytes`/`otherGetRequests` for every other read: a BLOCKS-reaching
+/// range, and a suffix probe or footer chase shorter than the object, charged
+/// before its footer was parsed. Each GET is in exactly one of the three. On the SQL logs scan
+/// these GETs are counted in the `scan` entry's `s3GetWireBytes`, the entry
+/// whose handle the partition's reads are called with, so the probe split is
+/// not a part of the probe entry's own `s3GetWireBytes`.
+///
 /// Every entry carries `refetchWireBytes` and `refetchGetRequests` (issue
 /// #5093, [`ravel_query::RefetchCounts`]): the RLOG bytes this entry's GETs
 /// fetched that the statement had already fetched for the same object, and
 /// the GETs that fetched any. A re-fetch is charged to the entry whose handle
 /// counted the GET ([`ravel_query::RefetchScope::entry`]), so both are inside
 /// the same entry's `s3GetWireBytes` and `s3GetRequests`, not added to them.
-pub fn phase_costs_json(snapshot: &PhaseAccountingSnapshot) -> Vec<Json> {
+///
+/// Every entry carries `s3GetHttpRequests` beside `s3GetRequests` (ADR-5171
+/// decision 4): `s3GetRequests` counts the entry's store GET calls, and
+/// `s3GetHttpRequests` is that count plus the HTTP requests the entry's
+/// charge sites counted beyond one per call
+/// ([`ravel_types::accounting::QueryAccountingSnapshot::s3_get_extra_requests`]).
+///
+/// The `scan` entry carries the logs scans' GETs split by the kind of open
+/// that issued them (ADR-5173 decision 6, [`crate::ScanWireSplit`]):
+/// `thresholdUnitWireBytes` with `thresholdUnitGetRequests` for the opens of
+/// planned units under a confirmed TopK, and `unplannedWireBytes` with
+/// `unplannedGetRequests` for the opens of unplanned units. Each byte figure
+/// is wire bytes as those GETs transferred them, the bytes a coalesced range
+/// bridged included and cache-served bytes excluded; each GET figure counts
+/// store GET calls. Both pairs are inside the entry's `s3GetWireBytes` and
+/// `s3GetRequests` and count a GET, a retried one included, as those two
+/// count it. The entry's bytes in neither pair are those of its other reads,
+/// among them the opens of a whole-segment fast-path scan and of planned
+/// units in a scan with no confirmed TopK.
+pub fn phase_costs_json(costs: &PhaseCosts) -> Vec<Json> {
+    let snapshot = &costs.phases;
     QueryPhase::ALL
         .iter()
         .map(|phase| {
@@ -59,6 +91,9 @@ pub fn phase_costs_json(snapshot: &PhaseAccountingSnapshot) -> Vec<Json> {
             let mut entry = json!({
                 "phase": phase.name(),
                 "s3GetRequests": s.s3_requests(AccountedOp::Get),
+                "s3GetHttpRequests": s
+                    .s3_requests(AccountedOp::Get)
+                    .saturating_add(s.s3_get_extra_requests()),
                 "s3GetWireBytes": s.s3_bytes(AccountedOp::Get),
                 "s3ListRequests": s.s3_requests(AccountedOp::List),
                 "s3HeadRequests": s.s3_requests(AccountedOp::Head),
@@ -84,6 +119,34 @@ pub fn phase_costs_json(snapshot: &PhaseAccountingSnapshot) -> Vec<Json> {
                     ("wholeObjectGetRequests", split.whole_object_gets),
                     ("bridgedWireBytes", split.bridged_bytes),
                     ("bridgedGetRequests", split.bridged_gets),
+                ] {
+                    fields.insert(key.into(), value.into());
+                }
+            }
+            if *phase == QueryPhase::Probe
+                && let Some(fields) = entry.as_object_mut()
+            {
+                let split = &snapshot.probe_wire;
+                for (key, value) in [
+                    ("tailSectionWireBytes", split.tail_section_bytes),
+                    ("tailSectionGetRequests", split.tail_section_gets),
+                    ("wholeObjectWireBytes", split.whole_object_bytes),
+                    ("wholeObjectGetRequests", split.whole_object_gets),
+                    ("otherWireBytes", split.other_bytes),
+                    ("otherGetRequests", split.other_gets),
+                ] {
+                    fields.insert(key.into(), value.into());
+                }
+            }
+            if *phase == QueryPhase::Scan
+                && let Some(fields) = entry.as_object_mut()
+            {
+                let split = &costs.scan_wire;
+                for (key, value) in [
+                    ("thresholdUnitWireBytes", split.threshold_unit_bytes),
+                    ("thresholdUnitGetRequests", split.threshold_unit_gets),
+                    ("unplannedWireBytes", split.unplanned_bytes),
+                    ("unplannedGetRequests", split.unplanned_gets),
                 ] {
                     fields.insert(key.into(), value.into());
                 }
@@ -271,6 +334,10 @@ pub fn pruning_json(stats: &SqlStats) -> Json {
         "blocksPrunedByPostings": stats.blocks_pruned_by_postings,
         "blocksSkippedByThreshold": stats.blocks_skipped_by_threshold,
         "segmentsSkippedByThreshold": stats.segments_skipped_by_threshold,
+        "blocksSkippedBeforeFetch": stats.blocks_skipped_before_fetch,
+        "thresholdUnitsFetched": stats.threshold_units_fetched,
+        "thresholdUnitsDecoded": stats.threshold_units_decoded,
+        "unplannedSegmentsOpened": stats.unplanned_segments_opened,
         "blocksPredicateDropped": stats.blocks_predicate_dropped,
         "rowsPredicateEvaluated": stats.rows_predicate_evaluated,
         "containsCellsTested": stats.contains_cells_tested,
@@ -319,6 +386,39 @@ pub fn key_index_json(figures: &KeyIndexStats) -> Json {
         "keysProbed": figures.keys_probed,
         "skippedByBudget": figures.skipped_by_budget,
         "skipIdxDropped": figures.skip_idx_dropped,
+    })
+}
+
+/// A `has_word` count's count-index figures (ADR-5255 decision 9), rendered
+/// as `stats.countIndex`: outputs per outcome (every reason, zeros
+/// included), the rows the index answered, and the index's reads by phase,
+/// `probe` for the `.cidx` objects and `plan` for straddling objects'
+/// SKIP_IDX. Both byte figures are wire bytes of whole and ranged GETs.
+/// See [`crate::CountIndexStats`] for the rest.
+pub fn count_index_json(figures: &crate::CountIndexStats) -> Json {
+    let outputs: serde_json::Map<String, Json> = figures
+        .outputs
+        .iter()
+        .map(|(outcome, n)| (outcome.name().to_owned(), Json::from(*n)))
+        .collect();
+    json!({
+        "outputs": outputs,
+        "coveredRows": figures.covered_rows,
+        "rowsTotalOutputs": figures.rows_total_outputs,
+        "reads": {
+            "probe": {
+                "getRequests": figures.probe_get_requests,
+                "wireBytes": figures.probe_wire_bytes,
+            },
+            "plan": {
+                "getRequests": figures.plan_get_requests,
+                "wireBytes": figures.plan_wire_bytes,
+            },
+        },
+        "verifyBlocksDecoded": figures.verify_blocks_decoded,
+        "edgeBlocksDecoded": figures.edge_blocks_decoded,
+        "voidedOutputs": figures.voided_outputs,
+        "scanSegments": figures.scan_segments,
     })
 }
 
@@ -410,7 +510,7 @@ mod tests {
     fn phase_costs_json_names_every_phase_exactly_once() {
         let phases = PhaseAccounting::new();
         let snapshot = phases.snapshot();
-        let entries = phase_costs_json(&snapshot);
+        let entries = phase_costs_json(&snapshot.into());
         let names: Vec<&str> = entries
             .iter()
             .map(|e| e["phase"].as_str().expect("phase is a string"))
@@ -440,7 +540,7 @@ mod tests {
         }
 
         let snapshot = phases.snapshot();
-        let entries = phase_costs_json(&snapshot);
+        let entries = phase_costs_json(&snapshot.into());
         let total_bytes: u64 = entries
             .iter()
             .map(|e| e["s3GetWireBytes"].as_u64().expect("u64"))
@@ -584,25 +684,38 @@ mod tests {
         assert_eq!(rendered["admittedBytes"], 8);
     }
 
-    /// `phase_costs_json`'s per-phase key set is exactly the fifteen fields
+    /// `phase_costs_json`'s per-phase key set is exactly the sixteen fields
     /// below, no more and no fewer: the twelve of `ravel_query::http::json`'s
     /// PromQL `stats.phases` rendering (`http/json.rs`'s `PhaseCostJson`),
     /// whose names must match since the two renderings are independently
     /// maintained, the two re-fetch figures (issue #5093), which the
-    /// PromQL rendering does not carry: it reads no RLOG object, and
+    /// PromQL rendering does not carry: it reads no RLOG object,
     /// `s3HeadRequests` (issue #5068), which the PromQL rendering does not
-    /// carry either. Exact set
+    /// carry either, and `s3GetHttpRequests` (ADR-5171 decision 4), which
+    /// that rendering leaves out by the same decision. Exact set
     /// equality, not a per-key `contains`, so a stray extra key fails this
     /// the same way a missing one does. The `plan` entry alone adds the six
-    /// plan wire split keys, for the same reason.
+    /// plan wire split keys, for the same reason, the `probe` entry alone
+    /// the six probe wire split keys (issue #5121), and the `scan` entry
+    /// alone the four unit split keys (ADR-5173 decision 6), each carrying
+    /// its own [`crate::ScanWireSplit`] field.
     #[test]
     fn phase_costs_json_names_every_field_exactly_once() {
         let phases = PhaseAccounting::new();
-        let snapshot = phases.snapshot();
-        let entries = phase_costs_json(&snapshot);
+        let costs = PhaseCosts {
+            phases: phases.snapshot(),
+            scan_wire: crate::ScanWireSplit {
+                threshold_unit_bytes: 71,
+                threshold_unit_gets: 73,
+                unplanned_bytes: 79,
+                unplanned_gets: 83,
+            },
+        };
+        let entries = phase_costs_json(&costs);
         let expected: std::collections::BTreeSet<&str> = [
             "phase",
             "s3GetRequests",
+            "s3GetHttpRequests",
             "s3GetWireBytes",
             "s3ListRequests",
             "s3HeadRequests",
@@ -628,16 +741,86 @@ mod tests {
             "bridgedWireBytes",
             "bridgedGetRequests",
         ]);
+        let mut probe_expected = expected.clone();
+        probe_expected.extend([
+            "tailSectionWireBytes",
+            "tailSectionGetRequests",
+            "wholeObjectWireBytes",
+            "wholeObjectGetRequests",
+            "otherWireBytes",
+            "otherGetRequests",
+        ]);
+        let scan_split = [
+            ("thresholdUnitWireBytes", 71),
+            ("thresholdUnitGetRequests", 73),
+            ("unplannedWireBytes", 79),
+            ("unplannedGetRequests", 83),
+        ];
+        let mut scan_expected = expected.clone();
+        scan_expected.extend(scan_split.map(|(key, _)| key));
         for entry in &entries {
             let object = entry.as_object().expect("phase entry renders an object");
             let keys: std::collections::BTreeSet<&str> =
                 object.keys().map(String::as_str).collect();
             if object["phase"] == "plan" {
                 assert_eq!(keys, plan_expected);
+            } else if object["phase"] == "probe" {
+                assert_eq!(keys, probe_expected);
+            } else if object["phase"] == "scan" {
+                assert_eq!(keys, scan_expected);
+                for (key, value) in scan_split {
+                    assert_eq!(object[key].as_u64(), Some(value), "{key}: {entry}");
+                }
             } else {
                 assert_eq!(keys, expected);
             }
         }
+    }
+
+    /// `s3GetHttpRequests` is the entry's own `s3GetRequests` plus the entry's
+    /// own extra requests (ADR-5171 decision 4), and `s3GetRequests` is the
+    /// count of calls whatever the extra. Plan: 2 GET calls and 7 extra, so
+    /// 9. Scan: 3 calls and 4 extra, so 7. Resolve: 1 call and none, so 1.
+    /// Probe: no call and none, so 0. A LIST and a HEAD on the plan entry add
+    /// to neither figure.
+    #[test]
+    fn phase_costs_json_adds_each_entrys_extra_requests_to_its_get_calls() {
+        let phases = PhaseAccounting::new();
+        for (handle, calls, extra) in [
+            (phases.resolve(), 1u64, 0u64),
+            (phases.plan(), 2, 7),
+            (phases.scan(), 3, 4),
+        ] {
+            for _ in 0..calls {
+                handle.record_s3_request(AccountedOp::Get);
+            }
+            handle.add_s3_get_extra_requests(extra);
+        }
+        phases.plan().record_s3_request(AccountedOp::List);
+        phases.plan().record_s3_request(AccountedOp::Head);
+
+        let entries = phase_costs_json(&phases.snapshot().into());
+        let figures: Vec<(&str, u64, u64)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e["phase"].as_str().expect("phase is a string"),
+                    e["s3GetRequests"].as_u64().expect("u64"),
+                    e["s3GetHttpRequests"].as_u64().expect("u64"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            figures,
+            vec![
+                ("resolve", 1, 1),
+                ("plan", 2, 9),
+                ("probe", 0, 0),
+                ("scan", 3, 7),
+                ("keyIndex", 0, 0),
+                ("fetch", 0, 0),
+            ]
+        );
     }
 
     /// The re-fetch figures land on the entry whose handle counted the
@@ -669,7 +852,7 @@ mod tests {
         read(&p0, 250, 252, QueryPhase::Probe);
         let snapshot = phases.snapshot();
 
-        let entries = phase_costs_json(&snapshot);
+        let entries = phase_costs_json(&snapshot.into());
         let figures: Vec<(u64, u64)> = entries
             .iter()
             .map(|e| {
@@ -696,6 +879,39 @@ mod tests {
         );
     }
 
+    /// The probe wire split (issue #5121) renders on the probe entry, each key
+    /// from its own figure: one tail-section GET of 7 bytes, two whole-object
+    /// GETs of 30, one other GET of 5, and a scan-labelled GET the split
+    /// ignores. No other entry carries the probe keys.
+    #[test]
+    fn probe_wire_split_renders_on_the_probe_entry() {
+        use ravel_query::WireKind;
+        let phases = PhaseAccounting::new();
+        let scope = phases.refetch_scope(QueryPhase::Scan, None);
+        scope.record_wire_kind(QueryPhase::Probe, WireKind::TailSection, 7);
+        scope.record_wire_kind(QueryPhase::Probe, WireKind::WholeObject, 10);
+        scope.record_wire_kind(QueryPhase::Probe, WireKind::WholeObject, 20);
+        scope.record_wire_kind(QueryPhase::Probe, WireKind::Other, 5);
+        scope.record_wire_kind(QueryPhase::Scan, WireKind::TailSection, 1_000);
+        let entries = phase_costs_json(&phases.snapshot().into());
+        let probe = &entries[2];
+        assert_eq!(probe["phase"], "probe");
+        for (key, want) in [
+            ("tailSectionWireBytes", 7),
+            ("tailSectionGetRequests", 1),
+            ("wholeObjectWireBytes", 30),
+            ("wholeObjectGetRequests", 2),
+            ("otherWireBytes", 5),
+            ("otherGetRequests", 1),
+        ] {
+            assert_eq!(probe[key], want, "{key} in {probe}");
+        }
+        assert_eq!(entries[1]["tailSectionWireBytes"], 0, "plan keeps its own");
+        for entry in entries.iter().filter(|e| e["phase"] != "probe") {
+            assert!(entry.get("otherWireBytes").is_none(), "{entry}");
+        }
+    }
+
     /// `signals_json` renders one entry per record, in the given order, each
     /// with exactly the four keys below, and its `phases` exactly as
     /// `phase_costs_json` renders the same snapshot.
@@ -710,7 +926,7 @@ mod tests {
                 table: "samples",
                 segments: 3,
                 segments_pruned: 2,
-                phases: samples.snapshot(),
+                phases: samples.snapshot().into(),
                 budgets: None,
                 key_index: None,
             },
@@ -718,7 +934,7 @@ mod tests {
                 table: "logs",
                 segments: 1,
                 segments_pruned: 0,
-                phases: logs.snapshot(),
+                phases: logs.snapshot().into(),
                 budgets: None,
                 key_index: None,
             },
@@ -800,7 +1016,7 @@ mod tests {
                 table: "spans",
                 segments: 0,
                 segments_pruned: 0,
-                phases: spans.snapshot(),
+                phases: spans.snapshot().into(),
                 budgets: None,
                 key_index: Some(KeyIndexStats::default()),
             },
@@ -808,7 +1024,7 @@ mod tests {
                 table: "logs",
                 segments: 0,
                 segments_pruned: 0,
-                phases: logs.snapshot(),
+                phases: logs.snapshot().into(),
                 budgets: None,
                 key_index: None,
             },
@@ -989,6 +1205,10 @@ mod tests {
             blocks_pruned_by_postings: 5,
             blocks_skipped_by_threshold: 13,
             segments_skipped_by_threshold: 2,
+            blocks_skipped_before_fetch: 59,
+            threshold_units_fetched: 61,
+            threshold_units_decoded: 67,
+            unplanned_segments_opened: 89,
             blocks_predicate_dropped: 17,
             rows_predicate_evaluated: 19,
             contains_cells_tested: 31,
@@ -1091,8 +1311,8 @@ mod tests {
         }
     }
 
-    /// `pruning_json`'s key set is exactly the seventeen counters below, each
-    /// carrying its own `SqlStats` field.
+    /// `pruning_json`'s key set is exactly the twenty-one counters below,
+    /// each carrying its own `SqlStats` field.
     #[test]
     fn pruning_json_names_every_field_exactly_once() {
         let rendered = pruning_json(&distinct_stats());
@@ -1108,6 +1328,10 @@ mod tests {
             "blocksPrunedByPostings",
             "blocksSkippedByThreshold",
             "segmentsSkippedByThreshold",
+            "blocksSkippedBeforeFetch",
+            "thresholdUnitsFetched",
+            "thresholdUnitsDecoded",
+            "unplannedSegmentsOpened",
             "blocksPredicateDropped",
             "rowsPredicateEvaluated",
             "containsCellsTested",
@@ -1130,6 +1354,10 @@ mod tests {
             ("blocksPrunedByPostings", 5),
             ("blocksSkippedByThreshold", 13),
             ("segmentsSkippedByThreshold", 2),
+            ("blocksSkippedBeforeFetch", 59),
+            ("thresholdUnitsFetched", 61),
+            ("thresholdUnitsDecoded", 67),
+            ("unplannedSegmentsOpened", 89),
             ("blocksPredicateDropped", 17),
             ("rowsPredicateEvaluated", 19),
             ("containsCellsTested", 31),

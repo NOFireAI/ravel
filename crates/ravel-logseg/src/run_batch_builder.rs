@@ -13,7 +13,7 @@
 //! cell-form is looked up again, by its kept content hash, at each later run.
 
 use std::collections::{BTreeMap, HashMap};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,6 +21,7 @@ use ravel_types::logstream::AttrValue;
 
 use crate::columnar_batch::{
     AppendSource, Bitmap, ColumnarBatchBuilder, ColumnarLogBatch, DynCells, DynColumn,
+    PrehashedMap, key_hash,
 };
 use crate::error::LogSegError;
 use crate::run_batch::{RunColumn, RunLogBatch};
@@ -170,8 +171,9 @@ impl<'a> RunAppendSource<'a> {
 struct DestColumn {
     name: String,
     values: DynCells,
-    /// [`value_hash`] to the entries of that hash.
-    index: HashMap<u64, Vec<u32>>,
+    /// [`value_hash`] to the entries of that hash. The hash is the map hash:
+    /// entries of one hash are told apart by [`same_value`].
+    index: PrehashedMap<Vec<u32>>,
 }
 
 /// The values of cell-form sets for one `(name, type)`, kept apart from the
@@ -232,8 +234,9 @@ pub struct RunBatchBuilder {
     /// Each set's pairs, ascending by destination run column.
     set_pairs: Vec<(u32, u32)>,
     set_ends: Vec<u32>,
-    /// [`content_hash`] to the sets of that hash.
-    set_index: HashMap<u64, Vec<u32>>,
+    /// [`content_hash`] to the sets of that hash. The hash is the map hash:
+    /// sets of one hash are told apart by [`Self::same_content`].
+    set_index: PrehashedMap<Vec<u32>>,
     run_sets: Vec<u32>,
     run_ends: Vec<u32>,
     cell_form: Vec<CellFormColumn>,
@@ -268,7 +271,7 @@ impl RunBatchBuilder {
             column_of: HashMap::new(),
             set_pairs: Vec::new(),
             set_ends: vec![0],
-            set_index: HashMap::new(),
+            set_index: PrehashedMap::default(),
             run_sets: Vec::new(),
             run_ends: Vec::new(),
             cell_form: Vec::new(),
@@ -608,7 +611,7 @@ impl RunBatchBuilder {
         self.columns.push(DestColumn {
             name: column.name().to_string(),
             values: DynCells::new(column.field_type()),
-            index: HashMap::new(),
+            index: PrehashedMap::default(),
         });
         self.column_of
             .entry(column.name().to_string())
@@ -814,39 +817,62 @@ fn attr_bits_eq(a: &AttrValue, b: &AttrValue) -> bool {
     }
 }
 
-/// A hash equal for every two cells [`same_value`] calls equal.
-fn value_hash(cells: &DynCells, i: usize) -> u64 {
-    let mut h = DefaultHasher::new();
-    match cells {
-        DynCells::Str(v) => v.get(i).hash(&mut h),
-        DynCells::Bytes(b) => {
-            b.nested_at(i).is_some().hash(&mut h);
-            b.values.get(i).hash(&mut h);
+/// Cell `i` of a column as a hash input: equal input for every two cells
+/// [`same_value`] calls equal.
+struct CellKey<'a>(&'a DynCells, usize);
+
+impl Hash for CellKey<'_> {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        let i = self.1;
+        match self.0 {
+            DynCells::Str(v) => v.get(i).hash(h),
+            DynCells::Bytes(b) => {
+                b.nested_at(i).is_some().hash(h);
+                b.values.get(i).hash(h);
+            }
+            DynCells::I64(v) => v[i].hash(h),
+            DynCells::F64(v) => v[i].to_bits().hash(h),
+            DynCells::Bool(v) => v[i].hash(h),
         }
-        DynCells::I64(v) => v[i].hash(&mut h),
-        DynCells::F64(v) => v[i].to_bits().hash(&mut h),
-        DynCells::Bool(v) => v[i].hash(&mut h),
     }
-    h.finish()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The value every [`value_hash`] and [`content_hash`] on this thread
+    /// returns while set, so a test puts distinct values in one bucket.
+    static FORCED_HASH: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// A hash equal for every two cells [`same_value`] calls equal: one
+/// [`key_hash`] of the cell, the tenant-keyed SipHash (#3228).
+fn value_hash(cells: &DynCells, i: usize) -> u64 {
+    #[cfg(test)]
+    if let Some(forced) = FORCED_HASH.get() {
+        return forced;
+    }
+    key_hash(CellKey(cells, i))
 }
 
 /// A hash of source set `s`'s content, equal for every two sets whose pairs
-/// match by `(name, type)` and [`same_value`], in any pair order.
+/// match by `(name, type)` and [`same_value`], in any pair order: the
+/// wrapping sum of one [`key_hash`] per pair.
 fn content_hash(batch: &RunLogBatch, s: usize) -> u64 {
-    let pairs = batch.set(s);
-    let mut sum = 0u64;
-    for &(c, e) in pairs {
-        let column = &batch.run_columns()[c as usize];
-        let mut h = DefaultHasher::new();
-        column.name().hash(&mut h);
-        column.field_type().to_u8().hash(&mut h);
-        value_hash(column.values(), e as usize).hash(&mut h);
-        sum = sum.wrapping_add(h.finish());
+    #[cfg(test)]
+    if let Some(forced) = FORCED_HASH.get() {
+        return forced;
     }
-    let mut h = DefaultHasher::new();
-    pairs.len().hash(&mut h);
-    sum.hash(&mut h);
-    h.finish()
+    let mut sum = 0u64;
+    for &(c, e) in batch.set(s) {
+        let column = &batch.run_columns()[c as usize];
+        let pair = key_hash((
+            column.name(),
+            column.field_type().to_u8(),
+            CellKey(column.values(), e as usize),
+        ));
+        sum = sum.wrapping_add(pair);
+    }
+    sum
 }
 
 fn poisoned() -> LogSegError {
@@ -866,7 +892,8 @@ mod tests {
     use ravel_types::logstream::LogStreamId;
 
     use super::*;
-    use crate::record::LogRecord;
+    use crate::record::{FieldType, LogRecord, canonical_value_bytes};
+    use crate::run_batch::RunColumn;
 
     /// `n` rows of one stream, no attributes, as one run of the empty set.
     fn source(n: usize) -> RunLogBatch {
@@ -927,5 +954,146 @@ mod tests {
         assert_poisoned(b.take(), "take");
         assert_poisoned(b.append_rows(&mut src, 0..1), "append");
         assert_poisoned(b.take(), "take after the refused append");
+    }
+
+    /// `values.len()` rows, row `i` a run of its own whose set is the one
+    /// pair `(name, values[i])`.
+    fn one_value_runs(name: &str, ft: FieldType, values: &[AttrValue]) -> RunLogBatch {
+        let n = values.len() as u32;
+        RunLogBatch::new(
+            source(values.len()).cells().clone(),
+            vec![RunColumn::new(
+                name.into(),
+                DynCells::from_values(ft, values).expect("values"),
+            )],
+            (0..n).map(|e| (0, e)).collect(),
+            (0..=n).collect(),
+            (1..=n).collect(),
+            (1..=n).collect(),
+        )
+        .expect("source")
+    }
+
+    /// Restores unforced hashing when a test ends, on a panic too.
+    struct ForcedHash;
+
+    impl ForcedHash {
+        fn set(hash: u64) -> Self {
+            FORCED_HASH.set(Some(hash));
+            ForcedHash
+        }
+    }
+
+    impl Drop for ForcedHash {
+        fn drop(&mut self) {
+            FORCED_HASH.set(None);
+        }
+    }
+
+    /// With every value hash and every content hash forced to one number,
+    /// distinct values stay distinct table entries and distinct sets stay
+    /// distinct destination sets, and equal ones from a second source still
+    /// join them: the hash only picks the bucket, [`same_value`] and
+    /// [`RunBatchBuilder::same_content`] decide.
+    #[test]
+    fn values_and_sets_forced_into_one_hash_bucket_stay_distinct() {
+        let list = AttrValue::List(vec![AttrValue::I64(1)]);
+        let list_bytes = AttrValue::Bytes(canonical_value_bytes(&list));
+        let cases: Vec<(FieldType, Vec<AttrValue>)> = vec![
+            (
+                FieldType::Str,
+                vec![
+                    AttrValue::Str("a".into()),
+                    AttrValue::Str("b".into()),
+                    AttrValue::Str(String::new()),
+                ],
+            ),
+            (
+                FieldType::I64,
+                vec![AttrValue::I64(1), AttrValue::I64(2), AttrValue::I64(-1)],
+            ),
+            (
+                FieldType::F64,
+                vec![
+                    AttrValue::F64(0.0),
+                    AttrValue::F64(-0.0),
+                    AttrValue::F64(f64::NAN),
+                ],
+            ),
+            (
+                FieldType::Bool,
+                vec![AttrValue::Bool(false), AttrValue::Bool(true)],
+            ),
+            // Equal bytes, one with a nested original: two values.
+            (FieldType::Bytes, vec![list, list_bytes]),
+        ];
+        let _forced = ForcedHash::set(7);
+        for (ft, values) in cases {
+            let n = values.len();
+            let reversed: Vec<AttrValue> = values.iter().rev().cloned().collect();
+            let first = one_value_runs("k", ft, &values);
+            let second = one_value_runs("k", ft, &reversed);
+            let mut b = RunBatchBuilder::new();
+            for batch in [&first, &second] {
+                let mut src = RunAppendSource::new(batch).expect("source");
+                b.append_rows(&mut src, 0..n).expect("append");
+            }
+
+            assert_eq!(b.num_sets(), n + 1, "{ft:?}: the empty set and {n} more");
+            assert_eq!(b.columns.len(), 1, "{ft:?}");
+            assert_eq!(b.columns[0].values.len(), n, "{ft:?}: {n} table entries");
+            // The collision happened: one bucket holds every value, and one
+            // every set.
+            assert_eq!(
+                b.columns[0].index.get(&7).map(Vec::len),
+                Some(n),
+                "{ft:?}: value bucket"
+            );
+            assert_eq!(b.columns[0].index.len(), 1, "{ft:?}");
+            assert_eq!(
+                b.set_index.get(&7).map(Vec::len),
+                Some(n),
+                "{ft:?}: set bucket"
+            );
+            assert_eq!(b.set_index.len(), 1, "{ft:?}");
+
+            let built = b.take().expect("take");
+            // The second source's first run carries the first source's last
+            // value, so those two runs join.
+            assert_eq!(built.num_runs(), 2 * n - 1, "{ft:?}");
+            let cells = built.to_columnar().expect("to_columnar");
+            assert_eq!(cells.dyn_columns.len(), 1, "{ft:?}");
+            let got: Vec<AttrValue> = (0..2 * n)
+                .map(|slot| cells.dyn_columns[0].cells.value(slot).expect("value"))
+                .collect();
+            let want: Vec<&AttrValue> = values.iter().chain(&reversed).collect();
+            assert_eq!(got.len(), want.len(), "{ft:?}");
+            for (row, (g, w)) in got.iter().zip(want).enumerate() {
+                assert!(attr_bits_eq(g, w), "{ft:?} row {row}: {g:?} is not {w:?}");
+            }
+        }
+    }
+
+    /// The index maps are keyed by the tenant-keyed [`key_hash`] of the value
+    /// and of the set's one pair, and hash that key to itself: one keyed
+    /// SipHash per lookup, none with fixed keys.
+    #[test]
+    fn index_maps_pass_the_keyed_hash_through() {
+        use std::hash::BuildHasher;
+
+        let src_batch = one_value_runs("k", FieldType::Str, &[AttrValue::Str("a".into())]);
+        let mut src = RunAppendSource::new(&src_batch).expect("source");
+        let mut b = RunBatchBuilder::new();
+        b.append_rows(&mut src, 0..1).expect("append");
+
+        let value = key_hash(b"a".as_slice());
+        let set = key_hash(("k", FieldType::Str.to_u8(), b"a".as_slice()));
+        assert_eq!(value_hash(src_batch.run_columns()[0].values(), 0), value);
+        assert_eq!(content_hash(&src_batch, 1), set);
+        let index = &b.columns[0].index;
+        assert_eq!(index.keys().copied().collect::<Vec<_>>(), [value]);
+        assert_eq!(b.set_index.keys().copied().collect::<Vec<_>>(), [set]);
+        assert_eq!(index.hasher().hash_one(value), value);
+        assert_eq!(b.set_index.hasher().hash_one(set), set);
     }
 }

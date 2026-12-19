@@ -54,7 +54,17 @@ pub enum CompactionOutcome {
     /// Also returned when compaction skips an input as unrewritable
     /// ([`CompactionInputSkipReason`]) and fewer than the minimum remain;
     /// `count` is then the number of writable inputs left, 0 when none is.
+    /// When every listed commit record is late and they number fewer than
+    /// the minimum, `count` is the number of late records.
     BelowMinInputs { count: usize },
+    /// The late-commit fence is on, the bucket's listing held at least
+    /// `min_compaction_inputs` commit records, and every one was stamped at
+    /// or after the bucket's late-commit cutoff, so the plan had no input
+    /// (ADR-4561, ADR-5060 decision 5.1). `count` is the number of late commit records. Nothing
+    /// was written and the records are still served. A store that re-stamped
+    /// its objects on copy or restore leaves a bucket like this; it compacts
+    /// only under `--late-commit-fence off`.
+    AllInputsLate { count: usize },
     /// An input object carries a format version outside this build's reader
     /// window, and its bytes match its commit record's content hash, so it is
     /// intact data another build can read (ADR-2708 D5b). The bucket is left
@@ -484,13 +494,14 @@ pub fn compaction_admission_deferred_total(reason: AdmissionDeferReason) -> u64 
 static DEADLINE_WIDENED: AtomicU64 = AtomicU64::new(0);
 
 /// Units this process admitted past their CPU share for their deadline since
-/// it started (issue #3853): planned with reason `deadline_widening`, on the
-/// least cores above the share at which a lone unit's estimate fits the
-/// admission limit, or on the whole machine when it fits at none and cannot
-/// take the scatter route. A unit held on the share for the route (reason
-/// `share_route`) is not counted. An attempt of its bucket planned
-/// `deadline_widening` after the route refused it or its lifetime abandoned
-/// it is.
+/// it started (issue #3853): planned with reason `deadline_widening`, units
+/// that fit at no grant on the share's cores and cannot take the scatter
+/// route, on the least cores above the share at which a lone unit's estimate
+/// fits the admission limit, or on the whole machine when it fits at none. A
+/// unit that can take the route is held on the share (reason `share_route`)
+/// whether or not a count above the share would fit, and is not counted. An
+/// attempt of its bucket planned `deadline_widening` after the route refused
+/// it or its lifetime abandoned it is.
 pub fn compaction_deadline_widened_total() -> u64 {
     DEADLINE_WIDENED.load(Ordering::Relaxed)
 }
@@ -629,15 +640,39 @@ pub fn estimate_unit_wall_secs(
 /// lines/s of ingest on the same node, n2d-standard-8, 2026-12-12 (issue
 /// #3853 comment 7658540811).
 pub const ROUTE_MODEL_SPILL_WORKER_US_PER_ROW: f64 = 13.1;
-/// The scatter route's build cost per input row, in worker-microseconds
-/// (wall seconds x range workers / rows): the same five units measured 7.27
-/// to 7.55, and this is the upper end rounded up to one decimal, under the
-/// conditions of [`ROUTE_MODEL_SPILL_WORKER_US_PER_ROW`].
+/// The scatter route's build cost per input row for a unit with no CPU
+/// budget ([`CompactorConfig::rlog_unit_cpu_budget`] off, the default), in
+/// worker-microseconds (wall seconds x range workers / rows): the same five
+/// units measured 7.27 to 7.55, and this is the upper end rounded up to one
+/// decimal, under the conditions of [`ROUTE_MODEL_SPILL_WORKER_US_PER_ROW`].
+/// [`estimate_route_secs`] divides it by the range workers. A unit under
+/// the budget is priced with
+/// [`ROUTE_MODEL_BUDGETED_BUILD_CORE_US_PER_ROW`] instead.
 pub const ROUTE_MODEL_BUILD_WORKER_US_PER_ROW: f64 = 7.6;
+/// The scatter route's build cost per input row for a unit under the CPU
+/// budget ([`CompactorConfig::rlog_unit_cpu_budget`] on), in
+/// core-microseconds: the time the build's steps ran, summed over the
+/// threads that ran them, over its rows.
+/// [`estimate_budgeted_route_secs`] divides it by the share's cores. With
+/// the budget off [`ROUTE_MODEL_BUILD_WORKER_US_PER_ROW`] applies and this
+/// constant prices nothing.
+///
+/// One unit of 68,539,087 rows measured 255.8 s reading, 16.3 s ordering,
+/// 153.1 s appending, 28.2 s cutting and 923.3 s encoding, which is 1,376.7
+/// core-seconds and 20.09 per row, and this is that rounded up to one
+/// decimal. Measured 2026-12-14 with no unit CPU budget, at 3 range workers
+/// of 3 encode tasks on a share of 3 of an 8 vCPU node's cores while the
+/// node ingested (issue #3853 comment 7708324800). Three changes to the
+/// part encode have merged since (pull requests #5152, #5160 and #5161) and
+/// are predicted, not measured, to lower the figure to about 18.0 to 19.1.
+pub const ROUTE_MODEL_BUDGETED_BUILD_CORE_US_PER_ROW: f64 = 20.1;
 
 /// The predicted wall seconds of the scatter route's spill and build, after
-/// its plan, for `rows` input rows on `spill_workers` and `range_workers`
-/// on a `core_share` of the cores:
+/// its plan, for a unit with no CPU budget
+/// ([`CompactorConfig::rlog_unit_cpu_budget`] off, the default): `rows`
+/// input rows on `spill_workers` and `range_workers` on a `core_share` of
+/// the cores. [`estimate_budgeted_route_secs`] prices a unit under the
+/// budget.
 ///
 /// `rows x s / min(Ws, share) + rows x b / min(Wr, share)`, each divisor at
 /// least 1, with `s` = [`ROUTE_MODEL_SPILL_WORKER_US_PER_ROW`] and `b` =
@@ -659,7 +694,9 @@ pub const ROUTE_MODEL_BUILD_WORKER_US_PER_ROW: f64 = 7.6;
 /// | 105,493,203 | 1,091.9 | 1,053.0 | 0.96 |
 ///
 /// Not measured: worker counts other than 2, and a node with no ingest
-/// load. Those shapes are predicted.
+/// load. Those shapes are predicted. At 3 range workers on a share of 3
+/// the build term gives a build of 68,539,087 rows 173.6 s, and that
+/// build, with no budget, took 263 s (issue #3853 comment 7708324800).
 pub fn estimate_route_secs(
     rows: u64,
     spill_workers: usize,
@@ -671,6 +708,50 @@ pub fn estimate_route_secs(
     let build = range_workers.max(1).min(share) as f64;
     rows as f64 * ROUTE_MODEL_SPILL_WORKER_US_PER_ROW / spill / 1e6
         + rows as f64 * ROUTE_MODEL_BUILD_WORKER_US_PER_ROW / build / 1e6
+}
+
+/// The predicted wall seconds of the scatter route's spill and build, after
+/// its plan, for a unit under the CPU budget
+/// ([`CompactorConfig::rlog_unit_cpu_budget`] on): `rows` input rows on
+/// `spill_workers` on a `core_share` of the cores. [`estimate_route_secs`]
+/// prices a unit with no budget.
+///
+/// `rows x s / min(Ws, share) + rows x b / share`, each divisor at least 1,
+/// with `s` = [`ROUTE_MODEL_SPILL_WORKER_US_PER_ROW`] and `b` =
+/// [`ROUTE_MODEL_BUDGETED_BUILD_CORE_US_PER_ROW`]. The spill constant is
+/// per worker as measured (wall seconds x workers / rows) and the build
+/// constant is per core, so no busy-cores factor
+/// ([`UNIT_MODEL_BUSY_CORES_PER_WORKER`]) applies to either.
+///
+/// The build term is the build's whole CPU cost over the share's cores,
+/// which is what a build held to its share takes when it keeps them busy.
+/// It counts no core above the share: the idle cores of
+/// [`CompactorConfig::rlog_unit_cpu_idle_cores`] are not reserved for the
+/// unit. The range worker count does not enter it.
+///
+/// No build under the budget has been measured against the term. Every
+/// measurement below is of a build with no budget, which runs more steps at
+/// once than its share has cores, so each measured shorter than this
+/// estimate. The measured unit, 68,539,087 rows at a share of 3: the build
+/// term gives 459.2 s and the build took 263 s, 0.57 of it. The five units
+/// of [`estimate_route_secs`]'s table, at 2 spill workers on a share of 2,
+/// spill plus build:
+///
+/// | rows | predicted s | measured s, no budget | measured / predicted |
+/// |---|---|---|---|
+/// | 61,378,050 | 1,018.9 | 611.6 | 0.60 |
+/// | 62,922,314 | 1,044.5 | 646.6 | 0.62 |
+/// | 63,889,905 | 1,060.6 | 654.7 | 0.62 |
+/// | 63,117,280 | 1,047.7 | 640.7 | 0.61 |
+/// | 105,493,203 | 1,751.2 | 1,053.0 | 0.60 |
+///
+/// Not measured: a build under the budget, spill worker counts other than
+/// 2, and a node with no ingest load. Those shapes are predicted.
+pub fn estimate_budgeted_route_secs(rows: u64, spill_workers: usize, core_share: usize) -> f64 {
+    let share = core_share.max(1);
+    let spill = spill_workers.max(1).min(share) as f64;
+    rows as f64 * ROUTE_MODEL_SPILL_WORKER_US_PER_ROW / spill / 1e6
+        + rows as f64 * ROUTE_MODEL_BUDGETED_BUILD_CORE_US_PER_ROW / share as f64 / 1e6
 }
 
 /// Per-process pacing of compaction units (issue #4927): the clock the
@@ -710,7 +791,7 @@ struct RunningUnits {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct RunningUnit {
+pub struct RunningUnit {
     id: u64,
     grant: UnitGrant,
     /// A unit admitted past its CPU share for its deadline, or held on the
@@ -1079,9 +1160,12 @@ pub(crate) struct EstimatePastLifetime {
     pub(crate) lifetime_ms: u64,
 }
 
-/// The scatter route's after-plan estimate: the run's elapsed time plus
+/// The scatter route's after-plan estimate: the run's elapsed time plus the
+/// route model's seconds, against the run's lifetime. With
+/// [`CompactorConfig::rlog_unit_cpu_budget`] off the model is
 /// [`estimate_route_secs`] at `spill_workers` and `range_workers` on
-/// `core_share` cores, against the run's lifetime. `Some` when, with
+/// `core_share` cores; with it on, [`estimate_budgeted_route_secs`] at
+/// `spill_workers` on `core_share` cores. `Some` when, with
 /// admission on, the estimated finish passes the lifetime. Unlike
 /// [`check_unit_estimate_after_plan`] it records no abandon on the run's
 /// [`RunDeadline`], counts nothing, logs nothing and keeps no shape, so a
@@ -1095,10 +1179,12 @@ pub(crate) fn route_estimate_past_lifetime(
     core_share: usize,
 ) -> Option<EstimatePastLifetime> {
     let (_, deadline) = run_admission(config)?;
-    let estimate = finish_estimate(
-        deadline,
-        estimate_route_secs(rows, spill_workers, range_workers, core_share),
-    );
+    let route_secs = if config.rlog_unit_cpu_budget {
+        estimate_budgeted_route_secs(rows, spill_workers, core_share)
+    } else {
+        estimate_route_secs(rows, spill_workers, range_workers, core_share)
+    };
+    let estimate = finish_estimate(deadline, route_secs);
     estimate.past_lifetime().then(|| EstimatePastLifetime {
         finish_ms: (estimate.finish_secs() * 1e3).ceil() as u64,
         lifetime_ms: u64::try_from(estimate.lifetime_ns / 1_000_000).unwrap_or(0),
@@ -1194,13 +1280,13 @@ pub(crate) fn check_run_deadline(
 /// What admission gives one unit: `1 / units` of the merge budget as its
 /// resident ceiling and of the cores as its share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct UnitGrant {
+pub struct UnitGrant {
     /// `k`: the unit runs as if `k` units shared the process.
-    units: usize,
+    pub units: usize,
     /// `budget / k`.
-    ceiling: u64,
+    pub ceiling: u64,
     /// `cores / k`, at least 1.
-    core_share: usize,
+    pub core_share: usize,
 }
 
 /// Run an admitted unit on its grant: the `k` admission granted, not the
@@ -1221,19 +1307,20 @@ fn grant_for(budget: u64, cores: usize, units: usize) -> UnitGrant {
 
 /// One unit's estimate under one grant, with the worker counts it priced.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct UnitEstimate {
-    secs: f64,
-    level1_workers: usize,
-    level2_workers: usize,
+pub struct UnitEstimate {
+    pub secs: f64,
+    pub level1_workers: usize,
+    pub level2_workers: usize,
 }
 
 /// A unit planned under its CPU share that fits the admission limit at no
 /// grant on the share's cores (issue #3853). It runs alone on `cores`: the
-/// least count above the share at which a lone unit fits; else, `fits`
-/// false, the share's cores when it can take the scatter route (`route`),
-/// or the usable cores when it cannot.
+/// share's cores when it can take the scatter route (`route`); else the
+/// least count above the share at which a lone unit fits, or the usable
+/// cores when it fits at none. `fits` is whether some count above the share
+/// fits, for a unit held on the share too.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct DeadlineWidening {
+pub struct DeadlineWidening {
     share_cores: usize,
     share_secs: f64,
     cores: usize,
@@ -1243,7 +1330,7 @@ struct DeadlineWidening {
 
 impl DeadlineWidening {
     /// The plan the unit runs on, from the plan it was priced under.
-    fn plan(&self, cpu: &crate::cpu_share::UnitCpuPlan) -> crate::cpu_share::UnitCpuPlan {
+    pub fn plan(&self, cpu: &crate::cpu_share::UnitCpuPlan) -> crate::cpu_share::UnitCpuPlan {
         if self.route {
             cpu.share_route()
         } else {
@@ -1254,7 +1341,7 @@ impl DeadlineWidening {
 
 /// What admission decided for one unit.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum AdmissionDecision {
+pub enum AdmissionDecision {
     /// Run now under `grant`. `forced` is a unit that fits at no grant but
     /// runs because nothing else does. `widened` is set for a unit planned
     /// past its CPU share ([`decide_admission_under_plan`]).
@@ -1332,21 +1419,22 @@ fn decide_admission(
 }
 
 /// [`decide_admission`] on `cpu`'s cores, with deadline widening (issue
-/// #3853): when a unit planned under the share (reason `share`, below the
-/// usable cores) fits at no grant on the share's cores and nothing else
-/// runs, the decision that would force-admit it at the share instead admits
-/// it alone at `k = 1` on the least core count above the share, up to the
-/// usable cores, at which its estimate fits `limit_secs`. When it fits at
-/// none and `route` says it can take the scatter route, it is force-admitted
-/// on the share's cores, where the merge calls the route when the unit's
-/// geometry sends it to the two-level merge and the route's own checks
-/// decide whether the route builds it; when it cannot, it is force-admitted
-/// on the usable cores, as with no share. [`decide_unit`] passes `route`
-/// false for a bucket with a route refusal or a `share_route` lifetime
-/// abandon recorded. A unit planned on the whole machine, or one that
-/// fits at some grant on the share's cores, is decided exactly as
-/// [`decide_admission`] decides it.
-fn decide_admission_under_plan(
+/// #3853): a unit planned under the share (reason `share`, below the usable
+/// cores) that fits at no grant on the share's cores while nothing else runs
+/// is decided by `route`. When `route` says it can take the scatter route, it
+/// is force-admitted alone on the share's cores at `k = 1`, whether or not a
+/// count above the share would fit; the merge calls the route when the unit's
+/// geometry sends it to the two-level merge, and the route's own checks
+/// decide whether the route builds it. When it cannot, it is admitted alone
+/// at `k = 1` on the least core count above the share, up to the usable
+/// cores, at which its estimate fits `limit_secs`, or force-admitted on the
+/// usable cores when it fits at none, as with no share. The upward search
+/// runs in both cases: the widening's `fits` says whether some count above
+/// the share fits. [`decide_unit`] passes `route` false for a bucket with a
+/// route refusal or a `share_route` lifetime abandon recorded. A unit planned
+/// on the whole machine, or one that fits at some grant on the share's
+/// cores, is decided exactly as [`decide_admission`] decides it.
+pub fn decide_admission_under_plan(
     running: &[RunningUnit],
     max_units: usize,
     cpu: &crate::cpu_share::UnitCpuPlan,
@@ -1377,24 +1465,25 @@ fn decide_admission_under_plan(
             route,
         })
     };
-    for cores in cpu.cores + 1..=cpu.usable_cores {
+    let fits_above = (cpu.cores + 1..=cpu.usable_cores).find_map(|cores| {
         let grant = grant_for(budget, cores, 1);
         let unit = estimate(&grant);
-        if unit.secs <= limit_secs {
-            return AdmissionDecision::Admit {
-                grant,
-                estimate: unit,
-                forced: false,
-                widened: widening(cores, true, false),
-            };
-        }
-    }
+        (unit.secs <= limit_secs).then_some((cores, grant, unit))
+    });
     if route {
         return AdmissionDecision::Admit {
             grant: share_grant,
             estimate: at_share,
             forced: true,
-            widened: widening(cpu.cores, false, true),
+            widened: widening(cpu.cores, fits_above.is_some(), true),
+        };
+    }
+    if let Some((cores, grant, unit)) = fits_above {
+        return AdmissionDecision::Admit {
+            grant,
+            estimate: unit,
+            forced: false,
+            widened: widening(cores, true, false),
         };
     }
     let grant = grant_for(budget, cpu.usable_cores, 1);
@@ -1409,7 +1498,7 @@ fn decide_admission_under_plan(
 /// One unit's estimate under `grant`: the worker counts the two-level merge
 /// would derive for `shape` there ([`crate::rlog::predicted_level_workers`]),
 /// priced by [`estimate_unit_wall_secs`].
-fn unit_estimate(
+pub fn unit_estimate(
     config: &CompactorConfig,
     shape: &crate::rlog::Level1Shape,
     stream_estimate: Option<u64>,
@@ -2193,13 +2282,25 @@ async fn compact_bucket_scoped(
         start_ns,
         config,
         &mut listing,
-        "compaction",
+        crate::late_commit::COMPACTION_PASS,
     ) {
         return Ok((ClaimedCompaction::Ran(CompactionOutcome::NotSealed), None));
     }
     // ADR-4561 R4: the on-time commit records are the whole L0 set, for the
     // minimum, the load and the identities the record names.
     let planning_keys = listing.planning_commit_keys();
+    // A bucket whose every record is late is judged on the count it would
+    // have had on time: one too small to compact on time stays
+    // `BelowMinInputs`.
+    if planning_keys.is_empty() && !listing.late_commit_keys.is_empty() {
+        let count = listing.late_commit_keys.len();
+        let outcome = if count >= config.min_compaction_inputs {
+            CompactionOutcome::AllInputsLate { count }
+        } else {
+            CompactionOutcome::BelowMinInputs { count }
+        };
+        return Ok((ClaimedCompaction::Ran(outcome), None));
+    }
     if planning_keys.len() < config.min_compaction_inputs {
         return Ok((
             ClaimedCompaction::Ran(CompactionOutcome::BelowMinInputs {
@@ -3033,6 +3134,7 @@ mod tests {
                 .collect(),
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         for p in &record.parts {
             let part_key =
@@ -4052,6 +4154,76 @@ mod pacing_tests {
         );
     }
 
+    /// The budgeted model on the five route units of issue #3853 comment
+    /// 7658540811, at 2 spill workers on a share of 2. Each prediction is
+    /// [`estimate_budgeted_route_secs`]'s doc comment figure, `rows x (13.1
+    /// / 2 + 20.1 / 2)` microseconds, which is 16.6 per row: 61,378,050
+    /// rows x 16.6 = 1,018.9 s. Spill plus build as measured, on builds
+    /// with no CPU budget, is 0.60 to 0.62 of it.
+    #[test]
+    fn budgeted_route_model_prices_the_five_measured_units() {
+        for (rows, spill_secs, build_secs, predicted, ratio) in [
+            (61_378_050, 388.6, 223.0, 1_018.9, 0.60),
+            (62_922_314, 409.2, 237.4, 1_044.5, 0.62),
+            (63_889_905, 415.9, 238.8, 1_060.6, 0.62),
+            (63_117_280, 407.0, 233.7, 1_047.7, 0.61),
+            (105_493_203, 669.5, 383.5, 1_751.2, 0.60),
+        ] {
+            let estimate = estimate_budgeted_route_secs(rows, 2, 2);
+            close(estimate, predicted);
+            assert_eq!(
+                estimate.to_bits(),
+                (rows as f64 * 13.1 / 2.0 / 1e6 + rows as f64 * 20.1 / 2.0 / 1e6).to_bits(),
+                "{rows}"
+            );
+            let measured: f64 = spill_secs + build_secs;
+            assert!(
+                ((measured / estimate) - ratio).abs() < 0.005,
+                "{rows}: {measured} / {estimate}"
+            );
+        }
+    }
+
+    /// The budgeted build constant is the measured unit's CPU cost per row
+    /// (issue #3853 comment 7708324800): 255.8 s reading + 16.3 ordering +
+    /// 153.1 appending + 28.2 cutting + 923.3 encoding = 1,376.7
+    /// core-seconds, over 68,539,087 rows 20.086 core-microseconds per row,
+    /// rounded up to one decimal, 20.1. Over a share of 3 the budgeted
+    /// build term is 68,539,087 x 20.1 / 3 = 459.21 s, the budgeted
+    /// estimate at 3 spill workers less its spill term of 68,539,087 x 13.1
+    /// / 3 = 299.29 s. The unit's build, with no budget, took 263 s, 0.573
+    /// of the term. The model for a unit with no budget gives that build,
+    /// at 3 range workers, 68,539,087 x 7.6 / 3 = 173.63 s.
+    #[test]
+    fn budgeted_route_model_build_term_is_the_measured_units_core_cost() {
+        const ROWS: u64 = 68_539_087;
+        let within = |actual: f64, expected: f64, tolerance: f64| {
+            assert!(
+                (actual - expected).abs() < tolerance,
+                "{actual} against {expected}"
+            );
+        };
+        let core_secs: f64 = 255.8 + 16.3 + 153.1 + 28.2 + 923.3;
+        within(core_secs, 1_376.7, 1e-9);
+        let per_row = core_secs / ROWS as f64 * 1e6;
+        within(per_row, 20.086, 0.001);
+        assert_eq!(
+            ((per_row * 10.0).ceil() / 10.0).to_bits(),
+            ROUTE_MODEL_BUDGETED_BUILD_CORE_US_PER_ROW.to_bits()
+        );
+        assert_eq!(
+            ROUTE_MODEL_BUDGETED_BUILD_CORE_US_PER_ROW.to_bits(),
+            20.1_f64.to_bits()
+        );
+        let spill = ROWS as f64 * ROUTE_MODEL_SPILL_WORKER_US_PER_ROW / 3.0 / 1e6;
+        within(spill, 299.29, 0.01);
+        let build = estimate_budgeted_route_secs(ROWS, 3, 3) - spill;
+        within(build, 459.21, 0.01);
+        within(263.0 / build, 0.573, 0.001);
+        let unbudgeted_build = estimate_route_secs(ROWS, 3, 3, 3) - spill;
+        within(unbudgeted_build, 173.63, 0.01);
+    }
+
     /// The rows of shard 1's unit in issue #3853 comment 7658540811.
     const MEASURED_ROWS: u64 = 109_822_045;
 
@@ -4171,6 +4343,162 @@ mod pacing_tests {
         );
     }
 
+    /// [`admitted_run`] for a unit under the CPU budget
+    /// ([`CompactorConfig::rlog_unit_cpu_budget`]), which the route's check
+    /// prices with [`estimate_budgeted_route_secs`].
+    fn budgeted_run(elapsed_secs: i64, lifetime_ns: i64) -> CompactorConfig {
+        assert!(!CompactorConfig::default().rlog_unit_cpu_budget);
+        CompactorConfig {
+            rlog_unit_cpu_budget: true,
+            ..admitted_run(elapsed_secs, lifetime_ns, false)
+        }
+    }
+
+    /// Under the CPU budget the route model prices the 109,822,045 row
+    /// unit's spill and build at 109,822,045 x (13.1 / 2 + 20.1 / 2)
+    /// microseconds, 1,823.045947 s, at 2 spill workers on a share of 2, so
+    /// 112 s into the run under the default hour the route's check does not
+    /// refuse it.
+    #[test]
+    fn budgeted_route_check_admits_the_measured_unit() {
+        let lifetime_ns = CompactorConfig::default().max_compaction_lifetime_ns;
+        assert_eq!(lifetime_ns, 3_600_000_000_000);
+        assert_eq!(
+            estimate_budgeted_route_secs(MEASURED_ROWS, 2, 2).to_bits(),
+            1_823.045_947_f64.to_bits()
+        );
+        let config = budgeted_run(112, lifetime_ns);
+        assert_eq!(
+            route_check(&config, MEASURED_ROWS, 2, 2),
+            None,
+            "the route finishes the measured unit inside its lifetime"
+        );
+    }
+
+    /// Under the CPU budget a unit too large for the route to finish is
+    /// refused with the budgeted model's finish. At 2 spill workers on a
+    /// share of 2 that model takes 16.6 microseconds a row, so 112 s into
+    /// the default hour 220,000,000 rows finish at 112 + 3,652 = 3,764 s
+    /// and are refused; 210,000,000 finish at 112 + 3,486 = 3,598 s and are
+    /// not. The check records no abandon on the run.
+    #[test]
+    fn budgeted_route_check_refuses_a_unit_past_its_lifetime_by_size() {
+        let lifetime_ns = CompactorConfig::default().max_compaction_lifetime_ns;
+        let config = budgeted_run(112, lifetime_ns);
+        assert_eq!(
+            route_check(&config, 220_000_000, 2, 2),
+            Some(EstimatePastLifetime {
+                finish_ms: 3_764_000,
+                lifetime_ms: 3_600_000,
+            }),
+            "refused by size"
+        );
+        assert_eq!(
+            route_check(&config, 210_000_000, 2, 2),
+            None,
+            "ten million rows fewer finish inside the lifetime"
+        );
+        let deadline = config.run_deadline.as_ref().expect("deadline");
+        assert!(
+            !deadline.abandoned.load(Ordering::Acquire),
+            "the route's check records no abandon"
+        );
+    }
+
+    /// Under the CPU budget a unit started too late for the route to finish
+    /// is refused with the budgeted model's finish: the 109,822,045 row
+    /// unit, priced at 1,823.045947 s, 1,777 s into its run finishes at
+    /// 3,600,046 ms and is refused; 1,776 s in it is not. With admission
+    /// off the check refuses nothing.
+    #[test]
+    fn budgeted_route_check_refuses_a_unit_past_its_lifetime_by_elapsed_time() {
+        let lifetime_ns = CompactorConfig::default().max_compaction_lifetime_ns;
+        let late = budgeted_run(1_777, lifetime_ns);
+        assert_eq!(
+            route_check(&late, MEASURED_ROWS, 2, 2),
+            Some(EstimatePastLifetime {
+                finish_ms: 3_600_046,
+                lifetime_ms: 3_600_000,
+            }),
+            "refused by elapsed time"
+        );
+        let earlier = budgeted_run(1_776, lifetime_ns);
+        assert_eq!(
+            route_check(&earlier, MEASURED_ROWS, 2, 2),
+            None,
+            "a second less elapsed finishes inside the lifetime"
+        );
+
+        let off = CompactorConfig {
+            unit_pacing: Some(Arc::new(UnitPacing::new(Arc::new(FixedClock::new(0))))),
+            ..late
+        };
+        assert!(off.rlog_unit_cpu_budget);
+        assert_eq!(
+            route_check(&off, MEASURED_ROWS, 2, 2),
+            None,
+            "admission off"
+        );
+    }
+
+    /// The unit CPU budget alone decides which route model the check uses.
+    /// 280,000,000 rows at 2 spill and 2 range workers on a share of 2,
+    /// with no time elapsed in the default hour. With the budget off the
+    /// check prices them at 10.35 microseconds a row
+    /// ([`estimate_route_secs`]), 2,898 s, and does not refuse: that model
+    /// refuses from 347,826,087 rows. With the budget on it prices them at
+    /// 16.6 microseconds a row ([`estimate_budgeted_route_secs`]), 4,648 s,
+    /// and refuses: that model refuses from 216,867,470 rows. The idle
+    /// cores setting changes neither answer.
+    #[test]
+    fn the_unit_cpu_budget_alone_moves_the_route_check_to_the_budgeted_model() {
+        const ROWS: u64 = 280_000_000;
+        let lifetime_ns = CompactorConfig::default().max_compaction_lifetime_ns;
+        assert_eq!(lifetime_ns, 3_600_000_000_000);
+        let off = admitted_run(0, lifetime_ns, false);
+        assert!(!off.rlog_unit_cpu_budget, "the budget is off by default");
+        close(estimate_route_secs(ROWS, 2, 2, 2), 2_898.0);
+        assert_eq!(
+            route_check(&off, ROWS, 2, 2),
+            None,
+            "with the budget off the route takes the unit"
+        );
+        assert_eq!(route_check(&off, 347_826_086, 2, 2), None);
+        assert!(route_check(&off, 347_826_087, 2, 2).is_some());
+
+        let on = budgeted_run(0, lifetime_ns);
+        close(estimate_budgeted_route_secs(ROWS, 2, 2), 4_648.0);
+        assert_eq!(
+            route_check(&on, ROWS, 2, 2),
+            Some(EstimatePastLifetime {
+                finish_ms: 4_648_000,
+                lifetime_ms: 3_600_000,
+            }),
+            "with the budget on the route refuses the unit"
+        );
+        assert_eq!(route_check(&on, 216_867_469, 2, 2), None);
+        assert!(route_check(&on, 216_867_470, 2, 2).is_some());
+
+        let idle_alone = CompactorConfig {
+            rlog_unit_cpu_idle_cores: true,
+            ..admitted_run(0, lifetime_ns, false)
+        };
+        assert_eq!(
+            route_check(&idle_alone, ROWS, 2, 2),
+            None,
+            "idle cores without the budget price as the default"
+        );
+        let on_idle = CompactorConfig {
+            rlog_unit_cpu_idle_cores: true,
+            ..budgeted_run(0, lifetime_ns)
+        };
+        assert_eq!(
+            route_check(&on_idle, ROWS, 2, 2),
+            route_check(&on, ROWS, 2, 2),
+            "idle cores under the budget price on the share alone"
+        );
+    }
+
     /// The two-level merge's after-plan check keeps the two-level model:
     /// the 109,822,045 row unit at 2 and 2 workers on a share of 2 prices
     /// at 3,538.710 s, so 112 s into its run it finishes at 3,650.710 s,
@@ -4254,6 +4582,82 @@ mod pacing_tests {
             route_estimate_past_lifetime(&config, 170_000_000, 2, 2, 1),
             past
         );
+    }
+
+    /// The budgeted route model's spill worker count and share, for the
+    /// 109,822,045 row unit. At 2 spill workers on a share of 2 it is
+    /// 1,823.045947 s. One spill worker on the same share doubles the spill
+    /// term and leaves the build term, which is over the share, as it was:
+    /// 109,822,045 x (13.1 + 20.1 / 2) microseconds, 2,542.38 s, which is
+    /// 109,822,045 x 13.1 / 2 = 719.33 s more. A share of 1 holds 2 spill
+    /// workers to 1 and the build to 1 core, twice the figure at 2:
+    /// 3,646.091894 s. A count or share of 0 prices as 1. Through the
+    /// check, under the CPU budget, the range worker count changes nothing.
+    #[test]
+    fn budgeted_route_model_follows_the_spill_workers_and_the_share() {
+        let two = estimate_budgeted_route_secs(MEASURED_ROWS, 2, 2);
+        assert_eq!(two.to_bits(), 1_823.045_947_f64.to_bits());
+        let one_spill_worker = estimate_budgeted_route_secs(MEASURED_ROWS, 1, 2);
+        assert_eq!(
+            one_spill_worker.to_bits(),
+            2_542.380_341_750_000_3_f64.to_bits()
+        );
+        assert!(
+            (one_spill_worker - two - 719.334_394_75).abs() < 1e-6,
+            "one spill worker adds half the spill term: {one_spill_worker} {two}"
+        );
+        let share_of_one = estimate_budgeted_route_secs(MEASURED_ROWS, 2, 1);
+        assert_eq!(share_of_one.to_bits(), 3_646.091_894_f64.to_bits());
+        assert_eq!(
+            share_of_one.to_bits(),
+            (2.0 * two).to_bits(),
+            "a share of 1 is twice a share of 2"
+        );
+        assert_eq!(
+            estimate_budgeted_route_secs(MEASURED_ROWS, 1, 1).to_bits(),
+            share_of_one.to_bits(),
+            "a share of 1 holds 2 spill workers to 1"
+        );
+        assert_eq!(
+            estimate_budgeted_route_secs(MEASURED_ROWS, 8, 2).to_bits(),
+            two.to_bits(),
+            "a share of 2 holds 8 spill workers to 2"
+        );
+        assert_eq!(
+            estimate_budgeted_route_secs(MEASURED_ROWS, 0, 0).to_bits(),
+            share_of_one.to_bits()
+        );
+        // The budgeted build term is not the larger at every worker count:
+        // at 1 range worker on a share of 3 it is 20.1 / 3 = 6.7
+        // microseconds a row against the unbudgeted model's 7.6.
+        let spill = MEASURED_ROWS as f64 * ROUTE_MODEL_SPILL_WORKER_US_PER_ROW / 1e6;
+        let budgeted_build = estimate_budgeted_route_secs(MEASURED_ROWS, 1, 3) - spill;
+        let unbudgeted_build = estimate_route_secs(MEASURED_ROWS, 1, 1, 3) - spill;
+        close(budgeted_build / MEASURED_ROWS as f64 * 1e6, 6.7);
+        close(unbudgeted_build / MEASURED_ROWS as f64 * 1e6, 7.6);
+        // Through the check, 112 s into the hour, 170,000,000 rows: 2 spill
+        // workers on a share of 2 finish at 112 + 2,822 = 2,934 s, 1 spill
+        // worker on a share of 2 at 112 + 3,935.5 = 4,047.5 s, and 2 held to
+        // a share of 1 at 112 + 5,644 = 5,756 s, each at 1, 2 and 8 range
+        // workers alike.
+        let config = budgeted_run(112, NS_PER_HOUR);
+        let past = |finish_ms: u64| {
+            Some(EstimatePastLifetime {
+                finish_ms,
+                lifetime_ms: 3_600_000,
+            })
+        };
+        for range_workers in [1, 2, 8] {
+            assert_eq!(route_check(&config, 170_000_000, 2, range_workers), None);
+            assert_eq!(
+                route_check(&config, 170_000_000, 1, range_workers),
+                past(4_047_500)
+            );
+            assert_eq!(
+                route_estimate_past_lifetime(&config, 170_000_000, 2, range_workers, 1),
+                past(5_756_000)
+            );
+        }
     }
 
     /// The level-1 shape of run C's units: a per-input cost at which the
@@ -5228,6 +5632,227 @@ mod pacing_tests {
         }
     }
 
+    /// The default seal margin: 1 h of flush lifetime plus 5 min of skew.
+    const SEAL_MARGIN_NS: i64 = 65 * 60 * 1_000_000_000;
+
+    /// When pending hour `h` becomes plannable under the default config.
+    fn pending_plannable_ns(h: u32) -> i64 {
+        (i64::from(HOUR + h) + 1) * NS_PER_HOUR + SEAL_MARGIN_NS
+    }
+
+    fn backlog_of(report: &crate::scan::MaintainReport) -> (usize, i64) {
+        (
+            report.compaction_backlog_buckets,
+            report.compaction_backlog_oldest_age_ns,
+        )
+    }
+
+    /// Compact pending hour `h` as another process would, with no claim and
+    /// no admission, and require that it published.
+    async fn publish_pending_hour(store: &dyn ObjectStoreBackend, clock: &FixedClock, h: u32) {
+        let bucket = Bucket::new(tenant_hash(), Signal::Logs, SHARD, HOUR + h);
+        let published = compact_bucket(store, clock, &CompactorConfig::default(), &bucket)
+            .await
+            .expect("compact the hour");
+        assert!(
+            matches!(
+                published,
+                CompactionOutcome::Compacted {
+                    publish: PublishOutcome::Published,
+                    ..
+                }
+            ),
+            "hour {h}: {published:?}"
+        );
+    }
+
+    /// Issue #3853: a pass admission stopped counts the hour it deferred and
+    /// none of the hours it did not read. With the only slot taken, the first
+    /// of 6 pending hours is deferred and the 5 behind it, all plannable and
+    /// uncompacted, are not read: the backlog is 1 bucket, plannable for 5 h.
+    /// Once the oldest hour is published, a pass that prices its deferral
+    /// again before reading it still counts it, and a process that reads it
+    /// defers the next hour and reports that one, plannable for 4 h.
+    #[tokio::test]
+    async fn a_deferred_shard_reports_only_its_deferred_hour_as_backlog() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+        let store = MemoryStore::new();
+        seed_pending_hours(&store).await;
+        // The instant the last pending hour becomes plannable, so every one
+        // of the 6 is plannable and the oldest has been for
+        // plannable(5) - plannable(0) = 5 h.
+        let clock = FixedClock::new(pending_plannable_ns(PENDING_HOURS - 1));
+        let pacing = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
+        );
+        let config = one_slot_config(&pacing);
+        let mut memo = crate::scan::MaintainMemo::new(config.interior_reverify_ns);
+        let _slot = take_the_slot(&pacing, &config);
+
+        // Hour 0 is read and deferred: 1 bucket. Hours 1 to 5 are not read:
+        // 0 buckets, where counting them gave 1 + 5 = 6.
+        let deferred = maintain_pass(&store, &clock, &config, &mut memo).await;
+        assert_eq!(backlog_of(&deferred), (1, 5 * NS_PER_HOUR));
+
+        publish_pending_hour(&store, &clock, 0).await;
+
+        let unread = maintain_pass(&store, &clock, &config, &mut memo).await;
+        assert_eq!(
+            backlog_of(&unread),
+            (1, 5 * NS_PER_HOUR),
+            "deferred again before its reads, the published hour is still counted"
+        );
+
+        let restarted = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
+        );
+        let restarted_config = one_slot_config(&restarted);
+        let _restarted_slot = take_the_slot(&restarted, &restarted_config);
+        // Hour 0 is read as done: 0 buckets. Hour 1 is read and deferred: 1
+        // bucket, plannable for plannable(5) - plannable(1) = 4 h. Hours 2 to
+        // 5 are not read: 0 buckets, where counting them gave 1 + 4 = 5.
+        let read = maintain_pass(&store, &clock, &restarted_config, &mut memo).await;
+        assert_eq!(read.already_done, 1, "the published hour is read");
+        assert_eq!(
+            backlog_of(&read),
+            (1, 4 * NS_PER_HOUR),
+            "the next hour is the deferred one, and the age is its own"
+        );
+    }
+
+    /// Issue #3853, a process that knows nothing of the shard: with a new
+    /// memo, a deferred oldest hour and 5 later hours in the listing, 3 of
+    /// them already compacted and 2 not, the backlog is the deferred hour
+    /// alone, and the age is that hour's. A second pass, which defers the
+    /// hour before reading it, reports the same.
+    #[tokio::test]
+    async fn a_cold_memo_counts_the_deferred_hour_and_no_hour_behind_it() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+        let store = MemoryStore::new();
+        seed_pending_hours(&store).await;
+        // 7 min after the last pending hour became plannable.
+        let seven_minutes_ns = 7 * 60 * 1_000_000_000;
+        let clock = FixedClock::new(pending_plannable_ns(PENDING_HOURS - 1) + seven_minutes_ns);
+        // N = 3 later hours compacted by another process, M = 2 left
+        // uncompacted (hours 4 and 5).
+        for h in 1..=3 {
+            publish_pending_hour(&store, &clock, h).await;
+        }
+        for (h, compacted) in [false, true, true, true, false, false]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                compacted_at(&store, HOUR + h as u32).await,
+                compacted,
+                "hour {h}"
+            );
+        }
+        let pacing = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
+        );
+        let config = one_slot_config(&pacing);
+        let mut memo = crate::scan::MaintainMemo::new(config.interior_reverify_ns);
+        assert!(memo.is_empty());
+        let _slot = take_the_slot(&pacing, &config);
+
+        // Hour 0 is read and deferred: 1 bucket, plannable for
+        // plannable(5) + 7 min - plannable(0) = 5 h 7 min. Hours 1 to 5 are
+        // not read: 0 buckets, where counting every unread hour the memo
+        // held no terminal state for gave 1 + 3 + 2 = 6.
+        let expected = (1, 5 * NS_PER_HOUR + seven_minutes_ns);
+        let cold = maintain_pass(&store, &clock, &config, &mut memo).await;
+        assert_eq!(backlog_of(&cold), expected, "read, then deferred");
+        for h in 1..PENDING_HOURS {
+            assert_eq!(
+                memo.terminal_state(tenant_hash(), Signal::Logs, SHARD, HOUR + h),
+                None,
+                "hour {h} was not read"
+            );
+        }
+
+        let again = maintain_pass(&store, &clock, &config, &mut memo).await;
+        assert_eq!(backlog_of(&again), expected, "deferred before its reads");
+    }
+
+    /// An hour the pass does not read behind a deferred one is left out of
+    /// the backlog whatever the memo holds for it. Hour 3 is compacted and
+    /// memoized while it is the shard's only hour; hours 0 and 2 then arrive.
+    /// Hour 0 is deferred, hour 2 (plannable, uncompacted, not in the memo)
+    /// and hour 3 (held as compacted) are not read, so the backlog is the one
+    /// deferred bucket, plannable for 3 h 30 min.
+    #[tokio::test]
+    async fn an_unread_hour_is_not_backlog_whatever_the_memo_holds() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+        let store = MemoryStore::new();
+        let seed_hour = |h: u32| {
+            let store = &store;
+            async move {
+                for i in 0..2u32 {
+                    let records: Vec<LogRecord> = (0..50u32)
+                        .map(|k| record(k % 4, 1_000 + i64::from(k), &format!("h{h} in{i} k{k}")))
+                        .collect();
+                    seed_input_at(
+                        store,
+                        SHARD,
+                        HOUR + h,
+                        h * 10 + i,
+                        &records,
+                        RlogConfig::default(),
+                    )
+                    .await;
+                }
+            }
+        };
+        seed_hour(3).await;
+        // Half an hour past hour 3's plannable instant: a head-zone hour, which
+        // every pass evaluates whatever the memo holds.
+        let clock = FixedClock::new(pending_plannable_ns(3) + NS_PER_HOUR / 2);
+        let pacing = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
+        );
+        let config = one_slot_config(&pacing);
+        assert_eq!(
+            crate::scan::classify_zone(HOUR + 3, clock.now_ns(), &config, None),
+            crate::scan::Zone::Head
+        );
+        let mut memo = crate::scan::MaintainMemo::new(config.interior_reverify_ns);
+
+        let compacting = maintain_pass(&store, &clock, &config, &mut memo).await;
+        assert_eq!(compacting.compacted, 1);
+        assert_eq!(backlog_of(&compacting), (0, 0), "published this pass");
+        let settled = maintain_pass(&store, &clock, &config, &mut memo).await;
+        assert_eq!(backlog_of(&settled), (0, 0));
+        assert_eq!(
+            memo.terminal_state(tenant_hash(), Signal::Logs, SHARD, HOUR + 3),
+            Some(crate::scan::TerminalState::Compacted)
+        );
+
+        seed_hour(0).await;
+        seed_hour(2).await;
+        let _slot = take_the_slot(&pacing, &config);
+        let deferred = maintain_pass(&store, &clock, &config, &mut memo).await;
+        assert!(!compacted_at(&store, HOUR).await);
+        assert!(!compacted_at(&store, HOUR + 2).await);
+        assert_eq!(
+            memo.terminal_state(tenant_hash(), Signal::Logs, SHARD, HOUR + 2),
+            None,
+            "hour 2 was not read"
+        );
+        // Hour 0 is read and deferred: 1 bucket, plannable for
+        // plannable(3) + 30 min - plannable(0) = 3 h 30 min. Hours 2 and 3
+        // are not read: 0 buckets, where counting the unread hour the memo
+        // held no terminal state for (hour 2) gave 1 + 1 = 2.
+        assert_eq!(
+            backlog_of(&deferred),
+            (1, 3 * NS_PER_HOUR + NS_PER_HOUR / 2)
+        );
+    }
+
     async fn compacted_at(store: &dyn ObjectStoreBackend, hour: u32) -> bool {
         let bucket = Bucket::new(tenant_hash(), Signal::Logs, SHARD, hour);
         let listing = list_bucket_with_ledger(store, &bucket, None)
@@ -5315,8 +5940,11 @@ mod pacing_tests {
         }
     }
 
-    /// An `all` process's pacing on 8 cores at the default quarter share,
-    /// with admission on and `--maintain-unit-concurrency 4`.
+    /// The share these tests plan under: a quarter, 2 of 8 cores.
+    const QUARTER_SHARE: f64 = 0.25;
+
+    /// An `all` process's pacing on 8 cores at `fraction` of them, with
+    /// admission on and `--maintain-unit-concurrency 4`.
     fn share_pacing(clock: &FixedClock, fraction: f64) -> UnitPacing {
         let activity = Arc::new(crate::cpu_share::IngestActivity::new(Arc::new(
             clock.clone(),
@@ -5370,7 +5998,7 @@ mod pacing_tests {
     #[test]
     fn cpu_share_two_of_eight_bounds_admission_and_each_unit() {
         let clock = FixedClock::new(0);
-        let pacing = share_pacing(&clock, crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE);
+        let pacing = share_pacing(&clock, QUARTER_SHARE);
         let plan = pacing.plan_unit_cpu();
         assert_eq!(
             (plan.usable_cores, plan.cores, plan.reason),
@@ -5495,10 +6123,7 @@ mod pacing_tests {
     #[test]
     fn cpu_share_idle_widening_applies_only_to_later_units() {
         let clock = FixedClock::new(0);
-        let pacing = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let base = CompactorConfig {
             unit_pacing: Some(Arc::clone(&pacing)),
             ..four_units()
@@ -5553,11 +6178,10 @@ mod pacing_tests {
         assert_eq!(pacing.plan_unit_cpu().cores, 2);
     }
 
-    /// The default share's plan on 8 cores while ingest is active: 2 cores.
+    /// The plan of a share of 0.25 on 8 cores while ingest is active: 2 cores.
     fn share_plan() -> crate::cpu_share::UnitCpuPlan {
         let clock = FixedClock::new(0);
-        let plan =
-            share_pacing(&clock, crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE).plan_unit_cpu();
+        let plan = share_pacing(&clock, QUARTER_SHARE).plan_unit_cpu();
         assert_eq!(
             (plan.usable_cores, plan.cores, plan.reason),
             (8, 2, crate::cpu_share::CpuShareReason::Share)
@@ -5568,9 +6192,11 @@ mod pacing_tests {
     /// Issue #3853 deadline widening, on 8 cores at a share of 2. A unit
     /// sized like run D (117,000,000 rows, its stream estimate known)
     /// predicts 3,870.6 s alone on the share's 2 cores and 2,614.0 s on 3,
-    /// both past the 2,160 s limit, and 1,985.6 s on 4: it is planned alone
-    /// on 4 cores, not force-admitted on 2 and not widened to the whole
-    /// machine's 8 (1,204.5 s).
+    /// both past the 2,160 s limit, and 1,985.6 s on 4. When it cannot take
+    /// the scatter route it is planned alone on 4 cores, not force-admitted
+    /// on 2 and not widened to the whole machine's 8 (1,204.5 s). When it
+    /// can (issue #5325), it is held on the share's 2 cores with reason
+    /// `share_route`, forced, and its widening's `fits` is true.
     #[test]
     fn deadline_widening_plans_run_d_at_the_least_cores_that_fit() {
         let limit = LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION;
@@ -5595,13 +6221,8 @@ mod pacing_tests {
             "{at_share:?}"
         );
 
-        // A count above the share fits, so the route makes no difference.
         let decision =
             decide_admission_under_plan(&[], max_units, &plan, BUDGET, limit, false, &estimate);
-        assert_eq!(
-            decision,
-            decide_admission_under_plan(&[], max_units, &plan, BUDGET, limit, true, &estimate)
-        );
         let AdmissionDecision::Admit {
             grant,
             estimate: unit,
@@ -5612,7 +6233,10 @@ mod pacing_tests {
             panic!("{decision:?}");
         };
         assert_eq!(widened.cores, 4);
-        assert_eq!((widened.share_cores, widened.fits), (2, true));
+        assert_eq!(
+            (widened.share_cores, widened.fits, widened.route),
+            (2, true, false)
+        );
         close(widened.share_secs, 3_870.6);
         assert_eq!(grant, grant_for(BUDGET, 4, 1));
         assert_eq!(
@@ -5631,6 +6255,162 @@ mod pacing_tests {
         let run = planned_run(&four_units(), wide, &grant);
         assert_eq!(run.unit_core_share(8), 4);
         assert_eq!(run_c_workers(&run, 8), (4, 4));
+
+        // With the route, the same unit is held on the share's 2 cores.
+        let held =
+            decide_admission_under_plan(&[], max_units, &plan, BUDGET, limit, true, &estimate);
+        let AdmissionDecision::Admit {
+            grant,
+            estimate: unit,
+            forced: true,
+            widened: Some(widened),
+        } = held
+        else {
+            panic!("{held:?}");
+        };
+        assert_eq!(grant, grant_for(BUDGET, 2, 1));
+        close(unit.secs, 3_870.6);
+        assert_eq!(
+            (
+                widened.cores,
+                widened.share_cores,
+                widened.route,
+                widened.fits
+            ),
+            (2, 2, true, true)
+        );
+        close(widened.share_secs, 3_870.6);
+        let run_plan = widened.plan(&plan);
+        assert_eq!(
+            (run_plan.usable_cores, run_plan.cores, run_plan.reason),
+            (8, 2, crate::cpu_share::CpuShareReason::ShareRoute)
+        );
+    }
+
+    /// Issue #5325, at the default share of 3 of 8 cores while ingest is
+    /// active. The 160k arm's first ramp-hour unit was priced at 2,226.0 s
+    /// on the share's 3 cores and 2,095.2 s on 4, against the 2,160 s limit.
+    /// The estimate is injected per core share; only those two figures come
+    /// from the measurement, the rest are chosen so that no `k` above 1
+    /// fits on the share and every count above 4 fits. (a) A unit that can
+    /// take the scatter route is held alone on the share's 3 cores with
+    /// reason `share_route`, forced, though 4 cores would fit. (b) One that
+    /// cannot is widened to 4 with reason `deadline_widening`. (c) With
+    /// ingest idle past the idle period the plan is `idle_widening` on 8 and
+    /// no widening is attempted.
+    #[test]
+    fn a_ramp_hour_route_unit_is_held_on_the_share() {
+        let limit = LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION;
+        close(limit, 2_160.0);
+        let estimate = |grant: &UnitGrant| UnitEstimate {
+            secs: match grant.core_share {
+                1 => 6_000.0,
+                2 => 3_000.0,
+                3 => 2_226.0,
+                4 => 2_095.2,
+                _ => 2_000.0,
+            },
+            level1_workers: grant.core_share,
+            level2_workers: grant.core_share,
+        };
+        assert!(estimate(&grant_for(BUDGET, 3, 1)).secs > limit);
+        assert!(estimate(&grant_for(BUDGET, 4, 1)).secs <= limit);
+        let clock = FixedClock::new(0);
+        let pacing = share_pacing(&clock, crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE);
+        let plan = pacing.plan_unit_cpu();
+        assert_eq!(
+            (plan.usable_cores, plan.cores, plan.reason),
+            (8, 3, crate::cpu_share::CpuShareReason::Share)
+        );
+        assert!(plan.limited());
+        let (_, max_units) = admission_limits(&four_units(), &plan);
+        assert_eq!(max_units, 3);
+
+        // (a) The route: held on the share's 3 cores, forced.
+        let held =
+            decide_admission_under_plan(&[], max_units, &plan, BUDGET, limit, true, estimate);
+        let AdmissionDecision::Admit {
+            grant,
+            estimate: unit,
+            forced,
+            widened: Some(widened),
+        } = held
+        else {
+            panic!("{held:?}");
+        };
+        assert!(forced, "{held:?}");
+        assert_eq!(grant, grant_for(BUDGET, 3, 1));
+        close(unit.secs, 2_226.0);
+        assert_eq!(
+            (
+                widened.share_cores,
+                widened.cores,
+                widened.route,
+                widened.fits
+            ),
+            (3, 3, true, true)
+        );
+        close(widened.share_secs, 2_226.0);
+        let run_plan = widened.plan(&plan);
+        assert_eq!(
+            (run_plan.usable_cores, run_plan.cores, run_plan.reason),
+            (8, 3, crate::cpu_share::CpuShareReason::ShareRoute)
+        );
+        assert_eq!(run_plan.reason.label(), "share_route");
+
+        // (b) No route: widened to 4, the least count that fits.
+        let wide =
+            decide_admission_under_plan(&[], max_units, &plan, BUDGET, limit, false, estimate);
+        let AdmissionDecision::Admit {
+            grant,
+            estimate: unit,
+            forced,
+            widened: Some(widened),
+        } = wide
+        else {
+            panic!("{wide:?}");
+        };
+        assert!(!forced, "{wide:?}");
+        assert_eq!(grant, grant_for(BUDGET, 4, 1));
+        close(unit.secs, 2_095.2);
+        assert_eq!(
+            (
+                widened.share_cores,
+                widened.cores,
+                widened.route,
+                widened.fits
+            ),
+            (3, 4, false, true)
+        );
+        close(widened.share_secs, 2_226.0);
+        let run_plan = widened.plan(&plan);
+        assert_eq!(
+            (run_plan.usable_cores, run_plan.cores, run_plan.reason),
+            (8, 4, crate::cpu_share::CpuShareReason::DeadlineWidening)
+        );
+        assert_eq!(run_plan.reason.label(), "deadline_widening");
+
+        // (c) Ingest idle: the whole machine, decided as with no share.
+        clock.set(crate::cpu_share::DEFAULT_INGEST_IDLE.as_nanos() as i64);
+        let idle = pacing.plan_unit_cpu();
+        assert_eq!(
+            (idle.usable_cores, idle.cores, idle.reason),
+            (8, 8, crate::cpu_share::CpuShareReason::IdleWidening)
+        );
+        let (cores, max_units) = admission_limits(&four_units(), &idle);
+        for route in [false, true] {
+            let decision =
+                decide_admission_under_plan(&[], max_units, &idle, BUDGET, limit, route, estimate);
+            assert_eq!(
+                decision,
+                decide_admission(&[], max_units, cores, BUDGET, limit, estimate),
+                "{route}"
+            );
+            assert!(
+                matches!(decision, AdmissionDecision::Admit { widened: None, .. }),
+                "{route} {decision:?}"
+            );
+        }
     }
 
     /// A unit that fits at the share is not widened: 60,000,000 rows predict
@@ -5716,7 +6496,7 @@ mod pacing_tests {
     fn deadline_widening_leaves_whole_machine_plans_alone() {
         let limit = LIFETIME_SECS * DEFAULT_ADMISSION_SAFETY_FRACTION;
         let clock = FixedClock::new(0);
-        let idle = share_pacing(&clock, crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE);
+        let idle = share_pacing(&clock, QUARTER_SHARE);
         clock.set(crate::cpu_share::DEFAULT_INGEST_IDLE.as_nanos() as i64);
         let plans = [
             idle.plan_unit_cpu(),
@@ -5825,8 +6605,9 @@ mod pacing_tests {
     /// on the share's 2 cores with reason `share_route`, the grant `k = 1`
     /// on 2 cores and its estimate there, and registered exclusive; it is
     /// not counted as widened. The same unit with its stream estimate known
-    /// fits on 4 cores, and deadline widening plans it there with or
-    /// without the route.
+    /// fits on 4 cores (1,985.6 s) but can take the route, so it is held on
+    /// the share's 2 cores too (3,870.6 s), with `fits` true, and is not
+    /// counted as widened either.
     #[test]
     fn share_route_holds_a_first_attempt_on_the_share_when_no_count_fits() {
         let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
@@ -5863,10 +6644,7 @@ mod pacing_tests {
         );
 
         let clock = FixedClock::new(0);
-        let pacing = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let config = route_config(&pacing, true, true);
         assert!(crate::rlog::scatter_route_available(&config));
         let plan = pacing.plan_unit_cpu();
@@ -5900,9 +6678,14 @@ mod pacing_tests {
         );
         drop(ticket);
 
+        let widened_before = compaction_deadline_widened_total();
         let (_ticket, known) = admit_run_c(&config, &logs_bucket(3), 117_000_000, true, &plan);
-        assert_eq!(known.cpu, plan.deadline_widened(4));
-        close(known.estimate_secs, 1_985.6);
+        assert_eq!(known.cpu, plan.share_route());
+        assert_eq!(known.grant, grant_for(BUDGET, 2, 1));
+        close(known.estimate_secs, 3_870.6);
+        let held = known.widened.expect("held on the share");
+        assert_eq!((held.fits, held.route), (true, true));
+        assert_eq!(compaction_deadline_widened_total(), widened_before);
     }
 
     /// Without the route, the previous rule stands: with the switch off,
@@ -5915,10 +6698,7 @@ mod pacing_tests {
         let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         for (route, scratch) in [(false, true), (true, false), (false, false)] {
             let clock = FixedClock::new(0);
-            let pacing = Arc::new(share_pacing(
-                &clock,
-                crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-            ));
+            let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
             let config = route_config(&pacing, route, scratch);
             assert!(!crate::rlog::scatter_route_available(&config));
             let plan = pacing.plan_unit_cpu();
@@ -5944,10 +6724,7 @@ mod pacing_tests {
     fn a_route_refusal_prices_the_next_attempt_without_the_route() {
         let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         let clock = FixedClock::new(0);
-        let pacing = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let config = route_config(&pacing, true, true);
         let plan = pacing.plan_unit_cpu();
         let refused = logs_bucket(1);
@@ -5994,10 +6771,7 @@ mod pacing_tests {
     fn a_lifetime_abandon_of_a_share_run_records_nothing() {
         let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         let clock = FixedClock::new(0);
-        let pacing = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let config = route_config(&pacing, true, true);
         let plan = pacing.plan_unit_cpu();
         let bucket = logs_bucket(1);
@@ -6048,10 +6822,7 @@ mod pacing_tests {
     fn a_share_route_abandon_is_kept_until_the_bucket_is_forgotten() {
         let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         let clock = FixedClock::new(0);
-        let pacing = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let config = route_config(&pacing, true, true);
         let plan = pacing.plan_unit_cpu();
         let bucket = logs_bucket(1);
@@ -6106,10 +6877,7 @@ mod pacing_tests {
     fn a_share_route_unit_stopped_by_the_after_plan_estimate_is_widened_next() {
         let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         let clock = FixedClock::new(0);
-        let pacing = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let config = route_config(&pacing, true, true);
         let plan = pacing.plan_unit_cpu();
         let bucket = logs_bucket(1);
@@ -6197,7 +6965,7 @@ mod pacing_tests {
             UnitPacing::new(clock.clone())
                 .with_admission(0.000_1 / LIFETIME_SECS, Some(8))
                 .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
-                    crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+                    QUARTER_SHARE,
                     crate::cpu_share::DEFAULT_INGEST_IDLE,
                     activity,
                 )),
@@ -6423,10 +7191,7 @@ mod pacing_tests {
     #[test]
     fn route_lifetime_check_at_the_share_for_the_benchmark_units() {
         let clock = FixedClock::new(0);
-        let pacing = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let run = with_run_deadline(&route_config(&pacing, true, true), &clock, &logs_bucket(1));
         assert_eq!(run.max_compaction_lifetime_ns, 3_600_000_000_000);
         close(estimate_route_secs(108_000_000, 2, 2, 2), 1_117.8);
@@ -6456,6 +7221,62 @@ mod pacing_tests {
         );
     }
 
+    /// The same check for a unit under the CPU budget
+    /// ([`CompactorConfig::rlog_unit_cpu_budget`]), which prices the
+    /// benchmark's unit sizes with [`estimate_budgeted_route_secs`]: 13.1 /
+    /// 2 + 20.1 / 2 = 16.6 microseconds per row at 2 spill workers on a
+    /// share of 2. With no time elapsed, 108,000,000 rows finish at 1,792.8
+    /// s and 117,000,000 at 1,942.2 s, inside the 3,600 s lifetime, so the
+    /// route proceeds; 348,000,000 rows finish at 5,776.8 s and the route
+    /// refuses. It starts refusing at 216,867,470 rows, the first count
+    /// past 3,600 / 0.0000166. At 8 spill workers on 8 cores the model
+    /// takes 13.1 / 8 + 20.1 / 8 = 4.15 microseconds per row and gives the
+    /// 348,000,000 rows 1,444.2 s. The same run with the budget off does
+    /// not refuse 216,867,470 rows.
+    #[test]
+    fn budgeted_route_lifetime_check_at_the_share_for_the_benchmark_units() {
+        let clock = FixedClock::new(0);
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
+        let unbudgeted =
+            with_run_deadline(&route_config(&pacing, true, true), &clock, &logs_bucket(1));
+        assert!(!unbudgeted.rlog_unit_cpu_budget);
+        let run = CompactorConfig {
+            rlog_unit_cpu_budget: true,
+            ..unbudgeted.clone()
+        };
+        assert_eq!(run.max_compaction_lifetime_ns, 3_600_000_000_000);
+        close(estimate_budgeted_route_secs(108_000_000, 2, 2), 1_792.8);
+        close(estimate_budgeted_route_secs(117_000_000, 2, 2), 1_942.2);
+        close(estimate_budgeted_route_secs(348_000_000, 2, 2), 5_776.8);
+        close(estimate_budgeted_route_secs(105_500_000, 2, 2), 1_751.3);
+        assert_eq!(
+            route_estimate_past_lifetime(&run, 108_000_000, 2, 2, 2),
+            None
+        );
+        assert_eq!(
+            route_estimate_past_lifetime(&run, 117_000_000, 2, 2, 2),
+            None
+        );
+        let past = route_estimate_past_lifetime(&run, 348_000_000, 2, 2, 2).expect("refused");
+        assert_eq!(past.lifetime_ms, 3_600_000);
+        assert!(past.finish_ms.abs_diff(5_776_800) <= 1, "{past:?}");
+        assert_eq!(
+            route_estimate_past_lifetime(&run, 216_867_469, 2, 2, 2),
+            None
+        );
+        assert!(route_estimate_past_lifetime(&run, 216_867_470, 2, 2, 2).is_some());
+        assert_eq!(
+            route_estimate_past_lifetime(&unbudgeted, 216_867_470, 2, 2, 2),
+            None,
+            "with the budget off the route takes the same unit"
+        );
+        close(estimate_budgeted_route_secs(348_000_000, 8, 8), 1_444.2);
+        assert_eq!(
+            route_estimate_past_lifetime(&run, 348_000_000, 8, 8, 8),
+            None
+        );
+    }
+
     /// A deadline-widened unit runs alone: admission registers it with the
     /// whole budget and as exclusive, and while it runs a unit under the
     /// share and one planned on the whole machine are both deferred with
@@ -6465,14 +7286,12 @@ mod pacing_tests {
     fn a_deadline_widened_unit_runs_alone() {
         let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
         let clock = FixedClock::new(0);
-        let pacing = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let pacing = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let config = CompactorConfig {
             unit_pacing: Some(Arc::clone(&pacing)),
             ..four_units()
         };
+        assert!(!crate::rlog::scatter_route_available(&config));
         assert_eq!(config.merge_cursor_budget_bytes, BUDGET);
         let admission = pacing.admission.as_ref().expect("admission on");
         let big = logs_bucket(1);
@@ -6564,7 +7383,7 @@ mod pacing_tests {
     }
 
     /// Issue #3853: every unit `compact_bucket` runs logs the share it was
-    /// planned under and why. On 8 cores at the default quarter share with
+    /// planned under and why. On 8 cores at a quarter share with
     /// `--maintain-unit-concurrency 4`, a unit planned while ingest is active
     /// logs `share` on 2 cores, admitted at k = 2 on 1 core; one planned 60 s
     /// after the last ingest request logs `idle_widening` on 8, at k = 4 on
@@ -6585,10 +7404,7 @@ mod pacing_tests {
             seed_bucket(&store, shard, 2, 50, 4).await;
         }
         let clock = FixedClock::new(sealed_now_ns());
-        let shared = Arc::new(share_pacing(
-            &clock,
-            crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        ));
+        let shared = Arc::new(share_pacing(&clock, QUARTER_SHARE));
         let whole = Arc::new(
             UnitPacing::new(Arc::new(clock.clone()))
                 .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8)),
@@ -6695,7 +7511,7 @@ mod pacing_tests {
             UnitPacing::new(Arc::new(clock.clone()))
                 .with_admission(0.002 / LIFETIME_SECS, Some(8))
                 .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
-                    crate::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+                    QUARTER_SHARE,
                     crate::cpu_share::DEFAULT_INGEST_IDLE,
                     activity,
                 )),
@@ -6713,6 +7529,7 @@ mod pacing_tests {
             unit_pacing: Some(Arc::clone(&pacing)),
             ..four_units()
         };
+        assert!(!crate::rlog::scatter_route_available(&config));
         let outcome = compact_bucket(&store, &clock, &config, &bucket)
             .await
             .expect("compact");
@@ -6751,5 +7568,100 @@ mod pacing_tests {
             (secs("widened_estimate_secs") - 0.001_697).abs() < 1e-6,
             "{line}"
         );
+    }
+
+    /// Issue #5325: the unit of
+    /// [`a_deadline_widened_unit_logs_its_cores_and_estimates`], with the
+    /// scatter route on and a scratch root, is held on the share's 2 cores
+    /// though it fits on 4 (3.308 ms on 2, 1.697 ms on 4, against the 2.0 ms
+    /// limit). Its plan line says `share_route` with `deadline_fits` true and
+    /// no widened estimate, it logs the forced-admit warn line, it publishes,
+    /// and the deadline-widened counter does not move.
+    #[tokio::test]
+    async fn a_route_unit_held_on_the_share_logs_deadline_fits_true() {
+        let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+        let log = super::tests::Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let store = MemoryStore::new();
+        seed_bucket(&store, 1, 2, 50, 4).await;
+        let clock = FixedClock::new(sealed_now_ns());
+        let activity = Arc::new(crate::cpu_share::IngestActivity::new(Arc::new(
+            clock.clone(),
+        )));
+        let pacing = Arc::new(
+            UnitPacing::new(Arc::new(clock.clone()))
+                .with_admission(0.002 / LIFETIME_SECS, Some(8))
+                .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
+                    QUARTER_SHARE,
+                    crate::cpu_share::DEFAULT_INGEST_IDLE,
+                    activity,
+                )),
+        );
+        let bucket = logs_bucket(1);
+        learn(
+            pacing.admission.as_ref().expect("admission on"),
+            &bucket,
+            |l| {
+                l.shape = Some(run_c_shape());
+                l.stream_estimate = Some(RUN_C_STREAM_ESTIMATE);
+            },
+        );
+        let dir = fresh_scratch("held-on-the-share");
+        let config = CompactorConfig {
+            unit_pacing: Some(Arc::clone(&pacing)),
+            rlog_scatter_route: true,
+            scratch_dir: Some(dir.clone()),
+            ..four_units()
+        };
+        assert!(crate::rlog::scatter_route_available(&config));
+        let widened_before = compaction_deadline_widened_total();
+        let outcome = compact_bucket(&store, &clock, &config, &bucket)
+            .await
+            .expect("compact");
+        let widened_after = compaction_deadline_widened_total();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(
+                outcome,
+                CompactionOutcome::Compacted {
+                    publish: PublishOutcome::Published,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(widened_after, widened_before);
+
+        let bytes = log.0.lock().expect("log buffer lock").clone();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("compaction admitted a unit whose estimate passes the admission limit"),
+            "{text}"
+        );
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("compaction unit planned under a CPU share"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = lines[0];
+        assert_eq!(log_value(line, "cpu_share_reason"), "share_route");
+        assert_eq!(log_value(line, "cpu_share_cores"), "2");
+        assert_eq!(log_value(line, "share_cores"), "2");
+        assert_eq!(log_value(line, "usable_cores"), "8");
+        assert_eq!(log_value(line, "unit_concurrency"), "1");
+        assert_eq!(log_value(line, "unit_core_share"), "2");
+        assert_eq!(log_value(line, "deadline_fits"), "true");
+        let share_secs: f64 = log_value(line, "share_estimate_secs")
+            .parse()
+            .expect("seconds");
+        assert!((share_secs - 0.003_308).abs() < 1e-6, "{line}");
+        assert!(!line.contains("widened_estimate_secs="), "{line}");
     }
 }

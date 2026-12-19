@@ -5,9 +5,14 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use common::*;
 use ravel_commit::keys;
+use ravel_fleet::claim::ClaimConfig;
 use ravel_logseg::LogSegError;
+use ravel_maintain::claim_guard::{Acquire, ClaimGuard, ClaimSleeper};
 use ravel_maintain::config::DEFAULT_MAX_INGEST_LAG_NS;
 use ravel_maintain::scan::{
     DEFAULT_MEMO_REVERIFY_INTERVAL_NS, DEFAULT_MEMO_SNAPSHOT_STALENESS_NS, MaintainMemo,
@@ -15,9 +20,10 @@ use ravel_maintain::scan::{
 };
 use ravel_maintain::worker_set::MaintainRecordKeys;
 use ravel_maintain::{
-    Bucket, Clock, CompactionRefusedReason, CompactorConfig, FixedClock, MaintainError,
-    MemoSnapshotLimits, NoLeases, RetentionConfig, RetentionPolicy, VerifiedSnapshot,
-    buckets_held_out_of_window_total, compaction_refused_total, scan_and_compact,
+    Bucket, ClaimParticipant, Clock, CompactionOutcome, CompactionRefusedReason, CompactorConfig,
+    Coordination, FixedClock, MaintainError, MemoSnapshotLimits, NoLeases, PublishOutcome,
+    RetentionConfig, RetentionPolicy, VerifiedSnapshot, buckets_held_out_of_window_total,
+    compact_bucket, compaction_refused_total, scan_and_compact,
 };
 use ravel_object_store::instrument::{InstrumentedStore, StoreMetricsSnapshot};
 use ravel_object_store::memory::MemoryStore;
@@ -1611,6 +1617,245 @@ async fn a_held_bucket_is_retried_on_the_next_pass() {
         "the held bucket is counted once per pass"
     );
     assert_eq!(compaction_record_count(&store, format, HOUR).await, 0);
+}
+
+/// A [`ClaimSleeper`] that returns at once, so no acquisition waits on a timer.
+struct NoWait;
+
+impl ClaimSleeper for NoWait {
+    fn sleep(&self, _duration: Duration) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(std::future::ready(()))
+    }
+}
+
+fn claim_participant(process: u128, clock: &FixedClock) -> ClaimParticipant {
+    ClaimParticipant::new(
+        Uuid::from_u128(process),
+        Arc::new(clock.clone()) as Arc<dyn Clock>,
+    )
+    .with_sleeper(Arc::new(NoWait))
+}
+
+/// Process 1 takes the compaction claim on `hour`'s metrics bucket and keeps
+/// it, as an attempt that has not published yet does.
+async fn hold_claim(store: &dyn ObjectStoreBackend, clock: &FixedClock, hour: u32) {
+    let holder = ClaimGuard::new(
+        &bucket_at(hour),
+        &claim_participant(1, clock),
+        ClaimConfig {
+            lease_duration: BACKLOG_LEASE,
+            ..ClaimConfig::default()
+        },
+        None,
+    );
+    assert!(matches!(
+        holder.acquire(store).await.expect("holder acquires"),
+        Acquire::Acquired
+    ));
+}
+
+const BACKLOG_LEASE: Duration = Duration::from_secs(600);
+
+/// The default seal margin: 1 h of flush lifetime plus 5 min of skew.
+const SEAL_MARGIN_NS: i64 = 65 * 60 * 1_000_000_000;
+const SEVEN_MINUTES_NS: i64 = 7 * 60 * 1_000_000_000;
+
+/// The clock of the backlog fixture: 7 min after `HOUR + 3` became plannable,
+/// so `HOUR + 4` is not sealed.
+fn backlog_clock() -> FixedClock {
+    FixedClock::new((i64::from(HOUR) + 4) * NS_PER_HOUR + SEAL_MARGIN_NS + SEVEN_MINUTES_NS)
+}
+
+/// Six metrics hours, one per classification: `HOUR - 1` already compacted;
+/// `HOUR`, `HOUR + 2` and `HOUR + 3` plannable, uncompacted and claimed by
+/// another attempt; `HOUR + 1` held for an input outside the reader window;
+/// `HOUR + 4` not sealed.
+async fn seed_backlog_fixture(store: &MemoryStore, clock: &FixedClock) {
+    store.set_clock_ms((clock.now_ns() / 1_000_000) as u64);
+    for (hour, base) in [(HOUR - 1, 10), (HOUR, 20), (HOUR + 2, 40), (HOUR + 3, 50)] {
+        seed_two(store, Format::Rseg, hour, base).await;
+    }
+    seed_with_one_altered(store, Format::Rseg, HOUR + 1, 30, Alteration::OutOfWindow).await;
+    seed_two(store, Format::Rseg, HOUR + 4, 60).await;
+    publish_unclaimed(store, clock, HOUR - 1).await;
+    for hour in [HOUR, HOUR + 2, HOUR + 3] {
+        hold_claim(store, clock, hour).await;
+    }
+}
+
+/// Compact `hour` through the entry point that takes no claim, and require
+/// that it published.
+async fn publish_unclaimed(store: &dyn ObjectStoreBackend, clock: &FixedClock, hour: u32) {
+    let outcome = compact_bucket(store, clock, &CompactorConfig::default(), &bucket_at(hour))
+        .await
+        .expect("compact");
+    assert!(
+        matches!(
+            outcome,
+            CompactionOutcome::Compacted {
+                publish: PublishOutcome::Published,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+}
+
+/// One maintain pass over the metrics shard as process 2, which claims.
+async fn backlog_pass(
+    store: &dyn ObjectStoreBackend,
+    clock: &FixedClock,
+    memo: &mut MaintainMemo,
+) -> ravel_maintain::scan::MaintainReport {
+    let config = CompactorConfig {
+        coordination: Coordination::On,
+        claim_lease_duration: BACKLOG_LEASE,
+        claim_participant: Some(claim_participant(2, clock)),
+        ..CompactorConfig::default()
+    };
+    scan_and_maintain_with_memo(
+        memo,
+        store,
+        clock,
+        &config,
+        &RetentionConfig::default(),
+        &NoLeases,
+        tenant_hash(),
+        Signal::Metrics,
+        SHARD,
+    )
+    .await
+    .expect("maintain pass")
+}
+
+/// Issue #3853: the backlog is the buckets a pass left waiting for
+/// compaction, exactly. Of the fixture's six hours the three claimed ones
+/// count; the compacted, the held and the unsealed one do not.
+#[tokio::test]
+async fn a_pass_counts_exactly_the_buckets_it_left_waiting() {
+    let _counter = HELD_COUNTER_LOCK.lock().await;
+    let store = MemoryStore::new();
+    let clock = backlog_clock();
+    seed_backlog_fixture(&store, &clock).await;
+
+    let report = backlog_pass(&store, &clock, &mut MaintainMemo::with_default_interval()).await;
+
+    assert_eq!(
+        (
+            report.already_done,
+            report.claim_skipped,
+            report.held_out_of_window,
+            report.not_sealed,
+            report.compacted,
+        ),
+        (1, 3, 1, 1, 0),
+        "the fixture's six hours, one classification each"
+    );
+    assert_eq!(report.compaction_backlog_buckets, 3);
+}
+
+/// The oldest waiting bucket's age runs from the instant it became plannable,
+/// the end of its ingest hour plus the seal margin: `HOUR` became plannable
+/// 3 h before `HOUR + 3` did, and the clock is 7 min past that.
+#[tokio::test]
+async fn the_oldest_backlog_age_runs_from_the_plannable_instant() {
+    let _counter = HELD_COUNTER_LOCK.lock().await;
+    let store = MemoryStore::new();
+    let clock = backlog_clock();
+    seed_backlog_fixture(&store, &clock).await;
+
+    let report = backlog_pass(&store, &clock, &mut MaintainMemo::with_default_interval()).await;
+
+    assert_eq!(
+        report.compaction_backlog_oldest_age_ns,
+        3 * NS_PER_HOUR + SEVEN_MINUTES_NS
+    );
+    // The pass hands out the instant itself too, which is what lets a reader
+    // age the bucket on its own clock after the pass ended.
+    assert_eq!(
+        report.compaction_backlog_oldest_plannable_from_ns,
+        Some(clock.now_ns() - (3 * NS_PER_HOUR + SEVEN_MINUTES_NS))
+    );
+}
+
+/// After the oldest waiting bucket is published, a pass that reads it reports
+/// one bucket fewer and the next-oldest age, 1 h 7 min for `HOUR + 2`. A pass
+/// on the memo that holds the bucket's claim hold does not read it, and
+/// still counts it.
+#[tokio::test]
+async fn publishing_the_oldest_bucket_moves_the_backlog_to_the_next_oldest() {
+    let _counter = HELD_COUNTER_LOCK.lock().await;
+    let store = MemoryStore::new();
+    let clock = backlog_clock();
+    seed_backlog_fixture(&store, &clock).await;
+    let mut held = MaintainMemo::with_default_interval();
+    let first = backlog_pass(&store, &clock, &mut held).await;
+    assert_eq!(first.compaction_backlog_buckets, 3);
+
+    publish_unclaimed(&store, &clock, HOUR).await;
+
+    let reading = backlog_pass(&store, &clock, &mut MaintainMemo::with_default_interval()).await;
+    assert_eq!(reading.already_done, 2, "the published bucket is read");
+    assert_eq!(
+        (
+            reading.compaction_backlog_buckets,
+            reading.compaction_backlog_oldest_age_ns
+        ),
+        (2, NS_PER_HOUR + SEVEN_MINUTES_NS)
+    );
+
+    let holding = backlog_pass(&store, &clock, &mut held).await;
+    assert_eq!(
+        (
+            holding.compaction_backlog_buckets,
+            holding.compaction_backlog_oldest_age_ns
+        ),
+        (3, 3 * NS_PER_HOUR + SEVEN_MINUTES_NS),
+        "a bucket on a claim hold is not read"
+    );
+}
+
+/// A pass that leaves nothing waiting reports an empty backlog and age 0: one
+/// over a compacted, a held and an unsealed hour, and one that publishes the
+/// only plannable hour itself.
+#[tokio::test]
+async fn a_pass_that_leaves_nothing_waiting_reports_no_backlog() {
+    let _counter = HELD_COUNTER_LOCK.lock().await;
+    let store = MemoryStore::new();
+    let clock = backlog_clock();
+    seed_two(&store, Format::Rseg, HOUR - 1, 10).await;
+    seed_with_one_altered(&store, Format::Rseg, HOUR + 1, 30, Alteration::OutOfWindow).await;
+    seed_two(&store, Format::Rseg, HOUR + 4, 60).await;
+    publish_unclaimed(&store, &clock, HOUR - 1).await;
+
+    let idle = backlog_pass(&store, &clock, &mut MaintainMemo::with_default_interval()).await;
+    assert_eq!(
+        (idle.already_done, idle.held_out_of_window, idle.not_sealed),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        (
+            idle.compaction_backlog_buckets,
+            idle.compaction_backlog_oldest_age_ns,
+            idle.compaction_backlog_oldest_plannable_from_ns
+        ),
+        (0, 0, None)
+    );
+
+    seed_two(&store, Format::Rseg, HOUR + 2, 40).await;
+    let publishing = backlog_pass(&store, &clock, &mut MaintainMemo::with_default_interval()).await;
+    assert_eq!(publishing.compacted, 1);
+    assert_eq!(
+        compaction_record_count(&store, Format::Rseg, HOUR + 2).await,
+        1
+    );
+    assert_eq!(
+        (
+            publishing.compaction_backlog_buckets,
+            publishing.compaction_backlog_oldest_age_ns
+        ),
+        (0, 0)
+    );
 }
 
 /// Seed one intact input and one altered as `alteration` says at [`HOUR`],
