@@ -1439,12 +1439,18 @@ impl UnitQueue {
         self.lock().pop_front()
     }
 
-    /// The next unit in publication order when `wanted` accepts it, under one
-    /// lock, so no other partition can take it between the test and the
-    /// take. A refused unit stays at the head for the next taker.
-    pub(super) fn take_next_if(&self, wanted: impl FnOnce(&OwnedSeg) -> bool) -> Option<OwnedSeg> {
+    /// The next unit in publication order when the queue holds more than
+    /// `more_than` units and `wanted` accepts the head, tested and taken under
+    /// one lock, so no other partition can take a unit or shrink the queue
+    /// between the test and the take. A refused unit stays at the head for
+    /// the next taker.
+    pub(super) fn take_next_if(
+        &self,
+        more_than: usize,
+        wanted: impl FnOnce(&OwnedSeg) -> bool,
+    ) -> Option<OwnedSeg> {
         let mut units = self.lock();
-        if units.front().is_some_and(wanted) {
+        if units.len() > more_than && units.front().is_some_and(wanted) {
             units.pop_front()
         } else {
             None
@@ -6109,15 +6115,42 @@ mod full_drain_units_tests {
     fn take_next_if_leaves_a_refused_head_in_place() {
         let segments = vec![seg(0, 30, 0, 1), seg(1, 20, 2, 3)];
         let queue = UnitQueue::new(full_drain_units(&segments, 0, 10));
-        assert!(queue.take_next_if(|unit| unit.ordinal == 1).is_none());
+        assert!(queue.take_next_if(0, |unit| unit.ordinal == 1).is_none());
         assert!(!queue.is_empty());
         let head = queue
-            .take_next_if(|unit| unit.ordinal == 0)
+            .take_next_if(0, |unit| unit.ordinal == 0)
             .expect("the head");
         assert_eq!(head.ordinal, 0);
         assert_eq!(queue.take_next().map(|unit| unit.ordinal), Some(1));
-        assert!(queue.take_next_if(|_| true).is_none());
+        assert!(queue.take_next_if(0, |_| true).is_none());
         assert!(queue.is_empty());
+    }
+
+    /// `take_next_if(k, ..)` takes the head only while the queue holds
+    /// strictly more than `k` units: at `k + 1` units it takes, at exactly
+    /// `k` it refuses, and the refused head stays.
+    ///
+    /// Fails against no length test (the take at 2 of 2 succeeds) and against
+    /// `>=` (the same take succeeds).
+    #[test]
+    fn take_next_if_takes_only_while_the_queue_holds_more_than_k() {
+        let segments = vec![seg(0, 30, 0, 1), seg(1, 20, 2, 3), seg(2, 10, 4, 5)];
+        let queue = UnitQueue::new(full_drain_units(&segments, 0, 10));
+        let head = queue
+            .take_next_if(2, |_| true)
+            .expect("3 units, more than 2");
+        assert_eq!(head.ordinal, 0);
+        assert!(
+            queue.take_next_if(2, |_| true).is_none(),
+            "2 units are not more than 2"
+        );
+        assert_eq!(
+            queue.take_next_if(1, |_| true).map(|unit| unit.ordinal),
+            Some(1),
+            "2 units are more than 1"
+        );
+        assert!(queue.take_next_if(1, |_| true).is_none());
+        assert_eq!(queue.take_next().map(|unit| unit.ordinal), Some(2));
     }
 
     proptest! {

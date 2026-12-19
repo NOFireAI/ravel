@@ -140,9 +140,17 @@
 //!     or right after the ADR-3326 verdict when the scan awaits one). Every
 //!     partition takes the next segment when it finishes its current one, and
 //!     its prefetch ([`fast_path_prefetch_share`]) claims ahead from the same
-//!     queue, the head only and only when it is a ranged open; a claimed
-//!     segment belongs to that partition, and a revoked prefetch goes back to
-//!     its own work, never to the queue. The scan therefore ends on the
+//!     queue, the head only, only when it is a ranged open, and only while
+//!     the queue holds more segments than the round has partitions, tested
+//!     and taken under the queue's one lock. The last partitions-many
+//!     segments are left for partitions to take when they need their next
+//!     one, so every partition gets a first segment and a prefetch never
+//!     takes work an idle partition could start: with as many segments as
+//!     partitions nothing is prefetched, and each partition opens exactly
+//!     one when every partition asks for a first segment before any finishes
+//!     its own, as when they are polled in turn. A claimed segment
+//!     belongs to that partition, and a revoked prefetch goes back to its
+//!     own work, never to the queue. The scan therefore ends on the
 //!     smallest objects instead of on the partition a static deal gave the
 //!     most bytes. A partition whose stream is dropped takes what it claimed
 //!     with it: no other partition reads those segments. DataFusion drops a
@@ -4291,7 +4299,8 @@ struct LogScanStream {
     /// The predicate-free full-window whole-segment fast path (#693 part 3,
     /// deliverable 1). When set, the units come from [`owned_whole_segments`]
     /// in `work`, or on a full drain from [`full_drain_units`] in the round's
-    /// shared queue (issue #5335), with no plan phase, each segment is opened through [`open_segment_fast`]
+    /// shared queue (issue #5335), with no plan phase, each segment is opened
+    /// through [`open_segment_fast`]
     /// (one whole-object GET, or the ranged path when the projection is narrow
     /// enough to pay for it -- #862), and the segment's whole-segment prune
     /// totals are recorded per segment at exhaustion (each segment has one owner,
