@@ -204,15 +204,18 @@ pub fn profile_requested() -> bool {
 /// What was measured, and under which rule. Issue #884: rebuilding one
 /// profile with `-C force-frame-pointers=yes` took `[unknown]` from 33.95% to
 /// 0.00%. Both figures were taken under the earlier attribution rule, which
-/// counted pprof's own unwind frames as attributing a sample, so a stack whose
-/// only resolved frames were the sampler's counted as attributed. The rule
-/// now removes those frames first ([`without_sampler_frames`]), which can move
-/// a sample from attributed to unattributed and never the other way. Under
-/// that rule the frame-pointer release build of `logs_ingest_alloc` (issue
-/// #5195) measured 2.52% to 3.83% across the runs recorded in
-/// benchmarks/logs-ingest-cpu/allocator.md, above this threshold, so a
-/// frame-pointer build can exceed it and an enforced
-/// [`ProfileSession::from_env`] run that passed before can be refused now.
+/// counted pprof's own unwind frames as attributing a sample. The rule now
+/// removes the leading run of those frames first ([`without_sampler_frames`]).
+/// That can only move a sample to unattributed, and only in a build where
+/// pprof's own frames are not inlined into its signal handler: issue #5195 saw
+/// such frames in unoptimised builds and in no stack of a release build.
+///
+/// Separately, release frame-pointer builds of `logs_ingest_alloc` (issue
+/// #5195) measured 2.52% to 3.83% unattributed under either rule, all of it
+/// single-frame `Unknown` stacks (benchmarks/logs-ingest-cpu/allocator.md),
+/// above this threshold. An enforced [`ProfileSession::from_env`] lane on a
+/// similar workload may therefore refuse on `main` as well; that has not been
+/// measured on those lanes.
 /// 2% sits an order of magnitude below the 33.95% a build without frame
 /// pointers produced. The constant is pinned by a test so loosening it is a
 /// deliberate edit, not a silent drift.
@@ -258,8 +261,9 @@ pub fn check_attribution(unattributed: u64, total: u64) -> Result<f64, String> {
     let share = unattributed_share(unattributed, total);
     if share > MAX_UNATTRIBUTED_SHARE {
         return Err(format!(
-            "[unknown] is {:.2}% of samples (threshold {:.2}%): this is almost certainly a build \
-             without frame pointers, not a genuinely unattributable workload. Rebuild with \
+            "[unknown] is {:.2}% of samples (threshold {:.2}%): this is usually a build without \
+             frame pointers, though a verified frame-pointer build of logs_ingest_alloc \
+             measured 2.5% to 3.8% (issue #5195). Rebuild with \
              -C force-frame-pointers=yes (`cargo profile-build` from crates/ravel-bench, or \
              RUSTFLAGS=\"-C force-frame-pointers=yes\" on a build invoked from the workspace \
              root). Do not draw conclusions from this profile.",
@@ -369,10 +373,13 @@ const ALLOCATOR_PREFIXES: [&str; 5] = ["je_", "arena_", "tcache_", "extent_", "l
 
 /// Whether a resolved symbol name is an allocator symbol.
 ///
-/// A name with no `::` is a C symbol. It matches when it contains `_rjem_`
-/// (jemalloc's exports under tikv-jemallocator's prefix), starts with one of
-/// [`ALLOCATOR_PREFIXES`], or is one of [`ALLOCATOR_NAMES`] or ends in `_`
-/// followed by one. A name with `::` is a Rust path and matches only when it
+/// A name with no `::` is treated as a C symbol. That is not always so: an
+/// unoptimised build resolves some inlined Rust functions under bare names
+/// (the backtrace crate's `trace`), while the release diagnostic in issue
+/// #5195 resolved Rust frames as paths. A bare name matches when it contains
+/// `_rjem_` (jemalloc's exports under tikv-jemallocator's prefix), starts
+/// with one of [`ALLOCATOR_PREFIXES`], or is one of [`ALLOCATOR_NAMES`] or
+/// ends in `_` followed by one. A name with `::` is a Rust path and matches only when it
 /// is `alloc::alloc::` followed by one of [`RUST_SHIM_NAMES`], so a Rust
 /// function such as `ravel_codec::bloom::arena_entry` or `my_crate::x_malloc`
 /// is not an allocator symbol.
@@ -1265,6 +1272,11 @@ mod attribution_tests {
         assert!(
             err.contains("frame pointers"),
             "message must name the likely cause, got: {err}"
+        );
+        assert!(
+            err.contains("usually a build without frame pointers")
+                && err.contains("frame-pointer build of logs_ingest_alloc measured 2.5% to 3.8%"),
+            "message must not overstate the cause, got: {err}"
         );
         assert!(
             err.contains("-C force-frame-pointers=yes"),
