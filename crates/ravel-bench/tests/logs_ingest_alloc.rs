@@ -11,9 +11,9 @@ use alloc_bench::logs_ingest_cpu::RequestShape;
 use alloc_bench::{
     AllocCheck, Arm, ArmBands, ArmFigures, ArmOutput, BAND_LINES, BAND_SAMPLE_HZ,
     DEFAULT_SAMPLE_HZ, DIRECT_ALLOC_SHARE_BAND, DIRECT_SAMPLES_BAND, Direction, Host,
-    ROW_ALLOC_SHARE_BAND, ROW_SAMPLES_BAND, SAMPLES_RATIO_BAND_199, SAMPLES_RATIO_BAND_997,
-    arm_checks, arm_figures, build_checks, direction, parse_args, report_json, report_text,
-    scaled_samples_band,
+    MIN_READABLE_SAMPLES_RATIO, ROW_ALLOC_SHARE_BAND, ROW_SAMPLES_BAND, SAMPLES_RATIO_BAND_199,
+    SAMPLES_RATIO_BAND_997, arm_checks, arm_figures, build_checks, direction, parse_args,
+    report_json, report_text, scaled_samples_band,
 };
 use ravel_bench::profiling::{FramePointerCheck, LeafShare, MAX_UNATTRIBUTED_SHARE};
 use serde_json::{Value, json};
@@ -375,11 +375,111 @@ fn output(arm: Arm, f: ArmFigures) -> ArmOutput {
     }
 }
 
+/// A report inside every default band of both arms at 199 Hz, at samples
+/// over expected 0.85: at or above `MIN_READABLE_SAMPLES_RATIO`.
+fn readable(share: f64) -> ArmFigures {
+    ArmFigures {
+        sample_hz: 199,
+        samples: 6_000,
+        expected_samples: 6_000.0 / 0.85,
+        samples_ratio: 0.85,
+        ..passing(6_000, share)
+    }
+}
+
+fn output_199(arm: Arm, f: ArmFigures) -> ArmOutput {
+    let args = parse_args(argv(&["--sample-hz", "199"])).unwrap();
+    ArmOutput {
+        checks: arm_checks(arm, &f, &args.bands(arm), args.samples_ratio_band, &[], &[]),
+        ..output(arm, f)
+    }
+}
+
+/// At 997 Hz the registered ratio band is 0.10 to 0.35, so an arm at 0.2
+/// passes every validity check and is still not readable: the direction and
+/// the allocator µs per line need samples over expected of at least
+/// `MIN_READABLE_SAMPLES_RATIO`, whatever band was passed.
 #[test]
-fn direction_is_evaluated_only_when_every_validity_check_passed() {
+fn a_lossy_arm_that_passes_its_ratio_band_is_not_readable() {
+    assert_eq!(MIN_READABLE_SAMPLES_RATIO.to_bits(), 0.80f64.to_bits());
     let build = verified_build();
     let row = output(Arm::Row, passing(30_000, 0.20));
     let direct = output(Arm::Direct, passing(30_000, 0.10));
+    assert!(row.valid() && direct.valid());
+    assert!(!row.readable() && !direct.readable());
+    assert_eq!(
+        direction(&build, &[row.clone(), direct.clone()]),
+        Direction::NotEvaluated(vec![
+            "row_samples_ratio 0.200 below MIN_READABLE_SAMPLES_RATIO 0.80".to_string(),
+            "direct_samples_ratio 0.200 below MIN_READABLE_SAMPLES_RATIO 0.80".to_string(),
+        ])
+    );
+    // A band given on the command line does not lower the floor.
+    let args = parse_args(argv(&["--samples-ratio-band", "0.10,1.05"])).unwrap();
+    let mut f = passing(30_000, 0.20);
+    f.samples_ratio = 0.79;
+    let o = ArmOutput {
+        checks: arm_checks(
+            Arm::Row,
+            &f,
+            &args.bands(Arm::Row),
+            args.samples_ratio_band,
+            &[],
+            &[],
+        ),
+        ..output(Arm::Row, f)
+    };
+    assert!(o.valid() && !o.readable());
+    let v = report_json(&args, &host(), &build, &[o.clone(), direct.clone()]);
+    assert_eq!(v["arms"][0]["valid"], json!(true));
+    assert_eq!(v["arms"][0]["readable"], json!(false));
+    assert_eq!(v["arms"][0]["figures"]["alloc_us_per_line"], Value::Null);
+    assert!(v.get("direct_share_below_row").is_none());
+    assert_eq!(
+        v["direction_not_evaluated"][0],
+        json!("row_samples_ratio 0.790 below MIN_READABLE_SAMPLES_RATIO 0.80")
+    );
+    let text = report_text(&args, &host(), &build, &[o, direct]);
+    assert!(
+        text.contains(
+            "allocator us/line          not printed: row_samples_ratio 0.790 below \
+             MIN_READABLE_SAMPLES_RATIO 0.80"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("direct_share_below_row"), "{text}");
+}
+
+/// An arm at samples over expected 0.85 with every other check passing is
+/// readable: the direction is evaluated and its allocator µs per line printed.
+#[test]
+fn an_arm_at_ratio_0_85_with_every_check_passing_is_evaluated() {
+    let build = verified_build();
+    let row = output_199(Arm::Row, readable(0.20));
+    let direct = output_199(Arm::Direct, readable(0.10));
+    assert!(row.checks.iter().all(|c| c.ok), "{:?}", row.checks);
+    assert!(direct.checks.iter().all(|c| c.ok), "{:?}", direct.checks);
+    assert!(row.readable() && direct.readable());
+    assert_eq!(
+        direction(&build, &[row.clone(), direct.clone()]),
+        Direction::Evaluated(true)
+    );
+    let args = parse_args(argv(&["--sample-hz", "199"])).unwrap();
+    let v = report_json(&args, &host(), &build, &[row.clone(), direct.clone()]);
+    assert_eq!(v["direct_share_below_row"], json!(true));
+    assert_eq!(v["arms"][0]["readable"], json!(true));
+    assert_eq!(v["arms"][0]["figures"]["alloc_us_per_line"], json!(4.0));
+    // At exactly the floor the arm is readable.
+    let mut at_floor = readable(0.20);
+    at_floor.samples_ratio = MIN_READABLE_SAMPLES_RATIO;
+    assert!(output_199(Arm::Row, at_floor).readable());
+}
+
+#[test]
+fn direction_is_evaluated_only_when_both_arms_are_readable() {
+    let build = verified_build();
+    let row = output_199(Arm::Row, readable(0.20));
+    let direct = output_199(Arm::Direct, readable(0.10));
     assert_eq!(
         direction(&build, &[row.clone(), direct.clone()]),
         Direction::Evaluated(true)
@@ -387,31 +487,49 @@ fn direction_is_evaluated_only_when_every_validity_check_passed() {
     assert_eq!(
         direction(
             &build,
-            &[output(Arm::Row, passing(30_000, 0.10)), direct.clone()]
+            &[output_199(Arm::Row, readable(0.10)), direct.clone()]
         ),
         Direction::Evaluated(false)
     );
     // An allocator share outside its band is not a validity check.
-    let out_of_band = passing(30_000, 0.40);
     assert_eq!(
-        direction(&build, &[output(Arm::Row, out_of_band), direct.clone()]),
+        direction(
+            &build,
+            &[output_199(Arm::Row, readable(0.40)), direct.clone()]
+        ),
         Direction::Evaluated(true)
     );
-    // Each validity check that fails is named.
-    let mut low_ratio = passing(30_000, 0.20);
+    // At 997 Hz and ratio 0.2 every validity check passes and the direction
+    // is still not evaluated: the ratio is below the readable floor.
+    assert_eq!(
+        direction(
+            &build,
+            &[
+                output(Arm::Row, passing(30_000, 0.20)),
+                output(Arm::Direct, passing(30_000, 0.10))
+            ]
+        ),
+        Direction::NotEvaluated(vec![
+            "row_samples_ratio 0.200 below MIN_READABLE_SAMPLES_RATIO 0.80".to_string(),
+            "direct_samples_ratio 0.200 below MIN_READABLE_SAMPLES_RATIO 0.80".to_string(),
+        ])
+    );
+    // Each validity check that fails is named, before the ratio floor.
+    let mut low_ratio = readable(0.20);
     low_ratio.samples_ratio = 0.05;
-    let mut unattributed = passing(30_000, 0.10);
+    let mut unattributed = readable(0.10);
     unattributed.unattributed_share = 0.03;
     assert_eq!(
         direction(
             &build,
             &[
-                output(Arm::Row, low_ratio),
-                output(Arm::Direct, unattributed)
+                output_199(Arm::Row, low_ratio),
+                output_199(Arm::Direct, unattributed)
             ]
         ),
         Direction::NotEvaluated(vec![
             "row_samples_ratio_in_band".to_string(),
+            "row_samples_ratio 0.050 below MIN_READABLE_SAMPLES_RATIO 0.80".to_string(),
             "direct_unattributed_share_max".to_string(),
         ])
     );
@@ -423,9 +541,9 @@ fn direction_is_evaluated_only_when_every_validity_check_passed() {
     let mut harness = row.clone();
     harness.checks = arm_checks(
         Arm::Row,
-        &passing(30_000, 0.20),
-        &parse_args(argv(&[])).unwrap().row,
-        SAMPLES_RATIO_BAND_997,
+        &readable(0.20),
+        &parse_args(argv(&["--sample-hz", "199"])).unwrap().row,
+        SAMPLES_RATIO_BAND_199,
         &["lines_stored_equals_sent"],
         &[],
     );
@@ -449,7 +567,7 @@ fn host() -> Host {
 }
 
 /// The JSON and the text of a fixed report carry every figure, flag and
-/// check, and the direction only when every validity check passed.
+/// check, and the direction only when both arms are readable.
 #[test]
 fn the_report_carries_every_new_figure_flag_and_check() {
     let args = parse_args(argv(&["--sample-hz", "199"])).unwrap();
@@ -532,15 +650,25 @@ fn the_report_carries_every_new_figure_flag_and_check() {
     assert!(v.get("direct_share_below_row").is_none());
     assert_eq!(
         v["direction_not_evaluated"],
-        json!(["row_samples_ratio_in_band"])
+        json!([
+            "row_samples_ratio_in_band",
+            "row_samples_ratio 0.200 below MIN_READABLE_SAMPLES_RATIO 0.80"
+        ])
     );
     assert_eq!(v["arms"][0]["valid"], json!(false));
+    assert_eq!(v["arms"][0]["readable"], json!(false));
     assert_eq!(v["arms"][0]["figures"]["alloc_us_per_line"], Value::Null);
     assert_eq!(v["arms"][1]["figures"]["alloc_us_per_line"], json!(2.0));
     let text = report_text(&args, &host(), &build, &arms);
-    assert!(text.contains("not evaluated, failed: row_samples_ratio_in_band"));
+    assert!(text.contains(
+        "not evaluated: row_samples_ratio_in_band, row_samples_ratio 0.200 below \
+         MIN_READABLE_SAMPLES_RATIO 0.80"
+    ));
     assert!(!text.contains("direct_share_below_row"));
-    assert!(text.contains("allocator us/line          not printed: a validity check failed"));
+    assert!(text.contains(
+        "allocator us/line          not printed: row_samples_ratio_in_band, \
+         row_samples_ratio 0.200 below MIN_READABLE_SAMPLES_RATIO 0.80"
+    ));
     assert_eq!(text.matches("allocator us/line").count(), 2, "{text}");
 }
 

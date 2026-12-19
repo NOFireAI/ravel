@@ -60,6 +60,10 @@ pub const DIRECT_ALLOC_SHARE_BAND: (f64, f64) = (0.03, 0.30);
 pub const SAMPLES_RATIO_BAND_997: (f64, f64) = (0.10, 0.35);
 pub const SAMPLES_RATIO_BAND_199: (f64, f64) = (0.80, 1.05);
 
+/// The lowest samples over expected at which an arm's allocator share is read
+/// (issue #5195, comment 7858149854), whatever ratio band the run passed.
+pub const MIN_READABLE_SAMPLES_RATIO: f64 = 0.80;
+
 /// The pre-registered samples ratio band at `hz`; `None` at a rate with no
 /// registered band, where `--samples-ratio-band` is required.
 pub fn default_samples_ratio_band(hz: u32) -> Option<(f64, f64)> {
@@ -421,22 +425,23 @@ pub fn failed_validity_checks(checks: &[AllocCheck]) -> Vec<String> {
 /// its CPU than the row arm, or why it was not evaluated.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Direction {
-    /// Both arms ran and every validity check passed: whether the direct
-    /// arm's inline-chain share is below the row arm's.
+    /// Both arms ran and are readable ([`ArmOutput::readable`]): whether the
+    /// direct arm's inline-chain share is below the row arm's.
     Evaluated(bool),
-    /// The failed validity checks, or the arm that did not run.
+    /// The failed validity checks, the samples over expected below
+    /// [`MIN_READABLE_SAMPLES_RATIO`], or the arm that did not run.
     NotEvaluated(Vec<String>),
 }
 
-/// The direction, evaluated only when every validity check of the build and
-/// of both arms passed. Reported, not checked.
+/// The direction, evaluated only when every validity check of the build
+/// passed and both arms are readable. Reported, not checked.
 pub fn direction(build: &[AllocCheck], arms: &[ArmOutput]) -> Direction {
     let mut failing = failed_validity_checks(build);
     let mut figures = Vec::new();
     for arm in [Arm::Row, Arm::Direct] {
         match arms.iter().find(|o| o.arm == arm) {
             Some(o) => {
-                failing.extend(failed_validity_checks(&o.checks));
+                failing.extend(o.unreadable_reasons());
                 if let Some(f) = o.figures {
                     figures.push(f);
                 }
@@ -488,9 +493,9 @@ pub fn check_json(c: &AllocCheck) -> Value {
     json!({"name": c.name, "result": if c.ok { "pass" } else { "fail" }, "detail": c.detail})
 }
 
-/// One arm's figures as JSON. `alloc_us_per_line` is null unless `valid`
-/// (every validity check of the arm passed).
-pub fn figures_json(f: &ArmFigures, valid: bool) -> Value {
+/// One arm's figures as JSON. `alloc_us_per_line` is null unless the arm is
+/// `readable` ([`ArmOutput::readable`]).
+pub fn figures_json(f: &ArmFigures, readable: bool) -> Value {
     json!({
         "sample_hz": f.sample_hz,
         "samples": f.samples,
@@ -503,7 +508,7 @@ pub fn figures_json(f: &ArmFigures, valid: bool) -> Value {
         "leaf_alloc_share": f.leaf_alloc_share,
         "unprofiled_cpu_us_per_line": f.unprofiled_cpu_us_per_line,
         "profiled_cpu_us_per_line": f.profiled_cpu_us_per_line,
-        "alloc_us_per_line": if valid { json!(f.alloc_us_per_line) } else { Value::Null },
+        "alloc_us_per_line": if readable { json!(f.alloc_us_per_line) } else { Value::Null },
     })
 }
 
@@ -518,13 +523,14 @@ pub fn bands_json(b: &ArmBands, ratio_band: (f64, f64)) -> Value {
 }
 
 /// One arm's figures as text. The allocator µs per line row is printed only
-/// when `valid` (every validity check of the arm passed).
+/// when `unreadable` ([`ArmOutput::unreadable_reasons`]) is empty; otherwise
+/// the reasons are printed in its place.
 pub fn figures_table(
     arm: Arm,
     f: &ArmFigures,
     b: &ArmBands,
     ratio_band: (f64, f64),
-    valid: bool,
+    unreadable: &[String],
 ) -> String {
     let mut out = format!(
         "arm {}\n  sample rate Hz             {:>12}\n  \
@@ -559,14 +565,17 @@ pub fn figures_table(
         f.unprofiled_cpu_us_per_line,
         f.profiled_cpu_us_per_line,
     );
-    if valid {
+    if unreadable.is_empty() {
         out.push_str(&format!(
             "  allocator us/line          {:>12.3}   (inline-chain share x unprofiled CPU \
              us/line)\n",
             f.alloc_us_per_line
         ));
     } else {
-        out.push_str("  allocator us/line          not printed: a validity check failed\n");
+        out.push_str(&format!(
+            "  allocator us/line          not printed: {}\n",
+            unreadable.join(", ")
+        ));
     }
     out
 }
@@ -601,6 +610,30 @@ impl ArmOutput {
     pub fn valid(&self) -> bool {
         self.figures.is_some() && failed_validity_checks(&self.checks).is_empty()
     }
+
+    /// Why this arm's allocator share is not read: its failed validity
+    /// checks, then its samples over expected when that is below
+    /// [`MIN_READABLE_SAMPLES_RATIO`]. Empty when the arm is readable.
+    pub fn unreadable_reasons(&self) -> Vec<String> {
+        let mut out = failed_validity_checks(&self.checks);
+        match &self.figures {
+            None => out.push(format!("{} arm has no figures", self.arm.name())),
+            Some(f) if f.samples_ratio < MIN_READABLE_SAMPLES_RATIO => out.push(format!(
+                "{}_samples_ratio {:.3} below MIN_READABLE_SAMPLES_RATIO {:.2}",
+                self.arm.name(),
+                f.samples_ratio,
+                MIN_READABLE_SAMPLES_RATIO
+            )),
+            Some(_) => {}
+        }
+        out
+    }
+
+    /// Whether every validity check of this arm passed and its samples over
+    /// expected is at least [`MIN_READABLE_SAMPLES_RATIO`].
+    pub fn readable(&self) -> bool {
+        self.unreadable_reasons().is_empty()
+    }
 }
 
 /// Run facts the report states beside the figures.
@@ -626,9 +659,9 @@ pub fn direction_text(d: &Direction) -> String {
         Direction::Evaluated(below) => {
             format!("direction (reported, not checked): direct_share_below_row {below}")
         }
-        Direction::NotEvaluated(failing) => format!(
-            "direction (reported, not checked): not evaluated, failed: {}",
-            failing.join(" ")
+        Direction::NotEvaluated(reasons) => format!(
+            "direction (reported, not checked): not evaluated: {}",
+            reasons.join(", ")
         ),
     }
 }
@@ -658,7 +691,7 @@ pub fn report_text(args: &Args, host: &Host, build: &[AllocCheck], arms: &[ArmOu
                 f,
                 &args.bands(o.arm),
                 args.samples_ratio_band,
-                o.valid(),
+                &o.unreadable_reasons(),
             ));
         }
         out.push_str(&format!("  flamegraph                 {}\n", o.flamegraph));
@@ -694,7 +727,8 @@ pub fn report_json(args: &Args, host: &Host, build: &[AllocCheck], arms: &[ArmOu
             "arm": o.arm.name(),
             "bands": bands_json(&args.bands(o.arm), args.samples_ratio_band),
             "valid": o.valid(),
-            "figures": o.figures.as_ref().map(|f| figures_json(f, o.valid())),
+            "readable": o.readable(),
+            "figures": o.figures.as_ref().map(|f| figures_json(f, o.readable())),
             "checks": o.checks.iter().map(check_json).collect::<Vec<_>>(),
             "unprofiled": o.unprofiled,
             "profiled": o.profiled,
