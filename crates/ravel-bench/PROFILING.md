@@ -4,7 +4,8 @@ A release build omits frame pointers. Without them `perf --call-graph dwarf`
 and pprof's unwinder cannot unwind inlined generic code, and Ravel's own hot
 path lands in `[unknown]`, where it reads as cheap. One profile put 33.95% of
 its samples there; the same workload rebuilt with
-`-C force-frame-pointers=yes` put 0.00% there.
+`-C force-frame-pointers=yes` put 0.00% there, under the attribution rule of
+the time (see the unattributed-share check below).
 
 ## Build a profiling binary
 
@@ -80,9 +81,27 @@ build. Both are refused rather than silently produced:
    or no symbol) is computed and printed once. If it exceeds
    `MAX_UNATTRIBUTED_SHARE` (2%) the run refuses the profile -- exits non-zero
    without writing the SVG -- with a message naming the measured share, the
-   threshold, and the likely cause. A frame-pointer build of this workload
-   measured 0.00%, so 2% is generous headroom; the 33.95% profile above fails
-   it by a wide margin.
+   threshold, and the likely cause. The 33.95% profile above fails it by a
+   wide margin.
+
+   The 0.00% above was measured under the earlier rule, which counted
+   pprof's own unwind frames as attributing a sample. The check now removes
+   the leading run of those frames from each stack first
+   (`without_sampler_frames`), so a stack whose only resolved frames are that
+   leading run counts as unattributed. Removal can only move a sample to
+   unattributed, and only in a build where pprof's own frames are not inlined
+   into its signal handler: issue #5195 saw such frames at the head of stacks
+   in unoptimised builds and in no stack of a release build.
+
+   Separately, and not explained by that removal: the four 2,000,000-line
+   reruns of `logs_ingest_alloc` on a release frame-pointer build (issue
+   #5195) measured 2.52% to 3.83% unattributed, under either rule. Their
+   unattributed stacks were not inspected. In the 200,000-line release
+   diagnostic run the 44 unattributed samples were all one-frame stacks named
+   `Unknown` (benchmarks/logs-ingest-cpu/allocator.md). So an enforced
+   `ProfileSession::from_env` lane (ingest, query or SQL) on a similar
+   workload may refuse on `main` as well. That has not been measured on those
+   lanes.
 
 Neither threshold is a bare number: each is a documented constant in
 `src/profiling.rs`, pinned by a test so a change is deliberate.
