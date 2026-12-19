@@ -1682,7 +1682,7 @@ probe path runs only when an operator sets a stored cap below the memory
 target. S1c's cells A2, C2 and D2 measured that operator-set cap, which is
 why the default-server cells amendment above adds A3, C3 and D3.
 
-## Amendment (2026-12-19): S1c's order row on loader-stamped cells
+## Amendment (2026-12-19): S1c's order row on loader-stamped cells (seed-order amendment)
 
 <!-- amendment-applies: sections="11. Go/no-go rules, pre-registered" pointer="seed-order amendment" -->
 
@@ -1704,9 +1704,17 @@ So on a cell where every output reads `out_of_hour_rows` equal to its
 `rows` and `ts_fallback_rows` 0, exactly, the order row reports and does
 not gate, and the cell is GO only when every other `ci_decide` line reads
 GO. Any other figure, a partial count included, keeps the cell between and
-is investigated before a rerun. Cells are never pooled. This is the owner's
-one change before the rerun (decision 11), registered on #5255, with the
-predictions on #5263.
+is investigated before a rerun. Cells are never pooled.
+
+The census does not apply this reading. On such a cell it still prints
+`ci_decide s1c.order EXPERIMENTAL` and `s1c_decide EXPERIMENTAL`. The
+reading is done by hand: the result comment quotes every `s1c_output`
+line's `ts_fallback_rows`, `out_of_hour_rows` and `rows` and every other
+`ci_decide` line, and states the cell's reading under this amendment next
+to the tool's own.
+
+This is the owner's one change before the rerun (decision 11), registered
+on #5255, with the predictions on #5263.
 
 An S1c GO read this way covers the builder on parts cut in event-time
 order. It makes no claim about real ingest order, where input order moves
