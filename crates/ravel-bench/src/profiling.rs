@@ -1351,6 +1351,7 @@ mod tests {
             "malloc_usable_report",
             "my_crate::freeze",
             "premallocate",
+            "dlmalloc",
             "ravel_ingest::buffer::push",
             "alloc::vec::Vec<T>::push",
             "__rust_alloc::helper",
