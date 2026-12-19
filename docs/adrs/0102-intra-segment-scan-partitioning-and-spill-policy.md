@@ -1284,16 +1284,19 @@ differed only by this change.
 | GETs and bytes per full scan | 435, 13,616,730,744 | 435, 13,616,730,744 | issue #5335 comment 7870435023 |
 | confirmation with the prefetch threshold, pooled median (n=16) | 9.27 s | 8.04 s (0.868) | issue #5335 comment 7872495421 |
 | range of the confirmation's 16 tries | 8.88 to 11.63 s | 7.88 to 8.24 s | issue #5335 comment 7872495421 |
+| confirmation GETs and bytes per full scan | 435, 13,616,730,744 | 435, 13,616,730,744 | issue #5335 comment 7872495421 |
 
 The first three rows ran without the prefetch threshold above (a
 prefetch takes from the queue only while it holds more segments than the
 round has partitions). The confirmation rows ran with it, against the
 same base, and were pre-registered in issue #5335 comment 7871935057.
 
-The rows were identical in every try. The pre-registration also had a
-slow-tail-seconds row and a control-statement GET-count row, and both
-missed for reasons of measurement definition, not because of the change.
-Issue #5335 comment 7870435023 gives both.
+In both runs the rows were identical in every try. The first run's
+pre-registration also had a slow-tail-seconds row and a control-statement
+GET-count row, and both missed because of how they were defined, not
+because of the change (issue #5335 comment 7870435023). In the
+confirmation, the slow-tail row missed again for the same reason, and the
+control row held (issue #5335 comment 7872495421).
 
 `crates/ravel-sql/src/logs_scan/plan.rs` pins the order and the take:
 `units_leave_the_queue_largest_first_ties_by_snapshot_index`,
