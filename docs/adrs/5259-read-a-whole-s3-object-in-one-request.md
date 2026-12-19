@@ -217,3 +217,35 @@ T1's acceptance test must fail against a cap that is ignored (every full
 read still split at 8 MiB), against a cap still clamped at 8 MiB, and
 against a whole read whose body errors are hidden from `object_store`'s
 continuation (a cut body then fails the read).
+
+## Outcome
+
+T3 (issue #5331) set the default of `--s3-max-whole-read-bytes`
+(`DEFAULT_MAX_WHOLE_READ_BYTES`, crates/ravel-object-store/src/s3.rs) to
+64 MiB, 67,108,864 bytes, on the evidence of T2d, issue #5259 comment
+7856828070, pre-registered in comment 7832567208. T2d ran on the 1B
+searchbench tenant (395 objects, 13,614,109,271 bytes) on an m8gd.4xlarge in
+us-east-1 with binary f15c609a6, eight cold tries per setting in alternating
+order, A at 8 MiB and B at 64 MiB; each wall figure is the median over those
+eight pooled with T2c's two, ten per setting. Every wall band held, rows were identical in every try, and
+both compile-time assertions hold at the new default.
+
+| figure | band | B/A or B against A | source |
+|---|---|---|---|
+| Q16, cold wall, pooled median | 0.9 to 1.1 | 0.974 | comment 7856828070 |
+| Q27, cold wall, pooled median | 0.9 to 1.1 | 1.059 | comment 7856828070 |
+| Q74, cold wall, pooled median | 0.9 to 1.1 | 0.991 | comment 7856828070 |
+| Q16 and Q27, HTTP GETs per try | 430 to 445 (Q16) | 435 against 1,584 | comment 7856828070 |
+| reads counted unverified per try | A's figure less 250 to 298 | 0 against 298 | comment 7856828070 |
+| Q16, CPU core-seconds | none set | 0.957 | comment 7856828070 |
+| Q27, CPU core-seconds | none set | 0.988 | comment 7856828070 |
+| rows, every statement | identical | identical in every try | comment 7856828070 |
+
+Two runs came before it. T2 (comment 7787897685) missed the Q16 wall band at
+1.140, before checksum verification was moved to crc-fast (T2b, comment
+7788354263; #5291). T2c (comment 7801062469) missed two
+wall bands on the fast side at two tries per setting, which is why T2d
+pooled ten.
+
+A deployment on links slower than about 38 Mbps per connection sets
+`--s3-max-whole-read-bytes` lower, as decision 2 states.

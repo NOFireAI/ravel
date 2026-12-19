@@ -26,7 +26,7 @@ const REFUSED: [(&str, &str, &str); 16] = [
     (
         "--s3-max-whole-read-bytes",
         "RAVEL_S3_MAX_WHOLE_READ_BYTES",
-        "8388608",
+        "67108864",
     ),
     (
         "--s3-endpoint",

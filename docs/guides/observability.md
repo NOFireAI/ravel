@@ -154,8 +154,8 @@ that the store can check the body against:
 
 - An object written with `--s3-upload-integrity off` (or before upload
   checksums were on) or with `sha256`.
-- An object larger than one request body (8 MiB by default), which is read in
-  several responses.
+- An object larger than the whole-read cap (`--s3-max-whole-read-bytes`,
+  64 MiB by default), which is read in several responses.
 - An endpoint that does not return stored checksums.
 - Every full-object read of a process started with
   `--s3-request-stored-checksum=false`.

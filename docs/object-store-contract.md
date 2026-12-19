@@ -188,10 +188,11 @@ comes from the connect, request, and pool-idle timeouts.
 endpoint answers with the stored checksum; see "Read-side checksum
 verification"), reads its body up to the cap, and drops the rest of that
 response unread; whatever remains is fetched as ranged requests of at most the
-cap each. The cap is the setting `S3HttpConfig::max_whole_read_bytes`, 8 MiB by
-default; it is not derived from the request timeout. `ravel-server` sets it
-with `--s3-max-whole-read-bytes` (`RAVEL_S3_MAX_WHOLE_READ_BYTES`) and refuses
-at startup a value below 1 MiB, zero included, or above the upper limit. The
+cap each. The cap is the setting `S3HttpConfig::max_whole_read_bytes`, 64 MiB
+(67 108 864 bytes) by default (ADR-5259, Outcome); it is not derived from the
+request timeout. `ravel-server` sets it with `--s3-max-whole-read-bytes`
+(`RAVEL_S3_MAX_WHOLE_READ_BYTES`) and refuses at startup a value below 1 MiB,
+zero included, or above the upper limit. The
 upper limit is what the configured `request_timeout` less a 6 s
 connect/TLS/first-byte allowance carries at 4.8 MB/s (38.4 Mbps): 67 200 000
 bytes at the default 20 s, which admits 64 MiB. No `ravel-server` flag sets the
@@ -576,7 +577,7 @@ Per backend, the same three rules:
 
 A full read (`GetRange::Full`) is bounded differently per backend. `S3Store`,
 and so the S3 kind of `ExternalStore`, splits it into requests of at most the
-whole-read cap (`S3HttpConfig::max_whole_read_bytes`, 8 MiB by default, and
+whole-read cap (`S3HttpConfig::max_whole_read_bytes`, 64 MiB by default, and
 always the default for the S3 kind of `ExternalStore`, which is built with
 `S3Store::new`). A request of it whose body is unfinished when the 20 s
 request timeout ends is continued by `object_store` from the first byte not
