@@ -199,7 +199,7 @@ fn passing(samples: u64, share: f64) -> ArmFigures {
 fn failed_names(arm: Arm, f: &ArmFigures, b: &ArmBands, ratio: (f64, f64)) -> Vec<String> {
     arm_checks(arm, f, b, ratio, &[], &[])
         .into_iter()
-        .filter(|c| !c.ok)
+        .filter(|c| c.failed())
         .map(|c| c.name)
         .collect()
 }
@@ -282,13 +282,13 @@ fn each_band_and_the_unattributed_maximum_fail_their_check_for_each_arm() {
         let names: Vec<String> =
             arm_checks(arm, &ok, &b, ratio, &["lines_stored_equals_sent"], &[])
                 .into_iter()
-                .filter(|c| !c.ok)
+                .filter(|c| c.failed())
                 .map(|c| c.name)
                 .collect();
         assert_eq!(names, vec![format!("{a}_profiled_harness_checks")]);
         let names: Vec<String> = arm_checks(arm, &ok, &b, ratio, &[], &["http_failures_zero"])
             .into_iter()
-            .filter(|c| !c.ok)
+            .filter(|c| c.failed())
             .map(|c| c.name)
             .collect();
         assert_eq!(names, vec![format!("{a}_unprofiled_harness_checks")]);
@@ -333,11 +333,11 @@ fn build_checks_refuse_a_missing_feature_and_a_frame_pointer_refusal() {
         count: 9_000,
         exe: "x".to_string(),
     };
-    assert!(build_checks(true, &verified).iter().all(|c| c.ok));
+    assert!(build_checks(true, &verified).iter().all(AllocCheck::passed));
     let off = build_checks(false, &verified);
     assert_eq!(
         off.iter()
-            .filter(|c| !c.ok)
+            .filter(|c| c.failed())
             .map(|c| c.name.as_str())
             .collect::<Vec<_>>(),
         vec!["profiling_feature"]
@@ -346,7 +346,7 @@ fn build_checks_refuse_a_missing_feature_and_a_frame_pointer_refusal() {
     assert_eq!(
         refused
             .iter()
-            .filter(|c| !c.ok)
+            .filter(|c| c.failed())
             .map(|c| c.name.as_str())
             .collect::<Vec<_>>(),
         vec!["frame_pointers"]
@@ -406,7 +406,7 @@ fn a_lossy_arm_that_passes_its_ratio_band_is_not_readable() {
     let row = output(Arm::Row, passing(30_000, 0.20));
     let direct = output(Arm::Direct, passing(30_000, 0.10));
     assert!(row.valid() && direct.valid());
-    assert!(!row.readable() && !direct.readable());
+    assert!(!row.readable(&build) && !direct.readable(&build));
     assert_eq!(
         direction(&build, &[row.clone(), direct.clone()]),
         Direction::NotEvaluated(vec![
@@ -429,7 +429,7 @@ fn a_lossy_arm_that_passes_its_ratio_band_is_not_readable() {
         ),
         ..output(Arm::Row, f)
     };
-    assert!(o.valid() && !o.readable());
+    assert!(o.valid() && !o.readable(&build));
     let v = report_json(&args, &host(), &build, &[o.clone(), direct.clone()]);
     assert_eq!(v["arms"][0]["valid"], json!(true));
     assert_eq!(v["arms"][0]["readable"], json!(false));
@@ -457,9 +457,9 @@ fn an_arm_at_ratio_0_85_with_every_check_passing_is_evaluated() {
     let build = verified_build();
     let row = output_199(Arm::Row, readable(0.20));
     let direct = output_199(Arm::Direct, readable(0.10));
-    assert!(row.checks.iter().all(|c| c.ok), "{:?}", row.checks);
-    assert!(direct.checks.iter().all(|c| c.ok), "{:?}", direct.checks);
-    assert!(row.readable() && direct.readable());
+    assert!(row.checks.iter().all(AllocCheck::passed), "{:?}", row.checks);
+    assert!(direct.checks.iter().all(AllocCheck::passed), "{:?}", direct.checks);
+    assert!(row.readable(&build) && direct.readable(&build));
     assert_eq!(
         direction(&build, &[row.clone(), direct.clone()]),
         Direction::Evaluated(true)
@@ -472,7 +472,7 @@ fn an_arm_at_ratio_0_85_with_every_check_passing_is_evaluated() {
     // At exactly the floor the arm is readable.
     let mut at_floor = readable(0.20);
     at_floor.samples_ratio = MIN_READABLE_SAMPLES_RATIO;
-    assert!(output_199(Arm::Row, at_floor).readable());
+    assert!(output_199(Arm::Row, at_floor).readable(&build));
 }
 
 #[test]
