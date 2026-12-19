@@ -2907,7 +2907,10 @@ counts nothing, so after a refusal the two-level merge's own
 `estimate_after_plan` check decides at its own worker counts. That check,
 admission's unit price and `estimate_unit_wall_secs` keep the two-level
 model, and admission prices a unit with it whether or not the route will
-build the unit. The in-run deadline checks, `between_levels` and
+build the unit. (Since the route price amendment below, admission prices
+the one-unit grant of a unit that can take the route with this amendment's
+route model when the unit is planned under a limited share plan.) The
+in-run deadline checks, `between_levels` and
 `before_part_put`, compare the clock against the lifetime and use no
 estimate.
 
@@ -3024,7 +3027,9 @@ level runs that merge on the share's cores, and the route is not called.
 One the route refuses goes to the two-level merge on those cores.
 
 Two records on the bucket's learned state keep such a unit from being held
-on the share attempt after attempt. Every refusal the route returns is
+on the share attempt after attempt (the route price amendment below adds a
+third, for a run admitted on the route model's price). Every refusal the
+route returns is
 recorded (`route_refused`), since each sends the whole unit to the
 two-level merge on the share's cores. The first lifetime abandon of a run
 planned `share_route` is recorded too (`share_route_abandoned`), at
@@ -3033,7 +3038,9 @@ whichever check stops it: an in-merge deadline check
 merge's check between its levels, and the check before a part PUT in the
 route's build and in either merge), the two-level merge's after-plan
 estimate check, or publish's lifetime check. A run planned with any other
-reason records no abandon. Admission prices a bucket with either record as
+reason records no abandon (since the route price amendment below, a run
+admitted on the route model's price and planned `share` records one of its
+own, `route_priced_abandoned`). Admission prices a bucket with either record as
 a unit that cannot take the route: deadline widening, and the whole machine
 when no count fits. Without the first record, a unit the route keeps
 refusing would be held on the share and stopped after the two-level merge's
@@ -3115,14 +3122,19 @@ share's 2 cores, 2,614.0 s on 3 and 1,985.6 s on 4, and is planned on 4
 (predicted, pinned by the ravel-maintain test
 `deadline_widening_plans_run_d_at_the_least_cores_that_fit`; since the
 route-first amendment below, only when it cannot take the scatter route,
-and on the share's 2 cores with reason `share_route` when it can). Admission
+and on the share's 2 cores with reason `share_route` when it can; since the
+route price amendment below, with reason `share` when it can, its one-unit
+grant being priced at 1,210.95 s there). Admission
 prices level 2 at one worker until an earlier attempt of the bucket has
 measured its stream estimate, and at that price the same unit fits at no
 count (5,807.6 s on 2, 4,432.9 s on 8). Its first attempt runs on the whole
 machine when it cannot take the route, and on the share's 2 cores with
 reason `share_route` when it can (pinned by the ravel-maintain tests
 `without_the_route_a_unit_that_fits_nowhere_takes_the_whole_machine` and
-`share_route_holds_a_first_attempt_on_the_share_when_no_count_fits`). When
+`share_route_holds_a_first_attempt_on_the_share_when_no_count_fits`). (Since
+the route price amendment below, a first attempt that can take the route is
+priced at 1,210.95 s on the share's 2 cores by the route model, fits, and is
+planned `share` there; the second test plans a larger unit.) When
 the merge calls the route for it there, the route's lifetime check does not
 refuse 117,000,000 rows with no time elapsed (1,210.95 s, above; 1,942.2 s
 for a unit under the unit CPU budget, the idle cores amendment below), so the
@@ -3174,7 +3186,9 @@ count up to the whole machine is admitted with an estimate past the limit:
 on the share's cores when it can take the scatter route, else on the whole
 machine. (Since the route-first amendment below, a unit that can take the
 scatter route is admitted on the share's cores past the limit whether or
-not a higher count fits.) The deadline checks end it if it overruns the lifetime, as before
+not a higher count fits. Since the route price amendment below, such a unit
+is past the limit only when the route model's price of its one-unit grant
+is.) The deadline checks end it if it overruns the lifetime, as before
 (predicted, not measured), and a `share_route` unit they end is planned
 without the route on its next attempt. Not bounded by the share: worker counts set by flag, encode
 tasks multiplied across range workers, the one closed part a level-2 worker
@@ -3467,7 +3481,9 @@ estimates are pinned by `deadline_widening_plans_run_d_at_the_least_cores_that_f
 and the search from one core above the share is
 `decide_admission_under_plan`). Since the route-first amendment below that
 holds only when the unit cannot take the scatter route; when it can, it is
-held on the share's 3 cores with reason `share_route`.
+held on the share's 3 cores with reason `share_route`. (Since the
+route price amendment below, when it can take the route its one-unit grant
+is priced at 807.3 s on those 3 cores, fits, and is planned `share`.)
 
 **Tests.** In `crates/ravel-maintain/src/cpu_share.rs`,
 `the_default_share_is_three_eighths` pins the constant's bits and
@@ -4004,7 +4020,9 @@ its plan, and at 8 spill workers on 8 cores (4.15 microseconds per row)
 larger of the two at every worker count: at 1 range worker on a share of 3
 it is 20.1 / 3 = 6.7 microseconds per row against the default model's 7.6.
 Unit admission and `estimate_unit_wall_secs` keep the two-level model, with
-the budget on or off.
+the budget on or off. (Since the route price amendment below, admission
+prices the one-unit grant of a unit that can take the route with the route
+model, and with this amendment's budgeted model when the budget is on.)
 
 **Predicted effect.** No run has measured the idle tier.
 
@@ -4267,7 +4285,8 @@ same rate as the 150k node's on 3; the two nodes ingested at different
 rates, so that comparison is weaker. Admission had priced these units at 2,164 to 2,615 s on the share
 (their `share_estimate_secs`), about seven times what they took, because it
 prices the two-level merge and the route built them (issue #5328 tracks the
-estimate). So the deadline that widening protected was not at risk, and
+estimate, and the route price amendment below changes it). So the deadline
+that widening protected was not at risk, and
 the cores it took were the ones ingest needed.
 
 **Decision.** In `decide_admission_under_plan`, a unit planned under the
@@ -4275,7 +4294,8 @@ share (reason `share`, a limited plan) that fits at no grant on the share's
 cores, with no other admitted unit running, is decided by whether it can
 take the scatter route, the same `route` the CPU share amendment's share
 route reads (`rlog::scatter_route_available`, and no `route_refused` or
-`share_route_abandoned` record on the bucket's learned state):
+`share_route_abandoned` record on the bucket's learned state; nor, since
+the route price amendment below, a `route_priced_abandoned` record):
 
 ```mermaid
 flowchart TD
@@ -4307,7 +4327,9 @@ warn line as every forced admit.
 units planned `deadline_widening`, and so no longer counts a unit that can
 take the route. Nothing else in the CPU share amendment changes: idle
 widening, a unit that fits at some grant on the share, the exclusivity of
-a widened or `share_route` unit, and the two learned records.
+a widened or `share_route` unit, and the two learned records. (The
+route price amendment below adds a third record and prices the one-unit
+grant of a unit that can take the route with the route model.)
 
 **Why the learned records are enough.** The CPU share amendment's reason
 for widening was a unit that fits only above the share and would be
@@ -4350,7 +4372,9 @@ have fit at the share and been planned `share`. That fixes admission's
 deferrals too, and is issue #5328. It needs admission to know, before the
 merge, whether a unit's geometry sends it to the two-level merge and
 whether the route's merge-time checks will pass. This amendment does not
-depend on it.
+depend on it. (The route price amendment below prices the one-unit grant
+without knowing either, and records a lifetime abandon of a run admitted on
+that price, so a miss costs one attempt.)
 
 **Consequences.**
 
@@ -4407,7 +4431,8 @@ depend on it.
 - `share_route_holds_a_first_attempt_on_the_share_when_no_count_fits`: its
   last unit, run D with its stream estimate known and the route available,
   is held on the share with reason `share_route`, where it was widened to
-  4.
+  4. (Since the route price amendment below that unit is 234,000,000 rows:
+  run D's 117,000,000 fit at the route price.)
 - Unchanged, since each unit they plan either is priced with `route` false
   (the route off, no scratch root, or a learned refusal or abandon) or fits
   at no count up to the whole machine, where the rule was already
@@ -4421,3 +4446,193 @@ depend on it.
   if their configuration has no scratch root, so the route is unavailable;
   the task that implements this amendment checks that and, where it has
   one, prices the unit with `route` false explicitly.
+
+## Amendment (2026-12-19): the route price amendment, admission prices the one-unit grant of a unit that can take the scatter route with the route model (#5328)
+
+<!-- amendment-applies: sections="Amendment (2026-12-12): the route lifetime model amendment, the scatter route's lifetime check prices the route (#3853)|Amendment (2026-12-11): the CPU share amendment, compaction yields cores to ingest in the default mode (#3853)|Amendment (2026-12-14): the default share amendment, the default CPU share is 3 of 8 cores (#3853)|Amendment (2026-12-14): the idle cores amendment, a route unit may run above its share on idle low-priority cores (#3853)|Amendment (2026-12-18): the route-first amendment, a unit that can take the scatter route is held on the share, not widened (#5325)" pointer="route price amendment" -->
+<!-- amendment-supersedes: phrase="admission prices a unit with it whether or not the route will" pointer="route price amendment" -->
+<!-- amendment-supersedes: phrase="A run planned with any other reason records no abandon" pointer="route price amendment" -->
+<!-- amendment-supersedes: phrase="keep the two-level model, with the budget on or off" pointer="route price amendment" -->
+
+The route-first amendment holds a unit that can take the scatter route on the
+share and leaves its price alone. Admission went on pricing every grant with
+the two-level model, about seven times what the route takes to build a unit,
+and that amendment listed pricing with the route model as rejected there and
+tracked in issue #5328. This amendment decides it.
+
+**Why: the measurement.** The eight ramp-hour units of the route-first
+amendment were each built by the route. Admission's price is each unit's
+`share_estimate_secs`, the two-level model on the share's 3 cores. The route
+model is `estimate_route_secs` with as many spill and range workers as the
+unit had cores; it is computed here, not measured. Planned to built is the
+time from the unit's plan line to the route's "built the unit" line.
+
+| Unit | Cores | Rows | Admission's price (s) | Route model (s) | Planned to built (s) | Measured over route model | Source |
+|---|---|---|---|---|---|---|---|
+| 150k arm, shard 2, `share_route` | 3 | 58,171,403 | 2,583.7 | 401.38 | 367.3 | 0.915 | measured 2026-12-18, issue #5316 comment 7830812017 (issue #5328's table) |
+| 150k arm, shard 3, `share_route` | 3 | 57,978,136 | 2,575.1 | 400.05 | 365.0 | 0.912 | measured 2026-12-18, issue #5316 comment 7830812017 (issue #5328's table) |
+| 150k arm, shard 1, `share_route` | 3 | 58,868,434 | 2,614.7 | 406.19 | 375.4 | 0.924 | measured 2026-12-18, issue #5316 comment 7830812017 (issue #5328's table) |
+| 160k arm, shard 2, `deadline_widening` | 4 | 50,118,150 | 2,226.0 | 259.36 | 315.6 | 1.217 | measured 2026-12-18, issue #5316 comment 7830812017 (issue #5328's table) |
+| 160k arm, shard 0, `deadline_widening` | 4 | 48,724,719 | 2,164.1 | 252.15 | 303.6 | 1.204 | measured 2026-12-18, issue #5316 comment 7830812017 (issue #5328's table) |
+| 160k arm, shard 3, `deadline_widening` | 4 | 49,949,467 | 2,218.5 | 258.49 | 319.0 | 1.234 | measured 2026-12-18, issue #5316 comment 7830812017 (issue #5328's table) |
+| 160k arm, shard 1, `deadline_widening` | 4 | 50,715,606 | 2,252.6 | 262.45 | 325.5 | 1.240 | measured 2026-12-18, issue #5316 comment 7830812017 (issue #5328's table) |
+| 150k arm, shard 0, `deadline_widening` | 8 | 56,558,945 | 2,512.1 | 146.35 | 308.6 | 2.109 | measured 2026-12-18, issue #5316 comment 7830812017 (issue #5328's table) |
+
+On the share's 3 cores the units took 0.912 to 0.924 of the route model. On
+more cores the model is low: the units took 1.20 to 1.24 of it on 4 cores and
+2.11 of it on 8.
+
+Two full-hour units were then measured on n2d-standard-8 nodes (the def10
+run), each planned `share_route` at `k = 1` on the share's 3 cores and built
+by the route. Arm a ran with the unit CPU budget off, the default, and arm b
+with it on. The two-level price is the model at `k = 1` on 3 cores with 3
+level-1 workers and 1 level-2 worker, computed here, and so are the two route
+model columns.
+
+| Unit | Unit CPU budget | Rows | Two-level price (s) | Route model, budget off (s) | Route model, budget on (s) | Planned to built (s) | Source |
+|---|---|---|---|---|---|---|---|
+| def10 arm a, full hour | off | 131,860,760 | 5,856.7 | 909.84 | does not apply | 834 | measured 2026-12-19, def10 node logs; issue #5326 readout pending |
+| def10 arm b, full hour | on | 137,262,256 | 6,096.6 | 947.11 | 1,519.04 | 977 | measured 2026-12-19, def10 node logs; issue #5326 readout pending |
+
+Arm a took 0.917 of the route model, as the ramp-hour units did. Arm b
+took 0.64 of the budgeted model, the one admission uses with the budget on,
+and 1.03 of the model for a unit with no budget. Each took under a sixth of
+its two-level price.
+
+**Decision.**
+
+1. Under a limited share plan (reason `share`, on fewer cores than are
+   usable), the one-unit-at-a-time (`k = 1`) grant of a unit the route is
+   available to is priced by the route model; other grants keep the two-level
+   price. "The route is available" is the `route` the route-first amendment
+   reads, with the record of point 5 added. The model is the route lifetime
+   model amendment's, `rows x 13.1 / min(Ws, share) + rows x 7.6 / min(Wr,
+   share)` microseconds, and under the unit CPU budget the idle cores
+   amendment's budgeted one. `Ws` and `Wr` are the spill and range workers the
+   route would size for that grant, the whole merge budget on the share's
+   cores, from the bucket listing (`route_unit_estimate` in
+   `crates/ravel-maintain/src/compact.rs`). Where the route's sizing refuses
+   the unit at that grant, the grant keeps the two-level price.
+2. The search over `k` does not change. A grant of `k` of 2 or more is priced
+   as before, so a unit that fits there still runs there, and a unit that does
+   not is decided at `k = 1` on the share's cores, as before. No unit's `k`,
+   resident ceiling or cores change. What changes for a unit decided at `k =
+   1` is its estimate, whether it is forced, and its reason.
+3. `share_route` applies when that `k = 1` route price passes the admission
+   limit, 2,160 s by default. The unit is then force-admitted alone on the
+   share's cores, as the route-first amendment decides. A unit whose `k = 1`
+   route price fits is planned `share` on the same cores, is not forced and
+   logs no forced-admit warn line.
+4. Whole-machine plans (idle widening, `--mode maintain`, a share of 1.0) keep
+   the two-level price at every grant. The route model is low by 2.11 on 8
+   cores, more than the 1.67 that the 0.6 admission fraction absorbs.
+5. A lifetime abandon of a route-priced run is recorded
+   (`route_priced_abandoned`), and the next attempt is priced two-level. A
+   route-priced run is one admitted on a route model estimate and not planned
+   `share_route`. The record is written at whichever check stops the run, the
+   same checks that write `share_route_abandoned`, and it lasts as long as the
+   bucket's learned state. A bucket holding it is priced as the other two
+   records price it: as a unit that cannot take the route.
+6. The plan line `compaction unit planned under a CPU share` gains
+   `estimate_secs` and `estimate_model` (`route` or `two_level`) for an
+   admitted unit, and the forced-admit warn line gains `estimate_model`.
+
+**What admission still does not know.** The route-first amendment said pricing
+with the route model needs admission to know, before the merge, whether a
+unit's geometry sends it to the two-level merge and whether the route's
+merge-time checks will pass. It knows neither, and this amendment does not
+wait for it. A unit that merges in one level is priced by a model for a path
+it does not take, and a unit the route refuses runs the two-level merge on the
+share's cores. A refusal is already recorded (`route_refused`). An overrun is
+recorded by point 5. So a wrong price costs a bucket one attempt, as holding a
+unit on the share already could.
+
+**The model's band.** Measured wall time over the route model:
+
+| Shape | Measured over model | Band | Source |
+|---|---|---|---|
+| 3-core share, budget off, 3 ramp-hour units of 58.0 to 58.9 million rows | 0.912 to 0.924 | 0.85 to 1.00 | measured 2026-12-18, issue #5316 comment 7830812017 (issue #5328's table) |
+| 3-core share, budget off, 1 full-hour unit of 131,860,760 rows | 0.917 | 0.85 to 1.00 | measured 2026-12-19, def10 node logs; issue #5326 readout pending |
+| 3-core share, budget on, 1 full-hour unit of 137,262,256 rows, against the budgeted model | 0.64 | none set | measured 2026-12-19, def10 node logs; issue #5326 readout pending |
+| 2-core share, budget off, 5 units of 61.4 to 105.5 million rows, spill and build only | 0.96 to 0.99 | none set | measured 2026-12-12, issue #3853 comment 7658540811 |
+| 4 cores, budget off, 4 units | 1.20 to 1.24 | outside | measured 2026-12-18, issue #5316 comment 7830812017 (issue #5328's table) |
+| 8 cores, budget off, 1 unit | 2.11 | outside | measured 2026-12-18, issue #5316 comment 7830812017 (issue #5328's table) |
+| a share of more than 3 cores, such as 6 of 16 | not measured | none set | predicted: low by at least the 4-core figure |
+
+The 0.85 to 1.00 band is the one the ravel-maintain test
+`route_estimate_prices_the_ramp_hour_share_route_unit` holds the model to; its
+lower edge is margin and is predicted. A unit priced at the limit that runs
+1.67 times longer still ends inside the lifetime. A `share_route` unit's
+`deadline_fits` is now computed with the route model on 4 to 8 cores, where
+the model is low, so it reports and decides nothing, as before.
+
+**Rejected: price every grant with the route model.** A ramp-hour unit of
+58,171,403 rows is priced at 1,204.15 s on one core by the route model and
+would fit at `k = 3`, three units at a time on one core each. By the model
+that buys no throughput, and four shards of 87 to 104 million rows would take
+more than 3,600 s that way where one at a time on 3 cores takes under 2,900 s
+(predicted). It would also change which units run together, which no run has
+measured.
+
+**Rejected: search a unit that can take the route at `k = 1` only.** That
+keeps large units as they are and moves small ones: a unit of 33,000,000 rows
+fits the two-level price at `k = 3` on a 3-core share (2,155.05 s on one core)
+and runs there today, three at a time. A search held to `k = 1` would run such
+units one at a time, and no run has measured that.
+
+**Consequences.**
+
+- On an 8-core node at the default share, a full-hour unit of 137,262,256 rows
+  does not fit at `k = 3` or `k = 2` (8,963.8 s on one core by the two-level
+  model). Its `k = 1` grant is priced at 947.11 s, or 1,519.04 s under the
+  unit CPU budget, where it was 6,096.6 s. It is planned `share` at `k = 1` on
+  the share's 3 cores, where it was `share_route`, forced. Its grant and cores
+  are the same (predicted from the models; pinned by the tests below).
+- `share_route` starts at 313,043,479 rows on a 3-core share and 208,695,653
+  on a 2-core share with the budget off, and at 195,180,723 rows on a 3-core
+  share with it on (predicted from the model).
+- A unit whose `k = 1` route price fits waits for the merge budget like any
+  unit that fits a grant: while other units run it is deferred with
+  `reason="no_slots"`, where it was `reason="estimate"`.
+- A unit planned `share` at `k = 1` is not marked exclusive. It holds the
+  whole merge budget, so no other logs or audit unit is admitted while it
+  runs, as with any `k = 1` unit.
+- `ravel_maintain_compaction_deadline_widened_total` also counts an attempt
+  planned `deadline_widening` after a `route_priced_abandoned` record.
+- The rerun that is issue #5329's acceptance will see full-hour units planned
+  `share` where it saw `share_route`. Their grant and cores are the same, so
+  this amendment does not change what that run measures.
+- Not measured: a unit that merges in one level and is priced by the route
+  model, and the route price on a share of more than 3 cores.
+
+**Tests.** The change for issue #5328 adds these to
+`crates/ravel-maintain/src/compact.rs`:
+
+- `a_full_hour_route_unit_is_admitted_on_the_share_at_the_route_price`: the
+  137,262,256-row unit on 3 of 8 cores is admitted at `k = 1`, not forced, at
+  the route model's 947.11 s; with a route refusal recorded it is widened to
+  all 8 cores on the two-level price.
+- `route_pricing_changes_no_grant`: over unit sizes from 3,000 to 900,000,000
+  rows, each unit's grant and cores equal those the two-level price gives; a
+  33,000,000-row unit stays at `k = 3` on the two-level price.
+- `share_route_starts_where_the_route_price_passes_the_limit`: the row counts
+  of the second consequence, one below and at each.
+- `route_pricing_leaves_whole_machine_plans_alone`: point 4.
+- `unit_estimate_sizes_the_route_from_the_shape`: the workers follow the grant
+  and the largest input, a refused sizing keeps the two-level price, and only
+  a one-unit grant is route-priced.
+- `a_lifetime_abandon_of_a_route_priced_share_run_is_recorded` and
+  `a_route_priced_share_unit_abandoned_at_publish_is_widened_next`: point 5,
+  at a deadline check, at the after-plan estimate check and at publish.
+- `a_route_priced_unit_logs_its_estimate_and_model`: point 6.
+
+The tests of the CPU share and route-first amendments keep their names. Five
+of them plan a larger or smaller unit than before, because run D's 117,000,000
+rows now fit at the route price:
+`share_route_holds_a_first_attempt_on_the_share_when_no_count_fits`,
+`a_route_refusal_prices_the_next_attempt_without_the_route`,
+`a_share_route_abandon_is_kept_until_the_bucket_is_forgotten`,
+`a_share_route_unit_stopped_by_the_after_plan_estimate_is_widened_next` and
+`a_lifetime_abandon_of_a_share_run_records_nothing`.
+`a_route_unit_held_on_the_share_logs_deadline_fits_true` runs under a lower
+limit.
