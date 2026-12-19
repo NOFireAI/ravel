@@ -188,7 +188,8 @@ flowchart TB
    path it is taken once the pieces exist. The gzip inflate charge is held
    through the walk, as through prost decode today, and released before the
    projection charge is taken, in today's order. So the budget a request
-   holds is the same with the flag on and off. A fallback after a
+   holds is the same with the flag on and off (up to the router's charge,
+   which differs since the columnar charge amendment below). A fallback after a
    shard-count mismatch, which is rare, inflates the body again.
 
    Stream admission runs once per request, after the walk. Rows of a stream
@@ -320,7 +321,7 @@ flowchart TB
 - **Uncharged piece overhead.** A piece's column headers and validity
   bitmaps are not in the buffered charge, which equals the row path's
   estimate by contract (ADR-0109 decision 6). The distinct-column cap bounds
-  them. ADR-2467's sparse-shape gate applies to pieces, measured against
+  them. The columnar charge amendment below puts them in the charge. ADR-2467's sparse-shape gate applies to pieces, measured against
   today's row flush (see the sparse-shape baseline amendment below).
 - **UTF-8.** The walker's check is the one check of body and severity text,
   as prost's is today. The writer's content check of `Str` cells stays.
@@ -579,7 +580,8 @@ carries column dictionaries or the run names one stream with two blobs.
 
 **What does not change.** The buffered estimate and the charges a buffer
 holds are those of the writes it took, so the charge stays the row path's
-estimate for the same rows (ADR-0109 decision 6). Every write's waiter is
+estimate for the same rows (ADR-0109 decision 6; since the columnar charge
+amendment below, each piece's own charge, the bytes it holds). Every write's waiter is
 answered once, from the flush that stores its rows. The stored object is
 byte-equal to the uncoalesced buffer's. Tests in
 crates/ravel-ingest/src/log_shard.rs pin each over 12 pieces of 400 rows
@@ -587,7 +589,8 @@ that the buffer merges into one batch of 4,400 rows and one of 400:
 `coalesced_pieces_store_the_uncoalesced_bytes` (the objects),
 `a_coalesced_buffer_answers_every_writes_waiter` (12 waiters and a refused
 row write), and `coalesced_pieces_hold_and_refund_the_row_paths_charge`
-(the byte budget's `in_flight_bytes` and `peak_bytes`, and the
+(renamed `coalesced_pieces_hold_and_refund_their_charge` by the columnar
+charge amendment below; the byte budget's `in_flight_bytes` and `peak_bytes`, and the
 `buffered_bytes_total` metric). `merged_batches_equal_the_appended_batches`
 (proptest, crates/ravel-ingest/src/log_coalesce.rs) checks the merged batch
 against `ColumnarLogBatch::append` for runs of 2 to 5 generated batches,
@@ -663,3 +666,34 @@ switch and counts its request on
 `ravel_ingest_logs_direct_decode_requests_total`, with every fallback
 reason at 0. `logs_direct_decode_on_and_off_agree_end_to_end` still runs
 both arms.
+
+## Amendment (2026-12-19): the columnar charge amendment (ADR-5200, #5347)
+
+<!-- amendment-applies: sections="Decision|Consequences|Amendment (2026-12-17): the coalesced pieces amendment (#5285)" pointer="columnar charge amendment" -->
+
+ADR-5200 decision 1 charges a columnar piece the bytes its buffers hold,
+`est_columnar_bytes` (crates/ravel-ingest/src/log_shard.rs, which states
+every term), in place of the row path's `est_record_bytes` for the same
+records that ADR-0109 decision 6 required. This amends three places here:
+
+- **Decision 5.** The projection and inflate charges are still the same
+  with the flag on and off. The router's charge is not: a direct write is
+  charged the bytes its pieces hold, a row write `est_record_bytes`.
+- **Consequences, uncharged piece overhead.** A piece's column headers and
+  validity bitmaps are now in its charge.
+- **The coalesced pieces amendment.** A buffer's estimate and charges are
+  still those of the writes it took, each piece's own charge. A merged
+  batch holds no more than its pieces did, by exactly the per-batch terms
+  the merge keeps once (`per_batch_bytes` in
+  crates/ravel-ingest/src/log_coalesce.rs's tests). The test
+  `coalesced_pieces_hold_and_refund_the_row_paths_charge` is renamed
+  `coalesced_pieces_hold_and_refund_their_charge` and pins the pieces'
+  charges.
+
+The router charges a pieces write the sum of `est_columnar_bytes` over its
+pieces and a columnar write it partitions itself the same sum over the
+shard parts, each the figure the shard buffer adds to its `est_bytes`
+(test `a_columnar_write_charges_what_its_shard_buffers_register` in
+crates/ravel-ingest/src/log_router.rs). The stored objects do not change:
+the size trigger reads the object estimate, which still equals the row
+path's.

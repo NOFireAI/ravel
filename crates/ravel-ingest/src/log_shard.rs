@@ -6436,7 +6436,11 @@ mod tests {
         assert_eq!(batch.stream_ids.len(), 2, "two streams");
         assert_eq!(batch.dyn_columns.len(), 7, "one column per name and type");
         assert_eq!(
-            batch.residual_attrs.iter().map(Vec::len).collect::<Vec<_>>(),
+            batch
+                .residual_attrs
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
             vec![1, 0, 0],
             "the second (s, Str) of row 0 is a residual"
         );
@@ -6489,11 +6493,7 @@ mod tests {
         // The widths and lengths behind the pinned total, on a 64-bit target.
         assert_eq!((attr, pair, nested_slot, directory), (32, 56, 40, 144));
         assert_eq!(
-            (
-                blobs,
-                lists.values.data().len(),
-                maps.values.data().len()
-            ),
+            (blobs, lists.values.data().len(), maps.values.data().len()),
             (54, 9, 9)
         );
         assert_eq!(est_columnar_bytes(&batch), 1_764);
@@ -6963,7 +6963,10 @@ mod tests {
                 flush_now(&h).await;
                 let mix = h.shard0_mix();
                 h.shutdown().await;
-                (crate::log_router::collect_objects(store.as_ref()).await, mix)
+                (
+                    crate::log_router::collect_objects(store.as_ref()).await,
+                    mix,
+                )
             }
         };
         let (want, row_mix) = run(Shape::Rows).await;
@@ -9599,7 +9602,11 @@ mod tests {
         let BufContent::Columnar(batches) = &buf.content else {
             panic!("the buffer stays columnar");
         };
-        assert_eq!(batches.len(), 1 + converted.len(), "the rows were converted");
+        assert_eq!(
+            batches.len(),
+            1 + converted.len(),
+            "the rows were converted"
+        );
         assert_eq!(added, row_bytes);
         assert_eq!(buf.est_bytes, piece_bytes + row_bytes);
     }

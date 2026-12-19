@@ -507,7 +507,8 @@ amends the 2026-09-07 amendment's Decision for that path.
   projection charge (ADR-2708 decision 2) and the router's charge are
   taken, in today's order. So one request's inflate charge still does not
   coexist with those charges, and the budget a request holds is the same
-  with the direct path on and off (ADR-5213 decision 5).
+  with the direct path on and off (ADR-5213 decision 5), up to the
+  router's charge, which differs since the columnar charge amendment below.
 - **A bail keeps the charge.** A walk that bails has charged, admitted and
   written nothing. The inflate charge is still held when the handler runs
   prost over the same chunks (ADR-5213 decision 2).
@@ -529,3 +530,24 @@ amends the 2026-09-07 amendment's Decision for that path.
 Unaffected. This amendment changes when a charge is released relative to a
 new decode step in the Rust ingest path, not the durability or visibility
 state machine.
+
+## Amendment (2026-12-19): the columnar charge amendment (ADR-5200, #5347)
+
+<!-- amendment-applies: sections="Amendment (2026-12-15): the direct OTLP log decode amendment (ADR-5213, #5213)" pointer="columnar charge amendment" -->
+
+ADR-5200 decision 1 changes the log router's charge for a columnar write.
+A row write is still charged `est_record_bytes`. A columnar write, which
+is what the direct OTLP/HTTP path submits, is charged `est_columnar_bytes`
+summed over its shard pieces: the bytes those pieces' buffers hold, by
+length, with no `(String, AttrValue)` header or column name per cell,
+which a piece does not hold. The shard buffer adds the same figure to its
+`est_bytes`, so the charge and the backstop's input agree for one write.
+The inflate and projection charges, their order, and the per-chunk charge
+are unchanged, so the direct OTLP log decode amendment above stands except
+that the router's charge for a request now differs with the direct path on
+and off.
+
+### Model (RUST_ONLY)
+
+Unaffected. This amendment changes the size of one charge, not the
+durability or visibility state machine.
