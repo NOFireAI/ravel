@@ -208,12 +208,14 @@ pub fn profile_requested() -> bool {
 /// only resolved frames were the sampler's counted as attributed. The rule
 /// now removes those frames first ([`without_sampler_frames`]), which can move
 /// a sample from attributed to unattributed and never the other way. Under
-/// that rule the frame-pointer build of `logs_ingest_alloc` (issue #5195)
-/// measured 2.83% and 3.70%, above this threshold, so a frame-pointer build
-/// can exceed it and an enforced [`ProfileSession::from_env`] run that passed
-/// before can be refused now. 2% sits an order of magnitude below the 33.95% a
-/// build without frame pointers produced. The constant is pinned by a test so
-/// loosening it is a deliberate edit, not a silent drift.
+/// that rule the frame-pointer release build of `logs_ingest_alloc` (issue
+/// #5195) measured 2.52% to 3.83% across the runs recorded in
+/// benchmarks/logs-ingest-cpu/allocator.md, above this threshold, so a
+/// frame-pointer build can exceed it and an enforced
+/// [`ProfileSession::from_env`] run that passed before can be refused now.
+/// 2% sits an order of magnitude below the 33.95% a build without frame
+/// pointers produced. The constant is pinned by a test so loosening it is a
+/// deliberate edit, not a silent drift.
 pub const MAX_UNATTRIBUTED_SHARE: f64 = 0.02;
 
 /// Whether a resolved frame name attributes a sample to real code.
@@ -1714,12 +1716,13 @@ mod tests {
     /// A sampler frame below (outside) a user frame stays.
     #[test]
     fn sampler_frame_below_a_user_frame_is_kept() {
-        let stack = frames(&[
-            &["ravel_ingest::push"],
-            &["backtrace::backtrace::trace_unsynchronized::<F>"],
-            &["main"],
-        ]);
-        assert_eq!(without_sampler_frames(stack.clone()), stack);
+        for sampler in [
+            "backtrace::backtrace::trace_unsynchronized::<F>",
+            "<pprof::backtrace::backtrace_rs::Trace as pprof::backtrace::Trace>::trace",
+        ] {
+            let stack = frames(&[&["ravel_ingest::push"], &[sampler], &["main"]]);
+            assert_eq!(without_sampler_frames(stack.clone()), stack, "{sampler}");
+        }
     }
 
     /// A stack whose only named frames are the sampler's is unattributed
