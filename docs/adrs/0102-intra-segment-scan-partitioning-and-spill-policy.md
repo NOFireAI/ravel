@@ -1282,10 +1282,13 @@ differed only by this change.
 | cold full-scan wall, pooled median, two statements (n=16) | 9.34 s | 8.04 s (0.860) | issue #5335 comment 7870435023 |
 | range of those 16 tries | 8.90 to 13.85 s | 7.88 to 8.52 s | issue #5335 comment 7870435023 |
 | GETs and bytes per full scan | 435, 13,616,730,744 | 435, 13,616,730,744 | issue #5335 comment 7870435023 |
+| confirmation with the prefetch threshold, pooled median (n=16) | 9.27 s | 8.04 s (0.868) | issue #5335 comment 7872495421 |
+| range of the confirmation's 16 tries | 8.88 to 11.63 s | 7.88 to 8.24 s | issue #5335 comment 7872495421 |
 
-The prefetch threshold above (a prefetch takes from the queue only while
-it holds more segments than the round has partitions) was added after
-this measurement, which ran without it (issue #5335).
+The first three rows ran without the prefetch threshold above (a
+prefetch takes from the queue only while it holds more segments than the
+round has partitions). The confirmation rows ran with it, against the
+same base, and were pre-registered in issue #5335 comment 7871935057.
 
 The rows were identical in every try. The pre-registration also had a
 slow-tail-seconds row and a control-statement GET-count row, and both
