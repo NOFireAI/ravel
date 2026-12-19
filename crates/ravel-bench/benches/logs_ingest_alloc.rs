@@ -803,8 +803,7 @@ pub fn failed_harness_checks(r: &RunReport) -> Vec<&'static str> {
 }
 
 /// Where the flamegraph of `arm` goes: the parent of the directory holding the
-/// bench executable (for `cargo profile-build`, whose bench executable sits in
-/// `target/release/deps`, that is `target/release`).
+/// bench executable, or the current directory when that cannot be resolved.
 fn svg_path(arm: Arm) -> PathBuf {
     let dir = std::env::current_exe()
         .ok()
