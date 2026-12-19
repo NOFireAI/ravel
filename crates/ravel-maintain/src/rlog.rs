@@ -2098,6 +2098,25 @@ pub(crate) fn predicted_level_workers(
     (w1, w2)
 }
 
+/// The `(spill workers, range workers)` the scatter route would run a unit
+/// with under a resident `ceiling` and a core `share`, sized as the route
+/// sizes its own run; `None` when the route's sizing refuses the unit.
+///
+/// At admission only the bucket listing is at hand, so `largest_input` is
+/// the listing's largest stored size, as in [`listing_level1_shape`], where
+/// the route at merge time sizes the spill on the largest input's decoded
+/// group price. The stored size is below the decoded price, so the spill
+/// workers predicted from the listing are at or above the route's own. The
+/// range workers do not depend on it.
+pub(crate) fn predicted_route_workers(
+    config: &CompactorConfig,
+    ceiling: u64,
+    share: usize,
+    largest_input: u64,
+) -> Option<(usize, usize)> {
+    scatter::predicted_route_workers(config, ceiling, share, largest_input)
+}
+
 /// `min(share, U / need, cap)`, at least 1, with `need` constraint (b)'s read
 /// side over the runs of `w1` workers' groups, raised to `stream_estimate +
 /// in_flight + part_target` when the stream estimate is known.
