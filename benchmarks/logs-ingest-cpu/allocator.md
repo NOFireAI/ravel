@@ -1,5 +1,13 @@
 # Allocator share of logs ingest CPU (`logs_ingest_alloc`)
 
+No run so far is a readable profile, and the allocator share of logs ingest
+CPU has not been measured. Two reasons hold in every run: samples were lost
+at both rates (samples over expected 0.186 to 0.204 at 997 Hz and 0.643 to
+0.706 at 199 Hz, against the 0.80 the pre-registration requires before a
+share is read), and the unattributed share was above its 0.02 maximum in
+every arm (0.025 to 0.038). The figures are in "First run, 2026-12-19: not a
+measurement" and "Rerun, 2026-12-19: 997 Hz and 199 Hz on one host" below.
+
 `logs_ingest_alloc` (crates/ravel-bench/benches/logs_ingest_alloc.rs, issue
 #5195, task T4) runs one `logs_ingest_cpu` repetition per decode arm under
 the pprof lane of `ravel_bench::profiling` and reports the share of CPU
@@ -65,8 +73,8 @@ seconds and samples per wall second; the unattributed share; the allocator
 share by the inline-chain rule and by the leaf rule; process CPU per line of
 each repetition; and allocator µs per line (the inline-chain share times the
 unprofiled CPU per line), which is printed, and is non-null in the JSON, only
-when every validity check of its arm passed. They also carry the bands, the
-flags and every check with pass or fail. Exit 1 when any check fails.
+when the arm is readable. They also carry the bands, the flags and every
+check with pass or fail. Exit 1 when any check fails.
 
 Checks: `profiling_feature`, `frame_pointers`, and per arm
 `<arm>_samples_in_band`, `<arm>_samples_ratio_in_band`,
@@ -74,11 +82,19 @@ Checks: `profiling_feature`, `frame_pointers`, and per arm
 `<arm>_alloc_share_in_band`, `<arm>_profiled_harness_checks` and
 `<arm>_unprofiled_harness_checks` (every `logs_ingest_cpu` check the
 repetition evaluated passed). Every check except the two allocator share
-bands is a validity check. Whether the direct arm's inline-chain share is
-below the row arm's is reported, not checked, and only when both arms ran
-and every validity check passed: then the JSON has `direct_share_below_row`.
-Otherwise the table prints `not evaluated` with the failed checks and the
-JSON has `direction_not_evaluated` listing them.
+bands is a validity check. An arm is readable (`readable` in the JSON) when
+every validity check of the build and the arm passed and its samples over
+expected is at least `MIN_READABLE_SAMPLES_RATIO`, 0.80 (issue #5195,
+comment 7858149854), whatever ratio band was passed: at 997 Hz the ratio band
+is 0.10 to 0.35, so an arm can pass every validity check there and still not
+be readable. Whether the direct arm's inline-chain share is below the row
+arm's is reported, not checked, and only when both arms are readable: then
+the JSON has `direct_share_below_row`. Otherwise the table prints `not
+evaluated` with the reasons, the failed checks and, when the ratio is below
+the floor, `<arm>_samples_ratio <ratio> below MIN_READABLE_SAMPLES_RATIO
+0.80`, and the JSON has `direction_not_evaluated` listing the same reasons.
+An arm that is not readable prints the same reasons in place of its
+allocator µs per line.
 
 ## What the shares mean
 
@@ -100,7 +116,9 @@ JSON has `direction_not_evaluated` listing them.
   `_rjem_` entry point counts; an allocator frame further out than the
   innermost attributed physical frame does not. Every sample the leaf rule
   counts, this rule counts.
-- `frame_is_allocator`: a name with no `::` is a C symbol and matches when it
+- `frame_is_allocator`: a name with no `::` is treated as a C symbol (an
+  unoptimised build resolves some inlined Rust functions under bare names;
+  the release diagnostic below resolved Rust frames as paths) and matches when it
   contains `_rjem_`, starts with `je_`, `arena_`, `tcache_`, `extent_` or
   `large_`, or is (or ends in `_` followed by) one of `malloc`, `calloc`,
   `realloc`, `free`, `sdallocx`, `mallocx`, `rallocx`, `__rust_alloc`,
@@ -130,14 +148,23 @@ JSON has `direction_not_evaluated` listing them.
 | Samples, 2,000,000 cluster lines, 997 Hz | row | 25,000 to 50,000 | issue #5195, comments 7728413577 and 7856754426 |
 | Samples, 2,000,000 cluster lines, 997 Hz | direct | 15,000 to 50,000 | issue #5195, comments 7728413577 and 7856754426 |
 | Samples, 2,000,000 cluster lines, 199 Hz | row | 4,990 to 9,980 (the 997 Hz band times 199/997) | issue #5195, comment 7858149854 |
-| Samples, 2,000,000 cluster lines, 199 Hz | direct | 2,990 to 9,980 (the 997 Hz band times 199/997) | issue #5195, comment 7858149854 |
+| Samples, 2,000,000 cluster lines, 199 Hz | direct | 2,990 to 9,980 (the 997 Hz band times 199/997; the code default is 2,994 to 9,980, see below) | issue #5195, comment 7858149854 |
 | Samples over expected, 997 Hz | both | 0.10 to 0.35 | issue #5195, comment 7858149854 |
 | Samples over expected, 199 Hz | both | 0.80 to 1.05 | issue #5195, comment 7858149854 |
 | Samples per wall second, 997 Hz, row against direct | both | within 15% of each other (reported, not a bench check) | issue #5195, comment 7858149854 |
 | Unattributed share | both | at most 0.02 | `MAX_UNATTRIBUTED_SHARE`, crates/ravel-bench/src/profiling.rs |
 | Allocator share, inline-chain rule | row | 0.05 to 0.30, read only at 199 Hz and only if that run's ratio band held | issue #5195, comments 7728413577, 7856754426 and 7858149854 |
 | Allocator share, inline-chain rule | direct | 0.03 to 0.30, read only at 199 Hz and only if that run's ratio band held | issue #5195, comments 7728413577, 7856754426 and 7858149854 |
-| Direction: direct share below row share | both | reported, not checked, only when every validity check passed | issue #5195, comments 7728413577 and 7856754426 |
+| Direction: direct share below row share | both | reported, not checked, only when both arms are readable (every validity check passed and samples over expected at least 0.80) | issue #5195, comments 7728413577, 7856754426 and 7858149854 |
+
+The registered 199 Hz direct band starts at 2,990, the product 15,000 x
+199/997 = 2,993.98 rounded to the nearest ten. With no `--direct-samples-band`
+flag the bench scales the 997 Hz band by the rate itself and uses the
+unrounded product, which its table prints as 2,994; the test
+`default_samples_bands_scale_with_lines_and_rate_and_given_ones_do_not` pins
+that. The row band's products, 4,989.97 and 9,979.94, round to the registered
+4,990 and 9,980 either way. The reruns below passed the registered 2,990 as a
+flag.
 
 ## First run, 2026-12-19: not a measurement
 
@@ -192,10 +219,13 @@ one-frame stacks named `Unknown`.
 Host: amd64 fleet executor, AMD EPYC 9R14, nproc 16, x86_64. Binary
 built once with `cargo profile-build --bench logs_ingest_alloc` from wip
 commit `7d126ae`, copied to a path naming that commit, and run four times.
-The final commit differs from `7d126ae` only in this file,
+Commit `11bac0e` differs from `7d126ae` only in this file,
 crates/ravel-bench/PROFILING.md, and doc comments and one unit test in
-crates/ravel-bench/src/profiling.rs, none of which the bench executes. Frame-pointer check: 7,414 prologues (floor
-4,800). Flags: cluster shape, 2,000,000 lines, seed `0x4956`, both arms (32
+crates/ravel-bench/src/profiling.rs, none of which the bench executes. The
+commit after `11bac0e` adds `MIN_READABLE_SAMPLES_RATIO`, which changes which
+figures the report prints (the direction and allocator µs per line), not
+what the bench measures. Frame-pointer check: 7,414 prologues (floor 4,800).
+Flags: cluster shape, 2,000,000 lines, seed `0x4956`, both arms (32
 clients), the share bands 0.05 to 0.30 (row) and 0.03 to 0.30 (direct), and
 per rate:
 
@@ -233,7 +263,9 @@ and 19.082, 13.594 and 13.761; run 2 19.071 and 19.093, 13.612 and 13.716;
 run 3 18.162 and 18.316, 13.249 and 13.279; run 4 18.191 and 18.243, 13.250
 and 13.341. Every harness check of every repetition passed. Allocator µs per
 line was not printed in any run, and the direction was not evaluated in any
-run, because validity checks failed in every arm.
+run, because validity checks failed in every arm. The bench now also needs
+samples over expected of at least 0.80 before it prints either; no run
+reached it.
 
 Bands:
 
@@ -253,11 +285,13 @@ The 997 Hz runs replicate the first run: samples over expected 0.186 to
 0.188 in the row arm and 0.203 in the direct arm, against 0.190 and 0.204.
 
 The loss is partly rate-bound and not only rate-bound. Cutting the rate five
-times raised samples over expected about 3.5 times (mean 0.187 to 0.645 in
-the row arm, 0.203 to 0.703 in the direct arm), so most of the 997 Hz loss
+times raised samples over expected about 3.5 times (mean of runs 1 and 3
+against mean of runs 2 and 4: 0.187 to 0.645 in the row arm, 3.45 times,
+and 0.203 to 0.703 in the direct arm, 3.46 times), so most of the 997 Hz loss
 goes away at the lower rate. The prediction that it would go away entirely,
-0.80 to 1.05 at 199 Hz, missed in both arms and both replicates: 30% to 36%
-of the expected samples are still missing at 199 Hz. Delivered samples per wall
+0.80 to 1.05 at 199 Hz, missed in both arms and both replicates: 29.4% to
+35.7% of the expected samples are still missing at 199 Hz (one minus the
+ratios 0.706 and 0.643). Delivered samples per wall
 second were not a fixed cap either: 718 to 772 at 997 Hz and 509 to 551 at
 199 Hz, although at 199 Hz the expected rate (727 to 857 per wall second) was
 about the rate delivered at 997 Hz. The mechanism of the remaining loss is
@@ -275,7 +309,11 @@ in the diagnostic run held a sampler frame.
 
 The allocator share at 199 Hz is therefore not a measurement. As recorded,
 the inline-chain share was 0.1237 and 0.1283 in the row arm and 0.0291 and
-0.0208 in the direct arm, and the leaf share 0.0228 to 0.0297 and 0.0045 to
-0.0086. The inline-chain share is 4.2 to 5.6 times the leaf share in the row
-arm; the difference is samples whose leaf symbol is a function inlined into
-an allocator symbol of the same physical frame, which the leaf rule missed.
+0.0208 in the direct arm, and the leaf share 0.0228 to 0.0270 (row) and
+0.0045 to 0.0086 (direct), all from runs 2 and 4. In the row arm at 199 Hz
+the inline-chain share is 4.6 to 5.6 times the leaf share (run 2:
+0.1237 / 0.0270 = 4.58; run 4: 0.1283 / 0.0228 = 5.63). The difference is
+samples the inline-chain rule counts and the leaf rule does not. The
+200,000-line diagnostic run checked 8 such samples against a fixed list of
+jemalloc names, so it does not establish what the rest of the difference
+is.

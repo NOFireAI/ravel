@@ -88,12 +88,18 @@ build. Both are refused rather than silently produced:
    pprof's own unwind frames as attributing a sample. The check now removes
    the leading run of those frames from each stack first
    (`without_sampler_frames`), so a stack whose only resolved frames are that
-   leading run counts as unattributed. That can move a sample from attributed
-   to unattributed and never the other way, so a profiled ingest, query or
-   SQL lane run that passed the check before can be refused now. Under the
-   current rule the frame-pointer release build of `logs_ingest_alloc`
-   (issue #5195) measured 2.52% to 3.83% unattributed across its runs, above
-   the threshold; a frame-pointer build can exceed it.
+   leading run counts as unattributed. Removal can only move a sample to
+   unattributed, and only in a build where pprof's own frames are not inlined
+   into its signal handler: issue #5195 saw such frames at the head of stacks
+   in unoptimised builds and in no stack of a release build.
+
+   Separately, and not explained by that removal: release frame-pointer
+   builds of `logs_ingest_alloc` (issue #5195) measured 2.52% to 3.83%
+   unattributed across their runs, under either rule, all of it single-frame
+   `Unknown` stacks (benchmarks/logs-ingest-cpu/allocator.md). So an enforced
+   `ProfileSession::from_env` lane (ingest, query or SQL) on a similar
+   workload may refuse on `main` as well. That has not been measured on those
+   lanes.
 
 Neither threshold is a bare number: each is a documented constant in
 `src/profiling.rs`, pinned by a test so a change is deliberate.
