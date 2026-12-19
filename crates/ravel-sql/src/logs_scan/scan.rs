@@ -5126,6 +5126,168 @@ mod fast_path_prefetch_tests {
             "the dropped partition's unread rows are emitted by nobody: {emitted}"
         );
     }
+
+    /// A ranged full drain over `count` fixture segments at `n` partitions
+    /// and 4 GET permits, every partition executed, with the serial drivers'
+    /// admission wait.
+    async fn ranged_drain(
+        n: usize,
+        count: usize,
+    ) -> (
+        Arc<LogsScanExec>,
+        Vec<usize>,
+        Vec<Option<SendableRecordBatchStream>>,
+    ) {
+        let (store, segments) = fixture_of(count, None, FaultPlan::empty()).await;
+        let d = drain_order(&segments);
+        let exec = Arc::new(exec(&store, &segments, n, 4, PhaseAccounting::new()));
+        exec.prefetch_pool.set_admission_wait(SERIAL_DRIVER_WAIT);
+        let streams = (0..n)
+            .map(|p| {
+                Some(
+                    exec.execute(p, Arc::new(TaskContext::default()))
+                        .expect("execute"),
+                )
+            })
+            .collect();
+        (exec, d, streams)
+    }
+
+    /// Polls the partitions in `which` in turn, one batch from each live one
+    /// per pass, the first listed first, as the bench driver does, until each
+    /// has ended. After every batch it records the segments the partition's
+    /// slot holds as prefetches, into `prefetched` (snapshot indices, each
+    /// once, in the order first seen), and the batch's timestamps into
+    /// `rows`. A prefetch is claimed when the current segment's open
+    /// resolves and consumed only once that segment has emitted its blocks,
+    /// so every claim is seen.
+    async fn poll_in_turn(
+        exec: &LogsScanExec,
+        streams: &mut [Option<SendableRecordBatchStream>],
+        which: &[usize],
+        rows: &mut [Vec<i64>],
+        prefetched: &mut Vec<usize>,
+    ) {
+        while which.iter().any(|&p| streams[p].is_some()) {
+            for &p in which {
+                let Some(stream) = streams[p].as_mut() else {
+                    continue;
+                };
+                match stream.next().await {
+                    Some(batch) => rows[p].extend(timestamps(&[batch.expect("batch")])),
+                    None => streams[p] = None,
+                }
+                let slot = exec.prefetch_pool.slot(p).expect("slot");
+                for prefetch in &slot.prefetched {
+                    if !prefetched.contains(&prefetch.owned.ordinal) {
+                        prefetched.push(prefetch.owned.ordinal);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The drain positions of `ordinals`: segment `d[k]` is at position `k`,
+    /// and leaves a queue of `d.len()` segments when it holds `d.len() - k`.
+    fn positions(d: &[usize], ordinals: &[usize]) -> Vec<usize> {
+        let mut out: Vec<usize> = ordinals
+            .iter()
+            .map(|o| d.iter().position(|s| s == o).expect("a drained segment"))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Issue #5335: with as many relevant segments as partitions, a full
+    /// drain polled one batch per partition in turn, as the bench driver
+    /// polls, opens exactly one segment in every partition and prefetches
+    /// none. The queue never holds more segments than the round has
+    /// partitions, so a partition whose first open is in flight leaves the
+    /// next segment for the partition polled after it.
+    ///
+    /// Fails against a prefetch that claims from the queue unconditionally:
+    /// partition 0 claims the second segment while its first open is in
+    /// flight, so at two partitions partition 1 opens nothing.
+    #[tokio::test]
+    async fn as_many_segments_as_partitions_gives_each_partition_one() {
+        for n in [2usize, 3, 5] {
+            let (exec, d, mut streams) = ranged_drain(n, n).await;
+            let mut rows = vec![Vec::new(); n];
+            let mut prefetched = Vec::new();
+            let all: Vec<usize> = (0..n).collect();
+            poll_in_turn(&exec, &mut streams, &all, &mut rows, &mut prefetched).await;
+            assert!(prefetched.is_empty(), "n {n}: prefetched {prefetched:?}");
+            for p in 0..n {
+                assert_eq!(
+                    opened_by(exec.as_ref(), p).len(),
+                    1,
+                    "n {n}: partition {p} opens exactly one segment, opened {:?}",
+                    (0..n)
+                        .map(|q| opened_by(exec.as_ref(), q))
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(partition_metric(exec.as_ref(), "segments_opened", p), 1);
+            }
+            assert_drained_once(&rows, &d);
+        }
+    }
+
+    /// Issue #5335: with `4n + 1` relevant segments at `n` partitions, a
+    /// prefetch claims from the shared queue only while it holds more than
+    /// `n` segments. Segment `d[k]` leaves a queue of `4n + 1 - k`, so a
+    /// claim at drain position `k` holds the queue above `n` exactly when
+    /// `k < 3n + 1`.
+    ///
+    /// Partition 0 polled alone (its siblings executed and not yet polled)
+    /// takes the first segment and then prefetches exactly drain positions
+    /// `1 .. 3n + 1`, one at a time at its share, and takes the last `n`
+    /// segments itself when it needs them. Polled in turn with its siblings,
+    /// some partition prefetches, and no prefetched segment sits at position
+    /// `3n + 1` or later. Every segment's rows come exactly once both ways.
+    ///
+    /// Fails against an unconditional claim (partition 0 prefetches through
+    /// position `4n`) and against claiming while the queue holds `n` or more
+    /// (position `3n + 1` is prefetched).
+    #[tokio::test]
+    async fn prefetch_claims_only_while_the_queue_holds_more_than_the_partitions() {
+        for n in [2usize, 3, 5] {
+            let count = 4 * n + 1;
+            let last_claim = count - n;
+
+            let (exec, d, mut streams) = ranged_drain(n, count).await;
+            let mut rows = vec![Vec::new(); n];
+            let mut prefetched = Vec::new();
+            poll_in_turn(&exec, &mut streams, &[0], &mut rows, &mut prefetched).await;
+            assert_eq!(
+                positions(&d, &prefetched),
+                (1..last_claim).collect::<Vec<_>>(),
+                "n {n}: partition 0 alone prefetches while the queue holds more than {n}"
+            );
+            assert_eq!(rows[0], rows_of(&d), "n {n}: partition 0 alone drains all");
+            let rest: Vec<usize> = (1..n).collect();
+            poll_in_turn(&exec, &mut streams, &rest, &mut rows, &mut prefetched).await;
+            assert_drained_once(&rows, &d);
+
+            let (exec, d, mut streams) = ranged_drain(n, count).await;
+            let mut rows = vec![Vec::new(); n];
+            let mut prefetched = Vec::new();
+            let all: Vec<usize> = (0..n).collect();
+            poll_in_turn(&exec, &mut streams, &all, &mut rows, &mut prefetched).await;
+            let at = positions(&d, &prefetched);
+            assert!(!at.is_empty(), "n {n}: polled in turn, prefetch still runs");
+            assert!(
+                at.iter().all(|&k| k < last_claim),
+                "n {n}: no claim once the queue holds {n} or fewer: positions {at:?}"
+            );
+            for p in 0..n {
+                assert!(
+                    !opened_by(exec.as_ref(), p).is_empty(),
+                    "n {n}: partition {p} opens a segment"
+                );
+            }
+            assert_drained_once(&rows, &d);
+        }
+    }
 }
 
 #[cfg(test)]
