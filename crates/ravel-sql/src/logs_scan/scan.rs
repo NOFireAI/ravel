@@ -4964,8 +4964,8 @@ mod fast_path_prefetch_tests {
                     "partition 0 opens every segment (n {n} ranged {ranged})"
                 );
                 assert_eq!(partition_metric(plan.as_ref(), "segments_opened", 0), count);
-                for p in 1..n {
-                    assert!(rows[p].is_empty(), "partition {p} emits nothing");
+                for (p, emitted) in rows.iter().enumerate().skip(1) {
+                    assert!(emitted.is_empty(), "partition {p} emits nothing");
                     assert!(opened_by(plan.as_ref(), p).is_empty());
                     assert_eq!(partition_metric(plan.as_ref(), "segments_opened", p), 0);
                 }
