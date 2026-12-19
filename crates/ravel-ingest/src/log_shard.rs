@@ -9895,7 +9895,7 @@ mod tests {
             panic!("the buffer holds columnar batches");
         };
         assert_eq!(batches.len(), PIECES, "no piece merged");
-        assert!(PIECES < COALESCE_MARK_ROWS);
+        assert!(batches.iter().map(|b| b.num_rows).sum::<usize>() < COALESCE_MARK_ROWS);
 
         let batch_struct = size_of::<ColumnarLogBatch>();
         // Timestamps 8 + 8, severity_num 1, flags 4, stream_ref 4.
