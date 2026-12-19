@@ -1355,16 +1355,21 @@ in memory. Per output (`token_census::s1c`):
     over the server's configuration, its CPU share plan on
     `--server-host-cores` (3 of 8 on the calibration host), its scatter
     route availability and `unit_estimate` over the inputs' commit
-    records, with no other unit running. The run takes that grant's unit
+    records, called with the route flag `decide_admission_under_plan`
+    passes it, with no other unit running. The run takes that grant's unit
     concurrency and resident ceiling and is planned on its cores, so the
     compactor derives W1 and W2 on the grant
     (`w2_source=derived_from_server_grant`) unless `--level2-workers` pins
-    W2. On the
-    calibration host a 117,000,000-row unit gets `share_route`, a core
-    share of 3 and a unit concurrency of 1, and a 3,000-row unit `share`, 1
-    and 3, as that server logged for steady-state and first-hour units
-    (`default_server_runs_each_output_on_its_admission_grant`). A census
-    host with fewer cores than the grant's plan is refused.
+    W2. On the calibration host admission computes, for a 117,000,000-row
+    unit, `share`, a core share of 3 and a unit concurrency of 1, its
+    `k = 1` grant priced by the scatter route model at 807.3 s and not
+    forced, where it computed `share_route` before the route price; no
+    server has logged that unit on this rule. A 3,000-row unit still gets
+    `share`, 1 and 3, priced by the two-level model, as that server logged
+    for first-hour units. Both are pinned by
+    `default_server_runs_each_output_on_its_admission_grant`, and the
+    stamp prints the model as `grant_estimate_model`. A census host with
+    fewer cores than the grant's plan is refused.
   - Divergences. The scatter route stays off, because it builds no index.
     A default server sends a unit that fails the geometry check to the
     route first and reports `NOT_BUILT_SCATTER` for it, so the census
