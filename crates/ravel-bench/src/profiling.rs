@@ -265,6 +265,187 @@ pub fn check_attribution(unattributed: u64, total: u64) -> Result<f64, String> {
     Ok(share)
 }
 
+/// Whether a sample's stack resolves to at least one application frame: some
+/// frame passes [`frame_is_attributed`]. A stack where none does is one the
+/// unwinder failed on, the `[unknown]` share [`check_attribution`] guards.
+/// [`ProfileSession::finish`] and [`leaf_share`] both decide a sample's
+/// attribution through this one rule.
+pub fn stack_is_attributed<S: AsRef<str>>(frames: impl IntoIterator<Item = S>) -> bool {
+    frames
+        .into_iter()
+        .any(|name| frame_is_attributed(name.as_ref()))
+}
+
+/// Whether a resolved symbol belongs to pprof's own signal handler: the
+/// unwind call it makes from `perf_signal_handler`, monomorphized over the
+/// handler's closure, or pprof's backtrace wrapper.
+fn symbol_is_sampler(name: &str) -> bool {
+    name.contains("pprof::profiler::perf_signal_handler") || name.contains("pprof::backtrace::")
+}
+
+/// A sample's symbol names innermost first, without the sampler's frames.
+///
+/// `frames` is one sample's stack innermost first, each frame its symbols
+/// innermost inlined function first. pprof drops the frame of
+/// `perf_signal_handler` and the one after it, but when the unwind call is not
+/// inlined into the handler the frames of that call (`backtrace`'s `trace`,
+/// `trace_unsynchronized`, pprof's `Trace::trace`) stay at the head of every
+/// stack, innermost of all. This drops every frame up to and including the
+/// outermost frame holding a sampler symbol, and flattens the rest.
+pub fn without_sampler_frames(frames: Vec<Vec<String>>) -> Vec<String> {
+    let skip = frames
+        .iter()
+        .rposition(|symbols| symbols.iter().any(|s| symbol_is_sampler(s)))
+        .map_or(0, |i| i + 1);
+    frames.into_iter().skip(skip).flatten().collect()
+}
+
+/// Exact names (after the last `::`) of allocator entry points.
+const ALLOCATOR_NAMES: [&str; 11] = [
+    "malloc",
+    "calloc",
+    "realloc",
+    "free",
+    "sdallocx",
+    "mallocx",
+    "rallocx",
+    "__rust_alloc",
+    "__rust_dealloc",
+    "__rust_realloc",
+    "__rust_alloc_zeroed",
+];
+
+/// Prefixes of jemalloc's internal functions (after the last `::`).
+const ALLOCATOR_PREFIXES: [&str; 5] = ["je_", "arena_", "tcache_", "extent_", "large_"];
+
+/// Whether a resolved frame name is an allocator symbol: jemalloc's
+/// `_rjem_`-prefixed exports and its internals, the C allocation entry points,
+/// and the Rust allocator shims. Compares the part of the name after the last
+/// `::`, so a path-qualified Rust symbol is judged by its function name.
+pub fn frame_is_allocator(name: &str) -> bool {
+    let name = name.trim();
+    let last = name.rsplit("::").next().unwrap_or(name);
+    if last.contains("_rjem_") {
+        return true;
+    }
+    if ALLOCATOR_PREFIXES.iter().any(|p| last.starts_with(p)) {
+        return true;
+    }
+    ALLOCATOR_NAMES
+        .iter()
+        .any(|n| last == *n || last.strip_suffix(n).is_some_and(|head| head.ends_with('_')))
+}
+
+/// Per-sample leaf classification of one profile: how many samples a
+/// classifier matched at their innermost attributed frame, how many had no
+/// attributed frame at all, and the total. Each figure is a sample count
+/// weighted by the sample's own count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeafShare {
+    pub matched: u64,
+    pub unattributed: u64,
+    pub total: u64,
+}
+
+impl LeafShare {
+    /// `matched / total`; `0.0` for an empty profile. Unattributed samples
+    /// stay in the denominator.
+    pub fn share(&self) -> f64 {
+        if self.total == 0 {
+            return 0.0;
+        }
+        self.matched as f64 / self.total as f64
+    }
+
+    /// `unattributed / total`, as [`unattributed_share`] computes it.
+    pub fn unattributed_share(&self) -> f64 {
+        unattributed_share(self.unattributed, self.total)
+    }
+}
+
+/// Classify every sample by its innermost attributed frame.
+///
+/// `samples` yields `(frames, count)` with each sample's symbol names innermost
+/// first. A sample is unattributed when [`stack_is_attributed`] rejects its
+/// frames; otherwise it is matched when `classify` accepts its innermost frame
+/// that passes [`frame_is_attributed`]. Every sample adds its count to `total`
+/// once, unattributed ones included.
+pub fn leaf_share<I, S>(samples: I, mut classify: impl FnMut(&str) -> bool) -> LeafShare
+where
+    I: IntoIterator<Item = (Vec<S>, u64)>,
+    S: AsRef<str>,
+{
+    let mut out = LeafShare::default();
+    for (frames, count) in samples {
+        out.total += count;
+        if !stack_is_attributed(frames.iter()) {
+            out.unattributed += count;
+            continue;
+        }
+        let leaf = frames
+            .iter()
+            .map(AsRef::as_ref)
+            .find(|name| frame_is_attributed(name));
+        if leaf.is_some_and(&mut classify) {
+            out.matched += count;
+        }
+    }
+    out
+}
+
+/// The outcome of checking the running binary for frame pointers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FramePointerCheck {
+    /// The executable carries at least [`MIN_FP_PROLOGUES`] prologues.
+    Verified { count: usize, exe: String },
+    /// The check cannot run on this architecture or executable format.
+    Unverifiable(String),
+    /// The executable fails the floor, or could not be read where the check
+    /// applies.
+    Refused(String),
+}
+
+/// Check the running executable for frame pointers, as
+/// [`ProfileSession::from_env`] does before it arms the sampler. A bench that
+/// starts its sessions with [`ProfileSession::to_path`] calls this itself.
+pub fn frame_pointer_build_check() -> FramePointerCheck {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        FramePointerCheck::Unverifiable(format!(
+            "frame-pointer verification does not run on {}: the prologue byte sequence it \
+             counts (push %rbp; mov %rsp, %rbp) is x86-64 specific",
+            std::env::consts::ARCH
+        ))
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                return FramePointerCheck::Refused(format!(
+                    "could not locate current executable to verify frame pointers: {err}"
+                ));
+            }
+        };
+        let count = match count_exe_fp_prologues(&exe) {
+            Ok(count) => count,
+            Err(msg) if msg.contains("not ELF") => {
+                return FramePointerCheck::Unverifiable(format!(
+                    "frame-pointer verification cannot run on this executable: {msg}"
+                ));
+            }
+            Err(msg) => return FramePointerCheck::Refused(msg),
+        };
+        match check_fp_prologue_count(count) {
+            Ok(count) => FramePointerCheck::Verified {
+                count,
+                exe: exe.display().to_string(),
+            },
+            Err(msg) => FramePointerCheck::Refused(msg),
+        }
+    }
+}
+
 /// The canonical x86-64 frame-pointer function prologue: `push %rbp` (0x55)
 /// followed by `mov %rsp, %rbp` (0x48 0x89 0xe5). A `-C force-frame-pointers=yes`
 /// build emits this at the head of essentially every non-leaf function; an
@@ -561,62 +742,25 @@ mod imp {
     ///   refuses: arming the sampler would produce exactly the unattributable
     ///   profile this exists to prevent.
     fn enforce_frame_pointer_build() {
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            eprintln!(
-                "profiling: frame-pointer verification does not run on {}: the prologue byte \
-                 sequence it counts (push %rbp; mov %rsp, %rbp) is x86-64 specific. Continuing \
-                 UNVERIFIED; if the profile comes back mostly [unknown], rebuild with \
-                 -C force-frame-pointers=yes.",
-                std::env::consts::ARCH
-            );
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            let exe = match std::env::current_exe() {
-                Ok(p) => p,
-                Err(err) => {
-                    eprintln!(
-                        "profiling: could not locate current executable to verify frame pointers: {err}. \
-                         Refusing to profile: an unverified build produces an unattributable profile."
-                    );
-                    std::process::exit(1);
-                }
-            };
-            let count = match super::count_exe_fp_prologues(&exe) {
-                Ok(count) => count,
-                Err(msg) => {
-                    // The scan could not run over this image. Distinguish a
-                    // format the check does not understand (say so, continue)
-                    // from a file it could not read (refuse): the first is the
-                    // check being inapplicable, the second is it failing.
-                    if msg.contains("not ELF") || msg.contains("not ELF64") {
-                        eprintln!(
-                            "profiling: frame-pointer verification cannot run on this executable: \
-                             {msg}. Continuing UNVERIFIED; if the profile comes back mostly \
-                             [unknown], rebuild with -C force-frame-pointers=yes."
-                        );
-                        return;
-                    }
-                    eprintln!(
-                        "profiling: {msg}. Refusing to profile: an unverified build produces an \
-                         unattributable profile."
-                    );
-                    std::process::exit(1);
-                }
-            };
-            match super::check_fp_prologue_count(count) {
-                Ok(count) => {
-                    eprintln!(
-                        "profiling: verified {count} frame-pointer prologues (floor {}) in {}",
-                        super::MIN_FP_PROLOGUES,
-                        exe.display()
-                    );
-                }
-                Err(msg) => {
-                    eprintln!("profiling: {msg}");
-                    std::process::exit(1);
-                }
+        match super::frame_pointer_build_check() {
+            super::FramePointerCheck::Verified { count, exe } => {
+                eprintln!(
+                    "profiling: verified {count} frame-pointer prologues (floor {}) in {exe}",
+                    super::MIN_FP_PROLOGUES
+                );
+            }
+            super::FramePointerCheck::Unverifiable(msg) => {
+                eprintln!(
+                    "profiling: {msg}. Continuing UNVERIFIED; if the profile comes back mostly \
+                     [unknown], rebuild with -C force-frame-pointers=yes."
+                );
+            }
+            super::FramePointerCheck::Refused(msg) => {
+                eprintln!(
+                    "profiling: {msg}. Refusing to profile: an unverified build produces an \
+                     unattributable profile."
+                );
+                std::process::exit(1);
             }
         }
     }
@@ -625,24 +769,37 @@ mod imp {
     /// unattributed when it resolves to no application frame: `pprof` drops a
     /// frame that yields no symbol at all and gives an unresolved frame a
     /// placeholder name, so a stack with no frame [`super::frame_is_attributed`]
-    /// accepts is one the unwinder failed on -- the `[unknown]` share this
-    /// guards. Returns `(unattributed, total)`.
+    /// accepts, once the sampler's own frames are removed, is one the unwinder
+    /// failed on -- the `[unknown]` share this guards. Returns
+    /// `(unattributed, total)`.
     fn attribution_counts(report: &pprof::Report) -> (u64, u64) {
         let mut total: u64 = 0;
         let mut unattributed: u64 = 0;
-        for (frames, count) in &report.data {
-            let c = (*count).max(0) as u64;
+        for (names, c) in report_samples(report) {
             total += c;
-            let has_named_frame = frames
-                .frames
-                .iter()
-                .flatten()
-                .any(|s| super::frame_is_attributed(&s.name()));
-            if !has_named_frame {
+            if !super::stack_is_attributed(&names) {
                 unattributed += c;
             }
         }
         (unattributed, total)
+    }
+
+    /// The report's samples as `(names, count)`, names innermost first, with
+    /// the sampler's own frames removed ([`super::without_sampler_frames`]).
+    /// pprof stores a sample's frames innermost first, and each frame's
+    /// symbols innermost inlined function first.
+    fn report_samples(report: &pprof::Report) -> impl Iterator<Item = (Vec<String>, u64)> + '_ {
+        report.data.iter().map(|(frames, count)| {
+            let frames = frames
+                .frames
+                .iter()
+                .map(|symbols| symbols.iter().map(|s| s.name()).collect())
+                .collect();
+            (
+                super::without_sampler_frames(frames),
+                (*count).max(0) as u64,
+            )
+        })
     }
 
     /// The query lanes run their statements across many worker threads
@@ -753,6 +910,25 @@ mod imp {
         /// never discards the run's own report. Returns the written path when a
         /// session was active and the write succeeded.
         pub fn finish(self) -> Option<PathBuf> {
+            self.finish_report().and_then(|(_, written)| written)
+        }
+
+        /// Does what [`finish`](Self::finish) does (the attribution check, with
+        /// the same refusal on the enforced path, and the SVG) and also returns
+        /// [`super::leaf_share`] of the profile under `classify`. `None` when no
+        /// session was active or the report could not be built; a failed SVG
+        /// write is reported and does not discard the share.
+        pub fn finish_with_leaf_share(
+            self,
+            classify: impl FnMut(&str) -> bool,
+        ) -> Option<super::LeafShare> {
+            let (report, _) = self.finish_report()?;
+            Some(super::leaf_share(report_samples(&report), classify))
+        }
+
+        /// Stops sampling, runs the attribution check, and writes the SVG.
+        /// Returns the report and the written path, if the write succeeded.
+        fn finish_report(self) -> Option<(pprof::Report, Option<PathBuf>)> {
             let active = self.active?;
             let report = match active.guard.report().build() {
                 Ok(report) => report,
@@ -789,10 +965,10 @@ mod imp {
                         "profiling: could not create {}: {err}",
                         active.path.display()
                     );
-                    return None;
+                    return Some((report, None));
                 }
             };
-            match report.flamegraph(file) {
+            let written = match report.flamegraph(file) {
                 Ok(()) => {
                     eprintln!(
                         "profiling: wrote '{}' flamegraph to {}",
@@ -805,7 +981,8 @@ mod imp {
                     eprintln!("profiling: could not write flamegraph: {err}");
                     None
                 }
-            }
+            };
+            Some((report, written))
         }
     }
 }
@@ -841,6 +1018,13 @@ mod imp {
         }
 
         pub fn finish(self) -> Option<PathBuf> {
+            None
+        }
+
+        pub fn finish_with_leaf_share(
+            self,
+            _classify: impl FnMut(&str) -> bool,
+        ) -> Option<super::LeafShare> {
             None
         }
     }
@@ -1082,6 +1266,207 @@ mod attribution_tests {
     fn share_is_zero_for_empty_profile() {
         assert_eq!(unattributed_share(0, 0), 0.0);
         assert_eq!(unattributed_share(1, 4), 0.25);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// pprof runs one profiler per process; the profiled tests take turns.
+    #[cfg(feature = "profiling")]
+    static PROFILER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn sample(frames: &[&str], count: u64) -> (Vec<String>, u64) {
+        (frames.iter().map(|f| f.to_string()).collect(), count)
+    }
+
+    /// Only the innermost attributed frame decides a match; unattributed
+    /// samples count in the total and never match.
+    #[test]
+    fn leaf_share_counts_only_allocator_leaves() {
+        let samples = vec![
+            // Innermost frame is the allocator: matched, 7.
+            sample(&["_rjem_sdallocx", "ravel_ingest::buffer::push", "main"], 7),
+            // malloc is a caller, not the leaf: not matched, 5.
+            sample(&["ravel_otlp::decode::walk", "_rjem_malloc", "main"], 5),
+            // Unresolved leaf, next frame is the allocator: matched, 3.
+            sample(&["Unknown", "_rjem_malloc", "ravel_ingest::x"], 3),
+            // No attributed frame: unattributed, 2.
+            sample(&["Unknown", "[unknown]", "??"], 2),
+            // Outermost frame is an allocator name, leaf is not: not matched, 11.
+            sample(&["ravel_logseg::encode", "ravel_ingest::flush", "free"], 11),
+        ];
+        let got = leaf_share(samples, frame_is_allocator);
+        assert_eq!(
+            got,
+            LeafShare {
+                matched: 10,
+                unattributed: 2,
+                total: 28,
+            }
+        );
+        assert_eq!(got.share().to_bits(), (10.0f64 / 28.0).to_bits());
+        assert_eq!(
+            got.unattributed_share().to_bits(),
+            (2.0f64 / 28.0).to_bits()
+        );
+        assert_eq!(LeafShare::default().share().to_bits(), 0.0f64.to_bits());
+    }
+
+    #[test]
+    fn frame_is_allocator_matches_the_listed_names_only() {
+        for name in [
+            "malloc",
+            "calloc",
+            "realloc",
+            "free",
+            "sdallocx",
+            "mallocx",
+            "rallocx",
+            "__rust_alloc",
+            "__rust_dealloc",
+            "__rust_realloc",
+            "__rust_alloc_zeroed",
+            "_rjem_malloc",
+            "_rjem_sdallocx",
+            "_rjem_je_malloc_default",
+            "je_arena_ralloc",
+            "arena_dalloc_small",
+            "tcache_bin_flush_small",
+            "extent_alloc_wrapper",
+            "large_dalloc",
+            "tikv_jemalloc_sys::_rjem_malloc",
+            "alloc::alloc::__rust_alloc",
+            "std::sys::free",
+        ] {
+            assert!(
+                frame_is_allocator(name),
+                "{name} should be an allocator frame"
+            );
+        }
+        for name in [
+            "free_list_push",
+            "malloc_usable_report",
+            "my_crate::freeze",
+            "premallocate",
+            "ravel_ingest::buffer::push",
+            "alloc::vec::Vec<T>::push",
+            "__rust_alloc::helper",
+            "",
+        ] {
+            assert!(
+                !frame_is_allocator(name),
+                "{name} should not be an allocator frame"
+            );
+        }
+    }
+
+    /// The lane produces a non-empty SVG flamegraph for a short CPU-bound run.
+    /// Only compiled with the `profiling` feature, so the default `cargo test`
+    /// neither runs it nor links `pprof`.
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn profiling_lane_writes_non_empty_svg() {
+        let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "ravel-bench-profiling-test-{}.svg",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let session = ProfileSession::to_path("unit-test", path.clone());
+        // Busy-spin so the CPU sampler collects at least a few stacks. This has
+        // to burn real on-CPU time; a sleep would accrue no ITIMER_PROF ticks.
+        let mut acc: u64 = 0;
+        for i in 0..50_000_000u64 {
+            acc = acc.wrapping_add(i).wrapping_mul(2_654_435_761);
+        }
+        std::hint::black_box(acc);
+        let written = session.finish();
+
+        assert_eq!(written.as_deref(), Some(path.as_path()));
+        let bytes = std::fs::read(&path).expect("read written flamegraph");
+        assert!(!bytes.is_empty(), "flamegraph SVG must not be empty");
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]);
+        assert!(
+            head.contains("<svg") || head.contains("<?xml"),
+            "written file should be an SVG document, got: {head}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[inline(never)]
+    fn spin_for_the_leaf_order_test(iterations: u64) -> u64 {
+        // Plain operators only, so no callee can be the leaf even unoptimised.
+        let mut acc: u64 = 1;
+        let mut i: u64 = 0;
+        while i < iterations {
+            acc = (acc ^ i) % 1_000_000_007 * 31;
+            i += 1;
+        }
+        acc
+    }
+
+    /// pprof's frame order as `finish_with_leaf_share` flattens it: the
+    /// innermost attributed frame of most samples of a busy loop that calls
+    /// nothing is the loop's own function. Read outermost first, the leaf would
+    /// be the thread entry; with pprof's own head frames left in, `trace`.
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn leaf_is_the_innermost_frame_of_a_real_profile() {
+        let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
+        let path = std::env::temp_dir().join(format!(
+            "ravel-bench-leaf-order-test-{}.svg",
+            std::process::id()
+        ));
+        let session = ProfileSession::to_path("leaf-order-test", path.clone());
+        std::hint::black_box(spin_for_the_leaf_order_test(std::hint::black_box(
+            200_000_000,
+        )));
+        let got = session
+            .finish_with_leaf_share(|leaf| leaf.contains("spin_for_the_leaf_order_test"))
+            .expect("an active session returns a share");
+        let _ = std::fs::remove_file(&path);
+        assert!(got.total >= 50, "too few samples to judge: {got:?}");
+        assert!(
+            got.share() > 0.5,
+            "the spin function is the leaf of {} of {} samples: {got:?}",
+            got.matched,
+            got.total
+        );
+    }
+
+    /// The sampler's head frames go; a stack without them is left whole.
+    #[test]
+    fn sampler_frames_are_removed_from_the_head_only() {
+        let v = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let stack = vec![
+            v(&["trace"]),
+            v(&["trace_unsynchronized<pprof::profiler::perf_signal_handler::{closure_env#0}>"]),
+            v(&["<pprof::backtrace::backtrace_rs::Trace as pprof::backtrace::Trace>::trace"]),
+            v(&["spec_next<u64>", "ravel_ingest::push"]),
+            v(&["main"]),
+        ];
+        assert_eq!(
+            without_sampler_frames(stack),
+            v(&["spec_next<u64>", "ravel_ingest::push", "main"])
+        );
+        let plain = vec![v(&["_rjem_malloc"]), v(&["trace"]), v(&["main"])];
+        assert_eq!(
+            without_sampler_frames(plain),
+            v(&["_rjem_malloc", "trace", "main"])
+        );
+    }
+
+    /// `finish` and `leaf_share` share the attribution rule.
+    #[test]
+    fn stack_attribution_rule_matches_frame_is_attributed() {
+        assert!(!stack_is_attributed(["Unknown", "", "??", "[unknown]"]));
+        assert!(stack_is_attributed(["Unknown", "main"]));
+        assert!(!stack_is_attributed(Vec::<String>::new()));
     }
 }
 
@@ -1331,44 +1716,5 @@ mod frame_pointer_tests {
             3,
             "only the executable segment's prologues count"
         );
-    }
-}
-
-#[cfg(all(test, feature = "profiling"))]
-#[allow(clippy::expect_used, clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    /// The lane produces a non-empty SVG flamegraph for a short CPU-bound run.
-    /// Only compiled with the `profiling` feature, so the default `cargo test`
-    /// neither runs it nor links `pprof`.
-    #[test]
-    fn profiling_lane_writes_non_empty_svg() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!(
-            "ravel-bench-profiling-test-{}.svg",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-
-        let session = ProfileSession::to_path("unit-test", path.clone());
-        // Busy-spin so the CPU sampler collects at least a few stacks. This has
-        // to burn real on-CPU time; a sleep would accrue no ITIMER_PROF ticks.
-        let mut acc: u64 = 0;
-        for i in 0..50_000_000u64 {
-            acc = acc.wrapping_add(i).wrapping_mul(2_654_435_761);
-        }
-        std::hint::black_box(acc);
-        let written = session.finish();
-
-        assert_eq!(written.as_deref(), Some(path.as_path()));
-        let bytes = std::fs::read(&path).expect("read written flamegraph");
-        assert!(!bytes.is_empty(), "flamegraph SVG must not be empty");
-        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]);
-        assert!(
-            head.contains("<svg") || head.contains("<?xml"),
-            "written file should be an SVG document, got: {head}"
-        );
-        let _ = std::fs::remove_file(&path);
     }
 }
