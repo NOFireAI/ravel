@@ -748,7 +748,7 @@ KMS routing sends every `t/<hash>/` key through the tenant's key
 (`crates/ravel-object-store/src/kms_routing.rs:118-139`), so the index is
 encrypted under the tenant's active key epoch as the parts are.
 `verify-custody` does not check it today: it walks commit records and lists
-`l0/` (`services/ravel-cli/src/maintain.rs:3717-3800`). Release R adds a
+`l0/` (`services/ravel-cli/src/maintain.rs:3717-3800`). Step 6 adds a
 `cidx/` walk to it (decision 12). Tests: `cidx_put_uses_tenant_key` and
 `verify_custody_checks_cidx_epoch`.
 
@@ -1179,7 +1179,8 @@ Steps 1 and 2 run in parallel. Step 4 waits on both, and on an S1c GO.
    accepting `compaction-record` at 2 or 3; the sweep, retention, hold and
    erasure-completion rules of decision 8, each an existing part rule
    extended to the `cidx/` key, with retired hours excluded; the `cidx/` walk
-   in `verify-custody`; the tokenizer digest check at process start; the
+   in `verify-custody` (moved to step 6 by the writer-scope amendment); the
+   tokenizer digest check at process start; the
    reader of decision 9; inspectors. Writers exist only as test fixtures.
 3. **Mixed-version tests in R**, before activation is possible:
    - `previous_release_refuses_v3_compaction_record`: the previous
@@ -1760,9 +1761,12 @@ only the index encode, its PUT and field 12: an answer of 0, a refusal, or
 no installed policy publishes the output without the index and never fails
 the run. The index is PUT with `CreateIfAbsent` before the record. When that
 PUT answers that the key exists, the writer checks the key with a HEAD after
-the record is published and PUTs it again if it is absent. A record whose
-index is absent reads `missing` (`ravel_query::count_index_read`, a
-not-found GET) and scans.
+the record is published and PUTs it again if it is absent. That check is not
+atomic with the unreferenced-index sweep: a key the sweep listed as an orphan
+before the record named it can still be deleted after the HEAD. A record
+whose index is absent, for that or any other reason, reads `missing`
+(`ravel_query::count_index_read`, a not-found GET) and scans, so the cost is
+coverage, never an answer.
 
 **Decision 8, order of the builders.** The erasure rewrite and the force-2
 re-encode build their index in later changes than compaction (decision 12
@@ -1775,12 +1779,15 @@ is needed.
 **Decision 11.** S3 runs the scatter route at the server's default. An
 output the scatter route wrote does not count against S3's "outputs with an
 index (expected all)" stamp; S3 and S5 report outputs by route and by
-not-built reason, and the default flip weighs the scatter share.
+not-built reason. Each run's predicted scatter share, in outputs and in rows,
+is registered with its other predictions before it starts, and the default
+flip weighs the measured share against it.
 
 **Decision 12.** Step 4 lands as separate changes, in order: the merge side
 (the index result returned from the part build, the tokenizer and block
 checks, nothing PUT); publication (the bounded encode, the PUT, field 12,
-the `didx` gate); the server switch and the budget deduction; the erasure
+the `didx` gate, and `maintain migrate`'s republish, which shares that
+path); the server switch and the budget deduction; the erasure
 rewrite builder; the force-2 builder. S3 and S5 may run once compaction's
 writer and the server switch are on main. Step 6, the default flip, also
 needs the erasure and force-2 builders, the `cidx/` walk in `verify-custody`
