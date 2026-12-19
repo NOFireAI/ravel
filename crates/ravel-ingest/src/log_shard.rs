@@ -7680,6 +7680,262 @@ mod tests {
         }
     }
 
+    /// ADR-5200 decision 1 probe: the rows a columnar log flush holds when its
+    /// `est_bytes`, the write gate's `input_bytes`, is just under the gate's
+    /// default inline floor, and the wall time of that flush's encode (writer
+    /// push and finish, on one thread, as an inline job runs it). Records
+    /// follow the logs_ingest_cpu bench's cluster shape (125 hosts by 40
+    /// apps, 22 to 32 record attributes per line, a 100 to 200 byte body),
+    /// buffered as 500-row pieces. "Before" charges each row its
+    /// `est_record_bytes`, which the previous `est_columnar_bytes` equalled
+    /// exactly; "after" charges each piece its `est_columnar_bytes`. Fails if
+    /// the after encode's median is above 25 ms. Run with `--ignored
+    /// --nocapture` on an optimised build.
+    #[test]
+    #[ignore = "timing probe for ADR-5200 decision 1"]
+    fn columnar_flush_under_the_inline_floor_encode_probe() {
+        const FLOOR: usize = ravel_cpu_gate::DEFAULT_WRITE_INLINE_FLOOR_BYTES as usize;
+        const PIECE_ROWS: usize = 500;
+        const ROWS: usize = 40_000;
+        const REPS: usize = 7;
+        const CONSTANTS: [&str; 48] = [
+            "namespace",
+            "team",
+            "env",
+            "tier",
+            "component",
+            "app_version",
+            "runtime",
+            "cpu_request",
+            "memory_request",
+            "cpu_limit",
+            "memory_limit",
+            "cluster",
+            "region",
+            "owner",
+            "cost_center",
+            "product",
+            "release_channel",
+            "deploy_strategy",
+            "language",
+            "framework",
+            "build_id",
+            "git_branch",
+            "base_image",
+            "log_format",
+            "service_mesh",
+            "ingress_class",
+            "storage_class",
+            "queue_name",
+            "db_engine",
+            "cache_backend",
+            "feature_set",
+            "oncall_rotation",
+            "slo_tier",
+            "compliance",
+            "data_class",
+            "partner",
+            "locale",
+            "timezone",
+            "scheduler",
+            "autoscaler",
+            "network_policy",
+            "secret_backend",
+            "config_source",
+            "tracing_backend",
+            "metrics_backend",
+            "alert_channel",
+            "rollout_group",
+            "replicas",
+        ];
+        const ENUMS: [(&str, &[&str]); 6] = [
+            ("http_method", &["GET", "POST", "PUT", "DELETE", "PATCH"]),
+            ("status_class", &["2xx", "3xx", "4xx", "5xx"]),
+            ("cache_result", &["hit", "miss", "stale"]),
+            ("outcome", &["success", "failure", "retry", "timeout"]),
+            ("protocol", &["http1", "http2", "grpc"]),
+            ("auth_method", &["token", "mtls", "anonymous"]),
+        ];
+        const HIGH: [&str; 6] = [
+            "request_id",
+            "trace_id",
+            "path",
+            "user_id",
+            "duration_ms",
+            "response_bytes",
+        ];
+        let mut state = 0x5200_u64;
+        let mut below = |n: u64| -> u64 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) % n
+        };
+        let short = |below: &mut dyn FnMut(u64) -> u64| -> String {
+            (0..2 + below(15))
+                .map(|_| b"abcdefghijklmnopqrstuvwxyz0123456789"[below(36) as usize] as char)
+                .collect()
+        };
+        let hosts: Vec<(String, Vec<(String, AttrValue)>)> = (0..125)
+            .map(|h| {
+                let fields = ["zone", "instance_type", "os_image"]
+                    .iter()
+                    .map(|k| ((*k).to_string(), AttrValue::Str(short(&mut below))))
+                    .collect();
+                (format!("node{h:03}"), fields)
+            })
+            .collect();
+        type Fields = Vec<(String, AttrValue)>;
+        let apps: Vec<(String, Fields, Vec<usize>, Vec<usize>)> = (0..40)
+            .map(|a| {
+                let n = 22 + below(11) as usize;
+                let k = (n + 5) / 10;
+                let mut idx: Vec<usize> = (0..CONSTANTS.len()).collect();
+                for i in 0..n - 2 * k {
+                    idx.swap(i, i + below((CONSTANTS.len() - i) as u64) as usize);
+                }
+                let constants = idx[..n - 2 * k]
+                    .iter()
+                    .map(|&f| {
+                        let v = if CONSTANTS[f] == "replicas" {
+                            AttrValue::I64(1 + below(12) as i64)
+                        } else {
+                            AttrValue::Str(short(&mut below))
+                        };
+                        (CONSTANTS[f].to_string(), v)
+                    })
+                    .collect();
+                let enums = (0..k).map(|i| (a + i) % ENUMS.len()).collect();
+                let high = (0..k).map(|i| (a * 7 + i) % HIGH.len()).collect();
+                (format!("app{a:02}"), constants, enums, high)
+            })
+            .collect();
+        let records: Vec<NormalizedLogRecord> = (0..ROWS)
+            .map(|row| {
+                let slot = below(125 * 40) as usize;
+                let (host, host_fields) = &hosts[slot / 40];
+                let (app, constants, enums, high) = &apps[slot % 40];
+                let body_len = 100 + below(101) as usize;
+                let mut body = String::with_capacity(body_len);
+                while body.len() < body_len {
+                    if !body.is_empty() {
+                        body.push(' ');
+                    }
+                    body.push_str(&short(&mut below));
+                }
+                body.truncate(body_len);
+                let mut r = norm_record(
+                    &[("host.name", host.as_str()), ("service.name", app.as_str())],
+                    "",
+                    BASE_NS + row as i64,
+                    &body,
+                );
+                r.attrs = host_fields.iter().chain(constants).cloned().collect();
+                for &e in enums {
+                    let (key, values) = ENUMS[e];
+                    let v = values[below(values.len() as u64) as usize];
+                    r.attrs.push((key.into(), AttrValue::Str(v.into())));
+                }
+                for &h in high {
+                    let v = match HIGH[h] {
+                        "request_id" | "trace_id" => AttrValue::Str(format!(
+                            "{:016x}{:016x}",
+                            below(u64::MAX),
+                            below(u64::MAX)
+                        )),
+                        "path" => AttrValue::Str(format!(
+                            "/api/v{}/{}/{}",
+                            1 + below(3),
+                            short(&mut below),
+                            below(100_000)
+                        )),
+                        "user_id" => AttrValue::Str(format!("user-{:06}", below(1_000_000))),
+                        "duration_ms" => AttrValue::I64(below(30_000) as i64),
+                        _ => AttrValue::I64(below(2_000_000) as i64),
+                    };
+                    r.attrs.push((HIGH[h].into(), v));
+                }
+                r
+            })
+            .collect();
+
+        // The most rows whose charge stays under the floor, pieces cut every
+        // PIECE_ROWS rows and the last one partial.
+        let pieces_of = |rows: usize| -> Vec<ColumnarLogBatch> {
+            records[..rows]
+                .chunks(PIECE_ROWS)
+                .map(|c| ColumnarLogBatch::try_from_rows(c).expect("a piece"))
+                .collect()
+        };
+        let after_charge =
+            |rows: usize| -> usize { pieces_of(rows).iter().map(est_columnar_bytes).sum() };
+        let before_charge =
+            |rows: usize| -> usize { records[..rows].iter().map(est_record_bytes).sum() };
+        let under_floor = |charge: &dyn Fn(usize) -> usize| -> usize {
+            let (mut lo, mut hi) = (0, ROWS);
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if charge(mid) < FLOOR {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            lo
+        };
+        let encode_ms = |rows: usize| -> f64 {
+            let mut times: Vec<f64> = (0..REPS)
+                .map(|_| {
+                    let mut buf = LogTenantBuf::default();
+                    for piece in pieces_of(rows) {
+                        buf.merge_columnar_unstamped(piece, Some(&LogIngestMetrics::default()))
+                            .expect("merge");
+                    }
+                    let BufContent::Columnar(batches) = std::mem::take(&mut buf.content) else {
+                        panic!("the buffer holds batches");
+                    };
+                    let start = std::time::Instant::now();
+                    let mut writer = RlogWriter::new(
+                        flush_rlog_config(&IngestConfig::default()),
+                        flush_identity(),
+                    );
+                    for batch in batches {
+                        writer.push_columnar(batch).expect("push");
+                    }
+                    writer.finish().expect("finish");
+                    start.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            times[REPS / 2]
+        };
+        let mut figures = Vec::new();
+        for (arm, charge) in [
+            ("before", &before_charge as &dyn Fn(usize) -> usize),
+            ("after", &after_charge),
+        ] {
+            let rows = under_floor(charge);
+            assert!(rows < ROWS, "{arm}: {ROWS} rows stay under the floor");
+            assert!(charge(rows) < FLOOR && charge(rows + 1) >= FLOOR);
+            let ms = encode_ms(rows);
+            println!(
+                "{arm}: {rows} rows charged {} bytes (floor {FLOOR}), encode median {ms:.2} ms",
+                charge(rows)
+            );
+            figures.push((rows, ms));
+        }
+        let (after_rows, after_ms) = figures[1];
+        println!(
+            "rows ratio after/before {:.2}",
+            after_rows as f64 / figures[0].0 as f64
+        );
+        assert!(
+            after_ms <= 25.0,
+            "{after_rows} rows encode in {after_ms:.2} ms"
+        );
+    }
+
     /// A seeded four-shard router over `store` on a clock pinned at
     /// `BASE_NS`, so two of them publish the same bytes for the same writes.
     fn seeded_router(store: &Arc<dyn ObjectStoreBackend>) -> crate::LogIngestRouter {
@@ -9625,7 +9881,12 @@ mod tests {
         const PIECES: usize = 1_000;
         let mut buf = LogTenantBuf::default();
         for i in 0..PIECES {
-            let rec = norm_record(&[("service.name", "api")], "scope", 1_000 + i as i64, "hello");
+            let rec = norm_record(
+                &[("service.name", "api")],
+                "scope",
+                1_000 + i as i64,
+                "hello",
+            );
             let piece = ColumnarLogBatch::try_from_rows(&[rec]).expect("the record converts");
             buf.merge_columnar(piece, BASE_NS, &LogIngestMetrics::default())
                 .expect("a columnar write into a columnar buffer");

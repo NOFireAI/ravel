@@ -612,10 +612,17 @@ mod tests {
             (0..9).map(|p| sparse_piece(p * 500, 500, 1_000)).collect();
         let merged = merge_batches(&pieces).expect("the pieces merge");
         assert!(merged == appended(&pieces), "merge differs from append");
+        let dropped =
+            pieces.iter().map(est_columnar_bytes).sum::<usize>() - est_columnar_bytes(&merged);
         assert_eq!(
-            pieces.iter().map(est_columnar_bytes).sum::<usize>() - est_columnar_bytes(&merged),
+            dropped,
             pieces.iter().map(per_batch_bytes).sum::<usize>() - per_batch_bytes(&merged)
         );
+        // Eight of the nine `ColumnarLogBatch` structs go, 472 bytes each on a
+        // 64-bit target; the rest is the column directories, offsets, bitmaps
+        // and stream directories the merge keeps once.
+        assert_eq!(size_of::<ColumnarLogBatch>(), 472);
+        assert_eq!(dropped, 8 * 472 + 1_323_992);
         assert!(at_final_size(&merged));
         let pieces_heap: usize = pieces.iter().map(ColumnarLogBatch::heap_bytes).sum();
         assert!(
