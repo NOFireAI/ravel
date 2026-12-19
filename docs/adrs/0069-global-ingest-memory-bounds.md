@@ -540,8 +540,16 @@ A row write is still charged `est_record_bytes`. A columnar write, which
 is what the direct OTLP/HTTP path submits, is charged `est_columnar_bytes`
 summed over its shard pieces: the bytes those pieces' buffers hold, by
 length, with no `(String, AttrValue)` header or column name per cell,
-which a piece does not hold. The shard buffer adds the same figure to its
-`est_bytes`, so the charge and the backstop's input agree for one write.
+which a piece does not hold, plus each piece's `ColumnarLogBatch` struct.
+The shard buffer adds the same figure to its `est_bytes`, so the charge
+and the backstop's input agree for one write as it is first buffered.
+They part after a cross-shard hand-back of a coalesced run: the receiving
+shard registers `est_columnar_bytes` of the merged batch
+(`LogTenantBuf::merge_columnar_unstamped`, crates/ravel-ingest/src/log_shard.rs
+line 1058, reached from `merge_hand_back`), which is smaller than the
+pieces' summed figure, while the pieces' charges move with it unchanged.
+The budget then holds more than the backstop reads, an overcharge, which
+is the safe side.
 The inflate and projection charges, their order, and the per-chunk charge
 are unchanged, so the direct OTLP log decode amendment above stands except
 that the router's charge for a request now differs with the direct path on

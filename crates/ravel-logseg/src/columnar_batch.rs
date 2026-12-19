@@ -1102,9 +1102,9 @@ impl ColumnarLogBatch {
     /// buffer it owns, nested ones included, each times its element size. The
     /// batch struct itself is not counted (it is inline wherever the batch
     /// lives). The bulk loader charges its memory budget this figure
-    /// (ADR-2614 decision 5); unlike the shard's `est_columnar_bytes`, which
-    /// models the row-major footprint the same records would have, it counts
-    /// what the typed columns actually allocate.
+    /// (ADR-2614 decision 5). The ingest shard's `est_columnar_bytes` counts
+    /// the batch's buffers by length rather than capacity, plus the batch
+    /// struct once; this figure counts spare capacity and no struct.
     pub fn heap_bytes(&self) -> usize {
         let dyn_columns: usize = self
             .dyn_columns

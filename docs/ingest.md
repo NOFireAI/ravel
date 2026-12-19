@@ -654,7 +654,10 @@ Single task per shard. No locks on the hot path; all state actor-local:
   text and stream attribute blob, a `(String, AttrValue)` pair header plus key
   and value bytes per attribute, and 32 fixed bytes. A columnar batch, the
   shape the default OTLP/HTTP path buffers, is charged `est_columnar_bytes`:
-  the length of every buffer the batch owns times its element width. That is
+  the length of every buffer the batch owns times its element width, plus
+  the `ColumnarLogBatch` struct itself once per batch (472 bytes on a 64-bit
+  target), since a buffer holds one struct per batch and small pieces stay
+  separate batches until their run reaches a coalesce mark. That is
   21 bytes per row for the fixed columns (two timestamps, severity number,
   flags) and 4 for the stream reference; the value bytes of body, severity
   text and every dynamic column, with 4 bytes per `u32` offset; the packed
@@ -1306,7 +1309,15 @@ exactly five places:
   writes the object byte for byte as pushing the rows one at a time would.
   The encode runs on the ADR-1702 write gate, sized by the flush's input
   bytes. Below the gate's inline floor (1 MiB by default on the server) it is one inline
-  job, sealing every column page serially. At or above the floor it is one
+  job, sealing every column page serially. The input bytes are the buffer's
+  `est_bytes`, the byte-budget charge above, on all three signals. Since a
+  columnar log batch is charged what it holds (ADR-5200 decision 1), a
+  columnar log flush under the default floor holds about 1,435 rows of
+  records modeled on the logs_ingest_cpu bench's cluster shape against about
+  409 before, and its
+  inline encode took 14.85 ms against 5.31 ms (median of 7, one thread,
+  release build, test `columnar_flush_under_the_inline_floor_encode_probe`
+  on an x86_64 16-vCPU fleet executor). At or above the floor it is one
   permitted job that splits each block's column pages into page jobs
   (ADR-3492 decision 7). The page jobs go into a shared queue, and the
   flush's job takes them from it and seals them under its own permit until

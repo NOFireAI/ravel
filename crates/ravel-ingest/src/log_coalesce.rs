@@ -46,7 +46,7 @@ use crate::log_metrics::{LogIngestMetrics, PieceMergeRefusal};
 pub(crate) const COALESCE_MARK_ROWS: usize = 4_096;
 
 /// Bytes of buffered estimate ([`crate::log_shard`]'s `est_columnar_bytes`, the
-/// bytes a batch's buffers hold) of small batches at the end of a shard buffer
+/// bytes a batch's buffers hold plus its struct) of small batches at the end of a shard buffer
 /// at which they are merged into one. A batch of this estimate or more is
 /// never merged.
 pub(crate) const COALESCE_MARK_BYTES: usize = 4 << 20;
