@@ -8645,7 +8645,24 @@ mod pacing_tests {
                 assert_eq!(decision, expected, "{plan:?} {rows}");
                 let (_, estimate, ..) = admitted_parts(decision);
                 assert_eq!(estimate.model, EstimateModel::TwoLevel, "{plan:?} {rows}");
+            }
+        }
+        let decision = decide_run_c(&config, &logs_bucket(1), RAMP_HOUR_ROWS, &plans[1]);
+        let (grant, estimate, forced, widened) = admitted_parts(decision);
+        assert!(forced);
+        assert_eq!(widened, None);
+        assert_eq!(grant, grant_for(BUDGET, 8, 1));
+        close(estimate.secs, 2_204.0);
+        close(estimate_route_secs(RAMP_HOUR_ROWS, 8, 8, 8), 150.5);
 
+        // The gate is inside decide_admission_under_plan, where the census
+        // reaches it: a closure that prices by the route model whenever its
+        // flag is set is asked with the flag false on these plans.
+        for plan in &plans {
+            let (cores, max_units) = admission_limits(&config, plan);
+            for rows in [3_000, RAMP_HOUR_ROWS, FULL_HOUR_ROWS] {
+                let two_level = estimate_at(&shape, None, rows);
+                let expected = decide_admission(&[], max_units, cores, BUDGET, limit, &two_level);
                 let route_when_asked = |g: &UnitGrant, route_model: bool| {
                     if route_model {
                         UnitEstimate {
@@ -8679,13 +8696,6 @@ mod pacing_tests {
                 assert_eq!(direct, expected, "{plan:?} {rows}");
             }
         }
-        let decision = decide_run_c(&config, &logs_bucket(1), RAMP_HOUR_ROWS, &plans[1]);
-        let (grant, estimate, forced, widened) = admitted_parts(decision);
-        assert!(forced);
-        assert_eq!(widened, None);
-        assert_eq!(grant, grant_for(BUDGET, 8, 1));
-        close(estimate.secs, 2_204.0);
-        close(estimate_route_secs(RAMP_HOUR_ROWS, 8, 8, 8), 150.5);
     }
 
     /// The route model prices only a one-unit grant, at the workers the
