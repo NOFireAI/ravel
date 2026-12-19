@@ -779,6 +779,18 @@ name = "logs_flush_runs"
 path = "tests/logs_flush_runs.rs"
 bench = false
 
+# Allocator share of the logs ingest CPU, from one profiled repetition per
+# decode arm (issue #5195). Needs `cargo profile-build`; see
+# benchmarks/logs-ingest-cpu/allocator.md.
+[[bench]]
+name = "logs_ingest_alloc"
+harness = false
+
+[[test]]
+name = "logs_ingest_alloc"
+path = "tests/logs_ingest_alloc.rs"
+bench = false
+
 # Prototype: OTLP logs bodies decoded straight to per-shard columnar batches,
 # priced against the row path by thread CPU per line (issue #4978).
 [[bench]]
