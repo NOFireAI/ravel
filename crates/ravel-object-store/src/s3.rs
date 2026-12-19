@@ -269,8 +269,10 @@ const REQUEST_OVERHEAD_ALLOWANCE: Duration = Duration::from_secs(6);
 /// would never advance [`S3Store::get_whole_object`]'s range loop.
 pub const MIN_WHOLE_READ_BYTES: usize = 1024 * 1024;
 
-/// The [`S3HttpConfig::max_whole_read_bytes`] default: 8 MiB.
-pub const DEFAULT_MAX_WHOLE_READ_BYTES: usize = 8 * 1024 * 1024;
+/// The [`S3HttpConfig::max_whole_read_bytes`] default: 64 MiB (67 108 864
+/// bytes), under the 67 200 000-byte limit the default `request_timeout`
+/// admits, so the default is not clamped (ADR-5259 decision 3).
+pub const DEFAULT_MAX_WHOLE_READ_BYTES: usize = 64 * 1024 * 1024;
 
 /// The [`S3HttpConfig::request_timeout`] default, named so the compile-time
 /// checks below can state their criteria against it.
@@ -785,7 +787,7 @@ pub struct S3HttpConfig {
     /// The whole-object read cap: a [`GetRange::Full`] read of an object at or
     /// under it is one request, and a larger object is split at it into
     /// `ceil(size / cap)` requests ([`S3Store::get_whole_object`]). Default
-    /// [`DEFAULT_MAX_WHOLE_READ_BYTES`], 8 MiB.
+    /// [`DEFAULT_MAX_WHOLE_READ_BYTES`], 64 MiB.
     ///
     /// The store uses [`S3HttpConfig::effective_max_whole_read_bytes`], which
     /// clamps this value. A caller-supplied [`GetRange::Range`] or

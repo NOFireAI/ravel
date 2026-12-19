@@ -22067,7 +22067,7 @@ mod tests {
         let cases: [(&str, &[&str]); 17] = [
             (
                 "--s3-max-whole-read-bytes",
-                &["--s3-max-whole-read-bytes", "8388608"],
+                &["--s3-max-whole-read-bytes", "67108864"],
             ),
             ("--s3-endpoint", &["--s3-endpoint", "http://127.0.0.1:9000"]),
             ("--s3-allow-http", &["--s3-allow-http"]),
@@ -22286,7 +22286,7 @@ mod tests {
         let cases: [(&str, &[&str]); 19] = [
             (
                 "--s3-max-whole-read-bytes",
-                &["--s3-max-whole-read-bytes", "8388608"],
+                &["--s3-max-whole-read-bytes", "67108864"],
             ),
             ("--s3-endpoint", &["--s3-endpoint", "http://127.0.0.1:9000"]),
             ("--s3-allow-http", &["--s3-allow-http"]),
@@ -26181,14 +26181,14 @@ mod tests {
     }
 
     /// `--s3-max-whole-read-bytes` reaches the `S3HttpConfig` the store is
-    /// built from, and its default is the library's, 8 MiB. Nothing else in
+    /// built from, and its default is the library's, 64 MiB. Nothing else in
     /// that config moves with it.
     #[test]
     fn s3_max_whole_read_bytes_reaches_the_http_config() {
         let default = cli(&["--store", "s3"]);
         assert_eq!(
             default.object_store.s3_max_whole_read_bytes,
-            8 * 1024 * 1024
+            64 * 1024 * 1024
         );
         assert_eq!(
             default.s3_http_config().max_whole_read_bytes,
@@ -26196,7 +26196,7 @@ mod tests {
         );
         assert_eq!(
             default.resolve_s3_max_whole_read_bytes().expect("default"),
-            8 * 1024 * 1024
+            64 * 1024 * 1024
         );
         default.validate().expect("the default cap validates");
 

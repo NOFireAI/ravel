@@ -2198,7 +2198,7 @@ mod tests {
     }
 
     /// `--s3-max-whole-read-bytes` reaches the store `build_store` builds, not
-    /// only the parsed `Cli`: a 2.5 MiB object is one GET at the default 8 MiB
+    /// only the parsed `Cli`: a 2.5 MiB object is one GET at the default 64 MiB
     /// cap and three at a 1 MiB cap. A `build_store` that ignored
     /// `Cli::s3_http_config`'s cap would read it in one GET both times.
     #[tokio::test]
