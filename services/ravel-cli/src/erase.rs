@@ -1454,8 +1454,10 @@ struct Superseded {
     objects: HashMap<ObjectId, String>,
     applying_rewrites: u64,
     /// Buckets whose superseded set could not be enumerated in full, with the
-    /// reason. HEAD entries in them that the walk cannot clear are unknown.
+    /// reason. Read only through [`Superseded::gap`].
     incomplete: BTreeMap<(u32, u32), String>,
+    /// Buckets whose every LIST page was read.
+    listed: BTreeSet<(u32, u32)>,
     /// Set when the completion names no bucket: then nothing says where the
     /// request's rewrites are, and an empty `objects` is no evidence that
     /// they superseded nothing.
@@ -1464,6 +1466,38 @@ struct Superseded {
 }
 
 impl Superseded {
+    /// Why `objects` may miss something the request's rewrites superseded in
+    /// `bucket`: the completion names no bucket, the bucket's set is
+    /// incomplete, or its rewrite records were never listed. `None` only
+    /// when the bucket was listed and its set enumerated in full.
+    fn gap(&self, (shard, hour): (u32, u32)) -> Option<String> {
+        if self.unenumerable {
+            return Some(NO_COMPLETION_BUCKET_REASON.to_string());
+        }
+        if let Some(reason) = self.incomplete.get(&(shard, hour)) {
+            return Some(reason.clone());
+        }
+        if !self.listed.contains(&(shard, hour)) {
+            return Some(format!(
+                "the completion does not name shard {shard} hour {hour}, so its rewrite records \
+                 were not listed"
+            ));
+        }
+        None
+    }
+
+    /// Mark `bucket`'s set incomplete; the first reason given is kept.
+    fn mark_incomplete(&mut self, bucket: (u32, u32), reason: impl FnOnce() -> String) {
+        self.incomplete.entry(bucket).or_insert_with(reason);
+    }
+
+    /// The buckets whose set is incomplete, each with its reason.
+    fn incomplete_buckets(&self) -> impl Iterator<Item = ((u32, u32), String)> + '_ {
+        self.incomplete
+            .keys()
+            .filter_map(|bucket| self.gap(*bucket).map(|reason| (*bucket, reason)))
+    }
+
     fn add_l0_inputs(
         &mut self,
         shard: u32,
@@ -1486,7 +1520,7 @@ impl Superseded {
                     );
                 }
                 Err(_) => {
-                    self.incomplete.entry((shard, hour)).or_insert_with(|| {
+                    self.mark_incomplete((shard, hour), || {
                         format!(
                             "a record on the chain of {applying} names input writer id {:?}, \
                              which is not a UUID",
@@ -1507,7 +1541,7 @@ impl Superseded {
         applying: &str,
     ) {
         let Ok(input_set_hash) = <[u8; 32]>::try_from(input_set_hash) else {
-            self.incomplete.entry((shard, hour)).or_insert_with(|| {
+            self.mark_incomplete((shard, hour), || {
                 format!("a record on the chain of {applying} has a malformed input-set hash")
             });
             return;
@@ -1554,8 +1588,7 @@ async fn gather_superseded(
         let prefix = match keys::commit_shard_hour_prefix(tenant_hash, signal, shard, hour) {
             Ok(prefix) => prefix,
             Err(err) => {
-                out.incomplete
-                    .insert((shard, hour), format!("cannot build its prefix: {err}"));
+                out.mark_incomplete((shard, hour), || format!("cannot build its prefix: {err}"));
                 continue;
             }
         };
@@ -1564,18 +1597,18 @@ async fn gather_superseded(
             Err(err) => {
                 out.could_not_read
                     .push(Finding::unkeyed(format!("failed to list {prefix}: {err}")));
-                out.incomplete
-                    .insert((shard, hour), format!("{prefix} could not be listed"));
+                out.mark_incomplete((shard, hour), || format!("{prefix} could not be listed"));
                 continue;
             }
         };
+        out.listed.insert((shard, hour));
         let mut applying = 0u64;
         for meta in &listed {
             match keys::partition_bucket_entry(&meta.key) {
                 Ok(keys::BucketEntry::RewriteRecord(_)) => {}
                 Ok(_) => continue,
                 Err(err) => {
-                    out.incomplete.entry((shard, hour)).or_insert_with(|| {
+                    out.mark_incomplete((shard, hour), || {
                         format!("{} has an unrecognized shape: {err}", meta.key)
                     });
                     continue;
@@ -1586,27 +1619,27 @@ async fn gather_superseded(
                 ChainLoad::CouldNotRead(reason) => {
                     out.could_not_read
                         .push(Finding::keyed(meta.key.clone(), reason));
-                    out.incomplete
-                        .entry((shard, hour))
-                        .or_insert_with(|| format!("{} could not be read", meta.key));
+                    out.mark_incomplete((shard, hour), || {
+                        format!("{} could not be read", meta.key)
+                    });
                     continue;
                 }
                 ChainLoad::Missing => {
                     // Listed, then gone: a sweep removed it between the LIST
                     // and the GET.
-                    out.incomplete
-                        .entry((shard, hour))
-                        .or_insert_with(|| format!("{} was listed and then gone", meta.key));
+                    out.mark_incomplete((shard, hour), || {
+                        format!("{} was listed and then gone", meta.key)
+                    });
                     continue;
                 }
                 ChainLoad::Unreadable(reason) => {
-                    out.incomplete.entry((shard, hour)).or_insert(reason);
+                    out.mark_incomplete((shard, hour), || reason);
                     continue;
                 }
                 ChainLoad::Compaction(_) => {
-                    out.incomplete
-                        .entry((shard, hour))
-                        .or_insert_with(|| format!("{} decoded as a compaction record", meta.key));
+                    out.mark_incomplete((shard, hour), || {
+                        format!("{} decoded as a compaction record", meta.key)
+                    });
                     continue;
                 }
             };
@@ -1625,7 +1658,7 @@ async fn gather_superseded(
             while !next.is_empty() {
                 depth += 1;
                 if depth > MAX_CHAIN_DEPTH {
-                    out.incomplete.entry((shard, hour)).or_insert_with(|| {
+                    out.mark_incomplete((shard, hour), || {
                         format!(
                             "the chain of {applying_key} is longer than {MAX_CHAIN_DEPTH} records"
                         )
@@ -1666,28 +1699,26 @@ async fn gather_superseded(
                         next = older.superseded_record_key.clone();
                     }
                     ChainLoad::Missing => {
-                        out.incomplete.entry((shard, hour)).or_insert_with(|| {
+                        out.mark_incomplete((shard, hour), || {
                             format!("the chain of {applying_key} is truncated: {next} is gone")
                         });
                         break;
                     }
                     ChainLoad::Unreadable(reason) => {
-                        out.incomplete.entry((shard, hour)).or_insert(reason);
+                        out.mark_incomplete((shard, hour), || reason);
                         break;
                     }
                     ChainLoad::CouldNotRead(reason) => {
                         out.could_not_read
                             .push(Finding::keyed(next.clone(), reason));
-                        out.incomplete
-                            .entry((shard, hour))
-                            .or_insert_with(|| format!("{next} could not be read"));
+                        out.mark_incomplete((shard, hour), || format!("{next} could not be read"));
                         break;
                     }
                 }
             }
         }
         if applying == 0 {
-            out.incomplete.entry((shard, hour)).or_insert_with(|| {
+            out.mark_incomplete((shard, hour), || {
                 format!(
                     "the completion names shard {shard} hour {hour}, but no rewrite record \
                      there applied the request"
@@ -2015,17 +2046,12 @@ async fn verify_served_set(
         }
     };
 
-    // A bucket is in the request's scope when its hour opened no later than
-    // the acknowledgement plus the skew allowance, the rule the completion
-    // pass applies.
-    let scope_end_ns = (completion.requested_unix_ns > 0).then(|| {
-        completion
-            .requested_unix_ns
-            .saturating_add(CompactorConfig::default().clock_skew_allowance_ns)
-    });
+    let scope_end_ns = scope_end_ns(completion);
+    let mut served_per_bucket: BTreeMap<(u32, u32), u64> = BTreeMap::new();
     for segment in &snapshot.segments {
         check.objects_checked += 1;
         let id = object_id_of_segment(segment);
+        *served_per_bucket.entry(id.bucket()).or_default() += 1;
         if let Some(applying) = superseded.objects.get(&id) {
             check.findings.failed.push(Finding::keyed(
                 segment.data_object_key.clone(),
@@ -2059,17 +2085,19 @@ async fn verify_served_set(
                 )
                 .await
                 {
-                    ChainAnswer::Applied if superseded.unenumerable => {
-                        check.findings.unknown.push(Finding::keyed(
-                            segment.data_object_key.clone(),
-                            format!(
-                                "an output of a rewrite chain that applied the request, but \
-                                 {NO_COMPLETION_BUCKET_REASON}, so whether a later rewrite that \
-                                 applied the request superseded it is unknown"
-                            ),
-                        ));
-                    }
-                    ChainAnswer::Applied => check.rewritten += 1,
+                    ChainAnswer::Applied => match superseded.gap(id.bucket()) {
+                        None => check.rewritten += 1,
+                        Some(gap) => {
+                            check.findings.unknown.push(Finding::keyed(
+                                segment.data_object_key.clone(),
+                                format!(
+                                    "an output of a rewrite chain that applied the request, but \
+                                     {gap}, so whether a later rewrite that applied the request \
+                                     superseded it is unknown"
+                                ),
+                            ));
+                        }
+                    },
                     ChainAnswer::NotApplied(reason) | ChainAnswer::Unknown(reason) => {
                         check.findings.unknown.push(Finding::keyed(
                             segment.data_object_key.clone(),
@@ -2105,8 +2133,28 @@ async fn verify_served_set(
             check.objects_checked
         )));
     }
+    for ((shard, hour), gap) in superseded.incomplete_buckets() {
+        if let Some(served) = served_per_bucket.get(&(shard, hour)) {
+            check.findings.unknown.push(Finding::unkeyed(format!(
+                "shard {shard} hour {hour}: {served} served object(s) could not be checked \
+                 against what the request's rewrites superseded there: {gap}"
+            )));
+        }
+    }
     check.verdict = check.findings.verdict();
     check
+}
+
+/// The end of the request's scope: a bucket is in it when its hour opened no
+/// later than the acknowledgement plus the skew allowance, the rule the
+/// completion pass applies. `None` when the completion carries no
+/// acknowledgement time, so every hour is in scope.
+fn scope_end_ns(completion: &ErasureCompletion) -> Option<i64> {
+    (completion.requested_unix_ns > 0).then(|| {
+        completion
+            .requested_unix_ns
+            .saturating_add(CompactorConfig::default().clock_skew_allowance_ns)
+    })
 }
 
 /// The shards HEAD speaks for: its recorded shard count and the highest
@@ -2151,10 +2199,10 @@ fn shard_count_gap(used: u32, completion: &ErasureCompletion, head: &HeadShards)
 /// speaks for, which the served-set check is cross-checked against.
 async fn verify_head(
     store: &dyn ObjectStoreBackend,
-    cache: &mut RecordCache,
     tenant_hash: &TenantHash,
     signal: Signal,
-    request_id: Uuid,
+    completion: &ErasureCompletion,
+    request: Option<&ErasureRequest>,
     superseded: &Superseded,
 ) -> (HeadCheck, HeadShards) {
     let mut shards = HeadShards::default();
@@ -2173,6 +2221,18 @@ async fn verify_head(
             .unknown
             .push(Finding::unkeyed(NO_COMPLETION_BUCKET_REASON));
     }
+    // Whether HEAD names something a bucket's rewrites superseded is unknown
+    // wherever that bucket's set is short, whether HEAD exists or not.
+    for ((shard, hour), gap) in superseded.incomplete_buckets() {
+        check.findings.unknown.push(Finding::unkeyed(format!(
+            "shard {shard} hour {hour}: what the request's rewrites superseded there cannot be \
+             enumerated in full ({gap}), so whether HEAD names any of it is unknown"
+        )));
+    }
+    check
+        .findings
+        .could_not_read
+        .extend(superseded.could_not_read.iter().cloned());
     let head_key = crate::catalog::head_key(tenant_hash, signal);
     let head = match store.get(&head_key, GetRange::Full).await {
         Ok(got) => match ravel_catalog::decode_head(got.data.as_ref()) {
@@ -2202,8 +2262,7 @@ async fn verify_head(
             }
         },
         Err(StoreError::NotFound) => {
-            // No HEAD names nothing, whatever a named bucket's gather could
-            // not enumerate; with no bucket named, the check stays unknown.
+            // No entry to check; the gaps pushed above still stand.
             check.head_present = Some(false);
             check.verdict = check.findings.verdict();
             return (check, shards);
@@ -2219,11 +2278,8 @@ async fn verify_head(
     };
     check.head_present = Some(true);
     shards.shard_count = head.shard_count;
-    check
-        .findings
-        .could_not_read
-        .extend(superseded.could_not_read.iter().cloned());
 
+    let scope_end = scope_end_ns(completion);
     let limits = ravel_catalog::PartLimits {
         max_snapshot_part_bytes: ravel_catalog::DEFAULT_MAX_SNAPSHOT_PART_BYTES,
     };
@@ -2287,51 +2343,30 @@ async fn verify_head(
                 ));
                 continue;
             }
-            let Some(gap) = superseded.incomplete.get(&id.bucket()) else {
+            let Some(gap) = superseded.gap(id.bucket()) else {
                 continue;
             };
-            let cleared = match id {
-                ObjectId::L1 {
-                    shard,
-                    hour,
-                    input_set_hash,
-                    ..
-                } => {
-                    match chain_answer(
-                        store,
-                        cache,
-                        tenant_hash,
-                        signal,
-                        shard,
-                        hour,
-                        &input_set_hash,
-                        request_id,
-                    )
-                    .await
-                    {
-                        ChainAnswer::Applied => true,
-                        ChainAnswer::CouldNotRead(reason) => {
-                            check.findings.could_not_read.push(Finding::keyed(
-                                entry_display_key(tenant_hash, signal, &id, entry),
-                                reason,
-                            ));
-                            continue;
-                        }
-                        ChainAnswer::NotApplied(_) | ChainAnswer::Unknown(_) => false,
-                    }
-                }
-                ObjectId::L0 { .. } => false,
-            };
-            if !cleared {
-                check.findings.unknown.push(Finding::keyed(
-                    entry_display_key(tenant_hash, signal, &id, entry),
-                    format!(
-                        "HEAD part {} names it in a bucket whose superseded set is incomplete \
-                         ({gap}), and it is not an output of a rewrite that applied the request",
-                        part_ref.key
-                    ),
-                ));
+            // Where the set is short, only what holds no row of the request
+            // clears: an hour opened after the request, or an event range
+            // outside its window.
+            let hour_start_ns =
+                i64::from(entry.ingest_hour_bucket).saturating_mul(VERIFY_NS_PER_HOUR);
+            if scope_end.is_some_and(|end| hour_start_ns > end)
+                || request.is_some_and(|r| {
+                    outside_window(entry.min_event_ts_ns, entry.max_event_ts_ns, r)
+                })
+            {
+                continue;
             }
+            let (shard, hour) = id.bucket();
+            check.findings.unknown.push(Finding::keyed(
+                entry_display_key(tenant_hash, signal, &id, entry),
+                format!(
+                    "HEAD part {} names it in shard {shard} hour {hour}, where {gap}; it is in \
+                     the request's scope and its event range overlaps the request",
+                    part_ref.key
+                ),
+            ));
         }
     }
     check.verdict = check.findings.verdict();
@@ -2407,10 +2442,10 @@ pub async fn verify(
             .await;
             let (head, head_shards) = verify_head(
                 store.as_ref(),
-                &mut cache,
                 &tenant_hash,
                 sig,
-                request_id,
+                done,
+                request.as_ref(),
                 &superseded,
             )
             .await;
@@ -4785,7 +4820,8 @@ mod verify_tests {
     }
 
     /// A `.done` built field for field as the server's
-    /// `write_erasure_completion` builds it: no `bucket_drops`, the request's
+    /// `write_erasure_completion` builds it when it names no bucket, as an
+    /// older server's always did: no `bucket_drops`, the request's
     /// acknowledgement time, the deferral cause unspecified. The predicate
     /// hash is the server's private function of the `.dreq`; verify never
     /// reads it.
@@ -4819,13 +4855,12 @@ mod verify_tests {
             .expect("part key")
     }
 
-    /// A completion the server wrote names no bucket, so what the request's
-    /// rewrites superseded cannot be enumerated. HEAD still names input `a`,
-    /// which the applying rewrite superseded, in an hour it retired, so no
-    /// resolve serves it. Before the fix the superseded set was empty with
-    /// nothing marking it incomplete: the HEAD check cleared every entry, the
-    /// served set cleared `c` and `d`, and the run verified with exit 0. Now
-    /// both checks are unknown and so is the run.
+    /// A completion an older server wrote names no bucket, so what the
+    /// request's rewrites superseded cannot be enumerated. HEAD still names
+    /// input `a`, which the applying rewrite superseded, in an hour it
+    /// retired, so no resolve serves it. An empty superseded set is no
+    /// evidence here: both checks are unknown, HEAD's naming `a`, and so is
+    /// the run.
     #[tokio::test]
     async fn a_completion_naming_no_bucket_never_verifies_a_stale_head() {
         let mem = store();
@@ -4864,9 +4899,19 @@ mod verify_tests {
         assert_eq!((head.parts_read, head.entries_checked), (1, 2));
         assert_eq!((head.applying_rewrites, head.superseded_objects), (0, 0));
         assert!(head.findings.failed.is_empty());
+        // `a` overlaps the window in scope, so it is named; `c` lies outside
+        // the window and clears.
+        assert_eq!(head.findings.unknown.len(), 2, "{head:?}");
         assert_eq!(
-            head.findings.unknown,
-            vec![Finding::unkeyed(NO_COMPLETION_BUCKET_REASON)]
+            head.findings.unknown[0],
+            Finding::unkeyed(NO_COMPLETION_BUCKET_REASON)
+        );
+        assert_eq!(head.findings.unknown[1].key, Some(fx.a.data_key.clone()));
+        assert!(
+            head.findings.unknown[1]
+                .reason
+                .contains(NO_COMPLETION_BUCKET_REASON),
+            "{head:?}"
         );
 
         assert_eq!(report.verdict, Verdict::Unknown);
@@ -5477,7 +5522,7 @@ mod verify_tests {
         // and `g` does not.
         put_head(
             mem.as_ref(),
-            H_OTHER,
+            H_MID,
             vec![fx.rewrite.entry(), fx.c.entry(), g.entry()],
             Vec::new(),
         )
