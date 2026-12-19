@@ -1067,6 +1067,7 @@ readers, protos and container proceed in parallel with it (decision 12).
 A2, C2 and D2 close parts on the stored-target probe, which a server at its
 defaults never runs; three default-server cells, A3, C3 and D3, replace
 them as the server-part cells (default-server cells amendment below).
+The census's order row is read by the seed-order amendment below.
 
 | Figure | GO band | STOP band | Source |
 |---|---|---|---|
@@ -1680,3 +1681,36 @@ part and no stored-target probe runs
 probe path runs only when an operator sets a stored cap below the memory
 target. S1c's cells A2, C2 and D2 measured that operator-set cap, which is
 why the default-server cells amendment above adds A3, C3 and D3.
+
+## Amendment (2026-12-19): S1c's order row on loader-stamped cells
+
+<!-- amendment-applies: sections="11. Go/no-go rules, pre-registered" pointer="seed-order amendment" -->
+
+The census rebuilds each output's inputs by cutting its rows in ingest
+order: observed time, or event time for a row with no observed time
+(`ts_fallback_rows`). Its order row counts, per output, the rows keyed
+outside the output's ingest hour and the fallback rows. It reads GO when
+both are at most 1 per mille of the output's rows
+(`S1C_ORDER_MAX_PER_MILLE`) and between above that. It cannot read STOP.
+
+`ravel-cli load` writes the corpus timestamp into both the event-time and
+the observed-time column (`services/ravel-cli/src/load/columnar.rs`), so on
+a tenant it loaded every row is keyed outside the hour the load ran in. The
+first S1c run measured exactly that on A, C1, C2, D1 and D2 (#5263). On
+those cells the row is saturated: it shows the loader's stamp, not whether
+ingest order differs from an event-time cut.
+
+So on a cell where every output reads `out_of_hour_rows` equal to its
+`rows` and `ts_fallback_rows` 0, exactly, the order row reports and does
+not gate, and the cell is GO only when every other `ci_decide` line reads
+GO. Any other figure, a partial count included, keeps the cell between and
+is investigated before a rerun. Cells are never pooled. This is the owner's
+one change before the rerun (decision 11), registered on #5255, with the
+predictions on #5263.
+
+An S1c GO read this way covers the builder on parts cut in event-time
+order. It makes no claim about real ingest order, where input order moves
+the merge's row prediction and so which route a unit takes, and the scatter
+route builds no index. S3's tenant is loaded the same way. S5's I1 run
+gates the build's cost under real ingest; no gate reads index coverage
+there.
