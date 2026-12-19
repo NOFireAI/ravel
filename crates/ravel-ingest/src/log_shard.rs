@@ -318,7 +318,7 @@ pub(crate) fn est_columnar_bytes(batch: &ColumnarLogBatch) -> usize {
 
 /// The bytes a [`VarBytes`] holds: its value bytes plus 4 per `u32` offset.
 fn var_bytes_held(values: &VarBytes) -> usize {
-    values.data().len() + values.offsets().len() * size_of::<u32>()
+    values.data().len() + std::mem::size_of_val(values.offsets())
 }
 
 /// The bytes one dynamic column's cells hold, by length: a `Str` column's
