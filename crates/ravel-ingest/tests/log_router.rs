@@ -513,9 +513,10 @@ async fn columnar_partial_failure_recovers_the_surviving_shards_token() {
 /// Issue #2460: a `stream_refs` entry past `stream_ids`' end must be refused
 /// by `ColumnarLogBatch::validate()` at the PUBLIC `write_columnar` entry
 /// point, before the batch ever reaches a shard actor. Distinguishes a build
-/// that validates after `est_columnar_bytes` (which indexes `stream_attrs`
-/// by `stream_refs` with no bound check of its own and would panic on this
-/// input instead of returning a typed error) from one that validates first.
+/// that validates late (the shard's `est_columnar_object_bytes` indexes
+/// `stream_attrs` by `stream_refs` with no bound check of its own and would
+/// panic on this input instead of returning a typed error) from one that
+/// validates first.
 /// Also proves the malformed input is not misclassified as a stream-id
 /// collision, and that the router is still usable for a well-formed write
 /// afterward (the rejection must not poison shared router state).
