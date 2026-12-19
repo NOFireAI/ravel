@@ -1374,16 +1374,21 @@ impl LogScanStream {
     /// whole-object segment stays in `work` and opens sequentially at its
     /// turn), and never once a revocation has turned the statement's
     /// pipeline off.
+    ///
+    /// On a full drain (issue #5335) the next segments come from the shared
+    /// queue once `work` is empty: the queue's head is claimed only when it
+    /// is a ranged open, tested and taken under the queue's one lock, and a
+    /// claimed segment then belongs to this partition exactly as an owned
+    /// one does. A whole-object head stays in the queue for whichever
+    /// partition takes it next.
     fn top_up_prefetch(&mut self, cx: &mut Context<'_>) -> DFResult<()> {
         if !self.current_by_chunk || self.prefetch_pool.is_off() {
             return Ok(());
         }
         loop {
-            let ranged = self
-                .work
-                .front()
-                .is_some_and(|next| self.ctx.open_by_column_chunk(&next.seg));
-            if !ranged {
+            if let Some(next) = self.work.front()
+                && !self.ctx.open_by_column_chunk(&next.seg)
+            {
                 break;
             }
             let ordinal = {
@@ -1393,7 +1398,13 @@ impl LogScanStream {
                 if self.prefetch_pool.is_off() || slot.prefetched.len() + 1 >= self.prefetch_share {
                     break;
                 }
-                let Some(next) = self.work.pop_front() else {
+                let next = match self.work.pop_front() {
+                    Some(next) => Some(next),
+                    None => self.queue.as_ref().and_then(|queue| {
+                        queue.take_next_if(|next| self.ctx.open_by_column_chunk(&next.seg))
+                    }),
+                };
+                let Some(next) = next else {
                     break;
                 };
                 let ordinal = next.ordinal;
@@ -1466,11 +1477,27 @@ impl LogScanStream {
         Ok(None)
     }
 
-    /// Whether this partition has another owned fast-path segment to open:
-    /// one in its work, or one its slot holds as a prefetch or as a segment a
-    /// revocation handed back.
+    /// Publishes the full drain's shared queue (issue #5335) if this stream
+    /// is a member of a fast-path round and has not yet asked for it. The
+    /// round's first caller publishes [`full_drain_units`]; every other
+    /// member gets the same queue.
+    fn publish_drain_queue(&mut self) {
+        if !self.fast_whole_segment || self.queue.is_some() {
+            return;
+        }
+        let Some(round) = self.round.as_ref() else {
+            return;
+        };
+        let segments = &self.segments;
+        let (ts_min, ts_max) = (self.ctx.query.ts_min_ns, self.ctx.query.ts_max_ns);
+        self.queue = Some(round.queue(|| full_drain_units(segments, ts_min, ts_max)));
+    }
+
+    /// Whether this partition has another fast-path segment to open: one in
+    /// its work, one left in the full drain's shared queue, or one its slot
+    /// holds as a prefetch or as a segment a revocation handed back.
     fn has_owned_next(&self) -> DFResult<bool> {
-        if !self.work.is_empty() {
+        if !self.work.is_empty() || self.queue.as_ref().is_some_and(|queue| !queue.is_empty()) {
             return Ok(true);
         }
         let slot = self.prefetch_pool.slot(self.partition)?;
@@ -2228,21 +2255,28 @@ impl LogScanStream {
                                     .add(rows_usize(counts.unpublished_rows(&this.segments)));
                             }
                         }
-                        this.queue = this.round.as_ref().map(|round| {
-                            round.queue(|| {
-                                let order = publication_order(
-                                    &this.segments,
-                                    this.topk.as_ref().and_then(|topk| topk.confirmed),
-                                    this.alternation.as_ref(),
-                                );
-                                counts.publish(
-                                    &this.segments,
-                                    &order,
-                                    this.stripe_blocks,
-                                    round.partitions(),
-                                )
-                            })
-                        });
+                        if this.fast_whole_segment {
+                            // The fast path's verdict publishes no unit of
+                            // its own; a full drain's queue is published as
+                            // when no verdict was awaited.
+                            this.publish_drain_queue();
+                        } else {
+                            this.queue = this.round.as_ref().map(|round| {
+                                round.queue(|| {
+                                    let order = publication_order(
+                                        &this.segments,
+                                        this.topk.as_ref().and_then(|topk| topk.confirmed),
+                                        this.alternation.as_ref(),
+                                    );
+                                    counts.publish(
+                                        &this.segments,
+                                        &order,
+                                        this.stripe_blocks,
+                                        round.partitions(),
+                                    )
+                                })
+                            });
+                        }
                         this.plan_counts = Some(counts);
                         this.state = LogScanState::NextSegment;
                     }
@@ -2256,6 +2290,9 @@ impl LogScanStream {
                     // out admits this partition anyway: it was not refused,
                     // and its open meets the budget as any open does.
                     if this.fast_whole_segment {
+                        // The fast path usually never enters `Planning`, so
+                        // a full drain publishes its queue at its first take.
+                        this.publish_drain_queue();
                         let next = match this.has_owned_next() {
                             Ok(next) => next,
                             Err(e) => return this.fail(e),

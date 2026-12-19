@@ -4003,16 +4003,30 @@ impl ExecutionPlan for LogsScanExec {
         let (work, round, alternation, fast_whole_segment, state) =
             match self.whole_segment_fast_path(&ctx.query) {
                 Ok(relevant) => {
-                    let n = self.target_partitions.max(1).min(relevant.max(1));
-                    let order = topk_visit_order(&self.segments, self.topk_direction());
-                    let work = owned_whole_segments(
-                        &self.segments,
-                        &order,
-                        self.ts_min,
-                        self.ts_max,
-                        partition,
-                        n,
-                    );
+                    // Issue #5335: a full drain (no fetch, no limit hint, no
+                    // confirmed TopK) joins the round's shared queue, which
+                    // its first taker publishes largest object first
+                    // ([`full_drain_units`]). The other shapes keep the
+                    // static deal: they need a fixed per-partition order, or
+                    // must not open a segment early.
+                    let full_drain = self.fetch.is_none()
+                        && self.limit_hint.is_none()
+                        && self.active_topk().is_none();
+                    let (work, round) = if full_drain {
+                        (VecDeque::new(), Some(self.units.join(partition)))
+                    } else {
+                        let n = self.target_partitions.max(1).min(relevant.max(1));
+                        let order = topk_visit_order(&self.segments, self.topk_direction());
+                        let work = owned_whole_segments(
+                            &self.segments,
+                            &order,
+                            self.ts_min,
+                            self.ts_max,
+                            partition,
+                            n,
+                        );
+                        (work, None)
+                    };
                     // No partition owns a segment outside the ts range, so
                     // partition 0 counts its rows consumed up front.
                     if partition == 0 {
@@ -4041,7 +4055,7 @@ impl ExecutionPlan for LogsScanExec {
                         Some(verdict) => LogScanState::Planning(verdict),
                         None => LogScanState::NextSegment,
                     };
-                    (work, None, None, true, state)
+                    (work, round, None, true, state)
                 }
                 Err(reason) => {
                     BlockMetrics::record_fast_path_rejection(&self.metrics, partition, reason);
@@ -4235,8 +4249,9 @@ struct LogScanStream {
     /// ignores it when the plan carries [`global_order`].
     stripe_blocks: bool,
     /// The predicate-free full-window whole-segment fast path (#693 part 3,
-    /// deliverable 1). When set, `work` was filled by [`owned_whole_segments`]
-    /// with no plan phase, each segment is opened through [`open_segment_fast`]
+    /// deliverable 1). When set, the units come from [`owned_whole_segments`]
+    /// in `work`, or on a full drain from [`full_drain_units`] in the round's
+    /// shared queue (issue #5335), with no plan phase, each segment is opened through [`open_segment_fast`]
     /// (one whole-object GET, or the ranged path when the projection is narrow
     /// enough to pay for it -- #862), and the segment's whole-segment prune
     /// totals are recorded per segment at exhaustion (each segment has one owner,
@@ -4292,18 +4307,22 @@ struct LogScanStream {
     /// Every segment in the snapshot, snapshot order, shared with the exec.
     /// Publication indexes this by segment position.
     segments: Arc<Vec<SegmentRef>>,
-    /// The whole-segment fast path's owned segments ([`owned_whole_segments`]).
-    /// Drained front to back before [`Self::queue`] is asked.
+    /// The whole-segment fast path's owned segments ([`owned_whole_segments`]),
+    /// and on a full drain the segments a revocation handed back. Drained
+    /// front to back before [`Self::queue`] is asked.
     work: VecDeque<OwnedSeg>,
-    /// The planned route's membership of its execution round; `None` on the
-    /// fast path and once the stream is finished.
+    /// This execution's membership of its round, on the planned route and on
+    /// the fast path's full drain (issue #5335); `None` on every other
+    /// fast-path scan and once the stream is finished.
     round: Option<RoundTicket>,
     /// The planned route's publication direction (issue #3192); `None` on the
     /// fast path and wherever [`Alternation::for_scan`] leaves the order as
     /// it was.
     alternation: Option<Alternation>,
     /// The round's shared unit queue, set once [`LogScanState::Planning`]
-    /// resolves; this partition takes its next unit from it.
+    /// resolves, or on the fast path's full drain at the first take
+    /// ([`LogScanStream::publish_drain_queue`]); this partition takes its
+    /// next unit from it.
     queue: Option<Arc<UnitQueue>>,
     reservation: MemoryReservation,
     /// Reservation bytes currently covering `pending`.

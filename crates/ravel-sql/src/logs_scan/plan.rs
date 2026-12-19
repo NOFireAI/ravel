@@ -1439,6 +1439,23 @@ impl UnitQueue {
         self.lock().pop_front()
     }
 
+    /// The next unit in publication order when `wanted` accepts it, under one
+    /// lock, so no other partition can take it between the test and the
+    /// take. A refused unit stays at the head for the next taker.
+    pub(super) fn take_next_if(&self, wanted: impl FnOnce(&OwnedSeg) -> bool) -> Option<OwnedSeg> {
+        let mut units = self.lock();
+        if units.front().is_some_and(wanted) {
+            units.pop_front()
+        } else {
+            None
+        }
+    }
+
+    /// Whether every unit has been taken.
+    pub(super) fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
     /// Drops every unit nobody took, releasing their carries.
     fn close(&self) {
         let left = std::mem::take(&mut *self.lock());
@@ -1842,6 +1859,11 @@ fn row_groups(indices: &[usize], page_dir: &PageDir) -> Vec<Vec<usize>> {
 /// so every block survives and the block-index list is unused here.
 ///
 /// Segments are numbered in `order` (see [`visit_order`]).
+///
+/// Only a fast-path scan with a pushed fetch, a limit hint or a confirmed
+/// TopK is dealt this way, since each needs a fixed per-partition order or
+/// must not open a segment early; a full-drain scan takes
+/// [`full_drain_units`] from a shared queue instead (issue #5335).
 pub(super) fn owned_whole_segments(
     segments: &[SegmentRef],
     order: &[usize],
@@ -1860,23 +1882,62 @@ pub(super) fn owned_whole_segments(
             continue;
         }
         if ordinal % n == partition {
-            work.push_back(OwnedSeg {
-                seg: seg.clone(),
-                ordinal: seg_idx,
-                rows: seg.sample_count,
-                pair: Some(catalog_span(seg)),
-                indices: Vec::new(),
-                survivors: None,
-                footer: None,
-                whole_object: None,
-                dirs: None,
-                unplanned: false,
-                footer_counted: false,
-            });
+            work.push_back(whole_segment_unit(seg, seg_idx));
         }
         ordinal += 1;
     }
     work
+}
+
+/// The full-drain fast path's units (issue #5335): every ts-relevant segment
+/// once, as one whole-segment unit, largest `object_size` first, ties by
+/// snapshot index ascending. Published once per round into the shared
+/// [`UnitQueue`], from which every partition takes the next unit when it
+/// finishes its current one, so the scan ends on the smallest objects rather
+/// than on the partition a static deal gave the most bytes.
+///
+/// Only a fast-path scan with no pushed fetch, no limit hint and no
+/// confirmed TopK publishes these; every other fast-path scan keeps the
+/// static deal of [`owned_whole_segments`].
+pub(super) fn full_drain_units(
+    segments: &[SegmentRef],
+    ts_min: i64,
+    ts_max: i64,
+) -> VecDeque<OwnedSeg> {
+    let mut relevant: Vec<usize> = segments
+        .iter()
+        .enumerate()
+        .filter(|(_, seg)| LogSegmentFetcher::ts_range_relevant(seg, ts_min, ts_max))
+        .map(|(idx, _)| idx)
+        .collect();
+    relevant.sort_by_key(|&idx| {
+        (
+            std::cmp::Reverse(segments.get(idx).map_or(0, |seg| seg.object_size)),
+            idx,
+        )
+    });
+    relevant
+        .into_iter()
+        .filter_map(|idx| segments.get(idx).map(|seg| whole_segment_unit(seg, idx)))
+        .collect()
+}
+
+/// The fast path's unit for the whole of `seg`, at snapshot index `seg_idx`:
+/// no plan phase ran, so nothing is carried and every block survives.
+fn whole_segment_unit(seg: &SegmentRef, seg_idx: usize) -> OwnedSeg {
+    OwnedSeg {
+        seg: seg.clone(),
+        ordinal: seg_idx,
+        rows: seg.sample_count,
+        pair: Some(catalog_span(seg)),
+        indices: Vec::new(),
+        survivors: None,
+        footer: None,
+        whole_object: None,
+        dirs: None,
+        unplanned: false,
+        footer_counted: false,
+    }
 }
 
 /// The order a scan deals its segments to partitions in, as snapshot indices.
