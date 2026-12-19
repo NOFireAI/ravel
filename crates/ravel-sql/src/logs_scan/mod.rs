@@ -41,7 +41,8 @@
 //!   alternate executions, counted in the executor's [`ScanExecutions`]
 //!   (ADR-0102's #3192 amendment, [`Alternation`]), so each execution reads
 //!   first what the previous one read last, while the cache still holds it.
-//!   The whole-segment fast path keeps its deal in either case.
+//!   The whole-segment fast path keeps its own assignment in either case
+//!   (a full drain's largest-first queue, or the static deal; see below).
 //! - **Un-cached: segment-granular.** Each segment is one unit, so every
 //!   segment is opened by exactly one partition. The partition count is
 //!   capped at the segment count.
@@ -126,9 +127,40 @@
 //!   When the query has no block-level predicate, no pending erasure, and its
 //!   window fully contains every relevant segment, and there are at least
 //!   `target_partitions` of them, the plan phase is skipped entirely
-//!   ([`LogsScanExec::whole_segment_fast_path`]): whole segments are assigned
-//!   round-robin (relevant segment `j` to partition `j % n`), with no plan phase and
-//!   no suffix probe from it. How each assigned segment is then READ is a
+//!   ([`LogsScanExec::whole_segment_fast_path`]), with no plan phase and no
+//!   suffix probe from it, and each relevant segment is one whole-segment unit
+//!   with exactly one owner. Which partition owns it depends on the scan
+//!   (ADR-0102's #5335 amendment):
+//!
+//!   - **A full drain: one shared queue, largest first.** A scan with no
+//!     pushed fetch, no limit hint and no confirmed TopK publishes every
+//!     relevant segment once ([`full_drain_units`]), by descending
+//!     `object_size`, ties by snapshot index, into its round's shared
+//!     [`UnitQueue`], at the first take ([`LogScanStream::publish_drain_queue`],
+//!     or right after the ADR-3326 verdict when the scan awaits one). Every
+//!     partition takes the next segment when it finishes its current one, and
+//!     its prefetch ([`fast_path_prefetch_share`]) claims ahead from the same
+//!     queue, the head only and only when it is a ranged open; a claimed
+//!     segment belongs to that partition, and a revoked prefetch goes back to
+//!     its own work, never to the queue. The scan therefore ends on the
+//!     smallest objects instead of on the partition a static deal gave the
+//!     most bytes. A partition whose stream is dropped takes what it claimed
+//!     with it; DataFusion drops a stream only when the statement is cancelled
+//!     or has failed.
+//!   - **Every other fast-path scan: the static deal.** With a pushed fetch, a
+//!     limit hint or a confirmed TopK, relevant segment `j` in visit order
+//!     ([`topk_visit_order`]) goes to partition `j % n`
+//!     ([`owned_whole_segments`]), as before. A fetch stops a partition at its
+//!     first rows, so which rows it returns must not depend on how fast its
+//!     siblings take segments; a limit hint and a TopK read their segments in
+//!     an order chosen to stop or skip early, and a TopK must not open a
+//!     segment before the threshold that could skip it is read.
+//!
+//!   The assignment changes no request: every relevant segment is still opened
+//!   exactly once, through the read route chosen for it below, so the GET count
+//!   of a full drain equals the static deal's.
+//!
+//!   How each assigned segment is then READ is a
 //!   separate, per-segment decision (#862, [`PartitionCtx::open_by_column_chunk`]):
 //!   a projection wide enough to want most of the object's bytes takes the one
 //!   whole-object GET ([`LogSegmentFetcher::scan_whole_accounted_with_tenant`]),
@@ -139,7 +171,8 @@
 //!   longer implies every byte is needed. The arbiter is the fetch layer's
 //!   request-cost model ([`LogSegmentFetcher::ranged_projection_pays`]), so the
 //!   ranged path is taken only where the bytes it skips outweigh the round trips
-//!   it adds. Object size does not enter into the ASSIGNMENT: a segment at or
+//!   it adds. Object size does not decide WHETHER a segment joins the fast
+//!   path (it orders a full drain's queue, nothing more): a segment at or
 //!   below the block-range threshold is read whole by both entries, on the same
 //!   `(0, object_size)` cache key, so it joins the assignment without changing
 //!   what is read (#739 -- as a query-wide conjunct the threshold let one small
@@ -1773,8 +1806,8 @@ enum FastPathRejection {
     /// partial ts overlap), or its catalog span is ill-formed (`min > max`), so
     /// containment cannot be proved without reading the segment.
     SegmentNotContained,
-    /// Fewer relevant segments than partitions: whole-segment round-robin would
-    /// leave partitions empty, which is the striped path's job.
+    /// Fewer relevant segments than partitions: a whole-segment assignment
+    /// would leave partitions empty, which is the striped path's job.
     FewerSegmentsThanPartitions,
     /// The scan is on the threshold route ([`threshold_route`]: a confirmed
     /// `ts` TopK and a read cache), the plan pass plans at least one relevant
@@ -3289,7 +3322,7 @@ impl LogsScanExec {
     ///   survives -- the survivor count is the whole segment.
     ///
     /// and finally there are at least `target_partitions` relevant segments, so
-    /// whole-segment round-robin still fills every partition. Fewer segments than
+    /// a whole-segment assignment still fills every partition. Fewer segments than
     /// partitions is the striped path's job (deliverable 2 carries the plan
     /// footer there so its subset opens still skip re-probing); a partial
     /// overlap, a predicate, or a pending erasure falls to the unchanged
@@ -3988,9 +4021,10 @@ impl ExecutionPlan for LogsScanExec {
         // #693 part 3 deliverable 1, amended by #739: a predicate-free query
         // whose window fully contains every relevant segment, with at least
         // `target_partitions` of them, skips the plan phase entirely, whatever
-        // those segments' sizes are. Each partition computes its whole-segment
-        // round-robin share with no I/O and opens each owned segment with one
-        // whole-object GET (no plan probe, no scan-side probe). Any other shape,
+        // those segments' sizes are. Each partition takes whole segments with
+        // no I/O, from the full drain's shared queue or its static share, and
+        // opens each with one whole-object GET or by column chunk (no plan
+        // probe, no scan-side probe). Any other shape,
         // and a `ts` TopK the catalog spans do not separate (ADR-5173 decision
         // 2), falls to the plan-then-stripe path below, byte for byte, and
         // records which conjunct sent it there.

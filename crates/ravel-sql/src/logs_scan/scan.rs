@@ -124,7 +124,9 @@ impl PartitionCtx {
     /// partition-0-at-planning rule).
     ///
     /// Here the owning partition is the recorder. [`owned_whole_segments`]
-    /// assigns relevant segment `j` whole to partition `j % n`, so the caller
+    /// assigns relevant segment `j` whole to partition `j % n`, and a full
+    /// drain's queue ([`full_drain_units`]) hands each relevant segment to
+    /// exactly one taker, so the caller
     /// below runs exactly once per relevant segment across the whole query, not
     /// once per partition. Both routes it guards fetch blocks bytes (whole
     /// object or coalesced column-chunk ranges), so the object is touched in the

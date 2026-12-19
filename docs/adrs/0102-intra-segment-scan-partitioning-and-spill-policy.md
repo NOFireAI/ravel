@@ -477,7 +477,10 @@ un-cached path uses (segment `j` in snapshot order to partition `j % n`, `n =
 min(target_partitions, relevant_segments)`) — with each segment read whole in
 one GET (`scan_whole_accounted_with_tenant`, a single `GetRange::Full`, no
 probe). The request count becomes exactly one whole-object read per relevant
-segment, zero suffix probes.
+segment, zero suffix probes. A full drain, a scan with no fetch limit, no
+limit hint and no confirmed TopK, takes these whole segments from one
+shared queue, largest object first, instead of the `j % n` deal (see the
+#5335 amendment below).
 
 The four conjuncts, all decidable from the resolved snapshot with zero I/O (they
 reuse `plan_segment`'s own fast-path gate per segment):
@@ -777,7 +780,9 @@ apache/datafusion#22710.
 Decision 1 striped a segment's surviving blocks across partitions by index,
 and the #693 amendment dealt whole segments by `j % n` when no read cache is
 wired. Both are replaced, outside the predicate-free fast path of the #693
-part 3 amendment (which keeps its `j % n` deal), by take-next ownership
+part 3 amendment (which keeps its `j % n` deal under a fetch limit, a limit
+hint or a confirmed TopK, and whose full drain takes from its own queue; see
+the #5335 amendment below), by take-next ownership
 (ADR-3072 decision 2, first step). The plan phase and its barrier are
 unchanged: once the plan resolves, it is published as one queue of units of
 work in a fixed order, and each partition takes the next unit when it
@@ -895,7 +900,9 @@ does.
   fetch limit the scan stops at the first rows it finds, so its rows would
   depend on the direction. None of these cases counts anything. The
   predicate-free whole-segment fast path of the #693 part 3 amendment
-  publishes no units and keeps its `j % n` deal over visit order, unchanged.
+  publishes no units and keeps its `j % n` deal over visit order, unchanged,
+  except in a full drain, whose largest-first queue is never reversed and
+  counts nothing (see the #5335 amendment below).
 
 Costs: on a working set the cache holds, every object is resident whichever
 end a scan starts from, so the change costs nothing there. Two statements
@@ -1196,3 +1203,69 @@ segment and by one with no read cache
 refused statement (`a_moved_statement_plans_from_its_tail_on_every_branch`)
 and its rows against an unskipped scan's at 1, 2 and 8 partitions
 (`threshold_fetch_returns_the_oracle_rows`).
+
+## Amendment (2026-12-19, #5335): a full-drain fast-path scan takes whole segments from one queue, largest first
+
+<!-- amendment-applies: sections="Amendment (2026-08-26, #693 part 3): predicate-free full-window whole-segment assignment|Amendment (2026-10-21, #3080): partitions take whole units from one queue instead of the `i % n` deal|Amendment (2026-10-23, #3192): a repeated scan alternates its publication direction" pointer="#5335 amendment" -->
+
+This is the #5335 amendment. The predicate-free fast path of the #693 part 3
+amendment dealt relevant segment `j` to partition `j % n`. Object sizes on
+a real tenant are uneven, so one partition could be dealt far more bytes
+than the others, and a scan that reads every object ends when that
+partition does (issue #5335).
+
+- **A full drain takes from one shared queue.** A fast-path scan with no
+  pushed fetch limit, no limit hint and no confirmed TopK reads every
+  relevant segment to the end; it is a full drain. Its partitions join one
+  round (`UnitRounds`), and the first partition to need a segment, in its
+  planning step or its first take, publishes the queue for the round:
+  every relevant segment once, as one whole-segment unit, ordered by
+  `object_size` descending, ties by snapshot index
+  (`plan::full_drain_units`). Each partition takes the next segment when it
+  finishes its current one, until the queue is empty. The order is not
+  reversed on alternate executions and counts nothing in the #3192 record.
+- **Prefetch claims from the same queue.** A partition's prefetch slots
+  hold segments it has taken from the queue, never segments another
+  partition holds. A ranged segment is taken for prefetch only while it is
+  at the head of the queue; a whole-object head stops the prefetch, as it
+  does in the static deal. A segment handed back by a revoked prefetch or a
+  refused open goes back to the partition that took it, not to the queue.
+  A partition whose stream is dropped keeps what it has taken: those
+  segments are not returned to the queue and no other partition reads them.
+  DataFusion drops a partition's stream only when the query is cancelled or
+  has failed, so no query that completes loses a segment.
+- **Every other fast-path scan keeps the static deal.** Under a fetch limit
+  or a limit hint the scan stops at the first rows it finds, and a
+  largest-first order would read the most bytes before that stop. Under a
+  confirmed TopK the visit order and the segment-span skip are chosen to
+  tighten the threshold early. These scans keep the `j % n` deal over
+  their visit order, unchanged.
+
+The assignment changes no request. Each relevant segment has exactly one
+owner and is opened exactly once by the same read route as before: one
+whole-object GET, or the ranged reads of ADR-0107 above the block-range
+threshold. Partition 0 still records the rows outside the query window.
+The declared partition count and the conjuncts that decide whether a scan
+takes the fast path are unchanged; object size orders a full drain's queue
+and decides nothing else.
+
+The gain is predicted, not measured: issue #5335 (comment 7868397741)
+estimates that the heaviest partition of the measured full scan was dealt
+1.43 times the mean partition's bytes, and that taking from one queue
+brings that scan from about 9.35 s to about 7.8 s.
+
+`crates/ravel-sql/src/logs_scan/plan.rs` pins the order and the take:
+`units_leave_the_queue_largest_first_ties_by_snapshot_index`,
+`take_next_if_leaves_a_refused_head_in_place`, and
+`every_relevant_segment_once_in_descending_size` (a proptest).
+`crates/ravel-sql/src/logs_scan/scan.rs` pins take-next ownership
+(`partition_0_alone_drains_every_segment_and_leaves_the_rest_nothing`),
+the largest-first hand-out (`the_queue_hands_out_the_largest_object_first`),
+the static deal under a fetch limit, a limit hint and a confirmed TopK
+(`fetch_limit_hint_and_topk_scans_keep_the_static_deal`), and what a dropped
+partition keeps
+(`a_dropped_partition_keeps_its_claims_and_no_segment_is_read_twice`).
+`crates/ravel-sql/tests/logs_full_drain_queue.rs` pins, at 1, 2, 3 and 5
+partitions on both read routes, that a full drain opens every segment once
+and issues the same GETs per object as the static deal
+(`a_full_drain_opens_every_segment_once_and_reads_what_the_static_deal_reads`).
