@@ -114,7 +114,7 @@ charged at its row figure until the buffer flushes. That overcharges and
 never undercharges, which is the safe side of the ADR-0069 ceiling.
 
 The admission charge and the buffer's running `est_bytes` both come from
-the same function (`log_router.rs:1107`, `log_shard.rs:999`), so they move
+the same function (`log_router.rs:1107`, `log_shard.rs:994`), so they move
 together.
 
 This amends the requirement that the columnar charge equal the row sum
@@ -125,6 +125,17 @@ byte-identical object requirement of ADR-0109 decision 7 is untouched:
 block chunking reads the object estimate, not the memory charge. The
 executor confirms that by grep before changing the function and reports
 any reader of `est_columnar_bytes` that is not a budget charge.
+
+One such reader exists today: the coalescer merges a run of small batches
+at the end of a buffer until the run passes 4,096 rows or 4 MiB of this
+estimate (`COALESCE_MARK_ROWS`, `COALESCE_MARK_BYTES`,
+crates/ravel-ingest/src/log_coalesce.rs:46-51). The byte mark is a CPU
+heuristic, not a budget. It keeps its value and reads the new charge, so
+a run of the same rows reaches it later and the row mark binds more
+often. A merge changes which batches the buffer holds, not the object the
+flush writes. T1 shows that on the bench input: identical object bytes,
+and ingest CPU per line inside its band. If either fails, T1 keeps the
+mark on the old figure through a separate function and says so.
 
 The backstop rule itself does not change: an eighth of the ceiling, capped
 at 64 MiB. `buffer_memory_backstop_bytes` and the server help text that is
@@ -277,7 +288,7 @@ run.
 | T1 | rows per object at default flags | 9,500 to 10,700 | measured 10,101, #5200 comment 7871231117, M1 | outside: the trigger moved in T1, which it must not |
 | T2 | rows per object, buffered, default flags | 45,000 to 75,000 | predicted: backstop of 64 MiB over the T1 charge per row | below: the backstop or the cap binds earlier than modelled |
 | T2 | data plus commit PUTs per million lines, buffered | 27 to 45 | predicted from the row above; was 198 | above 45: as above |
-| T2 | sheds at the default ceiling | 0 | predicted: the T1 charge keeps four buffers and their flushes under the ceiling | any: stop, see the kill rule |
+| T2 | sheds at the default ceiling | 0 | predicted, with no margin shown: four buffers at the 64 MiB backstop are 256 MiB, and a flush stays charged until its PUTs complete, so four buffers with one flush each in flight are 512 MiB, the default ceiling; it holds only if flushes complete faster than buffers refill | any: stop, see the kill rule |
 | T2 | ingest CPU per line | 0.92 to 1.05 times T1 | measured 0.92 to 1.046, #5200 comment 7871231117, E5 | above 1.05: the encode of large objects costs more than measured |
 | T2 | rows per object, strict, 32 clients | 9,500 to 10,700 | measured 10,101, #5200 comment 7871231117, M1; decision 3 leaves it unchanged | outside: a waiter buffer used the scaled target |
 | T3 | PUTs per million lines before compaction, buffered, 120,000 step | 30 to 50 | predicted: about 60,000 rows per shard in 2 s; was 183 | above 50: read the trigger split |
@@ -305,9 +316,10 @@ before any compaction, then compacted and queried again.
 code does not, decision 2 is not enabled as written. The fallback, decided
 now: the scaled target is additionally capped so that one tenant's log
 buffers on a server cannot hold more than a quarter of the ceiling in
-total (the backstop share divided across that tenant's shards), and T2 is
-re-run. If that also sheds, decision 1 ships alone and this ADR records
-the result.
+total: each of the tenant's log buffers flushes at a quarter of the
+ceiling divided by the tenant's shard count, 32 MiB at the defaults,
+against the 64 MiB backstop of today. T2 is then re-run. If that also
+sheds, decision 1 ships alone and this ADR records the result.
 
 ## Task decomposition
 
