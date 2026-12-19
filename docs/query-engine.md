@@ -799,8 +799,12 @@ ZERO suffix probes. When the query carries no block-level
 predicate and no pending erasure, its window fully contains every relevant
 segment, and there are at least `target_partitions` of them, `LogsScanExec`
 skips its plan phase entirely: no block can be pruned,
-so it assigns whole segments round-robin (one owner per segment) and reads each
-in a single `GetRange::Full`. That removes both probe classes the plan-then-stripe
+so it assigns whole segments (one owner per segment) and reads each
+in a single `GetRange::Full`. A scan with no pushed fetch, no limit hint and
+no confirmed TopK takes its segments from one shared queue, largest object
+first, each partition taking the next when it finishes one; any other scan on
+this path deals relevant segment `j` to partition `j % n` (ADR-0102, full
+drain amendment). That removes both probe classes the plan-then-stripe
 path pays above the block-range threshold (the plan-phase footer probe and the
 per-open scan-side re-probe), which on the 8424-object ClickBench tenant
 were a combined ~24,700 probes on top of the 8,424 whole-object reads for one
@@ -1165,8 +1169,10 @@ partition:
   (`uncached_topk_and_fetch_publications_are_identical_across_executions`;
   through `SqlExecutor`,
   `a_pushed_fetch_and_a_confirmed_topk_do_not_alternate`).
-  The predicate-free whole-segment fast path publishes no units and keeps
-  its `j % n` deal. Rows without an `ORDER BY` can come back in a different
+  The predicate-free whole-segment fast path publishes no alternating
+  units: it keeps its `j % n` deal under a fetch, a limit hint or a
+  confirmed TopK, and a full drain takes its segments from a largest-first
+  queue that is never reversed and counts nothing. Rows without an `ORDER BY` can come back in a different
   order from one execution to the next, and so can the rows of a statement
   whose answer depends on which rows the scan yields first, each set a
   valid answer: a `LIMIT` the scan does not take as a pushed fetch (one
