@@ -4172,6 +4172,7 @@ mod verify_tests {
                 .collect(),
             created_unix_ns: ACK_NS + NS,
             superseded_record_key: superseded_record_key.unwrap_or_default().to_string(),
+            count_index: None,
         };
         let part_key = keys::reconstruct_rewrite_part_key(&record, &part).expect("part key");
         store
@@ -4381,7 +4382,8 @@ mod verify_tests {
     /// is unknown), and the completion names `H_OLD`, where no rewrite record
     /// applied the request. Served `a` and `c` cannot be ruled out; `d` was
     /// ingested after the request. HEAD names `a` in the bucket whose
-    /// superseded set cannot be enumerated.
+    /// superseded set cannot be enumerated, and `c` in a bucket the
+    /// completion does not name.
     #[tokio::test]
     async fn verify_reports_unknown_without_evidence() {
         let mem = store();
@@ -4414,6 +4416,7 @@ mod verify_tests {
         let mut expected = vec![a.data_key.clone(), c.data_key.clone()];
         expected.sort();
         assert_eq!(keys_of(&served.findings.unknown), expected);
+        assert_eq!(served.findings.unknown.len(), 3, "{served:?}");
         assert!(!keys_of(&served.findings.unknown).contains(&d.data_key));
 
         let head = &report.head;
@@ -4423,7 +4426,10 @@ mod verify_tests {
         assert_eq!(head.entries_checked, 2);
         assert_eq!(head.applying_rewrites, 0);
         assert_eq!(head.superseded_objects, 0);
-        assert_eq!(keys_of(&head.findings.unknown), vec![a.data_key.clone()]);
+        // `a` sits in the incomplete bucket; `c` in `H_OTHER`, which the
+        // completion does not name, and with the window unknown it overlaps.
+        assert_eq!(keys_of(&head.findings.unknown), expected);
+        assert_eq!(head.findings.unknown.len(), 3, "{head:?}");
         assert!(head.findings.failed.is_empty());
 
         assert_eq!(report.verdict, Verdict::Unknown);
@@ -5238,7 +5244,17 @@ mod verify_tests {
         let (report, fired) = run_faulted(mem, rule, Op::List).await;
 
         assert_eq!(fired, 1);
-        assert_eq!(report.head.head_present, Some(false));
+        let head = &report.head;
+        assert_eq!(head.head_present, Some(false));
+        assert_eq!(head.verdict, Verdict::CouldNotRead, "{head:?}");
+        assert_eq!(keys_of(&head.findings.could_not_read), Vec::<String>::new());
+        assert_eq!(head.findings.could_not_read.len(), 1, "{head:?}");
+        assert!(
+            head.findings.could_not_read[0]
+                .reason
+                .starts_with(&format!("failed to list {prefix}")),
+            "{head:?}"
+        );
         let served = &report.served_set;
         assert_eq!(served.verdict, Verdict::CouldNotRead, "{served:?}");
         assert_eq!(served.objects_checked, 3);
@@ -5300,5 +5316,302 @@ mod verify_tests {
         );
         assert_eq!(overall_verdict(Pending, Failed, Failed), Pending);
         assert_eq!(overall_verdict(Verified, Verified, Verified), Verified);
+    }
+
+    /// An hour the completion can name besides `H_OLD`, in scope (before the
+    /// acknowledgement).
+    const H_MID: u32 = H_OLD + 2;
+
+    fn reasons(findings: &[Finding]) -> Vec<&str> {
+        findings.iter().map(|f| f.reason.as_str()).collect()
+    }
+
+    /// The completion names `H_OLD`, where no rewrite record applied the
+    /// request, so what the request's rewrites superseded there is unknown.
+    /// The only served object, `d`, was ingested after the request, and there
+    /// is no HEAD. The served set clears `d`; the HEAD check has no evidence
+    /// that HEAD names none of what the rewrites superseded, so it is unknown
+    /// and the run exits 3.
+    #[tokio::test]
+    async fn an_incomplete_bucket_with_no_head_reads_head_unknown() {
+        let mem = store();
+        put_l0(mem.as_ref(), H_AFTER, 0xD1, 1, hour_ns(H_OLD) + 30).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+
+        let report = run(mem).await;
+
+        assert_eq!(report.request.verdict, Verdict::Verified);
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Verified, "{served:?}");
+        assert_eq!(counts(served), (1, 0, 1, 0));
+        let head = &report.head;
+        assert_eq!(head.head_present, Some(false));
+        assert_eq!(head.verdict, Verdict::Unknown, "{head:?}");
+        assert!(head.findings.failed.is_empty());
+        assert!(head.findings.could_not_read.is_empty());
+        assert_eq!(head.findings.unknown.len(), 1, "{head:?}");
+        assert_eq!(head.findings.unknown[0].key, None);
+        assert!(
+            head.findings.unknown[0]
+                .reason
+                .starts_with(&format!("shard {SHARD} hour {H_OLD}: ")),
+            "{head:?}"
+        );
+        assert!(
+            head.findings.unknown[0]
+                .reason
+                .contains("no rewrite record there applied the request"),
+            "{head:?}"
+        );
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
+    /// `H_OLD` holds the applying rewrite and a second rewrite record that
+    /// does not decode, so its superseded set is incomplete even though one
+    /// rewrite there applied the request. The applying rewrite's output is
+    /// served and named by HEAD: neither check may clear it as rewritten,
+    /// since the undecodable record may be a later rewrite that superseded it.
+    #[tokio::test]
+    async fn an_undecodable_rewrite_record_beside_an_applying_one_reads_unknown() {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        let mut other = fx.rewrite.record.clone();
+        other.input_set_hash = vec![7u8; 32];
+        let corrupt_key = keys::rewrite_record_key_for(&other).unwrap();
+        mem.put(
+            &corrupt_key,
+            Bytes::from_static(b"\x01\x02"),
+            PutOptions::default(),
+        )
+        .await
+        .unwrap();
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![fx.rewrite.entry(), fx.c.entry()],
+            Vec::new(),
+        )
+        .await;
+
+        let report = run(mem).await;
+
+        assert_eq!(report.request.verdict, Verdict::Verified);
+        assert_eq!(report.head.applying_rewrites, 1);
+        let output = rewrite_part_key(&fx.rewrite);
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Unknown, "{served:?}");
+        assert_eq!(counts(served), (3, 0, 1, 1));
+        assert!(served.findings.failed.is_empty());
+        assert_eq!(keys_of(&served.findings.unknown), vec![output.clone()]);
+        assert_eq!(served.findings.unknown.len(), 2, "{served:?}");
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Unknown, "{head:?}");
+        assert_eq!(head.head_present, Some(true));
+        assert!(head.findings.failed.is_empty());
+        assert_eq!(head.findings.unknown.len(), 2, "{head:?}");
+        assert_eq!(head.findings.unknown[0].key, None);
+        assert!(
+            head.findings.unknown[0]
+                .reason
+                .starts_with(&format!("shard {SHARD} hour {H_OLD}: ")),
+            "{head:?}"
+        );
+        assert_eq!(head.findings.unknown[1].key, Some(output));
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
+    /// The completion names `H_OLD`, whose superseded set is complete with
+    /// exactly one rewritten output, and `H_MID`, where no rewrite applied
+    /// the request and L0 `g` with events in the window is served. Only
+    /// `H_MID` reads unknown: `H_OLD`'s output still counts as rewritten and
+    /// no finding names `H_OLD`.
+    #[tokio::test]
+    async fn only_the_incomplete_bucket_of_two_reads_unknown() {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        let g = put_l0(mem.as_ref(), H_MID, 0xB1, 1, hour_ns(H_OLD) + 40).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD, H_MID]).await;
+        let mid = format!("shard {SHARD} hour {H_MID}: ");
+        let old = format!("hour {H_OLD}");
+
+        let report = run(mem.clone()).await;
+
+        assert_eq!(report.request.verdict, Verdict::Verified);
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Unknown, "{served:?}");
+        assert_eq!(counts(served), (4, 1, 1, 1));
+        assert!(served.findings.failed.is_empty());
+        assert_eq!(keys_of(&served.findings.unknown), vec![g.data_key.clone()]);
+        assert_eq!(served.findings.unknown.len(), 2, "{served:?}");
+        let unkeyed: Vec<&Finding> = served
+            .findings
+            .unknown
+            .iter()
+            .filter(|f| f.key.is_none())
+            .collect();
+        assert_eq!(unkeyed.len(), 1, "{served:?}");
+        assert!(unkeyed[0].reason.starts_with(&mid), "{served:?}");
+        assert!(
+            reasons(&served.findings.unknown)
+                .iter()
+                .all(|r| !r.contains(&old)),
+            "{served:?}"
+        );
+        let head = &report.head;
+        assert_eq!(head.head_present, Some(false));
+        assert_eq!(head.verdict, Verdict::Unknown, "{head:?}");
+        assert_eq!(head.findings.unknown.len(), 1, "{head:?}");
+        assert!(
+            head.findings.unknown[0].reason.starts_with(&mid),
+            "{head:?}"
+        );
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+
+        // With a HEAD naming both buckets' objects, `H_OLD`'s output clears
+        // and `g` does not.
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![fx.rewrite.entry(), fx.c.entry(), g.entry()],
+            Vec::new(),
+        )
+        .await;
+        let report = run(mem).await;
+        assert_eq!(report.served_set.rewritten, 1, "{:?}", report.served_set);
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Unknown, "{head:?}");
+        assert_eq!(head.entries_checked, 3);
+        assert_eq!(keys_of(&head.findings.unknown), vec![g.data_key.clone()]);
+        assert_eq!(head.findings.unknown.len(), 2, "{head:?}");
+        assert!(
+            reasons(&head.findings.unknown)
+                .iter()
+                .all(|r| !r.contains(&old)),
+            "{head:?}"
+        );
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+    }
+
+    /// `H_OTHER` is in scope but the completion does not name it, so its
+    /// rewrite records were never listed. A HEAD entry there whose events
+    /// overlap the window reads unknown; one whose events lie outside the
+    /// window still clears, and with only that one HEAD verifies.
+    #[tokio::test]
+    async fn an_unlisted_bucket_clears_only_out_of_window_head_entries() {
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        let h = put_l0(mem.as_ref(), H_OTHER, 0xB2, 1, hour_ns(H_OLD) + 50).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![fx.rewrite.entry(), fx.c.entry(), h.entry()],
+            Vec::new(),
+        )
+        .await;
+
+        let report = run(mem).await;
+
+        let served = &report.served_set;
+        assert_eq!(served.verdict, Verdict::Unknown, "{served:?}");
+        assert_eq!(counts(served), (4, 1, 1, 1));
+        assert_eq!(keys_of(&served.findings.unknown), vec![h.data_key.clone()]);
+        let head = &report.head;
+        assert_eq!(head.verdict, Verdict::Unknown, "{head:?}");
+        assert_eq!(head.entries_checked, 3);
+        assert!(head.findings.failed.is_empty());
+        assert_eq!(keys_of(&head.findings.unknown), vec![h.data_key.clone()]);
+        assert_eq!(head.findings.unknown.len(), 1, "{head:?}");
+        assert!(
+            head.findings.unknown[0]
+                .reason
+                .contains(&format!("does not name shard {SHARD} hour {H_OTHER}")),
+            "{head:?}"
+        );
+        assert_eq!(report.verdict, Verdict::Unknown);
+        assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+
+        // Without `h`, `c` alone in the unlisted bucket clears as outside the
+        // window.
+        let mem = store();
+        let fx = seed(mem.as_ref()).await;
+        put_dreq(mem.as_ref(), window()).await;
+        put_done(mem.as_ref(), &[H_OLD]).await;
+        put_head(
+            mem.as_ref(),
+            H_OTHER,
+            vec![fx.rewrite.entry(), fx.c.entry()],
+            Vec::new(),
+        )
+        .await;
+        let report = run(mem).await;
+        assert_eq!(report.head.verdict, Verdict::Verified, "{:?}", report.head);
+        assert_eq!(report.head.entries_checked, 2);
+        assert_eq!(report.served_set.verdict, Verdict::Verified);
+        assert_eq!(report.exit_code, VERIFY_EXIT_VERIFIED);
+    }
+
+    /// A `.dreq` under this request's key that names another tenant, or
+    /// another signal, is refused: the request check is unknown naming the
+    /// `.dreq`, its window is not used, and the run exits 3.
+    #[tokio::test]
+    async fn a_dreq_naming_another_tenant_or_signal_is_refused() {
+        let dreq_key = keys::erasure_request_key(&tenant_hash(), Signal::Metrics, REQUEST).unwrap();
+        for (tenant, signal) in [
+            (TenantId::new("other-tenant").hash(), Signal::Metrics),
+            (tenant_hash(), Signal::Logs),
+        ] {
+            let mem = store();
+            seed(mem.as_ref()).await;
+            put_done(mem.as_ref(), &[H_OLD]).await;
+            let record = ErasureRequest {
+                format_version: erasure::FORMAT_VERSION,
+                tenant_hash: tenant.0.to_vec(),
+                signal: ravel_commit::signal::to_proto(signal) as i32,
+                request_id: REQUEST.to_string(),
+                created_unix_ns: ACK_NS,
+                predicate: vec![ErasurePredicateMatcher {
+                    key: "user_id".to_string(),
+                    value: "u123".to_string(),
+                }],
+                window_start_ns: window().0,
+                window_end_ns: window().1,
+                reason: String::new(),
+            };
+            mem.put(
+                &dreq_key,
+                erasure::encode_request(&record),
+                PutOptions::default(),
+            )
+            .await
+            .unwrap();
+
+            let report = run(mem).await;
+
+            let request = &report.request;
+            assert_eq!(request.verdict, Verdict::Unknown, "{signal:?}: {request:?}");
+            assert_eq!(request.state, RequestRecordState::Completed);
+            assert!(!request.dreq_present, "{signal:?}");
+            assert_eq!(request.window_start_ns, None, "{signal:?}");
+            assert_eq!(keys_of(&request.findings.unknown), vec![dreq_key.clone()]);
+            assert_eq!(
+                request.findings.unknown[0].reason,
+                "the request record names another tenant, signal or request id than its key"
+            );
+            // Without the window `c` overlaps, so the served set cannot
+            // clear it either.
+            assert_eq!(report.served_set.verdict, Verdict::Unknown, "{signal:?}");
+            assert_eq!(report.served_set.outside_window, 0, "{signal:?}");
+            assert_eq!(report.head.verdict, Verdict::Verified, "{signal:?}");
+            assert_eq!(report.verdict, Verdict::Unknown);
+            assert_eq!(report.exit_code, VERIFY_EXIT_UNKNOWN);
+        }
     }
 }

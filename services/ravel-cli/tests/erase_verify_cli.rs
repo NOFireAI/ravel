@@ -72,11 +72,11 @@ fn s3_store(endpoint: &str) -> std::sync::Arc<dyn ObjectStoreBackend> {
     store::build_store(&args).expect("s3 store")
 }
 
-/// Publish one L0 metrics object in shard 0 of `H_OLD` with events inside the
-/// request's window.
-async fn put_l0(store: &dyn ObjectStoreBackend) -> (CommitRecord, String) {
+/// Publish one L0 metrics object in shard 0 of ingest hour `hour` with events
+/// inside the request's window.
+async fn put_l0(store: &dyn ObjectStoreBackend, hour: u32) -> (CommitRecord, String) {
     let payload = b"l0-a".to_vec();
-    let created = hour_ns(H_OLD) + 1_000;
+    let created = hour_ns(hour) + 1_000;
     let record = record::build(NewCommitRecord {
         tenant_hash: tenant_hash(),
         signal: Signal::Metrics,
@@ -94,7 +94,7 @@ async fn put_l0(store: &dyn ObjectStoreBackend) -> (CommitRecord, String) {
         max_ingest_ts_ns: created,
         segment_format_version: 1,
         created_unix_ns: created,
-        ingest_hour_bucket: H_OLD,
+        ingest_hour_bucket: hour,
     })
     .expect("valid commit record");
     let data_key = keys::reconstruct_data_key(&record).expect("data key");
@@ -147,6 +147,7 @@ async fn put_rewrite(store: &dyn ObjectStoreBackend, input: &CommitRecord) {
         }],
         created_unix_ns: ACK_NS + NS,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let part_key = keys::reconstruct_rewrite_part_key(&record, &part).expect("part key");
     store
@@ -319,7 +320,7 @@ async fn run_s3(endpoint: &str) -> std::process::Output {
 async fn erase_verify_of_a_rewritten_request_is_verified_with_exit_0() {
     let (endpoint, _fake) = fake_s3::spawn(fake_s3::Echo::Stored, &[]).await;
     let s3 = s3_store(&endpoint);
-    let (l0, _) = put_l0(s3.as_ref()).await;
+    let (l0, _) = put_l0(s3.as_ref(), H_OLD).await;
     put_rewrite(s3.as_ref(), &l0).await;
     put_request_records(s3.as_ref()).await;
 
@@ -352,7 +353,7 @@ async fn erase_verify_of_a_rewritten_request_is_verified_with_exit_0() {
 async fn erase_verify_of_a_served_superseded_object_is_failed_with_exit_4() {
     let (endpoint, _fake) = fake_s3::spawn(fake_s3::Echo::Stored, &[]).await;
     let s3 = s3_store(&endpoint);
-    let (l0, data_key) = put_l0(s3.as_ref()).await;
+    let (l0, data_key) = put_l0(s3.as_ref(), H_OLD).await;
     put_rewrite(s3.as_ref(), &l0).await;
     put_request_records(s3.as_ref()).await;
     put_stale_head(s3.as_ref(), &l0).await;
@@ -375,6 +376,47 @@ async fn erase_verify_of_a_served_superseded_object_is_failed_with_exit_4() {
     assert!(stdout.contains("  head: failed"), "{stdout}");
     assert!(
         stdout.contains(&format!("    FAILED {data_key}: ")),
+        "{stdout}"
+    );
+}
+
+/// The completion names `H_OLD`, where no rewrite record applied the
+/// request, so what its rewrites superseded there cannot be enumerated. The
+/// only served object was ingested after the request and there is no HEAD:
+/// the served set verifies, the HEAD check reads unknown naming the bucket,
+/// and the binary exits 3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn erase_verify_of_an_incomplete_bucket_with_no_head_is_unknown_with_exit_3() {
+    let (endpoint, _fake) = fake_s3::spawn(fake_s3::Echo::Stored, &[]).await;
+    let s3 = s3_store(&endpoint);
+    put_l0(s3.as_ref(), H_OLD + 20).await;
+    put_request_records(s3.as_ref()).await;
+
+    let output = run_s3(&endpoint).await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.starts_with(&format!(
+            "erase verify {REQUEST_ID} (tenant {TENANT} signal metrics): UNKNOWN\n"
+        )),
+        "{stdout}"
+    );
+    assert!(stdout.contains("  request: verified"), "{stdout}");
+    assert!(
+        stdout.contains(
+            "  served set: verified (1 object(s) checked: 0 rewritten for the request, 1 \
+             ingested after it, 0 outside its event window; shard count 1)"
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("  head: unknown (HEAD absent;"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("    UNKNOWN: shard 0 hour {H_OLD}: ")),
         "{stdout}"
     );
 }
