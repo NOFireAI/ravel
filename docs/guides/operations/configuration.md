@@ -183,10 +183,11 @@ refused. It is counted in `ravel_store_get_unverified_total` (see
 
 - Objects written before upload checksums were on carry none. The counter
   moves on an upgraded bucket until retention or a rewrite replaces them.
-- An object larger than one request body (8 MiB by default) is read in
-  several responses, and none covers the whole object. So every whole read of
-  such an object is counted. Scrub, compaction and quarantine read large data
-  objects whole, and the counter keeps growing on an honest endpoint.
+- An object larger than the whole-read cap (`--s3-max-whole-read-bytes`,
+  64 MiB by default) is read in several responses, and none covers the whole
+  object. So every whole read of such an object is counted. Scrub,
+  compaction and quarantine read data objects whole, so on an honest endpoint
+  the counter keeps growing with each read of an object above the cap.
 - The endpoint returns no stored checksum. The counter does not separate this
   case from the large-object case. A count that grows while no scrub,
   compaction or quarantine pass is reading, on a bucket written with

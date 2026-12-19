@@ -261,11 +261,26 @@ accounting at all.
 ADR-5259 decision 2 replaces the bound the Context describes.
 `S3HttpConfig::max_request_body_bytes`, derived from the request timeout and
 capped at `MULTIPART_PART_SIZE`, no longer exists. A `GetRange::Full` above
-the setting `S3HttpConfig::max_whole_read_bytes` (8 MiB by default, set on
+the setting `S3HttpConfig::max_whole_read_bytes` (8 MiB by default, 64 MiB
+since the 64 MiB default amendment below, set on
 `ravel-server` with `--s3-max-whole-read-bytes`) is read as
 `ceil(size / setting)` requests, and the setting is no longer capped at the
 multipart part size. Where the Context says "the chunk", read that setting.
 The figures this ADR measured were taken at the default, where the two
 coincide, so none of them changes. The line numbers the Context cites in
 `crates/ravel-object-store/src/s3.rs` predate the change.
+
+## Amendment (2026-12-19, #5331): the 64 MiB default amendment
+
+<!-- amendment-applies: sections="Amendment (2026-12-16, #5259): the whole-read bound is a setting" pointer="64 MiB default amendment" -->
+<!-- amendment-supersedes: phrase="8 MiB by default" pointer="64 MiB default amendment" -->
+
+ADR-5259 task T3 sets the default of `S3HttpConfig::max_whole_read_bytes` to
+64 MiB (67,108,864 bytes). The figures this ADR measured, the 1,584 HTTP GETs
+and the 1,149 the split adds among them, were taken with the setting at
+8 MiB, and stay as recorded for that setting. At the new default, ADR-5259's
+Outcome section records 435 HTTP GETs per try for Q16 and Q27 on the same
+tenant (issue #5259 comment 7856828070), so a statement reports more HTTP
+requests than store calls on a quiet bucket only when it reads whole objects
+above the setting.
 

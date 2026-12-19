@@ -3514,10 +3514,10 @@ async fn a_caller_supplied_range_is_never_split() {
 }
 
 /// The whole-read cap is a setting, clamped by the adapter. The default is
-/// 8 MiB, the figure the derived bound had at the default timeout. The upper
-/// limit is what the request timeout less the 6 s allowance carries at
-/// 4.8 MB/s: 67 200 000 bytes at the default 20 s, which admits 64 MiB. The
-/// lower limit is 1 MiB, and it wins where the two cross.
+/// 64 MiB (67 108 864 bytes), used unclamped. The upper limit is what the
+/// request timeout less the 6 s allowance carries at 4.8 MB/s: 67 200 000
+/// bytes at the default 20 s, which admits 64 MiB. The lower limit is 1 MiB,
+/// and it wins where the two cross.
 #[test]
 fn the_whole_read_cap_is_a_setting_clamped_to_its_bounds() {
     const MIB: usize = 1024 * 1024;
@@ -3527,8 +3527,8 @@ fn the_whole_read_cap_is_a_setting_clamped_to_its_bounds() {
     };
 
     let default = S3HttpConfig::default();
-    assert_eq!(default.max_whole_read_bytes, 8 * MIB);
-    assert_eq!(default.effective_max_whole_read_bytes(), 8 * MIB);
+    assert_eq!(default.max_whole_read_bytes, 64 * MIB);
+    assert_eq!(default.effective_max_whole_read_bytes(), 64 * MIB);
     assert_eq!(default.max_whole_read_bytes_limit(), 67_200_000);
     assert_eq!(default.request_timeout, Duration::from_secs(20));
 
@@ -3653,12 +3653,15 @@ async fn at_a_64_mib_cap_an_object_up_to_the_cap_is_one_verified_request() {
     .await;
 }
 
-/// At the default cap the figures are the ones the derived 8 MiB bound gave:
-/// one request up to 8 MiB, `ceil(size / 8 MiB)` above it.
+/// At an 8 MiB cap, the default before ADR-5259 task T3 and still a value a
+/// deployment can set: one request up to 8 MiB, `ceil(size / 8 MiB)` above it.
 #[tokio::test]
-async fn at_the_default_cap_a_whole_object_read_is_split_at_8_mib() {
+async fn at_an_8_mib_cap_a_whole_object_read_is_split_at_8_mib() {
     assert_whole_reads_split_at(
-        S3HttpConfig::default(),
+        S3HttpConfig {
+            max_whole_read_bytes: 8 * MIB,
+            ..Default::default()
+        },
         8 * MIB,
         &[
             (77, 1),
