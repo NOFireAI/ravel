@@ -8,8 +8,9 @@
 //! runs one unprofiled repetition, then one profiled repetition whose timed
 //! window a `WindowProbe` brackets with a `ProfileSession` at `--sample-hz`.
 //! Prints a text table to stderr and one JSON object to stdout. Exits 2 on bad
-//! arguments or a build without the `profiling` feature, and 1 when any check
-//! fails or the harness returns an error.
+//! arguments or a build without the `profiling` feature, and 1 when any
+//! evaluated check fails or the harness returns an error. An arm's allocator
+//! share band is evaluated only when the arm is readable.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 #[path = "common/logs_ingest_cpu.rs"]
@@ -328,11 +329,58 @@ pub fn arm_figures(
     }
 }
 
+/// A check's result. A check that is not evaluated counts neither as a pass
+/// nor as a failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckResult {
+    Pass,
+    Fail,
+    NotEvaluated,
+}
+
+impl CheckResult {
+    pub fn from_ok(ok: bool) -> Self {
+        if ok {
+            CheckResult::Pass
+        } else {
+            CheckResult::Fail
+        }
+    }
+
+    /// The `result` value in the JSON report.
+    pub fn json_name(self) -> &'static str {
+        match self {
+            CheckResult::Pass => "pass",
+            CheckResult::Fail => "fail",
+            CheckResult::NotEvaluated => "not_evaluated",
+        }
+    }
+
+    /// The result column of the text table.
+    pub fn text_name(self) -> &'static str {
+        match self {
+            CheckResult::Pass => "pass",
+            CheckResult::Fail => "FAIL",
+            CheckResult::NotEvaluated => "not evaluated",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AllocCheck {
     pub name: String,
-    pub ok: bool,
+    pub result: CheckResult,
     pub detail: String,
+}
+
+impl AllocCheck {
+    pub fn passed(&self) -> bool {
+        self.result == CheckResult::Pass
+    }
+
+    pub fn failed(&self) -> bool {
+        self.result == CheckResult::Fail
+    }
 }
 
 fn inside((lo, hi): (f64, f64), v: f64) -> bool {
@@ -358,12 +406,12 @@ pub fn arm_checks(
     vec![
         AllocCheck {
             name: format!("{a}_samples_in_band"),
-            ok: inside(bands.samples, f.samples as f64),
+            result: CheckResult::from_ok(inside(bands.samples, f.samples as f64)),
             detail: format!("{} samples, band [{slo:.0}, {shi:.0}]", f.samples),
         },
         AllocCheck {
             name: format!("{a}_samples_ratio_in_band"),
-            ok: inside(ratio_band, f.samples_ratio),
+            result: CheckResult::from_ok(inside(ratio_band, f.samples_ratio)),
             detail: format!(
                 "{:.3} samples over expected, band [{rlo}, {rhi}]",
                 f.samples_ratio
@@ -371,7 +419,7 @@ pub fn arm_checks(
         },
         AllocCheck {
             name: format!("{a}_unattributed_share_max"),
-            ok: f.unattributed_share <= MAX_UNATTRIBUTED_SHARE,
+            result: CheckResult::from_ok(f.unattributed_share <= MAX_UNATTRIBUTED_SHARE),
             detail: format!(
                 "{:.4} unattributed, max {MAX_UNATTRIBUTED_SHARE}",
                 f.unattributed_share
@@ -379,7 +427,7 @@ pub fn arm_checks(
         },
         AllocCheck {
             name: format!("{a}_alloc_share_in_band"),
-            ok: inside(bands.alloc_share, f.alloc_share),
+            result: CheckResult::from_ok(inside(bands.alloc_share, f.alloc_share)),
             detail: format!(
                 "{:.4} allocator share (inline-chain rule), band [{alo}, {ahi}]",
                 f.alloc_share
@@ -387,7 +435,7 @@ pub fn arm_checks(
         },
         AllocCheck {
             name: format!("{a}_profiled_harness_checks"),
-            ok: profiled_failed.is_empty(),
+            result: CheckResult::from_ok(profiled_failed.is_empty()),
             detail: if profiled_failed.is_empty() {
                 "every evaluated check passed".to_string()
             } else {
@@ -396,7 +444,7 @@ pub fn arm_checks(
         },
         AllocCheck {
             name: format!("{a}_unprofiled_harness_checks"),
-            ok: unprofiled_failed.is_empty(),
+            result: CheckResult::from_ok(unprofiled_failed.is_empty()),
             detail: if unprofiled_failed.is_empty() {
                 "every evaluated check passed".to_string()
             } else {
@@ -406,17 +454,24 @@ pub fn arm_checks(
     ]
 }
 
+/// Whether a check is an allocator share band check, the one check whose
+/// result is read from the profile and so is evaluated only on a readable
+/// arm ([`ArmOutput::report_checks`]).
+pub fn is_alloc_share_check(name: &str) -> bool {
+    name.ends_with("_alloc_share_in_band")
+}
+
 /// Whether a check bears on whether the profile is a measurement at all:
 /// every check except the allocator share bands.
 pub fn is_validity_check(name: &str) -> bool {
-    !name.ends_with("_alloc_share_in_band")
+    !is_alloc_share_check(name)
 }
 
-/// The failed validity checks among `checks`.
+/// The validity checks among `checks` that did not pass.
 pub fn failed_validity_checks(checks: &[AllocCheck]) -> Vec<String> {
     checks
         .iter()
-        .filter(|c| is_validity_check(&c.name) && !c.ok)
+        .filter(|c| is_validity_check(&c.name) && !c.passed())
         .map(|c| c.name.clone())
         .collect()
 }
@@ -433,15 +488,16 @@ pub enum Direction {
     NotEvaluated(Vec<String>),
 }
 
-/// The direction, evaluated only when every validity check of the build
-/// passed and both arms are readable. Reported, not checked.
+/// The direction, evaluated only when both arms are readable
+/// ([`ArmOutput::readable`], which includes every validity check of the
+/// build). Reported, not checked.
 pub fn direction(build: &[AllocCheck], arms: &[ArmOutput]) -> Direction {
     let mut failing = failed_validity_checks(build);
     let mut figures = Vec::new();
     for arm in [Arm::Row, Arm::Direct] {
         match arms.iter().find(|o| o.arm == arm) {
             Some(o) => {
-                failing.extend(o.unreadable_reasons());
+                failing.extend(o.arm_unreadable_reasons());
                 if let Some(f) = o.figures {
                     figures.push(f);
                 }
@@ -461,24 +517,24 @@ pub fn build_checks(feature_on: bool, fp: &FramePointerCheck) -> Vec<AllocCheck>
     let fp_check = match fp {
         FramePointerCheck::Verified { count, exe } => AllocCheck {
             name: "frame_pointers".to_string(),
-            ok: true,
+            result: CheckResult::Pass,
             detail: format!("{count} prologues in {exe}"),
         },
         FramePointerCheck::Unverifiable(msg) => AllocCheck {
             name: "frame_pointers".to_string(),
-            ok: true,
+            result: CheckResult::Pass,
             detail: format!("not evaluated: {msg}"),
         },
         FramePointerCheck::Refused(msg) => AllocCheck {
             name: "frame_pointers".to_string(),
-            ok: false,
+            result: CheckResult::Fail,
             detail: msg.clone(),
         },
     };
     vec![
         AllocCheck {
             name: "profiling_feature".to_string(),
-            ok: feature_on,
+            result: CheckResult::from_ok(feature_on),
             detail: if feature_on {
                 "on".to_string()
             } else {
@@ -490,7 +546,7 @@ pub fn build_checks(feature_on: bool, fp: &FramePointerCheck) -> Vec<AllocCheck>
 }
 
 pub fn check_json(c: &AllocCheck) -> Value {
-    json!({"name": c.name, "result": if c.ok { "pass" } else { "fail" }, "detail": c.detail})
+    json!({"name": c.name, "result": c.result.json_name(), "detail": c.detail})
 }
 
 /// One arm's figures as JSON. `alloc_us_per_line` is null unless the arm is
@@ -586,7 +642,7 @@ pub fn checks_table(checks: &[AllocCheck]) -> String {
         out.push_str(&format!(
             "  {:<34} {}  {}\n",
             c.name,
-            if c.ok { "pass" } else { "FAIL" },
+            c.result.text_name(),
             c.detail
         ));
     }
@@ -598,6 +654,9 @@ pub fn checks_table(checks: &[AllocCheck]) -> String {
 pub struct ArmOutput {
     pub arm: Arm,
     pub figures: Option<ArmFigures>,
+    /// The arm's checks as [`arm_checks`] computed them, the allocator share
+    /// band included whatever the arm's readability. The report prints
+    /// [`ArmOutput::report_checks`] instead.
     pub checks: Vec<AllocCheck>,
     /// `logs_ingest_cpu::report_json` of each repetition.
     pub unprofiled: Value,
@@ -611,10 +670,11 @@ impl ArmOutput {
         self.figures.is_some() && failed_validity_checks(&self.checks).is_empty()
     }
 
-    /// Why this arm's allocator share is not read: its failed validity
-    /// checks, then its samples over expected when that is below
-    /// [`MIN_READABLE_SAMPLES_RATIO`]. Empty when the arm is readable.
-    pub fn unreadable_reasons(&self) -> Vec<String> {
+    /// Why this arm's own results make its allocator share unreadable: its
+    /// failed validity checks, then its samples over expected when that is
+    /// below [`MIN_READABLE_SAMPLES_RATIO`]. The build's checks are not
+    /// included; [`ArmOutput::unreadable_reasons`] adds them.
+    pub fn arm_unreadable_reasons(&self) -> Vec<String> {
         let mut out = failed_validity_checks(&self.checks);
         match &self.figures {
             None => out.push(format!("{} arm has no figures", self.arm.name())),
@@ -629,10 +689,47 @@ impl ArmOutput {
         out
     }
 
-    /// Whether every validity check of this arm passed and its samples over
-    /// expected is at least [`MIN_READABLE_SAMPLES_RATIO`].
-    pub fn readable(&self) -> bool {
-        self.unreadable_reasons().is_empty()
+    /// Why this arm's allocator share is not read: the build's validity
+    /// checks that did not pass, then [`ArmOutput::arm_unreadable_reasons`].
+    /// Empty when the arm is readable.
+    pub fn unreadable_reasons(&self, build: &[AllocCheck]) -> Vec<String> {
+        let mut out = failed_validity_checks(build);
+        out.extend(self.arm_unreadable_reasons());
+        out
+    }
+
+    /// Whether every validity check of the build and of this arm passed and
+    /// its samples over expected is at least [`MIN_READABLE_SAMPLES_RATIO`].
+    pub fn readable(&self, build: &[AllocCheck]) -> bool {
+        self.unreadable_reasons(build).is_empty()
+    }
+
+    /// The arm's checks as the report prints and counts them: the allocator
+    /// share band check is not evaluated unless the arm is readable, and its
+    /// detail then names the reasons.
+    pub fn report_checks(&self, build: &[AllocCheck]) -> Vec<AllocCheck> {
+        let reasons = self.unreadable_reasons(build);
+        self.checks
+            .iter()
+            .map(|c| {
+                if is_alloc_share_check(&c.name) && !reasons.is_empty() {
+                    AllocCheck {
+                        name: c.name.clone(),
+                        result: CheckResult::NotEvaluated,
+                        detail: format!("not evaluated: {}", reasons.join(", ")),
+                    }
+                } else {
+                    c.clone()
+                }
+            })
+            .collect()
+    }
+
+    /// Whether the report evaluated this arm's allocator share band.
+    pub fn alloc_share_evaluated(&self, build: &[AllocCheck]) -> bool {
+        self.report_checks(build)
+            .iter()
+            .any(|c| is_alloc_share_check(&c.name) && c.result != CheckResult::NotEvaluated)
     }
 }
 
@@ -645,13 +742,19 @@ pub struct Host {
     pub loadavg_after: String,
 }
 
-/// Every check, build checks first.
+/// Every check as the report prints and counts it, build checks first.
 pub fn all_checks(build: &[AllocCheck], arms: &[ArmOutput]) -> Vec<AllocCheck> {
     let mut out = build.to_vec();
     for o in arms {
-        out.extend(o.checks.iter().cloned());
+        out.extend(o.report_checks(build));
     }
     out
+}
+
+/// Whether no check failed. A check that was not evaluated counts neither
+/// way.
+pub fn report_ok(checks: &[AllocCheck]) -> bool {
+    !checks.iter().any(AllocCheck::failed)
 }
 
 pub fn direction_text(d: &Direction) -> String {
@@ -691,7 +794,7 @@ pub fn report_text(args: &Args, host: &Host, build: &[AllocCheck], arms: &[ArmOu
                 f,
                 &args.bands(o.arm),
                 args.samples_ratio_band,
-                &o.unreadable_reasons(),
+                &o.unreadable_reasons(build),
             ));
         }
         out.push_str(&format!("  flamegraph                 {}\n", o.flamegraph));
@@ -705,7 +808,7 @@ pub fn report_text(args: &Args, host: &Host, build: &[AllocCheck], arms: &[ArmOu
 /// The JSON report printed on stdout.
 pub fn report_json(args: &Args, host: &Host, build: &[AllocCheck], arms: &[ArmOutput]) -> Value {
     let checks = all_checks(build, arms);
-    let ok = checks.iter().all(|c| c.ok);
+    let ok = report_ok(&checks);
     let mut out = json!({
         "bench": "logs_ingest_alloc",
         "flags": {
@@ -727,14 +830,19 @@ pub fn report_json(args: &Args, host: &Host, build: &[AllocCheck], arms: &[ArmOu
             "arm": o.arm.name(),
             "bands": bands_json(&args.bands(o.arm), args.samples_ratio_band),
             "valid": o.valid(),
-            "readable": o.readable(),
-            "figures": o.figures.as_ref().map(|f| figures_json(f, o.readable())),
-            "checks": o.checks.iter().map(check_json).collect::<Vec<_>>(),
+            "readable": o.readable(build),
+            "figures": o.figures.as_ref().map(|f| figures_json(f, o.readable(build))),
+            "checks": o.report_checks(build).iter().map(check_json).collect::<Vec<_>>(),
             "unprofiled": o.unprofiled,
             "profiled": o.profiled,
             "flamegraph": o.flamegraph,
         })).collect::<Vec<_>>(),
         "checks": checks.iter().map(check_json).collect::<Vec<_>>(),
+        "alloc_share_evaluated_arms": arms
+            .iter()
+            .filter(|o| o.alloc_share_evaluated(build))
+            .map(|o| o.arm.name())
+            .collect::<Vec<_>>(),
         "ok": ok,
     });
     match direction(build, arms) {
@@ -915,7 +1023,7 @@ fn run_arm(args: &Args, arm: Arm) -> Result<ArmOutput, String> {
             None,
             vec![AllocCheck {
                 name: format!("{}_profile_present", arm.name()),
-                ok: false,
+                result: CheckResult::Fail,
                 detail: "the profiled repetition returned no profile".to_string(),
             }],
         ),

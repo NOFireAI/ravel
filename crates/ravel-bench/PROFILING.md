@@ -93,10 +93,12 @@ build. Both are refused rather than silently produced:
    into its signal handler: issue #5195 saw such frames at the head of stacks
    in unoptimised builds and in no stack of a release build.
 
-   Separately, and not explained by that removal: release frame-pointer
-   builds of `logs_ingest_alloc` (issue #5195) measured 2.52% to 3.83%
-   unattributed across their runs, under either rule, all of it single-frame
-   `Unknown` stacks (benchmarks/logs-ingest-cpu/allocator.md). So an enforced
+   Separately, and not explained by that removal: the four 2,000,000-line
+   reruns of `logs_ingest_alloc` on a release frame-pointer build (issue
+   #5195) measured 2.52% to 3.83% unattributed, under either rule. Their
+   unattributed stacks were not inspected. In the 200,000-line release
+   diagnostic run the 44 unattributed samples were all one-frame stacks named
+   `Unknown` (benchmarks/logs-ingest-cpu/allocator.md). So an enforced
    `ProfileSession::from_env` lane (ingest, query or SQL) on a similar
    workload may refuse on `main` as well. That has not been measured on those
    lanes.

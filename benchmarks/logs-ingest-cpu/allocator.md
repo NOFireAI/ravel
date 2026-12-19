@@ -74,7 +74,14 @@ share by the inline-chain rule and by the leaf rule; process CPU per line of
 each repetition; and allocator µs per line (the inline-chain share times the
 unprofiled CPU per line), which is printed, and is non-null in the JSON, only
 when the arm is readable. They also carry the bands, the flags and every
-check with pass or fail. Exit 1 when any check fails.
+check with one of three results: pass, fail, or not evaluated (`pass`,
+`fail` and `not_evaluated` in the JSON). A check that was not evaluated counts
+neither as a pass nor as a failure. The bench exits 1 when any evaluated
+check fails, and `ok` in the JSON is false then. Exit 0 means every evaluated
+check passed. At 997 Hz with the default ratio band (0.10 to 0.35) that
+never includes the allocator share bands: an arm whose ratio check passes is
+below the 0.80 readable floor described below, and an arm whose ratio check
+fails makes the run exit 1.
 
 Checks: `profiling_feature`, `frame_pointers`, and per arm
 `<arm>_samples_in_band`, `<arm>_samples_ratio_in_band`,
@@ -87,7 +94,12 @@ every validity check of the build and the arm passed and its samples over
 expected is at least `MIN_READABLE_SAMPLES_RATIO`, 0.80 (issue #5195,
 comment 7858149854), whatever ratio band was passed: at 997 Hz the ratio band
 is 0.10 to 0.35, so an arm can pass every validity check there and still not
-be readable. Whether the direct arm's inline-chain share is below the row
+be readable. An arm's `<arm>_alloc_share_in_band` check is evaluated only
+when the arm is readable; otherwise it is not evaluated and its detail names
+the same reasons the direction gives below. The JSON field
+`alloc_share_evaluated_arms` lists the arms whose share band was evaluated,
+so a run that evaluated none shows an empty list. Whether the direct arm's
+inline-chain share is below the row
 arm's is reported, not checked, and only when both arms are readable: then
 the JSON has `direct_share_below_row`. Otherwise the table prints `not
 evaluated` with the reasons, the failed checks and, when the ratio is below

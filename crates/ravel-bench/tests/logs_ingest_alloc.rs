@@ -9,7 +9,7 @@ mod alloc_bench;
 
 use alloc_bench::logs_ingest_cpu::RequestShape;
 use alloc_bench::{
-    AllocCheck, Arm, ArmBands, ArmFigures, ArmOutput, BAND_LINES, BAND_SAMPLE_HZ,
+    AllocCheck, Arm, ArmBands, ArmFigures, ArmOutput, BAND_LINES, BAND_SAMPLE_HZ, CheckResult,
     DEFAULT_SAMPLE_HZ, DIRECT_ALLOC_SHARE_BAND, DIRECT_SAMPLES_BAND, Direction, Host,
     MIN_READABLE_SAMPLES_RATIO, ROW_ALLOC_SHARE_BAND, ROW_SAMPLES_BAND, SAMPLES_RATIO_BAND_199,
     SAMPLES_RATIO_BAND_997, arm_checks, arm_figures, build_checks, direction, parse_args,
@@ -199,7 +199,7 @@ fn passing(samples: u64, share: f64) -> ArmFigures {
 fn failed_names(arm: Arm, f: &ArmFigures, b: &ArmBands, ratio: (f64, f64)) -> Vec<String> {
     arm_checks(arm, f, b, ratio, &[], &[])
         .into_iter()
-        .filter(|c| !c.ok)
+        .filter(|c| c.failed())
         .map(|c| c.name)
         .collect()
 }
@@ -282,13 +282,13 @@ fn each_band_and_the_unattributed_maximum_fail_their_check_for_each_arm() {
         let names: Vec<String> =
             arm_checks(arm, &ok, &b, ratio, &["lines_stored_equals_sent"], &[])
                 .into_iter()
-                .filter(|c| !c.ok)
+                .filter(|c| c.failed())
                 .map(|c| c.name)
                 .collect();
         assert_eq!(names, vec![format!("{a}_profiled_harness_checks")]);
         let names: Vec<String> = arm_checks(arm, &ok, &b, ratio, &[], &["http_failures_zero"])
             .into_iter()
-            .filter(|c| !c.ok)
+            .filter(|c| c.failed())
             .map(|c| c.name)
             .collect();
         assert_eq!(names, vec![format!("{a}_unprofiled_harness_checks")]);
@@ -333,11 +333,11 @@ fn build_checks_refuse_a_missing_feature_and_a_frame_pointer_refusal() {
         count: 9_000,
         exe: "x".to_string(),
     };
-    assert!(build_checks(true, &verified).iter().all(|c| c.ok));
+    assert!(build_checks(true, &verified).iter().all(AllocCheck::passed));
     let off = build_checks(false, &verified);
     assert_eq!(
         off.iter()
-            .filter(|c| !c.ok)
+            .filter(|c| c.failed())
             .map(|c| c.name.as_str())
             .collect::<Vec<_>>(),
         vec!["profiling_feature"]
@@ -346,7 +346,7 @@ fn build_checks_refuse_a_missing_feature_and_a_frame_pointer_refusal() {
     assert_eq!(
         refused
             .iter()
-            .filter(|c| !c.ok)
+            .filter(|c| c.failed())
             .map(|c| c.name.as_str())
             .collect::<Vec<_>>(),
         vec!["frame_pointers"]
@@ -406,7 +406,7 @@ fn a_lossy_arm_that_passes_its_ratio_band_is_not_readable() {
     let row = output(Arm::Row, passing(30_000, 0.20));
     let direct = output(Arm::Direct, passing(30_000, 0.10));
     assert!(row.valid() && direct.valid());
-    assert!(!row.readable() && !direct.readable());
+    assert!(!row.readable(&build) && !direct.readable(&build));
     assert_eq!(
         direction(&build, &[row.clone(), direct.clone()]),
         Direction::NotEvaluated(vec![
@@ -429,7 +429,7 @@ fn a_lossy_arm_that_passes_its_ratio_band_is_not_readable() {
         ),
         ..output(Arm::Row, f)
     };
-    assert!(o.valid() && !o.readable());
+    assert!(o.valid() && !o.readable(&build));
     let v = report_json(&args, &host(), &build, &[o.clone(), direct.clone()]);
     assert_eq!(v["arms"][0]["valid"], json!(true));
     assert_eq!(v["arms"][0]["readable"], json!(false));
@@ -457,9 +457,17 @@ fn an_arm_at_ratio_0_85_with_every_check_passing_is_evaluated() {
     let build = verified_build();
     let row = output_199(Arm::Row, readable(0.20));
     let direct = output_199(Arm::Direct, readable(0.10));
-    assert!(row.checks.iter().all(|c| c.ok), "{:?}", row.checks);
-    assert!(direct.checks.iter().all(|c| c.ok), "{:?}", direct.checks);
-    assert!(row.readable() && direct.readable());
+    assert!(
+        row.checks.iter().all(AllocCheck::passed),
+        "{:?}",
+        row.checks
+    );
+    assert!(
+        direct.checks.iter().all(AllocCheck::passed),
+        "{:?}",
+        direct.checks
+    );
+    assert!(row.readable(&build) && direct.readable(&build));
     assert_eq!(
         direction(&build, &[row.clone(), direct.clone()]),
         Direction::Evaluated(true)
@@ -472,7 +480,7 @@ fn an_arm_at_ratio_0_85_with_every_check_passing_is_evaluated() {
     // At exactly the floor the arm is readable.
     let mut at_floor = readable(0.20);
     at_floor.samples_ratio = MIN_READABLE_SAMPLES_RATIO;
-    assert!(output_199(Arm::Row, at_floor).readable());
+    assert!(output_199(Arm::Row, at_floor).readable(&build));
 }
 
 #[test]
@@ -670,6 +678,162 @@ fn the_report_carries_every_new_figure_flag_and_check() {
          row_samples_ratio 0.200 below MIN_READABLE_SAMPLES_RATIO 0.80"
     ));
     assert_eq!(text.matches("allocator us/line").count(), 2, "{text}");
+}
+
+/// The report's entry for check `name`, from the top-level `checks` list.
+fn report_check<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == json!(name))
+        .unwrap_or_else(|| panic!("{name} missing from {v}"))
+}
+
+/// The text table's line for check `name`.
+fn table_line<'a>(text: &'a str, name: &str) -> &'a str {
+    text.lines()
+        .find(|l| l.trim_start().starts_with(&format!("{name} ")))
+        .unwrap_or_else(|| panic!("{name} missing from:\n{text}"))
+}
+
+/// At 997 Hz and samples over expected 0.2 every validity check passes and the
+/// arm is still not readable, so its allocator share band is not evaluated:
+/// outside the band it does not fail the run, inside it does not pass.
+#[test]
+fn an_unreadable_arm_s_share_band_is_not_evaluated() {
+    let args = parse_args(argv(&[])).unwrap();
+    let build = verified_build();
+    let direct = output(Arm::Direct, passing(30_000, 0.10));
+
+    // (a) The share is outside the row band [0.05, 0.30].
+    let row = output(Arm::Row, passing(30_000, 0.50));
+    assert!(row.valid() && !row.readable(&build));
+    let raw = row
+        .checks
+        .iter()
+        .find(|c| c.name == "row_alloc_share_in_band")
+        .unwrap();
+    assert_eq!(raw.result, CheckResult::Fail, "{raw:?}");
+    let arms = [row.clone(), direct.clone()];
+    let v = report_json(&args, &host(), &build, &arms);
+    assert_eq!(v["ok"], json!(true), "{v}");
+    let share = report_check(&v, "row_alloc_share_in_band");
+    assert_eq!(share["result"], json!("not_evaluated"));
+    assert_eq!(
+        share["detail"],
+        json!("not evaluated: row_samples_ratio 0.200 below MIN_READABLE_SAMPLES_RATIO 0.80")
+    );
+    assert_eq!(v["arms"][0]["checks"][3], *share);
+    // (e) No arm's share band was evaluated.
+    assert_eq!(v["alloc_share_evaluated_arms"], json!([]));
+    let text = report_text(&args, &host(), &build, &arms);
+    let line = table_line(&text, "row_alloc_share_in_band");
+    assert!(
+        line.contains(" not evaluated  not evaluated: row_samples_ratio 0.200"),
+        "{line}"
+    );
+    assert!(!text.contains("FAIL"), "{text}");
+
+    // (b) The share is inside the band: still not evaluated, never pass.
+    let row = output(Arm::Row, passing(30_000, 0.20));
+    let arms = [row, direct];
+    let v = report_json(&args, &host(), &build, &arms);
+    assert_eq!(v["ok"], json!(true));
+    for name in ["row_alloc_share_in_band", "direct_alloc_share_in_band"] {
+        assert_eq!(report_check(&v, name)["result"], json!("not_evaluated"));
+        let text = report_text(&args, &host(), &build, &arms);
+        let line = table_line(&text, name);
+        assert!(line.contains(" not evaluated "), "{line}");
+        assert!(!line.contains(" pass "), "{line}");
+    }
+}
+
+/// (c) A readable arm at samples over expected 0.85 whose share is outside
+/// its band fails the run; the other arm, below the floor, is not evaluated.
+#[test]
+fn a_readable_arm_s_share_band_is_evaluated() {
+    let args = parse_args(argv(&[
+        "--sample-hz",
+        "199",
+        "--samples-ratio-band",
+        "0.10,1.05",
+    ]))
+    .unwrap();
+    let build = verified_build();
+    let ratio_band = args.samples_ratio_band;
+    let row_f = readable(0.50);
+    let mut direct_f = readable(0.10);
+    direct_f.samples_ratio = 0.5;
+    let mk = |arm: Arm, f: ArmFigures| ArmOutput {
+        checks: arm_checks(arm, &f, &args.bands(arm), ratio_band, &[], &[]),
+        ..output(arm, f)
+    };
+    let arms = [mk(Arm::Row, row_f), mk(Arm::Direct, direct_f)];
+    assert!(arms[0].readable(&build) && !arms[1].readable(&build));
+    let v = report_json(&args, &host(), &build, &arms);
+    assert_eq!(v["ok"], json!(false), "{v}");
+    assert_eq!(
+        report_check(&v, "row_alloc_share_in_band")["result"],
+        json!("fail")
+    );
+    assert_eq!(
+        report_check(&v, "direct_alloc_share_in_band")["result"],
+        json!("not_evaluated")
+    );
+    // (e) Exactly the readable arm's share band was evaluated.
+    assert_eq!(v["alloc_share_evaluated_arms"], json!(["row"]));
+    let text = report_text(&args, &host(), &build, &arms);
+    assert!(
+        table_line(&text, "row_alloc_share_in_band").contains(" FAIL "),
+        "{text}"
+    );
+}
+
+/// (d) A refused frame-pointer build makes an arm at samples over expected
+/// 0.85 unreadable: its share band, its allocator µs per line and the
+/// direction are all withheld.
+#[test]
+fn a_refused_build_check_makes_a_readable_ratio_arm_unreadable() {
+    let args = parse_args(argv(&["--sample-hz", "199"])).unwrap();
+    let build = build_checks(true, &FramePointerCheck::Refused("1519".to_string()));
+    let arms = [
+        output_199(Arm::Row, readable(0.20)),
+        output_199(Arm::Direct, readable(0.10)),
+    ];
+    assert!(arms.iter().all(ArmOutput::valid));
+    assert!(!arms[0].readable(&build) && !arms[1].readable(&build));
+    assert_eq!(arms[0].unreadable_reasons(&build), vec!["frame_pointers"]);
+    let v = report_json(&args, &host(), &build, &arms);
+    for (i, name) in ["row_alloc_share_in_band", "direct_alloc_share_in_band"]
+        .into_iter()
+        .enumerate()
+    {
+        let share = report_check(&v, name);
+        assert_eq!(share["result"], json!("not_evaluated"), "{name}");
+        assert_eq!(share["detail"], json!("not evaluated: frame_pointers"));
+        assert_eq!(v["arms"][i]["readable"], json!(false));
+        assert_eq!(v["arms"][i]["figures"]["alloc_us_per_line"], Value::Null);
+    }
+    assert!(v.get("direct_share_below_row").is_none());
+    assert_eq!(v["direction_not_evaluated"], json!(["frame_pointers"]));
+    assert_eq!(v["alloc_share_evaluated_arms"], json!([]));
+    // The refused build check is the only failure.
+    assert_eq!(v["ok"], json!(false));
+    let failed: Vec<&Value> = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["result"] == json!("fail"))
+        .map(|c| &c["name"])
+        .collect();
+    assert_eq!(failed, vec![&json!("frame_pointers")]);
+    let text = report_text(&args, &host(), &build, &arms);
+    assert!(
+        text.contains("allocator us/line          not printed: frame_pointers"),
+        "{text}"
+    );
+    assert!(text.contains("not evaluated: frame_pointers"), "{text}");
 }
 
 /// One small profiled run through the bench's probe: the sample count passes

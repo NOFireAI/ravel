@@ -210,10 +210,12 @@ pub fn profile_requested() -> bool {
 /// pprof's own frames are not inlined into its signal handler: issue #5195 saw
 /// such frames in unoptimised builds and in no stack of a release build.
 ///
-/// Separately, release frame-pointer builds of `logs_ingest_alloc` (issue
-/// #5195) measured 2.52% to 3.83% unattributed under either rule, all of it
-/// single-frame `Unknown` stacks (benchmarks/logs-ingest-cpu/allocator.md),
-/// above this threshold. An enforced [`ProfileSession::from_env`] lane on a
+/// Separately, the four 2,000,000-line reruns of `logs_ingest_alloc` on a
+/// release frame-pointer build (issue #5195) measured 2.52% to 3.83%
+/// unattributed under either rule, above this threshold. Their unattributed
+/// stacks were not inspected; in the 200,000-line release diagnostic run the
+/// 44 unattributed samples were all one-frame stacks named `Unknown`
+/// (benchmarks/logs-ingest-cpu/allocator.md). An enforced [`ProfileSession::from_env`] lane on a
 /// similar workload may therefore refuse on `main` as well; that has not been
 /// measured on those lanes.
 /// 2% sits an order of magnitude below the 33.95% a build without frame
@@ -254,8 +256,8 @@ pub fn unattributed_share(unattributed: u64, total: u64) -> f64 {
 /// Refuse a profile whose unattributed (`[unknown]`) share exceeds
 /// [`MAX_UNATTRIBUTED_SHARE`]. Returns the measured share on success so the
 /// caller can report it either way; the error names the likely cause (a build
-/// without frame pointers) rather than the symptom, because that is the action
-/// the operator must take. See issue #884: this exact ratio, read as "the hash
+/// without frame pointers) and its fix rather than the symptom, and says a
+/// rebuild does not help a build that already has them. See issue #884: this exact ratio, read as "the hash
 /// is cheap", was the unwinder failing, and the false negative shipped as #847.
 pub fn check_attribution(unattributed: u64, total: u64) -> Result<f64, String> {
     let share = unattributed_share(unattributed, total);
@@ -263,10 +265,12 @@ pub fn check_attribution(unattributed: u64, total: u64) -> Result<f64, String> {
         return Err(format!(
             "[unknown] is {:.2}% of samples (threshold {:.2}%): this is usually a build without \
              frame pointers, though a verified frame-pointer build of logs_ingest_alloc \
-             measured 2.5% to 3.8% (issue #5195). Rebuild with \
-             -C force-frame-pointers=yes (`cargo profile-build` from crates/ravel-bench, or \
-             RUSTFLAGS=\"-C force-frame-pointers=yes\" on a build invoked from the workspace \
-             root). Do not draw conclusions from this profile.",
+             measured 2.5% to 3.8% (issue #5195). For a build without frame pointers, rebuild \
+             with -C force-frame-pointers=yes (`cargo profile-build` from crates/ravel-bench, \
+             or RUSTFLAGS=\"-C force-frame-pointers=yes\" on a build invoked from the \
+             workspace root). If the build already has them (for logs_ingest_alloc, its \
+             frame_pointers check passed), rebuilding will not help. Do not draw \
+             conclusions from this profile.",
             share * 100.0,
             MAX_UNATTRIBUTED_SHARE * 100.0
         ));
@@ -1279,8 +1283,19 @@ mod attribution_tests {
             "message must not overstate the cause, got: {err}"
         );
         assert!(
-            err.contains("-C force-frame-pointers=yes"),
-            "message must name the fix, got: {err}"
+            err.contains(
+                "For a build without frame pointers, rebuild with -C force-frame-pointers=yes"
+            ),
+            "message must name the fix for a build without frame pointers, got: {err}"
+        );
+        assert!(
+            err.contains("If the build already has them (for logs_ingest_alloc, its frame_pointers check passed), rebuilding will not help.")
+                && err.contains("Do not draw conclusions from this profile."),
+            "message must not send a frame-pointer build to rebuild, got: {err}"
+        );
+        assert!(
+            err.contains("(threshold 2.00%)"),
+            "message must keep the threshold, got: {err}"
         );
     }
 
