@@ -4893,6 +4893,229 @@ mod fast_path_prefetch_tests {
         drop(s1);
         assert_eq!(budget.reserved(), 0);
     }
+
+    /// The snapshot indices of the segments partition `p` started opening,
+    /// read off its `seg_open_start_offset` timeline points.
+    fn opened_by(plan: &dyn ExecutionPlan, p: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = plan
+            .metrics()
+            .expect("metrics")
+            .iter()
+            .filter(|m| m.value().name() == "seg_open_start_offset" && m.partition() == Some(p))
+            .filter_map(|m| {
+                m.labels()
+                    .iter()
+                    .find(|l| l.name() == "segment")
+                    .and_then(|l| l.value().parse().ok())
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Executes every partition of `plan`, then drains them one after
+    /// another, partition 0 to its end before partition 1 is first polled,
+    /// and returns each partition's rows.
+    async fn drain_in_partition_order(plan: &Arc<dyn ExecutionPlan>, n: usize) -> Vec<Vec<i64>> {
+        let mut streams: Vec<SendableRecordBatchStream> = (0..n)
+            .map(|p| {
+                plan.execute(p, Arc::new(TaskContext::default()))
+                    .expect("execute")
+            })
+            .collect();
+        let mut rows = Vec::new();
+        for stream in &mut streams {
+            rows.push(drain(stream).await.expect("partition completes"));
+        }
+        rows
+    }
+
+    /// Issue #5335, take-next rather than a better static deal: with every
+    /// partition executed, partition 0 polled to its end before any other
+    /// partition is polled opens every segment, in drain order, and the
+    /// other partitions then open nothing and emit nothing. Whole-object and
+    /// ranged routes alike, at two, three and five partitions.
+    ///
+    /// Fails against any static deal, whatever its order or balance
+    /// (largest first, round-robin or least-loaded per-partition lists):
+    /// partition 0 opens only its own list, and the others still have
+    /// segments to open once polled.
+    #[tokio::test]
+    async fn partition_0_alone_drains_every_segment_and_leaves_the_rest_nothing() {
+        for n in [2usize, 3, 5] {
+            for ranged in [false, true] {
+                let count = 2 * n + 1;
+                let (store, segments) = fixture_of(count, None, FaultPlan::empty()).await;
+                let fetcher = if ranged {
+                    ranged_fetcher(&store, 4)
+                } else {
+                    LogSegmentFetcher::new(Arc::clone(&store) as Arc<dyn ObjectStoreBackend>)
+                };
+                let plan: Arc<dyn ExecutionPlan> =
+                    Arc::new(exec_with(fetcher, &segments, n, PhaseAccounting::new()));
+                let rows = drain_in_partition_order(&plan, n).await;
+                let d = drain_order(&segments);
+                assert_eq!(rows[0], rows_of(&d), "n {n} ranged {ranged}");
+                assert_eq!(
+                    opened_by(plan.as_ref(), 0),
+                    (0..count).collect::<Vec<_>>(),
+                    "partition 0 opens every segment (n {n} ranged {ranged})"
+                );
+                assert_eq!(partition_metric(plan.as_ref(), "segments_opened", 0), count);
+                for p in 1..n {
+                    assert!(rows[p].is_empty(), "partition {p} emits nothing");
+                    assert!(opened_by(plan.as_ref(), p).is_empty());
+                    assert_eq!(partition_metric(plan.as_ref(), "segments_opened", p), 0);
+                }
+            }
+        }
+    }
+
+    /// Issue #5335: the order segments leave the shared queue is descending
+    /// `object_size`, ties by snapshot index, computed here from the
+    /// fixture's sizes rather than through [`full_drain_units`]. One
+    /// partition reading whole objects opens one segment at a time, so its
+    /// rows come in that order.
+    ///
+    /// Fails against a queue in snapshot order (segment 0's rows lead), and
+    /// against ties broken any other way (segments 2 to 5 share one size).
+    #[tokio::test]
+    async fn the_queue_hands_out_the_largest_object_first() {
+        let (store, segments) = fixture(None).await;
+        let mut expected: Vec<usize> = (0..segments.len()).collect();
+        expected.sort_by(|&a, &b| {
+            segments[b]
+                .object_size
+                .cmp(&segments[a].object_size)
+                .then(a.cmp(&b))
+        });
+        let sizes: Vec<u64> = segments.iter().map(|s| s.object_size).collect();
+        assert!(
+            sizes.windows(2).any(|w| w[0] == w[1]) && sizes.windows(2).any(|w| w[0] < w[1]),
+            "fixture precondition: sizes rise and tie somewhere: {sizes:?}"
+        );
+        let whole = LogSegmentFetcher::new(Arc::clone(&store) as Arc<dyn ObjectStoreBackend>);
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(exec_with(whole, &segments, 1, PhaseAccounting::new()));
+        let rows = drain_in_partition_order(&plan, 1).await;
+        assert_eq!(rows, [rows_of(&expected)], "sizes {sizes:?}");
+    }
+
+    /// Issue #5335: a fast-path scan with a pushed fetch, a limit hint or a
+    /// confirmed `ts` TopK keeps the static deal. Partition 0, polled to its
+    /// end before any other, opens exactly relevant segment `j` with
+    /// `j % n == 0`, in snapshot order (which is also ascending minimum `ts`
+    /// here, the TopK's visit order), and each other partition then opens
+    /// exactly its own share.
+    ///
+    /// Fails against applying the shared queue to these scans too:
+    /// partition 0 then opens every segment.
+    #[tokio::test]
+    async fn fetch_limit_hint_and_topk_scans_keep_the_static_deal() {
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::PhysicalExpr;
+        use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
+
+        for n in [2usize, 3] {
+            let count = 2 * n + 1;
+            let (store, segments) = fixture_of(count, None, FaultPlan::empty()).await;
+            let base = || exec(&store, &segments, n, 4, PhaseAccounting::new());
+            let ts: Arc<dyn PhysicalExpr> =
+                Arc::new(Column::new("ts", crate::logs_schema::LOG_COL_TS));
+            let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![ts],
+                datafusion::physical_expr::expressions::lit(true),
+            ));
+            let shapes: [(&str, Arc<dyn ExecutionPlan>); 3] = [
+                (
+                    "fetch",
+                    base().with_fetch(Some(usize::MAX)).expect("fetch pushdown"),
+                ),
+                (
+                    "limit hint",
+                    Arc::new(base().with_limit_hint(Some(usize::MAX))),
+                ),
+                (
+                    "confirmed TopK",
+                    Arc::new(base().with_topk(Some(TopKThreshold {
+                        filter: Arc::clone(&filter),
+                        confirmed: Some(super::super::threshold::TopKDirection::Ascending),
+                    }))),
+                ),
+            ];
+            for (shape, plan) in shapes {
+                let rows = drain_in_partition_order(&plan, n).await;
+                for (p, rows) in rows.iter().enumerate() {
+                    let share: Vec<usize> = (0..count).filter(|j| j % n == p).collect();
+                    assert_eq!(
+                        opened_by(plan.as_ref(), p),
+                        share,
+                        "{shape}, n {n}: partition {p} opens its static share"
+                    );
+                    assert_eq!(*rows, rows_of(&share), "{shape}, n {n}: partition {p}");
+                }
+            }
+        }
+    }
+
+    /// Issue #5335, a stream dropped mid-scan: what a partition claimed from
+    /// the shared queue is its own, current open and prefetches alike, and
+    /// is not handed back when its stream is dropped. Partition 0 is polled
+    /// to its first batch, which leaves it holding the first segment's open
+    /// and the second's prefetch, and its stream is then dropped. Partition
+    /// 1 drains the rest of the queue and never opens either of partition
+    /// 0's segments, so no segment is opened twice and the rows partition 0
+    /// did not emit are emitted by nobody: the statement's rows are not
+    /// complete. DataFusion drops a partition's stream only when the
+    /// statement is cancelled or has failed, so no complete answer is
+    /// reported from such a run.
+    ///
+    /// Fails against a drop that returns its claims to the queue (partition
+    /// 1 opens and emits them) and against a prefetch that leaves its
+    /// segment in the queue as well (partition 1 opens the second segment
+    /// too).
+    #[tokio::test]
+    async fn a_dropped_partition_keeps_its_claims_and_no_segment_is_read_twice() {
+        let (store, segments) = fixture(None).await;
+        let d = drain_order(&segments);
+        let scan = Arc::new(exec(&store, &segments, 2, 4, PhaseAccounting::new()));
+        let plan: Arc<dyn ExecutionPlan> = Arc::clone(&scan) as _;
+        let mut s0 = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute 0");
+        let mut s1 = plan
+            .execute(1, Arc::new(TaskContext::default()))
+            .expect("execute 1");
+        let first = s0
+            .next()
+            .await
+            .expect("partition 0's first batch")
+            .expect("batch");
+        assert!(
+            holds_open_prefetch(&scan, 0),
+            "partition 0 holds the second segment's prefetch"
+        );
+        assert_eq!(opened_by(plan.as_ref(), 0), {
+            let mut claimed = d[..2].to_vec();
+            claimed.sort_unstable();
+            claimed
+        });
+        drop(s0);
+        let rows1 = drain(&mut s1).await.expect("partition 1 completes");
+        assert_eq!(rows1, rows_of(&d[2..]), "partition 1 drains the rest");
+        let mut rest = d[2..].to_vec();
+        rest.sort_unstable();
+        assert_eq!(
+            opened_by(plan.as_ref(), 1),
+            rest,
+            "partition 1 opens neither of partition 0's claims"
+        );
+        let emitted = timestamps(&[first]).len() + rows1.len();
+        assert!(
+            emitted < SEGMENTS * BLOCKS as usize,
+            "the dropped partition's unread rows are emitted by nobody: {emitted}"
+        );
+    }
 }
 
 #[cfg(test)]

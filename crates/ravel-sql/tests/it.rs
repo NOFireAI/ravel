@@ -106,6 +106,8 @@ mod logs_differential;
 mod logs_empty_string_compare;
 #[path = "logs_fast_path_projection_routing.rs"]
 mod logs_fast_path_projection_routing;
+#[path = "logs_full_drain_queue.rs"]
+mod logs_full_drain_queue;
 #[path = "logs_has_word_plan_bytes.rs"]
 mod logs_has_word_plan_bytes;
 #[path = "logs_has_word_tree.rs"]

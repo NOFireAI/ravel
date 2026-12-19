@@ -818,9 +818,12 @@ async fn striped_row_groups_match() {
 #[tokio::test]
 async fn unservable_ts_filters_keep_the_drain_order_and_prefetch() {
     let drain_order: Vec<String> = {
-        let snapshot =
-            build_snapshot(&MemoryStore::new(), Setup::new().fixture, Setup::new().group_blocks)
-                .await;
+        let snapshot = build_snapshot(
+            &MemoryStore::new(),
+            Setup::new().fixture,
+            Setup::new().group_blocks,
+        )
+        .await;
         let mut order: Vec<(usize, &SegmentRef)> = snapshot.segments.iter().enumerate().collect();
         order.sort_by_key(|(i, seg)| (std::cmp::Reverse(seg.object_size), *i));
         order
