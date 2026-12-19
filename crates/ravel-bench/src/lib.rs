@@ -59,6 +59,7 @@ pub mod metrics_workload;
 #[cfg(any(feature = "saturation", test))]
 pub mod pending_ack_shed;
 pub mod profiling;
+pub mod profiling_modules;
 pub mod promql_corpus;
 pub mod pushdown_crossover;
 pub mod query_latency;
