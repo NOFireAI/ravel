@@ -805,6 +805,80 @@ pub fn count_exe_fp_prologues(path: &std::path::Path) -> Result<usize, String> {
     Ok(count)
 }
 
+/// Prefix of the one machine-readable line a finished session prints on
+/// stderr.
+pub const STATS_LINE_PREFIX: &str = "profiling-stats:";
+
+/// Environment variable naming the unattributed-sample table. The session label
+/// is inserted before the path's extension.
+pub const UNATTRIBUTED_TSV_ENV: &str = "RAVEL_BENCH_PROFILE_UNATTRIBUTED_TSV";
+
+/// What one finished profiling session measured about itself: the figures
+/// behind the `profiling-stats:` line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionStats {
+    pub label: String,
+    /// Sampling rate the session asked for.
+    pub hz: i32,
+    /// Samples in the report, sampler frames removed, each weighted by its count.
+    pub samples: u64,
+    /// Samples no application frame explains ([`stack_is_attributed`]).
+    pub unattributed: u64,
+    /// Process CPU (user plus system, every thread) between sampler start and
+    /// the report build.
+    pub process_cpu_ns: u64,
+    /// Wall time over the same interval.
+    pub wall_ns: u64,
+    /// Whether the session refuses an over-threshold profile.
+    pub enforced: bool,
+}
+
+impl SessionStats {
+    /// Samples an `ITIMER_PROF` sampler at `hz` should take over the process
+    /// CPU time: `hz` times process CPU seconds.
+    pub fn expected_samples(&self) -> f64 {
+        f64::from(self.hz) * (self.process_cpu_ns as f64 / 1e9)
+    }
+
+    /// `samples / expected_samples`; `0.0` when nothing was expected.
+    pub fn samples_ratio(&self) -> f64 {
+        let expected = self.expected_samples();
+        if expected == 0.0 {
+            return 0.0;
+        }
+        self.samples as f64 / expected
+    }
+
+    /// `unattributed / samples`, as [`unattributed_share`] computes it.
+    pub fn unattributed_share(&self) -> f64 {
+        unattributed_share(self.unattributed, self.samples)
+    }
+
+    /// Whether an enforced session refuses this profile: enforced and the
+    /// share is above [`MAX_UNATTRIBUTED_SHARE`].
+    pub fn refused(&self) -> bool {
+        self.enforced && self.unattributed_share() > MAX_UNATTRIBUTED_SHARE
+    }
+
+    /// One line: [`STATS_LINE_PREFIX`], a space, then a JSON object.
+    pub fn to_line(&self) -> String {
+        let object = serde_json::json!({
+            "label": self.label,
+            "hz": self.hz,
+            "samples": self.samples,
+            "process_cpu_s": self.process_cpu_ns as f64 / 1e9,
+            "expected_samples": self.expected_samples(),
+            "samples_ratio": self.samples_ratio(),
+            "wall_s": self.wall_ns as f64 / 1e9,
+            "unattributed": self.unattributed,
+            "unattributed_share": self.unattributed_share(),
+            "enforced": self.enforced,
+            "refused": self.refused(),
+        });
+        format!("{STATS_LINE_PREFIX} {object}")
+    }
+}
+
 /// Sampling frequency in Hz for the ingest lane. 997 (a prime near 1 kHz)
 /// avoids aliasing against any periodic timer in the workload.
 #[cfg(feature = "profiling")]
@@ -822,9 +896,94 @@ const QUERY_SAMPLE_HZ: std::os::raw::c_int = 199;
 #[cfg(feature = "profiling")]
 mod imp {
     use std::os::raw::c_int;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::time::Instant;
 
-    use super::{PROFILE_ENV, QUERY_SAMPLE_HZ, SAMPLE_HZ};
+    use super::{PROFILE_ENV, QUERY_SAMPLE_HZ, SAMPLE_HZ, SessionStats, UNATTRIBUTED_TSV_ENV};
+    use crate::profiling_modules::{
+        RawSample, RawSymbol, class_totals, parse_maps, render_tsv, table_path_for,
+        unattributed_rows,
+    };
+
+    /// Process CPU time in nanoseconds, user plus system over every thread.
+    fn process_cpu_ns() -> u64 {
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+        let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+        let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+        secs.saturating_mul(1_000_000_000).saturating_add(nanos)
+    }
+
+    /// The table path for `label` when [`UNATTRIBUTED_TSV_ENV`] names one.
+    fn table_path_from_env(label: &str) -> Option<PathBuf> {
+        let path = std::env::var_os(UNATTRIBUTED_TSV_ENV).filter(|v| !v.is_empty())?;
+        Some(table_path_for(Path::new(&path), label))
+    }
+
+    /// Writes the unattributed-sample table for `report` to `path` and prints
+    /// the per-class totals. A failure is reported and does not fail the
+    /// session.
+    fn write_unattributed_table(report: &pprof::Report, path: &Path, expected_total: u64) {
+        let maps = std::fs::read_to_string("/proc/self/maps")
+            .map_err(|err| err.to_string())
+            .and_then(|text| parse_maps(&text).map_err(|err| err.to_string()));
+        let entries = match maps {
+            Ok(entries) => Some(entries),
+            Err(err) => {
+                eprintln!(
+                    "profiling: cannot read /proc/self/maps ({err}); every row is class unmapped"
+                );
+                None
+            }
+        };
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let samples = report.data.iter().map(|(frames, count)| RawSample {
+            thread: frames.thread_name_or_id(),
+            frames: frames
+                .frames
+                .iter()
+                .map(|symbols| {
+                    symbols
+                        .iter()
+                        .map(|s| RawSymbol {
+                            name: s.name(),
+                            addr: s.addr.map(|a| a as usize as u64),
+                        })
+                        .collect()
+                })
+                .collect(),
+            count: (*count).max(0) as u64,
+        });
+        let rows = unattributed_rows(samples, entries.as_deref(), &exe);
+        let total: u64 = rows.iter().map(|r| r.count).sum();
+        if total != expected_total {
+            eprintln!(
+                "profiling: table total {total} differs from the {expected_total} unattributed samples counted"
+            );
+        }
+        match std::fs::write(path, render_tsv(&rows)) {
+            Ok(()) => {
+                let classes: Vec<String> = class_totals(&rows)
+                    .into_iter()
+                    .map(|(class, n)| format!("{class}={n}"))
+                    .collect();
+                eprintln!(
+                    "profiling: wrote {total} unattributed samples to {}; by module class: {}",
+                    path.display(),
+                    if classes.is_empty() {
+                        "none".to_string()
+                    } else {
+                        classes.join(" ")
+                    }
+                );
+            }
+            Err(err) => eprintln!(
+                "profiling: could not write unattributed table {}: {err}",
+                path.display()
+            ),
+        }
+    }
 
     /// Verify the running bench binary was built with frame pointers before a
     /// real profiled run arms the sampler (issue #884, deliverable 3). A build
@@ -894,7 +1053,7 @@ mod imp {
     /// ([`super::without_sampler_frames`]). pprof stores a sample's frames
     /// innermost first, and each frame's symbols innermost inlined function
     /// first.
-    fn report_samples(
+    pub(super) fn report_samples(
         report: &pprof::Report,
     ) -> impl Iterator<Item = (Vec<Vec<String>>, u64)> + '_ {
         report.data.iter().map(|(frames, count)| {
@@ -943,6 +1102,12 @@ mod imp {
         /// attribute itself), false for [`ProfileSession::to_path`] callers such
         /// as this crate's own tests (report the share, do not kill the run).
         enforce: bool,
+        hz: c_int,
+        /// Where to write the unattributed-sample table, if anywhere.
+        table: Option<PathBuf>,
+        /// Process CPU and wall clock readings taken right after the guard.
+        cpu_start_ns: u64,
+        wall_start: Instant,
     }
 
     impl ProfileSession {
@@ -960,7 +1125,13 @@ mod imp {
             match std::env::var_os(PROFILE_ENV) {
                 Some(p) if !p.is_empty() => {
                     enforce_frame_pointer_build();
-                    Self::build(label, PathBuf::from(p), true, sample_hz_for(label))
+                    Self::build(
+                        label,
+                        PathBuf::from(p),
+                        true,
+                        sample_hz_for(label),
+                        table_path_from_env(label),
+                    )
                 }
                 _ => ProfileSession { active: None },
             }
@@ -982,7 +1153,13 @@ mod imp {
         /// nor the frame-pointer build check, so a test can drive the sampler
         /// without the process exiting under it.
         pub fn to_path(label: &str, path: PathBuf) -> Self {
-            Self::build(label, path, false, sample_hz_for(label))
+            Self::build(
+                label,
+                path,
+                false,
+                sample_hz_for(label),
+                table_path_from_env(label),
+            )
         }
 
         /// [`to_path`](Self::to_path) at an explicit sampling rate in Hz
@@ -993,7 +1170,7 @@ mod imp {
                 eprintln!("profiling: sampling rate {hz} Hz is below 1; no sampler started");
                 return ProfileSession { active: None };
             }
-            Self::build(label, path, false, hz)
+            Self::build(label, path, false, hz, table_path_from_env(label))
         }
 
         /// Shared constructor for [`from_env`](Self::from_env),
@@ -1001,7 +1178,13 @@ mod imp {
         /// [`to_path_with_hz`](Self::to_path_with_hz). `enforce` records
         /// whether `finish` refuses (exits) or merely reports when the profile
         /// fails the attribution check.
-        fn build(label: &str, path: PathBuf, enforce: bool, hz: c_int) -> Self {
+        pub(super) fn build(
+            label: &str,
+            path: PathBuf,
+            enforce: bool,
+            hz: c_int,
+            table: Option<PathBuf>,
+        ) -> Self {
             match pprof::ProfilerGuardBuilder::default()
                 .frequency(hz)
                 .blocklist(&["libc", "libgcc", "pthread", "vdso"])
@@ -1015,6 +1198,10 @@ mod imp {
                             path,
                             label: label.to_string(),
                             enforce,
+                            hz,
+                            table,
+                            cpu_start_ns: process_cpu_ns(),
+                            wall_start: Instant::now(),
                         }),
                     }
                 }
@@ -1030,7 +1217,14 @@ mod imp {
         /// never discards the run's own report. Returns the written path when a
         /// session was active and the write succeeded.
         pub fn finish(self) -> Option<PathBuf> {
-            self.finish_report().and_then(|(_, written)| written)
+            self.finish_report().and_then(|(_, written, _)| written)
+        }
+
+        /// Does what [`finish`](Self::finish) does and returns the
+        /// [`SessionStats`] printed on the `profiling-stats:` line. `None` when
+        /// no session was active or the report could not be built.
+        pub fn finish_with_stats(self) -> Option<SessionStats> {
+            self.finish_report().map(|(_, _, stats)| stats)
         }
 
         /// Does what [`finish`](Self::finish) does (the attribution check, with
@@ -1043,14 +1237,18 @@ mod imp {
             self,
             classify: impl FnMut(&str) -> bool,
         ) -> Option<super::LeafShare> {
-            let (report, _) = self.finish_report()?;
+            let (report, _, _) = self.finish_report()?;
             Some(super::leaf_share(report_samples(&report), classify))
         }
 
         /// Stops sampling, runs the attribution check, and writes the SVG.
         /// Returns the report and the written path, if the write succeeded.
-        fn finish_report(self) -> Option<(pprof::Report, Option<PathBuf>)> {
+        pub(super) fn finish_report(
+            self,
+        ) -> Option<(pprof::Report, Option<PathBuf>, SessionStats)> {
             let active = self.active?;
+            let process_cpu_ns = process_cpu_ns().saturating_sub(active.cpu_start_ns);
+            let wall_ns = u64::try_from(active.wall_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
             let report = match active.guard.report().build() {
                 Ok(report) => report,
                 Err(err) => {
@@ -1064,6 +1262,19 @@ mod imp {
             // finding; the unenforced path (tests, direct callers) reports the
             // share and continues.
             let (unattributed, total) = attribution_counts(&report);
+            let stats = SessionStats {
+                label: active.label.clone(),
+                hz: active.hz,
+                samples: total,
+                unattributed,
+                process_cpu_ns,
+                wall_ns,
+                enforced: active.enforce,
+            };
+            eprintln!("{}", stats.to_line());
+            if let Some(table) = &active.table {
+                write_unattributed_table(&report, table, unattributed);
+            }
             match super::check_attribution(unattributed, total) {
                 Ok(share) => {
                     eprintln!(
@@ -1086,7 +1297,7 @@ mod imp {
                         "profiling: could not create {}: {err}",
                         active.path.display()
                     );
-                    return Some((report, None));
+                    return Some((report, None, stats));
                 }
             };
             let written = match report.flamegraph(file) {
@@ -1103,7 +1314,7 @@ mod imp {
                     None
                 }
             };
-            Some((report, written))
+            Some((report, written, stats))
         }
     }
 }
@@ -1150,6 +1361,10 @@ mod imp {
             self,
             _classify: impl FnMut(&str) -> bool,
         ) -> Option<super::LeafShare> {
+            None
+        }
+
+        pub fn finish_with_stats(self) -> Option<super::SessionStats> {
             None
         }
     }
@@ -1417,7 +1632,7 @@ mod tests {
 
     /// pprof runs one profiler per process; the profiled tests take turns.
     #[cfg(feature = "profiling")]
-    static PROFILER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static PROFILER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn frames(stack: &[&[&str]]) -> Vec<Vec<String>> {
         stack
@@ -2033,5 +2248,182 @@ mod frame_pointer_tests {
             3,
             "only the executable segment's prologues count"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod stats_tests {
+    use super::*;
+
+    fn stats(samples: u64, unattributed: u64, enforced: bool) -> SessionStats {
+        SessionStats {
+            label: "unit".to_string(),
+            hz: 199,
+            samples,
+            unattributed,
+            // CPU and wall differ by four times so a wall-based figure fails.
+            process_cpu_ns: 10_000_000_000,
+            wall_ns: 40_000_000_000,
+            enforced,
+        }
+    }
+
+    #[test]
+    fn expected_samples_use_process_cpu_not_wall() {
+        let s = stats(1_400, 0, false);
+        assert_eq!(s.expected_samples(), 1_990.0);
+        assert_eq!(format!("{:.4}", s.samples_ratio()), "0.7035");
+        let none = SessionStats {
+            process_cpu_ns: 0,
+            ..stats(1_400, 0, false)
+        };
+        assert_eq!(none.expected_samples(), 0.0);
+        assert_eq!(none.samples_ratio(), 0.0);
+    }
+
+    #[test]
+    fn refused_only_when_enforced_and_above_the_threshold() {
+        assert!(stats(1_000, 21, true).refused());
+        assert!(
+            !stats(1_000, 20, true).refused(),
+            "exactly 0.02 is not above"
+        );
+        assert!(!stats(1_000, 21, false).refused(), "not enforced");
+        assert!(!stats(0, 0, true).refused());
+    }
+
+    #[test]
+    fn stats_line_is_emitted_once_with_ratio_and_refusal() {
+        let s = stats(1_400, 42, true);
+        let line = s.to_line();
+        assert!(!line.contains('\n'));
+        assert_eq!(line.matches(STATS_LINE_PREFIX).count(), 1);
+        let json = line
+            .strip_prefix("profiling-stats: ")
+            .expect("prefix and one space");
+        let value: serde_json::Value = serde_json::from_str(json).expect("JSON after the prefix");
+        let object = value.as_object().expect("an object");
+        let keys = [
+            "label",
+            "hz",
+            "samples",
+            "process_cpu_s",
+            "expected_samples",
+            "samples_ratio",
+            "wall_s",
+            "unattributed",
+            "unattributed_share",
+            "enforced",
+            "refused",
+        ];
+        assert_eq!(object.len(), keys.len());
+        for key in keys {
+            assert!(object.contains_key(key), "missing {key}");
+            assert_eq!(line.matches(&format!("\"{key}\":")).count(), 1, "{key}");
+        }
+        assert_eq!(object["label"], "unit");
+        assert_eq!(object["hz"], 199);
+        assert_eq!(object["samples"], 1_400);
+        assert_eq!(object["process_cpu_s"], 10.0);
+        assert_eq!(object["wall_s"], 40.0);
+        assert_eq!(object["expected_samples"], 1_990.0);
+        assert_eq!(object["unattributed"], 42);
+        assert_eq!(object["unattributed_share"], 42.0 / 1_400.0);
+        assert_eq!(object["enforced"], true);
+        assert_eq!(object["refused"], true);
+        assert_eq!(
+            format!("{:.4}", object["samples_ratio"].as_f64().unwrap()),
+            "0.7035"
+        );
+    }
+
+    #[cfg(feature = "profiling")]
+    mod real {
+        use super::super::tests::PROFILER;
+        use super::super::*;
+
+        #[inline(never)]
+        fn spin(iterations: u64) -> u64 {
+            let mut acc: u64 = 1;
+            let mut i: u64 = 0;
+            while i < iterations {
+                acc = (acc ^ i) % 1_000_000_007 * 31;
+                i += 1;
+            }
+            acc
+        }
+
+        fn tmp(name: &str) -> std::path::PathBuf {
+            std::env::temp_dir().join(format!("ravel-bench-{name}-{}", std::process::id()))
+        }
+
+        #[test]
+        fn real_sampler_stats_match_the_report() {
+            let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
+            let svg = tmp("stats.svg");
+            let session = ProfileSession::to_path("stats-test", svg.clone());
+            std::hint::black_box(spin(std::hint::black_box(200_000_000)));
+            let (report, _, stats) = session.finish_report().expect("active session");
+            let _ = std::fs::remove_file(&svg);
+            let summed: u64 = imp::report_samples(&report).map(|(_, c)| c).sum();
+            assert_eq!(stats.samples, summed);
+            assert!(stats.samples > 0);
+            assert!(stats.process_cpu_ns > 0);
+            assert!(stats.wall_ns > 0);
+            assert_eq!(stats.hz, 997);
+            let ratio = stats.samples_ratio();
+            assert!(
+                (0.5..=1.2).contains(&ratio),
+                "ITIMER_PROF samples track process CPU: {}",
+                stats.to_line()
+            );
+            assert!(!stats.enforced);
+            eprintln!("{}", stats.to_line());
+        }
+
+        #[test]
+        fn finish_with_stats_returns_the_printed_stats() {
+            let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
+            let svg = tmp("stats2.svg");
+            let session = ProfileSession::to_path_with_hz("stats-test-2", svg.clone(), 199);
+            std::hint::black_box(spin(std::hint::black_box(100_000_000)));
+            let stats = session.finish_with_stats().expect("active session");
+            let _ = std::fs::remove_file(&svg);
+            assert_eq!(stats.label, "stats-test-2");
+            assert_eq!(stats.hz, 199);
+            assert!(stats.samples > 0);
+            assert!(stats.process_cpu_ns > 0);
+        }
+
+        #[test]
+        fn table_footer_total_equals_unattributed() {
+            let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
+            let svg = tmp("table.svg");
+            let tsv = tmp("table.tsv");
+            let session = imp::ProfileSession::build(
+                "table-test",
+                svg.clone(),
+                false,
+                997,
+                Some(tsv.clone()),
+            );
+            std::hint::black_box(spin(std::hint::black_box(200_000_000)));
+            let stats = session.finish_with_stats().expect("active session");
+            let text = std::fs::read_to_string(&tsv).expect("table written");
+            let _ = std::fs::remove_file(&svg);
+            let _ = std::fs::remove_file(&tsv);
+            let mut lines = text.lines();
+            assert_eq!(lines.next(), Some(crate::profiling_modules::TSV_HEADER));
+            let footer = text.lines().last().expect("footer");
+            assert_eq!(footer, format!("total\t{}", stats.unattributed));
+            let row_sum: u64 = text
+                .lines()
+                .skip(1)
+                .filter(|l| !l.starts_with("total\t"))
+                .map(|l| l.split('\t').next().unwrap().parse::<u64>().unwrap())
+                .sum();
+            assert_eq!(row_sum, stats.unattributed);
+        }
     }
 }
