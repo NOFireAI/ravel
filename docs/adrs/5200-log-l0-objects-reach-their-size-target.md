@@ -110,8 +110,13 @@ bytes those buffers hold.
 
 The row path keeps `est_record_bytes` as it is: a row buffer does hold the
 pair headers. A row write that is converted into a columnar buffer stays
-charged at its row figure until the buffer flushes. That overcharges and
-never undercharges, which is the safe side of the ADR-0069 ceiling.
+charged at its row figure until the buffer flushes. For dense rows that
+is above what the converted batch holds. For sparse rows it can be below:
+T1 measured 200 rows carrying two keys each out of 200 distinct keys at
+52,000 bytes charged against 55,170 held after conversion, and ADR-2467
+records far larger gaps for that conversion at high key counts. That gap
+exists today, because today's columnar charge equals the row figure too.
+This ADR does not change it and does not close it.
 
 The admission charge and the buffer's running `est_bytes` both come from
 the same function (`log_router.rs:1107`, `log_shard.rs:994`), so they move
