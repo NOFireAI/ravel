@@ -895,14 +895,16 @@ const QUERY_SAMPLE_HZ: std::os::raw::c_int = 199;
 
 #[cfg(feature = "profiling")]
 mod imp {
+    use std::collections::HashMap;
+    use std::io::Write;
     use std::os::raw::c_int;
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
     use super::{PROFILE_ENV, QUERY_SAMPLE_HZ, SAMPLE_HZ, SessionStats, UNATTRIBUTED_TSV_ENV};
     use crate::profiling_modules::{
-        RawSample, RawSymbol, class_totals, parse_maps, render_tsv, table_path_for,
-        unattributed_rows,
+        BLOCKLIST, RawSample, class_totals, parse_maps, render_tsv, signal_leaf_index,
+        table_path_for, unattributed_kept_depth, unattributed_rows,
     };
 
     /// Process CPU time in nanoseconds, user plus system over every thread.
@@ -919,17 +921,83 @@ mod imp {
         Some(table_path_for(Path::new(&path), label))
     }
 
-    /// Writes the unattributed-sample table for `report` to `path` and prints
-    /// the per-class totals. A failure is reported and does not fail the
+    /// One snapshot of the collector: pprof's resolved report and, joined with
+    /// it stack for stack, the stored stacks the report was merged from.
+    pub(super) struct Collected {
+        pub(super) report: pprof::Report,
+        pub(super) stacks: Vec<RawSample>,
+    }
+
+    /// Takes one snapshot of the collector (`build_unresolved`) and resolves
+    /// each stored stack with pprof's own resolution (`Frames::from`), merging
+    /// them into a report the way `ReportBuilder::build` does. Building both
+    /// from one snapshot keeps the stacks and the report in step while the
+    /// sampler still runs. The leaf address ([`signal_leaf_index`]) of a stack
+    /// is computed only when `want_leaf` accepts its resolved frames, since it
+    /// resolves frames again.
+    pub(super) fn collect(
+        guard: &pprof::ProfilerGuard<'static>,
+        want_leaf: impl Fn(&[Vec<String>]) -> bool,
+    ) -> pprof::Result<Collected> {
+        let unresolved = guard.report().build_unresolved()?;
+        let mut data: HashMap<pprof::Frames, isize> = HashMap::new();
+        let mut stacks = Vec::with_capacity(unresolved.data.len());
+        for (key, count) in &unresolved.data {
+            let resolved = pprof::Frames::from(key.clone());
+            let frames: Vec<Vec<String>> = resolved
+                .frames
+                .iter()
+                .map(|symbols| symbols.iter().map(|s| s.name()).collect())
+                .collect();
+            let leaf_addr = if want_leaf(&frames) {
+                let resolved_len = |indices: &[usize]| {
+                    let mut probe = key.clone();
+                    probe.frames.clear();
+                    for &i in indices {
+                        probe.frames.push(key.frames[i].clone());
+                    }
+                    pprof::Frames::from(probe).frames.len()
+                };
+                signal_leaf_index(key.frames.len(), resolved_len)
+                    .map(|i| key.frames[i].ip() as usize as u64)
+            } else {
+                None
+            };
+            stacks.push(RawSample {
+                thread: resolved.thread_name_or_id(),
+                frames,
+                frames_unwound: key.frames.len(),
+                leaf_addr,
+                count: (*count).max(0) as u64,
+            });
+            *data.entry(resolved).or_default() += *count;
+        }
+        Ok(Collected {
+            report: pprof::Report {
+                data,
+                timing: unresolved.timing,
+            },
+            stacks,
+        })
+    }
+
+    /// Writes the unattributed-sample table for `stacks` to `path` and the
+    /// per-class totals to `out`. A failure is reported and does not fail the
     /// session.
-    fn write_unattributed_table(report: &pprof::Report, path: &Path, expected_total: u64) {
+    pub(super) fn write_unattributed_table(
+        stacks: &[RawSample],
+        path: &Path,
+        expected_total: u64,
+        out: &mut dyn Write,
+    ) {
         let maps = std::fs::read_to_string("/proc/self/maps")
             .map_err(|err| err.to_string())
             .and_then(|text| parse_maps(&text).map_err(|err| err.to_string()));
         let entries = match maps {
             Ok(entries) => Some(entries),
             Err(err) => {
-                eprintln!(
+                let _ = writeln!(
+                    out,
                     "profiling: cannot read /proc/self/maps ({err}); every row is class unmapped"
                 );
                 None
@@ -938,27 +1006,11 @@ mod imp {
         let exe = std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-        let samples = report.data.iter().map(|(frames, count)| RawSample {
-            thread: frames.thread_name_or_id(),
-            frames: frames
-                .frames
-                .iter()
-                .map(|symbols| {
-                    symbols
-                        .iter()
-                        .map(|s| RawSymbol {
-                            name: s.name(),
-                            addr: s.addr.map(|a| a as usize as u64),
-                        })
-                        .collect()
-                })
-                .collect(),
-            count: (*count).max(0) as u64,
-        });
-        let rows = unattributed_rows(samples, entries.as_deref(), &exe);
+        let rows = unattributed_rows(stacks.iter().cloned(), entries.as_deref(), &exe);
         let total: u64 = rows.iter().map(|r| r.count).sum();
         if total != expected_total {
-            eprintln!(
+            let _ = writeln!(
+                out,
                 "profiling: table total {total} differs from the {expected_total} unattributed samples counted"
             );
         }
@@ -968,7 +1020,8 @@ mod imp {
                     .into_iter()
                     .map(|(class, n)| format!("{class}={n}"))
                     .collect();
-                eprintln!(
+                let _ = writeln!(
+                    out,
                     "profiling: wrote {total} unattributed samples to {}; by module class: {}",
                     path.display(),
                     if classes.is_empty() {
@@ -978,10 +1031,13 @@ mod imp {
                     }
                 );
             }
-            Err(err) => eprintln!(
-                "profiling: could not write unattributed table {}: {err}",
-                path.display()
-            ),
+            Err(err) => {
+                let _ = writeln!(
+                    out,
+                    "profiling: could not write unattributed table {}: {err}",
+                    path.display()
+                );
+            }
         }
     }
 
@@ -1034,15 +1090,17 @@ mod imp {
     /// frame that yields no symbol at all and gives an unresolved frame a
     /// placeholder name, so a stack with no frame [`super::frame_is_attributed`]
     /// accepts, once the sampler's own frames are removed, is one the unwinder
-    /// failed on -- the `[unknown]` share this guards. Returns
-    /// `(unattributed, total)`.
-    fn attribution_counts(report: &pprof::Report) -> (u64, u64) {
+    /// failed on -- the `[unknown]` share this guards. Counted over the stored
+    /// stacks the report was merged from, which gives the report's counts:
+    /// the rule reads only the resolved frames, and merging sums counts of
+    /// stacks with equal resolved frames. Returns `(unattributed, total)`.
+    fn attribution_counts(stacks: &[RawSample]) -> (u64, u64) {
         let mut total: u64 = 0;
         let mut unattributed: u64 = 0;
-        for (frames, c) in report_samples(report) {
-            total += c;
-            if !super::stack_is_attributed(frames.iter().flatten()) {
-                unattributed += c;
+        for stack in stacks {
+            total += stack.count;
+            if unattributed_kept_depth(&stack.frames).0 {
+                unattributed += stack.count;
             }
         }
         (unattributed, total)
@@ -1089,25 +1147,30 @@ mod imp {
     /// [`ProfileSession::finish`] once the measured region ends to write the
     /// SVG. Holds a `pprof::ProfilerGuard` only while sampling.
     pub struct ProfileSession {
-        active: Option<Active>,
+        pub(super) active: Option<Active>,
     }
 
-    struct Active {
-        guard: pprof::ProfilerGuard<'static>,
-        path: PathBuf,
-        label: String,
+    pub(super) struct Active {
+        pub(super) guard: pprof::ProfilerGuard<'static>,
+        meta: Meta,
+        /// Process CPU and wall clock readings taken right after the guard.
+        cpu_start_ns: u64,
+        wall_start: Instant,
+    }
+
+    /// What a session needs at finish besides the sampler.
+    pub(super) struct Meta {
+        pub(super) path: PathBuf,
+        pub(super) label: String,
         /// Whether [`ProfileSession::finish`] exits the process when the
         /// unattributed-share check fails. True for a real profiled run started
         /// from [`ProfileSession::from_env`] (refuse a profile that cannot
         /// attribute itself), false for [`ProfileSession::to_path`] callers such
         /// as this crate's own tests (report the share, do not kill the run).
-        enforce: bool,
-        hz: c_int,
+        pub(super) enforce: bool,
+        pub(super) hz: c_int,
         /// Where to write the unattributed-sample table, if anywhere.
-        table: Option<PathBuf>,
-        /// Process CPU and wall clock readings taken right after the guard.
-        cpu_start_ns: u64,
-        wall_start: Instant,
+        pub(super) table: Option<PathBuf>,
     }
 
     impl ProfileSession {
@@ -1187,7 +1250,7 @@ mod imp {
         ) -> Self {
             match pprof::ProfilerGuardBuilder::default()
                 .frequency(hz)
-                .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+                .blocklist(&BLOCKLIST)
                 .build()
             {
                 Ok(guard) => {
@@ -1195,11 +1258,13 @@ mod imp {
                     ProfileSession {
                         active: Some(Active {
                             guard,
-                            path,
-                            label: label.to_string(),
-                            enforce,
-                            hz,
-                            table,
+                            meta: Meta {
+                                path,
+                                label: label.to_string(),
+                                enforce,
+                                hz,
+                                table,
+                            },
                             cpu_start_ns: process_cpu_ns(),
                             wall_start: Instant::now(),
                         }),
@@ -1243,79 +1308,115 @@ mod imp {
 
         /// Stops sampling, runs the attribution check, and writes the SVG.
         /// Returns the report and the written path, if the write succeeded.
+        /// Writes to stderr and exits the process on an enforced refusal.
         pub(super) fn finish_report(
             self,
+        ) -> Option<(pprof::Report, Option<PathBuf>, SessionStats)> {
+            self.finish_report_to(&mut std::io::stderr(), &mut |code| {
+                std::process::exit(code)
+            })
+        }
+
+        /// [`finish_report`](Self::finish_report) with its output written to
+        /// `out` and its refusal passed to `exit`.
+        pub(super) fn finish_report_to(
+            self,
+            out: &mut dyn Write,
+            exit: &mut dyn FnMut(i32),
         ) -> Option<(pprof::Report, Option<PathBuf>, SessionStats)> {
             let active = self.active?;
             let process_cpu_ns = process_cpu_ns().saturating_sub(active.cpu_start_ns);
             let wall_ns = u64::try_from(active.wall_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            let report = match active.guard.report().build() {
-                Ok(report) => report,
+            let want_table = active.meta.table.is_some();
+            let collected = match collect(&active.guard, |frames| {
+                want_table && unattributed_kept_depth(frames).0
+            }) {
+                Ok(collected) => collected,
                 Err(err) => {
-                    eprintln!("profiling: could not build report: {err}");
+                    let _ = writeln!(out, "profiling: could not build report: {err}");
                     return None;
                 }
             };
-            // Refuse a profile that cannot attribute itself (issue #884). On the
-            // enforced (real-run) path a failure exits the process before the
-            // SVG is written, so a bogus flamegraph is never mistaken for a
-            // finding; the unenforced path (tests, direct callers) reports the
-            // share and continues.
-            let (unattributed, total) = attribution_counts(&report);
-            let stats = SessionStats {
-                label: active.label.clone(),
-                hz: active.hz,
-                samples: total,
-                unattributed,
-                process_cpu_ns,
-                wall_ns,
-                enforced: active.enforce,
-            };
-            eprintln!("{}", stats.to_line());
-            if let Some(table) = &active.table {
-                write_unattributed_table(&report, table, unattributed);
+            finish_collected(active.meta, collected, process_cpu_ns, wall_ns, out, exit)
+        }
+    }
+
+    /// The steps of [`ProfileSession::finish_report_to`] after the snapshot:
+    /// the stats line, the table, the attribution check and its refusal, then
+    /// the SVG. When `exit` returns, as a test's hook does, the refusal still
+    /// ends the finish before the SVG step.
+    pub(super) fn finish_collected(
+        meta: Meta,
+        collected: Collected,
+        process_cpu_ns: u64,
+        wall_ns: u64,
+        out: &mut dyn Write,
+        exit: &mut dyn FnMut(i32),
+    ) -> Option<(pprof::Report, Option<PathBuf>, SessionStats)> {
+        let Collected { report, stacks } = collected;
+        // Refuse a profile that cannot attribute itself (issue #884). On the
+        // enforced (real-run) path a failure exits the process before the
+        // SVG is written, so a bogus flamegraph is never mistaken for a
+        // finding; the unenforced path (tests, direct callers) reports the
+        // share and continues.
+        let (unattributed, total) = attribution_counts(&stacks);
+        let stats = SessionStats {
+            label: meta.label.clone(),
+            hz: meta.hz,
+            samples: total,
+            unattributed,
+            process_cpu_ns,
+            wall_ns,
+            enforced: meta.enforce,
+        };
+        let _ = writeln!(out, "{}", stats.to_line());
+        if let Some(table) = &meta.table {
+            write_unattributed_table(&stacks, table, unattributed, out);
+        }
+        match super::check_attribution(unattributed, total) {
+            Ok(share) => {
+                let _ = writeln!(
+                    out,
+                    "profiling: {:.2}% of {total} samples unattributed (threshold {:.2}%)",
+                    share * 100.0,
+                    super::MAX_UNATTRIBUTED_SHARE * 100.0
+                );
             }
-            match super::check_attribution(unattributed, total) {
-                Ok(share) => {
-                    eprintln!(
-                        "profiling: {:.2}% of {total} samples unattributed (threshold {:.2}%)",
-                        share * 100.0,
-                        super::MAX_UNATTRIBUTED_SHARE * 100.0
-                    );
-                }
-                Err(msg) => {
-                    eprintln!("profiling: {msg}");
-                    if active.enforce {
-                        std::process::exit(1);
-                    }
-                }
-            }
-            let file = match std::fs::File::create(&active.path) {
-                Ok(file) => file,
-                Err(err) => {
-                    eprintln!(
-                        "profiling: could not create {}: {err}",
-                        active.path.display()
-                    );
+            Err(msg) => {
+                let _ = writeln!(out, "profiling: {msg}");
+                if meta.enforce {
+                    exit(1);
                     return Some((report, None, stats));
                 }
-            };
-            let written = match report.flamegraph(file) {
-                Ok(()) => {
-                    eprintln!(
-                        "profiling: wrote '{}' flamegraph to {}",
-                        active.label,
-                        active.path.display()
-                    );
-                    Some(active.path)
-                }
-                Err(err) => {
-                    eprintln!("profiling: could not write flamegraph: {err}");
-                    None
-                }
-            };
-            Some((report, written, stats))
+            }
         }
+        let file = match std::fs::File::create(&meta.path) {
+            Ok(file) => file,
+            Err(err) => {
+                let _ = writeln!(
+                    out,
+                    "profiling: could not create {}: {err}",
+                    meta.path.display()
+                );
+                return Some((report, None, stats));
+            }
+        };
+        let written = match report.flamegraph(file) {
+            Ok(()) => {
+                let _ = writeln!(
+                    out,
+                    "profiling: wrote '{}' flamegraph to {}",
+                    meta.label,
+                    meta.path.display()
+                );
+                Some(meta.path)
+            }
+            Err(err) => {
+                let _ = writeln!(out, "profiling: could not write flamegraph: {err}");
+                None
+            }
+        };
+        Some((report, written, stats))
     }
 }
 
