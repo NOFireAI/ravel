@@ -3138,9 +3138,9 @@ mod fast_path_prefetch_tests {
         let mut writer = RlogWriter::new(cfg, identity);
         for j in 0..BLOCKS {
             let ts = seq as i64 * SPAN + j;
-            let mut attrs = vec![("a".to_string(), AttrValue::Str(format!("a{ts}")))];
+            let mut attrs = vec![("a".to_string(), AttrValue::Str(format!("a{ts:03}")))];
             if overflow_last && j == BLOCKS - 1 {
-                attrs.push(("b".to_string(), AttrValue::Str(format!("b{ts}"))));
+                attrs.push(("b".to_string(), AttrValue::Str(format!("b{ts:03}"))));
             }
             writer
                 .push(ravel_logseg::LogRecord {
@@ -3150,7 +3150,7 @@ mod fast_path_prefetch_tests {
                     observed_ts_ns: ts,
                     severity_num: 9,
                     severity_text: "INFO".into(),
-                    body: format!("row {ts} {}", "payload ".repeat(16)),
+                    body: format!("row {ts:03} {}", "payload ".repeat(16)),
                     trace_id: None,
                     span_id: None,
                     flags: 0,
@@ -3219,11 +3219,62 @@ mod fast_path_prefetch_tests {
         (store, segments)
     }
 
+    /// The order a full drain takes `segments` in (issue #5335): largest
+    /// object first, ties by snapshot index. The objects' sizes differ by
+    /// their compressed bytes, so tests read the order here rather than
+    /// assume one; it is never the snapshot order on [`fixture`].
+    fn drain_order(segments: &[SegmentRef]) -> Vec<usize> {
+        let order: Vec<usize> = full_drain_units(segments, i64::MIN, i64::MAX)
+            .iter()
+            .map(|unit| unit.ordinal)
+            .collect();
+        assert_ne!(
+            order,
+            (0..segments.len()).collect::<Vec<_>>(),
+            "fixture precondition: the drain order is not the static deal's"
+        );
+        order
+    }
+
+    /// Whether each partition's rows are whole segments in drain order and
+    /// every segment's rows came exactly once across `rows`: what a full
+    /// drain guarantees, whichever partition took which segment.
+    fn assert_drained_once(rows: &[Vec<i64>], order: &[usize]) {
+        let position = |seg: usize| order.iter().position(|&s| s == seg);
+        let mut taken = Vec::new();
+        for partition in rows {
+            assert_eq!(
+                partition.len() % BLOCKS as usize,
+                0,
+                "whole segments: {partition:?}"
+            );
+            let segments: Vec<usize> = partition
+                .chunks(BLOCKS as usize)
+                .map(|chunk| usize::try_from(chunk[0] / SPAN).expect("segment"))
+                .collect();
+            assert_eq!(*partition, rows_of(&segments), "whole segments, in order");
+            assert!(
+                segments.windows(2).all(|w| position(w[0]) < position(w[1])),
+                "each partition takes segments in drain order: {segments:?} of {order:?}"
+            );
+            taken.extend(segments);
+        }
+        taken.sort_unstable();
+        assert_eq!(
+            taken,
+            (0..order.len()).collect::<Vec<_>>(),
+            "every segment exactly once"
+        );
+    }
+
     /// A `ts`-only scan over `segments` at `partitions` partitions, whose
     /// fetcher has `permits` GET permits and routes every segment ranged.
     /// The window contains every segment and there is no predicate, so the
-    /// whole-segment fast path runs; partition 0 owns segments 0, 2 and 4
-    /// at two partitions.
+    /// whole-segment fast path runs. With no fetch it is a full drain: every
+    /// partition takes the next segment from one shared queue in
+    /// [`drain_order`], so partition 0 executed alone opens all of them. A
+    /// pushed fetch keeps the static deal, where partition 0 owns segments
+    /// 0, 2 and 4 at two partitions.
     fn exec(
         store: &Arc<FaultStore<MemoryStore>>,
         segments: &[SegmentRef],
@@ -3342,15 +3393,18 @@ mod fast_path_prefetch_tests {
         })
     }
 
-    /// Partition 0's rows and scan-phase accounting with the pipeline off: a
-    /// pushed fetch no row count reaches disables it, and stops nothing.
+    /// The sequential walk of every segment: the rows and scan-phase
+    /// accounting of one partition that owns them all, with the pipeline off.
+    /// A pushed fetch no row count reaches disables it, and stops nothing;
+    /// it also keeps the static deal, which at one partition is snapshot
+    /// order, the order a full drain takes them in on this fixture.
     async fn sequential(
         overflow: Option<usize>,
         permits: usize,
     ) -> (Vec<i64>, usize, QueryAccountingSnapshot) {
         let (store, segments) = fixture(overflow).await;
         let accounting = PhaseAccounting::new();
-        let plan = exec(&store, &segments, 2, permits, accounting.clone())
+        let plan = exec(&store, &segments, 1, permits, accounting.clone())
             .with_fetch(Some(usize::MAX))
             .expect("fetch pushdown");
         let batches: Vec<RecordBatch> = plan
@@ -3433,18 +3487,21 @@ mod fast_path_prefetch_tests {
 
     /// With the first segment's GETs held, the second segment opens
     /// completely and the third is not issued: two opens, the share, are
-    /// held at once. Released, the rows, the segments opened and the
-    /// scan-phase accounting equal the sequential walk's, rows first segment
-    /// first.
+    /// held at once. Released, the rows are every segment's in drain order,
+    /// and the segments opened and the scan-phase accounting equal the
+    /// sequential walk's. Partition 0 runs alone, so on the full drain it
+    /// takes every segment from the shared queue, and its prefetches claim
+    /// from the queue. "First", "second" and "third" are drain positions.
     ///
-    /// Fails against no prefetch (segment 2 never opens under the hold),
-    /// against unbounded prefetch (segment 4's GET is held), and against
-    /// emitting segments in completion order (segment 2, opened first, would
-    /// lead the rows).
+    /// Fails against no prefetch (the second segment never opens under the
+    /// hold), against unbounded prefetch (the third's GET is held), and
+    /// against emitting segments in completion order (the second, opened
+    /// first, would lead the rows).
     async fn prefetches_within_the_share(partitions: usize, permits: usize) {
         let (store, segments) = fixture(None).await;
-        let gate = store.hold(Op::Get, Some(key(0)), Occurrence::Always);
-        store.hold(Op::Get, Some(key(4)), Occurrence::Always);
+        let d = drain_order(&segments);
+        let gate = store.hold(Op::Get, Some(key(d[0])), Occurrence::Always);
+        store.hold(Op::Get, Some(key(d[2])), Occurrence::Always);
         let accounting = PhaseAccounting::new();
         let plan = Arc::new(exec(
             &store,
@@ -3462,15 +3519,18 @@ mod fast_path_prefetch_tests {
             );
 
         gate.wait_until_held(1).await;
-        assert!(held_on(&gate, 0), "segment 0's first GET is held");
-        wait_opened(plan.as_ref(), 2).await;
+        assert!(
+            held_on(&gate, d[0]),
+            "the first segment's first GET is held"
+        );
+        wait_opened(plan.as_ref(), d[1]).await;
         for _ in 0..64 {
             tokio::task::yield_now().await;
         }
-        assert!(held_on(&gate, 0), "segment 0 is still held");
+        assert!(held_on(&gate, d[0]), "the first segment is still held");
         assert!(
-            !held_on(&gate, 4) && !opened(plan.as_ref(), 4),
-            "segment 4 is not issued while segments 0 and 2 hold the share"
+            !held_on(&gate, d[2]) && !opened(plan.as_ref(), d[2]),
+            "the third segment is not issued while the first two hold the share"
         );
 
         let releaser = release_all(gate);
@@ -3480,17 +3540,21 @@ mod fast_path_prefetch_tests {
         let (rows, opened_segments, scan) = sequential(None, permits).await;
         assert_eq!(
             rows,
-            vec![0, 1, 2, 3, 200, 201, 202, 203, 400, 401, 402, 403],
+            rows_of(&[0, 1, 2, 3, 4, 5]),
             "the sequential walk's rows, segment 0 first"
         );
-        assert_eq!(timestamps(&batches), rows);
-        assert_eq!(metric_total(plan.as_ref(), "segments_opened"), 3);
-        assert_eq!(opened_segments, 3);
-        let piped = accounting.scan().snapshot();
-        assert_eq!(piped.data_objects_touched, 3);
-        assert_eq!(piped.logs_ranged_opens, 3);
         assert_eq!(
-            piped.segments_opened, 3,
+            timestamps(&batches),
+            rows_of(&d),
+            "every segment's rows, in drain order"
+        );
+        assert_eq!(metric_total(plan.as_ref(), "segments_opened"), SEGMENTS);
+        assert_eq!(opened_segments, SEGMENTS);
+        let piped = accounting.scan().snapshot();
+        assert_eq!(piped.data_objects_touched, SEGMENTS as u64);
+        assert_eq!(piped.logs_ranged_opens, SEGMENTS as u64);
+        assert_eq!(
+            piped.segments_opened, SEGMENTS as u64,
             "one open per object (issue #3745)"
         );
         assert_eq!(
@@ -3499,11 +3563,12 @@ mod fast_path_prefetch_tests {
         );
     }
 
-    /// Partition 0 owns segments 0, 2 and 4; the first GET of segment 2
-    /// fails. Segment 0's open is recorded, segment 2's failed open is not
-    /// (no footer was decoded) and the statement fails there. A second
-    /// execution over the same store, whose GETs pass through, records each
-    /// of the three opens once (issue #3745).
+    /// Partition 0, executed alone, takes every segment from the full drain's
+    /// queue; the first GET of the second segment in drain order fails. The
+    /// first segment's open is recorded, the second's failed open is not (no
+    /// footer was decoded) and the statement fails there. A second execution
+    /// over the same store, whose GETs pass through, records each of the six
+    /// opens once (issue #3745).
     ///
     /// FLIP: recording the open where the segment is taken, before its open
     /// resolves (where `count_current_open` is set), reads `left: 2, right: 1`
@@ -3512,9 +3577,10 @@ mod fast_path_prefetch_tests {
     async fn a_failed_open_records_no_segment_open() {
         use ravel_object_store::fault::{FaultKind, Rule, ScriptedFault};
 
+        let d = drain_order(&fixture(None).await.1);
         let faults = FaultPlan::empty().with_rule(
             Rule::new(Op::Get, ScriptedFault::Permanent("injected".into()))
-                .with_key_contains(key(2))
+                .with_key_contains(key(d[1]))
                 .with_occurrence(Occurrence::Nth(1)),
         );
         let (store, segments) = fixture_with_faults(None, faults).await;
@@ -3538,7 +3604,7 @@ mod fast_path_prefetch_tests {
         let failed = PhaseAccounting::new();
         assert!(
             run(failed.clone()).await,
-            "segment 2's failed GET fails the statement"
+            "the second segment's failed GET fails the statement"
         );
         assert_eq!(
             store.fault_count(Op::Get, FaultKind::Permanent),
@@ -3548,7 +3614,7 @@ mod fast_path_prefetch_tests {
         assert_eq!(
             failed.scan().snapshot().segments_opened,
             1,
-            "segment 0 only: segment 2's open never decoded a footer"
+            "the first segment only: the second's open never decoded a footer"
         );
 
         let retried = PhaseAccounting::new();
@@ -3557,7 +3623,7 @@ mod fast_path_prefetch_tests {
             "the second execution passes through"
         );
         assert_eq!(store.fault_count(Op::Get, FaultKind::Permanent), 1);
-        assert_eq!(retried.scan().snapshot().segments_opened, 3);
+        assert_eq!(retried.scan().snapshot().segments_opened, SEGMENTS as u64);
     }
 
     #[tokio::test]
@@ -3585,7 +3651,8 @@ mod fast_path_prefetch_tests {
     #[tokio::test]
     async fn the_current_segment_drains_while_the_next_is_held() {
         let (store, segments) = fixture(None).await;
-        let gate = store.hold(Op::Get, Some(key(2)), Occurrence::Always);
+        let d = drain_order(&segments);
+        let gate = store.hold(Op::Get, Some(key(d[1])), Occurrence::Always);
         let plan = exec(&store, &segments, 2, 4, PhaseAccounting::new());
         let mut stream = plan
             .execute(0, Arc::new(TaskContext::default()))
@@ -3594,55 +3661,59 @@ mod fast_path_prefetch_tests {
         while rows.len() < BLOCKS as usize {
             let batch = tokio::time::timeout(Duration::from_secs(10), stream.next())
                 .await
-                .expect("segment 0 drains under the hold")
+                .expect("the first segment drains under the hold")
                 .expect("a batch")
                 .expect("batch");
             rows.extend(timestamps(&[batch]));
         }
-        assert_eq!(rows, vec![0, 1, 2, 3]);
-        assert!(held_on(&gate, 2), "segment 2's GET is still held");
+        assert_eq!(rows, rows_of(&d[..1]));
+        assert!(
+            held_on(&gate, d[1]),
+            "the second segment's GET is still held"
+        );
 
         let releaser = release_all(gate);
         let rest: Vec<RecordBatch> = stream.map(|b| b.expect("batch")).collect().await;
         releaser.abort();
-        assert_eq!(
-            timestamps(&rest),
-            vec![200, 201, 202, 203, 400, 401, 402, 403]
-        );
+        assert_eq!(timestamps(&rest), rows_of(&d[1..]));
     }
 
-    /// The second owned segment falls back to the row path for its last block
-    /// while the third's open is in flight behind it: the reopen is the one
-    /// sequential open, the third segment's prefetch is consumed after it, and
-    /// every row comes once, in order.
+    /// The first segment the drain takes falls back to the row path for its
+    /// last block while the second's open, claimed from the full drain's
+    /// queue, is in flight behind it: the reopen is the one sequential open,
+    /// the second segment's prefetch is consumed after it, and every row
+    /// comes once, in drain order. The overflowing segment is segment 2, the
+    /// first of the largest, so its extra page makes it the drain's first.
     ///
-    /// Fails against a reopen that drops the in-flight prefetches (segment 4's
-    /// rows are missing) and against counting the reopened segment again,
-    /// whether in the DataFusion metric (`segments_opened` reads 4) or in
-    /// `stats.phases[scan].segmentsOpened` (issue #3745): one object read by
-    /// several ranged GETs (the prefetch open, then the fallback reopen)
-    /// still counts once.
+    /// Fails against a reopen that drops the in-flight prefetches (the
+    /// second segment's rows are missing) and against counting the reopened
+    /// segment again, whether in the DataFusion metric (`segments_opened`
+    /// reads 7) or in `stats.phases[scan].segmentsOpened` (issue #3745): one
+    /// object read by several ranged GETs (the first open, then the fallback
+    /// reopen) still counts once.
     #[tokio::test]
     async fn a_fallback_reopen_drains_the_prefetches_behind_it() {
         let (store, segments) = fixture(Some(2)).await;
-        let gate = store.hold(Op::Get, Some(key(4)), Occurrence::Always);
+        let d = drain_order(&segments);
+        assert_eq!(d[0], 2, "fixture precondition: the overflow drains first");
+        let gate = store.hold(Op::Get, Some(key(d[1])), Occurrence::Always);
         let accounting = PhaseAccounting::new();
         let plan = exec(&store, &segments, 2, 4, accounting.clone());
         let mut stream = plan
             .execute(0, Arc::new(TaskContext::default()))
             .expect("execute");
         let mut rows = Vec::new();
-        while rows.len() < 2 * BLOCKS as usize {
+        while rows.len() < BLOCKS as usize {
             let batch = tokio::time::timeout(Duration::from_secs(10), stream.next())
                 .await
-                .expect("segments 0 and 2 drain under the hold")
+                .expect("segment 2 drains under the hold")
                 .expect("a batch")
                 .expect("batch");
             rows.extend(timestamps(&[batch]));
         }
         assert!(
-            held_on(&gate, 4),
-            "segment 4's open was issued before segment 2 finished"
+            held_on(&gate, d[1]),
+            "the second segment's open was issued before segment 2 finished"
         );
         assert_eq!(
             metric_total(&plan, "reopens"),
@@ -3654,19 +3725,19 @@ mod fast_path_prefetch_tests {
         let rest: Vec<RecordBatch> = stream.map(|b| b.expect("batch")).collect().await;
         releaser.abort();
         rows.extend(timestamps(&rest));
-        assert_eq!(
-            rows,
-            vec![0, 1, 2, 3, 200, 201, 202, 203, 400, 401, 402, 403]
-        );
+        assert_eq!(rows, rows_of(&d));
         assert_eq!(metric_total(&plan, "reopens"), 1);
-        assert_eq!(metric_total(&plan, "segments_opened"), 3);
+        assert_eq!(metric_total(&plan, "segments_opened"), SEGMENTS);
         assert_eq!(
             accounting.scan().snapshot().segments_opened,
-            3,
+            SEGMENTS as u64,
             "the reopened segment's second GET does not add a second open"
         );
-        let (sequential_rows, _, _) = sequential(Some(2), 4).await;
-        assert_eq!(rows, sequential_rows);
+        let (mut sequential_rows, _, _) = sequential(Some(2), 4).await;
+        sequential_rows.sort_unstable();
+        let mut sorted = rows.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, sequential_rows);
     }
 
     /// A prefetched open's error surfaces at that segment's turn, after the
@@ -3674,7 +3745,8 @@ mod fast_path_prefetch_tests {
     #[tokio::test]
     async fn a_prefetch_error_surfaces_at_its_own_segment() {
         let (store, mut segments) = fixture(None).await;
-        segments[2].segment_format_version = u32::MAX;
+        let d = drain_order(&segments);
+        segments[d[1]].segment_format_version = u32::MAX;
         let plan = exec(&store, &segments, 2, 4, PhaseAccounting::new());
         let mut stream = plan
             .execute(0, Arc::new(TaskContext::default()))
@@ -3686,19 +3758,24 @@ mod fast_path_prefetch_tests {
                 Err(e) => break e,
             }
         };
-        assert_eq!(rows, vec![0, 1, 2, 3], "segment 0 is emitted whole first");
+        assert_eq!(
+            rows,
+            rows_of(&d[..1]),
+            "the first segment is emitted whole first"
+        );
         assert!(
-            err.to_string().contains(&key(2)),
-            "the error names segment 2: {err}"
+            err.to_string().contains(&key(d[1])),
+            "the error names the second segment: {err}"
         );
     }
 
-    /// What partition 0 of a two-partition exec produced, executed alone,
-    /// under a fetch memory budget of `limit` bytes: its rows,
-    /// `segments_opened`, `fast_path_ranged_segments`,
-    /// `prefetch_memory_reopens`, and the scan phase's data objects touched,
-    /// or the error the stream ended with. `pipelined: false` turns the
-    /// pipeline off the way [`sequential`] does. Every reservation is checked
+    /// What partition 0 of a two-partition exec produced, executed alone, so
+    /// on the full drain it takes every segment, under a fetch memory budget
+    /// of `limit` bytes: its rows, `segments_opened`,
+    /// `fast_path_ranged_segments`, `prefetch_memory_reopens`, and the scan
+    /// phase's data objects touched, or the error the stream ended with.
+    /// `pipelined: false` is [`sequential`]'s walk instead: one partition
+    /// owning every segment, the pipeline off. Every reservation is checked
     /// released before an error is returned.
     async fn budgeted(
         limit: u64,
@@ -3708,7 +3785,13 @@ mod fast_path_prefetch_tests {
         let accounting = PhaseAccounting::new();
         let budget = Arc::new(ravel_memory::MemoryBudget::new(limit));
         let fetcher = ranged_fetcher(&store, 4).with_memory_budget(Arc::clone(&budget));
-        let exec = Arc::new(exec_with(fetcher, &segments, 2, accounting.clone()));
+        let partitions = if pipelined { 2 } else { 1 };
+        let exec = Arc::new(exec_with(
+            fetcher,
+            &segments,
+            partitions,
+            accounting.clone(),
+        ));
         let plan: Arc<dyn ExecutionPlan> = if pipelined {
             exec
         } else {
@@ -3784,20 +3867,18 @@ mod fast_path_prefetch_tests {
         let pipelined = budgeted(fits, true)
             .await
             .expect("the pipelined walk falls back instead of failing");
+        assert_eq!(sequential.0, rows_of(&[0, 1, 2, 3, 4, 5]));
+        let d = drain_order(&fixture(None).await.1);
+        assert_eq!(pipelined.0, rows_of(&d), "the drain's rows, in drain order");
+        let mut sorted = pipelined.0.clone();
+        sorted.sort_unstable();
         assert_eq!(
-            sequential.0,
-            (0..BLOCKS)
-                .chain(200..200 + BLOCKS)
-                .chain(400..400 + BLOCKS)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            (&pipelined.0, pipelined.1, pipelined.2, pipelined.4),
+            (&sorted, pipelined.1, pipelined.2, pipelined.4),
             (&sequential.0, sequential.1, sequential.2, sequential.4),
             "rows, segments opened, ranged opens and data objects touched match \
              the sequential walk"
         );
-        assert_eq!((sequential.1, sequential.2, sequential.4), (3, 3, 3));
+        assert_eq!((sequential.1, sequential.2, sequential.4), (6, 6, 6));
         assert_eq!(
             (sequential.3, pipelined.3),
             (0, 1),
@@ -4031,22 +4112,28 @@ mod fast_path_prefetch_tests {
         outcome: Result<(), DataFusionError>,
     }
 
-    /// The overflow fixture (segment 0's last block falls back to the
-    /// `attrs_raw` reopen) at two partitions under a budget of `limit`, in a
-    /// forced order: partition 0 drains segment 0's three clean blocks and
-    /// parks on its reopen's first GET, held by a gate on segment 0's key;
-    /// only then is partition 1 polled until it has emitted its first batch,
-    /// which leaves it holding segment 1's open and segment 3's prefetch;
-    /// then the gate releases everything and partition 0, then partition 1,
-    /// run to their ends. Every stream is dropped and reserved bytes are
-    /// asserted 0 before the outcome is returned.
+    /// The overflow fixture (segment 2's last block falls back to the
+    /// `attrs_raw` reopen, and segment 2 is the first the full drain takes)
+    /// at two partitions under a budget of `limit`, in a forced order:
+    /// partition 0 takes segment 2, drains its three clean blocks and parks
+    /// on its reopen's first GET, held by a gate on segment 2's key; only
+    /// then is partition 1 polled until it has emitted its first batch, which
+    /// leaves it holding the third drained segment's open and the fourth's
+    /// prefetch; then the gate releases everything and partition 0, then
+    /// partition 1, run to their ends. Every stream is dropped and reserved
+    /// bytes are asserted 0 before the outcome is returned.
     async fn reopen_refused(limit: u64) -> ReopenRun {
-        let (store, segments) = fixture(Some(0)).await;
+        let (store, segments) = fixture(Some(2)).await;
+        assert_eq!(
+            drain_order(&segments)[0],
+            2,
+            "fixture precondition: the overflow drains first"
+        );
         let budget = Arc::new(ravel_memory::MemoryBudget::new(limit));
         let fetcher = ranged_fetcher(&store, 4).with_memory_budget(Arc::clone(&budget));
         let exec = Arc::new(exec_with(fetcher, &segments, 2, PhaseAccounting::new()));
         exec.prefetch_pool.set_admission_wait(SERIAL_DRIVER_WAIT);
-        let gate = store.hold(Op::Get, Some(key(0)), Occurrence::Always);
+        let gate = store.hold(Op::Get, Some(key(2)), Occurrence::Always);
         let mut s0 = exec
             .execute(0, Arc::new(TaskContext::default()))
             .expect("execute 0");
@@ -4066,7 +4153,7 @@ mod fast_path_prefetch_tests {
                         ));
                     }
                     Poll::Pending => {
-                        if rows[0].len() == BLOCKS as usize - 1 && held_on(&gate, 0) {
+                        if rows[0].len() == BLOCKS as usize - 1 && held_on(&gate, 2) {
                             break gate.held_count();
                         }
                         for id in gate.held() {
@@ -4146,14 +4233,17 @@ mod fast_path_prefetch_tests {
     /// needs, partition 0 holds its current open and a prefetch when
     /// partition 1's first open is refused: the refusal drops partition 0's
     /// prefetch, hands its segment back, and partition 1's retry succeeds.
-    /// Rows per partition, segments opened, the route split and data objects
-    /// touched are the pipeline-off run's.
+    /// Segments opened, the route split and data objects touched are the
+    /// pipeline-off run's. The pipeline-off run (a pushed fetch) keeps the
+    /// static deal; the pipelined run is a full drain, so which partition
+    /// takes which segment differs, and its rows are each segment's exactly
+    /// once, each partition's in drain order.
     ///
     /// Fails against the branch before the pool (partition 1 holds nothing
     /// behind its open and fails with no retry), against dropping only the
     /// refused partition's own prefetches (the retry is refused again),
-    /// and against dropping without handing the segments back (segment 2's
-    /// rows are missing).
+    /// and against dropping without handing the segments back (the dropped
+    /// prefetch's segment is missing).
     #[tokio::test]
     async fn a_refused_open_drops_every_partitions_prefetches_and_retries_once() {
         assert_eq!(fast_path_prefetch_share(4, 2), 2);
@@ -4167,7 +4257,7 @@ mod fast_path_prefetch_tests {
         let on = run_statement(fits_2, 2, None, true, Drive::Lockstep)
             .await
             .expect("the pipelined run retries instead of failing");
-        assert_eq!(on.rows, off.rows);
+        assert_drained_once(&on.rows, &drain_order(&fixture(None).await.1));
         assert_eq!(
             (
                 on.metric("segments_opened"),
@@ -4190,7 +4280,8 @@ mod fast_path_prefetch_tests {
     }
 
     /// Two partitions on spawned tasks at the two-partition pipeline-off
-    /// budget both complete with the pipeline-off rows. One byte below the
+    /// budget both complete with the pipeline-off rows, each once. One byte
+    /// below the
     /// one-partition pipeline-off budget, which no interleaving of the two
     /// tasks completes in, the run ends with the typed refusal inside the
     /// timeout. Both runs release every reservation once their streams are
@@ -4245,10 +4336,10 @@ mod fast_path_prefetch_tests {
             all
         };
         assert_eq!(sorted(&spawned.rows), sorted(&off.rows));
-        assert_eq!(
-            spawned.rows, off.rows,
-            "each partition's own rows, in order"
-        );
+        // The spawned run is a full drain: which partition takes which
+        // segment depends on the schedule, so the pin is each segment once
+        // and each partition's own rows in drain order.
+        assert_drained_once(&spawned.rows, &drain_order(&fixture(None).await.1));
         assert_eq!(spawned.metric("segments_opened"), 6);
 
         let err = run_statement(fits_1 - 1, 2, None, true, Drive::Spawned)
@@ -4287,24 +4378,25 @@ mod fast_path_prefetch_tests {
     }
 
     /// Partition 1 alone is polled until it holds its current open and a
-    /// prefetch, at the two-partition pipeline-off budget. Then only
-    /// partition 0 is polled: its first open is refused, it drops partition
-    /// 1's prefetch from its own task, retries and finishes segments 0, 2
-    /// and 4 with partition 1 never polled in between. Partition 1 then
-    /// reopens segment 3 from the segments handed back to it.
+    /// prefetch, at the two-partition pipeline-off budget: on the full drain
+    /// those are the first two segments in drain order. Then only partition
+    /// 0 is polled: its first open (the third segment) is refused, it drops
+    /// partition 1's prefetch from its own task, retries and finishes every
+    /// segment left in the queue with partition 1 never polled in between.
+    /// Partition 1 then reopens the second segment from the segments handed
+    /// back to it.
     ///
     /// Fails against any design in which the refused open waits for
     /// partition 1 to be polled (the timeout fires), against dropping only
     /// partition 0's own prefetches (its retry is refused again), and
-    /// against handing segment 3 back into partition 0's work (partition 0's
-    /// rows gain segment 3, partition 1's lose it).
+    /// against handing the second segment back into partition 0's work or
+    /// into the shared queue (partition 0's rows gain it, partition 1's lose
+    /// it).
     #[tokio::test]
     async fn the_refused_partition_completes_without_its_sibling_being_polled() {
         let fits_2 = fits_2(None).await;
-        let off = run_statement(fits_2, 2, None, false, Drive::Lockstep)
-            .await
-            .expect("pipeline off fits");
         let (store, segments) = fixture(None).await;
+        let d = drain_order(&segments);
         let budget = Arc::new(ravel_memory::MemoryBudget::new(fits_2));
         let fetcher = ranged_fetcher(&store, 4).with_memory_budget(Arc::clone(&budget));
         let exec = exec_with(fetcher, &segments, 2, PhaseAccounting::new());
@@ -4322,7 +4414,7 @@ mod fast_path_prefetch_tests {
             .expect("batch")]);
         assert!(
             holds_open_prefetch(&exec, 1),
-            "partition 1 holds segment 3's prefetch"
+            "partition 1 holds the second segment's prefetch"
         );
 
         let rows0 = tokio::time::timeout(Duration::from_secs(10), async {
@@ -4334,7 +4426,7 @@ mod fast_path_prefetch_tests {
         })
         .await
         .expect("partition 0 completes without partition 1 being polled");
-        assert_eq!(rows0, off.rows[0]);
+        assert_eq!(rows0, rows_of(&d[2..]));
         assert_eq!(partition_metric(&exec, "prefetch_memory_reopens", 0), 1);
         assert_eq!(partition_metric(&exec, "prefetch_revocations", 0), 1);
         drop(s0);
@@ -4346,24 +4438,28 @@ mod fast_path_prefetch_tests {
         while let Some(item) = s1.next().await {
             rows1.extend(timestamps(&[item.expect("partition 1 completes")]));
         }
-        assert_eq!(rows1, off.rows[1], "segment 3 is reopened from handed_back");
+        assert_eq!(
+            rows1,
+            rows_of(&d[..2]),
+            "the second segment is reopened from handed_back"
+        );
         drop(s1);
         assert_eq!(budget.reserved(), 0);
     }
 
-    /// One partition owning all six segments, share 4, at the budget the
-    /// pipeline-off run needs: segment 0 opens, the three prefetches behind
-    /// it are refused, and the first of them is consumed refused at its
-    /// turn, which drops the other two and retries it once. The dropped
-    /// segments go back to work in owned order, so rows come segment 0 to
-    /// segment 5, in order.
+    /// One partition taking all six segments from the full drain's queue,
+    /// share 4, at the budget the pipeline-off run needs: the first segment
+    /// opens, the three prefetches claimed behind it are refused, and the
+    /// first of them is consumed refused at its turn, which drops the other
+    /// two and retries it once. The dropped segments go back to work in
+    /// owned order, so rows come in drain order, every segment once.
     ///
     /// Fails against popping from the front in the revoker's drain or in the
-    /// owner's hand-back drain (segments 2 and 3 swap), against dropping
-    /// without handing back (segments 2 and 3 are missing), against leaving
-    /// the pipeline on (the retried segment's prefetches are refused and
-    /// retried again, two reopens), and against failing the query at the
-    /// consumed prefetch's refusal.
+    /// owner's hand-back drain (the third and fourth segments swap), against
+    /// dropping without handing back (they are missing), against leaving the
+    /// pipeline on (the retried segment's prefetches are refused and retried
+    /// again, two reopens), and against failing the query at the consumed
+    /// prefetch's refusal.
     #[tokio::test]
     async fn released_prefetches_go_back_to_work_in_owned_order() {
         assert_eq!(fast_path_prefetch_share(4, 1), 4);
@@ -4371,39 +4467,42 @@ mod fast_path_prefetch_tests {
         let run = run_statement(fits_1, 1, None, true, Drive::Order(vec![0]))
             .await
             .expect("the pipelined run retries instead of failing");
-        assert_eq!(run.rows, [rows_of(&[0, 1, 2, 3, 4, 5])]);
+        assert_eq!(run.rows, [rows_of(&drain_order(&fixture(None).await.1))]);
         assert_eq!(run.metric("segments_opened"), 6);
         assert_eq!(run.metric("prefetch_memory_reopens"), 1);
         assert_eq!(
             run.metric("prefetch_revocations"),
             2,
-            "segments 2 and 3's refused prefetches"
+            "the third and fourth segments' refused prefetches"
         );
     }
 
-    /// The fixture variant whose segment 0 falls back to the `attrs_raw`
+    /// The fixture variant whose segment 2 falls back to the `attrs_raw`
     /// reopen, in the order [`reopen_refused`] forces: partition 1 takes its
     /// current open and a prefetch while partition 0 is parked on its
     /// reopen's first GET, so the reopen is refused once released. The
     /// refusal drops both partitions' prefetches and retries the row-path
-    /// reopen with the same `skip`; rows per partition are the pipeline-off
-    /// run's, with no duplicate.
+    /// reopen with the same `skip`. Each partition keeps the segments it
+    /// claimed: partition 0 its current segment and its handed-back
+    /// prefetch, then what is left in the queue; partition 1 its open and
+    /// its handed-back prefetch. Every row comes once.
     ///
     /// The budget is the smallest at which partition 1 holds both opens at
     /// that point, bisected.
     ///
     /// Fails against the reopen's refusal still failing the query, against
-    /// retrying it as a fast-path open (segment 0's first three rows come
+    /// retrying it as a fast-path open (segment 2's first three rows come
     /// twice), against losing `skip` (the same), and against not handing
-    /// segment 3 back (partition 1 loses its rows).
+    /// partition 1's prefetch back (partition 1 loses its rows).
     #[tokio::test]
     async fn a_refused_attrs_raw_reopen_drops_the_prefetches_behind_it() {
-        let fits_2 = fits_2(Some(0)).await;
-        let off = run_statement(fits_2, 2, Some(0), false, Drive::Lockstep)
+        let fits_2 = fits_2(Some(2)).await;
+        let off = run_statement(fits_2, 2, Some(2), false, Drive::Lockstep)
             .await
             .expect("pipeline off fits");
         assert_eq!(off.rows, [rows_of(&[0, 2, 4]), rows_of(&[1, 3, 5])]);
         assert_eq!(off.metric("reopens"), 1);
+        let d = drain_order(&fixture(Some(2)).await.1);
 
         // Whether partition 1 held both opens at the park point depends only
         // on what happened before it, not on how the run then ends.
@@ -4426,7 +4525,10 @@ mod fast_path_prefetch_tests {
             run.reopen_held, 1,
             "the gate parked partition 0 on the reopen"
         );
-        assert_eq!(run.rows.to_vec(), off.rows);
+        assert_eq!(
+            run.rows.to_vec(),
+            [rows_of(&[d[0], d[1], d[4], d[5]]), rows_of(&[d[2], d[3]])]
+        );
         let plan = run.exec.as_ref();
         assert_eq!(metric_total(plan, "reopens"), 1);
         assert_eq!(partition_metric(plan, "prefetch_memory_reopens", 0), 1);
@@ -4482,7 +4584,7 @@ mod fast_path_prefetch_tests {
         while let Some(item) = s1.next().await {
             rows1.extend(timestamps(&[item.expect("statement 1 completes")]));
         }
-        assert_eq!(rows1, rows_of(&[0, 1, 2, 3, 4, 5]));
+        assert_eq!(rows1, rows_of(&drain_order(&segments)));
         drop(s1);
         assert_eq!(budget.reserved(), 0);
     }
@@ -4498,8 +4600,8 @@ mod fast_path_prefetch_tests {
     }
 
     /// Two partitions of one statement under one fetch memory budget of
-    /// `limit`. Partition 1 is polled to its first batch, so it holds
-    /// segment 1's open; then partition 0 alone, until it narrows the
+    /// `limit`. Partition 1 is polled to its first batch, so it holds its
+    /// first segment's open; then partition 0 alone, until it narrows the
     /// statement's fan-out (`fan_out_narrowings` on partition 0 moves) or
     /// ends, or the error it ended with. The fixture has `count` segments.
     async fn edge(limit: u64, pipelined: bool, count: usize) -> Result<Edge, DataFusionError> {
@@ -4553,18 +4655,21 @@ mod fast_path_prefetch_tests {
 
     /// Issue #3899. At the smallest budget one partition's sequential walk
     /// completes in, which the two-partition walk exceeds, partition 1 holds
-    /// segment 1's open when partition 0's first open is refused, and its
-    /// retry is refused again. Partition 0 narrows the statement's fan-out
-    /// once and waits; partition 1, polled alone, finishes segment 1 and then
-    /// waits behind partition 0 rather than opening segment 3. Driven
-    /// together, the two partitions then open one segment at a time. Rows per
-    /// partition and segments opened equal an unlimited run's, with the
-    /// pipeline off and on, and exactly one narrowing is counted.
+    /// its first segment's open (segment 1 under the static deal of the
+    /// pipeline-off run, the drain's first on the pipelined full drain) when
+    /// partition 0's first open is refused, and its retry is refused again.
+    /// Partition 0 narrows the statement's fan-out once and waits; partition
+    /// 1, polled alone, finishes that segment and then waits behind
+    /// partition 0 rather than opening another. Driven together, the two
+    /// partitions then open one segment at a time. With the pipeline off,
+    /// rows per partition equal an unlimited run's; on the full drain every
+    /// segment's rows come once, each partition's in drain order. Segments
+    /// opened are six and exactly one narrowing is counted.
     ///
     /// Fails against returning the retry's refusal (partition 0 ends with
     /// the fetch refusal inside [`edge`]), against letting partition 1 take
-    /// the next turn ahead of the narrowed partition (partition 1 emits
-    /// segments 3 and 5 while partition 0 waits), and against any order
+    /// the next turn ahead of the narrowed partition (partition 1 emits a
+    /// second segment while partition 0 waits), and against any order
     /// change in a partition's rows.
     #[tokio::test]
     async fn an_open_refused_by_its_own_fan_out_waits_for_a_turn() {
@@ -4574,12 +4679,23 @@ mod fast_path_prefetch_tests {
             fits_1 < fits_2,
             "two partitions at once need more than one: {fits_1} < {fits_2}"
         );
+        let d = drain_order(&fixture(None).await.1);
         let unlimited = run_statement(CEILING, 2, None, true, Drive::Lockstep)
             .await
             .expect("unlimited");
-        assert_eq!(unlimited.rows, [rows_of(&[0, 2, 4]), rows_of(&[1, 3, 5])]);
+        assert_drained_once(&unlimited.rows, &d);
         assert_eq!(unlimited.metric("fan_out_narrowings"), 0);
+        let unlimited_off = run_statement(CEILING, 2, None, false, Drive::Lockstep)
+            .await
+            .expect("unlimited, pipeline off");
+        assert_eq!(
+            unlimited_off.rows,
+            [rows_of(&[0, 2, 4]), rows_of(&[1, 3, 5])]
+        );
         for pipelined in [false, true] {
+            // Partition 1, polled first, owns segment 1 under the static
+            // deal and takes the drain's first segment from the queue.
+            let first = if pipelined { d[0] } else { 1 };
             let Edge {
                 plan,
                 mut s0,
@@ -4595,8 +4711,8 @@ mod fast_path_prefetch_tests {
                 "partition 0 narrowed the fan-out (pipelined {pipelined})"
             );
             assert!(rows[0].is_empty(), "partition 0 parked before any row");
-            // Partition 1 alone finishes segment 1, then waits behind
-            // partition 0 instead of opening segment 3.
+            // Partition 1 alone finishes its first segment, then waits
+            // behind partition 0 instead of opening another.
             let mut pending_polls = 0;
             tokio::time::timeout(Duration::from_secs(10), async {
                 while pending_polls < 50 {
@@ -4615,9 +4731,9 @@ mod fast_path_prefetch_tests {
             .expect("partition 1 parks");
             assert_eq!(
                 rows[1],
-                rows_of(&[1]),
-                "partition 1 waits for partition 0's turn after segment 1 \
-                 (pipelined {pipelined})"
+                rows_of(&[first]),
+                "partition 1 waits for partition 0's turn after its first \
+                 segment (pipelined {pipelined})"
             );
             let (r0, r1) = tokio::time::timeout(
                 Duration::from_secs(10),
@@ -4627,7 +4743,11 @@ mod fast_path_prefetch_tests {
             .expect("both partitions end");
             rows[0].extend(r0.expect("partition 0 completes"));
             rows[1].extend(r1.expect("partition 1 completes"));
-            assert_eq!(rows.to_vec(), unlimited.rows, "pipelined {pipelined}");
+            if pipelined {
+                assert_drained_once(&rows, &d);
+            } else {
+                assert_eq!(rows.to_vec(), unlimited_off.rows);
+            }
             assert_eq!(metric_total(plan.as_ref(), "fan_out_narrowings"), 1);
             assert_eq!(metric_total(plan.as_ref(), "segments_opened"), 6);
             drop(s0);
