@@ -474,8 +474,8 @@ fn route_sizing(
 ///
 /// `largest_input` stands in for what the route sizes the spill on, the
 /// largest input's decoded group price ([`input_estimate`]). A smaller
-/// figure gives at least as many spill workers, never fewer; the range
-/// workers do not read it.
+/// figure gives at least as many spill workers; the range workers do not
+/// read it.
 pub(super) fn predicted_route_workers(
     config: &CompactorConfig,
     ceiling: u64,
