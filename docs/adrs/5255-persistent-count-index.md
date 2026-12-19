@@ -535,7 +535,8 @@ force-2 re-encode (`--reencode-compaction-parts`), and `maintain migrate`
 when it republishes an output. Each of these writes new parts, and the
 index is built from the same encode. No path builds an index for parts it
 does not write (decision 8). Nothing on the ingest or acknowledgement path
-builds or reads an index.
+builds or reads an index. (Since amended for the scatter route and the
+writer's block check: see the writer-scope amendment below.)
 
 **S1c gates the builder.** S1b's GO does not cover this builder (Context).
 S1c measures it in the census, on all six cells, against S1b's bands,
@@ -722,7 +723,8 @@ unreferenced.
 
 The index lives and dies with the output that publishes it. Its protection
 and deletion key on the publishing record, as the L1 parts' do, and not on
-the catalog.
+the catalog. (Since amended for the order the erasure and force-2 builders
+land in: see the writer-scope amendment below.)
 
 | Event | What happens to the index | Rule it follows |
 |---|---|---|
@@ -1053,7 +1055,9 @@ without the Q07 and rare-indicator rows of S3, which report but do not
 gate (owner decision, below). A result
 between GO and STOP is neither: the owner registers one change on #5255
 before a rerun. On STOP the default stays off, the evidence goes on epic
-#5060, and the writer is not enabled anywhere but test fixtures.
+#5060, and the writer is not enabled anywhere but test fixtures. (S3 and
+S5 since amended for the scatter route: see the writer-scope amendment
+below.)
 
 **S1c: the shipping builder in the census (report-only, `ravel-bench`).**
 The census runs the shipping one-pass builder, fed by the RLOG writer's row
@@ -1160,6 +1164,7 @@ in decision 7 on every pull request, not by S5.
 ADR-5060's ordering rule (`5060.md:231-233`) and #855 apply.
 
 Steps 1 and 2 run in parallel. Step 4 waits on both, and on an S1c GO.
+(Steps 4 to 6 since amended: see the writer-scope amendment below.)
 
 1. **The builder track, no format.** The tokenizer identifier and its two
    tests. The one-pass builder as a library with its memory test. S1c in
@@ -1722,3 +1727,62 @@ the merge's row prediction and so which route a unit takes, and the scatter
 route builds no index. S3's tenant is loaded the same way. S5's I1 run
 gates the build's cost under real ingest; no gate reads index coverage
 there.
+
+## Amendment (2026-12-19): the writer's scope (writer-scope amendment)
+
+<!-- amendment-applies: sections="7. The builder inside compaction|8. Lifecycle|11. Go/no-go rules, pre-registered|12. Delivery order: readers and protection before any writer" pointer="writer-scope amendment" -->
+
+Owner decisions taken before the writer (#5268) is wired.
+
+**Decision 7, the scatter route.** Compaction's scatter route builds no
+index: S1c ran with the route off, so no gate covers a builder there. Its
+output is published without field 12, at the record version its content
+needs, and reported as not built with reason `scatter`
+(`count_index::NOT_BUILT_SCATTER`). Turning `count_index_build` on adds no
+routing rule and takes no unit off the route. Queries read such an output as
+`missing` and scan it, so the answer is unchanged and only coverage is lost.
+A scatter builder is wired only after its own census cell, with the route on
+and a tenant ingested in real order, reads GO on decision 11's S1c rows.
+
+**Decision 7, the writer's block check.** The reader compares the block
+counts an index lists only for the objects a statement opens. The writer
+therefore checks every part before it commits the part's staging: it reads
+SKIP_IDX level 0 of the bytes it is about to PUT, takes OBJECTS' block
+counts from there, and abandons the index (reason `block_geometry`) when the
+staged blocks differ from those bytes in number or in rows per block. The
+output is then published without the index. Checking only the total misses
+a block shifted from one part to the next, which would give a wrong windowed
+count that the reader serves as covered.
+
+**Decision 7, gates on the writer.** A tokenizer digest that fails its check
+at process start starts no builder (decision 2). The `didx` answer gates
+only the index encode, its PUT and field 12: an answer of 0, a refusal, or
+no installed policy publishes the output without the index and never fails
+the run. The index is PUT with `CreateIfAbsent` before the record. When that
+PUT answers that the key exists, the writer checks the key with a HEAD after
+the record is published and PUTs it again if it is absent. A record whose
+index is absent reads `missing` (`ravel_query::count_index_read`, a
+not-found GET) and scans.
+
+**Decision 8, order of the builders.** The erasure rewrite and the force-2
+re-encode build their index in later changes than compaction (decision 12
+below). Until then each publishes its output without field 12. The
+superseded output's index is not named by the new record, the refold drops
+its reference, and it leaves with the superseded parts, as in the
+supersession row. No answer reads it in between, and no new deletion rule
+is needed.
+
+**Decision 11.** S3 runs the scatter route at the server's default. An
+output the scatter route wrote does not count against S3's "outputs with an
+index (expected all)" stamp; S3 and S5 report outputs by route and by
+not-built reason, and the default flip weighs the scatter share.
+
+**Decision 12.** Step 4 lands as separate changes, in order: the merge side
+(the index result returned from the part build, the tokenizer and block
+checks, nothing PUT); publication (the bounded encode, the PUT, field 12,
+the `didx` gate); the server switch and the budget deduction; the erasure
+rewrite builder; the force-2 builder. S3 and S5 may run once compaction's
+writer and the server switch are on main. Step 6, the default flip, also
+needs the erasure and force-2 builders, the `cidx/` walk in `verify-custody`
+(moved here from step 2), and either a scatter builder at GO or the owner's
+acceptance of the scatter share S5 reports.
