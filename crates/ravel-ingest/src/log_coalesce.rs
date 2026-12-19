@@ -560,13 +560,15 @@ mod tests {
     }
 
     /// The bytes [`est_columnar_bytes`] charges `b` once per batch rather than
-    /// per row or cell: its column directory and bitmaps
-    /// ([`directory_bytes`]), every offset of its body and severity text, its
-    /// trace and span id bitmaps, and its stream directory. A merge keeps the
-    /// rest, so the pieces' summed charge exceeds the merged batch's by
-    /// exactly the drop in this figure (ADR-5200 decision 1).
+    /// per row or cell: the `ColumnarLogBatch` struct, its column directory
+    /// and bitmaps ([`directory_bytes`]), every offset of its body and
+    /// severity text, its trace and span id bitmaps, and its stream
+    /// directory. A merge keeps the rest, so the pieces' summed charge
+    /// exceeds the merged batch's by exactly the drop in this figure
+    /// (ADR-5200 decision 1).
     fn per_batch_bytes(b: &ColumnarLogBatch) -> usize {
-        directory_bytes(b)
+        size_of::<ColumnarLogBatch>()
+            + directory_bytes(b)
             + size_of::<u32>() * (b.body.offsets().len() + b.severity_text.offsets().len())
             + b.trace_id_validity.bytes().len()
             + b.span_id_validity.bytes().len()
