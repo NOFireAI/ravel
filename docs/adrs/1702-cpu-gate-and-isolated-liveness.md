@@ -794,7 +794,9 @@ it:
   the closing one, sized by the part's stored-size estimate, and the part's
   footer read-back with its content hash, sized by the object. (An encode
   or read-back that a scatter route unit runs on its idle cores is not a
-  gate job: see the idle-tier amendment below.)
+  gate job: see the idle-tier amendment below. Nor is any encode or
+  read-back of a scatter route unit on ADR-3853's low-priority pool: see
+  the low-priority pool amendment below.)
 - `compaction`, RSPAN: each block's decode, sized by its raw bytes, and each
   part's encode with its footer read-back and content hash, sized by the
   part's record estimate.
@@ -1166,7 +1168,9 @@ permit, and is counted at the `compaction` site neither as a job nor as an
 inline run. The gate's inline floor is not consulted for it. An encode or
 read-back that holds one of the unit's share permits is a gate job exactly
 as Task 10 says, and so is every one with the setting off, of a unit with
-no CPU budget, and of the two-level merge.
+no CPU budget, and of the two-level merge. (Except a unit on ADR-3853's
+low-priority pool, which has no CPU budget and no gate job: see the
+low-priority pool amendment below.)
 
 **Why.** Queries and maintenance share the read gate's permits. A gate job
 runs on tokio's blocking pool at the priority of every other blocking
@@ -1195,3 +1199,38 @@ the encodes and read-backs that ran under idle permits are two per part,
 with no inline run. With no idle tier every encode and read-back is a gate
 job, which `the_read_gate_runs_no_more_of_a_units_encodes_than_its_budget`
 pins as before.
+
+## Amendment (2026-12-19): the low-priority pool amendment, a compaction unit on the low-priority pool asks the read gate for nothing (issue #3853)
+
+<!-- amendment-applies: sections="Amendment (2026-10-10): the write path and maintenance on the gates (issue #2669)|Amendment (2026-12-14): the idle-tier amendment, compaction encodes on idle low-priority cores leave the read gate (issue #3853)" pointer="low-priority pool amendment" -->
+
+The idle-tier amendment takes a part encode or read-back off the read gate
+when it holds an idle permit, and leaves every other one a gate job.
+ADR-3853's low-priority amendment adds a setting
+(`CompactorConfig::rlog_unit_cpu_low_priority`,
+`--maintain-unit-cpu-low-priority`, off by default) under which a scatter
+route unit held on the CPU share runs every CPU-bound step on the
+maintenance CPU pool, with no unit CPU budget.
+
+**Decision.** No part encode or read-back of such a unit is a read gate
+job. Each runs on the maintenance CPU pool under one of the unit's permits,
+asks the gate for no permit, and is counted at the `compaction` site neither
+as a job nor as an inline run. The gate's inline floor is not consulted.
+With the setting off, for a unit that amendment leaves out, and for a unit
+whose pool has no low-priority thread, every encode and read-back is a gate
+job as Task 10 and the idle-tier amendment say.
+
+**Why.** The idle-tier amendment's reason, for every step and not only the
+ones above the share: a job on a nice 19 thread can take far longer than its
+work while ingest and queries keep the machine busy, and a gate permit held
+through that time is kept from a query.
+
+**What still bounds these jobs.** The unit's permits, as many as there are
+usable cores, and the pool's threads, the same number for the whole process
+(ADR-3853, low-priority amendment, L4). No gated maintenance unit carries a
+byte charge (Task 10), so leaving the gate drops no memory accounting.
+
+**Tests.** In `crates/ravel-maintain/src/rlog/scatter_build.rs`,
+`a_low_priority_build_asks_the_read_gate_for_nothing`: the `compaction`
+site counts 0 jobs and 0 inline runs for a low-priority build and two jobs
+per part for the same build with no budget.
