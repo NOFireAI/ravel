@@ -142,6 +142,20 @@ flush writes. T1 shows that on the bench input: identical object bytes,
 and ingest CPU per line inside its band. If either fails, T1 keeps the
 mark on the old figure through a separate function and says so.
 
+A second reader was found in review of T1: a log flush passes the
+buffer's charge to the write gate as its input size, and the gate runs an
+encode inline, without a CPU permit, when that is under its 1 MiB floor
+(`DEFAULT_WRITE_INLINE_FLOOR_BYTES`, crates/ravel-ingest/src/write_gate.rs).
+The floor keeps its value and reads the new charge, so a columnar flush
+under the floor holds about three times the rows it did. T1 measures the
+encode time of a floor-sized flush before and after and records both in
+docs/ingest.md. Above 25 ms after, the floor's input goes back to the old
+figure through a separate function.
+
+The charge also counts the batch struct itself, once per buffered batch:
+a buffer can hold thousands of one-row pieces below the coalesce marks,
+and for those the struct is comparable to the payload.
+
 The backstop rule itself does not change: an eighth of the ceiling, capped
 at 64 MiB. `buffer_memory_backstop_bytes` and the server help text that is
 asserted against it are untouched.
