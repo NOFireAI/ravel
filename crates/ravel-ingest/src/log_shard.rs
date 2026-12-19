@@ -1032,10 +1032,12 @@ impl LogTenantBuf {
     /// representation this buffer holds, as a write of their shape merges:
     /// rows into a columnar buffer are converted, and batches into a row
     /// buffer convert its rows, checked against every handed-back batch. A
-    /// refusal leaves the buffer as it was. Handed-back batches form their own
-    /// run, never shared with submitted pieces before or after them: they
-    /// merge among themselves, uncounted, so every counted run holds only
-    /// submitted pieces.
+    /// refusal from that conversion leaves the buffer as it was; a refusal
+    /// from a later batch leaves the batches merged before it in the buffer,
+    /// in a closed run that no later piece joins. Handed-back batches form
+    /// their own run, shared with no submitted piece before or after them:
+    /// they merge among themselves, uncounted, so every counted run holds
+    /// only submitted pieces.
     fn merge_hand_back(&mut self, payload: FlushPayload) -> Result<(), MergeRefusal> {
         match payload {
             FlushPayload::Rows(records) => {
@@ -1043,14 +1045,29 @@ impl LogTenantBuf {
             }
             FlushPayload::Columnar(batches) => {
                 self.convert_buffered_rows(&batches)?;
-                self.restart_piece_tail();
-                for batch in batches {
-                    self.merge_columnar_unstamped(batch, None)?;
-                }
-                self.restart_piece_tail();
+                self.merge_hand_back_batches(batches, |buf, batch| {
+                    buf.merge_columnar_unstamped(batch, None)
+                })?;
             }
         }
         Ok(())
+    }
+
+    /// Appends `batches` through `merge_one` in a piece run of their own:
+    /// the tail is restarted before the first batch and again after the loop,
+    /// whether it ended with every batch merged or with a refusal, which is
+    /// returned once the run is closed.
+    fn merge_hand_back_batches(
+        &mut self,
+        batches: Vec<ColumnarLogBatch>,
+        mut merge_one: impl FnMut(&mut Self, ColumnarLogBatch) -> Result<usize, MergeRefusal>,
+    ) -> Result<(), MergeRefusal> {
+        self.restart_piece_tail();
+        let merged = batches
+            .into_iter()
+            .try_for_each(|batch| merge_one(self, batch).map(drop));
+        self.restart_piece_tail();
+        merged
     }
 
     /// Starts an empty piece run after every batch the buffer holds.
@@ -7051,6 +7068,122 @@ mod tests {
             "the submitted pieces stay alone and the handed-back ones merge"
         );
         h.shutdown().await;
+    }
+
+    /// The row count of each batch in a columnar buffer.
+    fn buffered_rows(buf: &LogTenantBuf) -> Vec<usize> {
+        let BufContent::Columnar(batches) = &buf.content else {
+            panic!("the buffer holds columnar batches");
+        };
+        batches.iter().map(|b| b.num_rows).collect()
+    }
+
+    /// Issue #5310, after a buffer holds `handed`, ten handed-back pieces of
+    /// 400 rows: the next submitted piece (the first of `submitted`, the
+    /// eleven coalescing pieces) joins no run with them and counts nothing,
+    /// and the ten after it merge among themselves, one merge of eleven
+    /// inputs.
+    fn assert_hand_back_run_closed(
+        buf: &mut LogTenantBuf,
+        metrics: &LogIngestMetrics,
+        handed: &[ColumnarLogBatch],
+        submitted: Vec<ColumnarLogBatch>,
+    ) {
+        use crate::log_metrics::PieceMergesSnapshot;
+        assert_eq!(
+            buffered_rows(buf),
+            vec![400; 10],
+            "ten handed-back pieces, 4,000 rows, no merge among them"
+        );
+        assert_eq!(
+            buf.est_bytes,
+            handed.iter().map(est_columnar_bytes).sum::<usize>(),
+            "the estimate is the sum over the ten handed-back pieces"
+        );
+        let mut submitted = submitted.into_iter();
+        let first = submitted.next().expect("eleven pieces");
+        buf.merge_columnar(first, BASE_NS, metrics)
+            .expect("a piece into a columnar buffer");
+        assert_eq!(
+            metrics.snapshot().piece_merges,
+            PieceMergesSnapshot::default(),
+            "nothing counted on the next submitted piece"
+        );
+        assert_eq!(
+            buffered_rows(buf),
+            vec![400; 11],
+            "the submitted piece stays alone"
+        );
+        for piece in submitted {
+            buf.merge_columnar(piece, BASE_NS, metrics)
+                .expect("a piece into a columnar buffer");
+        }
+        assert_eq!(
+            metrics.snapshot().piece_merges,
+            PieceMergesSnapshot {
+                merges: 1,
+                inputs: 11,
+                ..PieceMergesSnapshot::default()
+            },
+            "one merge of the eleven submitted pieces"
+        );
+        let mut want = vec![400; 10];
+        want.push(4_400);
+        assert_eq!(
+            buffered_rows(buf),
+            want,
+            "the handed-back pieces stay alone and the submitted ones merge"
+        );
+    }
+
+    fn coalesce_pieces(n: usize) -> Vec<ColumnarLogBatch> {
+        coalesce_writes()
+            .iter()
+            .take(n)
+            .map(|records| ColumnarLogBatch::try_from_rows(records).expect("a piece"))
+            .collect()
+    }
+
+    /// Issue #5310: a hand-back whose eleventh batch is refused keeps the ten
+    /// merged before it in a closed run. The refusal is injected through the
+    /// per-batch step, which no shipped input refuses after the conversion.
+    #[test]
+    fn a_hand_back_that_fails_partway_closes_its_run() {
+        let metrics = LogIngestMetrics::default();
+        let mut buf = LogTenantBuf::default();
+        let handed = coalesce_pieces(11);
+        let mut calls = 0usize;
+        let refusal = buf
+            .merge_hand_back_batches(handed.clone(), |buf, batch| {
+                calls += 1;
+                if calls == 11 {
+                    return Err(MergeRefusal {
+                        reason: LinesRefusedReason::StreamCollisionAcrossShapes,
+                        error: LogWriteError::StreamIdCollision("injected".into()),
+                    });
+                }
+                buf.merge_columnar_unstamped(batch, None)
+            })
+            .expect_err("the eleventh batch is refused");
+        assert_eq!(
+            refusal.reason,
+            LinesRefusedReason::StreamCollisionAcrossShapes
+        );
+        assert_eq!(calls, 11);
+        let merged = handed[..10].to_vec();
+        assert_hand_back_run_closed(&mut buf, &metrics, &merged, handed);
+    }
+
+    /// Issue #5310: a hand-back whose every batch merges closes its run too.
+    #[test]
+    fn a_hand_back_that_succeeds_closes_its_run() {
+        let metrics = LogIngestMetrics::default();
+        let mut buf = LogTenantBuf::default();
+        let pieces = coalesce_pieces(11);
+        buf.merge_hand_back(FlushPayload::Columnar(pieces[..10].to_vec()))
+            .expect("the handed-back pieces merge");
+        let merged = pieces[..10].to_vec();
+        assert_hand_back_run_closed(&mut buf, &metrics, &merged, pieces);
     }
 
     /// Issue #5285 probe: thread CPU per line of the shard buffer's merge of
