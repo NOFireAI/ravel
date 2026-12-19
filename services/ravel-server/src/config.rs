@@ -1295,7 +1295,10 @@ pub struct Cli {
     /// up to `--maintain-unit-concurrency` at which the unit's estimated wall
     /// time, from its row count and the level worker counts that grant
     /// gives, stays within `--maintain-unit-admission-fraction` of
-    /// `max_compaction_lifetime`. A unit whose grant is not free yet waits
+    /// `max_compaction_lifetime`. Under the `--mode all` CPU share, the k = 1
+    /// grant of a unit that can take the scatter route is priced instead by
+    /// the route model, from its row count and the spill and range worker
+    /// counts the route would size there. A unit whose grant is not free yet waits
     /// for a later maintain tick; one that fits at no k runs alone. It never
     /// refuses a unit. With this flag every unit starts at once with 1/m of
     /// the budget and cores, m being `--maintain-unit-concurrency`, as
@@ -1330,8 +1333,9 @@ pub struct Cli {
     /// the share's cores where the scatter route can take it (the default).
     /// Where it cannot (`--no-maintain-rlog-scatter`, no scratch directory,
     /// a stored-size segment target below the memory split target, or a
-    /// bucket for which admission remembers a route refusal or a lifetime
-    /// abandon of a `share_route` run), it runs alone on the least
+    /// bucket for which admission remembers a route refusal, a lifetime
+    /// abandon of a `share_route` run or a lifetime abandon of a run admitted
+    /// on the route price), it runs alone on the least
     /// core count above the share at which it fits, or on the whole machine
     /// when it fits at none. The share
     /// needs unit admission: with
@@ -1354,8 +1358,11 @@ pub struct Cli {
     /// hold one permit of as many as the unit has cores, and the window step
     /// runs on the blocking pool, not on an async worker thread. Off by
     /// default: with the budget on, the build of the unit it was sized on is
-    /// predicted, not measured, to take 393 to 459 s where it took 263 s,
-    /// and unit admission does not price that. The unit's "scatter route
+    /// predicted, not measured, to take 393 to 459 s where it took 263 s.
+    /// With the budget on, unit admission prices the k = 1 grant of a unit
+    /// that can take the route under the CPU share with the budgeted route
+    /// model, and every other grant with the two-level model, which does
+    /// not price the budget. The unit's "scatter route
     /// built the unit" line reports `cpu_budget_cores` (0 when off),
     /// `cpu_peak_running`, `cpu_wait_ns`, `cpu_busy_ns` (the steps' wall
     /// time) and `cpu_busy_oncpu_ns` (their threads' on-CPU time over the
