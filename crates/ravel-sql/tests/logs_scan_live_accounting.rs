@@ -75,15 +75,13 @@ enum Route {
 }
 
 impl Route {
-    /// The ranged route's statement carries a `LIMIT` no partition reaches,
-    /// which pushes a fetch into the scan: a fast-path scan with a fetch
-    /// keeps the static deal, one object per partition, with no prefetch.
-    /// Without it the scan is a full drain (issue #5335), whose partition
-    /// that opens first claims the other object as a prefetch while its own
-    /// open is in flight, so no second partition would hold an open.
+    /// The ranged route's statement is a full drain (issue #5335): both
+    /// partitions take from one shared queue. Its two objects never outnumber
+    /// the two partitions, so no prefetch claims an object and each
+    /// partition opens one.
     fn sql(self) -> &'static str {
         match self {
-            Route::RangedFastPath => "SELECT ts FROM logs LIMIT 1000",
+            Route::RangedFastPath => "SELECT ts FROM logs",
             Route::UnplannedUnits => "SELECT ts FROM logs WHERE has_word(body, 'line')",
         }
     }

@@ -1228,8 +1228,20 @@ partition does (issue #5335).
   hold segments it has taken from the queue, never segments another
   partition holds. A ranged segment is taken for prefetch only while it is
   at the head of the queue; a whole-object head stops the prefetch, as it
-  does in the static deal. A segment handed back by a revoked prefetch or a
-  refused open goes back to the partition that took it, not to the queue.
+  does in the static deal. A prefetch takes from the queue only while the
+  queue holds more segments than the round has partitions, a test made and
+  the head taken under the queue's one lock; the last partitions-many
+  segments are taken only by a partition that needs its next segment. A
+  partition's own take is unaffected: it takes the head whenever it needs
+  its next segment. Without this bound, a partition whose first open is in
+  flight would claim the next segment as a prefetch, and with about as
+  many segments as partitions (the fast path requires at least as many)
+  half the partitions would get none. With it, every partition gets a
+  first segment and a prefetch never takes work an idle partition could
+  start; with many more segments than partitions, prefetch still runs
+  until the last partitions-many segments remain. A segment handed back by
+  a revoked prefetch or a refused open goes back to the partition that took
+  it, not to the queue.
   A partition whose stream is dropped keeps what it has taken: those
   segments are not returned to the queue and no other partition reads them.
   DataFusion drops a scan stream when the query is cancelled or has failed,
@@ -1252,10 +1264,10 @@ fetch memory refusal, a full drain's GET count equals the static deal's.
 A warm cache's hits and the opens a refusal re-issues depend on the order
 segments are opened in, which the queue changes. A full drain stopped
 early by a limit it did not take as a fetch or a hint now reads the
-largest objects first, before it stops. Partition 0 still records the rows outside the query window.
-The declared partition count and the conjuncts that decide whether a scan
-takes the fast path are unchanged; object size orders a full drain's queue
-and decides nothing else.
+largest objects first, before it stops. Partition 0 still records the
+rows outside the query window. The declared partition count and the
+conjuncts that decide whether a scan takes the fast path are unchanged;
+object size orders a full drain's queue and decides nothing else.
 
 Before this change, the heaviest partition of the measured full scan was
 dealt 1.43 times the mean partition's bytes (issue #5335 comment
@@ -1271,6 +1283,10 @@ differed only by this change.
 | range of those 16 tries | 8.90 to 13.85 s | 7.88 to 8.52 s | issue #5335 comment 7870435023 |
 | GETs and bytes per full scan | 435, 13,616,730,744 | 435, 13,616,730,744 | issue #5335 comment 7870435023 |
 
+The prefetch threshold above (a prefetch takes from the queue only while
+it holds more segments than the round has partitions) was added after
+this measurement, which ran without it (issue #5335).
+
 The rows were identical in every try. The pre-registration also had a
 slow-tail-seconds row and a control-statement GET-count row, and both
 missed for reasons of measurement definition, not because of the change.
@@ -1278,15 +1294,21 @@ Issue #5335 comment 7870435023 gives both.
 
 `crates/ravel-sql/src/logs_scan/plan.rs` pins the order and the take:
 `units_leave_the_queue_largest_first_ties_by_snapshot_index`,
-`take_next_if_leaves_a_refused_head_in_place`, and
+`take_next_if_leaves_a_refused_head_in_place`,
+`take_next_if_takes_only_while_the_queue_holds_more_than_k`, and
 `every_relevant_segment_once_in_descending_size` (a proptest).
 `crates/ravel-sql/src/logs_scan/scan.rs` pins take-next ownership
 (`partition_0_alone_drains_every_segment_and_leaves_the_rest_nothing`),
 the largest-first hand-out (`the_queue_hands_out_the_largest_object_first`),
 the static deal under a fetch limit, a limit hint and a confirmed TopK
-(`fetch_limit_hint_and_topk_scans_keep_the_static_deal`), and what a dropped
+(`fetch_limit_hint_and_topk_scans_keep_the_static_deal`), what a dropped
 partition keeps
-(`a_dropped_partition_keeps_its_claims_and_no_segment_is_read_twice`).
+(`a_dropped_partition_keeps_its_claims_and_no_segment_is_read_twice`),
+and the prefetch threshold: one segment per partition with as many
+segments as partitions
+(`as_many_segments_as_partitions_gives_each_partition_one`), and prefetch
+claims only while the queue holds more segments than partitions
+(`prefetch_claims_only_while_the_queue_holds_more_than_the_partitions`).
 `crates/ravel-sql/tests/logs_full_drain_queue.rs` pins, at 1, 2, 3 and 5
 partitions on both read routes, that a full drain opens every segment once
 and issues the same GETs per object as the static deal
