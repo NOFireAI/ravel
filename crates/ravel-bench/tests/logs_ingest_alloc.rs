@@ -1,5 +1,6 @@
-//! Argument parsing, band scaling and checks of the allocator share bench
-//! (issue #5195), and, under the `profiling` feature, one small profiled run.
+//! Argument parsing, band scaling, checks and report of the allocator share
+//! bench (issue #5195), and, under the `profiling` feature, one small profiled
+//! run.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 #[path = "../benches/logs_ingest_alloc.rs"]
@@ -8,11 +9,14 @@ mod alloc_bench;
 
 use alloc_bench::logs_ingest_cpu::RequestShape;
 use alloc_bench::{
-    Arm, ArmBands, ArmFigures, BAND_LINES, DIRECT_ALLOC_SHARE_BAND, DIRECT_SAMPLES_BAND,
-    ROW_ALLOC_SHARE_BAND, ROW_SAMPLES_BAND, arm_checks, arm_figures, build_checks, direction_held,
-    parse_args, scaled_samples_band,
+    AllocCheck, Arm, ArmBands, ArmFigures, ArmOutput, BAND_LINES, BAND_SAMPLE_HZ,
+    DEFAULT_SAMPLE_HZ, DIRECT_ALLOC_SHARE_BAND, DIRECT_SAMPLES_BAND, Direction, Host,
+    ROW_ALLOC_SHARE_BAND, ROW_SAMPLES_BAND, SAMPLES_RATIO_BAND_199, SAMPLES_RATIO_BAND_997,
+    arm_checks, arm_figures, build_checks, direction, parse_args, report_json, report_text,
+    scaled_samples_band,
 };
 use ravel_bench::profiling::{FramePointerCheck, LeafShare, MAX_UNATTRIBUTED_SHARE};
+use serde_json::{Value, json};
 
 fn argv(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| a.to_string()).collect()
@@ -25,6 +29,11 @@ fn defaults_are_both_arms_and_the_pre_registered_bands() {
     assert_eq!(a.lines, 2_000_000);
     assert_eq!(a.seed, 0x4956);
     assert_eq!(a.arms, vec![Arm::Row, Arm::Direct]);
+    assert_eq!(a.sample_hz, 997);
+    assert_eq!(DEFAULT_SAMPLE_HZ, 997);
+    assert_eq!(BAND_SAMPLE_HZ, 997);
+    assert_eq!(a.samples_ratio_band, (0.10, 0.35));
+    assert!(!a.samples_ratio_band_given);
     assert_eq!(a.row.samples, (25_000.0, 50_000.0));
     assert_eq!(a.row.alloc_share, (0.05, 0.30));
     assert_eq!(a.direct.samples, (15_000.0, 50_000.0));
@@ -35,6 +44,8 @@ fn defaults_are_both_arms_and_the_pre_registered_bands() {
     assert_eq!(ROW_ALLOC_SHARE_BAND, (0.05, 0.30));
     assert_eq!(DIRECT_SAMPLES_BAND, (15_000.0, 50_000.0));
     assert_eq!(DIRECT_ALLOC_SHARE_BAND, (0.03, 0.30));
+    assert_eq!(SAMPLES_RATIO_BAND_997, (0.10, 0.35));
+    assert_eq!(SAMPLES_RATIO_BAND_199, (0.80, 1.05));
 }
 
 #[test]
@@ -49,6 +60,8 @@ fn every_flag_parses() {
         "7",
         "--arms",
         "direct",
+        "--sample-hz",
+        "199",
         "--samples-band",
         "1,2",
         "--alloc-share-band",
@@ -57,12 +70,17 @@ fn every_flag_parses() {
         "3,4",
         "--direct-alloc-share-band",
         "0.01,0.02",
+        "--samples-ratio-band",
+        "0.5,0.9",
     ]))
     .unwrap();
     assert_eq!(a.shape, RequestShape::Grouped);
     assert_eq!(a.lines, 500_000);
     assert_eq!(a.seed, 7);
     assert_eq!(a.arms, vec![Arm::Direct]);
+    assert_eq!(a.sample_hz, 199);
+    assert_eq!(a.samples_ratio_band, (0.5, 0.9));
+    assert!(a.samples_ratio_band_given);
     assert_eq!(
         a.row,
         ArmBands {
@@ -103,16 +121,37 @@ fn bad_arguments_are_refused() {
         &["--direct-samples-band"],
         &["--shape", "square"],
         &["--reps", "3"],
+        &["--sample-hz", "0"],
+        &["--sample-hz", "abc"],
+        &["--sample-hz", "4294967295", "--samples-ratio-band", "0,1"],
+        &["--samples-ratio-band", "2,1"],
+        // No ratio band is registered at 500 Hz.
+        &["--sample-hz", "500"],
     ] {
         assert!(parse_args(argv(bad)).is_err(), "{bad:?} should be refused");
     }
 }
 
 #[test]
-fn default_samples_bands_scale_with_lines_and_given_ones_do_not() {
+fn the_samples_ratio_band_follows_the_rate_unless_given() {
+    let a = parse_args(argv(&["--sample-hz", "199"])).unwrap();
+    assert_eq!(a.samples_ratio_band, (0.80, 1.05));
+    let a = parse_args(argv(&[
+        "--sample-hz",
+        "500",
+        "--samples-ratio-band",
+        "0.1,0.2",
+    ]))
+    .unwrap();
+    assert_eq!(a.samples_ratio_band, (0.1, 0.2));
+    assert!(a.samples_ratio_band_given);
+}
+
+#[test]
+fn default_samples_bands_scale_with_lines_and_rate_and_given_ones_do_not() {
     assert_eq!(BAND_LINES, 2_000_000);
     assert_eq!(
-        scaled_samples_band((25_000.0, 50_000.0), 500_000),
+        scaled_samples_band((25_000.0, 50_000.0), 500_000, 997),
         (6_250.0, 12_500.0)
     );
     let a = parse_args(argv(&["--lines", "4000000"])).unwrap();
@@ -123,24 +162,42 @@ fn default_samples_bands_scale_with_lines_and_given_ones_do_not() {
     let a = parse_args(argv(&["--lines", "1000000", "--samples-band", "10,20"])).unwrap();
     assert_eq!(a.row.samples, (10.0, 20.0));
     assert_eq!(a.direct.samples, (7_500.0, 25_000.0));
+    // At 199 Hz the 2,000,000-line bands scale by 199/997: the
+    // pre-registered row 4,990 to 9,980 and direct 2,990 to 9,980, rounded.
+    let a = parse_args(argv(&["--sample-hz", "199"])).unwrap();
+    let k = 199.0 / 997.0;
+    assert_eq!(a.row.samples, (25_000.0 * k, 50_000.0 * k));
+    assert_eq!(a.direct.samples, (15_000.0 * k, 50_000.0 * k));
+    assert_eq!(
+        (a.row.samples.0.round(), a.row.samples.1.round()),
+        (4_990.0, 9_980.0)
+    );
+    assert_eq!(
+        (a.direct.samples.0.round(), a.direct.samples.1.round()),
+        (2_994.0, 9_980.0)
+    );
 }
 
-/// A report inside every default band of both arms.
+/// A report inside every default band of both arms at 997 Hz.
 fn passing(samples: u64, share: f64) -> ArmFigures {
     ArmFigures {
+        sample_hz: 997,
         samples,
-        expected_samples: samples as f64,
-        samples_ratio: 1.0,
+        expected_samples: samples as f64 / 0.2,
+        samples_ratio: 0.2,
+        wall_s: 10.0,
+        samples_per_wall_s: samples as f64 / 10.0,
         unattributed_share: 0.0,
         alloc_share: share,
+        leaf_alloc_share: share / 4.0,
         unprofiled_cpu_us_per_line: 20.0,
         profiled_cpu_us_per_line: 22.0,
         alloc_us_per_line: share * 20.0,
     }
 }
 
-fn failed_names(arm: Arm, f: &ArmFigures, b: &ArmBands) -> Vec<String> {
-    arm_checks(arm, f, b, &[], &[])
+fn failed_names(arm: Arm, f: &ArmFigures, b: &ArmBands, ratio: (f64, f64)) -> Vec<String> {
+    arm_checks(arm, f, b, ratio, &[], &[])
         .into_iter()
         .filter(|c| !c.ok)
         .map(|c| c.name)
@@ -150,53 +207,86 @@ fn failed_names(arm: Arm, f: &ArmFigures, b: &ArmBands) -> Vec<String> {
 #[test]
 fn each_band_and_the_unattributed_maximum_fail_their_check_for_each_arm() {
     let defaults = parse_args(argv(&[])).unwrap();
+    let ratio = defaults.samples_ratio_band;
     for arm in [Arm::Row, Arm::Direct] {
         let b = defaults.bands(arm);
         let a = arm.name();
         let ok = passing(30_000, 0.10);
-        assert!(failed_names(arm, &ok, &b).is_empty(), "{arm:?}");
-        assert_eq!(arm_checks(arm, &ok, &b, &[], &[]).len(), 5);
+        assert!(failed_names(arm, &ok, &b, ratio).is_empty(), "{arm:?}");
+        assert_eq!(
+            arm_checks(arm, &ok, &b, ratio, &[], &[])
+                .into_iter()
+                .map(|c| c.name)
+                .collect::<Vec<_>>(),
+            vec![
+                format!("{a}_samples_in_band"),
+                format!("{a}_samples_ratio_in_band"),
+                format!("{a}_unattributed_share_max"),
+                format!("{a}_alloc_share_in_band"),
+                format!("{a}_profiled_harness_checks"),
+                format!("{a}_unprofiled_harness_checks"),
+            ]
+        );
 
         let mut f = ok;
         f.alloc_share = b.alloc_share.1 + 0.01;
         assert_eq!(
-            failed_names(arm, &f, &b),
+            failed_names(arm, &f, &b, ratio),
             vec![format!("{a}_alloc_share_in_band")]
         );
         f.alloc_share = b.alloc_share.0 - 0.01;
         assert_eq!(
-            failed_names(arm, &f, &b),
+            failed_names(arm, &f, &b, ratio),
             vec![format!("{a}_alloc_share_in_band")]
         );
+        // The leaf share is reported beside the band, not checked.
+        let mut f = ok;
+        f.leaf_alloc_share = 0.0;
+        assert!(failed_names(arm, &f, &b, ratio).is_empty());
 
         let mut f = ok;
         f.samples = b.samples.1 as u64 + 1;
         assert_eq!(
-            failed_names(arm, &f, &b),
+            failed_names(arm, &f, &b, ratio),
             vec![format!("{a}_samples_in_band")]
         );
         f.samples = b.samples.0 as u64 - 1;
         assert_eq!(
-            failed_names(arm, &f, &b),
+            failed_names(arm, &f, &b, ratio),
             vec![format!("{a}_samples_in_band")]
         );
 
         let mut f = ok;
+        f.samples_ratio = 0.36;
+        assert_eq!(
+            failed_names(arm, &f, &b, ratio),
+            vec![format!("{a}_samples_ratio_in_band")]
+        );
+        f.samples_ratio = 0.09;
+        assert_eq!(
+            failed_names(arm, &f, &b, ratio),
+            vec![format!("{a}_samples_ratio_in_band")]
+        );
+        f.samples_ratio = 0.35;
+        assert!(failed_names(arm, &f, &b, ratio).is_empty());
+
+        let mut f = ok;
         f.unattributed_share = MAX_UNATTRIBUTED_SHARE + 0.001;
         assert_eq!(
-            failed_names(arm, &f, &b),
+            failed_names(arm, &f, &b, ratio),
             vec![format!("{a}_unattributed_share_max")]
         );
         f.unattributed_share = MAX_UNATTRIBUTED_SHARE;
-        assert!(failed_names(arm, &f, &b).is_empty());
+        assert!(failed_names(arm, &f, &b, ratio).is_empty());
 
-        let names: Vec<String> = arm_checks(arm, &ok, &b, &["lines_stored_equals_sent"], &[])
-            .into_iter()
-            .filter(|c| !c.ok)
-            .map(|c| c.name)
-            .collect();
+        let names: Vec<String> =
+            arm_checks(arm, &ok, &b, ratio, &["lines_stored_equals_sent"], &[])
+                .into_iter()
+                .filter(|c| !c.ok)
+                .map(|c| c.name)
+                .collect();
         assert_eq!(names, vec![format!("{a}_profiled_harness_checks")]);
-        let names: Vec<String> = arm_checks(arm, &ok, &b, &[], &["http_failures_zero"])
+        let names: Vec<String> = arm_checks(arm, &ok, &b, ratio, &[], &["http_failures_zero"])
             .into_iter()
             .filter(|c| !c.ok)
             .map(|c| c.name)
@@ -206,26 +296,35 @@ fn each_band_and_the_unattributed_maximum_fail_their_check_for_each_arm() {
 }
 
 #[test]
-fn figures_follow_the_leaf_share_and_the_unprofiled_cpu() {
+fn figures_follow_the_profile_the_rate_and_the_unprofiled_cpu() {
     let leaf = LeafShare {
-        matched: 3_000,
+        matched: 1_000,
+        frame_matched: 3_000,
         unattributed: 100,
         total: 20_000,
     };
-    // 20 s of profiled process CPU at 997 Hz is 19,940 expected samples.
-    let f = arm_figures(leaf, 20_000_000_000, 11.0, 10.0);
+    // 20 s of profiled process CPU at 997 Hz is 19,940 expected samples; at
+    // 199 Hz, 3,980.
+    let f = arm_figures(leaf, 997, 20_000_000_000, 40_000_000_000, 11.0, 10.0);
+    assert_eq!(f.sample_hz, 997);
     assert_eq!(f.samples, 20_000);
     assert_eq!(f.expected_samples.to_bits(), 19_940.0f64.to_bits());
     assert_eq!(
         f.samples_ratio.to_bits(),
         (20_000.0f64 / 19_940.0).to_bits()
     );
+    assert_eq!(f.wall_s.to_bits(), 40.0f64.to_bits());
+    assert_eq!(f.samples_per_wall_s.to_bits(), 500.0f64.to_bits());
     assert_eq!(f.alloc_share.to_bits(), 0.15f64.to_bits());
+    assert_eq!(f.leaf_alloc_share.to_bits(), 0.05f64.to_bits());
     assert_eq!(f.unattributed_share.to_bits(), 0.005f64.to_bits());
     assert_eq!(f.alloc_us_per_line.to_bits(), (0.15f64 * 10.0).to_bits());
     assert_eq!(f.profiled_cpu_us_per_line.to_bits(), 11.0f64.to_bits());
-    let empty = arm_figures(LeafShare::default(), 0, 0.0, 0.0);
+    let f = arm_figures(leaf, 199, 20_000_000_000, 40_000_000_000, 11.0, 10.0);
+    assert_eq!(f.expected_samples.to_bits(), 3_980.0f64.to_bits());
+    let empty = arm_figures(LeafShare::default(), 997, 0, 0, 0.0, 0.0);
     assert_eq!(empty.samples_ratio.to_bits(), 0.0f64.to_bits());
+    assert_eq!(empty.samples_per_wall_s.to_bits(), 0.0f64.to_bits());
 }
 
 #[test]
@@ -254,18 +353,202 @@ fn build_checks_refuse_a_missing_feature_and_a_frame_pointer_refusal() {
     );
 }
 
-#[test]
-fn direction_is_direct_below_row() {
-    assert!(direction_held(&passing(1, 0.20), &passing(1, 0.10)));
-    assert!(!direction_held(&passing(1, 0.10), &passing(1, 0.10)));
-    assert!(!direction_held(&passing(1, 0.10), &passing(1, 0.20)));
+fn verified_build() -> Vec<AllocCheck> {
+    build_checks(
+        true,
+        &FramePointerCheck::Verified {
+            count: 9_000,
+            exe: "x".to_string(),
+        },
+    )
 }
 
-/// One small profiled run through the bench's probe: the sample count is
-/// within a factor of two of its measured ratio to 997 times the window's
-/// process CPU, and the
-/// innermost attributed frames include Ravel's own code, which pins the frame
-/// order (outermost first, every leaf would be a thread entry).
+fn output(arm: Arm, f: ArmFigures) -> ArmOutput {
+    let args = parse_args(argv(&[])).unwrap();
+    ArmOutput {
+        arm,
+        figures: Some(f),
+        checks: arm_checks(arm, &f, &args.bands(arm), args.samples_ratio_band, &[], &[]),
+        unprofiled: json!({}),
+        profiled: json!({}),
+        flamegraph: format!("/x/logs_ingest_alloc-{}.svg", arm.name()),
+    }
+}
+
+#[test]
+fn direction_is_evaluated_only_when_every_validity_check_passed() {
+    let build = verified_build();
+    let row = output(Arm::Row, passing(30_000, 0.20));
+    let direct = output(Arm::Direct, passing(30_000, 0.10));
+    assert_eq!(
+        direction(&build, &[row.clone(), direct.clone()]),
+        Direction::Evaluated(true)
+    );
+    assert_eq!(
+        direction(
+            &build,
+            &[output(Arm::Row, passing(30_000, 0.10)), direct.clone()]
+        ),
+        Direction::Evaluated(false)
+    );
+    // An allocator share outside its band is not a validity check.
+    let out_of_band = passing(30_000, 0.40);
+    assert_eq!(
+        direction(&build, &[output(Arm::Row, out_of_band), direct.clone()]),
+        Direction::Evaluated(true)
+    );
+    // Each validity check that fails is named.
+    let mut low_ratio = passing(30_000, 0.20);
+    low_ratio.samples_ratio = 0.05;
+    let mut unattributed = passing(30_000, 0.10);
+    unattributed.unattributed_share = 0.03;
+    assert_eq!(
+        direction(
+            &build,
+            &[
+                output(Arm::Row, low_ratio),
+                output(Arm::Direct, unattributed)
+            ]
+        ),
+        Direction::NotEvaluated(vec![
+            "row_samples_ratio_in_band".to_string(),
+            "direct_unattributed_share_max".to_string(),
+        ])
+    );
+    let refused = build_checks(true, &FramePointerCheck::Refused("1519".to_string()));
+    assert_eq!(
+        direction(&refused, &[row.clone(), direct.clone()]),
+        Direction::NotEvaluated(vec!["frame_pointers".to_string()])
+    );
+    let mut harness = row.clone();
+    harness.checks = arm_checks(
+        Arm::Row,
+        &passing(30_000, 0.20),
+        &parse_args(argv(&[])).unwrap().row,
+        SAMPLES_RATIO_BAND_997,
+        &["lines_stored_equals_sent"],
+        &[],
+    );
+    assert_eq!(
+        direction(&build, &[harness, direct.clone()]),
+        Direction::NotEvaluated(vec!["row_profiled_harness_checks".to_string()])
+    );
+    assert_eq!(
+        direction(&build, std::slice::from_ref(&row)),
+        Direction::NotEvaluated(vec!["direct arm not run".to_string()])
+    );
+}
+
+fn host() -> Host {
+    Host {
+        cpu_model: Some("cpu".to_string()),
+        cores: 16,
+        loadavg_before: "0.10 0.20 0.30 1/100 1".to_string(),
+        loadavg_after: "0.40 0.50 0.60 1/100 2".to_string(),
+    }
+}
+
+/// The JSON and the text of a fixed report carry every figure, flag and
+/// check, and the direction only when every validity check passed.
+#[test]
+fn the_report_carries_every_new_figure_flag_and_check() {
+    let args = parse_args(argv(&["--sample-hz", "199"])).unwrap();
+    let build = verified_build();
+    let mut row_f = passing(6_000, 0.20);
+    row_f.sample_hz = 199;
+    row_f.samples_ratio = 0.9;
+    let mut direct_f = passing(6_000, 0.10);
+    direct_f.sample_hz = 199;
+    direct_f.samples_ratio = 0.9;
+    let arm = |a: Arm, f: ArmFigures| ArmOutput {
+        arm: a,
+        figures: Some(f),
+        checks: arm_checks(a, &f, &args.bands(a), args.samples_ratio_band, &[], &[]),
+        unprofiled: json!({}),
+        profiled: json!({}),
+        flamegraph: "f.svg".to_string(),
+    };
+    let arms = vec![arm(Arm::Row, row_f), arm(Arm::Direct, direct_f)];
+    let v = report_json(&args, &host(), &build, &arms);
+    assert_eq!(v["ok"], json!(true));
+    assert_eq!(v["sample_hz"], json!(199));
+    assert_eq!(v["flags"]["sample_hz"], json!(199));
+    assert_eq!(v["flags"]["samples_ratio_band"], json!([0.80, 1.05]));
+    assert_eq!(v["flags"]["samples_ratio_band_given"], json!(false));
+    assert_eq!(v["direct_share_below_row"], json!(true));
+    assert!(v.get("direction_not_evaluated").is_none());
+    let row = &v["arms"][0];
+    assert_eq!(row["valid"], json!(true));
+    assert_eq!(row["bands"]["samples_ratio"], json!([0.80, 1.05]));
+    let figures = &row["figures"];
+    for (key, want) in [
+        ("sample_hz", json!(199)),
+        ("samples", json!(6_000)),
+        ("expected_samples", json!(30_000.0)),
+        ("samples_ratio", json!(0.9)),
+        ("wall_s", json!(10.0)),
+        ("samples_per_wall_s", json!(600.0)),
+        ("unattributed_share", json!(0.0)),
+        ("alloc_share", json!(0.20)),
+        ("leaf_alloc_share", json!(0.05)),
+        ("alloc_us_per_line", json!(4.0)),
+    ] {
+        assert_eq!(figures[key], want, "{key}");
+    }
+    let names: Vec<&str> = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"row_samples_ratio_in_band"));
+    assert!(names.contains(&"direct_samples_ratio_in_band"));
+    assert_eq!(names.len(), 2 + 6 + 6);
+
+    let text = report_text(&args, &host(), &build, &arms);
+    for needle in [
+        "sample_hz 199",
+        "sample rate Hz",
+        "199 x profiled process CPU s",
+        "samples / expected                0.900   band [0.8, 1.05]",
+        "profiled wall s",
+        "samples / wall s                  600.0",
+        "allocator share, leaf",
+        "allocator us/line                 4.000",
+        "row_samples_ratio_in_band",
+        "direct_samples_ratio_in_band",
+        "direct_share_below_row true",
+    ] {
+        assert!(text.contains(needle), "{needle} missing from:\n{text}");
+    }
+
+    // A failed validity check withholds the direction and the allocator
+    // µs per line of the arm that failed it.
+    let mut bad = row_f;
+    bad.samples_ratio = 0.2;
+    let arms = vec![arm(Arm::Row, bad), arm(Arm::Direct, direct_f)];
+    let v = report_json(&args, &host(), &build, &arms);
+    assert_eq!(v["ok"], json!(false));
+    assert!(v.get("direct_share_below_row").is_none());
+    assert_eq!(
+        v["direction_not_evaluated"],
+        json!(["row_samples_ratio_in_band"])
+    );
+    assert_eq!(v["arms"][0]["valid"], json!(false));
+    assert_eq!(v["arms"][0]["figures"]["alloc_us_per_line"], Value::Null);
+    assert_eq!(v["arms"][1]["figures"]["alloc_us_per_line"], json!(2.0));
+    let text = report_text(&args, &host(), &build, &arms);
+    assert!(text.contains("not evaluated, failed: row_samples_ratio_in_band"));
+    assert!(!text.contains("direct_share_below_row"));
+    assert!(text.contains("allocator us/line          not printed: a validity check failed"));
+    assert_eq!(text.matches("allocator us/line").count(), 2, "{text}");
+}
+
+/// One small profiled run through the bench's probe: the sample count passes
+/// two sanity bounds against 997 times the window's process CPU, the probe
+/// records the sampler's wall time, and the innermost attributed frames
+/// include Ravel's own code, which pins the frame order (outermost first,
+/// every leaf would be a thread entry).
 #[cfg(feature = "profiling")]
 #[test]
 fn a_small_profiled_run_returns_a_leaf_share_of_ravel_frames() {
@@ -293,6 +576,7 @@ fn a_small_profiled_run_returns_a_leaf_share_of_ravel_frames() {
     let probe = Arc::new(ProfileProbe::with_classifier(
         "logs_ingest_alloc_test",
         path.clone(),
+        997,
         Box::new(move |leaf: &str| {
             *seen.lock().unwrap().entry(leaf.to_string()).or_default() += 1;
             frame_is_allocator(leaf)
@@ -310,15 +594,19 @@ fn a_small_profiled_run_returns_a_leaf_share_of_ravel_frames() {
     let leaf = probe.leaf().expect("the profiled window returns a share");
     let expected = 997.0 * report.process_cpu_ns as f64 / 1e9;
     let ratio = leaf.total as f64 / expected;
-    // Measured at 0.47 to 0.48 on an amd64 executor, unoptimised, with 3 s
-    // of CPU over 22 s of wall. Sampler overhead does not explain the gap
-    // (the unprofiled repetition used within 3% of the same CPU) and the
-    // blocklisted libraries only about 5 points of it (0.53 without them).
-    // The floor is half the measured ratio.
+    // Sanity bounds, not a measured band: a sampler that double counts
+    // delivers more than 1.10 of the expected samples, and one that
+    // delivered almost nothing delivers 0.05 or less.
     assert!(
-        (0.24..=2.0).contains(&ratio),
+        ratio <= 1.10 && ratio > 0.05,
         "{} samples against {expected:.0} expected: {leaf:?}",
         leaf.total
+    );
+    let wall_ns = probe.wall_ns().expect("the probe records the wall time");
+    assert!(
+        wall_ns <= report.wall_ns + 1_000_000_000 && wall_ns * 2 >= report.wall_ns,
+        "sampler wall {wall_ns} ns against the window's {} ns",
+        report.wall_ns
     );
     let leaves = leaves.lock().unwrap();
     let ravel: u64 = leaves
@@ -332,5 +620,6 @@ fn a_small_profiled_run_returns_a_leaf_share_of_ravel_frames() {
         leaves.len(),
         leaves.iter().take(20).collect::<Vec<_>>()
     );
-    assert!(leaf.matched <= leaf.total && leaf.unattributed <= leaf.total);
+    assert!(leaf.matched <= leaf.frame_matched && leaf.frame_matched <= leaf.total);
+    assert!(leaf.unattributed <= leaf.total);
 }
