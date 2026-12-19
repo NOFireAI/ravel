@@ -53,8 +53,8 @@ use ravel_logseg::LogRecord;
 use ravel_logseg::footer::{SortDescriptor, WriteVersion};
 use ravel_logseg::record::canonical_value_bytes;
 use ravel_logseg::{
-    ColumnarLogBatch, DynCells, FieldType, LogRowRef, LogSegError, ObjectIdentity, RlogConfig,
-    RlogWriter, VAR_BYTES_MAX,
+    ColumnarLogBatch, DynCells, DynColumn, FieldType, LogRowRef, LogSegError, ObjectIdentity,
+    RlogConfig, RlogWriter, StrColumnDict, VAR_BYTES_MAX, VarBytes,
 };
 use ravel_object_store::ObjectStoreBackend;
 use ravel_otlp::logs_normalize::NormalizedLogRecord;
@@ -243,43 +243,104 @@ pub(crate) fn est_record_bytes(rec: &NormalizedLogRecord) -> usize {
     rec.body.len() + rec.severity_text.len() + rec.stream_attrs.len() + attr_bytes + 32
 }
 
-/// The [`est_record_bytes`] byte estimate computed column-wise over a
-/// [`ColumnarLogBatch`] (ADR-0109 decision 6). This must equal the sum of
-/// [`est_record_bytes`] over the records the batch was built from, exactly, so
-/// the one process-wide ADR-0069 ceiling means the same thing on both the row
-/// and columnar paths.
+/// The bytes a [`ColumnarLogBatch`] holds, charged against the process-wide
+/// ingest byte budget (ADR-0069) and added to a columnar shard buffer's
+/// `est_bytes` (ADR-5200 decision 1). Every term is the length, not the
+/// capacity, of a buffer the batch owns, times its element width, so the
+/// figure depends only on the batch's content:
 ///
-/// Term by term against [`est_record_bytes`]: `body` and `severity_text` are
-/// each the concatenated value bytes across all rows (a `VarBytes` holds one
-/// value per row); `stream_attrs` is summed per row through each row's stream
-/// reference (the batch dedups the blob per distinct stream, so it is
-/// re-expanded here to match the row path's per-record charge); every dynamic
-/// column cell and every `residual_attrs` entry is one attribute occurrence,
-/// each charging its `(String, AttrValue)` pair header, its key bytes, and its
-/// [`attr_value_len`] exactly as the row path charges the same occurrence; and
-/// the fixed 32 (two timestamps, severity_num, flags, optional trace/span ids)
-/// is charged per row.
+/// - the fixed per-row columns: `ts_ns` and `observed_ts_ns` at 8 bytes,
+///   `severity_num` at 1, `flags` at 4 and `stream_refs` at 4, per entry;
+/// - `body` and `severity_text`: their value bytes plus 4 per offset (one per
+///   row and the leading one);
+/// - `trace_id` and `span_id`: their packed bytes plus their validity bitmaps;
+/// - the stream directory: one `LogStreamId` and one `Vec<u8>` header per
+///   distinct stream, plus each distinct `stream_attrs` blob's bytes once;
+/// - per dynamic column: its [`DynColumn`] struct, its name's bytes once, its
+///   validity bitmap, and its cells ([`cells_held_bytes`]);
+/// - `dyn_col_dicts`: one `Option<StrColumnDict>` per entry, and for a present
+///   dictionary one `Vec<u8>` header plus the bytes of each distinct value
+///   and 4 per id;
+/// - `residual_attrs`: one `Vec` header per row, and per entry the
+///   `(String, AttrValue)` pair it holds, its key bytes and its
+///   [`attr_value_len`].
+///
+/// The row path's [`est_record_bytes`] is a different figure on purpose: a
+/// row buffer holds a `(String, AttrValue)` pair per attribute and the
+/// stream blob per record, a columnar batch holds neither per cell. Rows a
+/// columnar buffer converts ([`convert_row_side`]) keep the
+/// [`est_record_bytes`] charge they were admitted with, which is also what
+/// the buffer's `est_bytes` adds for them.
 pub(crate) fn est_columnar_bytes(batch: &ColumnarLogBatch) -> usize {
-    let body = batch.body.data().len();
-    let severity_text = batch.severity_text.data().len();
-    let stream_attrs: usize = batch
-        .stream_refs
+    let fixed = batch.ts_ns.len() * size_of::<i64>()
+        + batch.observed_ts_ns.len() * size_of::<i64>()
+        + batch.severity_num.len() * size_of::<u8>()
+        + batch.flags.len() * size_of::<u32>()
+        + batch.stream_refs.len() * size_of::<u32>();
+    let text = var_bytes_held(&batch.body) + var_bytes_held(&batch.severity_text);
+    let ids = batch.trace_id.len()
+        + batch.trace_id_validity.bytes().len()
+        + batch.span_id.len()
+        + batch.span_id_validity.bytes().len();
+    let streams = batch.stream_ids.len() * size_of::<LogStreamId>()
+        + batch.stream_attrs.len() * size_of::<Vec<u8>>()
+        + batch.stream_attrs.iter().map(Vec::len).sum::<usize>();
+    let columns: usize = batch
+        .dyn_columns
         .iter()
-        .map(|&r| batch.stream_attrs[r as usize].len())
+        .map(|col| {
+            size_of::<DynColumn>()
+                + col.name.len()
+                + col.validity.bytes().len()
+                + cells_held_bytes(&col.cells)
+        })
         .sum();
+    let dicts: usize = batch.dyn_col_dicts.len() * size_of::<Option<StrColumnDict>>()
+        + batch
+            .dyn_col_dicts
+            .iter()
+            .flatten()
+            .map(|d| {
+                d.distinct.len() * size_of::<Vec<u8>>()
+                    + d.distinct.iter().map(Vec::len).sum::<usize>()
+                    + d.ids.len() * size_of::<u32>()
+            })
+            .sum::<usize>();
+    let residual: usize = batch.residual_attrs.len() * size_of::<Vec<(String, AttrValue)>>()
+        + batch
+            .residual_attrs
+            .iter()
+            .flatten()
+            .map(|(k, v)| size_of::<(String, AttrValue)>() + k.len() + attr_value_len(v))
+            .sum::<usize>();
+    fixed + text + ids + streams + columns + dicts + residual
+}
 
-    let mut attr_bytes = 0usize;
-    for col in &batch.dyn_columns {
-        attr_bytes += col.cells.len() * (size_of::<(String, AttrValue)>() + col.name.len())
-            + cells_value_len(&col.cells, attr_value_len);
-    }
-    for row in &batch.residual_attrs {
-        for (k, v) in row {
-            attr_bytes += size_of::<(String, AttrValue)>() + k.len() + attr_value_len(v);
+/// The bytes a [`VarBytes`] holds: its value bytes plus 4 per `u32` offset.
+fn var_bytes_held(values: &VarBytes) -> usize {
+    values.data().len() + std::mem::size_of_val(values.offsets())
+}
+
+/// The bytes one dynamic column's cells hold, by length: a `Str` column's
+/// [`var_bytes_held`]; a `Bytes` column's [`var_bytes_held`] of its resolved
+/// values, plus for every `List` or `Map` cell its `(u32, AttrValue)` entry
+/// and the [`attr_value_len`] of the original value it keeps beside the
+/// canonical bytes; 8 per `I64` or `F64` cell and 1 per `Bool` cell.
+fn cells_held_bytes(cells: &DynCells) -> usize {
+    match cells {
+        DynCells::Str(v) => var_bytes_held(v),
+        DynCells::Bytes(b) => {
+            var_bytes_held(&b.values)
+                + b.nested.len() * size_of::<(u32, AttrValue)>()
+                + b.nested
+                    .iter()
+                    .map(|(_, v)| attr_value_len(v))
+                    .sum::<usize>()
         }
+        DynCells::I64(v) => v.len() * size_of::<i64>(),
+        DynCells::F64(v) => v.len() * size_of::<f64>(),
+        DynCells::Bool(v) => v.len() * size_of::<bool>(),
     }
-
-    body + severity_text + stream_attrs + attr_bytes + 32 * batch.num_rows
 }
 
 /// The sum of `value_len` over a typed column's cells, read off the typed
@@ -382,9 +443,8 @@ pub(crate) fn est_record_object_bytes(rec: &NormalizedLogRecord) -> usize {
 }
 
 /// [`est_record_object_bytes`] computed column-wise over a
-/// [`ColumnarLogBatch`] (ADR-0109 decision 6), term for term as
-/// [`est_columnar_bytes`] mirrors [`est_record_bytes`]: the two representations
-/// must give the same size trigger the same number for the same records, or a
+/// [`ColumnarLogBatch`] (ADR-0109 decision 6), term for term: the two
+/// representations must give the same size trigger the same number for the same records, or a
 /// tenant's object size would depend on which wire path admitted it.
 pub(crate) fn est_columnar_object_bytes(batch: &ColumnarLogBatch) -> usize {
     let body = batch.body.data().len();
@@ -963,8 +1023,8 @@ impl LogTenantBuf {
     }
 
     /// Appends one columnar `batch` to this buffer and returns the estimated
-    /// byte cost added (per [`est_columnar_bytes`], equal to the row path's
-    /// number for the same records). A buffer of rows converts them first
+    /// byte cost added (per [`est_columnar_bytes`], the bytes the batch
+    /// holds). A buffer of rows converts them first
     /// ([`convert_row_side`]) and `batch` follows them, or the conversion
     /// refuses `batch`; no state is mutated on a refusal. The caller passes
     /// only non-empty batches.
@@ -982,7 +1042,7 @@ impl LogTenantBuf {
     /// [`Self::merge_columnar`] without the arrival stamp, for handed-back
     /// batches. `batch` joins the run of small batches at the buffer's end,
     /// which is merged into one batch once it passes a mark ([`PieceTail`]);
-    /// the estimates are the sums over the batches either way. `metrics`, when
+    /// the estimates stay the sums over the batches as pushed. `metrics`, when
     /// given, counts the merges made and refused: a submitted batch passes it,
     /// a handed-back one none, and [`Self::merge_hand_back`] keeps handed-back
     /// batches in a run of their own.
@@ -2747,8 +2807,8 @@ impl LogShardActor {
     ///
     /// Every sender must check the batch first, with
     /// [`ColumnarLogBatch::validate`] (or on the parent it was partitioned
-    /// from) or [`ColumnarLogBatch::validate_structure`]: [`est_columnar_bytes`]
-    /// runs on arrival and indexes `stream_attrs` by `stream_refs` unchecked.
+    /// from) or [`ColumnarLogBatch::validate_structure`]:
+    /// [`est_columnar_object_bytes`] runs on arrival and indexes `stream_attrs` by `stream_refs` unchecked.
     /// [`crate::LogIngestRouter`] is the only production sender: its columnar
     /// path validates before it partitions, and its pieces path checks the
     /// structure of each piece.
@@ -6244,35 +6304,208 @@ mod tests {
     }
 
     proptest! {
-        /// ADR-0109 decision 6: the columnar byte estimate must equal the row
-        /// path's `est_record_bytes` sum for the same records exactly, so the
-        /// one ADR-0069 ceiling means the same thing on both paths. Over
-        /// generated records, including attribute-heavy and nested ones.
+        /// ADR-5200 decision 1: the columnar charge is the bytes the batch's
+        /// buffers hold ([`held_by_buffers`]), over generated records,
+        /// including attribute-heavy and nested ones. ADR-0109 decision 6
+        /// still holds for the size trigger's object-bytes estimate: it
+        /// equals the row path's sum for the same records exactly, so a
+        /// tenant's object size does not depend on which wire path admitted
+        /// its records.
         #[test]
-        fn columnar_byte_estimate_equals_row_estimate(
+        fn columnar_charge_is_what_the_buffers_hold(
             records in proptest::collection::vec(record_strategy(), 0..12)
         ) {
-            let row_total: usize = records.iter().map(est_record_bytes).sum();
             let object_total: usize = records.iter().map(est_record_object_bytes).sum();
             let logrecords: Vec<LogRecord> =
                 records.iter().map(|r| to_logseg_record(r.clone())).collect();
             let batch = ColumnarLogBatch::from_records(&logrecords);
-            prop_assert_eq!(est_columnar_bytes(&batch), row_total);
-            // The same equality for the size trigger's object-bytes estimate:
-            // a tenant's object size must not depend on which wire path
-            // admitted its records.
+            prop_assert_eq!(est_columnar_bytes(&batch), held_by_buffers(&batch));
             prop_assert_eq!(est_columnar_object_bytes(&batch), object_total);
         }
     }
 
-    /// The same equality on a deliberately attribute-heavy record: 200 distinct
+    /// The bytes `batch` holds, read buffer by buffer off its fields: each
+    /// buffer's length times its element width. The oracle for
+    /// [`est_columnar_bytes`] (ADR-5200 decision 1).
+    fn held_by_buffers(batch: &ColumnarLogBatch) -> usize {
+        fn var(v: &VarBytes) -> usize {
+            v.data().len() + 4 * v.offsets().len()
+        }
+        let mut held = 8 * batch.ts_ns.len()
+            + 8 * batch.observed_ts_ns.len()
+            + batch.severity_num.len()
+            + 4 * batch.flags.len()
+            + 4 * batch.stream_refs.len()
+            + var(&batch.body)
+            + var(&batch.severity_text)
+            + batch.trace_id.len()
+            + batch.trace_id_validity.bytes().len()
+            + batch.span_id.len()
+            + batch.span_id_validity.bytes().len();
+        for (id, blob) in batch.stream_ids.iter().zip(&batch.stream_attrs) {
+            held += size_of_val(id) + size_of::<Vec<u8>>() + blob.len();
+        }
+        for col in &batch.dyn_columns {
+            held += size_of::<DynColumn>() + col.name.len() + col.validity.bytes().len();
+            held += match &col.cells {
+                DynCells::Str(v) => var(v),
+                DynCells::Bytes(b) => {
+                    var(&b.values)
+                        + b.nested
+                            .iter()
+                            .map(|(_, v)| size_of::<(u32, AttrValue)>() + attr_value_len(v))
+                            .sum::<usize>()
+                }
+                DynCells::I64(v) => 8 * v.len(),
+                DynCells::F64(v) => 8 * v.len(),
+                DynCells::Bool(v) => v.len(),
+            };
+        }
+        for dict in &batch.dyn_col_dicts {
+            held += size_of::<Option<StrColumnDict>>();
+            if let Some(d) = dict {
+                held += d
+                    .distinct
+                    .iter()
+                    .map(|v| size_of::<Vec<u8>>() + v.len())
+                    .sum::<usize>()
+                    + 4 * d.ids.len();
+            }
+        }
+        for row in &batch.residual_attrs {
+            held += size_of::<Vec<(String, AttrValue)>>();
+            for (k, v) in row {
+                held += size_of::<(String, AttrValue)>() + k.len() + attr_value_len(v);
+            }
+        }
+        held
+    }
+
+    /// Three records over two streams whose attributes give a batch one
+    /// column of each cell type (string, bytes, i64, f64, bool, and a list
+    /// and a map, which resolve to bytes cells keeping their originals), with
+    /// most columns holding more than one cell, and one residual attribute.
+    fn every_cell_type_batch() -> ColumnarLogBatch {
+        let mut a0 = norm_record(&[("service.name", "api")], "scope", 1_000, "hello");
+        a0.trace_id = Some([1; 16]);
+        a0.span_id = Some([2; 8]);
+        a0.attrs = vec![
+            ("s".into(), AttrValue::Str("abc".into())),
+            ("b".into(), AttrValue::Bytes(vec![1, 2, 3])),
+            ("i".into(), AttrValue::I64(7)),
+            ("f".into(), AttrValue::F64(1.5)),
+            ("t".into(), AttrValue::Bool(true)),
+            (
+                "l".into(),
+                AttrValue::List(vec![AttrValue::I64(1), AttrValue::Str("x".into())]),
+            ),
+            (
+                "m".into(),
+                AttrValue::Map(vec![("k".into(), AttrValue::Str("v".into()))]),
+            ),
+            ("s".into(), AttrValue::Str("dup".into())),
+        ];
+        let mut b1 = norm_record(&[("service.name", "web")], "scope", 2_000, "world!");
+        b1.severity_text = "WARN".into();
+        b1.attrs = vec![
+            ("s".into(), AttrValue::Str("de".into())),
+            ("i".into(), AttrValue::I64(8)),
+            ("f".into(), AttrValue::F64(-0.0)),
+            ("t".into(), AttrValue::Bool(false)),
+        ];
+        let mut a2 = norm_record(&[("service.name", "api")], "scope", 3_000, "");
+        a2.severity_text = String::new();
+        a2.attrs = vec![
+            ("s".into(), AttrValue::Str("f".into())),
+            ("b".into(), AttrValue::Bytes(Vec::new())),
+            ("i".into(), AttrValue::I64(9)),
+        ];
+        ColumnarLogBatch::try_from_rows(&[a0, b1, a2]).expect("the records convert")
+    }
+
+    /// ADR-5200 decision 1: a batch with every cell type, two streams and a
+    /// residual attribute is charged exactly the bytes its buffers hold,
+    /// counted here term by term from the batch's own buffers, and that sum
+    /// is pinned as a number. The old charge (a `(String, AttrValue)` header
+    /// and the name per cell), a value-bytes-only charge (no offsets or
+    /// slots) and a name-per-cell charge each give another number.
+    #[test]
+    fn a_columnar_batch_is_charged_the_bytes_its_buffers_hold() {
+        let batch = every_cell_type_batch();
+        assert_eq!(batch.num_rows, 3);
+        assert_eq!(batch.stream_ids.len(), 2, "two streams");
+        assert_eq!(batch.dyn_columns.len(), 7, "one column per name and type");
+        assert_eq!(
+            batch
+                .residual_attrs
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
+            vec![1, 0, 0],
+            "the second (s, Str) of row 0 is a residual"
+        );
+        let column = |name: &str| {
+            batch
+                .dyn_columns
+                .iter()
+                .find(|c| c.name == name)
+                .expect("the column")
+        };
+        assert_eq!(column("s").cells.len(), 3);
+        assert_eq!(column("i").cells.len(), 3);
+        let DynCells::Bytes(lists) = &column("l").cells else {
+            panic!("a list resolves to a bytes cell");
+        };
+        let DynCells::Bytes(maps) = &column("m").cells else {
+            panic!("a map resolves to a bytes cell");
+        };
+        let blobs: usize = batch.stream_attrs.iter().map(Vec::len).sum();
+        let attr = size_of::<AttrValue>();
+        let pair = size_of::<(String, AttrValue)>();
+        let nested_slot = size_of::<(u32, AttrValue)>();
+        let directory = size_of::<DynColumn>();
+
+        // Three rows: timestamps 8 + 8, severity_num 1, flags 4, stream_ref 4.
+        let fixed = 3 * (8 + 8 + 1 + 4 + 4);
+        // body "hello" "world!" "" and severity "INFO" "WARN" "", each with
+        // four u32 offsets.
+        let text = (5 + 6) + 4 * 4 + (4 + 4) + 4 * 4;
+        // One trace id and one span id present, one bitmap byte each.
+        let ids = 16 + 1 + 8 + 1;
+        // Two distinct streams: an id, a blob header and the blob once each.
+        let streams = 2 * (16 + size_of::<Vec<u8>>()) + blobs;
+        // Each column: its struct, its name once, one bitmap byte, its cells.
+        let columns = 7 * (directory + 1 + 1)
+            + (3 + 2 + 1) + 4 * 4 // s: "abc" "de" "f"
+            + 3 + 4 * 3 // b: [1, 2, 3] and []
+            + 3 * 8 // i
+            + 2 * 8 // f
+            + 2 // t
+            + lists.values.data().len() + 4 * 2 + nested_slot + (2 * attr + 8 + 1) // l
+            + maps.values.data().len() + 4 * 2 + nested_slot + (pair + 1 + 1); // m
+        // A Vec header per row, and the one residual ("s", "dup") as the pair
+        // it is.
+        let residual = 3 * size_of::<Vec<(String, AttrValue)>>() + (pair + 1 + 3);
+        let held = fixed + text + ids + streams + columns + residual;
+
+        assert_eq!(est_columnar_bytes(&batch), held);
+        assert_eq!(held_by_buffers(&batch), held);
+        // The widths and lengths behind the pinned total, on a 64-bit target.
+        assert_eq!((attr, pair, nested_slot, directory), (32, 56, 40, 144));
+        assert_eq!(
+            (blobs, lists.values.data().len(), maps.values.data().len()),
+            (54, 9, 9)
+        );
+        assert_eq!(est_columnar_bytes(&batch), 1_764);
+    }
+
+    /// The same rule on a deliberately attribute-heavy record: 200 distinct
     /// names each observed with two types (so 400 dynamic columns), a within-
     /// record duplicate `(name, type)` that folds into `residual_attrs`, and a
-    /// nested `Map`/`List` value. A drift in any per-attribute term (the pair
-    /// header, the key bytes, or `attr_value_len`) between the two paths breaks
-    /// it.
+    /// nested `Map`/`List` value. The size trigger's object estimate still
+    /// equals the row path's for the same record.
     #[test]
-    fn columnar_byte_estimate_equals_row_estimate_attribute_heavy() {
+    fn columnar_charge_is_what_the_buffers_hold_attribute_heavy() {
         let mut attrs: Vec<(String, AttrValue)> = Vec::new();
         for i in 0..200u32 {
             attrs.push((format!("k{i}"), AttrValue::Str(format!("value-{i}"))));
@@ -6305,10 +6538,10 @@ mod tests {
             flags: 0,
             attrs,
         };
-        let row_total = est_record_bytes(&rec);
         let object_total = est_record_object_bytes(&rec);
         let batch = ColumnarLogBatch::from_records(&[to_logseg_record(rec)]);
-        assert_eq!(est_columnar_bytes(&batch), row_total);
+        assert_eq!(batch.dyn_columns.len(), 401);
+        assert_eq!(est_columnar_bytes(&batch), held_by_buffers(&batch));
         assert_eq!(est_columnar_object_bytes(&batch), object_total);
     }
 
@@ -6693,6 +6926,80 @@ mod tests {
         assert_eq!(coalesced.concat(), in_write_order);
     }
 
+    /// ADR-5200 decision 1 leaves the objects alone: 10,000 records over four
+    /// streams, sent at the default config as forty 250-row pieces (charged
+    /// what they hold) and as forty row writes (charged `est_record_bytes`,
+    /// the figure the columnar charge equalled before), flush at the size
+    /// trigger at the same rows and store the same bytes. The data objects'
+    /// lengths and digests are pinned.
+    #[tokio::test]
+    async fn the_columnar_charge_leaves_default_config_objects_unchanged() {
+        let records: Vec<NormalizedLogRecord> = (0..10_000i64)
+            .map(|i| {
+                let svc = ["api", "web", "db", "q"][(i % 4) as usize];
+                let mut rec = norm_record(
+                    &[("service.name", svc)],
+                    "scope",
+                    1_000 + i,
+                    &format!("{i:08} ").repeat(222),
+                );
+                rec.attrs = vec![
+                    ("k".into(), AttrValue::Str(format!("v{}", i % 7))),
+                    ("n".into(), AttrValue::I64(i)),
+                    ("ok".into(), AttrValue::Bool(i % 3 == 0)),
+                ];
+                rec
+            })
+            .collect();
+        let run = |shape: Shape| {
+            let records = records.clone();
+            async move {
+                let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+                let h = Harness::spawn_seeded(IngestConfig::default(), Arc::clone(&store), |_| {});
+                let tenant = TenantId::new("acme");
+                for chunk in records.chunks(250) {
+                    send_shaped(&h, &tenant, shape, chunk.to_vec(), None).await;
+                }
+                flush_now(&h).await;
+                let mix = h.shard0_mix();
+                h.shutdown().await;
+                (
+                    crate::log_router::collect_objects(store.as_ref()).await,
+                    mix,
+                )
+            }
+        };
+        let (want, row_mix) = run(Shape::Rows).await;
+        let (got, columnar_mix) = run(Shape::Columns).await;
+        crate::log_router::assert_same_objects(&want, &got);
+        assert_eq!(row_mix, columnar_mix);
+        let data: Vec<(usize, String)> = got
+            .iter()
+            .filter(|(key, _)| !key.contains("/c/"))
+            .map(|(_, bytes)| (bytes.len(), blake3::hash(bytes).to_hex().to_string()))
+            .collect();
+        assert_eq!(columnar_mix.size, 2, "two size flushes");
+        assert_eq!(columnar_mix.final_drain, 1, "and the remainder");
+        let data: Vec<(usize, &str)> = data.iter().map(|(n, h)| (*n, h.as_str())).collect();
+        assert_eq!(
+            data,
+            vec![
+                (
+                    16_374,
+                    "1ab041808bf29cae7f012c7168b48c76306e6544563743c6bcc2f4b20b3c62d5"
+                ),
+                (
+                    16_435,
+                    "96615baae864294f4f391adea9657e9e2e76ea7e609c81e63ceb259f25d6ad9b"
+                ),
+                (
+                    6_338,
+                    "a2f4149681e3155070fc879ef7fc73aa9f31198f0bb875eb699e0b3eebf3b7a7"
+                ),
+            ]
+        );
+    }
+
     /// Issue #5285: coalescing changes no write's answer. Twelve strict
     /// pieces, the first eleven merged into one batch, then a row write whose
     /// stream blob conflicts with the merged batch's: that write is refused
@@ -6756,31 +7063,30 @@ mod tests {
         h.shutdown().await;
     }
 
-    /// Issue #5285 and ADR-0109 decision 6: each piece's charge is its
-    /// `est_columnar_bytes`, the row path's `est_record_bytes` for the same
-    /// rows. Coalescing the first eleven pieces holds every charge, adds
-    /// none, and the flush refunds each once: in flight is the sentinel plus
-    /// the twelve charges while buffered, and the sentinel alone after the
-    /// flush. The buffered-bytes counter adds up to the row path's estimate.
+    /// Issue #5285 and ADR-5200 decision 1: each piece's charge is its
+    /// `est_columnar_bytes`, the bytes its buffers hold. Coalescing the first
+    /// eleven pieces holds every charge, adds none, and the flush refunds
+    /// each once: in flight is the sentinel plus the twelve charges while
+    /// buffered, and the sentinel alone after the flush. The buffered-bytes
+    /// counter adds up to the pieces' charges.
     #[tokio::test]
-    async fn coalesced_pieces_hold_and_refund_the_row_paths_charge() {
+    async fn coalesced_pieces_hold_and_refund_their_charge() {
         const SENTINEL: u64 = 4_242;
         let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Unlimited);
         let _sentinel = budget.try_charge(SENTINEL).expect("sentinel charge");
         let writes = coalesce_writes();
-        let row_estimate: usize = writes.iter().flatten().map(est_record_bytes).sum();
         let (h, pushed) = coalesce_harness(Arc::new(MemoryStore::new()), true);
         let tenant = TenantId::new("acme");
         let mut acks = Vec::new();
         let mut charged = 0usize;
         for records in &writes {
-            let est = est_columnar_bytes(&ColumnarLogBatch::try_from_rows(records).expect("piece"));
-            assert_eq!(est, records.iter().map(est_record_bytes).sum::<usize>());
+            let piece = ColumnarLogBatch::try_from_rows(records).expect("piece");
+            let est = est_columnar_bytes(&piece);
+            assert_eq!(est, held_by_buffers(&piece));
             charged += est;
             let charge = Arc::new(budget.try_charge(est as u64).expect("charge"));
             acks.push(send_piece(&h, &tenant, records, Some(charge)).await);
         }
-        assert_eq!(charged, row_estimate);
         for _ in 0..1_000 {
             if h.metrics.snapshot().buffered_records_total == 4_800 {
                 break;
@@ -6789,8 +7095,8 @@ mod tests {
         }
         let snapshot = h.metrics.snapshot();
         assert_eq!(snapshot.buffered_records_total, 4_800);
-        assert_eq!(snapshot.buffered_bytes_total, row_estimate as u64);
-        assert_eq!(budget.in_flight_bytes(), SENTINEL + row_estimate as u64);
+        assert_eq!(snapshot.buffered_bytes_total, charged as u64);
+        assert_eq!(budget.in_flight_bytes(), SENTINEL + charged as u64);
         flush_now(&h).await;
         for rx in acks {
             rx.await.expect("ack sent").expect("the piece commits");
@@ -6808,7 +7114,7 @@ mod tests {
             SENTINEL,
             "every charge refunded once"
         );
-        assert_eq!(budget.peak_bytes(), SENTINEL + row_estimate as u64);
+        assert_eq!(budget.peak_bytes(), SENTINEL + charged as u64);
     }
 
     /// Nine 500-row pieces of one stream whose rows carry `attrs(piece, row)`.
@@ -9227,19 +9533,21 @@ mod tests {
     /// After columnar writes, each shard buffer's registered `est_bytes`, the
     /// figure charged against the ADR-0069 ceiling, equals
     /// `est_columnar_bytes` of the batches it holds, and those batches carry
-    /// no dictionaries, which that estimate does not count. Across shards the
-    /// registered bytes are the writes' own charge.
+    /// no dictionaries. Across shards the registered bytes are the sum of
+    /// `est_columnar_bytes` over the shard parts, the charge the router takes
+    /// for a columnar write (ADR-5200 decision 1).
     #[test]
     fn a_columnar_buffer_registers_the_estimate_of_what_it_holds() {
         use crate::log_router::{
             assert_no_child_dictionaries, assert_parent_dictionaries, dictionary_writes,
         };
         let writes = dictionary_writes();
-        let charged: usize = writes.iter().map(est_columnar_bytes).sum();
+        let mut charged = 0usize;
         let mut bufs: HashMap<u32, LogTenantBuf> = HashMap::new();
         for write in writes {
             assert_parent_dictionaries(&write, &["svc", "raw", "blob"], "blob");
             for (shard, part) in partition_columnar(write, 4).expect("a valid batch partitions") {
+                charged += est_columnar_bytes(&part);
                 bufs.entry(shard)
                     .or_default()
                     .merge_columnar(part, BASE_NS, &LogIngestMetrics::default())
@@ -9264,6 +9572,43 @@ mod tests {
             registered, charged,
             "the shards register what the writes charged"
         );
+    }
+
+    /// ADR-5200 decision 1: rows written into a columnar buffer are converted
+    /// into batches, and the buffer's `est_bytes` grows by their row figure,
+    /// `est_record_bytes` summed, the charge the router admitted them with,
+    /// not by the `est_columnar_bytes` of the batches they became.
+    #[test]
+    fn a_row_write_into_a_columnar_buffer_adds_its_row_charge() {
+        let records = coalesce_writes().swap_remove(0);
+        let (head, tail) = records.split_at(200);
+        let mut buf = LogTenantBuf::default();
+        let piece = ColumnarLogBatch::try_from_rows(head).expect("the records convert");
+        let piece_bytes = est_columnar_bytes(&piece);
+        buf.merge_columnar(piece, BASE_NS, &LogIngestMetrics::default())
+            .expect("a piece into an empty buffer");
+        assert_eq!(buf.est_bytes, piece_bytes);
+
+        let row_bytes: usize = tail.iter().map(est_record_bytes).sum();
+        let converted = rows_to_batches(tail, ValueByteLimit::default()).expect("convert");
+        let converted_bytes: usize = converted.iter().map(est_columnar_bytes).sum();
+        // The two figures differ, so the assertions below tell them apart.
+        // Here the converted batches hold more than the row figure: 200 rows
+        // drawing two keys each from 200 keys make a column per key.
+        assert_eq!((row_bytes, converted_bytes), (52_000, 55_170));
+        let added = buf
+            .merge_rows_unstamped(tail.to_vec().into())
+            .expect("rows into a columnar buffer");
+        let BufContent::Columnar(batches) = &buf.content else {
+            panic!("the buffer stays columnar");
+        };
+        assert_eq!(
+            batches.len(),
+            1 + converted.len(),
+            "the rows were converted"
+        );
+        assert_eq!(added, row_bytes);
+        assert_eq!(buf.est_bytes, piece_bytes + row_bytes);
     }
 
     /// A columnar hand-back into a buffer holding rows converts those rows

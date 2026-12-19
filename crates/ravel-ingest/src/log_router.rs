@@ -1064,8 +1064,9 @@ impl LogIngestRouter {
     {
         let submitted_ns = self.clock.now_ns();
         // Caller-side input rejection, before anything else: a malformed batch
-        // must not reach `est_columnar_bytes` (which indexes `stream_attrs` by
-        // `stream_refs` with no bound check of its own) or `partition_columnar`,
+        // must not reach `partition_columnar` or the shard actor's
+        // `est_columnar_object_bytes` (which indexes `stream_attrs` by
+        // `stream_refs` with no bound check of its own),
         // and must not be counted as a `stream_id_collisions` hit the way a
         // batch that reached the writer's directory merge would be. Maps to
         // `SegmentBuild`, the same variant the shard actor's own flush-time
@@ -1095,19 +1096,6 @@ impl LogIngestRouter {
             WriteMode::Buffered => None,
         };
 
-        // Global ingest byte budget (ADR-0069 decision 1): the columnar estimate
-        // equals the row path's `est_record_bytes` sum for the same records
-        // exactly, so the shared ceiling means the same thing on both paths. As
-        // in `submit`, the charge is cloned into every shard message and
-        // refunded when the flush(es) holding these bytes complete or fail.
-        let charge = Arc::new(match held {
-            Some(charge) => charge,
-            None => self
-                .budget
-                .try_charge(est_columnar_bytes(&batch) as u64)
-                .map_err(|_| LogWriteError::BufferBudgetExceeded)?,
-        });
-
         // Route against the tenant's current generation view, and check its
         // format floor, exactly as `submit`.
         let tenant_hash = tenant.hash();
@@ -1120,7 +1108,7 @@ impl LogIngestRouter {
         // returns ascending-shard order and omits a shard with no rows, matching
         // `submit`'s sorted `by_shard` keys. It consumes the batch, so the parent
         // is freed before any shard is sent its part. The batch validated above,
-        // so a refusal here is a partition bug; dropping `charge` refunds it.
+        // so a refusal here is a partition bug.
         let by_shard = partition(batch, shard_count)
             .map_err(|e| LogWriteError::SegmentBuild(e.to_string()))?;
         if by_shard.is_empty() {
@@ -1129,6 +1117,24 @@ impl LogIngestRouter {
                 state: LogSubmittedState::Done(LogWriteReceipt::default()),
             });
         }
+
+        // Global ingest byte budget (ADR-0069 decision 1), charged the sum of
+        // `est_columnar_bytes` over the shard batches, the figure each shard
+        // buffer adds to its `est_bytes` for its batch (ADR-5200 decision 1).
+        // As in `submit`, the charge is cloned into every shard message and
+        // refunded when the flush(es) holding these bytes complete or fail.
+        let charge = Arc::new(match held {
+            Some(charge) => charge,
+            None => {
+                let estimate = by_shard
+                    .iter()
+                    .map(|(_, piece)| est_columnar_bytes(piece) as u64)
+                    .fold(0u64, u64::saturating_add);
+                self.budget
+                    .try_charge(estimate)
+                    .map_err(|_| LogWriteError::BufferBudgetExceeded)?
+            }
+        });
         let shard_ids: Vec<u32> = by_shard.iter().map(|(shard, _)| *shard).collect();
         self.refuse_dead_or_capped(&set, &shard_ids)?;
 
@@ -1533,8 +1539,7 @@ fn check_pieces(pieces: &[(u32, ColumnarLogBatch)], shard_count: u32) -> Result<
 /// The parent's column dictionaries (`dyn_col_dicts`) are dropped: every
 /// sub-batch has an empty `dyn_col_dicts` and the writer takes its plain
 /// per-cell path. Carrying them would copy each distinct value into every
-/// shard that uses it, memory `est_columnar_bytes` does not count and the
-/// ingest byte budget therefore cannot see (#2624).
+/// shard that uses it (#2624).
 ///
 /// The batch must be one [`ColumnarLogBatch::validate`] accepts. A per-row
 /// column whose length disagrees with the row count returns
@@ -2562,6 +2567,99 @@ mod tests {
             assert!(stamps.column("k_bool").is_some(), "{key} stamps k_bool");
         }
         assert_same_objects(&want, &got);
+    }
+
+    /// Waits until `router`'s shard buffers have registered `records` records
+    /// and returns the bytes they registered with them.
+    async fn registered_bytes(router: &LogIngestRouter, records: u64) -> u64 {
+        for _ in 0..10_000 {
+            if router.metrics_snapshot().buffered_records_total == records {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let snapshot = router.metrics_snapshot();
+        assert_eq!(snapshot.buffered_records_total, records);
+        snapshot.buffered_bytes_total
+    }
+
+    /// ADR-5200 decision 1, through the router: a buffered write of pieces
+    /// ([`LogIngestRouter::submit_pieces`], the OTLP/HTTP logs path with
+    /// direct decode) and a columnar write the router partitions itself
+    /// ([`LogIngestRouter::submit_columnar`]) each charge the byte budget
+    /// exactly the bytes the shard buffers add to their `est_bytes`: the
+    /// `est_columnar_bytes` of the shard batches, the bytes those batches
+    /// hold, which for these records is less than the row path's charge.
+    #[tokio::test]
+    async fn a_columnar_write_charges_what_its_shard_buffers_register() {
+        let tenant = TenantId::new("acme");
+        let records = diverse_records();
+        let n = records.len() as u64;
+        let row_bytes: u64 = records.iter().map(|r| est_record_bytes(r) as u64).sum();
+
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Unlimited);
+        let router = seeded_router(&store, Arc::new(PendingAckBudget::new(0)))
+            .with_budget(Arc::clone(&budget));
+        let pieces = appended_pieces(&records, 4);
+        assert!(pieces.len() > 1, "the records span several shards");
+        let held: u64 = pieces
+            .iter()
+            .map(|(_, piece)| est_columnar_bytes(piece) as u64)
+            .sum();
+        router
+            .submit_pieces(
+                tenant.clone(),
+                4,
+                pieces,
+                WriteMode::Buffered,
+                Duration::from_secs(5),
+                None,
+            )
+            .await
+            .expect("pieces enqueue")
+            .acks()
+            .await
+            .expect("a buffered write is answered at enqueue");
+        let registered = registered_bytes(&router, n).await;
+        assert_eq!(budget.in_flight_bytes(), registered, "pieces: charge");
+        assert_eq!(registered, held, "pieces: the shard batches' bytes");
+        assert!(held < row_bytes, "pieces: {held} >= {row_bytes}");
+        router.flush_all().await;
+        assert_eq!(budget.in_flight_bytes(), 0, "pieces: refunded");
+        router.shutdown().await;
+
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Unlimited);
+        let router = seeded_router(&store, Arc::new(PendingAckBudget::new(0)))
+            .with_budget(Arc::clone(&budget));
+        let batch =
+            ColumnarLogBatch::from_records(&records.iter().map(to_logrecord).collect::<Vec<_>>());
+        let parts = partition_columnar(batch.clone(), 4).expect("the batch partitions");
+        assert!(parts.len() > 1, "the records span several shards");
+        let held: u64 = parts
+            .iter()
+            .map(|(_, part)| est_columnar_bytes(part) as u64)
+            .sum();
+        router
+            .submit_columnar(
+                tenant.clone(),
+                batch,
+                WriteMode::Buffered,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("columnar write enqueues")
+            .acks()
+            .await
+            .expect("a buffered write is answered at enqueue");
+        let registered = registered_bytes(&router, n).await;
+        assert_eq!(budget.in_flight_bytes(), registered, "columnar: charge");
+        assert_eq!(registered, held, "columnar: the shard batches' bytes");
+        assert!(held < row_bytes, "columnar: {held} >= {row_bytes}");
+        router.flush_all().await;
+        assert_eq!(budget.in_flight_bytes(), 0, "columnar: refunded");
+        router.shutdown().await;
     }
 
     /// ADR-5213 decision 4: a strict submit of pieces keeps the pending-ack

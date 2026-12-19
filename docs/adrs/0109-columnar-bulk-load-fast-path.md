@@ -211,7 +211,7 @@ to this table, per constant set; see the run-space input amendment below.
 | `attrs_raw` overflow | Static per `(name, type)` from the mapping, but the per-row canonical bytes must preserve the row path's attribute order and duplicate-key folding exactly |
 | POSTINGS and NumStat merged view (ADR-0049, ADR-0095) | Built from the same single resolution, per column rather than per row; the two projections still come from one merged view, never two derivations |
 | `InconsistentStreamAttrs` | By construction: the batch carries one blob per distinct stream id |
-| Byte budget (`est_record_bytes`, ADR-0069) | Computed column-wise and required to equal the row path's number exactly for the same records, so the shared ceiling means the same thing on both paths |
+| Byte budget (`est_record_bytes`, ADR-0069) | Computed column-wise and required to equal the row path's number exactly for the same records, so the shared ceiling means the same thing on both paths (retired by the columnar charge amendment below: a batch is charged the bytes it holds) |
 | Block chunking (`chunk_blocks` / `row_estimate`) | Computed column-wise and required to equal the row path's number exactly, so the two paths cut blocks at the same rows |
 | `WriteStats` reporting (ADR-0100 decision 1) | Populated identically by the columnar writer path. The loader's dynamic-column overflow and near-cap warnings read these counters through the router metrics snapshot, so a columnar path that left them at zero would silently turn the warning off |
 
@@ -500,7 +500,7 @@ touches anywhere in the object stays per row.
 | Value gather | Deleted; columns are contiguous | First version: a run fills its constant into the value vector and the existing stagers run. A run-aware stager must join equal runs left adjacent by absent rows |
 | Token bloom | Once per distinct value per block on a dictionary column | Once per (set, block) for a constant cell; staging is a set, so the bits are the same |
 | POSTINGS and NumStat merged view | One resolution, per column | The same resolution, stamped once per (set, stream, block) |
-| Byte budget (`est_record_bytes`, ADR-0069) | Column-wise, equal to the row path | Not reached: a run batch does not pass through the ingest router |
+| Byte budget (`est_record_bytes`, ADR-0069) | Column-wise, equal to the row path (now the bytes the batch holds, see the columnar charge amendment below) | Not reached: a run batch does not pass through the ingest router |
 | Block chunking | Column-wise per-row estimate, equal to the row path | The same per-row estimate: a set adds its byte sum to every row of its run |
 | `WriteStats` reporting | Populated by the columnar writer | Populated by the same build function |
 
@@ -568,7 +568,8 @@ A tenant that mixes the shapes pays a row-to-batch conversion on the shard
 actor thread (ADR-5213, Consequences). A piece's column headers and
 validity bitmaps are not in the buffered charge, which still equals the row
 path's estimate as decision 6 requires; the walker's distinct-column cap
-bounds them (same section).
+bounds them (same section). The columnar charge amendment below puts them
+in the charge, which no longer equals the row path's estimate.
 
 ### Decision 7: the fourth differential leg
 
@@ -579,5 +580,36 @@ chunks as a gzip body is (ADR-5213 task T4). It holds the walker to the row
 path's batch build, not one object builder to another. Object bytes are
 compared end to end, with the direct path on and off, by ADR-5213's task T5
 test.
+
+## Amendment (2026-12-19): the columnar charge amendment (ADR-5200, #5347)
+
+<!-- amendment-applies: sections="6. Every per-row obligation gets a stated columnar equivalent|Amendment (2026-12-10): the run-space input amendment, a run-form input for the RLOG compaction route (ADR-3853)|Amendment (2026-12-15): the direct OTLP log decode amendment (ADR-5213, #5213)" pointer="columnar charge amendment" -->
+
+ADR-5200 decision 1 changes what a columnar log batch is charged against
+the ADR-0069 ceiling. Decision 6 required that charge, `est_columnar_bytes`,
+to equal the row path's `est_record_bytes` for the same records. That
+figure charged a `(String, AttrValue)` pair header and the column name for
+every attribute cell and the stream attribute blob for every row. A row
+buffer holds those; a batch holds none of them per cell or per row.
+`est_columnar_bytes` now charges the bytes the batch's buffers hold: the
+length of each buffer times its element width, with each column's name and
+each distinct stream blob counted once per batch. Its doc comment
+(crates/ravel-ingest/src/log_shard.rs) and docs/ingest.md state every term.
+A row buffer is still charged `est_record_bytes`, and rows a columnar
+buffer converts keep that charge.
+
+What stands: the object-bytes estimate the size trigger reads,
+`est_columnar_object_bytes`, still equals the row path's for the same
+records, and block chunking does not read the memory charge, so both paths
+still cut objects and blocks at the same rows and decision 7's
+byte-identical output is untouched. Tests in
+crates/ravel-ingest/src/log_shard.rs: the proptest
+`columnar_charge_is_what_the_buffers_hold` replaces
+`columnar_byte_estimate_equals_row_estimate` and keeps its object-estimate
+equality; `a_columnar_batch_is_charged_the_bytes_its_buffers_hold` pins the
+charge of one batch as a number; and
+`the_columnar_charge_leaves_default_config_objects_unchanged` pins the
+objects a fixed input writes at the default config, with rows and with
+pieces.
 
 Refs: #586, #519, #541, #560, #570, #584, #585, #660
