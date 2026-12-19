@@ -1632,7 +1632,7 @@ mod tests {
 
     /// pprof runs one profiler per process; the profiled tests take turns.
     #[cfg(feature = "profiling")]
-    static PROFILER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static PROFILER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn frames(stack: &[&[&str]]) -> Vec<Vec<String>> {
         stack
@@ -2248,5 +2248,182 @@ mod frame_pointer_tests {
             3,
             "only the executable segment's prologues count"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod stats_tests {
+    use super::*;
+
+    fn stats(samples: u64, unattributed: u64, enforced: bool) -> SessionStats {
+        SessionStats {
+            label: "unit".to_string(),
+            hz: 199,
+            samples,
+            unattributed,
+            // CPU and wall differ by four times so a wall-based figure fails.
+            process_cpu_ns: 10_000_000_000,
+            wall_ns: 40_000_000_000,
+            enforced,
+        }
+    }
+
+    #[test]
+    fn expected_samples_use_process_cpu_not_wall() {
+        let s = stats(1_400, 0, false);
+        assert_eq!(s.expected_samples(), 1_990.0);
+        assert_eq!(format!("{:.4}", s.samples_ratio()), "0.7035");
+        let none = SessionStats {
+            process_cpu_ns: 0,
+            ..stats(1_400, 0, false)
+        };
+        assert_eq!(none.expected_samples(), 0.0);
+        assert_eq!(none.samples_ratio(), 0.0);
+    }
+
+    #[test]
+    fn refused_only_when_enforced_and_above_the_threshold() {
+        assert!(stats(1_000, 21, true).refused());
+        assert!(
+            !stats(1_000, 20, true).refused(),
+            "exactly 0.02 is not above"
+        );
+        assert!(!stats(1_000, 21, false).refused(), "not enforced");
+        assert!(!stats(0, 0, true).refused());
+    }
+
+    #[test]
+    fn stats_line_is_emitted_once_with_ratio_and_refusal() {
+        let s = stats(1_400, 42, true);
+        let line = s.to_line();
+        assert!(!line.contains('\n'));
+        assert_eq!(line.matches(STATS_LINE_PREFIX).count(), 1);
+        let json = line
+            .strip_prefix("profiling-stats: ")
+            .expect("prefix and one space");
+        let value: serde_json::Value = serde_json::from_str(json).expect("JSON after the prefix");
+        let object = value.as_object().expect("an object");
+        let keys = [
+            "label",
+            "hz",
+            "samples",
+            "process_cpu_s",
+            "expected_samples",
+            "samples_ratio",
+            "wall_s",
+            "unattributed",
+            "unattributed_share",
+            "enforced",
+            "refused",
+        ];
+        assert_eq!(object.len(), keys.len());
+        for key in keys {
+            assert!(object.contains_key(key), "missing {key}");
+            assert_eq!(line.matches(&format!("\"{key}\":")).count(), 1, "{key}");
+        }
+        assert_eq!(object["label"], "unit");
+        assert_eq!(object["hz"], 199);
+        assert_eq!(object["samples"], 1_400);
+        assert_eq!(object["process_cpu_s"], 10.0);
+        assert_eq!(object["wall_s"], 40.0);
+        assert_eq!(object["expected_samples"], 1_990.0);
+        assert_eq!(object["unattributed"], 42);
+        assert_eq!(object["unattributed_share"], 42.0 / 1_400.0);
+        assert_eq!(object["enforced"], true);
+        assert_eq!(object["refused"], true);
+        assert_eq!(
+            format!("{:.4}", object["samples_ratio"].as_f64().unwrap()),
+            "0.7035"
+        );
+    }
+
+    #[cfg(feature = "profiling")]
+    mod real {
+        use super::super::tests::PROFILER;
+        use super::super::*;
+
+        #[inline(never)]
+        fn spin(iterations: u64) -> u64 {
+            let mut acc: u64 = 1;
+            let mut i: u64 = 0;
+            while i < iterations {
+                acc = (acc ^ i) % 1_000_000_007 * 31;
+                i += 1;
+            }
+            acc
+        }
+
+        fn tmp(name: &str) -> std::path::PathBuf {
+            std::env::temp_dir().join(format!("ravel-bench-{name}-{}", std::process::id()))
+        }
+
+        #[test]
+        fn real_sampler_stats_match_the_report() {
+            let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
+            let svg = tmp("stats.svg");
+            let session = ProfileSession::to_path("stats-test", svg.clone());
+            std::hint::black_box(spin(std::hint::black_box(200_000_000)));
+            let (report, _, stats) = session.finish_report().expect("active session");
+            let _ = std::fs::remove_file(&svg);
+            let summed: u64 = imp::report_samples(&report).map(|(_, c)| c).sum();
+            assert_eq!(stats.samples, summed);
+            assert!(stats.samples > 0);
+            assert!(stats.process_cpu_ns > 0);
+            assert!(stats.wall_ns > 0);
+            assert_eq!(stats.hz, 997);
+            let ratio = stats.samples_ratio();
+            assert!(
+                (0.5..=1.2).contains(&ratio),
+                "ITIMER_PROF samples track process CPU: {}",
+                stats.to_line()
+            );
+            assert!(!stats.enforced);
+            eprintln!("{}", stats.to_line());
+        }
+
+        #[test]
+        fn finish_with_stats_returns_the_printed_stats() {
+            let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
+            let svg = tmp("stats2.svg");
+            let session = ProfileSession::to_path_with_hz("stats-test-2", svg.clone(), 199);
+            std::hint::black_box(spin(std::hint::black_box(100_000_000)));
+            let stats = session.finish_with_stats().expect("active session");
+            let _ = std::fs::remove_file(&svg);
+            assert_eq!(stats.label, "stats-test-2");
+            assert_eq!(stats.hz, 199);
+            assert!(stats.samples > 0);
+            assert!(stats.process_cpu_ns > 0);
+        }
+
+        #[test]
+        fn table_footer_total_equals_unattributed() {
+            let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
+            let svg = tmp("table.svg");
+            let tsv = tmp("table.tsv");
+            let session = imp::ProfileSession::build(
+                "table-test",
+                svg.clone(),
+                false,
+                997,
+                Some(tsv.clone()),
+            );
+            std::hint::black_box(spin(std::hint::black_box(200_000_000)));
+            let stats = session.finish_with_stats().expect("active session");
+            let text = std::fs::read_to_string(&tsv).expect("table written");
+            let _ = std::fs::remove_file(&svg);
+            let _ = std::fs::remove_file(&tsv);
+            let mut lines = text.lines();
+            assert_eq!(lines.next(), Some(crate::profiling_modules::TSV_HEADER));
+            let footer = text.lines().last().expect("footer");
+            assert_eq!(footer, format!("total\t{}", stats.unattributed));
+            let row_sum: u64 = text
+                .lines()
+                .skip(1)
+                .filter(|l| !l.starts_with("total\t"))
+                .map(|l| l.split('\t').next().unwrap().parse::<u64>().unwrap())
+                .sum();
+            assert_eq!(row_sum, stats.unattributed);
+        }
     }
 }
