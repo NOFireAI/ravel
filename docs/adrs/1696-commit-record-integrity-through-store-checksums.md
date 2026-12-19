@@ -460,7 +460,8 @@ paragraph below records what it relies on.
 the request timeout, no longer exists. The body of a full-object read's
 unranged first request is read up to the setting
 `S3HttpConfig::max_whole_read_bytes`, as
-`S3HttpConfig::effective_max_whole_read_bytes` clamps it: 8 MiB by default,
+`S3HttpConfig::effective_max_whole_read_bytes` clamps it: 8 MiB by default
+(64 MiB since the 64 MiB default amendment below),
 which is the value the derived bound had at the default timeout, and set on
 `ravel-server` with `--s3-max-whole-read-bytes`. Wherever the 2026-09-27
 amendment says "the bound", read that setting: an object at or under it is
@@ -498,3 +499,20 @@ The kind environment no longer runs floci (ADR-0034, the RustFS-only fake S3
 amendment). `scripts/kind-up.sh` deploys RustFS only and sets
 `uploadIntegrity: "crc64nvme"`, the server default, so no launcher in this
 repository sets `off`.
+
+## Amendment (2026-12-19, #5331): the 64 MiB default amendment
+
+<!-- amendment-applies: sections="Amendment (2026-12-16, #5259): the read bound is a setting, and a continued read is verified" pointer="64 MiB default amendment" -->
+<!-- amendment-supersedes: phrase="8 MiB by default" pointer="64 MiB default amendment" -->
+
+ADR-5259 task T3 sets the default of `S3HttpConfig::max_whole_read_bytes` to
+64 MiB (67,108,864 bytes, `DEFAULT_MAX_WHOLE_READ_BYTES` in
+`crates/ravel-object-store/src/s3.rs`), on the A/B ADR-5259's Outcome section
+records. Where the 2026-12-16 amendment gives the default as 8 MiB, read
+64 MiB: at the default, a full-object read of an object up to 64 MiB is served
+by one unranged response and verified against its stored checksum, and only
+an object above 64 MiB is split and counted unverified. 64 MiB is under the
+67,200,000-byte upper limit at the default 20 s request timeout, so the
+adapter uses it unclamped. A deployment that sets
+`--s3-max-whole-read-bytes 8388608` keeps the earlier behaviour exactly.
+

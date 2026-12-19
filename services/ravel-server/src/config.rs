@@ -1991,9 +1991,9 @@ pub struct ObjectStoreArgs {
     /// (it is counted in `ravel_store_get_unverified_total`). A ranged read is
     /// not split. Refused at startup below 1048576 (1 MiB), zero included, and
     /// above 67200000, which is what the 20-second S3 request timeout less 6
-    /// seconds carries at 4.8 MB/s and admits 67108864 (64 MiB). Ignored under
-    /// `--store memory`; refused when passed under `--store gcs` or
-    /// `--store azure`.
+    /// seconds carries at 4.8 MB/s and admits the default, 67108864 (64 MiB).
+    /// Ignored under `--store memory`; refused when passed under `--store gcs`
+    /// or `--store azure`.
     #[arg(
         long = "s3-max-whole-read-bytes",
         env = "RAVEL_S3_MAX_WHOLE_READ_BYTES",
