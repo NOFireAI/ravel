@@ -614,6 +614,8 @@ fn erase_verify_help_documents_every_exit_code() {
         "2 for an argument error",
         "drops name the request id",
         "does not mean the bucket is clean",
+        "still verifies",
+        "other than not-found",
     ] {
         assert!(help.contains(code), "help lacks {code:?}: {help}");
     }

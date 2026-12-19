@@ -1917,16 +1917,22 @@ enum EraseCommand {
     /// The request's rewrites are found only in the buckets the completion
     /// names. A completion an older server wrote may name none; then the HEAD
     /// check, and the served-set check when it serves any object, carry an
-    /// unknown finding and the run is never verified. A named bucket whose
-    /// rewrite records are gone, could not be listed or read, do not decode,
-    /// or include none that applied the request leaves what was superseded
+    /// unknown finding and the run is never verified. A named bucket that
+    /// could not be listed, whose listed rewrite records could not be read,
+    /// do not decode or include none that applied the request, or where a
+    /// record is gone above an applying rewrite, leaves what was superseded
     /// there unknown: the HEAD check carries an unknown finding for it
     /// whether HEAD exists or not, and the served-set check one when it
     /// serves an object there. A HEAD entry or served object in such a
     /// bucket, or in a bucket the completion does not name, is cleared only
     /// when its hour opened after the request or its event range lies outside
-    /// the request's window. The report gives the number of buckets the
-    /// completion names.
+    /// the request's window. A record the superseded-input sweep deleted at
+    /// the old end of an applying rewrite's chain, the normal state after the
+    /// protection horizon, still verifies: that bucket gets no finding of its
+    /// own, and a HEAD entry or served object there also clears when its
+    /// chain reaches a rewrite that applied the request. A read that fails
+    /// other than not-found is not taken for such a deletion. The report
+    /// gives the number of buckets the completion names.
     ///
     /// Verified means the served set and HEAD agree with the completion. It
     /// does not mean the bucket is clean: superseded inputs stay until the

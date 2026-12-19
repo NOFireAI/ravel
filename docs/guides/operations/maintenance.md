@@ -4824,26 +4824,50 @@ It runs three checks and gives each a verdict:
 The request's rewrites are the rewrite records, in the buckets the
 completion names, whose applied request ids include this request. What they
 superseded is their inputs and, down each superseded-record chain, every
-older record's parts and inputs. That set has a gap in a bucket when:
+older record's parts and inputs. That set can be short in a bucket in two
+ways.
+
+A bucket has a strict gap when:
 
 - the completion names no bucket at all (below);
 - the bucket is named but could not be listed, or no rewrite record listed
   there applied the request, which includes a named bucket whose rewrite
   records are gone;
-- a rewrite record listed there, or a record on an applying rewrite's chain,
-  is gone, could not be read, or does not decode; or
+- a rewrite record listed there is gone by the time it is read, could not be
+  read, or does not decode;
+- a record on an applying rewrite's chain could not be read or does not
+  decode;
+- a record is gone above an applying rewrite: the chains of two applying
+  rewrites do not end at the same gone record, or an applying chain ends at a
+  gone record while another listed rewrite record's chain does not reach an
+  applying rewrite; or
 - the completion does not name the bucket, so its rewrite records were never
   listed.
 
-For each named bucket with a gap, the head check carries one `unknown`
+A bucket has a truncated gap when every rewrite record listed there was read
+and decoded, at least one applied the request, and the one record gone is at
+the old end of the applying rewrites' chains: a superseded-record key below an
+applying rewrite whose read returns not-found. That is the normal state after
+the protection horizon: once HEAD names none of a superseded generation's
+objects, the superseded-input sweep deletes that generation's record, oldest
+first, and the request still verifies. A read that fails other than
+not-found is not taken for such a deletion: it makes the gap strict and is
+reported as `could-not-read`.
+
+For each named bucket with a strict gap, the head check carries one `unknown`
 finding whether HEAD is present or not, and the served-set check carries one
 when it serves an object in that bucket. A HEAD entry or served object in a
-bucket with a gap, named or not, is cleared only when it was ingested after
-the request or lies outside the window (both defined below); otherwise it is
-`unknown`, named by key. A served output of a rewrite that
-applied the request is counted as rewritten only in a bucket with no gap. A
-failed read while collecting the set is also reported as `could-not-read` by
-both checks.
+bucket with a strict gap, named or not, is cleared only when it was ingested
+after the request or lies outside the window (both defined below); otherwise
+it is `unknown`, named by key. A bucket with a truncated gap gets no finding
+of its own. A HEAD entry there is cleared when it was ingested after the
+request, lies outside the window, or is an output of an applying rewrite or
+of a listed record whose chain reaches one; any other HEAD entry there is
+`unknown`, named by key, such as an output of the swept generation that HEAD
+still names. A served output of a rewrite chain that applied the request is
+counted as rewritten in a bucket with no gap or a truncated one, and is
+`unknown` in a bucket with a strict gap. A failed read while collecting the
+set is also reported as `could-not-read` by both checks.
 
 A completion an older server wrote may name no bucket: that server left the
 completion's per-bucket dropped counts empty. The current server names each

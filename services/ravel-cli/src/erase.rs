@@ -1593,7 +1593,9 @@ pub const NO_COMPLETION_BUCKET_REASON: &str =
 /// List each bucket the completion names, find the rewrite records there that
 /// applied `request_id`, and collect what each superseded: its own inputs and,
 /// down its `superseded_record_key` chain, every older record's parts and
-/// inputs. A completion that names no bucket leaves the set unenumerable.
+/// inputs. A completion that names no bucket leaves the set unenumerable. A
+/// bucket whose applying chains end at a record that is gone is truncated or
+/// strict as [`old_end_truncation`] decides.
 async fn gather_superseded(
     store: &dyn ObjectStoreBackend,
     cache: &mut RecordCache,
@@ -2558,7 +2560,9 @@ async fn verify_head(
 ///
 /// Reads, in order: the `.done` and the `.dreq`; when the request completed,
 /// every LIST page of each bucket the completion names, each rewrite record
-/// listed there and each older record down an applying rewrite's chain; the
+/// listed there and each older record down an applying rewrite's chain, and,
+/// where every applying chain ends at the same record that is gone, down each
+/// other listed rewrite record's chain; the
 /// provisioning record and the resolve of every ingest hour up to now; the
 /// records the checks' chain walks pass through; HEAD; and every snapshot
 /// part HEAD names. Each compaction or rewrite record is read at most once.
