@@ -805,22 +805,41 @@ async fn striped_row_groups_match() {
 }
 
 /// A pushed filter that leads with `ts` but that the skip cannot serve leaves
-/// the scan exactly as it is without one: segments opened in snapshot order,
-/// and the fast path's ranged-open prefetch at its full share. An ascending
-/// nulls-first TopK publishes `ts IS NULL OR ts < t`, which is not a sort the
-/// scan confirms its threshold against.
+/// the scan exactly as it is without one: a full drain, which opens segments
+/// largest object first (issue #5335), and the fast path's ranged-open
+/// prefetch at its full share. An ascending nulls-first TopK publishes
+/// `ts IS NULL OR ts < t`, which is not a sort the scan confirms its
+/// threshold against.
 ///
 /// The ascending and descending statements are the positive controls on the
 /// same fixture: they open the segment holding the smallest minimum (written
 /// last) or the largest maximum first and run with prefetch off, so the two
 /// figures this test reads do move when a threshold is confirmed.
 #[tokio::test]
-async fn unservable_ts_filters_keep_snapshot_order_and_prefetch() {
+async fn unservable_ts_filters_keep_the_drain_order_and_prefetch() {
+    let drain_order: Vec<String> = {
+        let snapshot = build_snapshot(
+            &MemoryStore::new(),
+            Setup::new().fixture,
+            Setup::new().group_blocks,
+        )
+        .await;
+        let mut order: Vec<(usize, &SegmentRef)> = snapshot.segments.iter().enumerate().collect();
+        order.sort_by_key(|(i, seg)| (std::cmp::Reverse(seg.object_size), *i));
+        order
+            .into_iter()
+            .map(|(_, seg)| seg.data_object_key.clone())
+            .collect()
+    };
     let snapshot_order: Vec<String> = (0..SEGMENTS).map(|s| format!("logs/seg{s}.rlog")).collect();
+    assert_ne!(
+        drain_order, snapshot_order,
+        "fixture precondition: the drain order is not the snapshot order"
+    );
     let sql = "SELECT ts, body FROM logs ORDER BY ts ASC NULLS FIRST LIMIT 10";
     let (oracle, run) = oracle_and_skipping(sql, Setup::new()).await;
-    assert_eq!(oracle.first_gets, snapshot_order, "{sql}: the oracle");
-    assert_eq!(run.first_gets, snapshot_order, "{sql}: the visit order");
+    assert_eq!(oracle.first_gets, drain_order, "{sql}: the oracle");
+    assert_eq!(run.first_gets, drain_order, "{sql}: the visit order");
     let share = oracle.scan_metric("prefetch_share");
     assert!(share >= 2, "{sql}: the oracle prefetches, share {share}");
     assert_eq!(run.scan_metric("prefetch_share"), share, "{sql}: prefetch");

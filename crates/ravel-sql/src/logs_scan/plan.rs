@@ -1439,6 +1439,23 @@ impl UnitQueue {
         self.lock().pop_front()
     }
 
+    /// The next unit in publication order when `wanted` accepts it, under one
+    /// lock, so no other partition can take it between the test and the
+    /// take. A refused unit stays at the head for the next taker.
+    pub(super) fn take_next_if(&self, wanted: impl FnOnce(&OwnedSeg) -> bool) -> Option<OwnedSeg> {
+        let mut units = self.lock();
+        if units.front().is_some_and(wanted) {
+            units.pop_front()
+        } else {
+            None
+        }
+    }
+
+    /// Whether every unit has been taken.
+    pub(super) fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
     /// Drops every unit nobody took, releasing their carries.
     fn close(&self) {
         let left = std::mem::take(&mut *self.lock());
@@ -1842,6 +1859,11 @@ fn row_groups(indices: &[usize], page_dir: &PageDir) -> Vec<Vec<usize>> {
 /// so every block survives and the block-index list is unused here.
 ///
 /// Segments are numbered in `order` (see [`visit_order`]).
+///
+/// Only a fast-path scan with a pushed fetch, a limit hint or a confirmed
+/// TopK is dealt this way, since each needs a fixed per-partition order or
+/// must not open a segment early; a full-drain scan takes
+/// [`full_drain_units`] from a shared queue instead (issue #5335).
 pub(super) fn owned_whole_segments(
     segments: &[SegmentRef],
     order: &[usize],
@@ -1860,23 +1882,62 @@ pub(super) fn owned_whole_segments(
             continue;
         }
         if ordinal % n == partition {
-            work.push_back(OwnedSeg {
-                seg: seg.clone(),
-                ordinal: seg_idx,
-                rows: seg.sample_count,
-                pair: Some(catalog_span(seg)),
-                indices: Vec::new(),
-                survivors: None,
-                footer: None,
-                whole_object: None,
-                dirs: None,
-                unplanned: false,
-                footer_counted: false,
-            });
+            work.push_back(whole_segment_unit(seg, seg_idx));
         }
         ordinal += 1;
     }
     work
+}
+
+/// The full-drain fast path's units (issue #5335): every ts-relevant segment
+/// once, as one whole-segment unit, largest `object_size` first, ties by
+/// snapshot index ascending. Published once per round into the shared
+/// [`UnitQueue`], from which every partition takes the next unit when it
+/// finishes its current one, so the scan ends on the smallest objects rather
+/// than on the partition a static deal gave the most bytes.
+///
+/// Only a fast-path scan with no pushed fetch, no limit hint and no
+/// confirmed TopK publishes these; every other fast-path scan keeps the
+/// static deal of [`owned_whole_segments`].
+pub(super) fn full_drain_units(
+    segments: &[SegmentRef],
+    ts_min: i64,
+    ts_max: i64,
+) -> VecDeque<OwnedSeg> {
+    let mut relevant: Vec<usize> = segments
+        .iter()
+        .enumerate()
+        .filter(|(_, seg)| LogSegmentFetcher::ts_range_relevant(seg, ts_min, ts_max))
+        .map(|(idx, _)| idx)
+        .collect();
+    relevant.sort_by_key(|&idx| {
+        (
+            std::cmp::Reverse(segments.get(idx).map_or(0, |seg| seg.object_size)),
+            idx,
+        )
+    });
+    relevant
+        .into_iter()
+        .filter_map(|idx| segments.get(idx).map(|seg| whole_segment_unit(seg, idx)))
+        .collect()
+}
+
+/// The fast path's unit for the whole of `seg`, at snapshot index `seg_idx`:
+/// no plan phase ran, so nothing is carried and every block survives.
+fn whole_segment_unit(seg: &SegmentRef, seg_idx: usize) -> OwnedSeg {
+    OwnedSeg {
+        seg: seg.clone(),
+        ordinal: seg_idx,
+        rows: seg.sample_count,
+        pair: Some(catalog_span(seg)),
+        indices: Vec::new(),
+        survivors: None,
+        footer: None,
+        whole_object: None,
+        dirs: None,
+        unplanned: false,
+        footer_counted: false,
+    }
 }
 
 /// The order a scan deals its segments to partitions in, as snapshot indices.
@@ -5973,5 +6034,134 @@ mod give_way_tests {
         assert!(kept.is_empty() && sections[0].is_none());
         assert_eq!((carried_bytes, budget.reserved()), (0, 0));
         assert!(closed);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod full_drain_units_tests {
+    //! Issue #5335: [`full_drain_units`] publishes every ts-relevant segment
+    //! once, largest `object_size` first, ties by snapshot index, and the
+    //! shared [`UnitQueue`] hands them out in that order.
+
+    use super::*;
+    use proptest::prelude::*;
+    use ravel_catalog::SegmentLevel;
+    use uuid::Uuid;
+
+    fn seg(i: usize, object_size: u64, min: i64, max: i64) -> SegmentRef {
+        SegmentRef {
+            data_object_key: format!("t/drain{i}.rlog"),
+            object_size,
+            min_event_ts_ns: min,
+            max_event_ts_ns: max,
+            ingest_hour_bucket: 0,
+            sample_count: 1,
+            series_count: 0,
+            shard: 0,
+            content_hash: [i as u8; 32],
+            writer_id: Uuid::from_u128(1),
+            writer_epoch: 1,
+            writer_seq: i as u64 + 1,
+            created_unix_ns: 0,
+            level: SegmentLevel::L0,
+            segment_format_version: 0,
+            declared_column_stats: Default::default(),
+        }
+    }
+
+    fn ordinals(units: &VecDeque<OwnedSeg>) -> Vec<usize> {
+        units.iter().map(|unit| unit.ordinal).collect()
+    }
+
+    /// The queue hands units out in publication order: descending size, the
+    /// two equal sizes in snapshot order, the irrelevant segment never.
+    ///
+    /// Fails against publishing in snapshot order (`[0, 1, 2, 3, 4]`) and
+    /// against breaking ties by descending index (4 before 1).
+    #[test]
+    fn units_leave_the_queue_largest_first_ties_by_snapshot_index() {
+        let segments = vec![
+            seg(0, 10, 0, 9),
+            seg(1, 40, 10, 19),
+            seg(2, 70, 1_000, 1_009),
+            seg(3, 20, 20, 29),
+            seg(4, 40, 30, 39),
+            seg(5, 5, 40, 49),
+        ];
+        let queue = UnitQueue::new(full_drain_units(&segments, 0, 100));
+        let mut taken = Vec::new();
+        while let Some(unit) = queue.take_next() {
+            assert!(unit.whole_object.is_none() && unit.footer.is_none());
+            assert_eq!(
+                unit.pair,
+                Some((unit.seg.min_event_ts_ns, unit.seg.max_event_ts_ns))
+            );
+            taken.push(unit.ordinal);
+        }
+        assert_eq!(taken, [1, 4, 3, 0, 5], "segment 2 is outside the window");
+        assert!(queue.is_empty());
+    }
+
+    /// `take_next_if` takes the head only when the test accepts it, and a
+    /// refused head stays for the next taker.
+    #[test]
+    fn take_next_if_leaves_a_refused_head_in_place() {
+        let segments = vec![seg(0, 30, 0, 1), seg(1, 20, 2, 3)];
+        let queue = UnitQueue::new(full_drain_units(&segments, 0, 10));
+        assert!(queue.take_next_if(|unit| unit.ordinal == 1).is_none());
+        assert!(!queue.is_empty());
+        let head = queue
+            .take_next_if(|unit| unit.ordinal == 0)
+            .expect("the head");
+        assert_eq!(head.ordinal, 0);
+        assert_eq!(queue.take_next().map(|unit| unit.ordinal), Some(1));
+        assert!(queue.take_next_if(|_| true).is_none());
+        assert!(queue.is_empty());
+    }
+
+    proptest! {
+        /// Every relevant segment is published exactly once, in descending
+        /// size with ties by snapshot index, and none outside the window,
+        /// whatever the sizes; and every partition count's static deal
+        /// covers the same segments, so the two assignments own the same
+        /// set of segments.
+        #[test]
+        fn every_relevant_segment_once_in_descending_size(
+            spec in prop::collection::vec((0u64..8, 0i64..40, 0i64..8), 0..40),
+            window in (0i64..40, 0i64..48),
+            n in 1usize..6,
+        ) {
+            let segments: Vec<SegmentRef> = spec
+                .iter()
+                .enumerate()
+                .map(|(i, &(size, min, len))| seg(i, size, min, min + len))
+                .collect();
+            let (ts_min, ts_max) = (window.0, window.0 + window.1);
+            let units = full_drain_units(&segments, ts_min, ts_max);
+            let published = ordinals(&units);
+            let relevant: Vec<usize> = (0..segments.len())
+                .filter(|&i| LogSegmentFetcher::ts_range_relevant(&segments[i], ts_min, ts_max))
+                .collect();
+            let mut sorted = published.clone();
+            sorted.sort_unstable();
+            prop_assert_eq!(&sorted, &relevant, "exactly the relevant segments, once");
+            for pair in published.windows(2) {
+                let (a, b) = (&segments[pair[0]], &segments[pair[1]]);
+                prop_assert!(
+                    a.object_size > b.object_size
+                        || (a.object_size == b.object_size && pair[0] < pair[1]),
+                    "{:?} before {:?}", pair[0], pair[1]
+                );
+            }
+            let order: Vec<usize> = (0..segments.len()).collect();
+            let mut dealt: Vec<usize> = (0..n)
+                .flat_map(|p| {
+                    ordinals(&owned_whole_segments(&segments, &order, ts_min, ts_max, p, n))
+                })
+                .collect();
+            dealt.sort_unstable();
+            prop_assert_eq!(dealt, relevant, "the static deal owns the same set");
+        }
     }
 }
