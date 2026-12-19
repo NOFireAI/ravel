@@ -120,73 +120,141 @@ pub fn locate(entries: &[MapEntry], addr: u64) -> Option<Located> {
     })
 }
 
+/// The library names the sampler's blocklist is built from, in the order
+/// [`classify_module`] tests them, with the class each one gives.
+const BLOCKLIST_CLASSES: [(&str, &str); 4] = [
+    ("libc", CLASS_LIBC),
+    ("libgcc", CLASS_LIBGCC),
+    ("pthread", CLASS_PTHREAD),
+    ("vdso", CLASS_VDSO),
+];
+
+/// The names passed to the sampler's blocklist (`ProfilerGuardBuilder::blocklist`).
+pub const BLOCKLIST: [&str; 4] = [
+    BLOCKLIST_CLASSES[0].0,
+    BLOCKLIST_CLASSES[1].0,
+    BLOCKLIST_CLASSES[2].0,
+    BLOCKLIST_CLASSES[3].0,
+];
+
 /// The class of a mapping path. `exe` is the running executable's path as the
-/// caller knows it; a path equal to it is class `exe`. The library classes
-/// follow the names the sampler's blocklist uses (`libc`, `libgcc`, `pthread`,
-/// `vdso`), matched on the file name.
+/// caller knows it; a path equal to it is class `exe`, tested first. Otherwise
+/// the library classes match the way the sampler's blocklist does, by
+/// substring anywhere in the path, tested in [`BLOCKLIST`] order, so
+/// `libcrypto.so` and `libc++.so` are class `libc` as they are blocklisted
+/// by `libc`, and `[vdso]` is class `vdso`. One difference stays: the
+/// blocklist matches the name the dynamic loader reports for each loaded
+/// object, this matches the path `/proc/self/maps` shows. Any other bracketed
+/// name (`[stack]`, `[heap]`) and an empty path are `anonymous`.
 pub fn classify_module(path: &str, exe: &str) -> &'static str {
     if path.is_empty() {
-        return CLASS_ANONYMOUS;
-    }
-    if path == "[vdso]" {
-        return CLASS_VDSO;
-    }
-    if path.starts_with('[') {
         return CLASS_ANONYMOUS;
     }
     if path == exe {
         return CLASS_EXE;
     }
-    let name = path.rsplit('/').next().unwrap_or(path);
-    if name.starts_with("libc.") || name.starts_with("libc-") {
-        CLASS_LIBC
-    } else if name.starts_with("libgcc_s") {
-        CLASS_LIBGCC
-    } else if name.starts_with("libpthread") {
-        CLASS_PTHREAD
+    for (needle, class) in BLOCKLIST_CLASSES {
+        if path.contains(needle) {
+            return class;
+        }
+    }
+    if path.starts_with('[') {
+        CLASS_ANONYMOUS
     } else {
         CLASS_OTHER_LIBRARY
     }
 }
 
-/// One frame symbol of a raw sample: its resolved name and instruction address.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RawSymbol {
-    pub name: String,
-    pub addr: Option<u64>,
+/// Index of the frame the profiling signal interrupted in one captured stack
+/// of `n` frames, innermost first, or `None` when it cannot be found.
+///
+/// pprof's resolution drops the frame of its signal handler
+/// (`perf_signal_handler`) together with the frame after it (the signal
+/// trampoline), so the interrupted frame is the one two past the handler.
+/// `resolved_len(indices)` must return how many frames pprof's resolution
+/// keeps for the captured frames at `indices`, in that order. A frame that
+/// resolves to nothing on its own is either unresolvable or the handler; the
+/// two differ when paired with a frame `g` that resolves on its own: an
+/// unresolvable frame then keeps `g` (1), the handler drops it (0). `None`
+/// when no frame resolves on its own, no frame is the handler, or the stack
+/// ends at the trampoline.
+pub fn signal_leaf_index(
+    n: usize,
+    mut resolved_len: impl FnMut(&[usize]) -> usize,
+) -> Option<usize> {
+    let mut alone: Vec<Option<usize>> = vec![None; n];
+    let mut resolves_alone = |i: usize, f: &mut dyn FnMut(&[usize]) -> usize| -> usize {
+        *alone[i].get_or_insert_with(|| f(&[i]))
+    };
+    let g = (0..n).find(|&i| resolves_alone(i, &mut resolved_len) > 0)?;
+    let handler = (0..n)
+        .find(|&i| resolves_alone(i, &mut resolved_len) == 0 && resolved_len(&[i, g]) == 0)?;
+    let leaf = handler + 2;
+    (leaf < n).then_some(leaf)
 }
 
-/// One distinct sample stack as the sampler reported it, before sampler-frame
-/// removal: physical frames innermost first, each frame's symbols innermost
-/// inlined function first.
+/// One stack as pprof's collector stored it, joined with its resolution.
+///
+/// pprof merges samples into one stored stack when they come from the same
+/// thread and have the same number of captured frames with the same enclosing
+/// function address in every frame (NULL for a frame with no unwind entry). It
+/// keeps the instruction pointers of one of those samples, so `leaf_addr` is
+/// that sample's leaf, and `count` covers every sample merged
+/// into the stack, whose leaves can sit elsewhere in the same function, or,
+/// where the enclosing function is unknown, in another module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawSample {
     pub thread: String,
-    pub frames: Vec<Vec<RawSymbol>>,
+    /// The resolved frames pprof's report holds for this stack, innermost
+    /// first, each frame's symbols innermost inlined function first, before
+    /// sampler-frame removal.
+    pub frames: Vec<Vec<String>>,
+    /// Frames the unwinder captured, resolved or not, pprof's handler and the
+    /// signal trampoline included.
+    pub frames_unwound: usize,
+    /// Instruction pointer of the interrupted frame ([`signal_leaf_index`]) as
+    /// a runtime address, or `None` when that frame was not found.
+    pub leaf_addr: Option<u64>,
     pub count: u64,
 }
 
-/// One row of the unattributed table: a distinct stack shape.
+/// Whether a resolved stack is unattributed under the rule of the
+/// unattributed share ([`crate::profiling::stack_is_attributed`] over
+/// [`crate::profiling::without_sampler_frames`]), and how many resolved frames
+/// are left once sampler frames are removed.
+pub fn unattributed_kept_depth(frames: &[Vec<String>]) -> (bool, usize) {
+    let kept = crate::profiling::without_sampler_frames(frames.to_vec());
+    (
+        !crate::profiling::stack_is_attributed(kept.iter().flatten()),
+        kept.len(),
+    )
+}
+
+/// One row of the unattributed table. See [`unattributed_rows`] for what a
+/// row stands for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableRow {
+    /// Samples the row covers.
     pub count: u64,
     pub thread: String,
-    /// Physical frames before sampler-frame removal.
-    pub depth_raw: usize,
-    /// Physical frames after sampler-frame removal.
-    pub depth: usize,
+    /// [`RawSample::frames_unwound`] of the row's stacks.
+    pub frames_unwound: usize,
+    /// Resolved frames left after sampler-frame removal.
+    pub frames_kept: usize,
     pub leaf_addr: Option<u64>,
     pub class: &'static str,
     pub module: String,
     pub offset: Option<u64>,
 }
 
-/// Rows for the samples that no attributed frame explains, using the same
-/// rule as the unattributed share ([`crate::profiling::stack_is_attributed`]
-/// over [`crate::profiling::without_sampler_frames`]). Samples with the same
-/// thread, depths and leaf address merge into one row. `entries` is `None`
-/// when the maps table could not be read; every row is then class `unmapped`.
-/// Rows come largest count first.
+/// Rows for the samples that no attributed frame explains, by the rule of the
+/// unattributed share ([`unattributed_kept_depth`]). Stored stacks with the
+/// same thread, `frames_unwound`, `frames_kept` and `leaf_addr` merge into one
+/// row whose count is the sum of theirs. A row is not one instruction: its
+/// leaf address is the leaf of one sample pprof stored for each of its
+/// stacks, and the samples merged into those stacks can have other leaves
+/// (see [`RawSample`]). `entries` is `None` when the maps table could not be
+/// read; every row is then class `unmapped`. Rows come largest count first.
 pub fn unattributed_rows(
     samples: impl IntoIterator<Item = RawSample>,
     entries: Option<&[MapEntry]>,
@@ -195,53 +263,49 @@ pub fn unattributed_rows(
     type Key = (String, usize, usize, Option<u64>);
     let mut merged: BTreeMap<Key, u64> = BTreeMap::new();
     for sample in samples {
-        let names: Vec<Vec<String>> = sample
-            .frames
-            .iter()
-            .map(|symbols| symbols.iter().map(|s| s.name.clone()).collect())
-            .collect();
-        let depth_raw = names.len();
-        let kept = crate::profiling::without_sampler_frames(names);
-        if crate::profiling::stack_is_attributed(kept.iter().flatten()) {
+        let (unattributed, frames_kept) = unattributed_kept_depth(&sample.frames);
+        if !unattributed {
             continue;
         }
-        let depth = kept.len();
-        let leaf_addr = sample
-            .frames
-            .get(depth_raw - depth)
-            .and_then(|f| f.first())
-            .and_then(|s| s.addr);
-        let key = (sample.thread, depth_raw, depth, leaf_addr);
+        let key = (
+            sample.thread,
+            sample.frames_unwound,
+            frames_kept,
+            sample.leaf_addr,
+        );
         *merged.entry(key).or_default() += sample.count;
     }
     let mut rows: Vec<TableRow> = merged
         .into_iter()
-        .map(|((thread, depth_raw, depth, leaf_addr), count)| {
-            let located = entries
-                .zip(leaf_addr)
-                .and_then(|(entries, addr)| locate(entries, addr));
-            let (class, module, offset) = match located {
-                Some(l) => (classify_module(&l.path, exe), l.path, Some(l.offset)),
-                None => (CLASS_UNMAPPED, String::new(), None),
-            };
-            TableRow {
-                count,
-                thread,
-                depth_raw,
-                depth,
-                leaf_addr,
-                class,
-                module,
-                offset,
-            }
-        })
+        .map(
+            |((thread, frames_unwound, frames_kept, leaf_addr), count)| {
+                let located = entries
+                    .zip(leaf_addr)
+                    .and_then(|(entries, addr)| locate(entries, addr));
+                let (class, module, offset) = match located {
+                    Some(l) => (classify_module(&l.path, exe), l.path, Some(l.offset)),
+                    None => (CLASS_UNMAPPED, String::new(), None),
+                };
+                TableRow {
+                    count,
+                    thread,
+                    frames_unwound,
+                    frames_kept,
+                    leaf_addr,
+                    class,
+                    module,
+                    offset,
+                }
+            },
+        )
         .collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.count));
     rows
 }
 
 /// Header row of the table, without the line end.
-pub const TSV_HEADER: &str = "count\tthread\tdepth_raw\tdepth\tleaf_addr\tclass\tmodule\toffset";
+pub const TSV_HEADER: &str =
+    "count\tthread\tframes_unwound\tframes_kept\tleaf_addr\tclass\tmodule\toffset";
 
 fn tsv_text(s: &str) -> String {
     s.chars()
@@ -276,8 +340,8 @@ pub fn render_tsv(rows: &[TableRow]) -> String {
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             row.count,
             tsv_text(&row.thread),
-            row.depth_raw,
-            row.depth,
+            row.frames_unwound,
+            row.frames_kept,
             hex_or_none(row.leaf_addr),
             row.class,
             module,
@@ -392,6 +456,11 @@ mod tests {
             ("[stack]", CLASS_ANONYMOUS),
             ("", CLASS_ANONYMOUS),
             ("/usr/lib/libz.so.1", CLASS_OTHER_LIBRARY),
+            // Substring matches, as the blocklist's `libc` drops these too.
+            ("/usr/lib/x86_64-linux-gnu/libcrypto.so.3", CLASS_LIBC),
+            ("/usr/lib/x86_64-linux-gnu/libc++.so.1", CLASS_LIBC),
+            ("/usr/lib/libnpthread_shim.so", CLASS_PTHREAD),
+            ("/usr/lib/linux-vdso.so.1", CLASS_VDSO),
         ] {
             assert_eq!(classify_module(path, exe), want, "{path}");
         }
@@ -399,19 +468,88 @@ mod tests {
             classify_module("/opt/bench/ingest_bench", "/other"),
             CLASS_OTHER_LIBRARY
         );
+        // The exe is tested before the substrings.
+        assert_eq!(
+            classify_module("/opt/libc/bench", "/opt/libc/bench"),
+            CLASS_EXE
+        );
+        assert_eq!(BLOCKLIST, ["libc", "libgcc", "pthread", "vdso"]);
     }
 
-    fn sym(name: &str, addr: Option<u64>) -> RawSymbol {
-        RawSymbol {
-            name: name.to_string(),
-            addr,
+    /// A model of pprof's resolution over named captured frames: `None` is a
+    /// frame that resolves to nothing, `"H"` is the handler, which drops
+    /// itself and the next frame.
+    fn model_resolved_len(stack: &[Option<&str>], indices: &[usize]) -> usize {
+        let mut kept = 0;
+        let mut it = indices.iter();
+        while let Some(&i) = it.next() {
+            match stack[i] {
+                Some("H") => {
+                    it.next();
+                }
+                Some(_) => kept += 1,
+                None => {}
+            }
         }
+        kept
     }
 
-    fn sample(frames: Vec<Vec<RawSymbol>>, count: u64) -> RawSample {
+    #[test]
+    fn signal_leaf_is_two_past_the_handler() {
+        let stack = [
+            Some("trace"),
+            None,
+            Some("H"),
+            Some("__restore_rt"),
+            Some("spin"),
+            Some("main"),
+        ];
+        let got = signal_leaf_index(stack.len(), |ix| model_resolved_len(&stack, ix));
+        assert_eq!(got, Some(4));
+        // An unresolvable interrupted frame is still the leaf.
+        let stack = [Some("trace"), Some("H"), None, None, Some("main")];
+        let got = signal_leaf_index(stack.len(), |ix| model_resolved_len(&stack, ix));
+        assert_eq!(got, Some(3));
+    }
+
+    #[test]
+    fn signal_leaf_is_none_without_a_handler_or_past_the_end() {
+        let no_handler = [Some("a"), None, Some("b")];
+        assert_eq!(
+            signal_leaf_index(3, |ix| model_resolved_len(&no_handler, ix)),
+            None
+        );
+        let ends_at_trampoline = [Some("trace"), Some("H"), Some("__restore_rt")];
+        assert_eq!(
+            signal_leaf_index(3, |ix| model_resolved_len(&ends_at_trampoline, ix)),
+            None
+        );
+        let nothing_resolves = [None, Some("H"), None, None];
+        assert_eq!(
+            signal_leaf_index(4, |ix| model_resolved_len(&nothing_resolves, ix)),
+            None
+        );
+        assert_eq!(signal_leaf_index(0, |_| 0), None);
+    }
+
+    fn names(frames: &[&[&str]]) -> Vec<Vec<String>> {
+        frames
+            .iter()
+            .map(|f| f.iter().map(|s| s.to_string()).collect())
+            .collect()
+    }
+
+    fn sample(
+        frames: &[&[&str]],
+        frames_unwound: usize,
+        leaf_addr: Option<u64>,
+        count: u64,
+    ) -> RawSample {
         RawSample {
             thread: "worker".to_string(),
-            frames,
+            frames: names(frames),
+            frames_unwound,
+            leaf_addr,
             count,
         }
     }
@@ -420,32 +558,28 @@ mod tests {
     fn rows_keep_only_unattributed_stacks_and_sum_to_their_count() {
         let entries = parse_maps(MAPS).unwrap();
         let exe = "/opt/bench/ingest_bench";
-        let sampler = || vec![sym("pprof::backtrace::trace", Some(0x1))];
+        let sampler: &[&str] = &["pprof::backtrace::trace"];
+        let libc_leaf = Some(0x7f1200200000 + 0x40);
         let samples = vec![
             // attributed: dropped
-            sample(vec![vec![sym("ravel::work", Some(0x55d0a0100010))]], 50),
+            sample(&[&["ravel::work"]], 6, Some(0x55d0a0100010), 50),
             // unresolved leaf in libc, behind one sampler frame
-            sample(
-                vec![sampler(), vec![sym("Unknown", Some(0x7f1200200000 + 0x40))]],
-                3,
-            ),
+            sample(&[sampler, &["Unknown"]], 6, libc_leaf, 3),
             // same shape again: merges
-            sample(
-                vec![sampler(), vec![sym("Unknown", Some(0x7f1200200000 + 0x40))]],
-                4,
-            ),
-            // unresolved, no address
-            sample(vec![vec![sym("", None)]], 2),
+            sample(&[sampler, &["Unknown"]], 6, libc_leaf, 4),
+            // nothing resolved, leaf not found
+            sample(&[], 3, None, 2),
             // unresolved, address outside every mapping
-            sample(vec![vec![sym("[unknown]", Some(0x42))]], 1),
+            sample(&[&["[unknown]"]], 5, Some(0x42), 1),
         ];
         let rows = unattributed_rows(samples, Some(&entries), exe);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].count, 7);
-        assert_eq!((rows[0].depth_raw, rows[0].depth), (2, 1));
+        assert_eq!((rows[0].frames_unwound, rows[0].frames_kept), (6, 1));
         assert_eq!(rows[0].class, CLASS_LIBC);
         assert_eq!(rows[0].offset, Some(0x28000 + 0x40));
         assert_eq!(rows[1].leaf_addr, None);
+        assert_eq!((rows[1].frames_unwound, rows[1].frames_kept), (3, 0));
         assert_eq!(rows[1].class, CLASS_UNMAPPED);
         assert_eq!(rows[2].class, CLASS_UNMAPPED);
         let tsv = render_tsv(&rows);
@@ -461,7 +595,7 @@ mod tests {
     #[test]
     fn unreadable_maps_make_every_row_unmapped() {
         let rows = unattributed_rows(
-            vec![sample(vec![vec![sym("Unknown", Some(0x55d0a0100010))]], 5)],
+            vec![sample(&[&["Unknown"]], 4, Some(0x55d0a0100010), 5)],
             None,
             "/x",
         );
