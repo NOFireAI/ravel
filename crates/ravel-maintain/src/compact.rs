@@ -1526,7 +1526,7 @@ pub fn decide_admission_under_plan(
     let share_plan = cpu.reason == crate::cpu_share::CpuShareReason::Share && cpu.limited();
     let route_model = route && share_plan;
     let estimate = |grant: &UnitGrant| estimate(grant, route_model);
-    let decision = decide_admission(running, max_units, cpu.cores, budget, limit_secs, &estimate);
+    let decision = decide_admission(running, max_units, cpu.cores, budget, limit_secs, estimate);
     let AdmissionDecision::Admit {
         grant: share_grant,
         estimate: at_share,
@@ -1593,17 +1593,18 @@ pub fn unit_estimate(
     grant: &UnitGrant,
     route_model: bool,
 ) -> UnitEstimate {
-    if route_model && grant.units == 1 {
-        if let Some(route) = route_unit_estimate(config, shape.per_input, rows, grant) {
-            return UnitEstimate {
-                secs: route.secs,
-                model: EstimateModel::Route,
-                level1_workers: 0,
-                level2_workers: 0,
-                spill_workers: route.spill_workers,
-                range_workers: route.range_workers,
-            };
-        }
+    if route_model
+        && grant.units == 1
+        && let Some(route) = route_unit_estimate(config, shape.per_input, rows, grant)
+    {
+        return UnitEstimate {
+            secs: route.secs,
+            model: EstimateModel::Route,
+            level1_workers: 0,
+            level2_workers: 0,
+            spill_workers: route.spill_workers,
+            range_workers: route.range_workers,
+        };
     }
     let (level1_workers, level2_workers) = crate::rlog::predicted_level_workers(
         shape,
