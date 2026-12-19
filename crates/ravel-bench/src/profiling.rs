@@ -2441,8 +2441,15 @@ mod stats_tests {
 
     #[cfg(feature = "profiling")]
     mod real {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::time::{Duration, Instant};
+
         use super::super::tests::PROFILER;
         use super::super::*;
+        use crate::profiling_modules::{
+            CLASS_EXE, CLASS_UNMAPPED, RawSample, classify_module, locate, parse_maps,
+        };
 
         #[inline(never)]
         fn spin(iterations: u64) -> u64 {
@@ -2459,12 +2466,32 @@ mod stats_tests {
             std::env::temp_dir().join(format!("ravel-bench-{name}-{}", std::process::id()))
         }
 
+        /// Burns CPU on the calling thread for `wall` in a function of this
+        /// executable that calls nothing in its loop but the clock check.
+        #[inline(never)]
+        fn spin_for(wall: Duration) -> u64 {
+            let start = Instant::now();
+            let mut acc: u64 = 1;
+            while start.elapsed() < wall {
+                for i in 0..100_000u64 {
+                    acc = (acc ^ i) % 1_000_000_007 * 31;
+                }
+                acc = std::hint::black_box(acc);
+            }
+            acc
+        }
+
         #[test]
         fn real_sampler_stats_match_the_report() {
             let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
             let svg = tmp("stats.svg");
-            let session = ProfileSession::to_path("stats-test", svg.clone());
-            std::hint::black_box(spin(std::hint::black_box(200_000_000)));
+            // 97 Hz, not the ingest lane's 997: a process-wide ITIMER_PROF
+            // delivers at most about one signal per scheduler tick, so at
+            // 997 Hz a CONFIG_HZ=250 kernel would give a ratio near 0.25 on
+            // one busy thread. 97 Hz stays below the tick rate of a
+            // CONFIG_HZ=100, 250 or 1000 kernel, where the 0.5 bound holds.
+            let session = ProfileSession::to_path_with_hz("stats-test", svg.clone(), 97);
+            std::hint::black_box(spin_for(Duration::from_millis(1_500)));
             let (report, _, stats) = session.finish_report().expect("active session");
             let _ = std::fs::remove_file(&svg);
             let summed: u64 = imp::report_samples(&report).map(|(_, c)| c).sum();
@@ -2472,7 +2499,7 @@ mod stats_tests {
             assert!(stats.samples > 0);
             assert!(stats.process_cpu_ns > 0);
             assert!(stats.wall_ns > 0);
-            assert_eq!(stats.hz, 997);
+            assert_eq!(stats.hz, 97);
             let ratio = stats.samples_ratio();
             assert!(
                 (0.5..=1.2).contains(&ratio),
@@ -2481,6 +2508,229 @@ mod stats_tests {
             );
             assert!(!stats.enforced);
             eprintln!("{}", stats.to_line());
+        }
+
+        /// The leaf address the table uses is a runtime address: for a busy
+        /// loop in this executable, the leaves of at least 90% of all samples,
+        /// attributed or not, sit in the executable's own mappings.
+        #[test]
+        fn leaf_addresses_of_a_busy_loop_land_in_the_exe() {
+            let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
+            let svg = tmp("leaf-addr.svg");
+            let session = ProfileSession::to_path_with_hz("leaf-addr-test", svg, 997);
+            std::hint::black_box(spin_for(Duration::from_millis(1_500)));
+            let active = session.active.expect("active session");
+            let collected = imp::collect(&active.guard, |_| true).expect("snapshot");
+            drop(active);
+            let maps = std::fs::read_to_string("/proc/self/maps").expect("maps");
+            let entries = parse_maps(&maps).expect("parse maps");
+            let exe = std::env::current_exe()
+                .expect("current exe")
+                .display()
+                .to_string();
+            let mut total: u64 = 0;
+            let mut in_exe: u64 = 0;
+            for stack in &collected.stacks {
+                total += stack.count;
+                let class = stack
+                    .leaf_addr
+                    .and_then(|addr| locate(&entries, addr))
+                    .map(|l| classify_module(&l.path, &exe));
+                if class == Some(CLASS_EXE) {
+                    in_exe += stack.count;
+                }
+            }
+            // 1.5 s of one busy thread gives about 150 samples even where the
+            // scheduler tick caps the rate at 100 Hz.
+            assert!(total >= 100, "too few samples to judge: {total}");
+            assert!(
+                in_exe * 10 >= total * 9,
+                "{in_exe} of {total} sample leaves located in {exe}"
+            );
+        }
+
+        /// A writer that appends to a log shared with the exit hook.
+        struct Log(Rc<RefCell<String>>);
+
+        impl std::io::Write for Log {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().push_str(&String::from_utf8_lossy(buf));
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn stack(frames: &[&str], count: u64, leaf_addr: Option<u64>) -> RawSample {
+            RawSample {
+                thread: "t".to_string(),
+                frames: frames.iter().map(|f| vec![f.to_string()]).collect(),
+                frames_unwound: frames.len() + 3,
+                leaf_addr,
+                count,
+            }
+        }
+
+        /// 100 samples, `unattributed` of them on a stack with no application
+        /// frame.
+        fn stacks(unattributed: u64) -> Vec<RawSample> {
+            vec![
+                stack(&["ravel::work", "main"], 100 - unattributed, None),
+                stack(&["Unknown"], unattributed, None),
+            ]
+        }
+
+        /// A snapshot holding `stacks`, with a report from a real sampler
+        /// for the SVG step.
+        fn collected_with(stacks: Vec<RawSample>) -> imp::Collected {
+            let session = ProfileSession::to_path_with_hz("snapshot", tmp("unused.svg"), 97);
+            let active = session.active.expect("active session");
+            let mut collected = imp::collect(&active.guard, |_| false).expect("snapshot");
+            collected.stacks = stacks;
+            collected
+        }
+
+        fn meta(label: &str, svg: &std::path::Path, enforce: bool) -> imp::Meta {
+            imp::Meta {
+                path: svg.to_path_buf(),
+                label: label.to_string(),
+                enforce,
+                hz: 97,
+                table: None,
+            }
+        }
+
+        fn stats_lines(text: &str) -> usize {
+            text.lines()
+                .filter(|l| l.starts_with(STATS_LINE_PREFIX))
+                .count()
+        }
+
+        #[test]
+        fn stats_line_is_written_once_per_finished_session() {
+            let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
+            for (enforce, unattributed) in [(false, 0), (false, 50), (true, 0), (true, 50)] {
+                let svg = tmp(&format!("once-{enforce}-{unattributed}.svg"));
+                let mut out = Vec::new();
+                let mut exits = 0;
+                let got = imp::finish_collected(
+                    meta("once", &svg, enforce),
+                    collected_with(stacks(unattributed)),
+                    1_000_000_000,
+                    1_000_000_000,
+                    &mut out,
+                    &mut |_| exits += 1,
+                );
+                let _ = std::fs::remove_file(&svg);
+                let text = String::from_utf8(out).expect("utf-8");
+                assert_eq!(stats_lines(&text), 1, "enforce {enforce}: {text}");
+                assert_eq!(exits, u32::from(enforce && unattributed > 2), "{text}");
+                let (_, _, stats) = got.expect("finished");
+                assert_eq!((stats.samples, stats.unattributed), (100, unattributed));
+            }
+            // The real path, from the sampler through the snapshot.
+            let svg = tmp("once-real.svg");
+            let session = ProfileSession::to_path_with_hz("once-real", svg.clone(), 97);
+            std::hint::black_box(spin_for(Duration::from_millis(200)));
+            let mut out = Vec::new();
+            let got = session.finish_report_to(&mut out, &mut |code| panic!("exit {code}"));
+            let _ = std::fs::remove_file(&svg);
+            assert!(got.is_some());
+            let text = String::from_utf8(out).expect("utf-8");
+            assert_eq!(stats_lines(&text), 1, "{text}");
+        }
+
+        #[test]
+        fn enforced_refusal_writes_the_stats_line_before_exit_and_svg() {
+            let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
+            let svg = tmp("refused.svg");
+            let _ = std::fs::remove_file(&svg);
+            let log = Rc::new(RefCell::new(String::new()));
+            let mut out = Log(Rc::clone(&log));
+            let exit_log = Rc::clone(&log);
+            let mut codes = Vec::new();
+            let got = imp::finish_collected(
+                meta("refused", &svg, true),
+                collected_with(stacks(3)),
+                1_000_000_000,
+                1_000_000_000,
+                &mut out,
+                &mut |code| {
+                    codes.push(code);
+                    exit_log.borrow_mut().push_str("<exit>\n");
+                },
+            );
+            let text = log.borrow().clone();
+            assert_eq!(codes, vec![1], "{text}");
+            let stats_at = text.find(STATS_LINE_PREFIX).expect("stats line");
+            let exit_at = text.find("<exit>").expect("exit hook called");
+            assert!(stats_at < exit_at, "{text}");
+            assert_eq!(stats_lines(&text), 1, "{text}");
+            assert!(!text.contains("flamegraph"), "{text}");
+            assert!(!svg.exists(), "no SVG after a refusal");
+            let (_, written, stats) = got.expect("finished");
+            assert_eq!(written, None);
+            assert!(stats.refused());
+            assert_eq!(stats.unattributed_share(), 0.03);
+        }
+
+        /// Four busy threads: process CPU runs well ahead of wall time, and
+        /// the printed expected count follows process CPU.
+        #[test]
+        fn expected_samples_follow_process_cpu_of_four_threads() {
+            let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
+            let svg = tmp("four.svg");
+            let session = ProfileSession::to_path_with_hz("four-threads", svg.clone(), 97);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| std::hint::black_box(spin_for(Duration::from_millis(600))));
+                }
+            });
+            let mut out = Vec::new();
+            let got = session.finish_report_to(&mut out, &mut |code| panic!("exit {code}"));
+            let _ = std::fs::remove_file(&svg);
+            assert!(got.is_some());
+            let text = String::from_utf8(out).expect("utf-8");
+            let line = text
+                .lines()
+                .find_map(|l| l.strip_prefix("profiling-stats: "))
+                .expect("stats line");
+            let v: serde_json::Value = serde_json::from_str(line).expect("json");
+            let cpu = v["process_cpu_s"].as_f64().expect("process_cpu_s");
+            let wall = v["wall_s"].as_f64().expect("wall_s");
+            assert!(cpu >= 2.5 * wall, "{line}");
+            assert_eq!(v["expected_samples"].as_f64(), Some(97.0 * cpu), "{line}");
+        }
+
+        /// The table writer, fed stacks that hold unattributed ones, writes a
+        /// row per unattributed shape and a footer equal to their count.
+        #[test]
+        fn table_writer_footer_equals_the_unattributed_rows() {
+            let tsv = tmp("writer.tsv");
+            let exe_addr = spin_for as fn(Duration) -> u64 as usize as u64;
+            let input = vec![
+                stack(&["ravel::work"], 50, Some(exe_addr)),
+                stack(&["Unknown"], 3, Some(exe_addr)),
+                stack(&[], 4, None),
+            ];
+            let mut out = Vec::new();
+            imp::write_unattributed_table(&input, &tsv, 7, &mut out);
+            let text = std::fs::read_to_string(&tsv).expect("table written");
+            let _ = std::fs::remove_file(&tsv);
+            let msgs = String::from_utf8(out).expect("utf-8");
+            assert!(!msgs.contains("differs"), "{msgs}");
+            assert!(msgs.contains("exe=3"), "{msgs}");
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 1 + 2 + 1, "{text}");
+            assert_eq!(lines[0], crate::profiling_modules::TSV_HEADER);
+            let rows: Vec<Vec<&str>> = lines[1..3].iter().map(|l| l.split('\t').collect()).collect();
+            assert_eq!(rows[0][0], "4");
+            assert_eq!(rows[0][5], CLASS_UNMAPPED);
+            assert_eq!(rows[1][0], "3");
+            assert_eq!(rows[1][4], format!("{exe_addr:#x}"));
+            assert_eq!(rows[1][5], CLASS_EXE);
+            assert_eq!(lines[3], "total\t7");
         }
 
         #[test]
