@@ -111,6 +111,25 @@
 //! is unavailable (`thread_cpu_ns`). The wait for a thread of either pool
 //! and, for an encode, the wait at the read gate are in no figure.
 //!
+//! A low-priority budget ([`UnitCpu::low_priority`], which the scatter route
+//! builds under [`crate::config::CompactorConfig::rlog_unit_cpu_low_priority`]
+//! for a unit held on its CPU share) has no share and no idle tier: it has
+//! one permit per usable core, its own, and every permit carries the
+//! process's [`MaintainCpuPool`]. So every step it counts runs on that pool,
+//! and a part encode or read-back runs there without the read gate, as under
+//! an idle permit. It asks no [`CpuSource`] and is counted on no
+//! [`ProcessCpu`]
+//! (`a_low_priority_budget_grants_every_permit_without_asking_the_cpu_source`).
+//! Its figures are the idle tier's: its permits as the idle cores, the most
+//! held at once as the idle peak, and its steps' time as the idle busy time;
+//! the share figures are 0 and the waits are counted as for any budget. It
+//! is built only on a pool whose threads read back nice
+//! [`MAINTAIN_CPU_NICE`] or the idle scheduling policy
+//! ([`PoolPriority`]), and on Linux only: elsewhere, and when the pool's
+//! threads read back neither, the unit gets no budget and the process logs
+//! that once. This module lowers the nice value and does not set the idle
+//! policy; it only reads the policy back.
+//!
 //! [`UnitCpu`] is what a route stage carries: a budget or none. With none,
 //! every call site runs its step where it ran before the budget existed.
 
@@ -159,19 +178,185 @@ pub(crate) enum PoolJobError {
 /// target other than Linux the nice value is left as it is and the pool runs
 /// its jobs at the priority the threads were started with.
 ///
-/// The pool bounds nothing: the permits a job runs under do
-/// ([`ProcessCpu`]). Each thread is started with a stack of
-/// [`MAINTAIN_CPU_STACK_BYTES`] and blocks on the pool's queue between jobs.
+/// After lowering its nice value each thread reads its nice value and its
+/// scheduling policy back from the kernel, and the pool records what they
+/// read ([`PoolPriority`]).
+///
+/// The process's pool ([`Self::process`]) is started by the first unit that
+/// asks for it: one with an idle tier ([`UnitCpu::for_unit_with_idle`]) or
+/// one under a low-priority budget ([`UnitCpu::low_priority`]), each with
+/// the usable cores as the thread count. The pool bounds nothing: the
+/// permits a job runs under do, those of [`ProcessCpu`] for an idle step
+/// and those of its own budget for a low-priority one. A job that holds a
+/// permit can still wait here for a thread. Each thread is started with a
+/// stack of [`MAINTAIN_CPU_STACK_BYTES`] and blocks on the pool's queue
+/// between jobs.
 pub(crate) struct MaintainCpuPool {
     jobs: mpsc::Sender<PoolJob>,
     threads: usize,
+    priority: PoolPriority,
 }
 
 impl std::fmt::Debug for MaintainCpuPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MaintainCpuPool")
             .field("threads", &self.threads)
+            .field("priority", &self.priority)
             .finish_non_exhaustive()
+    }
+}
+
+/// The scheduling policy number the kernel reports for `SCHED_IDLE`.
+const SCHED_IDLE_POLICY: u32 = 5;
+
+/// What a [`MaintainCpuPool`]'s threads read back from the kernel after
+/// they lowered their priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PoolPriority {
+    /// Every thread that takes jobs reads back the idle scheduling policy.
+    SchedIdle,
+    /// Every such thread reads back nice [`MAINTAIN_CPU_NICE`] or the idle
+    /// policy, and not every one the idle policy.
+    Nice19,
+    /// Any other reading, including no thread, and every pool off Linux.
+    Unchanged,
+}
+
+impl PoolPriority {
+    /// The label log lines carry.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            PoolPriority::SchedIdle => "sched_idle",
+            PoolPriority::Nice19 => "nice19",
+            PoolPriority::Unchanged => "none",
+        }
+    }
+
+    /// Whether the pool's threads run below the default priority.
+    pub(crate) fn is_low(self) -> bool {
+        self != PoolPriority::Unchanged
+    }
+}
+
+/// One pool thread's nice value and scheduling policy, as read back; `None`
+/// for a value that could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PriorityReading {
+    pub(crate) nice: Option<i32>,
+    pub(crate) policy: Option<u32>,
+}
+
+/// The pool's priority from the readings of the threads that take jobs. A
+/// policy that could not be read counts as not idle, so the nice value
+/// decides.
+pub(crate) fn pool_priority(readings: &[PriorityReading]) -> PoolPriority {
+    let idle = |r: &PriorityReading| r.policy == Some(SCHED_IDLE_POLICY);
+    if readings.is_empty() {
+        PoolPriority::Unchanged
+    } else if readings.iter().all(idle) {
+        PoolPriority::SchedIdle
+    } else if readings
+        .iter()
+        .all(|r| idle(r) || r.nice == Some(MAINTAIN_CPU_NICE))
+    {
+        PoolPriority::Nice19
+    } else {
+        PoolPriority::Unchanged
+    }
+}
+
+/// The nice value and the scheduling policy of a `/proc` task `stat` file's
+/// text: its 19th and 41st fields, counted after the parenthesised command
+/// name, which may itself hold spaces and parentheses.
+#[cfg(any(target_os = "linux", test))]
+fn parse_stat_priority(text: &str) -> Result<(i32, u32), String> {
+    let (_, after) = text
+        .rsplit_once(')')
+        .ok_or_else(|| "stat has no command name".to_string())?;
+    // The first field after the name is the 3rd, the state.
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    let field = |n: usize, name: &str| {
+        fields
+            .get(n - 3)
+            .copied()
+            .ok_or_else(|| format!("stat has no {name} field"))
+    };
+    let nice = field(19, "nice")?
+        .parse::<i32>()
+        .map_err(|e| format!("stat nice: {e}"))?;
+    let policy = field(41, "policy")?
+        .parse::<u32>()
+        .map_err(|e| format!("stat policy: {e}"))?;
+    Ok((nice, policy))
+}
+
+/// The calling thread's nice value, from `getpriority`, which on Linux
+/// applies to the calling thread, or else from its `stat` file; and its
+/// scheduling policy, from `/proc/self/task/<tid>/stat`.
+#[cfg(target_os = "linux")]
+fn read_thread_priority() -> PriorityReading {
+    let tid = rustix::thread::gettid().as_raw_pid();
+    let path = PathBuf::from(format!("/proc/self/task/{tid}/stat"));
+    let stat = std::fs::read_to_string(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+        .and_then(|text| parse_stat_priority(&text));
+    if let Err(error) = &stat {
+        tracing::warn!(
+            %error,
+            "a maintenance CPU pool thread could not read its scheduling policy back"
+        );
+    }
+    let stat = stat.ok();
+    PriorityReading {
+        nice: rustix::process::getpriority_process(None)
+            .ok()
+            .or(stat.map(|(nice, _)| nice)),
+        policy: stat.map(|(_, policy)| policy),
+    }
+}
+
+/// Nothing is read back off Linux.
+#[cfg(not(target_os = "linux"))]
+fn read_thread_priority() -> PriorityReading {
+    PriorityReading {
+        nice: None,
+        policy: None,
+    }
+}
+
+/// What [`MaintainCpuPool::process_low_priority`] returns on this thread in
+/// place of the process's pool, after the same priority check, and how
+/// often it was asked.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct LowPriorityPoolSeam {
+    pool: Option<Arc<MaintainCpuPool>>,
+    asked: AtomicU64,
+}
+
+#[cfg(test)]
+impl LowPriorityPoolSeam {
+    /// The calls of [`MaintainCpuPool::process_low_priority`] so far.
+    pub(crate) fn asked(&self) -> u64 {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOW_PRIORITY_POOL_OVERRIDE: std::cell::RefCell<Option<Arc<LowPriorityPoolSeam>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Puts the thread's [`MaintainCpuPool::process_low_priority`] back when
+/// dropped.
+#[cfg(test)]
+pub(crate) struct LowPriorityPoolScope(());
+
+#[cfg(test)]
+impl Drop for LowPriorityPoolScope {
+    fn drop(&mut self) {
+        LOW_PRIORITY_POOL_OVERRIDE.with(|o| o.borrow_mut().take());
     }
 }
 
@@ -198,15 +383,69 @@ impl MaintainCpuPool {
             .clone()
     }
 
+    /// The process's pool ([`Self::process`], started with `usable_cores`
+    /// threads by the first caller) when its threads read back a low
+    /// priority ([`PoolPriority::is_low`]), else `None`. Off Linux `None`,
+    /// with no thread started. Under test a seam set with
+    /// [`Self::scoped_low_priority`] stands in for the process's pool, on
+    /// every target, behind the same priority check.
+    pub(crate) fn process_low_priority(usable_cores: usize) -> Option<Arc<Self>> {
+        #[cfg(test)]
+        if let Some(seam) = LOW_PRIORITY_POOL_OVERRIDE.with(|o| o.borrow().clone()) {
+            seam.asked.fetch_add(1, Ordering::SeqCst);
+            return seam.pool.clone().filter(|pool| pool.priority.is_low());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::process(usable_cores).filter(|pool| pool.priority.is_low())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = usable_cores;
+            None
+        }
+    }
+
+    /// Make [`Self::process_low_priority`] on this thread return `pool`,
+    /// after its priority check, in place of the process's pool, until the
+    /// guard drops; the seam counts the calls.
+    #[cfg(test)]
+    pub(crate) fn scoped_low_priority(
+        pool: Option<Arc<Self>>,
+    ) -> (Arc<LowPriorityPoolSeam>, LowPriorityPoolScope) {
+        let seam = Arc::new(LowPriorityPoolSeam {
+            pool,
+            asked: AtomicU64::new(0),
+        });
+        LOW_PRIORITY_POOL_OVERRIDE.with(|o| *o.borrow_mut() = Some(Arc::clone(&seam)));
+        (seam, LowPriorityPoolScope(()))
+    }
+
+    /// What the pool's threads read back when it started.
+    pub(crate) fn priority(&self) -> PoolPriority {
+        self.priority
+    }
+
     /// A pool of `threads` threads (at least 1). A thread the host refuses
     /// to start, or whose nice value could not be set, takes no job; `None`
     /// when that leaves none. Returns once every started thread has set its
-    /// priority.
+    /// priority and read it back.
     pub(crate) fn start(threads: usize) -> Option<Arc<Self>> {
+        Self::launch(threads).map(Arc::new)
+    }
+
+    /// [`Self::start`], recording `priority` in place of what the threads
+    /// read back.
+    #[cfg(test)]
+    pub(crate) fn start_reporting(threads: usize, priority: PoolPriority) -> Option<Arc<Self>> {
+        Self::launch(threads).map(|pool| Arc::new(MaintainCpuPool { priority, ..pool }))
+    }
+
+    fn launch(threads: usize) -> Option<Self> {
         let asked = threads.max(1);
         let (jobs, queue) = mpsc::channel::<PoolJob>();
         let queue = Arc::new(Mutex::new(queue));
-        let (ready, readied) = mpsc::channel::<bool>();
+        let (ready, readied) = mpsc::channel::<Option<PriorityReading>>();
         for n in 0..asked {
             let queue = Arc::clone(&queue);
             let ready = ready.clone();
@@ -220,7 +459,8 @@ impl MaintainCpuPool {
         }
         drop(ready);
         // Each started thread reports once and drops its sender.
-        let live = readied.iter().filter(|low| *low).count();
+        let readings: Vec<PriorityReading> = readied.iter().flatten().collect();
+        let live = readings.len();
         if live == 0 {
             tracing::warn!(
                 asked,
@@ -229,21 +469,24 @@ impl MaintainCpuPool {
             );
             return None;
         }
+        let priority = pool_priority(&readings);
         tracing::info!(
             threads = live,
             asked,
             nice = MAINTAIN_CPU_NICE,
+            sched_policy = priority.label(),
             "maintenance CPU pool started"
         );
-        Some(Arc::new(MaintainCpuPool {
+        Some(MaintainCpuPool {
             jobs,
             threads: live,
-        }))
+            priority,
+        })
     }
 
-    fn work(queue: &Mutex<mpsc::Receiver<PoolJob>>, ready: mpsc::Sender<bool>) {
+    fn work(queue: &Mutex<mpsc::Receiver<PoolJob>>, ready: mpsc::Sender<Option<PriorityReading>>) {
         let lowered = lower_thread_priority();
-        let _ = ready.send(lowered.is_ok());
+        let _ = ready.send(lowered.as_ref().ok().map(|()| read_thread_priority()));
         drop(ready);
         if let Err(error) = lowered {
             tracing::warn!(%error, "a maintenance CPU pool thread could not lower its priority");
@@ -490,6 +733,49 @@ fn affinity_cpus() -> Result<Vec<u32>, String> {
         .filter(|cpu| set.is_set(*cpu))
         .filter_map(|cpu| u32::try_from(cpu).ok())
         .collect())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`physical_cores`] reads in place of the host's physical cores:
+    /// `Some(None)` for a topology that cannot be read.
+    pub(crate) static PHYSICAL_CORES_OVERRIDE: std::cell::Cell<Option<Option<usize>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The physical cores the CPUs of the process's affinity mask sit on, capped
+/// by `usable_cores` (at least 1), as [`ProcSelfCpu`] sizes its capacity.
+/// `None` off Linux, or when the mask or the topology cannot be read; the
+/// first such call of the process logs it.
+pub(crate) fn physical_cores(usable_cores: usize) -> Option<usize> {
+    let usable = usable_cores.max(1);
+    #[cfg(test)]
+    if let Some(owned) = PHYSICAL_CORES_OVERRIDE.with(std::cell::Cell::get) {
+        return owned.map(|owned| owned.clamp(1, usable));
+    }
+    #[cfg(target_os = "linux")]
+    let owned =
+        affinity_cpus().and_then(|cpus| owned_cores(Path::new("/sys/devices/system/cpu"), &cpus));
+    #[cfg(not(target_os = "linux"))]
+    let owned: Result<u64, String> = Err("no CPU topology is read on this target".to_string());
+    match owned {
+        Ok(owned) => Some(
+            usize::try_from(owned)
+                .unwrap_or(usize::MAX)
+                .clamp(1, usable),
+        ),
+        Err(error) => {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::warn!(
+                    %error,
+                    "could not read the physical cores this process owns; a compaction unit on \
+                     the low-priority pool sizes its spill workers on its core share"
+                );
+            });
+            None
+        }
+    }
 }
 
 /// The user and system CPU time, in clock ticks, of a `/proc` `stat` file's
@@ -926,8 +1212,8 @@ struct Counters {
     idle_busy_oncpu_ns: AtomicU64,
     #[cfg(test)]
     granted: AtomicU64,
-    /// Encodes and read-backs that ran under an idle permit, so without the
-    /// read gate.
+    /// Encodes and read-backs that ran under an idle or a low-priority
+    /// permit, so without the read gate.
     #[cfg(test)]
     off_gate: AtomicU64,
 }
@@ -1080,6 +1366,17 @@ impl ProcessCpu {
             share_steps: AtomicU64::new(0),
             freed: Notify::new(),
             source: Some(source),
+        }
+    }
+
+    /// One no budget is registered on and no source measures for, which a
+    /// low-priority budget's permits notify and nothing reads.
+    fn unshared() -> Self {
+        ProcessCpu {
+            state: Mutex::default(),
+            share_steps: AtomicU64::new(0),
+            freed: Notify::new(),
+            source: None,
         }
     }
 
@@ -1237,14 +1534,24 @@ struct IdleTier {
     pool: Arc<MaintainCpuPool>,
 }
 
+/// A low-priority budget's permits, those of its semaphore, and the pool
+/// every one of its steps runs on.
+struct LowPriorityTier {
+    permits: usize,
+    pool: Arc<MaintainCpuPool>,
+}
+
 /// One unit's CPU budget: `cores` share permits, an idle tier or none, the
 /// process's count it is part of, and the counters of what took its
-/// permits.
+/// permits. A low-priority budget ([`Self::low_priority`]) has no share
+/// permits and no idle tier: its semaphore holds its own permits, each of
+/// which runs its step on its pool, and its process is one of its own.
 pub(crate) struct UnitCpuBudget {
     cores: usize,
     semaphore: Arc<Semaphore>,
     process: Arc<ProcessCpu>,
     idle: Option<IdleTier>,
+    low_priority: Option<LowPriorityTier>,
     clock: Arc<dyn MonotonicClock>,
     counters: Arc<Counters>,
 }
@@ -1262,7 +1569,8 @@ impl std::fmt::Debug for UnitCpuBudget {
 /// A budget's share tier and its waits at one instant.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct UnitCpuSnapshot {
-    /// The share permits the budget was built with, 0 for no budget.
+    /// The share permits the budget was built with, 0 for no budget and for
+    /// a low-priority budget.
     pub(crate) cores: usize,
     /// The most share permits held at once.
     pub(crate) peak_running: u64,
@@ -1274,18 +1582,21 @@ pub(crate) struct UnitCpuSnapshot {
     pub(crate) busy_ns: u64,
 }
 
-/// A budget's idle tier at one instant, all zero with no idle tier.
+/// A budget's idle tier at one instant, all zero with no idle tier. A
+/// low-priority budget reports its permits here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct UnitCpuIdleSnapshot {
     /// An upper bound on the idle permits the budget's steps could hold at
     /// once: the usable cores less the share. The measured idle capacity,
     /// at most the owned physical cores, caps the tier below it, and every
     /// budget of the process draws on the same bound ([`ProcessCpu`]), so it
-    /// is not reserved for this one.
+    /// is not reserved for this one. A low-priority budget's permits.
     pub(crate) cores: usize,
-    /// The most idle permits this budget's steps held at once.
+    /// The most idle permits this budget's steps held at once; for a
+    /// low-priority budget, the most of its permits.
     pub(crate) peak_running: u64,
-    /// Nanoseconds steps ran under an idle permit, summed over the steps.
+    /// Nanoseconds steps ran under an idle or a low-priority permit, summed
+    /// over the steps.
     pub(crate) busy_ns: u64,
 }
 
@@ -1297,7 +1608,7 @@ pub(crate) struct UnitCpuIdleSnapshot {
 pub(crate) struct UnitCpuOnCpuSnapshot {
     /// Nanoseconds on a CPU of steps under a share permit.
     pub(crate) busy_ns: u64,
-    /// Nanoseconds on a CPU of steps under an idle permit.
+    /// Nanoseconds on a CPU of steps under an idle or a low-priority permit.
     pub(crate) idle_busy_ns: u64,
 }
 
@@ -1305,6 +1616,11 @@ pub(crate) struct UnitCpuOnCpuSnapshot {
 enum Held {
     Share(Result<OwnedSemaphorePermit, tokio::sync::AcquireError>),
     Idle(IdleSlot, Arc<MaintainCpuPool>),
+    /// A low-priority budget's permit and the pool its step runs on.
+    Pooled(
+        Result<OwnedSemaphorePermit, tokio::sync::AcquireError>,
+        Arc<MaintainCpuPool>,
+    ),
 }
 
 impl UnitCpuBudget {
@@ -1324,6 +1640,28 @@ impl UnitCpuBudget {
             semaphore,
             process,
             idle: None,
+            low_priority: None,
+            clock,
+            counters: Arc::new(Counters::default()),
+        }
+    }
+
+    /// A low-priority budget of `permits` permits (at least 1, at most
+    /// tokio's semaphore maximum), each of whose steps runs on `pool`,
+    /// measuring with `clock`. It checks nothing about `pool`'s priority,
+    /// registers on no [`ProcessCpu`] and asks no [`CpuSource`].
+    pub(crate) fn low_priority(
+        permits: usize,
+        pool: Arc<MaintainCpuPool>,
+        clock: Arc<dyn MonotonicClock>,
+    ) -> Self {
+        let permits = permits.clamp(1, Semaphore::MAX_PERMITS);
+        UnitCpuBudget {
+            cores: 0,
+            semaphore: Arc::new(Semaphore::new(permits)),
+            process: Arc::new(ProcessCpu::unshared()),
+            idle: None,
+            low_priority: Some(LowPriorityTier { permits, pool }),
             clock,
             counters: Arc::new(Counters::default()),
         }
@@ -1351,26 +1689,42 @@ impl UnitCpuBudget {
     }
 
     /// The most idle permits this budget's steps could hold at once, 0 with
-    /// no idle tier.
+    /// no idle tier; a low-priority budget's permits.
     fn idle_cores(&self) -> usize {
+        if let Some(low) = &self.low_priority {
+            return low.permits;
+        }
         self.idle
             .as_ref()
             .map_or(0, |i| i.usable_cores.saturating_sub(self.cores))
     }
 
+    /// Whether this is a low-priority budget.
+    pub(crate) fn is_low_priority(&self) -> bool {
+        self.low_priority.is_some()
+    }
+
+    /// What a low-priority budget's pool read back when it started; `None`
+    /// for any other budget.
+    pub(crate) fn pool_priority(&self) -> Option<PoolPriority> {
+        self.low_priority.as_ref().map(|low| low.pool.priority())
+    }
+
     /// Wait for a permit: a share permit when one is free, else an idle
     /// permit when the budget has an idle tier and the process allows one,
-    /// else whichever of the two comes first. A waiter dropped
+    /// else whichever of the two comes first. A low-priority budget's
+    /// permit comes from its own permits alone. A waiter dropped
     /// before it holds one takes none.
     pub(crate) async fn permit(&self) -> Result<UnitCpuPermit, UnitCpuError> {
         let wait_started = self.clock.now_nanos();
         let share = Arc::clone(&self.semaphore).acquire_owned();
-        let held = match &self.idle {
-            None => Held::Share(share.await),
+        let held = match (&self.low_priority, &self.idle) {
+            (Some(low), _) => Held::Pooled(share.await, Arc::clone(&low.pool)),
+            (None, None) => Held::Share(share.await),
             // Polled in this order, so a free share permit is taken before
             // an idle one. The branch not taken is dropped, which gives
             // back a share permit it was handed: a step holds one permit.
-            Some(idle) => tokio::select! {
+            (None, Some(idle)) => tokio::select! {
                 biased;
                 permit = share => Held::Share(permit),
                 slot = self.process.idle_slot(idle.usable_cores) => {
@@ -1384,13 +1738,17 @@ impl UnitCpuBudget {
                 (Some(permit), None, None)
             }
             Held::Idle(slot, pool) => (None, Some(slot), Some(pool)),
+            Held::Pooled(permit, pool) => {
+                let permit = permit.map_err(|_| UnitCpuError::Closed)?;
+                (Some(permit), None, Some(pool))
+            }
         };
         let waited = self.clock.now_nanos().saturating_sub(wait_started);
         self.counters.wait_ns.fetch_add(waited, Ordering::Relaxed);
         #[cfg(test)]
         {
             self.counters.granted.fetch_add(1, Ordering::Relaxed);
-            if share.is_some() {
+            if share.is_some() && pool.is_none() {
                 self.process.observe();
             }
         }
@@ -1445,7 +1803,8 @@ impl UnitCpuBudget {
         }
     }
 
-    /// Share permits no step holds right now.
+    /// Share permits no step holds right now; a low-priority budget's own
+    /// permits.
     #[cfg(test)]
     pub(crate) fn free_permits(&self) -> usize {
         self.semaphore.available_permits()
@@ -1468,13 +1827,14 @@ impl UnitCpuBudget {
         })
     }
 
-    /// Idle permits held right now.
+    /// Idle permits held right now; a low-priority budget's permits held.
     #[cfg(test)]
     pub(crate) fn idle_running(&self) -> u64 {
         self.counters.idle_running.load(Ordering::Acquire)
     }
 
-    /// Encodes and read-backs that ran under an idle permit so far.
+    /// Encodes and read-backs that ran under an idle or a low-priority
+    /// permit so far.
     #[cfg(test)]
     pub(crate) fn off_gate(&self) -> u64 {
         self.counters.off_gate.load(Ordering::Relaxed)
@@ -1493,7 +1853,8 @@ pub(crate) struct UnitCpuPermit {
     counters: Arc<Counters>,
     clock: Arc<dyn MonotonicClock>,
     process: Arc<ProcessCpu>,
-    /// The pool an idle permit's step runs on; `None` for a share permit.
+    /// The pool an idle or low-priority permit's step runs on; `None` for a
+    /// share permit.
     pool: Option<Arc<MaintainCpuPool>>,
     /// The permit itself, of one tier, until the drop gives it back.
     share: Option<OwnedSemaphorePermit>,
@@ -1509,14 +1870,23 @@ impl UnitCpuPermit {
         }
     }
 
-    /// Whether this is a permit of the idle tier.
+    /// Whether this permit's step runs on the [`MaintainCpuPool`]: a permit
+    /// of the idle tier, or any permit of a low-priority budget, whose
+    /// figures are the idle tier's.
     pub(crate) fn is_idle(&self) -> bool {
         self.tier() == Tier::Idle
     }
 
+    /// The pool this permit's step runs on, if any.
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> Option<&Arc<MaintainCpuPool>> {
+        self.pool.as_ref()
+    }
+
     /// Run `step` under this permit, logging to the caller's tracing
     /// dispatcher: on tokio's blocking pool under a share permit, on the
-    /// budget's [`MaintainCpuPool`] under an idle one. A panic in `step` is
+    /// budget's [`MaintainCpuPool`] under an idle or a low-priority one. A
+    /// panic in `step` is
     /// the error returned. The permit is released when `step` returns or
     /// unwinds.
     pub(crate) async fn run_joined<R, F>(self, step: F) -> Result<R, UnitCpuJoinError>
@@ -1683,6 +2053,52 @@ impl UnitCpu {
         })
     }
 
+    /// A low-priority budget of `usable_cores` permits on the process's
+    /// low-priority pool ([`MaintainCpuPool::process_low_priority`]), whose
+    /// first caller starts it with `usable_cores` threads. With no such pool
+    /// (off Linux, or when its threads read back no low priority) no
+    /// budget, as [`Self::off`], and the process logs that once.
+    pub(crate) fn low_priority(usable_cores: usize) -> Self {
+        match MaintainCpuPool::process_low_priority(usable_cores) {
+            Some(pool) => UnitCpu::low_priority_on(usable_cores, pool),
+            None => {
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    tracing::warn!(
+                        "the unit CPU low-priority setting has no effect: no maintenance CPU \
+                         pool thread runs at low priority, so compaction units run as with the \
+                         setting off"
+                    );
+                });
+                UnitCpu::off()
+            }
+        }
+    }
+
+    /// A low-priority budget of `permits` permits on `pool`, on the
+    /// process's monotonic clock ([`UnitCpuBudget::low_priority`]).
+    pub(crate) fn low_priority_on(permits: usize, pool: Arc<MaintainCpuPool>) -> Self {
+        UnitCpu::budgeted(UnitCpuBudget::low_priority(
+            permits,
+            pool,
+            Arc::new(InstantClock::new()),
+        ))
+    }
+
+    /// Whether this carries a low-priority budget.
+    pub(crate) fn is_low_priority(&self) -> bool {
+        self.budget.as_ref().is_some_and(|b| b.is_low_priority())
+    }
+
+    /// The scheduling a low-priority budget's pool read back when it
+    /// started ([`PoolPriority::label`]); `none` for anything else.
+    pub(crate) fn sched_policy(&self) -> &'static str {
+        self.budget
+            .as_ref()
+            .and_then(|b| b.pool_priority())
+            .map_or(PoolPriority::Unchanged.label(), PoolPriority::label)
+    }
+
     /// `budget`, for a caller that built it.
     pub(crate) fn budgeted(budget: UnitCpuBudget) -> Self {
         UnitCpu {
@@ -1731,7 +2147,8 @@ impl UnitCpu {
     /// gate's inline floor. With no budget it is a job of `gate` at the
     /// compaction site, as before the budget existed. Under a share permit
     /// it is the same gate job, with the permit taken before the gate is
-    /// asked and given back once the gate has returned. Under an idle permit
+    /// asked and given back once the gate has returned. Under an idle permit,
+    /// or any permit of a low-priority budget,
     /// it runs on the [`MaintainCpuPool`] and never asks the gate, so a job
     /// waiting for a core at low priority holds no gate permit a query
     /// could use; a panic in it resumes here. `what` names the step in an
@@ -1858,6 +2275,7 @@ pub(crate) mod probe {
         timed_out: bool,
         sampled_peak: u64,
         home_steps: u64,
+        pool_steps: u64,
     }
 
     /// What a probe saw.
@@ -1873,6 +2291,9 @@ pub(crate) mod probe {
         pub(crate) timed_out: bool,
         /// Steps that entered on the thread the probe was built on.
         pub(crate) home_steps: u64,
+        /// Steps that entered on a thread whose name starts with
+        /// `ravel-maint-cpu-`, a [`super::MaintainCpuPool`] thread.
+        pub(crate) pool_steps: u64,
     }
 
     type Sampler = Box<dyn Fn() -> u64 + Send + Sync>;
@@ -1978,6 +2399,12 @@ pub(crate) mod probe {
             if std::thread::current().id() == self.home {
                 state.home_steps += 1;
             }
+            if std::thread::current()
+                .name()
+                .is_some_and(|name| name.starts_with("ravel-maint-cpu-"))
+            {
+                state.pool_steps += 1;
+            }
             let held = holdable && !state.released && state.holds_taken < self.hold;
             if held {
                 state.holds_taken += 1;
@@ -2011,6 +2438,7 @@ pub(crate) mod probe {
                 entered: state.entered,
                 sampled_peak: state.sampled_peak,
                 home_steps: state.home_steps,
+                pool_steps: state.pool_steps,
                 timed_out: state.timed_out,
             }
         }
@@ -3815,5 +4243,264 @@ mod tests {
         );
         assert!(wall.1 >= SLEEP.as_nanos() as u64, "{wall:?}");
         assert!(oncpu.idle_busy_ns < wall.1 / 2, "{wall:?} {oncpu:?}");
+    }
+
+    /// A low-priority budget's permits held and free: (free, held).
+    fn low_held(budget: &UnitCpuBudget) -> (usize, u64) {
+        (budget.free_permits(), budget.idle_running())
+    }
+
+    /// Issue #5350. A low-priority budget of 4 permits on a pool of 4, on a
+    /// process whose source reports no idle CPU: it hands out all four with
+    /// none given back, each carrying the pool, and the fifth request waits
+    /// until one is given back. The source is asked 0 times and the process
+    /// counts none of the permits. Its share figures are 0 and its idle
+    /// figures carry its permits and their peak. Through
+    /// [`UnitCpu::low_priority`] with the seam giving a pool of 8 stated
+    /// nice 19 the unit has 8 permits and the ninth request waits, still
+    /// with no ask; with the seam giving a pool stated unchanged, or no
+    /// pool, the unit has no budget.
+    #[tokio::test]
+    async fn a_low_priority_budget_grants_every_permit_without_asking_the_cpu_source() {
+        let source = FakeCpuSource::reporting(0);
+        let (process, _own_process) = ProcessCpu::scoped_with_source(as_source(&source));
+        let pool = MaintainCpuPool::start(4).expect("pool");
+        assert_eq!(pool.threads(), 4);
+        let budget =
+            UnitCpuBudget::low_priority(4, Arc::clone(&pool), Arc::new(InstantClock::new()));
+        let mut held = Vec::new();
+        for taken in 1..=4u64 {
+            let permit = budget.permit().await.expect("permit");
+            assert!(permit.is_idle(), "permit {taken} runs on the pool");
+            assert!(
+                permit.pool().is_some_and(|p| Arc::ptr_eq(p, &pool)),
+                "permit {taken} carries the pool"
+            );
+            held.push(permit);
+            assert_eq!(low_held(&budget), (4 - taken as usize, taken));
+        }
+        {
+            let waiter = budget.permit();
+            tokio::pin!(waiter);
+            assert!(
+                futures::poll!(waiter.as_mut()).is_pending(),
+                "a fifth permit with four held"
+            );
+            assert_eq!(source.asked(), 0, "the budget asked the CPU source");
+            let share = budget.snapshot();
+            assert_eq!(
+                (share.cores, share.peak_running, share.busy_ns),
+                (0, 0, 0),
+                "{share:?}"
+            );
+            let idle = budget.idle_snapshot();
+            assert_eq!((idle.cores, idle.peak_running), (4, 4), "{idle:?}");
+            let counted = process.snapshot();
+            assert_eq!(
+                (counted.running, counted.idle_running),
+                (0, 0),
+                "{counted:?}"
+            );
+            assert_eq!((budget.running(), budget.idle_room()), (0, 0));
+            drop(held.pop());
+            let got = waiter.await.expect("the waiter's permit");
+            assert!(got.pool().is_some_and(|p| Arc::ptr_eq(p, &pool)));
+            assert_eq!(low_held(&budget), (0, 4));
+            held.push(got);
+        }
+        assert_eq!(budget.granted(), 5);
+        drop(held);
+        assert_eq!(low_held(&budget), (4, 0));
+        assert_eq!(source.asked(), 0);
+
+        let stated = MaintainCpuPool::start_reporting(8, PoolPriority::Nice19).expect("pool");
+        {
+            let (seam, _scope) = MaintainCpuPool::scoped_low_priority(Some(stated));
+            let cpu = UnitCpu::low_priority(8);
+            assert_eq!(seam.asked(), 1);
+            assert!(cpu.is_low_priority());
+            assert_eq!(cpu.sched_policy(), "nice19");
+            let mut held = Vec::new();
+            for _ in 0..8 {
+                let permit = cpu.permit().await.expect("permit").expect("a budget");
+                assert!(permit.is_idle());
+                held.push(permit);
+            }
+            let ninth = cpu.permit();
+            tokio::pin!(ninth);
+            assert!(
+                futures::poll!(ninth.as_mut()).is_pending(),
+                "a ninth permit with eight held"
+            );
+            assert_eq!((cpu.snapshot().cores, cpu.idle_snapshot().cores), (0, 8));
+            assert_eq!(source.asked(), 0, "the unit asked the CPU source");
+        }
+        let unchanged = MaintainCpuPool::start_reporting(8, PoolPriority::Unchanged);
+        assert!(unchanged.is_some(), "the pool started");
+        for (what, pool) in [("a pool stated unchanged", unchanged), ("no pool", None)] {
+            let (seam, _scope) = MaintainCpuPool::scoped_low_priority(pool);
+            let cpu = UnitCpu::low_priority(8);
+            assert_eq!(seam.asked(), 1, "{what}");
+            assert!(cpu.budget().is_none(), "{what}: a budget");
+            assert!(!cpu.is_low_priority(), "{what}");
+            assert_eq!(cpu.sched_policy(), "none", "{what}");
+        }
+        assert_eq!(process.snapshot().peak_running, 0);
+    }
+
+    /// Issue #5350. On Linux a step under a low-priority permit runs at
+    /// nice 19 on a thread named `ravel-maint-cpu-N`, and a tokio worker, a
+    /// blocking pool thread and the test's own thread keep the nice value
+    /// the test started with. The runtime has one blocking thread, which the
+    /// blocking step runs on after the low-priority step.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_low_priority_step_runs_at_nice_19_on_a_pool_thread() {
+        let started_at = nice();
+        assert!(
+            started_at < MAINTAIN_CPU_NICE,
+            "the test needs to start below nice {MAINTAIN_CPU_NICE}, not at {started_at}"
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        let pool = MaintainCpuPool::start(2).expect("pool");
+        let budget = UnitCpuBudget::low_priority(2, pool, Arc::new(InstantClock::new()));
+        let (step, blocking, worker) = runtime.block_on(async {
+            let permit = budget.permit().await.expect("permit");
+            assert!(permit.is_idle());
+            let step = permit.run(|| (nice(), thread_name())).await.expect("step");
+            let blocking = tokio::task::spawn_blocking(nice).await.expect("blocking");
+            let worker = tokio::spawn(async { nice() }).await.expect("worker");
+            (step, blocking, worker)
+        });
+        println!(
+            "nice: started at {started_at}, low-priority step {step:?}, blocking {blocking}, \
+             tokio worker {worker}"
+        );
+        assert_eq!(step.0, 19, "a low-priority step's nice value");
+        assert!(step.1.starts_with("ravel-maint-cpu-"), "{step:?}");
+        assert_eq!(blocking, started_at, "a blocking pool thread's nice value");
+        assert_eq!(worker, started_at, "a tokio worker's nice value");
+        assert_eq!(nice(), started_at, "the test thread's nice value");
+        assert_eq!(low_held(&budget), (2, 0));
+    }
+
+    /// A `/proc` task stat line of a task named with spaces and
+    /// parentheses, with `nice` as its 19th field and `policy` as its 41st,
+    /// up to its 52nd field, or up to `last`.
+    fn priority_stat_line(nice: i32, policy: u32, last: usize) -> String {
+        let fields: Vec<String> = (4..=last)
+            .map(|n| match n {
+                19 => nice.to_string(),
+                41 => policy.to_string(),
+                n => (n * 100).to_string(),
+            })
+            .collect();
+        format!("4242 (ravel (srv) x) S {}\n", fields.join(" "))
+    }
+
+    /// Issue #5350. The pool's priority from its threads' readings: the idle
+    /// policy on every thread is `sched_idle`, nice 19 or the idle policy on
+    /// every thread `nice19`, anything else `none`, and a policy that could
+    /// not be read leaves the nice value to decide. The stat parser reads the
+    /// nice value and the policy from the 19th and 41st fields after a name
+    /// holding spaces and a closing parenthesis, and a line short of the
+    /// 41st is an error. On Linux a started pool reports `nice19`, the test
+    /// thread itself not running under the idle policy.
+    #[test]
+    fn the_pool_reports_the_scheduling_its_threads_read_back() {
+        let at = |policy: u32, nice: i32| PriorityReading {
+            nice: Some(nice),
+            policy: Some(policy),
+        };
+        let label = |readings: &[PriorityReading]| pool_priority(readings).label();
+        assert_eq!(label(&[at(5, 0)]), "sched_idle");
+        assert_eq!(label(&[at(0, 19), at(0, 19)]), "nice19");
+        assert_eq!(label(&[at(0, 19), at(0, 0)]), "none");
+        assert_eq!(label(&[at(5, 0), at(0, 19)]), "nice19");
+        assert_eq!(label(&[]), "none");
+        let unread = |nice: Option<i32>| PriorityReading { nice, policy: None };
+        assert_eq!(label(&[unread(Some(19))]), "nice19");
+        assert_eq!(label(&[unread(Some(19)), unread(None)]), "none");
+        assert!(PoolPriority::SchedIdle.is_low() && PoolPriority::Nice19.is_low());
+        assert!(!PoolPriority::Unchanged.is_low());
+
+        assert_eq!(
+            parse_stat_priority(&priority_stat_line(19, 5, 52)),
+            Ok((19, 5))
+        );
+        assert_eq!(
+            parse_stat_priority(&priority_stat_line(-3, 0, 52)),
+            Ok((-3, 0))
+        );
+        assert_eq!(
+            parse_stat_priority(&priority_stat_line(19, 5, 40)),
+            Err("stat has no policy field".to_string())
+        );
+        assert!(parse_stat_priority("4242 ravel S 1 2").is_err());
+
+        #[cfg(target_os = "linux")]
+        {
+            let own = read_thread_priority();
+            assert_ne!(
+                own.policy,
+                Some(SCHED_IDLE_POLICY),
+                "the test thread runs under the idle policy: {own:?}"
+            );
+            let pool = MaintainCpuPool::start(2).expect("pool");
+            assert_eq!(pool.threads(), 2);
+            assert_eq!(pool.priority().label(), "nice19");
+        }
+    }
+
+    /// Issue #5350. A step that panics under a low-priority permit resumes
+    /// its panic in the task that awaits [`UnitCpuPermit::run`], and
+    /// [`UnitCpuPermit::run_joined`] returns it as the error. Either way the
+    /// permit is back, and the pool's one thread runs the next step.
+    #[tokio::test]
+    async fn a_panicking_low_priority_step_gives_its_permit_back() {
+        let pool = MaintainCpuPool::start(1).expect("pool");
+        let budget = Arc::new(UnitCpuBudget::low_priority(
+            2,
+            pool,
+            Arc::new(InstantClock::new()),
+        ));
+        let resumed = {
+            let budget = Arc::clone(&budget);
+            tokio::spawn(async move {
+                let permit = budget.permit().await.expect("permit");
+                assert!(permit.is_idle());
+                permit.run(|| panic!("low-priority step panic")).await
+            })
+        };
+        let joined = resumed.await.expect_err("the caller's task panicked");
+        let payload = joined.into_panic();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"low-priority step panic")
+        );
+        assert_eq!(low_held(&budget), (2, 0));
+
+        let permit = budget.permit().await.expect("permit");
+        let joined = permit
+            .run_joined(|| panic!("low-priority step panic"))
+            .await
+            .expect_err("an error");
+        assert!(joined.is_panic());
+        assert_eq!(
+            joined.to_string(),
+            "step panicked on the maintenance CPU pool: low-priority step panic"
+        );
+        assert_eq!(low_held(&budget), (2, 0));
+
+        let permit = budget.permit().await.expect("permit");
+        let name = permit.run(thread_name).await.expect("the next step");
+        assert_eq!(name, "ravel-maint-cpu-0");
+        assert_eq!(low_held(&budget), (2, 0));
+        assert_eq!(budget.idle_snapshot().peak_running, 1);
+        assert_eq!(budget.granted(), 3);
     }
 }
