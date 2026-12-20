@@ -141,8 +141,8 @@ const DASHBOARD_FILE: &str = concat!(
 /// nothing. `deploy/README.md` states the row and name figures.
 const EXPECTED_DASHBOARD_ROWS: usize = 6;
 const EXPECTED_DASHBOARD_PANELS: usize = 37;
-const EXPECTED_DASHBOARD_TARGETS: usize = 117;
-const EXPECTED_DASHBOARD_METRIC_NAMES: usize = 120;
+const EXPECTED_DASHBOARD_TARGETS: usize = 118;
+const EXPECTED_DASHBOARD_METRIC_NAMES: usize = 121;
 
 /// Families the dashboard graphs that no shipped rule alerts on.
 ///
@@ -152,7 +152,7 @@ const EXPECTED_DASHBOARD_METRIC_NAMES: usize = 120;
 /// threshold should page on. The complement is asserted in the other
 /// direction: every name the rule file alerts on is graphed somewhere here,
 /// so a page always has a panel to land on.
-const EXPECTED_DASHBOARD_ONLY_NAMES: usize = 76;
+const EXPECTED_DASHBOARD_ONLY_NAMES: usize = 77;
 
 /// Fenced `yaml` blocks in the guide, and the alert rules they hold between
 /// them. Pinned so that an extractor that matches no block, or a block that

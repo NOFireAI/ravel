@@ -3511,7 +3511,8 @@ kept at least until a fold re-lists those hours.
      previous attempt landed; ack path continues). Different: fatal
      split-brain; crash loudly. With identity pinned, this cannot fire on a
      benign retry.
-4. Ack all requests in the flush with the commit token.
+4. Ack every strict request waiting on the flush with the commit token. A
+   buffered request in the flush was answered at enqueue, with no token.
 
 Crash between 2 and 3 leaves an orphan data object: invisible, GC-eligible
 only after `grace + max_flush_lifetime` with a re-verify before delete
@@ -3598,9 +3599,10 @@ tenant_hash, shard, writer_id, epoch, seq against the commit record.
 Token (opaque to clients): base64url of
 `v2:<shard>:<writer_id>:<epoch>:<seq>:<ingest_hour_bucket>`.
 
-A token fully determines its commit-record key. Ingest acks return one
-token per shard the request's points flushed through; the HTTP/gRPC surface
-carries them as a comma-separated list in `x-ravel-commit-token`.
+A token fully determines its commit-record key. A strict ingest ack returns
+one token per shard the request's points flushed through; the HTTP/gRPC
+surface carries them as a comma-separated list in `x-ravel-commit-token`. A
+buffered ack returns none.
 
 ## Snapshot resolution by listing
 

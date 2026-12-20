@@ -197,7 +197,9 @@ The guarantee covers strict acknowledgement only. Buffered acknowledgement,
 the default for a request without the header, answers before the flush and
 returns no commit token, so a crash can lose acknowledged rows: about 2 s plus
 the flush for a buffer with at least 256 KiB of estimated object bytes, and
-about 40 s plus the flush for a smaller one. Run the server with
+about 40 s plus the flush for a smaller one. Acknowledged rows can also be
+lost without a crash, when a flush cannot complete within its time budget.
+Run the server with
 `--default-ingest-mode strict` for no acknowledged loss in a crash without
 changing clients. The
 [consistency model](../consistency-model.md#acknowledgement-semantics) states

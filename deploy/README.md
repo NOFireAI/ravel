@@ -38,7 +38,7 @@ carries a single `ds` data-source variable and no hardcoded data-source uid.
 
 It graphs Ravel's own `ravel_` families: 37 panels in 6 rows, named Ingest,
 Query, Catalog fold, Maintenance, Object store and probe, and Alerting.
-Between them the panels reference 120 distinct `ravel_` metric names.
+Between them the panels reference 121 distinct `ravel_` metric names.
 
 Keep it outside `grafana/dashboards/`. `deploy/docker-compose/ravel.yml`
 mounts that whole directory into the quickstart's Grafana, and
@@ -70,7 +70,7 @@ both files against a `/metrics` body rendered by a running server:
 - It extracts the metric names from every dashboard target's PromQL and
   asserts each one appears on a `# TYPE` line, and that every one of the 44
   names the rules alert on is graphed by some panel. The 6 rows, 37 panels,
-  117 targets and 120 names are pinned as literals.
+  118 targets and 121 names are pinned as literals.
 
 The dashboard check covers metric names only. It does not validate the
 PromQL around them, the label matchers inside a selector, the panel layout,

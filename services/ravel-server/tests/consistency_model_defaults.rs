@@ -507,6 +507,136 @@ fn documents_stating_the_buffered_default_name_the_window_and_the_strict_flag() 
     }
 }
 
+/// Every document that states the buffered loss window also says, in the
+/// same document, that acknowledged rows are lost with no crash when a flush
+/// cannot complete within its time budget (docs/consistency-model.md,
+/// buffered mode), so the window does not read as the only way to lose them.
+/// The changelog fragment and the generated flag reference carry the
+/// `--default-ingest-mode` help, so the help is held to it too.
+#[test]
+fn documents_stating_the_crash_window_name_the_loss_without_a_crash() {
+    const SENTENCE: &str = "Acknowledged rows can also be lost without a crash, when a flush cannot \
+         complete within its time budget";
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let documents: [(&str, &str, &str); 14] = [
+        (
+            "docs/consistency-model.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
+        ("docs/concepts.md", "about 40 s plus the flush", SENTENCE),
+        (
+            "docs/architecture.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
+        ("docs/ingest.md", "about 40 s plus the flush", SENTENCE),
+        ("docs/otap-ingest.md", "about 40 s plus the flush", SENTENCE),
+        (
+            "docs/reference/http-api.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
+        (
+            "docs/reference/ravel-server-flags.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
+        (
+            "docs/guides/getting-started.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
+        (
+            "docs/guides/operations/configuration.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
+        (
+            "changelog.d/5361.changed.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
+        (
+            "README.md",
+            "about 40 s plus the flush",
+            "A flush that runs past its time budget is abandoned and loses its acknowledged rows \
+             without any crash.",
+        ),
+        (
+            "docs/guides/ingest.md",
+            "about 40 s plus the flush",
+            "Acked rows are dropped, with no crash, when the store calls of the flush cannot \
+             complete in time",
+        ),
+        (
+            "docs/guides/operations/troubleshooting.md",
+            "Until that flush a crash can lose the acknowledged rows",
+            "and so can a flush that cannot complete within its time budget.",
+        ),
+        (
+            "docs/consistency-model.md",
+            "A crash between ack and flush loses the buffered window.",
+            "Buffered rows are dropped with no crash in the cases below",
+        ),
+    ];
+    for (document, window, without_a_crash) in documents {
+        let text = normalized(&root.join(document));
+        assert!(
+            text.contains(window),
+            "{document} no longer states the window {window:?}, so this check reads the \
+             wrong place"
+        );
+        assert!(
+            text.contains(without_a_crash),
+            "{document} states the buffered crash window but not that a flush which cannot \
+             complete within its time budget loses acknowledged rows with no crash; \
+             expected {without_a_crash:?}"
+        );
+    }
+}
+
+/// The architecture page's opening states the write path's order and the
+/// commit token for strict writes only: a buffered write, the OTLP and OTAP
+/// default, is answered before the bucket and gets no token.
+#[test]
+fn architecture_opening_names_strict_for_the_write_order_and_the_token() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let text = normalized(&root.join("docs/architecture.md"));
+    const OPENING_END: &str = "## Which components exist";
+    assert!(
+        text.contains(OPENING_END),
+        "docs/architecture.md has no {OPENING_END:?} heading to end its opening at"
+    );
+    let opening = text
+        .split(OPENING_END)
+        .next()
+        .expect("split yields at least one part");
+    assert!(
+        opening.contains("every strictly acknowledged write survives"),
+        "docs/architecture.md's opening no longer limits survival to strict writes"
+    );
+    for required in [
+        "A strict write is acknowledged only after both, with a commit token",
+        "A buffered write, the OTLP and OTAP default, is acknowledged once admitted to \
+         memory, with no token.",
+    ] {
+        assert!(
+            opening.contains(required),
+            "docs/architecture.md's opening is missing {required:?}"
+        );
+    }
+    for stale in [
+        "and only then acknowledges the sender",
+        "The commit token in the response lets a later query read that exact write.",
+    ] {
+        assert!(
+            !opening.contains(stale),
+            "docs/architecture.md's opening still says {stale:?} without naming strict"
+        );
+    }
+}
+
 /// The claim the anchors rest on: the document really was read, and the
 /// erasure table that carries two of the three figures is still in it. A
 /// missing file or a renamed section would otherwise make every assertion

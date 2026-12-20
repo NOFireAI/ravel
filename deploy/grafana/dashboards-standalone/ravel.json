@@ -46,7 +46,7 @@
       "id": 1,
       "type": "timeseries",
       "title": "Acknowledged writes",
-      "description": "Requests Ravel answered, split by whether the write was durable. A rising err rate with a flat ok rate is the shape a store outage takes at the ingest surface.",
+      "description": "ok and err count strict-mode waiters only: writes acknowledged with a commit token after their flush, or answered with a write error. A buffered write, the default for OTLP and OTAP requests without x-ravel-ingest-mode, never counts on either, so this pair can sit at zero under steady buffered ingest. admitted (right axis) counts samples, records and spans admitted into shard buffers in either mode. A rising err rate with a flat ok rate is the shape a store outage takes for strict writes.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -61,7 +61,28 @@
         "defaults": {
           "unit": "reqps"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "C"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "cps"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "custom.axisLabel",
+                "value": "admitted items/s"
+              }
+            ]
+          }
+        ]
       },
       "targets": [
         {
@@ -81,6 +102,15 @@
           },
           "legendFormat": "err {{signal}}",
           "expr": "sum by (signal) (rate(ravel_ingest_acks_err_total[$__rate_interval]))"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "admitted {{signal}}",
+          "expr": "sum by (signal) (rate(ravel_ingest_buffered_items_total[$__rate_interval]))"
         }
       ]
     },

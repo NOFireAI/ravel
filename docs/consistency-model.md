@@ -33,14 +33,18 @@ through it, and keeping them apart is how to read it:
 An OTLP or OTAP request chooses its mode with the `x-ravel-ingest-mode`
 header (ADR-2793, amended by ADR-5361): `buffered`, `strict`,
 `strict-arrival` or `strict-aged`. Any other header value, including an
-empty one and one that is not valid text, is strict. A request with no mode
-header and a non-empty `x-ravel-idempotency-key` is strict. Any other request
+empty one and one that is not valid text, is strict, and so is the header
+sent more than once with values that are not all the same; repeats of one
+value read as that value. A request with no mode header and a non-empty
+`x-ravel-idempotency-key`, text or not, is strict. Any other request
 without the header gets the server's `--default-ingest-mode`
 (`RAVEL_DEFAULT_INGEST_MODE`), which is `buffered` unless an operator sets
 it. Under that default a crash can lose acknowledged rows: about 2 s plus the
 flush for a buffer with at least 256 KiB of estimated object bytes, about
 40 s plus the flush for a smaller one (buffered mode below has the exact
-window). `--default-ingest-mode strict`, or the header
+window). Acknowledged rows can also be lost without a crash, when a flush
+cannot complete within its time budget (buffered mode below lists the
+cases). `--default-ingest-mode strict`, or the header
 `x-ravel-ingest-mode: strict` on each request, is the setting for no
 acknowledged loss in a crash, with the guarantee strict mode states below.
 Prometheus Remote Write reads no mode header, ignores the flag, and is always

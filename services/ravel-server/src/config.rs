@@ -435,12 +435,14 @@ impl StrictFlushPolicy {
 
 /// The `--default-ingest-mode` values (ADR-5361 decision 1): the write mode
 /// of an OTLP or OTAP request that names none in `x-ravel-ingest-mode` and
-/// carries no `x-ravel-idempotency-key`. `ingest_mode::resolve_write_mode`
-/// is the one place that applies it. Prometheus Remote Write ignores it.
+/// carries no non-empty `x-ravel-idempotency-key`.
+/// `ingest_mode::resolve_write_mode` is the one place that applies it.
+/// Prometheus Remote Write ignores it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum DefaultIngestMode {
     /// Acknowledge once the write is admitted to memory. A crash can lose
-    /// acknowledged rows that have not flushed yet.
+    /// acknowledged rows that have not flushed yet, and so can a flush that
+    /// cannot complete within its time budget.
     #[default]
     Buffered,
     /// Acknowledge once the data object and its commit record are in object
@@ -1633,15 +1635,18 @@ pub struct Cli {
     /// admitted to memory: a crash can lose acknowledged rows until their
     /// flush, about 2 s plus the flush for a buffer of at least 256 KiB of
     /// estimated object bytes (`--max-flush-delay`) and about 40 s plus the
-    /// flush for a smaller one (`--max-flush-delay-idle`). `strict` answers
-    /// once the data object and its commit record are in object storage, as
-    /// every request without a header was answered before ADR-5361; it is
-    /// the setting for no acknowledged loss in a crash. A request's
-    /// `x-ravel-ingest-mode` header overrides this flag in both directions,
-    /// a header value Ravel does not know (an empty or unreadable one
-    /// included) is strict, and a request with an `x-ravel-idempotency-key`
-    /// and no mode header is strict. Prometheus Remote Write ignores this
-    /// flag and is always strict
+    /// flush for a smaller one (`--max-flush-delay-idle`). Acknowledged rows
+    /// can also be lost without a crash, when a flush cannot complete within
+    /// its time budget (docs/consistency-model.md, buffered mode). `strict`
+    /// answers once the data object and its commit record are in object
+    /// storage, as every request without a header was answered before
+    /// ADR-5361; it is the setting for no acknowledged loss in a crash. A
+    /// request's `x-ravel-ingest-mode` header overrides this flag in both
+    /// directions, a header value Ravel does not know (an empty or unreadable
+    /// one included) or the header repeated with different values is strict,
+    /// and a request with a non-empty `x-ravel-idempotency-key` and no mode
+    /// header is strict. Prometheus Remote Write ignores this flag and is
+    /// always strict
     #[arg(
         long = "default-ingest-mode",
         value_enum,
