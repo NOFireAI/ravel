@@ -240,7 +240,7 @@ simulation, fuzzing, TLA+, Kubernetes and disaster-recovery lanes passed on
   `--logs-direct-decode=false` writes every request on the row path.
   `/metrics` adds `ravel_ingest_logs_direct_decode_requests_total`,
   `ravel_ingest_logs_direct_decode_fallbacks_total{reason}`, and
-  `ravel_ingest_lines_refused_without_waiter_total{signal,reason}`, the log
+  `ravel_ingest_lines_refused_without_waiter_total{mode,signal,reason}`, the
   lines a shard buffer dropped at merge with no request waiting to be told
   (issue #5223).
 - **Internal: RLOG compaction can build a body-token count index in memory,
