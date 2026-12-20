@@ -2017,6 +2017,7 @@ async fn drive_admission_activity(base: &str) {
         let request = export_request(s.series, admission_now_ns());
         client
             .post(format!("{base}/v1/metrics"))
+            .header("x-ravel-ingest-mode", "strict")
             .header("authorization", format!("Bearer {}", s.token))
             .header("content-type", "application/x-protobuf")
             .body(request.encode_to_vec())
@@ -2258,6 +2259,7 @@ async fn drive_attribution_activity(base: &str) {
         let request = export_request(2, admission_now_ns());
         let response = client
             .post(format!("{base}/v1/metrics"))
+            .header("x-ravel-ingest-mode", "strict")
             .header("authorization", format!("Bearer {token}"))
             .header("content-type", "application/x-protobuf")
             .body(request.encode_to_vec())
@@ -2453,6 +2455,7 @@ fn spawn_strict_export(
     tokio::spawn(async move {
         client
             .post(url)
+            .header("x-ravel-ingest-mode", "strict")
             .header("authorization", format!("Bearer {}", strict_flush::TOKEN))
             .header("content-type", "application/x-protobuf")
             .body(export_request(1, admission_now_ns()).encode_to_vec())

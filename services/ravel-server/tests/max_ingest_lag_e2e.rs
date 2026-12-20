@@ -239,6 +239,7 @@ async fn start_server(max_ingest_lag: Duration) -> ravel_server::Running {
 async fn post_protobuf(base: &str, path: &str, body: Vec<u8>) -> reqwest::Response {
     reqwest::Client::new()
         .post(format!("{base}{path}"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(body)

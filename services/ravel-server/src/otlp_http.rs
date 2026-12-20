@@ -1053,6 +1053,14 @@ pub(crate) mod tests {
         ))
     }
 
+    /// Headers that name strict acknowledgement, for a test whose write must
+    /// wait for its flush whatever the state's default mode.
+    fn strict_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(INGEST_MODE_HEADER, HeaderValue::from_static("strict"));
+        headers
+    }
+
     pub(crate) fn gzip_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
@@ -1430,7 +1438,7 @@ pub(crate) mod tests {
             admitted_tenant(),
             no_permit(),
             no_pending_ack(),
-            HeaderMap::new(),
+            strict_headers(),
             Bytes::from(encoded),
         )
         .await;
@@ -1464,7 +1472,7 @@ pub(crate) mod tests {
             admitted_tenant(),
             no_permit(),
             no_pending_ack(),
-            HeaderMap::new(),
+            strict_headers(),
             Bytes::from(encoded),
         )
         .await;

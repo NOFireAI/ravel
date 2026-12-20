@@ -597,6 +597,7 @@ fn zero_cap_limits() -> LimitsConfig {
 async fn post(base: &str, path: &str, content_type: &str, body: Vec<u8>) -> reqwest::Response {
     reqwest::Client::new()
         .post(format!("{base}{path}"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", content_type)
         .body(body)
@@ -610,6 +611,10 @@ fn authorized<T>(message: T) -> tonic::Request<T> {
     request.metadata_mut().insert(
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("valid metadata"),
+    );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
     );
     request
 }

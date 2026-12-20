@@ -985,6 +985,7 @@ async fn post_log(api: &Api, service: &str) {
     let response = api
         .http
         .post(format!("{}/v1/logs", api.base))
+        .header("x-ravel-ingest-mode", "strict")
         .bearer_auth(CLIENT)
         .header("content-type", "application/x-protobuf")
         .body(request.encode_to_vec())

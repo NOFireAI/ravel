@@ -601,6 +601,7 @@ async fn background_fold_writes_head_for_a_sealed_hour() {
     let request = export_request("cpu_usage", "demo", 42.5, sealed_ts_ns);
     let response = client
         .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(request.encode_to_vec())

@@ -446,6 +446,7 @@ async fn otlp_logs_are_queryable_through_promql_over_http() {
     let logs_request = logs_export_request(base_ns);
     let response = client
         .post(format!("{base}/v1/logs"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(logs_request.encode_to_vec())
@@ -468,6 +469,7 @@ async fn otlp_logs_are_queryable_through_promql_over_http() {
         metrics_export_request("demo_requests_total", "checkout", METRIC_VALUE, base_ns);
     let response = client
         .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(metrics_request.encode_to_vec())

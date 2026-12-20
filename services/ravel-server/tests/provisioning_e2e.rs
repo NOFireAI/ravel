@@ -247,6 +247,7 @@ async fn startup_tolerates_shard_count_drift() {
     let client = reqwest::Client::new();
     let response = client
         .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(export_request(now_ns(), &metric_names).encode_to_vec())

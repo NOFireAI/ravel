@@ -217,6 +217,7 @@ fn spawn_export(
     tokio::spawn(async move {
         client
             .post(url)
+            .header("x-ravel-ingest-mode", "strict")
             .header("authorization", format!("Bearer {token}"))
             .header("content-type", "application/x-protobuf")
             .body(body)

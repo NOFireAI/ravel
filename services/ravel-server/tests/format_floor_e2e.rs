@@ -271,6 +271,7 @@ async fn start_ingest_server(
 async fn post(client: &reqwest::Client, base: &str, path: &str, body: Vec<u8>) -> (u16, String) {
     let response = client
         .post(format!("{base}{path}"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(body)

@@ -377,6 +377,7 @@ async fn ingested_world(cli: &Cli) -> World {
     for first in (0..ROWS).step_by(BATCH_ROWS) {
         let response = client
             .post(format!("{base}/v1/logs"))
+            .header("x-ravel-ingest-mode", "strict")
             .header("authorization", format!("Bearer {TOKEN}"))
             .header("content-type", "application/x-protobuf")
             .body(export_request(first..first + BATCH_ROWS, base_ts_ns).encode_to_vec())

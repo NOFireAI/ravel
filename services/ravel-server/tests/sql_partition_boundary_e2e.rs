@@ -243,6 +243,7 @@ async fn ingest_tenant() -> Tenant {
         let before = data_keys(&memory).await;
         let response = client
             .post(format!("{base}/v1/logs"))
+            .header("x-ravel-ingest-mode", "strict")
             .header("authorization", format!("Bearer {TOKEN}"))
             .header("content-type", "application/x-protobuf")
             .body(export(i as u64 + 1, base_ts_ns + i as i64 * 1_000_000).encode_to_vec())

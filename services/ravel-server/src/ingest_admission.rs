@@ -1598,6 +1598,7 @@ mod tests {
             .method(http::Method::POST)
             .uri("/v1/metrics")
             .header("authorization", format!("Bearer {TOKEN}"))
+            .header(crate::otlp_http::INGEST_MODE_HEADER, "strict")
             .body(body)
             .expect("request builds")
     }

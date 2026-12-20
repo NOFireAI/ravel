@@ -403,10 +403,12 @@ impl LogsFetchPolicyArg {
 }
 
 /// The `--strict-flush-policy` values (ADR-2793 decision 1): which strict
-/// write mode a request is resolved to when the `x-ravel-ingest-mode`
-/// header does not name one explicitly (`strict`, no header, or an unknown
-/// value). The header's own `strict-arrival`/`strict-aged` values override
-/// this per request on the OTLP HTTP and OTLP gRPC paths, and per stream on
+/// write mode a request is resolved to when it is strict without the
+/// `x-ravel-ingest-mode` header naming a policy (`strict`, an unknown value,
+/// or no header under `--default-ingest-mode strict` or with an idempotency
+/// key; see `ingest_mode::resolve_write_mode`). The header's own
+/// `strict-arrival`/`strict-aged` values override this per request on the
+/// OTLP HTTP and OTLP gRPC paths, and per stream on
 /// OTAP, which reads the mode once at stream open; Remote Write reads no
 /// header at all (ADR-2793 decision 1) and is governed by this flag alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -433,7 +435,7 @@ impl StrictFlushPolicy {
 
 /// The `--default-ingest-mode` values (ADR-5361 decision 1): the write mode
 /// of an OTLP or OTAP request that names none in `x-ravel-ingest-mode` and
-/// carries no `x-ravel-idempotency-key`. [`crate::ingest_mode::resolve_write_mode`]
+/// carries no `x-ravel-idempotency-key`. `ingest_mode::resolve_write_mode`
 /// is the one place that applies it. Prometheus Remote Write ignores it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum DefaultIngestMode {
@@ -1613,9 +1615,11 @@ pub struct Cli {
     /// acknowledgement contract is the same under both. On OTLP HTTP, OTLP
     /// gRPC and OTAP, the `x-ravel-ingest-mode` header values
     /// `strict-arrival` and `strict-aged` override this flag for one
-    /// request (on OTAP, for one stream); `strict`, an absent header, and an unknown value use it, and
-    /// `buffered` is unaffected. Prometheus Remote Write reads no header
-    /// and always uses this flag.
+    /// request (on OTAP, for one stream); every other request resolved to
+    /// strict uses it (`strict`, an unknown value, and a request without
+    /// the header that `--default-ingest-mode strict` or an idempotency key
+    /// makes strict), and `buffered` is unaffected. Prometheus Remote Write
+    /// reads no header and always uses this flag.
     #[arg(
         long = "strict-flush-policy",
         value_enum,

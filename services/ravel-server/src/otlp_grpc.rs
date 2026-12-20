@@ -32,13 +32,20 @@ pub(crate) fn metadata_to_headers(metadata: &MetadataMap) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for entry in metadata.iter() {
         if let KeyAndValueRef::Ascii(key, value) = entry {
-            let Ok(value_str) = value.to_str() else {
-                continue;
-            };
             let Ok(name) = HeaderName::from_bytes(key.as_str().as_bytes()) else {
                 continue;
             };
-            let Ok(header_value) = HeaderValue::from_str(value_str) else {
+            let header_value = match value.to_str() {
+                Ok(value_str) => HeaderValue::from_str(value_str),
+                // A mode value that is not text is kept, so the resolver
+                // reads it as a value it does not know (strict) rather than
+                // as no header (the default mode), as on HTTP.
+                Err(_) if name == crate::otlp_http::INGEST_MODE_HEADER => {
+                    HeaderValue::from_bytes(value.as_bytes())
+                }
+                Err(_) => continue,
+            };
+            let Ok(header_value) = header_value else {
                 continue;
             };
             headers.insert(name, header_value);
@@ -196,6 +203,10 @@ mod tests {
         request
             .extensions_mut()
             .insert(WireByteCounter::for_test_with_message(false, 64));
+        request.metadata_mut().insert(
+            crate::otlp_http::INGEST_MODE_HEADER,
+            tonic::metadata::MetadataValue::from_static("strict"),
+        );
 
         let result = service.export(request).await;
 

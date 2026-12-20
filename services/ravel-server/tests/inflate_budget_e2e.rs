@@ -318,6 +318,7 @@ async fn drain_until_done<T>(gate: &GateHandle, tasks: &[tokio::task::JoinHandle
 fn post_gzip(client: &reqwest::Client, base: &str, body: Vec<u8>) -> reqwest::RequestBuilder {
     client
         .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .header("content-encoding", "gzip")
@@ -351,6 +352,7 @@ async fn measured_router_charge(points: usize) -> u64 {
         tokio::spawn(async move {
             client
                 .post(format!("{base}/v1/metrics"))
+                .header("x-ravel-ingest-mode", "strict")
                 .header("authorization", format!("Bearer {TOKEN}"))
                 .header("content-type", "application/x-protobuf")
                 .body(body)
@@ -1002,6 +1004,10 @@ async fn grpc_gzip_inflate_over_the_decoding_ceiling_is_refused_at_16_mib() {
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("ascii metadata"),
     );
+    tonic_request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
+    );
 
     let status = client
         .export(tonic_request)
@@ -1064,6 +1070,10 @@ async fn grpc_gzip_body_under_the_decoding_ceiling_is_accepted() {
     tonic_request.metadata_mut().insert(
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("ascii metadata"),
+    );
+    tonic_request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
     );
 
     let response = client.export(tonic_request).await;

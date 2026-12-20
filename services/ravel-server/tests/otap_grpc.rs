@@ -443,6 +443,10 @@ async fn open_stream_send(
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("valid metadata"),
     );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
+    );
     let mut inbound = client
         .arrow_metrics(request)
         .await
@@ -470,6 +474,10 @@ async fn send_one_batch(
     request.metadata_mut().insert(
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("valid metadata"),
+    );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
     );
     let mut inbound = client
         .arrow_metrics(request)
@@ -572,6 +580,7 @@ async fn otap_and_otlp_produce_identical_stored_series() {
     let http = reqwest::Client::new();
     let otlp_response = http
         .post(format!("{http_base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(otlp_gauge_request("gauge_otlp", ts).encode_to_vec())
@@ -743,6 +752,7 @@ async fn otap_resource_labels_match_otlp_stored_series() {
 
     let otlp_response = reqwest::Client::new()
         .post(format!("{http_base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(otlp_resource_gauge_request("res_otlp", ts).encode_to_vec())

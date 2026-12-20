@@ -238,6 +238,7 @@ async fn http_third_concurrent_request_over_limit_is_shed() {
             tokio::spawn(async move {
                 client
                     .post(format!("{base}/v1/metrics"))
+                    .header("x-ravel-ingest-mode", "strict")
                     .header("authorization", format!("Bearer {TOKEN}"))
                     .header("content-type", "application/x-protobuf")
                     .body(request.encode_to_vec())
@@ -261,6 +262,7 @@ async fn http_third_concurrent_request_over_limit_is_shed() {
     let third_request = metrics_export_request("shed", ts_ns);
     let shed_response = client
         .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(third_request.encode_to_vec())
@@ -350,6 +352,10 @@ async fn grpc_third_concurrent_request_over_limit_is_shed() {
                     "authorization",
                     format!("Bearer {TOKEN}").parse().expect("ascii metadata"),
                 );
+                tonic_request.metadata_mut().insert(
+                    "x-ravel-ingest-mode",
+                    tonic::metadata::MetadataValue::from_static("strict"),
+                );
                 client
                     .export(tonic_request)
                     .await
@@ -372,6 +378,10 @@ async fn grpc_third_concurrent_request_over_limit_is_shed() {
     third_request.metadata_mut().insert(
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("ascii metadata"),
+    );
+    third_request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
     );
     let status = client
         .export(third_request)
@@ -405,6 +415,7 @@ async fn zero_limit_disables_shedding() {
             tokio::spawn(async move {
                 client
                     .post(format!("{base}/v1/metrics"))
+                    .header("x-ravel-ingest-mode", "strict")
                     .header("authorization", format!("Bearer {TOKEN}"))
                     .header("content-type", "application/x-protobuf")
                     .body(request.encode_to_vec())

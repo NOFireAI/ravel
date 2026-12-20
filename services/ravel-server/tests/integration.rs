@@ -169,6 +169,7 @@ async fn ingest_then_query_round_trips_sample() {
     let body = request.encode_to_vec();
     let response = client
         .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(body)
@@ -249,6 +250,7 @@ async fn missing_credentials_yield_401() {
     let body = request.encode_to_vec();
     let response = client
         .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("content-type", "application/x-protobuf")
         .body(body)
         .send()
@@ -344,6 +346,10 @@ async fn in_flight_permit_is_released_before_the_strict_ack() {
                 "authorization",
                 format!("Bearer {TOKEN}").parse().expect("ascii metadata"),
             );
+            request.metadata_mut().insert(
+                "x-ravel-ingest-mode",
+                tonic::metadata::MetadataValue::from_static("strict"),
+            );
             client.export(request).await
         })
     };
@@ -402,6 +408,7 @@ async fn a_strict_metrics_export_takes_its_head_permit_once() {
     let mut export = tokio::spawn(async move {
         client
             .post(url)
+            .header("x-ravel-ingest-mode", "strict")
             .header("authorization", format!("Bearer {TOKEN}"))
             .header("content-type", "application/x-protobuf")
             .body(export_request("single_permit_metric", "demo", 1.0, now_ns()).encode_to_vec())

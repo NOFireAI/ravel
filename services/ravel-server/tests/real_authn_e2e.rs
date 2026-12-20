@@ -327,6 +327,10 @@ async fn valid_bearer_metric_export_writes_durable_objects() {
         "authorization",
         "Bearer victim-token".parse().expect("ascii metadata"),
     );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
+    );
     client
         .export(request)
         .await

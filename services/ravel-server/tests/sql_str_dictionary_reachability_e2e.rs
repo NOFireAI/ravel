@@ -185,6 +185,7 @@ impl Fixture {
         let response = self
             .client
             .post(format!("{}/v1/logs", self.base))
+            .header("x-ravel-ingest-mode", "strict")
             .header("authorization", format!("Bearer {TOKEN}"))
             .header("content-type", "application/x-protobuf")
             .body(request.encode_to_vec())

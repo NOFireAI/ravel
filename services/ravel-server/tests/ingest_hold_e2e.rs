@@ -253,6 +253,7 @@ fn post_export(
 ) -> reqwest::RequestBuilder {
     client
         .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(body)
@@ -478,6 +479,7 @@ async fn hold_refuses_before_tenant_resolution_unauthenticated() {
 
     let response = client
         .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("content-type", "application/x-protobuf")
         .body(metrics_export_request("unauth", now_ns()).encode_to_vec())
         .send()
@@ -546,6 +548,10 @@ async fn hold_refuses_a_grpc_export_at_the_max_wait() {
     request.metadata_mut().insert(
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("ascii metadata"),
+    );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
     );
     let sent = Instant::now();
     let status = grpc

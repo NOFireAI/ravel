@@ -150,6 +150,7 @@ async fn ingest(client: &reqwest::Client, base: &str, base_ts_ns: i64) {
     };
     let response = client
         .post(format!("{base}/v1/logs"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(request.encode_to_vec())

@@ -377,6 +377,7 @@ async fn post_protobuf(base: &str, path: &str, body: Vec<u8>) -> reqwest::Respon
     );
     reqwest::Client::new()
         .post(format!("{base}{path}"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(body)
@@ -592,6 +593,10 @@ async fn grpc_metrics_over_the_bound_are_a_partial_success() {
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("ascii metadata"),
     );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
+    );
     let response = client
         .export(request)
         .await
@@ -622,6 +627,10 @@ async fn grpc_logs_over_the_bound_are_a_partial_success() {
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("ascii metadata"),
     );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
+    );
     let response = client
         .export(request)
         .await
@@ -651,6 +660,10 @@ async fn grpc_traces_over_the_bound_are_a_partial_success() {
     request.metadata_mut().insert(
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("ascii metadata"),
+    );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
     );
     let response = client
         .export(request)

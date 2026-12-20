@@ -289,6 +289,7 @@ async fn write_path_runs_on_the_servers_write_gate() {
 
     let otlp = client
         .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .header("content-encoding", "gzip")
