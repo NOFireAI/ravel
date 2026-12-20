@@ -122,9 +122,16 @@ of each tenant decides which side the tenant is on.
 ### The size trigger
 
 Age is not the only trigger. A buffer also flushes as soon as its estimated
-object size reaches `target_bytes` (8MiB default), without waiting for any
-clock. For a busy buffer that is the trigger that fires, so its PUT rate is
-its byte rate divided by `target_bytes`, not `86400 / age_threshold_s`.
+object size reaches its size target, without waiting for any clock. The size
+target is `target_bytes` (8MiB default) for metrics, spans and a log buffer
+holding a strict-mode write. For a log buffer with no strict-mode write it is
+`target_bytes` times the tenant's stored ratio, the object estimate of its
+last flush over the bytes that flush stored (docs/ingest.md, "The logs stored
+ratio"), so a buffered log tenant's objects are cut near `target_bytes` of
+stored bytes rather than of estimate, unless the per-buffer memory backstop
+cuts them first. For a busy buffer the size trigger is the one that fires, so
+its PUT rate is its byte rate divided by its size target, not
+`86400 / age_threshold_s`.
 
 - Use the age formula for buffers that flush on a clock: the low-volume and
   strict-mode cases.

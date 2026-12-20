@@ -671,7 +671,15 @@ Single task per shard. No locks on the hot path; all state actor-local:
   plus key and value bytes. No pair header or column name is charged per
   cell, because a batch holds neither per cell. Rows written into a columnar
   buffer are converted to batches and keep the `est_record_bytes` charge
-  they were admitted with.
+  they were admitted with. Measured against what the allocator holds
+  (2026-12-20, x86_64, jemalloc's per-thread allocated minus deallocated
+  bytes, size-class rounding included): a one-shard buffer of 500-row direct
+  path pieces with records modelled on the logs_ingest_cpu cluster shape is
+  charged 0.927 of its held bytes at 10,000 rows and 0.928 at 40,000 and
+  80,000 rows; the coalescer refused every run there on copy cost, so the
+  buffer held the pieces as built. Rerun with `cargo test --release -p
+  ravel-ingest --test columnar_charge_resident -- --ignored --nocapture`,
+  which fails outside 0.8 to 1.3.
 - `flush_est_bytes`: running estimate of what the OBJECT will hold, the figure
   the size trigger reads. Same points, different model: label and attribute
   text once per series, no struct headers, 16 bytes per scalar sample, and a
@@ -707,9 +715,14 @@ Single task per shard. No locks on the hot path; all state actor-local:
 
 Loop over `select!`:
 - message received: merge points, push `ack` to waiters (strict) or reply
-  immediately (buffered), flush if `flush_est_bytes >= target_bytes` (default
-  8 MiB), which is an estimate of the object this flush would write, not of
-  the memory the buffer holds. A memory backstop fires the same flush when
+  immediately (buffered), flush if `flush_est_bytes` reaches the buffer's size
+  target, which is an estimate of the object this flush would write, not of
+  the memory the buffer holds. The size target is `target_bytes` (default
+  8 MiB) for metrics and spans, and for a log buffer that holds a strict
+  waiter. For a log buffer with no strict waiter it is `target_bytes` times
+  the stored ratio of that tenant's last completed flush on the shard
+  (ADR-5200 decision 2), described under "The logs stored ratio" below. A
+  memory backstop fires the same flush when
   `est_bytes` reaches `max(target_bytes, min(64 MiB, ceiling / 8))`, where
   `ceiling` is the configured `--max-ingest-buffer-bytes`, so a tenant whose
   struct headers dwarf its payload still flushes before one buffer can hold an
@@ -747,7 +760,8 @@ Loop over `select!`:
   flush puts back (deferred at the queued-flush cap, refused on the clock, or
   kept by the scan-set check) waits for its next trigger like any other
   rather than being reopened by the reap.
-- flush reaped (a spawned flush task finished): prune the tenant shares, then
+- flush reaped (a spawned flush task finished): record the log tenant's
+  stored ratio if the flush published, prune the tenant shares, then
   open the flush of every arrival-pending buffer that still holds a strict
   waiter and whose tenant now has no flush in flight, in the age tick's
   order (deferred buffers first, oldest deferral first, then oldest row).
@@ -939,6 +953,61 @@ backwards steps teardown residue now takes; the ADR-1685 teardown amendment
 carries that argument. Either way: fix
 the host clock before restarting a writer that is refusing flushes.
 
+### The logs stored ratio (ADR-5200)
+
+A log shard actor keeps, per tenant, the stored ratio of that tenant's last
+completed flush on the shard: the flush's object estimate (`flush_est_bytes`
+when the flush opened) over the byte length of the data object it stored.
+The size trigger of a log buffer that holds no strict waiter compares
+`flush_est_bytes` against `target_bytes` times that ratio, so `target_bytes`
+names roughly the stored size of the next object for the record shape the
+tenant last sent, rather than an estimate that runs several times the stored
+bytes (10.7 times on the cluster shape measured above).
+
+- The ratio is held in units of 1/65,536, rounded down, and raised to 1 when
+  the stored object is larger than its estimate, so a scaled target is never
+  below `target_bytes`. It has no upper clamp: the memory backstop and the
+  age clock bound what a buffer holds and for how long. The scaled target is
+  `target_bytes` times the ratio, rounded down, saturating, in integer
+  arithmetic.
+- It is recorded when the actor reaps a flush that published its data object
+  and commit record. A flush that failed, was abandoned or was refused records
+  nothing and leaves the previous ratio in place. A flush cut by age records
+  its ratio like any other.
+- It starts at 1, which is the unscaled trigger, and lives in the actor's
+  memory only: a restart starts every tenant at 1 again. A flush tick drops a
+  tenant's ratio when it finds the tenant with no buffer and no flush in
+  flight on the shard and `max_flush_delay_idle` (40 s by default) or more
+  has passed since its last completed flush, so the map holds only tenants
+  that are buffering, flushing or flushed recently, and a tenant that comes
+  back after that starts at 1.
+- A log buffer that holds at least one strict waiter (`strict` or
+  `strict-arrival`) is cut at `target_bytes`, as before, so strict throughput,
+  ack latency and request cost do not change. A buffered write that lands in
+  a buffer already holding a strict waiter follows the waiter's rule, and a
+  strict write that lands on buffered rows makes the whole buffer follow it.
+- The memory backstop is unchanged and still reads `est_bytes`. The object
+  backstop above reads the same size target the trigger used.
+  `min_flush_bytes`, `idle_flush_byte_floor` and every age threshold are not
+  scaled, so a small buffered tenant stays on the clocks it was on.
+- Metrics and span buffers are unchanged: their trigger compares against
+  `target_bytes`.
+
+What an operator sees: object size now depends on the ack mode and the rate.
+A buffered tenant whose shard buffer fills before the 2 s age clock writes
+objects cut at the scaled target, or at the memory backstop
+(`max(target_bytes, min(64 MiB, ceiling / 8))` of buffered memory) when that
+is reached first, or by age when the rate is too low for either. A strict
+tenant's objects are cut where they were. `/metrics` splits the size flushes
+by the line that cut them, `ravel_ingest_flushes_by_size_object_estimate_total`
+and `ravel_ingest_flushes_by_size_memory_backstop_total` (by `{mode, signal}`,
+logs only; they sum to `ravel_ingest_flushes_by_size_total` for logs), and
+exports the ratios recorded as the histogram `ravel_ingest_flush_size_ratio`
+(by `{mode, signal}`, no tenant label, buckets from 1 to 32 and `+Inf`). A
+memory backstop count that rises against the object estimate count means
+buffers fill their memory share before the scaled target, which is the
+expected cut at high rates on wide records.
+
 ### Pipelined flushes (ADR-0067)
 
 The PUTs no longer run inline in the actor. At flush-open the actor pins
@@ -1045,14 +1114,21 @@ from `max_queued_flushes`, and size the overshoot from the byte ceiling rather
 than from a count of buffers.
 A second exempt crossing is the object backstop (ADR-2708 D3): a buffer whose
 object estimate (`flush_est_bytes`) has reached `flush_object_backstop_multiple`
-times `target_bytes` (4x, 32 MiB at defaults; configurable via
+times its size target (4x; configurable via
 `--flush-object-backstop-multiple`, refused at 0) spawns past both the
-share and the cap. A deferred trigger keeps merging into the same buffer, and
+share and the cap. The size target is the figure the buffer's size trigger
+compares against: `target_bytes` (32 MiB of estimate at defaults) for
+metrics, spans and a log buffer holding a strict waiter, and for a log buffer
+with no strict waiter `target_bytes` times its tenant's stored ratio
+(ADR-5200 decision 2), so the backstop never sits below the trigger it backs.
+A deferred trigger keeps merging into the same buffer, and
 the memory backstop alone does not bound the object a native histogram
 encodes (16 bytes charged a point against up to
 `32 + 8 * (buckets + spans + custom_values)` object bytes), so this caps a
-deferred object at about `flush_object_backstop_multiple * target_bytes` plus
-one batch.
+deferred object at about `flush_object_backstop_multiple` times the size
+target plus one batch. A log buffer still flushes at its memory backstop,
+which reads `est_bytes` and is exempt the same way, whatever its object
+backstop.
 `flushes_queued` reading above the cap while `flush_trigger_deferred` stays
 flat is this exemption, not a queue that lost its bound. Both are exported:
 `/metrics` renders them as `ravel_ingest_queued_flushes` (gauge) and
@@ -2651,6 +2727,13 @@ Counters recorded today:
   a later-abandoned flush is counted here as well as in an `abandoned_*`
   counter. Successful flushes = the six trigger counters minus the four
   `abandoned_*` counters, minus `flush_gate_faults`.
+- `flushes_by_size_object_estimate`, `flushes_by_size_memory_backstop` (logs
+  only): `flushes_by_size` split by the line that cut the buffer, the object
+  estimate against the buffer's size target or the memory backstop with the
+  object estimate under it; attempt-time like `flushes_by_size`, and the two
+  sum to it. `flush_size_ratio` (logs only): a histogram of the stored ratio
+  each published flush recorded ("The logs stored ratio" above), with no
+  tenant dimension.
 - `flush_gate_faults`: flush whose encode the ADR-1702 write gate returned no
   result for: the job, or one of a log flush's page jobs, panicked, or the
   runtime cancelled it while shutting down. Nothing is stored and the buffered rows are dropped. Such a flush is

@@ -890,8 +890,10 @@ pub struct IngestConfig {
     /// flag. This field records the default an embedder passes to
     /// [`crate::PendingAckBudget::new`].
     pub max_pending_strict_acks: u64,
-    /// How many `target_bytes` of object a buffer may hold before
-    /// [`object_backstop_crossed`] fires (ADR-2708 D3; configurable since
+    /// How many size targets of object a buffer may hold before
+    /// [`object_backstop_crossed`] fires: `target_bytes`, or for a log buffer
+    /// with no strict waiter its scaled target (ADR-5200 decision 2)
+    /// (ADR-2708 D3; configurable since
     /// issue #3662, docs/adrs/2708-due-diligence-p1-fixes.md's 2026-11-02
     /// amendment). Read by the metrics, log, and span shard actors on every
     /// trigger check. Default [`OBJECT_BACKSTOP_TARGET_MULTIPLE`]; must be at
