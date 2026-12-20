@@ -406,9 +406,9 @@ fn a_lossy_arm_that_passes_its_ratio_band_is_not_readable() {
     let row = output(Arm::Row, passing(30_000, 0.20));
     let direct = output(Arm::Direct, passing(30_000, 0.10));
     assert!(row.valid() && direct.valid());
-    assert!(!row.readable(&build) && !direct.readable(&build));
+    assert!(!row.readable(&build, false) && !direct.readable(&build, false));
     assert_eq!(
-        direction(&build, &[row.clone(), direct.clone()]),
+        direction(&build, &[row.clone(), direct.clone()], false),
         Direction::NotEvaluated(vec![
             "row_samples_ratio 0.200 below MIN_READABLE_SAMPLES_RATIO 0.80".to_string(),
             "direct_samples_ratio 0.200 below MIN_READABLE_SAMPLES_RATIO 0.80".to_string(),
@@ -429,7 +429,7 @@ fn a_lossy_arm_that_passes_its_ratio_band_is_not_readable() {
         ),
         ..output(Arm::Row, f)
     };
-    assert!(o.valid() && !o.readable(&build));
+    assert!(o.valid() && !o.readable(&build, false));
     let v = report_json(&args, &host(), &build, &[o.clone(), direct.clone()]);
     assert_eq!(v["arms"][0]["valid"], json!(true));
     assert_eq!(v["arms"][0]["readable"], json!(false));
@@ -467,9 +467,9 @@ fn an_arm_at_ratio_0_85_with_every_check_passing_is_evaluated() {
         "{:?}",
         direct.checks
     );
-    assert!(row.readable(&build) && direct.readable(&build));
+    assert!(row.readable(&build, false) && direct.readable(&build, false));
     assert_eq!(
-        direction(&build, &[row.clone(), direct.clone()]),
+        direction(&build, &[row.clone(), direct.clone()], false),
         Direction::Evaluated(true)
     );
     let args = parse_args(argv(&["--sample-hz", "199"])).unwrap();
@@ -480,7 +480,7 @@ fn an_arm_at_ratio_0_85_with_every_check_passing_is_evaluated() {
     // At exactly the floor the arm is readable.
     let mut at_floor = readable(0.20);
     at_floor.samples_ratio = MIN_READABLE_SAMPLES_RATIO;
-    assert!(output_199(Arm::Row, at_floor).readable(&build));
+    assert!(output_199(Arm::Row, at_floor).readable(&build, false));
 }
 
 #[test]
@@ -489,13 +489,14 @@ fn direction_is_evaluated_only_when_both_arms_are_readable() {
     let row = output_199(Arm::Row, readable(0.20));
     let direct = output_199(Arm::Direct, readable(0.10));
     assert_eq!(
-        direction(&build, &[row.clone(), direct.clone()]),
+        direction(&build, &[row.clone(), direct.clone()], false),
         Direction::Evaluated(true)
     );
     assert_eq!(
         direction(
             &build,
-            &[output_199(Arm::Row, readable(0.10)), direct.clone()]
+            &[output_199(Arm::Row, readable(0.10)), direct.clone()],
+            false
         ),
         Direction::Evaluated(false)
     );
@@ -503,7 +504,8 @@ fn direction_is_evaluated_only_when_both_arms_are_readable() {
     assert_eq!(
         direction(
             &build,
-            &[output_199(Arm::Row, readable(0.40)), direct.clone()]
+            &[output_199(Arm::Row, readable(0.40)), direct.clone()],
+            false
         ),
         Direction::Evaluated(true)
     );
@@ -515,7 +517,8 @@ fn direction_is_evaluated_only_when_both_arms_are_readable() {
             &[
                 output(Arm::Row, passing(30_000, 0.20)),
                 output(Arm::Direct, passing(30_000, 0.10))
-            ]
+            ],
+            false
         ),
         Direction::NotEvaluated(vec![
             "row_samples_ratio 0.200 below MIN_READABLE_SAMPLES_RATIO 0.80".to_string(),
@@ -533,7 +536,8 @@ fn direction_is_evaluated_only_when_both_arms_are_readable() {
             &[
                 output_199(Arm::Row, low_ratio),
                 output_199(Arm::Direct, unattributed)
-            ]
+            ],
+            false
         ),
         Direction::NotEvaluated(vec![
             "row_samples_ratio_in_band".to_string(),
@@ -543,7 +547,7 @@ fn direction_is_evaluated_only_when_both_arms_are_readable() {
     );
     let refused = build_checks(true, &FramePointerCheck::Refused("1519".to_string()));
     assert_eq!(
-        direction(&refused, &[row.clone(), direct.clone()]),
+        direction(&refused, &[row.clone(), direct.clone()], false),
         Direction::NotEvaluated(vec!["frame_pointers".to_string()])
     );
     let mut harness = row.clone();
@@ -556,11 +560,11 @@ fn direction_is_evaluated_only_when_both_arms_are_readable() {
         &[],
     );
     assert_eq!(
-        direction(&build, &[harness, direct.clone()]),
+        direction(&build, &[harness, direct.clone()], false),
         Direction::NotEvaluated(vec!["row_profiled_harness_checks".to_string()])
     );
     assert_eq!(
-        direction(&build, std::slice::from_ref(&row)),
+        direction(&build, std::slice::from_ref(&row), false),
         Direction::NotEvaluated(vec!["direct arm not run".to_string()])
     );
 }
@@ -708,7 +712,7 @@ fn an_unreadable_arm_s_share_band_is_not_evaluated() {
 
     // (a) The share is outside the row band [0.05, 0.30].
     let row = output(Arm::Row, passing(30_000, 0.50));
-    assert!(row.valid() && !row.readable(&build));
+    assert!(row.valid() && !row.readable(&build, false));
     let raw = row
         .checks
         .iter()
@@ -770,7 +774,7 @@ fn a_readable_arm_s_share_band_is_evaluated() {
         ..output(arm, f)
     };
     let arms = [mk(Arm::Row, row_f), mk(Arm::Direct, direct_f)];
-    assert!(arms[0].readable(&build) && !arms[1].readable(&build));
+    assert!(arms[0].readable(&build, false) && !arms[1].readable(&build, false));
     let v = report_json(&args, &host(), &build, &arms);
     assert_eq!(v["ok"], json!(false), "{v}");
     assert_eq!(
@@ -802,8 +806,11 @@ fn a_refused_build_check_makes_a_readable_ratio_arm_unreadable() {
         output_199(Arm::Direct, readable(0.10)),
     ];
     assert!(arms.iter().all(ArmOutput::valid));
-    assert!(!arms[0].readable(&build) && !arms[1].readable(&build));
-    assert_eq!(arms[0].unreadable_reasons(&build), vec!["frame_pointers"]);
+    assert!(!arms[0].readable(&build, false) && !arms[1].readable(&build, false));
+    assert_eq!(
+        arms[0].unreadable_reasons(&build, false),
+        vec!["frame_pointers"]
+    );
     let v = report_json(&args, &host(), &build, &arms);
     for (i, name) in ["row_alloc_share_in_band", "direct_alloc_share_in_band"]
         .into_iter()
@@ -834,6 +841,157 @@ fn a_refused_build_check_makes_a_readable_ratio_arm_unreadable() {
         "{text}"
     );
     assert!(text.contains("not evaluated: frame_pointers"), "{text}");
+}
+
+fn unverifiable_build() -> Vec<AllocCheck> {
+    build_checks(
+        true,
+        &FramePointerCheck::Unverifiable("host is not x86_64".to_string()),
+    )
+}
+
+#[test]
+fn an_unverifiable_frame_pointer_check_is_not_evaluated() {
+    let build = unverifiable_build();
+    let fp = build.iter().find(|c| c.name == "frame_pointers").unwrap();
+    assert_eq!(fp.result, CheckResult::NotEvaluated);
+    assert_eq!(fp.result.json_name(), "not_evaluated");
+    assert_eq!(fp.detail, "not evaluated: host is not x86_64");
+    assert!(!build.iter().any(AllocCheck::failed));
+}
+
+#[test]
+fn the_unverified_frame_pointers_flag_parses_and_takes_no_value() {
+    assert!(
+        !parse_args(argv(&[]))
+            .unwrap()
+            .allow_unverified_frame_pointers
+    );
+    assert!(
+        parse_args(argv(&["--allow-unverified-frame-pointers"]))
+            .unwrap()
+            .allow_unverified_frame_pointers
+    );
+    assert!(parse_args(argv(&["--allow-unverified-frame-pointers", "true"])).is_err());
+}
+
+/// An unverified build is not readable unless the flag is given, and the
+/// unevaluated check alone does not fail the run.
+#[test]
+fn an_unverifiable_frame_pointer_check_is_not_evaluated_and_blocks_reading() {
+    let build = unverifiable_build();
+    let arms = [
+        output_199(Arm::Row, readable(0.20)),
+        output_199(Arm::Direct, readable(0.10)),
+    ];
+    assert!(arms.iter().all(ArmOutput::valid));
+
+    // Flag off.
+    let off = parse_args(argv(&["--sample-hz", "199"])).unwrap();
+    assert!(!arms[0].readable(&build, false) && !arms[1].readable(&build, false));
+    assert_eq!(
+        arms[0].unreadable_reasons(&build, false),
+        vec!["frame_pointers not evaluated"]
+    );
+    let v = report_json(&off, &host(), &build, &arms);
+    assert_eq!(v["frame_pointers_verified"], json!(false));
+    assert_eq!(v["flags"]["allow_unverified_frame_pointers"], json!(false));
+    assert_eq!(
+        report_check(&v, "frame_pointers")["result"],
+        json!("not_evaluated")
+    );
+    for (i, name) in ["row_alloc_share_in_band", "direct_alloc_share_in_band"]
+        .into_iter()
+        .enumerate()
+    {
+        let share = report_check(&v, name);
+        assert_eq!(share["result"], json!("not_evaluated"), "{name}");
+        assert_eq!(
+            share["detail"],
+            json!("not evaluated: frame_pointers not evaluated")
+        );
+        assert_eq!(v["arms"][i]["readable"], json!(false));
+        assert_eq!(v["arms"][i]["figures"]["alloc_us_per_line"], Value::Null);
+    }
+    assert!(v.get("direct_share_below_row").is_none());
+    assert_eq!(
+        v["direction_not_evaluated"],
+        json!(["frame_pointers not evaluated"])
+    );
+    assert_eq!(v["alloc_share_evaluated_arms"], json!([]));
+    // The only non-pass checks are not evaluated ones: the exit code stays 0.
+    assert!(alloc_bench::report_ok(&alloc_bench::all_checks(
+        &build, &arms, false
+    )));
+    assert_eq!(v["ok"], json!(true));
+    let text = report_text(&off, &host(), &build, &arms);
+    assert_eq!(
+        text.matches("build not verified").count(),
+        1,
+        "one line: {text}"
+    );
+
+    // Flag on.
+    let on = parse_args(argv(&[
+        "--sample-hz",
+        "199",
+        "--allow-unverified-frame-pointers",
+    ]))
+    .unwrap();
+    assert!(arms[0].readable(&build, true) && arms[1].readable(&build, true));
+    let v = report_json(&on, &host(), &build, &arms);
+    assert_eq!(v["frame_pointers_verified"], json!(false));
+    assert_eq!(v["flags"]["allow_unverified_frame_pointers"], json!(true));
+    assert_eq!(
+        report_check(&v, "frame_pointers")["result"],
+        json!("not_evaluated")
+    );
+    for (i, name) in ["row_alloc_share_in_band", "direct_alloc_share_in_band"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(report_check(&v, name)["result"], json!("pass"), "{name}");
+        assert_eq!(v["arms"][i]["readable"], json!(true));
+    }
+    assert_eq!(v["direct_share_below_row"], json!(true));
+    assert_eq!(v["alloc_share_evaluated_arms"], json!(["row", "direct"]));
+    assert_eq!(v["ok"], json!(true));
+    let text = report_text(&on, &host(), &build, &arms);
+    assert_eq!(text.matches("build not verified").count(), 1, "{text}");
+
+    // A verified build prints no such line and reports true.
+    let verified = verified_build();
+    let v = report_json(&off, &host(), &verified, &arms);
+    assert_eq!(v["frame_pointers_verified"], json!(true));
+    assert!(!report_text(&off, &host(), &verified, &arms).contains("build not verified"));
+}
+
+/// The flag exempts only a frame-pointer check that was not evaluated.
+#[test]
+fn the_unverified_frame_pointers_flag_does_not_unblock_a_refused_build() {
+    let refused = build_checks(true, &FramePointerCheck::Refused("1519".to_string()));
+    let arm = output_199(Arm::Row, readable(0.20));
+    assert!(!arm.readable(&refused, true));
+    assert_eq!(
+        arm.unreadable_reasons(&refused, true),
+        vec!["frame_pointers"]
+    );
+    assert_eq!(
+        direction(&refused, &[arm.clone()], true),
+        Direction::NotEvaluated(vec![
+            "frame_pointers".to_string(),
+            "direct arm not run".to_string()
+        ])
+    );
+    // A failed profiling_feature check is not exempted either.
+    let off = build_checks(
+        false,
+        &FramePointerCheck::Unverifiable("host is not x86_64".to_string()),
+    );
+    assert_eq!(
+        arm.unreadable_reasons(&off, true),
+        vec!["profiling_feature"]
+    );
 }
 
 /// One small profiled run through the bench's probe: the sample count passes
