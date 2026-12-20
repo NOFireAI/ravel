@@ -162,6 +162,7 @@ async fn start_server(max_ingest_lag: Duration) -> ravel_server::Running {
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -238,6 +239,7 @@ async fn start_server(max_ingest_lag: Duration) -> ravel_server::Running {
 async fn post_protobuf(base: &str, path: &str, body: Vec<u8>) -> reqwest::Response {
     reqwest::Client::new()
         .post(format!("{base}{path}"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(body)

@@ -110,6 +110,7 @@ curl --silent --show-error --fail \
   -X POST "$RAVEL_HTTP_BASE/v1/metrics" \
   -H "Authorization: Bearer $RAVEL_TENANT_TOKEN" \
   -H "Content-Type: application/x-protobuf" \
+  -H "x-ravel-ingest-mode: strict" \
   --data-binary "@$fixture"
 
 commit_token=$(grep -i '^x-ravel-commit-token:' "$headers" | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r')

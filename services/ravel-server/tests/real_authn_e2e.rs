@@ -72,6 +72,7 @@ async fn start_returning_store(
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -305,7 +306,7 @@ fn victim_metrics_export_request()
 /// [`forged_tenant_header_rejected_on_public_grpc_and_writes_nothing`]: the
 /// same non-empty payload, exported with the victim tenant's real bearer
 /// token, must be accepted and write durable objects. Strict ingest (the
-/// default, no `x-ravel-ingest-mode` header) blocks the export until the
+/// request sends `x-ravel-ingest-mode: strict`) blocks the export until the
 /// flush's commit ack, so a completed `export` already guarantees the objects
 /// are on the store. Without this control the negative test's before/after
 /// assertion proves nothing: it could pass because the payload never writes
@@ -325,6 +326,10 @@ async fn valid_bearer_metric_export_writes_durable_objects() {
     request.metadata_mut().insert(
         "authorization",
         "Bearer victim-token".parse().expect("ascii metadata"),
+    );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
     );
     client
         .export(request)

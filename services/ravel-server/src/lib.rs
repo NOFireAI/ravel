@@ -979,6 +979,10 @@ pub struct ServerConfig {
     /// [`remote_write_state`]. See [`crate::config::StrictFlushPolicy`] for
     /// the header-interaction semantics.
     pub strict_flush_policy: crate::config::StrictFlushPolicy,
+    /// The process `--default-ingest-mode` (ADR-5361 decision 1), carried
+    /// onto [`otlp_http::GatewayState`] and the gRPC ingest admission layer.
+    /// Remote Write does not read it.
+    pub default_ingest_mode: crate::config::DefaultIngestMode,
 }
 
 impl ServerConfig {
@@ -2050,6 +2054,7 @@ fn gateway_state(
     metadata_sink: &Option<Arc<ravel_ingest::MetadataSink>>,
     write_gate: &Arc<ravel_cpu_gate::WriteGate>,
     max_ingest_lag_ns: i64,
+    default_ingest_mode: config::DefaultIngestMode,
     strict_flush_policy: config::StrictFlushPolicy,
     ipcrypt: &Arc<ipcrypt::IpcryptPolicy>,
 ) -> Arc<otlp_http::GatewayState> {
@@ -2106,6 +2111,7 @@ fn gateway_state(
         ingest_byte_metrics: ingest_byte_metrics.clone(),
         write_gate: Some(write_gate.clone()),
         strict_flush_policy,
+        default_ingest_mode,
     })
 }
 
@@ -3297,6 +3303,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                         &metadata_sink,
                         &cpu_gates.write,
                         ingest_lag.admission_lag_ns,
+                        config.default_ingest_mode,
                         config.strict_flush_policy,
                         &ipcrypt,
                     ))
@@ -3350,6 +3357,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     if let (Some(router), Some(log_router), Some(span_router)) =
         (&ingest_router, &log_ingest_router, &span_ingest_router)
     {
+        ingest_mode::log_default_ingest_mode(config.default_ingest_mode);
         let state = gateway_state(
             router,
             log_router,
@@ -3366,6 +3374,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             &metadata_sink,
             &cpu_gates.write,
             ingest_lag.admission_lag_ns,
+            config.default_ingest_mode,
             config.strict_flush_policy,
             &ipcrypt,
         );
@@ -3404,6 +3413,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                 &metadata_sink,
                 &cpu_gates.write,
                 ingest_lag.admission_lag_ns,
+                config.default_ingest_mode,
                 config.strict_flush_policy,
                 &ipcrypt,
             );
@@ -4733,6 +4743,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             &metadata_sink,
             &cpu_gates.write,
             ingest_lag.admission_lag_ns,
+            config.default_ingest_mode,
             config.strict_flush_policy,
             &ipcrypt,
         )),
@@ -4968,6 +4979,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                 config.tenant_resolver.clone(),
                 grpc_ingest_services,
                 pending_ack_budget.clone(),
+                config.default_ingest_mode,
                 config.strict_flush_policy,
             ))
             .add_optional_service(metrics_service)
@@ -6517,6 +6529,7 @@ mod startup_test_support {
             drain_settle_interval: Duration::ZERO,
             max_ingest_lag: DEFAULT_MAX_INGEST_LAG,
             strict_flush_policy: config::StrictFlushPolicy::Aged,
+            default_ingest_mode: config::DefaultIngestMode::Buffered,
         }
     }
 }

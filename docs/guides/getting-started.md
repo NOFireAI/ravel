@@ -53,9 +53,15 @@ log:
 docker compose -f deploy/docker-compose/ravel.yml logs ravel-server
 ```
 
-The first host metrics arrive 10 to 20 seconds after the server is ready. The
-Collector scrapes every 10 seconds and exports after each scrape. Each export
-is acknowledged only after its data is stored in RustFS.
+The first host metrics become queryable within about a minute of the server
+being ready. The Collector scrapes every 10 seconds and exports after each
+scrape. It sends no `x-ravel-ingest-mode` header, so each export gets the
+server's default, buffered acknowledgement: the export is answered once it is
+in the server's memory, and a buffer this small is flushed to RustFS 40
+seconds after its oldest row. A crash before that flush loses those
+acknowledged points. `--default-ingest-mode strict` on the server, or the
+header `x-ravel-ingest-mode: strict` on each export, is the setting for no
+acknowledged loss in a crash.
 
 ## Query your metrics
 
@@ -136,8 +142,8 @@ about 30 seconds.
 An empty result is a successful query that matched nothing: `"result":[]` in
 PromQL, or `"rows":[]` in SQL. Check these causes in order:
 
-1. **The first export has not landed.** Wait 20 seconds after the server is
-   ready.
+1. **The first export has not landed.** Wait a minute after the server is
+   ready: a small buffered export flushes 40 seconds after its oldest row.
 2. **The name differs from what you sent.** OTLP metric names get
    Prometheus-style unit and `_total` suffixes at ingest: a monotonic `foo`
    with unit `By` is stored as `foo_bytes_total`. List the stored names with
@@ -162,8 +168,10 @@ acknowledgement to query, run the walkthrough while the stack is up:
 demo/walkthrough.sh
 ```
 
-It sends one export, reads the `x-ravel-commit-token` response header, and
-queries the write back with `min_commit_token`. It checks each step and exits
+It sends one export with `x-ravel-ingest-mode: strict`, reads the
+`x-ravel-commit-token` response header, and queries the write back with
+`min_commit_token`. Only a strict acknowledgement returns a token, and a
+small buffered write is not queryable for up to about 40 seconds. It checks each step and exits
 non-zero on a failure.
 
 With the token, the catalog reads that write's commit record directly instead
@@ -179,14 +187,19 @@ and [inspecting data](inspecting-data.md) shows the objects a write creates.
 demo/kill-and-recover.sh
 ```
 
-The script writes one sample under strict acknowledgement, kills the
+The script writes one sample under strict acknowledgement (it sends
+`x-ravel-ingest-mode: strict`), kills the
 `ravel-server` container with `SIGKILL`, replaces it with a fresh container,
 and reads the sample back by its commit token. Only the bucket survives the
 kill.
 
-The guarantee covers strict acknowledgement, the default. Buffered
-acknowledgement is opt-in per request: it answers before the flush and
-returns no commit token, so a crash can lose its buffered window. The
+The guarantee covers strict acknowledgement only. Buffered acknowledgement,
+the default for a request without the header, answers before the flush and
+returns no commit token, so a crash can lose acknowledged rows: about 2 s plus
+the flush for a buffer with at least 256 KiB of estimated object bytes, and
+about 40 s plus the flush for a smaller one. Run the server with
+`--default-ingest-mode strict` for no acknowledged loss in a crash without
+changing clients. The
 [consistency model](../consistency-model.md#acknowledgement-semantics) states
 both.
 
@@ -254,8 +267,8 @@ builds debug `ravel-server` and `ravel-cli` with no features and uses those:
    an OTLP export with current timestamps.
 2. It starts `ravel-server` on `127.0.0.1:14318` (HTTP) and `127.0.0.1:14317`
    (gRPC).
-3. It sends the export, reads the commit token, and queries the series back
-   with it.
+3. It sends the export with `x-ravel-ingest-mode: strict`, reads the commit
+   token, and queries the series back with it.
 
 If RustFS was already running, the script does not wait for the bucket
 one-shot. Check it with
@@ -342,8 +355,11 @@ workload identity, the hierarchical-namespace refusal and the flags
 
 ### Send and read one export
 
-Generate an OTLP metrics export with current timestamps, send it, and keep
-the response headers:
+Generate an OTLP metrics export with current timestamps, send it under
+strict acknowledgement, and keep the response headers. The
+`x-ravel-ingest-mode: strict` header is what returns a commit token: without
+it the server's default, buffered mode answers with no token, and a write
+this small is not queryable for up to about 40 seconds.
 
 ```sh
 cargo run -p ravel-server --example gen_otlp_fixture > fixture.pb
@@ -352,6 +368,7 @@ curl -s -D headers.txt -o /dev/null \
   -X POST http://127.0.0.1:4318/v1/metrics \
   -H "Authorization: Bearer devtoken" \
   -H "Content-Type: application/x-protobuf" \
+  -H "x-ravel-ingest-mode: strict" \
   --data-binary @fixture.pb
 
 TOKEN=$(grep -i '^x-ravel-commit-token:' headers.txt | sed 's/^[^:]*: *//' | tr -d '\r')

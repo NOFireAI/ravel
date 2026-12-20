@@ -164,6 +164,7 @@ fn server_config(
     ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline,
         audit_text,
         query_budgets: Default::default(),

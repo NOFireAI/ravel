@@ -98,6 +98,7 @@ async fn start_test_server_with_limits(tenant_limits: AdmissionLimits) -> ravel_
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -198,6 +199,7 @@ async fn fresh_series_flood_capped_per_tenant() {
     let request = multi_series_export_request(&metric_name_refs, now_ns());
     let response = client
         .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(request.encode_to_vec())
@@ -237,6 +239,7 @@ async fn http_body_over_16mib_yields_413() {
     let oversized_body = vec![0u8; 16 * 1024 * 1024 + 1];
     let response = client
         .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(oversized_body)
@@ -280,6 +283,10 @@ async fn grpc_byte_rate_exceeded_yields_resource_exhausted() {
     request.metadata_mut().insert(
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("ascii metadata"),
+    );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
     );
 
     let status = client
@@ -325,6 +332,10 @@ async fn grpc_byte_rate_charges_wire_bytes_not_encoded_len() {
     request.metadata_mut().insert(
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("ascii metadata"),
+    );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
     );
 
     let status = client.export(request).await.expect_err(
@@ -400,6 +411,7 @@ async fn fresh_log_streams_flood_capped_per_tenant() {
     let request = multi_stream_logs_export_request(&scope_name_refs, now_ns());
     let response = client
         .post(format!("{base}/v1/logs"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(request.encode_to_vec())

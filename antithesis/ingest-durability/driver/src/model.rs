@@ -24,7 +24,8 @@ pub enum Signal {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// Strict with the process default flush policy.
+    /// Strict with the process default flush policy (`strict` header; a
+    /// request with no header gets the server's `--default-ingest-mode`).
     Strict,
     /// Strict with the `arrival` flush policy (`strict-arrival` header).
     StrictArrival,
@@ -35,7 +36,7 @@ pub enum Mode {
 impl Mode {
     pub fn header(self) -> Option<&'static str> {
         match self {
-            Mode::Strict => None,
+            Mode::Strict => Some("strict"),
             Mode::StrictArrival => Some("strict-arrival"),
             Mode::Buffered => Some("buffered"),
         }

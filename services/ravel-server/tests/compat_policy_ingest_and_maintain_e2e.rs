@@ -186,6 +186,7 @@ fn base_config(store_mode: Mode, maintain_enabled: bool) -> ServerConfig {
         audit_text: Default::default(),
         query_budgets: Default::default(),
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         max_inflight_flushes: 1,
         max_inflight_flushes_per_tenant: None,
         flush_object_backstop_multiple: 4,
@@ -280,6 +281,7 @@ async fn start(store: Arc<dyn ObjectStoreBackend>, config: ServerConfig) -> rave
 async fn post(client: &reqwest::Client, base: &str, path: &str, body: Vec<u8>) -> u16 {
     client
         .post(format!("{base}{path}"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(body)

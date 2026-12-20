@@ -211,6 +211,7 @@ http_code=$(curl --silent --show-error \
   -X POST "$RAVEL_HTTP_BASE/v1/metrics" \
   -H "Authorization: Bearer $RAVEL_TENANT_TOKEN" \
   -H "Content-Type: application/x-protobuf" \
+  -H "x-ravel-ingest-mode: strict" \
   --data-binary "@$fixture") || ingest_code=$?
 
 if (( ingest_code != 0 )); then

@@ -288,6 +288,7 @@ for _ in $(seq 1 "${EXPORTS}"); do
     --config "${CURL_AUTH}" \
     -X POST "http://${DR_HTTP_ADDR}/v1/metrics" \
     -H "Content-Type: application/x-protobuf" \
+    -H "x-ravel-ingest-mode: strict" \
     --data-binary "@${FIXTURE}" || code=$?
   if [[ "${code}" -ne 0 ]]; then
     dr_log "export rejected (curl exit ${code})"
