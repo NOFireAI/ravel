@@ -520,8 +520,15 @@ pub(super) fn predicted_route_workers(
     share: usize,
     largest_input: u64,
 ) -> Option<(usize, usize)> {
-    let ((spill_workers, _, _), build) =
-        route_sizing(config, &route_tuning(), ceiling, share, share, largest_input).ok()?;
+    let ((spill_workers, _, _), build) = route_sizing(
+        config,
+        &route_tuning(),
+        ceiling,
+        share,
+        share,
+        largest_input,
+    )
+    .ok()?;
     Some((spill_workers, build.range_workers))
 }
 
@@ -1615,6 +1622,304 @@ mod tests {
         assert_eq!(counts(&at(1, None)), (8, 8, 8, 8, 8));
         let whole = UnitCpuPlan::whole(8, CpuShareReason::MaintainMode);
         assert_eq!(counts(&at(1, Some(whole))), (8, 8, 8, 8, 8));
+    }
+
+    type Pool = crate::unit_cpu::MaintainCpuPool;
+    type Priority = crate::unit_cpu::PoolPriority;
+    type Plan = crate::cpu_share::UnitCpuPlan;
+    type Reason = crate::cpu_share::CpuShareReason;
+
+    /// A plan of `cores` of `usable` cores for `reason`.
+    fn cpu_plan(cores: usize, usable: usize, reason: Reason) -> Plan {
+        Plan {
+            usable_cores: usable,
+            cores,
+            reason,
+        }
+    }
+
+    /// [`RoutePlan::new`] for `c` with no tuning and a largest input of 0,
+    /// on `usable` usable cores of which `physical` are physical cores
+    /// (`None` for a topology that cannot be read), with the low-priority
+    /// seam giving `pool`; and how often the seam was asked.
+    fn plan_on(
+        c: &CompactorConfig,
+        usable: usize,
+        physical: Option<usize>,
+        pool: Option<Arc<Pool>>,
+    ) -> (RoutePlan, u64) {
+        let (seam, _scope) = Pool::scoped_low_priority(pool);
+        super::super::USABLE_CORES_OVERRIDE.with(|o| o.set(Some(usable)));
+        crate::unit_cpu::PHYSICAL_CORES_OVERRIDE.with(|o| o.set(Some(physical)));
+        let plan = RoutePlan::new(c, &RouteTuning::default(), 0);
+        crate::unit_cpu::PHYSICAL_CORES_OVERRIDE.with(|o| o.set(None));
+        super::super::USABLE_CORES_OVERRIDE.with(|o| o.set(None));
+        (plan.expect("fits"), seam.asked())
+    }
+
+    /// Issue #5350. On 8 usable cores of 4 physical, under a ceiling that
+    /// holds every count here, with the seam giving a pool of 8 stated nice
+    /// 19: the setting moves a unit planned `share` or `share_route` on
+    /// fewer than the usable cores to a low-priority budget of 8 permits
+    /// with no share permits, 5 spill workers and the share's range
+    /// workers, also at `k = 2`. A deadline-widened plan on 5 or 8 cores, a
+    /// whole-machine plan, a share of 8 of 8 and no plan run as with the
+    /// setting off. With the unit CPU budget on the unit gets the budget of
+    /// its share. With the setting off the seam is not asked. With the seam
+    /// giving no pool, or a pool whose threads read back no low priority,
+    /// the unit has no budget and 3 spill workers.
+    #[test]
+    fn the_low_priority_pool_takes_only_share_and_share_route_units_with_a_low_priority_pool() {
+        let gib = 1u64 << 30;
+        let (_process, _own_process) = crate::unit_cpu::ProcessCpu::scoped();
+        let nice19 = Pool::start_reporting(8, Priority::Nice19).expect("pool");
+        let unchanged = Pool::start_reporting(8, Priority::Unchanged).expect("pool");
+        let at = |low: bool, budget: bool, units: usize, plan: Option<Plan>| CompactorConfig {
+            merge_cursor_budget_bytes: 1024 * gib,
+            merge_resident_ceiling_bytes: Some(1024 * gib),
+            rlog_unit_cpu_low_priority: low,
+            rlog_unit_cpu_budget: budget,
+            unit_concurrency: units,
+            unit_cpu: plan,
+            ..config()
+        };
+        let share3 = Some(cpu_plan(3, 8, Reason::Share));
+        // (what, config, pool, low priority, permits, share cores, spill
+        // workers, range workers)
+        type Row = (
+            &'static str,
+            CompactorConfig,
+            Option<Arc<Pool>>,
+            (bool, usize, usize, usize, usize),
+        );
+        let on = Some(Arc::clone(&nice19));
+        let rows: Vec<Row> = vec![
+            (
+                "share 3 of 8",
+                at(true, false, 1, share3),
+                on.clone(),
+                (true, 8, 0, 5, 3),
+            ),
+            (
+                "share_route 3 of 8",
+                at(true, false, 1, Some(cpu_plan(3, 8, Reason::ShareRoute))),
+                on.clone(),
+                (true, 8, 0, 5, 3),
+            ),
+            (
+                "share 2 of 8 at k = 2",
+                at(true, false, 2, Some(cpu_plan(2, 8, Reason::Share))),
+                on.clone(),
+                (true, 8, 0, 5, 1),
+            ),
+            (
+                "deadline_widening 5 of 8",
+                at(
+                    true,
+                    false,
+                    1,
+                    Some(cpu_plan(5, 8, Reason::DeadlineWidening)),
+                ),
+                on.clone(),
+                (false, 0, 0, 5, 5),
+            ),
+            (
+                "deadline_widening 8 of 8",
+                at(
+                    true,
+                    false,
+                    1,
+                    Some(cpu_plan(8, 8, Reason::DeadlineWidening)),
+                ),
+                on.clone(),
+                (false, 0, 0, 8, 8),
+            ),
+            (
+                "idle_widening on 8",
+                at(true, false, 1, Some(Plan::whole(8, Reason::IdleWidening))),
+                on.clone(),
+                (false, 0, 0, 8, 8),
+            ),
+            (
+                "maintain_mode on 8",
+                at(true, false, 1, Some(Plan::whole(8, Reason::MaintainMode))),
+                on.clone(),
+                (false, 0, 0, 8, 8),
+            ),
+            (
+                "share 8 of 8",
+                at(true, false, 1, Some(cpu_plan(8, 8, Reason::Share))),
+                on.clone(),
+                (false, 0, 0, 8, 8),
+            ),
+            (
+                "no plan",
+                at(true, false, 1, None),
+                on.clone(),
+                (false, 0, 0, 8, 8),
+            ),
+            (
+                "the unit CPU budget on, share 3 of 8",
+                at(true, true, 1, share3),
+                on.clone(),
+                (false, 0, 3, 3, 3),
+            ),
+            (
+                "the setting off, share 3 of 8",
+                at(false, false, 1, share3),
+                on.clone(),
+                (false, 0, 0, 3, 3),
+            ),
+            (
+                "share 3 of 8, no pool",
+                at(true, false, 1, share3),
+                None,
+                (false, 0, 0, 3, 3),
+            ),
+            (
+                "share 3 of 8, a pool stated unchanged",
+                at(true, false, 1, share3),
+                Some(Arc::clone(&unchanged)),
+                (false, 0, 0, 3, 3),
+            ),
+        ];
+        for (what, c, pool, want) in rows {
+            let (plan, asked) = plan_on(&c, 8, Some(4), pool);
+            let got = (
+                plan.cpu.is_low_priority(),
+                plan.cpu.idle_snapshot().cores,
+                plan.cpu.snapshot().cores,
+                plan.spill.decode_workers,
+                plan.range_workers,
+            );
+            assert_eq!(got, want, "{what}");
+            assert_eq!(
+                plan.cpu.sched_policy(),
+                if want.0 { "nice19" } else { "none" },
+                "{what}"
+            );
+            if what == "the setting off, share 3 of 8" {
+                assert_eq!(asked, 0, "{what}: the seam was asked");
+            }
+            if what.ends_with("no pool") || what.ends_with("stated unchanged") {
+                assert_eq!(asked, 1, "{what}");
+                assert!(plan.cpu.budget().is_none(), "{what}: a budget");
+            }
+        }
+    }
+
+    /// Issue #5350. A unit on the low-priority pool derives its spill
+    /// workers up to `max(share, P + 1)` that fit the ceiling: 5 with bound
+    /// `physical_cores` on a share of 3 of 8 usable cores of 4 physical
+    /// ones, and 5 on a share of 2 of 4 usable cores of 4 physical. With the
+    /// physical cores unreadable it stops at the share of 3, bound `cores`,
+    /// and on a share of 7 at the share too, bound `cores`. A configured
+    /// count of 2 or 9 runs as given. The range workers and encode tasks are
+    /// those of the same config with the setting off. Under a ceiling the
+    /// cap does not fit the count falls to what fits, bound `memory`. The
+    /// price does not follow: [`predicted_route_workers`] at a share of 3
+    /// gives 3 spill workers, and the route model prices 5 spill workers on
+    /// a share of 3 bit for bit as 3.
+    #[test]
+    fn a_low_priority_unit_derives_five_spill_workers_on_eight_vcpus_of_four_cores() {
+        let gib = 1u64 << 30;
+        let nice19 = Pool::start_reporting(8, Priority::Nice19).expect("pool");
+        let at = |low: bool, cores: usize, usable: usize, workers: Option<usize>| CompactorConfig {
+            merge_cursor_budget_bytes: 1024 * gib,
+            merge_resident_ceiling_bytes: Some(1024 * gib),
+            rlog_unit_cpu_low_priority: low,
+            rlog_scatter_spill_workers: workers,
+            unit_cpu: Some(cpu_plan(cores, usable, Reason::Share)),
+            ..config()
+        };
+        // (what, share cores, usable cores, physical cores, configured
+        // spill workers, spill workers, bound)
+        type Row = (
+            &'static str,
+            usize,
+            usize,
+            Option<usize>,
+            Option<usize>,
+            usize,
+            &'static str,
+        );
+        let rows: [Row; 6] = [
+            (
+                "share 3 of 8 on 4",
+                3,
+                8,
+                Some(4),
+                None,
+                5,
+                "physical_cores",
+            ),
+            ("share 3 of 8, unreadable", 3, 8, None, None, 3, "cores"),
+            ("share 7 of 8 on 4", 7, 8, Some(4), None, 7, "cores"),
+            (
+                "share 2 of 4 on 4",
+                2,
+                4,
+                Some(4),
+                None,
+                5,
+                "physical_cores",
+            ),
+            ("configured 2", 3, 8, Some(4), Some(2), 2, "configured"),
+            ("configured 9", 3, 8, Some(4), Some(9), 9, "configured"),
+        ];
+        for (what, cores, usable, physical, configured, workers, bound) in rows {
+            let (plan, _) = plan_on(
+                &at(true, cores, usable, configured),
+                usable,
+                physical,
+                Some(Arc::clone(&nice19)),
+            );
+            assert!(plan.cpu.is_low_priority(), "{what}");
+            assert_eq!(
+                (plan.spill.decode_workers, plan.spill_bound.label()),
+                (workers, bound),
+                "{what}"
+            );
+            let (off, _) = plan_on(
+                &at(false, cores, usable, configured),
+                usable,
+                physical,
+                Some(Arc::clone(&nice19)),
+            );
+            assert_eq!(
+                (plan.range_workers, plan.encode_tasks),
+                (off.range_workers, off.encode_tasks),
+                "{what}: the range workers and encode tasks follow the share"
+            );
+        }
+
+        let free = RouteTuning::default();
+        let none = SpillConfigured::default();
+        let group = DEFAULT_GROUP_MEMORY_BYTES;
+        assert_eq!(
+            spill_sizing_capped(4 * gib, 3, 5, gib, none, &free),
+            Ok((4, group, WorkerBound::Memory))
+        );
+        assert_eq!(
+            spill_sizing_capped(4 * gib, 3, 5, 2 * gib, none, &free),
+            Ok((2, group, WorkerBound::Memory))
+        );
+        assert_eq!(
+            spill_sizing(4 * gib, 3, 2 * gib, none, &free),
+            Ok((2, group, WorkerBound::Memory))
+        );
+
+        let (seam, _scope) = Pool::scoped_low_priority(Some(Arc::clone(&nice19)));
+        crate::unit_cpu::PHYSICAL_CORES_OVERRIDE.with(|o| o.set(Some(Some(4))));
+        let predicted = predicted_route_workers(&at(true, 3, 8, None), 1024 * gib, 3, 0);
+        crate::unit_cpu::PHYSICAL_CORES_OVERRIDE.with(|o| o.set(None));
+        assert_eq!(predicted, Some((3, 3)));
+        assert_eq!(seam.asked(), 0);
+
+        let five = crate::compact::estimate_route_secs(137_262_256, 5, 3, 3);
+        let three = crate::compact::estimate_route_secs(137_262_256, 3, 3, 3);
+        assert_eq!(five.to_bits(), three.to_bits(), "{five} and {three}");
+        assert!((five - 947.11).abs() < 0.01, "{five}");
     }
 
     /// [`predicted_route_workers`] at a config's own ceiling and core share

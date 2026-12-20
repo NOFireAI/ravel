@@ -754,11 +754,16 @@ pub(crate) fn physical_cores(usable_cores: usize) -> Option<usize> {
         return owned.map(|owned| owned.clamp(1, usable));
     }
     #[cfg(target_os = "linux")]
-    let owned = affinity_cpus().and_then(|cpus| owned_cores(Path::new("/sys/devices/system/cpu"), &cpus));
+    let owned =
+        affinity_cpus().and_then(|cpus| owned_cores(Path::new("/sys/devices/system/cpu"), &cpus));
     #[cfg(not(target_os = "linux"))]
     let owned: Result<u64, String> = Err("no CPU topology is read on this target".to_string());
     match owned {
-        Ok(owned) => Some(usize::try_from(owned).unwrap_or(usize::MAX).clamp(1, usable)),
+        Ok(owned) => Some(
+            usize::try_from(owned)
+                .unwrap_or(usize::MAX)
+                .clamp(1, usable),
+        ),
         Err(error) => {
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
@@ -4234,5 +4239,264 @@ mod tests {
         );
         assert!(wall.1 >= SLEEP.as_nanos() as u64, "{wall:?}");
         assert!(oncpu.idle_busy_ns < wall.1 / 2, "{wall:?} {oncpu:?}");
+    }
+
+    /// A low-priority budget's permits held and free: (free, held).
+    fn low_held(budget: &UnitCpuBudget) -> (usize, u64) {
+        (budget.free_permits(), budget.idle_running())
+    }
+
+    /// Issue #5350. A low-priority budget of 4 permits on a pool of 4, on a
+    /// process whose source reports no idle CPU: it hands out all four with
+    /// none given back, each carrying the pool, and the fifth request waits
+    /// until one is given back. The source is asked 0 times and the process
+    /// counts none of the permits. Its share figures are 0 and its idle
+    /// figures carry its permits and their peak. Through
+    /// [`UnitCpu::low_priority`] with the seam giving a pool of 8 stated
+    /// nice 19 the unit has 8 permits and the ninth request waits, still
+    /// with no ask; with the seam giving a pool stated unchanged, or no
+    /// pool, the unit has no budget.
+    #[tokio::test]
+    async fn a_low_priority_budget_grants_every_permit_without_asking_the_cpu_source() {
+        let source = FakeCpuSource::reporting(0);
+        let (process, _own_process) = ProcessCpu::scoped_with_source(as_source(&source));
+        let pool = MaintainCpuPool::start(4).expect("pool");
+        assert_eq!(pool.threads(), 4);
+        let budget =
+            UnitCpuBudget::low_priority(4, Arc::clone(&pool), Arc::new(InstantClock::new()));
+        let mut held = Vec::new();
+        for taken in 1..=4u64 {
+            let permit = budget.permit().await.expect("permit");
+            assert!(permit.is_idle(), "permit {taken} runs on the pool");
+            assert!(
+                permit.pool().is_some_and(|p| Arc::ptr_eq(p, &pool)),
+                "permit {taken} carries the pool"
+            );
+            held.push(permit);
+            assert_eq!(low_held(&budget), (4 - taken as usize, taken));
+        }
+        {
+            let waiter = budget.permit();
+            tokio::pin!(waiter);
+            assert!(
+                futures::poll!(waiter.as_mut()).is_pending(),
+                "a fifth permit with four held"
+            );
+            assert_eq!(source.asked(), 0, "the budget asked the CPU source");
+            let share = budget.snapshot();
+            assert_eq!(
+                (share.cores, share.peak_running, share.busy_ns),
+                (0, 0, 0),
+                "{share:?}"
+            );
+            let idle = budget.idle_snapshot();
+            assert_eq!((idle.cores, idle.peak_running), (4, 4), "{idle:?}");
+            let counted = process.snapshot();
+            assert_eq!(
+                (counted.running, counted.idle_running),
+                (0, 0),
+                "{counted:?}"
+            );
+            assert_eq!((budget.running(), budget.idle_room()), (0, 0));
+            drop(held.pop());
+            let got = waiter.await.expect("the waiter's permit");
+            assert!(got.pool().is_some_and(|p| Arc::ptr_eq(p, &pool)));
+            assert_eq!(low_held(&budget), (0, 4));
+            held.push(got);
+        }
+        assert_eq!(budget.granted(), 5);
+        drop(held);
+        assert_eq!(low_held(&budget), (4, 0));
+        assert_eq!(source.asked(), 0);
+
+        let stated = MaintainCpuPool::start_reporting(8, PoolPriority::Nice19).expect("pool");
+        {
+            let (seam, _scope) = MaintainCpuPool::scoped_low_priority(Some(stated));
+            let cpu = UnitCpu::low_priority(8);
+            assert_eq!(seam.asked(), 1);
+            assert!(cpu.is_low_priority());
+            assert_eq!(cpu.sched_policy(), "nice19");
+            let mut held = Vec::new();
+            for _ in 0..8 {
+                let permit = cpu.permit().await.expect("permit").expect("a budget");
+                assert!(permit.is_idle());
+                held.push(permit);
+            }
+            let ninth = cpu.permit();
+            tokio::pin!(ninth);
+            assert!(
+                futures::poll!(ninth.as_mut()).is_pending(),
+                "a ninth permit with eight held"
+            );
+            assert_eq!((cpu.snapshot().cores, cpu.idle_snapshot().cores), (0, 8));
+            assert_eq!(source.asked(), 0, "the unit asked the CPU source");
+        }
+        let unchanged = MaintainCpuPool::start_reporting(8, PoolPriority::Unchanged);
+        assert!(unchanged.is_some(), "the pool started");
+        for (what, pool) in [("a pool stated unchanged", unchanged), ("no pool", None)] {
+            let (seam, _scope) = MaintainCpuPool::scoped_low_priority(pool);
+            let cpu = UnitCpu::low_priority(8);
+            assert_eq!(seam.asked(), 1, "{what}");
+            assert!(cpu.budget().is_none(), "{what}: a budget");
+            assert!(!cpu.is_low_priority(), "{what}");
+            assert_eq!(cpu.sched_policy(), "none", "{what}");
+        }
+        assert_eq!(process.snapshot().peak_running, 0);
+    }
+
+    /// Issue #5350. On Linux a step under a low-priority permit runs at
+    /// nice 19 on a thread named `ravel-maint-cpu-N`, and a tokio worker, a
+    /// blocking pool thread and the test's own thread keep the nice value
+    /// the test started with. The runtime has one blocking thread, which the
+    /// blocking step runs on after the low-priority step.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_low_priority_step_runs_at_nice_19_on_a_pool_thread() {
+        let started_at = nice();
+        assert!(
+            started_at < MAINTAIN_CPU_NICE,
+            "the test needs to start below nice {MAINTAIN_CPU_NICE}, not at {started_at}"
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        let pool = MaintainCpuPool::start(2).expect("pool");
+        let budget = UnitCpuBudget::low_priority(2, pool, Arc::new(InstantClock::new()));
+        let (step, blocking, worker) = runtime.block_on(async {
+            let permit = budget.permit().await.expect("permit");
+            assert!(permit.is_idle());
+            let step = permit.run(|| (nice(), thread_name())).await.expect("step");
+            let blocking = tokio::task::spawn_blocking(nice).await.expect("blocking");
+            let worker = tokio::spawn(async { nice() }).await.expect("worker");
+            (step, blocking, worker)
+        });
+        println!(
+            "nice: started at {started_at}, low-priority step {step:?}, blocking {blocking}, \
+             tokio worker {worker}"
+        );
+        assert_eq!(step.0, 19, "a low-priority step's nice value");
+        assert!(step.1.starts_with("ravel-maint-cpu-"), "{step:?}");
+        assert_eq!(blocking, started_at, "a blocking pool thread's nice value");
+        assert_eq!(worker, started_at, "a tokio worker's nice value");
+        assert_eq!(nice(), started_at, "the test thread's nice value");
+        assert_eq!(low_held(&budget), (2, 0));
+    }
+
+    /// A `/proc` task stat line of a task named with spaces and
+    /// parentheses, with `nice` as its 19th field and `policy` as its 41st,
+    /// up to its 52nd field, or up to `last`.
+    fn priority_stat_line(nice: i32, policy: u32, last: usize) -> String {
+        let fields: Vec<String> = (4..=last)
+            .map(|n| match n {
+                19 => nice.to_string(),
+                41 => policy.to_string(),
+                n => (n * 100).to_string(),
+            })
+            .collect();
+        format!("4242 (ravel (srv) x) S {}\n", fields.join(" "))
+    }
+
+    /// Issue #5350. The pool's priority from its threads' readings: the idle
+    /// policy on every thread is `sched_idle`, nice 19 or the idle policy on
+    /// every thread `nice19`, anything else `none`, and a policy that could
+    /// not be read leaves the nice value to decide. The stat parser reads the
+    /// nice value and the policy from the 19th and 41st fields after a name
+    /// holding spaces and a closing parenthesis, and a line short of the
+    /// 41st is an error. On Linux a started pool reports `nice19`, the test
+    /// thread itself not running under the idle policy.
+    #[test]
+    fn the_pool_reports_the_scheduling_its_threads_read_back() {
+        let at = |policy: u32, nice: i32| PriorityReading {
+            nice: Some(nice),
+            policy: Some(policy),
+        };
+        let label = |readings: &[PriorityReading]| pool_priority(readings).label();
+        assert_eq!(label(&[at(5, 0)]), "sched_idle");
+        assert_eq!(label(&[at(0, 19), at(0, 19)]), "nice19");
+        assert_eq!(label(&[at(0, 19), at(0, 0)]), "none");
+        assert_eq!(label(&[at(5, 0), at(0, 19)]), "nice19");
+        assert_eq!(label(&[]), "none");
+        let unread = |nice: Option<i32>| PriorityReading { nice, policy: None };
+        assert_eq!(label(&[unread(Some(19))]), "nice19");
+        assert_eq!(label(&[unread(Some(19)), unread(None)]), "none");
+        assert!(PoolPriority::SchedIdle.is_low() && PoolPriority::Nice19.is_low());
+        assert!(!PoolPriority::Unchanged.is_low());
+
+        assert_eq!(
+            parse_stat_priority(&priority_stat_line(19, 5, 52)),
+            Ok((19, 5))
+        );
+        assert_eq!(
+            parse_stat_priority(&priority_stat_line(-3, 0, 52)),
+            Ok((-3, 0))
+        );
+        assert_eq!(
+            parse_stat_priority(&priority_stat_line(19, 5, 40)),
+            Err("stat has no policy field".to_string())
+        );
+        assert!(parse_stat_priority("4242 ravel S 1 2").is_err());
+
+        #[cfg(target_os = "linux")]
+        {
+            let own = read_thread_priority();
+            assert_ne!(
+                own.policy,
+                Some(SCHED_IDLE_POLICY),
+                "the test thread runs under the idle policy: {own:?}"
+            );
+            let pool = MaintainCpuPool::start(2).expect("pool");
+            assert_eq!(pool.threads(), 2);
+            assert_eq!(pool.priority().label(), "nice19");
+        }
+    }
+
+    /// Issue #5350. A step that panics under a low-priority permit resumes
+    /// its panic in the task that awaits [`UnitCpuPermit::run`], and
+    /// [`UnitCpuPermit::run_joined`] returns it as the error. Either way the
+    /// permit is back, and the pool's one thread runs the next step.
+    #[tokio::test]
+    async fn a_panicking_low_priority_step_gives_its_permit_back() {
+        let pool = MaintainCpuPool::start(1).expect("pool");
+        let budget = Arc::new(UnitCpuBudget::low_priority(
+            2,
+            pool,
+            Arc::new(InstantClock::new()),
+        ));
+        let resumed = {
+            let budget = Arc::clone(&budget);
+            tokio::spawn(async move {
+                let permit = budget.permit().await.expect("permit");
+                assert!(permit.is_idle());
+                permit.run(|| panic!("low-priority step panic")).await
+            })
+        };
+        let joined = resumed.await.expect_err("the caller's task panicked");
+        let payload = joined.into_panic();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"low-priority step panic")
+        );
+        assert_eq!(low_held(&budget), (2, 0));
+
+        let permit = budget.permit().await.expect("permit");
+        let joined = permit
+            .run_joined(|| panic!("low-priority step panic"))
+            .await
+            .expect_err("an error");
+        assert!(joined.is_panic());
+        assert_eq!(
+            joined.to_string(),
+            "step panicked on the maintenance CPU pool: low-priority step panic"
+        );
+        assert_eq!(low_held(&budget), (2, 0));
+
+        let permit = budget.permit().await.expect("permit");
+        let name = permit.run(thread_name).await.expect("the next step");
+        assert_eq!(name, "ravel-maint-cpu-0");
+        assert_eq!(low_held(&budget), (2, 0));
+        assert_eq!(budget.idle_snapshot().peak_running, 1);
+        assert_eq!(budget.granted(), 3);
     }
 }

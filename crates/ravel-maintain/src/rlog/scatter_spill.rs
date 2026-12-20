@@ -3358,6 +3358,68 @@ mod tests {
         std::fs::remove_dir_all(&unit).expect("cleanup");
     }
 
+    /// Issue #5350. Four spill workers under a low-priority budget of 2
+    /// permits on a pool of 2: every step the budget counts, one decode per
+    /// input and one push per group (41 and 19, so 60 steps), enters on a
+    /// pool thread, at most 2 at once, and the spill's rows are those of the same spill with no
+    /// budget, none of whose steps runs on a pool thread.
+    #[tokio::test]
+    async fn every_spill_step_of_a_low_priority_unit_runs_on_the_maintenance_pool() {
+        let f = build(main_spec()).await;
+        let share = input_estimate(&f) * 2;
+        let streams = f.stream_ids.len();
+
+        let pool = crate::unit_cpu::MaintainCpuPool::start(2).expect("pool");
+        let probe = Arc::new(StepProbe::counting());
+        let on = SpillParams {
+            cpu: UnitCpu::low_priority_on(2, pool).with_probe(Arc::clone(&probe)),
+            ..params(share, 4)
+        };
+        let (spilled, unit) = spill(&f, &on).await;
+        assert_eq!(spilled.workers, 4);
+        assert_eq!(
+            (f.catalogs.len(), spilled.groups),
+            (41, 19),
+            "inputs and groups"
+        );
+        let steps = (f.catalogs.len() + spilled.groups) as u64;
+        let seen = probe.report();
+        assert_eq!(
+            (seen.entered, seen.pool_steps),
+            (steps, steps),
+            "{} decodes and {} pushes: {seen:?}",
+            f.catalogs.len(),
+            spilled.groups
+        );
+        assert!(seen.peak <= 2, "steps at once on 2 permits: {seen:?}");
+        let budget = on.cpu.budget().expect("budget");
+        assert_eq!(budget.granted(), steps);
+        assert_eq!((budget.free_permits(), budget.idle_running()), (2, 0));
+        let on_rows = per_stream(&read_back(&spilled), streams);
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+
+        let (off, off_probe) = budgeted(params(share, 4), None, StepProbe::counting());
+        let (spilled, unit) = spill(&f, &off).await;
+        let seen_off = off_probe.report();
+        assert_eq!(
+            (seen_off.entered, seen_off.pool_steps),
+            (steps, 0),
+            "{seen_off:?}"
+        );
+        let off_rows = per_stream(&read_back(&spilled), streams);
+        assert_rows(&on_rows, &off_rows, "low priority");
+        assert_rows(&off_rows, &f.expected, "no budget");
+        println!(
+            "low priority: {steps} spill steps ({} decodes, {} pushes) on the pool, {} at once",
+            f.catalogs.len(),
+            spilled.groups,
+            seen.peak
+        );
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
     /// Four spill workers under a budget of 2, over groups cut with room for
     /// a carry, so workers claim groups ahead and carry their first inputs.
     /// A carried input is decoded under a permit like any other: the budget
