@@ -101,6 +101,16 @@ tracing-subscriber = { workspace = true }
 # the allocator, without `unsafe` in this crate. The pin ravel-maintain uses.
 dhat = "0.3.3"
 
+# tests/columnar_charge_resident.rs installs jemalloc as its test binary's
+# global allocator and reads its per-thread allocated and deallocated
+# counters, to compare a columnar log buffer's budget charge with the bytes
+# the allocator holds for it (ADR-5200 T2 precondition). The versions
+# ravel-server, ravel-query and ravel-segment link; nothing new enters
+# Cargo.lock.
+[target.'cfg(not(target_env = "msvc"))'.dev-dependencies]
+tikv-jemallocator = { workspace = true }
+tikv-jemalloc-ctl = { version = "0.7", features = ["stats"] }
+
 [lints]
 workspace = true
 
