@@ -506,8 +506,8 @@ ends one operation in practice.
   version was written, not the time its metadata last changed. Azure is the
   exception: `AzureStore` reports the blob's `Last-Modified`, which Set Blob
   Metadata and Set Blob Properties also move, so a metadata-only change
-  re-stamps the blob and every decision above then reads the later time
-  (#5077, open). On a GCS
+  re-stamps the blob and every decision above then reads the later time.
+  On a GCS
   bucket Ravel owns, `GcsStore` reports `timeCreated` (see the `GcsStore`
   paragraphs below), for listings and `head` alike. The read-only external
   store (`external.rs`, for a granted bucket Ravel does not own) reports
