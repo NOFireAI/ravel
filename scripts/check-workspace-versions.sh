@@ -171,6 +171,8 @@ EOF
 )
 [[ -n $workspace_crates ]] ||
   fail_setup "no manifest in $repo_root takes version.workspace = true"
+# One line: BSD awk refuses a newline in a -v value.
+workspace_crates=${workspace_crates//$'\n'/ }
 
 lockfiles=$(git -C "$repo_root" ls-files '*Cargo.lock' 'Cargo.lock')
 
@@ -180,7 +182,7 @@ lockfiles=$(git -C "$repo_root" ls-files '*Cargo.lock' 'Cargo.lock')
 scan_lockfile() {
   awk -v ws="$ws_version" -v file="$1" -v crates="$workspace_crates" '
     BEGIN {
-      n = split(crates, list, "\n")
+      n = split(crates, list, " ")
       for (i = 1; i <= n; i++) if (list[i] != "") member[list[i]] = 1
     }
     function flush() {
