@@ -12936,6 +12936,37 @@ mod tests {
     }
 
     #[test]
+    fn default_ingest_mode_defaults_to_buffered_reads_its_env_var_and_refuses_unknown_values() {
+        use clap::CommandFactory;
+
+        let cli = Cli::try_parse_from(["ravel-server"]).expect("defaults parse");
+        assert_eq!(cli.default_ingest_mode, DefaultIngestMode::Buffered);
+        let env = Cli::command()
+            .get_arguments()
+            .find(|a| a.get_id() == "default_ingest_mode")
+            .map(|a| a.get_env().map(|env| env.to_os_string()))
+            .expect("flag is defined");
+        assert_eq!(
+            env,
+            Some(std::ffi::OsString::from("RAVEL_DEFAULT_INGEST_MODE"))
+        );
+        for (raw, want) in [
+            ("buffered", DefaultIngestMode::Buffered),
+            ("strict", DefaultIngestMode::Strict),
+        ] {
+            let cli = Cli::try_parse_from(["ravel-server", "--default-ingest-mode", raw])
+                .expect("known value parses");
+            assert_eq!(cli.default_ingest_mode, want, "{raw}");
+        }
+        for refused in ["strict-aged", "strict-arrival", "Strict", "bogus", ""] {
+            assert!(
+                Cli::try_parse_from(["ravel-server", "--default-ingest-mode", refused]).is_err(),
+                "{refused:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
     fn cache_bulk_share_defaults_to_one_half_and_refuses_values_outside_zero_to_one() {
         let cli = Cli::try_parse_from(["ravel-server"]).expect("defaults parse");
         assert_eq!(cli.cache.cache_bulk_share.to_bits(), 0.5f64.to_bits());

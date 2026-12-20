@@ -2249,7 +2249,7 @@ async fn start_attribution_server() -> ravel_server::Running {
 }
 
 /// Drives one clean-admit metrics export per attribution tenant. Strict mode
-/// (the default: no `x-ravel-ingest-mode` header) blocks the response until
+/// (the request sends `x-ravel-ingest-mode: strict`) blocks the response until
 /// the flush's commit-token ack, so a completed POST already guarantees
 /// `record_flush` -- and therefore this tenant's `TenantPutAttribution` entry
 /// -- has fired; no sleep or poll is needed to observe it on the next scrape.

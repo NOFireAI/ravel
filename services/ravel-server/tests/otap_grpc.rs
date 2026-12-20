@@ -460,9 +460,9 @@ async fn open_stream_send(
 }
 
 /// Sends one OTAP batch over the bidirectional `ArrowMetrics` stream and
-/// returns the single `BatchStatus` the server replies with. Default write
-/// mode is Strict (no `x-ravel-ingest-mode` header), so the ack blocks until
-/// the batch is durable and carries commit tokens.
+/// returns the single `BatchStatus` the server replies with. The stream asks
+/// for strict (`x-ravel-ingest-mode: strict`), so the ack blocks until the
+/// batch is durable and carries commit tokens.
 async fn send_one_batch(
     grpc_addr: std::net::SocketAddr,
     batch: ravel_otap::proto::experimental::arrow::v1::BatchArrowRecords,

@@ -1204,6 +1204,82 @@ mod tests {
             .expect("request builds")
     }
 
+    /// The gRPC layer resolves a request's mode the way the handlers do,
+    /// from the same metadata: with the only pending-ack permit held, the
+    /// layer refuses exactly the requests ADR-5361 makes strict (a key with
+    /// no mode included) and passes the rest to the service behind it.
+    #[tokio::test]
+    async fn grpc_layer_takes_the_pending_ack_permit_exactly_for_strict_requests() {
+        use crate::config::{DefaultIngestMode, StrictFlushPolicy};
+
+        const LOGS_EXPORT: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+        let cases: [(Option<&[u8]>, Option<&str>); 9] = [
+            (None, None),
+            (None, Some("retry-1")),
+            (Some(b"buffered"), Some("retry-1")),
+            (Some(b"buffered"), None),
+            (Some(b"strict"), None),
+            (Some(b"strict-arrival"), None),
+            (Some(b"strct"), None),
+            (Some(b"str\xffict"), None),
+            (Some(b"strict"), Some("retry-1")),
+        ];
+        let refusal = pending_ack_shed_status();
+        for default in [DefaultIngestMode::Buffered, DefaultIngestMode::Strict] {
+            for (mode, key) in cases {
+                let controller =
+                    IngestConcurrencyController::shared(IngestConcurrencyLimit::Unlimited);
+                let budget = Arc::new(PendingAckBudget::new(1));
+                let _held = budget.try_acquire().expect("the only pending-ack permit");
+                let inner = CountingInner::default();
+                let mut service = GrpcIngestAdmissionLayer::new(
+                    controller,
+                    resolver(),
+                    ALL_INGEST_SERVICES,
+                    budget,
+                    default,
+                    StrictFlushPolicy::Aged,
+                )
+                .layer(inner.clone());
+                let mut request =
+                    poisoned_request(LOGS_EXPORT, Arc::new(AtomicUsize::new(0)), Some(TOKEN));
+                if let Some(mode) = mode {
+                    request.headers_mut().insert(
+                        crate::otlp_http::INGEST_MODE_HEADER,
+                        HeaderValue::from_bytes(mode).expect("a valid header value"),
+                    );
+                }
+                if let Some(key) = key {
+                    request.headers_mut().insert(
+                        crate::otlp_http::IDEMPOTENCY_KEY_HEADER,
+                        HeaderValue::from_str(key).expect("a valid header value"),
+                    );
+                }
+                let response = service.call(request).await.expect("infallible inner");
+                let strict = match mode {
+                    Some(b"buffered") => false,
+                    Some(_) => true,
+                    None => key.is_some() || default == DefaultIngestMode::Strict,
+                };
+                let case = format!("default {default:?}, mode {mode:?}, key {key:?}");
+                if strict {
+                    assert_eq!(
+                        grpc_status_of(&response),
+                        (refusal.code(), refusal.message().to_string()),
+                        "{case}: refused for the pending-ack permit"
+                    );
+                    assert_eq!(inner.calls.load(Ordering::SeqCst), 0, "{case}");
+                } else {
+                    assert!(
+                        Status::from_header_map(response.headers()).is_none(),
+                        "{case}: passed through"
+                    );
+                    assert_eq!(inner.calls.load(Ordering::SeqCst), 1, "{case}");
+                }
+            }
+        }
+    }
+
     const OTLP_EXPORT_PATHS: [&str; 3] = [
         "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
         "/opentelemetry.proto.collector.logs.v1.LogsService/Export",

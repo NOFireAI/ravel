@@ -306,7 +306,7 @@ fn victim_metrics_export_request()
 /// [`forged_tenant_header_rejected_on_public_grpc_and_writes_nothing`]: the
 /// same non-empty payload, exported with the victim tenant's real bearer
 /// token, must be accepted and write durable objects. Strict ingest (the
-/// default, no `x-ravel-ingest-mode` header) blocks the export until the
+/// request sends `x-ravel-ingest-mode: strict`) blocks the export until the
 /// flush's commit ack, so a completed `export` already guarantees the objects
 /// are on the store. Without this control the negative test's before/after
 /// assertion proves nothing: it could pass because the payload never writes

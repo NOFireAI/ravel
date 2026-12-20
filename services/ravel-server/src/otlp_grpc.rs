@@ -178,6 +178,41 @@ mod tests {
     use crate::otlp_http::tests::{state_with_limits, value_kind_mismatch_request};
     use crate::wire_byte_count::WireByteCounter;
 
+    /// A mode value that is not text reaches the resolver as a value it
+    /// does not know, so it resolves strict under a buffered default, as the
+    /// same bytes do on HTTP. Dropping it would make the request buffered.
+    #[test]
+    fn a_non_text_mode_value_survives_and_resolves_strict() {
+        use crate::config::{DefaultIngestMode, StrictFlushPolicy};
+        use ravel_ingest::WriteMode;
+
+        let mut raw = HeaderMap::new();
+        raw.insert(
+            crate::otlp_http::INGEST_MODE_HEADER,
+            HeaderValue::from_bytes(b"str\xffict").expect("obs-text is a valid header value"),
+        );
+        raw.insert(
+            "x-other",
+            HeaderValue::from_bytes(b"\xff").expect("obs-text"),
+        );
+        let headers = metadata_to_headers(&MetadataMap::from_headers(raw));
+        assert_eq!(
+            headers
+                .get(crate::otlp_http::INGEST_MODE_HEADER)
+                .map(|v| v.as_bytes()),
+            Some(&b"str\xffict"[..])
+        );
+        assert!(headers.get("x-other").is_none());
+        assert_eq!(
+            resolve_write_mode(
+                &headers,
+                DefaultIngestMode::Buffered,
+                StrictFlushPolicy::Aged
+            ),
+            WriteMode::Strict
+        );
+    }
+
     /// A permanent, non-retryable write rejection
     /// (`WriteError::SeriesValueKindMismatch`) must stay outside the OTLP-spec
     /// retryable gRPC code set (CANCELLED, DEADLINE_EXCEEDED, ABORTED,
