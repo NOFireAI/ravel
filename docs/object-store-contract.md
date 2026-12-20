@@ -503,7 +503,11 @@ ends one operation in practice.
   object's stamp does not change after its write (ADR-4561, "Why this
   removes the partial cover": "a record's `LastModified` does not change
   after it is written"), so a backend reports the time the object's current
-  version was written, not the time its metadata last changed. On a GCS
+  version was written, not the time its metadata last changed. Azure is the
+  exception: `AzureStore` reports the blob's `Last-Modified`, which Set Blob
+  Metadata and Set Blob Properties also move, so a metadata-only change
+  re-stamps the blob and every decision above then reads the later time
+  (#5077, open). On a GCS
   bucket Ravel owns, `GcsStore` reports `timeCreated` (see the `GcsStore`
   paragraphs below), for listings and `head` alike. The read-only external
   store (`external.rs`, for a granted bucket Ravel does not own) reports

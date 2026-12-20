@@ -185,9 +185,10 @@ export: `buffered`, or `strict` (with the `strict-arrival` and `strict-aged`
 variants below). A request that sends no header gets the server's
 `--default-ingest-mode` (`RAVEL_DEFAULT_INGEST_MODE`), which is `buffered`
 unless the operator sets it. Under buffered mode a crash can lose
-acknowledged rows: about 2 s plus the flush for a buffer with at least
-256 KiB of estimated object bytes, and about 40 s plus the flush for a
-smaller one. For no acknowledged loss in a crash, run the server with
+acknowledged rows, at the default flush settings about 2 s plus the flush for
+a buffer with at least 256 KiB of estimated object bytes, and about 40 s plus
+the flush for a smaller one. With `--idle-flush-byte-floor` set, a buffer
+below that floor can wait up to 1 h before its flush opens. For no acknowledged loss in a crash, run the server with
 `--default-ingest-mode strict` or send `x-ravel-ingest-mode: strict` on each
 request.
 
@@ -233,7 +234,8 @@ reads no header and always uses the flag.
 **Buffered.** The call returns as soon as Ravel admits the request and
 enqueues it to its shard actor, before any flush. Latency is lower, but the
 write is not durable, and Ravel issues no commit token. A small buffered
-write is not queryable until its flush, up to about 40 s later; a guide
+write is not queryable until its flush, at the default flush settings up to
+about 40 s later; a guide
 that sends a record and reads it straight back sends `strict`.
 
 Acked buffered rows can be lost in these cases:
