@@ -337,17 +337,29 @@ buffered write that was acknowledged never becomes queryable although no
 process crashed. No client saw an error for those rows.
 
 **Cause.** A flush was dropped unwritten after its buffered rows were
-acknowledged. One of the five `ravel_ingest_abandoned_*_total` counters
-names why: `retry_exhausted` (the data or commit PUT did not land within
+acknowledged. The alert watches the five `ravel_ingest_abandoned_*_total`
+counters, and each names a cause: `retry_exhausted` (the data or commit PUT did not land within
 its retries or `max_flush_lifetime`), `queue_deadline` (its lifetime ran out
 queued for a permit or the write gate), `hour_bound` (its permit came after
 its ingest hour's bound), `stale_provisioning` (its provisioning view stayed
 untrusted) or `input_rejected` (its rows could not be built into an object).
+
+Four rarer cases drop acknowledged rows and move none of those counters, so
+the alert does not fire for them. When rows are missing and all five read
+zero, check these before you rule out a loss:
+
+| Case | Where it shows |
+|---|---|
+| The write gate lost the flush's encode job (a server fault) | `ravel_ingest_flush_gate_faults_total`, and an ERROR log line |
+| A shutdown drain could not flush every tenant | `ravel_ingest_flush_all_residue_tenants_total`, and an ERROR log line from the exiting process |
+| The bucket's format floor rose above what this build writes | `ravel_format_floor_refused_total`, which also counts writes refused before they were acknowledged |
+| The `sys/compat` activation policy refused the flush | `ravel_compat_publish_refused_total`, by `reason` |
+
 The [consistency model](../../consistency-model.md), buffered mode, lists
-these cases.
+every case.
 
 **Confirm.** `increase(ravel_ingest_abandoned_<cause>_total[10m]) > 0` on
-the process, by signal.
+the process, by signal, or an increase of a counter in the table.
 
 **Action.**
 
