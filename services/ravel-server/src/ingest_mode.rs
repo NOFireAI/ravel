@@ -58,29 +58,48 @@ pub(crate) fn resolve_write_mode(
 /// The startup line naming the process default ingest mode (ADR-5361
 /// consequences). Nothing in the API reports the default at run time, so an
 /// operator reads it here; under `buffered` the line says what a crash can
-/// cost and which flag value prevents it.
-pub(crate) fn default_ingest_mode_notice(mode: DefaultIngestMode) -> &'static str {
+/// cost and which flag value prevents it. Under `buffered` with a non-zero
+/// `--idle-flush-byte-floor` (ADR-1737) it also names the sub-floor hold: a
+/// buffer below the floor waits up to `max_flush_lifetime` (1 h) before its
+/// flush opens, so that is the crash window for its acknowledged rows.
+pub(crate) fn default_ingest_mode_notice(
+    mode: DefaultIngestMode,
+    idle_flush_byte_floor: usize,
+) -> String {
     match mode {
         DefaultIngestMode::Buffered => {
-            "default ingest mode is buffered: an OTLP or OTAP request without \
-             x-ravel-ingest-mode is acknowledged before its rows reach object storage, \
-             so a crash can lose acknowledged data; --default-ingest-mode strict \
-             (RAVEL_DEFAULT_INGEST_MODE=strict) prevents that"
+            let mut notice = String::from(
+                "default ingest mode is buffered: an OTLP or OTAP request without \
+                 x-ravel-ingest-mode is acknowledged before its rows reach object storage, \
+                 so a crash can lose acknowledged data",
+            );
+            if idle_flush_byte_floor > 0 {
+                notice.push_str(&format!(
+                    ", and with --idle-flush-byte-floor {idle_flush_byte_floor} a buffer \
+                     below that floor waits up to 1 h (max_flush_lifetime) before its flush \
+                     opens, so its acknowledged rows can be lost for up to 1 h plus the flush"
+                ));
+            }
+            notice.push_str(
+                "; --default-ingest-mode strict (RAVEL_DEFAULT_INGEST_MODE=strict) prevents that",
+            );
+            notice
         }
-        DefaultIngestMode::Strict => {
+        DefaultIngestMode::Strict => String::from(
             "default ingest mode is strict: an OTLP or OTAP request without \
-             x-ravel-ingest-mode is acknowledged once its rows are in object storage"
-        }
+             x-ravel-ingest-mode is acknowledged once its rows are in object storage",
+        ),
     }
 }
 
 /// Logs [`default_ingest_mode_notice`] at info level. [`crate::start`] calls
 /// it once, in a process that serves OTLP or OTAP ingest.
-pub(crate) fn log_default_ingest_mode(mode: DefaultIngestMode) {
+pub(crate) fn log_default_ingest_mode(mode: DefaultIngestMode, idle_flush_byte_floor: usize) {
     tracing::info!(
         default_ingest_mode = mode.as_str(),
+        idle_flush_byte_floor,
         "{}",
-        default_ingest_mode_notice(mode)
+        default_ingest_mode_notice(mode, idle_flush_byte_floor)
     );
 }
 
@@ -289,7 +308,7 @@ mod tests {
     /// it; the strict one claims neither.
     #[test]
     fn startup_notice_names_the_risk_and_the_flag() {
-        let buffered = default_ingest_mode_notice(DefaultIngestMode::Buffered);
+        let buffered = default_ingest_mode_notice(DefaultIngestMode::Buffered, 0);
         assert!(buffered.contains("buffered"), "{buffered}");
         assert!(
             buffered.contains("can lose acknowledged data"),
@@ -299,9 +318,31 @@ mod tests {
             buffered.contains("--default-ingest-mode strict"),
             "{buffered}"
         );
-        let strict = default_ingest_mode_notice(DefaultIngestMode::Strict);
-        assert!(strict.contains("is strict"), "{strict}");
-        assert!(!strict.contains("lose"), "{strict}");
+        assert!(!buffered.contains("--idle-flush-byte-floor"), "{buffered}");
+        assert!(!buffered.contains("1 h"), "{buffered}");
+        for floor in [0, 4096] {
+            let strict = default_ingest_mode_notice(DefaultIngestMode::Strict, floor);
+            assert!(strict.contains("is strict"), "{strict}");
+            assert!(!strict.contains("lose"), "{strict}");
+            assert!(!strict.contains("idle-flush-byte-floor"), "{strict}");
+        }
+    }
+
+    /// Under the buffered default a non-zero `--idle-flush-byte-floor` makes
+    /// the startup line name the floor and the one-hour window it opens, and
+    /// still name the strict flag.
+    #[test]
+    fn startup_notice_names_the_sub_floor_window_when_the_floor_is_set() {
+        let notice = default_ingest_mode_notice(DefaultIngestMode::Buffered, 4096);
+        assert!(
+            notice.contains(
+                "with --idle-flush-byte-floor 4096 a buffer below that floor waits up to 1 h \
+                 (max_flush_lifetime) before its flush opens, so its acknowledged rows can be \
+                 lost for up to 1 h plus the flush"
+            ),
+            "{notice}"
+        );
+        assert!(notice.contains("--default-ingest-mode strict"), "{notice}");
     }
 }
 

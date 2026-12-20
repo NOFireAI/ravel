@@ -3357,7 +3357,10 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     if let (Some(router), Some(log_router), Some(span_router)) =
         (&ingest_router, &log_ingest_router, &span_ingest_router)
     {
-        ingest_mode::log_default_ingest_mode(config.default_ingest_mode);
+        ingest_mode::log_default_ingest_mode(
+            config.default_ingest_mode,
+            config.idle_flush_byte_floor,
+        );
         let state = gateway_state(
             router,
             log_router,

@@ -413,9 +413,10 @@ Ingest writes two objects per flush:
 Strict acknowledgement answers the client only after both PUTs are durable.
 It returns one commit token per shard that the request's points flushed
 through. Buffered acknowledgement answers after admission and enqueue. It
-returns no token, and it carries a bounded loss window on an abrupt crash:
-about 2 s plus the flush for a buffer with at least 256 KiB of estimated
-object bytes, and about 40 s plus the flush for a smaller one. Acknowledged
+returns no token, and it carries a bounded loss window on an abrupt crash, at
+the default flush settings about 2 s plus the flush for a buffer with at least
+256 KiB of estimated object bytes, and about 40 s plus the flush for a smaller
+one. With `--idle-flush-byte-floor` set, a buffer below that floor can wait up to 1 h before its flush opens. Acknowledged
 rows can also be lost without a crash, when a flush cannot complete within
 its time budget. An OTLP or OTAP request that names no mode gets `--default-ingest-mode`, buffered
 unless the operator sets it; `--default-ingest-mode strict`, or the header

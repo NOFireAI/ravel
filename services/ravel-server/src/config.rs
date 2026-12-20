@@ -1633,9 +1633,12 @@ pub struct Cli {
     /// The acknowledgement mode of an OTLP or OTAP request that names none
     /// (ADR-5361). `buffered` (the default) answers once the write is
     /// admitted to memory: a crash can lose acknowledged rows until their
-    /// flush, about 2 s plus the flush for a buffer of at least 256 KiB of
-    /// estimated object bytes (`--max-flush-delay`) and about 40 s plus the
-    /// flush for a smaller one (`--max-flush-delay-idle`). Acknowledged rows
+    /// flush, at the default flush settings about 2 s plus the flush for a
+    /// buffer with at least 256 KiB of estimated object bytes
+    /// (`--max-flush-delay`) and about 40 s plus the flush for a smaller one
+    /// (`--max-flush-delay-idle`). With `--idle-flush-byte-floor` set, a
+    /// buffer below that floor can wait up to 1 h before its flush opens, and
+    /// the startup log line names that window. Acknowledged rows
     /// can also be lost without a crash, when a flush cannot complete within
     /// its time budget (docs/consistency-model.md, buffered mode). `strict`
     /// answers once the data object and its commit record are in object

@@ -384,6 +384,10 @@ jobs:
         run: python3 scripts/check-doc-claims.py
       - name: Check workspace version drift (ADR-0086 D8)
         run: scripts/check-workspace-versions.sh
+      # The drift guard's cases, manifests and tracked lockfiles, against
+      # throwaway git repositories; no toolchain.
+      - name: Workspace version drift guard cases (issue #5370)
+        run: bash scripts/check-workspace-versions.test.sh
       # Format docs vs the reader's SUPPORTED_VERSIONS (issue #531). The checker
       # runs its own mismatch self-check first, so a broken checker fails here
       # rather than reporting a false clean; run UNPIPED for the same exit-code

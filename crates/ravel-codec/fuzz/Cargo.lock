@@ -507,7 +507,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "ravel-codec"
-version = "0.38.0"
+version = "0.38.1"
 dependencies = [
  "blake3",
  "crc32c",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-proto"
-version = "0.38.0"
+version = "0.38.1"
 dependencies = [
  "prost",
  "prost-build",
