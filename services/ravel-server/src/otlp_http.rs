@@ -2074,10 +2074,16 @@ pub(crate) mod tests {
             assert!(on_bytes == off_bytes, "bytes of {key}");
         }
         assert_eq!(on.in_flight_bytes, off.in_flight_bytes, "in_flight_bytes");
-        // The direct path buffers columnar pieces, charged the bytes their
-        // buffers hold; the row path charges a struct header per attribute
-        // (ADR-5200 decision 1). So the direct arm's peak is at most the row
-        // arm's: equal when every request fell back to rows, lower otherwise.
+        // Both paths take the same label-projection charge for a request
+        // (`charge_projected_labels`, over the same projected figure) and
+        // release it before the router charges the buffered records. The
+        // buffered charge is lower on the direct path, whose columnar pieces
+        // are charged the bytes their buffers hold, than on the row path,
+        // which charges a struct header per attribute (ADR-5200 decision 1).
+        // So the direct arm's peak is at most the row arm's, and equal
+        // whenever a projection charge rather than the buffered records sets
+        // the peak: the one-request tests peak at their request's projected
+        // label bytes on both arms, whether or not it went direct.
         assert!(
             on.peak_bytes <= off.peak_bytes,
             "peak_bytes: direct {} against row {}",
@@ -2667,6 +2673,266 @@ pub(crate) mod tests {
                 "{}",
                 reason.as_str()
             );
+        }
+    }
+
+    /// The logs pipeline as the server builds it at default flags:
+    /// `IngestConfig::default()` (`target_bytes` is not a flag), the
+    /// `--max-ingest-buffer-bytes` default ceiling and `--logs-direct-decode`
+    /// at its default, on. The shard clock is pinned, so no buffer ages.
+    fn default_flags_arm() -> DirectArm {
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let pending_ack = Arc::new(PendingAckBudget::new(0));
+        let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Bounded(512 * 1024 * 1024));
+        let router = Arc::new(
+            LogIngestRouter::with_rng(
+                IngestConfig::default(),
+                store.clone(),
+                Arc::new(PinnedClock(1_700_000_000_000_000_000)),
+                Arc::new(ravel_ingest::IndexedFieldsOverlay::new(Arc::new(
+                    ravel_ingest::NoIndexedFields,
+                ))),
+                Arc::new(ravel_commit::rng::SeededRng::new(0x5348)),
+                pending_ack.clone(),
+            )
+            .with_budget(budget.clone()),
+        );
+        let normalize = Arc::new(NormalizeRejectMetrics::with_logs_direct_decode(
+            crate::logs_direct::DirectDecode::default(),
+        ));
+        let state = state_with_log_router(
+            store.clone(),
+            AdmissionLimits::default(),
+            budget.clone(),
+            pending_ack,
+            router.clone(),
+            normalize.clone(),
+        );
+        DirectArm {
+            state,
+            store,
+            router,
+            budget,
+            normalize,
+        }
+    }
+
+    /// `rows` records of one stream, rows `first..first + rows`, each of the
+    /// same estimated object size: a 256-character hex body drawn from the
+    /// row index and two fixed-width attributes.
+    fn sized_log_request(first: usize, rows: usize, ts_ns: u64) -> ExportLogsServiceRequest {
+        use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, any_value};
+        use opentelemetry_proto::tonic::resource::v1::Resource;
+        let noise = |x: u64| {
+            let mut z = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let log_records = (first..first + rows)
+            .map(|row| {
+                let body: String = (0..16)
+                    .map(|k| format!("{:016x}", noise((row * 16 + k) as u64)))
+                    .collect();
+                LogRecord {
+                    time_unix_nano: ts_ns + row as u64,
+                    observed_time_unix_nano: ts_ns + row as u64,
+                    severity_number: 9,
+                    severity_text: "INFO".to_string(),
+                    body: Some(AnyValue {
+                        value: Some(any_value::Value::StringValue(body)),
+                    }),
+                    attributes: vec![
+                        string_kv("http.route", format!("/api/v1/items/{:08}", row % 100_000)),
+                        kv("http.status_code", any_value::Value::IntValue(200)),
+                    ],
+                    ..Default::default()
+                }
+            })
+            .collect();
+        ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(Resource {
+                    attributes: vec![string_kv("service.name", "ratio".to_string())],
+                    ..Default::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    scope: Some(InstrumentationScope {
+                        name: "ratio-test".to_string(),
+                        ..Default::default()
+                    }),
+                    log_records,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+    }
+
+    /// The tenant's committed log flushes in `arm`'s store as (rows, stored
+    /// object bytes), in writer sequence order.
+    async fn committed_log_flushes(arm: &DirectArm) -> Vec<(u64, u64)> {
+        let mut flushes: Vec<(u64, u64, u64)> = stored_objects(arm.store.as_ref())
+            .await
+            .into_iter()
+            .filter(|(key, _)| key.contains("/c/"))
+            .map(|(_, bytes)| {
+                let record = ravel_commit::record::decode(&bytes).expect("a commit record");
+                (record.writer_seq, record.sample_count, record.object_size)
+            })
+            .collect();
+        flushes.sort_unstable();
+        flushes
+            .into_iter()
+            .map(|(_, rows, size)| (rows, size))
+            .collect()
+    }
+
+    /// ADR-5200 decision 2 through the server's OTLP/HTTP logs handler at
+    /// default flags, on the direct decode path: buffered requests for one
+    /// tenant until the first object is written, cut at `target_bytes` of
+    /// object estimate; then more buffered requests, and the second object is
+    /// cut at `target_bytes` times the ratio the first recorded, on the
+    /// object estimate line. Both requests counts are derived from the
+    /// records' estimate and the first object's stored length, and the line
+    /// before each crossing is shown not to cut. The new families render on
+    /// the real `/metrics` scrape.
+    #[tokio::test]
+    async fn a_buffered_tenants_second_object_is_cut_at_the_stored_ratio_through_the_logs_handler()
+    {
+        use crate::metrics::scrape_test_support::{sample_value, scrape_gateway_with};
+        const ROWS: usize = 500;
+        const ONE: u64 = ravel_ingest::FLUSH_RATIO_ONE;
+        let arm = default_flags_arm();
+        let target = IngestConfig::default().target_bytes;
+        let ts_ns = direct_ts_ns();
+        let estimate = |first: usize| {
+            ravel_ingest::est_log_records_object_bytes(
+                &ravel_otlp::normalize_logs(
+                    sized_log_request(first, ROWS, ts_ns),
+                    &LogIngestLimits::default(),
+                    &ravel_ipcrypt::rules::TenantRules::none(),
+                    ts_ns as i64,
+                )
+                .records,
+            )
+        };
+        let per_request = estimate(0);
+        assert_eq!(estimate(ROWS * 1_000), per_request, "a fixed estimate");
+        let mut next = 0;
+        async fn post(arm: &DirectArm, next: &mut usize, requests: usize, ts_ns: u64) {
+            for _ in 0..requests {
+                let body = sized_log_request(*next, ROWS, ts_ns).encode_to_vec();
+                let answer = post_logs(arm, logs_headers("buffered", false), body).await;
+                assert_eq!(answer.status, StatusCode::OK);
+                *next += ROWS;
+            }
+        }
+        async fn settle() {
+            for _ in 0..200 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        async fn wait_for_ratios(arm: &DirectArm, count: u64) {
+            tokio::time::timeout(std::time::Duration::from_secs(120), async {
+                while arm.router.metrics_snapshot().flush_size_ratio.count() < count {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("the flush completes");
+        }
+
+        let first_requests = target.div_ceil(per_request);
+        post(&arm, &mut next, first_requests - 1, ts_ns).await;
+        settle().await;
+        assert_eq!(arm.router.metrics_snapshot().flushes_by_size, 0);
+        post(&arm, &mut next, 1, ts_ns).await;
+        wait_for_ratios(&arm, 1).await;
+        let flushes = committed_log_flushes(&arm).await;
+        assert_eq!(flushes.len(), 1);
+        assert_eq!(
+            flushes[0].0,
+            (first_requests * ROWS) as u64,
+            "the first object is cut at target_bytes of estimate"
+        );
+        let estimate1 = (first_requests * per_request) as u128;
+        let ratio = u64::try_from(estimate1 * u128::from(ONE) / u128::from(flushes[0].1))
+            .expect("a ratio")
+            .max(ONE);
+        let snap = arm.router.metrics_snapshot();
+        assert_eq!(snap.flush_size_ratio.sum, ratio, "the recorded ratio");
+        assert!(
+            ratio > 2 * ONE && ratio < 4 * ONE,
+            "the fixture's ratio is {:.3}",
+            ratio as f64 / ONE as f64
+        );
+        let scaled = usize::try_from(target as u128 * u128::from(ratio) / u128::from(ONE))
+            .expect("a scaled target");
+        let second_requests = scaled.div_ceil(per_request);
+
+        post(&arm, &mut next, second_requests - 1, ts_ns).await;
+        settle().await;
+        assert_eq!(arm.router.metrics_snapshot().flushes_by_size, 1);
+        post(&arm, &mut next, 1, ts_ns).await;
+        wait_for_ratios(&arm, 2).await;
+        let flushes = committed_log_flushes(&arm).await;
+        assert_eq!(flushes.len(), 2);
+        assert_eq!(
+            flushes[1].0,
+            (second_requests * ROWS) as u64,
+            "the second object is cut at target_bytes times the recorded ratio"
+        );
+        assert!(flushes[1].0 > flushes[0].0);
+        let snap = arm.router.metrics_snapshot();
+        assert_eq!(snap.flushes_by_size, 2);
+        assert_eq!(snap.flushes_by_size_object_estimate, 2);
+        assert_eq!(snap.flushes_by_size_memory_backstop, 0);
+        assert_eq!(
+            arm.normalize.logs_direct().direct_requests(),
+            next as u64 / ROWS as u64
+        );
+        println!(
+            "per request {per_request} estimated bytes; first object {} rows, {} bytes; ratio \
+             {:.4}; second object {} rows, {} bytes",
+            flushes[0].0,
+            flushes[0].1,
+            ratio as f64 / ONE as f64,
+            flushes[1].0,
+            flushes[1].1
+        );
+
+        let scraped = scrape_gateway_with(
+            arm.router.clone(),
+            arm.state.traces_ingest.router.clone(),
+            arm.normalize.clone(),
+        )
+        .await;
+        let labels = "{mode=\"gateway\",signal=\"logs\"}";
+        for (series, want) in [
+            ("ravel_ingest_flushes_by_size_total", 2),
+            ("ravel_ingest_flushes_by_size_object_estimate_total", 2),
+            ("ravel_ingest_flushes_by_size_memory_backstop_total", 0),
+            ("ravel_ingest_flush_size_ratio_count", 2),
+        ] {
+            assert_eq!(
+                sample_value(&scraped, &format!("{series}{labels}")),
+                want,
+                "{series}"
+            );
+        }
+        assert_eq!(
+            sample_value(
+                &scraped,
+                "ravel_ingest_flush_size_ratio_bucket{mode=\"gateway\",signal=\"logs\",le=\"+Inf\"}"
+            ),
+            2
+        );
+        for line in scraped.lines().filter(|line| {
+            line.contains("ravel_ingest_flush_size_ratio") || line.contains("flushes_by_size")
+        }) {
+            println!("{line}");
         }
     }
 

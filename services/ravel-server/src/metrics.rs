@@ -1567,6 +1567,21 @@ pub struct IngestPipelineSnapshot {
     /// (issue #5304). `Some` only for logs, the one pipeline whose buffers
     /// merge pieces.
     pub piece_merges: Option<ravel_ingest::PieceMergesSnapshot>,
+    /// The size trigger's split by line and the stored ratios recorded
+    /// (ADR-5200 decision 2). `Some` only for logs, the one pipeline whose
+    /// size target is scaled.
+    pub log_size_trigger: Option<LogSizeTrigger>,
+}
+
+/// The logs size trigger's figures (ADR-5200 decision 2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogSizeTrigger {
+    /// Size flushes cut by the object estimate reaching the size target.
+    pub by_object_estimate: u64,
+    /// Size flushes cut by the memory backstop.
+    pub by_memory_backstop: u64,
+    /// The stored ratio each completed flush recorded.
+    pub ratio: ravel_ingest::FlushRatioSnapshot,
 }
 
 /// Exemplar admission counters, mirroring
@@ -1691,6 +1706,7 @@ impl IngestPipelineSnapshot {
             log_latency: None,
             lines_refused_without_waiter: None,
             piece_merges: None,
+            log_size_trigger: None,
         }
     }
 
@@ -1755,6 +1771,11 @@ impl IngestPipelineSnapshot {
             log_latency: Some(snapshot.latency),
             lines_refused_without_waiter: Some(snapshot.lines_refused_without_waiter),
             piece_merges: Some(snapshot.piece_merges),
+            log_size_trigger: Some(LogSizeTrigger {
+                by_object_estimate: snapshot.flushes_by_size_object_estimate,
+                by_memory_backstop: snapshot.flushes_by_size_memory_backstop,
+                ratio: snapshot.flush_size_ratio,
+            }),
         }
     }
 
@@ -1810,7 +1831,91 @@ impl IngestPipelineSnapshot {
             log_latency: None,
             lines_refused_without_waiter: None,
             piece_merges: None,
+            log_size_trigger: None,
         }
+    }
+}
+
+/// `ravel_ingest_flushes_by_size_object_estimate_total`,
+/// `ravel_ingest_flushes_by_size_memory_backstop_total` and the
+/// `ravel_ingest_flush_size_ratio` histogram (ADR-5200 decision 2), one series
+/// per pipeline whose size target is scaled, so logs only. The ratio has no
+/// tenant label: each completed flush observes the ratio it recorded for its
+/// tenant, so the series count is fixed whatever the tenant count.
+fn render_log_size_trigger_families(
+    out: &mut String,
+    mode: Mode,
+    pipelines: &[IngestPipelineSnapshot],
+) {
+    let scaled: Vec<_> = pipelines
+        .iter()
+        .filter_map(|pipeline| pipeline.log_size_trigger.map(|t| (pipeline.signal, t)))
+        .collect();
+    if scaled.is_empty() {
+        return;
+    }
+    const OBJECT: &str = "ravel_ingest_flushes_by_size_object_estimate_total";
+    write_header(
+        out,
+        OBJECT,
+        "Size flushes cut because the buffer's object estimate reached its size target, by signal: \
+         target_bytes for a buffer holding a strict waiter, target_bytes times the tenant's stored \
+         ratio for any other. With ravel_ingest_flushes_by_size_memory_backstop_total it sums to \
+         ravel_ingest_flushes_by_size_total.",
+        "counter",
+    );
+    for (signal, trigger) in &scaled {
+        write_sample(
+            out,
+            OBJECT,
+            &[Label::Mode(mode), Label::Signal(*signal)],
+            trigger.by_object_estimate,
+        );
+    }
+    const BACKSTOP: &str = "ravel_ingest_flushes_by_size_memory_backstop_total";
+    write_header(
+        out,
+        BACKSTOP,
+        "Size flushes cut because the buffer's memory charge reached the per-buffer memory \
+         backstop before its object estimate reached the size target, by signal.",
+        "counter",
+    );
+    for (signal, trigger) in &scaled {
+        write_sample(
+            out,
+            BACKSTOP,
+            &[Label::Mode(mode), Label::Signal(*signal)],
+            trigger.by_memory_backstop,
+        );
+    }
+    const RATIO: &str = "ravel_ingest_flush_size_ratio";
+    write_header(
+        out,
+        RATIO,
+        "Stored ratio recorded by each completed flush, by signal: the flush's object estimate \
+         over the bytes of the data object it stored, never below 1. The tenant's next buffer on \
+         the shard with no strict waiter is cut at target_bytes times this ratio.",
+        "histogram",
+    );
+    for (signal, trigger) in &scaled {
+        let labels = [Label::Mode(mode), Label::Signal(*signal)];
+        let bucket_name = format!("{RATIO}_bucket");
+        let mut running = 0u64;
+        for (i, count) in trigger.ratio.buckets.iter().enumerate() {
+            running = running.saturating_add(*count);
+            let le = match ravel_ingest::FLUSH_RATIO_BUCKET_BOUNDS.get(i) {
+                Some(bound) => (*bound as f64 / ravel_ingest::FLUSH_RATIO_ONE as f64).to_string(),
+                None => "+Inf".to_string(),
+            };
+            write_histogram_bucket(out, &bucket_name, &labels, &le, running);
+        }
+        write_sample_f64(
+            out,
+            &format!("{RATIO}_sum"),
+            &labels,
+            trigger.ratio.sum as f64 / ravel_ingest::FLUSH_RATIO_ONE as f64,
+        );
+        write_sample(out, &format!("{RATIO}_count"), &labels, running);
     }
 }
 
@@ -1921,7 +2026,9 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
     write_header(
         out,
         "ravel_ingest_flushes_by_size_total",
-        "Flushes opened because the tenant buffer reached target_bytes, by signal.",
+        "Flushes opened because the tenant buffer reached its size target or its memory \
+         backstop, by signal. The size target is target_bytes, and for a logs buffer with no \
+         strict waiter target_bytes times the tenant's stored ratio.",
         "counter",
     );
     for pipeline in pipelines {
@@ -2254,6 +2361,7 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
     }
 
     render_log_piece_merge_families(out, mode, pipelines);
+    render_log_size_trigger_families(out, mode, pipelines);
 
     write_header(
         out,
