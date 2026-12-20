@@ -1048,8 +1048,16 @@ impl LogIngestRouter {
     /// [`Self::submit_columnar`] with the partition step supplied, so a test
     /// can run the same write through a reference partition and compare
     /// objects. `held` is a caller's existing charge
-    /// ([`Self::submit_columnar_charged`]); `None` charges the router's
-    /// budget the batch's estimate.
+    /// ([`Self::submit_columnar_charged`]). `None` charges the router's
+    /// budget the sum of `est_columnar_bytes` over the shard parts, after
+    /// the route view, format floor and compat checks and after the
+    /// partition: a write that is over the budget and also fails one of
+    /// those checks gets that check's error, not
+    /// [`LogWriteError::BufferBudgetExceeded`], and the partition's second
+    /// copy of the batch is briefly held uncharged. The production caller
+    /// of the `None` path is ravel-cli's bulk loader on its columnar path
+    /// when it holds no load-memory charge for the batch
+    /// (`submit_columnar` in services/ravel-cli/src/load/logs.rs).
     async fn submit_columnar_partitioned<P>(
         &self,
         tenant: ravel_types::TenantId,
@@ -1206,10 +1214,13 @@ impl LogIngestRouter {
     /// piece per shard index, each holding only rows whose stream routes to
     /// that index. Nothing is re-partitioned.
     ///
-    /// The sequence is [`Self::submit_columnar`]'s, with two differences. A
+    /// The sequence is [`Self::submit_columnar`]'s, with three differences. A
     /// strict write keeps the `pending_ack` permit its caller took at the
     /// request head and takes no second one, as [`Self::submit_admitted`]
-    /// does; given `None` it takes one. And once the byte budget is charged
+    /// does; given `None` it takes one. The byte budget is charged before the
+    /// route view is read, where [`Self::submit_columnar`] charges after its
+    /// route view, floor and compat checks and its partition. And once the
+    /// byte budget is charged
     /// and the tenant's route view resolved, `shard_count` is checked against
     /// that view: on a mismatch the charge is refunded and the pieces and the
     /// permit come back unsent in [`SubmitPiecesError::ShardCountMismatch`],

@@ -306,7 +306,8 @@ decision 2, and was reverted:
   it. In the measured run those child dictionaries held a median 62 MB.
 - That memory is invisible to the byte budget. `est_columnar_bytes`, the
   figure a shard buffer registers and the write is charged, does not read
-  `dyn_col_dicts`, so decision 5's budget could not bound it. This epic's
+  `dyn_col_dicts` (it does now; see the columnar charge amendment below),
+  so decision 5's budget could not bound it. This epic's
   goal is memory a budget bounds.
 - `validate()` checks dictionary entries against `Str` and `Bytes` cells
   only, so a `Bytes` column holding a `List` or `Map` cell needed a
@@ -652,3 +653,19 @@ depth stays the plain rows bound. ADR-2707's amendment carries the
 measurements and the object sizes the margin gives.
 
 Refs: #3119
+
+## Amendment (2026-12-19): the columnar charge counts what a batch holds (ADR-5200 decision 1, issue #5347)
+
+<!-- amendment-applies: sections="Amendment (2026-10-07): wave 1 drops dictionaries at the split (issue #2624)" pointer="columnar charge amendment" -->
+
+The wave 1 amendment says `est_columnar_bytes` does not read
+`dyn_col_dicts`. ADR-5200 decision 1 changed that function: it now charges
+a columnar batch the lengths of the buffers it owns, any column dictionary
+included, plus the `ColumnarLogBatch` struct once
+(crates/ravel-ingest/src/log_shard.rs). The reason wave 1 gave for
+dropping dictionaries at the split is therefore historical; the decision
+stands, since `partition_columnar` still drops them and every shard batch
+still carries an empty `dyn_col_dicts`. Decision 5's loader budget is
+unchanged and still charges the measured `heap_bytes`.
+
+Refs: #5347

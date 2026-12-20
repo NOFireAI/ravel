@@ -46,7 +46,7 @@ use crate::log_metrics::{LogIngestMetrics, PieceMergeRefusal};
 pub(crate) const COALESCE_MARK_ROWS: usize = 4_096;
 
 /// Bytes of buffered estimate ([`crate::log_shard`]'s `est_columnar_bytes`, the
-/// bytes a batch's buffers hold) of small batches at the end of a shard buffer
+/// bytes a batch's buffers hold plus its struct) of small batches at the end of a shard buffer
 /// at which they are merged into one. A batch of this estimate or more is
 /// never merged.
 pub(crate) const COALESCE_MARK_BYTES: usize = 4 << 20;
@@ -560,13 +560,15 @@ mod tests {
     }
 
     /// The bytes [`est_columnar_bytes`] charges `b` once per batch rather than
-    /// per row or cell: its column directory and bitmaps
-    /// ([`directory_bytes`]), every offset of its body and severity text, its
-    /// trace and span id bitmaps, and its stream directory. A merge keeps the
-    /// rest, so the pieces' summed charge exceeds the merged batch's by
-    /// exactly the drop in this figure (ADR-5200 decision 1).
+    /// per row or cell: the `ColumnarLogBatch` struct, its column directory
+    /// and bitmaps ([`directory_bytes`]), every offset of its body and
+    /// severity text, its trace and span id bitmaps, and its stream
+    /// directory. A merge keeps the rest, so the pieces' summed charge
+    /// exceeds the merged batch's by exactly the drop in this figure
+    /// (ADR-5200 decision 1).
     fn per_batch_bytes(b: &ColumnarLogBatch) -> usize {
-        directory_bytes(b)
+        size_of::<ColumnarLogBatch>()
+            + directory_bytes(b)
             + size_of::<u32>() * (b.body.offsets().len() + b.severity_text.offsets().len())
             + b.trace_id_validity.bytes().len()
             + b.span_id_validity.bytes().len()
@@ -610,10 +612,17 @@ mod tests {
             (0..9).map(|p| sparse_piece(p * 500, 500, 1_000)).collect();
         let merged = merge_batches(&pieces).expect("the pieces merge");
         assert!(merged == appended(&pieces), "merge differs from append");
+        let dropped =
+            pieces.iter().map(est_columnar_bytes).sum::<usize>() - est_columnar_bytes(&merged);
         assert_eq!(
-            pieces.iter().map(est_columnar_bytes).sum::<usize>() - est_columnar_bytes(&merged),
+            dropped,
             pieces.iter().map(per_batch_bytes).sum::<usize>() - per_batch_bytes(&merged)
         );
+        // Eight of the nine `ColumnarLogBatch` structs go, 472 bytes each on a
+        // 64-bit target; the rest is the column directories, offsets, bitmaps
+        // and stream directories the merge keeps once.
+        assert_eq!(size_of::<ColumnarLogBatch>(), 472);
+        assert_eq!(dropped, 8 * 472 + 1_323_992);
         assert!(at_final_size(&merged));
         let pieces_heap: usize = pieces.iter().map(ColumnarLogBatch::heap_bytes).sum();
         assert!(
