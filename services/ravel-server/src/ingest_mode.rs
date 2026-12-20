@@ -17,9 +17,13 @@ use crate::otlp_http::{INGEST_MODE_HEADER, idempotency_key_from_headers};
 /// 2. Any other value of that header, including an empty one and one that
 ///    is not valid text, is strict under `policy`: the client asked for
 ///    something, and reading a misspelt `strict` as buffered would drop the
-///    guarantee it meant.
-/// 3. No mode header but a non-empty `x-ravel-idempotency-key` is strict
-///    under `policy`, since only a strict write records the key's marker.
+///    guarantee it meant. So is a header sent more than once with values
+///    that are not all the same: the request is ambiguous, and which copy a
+///    transport or proxy keeps first is not something to rest durability
+///    on. Repeats of one value read as that value once.
+/// 3. No mode header but a non-empty `x-ravel-idempotency-key` (its bytes,
+///    text or not) is strict under `policy`, since only a strict write
+///    records the key's marker.
 /// 4. Otherwise `default_mode` decides.
 ///
 /// Every handler and admission layer calls this and none decides a mode
@@ -30,16 +34,24 @@ pub(crate) fn resolve_write_mode(
     default_mode: DefaultIngestMode,
     policy: StrictFlushPolicy,
 ) -> WriteMode {
-    match headers.get(INGEST_MODE_HEADER).map(|v| v.to_str()) {
-        Some(Ok("buffered")) => WriteMode::Buffered,
-        Some(Ok("strict-arrival")) => WriteMode::StrictArrival,
-        Some(Ok("strict-aged")) => WriteMode::Strict,
-        Some(_) => policy.write_mode(),
-        None if idempotency_key_from_headers(headers).is_some() => policy.write_mode(),
-        None => match default_mode {
+    let mut values = headers.get_all(INGEST_MODE_HEADER).iter();
+    let Some(first) = values.next() else {
+        if idempotency_key_from_headers(headers).is_some() {
+            return policy.write_mode();
+        }
+        return match default_mode {
             DefaultIngestMode::Buffered => WriteMode::Buffered,
             DefaultIngestMode::Strict => policy.write_mode(),
-        },
+        };
+    };
+    if values.any(|value| value != first) {
+        return policy.write_mode();
+    }
+    match first.to_str() {
+        Ok("buffered") => WriteMode::Buffered,
+        Ok("strict-arrival") => WriteMode::StrictArrival,
+        Ok("strict-aged") => WriteMode::Strict,
+        _ => policy.write_mode(),
     }
 }
 
@@ -89,7 +101,7 @@ mod tests {
         NotText,
     }
 
-    fn headers(mode: Mode, key: Option<&'static str>) -> HeaderMap {
+    fn headers(mode: Mode, key: Option<&'static [u8]>) -> HeaderMap {
         let mut headers = HeaderMap::new();
         match mode {
             Mode::Absent => {}
@@ -108,7 +120,7 @@ mod tests {
         if let Some(key) = key {
             headers.insert(
                 IDEMPOTENCY_KEY_HEADER,
-                HeaderValue::from_str(key).expect("valid key text"),
+                HeaderValue::from_bytes(key).expect("valid key bytes"),
             );
         }
         headers
@@ -142,8 +154,9 @@ mod tests {
                     P::Arrival => W::StrictArrival,
                 };
                 for mode in modes {
-                    // An empty key is no key, as the handlers read it.
-                    for key in [None, Some(""), Some("retry-1")] {
+                    // An empty key is no key, as the handlers read it; a key
+                    // that is not text is a key.
+                    for key in [None, Some(&b""[..]), Some(b"retry-1"), Some(b"k\xffey")] {
                         let keyed = matches!(key, Some(k) if !k.is_empty());
                         let want = match mode {
                             Mode::Text("buffered") => W::Buffered,
@@ -166,7 +179,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cases, 2 * 2 * 9 * 3);
+        assert_eq!(cases, 2 * 2 * 9 * 4);
     }
 
     /// The literal rows the table above derives, spelled out so a change to
@@ -177,21 +190,22 @@ mod tests {
         use StrictFlushPolicy as P;
         use WriteMode as W;
 
-        let rows: [(Mode, Option<&'static str>, D, P, W); 10] = [
+        let rows: [(Mode, Option<&'static [u8]>, D, P, W); 11] = [
             (Mode::Absent, None, D::Buffered, P::Aged, W::Buffered),
             (Mode::Absent, None, D::Strict, P::Aged, W::Strict),
             (Mode::Absent, None, D::Strict, P::Arrival, W::StrictArrival),
-            (Mode::Absent, Some("k"), D::Buffered, P::Aged, W::Strict),
+            (Mode::Absent, Some(b"k"), D::Buffered, P::Aged, W::Strict),
+            (Mode::Absent, Some(b"k\xff"), D::Buffered, P::Aged, W::Strict),
             (
                 Mode::Absent,
-                Some("k"),
+                Some(b"k"),
                 D::Buffered,
                 P::Arrival,
                 W::StrictArrival,
             ),
             (
                 Mode::Text("buffered"),
-                Some("k"),
+                Some(b"k"),
                 D::Strict,
                 P::Aged,
                 W::Buffered,
@@ -228,6 +242,42 @@ mod tests {
         }
     }
 
+    /// A mode header sent more than once is strict unless every value is the
+    /// same known one, whichever value comes first: HTTP readers that take
+    /// the first copy and gRPC readers that took the last must not disagree.
+    #[test]
+    fn repeated_mode_values_are_strict_unless_all_the_same() {
+        use DefaultIngestMode as D;
+        use StrictFlushPolicy as P;
+        use WriteMode as W;
+
+        let rows: [(&[&[u8]], W); 9] = [
+            (&[b"strict", b"buffered"], W::Strict),
+            (&[b"buffered", b"strict"], W::Strict),
+            (&[b"buffered", b"buffered", b"strict"], W::Strict),
+            (&[b"buffered", b"Buffered"], W::Strict),
+            (&[b"buffered", b"str\xffict"], W::Strict),
+            (&[b"buffered", b"buffered"], W::Buffered),
+            (&[b"strict", b"strict"], W::Strict),
+            (&[b"strict-arrival", b"strict-arrival"], W::StrictArrival),
+            (&[b"strct", b"strct"], W::Strict),
+        ];
+        for (values, want) in rows {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(
+                    INGEST_MODE_HEADER,
+                    HeaderValue::from_bytes(value).expect("valid header bytes"),
+                );
+            }
+            assert_eq!(
+                resolve_write_mode(&headers, D::Buffered, P::Aged),
+                want,
+                "values {values:?}"
+            );
+        }
+    }
+
     /// The buffered notice names the loss and the flag value that prevents
     /// it; the strict one claims neither.
     #[test]
@@ -245,5 +295,74 @@ mod tests {
         let strict = default_ingest_mode_notice(DefaultIngestMode::Strict);
         assert!(strict.contains("is strict"), "{strict}");
         assert!(!strict.contains("lose"), "{strict}");
+    }
+}
+
+/// The header cases every admission layer and handler must resolve alike,
+/// shared by the HTTP and gRPC agreement tests so both transports run the
+/// same rows.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+pub(crate) mod agreement_cases {
+    use axum::http::{HeaderMap, HeaderValue};
+
+    use crate::config::DefaultIngestMode;
+    use crate::otlp_http::{IDEMPOTENCY_KEY_HEADER, INGEST_MODE_HEADER};
+
+    /// One case: the `x-ravel-ingest-mode` values in arrival order (none
+    /// for no header) and the `x-ravel-idempotency-key` bytes.
+    pub(crate) type Case = (&'static [&'static [u8]], Option<&'static [u8]>);
+
+    pub(crate) const CASES: [Case; 17] = [
+        (&[], None),
+        (&[], Some(b"retry-1")),
+        (&[], Some(b"k\xffey")),
+        (&[], Some(b"")),
+        (&[b"buffered"], Some(b"retry-1")),
+        (&[b"buffered"], Some(b"k\xffey")),
+        (&[b"buffered"], None),
+        (&[b"strict"], None),
+        (&[b"strict-arrival"], None),
+        (&[b"strct"], None),
+        (&[b"str\xffict"], None),
+        (&[b""], None),
+        (&[b"strict"], Some(b"retry-1")),
+        (&[b"strict", b"buffered"], None),
+        (&[b"buffered", b"strict"], None),
+        (&[b"buffered", b"buffered"], None),
+        (&[b"strict", b"strict"], None),
+    ];
+
+    /// Whether a case is strict, written out from ADR-5361 rather than read
+    /// from the resolver: one known value, or repeats of it, wins; any other
+    /// value or mix of values is strict; a non-empty key without a mode is
+    /// strict; and otherwise the default decides.
+    pub(crate) fn expected_strict(case: Case, default: DefaultIngestMode) -> bool {
+        match case {
+            ([], key) => {
+                key.is_some_and(|key| !key.is_empty()) || default == DefaultIngestMode::Strict
+            }
+            ([first, rest @ ..], _) => {
+                rest.iter().any(|value| value != first) || *first != b"buffered"
+            }
+        }
+    }
+
+    /// Appends the case's headers to `headers`, each mode value as its own
+    /// entry.
+    pub(crate) fn apply(case: Case, headers: &mut HeaderMap) {
+        let (modes, key) = case;
+        for mode in modes {
+            headers.append(
+                INGEST_MODE_HEADER,
+                HeaderValue::from_bytes(mode).expect("a valid header value"),
+            );
+        }
+        if let Some(key) = key {
+            headers.append(
+                IDEMPOTENCY_KEY_HEADER,
+                HeaderValue::from_bytes(key).expect("a valid header value"),
+            );
+        }
     }
 }

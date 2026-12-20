@@ -973,7 +973,7 @@ pub(crate) mod tests {
     /// One minimal, valid log export: a single record, so a handler exercises
     /// the full decode-and-write path without tripping any admission or
     /// decode rejection ahead of the write itself.
-    fn minimal_log_request() -> ExportLogsServiceRequest {
+    pub(crate) fn minimal_log_request() -> ExportLogsServiceRequest {
         ExportLogsServiceRequest {
             resource_logs: vec![ResourceLogs {
                 scope_logs: vec![ScopeLogs {
@@ -993,7 +993,7 @@ pub(crate) mod tests {
     /// One minimal, valid trace export: a single span, so a handler exercises
     /// the full decode-and-write path without tripping any admission or
     /// decode rejection ahead of the write itself.
-    fn minimal_trace_request() -> ExportTraceServiceRequest {
+    pub(crate) fn minimal_trace_request() -> ExportTraceServiceRequest {
         ExportTraceServiceRequest {
             resource_spans: vec![ResourceSpans {
                 scope_spans: vec![ScopeSpans {
@@ -1061,39 +1061,8 @@ pub(crate) mod tests {
         headers
     }
 
-    /// The header cases the admission middleware and the handler must
-    /// resolve alike: (`x-ravel-ingest-mode` bytes, idempotency key).
-    const MODE_AGREEMENT_CASES: [(Option<&[u8]>, Option<&str>); 10] = [
-        (None, None),
-        (None, Some("retry-1")),
-        (Some(b"buffered"), Some("retry-1")),
-        (Some(b"buffered"), None),
-        (Some(b"strict"), None),
-        (Some(b"strict-arrival"), None),
-        (Some(b"strct"), None),
-        (Some(b"str\xffict"), None),
-        (Some(b""), None),
-        (Some(b"strict"), Some("retry-1")),
-    ];
-
-    /// Whether a case is strict, written out from ADR-5361 rather than read
-    /// from the resolver: a known value wins, any other value is strict, a
-    /// key without a mode is strict, and otherwise the default decides.
-    fn expected_strict(
-        mode: Option<&[u8]>,
-        key: Option<&str>,
-        default: crate::config::DefaultIngestMode,
-    ) -> bool {
-        match mode {
-            Some(b"buffered") => false,
-            Some(_) => true,
-            None => key.is_some() || default == crate::config::DefaultIngestMode::Strict,
-        }
-    }
-
     fn mode_case_request(
-        mode: Option<&[u8]>,
-        key: Option<&str>,
+        case: crate::ingest_mode::agreement_cases::Case,
         body: axum::body::Body,
     ) -> axum::http::Request<axum::body::Body> {
         let mut request = axum::http::Request::builder()
@@ -1102,24 +1071,13 @@ pub(crate) mod tests {
             .header("content-type", "application/x-protobuf")
             .body(body)
             .expect("request builds");
-        if let Some(mode) = mode {
-            request.headers_mut().insert(
-                INGEST_MODE_HEADER,
-                HeaderValue::from_bytes(mode).expect("a valid header value"),
-            );
-        }
-        if let Some(key) = key {
-            request.headers_mut().insert(
-                IDEMPOTENCY_KEY_HEADER,
-                HeaderValue::from_str(key).expect("a valid header value"),
-            );
-        }
+        crate::ingest_mode::agreement_cases::apply(case, request.headers_mut());
         request
     }
 
     /// A `GatewayState` with `default` as its default mode and strict
     /// requests flushed on arrival, so a strict answer needs no age flush.
-    fn mode_case_state(
+    pub(crate) fn mode_case_state(
         default: crate::config::DefaultIngestMode,
         pending_ack: Arc<PendingAckBudget>,
     ) -> Arc<GatewayState> {
@@ -1147,18 +1105,19 @@ pub(crate) mod tests {
             crate::config::DefaultIngestMode::Buffered,
             crate::config::DefaultIngestMode::Strict,
         ] {
-            for (mode, key) in MODE_AGREEMENT_CASES {
+            for case in crate::ingest_mode::agreement_cases::CASES {
                 let state = mode_case_state(default, Arc::new(PendingAckBudget::new(0)));
-                let request = mode_case_request(mode, key, axum::body::Body::from(body.clone()));
+                let request = mode_case_request(case, axum::body::Body::from(body.clone()));
                 let response = router(state)
                     .oneshot(request)
                     .await
                     .expect("infallible router");
-                let case = format!("default {default:?}, mode {mode:?}, key {key:?}");
+                let strict = crate::ingest_mode::agreement_cases::expected_strict(case, default);
+                let case = format!("default {default:?}, case {case:?}");
                 assert_eq!(response.status(), StatusCode::OK, "{case}");
                 assert_eq!(
                     response.headers().contains_key(COMMIT_TOKEN_HEADER),
-                    expected_strict(mode, key, default),
+                    strict,
                     "{case}: a commit token is returned exactly when the handler is strict"
                 );
             }
@@ -1179,7 +1138,7 @@ pub(crate) mod tests {
             crate::config::DefaultIngestMode::Buffered,
             crate::config::DefaultIngestMode::Strict,
         ] {
-            for (mode, key) in MODE_AGREEMENT_CASES {
+            for case in crate::ingest_mode::agreement_cases::CASES {
                 let budget = Arc::new(PendingAckBudget::new(1));
                 let _held = budget.try_acquire().expect("the only pending-ack permit");
                 let state = mode_case_state(default, budget);
@@ -1187,11 +1146,12 @@ pub(crate) mod tests {
                     Result<bytes::Bytes, std::io::Error>,
                 >());
                 let response = router(state)
-                    .oneshot(mode_case_request(mode, key, never))
+                    .oneshot(mode_case_request(case, never))
                     .await
                     .expect("infallible router");
-                let case = format!("default {default:?}, mode {mode:?}, key {key:?}");
-                let want = if expected_strict(mode, key, default) {
+                let strict = crate::ingest_mode::agreement_cases::expected_strict(case, default);
+                let case = format!("default {default:?}, case {case:?}");
+                let want = if strict {
                     StatusCode::TOO_MANY_REQUESTS
                 } else {
                     StatusCode::SERVICE_UNAVAILABLE
