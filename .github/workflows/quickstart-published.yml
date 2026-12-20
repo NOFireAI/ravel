@@ -162,6 +162,9 @@ jobs:
       # one-record-per-second-per-worker throttle so all 500 records burst out in
       # seconds instead of 8m20s; the README assertions only require a non-empty
       # result, so a burst satisfies them at least as easily as a trickle.
+      # Both steps ask for strict acknowledgement: under the server's default
+      # buffered mode a buffer this small flushes only after the 40 s idle
+      # delay, and the README blocks run once, without waiting for it.
       - name: Generate deterministic telemetry with telemetrygen
         run: |
           docker run --rm --network host \
@@ -171,6 +174,7 @@ jobs:
             --otlp-endpoint 127.0.0.1:4318 \
             --otlp-insecure \
             --otlp-header 'Authorization="Bearer demo-token"' \
+            --otlp-header 'x-ravel-ingest-mode="strict"' \
             --metric-type Gauge \
             --rate 0 \
             --metrics 500
@@ -194,6 +198,7 @@ jobs:
             --otlp-endpoint 127.0.0.1:4318 \
             --otlp-insecure \
             --otlp-header 'Authorization="Bearer demo-token"' \
+            --otlp-header 'x-ravel-ingest-mode="strict"' \
             --otlp-attributes 'service.name="quickstart-logs"' \
             --rate 0 \
             --logs 500

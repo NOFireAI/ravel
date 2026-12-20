@@ -93,9 +93,11 @@ impl Ravel {
             .timeout(timeout)
             .bearer_auth(&self.token)
             .header("content-type", "application/x-protobuf");
-        if buffered {
-            req = req.header(INGEST_MODE_HEADER, "buffered");
-        }
+        // Named either way: the server's own default may be buffered.
+        req = req.header(
+            INGEST_MODE_HEADER,
+            if buffered { "buffered" } else { "strict" },
+        );
         match req.body(body).send() {
             Ok(resp) => {
                 let status = resp.status().as_u16();

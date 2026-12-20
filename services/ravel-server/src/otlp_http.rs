@@ -105,9 +105,13 @@ pub struct GatewayState {
     pub write_gate: Option<Arc<WriteGate>>,
     /// The process default strict flush policy (ADR-2793 decision 1),
     /// resolved from `--strict-flush-policy`. [`resolve_write_mode`] applies
-    /// it to a request whose `x-ravel-ingest-mode` header does not name a
-    /// mode explicitly.
+    /// it to a request it resolves to strict without the header naming
+    /// `strict-arrival` or `strict-aged`.
     pub strict_flush_policy: crate::config::StrictFlushPolicy,
+    /// The process `--default-ingest-mode` (ADR-5361 decision 1).
+    /// [`resolve_write_mode`] applies it to a request that names no mode and
+    /// carries no idempotency key.
+    pub default_ingest_mode: crate::config::DefaultIngestMode,
 }
 
 impl crate::ingest_admission::IngestAdmissionState for GatewayState {
@@ -128,7 +132,8 @@ impl crate::ingest_admission::IngestAdmissionState for GatewayState {
 
     /// The handlers resolve the mode the same way from the same headers.
     fn strict_write(&self, headers: &HeaderMap) -> bool {
-        resolve_write_mode(headers, self.strict_flush_policy) != ravel_ingest::WriteMode::Buffered
+        resolve_write_mode(headers, self.default_ingest_mode, self.strict_flush_policy)
+            != ravel_ingest::WriteMode::Buffered
     }
 }
 
@@ -244,7 +249,11 @@ async fn export_metrics(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let mode = resolve_write_mode(&headers, state.strict_flush_policy);
+    let mode = resolve_write_mode(
+        &headers,
+        state.default_ingest_mode,
+        state.strict_flush_policy,
+    );
 
     // Layer 2 (ADR-0051 section 2) plus gzip dispatch (ADR-0084): charge the
     // byte rate and return the OTLP protobuf bytes, decompressing first when
@@ -344,7 +353,11 @@ async fn export_logs(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let mode = resolve_write_mode(&headers, state.strict_flush_policy);
+    let mode = resolve_write_mode(
+        &headers,
+        state.default_ingest_mode,
+        state.strict_flush_policy,
+    );
     let direct = state.logs_ingest.normalize_metrics.logs_direct().enabled();
     // The wire body, kept for a direct-path request the router hands back
     // after the inflate chunks are gone. `Bytes` clones share the buffer.
@@ -595,7 +608,11 @@ async fn export_traces(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let mode = resolve_write_mode(&headers, state.strict_flush_policy);
+    let mode = resolve_write_mode(
+        &headers,
+        state.default_ingest_mode,
+        state.strict_flush_policy,
+    );
 
     // Layer 2 (ADR-0051 section 2) plus gzip dispatch (ADR-0084): byte rate
     // applies uniformly to every signal including spans (even though spans get
@@ -838,6 +855,7 @@ pub(crate) mod tests {
             ingest_byte_metrics: Arc::new(IngestByteMetrics::new()),
             write_gate: None,
             strict_flush_policy: crate::config::StrictFlushPolicy::Aged,
+            default_ingest_mode: crate::config::DefaultIngestMode::Buffered,
         })
     }
 
@@ -1033,6 +1051,154 @@ pub(crate) mod tests {
         Extension(PendingAckHeld(
             crate::ingest_admission::PendingAckHandle::default(),
         ))
+    }
+
+    /// Headers that name strict acknowledgement, for a test whose write must
+    /// wait for its flush whatever the state's default mode.
+    fn strict_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(INGEST_MODE_HEADER, HeaderValue::from_static("strict"));
+        headers
+    }
+
+    /// The header cases the admission middleware and the handler must
+    /// resolve alike: (`x-ravel-ingest-mode` bytes, idempotency key).
+    const MODE_AGREEMENT_CASES: [(Option<&[u8]>, Option<&str>); 10] = [
+        (None, None),
+        (None, Some("retry-1")),
+        (Some(b"buffered"), Some("retry-1")),
+        (Some(b"buffered"), None),
+        (Some(b"strict"), None),
+        (Some(b"strict-arrival"), None),
+        (Some(b"strct"), None),
+        (Some(b"str\xffict"), None),
+        (Some(b""), None),
+        (Some(b"strict"), Some("retry-1")),
+    ];
+
+    /// Whether a case is strict, written out from ADR-5361 rather than read
+    /// from the resolver: a known value wins, any other value is strict, a
+    /// key without a mode is strict, and otherwise the default decides.
+    fn expected_strict(
+        mode: Option<&[u8]>,
+        key: Option<&str>,
+        default: crate::config::DefaultIngestMode,
+    ) -> bool {
+        match mode {
+            Some(b"buffered") => false,
+            Some(_) => true,
+            None => key.is_some() || default == crate::config::DefaultIngestMode::Strict,
+        }
+    }
+
+    fn mode_case_request(
+        mode: Option<&[u8]>,
+        key: Option<&str>,
+        body: axum::body::Body,
+    ) -> axum::http::Request<axum::body::Body> {
+        let mut request = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/v1/logs")
+            .header("content-type", "application/x-protobuf")
+            .body(body)
+            .expect("request builds");
+        if let Some(mode) = mode {
+            request.headers_mut().insert(
+                INGEST_MODE_HEADER,
+                HeaderValue::from_bytes(mode).expect("a valid header value"),
+            );
+        }
+        if let Some(key) = key {
+            request.headers_mut().insert(
+                IDEMPOTENCY_KEY_HEADER,
+                HeaderValue::from_str(key).expect("a valid header value"),
+            );
+        }
+        request
+    }
+
+    /// A `GatewayState` with `default` as its default mode and strict
+    /// requests flushed on arrival, so a strict answer needs no age flush.
+    fn mode_case_state(
+        default: crate::config::DefaultIngestMode,
+        pending_ack: Arc<PendingAckBudget>,
+    ) -> Arc<GatewayState> {
+        let mut state = state_with_pending_ack(
+            Arc::new(MemoryStore::new()),
+            AdmissionLimits::default(),
+            IngestByteBudget::shared(IngestByteBudgetLimit::Unlimited),
+            pending_ack,
+        );
+        let fresh = Arc::get_mut(&mut state).expect("the only reference");
+        fresh.default_ingest_mode = default;
+        fresh.strict_flush_policy = crate::config::StrictFlushPolicy::Arrival;
+        state
+    }
+
+    /// The handler's side of the agreement: through [`router`] with no
+    /// pending-ack limit, a request the handler resolves strict is answered
+    /// with a commit token and one it resolves buffered without one.
+    #[tokio::test]
+    async fn handler_mode_follows_the_resolution_rule_for_every_case() {
+        use tower::ServiceExt;
+
+        let body = minimal_log_request().encode_to_vec();
+        for default in [
+            crate::config::DefaultIngestMode::Buffered,
+            crate::config::DefaultIngestMode::Strict,
+        ] {
+            for (mode, key) in MODE_AGREEMENT_CASES {
+                let state = mode_case_state(default, Arc::new(PendingAckBudget::new(0)));
+                let request = mode_case_request(mode, key, axum::body::Body::from(body.clone()));
+                let response = router(state)
+                    .oneshot(request)
+                    .await
+                    .expect("infallible router");
+                let case = format!("default {default:?}, mode {mode:?}, key {key:?}");
+                assert_eq!(response.status(), StatusCode::OK, "{case}");
+                assert_eq!(
+                    response.headers().contains_key(COMMIT_TOKEN_HEADER),
+                    expected_strict(mode, key, default),
+                    "{case}: a commit token is returned exactly when the handler is strict"
+                );
+            }
+        }
+    }
+
+    /// The middleware's side of the agreement: with the only pending-ack
+    /// permit held and a body that never arrives, a request the middleware
+    /// resolves strict is refused 429 at the head (it asked for a permit),
+    /// and one it resolves buffered passes to the handler, whose body read
+    /// times out with 503. A keyed request with no mode therefore shows it
+    /// takes the pending-strict-ack permit at the head.
+    #[tokio::test(start_paused = true)]
+    async fn middleware_mode_follows_the_resolution_rule_for_every_case() {
+        use tower::ServiceExt;
+
+        for default in [
+            crate::config::DefaultIngestMode::Buffered,
+            crate::config::DefaultIngestMode::Strict,
+        ] {
+            for (mode, key) in MODE_AGREEMENT_CASES {
+                let budget = Arc::new(PendingAckBudget::new(1));
+                let _held = budget.try_acquire().expect("the only pending-ack permit");
+                let state = mode_case_state(default, budget);
+                let never = axum::body::Body::from_stream(futures::stream::pending::<
+                    Result<bytes::Bytes, std::io::Error>,
+                >());
+                let response = router(state)
+                    .oneshot(mode_case_request(mode, key, never))
+                    .await
+                    .expect("infallible router");
+                let case = format!("default {default:?}, mode {mode:?}, key {key:?}");
+                let want = if expected_strict(mode, key, default) {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                assert_eq!(response.status(), want, "{case}");
+            }
+        }
     }
 
     pub(crate) fn gzip_headers() -> HeaderMap {
@@ -1412,7 +1578,7 @@ pub(crate) mod tests {
             admitted_tenant(),
             no_permit(),
             no_pending_ack(),
-            HeaderMap::new(),
+            strict_headers(),
             Bytes::from(encoded),
         )
         .await;
@@ -1446,7 +1612,7 @@ pub(crate) mod tests {
             admitted_tenant(),
             no_permit(),
             no_pending_ack(),
-            HeaderMap::new(),
+            strict_headers(),
             Bytes::from(encoded),
         )
         .await;

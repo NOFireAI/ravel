@@ -670,6 +670,7 @@ fn gateway_state(
     let state = Arc::new(GatewayState {
         tenant_resolver: Arc::new(FixedTenant),
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         ingest: ravel_server::ingest::IngestState {
             router: metrics_router.clone(),
             limits: IngestLimits::default(),

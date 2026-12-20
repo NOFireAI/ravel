@@ -54,6 +54,7 @@ async fn start_test_server() -> ravel_server::Running {
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -139,6 +140,7 @@ async fn start_test_server_with_limits(tenant_limits: AdmissionLimits) -> ravel_
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -240,6 +242,7 @@ async fn start_test_server_fault_with_hold(
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -440,6 +443,10 @@ async fn open_stream_send(
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("valid metadata"),
     );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
+    );
     let mut inbound = client
         .arrow_metrics(request)
         .await
@@ -453,9 +460,9 @@ async fn open_stream_send(
 }
 
 /// Sends one OTAP batch over the bidirectional `ArrowMetrics` stream and
-/// returns the single `BatchStatus` the server replies with. Default write
-/// mode is Strict (no `x-ravel-ingest-mode` header), so the ack blocks until
-/// the batch is durable and carries commit tokens.
+/// returns the single `BatchStatus` the server replies with. The stream asks
+/// for strict (`x-ravel-ingest-mode: strict`), so the ack blocks until the
+/// batch is durable and carries commit tokens.
 async fn send_one_batch(
     grpc_addr: std::net::SocketAddr,
     batch: ravel_otap::proto::experimental::arrow::v1::BatchArrowRecords,
@@ -467,6 +474,10 @@ async fn send_one_batch(
     request.metadata_mut().insert(
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("valid metadata"),
+    );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
     );
     let mut inbound = client
         .arrow_metrics(request)
@@ -569,6 +580,7 @@ async fn otap_and_otlp_produce_identical_stored_series() {
     let http = reqwest::Client::new();
     let otlp_response = http
         .post(format!("{http_base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(otlp_gauge_request("gauge_otlp", ts).encode_to_vec())
@@ -740,6 +752,7 @@ async fn otap_resource_labels_match_otlp_stored_series() {
 
     let otlp_response = reqwest::Client::new()
         .post(format!("{http_base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(otlp_resource_gauge_request("res_otlp", ts).encode_to_vec())

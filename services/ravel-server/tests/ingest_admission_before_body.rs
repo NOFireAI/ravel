@@ -106,6 +106,7 @@ async fn start_test_server(
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -225,6 +226,7 @@ fn request_head(addr: SocketAddr, path: &str, bearer: Option<&str>, framing: &st
         "POST {path} HTTP/1.1\r\n\
          host: {addr}\r\n\
          content-type: application/x-protobuf\r\n\
+         x-ravel-ingest-mode: strict\r\n\
          {framing}\r\n"
     );
     if let Some(token) = bearer {
@@ -465,6 +467,7 @@ async fn ingest_refuses_overflow_before_reading_the_body() {
             tokio::spawn(async move {
                 client
                     .post(format!("{base}/v1/metrics"))
+                    .header("x-ravel-ingest-mode", "strict")
                     .header("authorization", format!("Bearer {TOKEN}"))
                     .header("content-type", "application/x-protobuf")
                     .body(request.encode_to_vec())
@@ -972,6 +975,10 @@ async fn grpc_shed_of_a_large_export_is_resource_exhausted_not_a_transport_error
             "authorization",
             format!("Bearer {TOKEN}").parse().expect("ascii metadata"),
         );
+        request.metadata_mut().insert(
+            "x-ravel-ingest-mode",
+            tonic::metadata::MetadataValue::from_static("strict"),
+        );
         let status = grpc
             .export(request)
             .await
@@ -1034,6 +1041,10 @@ async fn grpc_send_undecodable(
             "authorization",
             format!("Bearer {token}").parse().expect("ascii metadata"),
         );
+        request.metadata_mut().insert(
+            "x-ravel-ingest-mode",
+            tonic::metadata::MetadataValue::from_static("strict"),
+        );
     }
     grpc.unary::<Undecodable, Undecodable, _>(
         request,
@@ -1076,6 +1087,7 @@ async fn grpc_refuses_overflow_before_decoding_the_message() {
             tokio::spawn(async move {
                 client
                     .post(format!("{base}/v1/metrics"))
+                    .header("x-ravel-ingest-mode", "strict")
                     .header("authorization", format!("Bearer {TOKEN}"))
                     .header("content-type", "application/x-protobuf")
                     .body(request.encode_to_vec())
@@ -1179,6 +1191,10 @@ async fn grpc_authenticated_export_at_a_ceiling_of_one_is_charged_once() {
     request.metadata_mut().insert(
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("ascii metadata"),
+    );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
     );
     let response = grpc
         .export(request)

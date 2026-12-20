@@ -109,6 +109,7 @@ pub async fn start_with(
     let mut config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: policy,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),
