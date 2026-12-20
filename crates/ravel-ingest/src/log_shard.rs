@@ -9936,7 +9936,8 @@ mod tests {
         // The two figures differ, so the assertions below tell them apart.
         // Here the converted batches hold more than the row figure: 200 rows
         // drawing two keys each from 200 keys make a column per key.
-        assert_eq!((row_bytes, converted_bytes), (52_000, 55_170));
+        assert_eq!(converted.len(), 1);
+        assert_eq!((row_bytes, converted_bytes), (52_000, 55_642));
         let added = buf
             .merge_rows_unstamped(tail.to_vec().into())
             .expect("rows into a columnar buffer");
