@@ -218,6 +218,13 @@ pub struct RawSample {
     /// Instruction pointer of the interrupted frame ([`signal_leaf_index`]) as
     /// a runtime address, or `None` when that frame was not found.
     pub leaf_addr: Option<u64>,
+    /// Whether `frames` names the interrupted frame from the executable's
+    /// symbol table ([`crate::profiling_symtab::name_leaf`]) because pprof
+    /// could not. The name is that of `leaf_addr`, one sample's leaf, and
+    /// applies to the whole `count`: as for `leaf_addr`, samples merged into
+    /// this stack can have had their leaves in another function, in a gap or
+    /// in another module, and they count as attributed with the rest.
+    pub leaf_named: bool,
     pub count: u64,
 }
 
@@ -555,6 +562,7 @@ mod tests {
             frames: names(frames),
             frames_unwound,
             leaf_addr,
+            leaf_named: false,
             count,
         }
     }
