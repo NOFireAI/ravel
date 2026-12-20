@@ -163,6 +163,9 @@ asserted against it are untouched.
 
 ### 2. The logs size trigger compares against stored bytes
 
+Not shipped: the client sweep amendment below records why. The text of this
+decision and of decision 3 describes the build that was measured, not main.
+
 Each (tenant, shard) log buffer keeps the ratio of its last completed
 flush: object estimate over stored object bytes. The size trigger for a
 buffer with no strict waiter fires when
@@ -527,3 +530,40 @@ Before T3, a sweep of 3 to 6 bench clients compares the two builds. If at
 any count the base sheds in none of five repetitions and the capped build
 in two or more, decision 2 does not ship and T3 is not run (registered on
 #5348, comment 7884462371). Passing it proves nothing about safety.
+
+## Amendment (2026-12-20): the client sweep amendment, decision 2 does not ship
+
+<!-- amendment-applies: sections="2. The logs size trigger compares against stored bytes" pointer="client sweep amendment" -->
+
+The sweep registered before T3 stopped decision 2. Buffered mode, default
+flags, `logs_ingest_cpu`, 4,000,000 lines, five repetitions per build and
+count, builds alternating. The registered kill was a count at which the base
+sheds in no repetition and the capped build in two or more.
+
+| clients | base `8f78ee582`: repetitions that shed, median stored lines/s, median budget peak | capped `6c51eaea0`: the same | source |
+|---|---|---|---|
+| 3 | 0 of 5, 567,250, 91 MB | 0 of 5, 544,577, 338 MB | #5348 comment 7885173275 |
+| 4 | 0 of 5, 690,316, 351 MB | 5 of 5, 663,180, 536 MB | #5348 comment 7885173275 |
+| 5 | 0 of 5, 805,178, 493 MB | 5 of 5, 614,884, 536 MB | #5348 comment 7885173275 |
+| 6 | 5 of 5, 761,643, 536 MB | 5 of 5, 582,588, 536 MB | #5348 comment 7885173275 |
+
+The kill fired at 4 and at 5 clients. The extra sheds are not one fill of a
+larger standing charge: at 6 clients both builds shed in waves until the
+clients finish, and the capped build's waves are longer.
+
+So decision 1 ships alone, T3 is not run, and main keeps the trigger that
+compares the object estimate against `target_bytes`. Decision 3 is moot
+while decision 2 is off. The request cost this ADR set out to cut stays at
+about 196 data and commit PUTs per million buffered lines on the bench.
+
+What the sweep does not show. Every setting stored at least 540,000 lines
+per second, about three times the top step of the cluster ramp, with no
+compaction running. It shows that the capped build gives up headroom the
+base has, not that it fails at the ramp's rates. The capped build carries
+the ratio scaling and the cap together, so the sweep does not say which of
+the two costs the headroom.
+
+A later attempt needs its own ADR. One candidate, not measured: size the
+cap from the part of the ceiling that is free when the buffer is checked,
+so objects are large while there is room and return to today's size under
+pressure. This sweep is then its first test.
