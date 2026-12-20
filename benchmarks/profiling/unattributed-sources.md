@@ -17,7 +17,7 @@ Verdicts:
 
 - Host: amd64 fleet executor `ravel-fleet-amd64-2`, AMD EPYC 9R14 (`avx512f`
   present), `uname -m` x86_64, nproc 16, 32 GB RAM, kernel 7.0.0-1014-aws,
-  `CONFIG_HZ=1000` (from /boot/config of the running kernel).
+  `CONFIG_HZ=1000` (from the kernel config of the running kernel).
 - Commit: `b0f5720` (main after T1, the commit that adds
   `RAVEL_BENCH_PROFILE_UNATTRIBUTED_TSV`).
 - Build: `cargo profile-build --bench logs_ingest_alloc` from
@@ -134,8 +134,16 @@ above; 24 distinct row-arm offsets and 19 distinct direct-arm offsets.
 | row | `blake3_compress_in_place_avx512` | `blake3-1.8.5/c/blake3_avx512_x86-64_unix.S` | assembly | 384 | 0.9974 |
 | direct | `blake3_compress_in_place_avx512` | `blake3-1.8.5/c/blake3_avx512_x86-64_unix.S` | assembly | 393 | 1.0000 |
 
-The one remaining row-arm sample has no leaf address (below). No sample
-resolves to jemalloc C, zstd C or Rust code. Run 3 (200,000 lines) shows the
+The one remaining row-arm sample has no leaf address (below). No row's leaf
+resolves to jemalloc C, zstd C or Rust code. Each row records the leaf of one
+sample only, so this says nothing direct about the other samples a row
+counts. Derived: pprof merges a sample into a stored stack only when each
+frame's enclosing-function address matches, and the leaf frame's address of
+these rows is null because it has no unwind entry, so every merged sample also
+had its leaf in code without an unwind entry. Compiled C and Rust carry
+unwind entries: in the built executable an FDE covers `_rjem_je_arena_ralloc`
+(0x61e900 to 0x6206f2, jemalloc) and `ZSTD_decompress` (0x7435d0 to 0x7439b8,
+zstd), from `readelf --debug-dump=frames`. Run 3 (200,000 lines) shows the
 same: its 8 row-arm and 7 direct-arm distinct offsets all lie in file offsets
 0x77e501 to 0x77e5de, inside the function's range (vaddr 0x77f480 up to
 0x77f600, where `blake3_compress_xof_avx512` starts per `nm -n`); I did not
@@ -181,9 +189,15 @@ The R E segment holds FDEs (8,353 in the executable) but none starts between
 `0x77e000` and `0x782c20` (`readelf --debug-dump=frames`), a range that
 includes `0x77f480` to `0x77f600`. `nm -n` lists the neighbours:
 `blake3_hash_many_avx512` at `0x77bd00`, `blake3_compress_in_place_avx512` at
-`0x77f480`, `blake3_compress_xof_avx512` at `0x77f600`. So the code in this
-function has no unwind entry, and the symbol carries no size (`nm -S`), as
-for hand-written assembly.
+`0x77f480`, `blake3_compress_xof_avx512` at `0x77f600`. The last FDE that
+starts before `0x77e000` is `0x773510` to `0x77358b`: it ends before
+`blake3_hash_many_avx512` (`0x77bd00`) and before the function, and the next
+FDE starts at `0x782c20`, so no FDE covers `0x77358b` to `0x782c20`. The
+source agrees: `blake3_avx512_x86-64_unix.S` in blake3 1.8.5 has no `.cfi`
+directive (`grep -c "\.cfi"` prints 0). So the code in this function has no
+unwind entry, and the symbol carries no size (`nm -S`), as for hand-written
+assembly. These facts were rechecked on an executable rebuilt from commit
+`17e9a28` (same symbol addresses, 8,353 FDEs).
 
 ## Leaf address presence
 
@@ -207,24 +221,118 @@ The dominant source is code in the executable with no unwind information
 (assembly): the leaf lies in the exe mapping (384 of 385 and 393 of 393
 samples are class `exe`), resolves to the `.S` file of blake3 1.8.5's AVX-512
 compression function, and the executable's `.eh_frame` has no FDE covering
-it. The other four candidates are excluded by count: no sample is C code from
-jemalloc or zstd (0 samples resolve there), none is in a blocklisted library
-(0 samples are class `libc`, `libgcc`, `pthread` or `vdso`), none is outside
-every mapping (0 `unmapped`), and 1 sample of 778 has no address at all (the
-row-arm `no_leaf` row). I did not check whether the assembly maintains the
-frame pointer; the unwinder stopped after the leaf on all 777 resolved
-samples.
+it. The other four candidates are excluded per row, not per sample: no row's
+leaf is C code from jemalloc or zstd, none is Rust, none is in a blocklisted
+library (no row is class `libc`, `libgcc`, `pthread` or `vdso`), none is
+outside every mapping (no row is `unmapped`), and 1 sample of 778 has no
+address at all (the row-arm `no_leaf` row). The derived step under "Unattributed
+samples by function" extends the jemalloc, zstd and Rust exclusion to the
+merged samples.
 
-What follows: the unattributed share of 0.025 to 0.038 that allocator.md
-reports is, within these two runs, the time the bench spends hashing with
-blake3 AVX-512 assembly, not a sampler fault or a missing frame-pointer
-build (the check found 7,479 prologues). A stack that ends at that leaf
-cannot be attributed to its caller by the pprof unwinder. This document does
-not say what to change; that decision belongs to the issue.
+The mechanism is the missing unwind entry. ravel-bench uses pprof 0.15
+without its frame-pointer feature, so pprof unwinds from `.eh_frame`, and
+frame pointers neither cause nor rule out these samples: with no FDE for the
+leaf the unwinder stops after it (3 unwound frames, 1 kept, on all 777
+resolved samples). Whether a frame-pointer unwinder would attribute them
+depends on whether the assembly leaves `rbp` alone. In
+`blake3_avx512_x86-64_unix.S`, lines 2390 to 2471 hold
+`blake3_compress_in_place_avx512`, and `grep -n rbp` finds no line in that
+range: the function neither reads nor writes `rbp`. The nearest uses are in
+`blake3_hash_many_avx512` (`push rbp; mov rbp, rsp` at lines 39 to 40, restored
+at 1090 to 1091) and in a later function (line 2649). So `rbp` still holds the
+caller's frame pointer inside the function; I did not run a frame-pointer
+unwinder on it, so I do not say what it would report.
+
+What follows: in these runs the unattributed share (0.0267 to 0.0361 over the
+four large-run stats lines above) is samples whose leaf is
+`blake3_compress_in_place_avx512`, which has no unwind entry; it is not a
+sampler fault. `blake3_hash_many_avx512`, in the same file and also without
+unwind entries (no FDE covers `0x77bd00`), took 0 samples. The pprof
+unwinder cannot attribute a stack that ends at that leaf to its caller. This
+document does not say what to change; that decision belongs to the issue.
+
+## Which blake3 caller
+
+Hashing a large input in BLAKE3 runs mostly in `hash_many`; `compress_in_place`
+carries single-chunk inputs (up to 1 KiB) and the final compression. Zero
+samples in `hash_many` therefore points at many small inputs, not at the
+content hash of whole data objects. A measurement tests that.
+
+Content hash share (3a). Bench `logs_ingest_cpu` prints the stage figure
+`content_hash` (`StageFigure` in `benches/common/logs_ingest_cpu.rs`, "blake3
+over each stored data object", thread CPU, `Source::Replay`: the bench
+re-hashes each stored object, the same `blake3::hash` over the same bytes as
+`log_shard.rs` line 1546). Built with `cargo profile-build --bench
+logs_ingest_cpu` from commit `17e9a28`, run once at its default shape (cluster,
+2,000,000 lines, 3 repetitions), exit 0:
+
+| Figure | Value | Source |
+|---|---|---|
+| `content_hash`, each repetition | 0.015 µs/line over 198 objects | stage table, repetitions 1 to 3 |
+| `content_hash` total CPU | 0.030 s (0.015 x 2,000,000 lines; the figure has 3 decimals, so 0.029 to 0.031 s) | derived from the line above |
+| process CPU, repetition 1, 2, 3 | 18.12, 18.11, 18.09 µs/line (36.2 s) | `process CPU` line of each repetition |
+| content hash over process CPU | 0.00083 (0.015 over 18.12) | derived |
+| unattributed share, large runs | 0.0267 to 0.0361 | stats lines above |
+
+Load average at the start of repetition 1 was 1.05 (0.97 at the last poll
+before the run, 1.39 at the end), slightly above the 1.0 the task set. The
+figure is thread CPU and was identical in all three repetitions. The content
+hash share is about 0.03 of the low end of the unattributed range (0.00083
+over 0.0267) and 0.02 of its high end, far below half of it.
+
+Every non-test blake3 call reachable on the logs ingest path (3b), from
+`grep -rn blake3` over ravel-ingest, ravel-codec, ravel-logseg, ravel-commit
+and ravel-object-store, tests excluded:
+
+| Call | What is hashed | Typical input | Frequency |
+|---|---|---|---|
+| `ravel-ingest/src/log_shard.rs` 1546, 1551 | the whole encoded RLOG data object | the object (198 objects of about 10,101 rows in the run above) | per object |
+| `ravel-codec/src/bloom.rs` `key_hash` (line 205), reached from the bloom build in `ravel-logseg/src/writer.rs` | seed (8 bytes), column id (4 bytes) and one token | 12 bytes plus the token, a short word or value | per distinct (column, token) key per block, not per insert |
+| `ravel-codec/src/key_idx.rs` `key8_bytes` (line 116), reached from `ravel-logseg/src/writer.rs` line 4219 | one stored value of a declared key field | the value, a short string or bytes | per value, only for declared key-index fields; I did not check that this bench declares any |
+| `ravel-ingest/src/idempotency.rs` `keyhash32` (line 237) | domain, tenant id and client key | under 128 bytes of client key plus the tenant id | per request carrying an idempotency key; I did not check that the bench sends one |
+
+The other matches are not on the logs ingest path: `span_shard.rs`,
+`span_router.rs` (traces), `metrics_meta_sink.rs` (metrics), `didx.rs` (count
+index objects, 506, 556, 1164) and `erasure.rs` (compaction input set hashes),
+and `tokenizer.rs` `tables_digest`, whose only non-test caller is the query
+side `count_index_read.rs`. The matches in `page.rs`, `record.rs`,
+`compat_signal_tests.rs` and the `bloom.rs` tests are test code.
+`ravel-object-store/src` has no match.
+
+Verdict (3c): the content hash share, 0.00083, is below half of the
+unattributed share (0.0267 to 0.0361), so the content hash of whole data
+objects is not the source. The candidates are the small-input calls in the
+table, the bloom `key_hash` (one tiny hash per distinct key per block) and
+the key-index `key8` where a key field is declared. No measurement here
+singles one of them out, so none is named as the source.
 
 ## Reproduction
 
-The commands are in "Host and build". The analysis ran `readelf -lW`, `nm`,
-`readelf --debug-dump=frames` and `addr2line -f -C -e` on
-`.gate-logs/logs_ingest_alloc-b0f5720` and the six TSV files
-`.gate-logs/run<N>.logs_ingest_alloc_<arm>.tsv`, which are not committed.
+Commands run, from the repository root unless a directory is named, with
+`RUSTFLAGS` unset and `CARGO_BUILD_JOBS=4`:
+
+```sh
+cd crates/ravel-bench && cargo profile-build --bench logs_ingest_alloc
+cp <cargo target dir>/release/build/ravel-bench/<hash>/out/logs_ingest_alloc-<hash> \
+  .gate-logs/logs_ingest_alloc-17e9a28
+RAVEL_BENCH_PROFILE_UNATTRIBUTED_TSV=.gate-logs/run3.tsv \
+  .gate-logs/logs_ingest_alloc-17e9a28 --shape cluster --seed 18774 \
+  --arms row,direct --sample-hz 997 --samples-ratio-band 0.10,0.35 \
+  --lines 200000
+cd crates/ravel-bench && cargo profile-build --bench logs_ingest_cpu
+.gate-logs/logs_ingest_cpu-17e9a28 --shape cluster --lines 2000000
+```
+
+The `--seed` option takes decimal only (`0x4956` is 18774 and is rejected as
+`cannot parse "0x4956"`). Runs 1 and 2 add `--samples-band 25000,50000
+--direct-samples-band 15000,50000` and `--lines 2000000`, with the TSV
+variable `RAVEL_BENCH_PROFILE_UNATTRIBUTED_TSV=.gate-logs/run<N>.tsv`. The
+tables above were produced from `.gate-logs/logs_ingest_alloc-b0f5720`; the
+rebuilt `.gate-logs/logs_ingest_alloc-17e9a28` has the same symbol and program
+header addresses, the same 8,353 FDEs, and its run 3 command printed 19 and 23
+unattributed samples (row, direct), 19 and 18 in the table above, with the
+same leaf: 39 of 42 resolved to `blake3_compress_in_place_avx512` and 3 were
+the row-arm `no_leaf` row. The analysis ran `readelf -lW`, `nm -n`, `nm -S`,
+`readelf --debug-dump=frames` and `addr2line -f -C -e` on those executables
+and the TSV files `.gate-logs/run<N>.logs_ingest_alloc_<arm>.tsv`, none
+committed.
