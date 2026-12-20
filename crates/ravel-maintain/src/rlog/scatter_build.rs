@@ -56,7 +56,9 @@
 //! step
 //! ([`WindowWork::emit`]: order, append and cut), a part's encode and a
 //! part's read-back in `finalize_part`. The window step then runs on the
-//! blocking pool; with no budget it runs on the range worker's own task.
+//! blocking pool, or under a low-priority budget, or an idle permit, on the
+//! maintenance CPU pool, where an encode and a read-back run too, without
+//! the read gate; with no budget it runs on the range worker's own task.
 //! Either way it is the same step, and it stops at the first batch whose
 //! cut closes a part, so the closed parts are queued behind the worker's
 //! encoding parts before the rows after them are cut.
@@ -184,9 +186,11 @@ pub(super) struct ScatterBuildPlan {
     /// ([`ScatterOrderConfig::max_open_heads`]).
     pub(super) max_open_heads: usize,
     /// The unit's CPU budget, or none. With one, each range worker's scratch
-    /// reads and window steps run on the blocking pool under one of its
-    /// permits ([`cpu_step`]), and a part encode takes a permit before it
-    /// asks the read gate and holds it until the encode is over. With none,
+    /// reads and window steps run under one of its permits ([`cpu_step`]):
+    /// on the blocking pool under a share permit, on the maintenance CPU
+    /// pool under an idle or low-priority one. A part encode holds a permit
+    /// until the encode is over, and asks the read gate only under a share
+    /// permit ([`UnitCpu::run_gated`]). With none,
     /// the reads run on the blocking pool, the window step on the range
     /// worker's own task and the encode through the read gate alone.
     pub(super) cpu: UnitCpu,
@@ -430,9 +434,10 @@ fn cpu_error(e: UnitCpuError) -> ScatterBuildError {
 }
 
 /// Run the CPU-bound step `job` of a range worker. With a unit CPU budget it
-/// waits for a permit and runs on tokio's blocking pool under it, logging to
-/// the caller's tracing dispatcher, and a panic in it resumes here. With
-/// none it runs where `unbudgeted` says.
+/// waits for a permit and runs under it, logging to the caller's tracing
+/// dispatcher: on tokio's blocking pool under a share permit, on the
+/// maintenance CPU pool under an idle or a low-priority one. A panic in it
+/// resumes here. With none it runs where `unbudgeted` says.
 async fn cpu_step<R, F>(
     cpu: &UnitCpu,
     unbudgeted: Unbudgeted,
@@ -4094,6 +4099,220 @@ mod tests {
             "{steps} encodes and read-backs: {off_gate} off the gate on 2 + 3 permits, 0 on the \
              share alone; gate jobs at once {} and {}",
             seen.sampled_peak, seen_off.sampled_peak
+        );
+    }
+
+    /// [`cpu_setup`] for a low-priority budget of `permits` permits on its
+    /// own pool of `permits` threads, which the budget takes as it is.
+    fn cpu_setup_low_priority(permits: usize, probe: StepProbe) -> CpuSetup {
+        let pool = MaintainCpuPool::start(permits).expect("pool");
+        assert_eq!(pool.threads(), permits);
+        cpu_setup_under(UnitCpu::low_priority_on(permits, pool), probe)
+    }
+
+    /// [`cpu_setup_under`] on a gate whose inline floor is `floor` bytes.
+    fn cpu_setup_floored(cpu: UnitCpu, probe: StepProbe, floor: u64) -> CpuSetup {
+        let gate = Arc::new(ReadGate::new(
+            CpuGateConfig {
+                inline_floor_bytes: floor,
+                ..CpuGateConfig::with_permits(16)
+            },
+            Arc::new(InstantClock::new()),
+        ));
+        let sampled = Arc::clone(&gate);
+        let probe = Arc::new(probe.sampling(move || sampled.running()));
+        CpuSetup {
+            cpu: cpu.with_probe(Arc::clone(&probe)),
+            probe,
+            gate,
+        }
+    }
+
+    /// Wait for every permit of `setup`'s low-priority budget to be back:
+    /// all free and none held.
+    async fn low_priority_permits_back(setup: &CpuSetup) {
+        let budget = setup.cpu.budget().expect("a budget");
+        assert!(budget.is_low_priority());
+        let permits = budget.idle_snapshot().cores;
+        for _ in 0..6000 {
+            if budget.free_permits() == permits && budget.idle_running() == 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!(
+            "{} of {permits} permits free, {} held",
+            budget.free_permits(),
+            budget.idle_running()
+        );
+    }
+
+    /// [`a_window_step_stopped_by_a_part_close_resumes_where_it_stopped`]'s
+    /// unit: one stream of 20,000 rows in a single window beside two small
+    /// ones, cut in parts of about a ninth of the unit.
+    fn one_big_stream_fixture() -> CpuFixture {
+        let fx = fixture(&Spec {
+            seed: 71,
+            streams: 3,
+            max_rows: 64,
+            big: Some((1, 20_000)),
+            single: None,
+            max_inputs: INPUTS,
+            interleave: 4,
+            max_frag: 4096,
+            spread: 12,
+            readers: 3,
+            reader_range: 5,
+        });
+        CpuFixture {
+            quantum: fx.total(),
+            memory_target: fx.estimate() / 9,
+            window_budget: fx.estimate().saturating_mul(64),
+            fx,
+        }
+    }
+
+    /// Issue #5350. On the one-thread runtime, a build under a low-priority
+    /// budget of 3 permits on a pool of 3 runs every step it counts on the
+    /// pool's threads: the entry listing, a read per window, the window
+    /// steps, more of them than windows, and an encode and a read-back per
+    /// part, and none on the range worker's thread. With no budget the
+    /// window steps run on the range worker's thread and none on the pool;
+    /// under the unit CPU budget none runs on either, which shows the probe
+    /// tells the pool from the blocking pool. All three publish the row
+    /// path's parts.
+    #[tokio::test]
+    async fn every_step_of_a_low_priority_build_runs_on_the_maintenance_pool() {
+        let f = one_big_stream_fixture();
+        let reference = row_path(&f.fx, 1, &config(f.memory_target, f.quantum, false)).await;
+        assert!(reference.len() >= 6, "{} parts", reference.len());
+        let mut entered = Vec::new();
+        for leg in ["low priority", "no budget", "budget 3"] {
+            let setup = match leg {
+                "low priority" => cpu_setup_low_priority(3, StepProbe::counting()),
+                "no budget" => cpu_setup(None, StepProbe::counting()),
+                _ => cpu_setup(Some(3), StepProbe::counting()),
+            };
+            let built = cpu_build(&f, &setup, 1, MAX_OPEN_HEADS)
+                .await
+                .unwrap_or_else(|e| panic!("{leg}: {e}"));
+            assert_same(&reference, &built.parts, leg);
+            let stats = &built.stats;
+            assert_eq!((stats.streams, stats.windows), (3, 3), "{leg}");
+            let seen = setup.probe.report();
+            let steps = seen.entered;
+            let window_steps = steps - 1 - stats.windows - 2 * built.parts.len() as u64;
+            assert!(
+                window_steps > stats.windows,
+                "{leg}: {window_steps} window steps over {} windows",
+                stats.windows
+            );
+            let (pool_steps, home_steps) = match leg {
+                "low priority" => (steps, 0),
+                "no budget" => (0, window_steps),
+                _ => (0, 0),
+            };
+            assert_eq!(
+                (seen.pool_steps, seen.home_steps),
+                (pool_steps, home_steps),
+                "{leg}: steps on the pool and on the range worker's thread, of {steps} steps \
+                 and {window_steps} window steps"
+            );
+            println!(
+                "{leg}: {steps} steps, {window_steps} window steps, {} on the pool, {} on the \
+                 range worker's thread",
+                seen.pool_steps, seen.home_steps
+            );
+            entered.push(steps);
+            if leg == "low priority" {
+                low_priority_permits_back(&setup).await;
+            } else {
+                permits_back(&setup).await;
+            }
+        }
+        assert!(entered.iter().all(|e| *e == entered[0]), "{entered:?}");
+    }
+
+    /// Issue #5350. Five range workers under a low-priority budget of 8
+    /// permits on a pool of 8: the read gate runs none of the unit's
+    /// encodes and read-backs, as jobs or inline, its running count read as
+    /// each step enters stays 0, and each of the two per part ran off the
+    /// gate. With no budget each is a gate job. On a gate whose inline floor
+    /// is above every part the low-priority build still asks the gate for
+    /// nothing, while with no budget each runs inline, which is what makes
+    /// jobs 0 and inline runs 0 mean off the gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_low_priority_build_asks_the_read_gate_for_nothing() {
+        let f = five_worker_fixture();
+        for floor in [0, u64::MAX] {
+            let low = if floor == 0 {
+                cpu_setup_low_priority(8, StepProbe::counting())
+            } else {
+                let pool = MaintainCpuPool::start(8).expect("pool");
+                cpu_setup_floored(
+                    UnitCpu::low_priority_on(8, pool),
+                    StepProbe::counting(),
+                    floor,
+                )
+            };
+            let built = cpu_build(&f, &low, 5, MAX_OPEN_HEADS)
+                .await
+                .expect("low-priority build");
+            let steps = 2 * built.parts.len() as u64;
+            assert!(steps >= 20, "{steps} encodes and read-backs");
+            assert_eq!(gate_compaction(&low), (0, 0, 0), "floor {floor}");
+            let seen = low.probe.report();
+            assert_eq!(seen.sampled_peak, 0, "floor {floor}: {seen:?}");
+            let off_gate = low.cpu.budget().expect("budget").off_gate();
+            assert_eq!(off_gate, steps, "floor {floor}");
+            low_priority_permits_back(&low).await;
+
+            let off = if floor == 0 {
+                cpu_setup(None, StepProbe::counting())
+            } else {
+                cpu_setup_floored(UnitCpu::off(), StepProbe::counting(), floor)
+            };
+            let unbudgeted = cpu_build(&f, &off, 5, MAX_OPEN_HEADS)
+                .await
+                .expect("build with no budget");
+            assert_eq!(unbudgeted.parts.len(), built.parts.len());
+            let want = if floor == 0 {
+                (steps, 0, 0)
+            } else {
+                (0, steps, 0)
+            };
+            assert_eq!(gate_compaction(&off), want, "floor {floor}, no budget");
+            println!("floor {floor}: {steps} encodes and read-backs, {off_gate} off the gate");
+        }
+    }
+
+    /// Issue #5350. Five range workers of three encode tasks under a
+    /// low-priority budget of 4 permits on a pool of 4, each worker's first
+    /// encode held inside its body: the four hold every permit, the next
+    /// step waits, and the probe sees 4 at once and never 5. The idle
+    /// figures carry the 4 permits and their peak, the share figures are 0,
+    /// every permit comes back, and the parts are the row path's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_low_priority_build_runs_as_many_steps_as_it_has_permits_and_builds_the_same_parts() {
+        let f = five_worker_fixture();
+        let reference = row_path(&f.fx, 1, &config(f.memory_target, f.quantum, false)).await;
+        let on = cpu_setup_low_priority(4, StepProbe::holding(4));
+        let built = cpu_build(&f, &on, 5, MAX_OPEN_HEADS)
+            .await
+            .expect("low-priority build");
+        let seen = on.probe.report();
+        assert!(!seen.timed_out, "the held encodes were not released");
+        assert_eq!(seen.peak, 4, "steps at once on 4 permits: {seen:?}");
+        let (cpu, idle) = (on.cpu.snapshot(), on.cpu.idle_snapshot());
+        assert_eq!((idle.cores, idle.peak_running), (4, 4), "{idle:?}");
+        assert_eq!((cpu.cores, cpu.peak_running), (0, 0), "{cpu:?}");
+        assert!(idle.busy_ns > 0, "{idle:?}");
+        low_priority_permits_back(&on).await;
+        assert_same(&reference, &built.parts, "low priority, 4 permits");
+        println!(
+            "low priority: {} steps at once on 4 permits, {} parts",
+            seen.peak,
+            built.parts.len()
         );
     }
 

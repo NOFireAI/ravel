@@ -9121,8 +9121,8 @@ async fn finalize_part(
     // read-back and the content hash run on the read gate (ADR-1702) as one
     // job owning the object, which it hands back. A unit with a CPU budget
     // holds one of its permits for as long as the job takes, and under a
-    // permit of the budget's idle tier the job runs on the maintenance CPU
-    // pool instead of the gate.
+    // permit of the budget's idle tier, or any permit of a low-priority
+    // budget, the job runs on the maintenance CPU pool instead of the gate.
     let size = object.len() as u64;
     let no_budget = UnitCpu::off();
     let cpu = cpu.unwrap_or(&no_budget);
