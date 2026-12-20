@@ -77,11 +77,9 @@ use crate::compat::{
 use crate::config::{
     DrainIntent, FlushClockError, IngestConfig, LagCheck, MAX_FLUSH_ALL_PASSES,
     MAX_FLUSH_CLOCK_HOLD_NS, SizeLine, StoreClockLag, checked_ingest_hour_bucket,
-    duration_nanos_saturating,
-    grant_deadline_ns, idle_age_threshold, memory_backstop_crossed, object_backstop_crossed,
-    size_trigger_line, store_clock_lag,
+    duration_nanos_saturating, grant_deadline_ns, idle_age_threshold, memory_backstop_crossed,
+    object_backstop_crossed, size_trigger_line, store_clock_lag,
 };
-use crate::log_flush_ratio::{FlushRatios, scaled_target};
 use crate::deferral::{DEFERRAL_CAP_ABANDONED, DeferralCapFlag, deferral_cap_reached};
 use crate::flush_share::TenantFlushShares;
 use crate::format_floor::{
@@ -94,6 +92,7 @@ use crate::generation::{
 };
 use crate::log_declared_stats::{DeclaredStatAccum, declared_type_tag};
 use crate::log_error::LogWriteError;
+use crate::log_flush_ratio::{FlushRatios, scaled_target};
 use crate::log_latency::{FlushPhase, StrictAckPhase, elapsed_ns};
 use crate::log_metrics::{LinesRefusedReason, LogIngestMetrics};
 use crate::log_router::partition_columnar;
@@ -2966,10 +2965,7 @@ impl LogShardActor {
     /// ratio ([`crate::log_flush_ratio`]) for any other.
     fn size_target(&self, tenant_hash: TenantHash, buf: &LogTenantBuf) -> usize {
         if buf.waiters.is_empty() {
-            scaled_target(
-                self.config.target_bytes,
-                self.flush_ratios.get(tenant_hash),
-            )
+            scaled_target(self.config.target_bytes, self.flush_ratios.get(tenant_hash))
         } else {
             self.config.target_bytes
         }
@@ -4230,6 +4226,28 @@ mod tests {
             rng: Arc<dyn RngSource>,
             configure: impl FnOnce(&LogFlushCtx),
         ) -> Self {
+            Self::spawn_under_ceiling(
+                config,
+                store,
+                clock,
+                writer_id,
+                rng,
+                BufferBudgetCeiling::unlimited(),
+                configure,
+            )
+        }
+
+        /// [`Self::spawn_configured`] with the memory backstop taken from
+        /// `ceiling` rather than from an unlimited budget.
+        fn spawn_under_ceiling(
+            config: IngestConfig,
+            store: Arc<dyn ObjectStoreBackend>,
+            clock: Arc<TestClock>,
+            writer_id: Uuid,
+            rng: Arc<dyn RngSource>,
+            ceiling: BufferBudgetCeiling,
+            configure: impl FnOnce(&LogFlushCtx),
+        ) -> Self {
             let metrics = Arc::new(LogIngestMetrics::default());
             let (tx, rx) = mpsc::channel(64);
             let actor = LogShardActor::new(
@@ -4245,7 +4263,7 @@ mod tests {
                 Arc::new(IndexedFieldsOverlay::new(Arc::new(
                     crate::log_router::NoIndexedFields,
                 ))),
-                BufferBudgetCeiling::unlimited(),
+                ceiling,
                 DeferralCapFlag::new(config.flush_deferral_cap_ns()),
                 Arc::new(crate::generation::AlwaysInScope),
                 WriteGateSlot::default(),
@@ -11243,6 +11261,10 @@ mod tests {
             assert_eq!(totals(&snap, LogCpuStage::Merge), (1, MERGE_NS));
         }
     }
+
+    /// ADR-5200 decisions 2 and 3: the stored ratio and the scaled size
+    /// trigger.
+    mod size_ratio;
 }
 
 #[cfg(test)]

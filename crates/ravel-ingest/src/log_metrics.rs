@@ -41,10 +41,10 @@ use ravel_types::TenantHash;
 
 use crate::attribution::{TenantCount, TenantPutAttribution, TenantTopK};
 use crate::compat::{CompatRefusalCounters, CompatRefusalReason, CompatRefusalSnapshot};
-use crate::generation::HandBackReason;
-use crate::log_latency::{FlushPhase, LogLatency, LogLatencySnapshot, StrictAckPhase};
 use crate::config::SizeLine;
+use crate::generation::HandBackReason;
 use crate::log_flush_ratio::RATIO_ONE;
+use crate::log_latency::{FlushPhase, LogLatency, LogLatencySnapshot, StrictAckPhase};
 use crate::metrics::{FlushTrigger, ShardSkew, ShardSkewStats};
 
 #[derive(Debug, Default)]

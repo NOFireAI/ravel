@@ -128,14 +128,22 @@ mod tests {
 
     #[test]
     fn prune_keeps_active_and_recent_tenants_only() {
-        let (a, b, c) = (TenantHash([1; 16]), TenantHash([2; 16]), TenantHash([3; 16]));
+        let (a, b, c) = (
+            TenantHash([1; 16]),
+            TenantHash([2; 16]),
+            TenantHash([3; 16]),
+        );
         let mut ratios = FlushRatios::default();
         ratios.record(a, 40, 10, 0);
         ratios.record(b, 40, 10, 0);
         ratios.record(c, 40, 10, 50);
         ratios.prune(100, 60, |t| t == a);
         assert_eq!(ratios.get(a), 4 * RATIO_ONE, "a buffer or flush keeps it");
-        assert_eq!(ratios.get(b), RATIO_ONE, "idle past the window: back to one");
+        assert_eq!(
+            ratios.get(b),
+            RATIO_ONE,
+            "idle past the window: back to one"
+        );
         assert_eq!(ratios.get(c), 4 * RATIO_ONE, "recorded inside the window");
         assert_eq!(ratios.len(), 2);
     }

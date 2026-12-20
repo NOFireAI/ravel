@@ -1299,8 +1299,20 @@ mod tests {
         );
 
         // Backstop decides when the buffer runs far past the payload it holds.
-        assert!(!size_trigger_fires(0, backstop - 1, cfg.target_bytes, &cfg, default_ceiling));
-        assert!(size_trigger_fires(0, backstop, cfg.target_bytes, &cfg, default_ceiling));
+        assert!(!size_trigger_fires(
+            0,
+            backstop - 1,
+            cfg.target_bytes,
+            &cfg,
+            default_ceiling
+        ));
+        assert!(size_trigger_fires(
+            0,
+            backstop,
+            cfg.target_bytes,
+            &cfg,
+            default_ceiling
+        ));
 
         // A target above the cap raises the backstop with it, so the
         // backstop can never pre-empt the trigger it backs.
@@ -1337,7 +1349,13 @@ mod tests {
             "one buffer holds an eighth of the budget, leaving seven eighths"
         );
         assert!(
-            size_trigger_fires(0, backstop, cfg.target_bytes, &cfg, IngestByteBudgetLimit::Bounded(small)),
+            size_trigger_fires(
+                0,
+                backstop,
+                cfg.target_bytes,
+                &cfg,
+                IngestByteBudgetLimit::Bounded(small)
+            ),
             "the buffer flushes at an eighth of the budget"
         );
         assert!(
@@ -1413,8 +1431,16 @@ mod tests {
         let cfg = IngestConfig::default();
         assert_eq!(OBJECT_BACKSTOP_TARGET_MULTIPLE, 4);
         assert_eq!(cfg.flush_object_backstop_multiple, 4);
-        assert!(!object_backstop_crossed(4 * cfg.target_bytes - 1, cfg.target_bytes, &cfg));
-        assert!(object_backstop_crossed(4 * cfg.target_bytes, cfg.target_bytes, &cfg));
+        assert!(!object_backstop_crossed(
+            4 * cfg.target_bytes - 1,
+            cfg.target_bytes,
+            &cfg
+        ));
+        assert!(object_backstop_crossed(
+            4 * cfg.target_bytes,
+            cfg.target_bytes,
+            &cfg
+        ));
     }
 
     /// Issue #3662: `flush_object_backstop_multiple` is a server flag now,
@@ -1426,8 +1452,16 @@ mod tests {
             flush_object_backstop_multiple: 1,
             ..IngestConfig::default()
         };
-        assert!(!object_backstop_crossed(cfg.target_bytes - 1, cfg.target_bytes, &cfg));
-        assert!(object_backstop_crossed(cfg.target_bytes, cfg.target_bytes, &cfg));
+        assert!(!object_backstop_crossed(
+            cfg.target_bytes - 1,
+            cfg.target_bytes,
+            &cfg
+        ));
+        assert!(object_backstop_crossed(
+            cfg.target_bytes,
+            cfg.target_bytes,
+            &cfg
+        ));
     }
 
     /// Issue #3662: a `flush_object_backstop_multiple` of 0 would fire the
