@@ -156,7 +156,7 @@ visible:
 | `--maintain-cpu-share` | `0.375` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests: 3 of 8 at the default. Raise it on a node with CPU to spare beyond its ingest peak; `0.25` gives the 2 of 8 that was the default before, and `1.0` gives the units the whole machine. A logs or audit unit that cannot meet its deadline on the share stays alone on the share's cores when it can take the scatter route (the default); one that cannot take the route runs alone on the least cores that let it ([deadline widening](#deadline-widening)). The share needs unit admission: with `--no-maintain-unit-admission` it is off, and a value below 1.0 given with that flag is refused at startup. Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
 | `--maintain-unit-cpu-budget` | off | Bounds the CPU-bound steps of a logs or audit unit the scatter route builds to the unit's core share, and runs the build's window step on the blocking pool. Off by default: a budgeted build is predicted, not measured, to take longer. With the flag on, unit admission prices the one-unit grant of a unit that can take the scatter route under the CPU share with the budgeted route model; it prices no other grant that way. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
 | `--maintain-unit-cpu-idle-cores` | off | Lets a unit under `--maintain-unit-cpu-budget` also run steps on the cores above its share, on threads at nice 19, while the budgeted units of the process together hold fewer permits than there are usable cores and the process's measured CPU leaves at least one physical core idle beyond the idle permits already held. Off Linux the CPU is not measured, so no idle permit is handed out and no step runs above the share. Refused at startup without `--maintain-unit-cpu-budget`. Nothing reserves those cores, so watch the compaction backlog. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
-| `--maintain-unit-cpu-low-priority` | off | Runs the CPU-bound steps of a logs or audit unit that the scatter route builds while the process ingests, and holds on its CPU share, on the `ravel-maint-cpu-N` threads at nice 19, with one permit per usable core and no read gate permit for its encodes and read-backs, and lets its spill run up to one more worker than the physical cores where that is above the share and fits its memory. Acts on no unit in `--mode maintain`, with a share of 1.0, or widened for its deadline. Refused at startup with `--maintain-unit-cpu-budget`. Not measured yet. See [the low-priority pool](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-unit-cpu-low-priority` | off | Runs the CPU-bound steps of a logs or audit unit that the scatter route builds while the process ingests, and holds on its CPU share, on the `ravel-maint-cpu-N` threads at nice 19, with one permit per usable core and no read gate permit for its encodes and read-backs, and lets its spill run up to one more worker than the physical cores where that is above the share and fits its memory. Acts on no unit in `--mode maintain`, with a share of 1.0, or widened for its deadline. Refused at startup with `--maintain-unit-cpu-budget`. In the one run that measured it, compaction was faster and ingest still waited for CPU. See [the low-priority pool](#one-pass-scatter-route-on-by-default-in-ravel-server). |
 | `--maintain-ingest-idle-secs` | `60` | How long an `all` process must see no ingest request before units planned after that may use the whole machine. `0` is refused at startup: it would widen every unit while ingest runs; `--maintain-cpu-share 1.0` turns the share off. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
 | `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. The estimate is the two-level merge model's, except at k = 1 under the CPU share for a unit that can take the scatter route, where it is the route model's. Every unit then starts at once with 1/m of the budget and cores, as before, and an `all` process holds no [CPU share](#the-maintenance-cpu-share), since nothing prices a unit to widen it past the share; startup logs a warn line saying so, and refuses `--maintain-cpu-share` below 1.0 given with this flag. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
@@ -317,12 +317,18 @@ route built them. So a unit that can take the route is now held on the
 share's cores instead of widened, and its one-unit grant there is priced
 by the route model ([Compaction lifetime: deadline checks and unit
 admission](#compaction-lifetime-deadline-checks-and-unit-admission)).
-Whether that leaves ingest drop-free at
-150,000 lines/s is predicted, not measured. Holding a unit on the share is
-not enough by itself: in the same 150,000 lines/s arm, one full-hour unit
-shed ingest in the last 7 minutes of its build while planned on the
-share's 3 cores, with the unit CPU budget off (measured). No run measured
-ingest against a widened unit that cannot take the route.
+With route units held there, a node of the same size on default server
+settings dropped nothing at 150,000 lines/s in two later runs of 7 hours
+each (measured 2026-12-19 and 2026-12-20). The load writer
+asked for buffered acknowledgement in both; no strict run at that rate was
+measured. Compaction had no headroom at that rate: it took 3,518 to 3,536 s
+for each hour of data in the first run and 3,560 to 3,633 s for the last
+four full hours of the second, where anything above 3,600 s falls behind.
+Holding a unit on the share does not rule out a drop: in the 2026-12-18 run
+at 150,000 lines/s, one full-hour unit shed ingest in the last 7 minutes of
+its build while planned on the share's 3 cores, with the unit CPU budget
+off (measured). No run measured ingest against a widened unit that cannot
+take the route.
 
 The share applies where a unit derives work from cores:
 
@@ -1414,9 +1420,9 @@ compaction lifetime section below, which prices a build on its share's cores
 flag on, unit admission prices the one-unit grant of a unit that can take
 the route under the CPU share with the same budgeted model; every other
 grant keeps the two-level estimate, which does not allow for the longer
-build. No run has measured a budgeted build or ingest
-beside one. Under the budget alone the steps run at the priority they ran at
-before.
+build. The one run that measured the flag beside ingest fell behind (the
+low-priority pool, below, has the figures). Under the budget alone the steps
+run at the priority they ran at before.
 
 The `scatter route built the unit` line reports the budget:
 
@@ -1599,8 +1605,25 @@ extra spill workers are not in the price. The model was measured with the
 steps at the default priority, and a unit that gets little CPU on the pool
 can take longer than its price: the deadline checks end it as they end any
 unit that overruns, and a next attempt widened for its deadline runs off
-the pool. No run has measured a unit on the pool or ingest beside one, so
-the flag stays off by default. Watch
+the pool.
+
+Two nodes of 8 vCPUs on 4 physical cores, one with the flag and one
+without, ingested 150,000 log lines/s with buffered acknowledgement
+(measured 2026-12-20, one run):
+
+| | Flag off | Flag on |
+|---|---|---|
+| Time to compact each full hour of data | 3,429 to 3,633 s | 2,961 to 3,304 s |
+| Median spill, per unit | 362 s | 278 s |
+| Median build after the spill, per unit | 394 s | 387 s |
+| Ingest's async workers, wait over run time, in the 7 minutes before each built line | 1.04 to 1.12 | 0.71 to 0.75 |
+| Server CPU in the same 7 minutes | 7.35 to 7.47 cores | 7.32 to 7.47 cores |
+| Lines dropped | 0 | 0 |
+
+The time saved is in the spill, which ran 5 workers instead of 3. The flag
+reorders the CPU work and does not reduce it. With ingest alone the async
+workers waited 0.06 to 0.08 times their run time, so the pool still delays
+ingest, and the flag stays off by default. Watch
 `ravel_maintain_compaction_backlog_oldest_age_seconds` and
 `ravel_maintain_compaction_backlog_buckets`, not these fields, to know
 whether compaction keeps up.
