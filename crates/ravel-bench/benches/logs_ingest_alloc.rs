@@ -37,7 +37,8 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 const USAGE: &str = "logs_ingest_alloc [--shape cluster|grouped] [--lines N] [--seed N] \
 [--arms row,direct] [--sample-hz N] [--samples-band LO,HI] [--alloc-share-band LO,HI] \
-[--direct-samples-band LO,HI] [--direct-alloc-share-band LO,HI] [--samples-ratio-band LO,HI]";
+[--direct-samples-band LO,HI] [--direct-alloc-share-band LO,HI] [--samples-ratio-band LO,HI] \
+[--allow-unverified-frame-pointers]";
 
 /// The default sampling rate, the ingest lane's (`SAMPLE_HZ` in
 /// ravel_bench::profiling).
@@ -133,6 +134,9 @@ pub struct Args {
     pub samples_ratio_band_given: bool,
     pub row: ArmBands,
     pub direct: ArmBands,
+    /// Lets an arm be read on a build whose frame-pointer check was not
+    /// evaluated. A refused build stays unreadable.
+    pub allow_unverified_frame_pointers: bool,
 }
 
 impl Args {
@@ -183,6 +187,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, Strin
         samples_ratio_band_given: false,
         row: ArmBands::defaults(Arm::Row),
         direct: ArmBands::defaults(Arm::Direct),
+        allow_unverified_frame_pointers: false,
     };
     let mut it = argv.into_iter();
     while let Some(arg) = it.next() {
@@ -237,6 +242,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, Strin
                     parse_band("--samples-ratio-band", &value("--samples-ratio-band")?)?;
                 args.samples_ratio_band_given = true;
             }
+            "--allow-unverified-frame-pointers" => args.allow_unverified_frame_pointers = true,
             "--help" | "-h" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -467,13 +473,43 @@ pub fn is_validity_check(name: &str) -> bool {
     !is_alloc_share_check(name)
 }
 
-/// The validity checks among `checks` that did not pass.
-pub fn failed_validity_checks(checks: &[AllocCheck]) -> Vec<String> {
+/// The name of the build check that verifies the frame-pointer build.
+pub const FRAME_POINTERS_CHECK: &str = "frame_pointers";
+
+/// The validity checks among `checks` that block reading, as reasons. A
+/// failed check is listed by name. A frame-pointer check that was not
+/// evaluated is listed as `frame_pointers not evaluated` unless
+/// `allow_unverified_frame_pointers` is set; no other check is exempted, and
+/// a refused build (a failed check) is never exempted.
+pub fn failed_validity_checks(
+    checks: &[AllocCheck],
+    allow_unverified_frame_pointers: bool,
+) -> Vec<String> {
     checks
         .iter()
         .filter(|c| is_validity_check(&c.name) && !c.passed())
-        .map(|c| c.name.clone())
+        .filter_map(|c| {
+            if c.name == FRAME_POINTERS_CHECK && c.result == CheckResult::NotEvaluated {
+                (!allow_unverified_frame_pointers).then(|| format!("{} not evaluated", c.name))
+            } else {
+                Some(c.name.clone())
+            }
+        })
         .collect()
+}
+
+/// Whether the build's frame-pointer check was not evaluated.
+pub fn frame_pointers_not_evaluated(build: &[AllocCheck]) -> bool {
+    build
+        .iter()
+        .any(|c| c.name == FRAME_POINTERS_CHECK && c.result == CheckResult::NotEvaluated)
+}
+
+/// Whether the build's frame-pointer check verified the executable.
+pub fn frame_pointers_verified(build: &[AllocCheck]) -> bool {
+    build
+        .iter()
+        .any(|c| c.name == FRAME_POINTERS_CHECK && c.passed())
 }
 
 /// The pre-registered direction, the direct arm allocating a smaller share of
@@ -491,8 +527,12 @@ pub enum Direction {
 /// The direction, evaluated only when both arms are readable
 /// ([`ArmOutput::readable`], which includes every validity check of the
 /// build). Reported, not checked.
-pub fn direction(build: &[AllocCheck], arms: &[ArmOutput]) -> Direction {
-    let mut failing = failed_validity_checks(build);
+pub fn direction(
+    build: &[AllocCheck],
+    arms: &[ArmOutput],
+    allow_unverified_frame_pointers: bool,
+) -> Direction {
+    let mut failing = failed_validity_checks(build, allow_unverified_frame_pointers);
     let mut figures = Vec::new();
     for arm in [Arm::Row, Arm::Direct] {
         match arms.iter().find(|o| o.arm == arm) {
@@ -522,7 +562,7 @@ pub fn build_checks(feature_on: bool, fp: &FramePointerCheck) -> Vec<AllocCheck>
         },
         FramePointerCheck::Unverifiable(msg) => AllocCheck {
             name: "frame_pointers".to_string(),
-            result: CheckResult::Pass,
+            result: CheckResult::NotEvaluated,
             detail: format!("not evaluated: {msg}"),
         },
         FramePointerCheck::Refused(msg) => AllocCheck {
@@ -667,7 +707,7 @@ pub struct ArmOutput {
 impl ArmOutput {
     /// Whether every validity check of this arm passed.
     pub fn valid(&self) -> bool {
-        self.figures.is_some() && failed_validity_checks(&self.checks).is_empty()
+        self.figures.is_some() && failed_validity_checks(&self.checks, false).is_empty()
     }
 
     /// Why this arm's own results make its allocator share unreadable: its
@@ -675,7 +715,7 @@ impl ArmOutput {
     /// below [`MIN_READABLE_SAMPLES_RATIO`]. The build's checks are not
     /// included; [`ArmOutput::unreadable_reasons`] adds them.
     pub fn arm_unreadable_reasons(&self) -> Vec<String> {
-        let mut out = failed_validity_checks(&self.checks);
+        let mut out = failed_validity_checks(&self.checks, false);
         match &self.figures {
             None => out.push(format!("{} arm has no figures", self.arm.name())),
             Some(f) if f.samples_ratio < MIN_READABLE_SAMPLES_RATIO => out.push(format!(
@@ -692,23 +732,23 @@ impl ArmOutput {
     /// Why this arm's allocator share is not read: the build's validity
     /// checks that did not pass, then [`ArmOutput::arm_unreadable_reasons`].
     /// Empty when the arm is readable.
-    pub fn unreadable_reasons(&self, build: &[AllocCheck]) -> Vec<String> {
-        let mut out = failed_validity_checks(build);
+    pub fn unreadable_reasons(&self, build: &[AllocCheck], allow_unverified: bool) -> Vec<String> {
+        let mut out = failed_validity_checks(build, allow_unverified);
         out.extend(self.arm_unreadable_reasons());
         out
     }
 
     /// Whether every validity check of the build and of this arm passed and
     /// its samples over expected is at least [`MIN_READABLE_SAMPLES_RATIO`].
-    pub fn readable(&self, build: &[AllocCheck]) -> bool {
-        self.unreadable_reasons(build).is_empty()
+    pub fn readable(&self, build: &[AllocCheck], allow_unverified: bool) -> bool {
+        self.unreadable_reasons(build, allow_unverified).is_empty()
     }
 
     /// The arm's checks as the report prints and counts them: the allocator
     /// share band check is not evaluated unless the arm is readable, and its
     /// detail then names the reasons.
-    pub fn report_checks(&self, build: &[AllocCheck]) -> Vec<AllocCheck> {
-        let reasons = self.unreadable_reasons(build);
+    pub fn report_checks(&self, build: &[AllocCheck], allow_unverified: bool) -> Vec<AllocCheck> {
+        let reasons = self.unreadable_reasons(build, allow_unverified);
         self.checks
             .iter()
             .map(|c| {
@@ -726,8 +766,8 @@ impl ArmOutput {
     }
 
     /// Whether the report evaluated this arm's allocator share band.
-    pub fn alloc_share_evaluated(&self, build: &[AllocCheck]) -> bool {
-        self.report_checks(build)
+    pub fn alloc_share_evaluated(&self, build: &[AllocCheck], allow_unverified: bool) -> bool {
+        self.report_checks(build, allow_unverified)
             .iter()
             .any(|c| is_alloc_share_check(&c.name) && c.result != CheckResult::NotEvaluated)
     }
@@ -743,10 +783,14 @@ pub struct Host {
 }
 
 /// Every check as the report prints and counts it, build checks first.
-pub fn all_checks(build: &[AllocCheck], arms: &[ArmOutput]) -> Vec<AllocCheck> {
+pub fn all_checks(
+    build: &[AllocCheck],
+    arms: &[ArmOutput],
+    allow_unverified: bool,
+) -> Vec<AllocCheck> {
     let mut out = build.to_vec();
     for o in arms {
-        out.extend(o.report_checks(build));
+        out.extend(o.report_checks(build, allow_unverified));
     }
     out
 }
@@ -794,20 +838,34 @@ pub fn report_text(args: &Args, host: &Host, build: &[AllocCheck], arms: &[ArmOu
                 f,
                 &args.bands(o.arm),
                 args.samples_ratio_band,
-                &o.unreadable_reasons(build),
+                &o.unreadable_reasons(build, args.allow_unverified_frame_pointers),
             ));
         }
         out.push_str(&format!("  flamegraph                 {}\n", o.flamegraph));
     }
-    out.push_str(&checks_table(&all_checks(build, arms)));
-    out.push_str(&direction_text(&direction(build, arms)));
+    out.push_str(&checks_table(&all_checks(
+        build,
+        arms,
+        args.allow_unverified_frame_pointers,
+    )));
+    if frame_pointers_not_evaluated(build) {
+        out.push_str(
+            "build not verified: the frame-pointer check was not evaluated on this build\n",
+        );
+    }
+    out.push_str(&direction_text(&direction(
+        build,
+        arms,
+        args.allow_unverified_frame_pointers,
+    )));
     out.push('\n');
     out
 }
 
 /// The JSON report printed on stdout.
 pub fn report_json(args: &Args, host: &Host, build: &[AllocCheck], arms: &[ArmOutput]) -> Value {
-    let checks = all_checks(build, arms);
+    let allow = args.allow_unverified_frame_pointers;
+    let checks = all_checks(build, arms, allow);
     let ok = report_ok(&checks);
     let mut out = json!({
         "bench": "logs_ingest_alloc",
@@ -819,7 +877,9 @@ pub fn report_json(args: &Args, host: &Host, build: &[AllocCheck], arms: &[ArmOu
             "sample_hz": args.sample_hz,
             "samples_ratio_band": [args.samples_ratio_band.0, args.samples_ratio_band.1],
             "samples_ratio_band_given": args.samples_ratio_band_given,
+            "allow_unverified_frame_pointers": allow,
         },
+        "frame_pointers_verified": frame_pointers_verified(build),
         "sample_hz": args.sample_hz,
         "max_unattributed_share": MAX_UNATTRIBUTED_SHARE,
         "host_cpu_model": host.cpu_model,
@@ -830,9 +890,9 @@ pub fn report_json(args: &Args, host: &Host, build: &[AllocCheck], arms: &[ArmOu
             "arm": o.arm.name(),
             "bands": bands_json(&args.bands(o.arm), args.samples_ratio_band),
             "valid": o.valid(),
-            "readable": o.readable(build),
-            "figures": o.figures.as_ref().map(|f| figures_json(f, o.readable(build))),
-            "checks": o.report_checks(build).iter().map(check_json).collect::<Vec<_>>(),
+            "readable": o.readable(build, allow),
+            "figures": o.figures.as_ref().map(|f| figures_json(f, o.readable(build, allow))),
+            "checks": o.report_checks(build, allow).iter().map(check_json).collect::<Vec<_>>(),
             "unprofiled": o.unprofiled,
             "profiled": o.profiled,
             "flamegraph": o.flamegraph,
@@ -840,12 +900,12 @@ pub fn report_json(args: &Args, host: &Host, build: &[AllocCheck], arms: &[ArmOu
         "checks": checks.iter().map(check_json).collect::<Vec<_>>(),
         "alloc_share_evaluated_arms": arms
             .iter()
-            .filter(|o| o.alloc_share_evaluated(build))
+            .filter(|o| o.alloc_share_evaluated(build, allow))
             .map(|o| o.arm.name())
             .collect::<Vec<_>>(),
         "ok": ok,
     });
-    match direction(build, arms) {
+    match direction(build, arms, allow) {
         Direction::Evaluated(below) => out["direct_share_below_row"] = json!(below),
         Direction::NotEvaluated(failing) => out["direction_not_evaluated"] = json!(failing),
     }
@@ -1056,6 +1116,13 @@ fn main() {
     }
     let fp = frame_pointer_build_check();
     let build = build_checks(true, &fp);
+    if frame_pointers_not_evaluated(&build) && !args.allow_unverified_frame_pointers {
+        eprintln!(
+            "logs_ingest_alloc: the frame-pointer build check was not evaluated on this host. \
+             The arms will run and will not be readable; pass --allow-unverified-frame-pointers \
+             to read them anyway."
+        );
+    }
     if let FramePointerCheck::Refused(msg) = &fp {
         eprintln!("profiling: {msg}. Refusing to run: its profile could not attribute itself.");
         eprint!("{}", checks_table(&build));
