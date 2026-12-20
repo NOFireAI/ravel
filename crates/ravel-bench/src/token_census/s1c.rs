@@ -539,8 +539,10 @@ pub fn derive_default_server_parts(host: ServerHost) -> Result<DefaultServerPart
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct S1cGrant {
     /// The plan's reason: `share_route` for a unit held on the share for the
-    /// scatter route, `share` for one that fits a grant on the share,
-    /// `deadline_widening` for one widened past it.
+    /// scatter route whose estimate fits at no grant on the share, `share`
+    /// for one that fits a grant on the share (its `k = 1` grant priced by
+    /// the route model when it can take the route), `deadline_widening` for
+    /// one widened past it.
     pub reason: &'static str,
     /// The cores the plan divides, and the usable cores it was planned on.
     pub plan_cores: usize,
@@ -557,6 +559,9 @@ pub struct S1cGrant {
     /// The estimate admission priced the grant at, and its limit.
     pub estimate_secs: f64,
     pub limit_secs: f64,
+    /// The label of the model that priced `estimate_secs`: `route` or
+    /// `two_level`.
+    pub estimate_model: &'static str,
 }
 
 impl S1cGrant {
@@ -565,7 +570,8 @@ impl S1cGrant {
         format!(
             "grant_reason={} grant_plan_cores={} grant_usable_cores={} \
              grant_unit_concurrency={} grant_ceiling_bytes={} grant_core_share={} \
-             grant_forced={} grant_estimate_secs={:.1} grant_limit_secs={:.1}",
+             grant_forced={} grant_estimate_secs={:.1} grant_limit_secs={:.1} \
+             grant_estimate_model={}",
             self.reason,
             self.plan_cores,
             self.usable_cores,
@@ -575,6 +581,7 @@ impl S1cGrant {
             self.forced,
             self.estimate_secs,
             self.limit_secs,
+            self.estimate_model,
         )
     }
 }
@@ -584,7 +591,8 @@ impl S1cGrant {
 /// unit running: `decide_admission_under_plan` over the server's
 /// configuration ([`DefaultServerParts::config`]), its steady plan and its
 /// scatter route availability, pricing each grant with `unit_estimate` on
-/// the shape `listing_level1_shape` gives, as the server's own admission does
+/// the shape `listing_level1_shape` gives, with the route flag
+/// `decide_admission_under_plan` passes, as the server's own admission does
 /// for a unit with no learned shape. `level2_workers` pins `W2` in the
 /// pricing as it pins it in the run.
 pub fn server_grant(
@@ -608,7 +616,7 @@ pub fn server_grant(
         config.merge_cursor_budget_bytes,
         limit_secs,
         d.scatter_route_available,
-        |g| unit_estimate(&config, &shape, None, rows, g),
+        |g, route_model| unit_estimate(&config, &shape, None, rows, g, route_model),
     );
     match decision {
         AdmissionDecision::Admit {
@@ -628,6 +636,7 @@ pub fn server_grant(
                 forced,
                 estimate_secs: estimate.secs,
                 limit_secs,
+                estimate_model: estimate.model.label(),
             })
         }
         AdmissionDecision::Defer { reason, .. } => Err(format!(

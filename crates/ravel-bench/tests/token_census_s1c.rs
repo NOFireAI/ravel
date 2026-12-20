@@ -1205,10 +1205,10 @@ fn priced_as(mut seeded: SeededOutput, inputs: usize, rows: u64, bytes: u64) -> 
 }
 
 /// On the calibration host a steady-state unit of 117,000,000 rows fits the
-/// admission limit at no grant, so the server holds it alone on its CPU
-/// share for the scatter route: the logged `share_route`, a core share of 3
-/// and a unit concurrency of 1, with the whole 20 GiB cursor budget as its
-/// ceiling. A first-hour unit of 3,000 rows fits at `k = 3`: the logged
+/// admission limit at no grant of `k` of 2 or more, and its `k = 1` grant on
+/// the CPU share, priced by the scatter route model at 807.3 s, fits: reason
+/// `share`, not forced, a core share of 3 and a unit concurrency of 1, with
+/// the whole 20 GiB cursor budget as its ceiling. A first-hour unit of 3,000 rows fits at `k = 3`: the logged
 /// `share`, a core share of 1 and a unit concurrency of 3. `config()` runs
 /// each output on its grant: the concurrency, the ceiling and a CPU plan
 /// whose core share the merge divides into W1 and W2. The cell geometry
@@ -1247,7 +1247,7 @@ async fn default_server_runs_each_output_on_its_admission_grant() {
     }
     let og = g.for_output(&route).expect("grant");
     let grant = og.grant.clone().expect("grant");
-    assert_eq!(grant.reason, "share_route", "{grant:?}");
+    assert_eq!(grant.reason, "share", "{grant:?}");
     assert_eq!(
         (grant.core_share, grant.unit_concurrency),
         (3, 1),
@@ -1257,7 +1257,12 @@ async fn default_server_runs_each_output_on_its_admission_grant() {
         (grant.plan_cores, grant.usable_cores, grant.ceiling_bytes),
         (3, 8, ROUTE_CEILING)
     );
-    assert!(grant.forced && grant.estimate_secs > grant.limit_secs);
+    assert!(
+        !grant.forced && grant.estimate_secs <= grant.limit_secs,
+        "{grant:?}"
+    );
+    assert!((grant.estimate_secs - 807.3).abs() < 0.1, "{grant:?}");
+    assert_eq!(grant.estimate_model, "route", "{grant:?}");
     let cfg = og.config(true, &report, &tracker, &ledger);
     assert_eq!(cfg.unit_concurrency, 1);
     assert_eq!(cfg.merge_resident_ceiling_bytes, Some(ROUTE_CEILING));
@@ -1278,6 +1283,7 @@ async fn default_server_runs_each_output_on_its_admission_grant() {
         (1, 3),
         "{grant:?}"
     );
+    assert_eq!(grant.estimate_model, "two_level", "{grant:?}");
     let cfg = og.config(true, &report, &tracker, &ledger);
     assert_eq!(cfg.unit_concurrency, 3);
     assert_eq!(cfg.merge_resident_ceiling_bytes, Some(ROUTE_CEILING / 3));
@@ -1610,6 +1616,17 @@ fn default_server_parts_flag_stamps_the_server_derivation() {
             .iter()
             .filter(|l| l.starts_with("s1c_output ")
                 && l.contains(" grant_reason=share grant_plan_cores=3 "))
+            .count(),
+        3,
+        "{stdout}"
+    );
+    assert_eq!(count("s1c_output "), 3, "{stdout}");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("s1c_output ")
+                && l.split_whitespace()
+                    .any(|f| f == "grant_estimate_model=two_level"))
             .count(),
         3,
         "{stdout}"
