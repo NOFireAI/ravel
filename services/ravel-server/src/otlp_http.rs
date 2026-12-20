@@ -2681,9 +2681,14 @@ pub(crate) mod tests {
     /// `--max-ingest-buffer-bytes` default ceiling and `--logs-direct-decode`
     /// at its default, on. The shard clock is pinned, so no buffer ages.
     fn default_flags_arm() -> DirectArm {
+        flags_arm_with_ceiling(512 * 1024 * 1024)
+    }
+
+    /// [`default_flags_arm`] with `--max-ingest-buffer-bytes` at `ceiling`.
+    fn flags_arm_with_ceiling(ceiling: u64) -> DirectArm {
         let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
         let pending_ack = Arc::new(PendingAckBudget::new(0));
-        let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Bounded(512 * 1024 * 1024));
+        let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Bounded(ceiling));
         let router = Arc::new(
             LogIngestRouter::with_rng(
                 IngestConfig::default(),
@@ -2914,6 +2919,7 @@ pub(crate) mod tests {
             ("ravel_ingest_flushes_by_size_total", 2),
             ("ravel_ingest_flushes_by_size_object_estimate_total", 2),
             ("ravel_ingest_flushes_by_size_memory_backstop_total", 0),
+            ("ravel_ingest_flushes_by_size_scaled_buffer_cap_total", 0),
             ("ravel_ingest_flush_size_ratio_count", 2),
         ] {
             assert_eq!(
@@ -2932,6 +2938,166 @@ pub(crate) mod tests {
         for line in scraped.lines().filter(|line| {
             line.contains("ravel_ingest_flush_size_ratio") || line.contains("flushes_by_size")
         }) {
+            println!("{line}");
+        }
+    }
+
+    /// The scaled-buffer cap (ADR-5200, the decision 2 fallback) through the
+    /// server's OTLP/HTTP logs handler on the direct decode path, at the
+    /// default `IngestConfig` (4 shards) under a ceiling chosen so the cap,
+    /// `ceiling / (4 * 4)`, sits between the first object's charge and the
+    /// charge at the scaled target. The first buffered object is cut at
+    /// `target_bytes` of estimate; the second at the request whose charge
+    /// reaches the cap, derived from the charge one request holds. The cap's
+    /// counter renders on the real `/metrics` scrape, and the three size
+    /// lines sum to `ravel_ingest_flushes_by_size_total` there.
+    #[tokio::test]
+    async fn a_buffered_tenants_second_object_is_cut_by_the_scaled_buffer_cap_on_metrics() {
+        use crate::metrics::scrape_test_support::{sample_value, scrape_gateway_with};
+        const ROWS: usize = 500;
+        let config = IngestConfig::default();
+        let target = config.target_bytes;
+        let ts_ns = direct_ts_ns();
+        async fn post(arm: &DirectArm, next: &mut usize, requests: usize, ts_ns: u64) {
+            for _ in 0..requests {
+                let body = sized_log_request(*next, ROWS, ts_ns).encode_to_vec();
+                let answer = post_logs(arm, logs_headers("buffered", false), body).await;
+                assert_eq!(answer.status, StatusCode::OK);
+                *next += ROWS;
+            }
+        }
+        async fn settle() {
+            for _ in 0..200 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        async fn wait_for_ratios(arm: &DirectArm, count: u64) {
+            tokio::time::timeout(std::time::Duration::from_secs(120), async {
+                while arm.router.metrics_snapshot().flush_size_ratio.count() < count {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("the flush completes");
+        }
+
+        // The charge one buffered request holds, read off the budget gauge.
+        let probe = default_flags_arm();
+        let mut probe_next = 0;
+        post(&probe, &mut probe_next, 1, ts_ns).await;
+        settle().await;
+        let per_request = usize::try_from(probe.budget.in_flight_bytes()).expect("a charge");
+        post(&probe, &mut probe_next, 1, ts_ns).await;
+        settle().await;
+        assert_eq!(
+            probe.budget.in_flight_bytes(),
+            2 * per_request as u64,
+            "every request holds the same charge"
+        );
+        let per_request_estimate = ravel_ingest::est_log_records_object_bytes(
+            &ravel_otlp::normalize_logs(
+                sized_log_request(0, ROWS, ts_ns),
+                &LogIngestLimits::default(),
+                &ravel_ipcrypt::rules::TenantRules::none(),
+                ts_ns as i64,
+            )
+            .records,
+        );
+        let first_requests = target.div_ceil(per_request_estimate);
+
+        // A cap one and a half times the first object's charge, not a whole
+        // number of requests, and the ceiling that gives it at four shards.
+        let cap = (first_requests * per_request * 3 / 2 + per_request / 2).max(target);
+        let ceiling = 4 * u64::from(config.shard_count) * cap as u64;
+        assert_eq!(config.shard_count, 4);
+        assert!(
+            2 * cap <= 64 * 1024 * 1024,
+            "the backstop, an eighth of the ceiling, is under its 64 MiB cap"
+        );
+        let cut = cap.div_ceil(per_request);
+        let arm = flags_arm_with_ceiling(ceiling);
+        let mut next = 0;
+
+        post(&arm, &mut next, first_requests - 1, ts_ns).await;
+        settle().await;
+        assert_eq!(arm.router.metrics_snapshot().flushes_by_size, 0);
+        post(&arm, &mut next, 1, ts_ns).await;
+        wait_for_ratios(&arm, 1).await;
+        let flushes = committed_log_flushes(&arm).await;
+        assert_eq!(flushes[0].0, (first_requests * ROWS) as u64);
+        let ratio = ravel_ingest::FLUSH_RATIO_ONE.max(
+            u64::try_from(
+                (first_requests * per_request_estimate) as u128
+                    * u128::from(ravel_ingest::FLUSH_RATIO_ONE)
+                    / u128::from(flushes[0].1),
+            )
+            .expect("a ratio"),
+        );
+        let scaled_requests = usize::try_from(
+            target as u128 * u128::from(ratio) / u128::from(ravel_ingest::FLUSH_RATIO_ONE),
+        )
+        .expect("a scaled target")
+        .div_ceil(per_request_estimate);
+        assert!(
+            cut < scaled_requests,
+            "the cap ({cut} requests) is reached before the scaled target ({scaled_requests})"
+        );
+
+        post(&arm, &mut next, cut - 1, ts_ns).await;
+        settle().await;
+        assert_eq!(arm.router.metrics_snapshot().flushes_by_size, 1);
+        post(&arm, &mut next, 1, ts_ns).await;
+        wait_for_ratios(&arm, 2).await;
+        let flushes = committed_log_flushes(&arm).await;
+        assert_eq!(
+            flushes.iter().map(|f| f.0).collect::<Vec<_>>(),
+            vec![(first_requests * ROWS) as u64, (cut * ROWS) as u64],
+            "the second object is cut at the request whose charge reaches the cap"
+        );
+        assert_eq!(
+            arm.normalize.logs_direct().direct_requests(),
+            (next / ROWS) as u64
+        );
+
+        let scraped = scrape_gateway_with(
+            arm.router.clone(),
+            arm.state.traces_ingest.router.clone(),
+            arm.normalize.clone(),
+        )
+        .await;
+        let labels = "{mode=\"gateway\",signal=\"logs\"}";
+        let sample = |series: &str| sample_value(&scraped, &format!("{series}{labels}"));
+        assert_eq!(sample("ravel_ingest_flushes_by_size_total"), 2);
+        assert_eq!(
+            sample("ravel_ingest_flushes_by_size_object_estimate_total"),
+            1
+        );
+        assert_eq!(
+            sample("ravel_ingest_flushes_by_size_memory_backstop_total"),
+            0
+        );
+        assert_eq!(
+            sample("ravel_ingest_flushes_by_size_scaled_buffer_cap_total"),
+            1
+        );
+        assert_eq!(
+            sample("ravel_ingest_flushes_by_size_object_estimate_total")
+                + sample("ravel_ingest_flushes_by_size_memory_backstop_total")
+                + sample("ravel_ingest_flushes_by_size_scaled_buffer_cap_total"),
+            sample("ravel_ingest_flushes_by_size_total"),
+            "the three lines sum to the size flush count"
+        );
+        println!(
+            "per request: charge {per_request}, estimate {per_request_estimate}; cap {cap}; \
+             ratio {:.4}; objects {:?}",
+            ratio as f64 / ravel_ingest::FLUSH_RATIO_ONE as f64,
+            flushes
+        );
+        for line in scraped
+            .lines()
+            .filter(|line| line.contains("flushes_by_size"))
+        {
             println!("{line}");
         }
     }

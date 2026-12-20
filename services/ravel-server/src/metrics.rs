@@ -1580,6 +1580,9 @@ pub struct LogSizeTrigger {
     pub by_object_estimate: u64,
     /// Size flushes cut by the memory backstop.
     pub by_memory_backstop: u64,
+    /// Size flushes cut by the scaled-buffer cap (ADR-5200, the decision 2
+    /// fallback).
+    pub by_scaled_buffer_cap: u64,
     /// The stored ratio each completed flush recorded.
     pub ratio: ravel_ingest::FlushRatioSnapshot,
 }
@@ -1774,6 +1777,7 @@ impl IngestPipelineSnapshot {
             log_size_trigger: Some(LogSizeTrigger {
                 by_object_estimate: snapshot.flushes_by_size_object_estimate,
                 by_memory_backstop: snapshot.flushes_by_size_memory_backstop,
+                by_scaled_buffer_cap: snapshot.flushes_by_size_scaled_buffer_cap,
                 ratio: snapshot.flush_size_ratio,
             }),
         }
@@ -1837,7 +1841,8 @@ impl IngestPipelineSnapshot {
 }
 
 /// `ravel_ingest_flushes_by_size_object_estimate_total`,
-/// `ravel_ingest_flushes_by_size_memory_backstop_total` and the
+/// `ravel_ingest_flushes_by_size_memory_backstop_total`,
+/// `ravel_ingest_flushes_by_size_scaled_buffer_cap_total` and the
 /// `ravel_ingest_flush_size_ratio` histogram (ADR-5200 decision 2), one series
 /// per pipeline whose size target is scaled, so logs only. The ratio has no
 /// tenant label: each completed flush observes the ratio it recorded for its
@@ -1860,7 +1865,8 @@ fn render_log_size_trigger_families(
         OBJECT,
         "Size flushes cut because the buffer's object estimate reached its size target, by signal: \
          target_bytes for a buffer holding a strict waiter, target_bytes times the tenant's stored \
-         ratio for any other. With ravel_ingest_flushes_by_size_memory_backstop_total it sums to \
+         ratio for any other. With ravel_ingest_flushes_by_size_memory_backstop_total and \
+         ravel_ingest_flushes_by_size_scaled_buffer_cap_total it sums to \
          ravel_ingest_flushes_by_size_total.",
         "counter",
     );
@@ -1886,6 +1892,24 @@ fn render_log_size_trigger_families(
             BACKSTOP,
             &[Label::Mode(mode), Label::Signal(*signal)],
             trigger.by_memory_backstop,
+        );
+    }
+    const CAP: &str = "ravel_ingest_flushes_by_size_scaled_buffer_cap_total";
+    write_header(
+        out,
+        CAP,
+        "Size flushes cut because the memory charge of a buffer with no strict waiter and a scaled \
+         size target reached the scaled-buffer cap, max(target_bytes, min(memory backstop, \
+         ceiling / (4 * shard count))), before its object estimate reached the size target and \
+         its charge reached the memory backstop, by signal.",
+        "counter",
+    );
+    for (signal, trigger) in &scaled {
+        write_sample(
+            out,
+            CAP,
+            &[Label::Mode(mode), Label::Signal(*signal)],
+            trigger.by_scaled_buffer_cap,
         );
     }
     const RATIO: &str = "ravel_ingest_flush_size_ratio";
@@ -2027,8 +2051,9 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
         out,
         "ravel_ingest_flushes_by_size_total",
         "Flushes opened because the tenant buffer reached its size target or its memory \
-         backstop, by signal. The size target is target_bytes, and for a logs buffer with no \
-         strict waiter target_bytes times the tenant's stored ratio.",
+         backstop, or for logs its scaled-buffer cap, by signal. The size target is \
+         target_bytes, and for a logs buffer with no strict waiter target_bytes times the \
+         tenant's stored ratio.",
         "counter",
     );
     for pipeline in pipelines {
