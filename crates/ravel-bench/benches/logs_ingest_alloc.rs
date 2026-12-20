@@ -519,7 +519,7 @@ pub enum Direction {
     /// Both arms ran and are readable ([`ArmOutput::readable`]): whether the
     /// direct arm's inline-chain share is below the row arm's.
     Evaluated(bool),
-    /// The failed validity checks, the samples over expected below
+    /// The checks that block reading, the samples over expected below
     /// [`MIN_READABLE_SAMPLES_RATIO`], or the arm that did not run.
     NotEvaluated(Vec<String>),
 }
@@ -729,17 +729,20 @@ impl ArmOutput {
         out
     }
 
-    /// Why this arm's allocator share is not read: the build's validity
-    /// checks that did not pass, then [`ArmOutput::arm_unreadable_reasons`].
-    /// Empty when the arm is readable.
+    /// Why this arm's allocator share is not read: the build's checks that
+    /// block reading, then [`ArmOutput::arm_unreadable_reasons`]. Empty when
+    /// the arm is readable.
     pub fn unreadable_reasons(&self, build: &[AllocCheck], allow_unverified: bool) -> Vec<String> {
         let mut out = failed_validity_checks(build, allow_unverified);
         out.extend(self.arm_unreadable_reasons());
         out
     }
 
-    /// Whether every validity check of the build and of this arm passed and
-    /// its samples over expected is at least [`MIN_READABLE_SAMPLES_RATIO`].
+    /// Whether this arm is readable: every validity check of the build and
+    /// of this arm passed, except that with `allow_unverified_frame_pointers`
+    /// a `frame_pointers` check that was not evaluated does not block
+    /// reading, and its samples over expected is at least
+    /// [`MIN_READABLE_SAMPLES_RATIO`].
     pub fn readable(&self, build: &[AllocCheck], allow_unverified: bool) -> bool {
         self.unreadable_reasons(build, allow_unverified).is_empty()
     }
@@ -1117,10 +1120,14 @@ fn main() {
     let fp = frame_pointer_build_check();
     let build = build_checks(true, &fp);
     if frame_pointers_not_evaluated(&build) && !args.allow_unverified_frame_pointers {
+        let detail = build
+            .iter()
+            .find(|c| c.name == FRAME_POINTERS_CHECK)
+            .map_or("not evaluated", |c| c.detail.as_str());
         eprintln!(
-            "logs_ingest_alloc: the frame-pointer build check was not evaluated on this host. \
-             The arms will run and will not be readable; pass --allow-unverified-frame-pointers \
-             to read them anyway."
+            "logs_ingest_alloc: the frame-pointer build check was {detail}. The arms will run \
+             and will not be readable; pass --allow-unverified-frame-pointers to read them \
+             anyway."
         );
     }
     if let FramePointerCheck::Refused(msg) = &fp {
