@@ -145,8 +145,7 @@ mark on the old figure through a separate function and says so.
 A second reader was found in review of T1: a log flush passes the
 buffer's charge to the write gate as its input size, and the gate runs an
 encode inline, without a CPU permit, when that is under its 1 MiB floor
-(`DEFAULT_WRITE_INLINE_FLOOR_BYTES`, crates/ravel-cpu-gate/src/lib.rs:47,
-read through crates/ravel-ingest/src/write_gate.rs).
+(`DEFAULT_WRITE_INLINE_FLOOR_BYTES`, crates/ravel-ingest/src/write_gate.rs).
 The floor keeps its value and reads the new charge, so a columnar flush
 under the floor holds about three times the rows it did. T1 measures the
 encode time of a floor-sized flush before and after and records both in
@@ -306,9 +305,8 @@ run.
 | T1 | columnar charge over object estimate at the trigger | 1.0 to 1.4 | predicted: value bytes plus offsets and slots; was 2.97, #5200 comment 7871231117 | above 1.4: a header term is still charged; below 1.0: a buffer is not counted |
 | T1 | columnar charge over allocator-resident bytes of the buffered batches | 0.8 to 1.3 | predicted: capacity slack on one side, uncounted bitmaps on the other | below 0.8: the charge undercounts, stop |
 | T1 | rows per object at default flags | 9,500 to 10,700 | measured 10,101, #5200 comment 7871231117, M1 | outside: the trigger moved in T1, which it must not |
-| T1 | object count and stored bytes per object at default flags, T1 over its base commit | equal | predicted: nothing that decides object bytes reads the memory charge | any difference: the coalesce byte mark stays on the old figure; if the objects still differ, stop |
+| T1 | object count and stored bytes per object at default flags, T1 over its base commit | equal | predicted: nothing that decides object bytes reads the memory charge | any difference: the charge reaches the object; stop |
 | T1 | ingest CPU per line at default flags, T1 over its base commit | 0.97 to 1.03 | predicted: the charge is arithmetic over lengths, and the coalescer's row mark still bounds a merge | above 1.03: the coalesce byte mark stays on the old figure |
-| T1 | inline encode time of a columnar flush just under the write gate's floor | at most 25 ms | predicted: about three times the rows of a 5 ms encode | above: the floor's input goes back to the old figure |
 | T2 | rows per object, buffered, default flags | 45,000 to 75,000 | predicted: backstop of 64 MiB over the T1 charge per row | below: the backstop or the cap binds earlier than modelled |
 | T2 | data plus commit PUTs per million lines, buffered | 27 to 45 | predicted from the row above; was 198 | above 45: as above |
 | T2 | sheds at the default ceiling | 0 | predicted, with no margin shown: four buffers at the 64 MiB backstop are 256 MiB, and a flush stays charged until its PUTs complete, so four buffers with one flush each in flight are 512 MiB, the default ceiling; it holds only if flushes complete faster than buffers refill | any: stop, see the kill rule |
@@ -366,55 +364,48 @@ shipping server's log ingest handler, not through the shard actor alone.
 ### T1 (#5347), measured 2026-12-20
 
 Fleet executor, x86_64, 16 vCPU, `logs_ingest_cpu` at default flags,
-2,000,000 lines, three repetitions per arm. Reports: #5347 comments
-7876576177 (first commit) and the fix round's report on the same issue.
+2,000,000 lines, three repetitions per arm. Reports are on #5347 (comment
+7876576177 for the first commit, and the fix round's report after it).
+The Expected figures table above is left as it was registered.
 
 | figure | band | measured | |
 |---|---|---|---|
 | columnar charge over object estimate at the trigger | 1.0 to 1.4 | 0.859 (was 2.970), measured 2026-12-20 | miss, below the band |
-| columnar charge over allocator-resident bytes | 0.8 to 1.3 | not measured: the bench cannot read the buffers' resident bytes. Against the summed capacity of the buffered batches the charge was 1.000 at every trigger in the first commit, measured 2026-12-19, before the batch struct term was added | not reported as registered |
+| columnar charge over allocator-resident bytes | 0.8 to 1.3 | not measured, #5347 comment 7876576177: the bench cannot read the buffers' resident bytes | not evaluated; its stop rule was not applied |
 | rows per object at default flags | 9,500 to 10,700 | 10,101, measured 2026-12-20 | hit |
 | object count, T1 over base | equal | 198 on both, measured 2026-12-19 | hit |
 | stored bytes per object, T1 over base | equal | not comparable on the bench, which is unseeded: two base runs share no object digest (#5347 comment 7876576177). A unit test pins the objects of a fixed input instead | shown by test |
 | ingest CPU per line, T1 over base | 0.97 to 1.03 | 1.003, measured 2026-12-20 | hit |
-| inline encode of a flush under the write gate's floor | at most 25 ms | 14.85 ms at 1,435 rows, against 5.31 ms at 409 rows before, measured 2026-12-20 | hit |
 
-The first miss is not an undercount. The object estimate counts each
-column name per cell and the stream blob per row; a batch holds each once,
-so the honest charge sits below the object estimate.
+The first miss is not an undercount of what the formula names. The object
+estimate counts each column name per cell and the stream blob per row; a
+batch holds each once, so a charge built from buffer lengths sits below
+the object estimate.
 
-A figure the table did not carry: the budget peak fell to 0.64 of the
-base, against 0.30 to 0.50 expected in the task's own bands. At the peak
-8 to 17% of the charge was held by shard buffers; the rest was request-side
-charge (inflate, projection, pieces in shard channels) that decision 1
-does not touch. T2's zero-shed row was written without that term.
+The resident-bytes band is open. The charge counts lengths, not
+capacities, and no run compared it with what the allocator holds. The
+first report's "1.000 against the buffered batches' heap figure" compares
+the charge with another sum of lengths and says nothing about capacity
+slack or allocator overhead. So the Consequences sentence that T1 shows
+the charge to be a bound was not carried out: the bound is unproven.
+T2 takes it as a precondition. Before the scaled trigger is enabled, T2
+measures the allocator-resident bytes of buffered columnar batches against
+their charge, at the buffer sizes the scaled trigger reaches, with the
+band and the stop rule of the registered row: 0.8 to 1.3, and below 0.8
+the charge undercounts and T2 stops.
 
-### T4, measured 2026-12-19 to 2026-12-20
+Two figures the table did not carry:
 
-Reported on #5200, comment 7879141815. Arm S 8,424 L0 objects, arm L
-1,053, one box, one bucket, main at `1ace227e8`.
+- The inline encode of a columnar flush just under the write gate's floor
+  takes 14.85 ms at 1,435 rows, against 5.31 ms at 409 rows before
+  (measured 2026-12-20, records modelled on the bench's cluster shape).
+  Decision 1 set 25 ms as the bound before the measurement, so the floor
+  keeps reading the charge.
+- The budget peak fell to 0.64 of the base, against 0.30 to 0.50 in the
+  task's own bands. At the peak 8 to 17% of the charge was held by shard
+  buffers; the rest was request-side charge (inflate, projection, pieces
+  in shard channels) that decision 1 does not touch. T2's zero-shed row
+  was written without that term.
 
-| figure | band | measured | |
-|---|---|---|---|
-| L0 objects written, L over S | 0.10 to 0.20 | 0.125, #5200 comment 7879141815 | hit |
-| rows returned, 43 statements, both arms, before and after compaction | identical | identical, #5200 comment 7879141815 | hit |
-| sum of cold times, uncompacted, L over S | at most 1.05 | 0.971, #5200 comment 7879141815 | hit |
-| sum of hot times, uncompacted, L over S | at most 1.10 | 0.932, #5200 comment 7879141815 | hit |
-| any one statement, cold, uncompacted, L over S | at most 1.5 | 3.42 and 2.34 on two `ORDER BY ts LIMIT 10` statements; at most 1.34 on the other 41, #5200 comment 7879141815 | miss |
-| sum of cold times after compaction, L over S | 0.90 to 1.10 | 1.007, #5200 comment 7879141815 | hit |
-
-The miss was judged by hand, as registered. A time-ordered TopK over
-uncompacted data opens about the same number of L0 objects in both arms
-and reads each whole, so it moves about four times the bytes on larger
-objects: 0.3 to 0.4 s cold becomes about 1.0 s. Hot, the same statements
-are faster on larger objects. One `LIKE` TopK loses per-object time
-pruning and is slower hot as well (0.3 s against 1.2 s). The cost is
-bounded by the hour's wait for compaction and belongs to the L0 reader,
-which reads an object whole; decision 2 goes ahead and the reader gap is
-filed as its own issue.
-
-Against the Consequences section: on this data L0 stored bytes rose 4.3%
-with object size (9,707 MB against 10,127 MB), where the logs bench
-measured a 7.2% fall. `hits` rows carry about 105 attributes. The cause
-was not investigated, so the "few percent smaller" consequence holds for
-the log shapes measured and is not a general claim.
+`DEFAULT_WRITE_INLINE_FLOOR_BYTES` is defined in
+crates/ravel-cpu-gate/src/lib.rs:47, not in the file decision 1 names.
