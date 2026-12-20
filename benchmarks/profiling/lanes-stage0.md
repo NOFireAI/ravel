@@ -114,8 +114,8 @@ lane result.
 The `sql_latency_bench` profile covers the statement corpus only, so its
 process CPU grew with the corpus size (0.05 s, 0.24 s, 1.43 s at 2 thousand,
 200 thousand and 2 million records; `--records-per-object` also changed
-across those runs (5000, then 50000), so the growth is not
-attributed to `--records` alone) and `--extra-attrs 0` cut resident memory
+across those runs (500, the default, in `cal-sql-1`, then 5000, then 50000),
+so the growth is not attributed to `--records` alone) and `--extra-attrs 0` cut resident memory
 from 6492764 kB to 921680 kB at the same CPU (`.gate-logs/runs/cal-sql-3.time`,
 `cal-sql-4.time`). That is what allowed 30 million records.
 
@@ -226,8 +226,7 @@ nothing beyond it.
   missed the ratio band in both runs (0.6379 and 0.6372 against a low edge of
   0.64, by 0.0021 and 0.0028). Per the pre-registration the host does not
   reproduce the issue's 199 Hz row figure. The direct arm held, and the share
-  band held in both arms. This round stops at that finding and draws no
-  further conclusion.
+  band held in both arms. The meanings below are applied as pre-registered.
 - logs_ingest_alloc 99 Hz. Pre-registered meaning: a ratio below 0.80 means
   read the 49 Hz row. The row arm of `sw-99-1` is 0.7927, below 0.80, so the
   49 Hz row is read. `sw-99-2` row (0.8010) and both direct figures are not
@@ -244,33 +243,66 @@ nothing beyond it.
 ### Exit codes of the sweep runs
 
 `parse_args` in `crates/ravel-bench/benches/logs_ingest_alloc.rs` scales the
-default samples bands by `--lines` and `--sample-hz` (`scaled_samples_band`)
-when `--samples-band` and `--direct-samples-band` are not given, so every arm's
-sample count was inside its band at 99 and 49 Hz, and the exit was not caused
-by the sample-count checks. `arm_checks` also holds `<arm>_samples_ratio_in_band`
-against the `--samples-ratio-band` passed, which was the pre-registered band of
-that rate, and `<arm>_unattributed_share_max` (share at most 0.02). The
-allocator share check and the harness checks also feed the exit code. Every
-run exited 1. Checks failing, recomputed from the figures in the table above
-(ratio bands 0.18 to 0.21 at 997 Hz, 0.64 to 0.71 at 199 Hz, 0.80 to 1.05 at
-99 Hz, 0.90 to 1.05 at 49 Hz):
+default samples bands by `--lines` and `--sample-hz` when `--samples-band` and
+`--direct-samples-band` are not given. `scaled_samples_band` multiplies both
+edges by lines over 2,000,000 times hz over 997, and these runs used the
+default 2,000,000 lines. The bands, recomputed from `ROW_SAMPLES_BAND` (25000
+to 50000) and `DIRECT_SAMPLES_BAND` (15000 to 50000):
+
+| Hz | Factor | Row band | Direct band |
+|---|---|---|---|
+| 997 | 1 | 25000 to 50000 | 15000 to 50000 |
+| 199 | 0.1996 | 4990.0 to 9979.9 | 2994.0 to 9979.9 |
+| 99 | 0.0993 | 2482.4 to 4964.9 | 1489.5 to 4964.9 |
+| 49 | 0.0491 | 1228.7 to 2457.4 | 737.2 to 2457.4 |
+
+Against those bands the samples checks failed at two rates. At 997 Hz
+`sw-997-1` row (6757) and direct (5479) are below their low edges. At 199 Hz
+`sw-199-1` row (4695) and `sw-199-2` row (4685) are below 4990.0, while the
+direct counts 3788 and 3790 are inside 2994.0 to 9979.9. At 99 and 49 Hz every
+count is inside its band, so the samples checks held there.
+
+`arm_checks` also holds `<arm>_samples_ratio_in_band` against the
+`--samples-ratio-band` passed, which was the pre-registered band of that rate
+(0.18 to 0.21 at 997 Hz, 0.64 to 0.71 at 199 Hz, 0.80 to 1.05 at 99 Hz, 0.90
+to 1.05 at 49 Hz), and `<arm>_unattributed_share_max` (share at most 0.02).
+
+The bench computes the ratio check from `arm_figures`, whose expected samples
+use the harness's own process CPU window (`process_cpu_ns` around the client
+loop and `flush_all` in `benches/common/logs_ingest_cpu.rs`, lines 2482 to
+2524). That window sits inside the probe window. The stats line's ratio uses
+the sampler-window CPU. The stats-line ratio is a close proxy for the checked
+figure, not the same figure. Two cases are thin: `sw-99-2` row at 0.8010,
+which is 0.0010 above the 0.80 edge of its band, and the 199 Hz row ratios,
+which miss the 0.64 edge by 0.0021 and 0.0028. Whether those verdicts hold on
+the checked figure is not established here.
+
+Every run exited 1. Failing checks per run, recomputed from the stats-line
+figures in the table above, in the bands stated here:
 
 | Run | Failing checks recomputed from the stats lines |
 |---|---|
-| `sw-997-1` | row_unattributed_share_max (0.0258), direct_unattributed_share_max (0.0376) |
-| `sw-199-1` | row_samples_ratio_in_band (0.6379), row_unattributed_share_max (0.0264), direct_unattributed_share_max (0.0359) |
+| `sw-997-1` | row_samples_in_band (6757), direct_samples_in_band (5479), row_unattributed_share_max (0.0258), direct_unattributed_share_max (0.0376) |
+| `sw-199-1` | row_samples_in_band (4695), row_samples_ratio_in_band (0.6379), row_unattributed_share_max (0.0264), direct_unattributed_share_max (0.0359) |
 | `sw-99-1` | row_samples_ratio_in_band (0.7927), row_unattributed_share_max (0.0212), direct_unattributed_share_max (0.0312) |
 | `sw-49-1` | row_samples_ratio_in_band (0.8913), direct_unattributed_share_max (0.0356) |
-| `sw-199-2` | row_samples_ratio_in_band (0.6372), row_unattributed_share_max (0.0252), direct_unattributed_share_max (0.0369) |
+| `sw-199-2` | row_samples_in_band (4685), row_samples_ratio_in_band (0.6372), row_unattributed_share_max (0.0252), direct_unattributed_share_max (0.0369) |
 | `sw-99-2` | row_unattributed_share_max (0.0240), direct_unattributed_share_max (0.0295) |
 | `sw-49-2` | row_samples_ratio_in_band (0.8800), row_unattributed_share_max (0.0276), direct_unattributed_share_max (0.0327) |
 
-The allocator share and harness check results are not in a stats line and the
-raw run logs are not in this checkout, so whether either also failed in any
-run is not established here. Each run has at least one failing check from the
-table, which is consistent with the exit code 1 of every run. The exit is not
-unrelated to the pre-registered bands: the ratio band and the 0.02 share cap
-are both part of it.
+The allocator share check did not feed the exit code in these runs.
+`ArmOutput::report_checks` marks `<arm>_alloc_share_in_band` `NotEvaluated`
+whenever the arm is unreadable, meaning any other check of the arm or of the
+build failed (`is_validity_check` is every check except the allocator share
+bands) or its samples ratio is below 0.80. Every arm of every run above has at
+least one failing check in the table, so every arm is unreadable, and
+`report_ok` ignores `NotEvaluated`. Only the harness checks
+(`<arm>_profiled_harness_checks`, `<arm>_unprofiled_harness_checks`) and the
+build checks are not in a stats line and stay unknown, because the raw run
+logs are not in this checkout. Each run has at least one failing check from
+the table, which is consistent with the exit code 1 of every run. The exit is
+not unrelated to the pre-registered bands: the ratio band and the 0.02 share
+cap are both part of it.
 
 ## Raw stats lines
 
