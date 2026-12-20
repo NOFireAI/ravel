@@ -808,6 +808,8 @@ async fn block_shifted_between_parts_abandons_index() {
     let (rec, _) = read_output(&store).await;
     assert_eq!(rec.parts.len(), PROBE_PARTS);
     let blocks = blocks_per_part(&store).await;
+    let out = built(&report);
+    assert_eq!(out.abandoned, Some(AbandonCause::BlockGeometry));
 
     let checks = report.geometry_checks();
     let [first] = checks.as_slice() else {
@@ -820,8 +822,6 @@ async fn block_shifted_between_parts_abandons_index() {
     assert_eq!(first.staged[0], first.put[0] + first.put[1], "{first:?}");
     assert_eq!(first.staged[1..], first.put[2..], "{first:?}");
 
-    let out = built(&report);
-    assert_eq!(out.abandoned, Some(AbandonCause::BlockGeometry));
     assert_eq!(out.abandoned.map(|c| c.reason()), Some("block_geometry"));
     assert!(out.terms.is_empty());
     assert_eq!(report.count_index_abandoned(), 1);
@@ -857,6 +857,8 @@ async fn same_count_shifted_rows_abandons_index() {
     let (_, run, store) = compact_probe_inputs(&probe_inputs(), &config).await;
     let (rec, _) = read_output(&store).await;
     assert_eq!(rec.parts.len(), PROBE_PARTS);
+    let out = built(&report);
+    assert_eq!(out.abandoned, Some(AbandonCause::BlockGeometry));
 
     let checks = report.geometry_checks();
     let [first, second] = checks.as_slice() else {
@@ -871,8 +873,6 @@ async fn same_count_shifted_rows_abandons_index() {
     assert_eq!(second.staged[1], second.put[1] - 1, "{second:?}");
     assert_eq!(second.staged[2..], second.put[2..], "{second:?}");
 
-    let out = built(&report);
-    assert_eq!(out.abandoned, Some(AbandonCause::BlockGeometry));
     assert!(out.terms.is_empty());
     assert_eq!(report.count_index_abandoned(), 1);
     assert!(abandon_warning(&run.log).contains("reason=block_geometry"));
@@ -892,26 +892,20 @@ async fn same_count_shifted_rows_abandons_index() {
 async fn tokenizer_digest_mismatch_at_start_disables_index() {
     let report = CountIndexReport::new();
     let config = probe_config(Some(PROBE_CAP), true, &report);
-    assert_eq!(NOT_BUILT_TOKENIZER, "tokenizer");
-    assert_eq!(
-        plan_for(&config, Signal::Logs, || false),
-        IndexPlan::NotBuilt(NOT_BUILT_TOKENIZER)
-    );
-    assert_eq!(plan_for(&config, Signal::Logs, || true), IndexPlan::Build);
     assert!(tokenizer_check(&config), "this build's digest matches");
-
     report.fail_tokenizer_check();
     assert!(!tokenizer_check(&config));
+
     let (_, run, store) = compact_probe_inputs(&probe_inputs(), &config).await;
     assert!(run.tracker.stored_target_flushes() >= 4);
+    assert_eq!(report.count_index_stagings(), 0, "no builder ran");
+    assert_eq!(report.count_index_published_encodes(), 0, "no builder ran");
     assert_eq!(
         report.take_outputs(),
         vec![CountIndexResult::NotBuilt {
             reason: NOT_BUILT_TOKENIZER
         }]
     );
-    assert_eq!(report.count_index_stagings(), 0, "no builder ran");
-    assert_eq!(report.count_index_published_encodes(), 0, "no builder ran");
     assert_eq!(report.count_index_abandoned(), 0);
     let (rec, _) = read_output(&store).await;
     assert_eq!(rec.parts.len(), PROBE_PARTS);
@@ -920,6 +914,13 @@ async fn tokenizer_digest_mismatch_at_start_disables_index() {
         output_of(&off_store).await == output_of(&store).await,
         "the parts do not move"
     );
+
+    assert_eq!(NOT_BUILT_TOKENIZER, "tokenizer");
+    assert_eq!(
+        plan_for(&config, Signal::Logs, || false),
+        IndexPlan::NotBuilt(NOT_BUILT_TOKENIZER)
+    );
+    assert_eq!(plan_for(&config, Signal::Logs, || true), IndexPlan::Build);
 }
 
 /// `RlogCodec::build_parts` over the stored-cap fixture, as compaction calls
@@ -957,7 +958,10 @@ async fn build_probe_parts(config: &CompactorConfig) -> BuiltOutput {
 #[tokio::test]
 async fn build_parts_returns_the_output_index() {
     let hashes = |b: &BuiltOutput| -> Vec<Vec<u8>> {
-        b.parts.iter().map(|p| p.part.content_hash.clone()).collect()
+        b.parts
+            .iter()
+            .map(|p| p.part.content_hash.clone())
+            .collect()
     };
     let report = CountIndexReport::new();
     let config = probe_config(Some(PROBE_CAP), true, &report);

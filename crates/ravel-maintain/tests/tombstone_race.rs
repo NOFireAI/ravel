@@ -351,7 +351,7 @@ async fn rerun_after_vanished_part_converges_by_presence() {
         RlogCodec::build_parts(&store, &config, &bucket, &inputs, rerun_catalogs, &hash)
             .await
             .expect("rerun build_parts")
-        .parts;
+            .parts;
     // The restored key was absent, so its PUT was fresh, not AlreadyExists.
     let restored = rerun_parts
         .iter()
@@ -466,7 +466,7 @@ async fn rerun_with_revanished_part_fails_typed_not_converged() {
         RlogCodec::build_parts(&store, &config, &bucket, &inputs, rerun_catalogs, &hash)
             .await
             .expect("rerun build_parts")
-        .parts;
+            .parts;
     let ours = rerun_parts
         .iter()
         .find(|p| p.key == vanished)

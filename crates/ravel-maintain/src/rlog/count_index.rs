@@ -1,33 +1,40 @@
 //! The count-index builder inside compaction
 //! (docs/adrs/5255-persistent-count-index.md decisions 1 and 7).
 //!
-//! Only compaction of a logs output builds ([`plan_for`]); any other signal
-//! reports [`CountIndexResult::NotBuilt`]. Each sink that writes published L1
-//! parts holds one [`CountIndexWorker`]: a single-level merge one, and each
-//! level-2 range worker its own, with an equal share of
-//! [`CompactorConfig::count_index_builder_budget_bytes`] ([`workers`]).
+//! Only compaction of a logs output builds ([`plan_for`]), and only in a
+//! process whose tokenizer check passed ([`tokenizer_check`]); any other
+//! signal, or a failed check, reports [`CountIndexResult::NotBuilt`]. Each
+//! sink that writes published L1 parts holds one [`CountIndexWorker`]: a
+//! single-level merge one, and each level-2 range worker its own, with an
+//! equal share of [`CompactorConfig::count_index_builder_budget_bytes`]
+//! ([`workers`]).
 //! Level-1 runs hold none. Counts are staged only for the bytes that are PUT,
 //! once per published part, through a [`PartStaging`]. A part encoded to be
 //! closed (a memory-target close or the trailing part) stages through the
 //! RLOG writer's [`BodyTokenSink`] during that encode. A stored-target probe
 //! encodes with no sink; a probe whose bytes close the part has them read
 //! back ([`stage_object`]), block by block, so the staged counts describe
-//! exactly the rows of each block of those bytes. When a part closes its staging is committed, in part-index
-//! order. At the end of the output the workers' builders merge, each worker's
-//! blocks placed at the ordinal of its first part ([`merge_output`]).
+//! exactly the rows of each block of those bytes. When a part closes its
+//! staging is committed, in part-index order, once its staged blocks match
+//! SKIP_IDX level 0 of the bytes the part is PUT with in number and in rows
+//! per block ([`CountIndexWorker::commit`]). At the end of the output the
+//! workers' builders merge, each worker's blocks placed at the ordinal of its
+//! first part ([`merge_output`]).
 //!
 //! Everything the index adds to a compaction is charged to the builder's
 //! share: the builder's table, filter and staged counts, the writer's
 //! value-cache memo of every encode in flight, each staging's row token
 //! buffers, an upper bound on the one block a read-back decodes at a time,
 //! and the worker's part of the merge scratch. Each is charged before it is
-//! allocated; the reader's decoded directories are not charged. A charge that
-//! does not fit abandons the output's index. No failure of the
-//! index fails the compaction: a share too small to start reports
-//! `NotBuilt`, and every later fault abandons the index.
+//! allocated; the reader's decoded directories are not charged, nor is the
+//! SKIP_IDX the block check decodes. A charge that does not fit abandons the
+//! output's index. No failure of the index fails the compaction: a share too
+//! small to start reports `NotBuilt`, and every later fault abandons the
+//! index.
 //!
 //! The result is held in memory only: nothing here encodes or PUTs an index
-//! object or sets a record field.
+//! object or sets a record field. Compaction's part build returns it to its
+//! caller ([`crate::codec::BuiltOutput::count_index`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -42,8 +49,8 @@ use ravel_logseg::bloom::TokenSink;
 use ravel_logseg::columns::ColumnSelection;
 use ravel_logseg::encoding::Enc;
 use ravel_logseg::page_dir::PageLoc;
-use ravel_logseg::record::{COL_BODY, COL_STREAM_REF, COL_TS, FIRST_DYNAMIC_COL};
 use ravel_logseg::reader::MAX_BLOCKS;
+use ravel_logseg::record::{COL_BODY, COL_STREAM_REF, COL_TS, FIRST_DYNAMIC_COL};
 use ravel_logseg::rlog_codec::MAX_DICT_ENTRIES;
 use ravel_logseg::skip_index::SkipIndex;
 use ravel_logseg::tokenizer::for_each_token_bytes;
@@ -522,7 +529,10 @@ impl CountIndexWorker {
         if let Some(report) = &self.report {
             lock(&report.inner.geometry_checks).push(GeometryCheckSeen {
                 part_index,
-                staged: staged.closed_block_rows().map(|r| r.unwrap_or(u32::MAX)).collect(),
+                staged: staged
+                    .closed_block_rows()
+                    .map(|r| r.unwrap_or(u32::MAX))
+                    .collect(),
                 put: put.map_or_else(
                     |_| Vec::new(),
                     |skip| skip.l0.iter().map(|e| e.record_count).collect(),
@@ -1180,7 +1190,7 @@ impl FaultState {
         }
     }
 
-    /// Whether the bytes' block `blocks - 1` joins the one before it.
+    /// Whether the bytes' block `block` is staged in the block before it.
     fn joins(&self, block: u32) -> bool {
         matches!(
             self.fault,

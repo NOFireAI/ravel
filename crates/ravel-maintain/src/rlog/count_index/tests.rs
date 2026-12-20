@@ -51,7 +51,11 @@ fn object_of(blocks: u64, rows: usize) -> Vec<u8> {
         .expect("encode");
     let skip = put_skip_index(&object).expect("SKIP_IDX");
     let listed: Vec<u32> = skip.l0.iter().map(|e| e.record_count).collect();
-    assert_eq!(listed, vec![rows as u32; blocks as usize], "the part's blocks");
+    assert_eq!(
+        listed,
+        vec![rows as u32; blocks as usize],
+        "the part's blocks"
+    );
     object
 }
 
