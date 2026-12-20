@@ -306,28 +306,52 @@ async fn http_exports_are_buffered_by_default_and_strict_on_request() {
     running.shutdown().await.expect("graceful shutdown");
 }
 
-/// A process that stops before the flush loses what it acknowledged in
-/// buffered mode: three exports answered 200, then three seconds (longer
-/// than the 2 s priority clock) with the process alive, then the runtime is
-/// torn down without a graceful shutdown. Nothing of the three exports is
-/// in object storage.
-#[test]
-fn a_process_drop_before_the_flush_loses_buffered_acknowledged_writes() {
+/// Data objects per signal (metrics, logs, traces) left in object storage
+/// after a process that took one export on every surface (OTLP/HTTP for each
+/// signal, OTLP/gRPC metrics, and OTAP metrics when the feature is built),
+/// each sent with `mode` as its `x-ravel-ingest-mode` (none for `None`),
+/// stayed up three seconds (longer than the 2 s priority clock) and then
+/// stopped without a graceful shutdown, which would flush its buffers.
+/// Asserts each export was acknowledged, with a commit token exactly when
+/// `strict` says it should be.
+fn objects_after_a_process_drop(
+    default: DefaultIngestMode,
+    mode: Option<&'static str>,
+    strict: bool,
+) -> [usize; 3] {
     let store = Arc::new(MemoryStore::new());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("runtime");
     runtime.block_on(async {
-        let running = start(DefaultIngestMode::default(), store.clone()).await;
+        let running = start(default, store.clone()).await;
         let base = format!("http://{}", running.http_addr);
         for sig in SIGNALS {
-            let answer = post(&base, sig, None, None, now_ns()).await;
+            let answer = post(&base, sig, mode, None, now_ns()).await;
             assert_eq!(answer.status, 200, "{sig:?}: acknowledged");
-            assert_eq!(answer.token, None, "{sig:?}");
+            assert_eq!(answer.token.is_some(), strict, "{sig:?}");
+        }
+        let grpc_addr = running.grpc_addr.expect("gRPC listener binds in All mode");
+        assert_eq!(
+            grpc_metrics_export(grpc_addr, mode).await.is_some(),
+            strict,
+            "gRPC"
+        );
+        #[cfg(feature = "otap")]
+        {
+            let metadata: &[(&'static str, &str)] = match mode {
+                Some(mode) => &[(MODE, mode)],
+                None => &[],
+            };
+            let status = otap::send_one(grpc_addr, metadata).await;
+            assert_eq!(
+                status.status_code,
+                ravel_otap::proto::experimental::arrow::v1::StatusCode::Ok as i32
+            );
+            assert_eq!(!status.status_message.is_empty(), strict, "OTAP");
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
-        // No graceful shutdown: a graceful one flushes the buffers.
         std::mem::forget(running);
     });
     runtime.shutdown_background();
@@ -336,14 +360,44 @@ fn a_process_drop_before_the_flush_loses_buffered_acknowledged_writes() {
         .build()
         .expect("runtime");
     after.block_on(async {
-        for sig in SIGNALS {
-            assert_eq!(
-                data_objects(&store, sig).await,
-                0,
-                "{sig:?}: the acknowledged rows were lost with the process"
-            );
+        let mut counts = [0; 3];
+        for (count, sig) in counts.iter_mut().zip(SIGNALS) {
+            *count = data_objects(&store, sig).await;
         }
-    });
+        counts
+    })
+}
+
+/// One strict metrics export each from OTLP/HTTP, OTLP/gRPC and, when
+/// built, OTAP; one each of logs and traces. Each strict export flushes on
+/// arrival into its own object.
+const STRICT_OBJECTS: [usize; 3] = [2 + cfg!(feature = "otap") as usize, 1, 1];
+
+/// A process that stops before the flush loses what it acknowledged in
+/// buffered mode, on every surface: nothing of the acknowledged exports is
+/// in object storage.
+#[test]
+fn a_process_drop_before_the_flush_loses_buffered_acknowledged_writes() {
+    assert_eq!(
+        objects_after_a_process_drop(DefaultIngestMode::default(), None, false),
+        [0, 0, 0]
+    );
+}
+
+/// The same process drop keeps every strict acknowledgement, whether the
+/// export asked for strict by header or the process default is strict.
+#[test]
+fn a_process_drop_keeps_strict_acknowledged_writes() {
+    assert_eq!(
+        objects_after_a_process_drop(DefaultIngestMode::default(), Some("strict"), true),
+        STRICT_OBJECTS,
+        "strict by header"
+    );
+    assert_eq!(
+        objects_after_a_process_drop(DefaultIngestMode::Strict, None, true),
+        STRICT_OBJECTS,
+        "strict by flag"
+    );
 }
 
 /// `--default-ingest-mode strict`: an export with no mode header is
@@ -537,7 +591,7 @@ mod otap {
 
     /// Opens one OTAP stream with `metadata` on its head, sends one gauge
     /// batch, and returns its status.
-    async fn send_one(
+    pub(super) async fn send_one(
         grpc_addr: std::net::SocketAddr,
         metadata: &[(&'static str, &str)],
     ) -> BatchStatus {
