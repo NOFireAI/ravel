@@ -310,7 +310,7 @@ use tracing::instrument::WithSubscriber;
 
 use crate::bucket::Bucket;
 use crate::build::{BuiltPart, PartPutRetry, put_part_with_ledger};
-use crate::codec::SegmentCodec;
+use crate::codec::{BuiltOutput, SegmentCodec};
 use crate::compact::CompactionInputSkipReason;
 use crate::config::{AdmissionMode, CompactorConfig, MergeCharges, MergeMemoryTracker};
 use crate::error::{MaintainError, MergeCursorBudgetSite, Result, TwoLevelCheck};
@@ -514,7 +514,7 @@ impl SegmentCodec for RlogCodec {
         inputs: &[InputRecord],
         catalogs: Vec<Self::Catalog>,
         input_set_hash: &[u8; 32],
-    ) -> Result<Vec<BuiltPart>> {
+    ) -> Result<BuiltOutput> {
         if inputs.len() != catalogs.len() {
             return Err(MaintainError::Invariant(
                 "inputs and catalogs length mismatch".to_string(),
@@ -557,30 +557,38 @@ impl SegmentCodec for RlogCodec {
             &mut |_| Ok(true),
         )
         .await?;
-        if let Some(result) = merged.count_index {
-            note_count_index(config, bucket, result);
-        }
-        Ok(merged.parts)
+        let count_index = merged.count_index.and_then(|result| {
+            note_count_index(config, bucket, &result);
+            match result {
+                CountIndexResult::Built(out) => Some(out),
+                CountIndexResult::NotBuilt { .. } => None,
+            }
+        });
+        Ok(BuiltOutput {
+            parts: merged.parts,
+            count_index,
+        })
     }
 }
 
 /// Logs an abandoned count index and leaves the output's result in the
 /// installed report (ADR-5255 decision 7). The compaction itself goes on
 /// either way.
-fn note_count_index(config: &CompactorConfig, bucket: &Bucket, result: CountIndexResult) {
-    if let CountIndexResult::Built(out) = &result
+fn note_count_index(config: &CompactorConfig, bucket: &Bucket, result: &CountIndexResult) {
+    if let CountIndexResult::Built(out) = result
         && let Some(cause) = out.abandoned
     {
         tracing::warn!(
             signal = ?bucket.signal,
             shard = bucket.shard,
             ingest_hour_bucket = bucket.ingest_hour_bucket,
+            reason = %cause.reason(),
             cause = %cause,
             "count index abandoned for this compaction output; the output is published without it"
         );
     }
     if let Some(report) = &config.count_index_report {
-        report.record(result);
+        report.record(result.clone());
     }
 }
 
@@ -1541,7 +1549,9 @@ async fn merge_catalogs_with_geometry(
     // `merge_catalogs` with the check off and build none, though decision 7
     // lists them; #5268 adds them.
     let index_plan = match geometry {
-        GeometryCheck::Refuse(_) => count_index::plan_for(config, bucket.signal),
+        GeometryCheck::Refuse(_) => count_index::plan_for(config, bucket.signal, || {
+            count_index::tokenizer_check(config)
+        }),
         GeometryCheck::Off => IndexPlan::Off,
     };
     // Only a bucket the D0 refusal would stop merges in two levels, and only
@@ -6390,7 +6400,7 @@ impl PartLanding<'_> {
     async fn put(&self, part: PendingPart) -> Result<BuiltPart> {
         let (object, stats) = part.encoded.wait().await?;
         if let (Some(worker), Some(slot)) = (self.count_index, part.staging) {
-            worker.commit(slot, part.part_index);
+            worker.commit(slot, part.part_index, &object);
         }
         finalize_part(
             self.store,
@@ -6737,7 +6747,7 @@ impl PartSink<'_> {
                 }
             };
             if let (Some(worker), Some(slot)) = (self.count_index.as_ref(), staging) {
-                worker.commit(slot, self.part_index);
+                worker.commit(slot, self.part_index, &object);
             }
             let built = finalize_part(
                 self.store,
@@ -14497,7 +14507,9 @@ mod tests {
         for input in &inputs {
             catalogs.push(RlogCodec::load_input_catalog(store, config, input).await?);
         }
-        let parts = RlogCodec::build_parts(store, config, &b, &inputs, catalogs, &hash).await?;
+        let parts = RlogCodec::build_parts(store, config, &b, &inputs, catalogs, &hash)
+            .await?
+            .parts;
         crate::publish::publish_record(
             store,
             config,

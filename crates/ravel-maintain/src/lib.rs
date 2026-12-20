@@ -93,7 +93,7 @@ pub use audit_retention::{AuditRetentionOutcome, sweep_audit_retention};
 pub use bucket::Bucket;
 pub use claim_guard::{Acquire, Checkpoint, ClaimGuard, ClaimSkip, ClaimSkipReason, Verdict};
 pub use clock::{Clock, FixedClock};
-pub use codec::{RsegCodec, SegmentCodec};
+pub use codec::{BuiltOutput, RsegCodec, SegmentCodec};
 pub use compact::{
     COMPACTION_INPUT_SKIP_SIGNALS, ClaimAcquisition, ClaimedCompaction, CompactionInputSkipReason,
     CompactionOutcome, CompactionRefusedReason, buckets_held_out_of_window_total,
@@ -187,7 +187,7 @@ pub use rewrite::{MigrateOutcome, RewriteOutcome, migrate_bucket_format, rewrite
 pub use rlog::RlogCodec;
 pub use rlog::count_index::{
     CountIndexReport, CountIndexResult, NOT_BUILT_SCATTER, NOT_BUILT_SHARE_TOO_SMALL,
-    NOT_BUILT_SIGNAL,
+    NOT_BUILT_SIGNAL, NOT_BUILT_TOKENIZER,
 };
 #[doc(hidden)]
 pub use rlog::count_index::{ReadBackOutcome, count_index_read_back_blocks};

@@ -88,7 +88,7 @@ use crate::bucket::Bucket;
 use crate::build::{BuiltPart, PartPut, PartPutRetry, put_part_with_ledger};
 use crate::claim_guard::{BucketClaim, Checkpoint, ClaimSkipReason, claim_bucket};
 use crate::clock::Clock;
-use crate::codec::{RsegCodec, SegmentCodec};
+use crate::codec::{BuiltOutput, RsegCodec, SegmentCodec};
 use crate::config::CompactorConfig;
 use crate::error::{MaintainError, Result};
 use crate::publish::{
@@ -690,7 +690,12 @@ async fn rewrite_and_publish_guarded<C: SegmentCodec>(
         hash = ravel_commit::erasure::compute_compaction_input_set_hash(&identities);
     }
 
-    let parts = C::build_parts(store, config, bucket, &inputs, catalogs, &hash).await?;
+    // The output's count index is not published yet: #5268's W2 PUTs it
+    // before the record and names it there.
+    let BuiltOutput {
+        parts,
+        count_index: _,
+    } = C::build_parts(store, config, bucket, &inputs, catalogs, &hash).await?;
 
     // Cancellation checkpoint 5 (ADR-1029 decision 3): the last quiescent
     // point before the record PUT. A claim lost here stops the run with every
