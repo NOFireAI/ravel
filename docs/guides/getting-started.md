@@ -170,9 +170,9 @@ demo/walkthrough.sh
 
 It sends one export with `x-ravel-ingest-mode: strict`, reads the
 `x-ravel-commit-token` response header, and queries the write back with
-`min_commit_token`. Only a strict acknowledgement returns a token, and a
-small buffered write is not queryable for up to about 40 seconds. It checks each step and exits
-non-zero on a failure.
+`min_commit_token`. Only a strict acknowledgement returns a token, and at the default flush settings
+a small buffered write is not queryable for up to about 40 seconds. It checks
+each step and exits non-zero on a failure.
 
 With the token, the catalog reads that write's commit record directly instead
 of waiting for a fresh listing, so the query is sure to include the write. A
@@ -195,9 +195,11 @@ kill.
 
 The guarantee covers strict acknowledgement only. Buffered acknowledgement,
 the default for a request without the header, answers before the flush and
-returns no commit token, so a crash can lose acknowledged rows: about 2 s plus
-the flush for a buffer with at least 256 KiB of estimated object bytes, and
-about 40 s plus the flush for a smaller one. Acknowledged rows can also be
+returns no commit token, so a crash can lose acknowledged rows, at the default flush
+settings about 2 s plus the flush for a buffer with at least 256 KiB of
+estimated object bytes, and about 40 s plus the flush for a smaller one. With
+`--idle-flush-byte-floor` set, a buffer below that floor can wait up to 1 h
+before its flush opens. Acknowledged rows can also be
 lost without a crash, when a flush cannot complete within its time budget.
 Run the server with
 `--default-ingest-mode strict` for no acknowledged loss in a crash without
@@ -360,8 +362,8 @@ workload identity, the hierarchical-namespace refusal and the flags
 Generate an OTLP metrics export with current timestamps, send it under
 strict acknowledgement, and keep the response headers. The
 `x-ravel-ingest-mode: strict` header is what returns a commit token: without
-it the server's default, buffered mode answers with no token, and a write
-this small is not queryable for up to about 40 seconds.
+it the server's default, buffered mode answers with no token, and at the default
+flush settings a write this small is not queryable for up to about 40 seconds.
 
 ```sh
 cargo run -p ravel-server --example gen_otlp_fixture > fixture.pb

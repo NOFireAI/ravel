@@ -461,9 +461,18 @@ fn readme_does_not_claim_a_clean_shutdown_makes_buffered_loss_crash_only() {
     );
 }
 
+/// The crash window below a non-zero `--idle-flush-byte-floor` (ADR-1737):
+/// the 2 s and 40 s figures hold only at the default flush settings, and a
+/// buffer under the floor waits for the sub-floor hold, up to
+/// `max_flush_lifetime`, before its flush opens.
+const FLOOR_WINDOW_SENTENCE: &str = "With `--idle-flush-byte-floor` set, a buffer below that floor can \
+     wait up to 1 h before its flush opens";
+
 /// Every document that states the buffered default (ADR-5361) states, in
-/// the same document, the crash window under it and the flag value that
-/// removes it, and none still calls strict the default or buffered opt-in.
+/// the same document, the crash window under it at the default flush
+/// settings, the longer window a non-zero `--idle-flush-byte-floor` opens,
+/// and the flag value that removes it, and none still calls strict the
+/// default or buffered opt-in.
 #[test]
 fn documents_stating_the_buffered_default_name_the_window_and_the_strict_flag() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
@@ -484,8 +493,10 @@ fn documents_stating_the_buffered_default_name_the_window_and_the_strict_flag() 
         let text = normalized(&root.join(document));
         for required in [
             "--default-ingest-mode",
+            "at the default flush settings",
             "about 2 s plus the flush for a buffer with at least 256 KiB of estimated object bytes",
             "about 40 s plus the flush for a smaller one",
+            FLOOR_WINDOW_SENTENCE,
         ] {
             assert!(
                 text.contains(required),
@@ -504,6 +515,30 @@ fn documents_stating_the_buffered_default_name_the_window_and_the_strict_flag() 
                 "{document} still says {stale:?}, which ADR-5361 made false"
             );
         }
+    }
+}
+
+/// The `--default-ingest-mode` help, read through the generated flag
+/// reference, qualifies the 2 s and 40 s figures with the default flush
+/// settings and names the longer window under `--idle-flush-byte-floor`.
+#[test]
+fn default_ingest_mode_help_names_the_floor_window() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let text = normalized(&root.join("docs/reference/ravel-server-flags.md"));
+    let row = text
+        .split("| `--default-ingest-mode` |")
+        .nth(1)
+        .and_then(|rest| rest.split(" | `--").next())
+        .expect("the flag reference has a --default-ingest-mode row");
+    for required in [
+        "at the default flush settings",
+        "about 40 s plus the flush for a smaller one",
+        FLOOR_WINDOW_SENTENCE,
+    ] {
+        assert!(
+            row.contains(required),
+            "the --default-ingest-mode help does not state {required:?}"
+        );
     }
 }
 
