@@ -244,16 +244,34 @@ struct Answer {
 }
 
 async fn post(base: &str, sig: Sig, mode: Option<&str>, key: Option<&str>, ts_ns: i64) -> Answer {
+    let mut headers: Vec<(&'static str, &[u8])> = Vec::new();
+    if let Some(mode) = mode {
+        headers.push((MODE, mode.as_bytes()));
+    }
+    if let Some(key) = key {
+        headers.push((KEY, key.as_bytes()));
+    }
+    post_raw(base, sig, &headers, ts_ns).await
+}
+
+/// [`post`] with `headers` sent as given, in order: a name may repeat and a
+/// value need not be text.
+async fn post_raw(
+    base: &str,
+    sig: Sig,
+    headers: &[(&'static str, &[u8])],
+    ts_ns: i64,
+) -> Answer {
     let mut request = reqwest::Client::new()
         .post(format!("{base}{}", sig.path()))
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(sig.body(ts_ns));
-    if let Some(mode) = mode {
-        request = request.header(MODE, mode);
-    }
-    if let Some(key) = key {
-        request = request.header(KEY, key);
+    for (name, value) in headers {
+        request = request.header(
+            *name,
+            reqwest::header::HeaderValue::from_bytes(value).expect("a valid header value"),
+        );
     }
     let response = request.send().await.expect("export completes");
     Answer {
@@ -340,8 +358,8 @@ fn objects_after_a_process_drop(
         );
         #[cfg(feature = "otap")]
         {
-            let metadata: &[(&'static str, &str)] = match mode {
-                Some(mode) => &[(MODE, mode)],
+            let metadata: &[(&'static str, &[u8])] = match mode {
+                Some(mode) => &[(MODE, mode.as_bytes())],
                 None => &[],
             };
             let status = otap::send_one(grpc_addr, metadata).await;
@@ -420,10 +438,15 @@ async fn the_strict_default_answers_a_headerless_export_with_a_token() {
     assert_eq!(answer.token, None, "the header opts out of the default");
 
     let grpc_addr = running.grpc_addr.expect("gRPC listener binds in All mode");
-    assert!(
-        grpc_metrics_export(grpc_addr, None).await.is_some(),
-        "a headerless gRPC export is strict under the strict default"
-    );
+    for sig in SIGNALS {
+        assert!(
+            grpc_export(grpc_addr, sig, &[], now_ns())
+                .await
+                .expect("export accepted")
+                .is_some(),
+            "{sig:?}: a headerless gRPC export is strict under the strict default"
+        );
+    }
 
     running.shutdown().await.expect("graceful shutdown");
 }
@@ -434,43 +457,211 @@ async fn grpc_metrics_export(
     grpc_addr: std::net::SocketAddr,
     mode: Option<&'static str>,
 ) -> Option<String> {
-    let mut client = MetricsServiceClient::connect(format!("http://{grpc_addr}"))
+    let metadata: &[(&'static str, &[u8])] = match mode {
+        Some(mode) => &[(MODE, mode.as_bytes())],
+        None => &[],
+    };
+    grpc_export(grpc_addr, Sig::Metrics, metadata, now_ns())
         .await
-        .expect("connect to gRPC listener");
-    let mut request = tonic::Request::new(metrics_request(now_ns()));
-    request.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {TOKEN}").parse().expect("valid metadata"),
-    );
-    if let Some(mode) = mode {
-        request
-            .metadata_mut()
-            .insert(MODE, tonic::metadata::MetadataValue::from_static(mode));
-    }
-    let response = client.export(request).await.expect("export accepted");
-    response
-        .metadata()
-        .get(COMMIT_TOKEN)
-        .map(|value| value.to_str().expect("ascii token").to_string())
+        .expect("export accepted")
 }
 
-/// Reachability on OTLP/gRPC: under the default configuration a headerless
-/// export succeeds with no commit token and stores nothing yet; the same
-/// export asking for strict returns one.
+/// Exports one `sig` record over OTLP/gRPC with `metadata` appended in
+/// order (a name may repeat and a value need not be text), and returns the
+/// commit token the response metadata carries, if any, or the refusal.
+async fn grpc_export(
+    grpc_addr: std::net::SocketAddr,
+    sig: Sig,
+    metadata: &[(&'static str, &[u8])],
+    ts_ns: i64,
+) -> Result<Option<String>, tonic::Status> {
+    use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
+    use opentelemetry_proto::tonic::collector::trace::v1::trace_service_client::TraceServiceClient;
+
+    fn prepare<T>(message: T, metadata: &[(&'static str, &[u8])]) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {TOKEN}").parse().expect("valid metadata"),
+        );
+        for (name, value) in metadata {
+            request.metadata_mut().append(
+                *name,
+                tonic::metadata::MetadataValue::try_from(*value).expect("a valid metadata value"),
+            );
+        }
+        request
+    }
+    let endpoint = format!("http://{grpc_addr}");
+    let body = sig.body(ts_ns);
+    let response_metadata = match sig {
+        Sig::Metrics => MetricsServiceClient::connect(endpoint)
+            .await
+            .expect("connect to gRPC listener")
+            .export(prepare(
+                ExportMetricsServiceRequest::decode(body.as_slice()).expect("metrics request"),
+                metadata,
+            ))
+            .await?
+            .metadata()
+            .clone(),
+        Sig::Logs => LogsServiceClient::connect(endpoint)
+            .await
+            .expect("connect to gRPC listener")
+            .export(prepare(
+                ExportLogsServiceRequest::decode(body.as_slice()).expect("logs request"),
+                metadata,
+            ))
+            .await?
+            .metadata()
+            .clone(),
+        Sig::Traces => TraceServiceClient::connect(endpoint)
+            .await
+            .expect("connect to gRPC listener")
+            .export(prepare(
+                ExportTraceServiceRequest::decode(body.as_slice()).expect("trace request"),
+                metadata,
+            ))
+            .await?
+            .metadata()
+            .clone(),
+    };
+    Ok(response_metadata
+        .get(COMMIT_TOKEN)
+        .map(|value| value.to_str().expect("ascii token").to_string()))
+}
+
+/// Reachability on OTLP/gRPC, for each signal: under the default
+/// configuration a headerless export succeeds with no commit token and
+/// stores nothing yet; the same export asking for strict returns one, with
+/// its data object stored before the answer.
 #[tokio::test]
 async fn grpc_export_is_buffered_by_default_and_strict_on_request() {
     let store = Arc::new(MemoryStore::new());
     let running = start(DefaultIngestMode::default(), store.clone()).await;
     let grpc_addr = running.grpc_addr.expect("gRPC listener binds in All mode");
 
-    assert_eq!(grpc_metrics_export(grpc_addr, None).await, None);
-    assert_eq!(data_objects(&store, Sig::Metrics).await, 0);
-    assert!(
-        grpc_metrics_export(grpc_addr, Some("strict"))
+    for sig in SIGNALS {
+        let token = grpc_export(grpc_addr, sig, &[], now_ns())
             .await
-            .is_some()
+            .expect("export accepted");
+        assert_eq!(token, None, "{sig:?}: a buffered answer has no token");
+        assert_eq!(
+            data_objects(&store, sig).await,
+            0,
+            "{sig:?}: a buffered answer comes before the flush"
+        );
+    }
+    for sig in SIGNALS {
+        let token = grpc_export(grpc_addr, sig, &[(MODE, b"strict")], now_ns())
+            .await
+            .expect("export accepted");
+        assert!(token.is_some(), "{sig:?}: a strict answer carries a token");
+        assert!(data_objects(&store, sig).await >= 1, "{sig:?}");
+    }
+
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// A mode header sent twice with different values is strict in either
+/// order, over OTLP/HTTP and OTLP/gRPC for each signal, under the buffered
+/// default; the same known value twice reads as that value.
+#[tokio::test]
+async fn a_repeated_mode_header_is_strict_unless_its_values_agree() {
+    let store = Arc::new(MemoryStore::new());
+    let running = start(DefaultIngestMode::Buffered, store.clone()).await;
+    let base = format!("http://{}", running.http_addr);
+    let grpc_addr = running.grpc_addr.expect("gRPC listener binds in All mode");
+
+    let rows: [(&[&[u8]], bool); 4] = [
+        (&[b"strict", b"buffered"], true),
+        (&[b"buffered", b"strict"], true),
+        (&[b"buffered", b"buffered"], false),
+        (&[b"strict", b"strict"], true),
+    ];
+    for sig in SIGNALS {
+        for (values, strict) in rows {
+            let headers: Vec<(&'static str, &[u8])> =
+                values.iter().map(|value| (MODE, *value)).collect();
+            let http = post_raw(&base, sig, &headers, now_ns()).await;
+            assert_eq!(http.status, 200, "{sig:?} {values:?}");
+            assert_eq!(http.token.is_some(), strict, "HTTP {sig:?} {values:?}");
+            let grpc = grpc_export(grpc_addr, sig, &headers, now_ns())
+                .await
+                .expect("export accepted");
+            assert_eq!(grpc.is_some(), strict, "gRPC {sig:?} {values:?}");
+        }
+    }
+
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// An idempotency key that is not text, sent over OTLP/gRPC with no mode,
+/// works as it does over HTTP: the logs export is strict under the buffered
+/// default, gets a commit token and writes its marker, and a retry with the
+/// same key replays that token and stores nothing new.
+#[tokio::test]
+async fn a_grpc_export_keyed_with_non_text_bytes_is_strict_and_its_retry_stores_nothing() {
+    const NON_TEXT_KEY: &[u8] = b"order-\xff-3";
+
+    let store = Arc::new(MemoryStore::new());
+    let running = start(DefaultIngestMode::Buffered, store.clone()).await;
+    let grpc_addr = running.grpc_addr.expect("gRPC listener binds in All mode");
+
+    let ts = now_ns();
+    let token = grpc_export(grpc_addr, Sig::Logs, &[(KEY, NON_TEXT_KEY)], ts)
+        .await
+        .expect("export accepted")
+        .expect("a non-text key without a mode is strict");
+    assert_eq!(log_markers(&store).await, 1, "the strict keyed export marks");
+    let objects = data_objects(&store, Sig::Logs).await;
+    assert!(objects >= 1);
+
+    let retry = grpc_export(grpc_addr, Sig::Logs, &[(KEY, NON_TEXT_KEY)], ts)
+        .await
+        .expect("retry accepted");
+    assert_eq!(retry.as_deref(), Some(token.as_str()), "replayed");
+    assert_eq!(
+        data_objects(&store, Sig::Logs).await,
+        objects,
+        "nothing new"
     );
-    assert!(data_objects(&store, Sig::Metrics).await >= 1);
+    assert_eq!(log_markers(&store).await, 1);
+
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// A key over the 128-byte limit that is not text is refused on both
+/// transports, for logs and traces, before anything is stored: 400 over
+/// HTTP and INVALID_ARGUMENT over gRPC.
+#[tokio::test]
+async fn an_over_long_non_text_key_is_refused_on_both_transports() {
+    let mut key = vec![b'k'; 128];
+    key.push(0xff);
+
+    let store = Arc::new(MemoryStore::new());
+    let running = start(DefaultIngestMode::Buffered, store.clone()).await;
+    let base = format!("http://{}", running.http_addr);
+    let grpc_addr = running.grpc_addr.expect("gRPC listener binds in All mode");
+
+    for sig in [Sig::Logs, Sig::Traces] {
+        let http = post_raw(&base, sig, &[(KEY, key.as_slice())], now_ns()).await;
+        assert_eq!(http.status, 400, "HTTP {sig:?}");
+        let status = grpc_export(grpc_addr, sig, &[(KEY, key.as_slice())], now_ns())
+            .await
+            .expect_err("an over-long key is refused");
+        assert_eq!(
+            status.code(),
+            tonic::Code::InvalidArgument,
+            "gRPC {sig:?}: {status:?}"
+        );
+        assert!(
+            status.message().contains("129 bytes"),
+            "gRPC {sig:?}: {status:?}"
+        );
+        assert_eq!(data_objects(&store, sig).await, 0, "{sig:?}");
+    }
+    assert_eq!(log_markers(&store).await, 0);
 
     running.shutdown().await.expect("graceful shutdown");
 }
@@ -593,7 +784,7 @@ mod otap {
     /// batch, and returns its status.
     pub(super) async fn send_one(
         grpc_addr: std::net::SocketAddr,
-        metadata: &[(&'static str, &str)],
+        metadata: &[(&'static str, &[u8])],
     ) -> BatchStatus {
         let mut encoder = MetricsStreamEncoder::new("default-mode-test").expect("new encoder");
         let batch = encoder
@@ -621,9 +812,10 @@ mod otap {
             format!("Bearer {TOKEN}").parse().expect("valid metadata"),
         );
         for (name, value) in metadata {
-            request
-                .metadata_mut()
-                .insert(*name, value.parse().expect("valid metadata"));
+            request.metadata_mut().append(
+                *name,
+                tonic::metadata::MetadataValue::try_from(*value).expect("valid metadata"),
+            );
         }
         let mut inbound = client
             .arrow_metrics(request)
@@ -653,18 +845,48 @@ mod otap {
         assert!(status.status_message.is_empty(), "no commit token");
         assert_eq!(data_objects(&store, Sig::Metrics).await, 0);
 
-        let status = send_one(grpc_addr, &[(MODE, "strict")]).await;
+        let status = send_one(grpc_addr, &[(MODE, b"strict")]).await;
         assert_eq!(status.status_code, StatusCode::Ok as i32);
         assert!(!status.status_message.is_empty(), "a commit token");
         let stored = data_objects(&store, Sig::Metrics).await;
         assert!(stored >= 1);
 
-        let status = send_one(grpc_addr, &[(KEY, "stream-1")]).await;
+        let status = send_one(grpc_addr, &[(KEY, b"stream-1")]).await;
         assert_eq!(status.status_code, StatusCode::Ok as i32);
         assert!(
             !status.status_message.is_empty(),
             "a key without a mode makes the stream strict"
         );
+
+        running.shutdown().await.expect("graceful shutdown");
+    }
+
+    /// The stream-open metadata reaches the OTAP resolver as it does a unary
+    /// export's, under the buffered default: a key that is not text and no
+    /// mode is strict, a mode sent twice with different values is strict in
+    /// either order, and the same known value twice reads as that value.
+    #[tokio::test]
+    async fn otap_stream_reads_a_non_text_key_and_repeated_modes_as_unary_exports_do() {
+        let store = Arc::new(MemoryStore::new());
+        let running = start(DefaultIngestMode::Buffered, store.clone()).await;
+        let grpc_addr = running.grpc_addr.expect("gRPC listener binds in All mode");
+
+        let rows: [(&[(&'static str, &[u8])], bool); 5] = [
+            (&[(KEY, b"stream-\xff-2")], true),
+            (&[(MODE, b"strict"), (MODE, b"buffered")], true),
+            (&[(MODE, b"buffered"), (MODE, b"strict")], true),
+            (&[(MODE, b"buffered"), (MODE, b"buffered")], false),
+            (&[(MODE, b"strict"), (MODE, b"strict")], true),
+        ];
+        for (metadata, strict) in rows {
+            let status = send_one(grpc_addr, metadata).await;
+            assert_eq!(status.status_code, StatusCode::Ok as i32, "{metadata:?}");
+            assert_eq!(
+                !status.status_message.is_empty(),
+                strict,
+                "{metadata:?}: a commit token exactly when strict"
+            );
+        }
 
         running.shutdown().await.expect("graceful shutdown");
     }
