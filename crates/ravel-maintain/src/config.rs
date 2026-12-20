@@ -2542,8 +2542,9 @@ pub struct CompactorConfig {
     /// began (issue #5202). Off Linux the CPU is not measured and no idle
     /// permit is handed out, so no step runs on the idle tier there. On
     /// Linux an idle step runs on the process's maintenance CPU pool, whose
-    /// threads run at nice 19; a part encode or read-back that does so runs
-    /// without the read gate. The most idle permits one unit can hold is the
+    /// threads run under the idle scheduling policy and nice 19, or at
+    /// nice 19 alone where the kernel refuses the policy; a part encode or
+    /// read-back that does so runs without the read gate. The most idle permits one unit can hold is the
     /// usable cores less its share, a bound it shares with the units beside
     /// it. Share permits are handed out as with this off, whatever the
     /// process's count is. Nothing reserves the idle cores: the route's

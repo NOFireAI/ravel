@@ -1419,8 +1419,10 @@ pub struct Cli {
     /// and until the first window ends no idle permit is handed out. Off
     /// Linux the CPU is not measured: units run on their own cores alone,
     /// as with this flag off, and no pool is started. An idle step runs on
-    /// a pool of `ravel-maint-cpu-N` threads that set themselves to nice 19.
-    /// A part encode or read-back that does so takes no read gate permit.
+    /// a pool of `ravel-maint-cpu-N` threads that set themselves to the idle
+    /// scheduling policy (SCHED_IDLE) where the kernel allows it, and to
+    /// nice 19. A part encode or read-back that does so takes no read gate
+    /// permit.
     /// Nothing reserves the idle cores, so a unit is still planned and
     /// priced on its own cores alone. The unit's "scatter route built the
     /// unit" line reports `cpu_idle_cores`, the usable cores less the unit's
@@ -1443,23 +1445,27 @@ pub struct Cli {
     /// spill's input decodes and group pushes, and the build's entry
     /// listings, scratch reads, window steps, part encodes and part
     /// read-backs, each hold one and run on a `ravel-maint-cpu-N` thread at
-    /// nice 19; a part encode or read-back takes no read gate permit. The
+    /// low priority; a part encode or read-back takes no read gate permit. The
     /// pool has one thread per usable core, so a step that holds a permit
     /// can still wait for a thread. The unit's spill runs up to one worker
     /// more than the physical cores of the process's affinity mask (counted
     /// up to the usable cores) where that is above its share and the
     /// workers fit the unit's memory: 5 on a node of 8 vCPUs on 4 physical
     /// cores at a share of 3. Its range workers and encode tasks follow the
-    /// share, and its price and admission do not change. The flag does not
-    /// set the idle scheduling policy. Off Linux, and when no pool thread
+    /// share, and its price and admission do not change. Each pool thread
+    /// sets the idle scheduling policy (SCHED_IDLE) and nice 19 on itself;
+    /// when the kernel refuses the policy the thread stays at nice 19 and
+    /// the process logs one warning. Off Linux, and when no pool thread
     /// could lower its priority, the unit runs as with the flag off and the
-    /// process logs a warning. Refused with --maintain-unit-cpu-budget. A
-    /// nice value does not arbitrate the two threads of one physical core,
-    /// so a low-priority step beside ingest on an SMT node can slow it. The
+    /// process logs a warning. Refused with --maintain-unit-cpu-budget.
+    /// Neither the idle policy nor a nice value arbitrates the two threads
+    /// of one physical core, so a low-priority step beside ingest on an SMT
+    /// node can slow it. The
     /// unit's "scatter route built the unit" line reports
     /// `cpu_low_priority` (true for a unit that ran this way) and
-    /// `cpu_sched_policy` (`nice19`, or `sched_idle` when the pool's threads
-    /// read back the idle policy, and `none` for any other unit), and
+    /// `cpu_sched_policy` (`sched_idle` when the pool's threads read back
+    /// the idle policy, `nice19` when they read back nice 19 without it, and
+    /// `none` for any other unit), and
     /// `spill_worker_bound` `physical_cores` for a spill at that count; for
     /// such a unit `cpu_idle_cores` is its permits,
     /// `cpu_idle_peak_running` the most held at once, `cpu_idle_busy_ns` and
