@@ -77,7 +77,8 @@ Two things stop the server getting there today, in this order:
 2. **The default ceiling cannot hold the charge.** The 79,664-row objects
    carried about 200 MB of charge per buffer. Four shards is about 800 MB
    against the 512 MiB default `--max-ingest-buffer-bytes`. A write past
-   the ceiling is shed, and a buffered-mode shed is a dropped line.
+   the ceiling is shed, and a buffered-mode shed is a dropped line for a
+   client that does not retry (see the lost-lines amendment below).
 
 So the accounting has to be right before the trigger moves.
 
@@ -340,7 +341,9 @@ buffers on a server cannot hold more than a quarter of the ceiling in
 total: each of the tenant's log buffers flushes at a quarter of the
 ceiling divided by the tenant's shard count, 32 MiB at the defaults,
 against the 64 MiB backstop of today. T2 is then re-run. If that also
-sheds, decision 1 ships alone and this ADR records the result.
+sheds, decision 1 ships alone and this ADR records the result. The
+re-run did shed; the lost-lines amendment below records it and replaces
+this rule for T3.
 
 ## Task decomposition
 
@@ -454,3 +457,68 @@ compacted with `--max-flush-lifetime 0s --late-commit-fence off`, since a
 plain compaction right after a load finds no sealed hour; the two arms'
 passes were interleaved; and arm S's pass after compaction ran in the
 hour after its fold, which cost it 9 LISTs per try against 1.
+
+## Amendment (2026-12-20): the lost-lines amendment, T2's result and what T3 is judged by
+
+<!-- amendment-applies: sections="Context|Expected figures" pointer="lost-lines amendment" -->
+
+### T2 missed its shed test
+
+Both T2 builds were measured on the fleet bench at default flags, buffered
+mode (#5348 comments 7881737735 and 7883436891). The fallback cap of the
+kill rule is in the second one. Neither is merged.
+
+| figure, buffered mode | registered for the capped build | base `8f78ee582` | uncapped `45957d18b` | capped `6c51eaea0` | source |
+|---|---|---|---|---|---|
+| requests shed of 2,000, 8 clients | at most the base's median | 784, 912, 913 | 1,236, 1,415, 1,416 | 972, 1,059, 1,200: miss | #5348 comment 7883436891 |
+| requests shed, 2 clients | 0 | 0 | 0 | 0: hit | #5348 comment 7883436891 |
+| budget peak over the ceiling, 2 clients | at most 0.60 | 0.13 | 0.94 to 0.96 | 0.48 to 0.49: hit | #5348 comment 7883436891 |
+| data plus commit PUTs per million lines | 36 to 53 | 196 | 25 | 46: hit | #5348 comment 7883436891 |
+
+The memory precondition held: the columnar charge is 0.93 of the bytes the
+allocator holds at 10,000, 40,000 and 80,000 rows (#5348 comment
+7881737735). The 8-client miss is real. The bench client sends each request
+once, so the shed fraction is the count over 2,000, and the capped runs do
+not overlap the base's. At that setting clients offer 1.42 to 1.60 million
+lines per second without pacing, and the base sheds too.
+
+### A shed is not always a lost line
+
+The Context section called a buffered-mode shed a dropped line. That is
+true of a client that does not retry. The server answers a shed with 429
+and `Retry-After: 1`. On the 2026-12-19 cluster run the writer retried:
+instances with 103 sheds at the 100,000 step, and 12 and 19 at the 170,000
+step, lost no line at those steps (read from the run's exported series).
+
+### What T3 is judged by now
+
+This loosens the kill rule, after T2's miss, by the project owner's
+decision. Under the old rule a shed at T3 that the base does not have stops
+decision 2. Under this one, only lost data, a lower ceiling or a client
+sweep result does. Sheds are reported beside the verdict.
+
+T3 runs three capped instances and three base instances in buffered mode
+and one capped instance in strict mode, at the same time, with the ramp,
+flags and node shape of the 2026-12-19 run. A lost line is one the writer
+dropped at its full queue (`logbench_lines_dropped_total`) or gave up on
+after its retries (`logbench_send_line_errors_total`).
+
+| T3 figure | band | source | outside means |
+|---|---|---|---|
+| lines lost, each capped buffered instance, through the 170,000 step | 0 | measured 2026-12-19: 0 | decision 2 does not ship |
+| buffered ceiling, each capped instance | 170,000 step stored at 90% or better | measured 2026-12-19: 170k to 178k | decision 2 does not ship |
+| strict ceiling, capped instance | 84,000 to 90,000 | measured 2026-12-19: 85.8k to 88.6k | decision 2 does not ship |
+| PUTs per million lines before compaction, capped buffered, 120,000 step | 30 to 50 | predicted, as registered above; 46 on the bench | above 50: the saving is not what the bench showed, read the trigger split before shipping |
+| sheds per step, both arms | reported | predicted: the capped arm sheds more at 170,000 | no verdict |
+| the 180,000 step | reported | measured 2026-12-19: identical builds lost 0.71M to 4.61M lines | no verdict |
+
+The run gives no verdict if a base instance loses a line before the 180,000
+step or misses the 170,000 step, if any instance restarts, or if the
+writers start at another minute of the hour than the 2026-12-19 run did
+(23 minutes past, within two minutes), since that decides which step a
+compaction lands on. A run with no verdict does not ship decision 2.
+
+Before T3, a sweep of 3 to 6 bench clients compares the two builds. If at
+any count the base sheds in none of five repetitions and the capped build
+in two or more, decision 2 does not ship and T3 is not run (registered on
+#5348, comment 7884462371). Passing it proves nothing about safety.
