@@ -88,15 +88,19 @@ The `frame_pointers` check is not evaluated, not passed, when
 `frame_pointer_build_check` cannot verify the executable (a host that is not
 x86_64, or an executable that is not ELF). Without
 `--allow-unverified-frame-pointers` every arm is then unreadable, with the
-reason `frame_pointers not evaluated`; the arms still run, the bench prints one
-stderr line before the first arm saying so, and the exit code is unchanged
-because a check that is not evaluated is not a failure. With the flag, that one
-check no longer blocks reading; a refused build is unreadable either way. The
-text table prints `build not verified` whenever the check was not evaluated,
-and the JSON carries `frame_pointers_verified` (true only when the check
-verified the executable) and the flag under `flags`. On a host that is not
-x86_64 no arm is readable without the flag. On an x86_64 ELF build nothing
-changes.
+reason `frame_pointers not evaluated`; the arms still run, and the bench prints
+one stderr line before the first arm saying so. The `frame_pointers` check
+does not fail the run itself: a check that is not evaluated is neither a pass
+nor a failure. Without the flag, it also blocks the allocator share bands, so
+with the flag off the share bands are not evaluated either and cannot fail the
+run. With the flag, the `frame_pointers` check no longer blocks reading; a
+refused build is unreadable either way. The text table prints `build not
+verified` whenever the check was not evaluated, and the JSON carries
+`frame_pointers_verified` (true only when the check verified the executable)
+and the flag under `flags`. On a host that is not x86_64 no arm is readable
+without the flag. On an x86_64 ELF build nothing changes in the checks,
+readability or exit code; the two new JSON fields, `frame_pointers_verified`
+and `flags.allow_unverified_frame_pointers`, are present there too.
 
 Checks: `profiling_feature`, `frame_pointers`, and per arm
 `<arm>_samples_in_band`, `<arm>_samples_ratio_in_band`,
@@ -105,21 +109,24 @@ Checks: `profiling_feature`, `frame_pointers`, and per arm
 `<arm>_unprofiled_harness_checks` (every `logs_ingest_cpu` check the
 repetition evaluated passed). Every check except the two allocator share
 bands is a validity check. An arm is readable (`readable` in the JSON) when
-every validity check of the build and the arm passed and its samples over
-expected is at least `MIN_READABLE_SAMPLES_RATIO`, 0.80 (issue #5195,
-comment 7858149854), whatever ratio band was passed: at 997 Hz the ratio band
-is 0.10 to 0.35, so an arm can pass every validity check there and still not
-be readable. An arm's `<arm>_alloc_share_in_band` check is evaluated only
-when the arm is readable; otherwise it is not evaluated and its detail names
-the same reasons the direction gives below. The JSON field
+every validity check of the build and the arm passed, except that with
+`--allow-unverified-frame-pointers` a `frame_pointers` check that was not
+evaluated does not block reading, and its samples over expected is at least
+`MIN_READABLE_SAMPLES_RATIO`, 0.80 (issue #5195, comment 7858149854),
+whatever ratio band was passed: at 997 Hz the ratio band is 0.10 to 0.35, so
+an arm can pass every validity check there and still not be readable. An
+arm's `<arm>_alloc_share_in_band` check is evaluated only when the arm is
+readable; otherwise it is not evaluated and its detail names the same
+reasons the direction gives below. The JSON field
 `alloc_share_evaluated_arms` lists the arms whose share band was evaluated,
 so a run that evaluated none shows an empty list. Whether the direct arm's
 inline-chain share is below the row
 arm's is reported, not checked, and only when both arms are readable: then
 the JSON has `direct_share_below_row`. Otherwise the table prints `not
-evaluated` with the reasons, the failed checks and, when the ratio is below
-the floor, `<arm>_samples_ratio <ratio> below MIN_READABLE_SAMPLES_RATIO
-0.80`, and the JSON has `direction_not_evaluated` listing the same reasons.
+evaluated` with the reasons, the checks that block reading and, when the
+ratio is below the floor, `<arm>_samples_ratio <ratio> below
+MIN_READABLE_SAMPLES_RATIO 0.80`, and the JSON has `direction_not_evaluated`
+listing the same reasons.
 An arm that is not readable prints the same reasons in place of its
 allocator µs per line.
 
@@ -182,7 +189,7 @@ allocator µs per line.
 | Unattributed share | both | at most 0.02 | `MAX_UNATTRIBUTED_SHARE`, crates/ravel-bench/src/profiling.rs |
 | Allocator share, inline-chain rule | row | 0.05 to 0.30, read only at 199 Hz and only if that run's ratio band held | issue #5195, comments 7728413577, 7856754426 and 7858149854 |
 | Allocator share, inline-chain rule | direct | 0.03 to 0.30, read only at 199 Hz and only if that run's ratio band held | issue #5195, comments 7728413577, 7856754426 and 7858149854 |
-| Direction: direct share below row share | both | reported, not checked, only when both arms are readable (every validity check passed and samples over expected at least 0.80) | issue #5195, comments 7728413577, 7856754426 and 7858149854 |
+| Direction: direct share below row share | both | reported, not checked, only when both arms are readable (see "readable" above) | issue #5195, comments 7728413577, 7856754426 and 7858149854 |
 
 The registered 199 Hz direct band starts at 2,990, the product 15,000 x
 199/997 = 2,993.98 rounded to the nearest ten. With no `--direct-samples-band`
