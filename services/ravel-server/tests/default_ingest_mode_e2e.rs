@@ -870,7 +870,8 @@ mod otap {
         let running = start(DefaultIngestMode::Buffered, store.clone()).await;
         let grpc_addr = running.grpc_addr.expect("gRPC listener binds in All mode");
 
-        let rows: [(&[(&'static str, &[u8])], bool); 5] = [
+        type Metadata = &'static [(&'static str, &'static [u8])];
+        let rows: [(Metadata, bool); 5] = [
             (&[(KEY, b"stream-\xff-2")], true),
             (&[(MODE, b"strict"), (MODE, b"buffered")], true),
             (&[(MODE, b"buffered"), (MODE, b"strict")], true),
