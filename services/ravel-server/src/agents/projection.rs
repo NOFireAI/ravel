@@ -666,4 +666,26 @@ mod tests {
         };
         assert!(error.contains("future skew"), "{error}");
     }
+
+    /// The projector advances past a batch on its acknowledgement, so the
+    /// endpoint sink names the durable mode itself: without it, a gateway
+    /// at its buffered default would answer from memory.
+    #[test]
+    fn the_endpoint_sink_asks_the_gateway_for_a_durable_acknowledgement() {
+        let sink = OtlpSink::new(
+            TenantId::new("acme"),
+            "http://127.0.0.1:1".to_string(),
+            Arc::new(ravel_agents_store::SystemClock),
+        );
+        let Ok(request) = sink.request(()) else {
+            panic!("a plain tenant must build a request");
+        };
+        let modes: Vec<_> = request
+            .metadata()
+            .get_all(crate::otlp_http::INGEST_MODE_HEADER)
+            .iter()
+            .map(|value| value.to_str().expect("a text mode"))
+            .collect();
+        assert_eq!(modes, ["strict-arrival"]);
+    }
 }
