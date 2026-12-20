@@ -69,7 +69,7 @@ use tokio::task::JoinSet;
 use tokio::time::Duration;
 use uuid::Uuid;
 
-use crate::budget::{BufferBudgetCeiling, IngestByteCharge};
+use crate::budget::{BufferBudgetCeiling, IngestByteBudgetLimit, IngestByteCharge};
 use crate::clock::Clock;
 use crate::compat::{
     CompatPublishRefusal, PublishGrant, PutAbort, stale_view_wait, warn_publish_refused,
@@ -78,7 +78,7 @@ use crate::config::{
     DrainIntent, FlushClockError, IngestConfig, LagCheck, MAX_FLUSH_ALL_PASSES,
     MAX_FLUSH_CLOCK_HOLD_NS, SizeLine, StoreClockLag, checked_ingest_hour_bucket,
     duration_nanos_saturating, grant_deadline_ns, idle_age_threshold, memory_backstop_crossed,
-    object_backstop_crossed, size_trigger_line, store_clock_lag,
+    object_backstop_crossed, scaled_buffer_cap_bytes, size_trigger_line, store_clock_lag,
 };
 use crate::deferral::{DEFERRAL_CAP_ABANDONED, DeferralCapFlag, deferral_cap_reached};
 use crate::flush_share::TenantFlushShares;
@@ -92,7 +92,7 @@ use crate::generation::{
 };
 use crate::log_declared_stats::{DeclaredStatAccum, declared_type_tag};
 use crate::log_error::LogWriteError;
-use crate::log_flush_ratio::{FlushRatios, scaled_target};
+use crate::log_flush_ratio::{FlushRatios, RATIO_ONE, scaled_target};
 use crate::log_latency::{FlushPhase, StrictAckPhase, elapsed_ns};
 use crate::log_metrics::{LinesRefusedReason, LogIngestMetrics};
 use crate::log_router::partition_columnar;
@@ -2148,6 +2148,12 @@ impl Drop for InFlightFlushGuard {
 
 pub(crate) struct LogShardActor {
     shard: u32,
+    /// The size of the shard-actor set this actor belongs to. The router
+    /// builds one set per tenant shard count (ADR-0052) and routes a tenant
+    /// to the set of its count, so this is the shard count of every tenant
+    /// whose rows this actor buffers, which the scaled-buffer cap divides by
+    /// ([`crate::config::scaled_buffer_cap_bytes`]).
+    shard_count: u32,
     writer_id: Uuid,
     epoch: u64,
     next_seq: u64,
@@ -2217,6 +2223,7 @@ impl LogShardActor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         shard: u32,
+        shard_count: u32,
         writer_id: Uuid,
         epoch: u64,
         store: Arc<dyn ObjectStoreBackend>,
@@ -2257,6 +2264,7 @@ impl LogShardActor {
         });
         LogShardActor {
             shard,
+            shard_count,
             writer_id,
             epoch,
             next_seq: 0,
@@ -2971,19 +2979,46 @@ impl LogShardActor {
         }
     }
 
-    /// Whether `tenant`'s buffer has crossed a line of the size trigger, the
-    /// object estimate against [`Self::size_target`] or the memory backstop.
-    /// The line is kept on the buffer for the flush's trigger split.
+    /// The scaled-buffer cap that applies to `buf` (ADR-5200, the decision 2
+    /// fallback): [`scaled_buffer_cap_bytes`] for this actor's shard count
+    /// when the buffer holds no strict waiter and its tenant's stored ratio
+    /// is above 1, so its size target is scaled. `None` for any other buffer,
+    /// and under an unlimited ceiling.
+    fn scaled_buffer_cap(
+        &self,
+        tenant_hash: TenantHash,
+        buf: &LogTenantBuf,
+        ceiling: IngestByteBudgetLimit,
+    ) -> Option<usize> {
+        if !buf.waiters.is_empty() || self.flush_ratios.get(tenant_hash) <= RATIO_ONE {
+            return None;
+        }
+        scaled_buffer_cap_bytes(&self.config, ceiling, self.shard_count)
+    }
+
+    /// Whether `buf`'s memory charge has reached its
+    /// [`Self::scaled_buffer_cap`].
+    fn scaled_buffer_cap_crossed(&self, tenant_hash: TenantHash, buf: &LogTenantBuf) -> bool {
+        self.scaled_buffer_cap(tenant_hash, buf, self.backstop_ceiling.get())
+            .is_some_and(|cap| buf.est_bytes >= cap)
+    }
+
+    /// Whether `tenant`'s buffer has crossed a line of the size trigger: the
+    /// object estimate against [`Self::size_target`], the memory backstop, or
+    /// the [`Self::scaled_buffer_cap`]. The line is kept on the buffer for the
+    /// flush's trigger split.
     fn size_cut(&mut self, tenant: &TenantId) -> bool {
         let Some(buf) = self.tenants.get(tenant) else {
             return false;
         };
+        let ceiling = self.backstop_ceiling.get();
         let line = size_trigger_line(
             buf.flush_est_bytes,
             buf.est_bytes,
             self.size_target(tenant.hash(), buf),
+            self.scaled_buffer_cap(tenant.hash(), buf, ceiling),
             &self.config,
-            self.backstop_ceiling.get(),
+            ceiling,
         );
         if let Some(buf) = self.tenants.get_mut(tenant) {
             buf.size_line = line;
@@ -3289,6 +3324,10 @@ impl LogShardActor {
     /// [`crate::shard::ShardActor::queued_flush_cap_reached`]: an object-backstop
     /// crossing is exempt, a tenant at its share is refused, and a tenant with
     /// nothing spawned is never refused by the queue cap.
+    ///
+    /// A crossing of the [`Self::scaled_buffer_cap`] (ADR-5200) is exempt the
+    /// way a memory-backstop crossing is: the cap bounds the memory a tenant's
+    /// scaled buffers hold, and a deferred buffer would grow past it.
     fn queued_flush_cap_reached(
         &self,
         trigger: FlushTrigger,
@@ -3304,6 +3343,7 @@ impl LogShardActor {
                 self.size_target(tenant_hash, buf),
                 &self.config,
             )
+            || self.scaled_buffer_cap_crossed(tenant_hash, buf)
         {
             return false;
         }
@@ -4077,7 +4117,7 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::*;
-    use crate::budget::{IngestByteBudget, IngestByteBudgetLimit};
+    use crate::budget::IngestByteBudget;
     use crate::generation::ScriptedRead;
     use crate::log_metrics::FlushTriggerMix;
     use crate::router::WriteMode;
@@ -4252,6 +4292,7 @@ mod tests {
             let (tx, rx) = mpsc::channel(64);
             let actor = LogShardActor::new(
                 0,
+                config.shard_count,
                 writer_id,
                 7,
                 Arc::clone(&store),
@@ -6031,6 +6072,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(64);
         let actor = LogShardActor::new(
             0,
+            exhaustion_config(4).shard_count,
             Uuid::new_v4(),
             7,
             Arc::clone(&store),
@@ -8632,6 +8674,7 @@ mod tests {
         ) -> LogShardActor {
             LogShardActor::new(
                 3,
+                config.shard_count,
                 Uuid::new_v4(),
                 1,
                 store,
@@ -9793,6 +9836,7 @@ mod tests {
         };
         let actor = LogShardActor::new(
             0,
+            config.shard_count,
             Uuid::from_u128(0x2624),
             1,
             Arc::clone(&store),

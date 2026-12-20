@@ -60,6 +60,10 @@ pub struct LogIngestMetrics {
     /// `flushes_by_size` split by the line that cut the buffer: the memory
     /// backstop, with the object estimate under the size target.
     flushes_by_size_memory_backstop: AtomicU64,
+    /// `flushes_by_size` split by the line that cut the buffer: the
+    /// scaled-buffer cap (ADR-5200, the decision 2 fallback), with the object
+    /// estimate under the size target and the charge under the backstop.
+    flushes_by_size_scaled_buffer_cap: AtomicU64,
     /// The stored ratio recorded at each completed flush, which the tenant's
     /// next buffer on the shard is scaled by (ADR-5200 decision 2).
     flush_size_ratio: FlushRatioHistogram,
@@ -401,11 +405,15 @@ pub struct LogIngestMetricsSnapshot {
     pub flushes_by_size: u64,
     /// Size flushes cut by the object estimate reaching the buffer's size
     /// target (ADR-5200 decision 2). With `flushes_by_size_memory_backstop`
-    /// it sums to `flushes_by_size`.
+    /// and `flushes_by_size_scaled_buffer_cap` it sums to `flushes_by_size`.
     pub flushes_by_size_object_estimate: u64,
     /// Size flushes cut by the memory backstop with the object estimate under
     /// the size target.
     pub flushes_by_size_memory_backstop: u64,
+    /// Size flushes cut by the scaled-buffer cap (ADR-5200, the decision 2
+    /// fallback) with the object estimate under the size target and the
+    /// memory charge under the memory backstop.
+    pub flushes_by_size_scaled_buffer_cap: u64,
     /// The stored ratio recorded at each completed flush.
     pub flush_size_ratio: FlushRatioSnapshot,
     pub flushes_by_age: u64,
@@ -915,6 +923,7 @@ impl LogIngestMetrics {
         let counter = match line {
             SizeLine::ObjectEstimate => &self.flushes_by_size_object_estimate,
             SizeLine::MemoryBackstop => &self.flushes_by_size_memory_backstop,
+            SizeLine::ScaledBufferCap => &self.flushes_by_size_scaled_buffer_cap,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -1362,6 +1371,9 @@ impl LogIngestMetrics {
                 .load(Ordering::Relaxed),
             flushes_by_size_memory_backstop: self
                 .flushes_by_size_memory_backstop
+                .load(Ordering::Relaxed),
+            flushes_by_size_scaled_buffer_cap: self
+                .flushes_by_size_scaled_buffer_cap
                 .load(Ordering::Relaxed),
             flush_size_ratio: self.flush_size_ratio.snapshot(),
             flushes_by_age: self.flushes_by_age.load(Ordering::Relaxed),

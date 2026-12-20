@@ -322,6 +322,7 @@ impl LogIngestRouter {
                         let actor_timings = Arc::clone(&stage_timings);
                         let actor = LogShardActor::new(
                             shard,
+                            shard_count,
                             writer_id,
                             epoch,
                             Arc::clone(&store),

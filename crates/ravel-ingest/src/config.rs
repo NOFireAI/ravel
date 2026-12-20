@@ -495,16 +495,20 @@ pub(crate) fn size_trigger_fires(
     config: &IngestConfig,
     ceiling: IngestByteBudgetLimit,
 ) -> bool {
-    size_trigger_line(flush_est_bytes, est_bytes, size_target, config, ceiling).is_some()
+    size_trigger_line(flush_est_bytes, est_bytes, size_target, None, config, ceiling).is_some()
 }
 
-/// Which line of [`size_trigger_fires`] a buffer crossed, `None` when neither.
-/// The object estimate is reported when both are crossed: it is the trigger's
-/// own line, and the memory backstop only names the cuts it made alone.
+/// Which line of [`size_trigger_fires`] a buffer crossed, `None` when none.
+/// `scaled_cap` is the log buffer's [`scaled_buffer_cap_bytes`] when it
+/// applies to the buffer (`log_shard`'s `scaled_buffer_cap`), `None`
+/// otherwise. Lines are reported in order: the object estimate, the memory
+/// backstop, the scaled-buffer cap. The cap is never above the backstop, so
+/// each later line names only the cuts the earlier ones did not make.
 pub(crate) fn size_trigger_line(
     flush_est_bytes: usize,
     est_bytes: usize,
     size_target: usize,
+    scaled_cap: Option<usize>,
     config: &IngestConfig,
     ceiling: IngestByteBudgetLimit,
 ) -> Option<SizeLine> {
@@ -512,9 +516,48 @@ pub(crate) fn size_trigger_line(
         Some(SizeLine::ObjectEstimate)
     } else if memory_backstop_crossed(est_bytes, config, ceiling) {
         Some(SizeLine::MemoryBackstop)
+    } else if scaled_cap.is_some_and(|cap| est_bytes >= cap) {
+        Some(SizeLine::ScaledBufferCap)
     } else {
         None
     }
+}
+
+/// The share of the ADR-0069 ceiling one tenant's log buffers on a server may
+/// hold in total once their size target is scaled (ADR-5200, the decision 2
+/// fallback): a quarter, so that tenant's buffers, plus the flushes they
+/// spawn while still charged, leave room under the ceiling for requests and
+/// for every other tenant.
+const SCALED_BUFFER_CEILING_DIVISOR: u64 = 4;
+
+/// The memory charge at which a log buffer with no strict waiter whose size
+/// target is scaled (stored ratio above 1) is cut (ADR-5200, the decision 2
+/// fallback): `ceiling / (4 * shard_count)`, the tenant's quarter of the
+/// ceiling split over its `shard_count` log shards, rounded down. 32 MiB at
+/// the defaults (512 MiB over 4 * 4 shards).
+///
+/// Clamped to `[target_bytes, buffer_memory_backstop_bytes]`: never above the
+/// memory backstop, so it only ever cuts a buffer earlier than the backstop
+/// would, and never below `target_bytes`, the floor the backstop has, so a
+/// large shard count or a small ceiling cannot cut a buffer earlier than the
+/// unscaled trigger's own scale. A `shard_count` of 0 is read as 1, and the
+/// divisor saturates. [`IngestByteBudgetLimit::Unlimited`] has no ceiling to
+/// take a share of: `None`, and the memory backstop alone stands.
+pub(crate) fn scaled_buffer_cap_bytes(
+    config: &IngestConfig,
+    ceiling: IngestByteBudgetLimit,
+    shard_count: u32,
+) -> Option<usize> {
+    let IngestByteBudgetLimit::Bounded(limit) = ceiling else {
+        return None;
+    };
+    let divisor = SCALED_BUFFER_CEILING_DIVISOR.saturating_mul(u64::from(shard_count.max(1)));
+    let share = usize::try_from(limit / divisor).unwrap_or(usize::MAX);
+    Some(
+        share
+            .min(buffer_memory_backstop_bytes(config, ceiling))
+            .max(config.target_bytes),
+    )
 }
 
 /// The line of the size trigger that cut a size flush (ADR-5200 decision 2).
@@ -525,6 +568,10 @@ pub(crate) enum SizeLine {
     /// The buffered-memory charge reached the per-buffer memory backstop
     /// while the object estimate was under the size target.
     MemoryBackstop,
+    /// The buffered-memory charge of a log buffer with a scaled size target
+    /// reached [`scaled_buffer_cap_bytes`], with the object estimate under
+    /// the size target and the charge under the memory backstop.
+    ScaledBufferCap,
 }
 
 /// The age threshold, and the trigger to record, for a buffer with no
@@ -1442,6 +1489,120 @@ mod tests {
             cfg.target_bytes,
             &cfg
         ));
+    }
+
+    /// ADR-5200 decision 2 fallback: the scaled-buffer cap is the tenant's
+    /// quarter of the ceiling over its shard count, 32 MiB at the defaults,
+    /// rounded down.
+    #[test]
+    fn scaled_buffer_cap_is_a_quarter_of_the_ceiling_over_the_shard_count() {
+        let cfg = IngestConfig::default();
+        let mib = 1024 * 1024;
+        let default_ceiling = IngestByteBudgetLimit::Bounded(512 * mib as u64);
+        assert_eq!(cfg.shard_count, 4);
+        assert_eq!(
+            scaled_buffer_cap_bytes(&cfg, default_ceiling, cfg.shard_count),
+            Some(32 * mib)
+        );
+        // Two shards: 512 MiB / 8 = 64 MiB, the backstop itself.
+        assert_eq!(
+            scaled_buffer_cap_bytes(&cfg, default_ceiling, 2),
+            Some(64 * mib)
+        );
+        // Rounded down: 15 bytes over a multiple of 16 are dropped.
+        let odd = IngestByteBudgetLimit::Bounded(16 * 40 * mib as u64 + 15);
+        assert_eq!(scaled_buffer_cap_bytes(&cfg, odd, 4), Some(40 * mib));
+        // A shard count of 0 is read as 1, and the largest count does not
+        // overflow the divisor.
+        assert_eq!(
+            scaled_buffer_cap_bytes(&cfg, IngestByteBudgetLimit::Bounded(160 * mib as u64), 0),
+            Some(40 * mib)
+        );
+        assert_eq!(
+            scaled_buffer_cap_bytes(&cfg, IngestByteBudgetLimit::Bounded(u64::MAX - 1), u32::MAX),
+            Some(64 * mib),
+            "u64::MAX / (4 * u32::MAX) is past the backstop"
+        );
+    }
+
+    /// The scaled-buffer cap never sits above the memory backstop, so it only
+    /// cuts earlier than the backstop would.
+    #[test]
+    fn scaled_buffer_cap_is_never_above_the_memory_backstop() {
+        let cfg = IngestConfig::default();
+        let mib = 1024 * 1024;
+        for (ceiling_mib, shards) in [(512u64, 1u32), (4096, 4), (1 << 20, 16), (512, 2)] {
+            let ceiling = IngestByteBudgetLimit::Bounded(ceiling_mib * mib as u64);
+            let backstop = buffer_memory_backstop_bytes(&cfg, ceiling);
+            assert_eq!(
+                scaled_buffer_cap_bytes(&cfg, ceiling, shards),
+                Some(backstop),
+                "{ceiling_mib} MiB over {shards} shards"
+            );
+        }
+        assert_eq!(
+            buffer_memory_backstop_bytes(&cfg, IngestByteBudgetLimit::Bounded(512 * mib as u64)),
+            64 * mib
+        );
+    }
+
+    /// The scaled-buffer cap never sits below `target_bytes`, whatever the
+    /// shard count or the ceiling.
+    #[test]
+    fn scaled_buffer_cap_is_never_below_target_bytes() {
+        let cfg = IngestConfig::default();
+        let mib = 1024 * 1024;
+        assert_eq!(cfg.target_bytes, 8 * mib);
+        // 512 MiB / (4 * 64) = 2 MiB, raised to 8 MiB.
+        assert_eq!(
+            scaled_buffer_cap_bytes(&cfg, IngestByteBudgetLimit::Bounded(512 * mib as u64), 64),
+            Some(cfg.target_bytes)
+        );
+        // 64 MiB / (4 * 4) = 4 MiB, raised to 8 MiB.
+        assert_eq!(
+            scaled_buffer_cap_bytes(&cfg, IngestByteBudgetLimit::Bounded(64 * mib as u64), 4),
+            Some(cfg.target_bytes)
+        );
+        assert_eq!(
+            scaled_buffer_cap_bytes(&cfg, IngestByteBudgetLimit::Bounded(1), 4),
+            Some(cfg.target_bytes)
+        );
+    }
+
+    /// With no ceiling there is no share to take: no cap, and the size
+    /// trigger is the object estimate and the memory backstop alone.
+    #[test]
+    fn scaled_buffer_cap_does_not_apply_under_an_unlimited_ceiling() {
+        let cfg = IngestConfig::default();
+        let unlimited = IngestByteBudgetLimit::Unlimited;
+        assert_eq!(scaled_buffer_cap_bytes(&cfg, unlimited, 4), None);
+        let backstop = buffer_memory_backstop_bytes(&cfg, unlimited);
+        assert_eq!(
+            size_trigger_line(0, backstop - 1, cfg.target_bytes, None, &cfg, unlimited),
+            None
+        );
+    }
+
+    /// The order the size trigger reports its lines in: the object estimate,
+    /// then the memory backstop, then the scaled-buffer cap, which fires only
+    /// between the cap and the backstop when the caller passes it.
+    #[test]
+    fn size_trigger_reports_the_scaled_buffer_cap_only_below_the_backstop() {
+        let cfg = IngestConfig::default();
+        let mib = 1024 * 1024;
+        let ceiling = IngestByteBudgetLimit::Bounded(512 * mib as u64);
+        let target = 4 * cfg.target_bytes;
+        let cap = scaled_buffer_cap_bytes(&cfg, ceiling, 4);
+        assert_eq!(cap, Some(32 * mib));
+        let line = |object: usize, memory: usize, cap: Option<usize>| {
+            size_trigger_line(object, memory, target, cap, &cfg, ceiling)
+        };
+        assert_eq!(line(0, 32 * mib - 1, cap), None);
+        assert_eq!(line(0, 32 * mib, cap), Some(SizeLine::ScaledBufferCap));
+        assert_eq!(line(0, 32 * mib, None), None, "no cap passed, no cut");
+        assert_eq!(line(0, 64 * mib, cap), Some(SizeLine::MemoryBackstop));
+        assert_eq!(line(target, 64 * mib, cap), Some(SizeLine::ObjectEstimate));
+        assert!(!size_trigger_fires(0, 32 * mib, target, &cfg, ceiling));
     }
 
     /// Issue #3662: `flush_object_backstop_multiple` is a server flag now,
