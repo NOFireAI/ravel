@@ -409,3 +409,48 @@ Two figures the table did not carry:
 
 `DEFAULT_WRITE_INLINE_FLOOR_BYTES` is defined in
 crates/ravel-cpu-gate/src/lib.rs:47, not in the file decision 1 names.
+
+### T4, measured 2026-12-19 to 2026-12-20
+
+Reported on #5200, comment 7879141815. ClickBench `hits`, 99,997,497
+rows, one `c6a.4xlarge`, one S3 bucket in us-east-1, main at `1ace227e8`,
+one binary for both arms. Arm S wrote 8,424 L0 objects and arm L 1,053.
+The Expected figures table above is left as it was registered.
+
+| figure | band | measured | |
+|---|---|---|---|
+| L0 objects written, L over S | 0.10 to 0.20 | 0.125, #5200 comment 7879141815 | hit |
+| rows returned, 43 statements, both arms, before and after compaction | identical | identical, #5200 comment 7879141815 | hit |
+| sum of cold times, uncompacted, L over S | at most 1.05 | 0.971, #5200 comment 7879141815 | hit |
+| sum of hot times, uncompacted, L over S | at most 1.10 | 0.932, #5200 comment 7879141815 | hit |
+| any one statement, cold, uncompacted, L over S | at most 1.5 | 3.42 and 2.34 on two `ORDER BY ts LIMIT 10` statements, at most 1.34 on the other 41, #5200 comment 7879141815 | miss |
+| sum of cold times after compaction, L over S | 0.90 to 1.10 | 1.007, #5200 comment 7879141815 | hit |
+
+The miss was judged by hand, as registered. A time-ordered TopK over
+uncompacted data opens about the same number of L0 objects in both arms
+(141 to 193) and reads each whole, so on larger objects it moves about
+four times the bytes: 301 and 431 ms cold become 1,029 and 1,008 ms. Hot,
+the same two statements are faster on larger objects. One `LIKE` TopK is
+slower hot as well, 301 ms against 1,186 ms: arm S skips 31% of its
+objects cold and more on later tries, arm L opens all of them. The cause
+of that one is inferred, not traced.
+
+The judgement: decision 2 goes ahead. Both sums are lower on larger
+objects and 40 of 43 statements are faster. The cost falls on
+time-ordered TopK over data that has not compacted yet, it is under a
+second per statement on this data, and it comes from the L0 reader
+fetching an object whole, which #5355 tracks with its levers.
+
+Against the Consequences section: on this data L0 stored bytes rose with
+object size, 9,707 MB on arm S against 10,127 MB on arm L (+4.3%), where
+the logs bench measured a 7.2% fall. `hits` rows carry about 105
+attributes. The cause was not investigated, so the "few percent smaller"
+consequence holds for the log shapes measured and is not general.
+
+The run deviated from its registration in four ways, none of which moved
+a band: arm L's loader target was chosen in two steps, and the first full
+load was replaced before any fold or statement ran; both tenants were
+compacted with `--max-flush-lifetime 0s --late-commit-fence off`, since a
+plain compaction right after a load finds no sealed hour; the two arms'
+passes were interleaved; and arm S's pass after compaction ran in the
+hour after its fold, which cost it 9 LISTs per try against 1.
