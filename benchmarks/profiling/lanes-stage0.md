@@ -1,7 +1,11 @@
 # Profiling stage 0: lane and rate sweep results
 
-Issue #5337, task T2. Every figure below is copied from a `profiling-stats:`
-line printed on stderr by a binary built from the commit named under "Build".
+Issue #5337, task T2. Figures in the lane and sweep tables (samples, CPU
+seconds, expected samples, ratio, wall seconds, unattributed count and share)
+and the raw stats lines come from a `profiling-stats:` line printed on stderr
+by a binary built from the commit named under "Build". Load averages, exit
+codes, resident memory, the build facts and the host facts come from other
+sources (`<run>.meta`, `<run>.time`, the shell and the build log).
 Raw logs live under `.gate-logs/runs/` (`<run>.err` stderr, `<run>.out`
 stdout, `<run>.meta` load average before and after and exit code). The
 ratio is printed by the binary as `samples_ratio`: kept samples over
@@ -18,7 +22,7 @@ busy cores is `process_cpu_s` over `wall_s`; samples per wall second is
 | MemTotal | 32132564 kB |
 | CPU model | AMD EPYC 9R14 |
 | Kernel release | 7.0.0-1014-aws |
-| Kernel tick | `CONFIG_HZ_1000=y`, `CONFIG_HZ=1000` (from `/boot/config-7.0.0-1014-aws`) |
+| Kernel tick | `CONFIG_HZ_1000=y`, `CONFIG_HZ=1000` (the kernel config of the running kernel) |
 | rustc | 1.100.0 (0ef1bc386 2026-11-09) |
 | Disk | `scripts/guards/check-disk-headroom.sh .gate-logs 40` exited 0; 431G free of 484G |
 
@@ -63,8 +67,9 @@ The ravel-cli call site uses `ravel_cli::cli_profiling::ProfileSession`, a
 separate type in `services/ravel-cli/src/cli_profiling.rs`, and the task
 scoped this measurement to the `ravel-bench` session type, which carries the
 frame-pointer and unattributed-share checks. It is not measured here. The
-remaining grep hits are doc comments in `crates/ravel-bench/PROFILING.md` and
-`crates/ravel-bench/src/profiling.rs`. No other call site exists.
+remaining grep hits are doc comments in `crates/ravel-bench/PROFILING.md`,
+`crates/ravel-bench/src/profiling.rs` and
+`services/ravel-cli/src/cli_profiling.rs` (line 45). No other call site exists.
 
 ## Lane runs
 
@@ -79,6 +84,17 @@ line. Load is the one-minute average before and after the run.
 
 The sql_latency_bench run peaked at 12221944 kB resident
 (`.gate-logs/runs/sql-final.time`, 1:07.58 wall for the whole process).
+
+ingest_bench workload shape, from the code: the lane is paced. Its defaults
+are `--points-per-sec 50000` and `--batch-size 200`, and batches are
+dispatched with `sleep_until` (`crates/ravel-bench/src/ingest.rs`), so
+`--duration-secs` lengthens the same load and does not raise it. That is why
+busy cores is 0.23. The band's basis assumed about 4.1 busy cores, the shape
+of `logs_ingest_alloc`. In `crates/ravel-bench/src/profiling.rs` the process
+CPU reading lies inside the sampler window: the CPU start is read after the
+guard is built (`process_cpu_ns()` in the `Active` constructor) and the end is
+read before the snapshot (`finish_report_to`). The loss is not explained here.
+The sampler blocklist is an untested candidate.
 
 ### Calibration runs
 
@@ -96,9 +112,11 @@ lane result.
 | `cal-sql-4` | `cal-sql-3` flags and `--extra-attrs 0` | 199 | 165 | 1.42 | 0.5846 | 0.22 | 0.0000 | 0 | 0.42 / 0.47 |
 
 The `sql_latency_bench` profile covers the statement corpus only, so its
-process CPU grew with `--records` (0.05 s, 0.24 s, 1.43 s at 2 thousand, 200
-thousand and 2 million records) and `--extra-attrs 0` cut resident memory from 6492764 kB to
-921680 kB at the same CPU (`.gate-logs/runs/cal-sql-3.time`,
+process CPU grew with the corpus size (0.05 s, 0.24 s, 1.43 s at 2 thousand,
+200 thousand and 2 million records; `--records-per-object` also changed
+across those runs (5000, then 50000), so the growth is not
+attributed to `--records` alone) and `--extra-attrs 0` cut resident memory
+from 6492764 kB to 921680 kB at the same CPU (`.gate-logs/runs/cal-sql-3.time`,
 `cal-sql-4.time`). That is what allowed 30 million records.
 
 ## logs_ingest_alloc rate sweep
@@ -107,11 +125,8 @@ Default shape (`cluster`), default lines (2,000,000), default seed, each run
 with `--sample-hz <hz> --samples-ratio-band <lo,hi>` of its rate. Order:
 997, 199, 99, 49, 199, 99, 49 (199, 99 and 49 twice each, alternating; 997
 once, first). The table lists the runs in that order. Every run has two stats lines, one per arm
-(row, direct). Every run exited 1: the bench's own checks
-`row_samples_in_band`, `direct_samples_in_band` (default sample-count bands
-for 997 Hz, not scaled) and `row_unattributed_share_max`,
-`direct_unattributed_share_max` (max 0.02) are part of its exit status. That
-exit is not one of the pre-registered bands. No stats line was refused
+(row, direct). Every run exited 1; the failing checks are
+listed per run under "Exit codes of the sweep runs" below. No stats line was refused
 (`refused` is false in every line; the sessions are `enforced:false`).
 
 | Run | Arm | Hz | Samples | CPU s | Expected | Ratio | Wall s | Busy cores | Samples per wall s | Unattributed | Unattributed share | Load before / after |
@@ -135,18 +150,18 @@ Four runs started at a load of 0.93 to 0.98, under the 1.0 limit but with the
 previous run's own load still decaying. They are reported as valid by the
 rule and flagged here.
 
-Samples per wall second against `CONFIG_HZ=1000`, per rate (reported only,
-no band, no conclusion drawn):
+Samples per wall second against `CONFIG_HZ=1000`, per rate (figures only; no
+band and no criterion was pre-registered, so no judgement is made):
 
-| Hz | Samples per wall second, row and direct arms | Near 1000? |
-|---|---|---|
-| 997 | 732 to 747 | no, 0.73 to 0.75 of it |
-| 199 | 494 to 529 | no |
-| 99 | 285 to 324 | no |
-| 49 | 157 to 182 | no |
-| ingest_bench at 997 | 27 | no |
-| query_latency_bench at 199 | 189 | no |
-| sql_latency_bench at 199 | 870 | no, 0.87 of it |
+| Hz | Samples per wall second, row and direct arms |
+|---|---|
+| 997 | 732 to 747 |
+| 199 | 494 to 529 |
+| 99 | 285 to 324 |
+| 49 | 157 to 182 |
+| ingest_bench at 997 | 27 |
+| query_latency_bench at 199 | 189 |
+| sql_latency_bench at 199 | 870 |
 
 ## Pre-registered bands
 
@@ -182,20 +197,80 @@ control held in both arms (one run).
 
 ## What the misses mean
 
-The third column of the pre-registration, as the task text gives it, is
-"refuses". It is the only column the task text states for a meaning of a miss
-(the issue's own wording for that column was not available to the
-executor: `gh` is not installed on this host). Applied to each miss:
+Source: the last column of the pre-registration table of issue #5337, as
+relayed to the executor in the fix-round task text. The first-round text
+omitted it. Each row below applies that column to the measured figures, and
+nothing beyond it.
 
-- ingest_bench at 997 Hz was predicted to refuse and did not: `refused` is
-  false and the exit code is 0, with an unattributed share of 0.0047 against
-  the 0.02 refusal threshold. The ratio and share bands missed on the low
-  side.
-- sql_latency_bench at 199 Hz was predicted to refuse and did not: `refused`
-  is false and the exit code is 0, with an unattributed share of 0.0035 against
-  the 0.02 threshold. The share band missed on the low side.
-- The `logs_ingest_alloc` misses (row arm at 199, 99 and 49 Hz) carry no
-  refuses prediction: its sessions are not enforced and no line was refused.
+- ingest_bench at 997 Hz. Pre-registered meaning: a ratio of 0.80 or more
+  means the loss needs the logs path's concurrency; a share of 0.02 or less
+  means the unknown source is logs-path code. Measured ratio 0.1221 is below
+  0.80, so the first clause does not apply, and no meaning was pre-registered
+  for a ratio below the band. Measured share 0.0047 is 0.02 or less, so the
+  unknown source is logs-path code, per the pre-registration. The refuses
+  prediction also missed (`refused` false, exit 0), and no meaning was
+  pre-registered for that.
+- query_latency_bench at 199 Hz. Pre-registered meaning: a ratio below 0.70
+  means loss without concurrency; a share above 0.02 means this lane refuses
+  on main. Ratio 0.9508 is not below 0.70 and share 0.0005 is not above 0.02,
+  and both bands held, so neither meaning applies.
+- sql_latency_bench at 199 Hz. Pre-registered meaning: a ratio above the
+  band, or a share of 0.02 or less, means the lane is usable as is. Ratio
+  0.5805 is inside the band. Share 0.0035 is 0.02 or less, so the lane is
+  usable as is, per the pre-registration. The refuses prediction missed
+  (`refused` false, exit 0), and no meaning was pre-registered for that.
+- logs_ingest_alloc 997 Hz control. Held in both arms (ratio and share), so
+  its stop rule does not apply.
+- logs_ingest_alloc 199 Hz control. Pre-registered meaning: a miss means the
+  host does not reproduce the issue, and the task is to stop. The row arm
+  missed the ratio band in both runs (0.6379 and 0.6372 against a low edge of
+  0.64, by 0.0021 and 0.0028). Per the pre-registration the host does not
+  reproduce the issue's 199 Hz row figure. The direct arm held, and the share
+  band held in both arms. This round stops at that finding and draws no
+  further conclusion.
+- logs_ingest_alloc 99 Hz. Pre-registered meaning: a ratio below 0.80 means
+  read the 49 Hz row. The row arm of `sw-99-1` is 0.7927, below 0.80, so the
+  49 Hz row is read. `sw-99-2` row (0.8010) and both direct figures are not
+  below 0.80. The 99 Hz share misses (row arm, both runs) are below the share
+  band; no meaning was pre-registered for them.
+- logs_ingest_alloc 49 Hz. Pre-registered meaning: a ratio below 0.80 means
+  part of the loss is not rate-bound and a lower default rate cannot fix it.
+  Ratios 0.8913 and 0.8800 (row) and 0.9199 and 0.9096 (direct) are all 0.80
+  or more, so that meaning does not apply. The row arm missed the 0.90 low
+  edge of the band, but no meaning was pre-registered for a ratio inside
+  0.80 to 0.90. The 49 Hz share miss (row arm, `sw-49-1`, 0.0193) is below the
+  band; no meaning was pre-registered for it.
+
+### Exit codes of the sweep runs
+
+`parse_args` in `crates/ravel-bench/benches/logs_ingest_alloc.rs` scales the
+default samples bands by `--lines` and `--sample-hz` (`scaled_samples_band`)
+when `--samples-band` and `--direct-samples-band` are not given, so every arm's
+sample count was inside its band at 99 and 49 Hz, and the exit was not caused
+by the sample-count checks. `arm_checks` also holds `<arm>_samples_ratio_in_band`
+against the `--samples-ratio-band` passed, which was the pre-registered band of
+that rate, and `<arm>_unattributed_share_max` (share at most 0.02). The
+allocator share check and the harness checks also feed the exit code. Every
+run exited 1. Checks failing, recomputed from the figures in the table above
+(ratio bands 0.18 to 0.21 at 997 Hz, 0.64 to 0.71 at 199 Hz, 0.80 to 1.05 at
+99 Hz, 0.90 to 1.05 at 49 Hz):
+
+| Run | Failing checks recomputed from the stats lines |
+|---|---|
+| `sw-997-1` | row_unattributed_share_max (0.0258), direct_unattributed_share_max (0.0376) |
+| `sw-199-1` | row_samples_ratio_in_band (0.6379), row_unattributed_share_max (0.0264), direct_unattributed_share_max (0.0359) |
+| `sw-99-1` | row_samples_ratio_in_band (0.7927), row_unattributed_share_max (0.0212), direct_unattributed_share_max (0.0312) |
+| `sw-49-1` | row_samples_ratio_in_band (0.8913), direct_unattributed_share_max (0.0356) |
+| `sw-199-2` | row_samples_ratio_in_band (0.6372), row_unattributed_share_max (0.0252), direct_unattributed_share_max (0.0369) |
+| `sw-99-2` | row_unattributed_share_max (0.0240), direct_unattributed_share_max (0.0295) |
+| `sw-49-2` | row_samples_ratio_in_band (0.8800), row_unattributed_share_max (0.0276), direct_unattributed_share_max (0.0327) |
+
+The allocator share and harness check results are not in a stats line and the
+raw run logs are not in this checkout, so whether either also failed in any
+run is not established here. Each run has at least one failing check from the
+table, which is consistent with the exit code 1 of every run. The exit is not
+unrelated to the pre-registered bands: the ratio band and the 0.02 share cap
+are both part of it.
 
 ## Raw stats lines
 
