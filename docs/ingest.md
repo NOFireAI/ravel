@@ -2285,12 +2285,19 @@ documented gap with a named follow-up, not an unsafe eviction.
 
 ## Modes
 
-`mode=strict` (default): ack after step 3 for every flush the request's
+`mode=strict`: ack after step 3 for every flush the request's
 points landed in (a request spanning shards awaits all of them; the receipt
 carries max token per shard).
-`mode=buffered`: ack at enqueue. Selected per request with the header
-`x-ravel-ingest-mode: buffered`, honored for any tenant; Remote Write
-ignores the header and stays strict.
+`mode=buffered`: ack at enqueue, no commit token. A crash can lose the
+acknowledged rows until their flush: about 2 s plus the flush for a buffer
+with at least 256 KiB of estimated object bytes, and about 40 s plus the
+flush for a smaller one.
+
+`resolve_write_mode` (services/ravel-server/src/ingest_mode.rs) is the one
+place an OTLP or OTAP request's mode is decided (ADR-5361). The handlers and
+both admission layers call it, so the pending strict-ack permit taken at the
+request head and the handler's write agree. Honored for any tenant; Remote
+Write ignores the header and `--default-ingest-mode` and stays strict.
 
 Strict mode has two flush policies (ADR-2793). Both ack on the same
 contract; they differ only in when the flush a strict write waits on opens.
@@ -2306,16 +2313,22 @@ contract; they differ only in when the flush a strict write waits on opens.
   `ravel_ingest_flushes_by_arrival_total`.
 
 `--strict-flush-policy aged|arrival` (default `aged`) sets the process
-default. On OTLP HTTP and OTLP gRPC the `x-ravel-ingest-mode` header (HTTP
-header or gRPC metadata) selects per request; on OTAP it is read once from
-the stream-open metadata and applies to every batch on that stream:
+default policy, and `--default-ingest-mode buffered|strict` (default
+`buffered`, `RAVEL_DEFAULT_INGEST_MODE`) the mode of a request that names
+none. On OTLP HTTP and OTLP gRPC the `x-ravel-ingest-mode` header (HTTP
+header or gRPC metadata) selects per request; on OTAP it and the
+idempotency key are read once from the stream-open metadata and apply to
+every batch on that stream:
 
 | header value | mode |
 |---|---|
 | `buffered` | buffered |
 | `strict-arrival` | strict, `arrival` policy |
 | `strict-aged` | strict, `aged` policy |
-| `strict`, absent, or any other value | strict, process default policy |
+| `strict`, or any other value, including one that is not valid text | strict, process default policy |
+| absent, with a non-empty `x-ravel-idempotency-key` | strict, process default policy |
+| absent, no key, `--default-ingest-mode buffered` (the default) | buffered |
+| absent, no key, `--default-ingest-mode strict` | strict, process default policy |
 
 Prometheus Remote Write reads no header and always uses the process
 default.
@@ -2376,6 +2389,7 @@ waiting for their ack.
 | max_flush_delay | 2 s (`--max-flush-delay`) |
 | max_flush_delay_idle | 40 s (`--max-flush-delay-idle`) |
 | strict flush policy (process default, all strict surfaces) | `aged` (`--strict-flush-policy`, `RAVEL_STRICT_FLUSH_POLICY`; `arrival` opens a strict write's flush on arrival) |
+| default ingest mode (OTLP and OTAP request with no mode header and no idempotency key) | `buffered` (`--default-ingest-mode`, `RAVEL_DEFAULT_INGEST_MODE`; `strict` for no acknowledged loss in a crash; Remote Write ignores it) |
 | min_flush_bytes (object bytes, not buffered memory) | 256 KiB (`--min-flush-bytes`) |
 | idle_flush_byte_floor (object bytes, all three pipelines) | 0 = disabled (`--idle-flush-byte-floor`, must be below `min_flush_bytes`; a non-zero floor makes a buffer under it wait `max_flush_lifetime` less one effective flush tick and widens the buffered-mode loss window to match) |
 | put retry budget | 4 retries (5 attempts), 100ms..2s jittered backoff |

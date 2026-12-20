@@ -30,7 +30,25 @@ through it, and keeping them apart is how to read it:
 
 ## Acknowledgement semantics
 
-Strict mode (default):
+An OTLP or OTAP request chooses its mode with the `x-ravel-ingest-mode`
+header (ADR-2793, amended by ADR-5361): `buffered`, `strict`,
+`strict-arrival` or `strict-aged`. Any other header value, including an
+empty one and one that is not valid text, is strict. A request with no mode
+header and a non-empty `x-ravel-idempotency-key` is strict. Any other request
+without the header gets the server's `--default-ingest-mode`
+(`RAVEL_DEFAULT_INGEST_MODE`), which is `buffered` unless an operator sets
+it. Under that default a crash can lose acknowledged rows: about 2 s plus the
+flush for a buffer with at least 256 KiB of estimated object bytes, about
+40 s plus the flush for a smaller one (buffered mode below has the exact
+window). `--default-ingest-mode strict`, or the header
+`x-ravel-ingest-mode: strict` on each request, is the setting for no
+acknowledged loss in a crash, with the guarantee strict mode states below.
+Prometheus Remote Write reads no mode header, ignores the flag, and is always
+strict. OTAP reads the header and the key once, at stream open, for the
+whole stream.
+
+Strict mode (`--default-ingest-mode strict`, or per request with the
+`strict`, `strict-arrival` or `strict-aged` header; always on Remote Write):
 - An OTLP export is acknowledged only after every batch it contributed to has
   (a) its L0 data object durably stored and (b) its commit record created.
 - The response carries a commit token set (header `x-ravel-commit-token`,
@@ -57,9 +75,12 @@ Strict mode (default):
   whose capped shard fails after a sibling committed answers the partial
   multi-shard commit error instead, which takes 503.
 
-Buffered mode (opt-in per request, named "buffered"):
+Buffered mode (the default `--default-ingest-mode` for an OTLP or OTAP
+request without a mode header or an idempotency key, and per request with the
+`buffered` header):
 - Acknowledged after admission and enqueue to a shard actor. A crash between
-  ack and flush loses the buffered window. Max flush delay bounds when the
+  ack and flush loses the buffered window. The response carries no commit
+  token. Max flush delay bounds when the
   flush is triggered, not when it completes: the flush task then waits for a
   `max_inflight_flushes` permit on its shard (ADR-1642) and runs its PUTs, so
   a shard whose permits are held by a stalled flush widens the window until
@@ -319,6 +340,11 @@ partial-success message with rejected point counts and reasons.
 - Visibility latency = flush delay + flush-permit wait + data PUT + commit
   PUT. The flush delay is a configurable operator budget
   (`--max-flush-delay`), default 2 s in strict mode (ADR-0076 decision 4);
+  a buffered write with no strict waiter in its buffer waits for
+  `--max-flush-delay-idle` (40 s by default) while the buffer holds less
+  than `--min-flush-bytes` (256 KiB) of estimated object bytes, so a small
+  write under the default `buffered` mode can take about 40 s to become
+  visible;
   the p99 visibility target under target load tracks that budget, not a fixed
   sub-second constant. Under the `arrival` strict flush policy
   (`--strict-flush-policy arrival`, or `x-ravel-ingest-mode: strict-arrival`
@@ -338,6 +364,8 @@ partial-success message with rejected point counts and reasons.
 
 ## Read-your-write
 
+- Commit tokens come only from a strict write. A buffered write, the
+  default for an OTLP or OTAP request without a mode header, returns none.
 - A caller holding commit tokens sees the referenced commits by passing
   `min_commit_token` (repeatable) to query APIs. Each token fully
   determines its commit-record key; the catalog GETs those keys directly
@@ -445,6 +473,12 @@ Log and span ingest accept an optional, opaque `x-ravel-idempotency-key`
 (HTTP header or gRPC metadata, `≤128` bytes; a longer key is rejected with
 HTTP 400 / gRPC `InvalidArgument`, never truncated). The OTLP protobuf
 schemas are untouched: the key travels only as transport metadata.
+
+A keyed request that sends no `x-ravel-ingest-mode` header is strict under
+any `--default-ingest-mode` (ADR-5361 decision 3), because only a strict
+write records the marker below; a keyed request that names `buffered` is
+buffered and writes no marker. Metrics and OTAP requests take the same rule,
+though neither writes a marker.
 
 **Ordering guarantee.** For a keyed request the gateway writes the
 idempotency marker *after* the data is durably committed and *before* the

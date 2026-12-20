@@ -184,6 +184,13 @@ carry `phase`; select one phase before summing either, since their `total` and
 OTLP/HTTP log requests process-wide, by `mode`, and the fallbacks family by
 `reason` too.
 
+No metric reports the acknowledgement mode a request without an
+`x-ravel-ingest-mode` header gets. An ingest process logs it once at startup,
+at `info`, as `default ingest mode is buffered` (with the crash-loss warning
+and the `--default-ingest-mode strict` value that prevents it) or
+`default ingest mode is strict`. A buffered write never counts on
+`ravel_ingest_acks_ok_total`, which counts strict waiters only.
+
 | Metric | Meaning |
 |---|---|
 | `ravel_ingest_flushes_by_size_total` | Flushes opened because the tenant buffer reached target_bytes. |

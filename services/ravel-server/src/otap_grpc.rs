@@ -114,7 +114,11 @@ impl ArrowMetricsService for GrpcArrowMetricsService {
             &request,
             &headers,
         )?;
-        let mode = resolve_write_mode(&headers, self.state.strict_flush_policy);
+        let mode = resolve_write_mode(
+            &headers,
+            self.state.default_ingest_mode,
+            self.state.strict_flush_policy,
+        );
         let wire_bytes = wire_byte_counter(&request)?;
 
         let ctx = StreamCtx {

@@ -134,6 +134,7 @@ async fn start_ingest_server(store: Arc<dyn ObjectStoreBackend>) -> ravel_server
         audit_text: Default::default(),
         query_budgets: Default::default(),
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         max_inflight_flushes: 1,
         max_inflight_flushes_per_tenant: None,
         flush_object_backstop_multiple: 4,
@@ -288,6 +289,7 @@ async fn write_path_runs_on_the_servers_write_gate() {
 
     let otlp = client
         .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .header("content-encoding", "gzip")

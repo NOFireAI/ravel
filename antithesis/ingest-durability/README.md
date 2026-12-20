@@ -40,7 +40,9 @@ The driver is Rust, a [hegel](https://hegel.dev) concurrent state machine
 OTLP/HTTP and the SQL endpoint itself. Each rule picks a node at random:
 
 - `write_logs` and `write_metrics` send one OTLP/HTTP export. The mode is
-  strict (60%), `strict-arrival` (20%) or buffered (20%). Some writes are gzip.
+  strict (60%), `strict-arrival` (20%) or buffered (20%), each named in the
+  `x-ravel-ingest-mode` header: a request without it gets the server's
+  `--default-ingest-mode`, which is buffered unless set. Some writes are gzip.
   Some have a short 2 s client timeout, which drops the request while the server
   is still working on it. Logs fan out over 1 to 4 streams, so one request can
   span several shards. Half of the log writes carry an

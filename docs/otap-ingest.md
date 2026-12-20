@@ -67,8 +67,8 @@ stream state machine.
 
 ## Why it fits Ravel
 
-- OTAP acks are per `batch_id` on the stream. That is exactly our strict
-  ack: reply `BatchStatus` only after the batch's flushes have data + commit
+- OTAP acks are per `batch_id` on the stream. On a strict stream that is
+  exactly our strict ack: reply `BatchStatus` only after the batch's flushes have data + commit
   objects durable. Commit tokens ride in the status details so
   read-your-write works over OTAP too.
 - OTAP's value is dictionary-encoded repeated attributes. Our normalizer's
@@ -292,9 +292,22 @@ classic histogram exploding into several series, not a separate rule.
   file sits beside it. Rejection-class parity has its own suite
   (`otap_otlp_rejection_class_parity.rs`), because a class the OTAP path
   produces and the OTLP path does not is the failure ADR-0011 forbids.
-- **Strict ack.** The gateway replies `BatchStatus` for a `batch_id` only
-  after that batch's flushes have data and commit objects durable, with the
-  commit tokens in the status details, so read-your-write holds over OTAP.
+- **Acknowledgement mode.** The stream's mode is resolved once, from the
+  stream-open metadata, by the same rule as an OTLP request
+  (docs/consistency-model.md, "Acknowledgement semantics"): an
+  `x-ravel-ingest-mode` value, else strict when the metadata carries an
+  `x-ravel-idempotency-key` (OTAP writes no idempotency marker, so the key
+  only selects strict), else the server's `--default-ingest-mode`, which is
+  `buffered` unless the operator sets it. On a buffered stream a crash can
+  lose acknowledged batches: about 2 s plus the flush for a buffer with at
+  least 256 KiB of estimated object bytes, and about 40 s plus the flush for
+  a smaller one. Open the stream with `x-ravel-ingest-mode: strict`, or run
+  the server with `--default-ingest-mode strict`, for no acknowledged loss in
+  a crash.
+- **Strict ack.** On a strict stream the gateway replies `BatchStatus` for a
+  `batch_id` only after that batch's flushes have data and commit objects
+  durable, with the commit tokens in the status details, so read-your-write
+  holds over OTAP.
   `services/ravel-server/tests/otap_grpc.rs` drives that path in process
   using `ravel-otap`'s own encoder as the client.
 - **Interop.** `services/ravel-server/tests/otap_collector_e2e.rs` runs a

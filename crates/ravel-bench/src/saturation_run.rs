@@ -308,6 +308,7 @@ pub async fn start_server_with(
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: options.strict_flush_policy,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         // The query audit is off (#2791): no audit PUT and no flush await per
         // query. The ADR-1702 task 11 bands in `saturation` were published
         // against an audited server; see the note there.

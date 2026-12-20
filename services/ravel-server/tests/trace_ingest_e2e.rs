@@ -106,6 +106,7 @@ async fn start_test_server() -> (ravel_server::Running, Arc<MemoryStore>) {
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -253,6 +254,7 @@ async fn http_export_round_trips_to_a_durable_rspan_object() {
     let request = export_request("GET /checkout", start_ts_ns);
     let response = client
         .post(format!("{base}/v1/traces"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(request.encode_to_vec())
@@ -314,6 +316,7 @@ async fn long_running_span_is_admitted_and_discoverable_by_an_overlapping_query(
 
     let response = client
         .post(format!("{base}/v1/traces"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(request.encode_to_vec())
@@ -388,6 +391,10 @@ async fn grpc_export_round_trips_to_a_durable_rspan_object() {
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("ascii metadata"),
     );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
+    );
 
     let response = client.export(request).await.expect("gRPC export succeeds");
     assert!(
@@ -418,6 +425,7 @@ async fn spans_of_one_trace_land_under_one_shard_directory() {
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -518,6 +526,7 @@ async fn spans_of_one_trace_land_under_one_shard_directory() {
 
     let response = client
         .post(format!("{base}/v1/traces"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(request.encode_to_vec())
@@ -602,6 +611,7 @@ async fn missing_credentials_yield_401() {
 
     let response = client
         .post(format!("{base}/v1/traces"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("content-type", "application/x-protobuf")
         .body(export_request("unauthorized", now_ns()).encode_to_vec())
         .send()
@@ -620,6 +630,7 @@ async fn malformed_protobuf_yields_400() {
 
     let response = client
         .post(format!("{base}/v1/traces"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         // Field 1 tagged as a varint and then truncated: not a decodable
@@ -657,6 +668,7 @@ async fn a_rejected_span_is_reported_through_partial_success() {
 
     let response = client
         .post(format!("{base}/v1/traces"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(request.encode_to_vec())
@@ -776,6 +788,7 @@ async fn a_strict_traces_export_takes_its_head_permit_once() {
     let mut export = tokio::spawn(async move {
         client
             .post(url)
+            .header("x-ravel-ingest-mode", "strict")
             .header("authorization", format!("Bearer {TOKEN}"))
             .header("content-type", "application/x-protobuf")
             .body(export_request("single permit span", now_ns()).encode_to_vec())

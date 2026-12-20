@@ -6,18 +6,20 @@
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.100.0-orange.svg)](rust-toolchain.toml)
 
-**Ravel acknowledges a write when S3 has it.**
+**Ravel keeps its durable state in object storage and nowhere else.**
 
 Ravel is a database for OpenTelemetry metrics, logs, and traces that keeps
 all of its state in object storage: any S3-compatible store, Google Cloud
 Storage, or Azure Blob Storage. There is no write-ahead log, no replicated ingest quorum, and no
 StatefulSet to run. Kill any Ravel process at any moment, and every strictly
-acknowledged write is still in the bucket.
+acknowledged write is still in the bucket. Strict acknowledgement is opt-in:
+by default Ravel answers a write from memory, and a crash can lose the
+acknowledged rows it has not flushed yet ([Durability](#durability)).
 
 - **Query with what you have.** A Prometheus-compatible API for Grafana, and
   SQL over metrics, logs, and traces.
-- **Read your own write.** Each acknowledgement returns a commit token. A
-  query that carries it is guaranteed to see that write.
+- **Read your own write.** Each strict acknowledgement returns a commit
+  token. A query that carries it is guaranteed to see that write.
 - **Serve many tenants.** Per-tenant encryption keys (SSE-KMS), legal hold,
   and admission limits.
 
@@ -43,8 +45,10 @@ for i in $(seq 30); do curl -fs http://127.0.0.1:4318/readyz && echo ready && br
 
 It prints `ready` within a few seconds; if not, check
 `docker compose -f deploy/docker-compose/ravel.yml logs ravel-server`. Host
-metrics arrive about 20 seconds later. Query CPU load with PromQL, using the
-demo bearer token:
+metrics become queryable within about a minute: the Collector sends every
+10 seconds without asking for strict acknowledgement, and the server flushes
+a buffer this small 40 seconds after its oldest row. Query CPU load with
+PromQL, using the demo bearer token:
 
 <!-- ravel:run status=200; json:.status=success -->
 ```sh
@@ -53,7 +57,7 @@ curl -s -H "Authorization: Bearer demo-token" \
 ```
 
 Success is `"status":"success"` with one series under `data.result`. An empty
-`result` in the first 20 seconds is expected.
+`result` in the first minute is expected.
 
 Count the Collector's log lines over the last hour. Logs answer PromQL through
 the reserved `ravel_log_lines` metric name:
@@ -98,21 +102,29 @@ response and when an empty result is correct.
 ### Kill the server, keep the data
 
 With the stack up, run [demo/kill-and-recover.sh](demo/kill-and-recover.sh).
-It writes one sample, kills `ravel-server` with `SIGKILL`, starts a fresh
+It writes one sample under strict acknowledgement (the script sends
+`x-ravel-ingest-mode: strict`), kills `ravel-server` with `SIGKILL`, starts a fresh
 container, and reads the sample back by its commit token. It exits non-zero if
 the sample is missing. The GIF above is a recording of it.
 
 ## Durability
 
-Strict acknowledgement is the default. Ravel answers a write only after its
-data object and commit record are in the bucket, and returns one commit token
-per shard the write went through. A query without the token sees the write
-once the catalog's listing picks up its commit record.
+Buffered acknowledgement is the default for OTLP and OTAP. Ravel answers a
+write once it is admitted to memory, before the flush, and returns no commit
+token. A crash before the flush loses acknowledged rows. The window is about
+2 s plus the flush for a buffer with at least 256 KiB of estimated object
+bytes, and about 40 s plus the flush for a smaller one. A flush that runs past its
+time budget is abandoned and loses its acknowledged rows without any crash.
 
-Buffered acknowledgement is opt-in per request. It answers before the flush,
-for lower latency, and returns no commit token. A crash before the flush
-loses the buffered window, and a flush that runs past its time budget is
-abandoned and loses its acknowledged rows without any crash.
+Strict acknowledgement is the setting for no acknowledged loss in a crash.
+Run the server with `--default-ingest-mode strict`
+(`RAVEL_DEFAULT_INGEST_MODE=strict`), or send `x-ravel-ingest-mode: strict`
+on a request. Ravel then answers a write only after its data object and
+commit record are in the bucket, and returns one commit token per shard the
+write went through. A query without the token sees the write once the
+catalog's listing picks up its commit record. A request with an
+`x-ravel-idempotency-key` and no mode header, and every Prometheus Remote
+Write request, is strict.
 
 The [consistency model](docs/consistency-model.md) is the normative statement
 of both modes, visibility, and crash behavior. The protocols behind it are
@@ -131,8 +143,11 @@ Wait if:
   downsampled rollups, so a wide query reads every raw hour it covers.
 - You depend on LogQL, TraceQL, or the Jaeger UI. Ravel serves PromQL and
   SQL, and it has no Jaeger or Tempo API.
-- You need write acknowledgement in single-digit milliseconds. Strict
-  acknowledgement pays an object-store round trip.
+- You need write acknowledgement in single-digit milliseconds and no
+  acknowledged loss in a crash at once. Strict acknowledgement, which
+  guarantees the second, pays an object-store round trip; buffered, the
+  default, does not wait for the store and can lose acknowledged rows in a
+  crash.
 
 Know these limits before you send data:
 
