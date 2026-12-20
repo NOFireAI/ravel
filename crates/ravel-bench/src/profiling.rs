@@ -824,8 +824,13 @@ pub struct SessionStats {
     /// count. See [`SessionStats::samples_ratio`] for the samples the sampler
     /// never records.
     pub samples: u64,
-    /// Samples no application frame explains ([`stack_is_attributed`]).
+    /// Samples no application frame explains ([`stack_is_attributed`]),
+    /// counted after leaf naming.
     pub unattributed: u64,
+    /// Samples whose interrupted frame pprof left unnamed and that were
+    /// named from the executable's symbol table instead (see PROFILING.md,
+    /// "Leaves named from the symbol table"). They count as attributed.
+    pub leaf_named: u64,
     /// Process CPU (user plus system, every thread) between sampler start and
     /// the report build.
     pub process_cpu_ns: u64,
@@ -886,6 +891,7 @@ impl SessionStats {
             "samples_ratio": self.samples_ratio(),
             "wall_s": self.wall_ns as f64 / 1e9,
             "unattributed": self.unattributed,
+            "leaf_named": self.leaf_named,
             "unattributed_share": self.unattributed_share(),
             "enforced": self.enforced,
             "refused": self.refused(),
@@ -918,9 +924,10 @@ mod imp {
 
     use super::{PROFILE_ENV, QUERY_SAMPLE_HZ, SAMPLE_HZ, SessionStats, UNATTRIBUTED_TSV_ENV};
     use crate::profiling_modules::{
-        BLOCKLIST, RawSample, class_totals, parse_maps, render_tsv, signal_leaf_index,
-        table_path_for, unattributed_kept_depth, unattributed_rows,
+        BLOCKLIST, RawSample, class_totals, parse_maps, render_tsv, table_path_for,
+        unattributed_kept_depth, unattributed_rows,
     };
+    use crate::profiling_symtab::{ExeSymbols, name_leaf};
 
     /// Process CPU time in nanoseconds, user plus system over every thread.
     fn process_cpu_ns() -> u64 {
@@ -954,56 +961,106 @@ mod imp {
         unresolved
     }
 
+    /// One stored stack before naming: pprof's resolution of it, the
+    /// captured instruction pointers innermost first, how many frames
+    /// pprof's resolution keeps for a subset of them (as for
+    /// [`crate::profiling_modules::signal_leaf_index`]), and its sample count.
+    pub(super) struct Captured<'a> {
+        pub(super) resolved: pprof::Frames,
+        pub(super) ips: Vec<u64>,
+        pub(super) resolved_len: Box<dyn FnMut(&[usize]) -> usize + 'a>,
+        pub(super) thread: String,
+        pub(super) count: isize,
+    }
+
     /// Resolves each stored stack of a [`snapshot`] with pprof's own
-    /// resolution (`Frames::from`), merging them into a report the way
-    /// `ReportBuilder::build` does, so the stacks and the report come from the
-    /// same samples. `stacks` follows the iteration order of
-    /// `unresolved.data`. The leaf address ([`signal_leaf_index`]) of a stack
-    /// is computed only when `want_leaf` accepts its resolved frames, since it
-    /// resolves frames again.
+    /// resolution (`Frames::from`) and passes them to [`collect`]. `stacks`
+    /// follows the iteration order of `unresolved.data`.
     pub(super) fn resolve(
         unresolved: &pprof::UnresolvedReport,
         want_leaf: impl Fn(&[Vec<String>]) -> bool,
+        lookup: &mut dyn FnMut(u64) -> Option<String>,
     ) -> Collected {
-        let mut data: HashMap<pprof::Frames, isize> = HashMap::new();
-        let mut stacks = Vec::with_capacity(unresolved.data.len());
-        for (key, count) in &unresolved.data {
+        let captured = unresolved.data.iter().map(|(key, count)| {
             let resolved = pprof::Frames::from(key.clone());
-            let frames: Vec<Vec<String>> = resolved
-                .frames
-                .iter()
-                .map(|symbols| symbols.iter().map(|s| s.name()).collect())
-                .collect();
-            let leaf_addr = if want_leaf(&frames) {
-                let resolved_len = |indices: &[usize]| {
+            Captured {
+                thread: resolved.thread_name_or_id(),
+                resolved,
+                ips: key.frames.iter().map(|f| f.ip() as usize as u64).collect(),
+                resolved_len: Box::new(move |indices: &[usize]| {
                     let mut probe = key.clone();
                     probe.frames.clear();
                     for &i in indices {
-                        probe.frames.push(key.frames[i].clone());
+                        if let Some(frame) = key.frames.get(i) {
+                            probe.frames.push(frame.clone());
+                        }
                     }
                     pprof::Frames::from(probe).frames.len()
+                }),
+                count: *count,
+            }
+        });
+        let report = pprof::Report {
+            data: HashMap::new(),
+            timing: unresolved.timing.clone(),
+        };
+        collect(report, captured, want_leaf, lookup)
+    }
+
+    /// Names the interrupted frame of every unattributed stack whose leaf
+    /// `lookup` names ([`name_leaf`]), then merges the stacks into `report`
+    /// the way `ReportBuilder::build` does, so the stored stacks and the
+    /// report, and every figure counted from either, hold the same names.
+    /// The leaf address is computed for every unattributed stack and for
+    /// any other `want_leaf` accepts, since it resolves frames again.
+    pub(super) fn collect<'a>(
+        mut report: pprof::Report,
+        captured: impl IntoIterator<Item = Captured<'a>>,
+        want_leaf: impl Fn(&[Vec<String>]) -> bool,
+        lookup: &mut dyn FnMut(u64) -> Option<String>,
+    ) -> Collected {
+        let names = |resolved: &pprof::Frames| -> Vec<Vec<String>> {
+            resolved
+                .frames
+                .iter()
+                .map(|symbols| symbols.iter().map(|s| s.name()).collect())
+                .collect()
+        };
+        let mut stacks = Vec::new();
+        for item in captured {
+            let Captured {
+                mut resolved,
+                ips,
+                resolved_len,
+                thread,
+                count,
+            } = item;
+            let mut frames = names(&resolved);
+            let naming = name_leaf(&frames, &ips, resolved_len, want_leaf(&frames), lookup);
+            let mut leaf_named = false;
+            if let Some(rename) = naming.rename {
+                let symbol = pprof::Symbol {
+                    name: Some(rename.name.clone().into_bytes()),
+                    addr: None,
+                    lineno: None,
+                    filename: None,
                 };
-                signal_leaf_index(key.frames.len(), resolved_len)
-                    .map(|i| key.frames[i].ip() as usize as u64)
-            } else {
-                None
-            };
+                if rename.apply(&mut resolved.frames, symbol) {
+                    frames = names(&resolved);
+                    leaf_named = true;
+                }
+            }
             stacks.push(RawSample {
-                thread: resolved.thread_name_or_id(),
+                thread,
                 frames,
-                frames_unwound: key.frames.len(),
-                leaf_addr,
-                count: (*count).max(0) as u64,
+                frames_unwound: ips.len(),
+                leaf_addr: naming.leaf_addr,
+                leaf_named,
+                count: count.max(0) as u64,
             });
-            *data.entry(resolved).or_default() += *count;
+            *report.data.entry(resolved).or_default() += count;
         }
-        Collected {
-            report: pprof::Report {
-                data,
-                timing: unresolved.timing.clone(),
-            },
-            stacks,
-        }
+        Collected { report, stacks }
     }
 
     /// Writes the unattributed-sample table for `stacks` to `path` and the
@@ -1362,10 +1419,21 @@ mod imp {
                     return None;
                 }
             };
-            let want_table = meta.table.is_some();
-            let collected = resolve(&unresolved, |frames| {
-                want_table && unattributed_kept_depth(frames).0
+            let mut symbols: Option<Result<ExeSymbols, String>> = None;
+            let collected = resolve(&unresolved, |_| false, &mut |addr| {
+                symbols
+                    .get_or_insert_with(ExeSymbols::load)
+                    .as_ref()
+                    .ok()?
+                    .name_at(addr)
+                    .map(str::to_string)
             });
+            if let Some(Err(err)) = &symbols {
+                let _ = writeln!(
+                    out,
+                    "profiling: cannot read the executable's symbol table ({err}); unattributed leaves stay unnamed"
+                );
+            }
             finish_collected(meta, collected, process_cpu_ns, wall_ns, out, exit)
         }
     }
@@ -1389,11 +1457,17 @@ mod imp {
         // finding; the unenforced path (tests, direct callers) reports the
         // share and continues.
         let (unattributed, total) = attribution_counts(&stacks);
+        let leaf_named = stacks
+            .iter()
+            .filter(|s| s.leaf_named)
+            .map(|s| s.count)
+            .sum();
         let stats = SessionStats {
             label: meta.label.clone(),
             hz: meta.hz,
             samples: total,
             unattributed,
+            leaf_named,
             process_cpu_ns,
             wall_ns,
             enforced: meta.enforce,
@@ -2392,6 +2466,7 @@ mod stats_tests {
             hz: 199,
             samples,
             unattributed,
+            leaf_named: 0,
             // CPU and wall differ by four times so a wall-based figure fails.
             process_cpu_ns: 10_000_000_000,
             wall_ns: 40_000_000_000,
@@ -2425,7 +2500,10 @@ mod stats_tests {
 
     #[test]
     fn stats_line_is_emitted_once_with_ratio_and_refusal() {
-        let s = stats(1_400, 42, true);
+        let s = SessionStats {
+            leaf_named: 7,
+            ..stats(1_400, 42, true)
+        };
         let line = s.to_line();
         assert!(!line.contains('\n'));
         assert_eq!(line.matches(STATS_LINE_PREFIX).count(), 1);
@@ -2443,6 +2521,7 @@ mod stats_tests {
             "samples_ratio",
             "wall_s",
             "unattributed",
+            "leaf_named",
             "unattributed_share",
             "enforced",
             "refused",
@@ -2459,6 +2538,7 @@ mod stats_tests {
         assert_eq!(object["wall_s"], 40.0);
         assert_eq!(object["expected_samples"], 1_990.0);
         assert_eq!(object["unattributed"], 42);
+        assert_eq!(object["leaf_named"], 7);
         assert_eq!(object["unattributed_share"], 42.0 / 1_400.0);
         assert_eq!(object["enforced"], true);
         assert_eq!(object["refused"], true);
@@ -2560,7 +2640,7 @@ mod stats_tests {
             std::hint::black_box(spin_for(Duration::from_millis(1_500)));
             let active = session.active.expect("active session");
             let unresolved = imp::snapshot(active.guard).expect("snapshot");
-            let collected = imp::resolve(&unresolved, |_| true);
+            let collected = imp::resolve(&unresolved, |_| true, &mut |_| None);
             let maps = std::fs::read_to_string("/proc/self/maps").expect("maps");
             let entries = parse_maps(&maps).expect("parse maps");
             let exe = std::env::current_exe()
@@ -2631,6 +2711,7 @@ mod stats_tests {
                 frames: frames.iter().map(|f| vec![f.to_string()]).collect(),
                 frames_unwound: frames.len() + 3,
                 leaf_addr,
+                leaf_named: false,
                 count,
             }
         }
@@ -2650,7 +2731,7 @@ mod stats_tests {
             let session = ProfileSession::to_path_with_hz("snapshot", tmp("unused.svg"), 97);
             let active = session.active.expect("active session");
             let unresolved = imp::snapshot(active.guard).expect("snapshot");
-            let mut collected = imp::resolve(&unresolved, |_| false);
+            let mut collected = imp::resolve(&unresolved, |_| false, &mut |_| None);
             collected.stacks = stacks;
             collected
         }
