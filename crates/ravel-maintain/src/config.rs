@@ -2500,7 +2500,9 @@ pub struct CompactorConfig {
     pub rlog_scatter_group_memory_bytes: Option<u64>,
     /// The scatter route's spill decode workers. `None` runs one per core of
     /// the unit's core share, fewer when that many do not fit the resident
-    /// ceiling. A set value runs that many as given, even above the core
+    /// ceiling; for a unit on the low-priority pool
+    /// ([`Self::rlog_unit_cpu_low_priority`]) the count it fits is up to the
+    /// physical cores plus one where that is above the share. A set value runs that many as given, even above the core
     /// share, since the spill waits on object-store fetches more than on
     /// cores; the unit refuses the route with `worker_memory` when they do
     /// not fit the ceiling together. A measurement knob (issue #4976); no
@@ -2523,8 +2525,10 @@ pub struct CompactorConfig {
     /// check also prices the unit with
     /// [`crate::compact::estimate_budgeted_route_secs`] in place of
     /// [`crate::compact::estimate_route_secs`]. Default `false`, which runs
-    /// every step where it ran before the budget existed; ravel-server sets
-    /// it from `--maintain-unit-cpu-budget`.
+    /// every step where it ran before the budget existed unless
+    /// [`Self::rlog_unit_cpu_low_priority`] moves a unit's steps to the
+    /// maintenance CPU pool; ravel-server sets it from
+    /// `--maintain-unit-cpu-budget`.
     pub rlog_unit_cpu_budget: bool,
     /// Whether a unit under [`Self::rlog_unit_cpu_budget`] may also run its
     /// steps on the cores above its share (issue #3853). When set, the
@@ -2547,6 +2551,24 @@ pub struct CompactorConfig {
     /// Without [`Self::rlog_unit_cpu_budget`] it changes nothing. Default
     /// `false`; ravel-server sets it from `--maintain-unit-cpu-idle-cores`.
     pub rlog_unit_cpu_idle_cores: bool,
+    /// Whether a scatter route unit held on the CPU share runs its CPU-bound
+    /// steps on the maintenance CPU pool's low-priority threads (issue
+    /// #3853). It acts on a unit the route takes whose [`Self::unit_cpu`]
+    /// plan is limited, on fewer cores than are usable, with reason
+    /// `Share` or `ShareRoute`, and only while [`Self::rlog_unit_cpu_budget`]
+    /// is off; with the budget on it changes nothing. Such a unit has one
+    /// permit per usable core, its own, and every step the budget would
+    /// count (the spill's input decodes and group pushes, and the build's
+    /// entry listings, scratch reads, window steps, part encodes and part
+    /// read-backs) holds one and runs on the process's maintenance CPU pool,
+    /// a part encode or read-back without the read gate. Its spill derives
+    /// up to `max(share, P + 1)` workers that fit the resident ceiling, `P`
+    /// being the physical cores of the process's affinity mask capped by
+    /// the usable cores, or up to the share when those cannot be read. The
+    /// unit runs as with this off when the pool's threads read back neither
+    /// nice 19 nor the idle policy, and off Linux. Default `false`;
+    /// ravel-server sets it from `--maintain-unit-cpu-low-priority`.
+    pub rlog_unit_cpu_low_priority: bool,
     /// The number of merge units that run at once and share the usable cores
     /// (ADR-3853 D4, core share amendment): a unit's core share is the usable
     /// cores divided by it, at least 1. ravel-server sets it to
@@ -2906,6 +2928,7 @@ impl Default for CompactorConfig {
             rlog_scatter_encode_tasks: None,
             rlog_unit_cpu_budget: false,
             rlog_unit_cpu_idle_cores: false,
+            rlog_unit_cpu_low_priority: false,
             unit_concurrency: 1,
             level1_workers: None,
             level2_workers: None,
@@ -3266,6 +3289,13 @@ mod tests {
     #[test]
     fn the_unit_cpu_idle_cores_are_off_by_default() {
         assert!(!CompactorConfig::default().rlog_unit_cpu_idle_cores);
+    }
+
+    /// Issue #5350: no unit runs on the low-priority pool unless it is asked
+    /// for.
+    #[test]
+    fn the_unit_cpu_low_priority_setting_is_off_by_default() {
+        assert!(!CompactorConfig::default().rlog_unit_cpu_low_priority);
     }
 
     const GIB: u64 = 1024 * 1024 * 1024;

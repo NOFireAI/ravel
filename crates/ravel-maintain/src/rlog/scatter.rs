@@ -249,6 +249,9 @@ enum WorkerBound {
     Configured,
     /// The route's fixed default, [`DEFAULT_GROUP_MEMORY_BYTES`].
     Default,
+    /// The spill's cap for a unit on the low-priority pool, the physical
+    /// cores plus one, above the core share ([`spill_sizing_capped`]).
+    PhysicalCores,
 }
 
 impl WorkerBound {
@@ -258,6 +261,7 @@ impl WorkerBound {
             WorkerBound::Memory => "memory",
             WorkerBound::Configured => "configured",
             WorkerBound::Default => "default",
+            WorkerBound::PhysicalCores => "physical_cores",
         }
     }
 }
@@ -384,21 +388,41 @@ struct SpillConfigured {
     group_memory_bytes: Option<u64>,
 }
 
+/// [`spill_sizing_capped`] with the derived count capped at `share`, as for
+/// every unit not on the low-priority pool.
+#[cfg(test)]
+fn spill_sizing(
+    ceiling: u64,
+    share: usize,
+    largest_input: u64,
+    configured: SpillConfigured,
+    tuning: &RouteTuning,
+) -> std::result::Result<(usize, u64, WorkerBound), ScatterRefusal> {
+    spill_sizing_capped(ceiling, share, share, largest_input, configured, tuning)
+}
+
 /// The spill's decode workers and group memory under `ceiling` on `share`
-/// cores, with `largest_input` the largest input's group price
-/// ([`input_estimate`]), the configured knobs and the pins of `tuning`.
+/// cores, a derived count capped at `cap`, with `largest_input` the largest
+/// input's group price ([`input_estimate`]), the configured knobs and the
+/// pins of `tuning`.
 ///
 /// A group holds inputs up to its group memory `G`, or one input over it,
 /// so a worker holds up to `max(G, largest_input)`. `G` is the configured
 /// group memory, or else `min(256 MiB, U / W)`. `W` is the configured count
-/// as given, even above `share`, or else the largest count up to `share`
-/// whose workers hold that within `U`, down to 1. A configured count whose
+/// as given, even above `share`, or else the largest count up to
+/// `max(cap, share)` whose workers hold that within `U`, down to 1. The cap
+/// is the share for every unit but one on the low-priority pool, whose cap
+/// [`RoutePlan::new`] raises to the physical cores plus one. A derived count
+/// at the cap is bound by [`WorkerBound::Cores`] when the cap is the share
+/// and by [`WorkerBound::PhysicalCores`] when it is above it, and one below
+/// the cap by [`WorkerBound::Memory`]. A configured count whose
 /// workers do not fit `U` together, or one worker that does not, refuses
 /// with [`ScatterRefusal::WorkerMemory`]. A [`RouteTuning`] pin wins over
 /// the configuration, and a pinned count is not checked.
-fn spill_sizing(
+fn spill_sizing_capped(
     ceiling: u64,
     share: usize,
+    cap: usize,
     largest_input: u64,
     configured: SpillConfigured,
     tuning: &RouteTuning,
@@ -431,31 +455,42 @@ fn spill_sizing(
         };
     }
     let share = share.max(1);
-    match (1..=share).rev().find(|w| need(*w) <= ceiling) {
-        Some(w) if w == share => Ok((w, group(w), WorkerBound::Cores)),
+    let cap = cap.max(share);
+    match (1..=cap).rev().find(|w| need(*w) <= ceiling) {
+        Some(w) if w == cap && cap > share => Ok((w, group(w), WorkerBound::PhysicalCores)),
+        Some(w) if w == cap => Ok((w, group(w), WorkerBound::Cores)),
         Some(w) => Ok((w, group(w), WorkerBound::Memory)),
         None => Err(refuse(1)),
     }
 }
 
-/// The spill sizing ([`spill_sizing`]) and the build sizing
-/// ([`build_sizing`]) of a route run under `ceiling` on `share` cores, with
-/// `largest_input` the largest input's group price and the configured knobs
-/// of `config`. The spill is sized first, so a unit both stages refuse
-/// reports the spill's refusal. [`RoutePlan::new`] and
-/// [`predicted_route_workers`] both size through it.
+/// The spill sizing ([`spill_sizing_capped`], its derived count capped at
+/// `spill_cap`) and the build sizing ([`build_sizing`]) of a route run under
+/// `ceiling` on `share` cores, with `largest_input` the largest input's
+/// group price and the configured knobs of `config`. The spill is sized
+/// first, so a unit both stages refuse reports the spill's refusal.
+/// [`RoutePlan::new`] and [`predicted_route_workers`] both size through it;
+/// only the first passes a cap above the share.
 fn route_sizing(
     config: &CompactorConfig,
     tuning: &RouteTuning,
     ceiling: u64,
     share: usize,
+    spill_cap: usize,
     largest_input: u64,
 ) -> std::result::Result<((usize, u64, WorkerBound), BuildSizing), ScatterRefusal> {
     let spill_configured = SpillConfigured {
         workers: config.rlog_scatter_spill_workers,
         group_memory_bytes: config.rlog_scatter_group_memory_bytes,
     };
-    let spill = spill_sizing(ceiling, share, largest_input, spill_configured, tuning)?;
+    let spill = spill_sizing_capped(
+        ceiling,
+        share,
+        spill_cap,
+        largest_input,
+        spill_configured,
+        tuning,
+    )?;
     let build = build_sizing(
         ceiling,
         config.rlog_memory_target_bytes(),
@@ -468,9 +503,12 @@ fn route_sizing(
 
 /// The spill workers and range workers the route would run a unit with
 /// under a resident `ceiling` and a core `share` the caller gives, sized as
-/// [`RoutePlan::new`] sizes them, with the route's tuning
-/// ([`route_tuning`]). `None` when either stage's sizing refuses with
-/// [`ScatterRefusal::WorkerMemory`].
+/// [`RoutePlan::new`] sizes them for a unit not on the low-priority pool,
+/// with the route's tuning ([`route_tuning`]): the spill's derived count is
+/// capped at `share` whatever
+/// [`CompactorConfig::rlog_unit_cpu_low_priority`] says, so a unit on the
+/// pool can run more spill workers than this gives. `None` when either
+/// stage's sizing refuses with [`ScatterRefusal::WorkerMemory`].
 ///
 /// `largest_input` stands in for what the route sizes the spill on, the
 /// largest input's decoded group price ([`input_estimate`]). A smaller
@@ -483,7 +521,7 @@ pub(super) fn predicted_route_workers(
     largest_input: u64,
 ) -> Option<(usize, usize)> {
     let ((spill_workers, _, _), build) =
-        route_sizing(config, &route_tuning(), ceiling, share, largest_input).ok()?;
+        route_sizing(config, &route_tuning(), ceiling, share, share, largest_input).ok()?;
     Some((spill_workers, build.range_workers))
 }
 
@@ -511,9 +549,32 @@ struct RoutePlan {
     /// [`CompactorConfig::rlog_unit_cpu_budget`], else none, with an idle
     /// tier under [`CompactorConfig::rlog_unit_cpu_idle_cores`], bounded
     /// over every budgeted unit of the process at the usable cores and at
-    /// the idle CPU the process measures (issue #5202). The
-    /// spill and the build take their permits from this one budget.
+    /// the idle CPU the process measures (issue #5202). For a unit of
+    /// [`low_priority_unit`] under
+    /// [`CompactorConfig::rlog_unit_cpu_low_priority`] with the budget off, a
+    /// low-priority budget of the usable cores' permits on the process's
+    /// low-priority pool ([`UnitCpu::low_priority`]), or none when the
+    /// process has no such pool. The spill and the build take their permits
+    /// from this one budget.
     cpu: UnitCpu,
+}
+
+/// Whether `config` runs its unit on the low-priority pool, when the
+/// process has one: the setting on, the unit CPU budget off, and a plan
+/// that holds the unit on the CPU share, limited with reason `Share` or
+/// `ShareRoute`. Not a whole-machine plan, no plan, nor a deadline-widened
+/// one on any core count.
+fn low_priority_unit(config: &CompactorConfig) -> bool {
+    config.rlog_unit_cpu_low_priority
+        && !config.rlog_unit_cpu_budget
+        && config.unit_cpu.is_some_and(|plan| {
+            plan.limited()
+                && matches!(
+                    plan.reason,
+                    crate::cpu_share::CpuShareReason::Share
+                        | crate::cpu_share::CpuShareReason::ShareRoute
+                )
+        })
 }
 
 impl RoutePlan {
@@ -540,6 +601,16 @@ impl RoutePlan {
     /// Each refusal is [`ScatterRefusal::WorkerMemory`], as is one worker of
     /// either stage that does not fit `U`. A configured value is logged with
     /// its bound as `configured`.
+    ///
+    /// The unit's CPU mode is decided before the spill is sized. A unit of
+    /// [`low_priority_unit`] asks for a low-priority budget
+    /// ([`UnitCpu::low_priority`] on the usable cores). When it gets one, the
+    /// spill's derived count is capped at `max(share, P + 1)`, `P` being the
+    /// physical cores of the process's affinity mask capped by the usable
+    /// cores ([`crate::unit_cpu::physical_cores`]), or at the share when
+    /// those cannot be read. Every other unit, and one whose process has no
+    /// low-priority pool, is sized at the share and takes the budget the
+    /// unit CPU budget settings give it, or none.
     fn new(
         config: &CompactorConfig,
         tuning: &RouteTuning,
@@ -548,8 +619,18 @@ impl RoutePlan {
         let usable = usable_cores();
         let share = config.unit_core_share(usable);
         let ceiling = config.merge_resident_ceiling();
+        let low_priority = if low_priority_unit(config) {
+            Some(UnitCpu::low_priority(usable)).filter(UnitCpu::is_low_priority)
+        } else {
+            None
+        };
+        let spill_cap = match low_priority {
+            Some(_) => crate::unit_cpu::physical_cores(usable)
+                .map_or(share, |physical| share.max(physical.saturating_add(1))),
+            None => share,
+        };
         let ((spill_workers, group_memory_bytes, spill_bound), build) =
-            route_sizing(config, tuning, ceiling, share, largest_input)?;
+            route_sizing(config, tuning, ceiling, share, spill_cap, largest_input)?;
         let group_bound = if tuning
             .group_memory_bytes
             .or(config.rlog_scatter_group_memory_bytes)
@@ -568,10 +649,13 @@ impl RoutePlan {
         } else {
             WorkerBound::Memory
         };
-        let cpu = match (config.rlog_unit_cpu_budget, config.rlog_unit_cpu_idle_cores) {
-            (true, true) => UnitCpu::for_unit_with_idle(share, usable),
-            (true, false) => UnitCpu::for_unit(share),
-            (false, _) => UnitCpu::off(),
+        let cpu = match low_priority {
+            Some(cpu) => cpu,
+            None => match (config.rlog_unit_cpu_budget, config.rlog_unit_cpu_idle_cores) {
+                (true, true) => UnitCpu::for_unit_with_idle(share, usable),
+                (true, false) => UnitCpu::for_unit(share),
+                (false, _) => UnitCpu::off(),
+            },
         };
         Ok(RoutePlan {
             share,
@@ -1007,6 +1091,8 @@ pub(super) async fn scatter_merge(
                 cpu_idle_peak_running = cpu_idle.peak_running,
                 cpu_idle_busy_ns = cpu_idle.busy_ns,
                 cpu_idle_busy_oncpu_ns = cpu_oncpu.idle_busy_ns,
+                cpu_low_priority = plan.cpu.is_low_priority(),
+                cpu_sched_policy = plan.cpu.sched_policy(),
                 "scatter route built the unit"
             );
             Ok(ScatterOutcome::Built(merged))
