@@ -404,7 +404,7 @@
       "id": 7,
       "type": "timeseries",
       "title": "Active series and write faults",
-      "description": "Cardinality under admission control, and the four ingest faults that are never routine. A nonzero partial-write or shard-death rate means data was acknowledged and then lost a writer.",
+      "description": "Cardinality under admission control, and the ingest faults that are never routine. A nonzero partial-write or shard-death rate means data was acknowledged and then lost a writer, and a nonzero abandoned-flush rate means a flush was dropped unwritten, losing any buffered rows it had acknowledged (the RavelIngestAcknowledgedRowsDropped alert).",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -423,7 +423,7 @@
           {
             "matcher": {
               "id": "byRegexp",
-              "options": "^(put retries|partial writes|shard deaths|shards condemned)$"
+              "options": "^(put retries|partial writes|shard deaths|shards condemned|abandoned flushes)$"
             },
             "properties": [
               {
@@ -496,6 +496,15 @@
           },
           "legendFormat": "clock-lag refused flushes",
           "expr": "sum(rate(ravel_ingest_clock_lag_refused_total[$__rate_interval]))"
+        },
+        {
+          "refId": "G",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "abandoned flushes",
+          "expr": "sum(rate(ravel_ingest_abandoned_retry_exhausted_total[$__rate_interval])) + sum(rate(ravel_ingest_abandoned_queue_deadline_total[$__rate_interval])) + sum(rate(ravel_ingest_abandoned_hour_bound_total[$__rate_interval])) + sum(rate(ravel_ingest_abandoned_stale_provisioning_total[$__rate_interval])) + sum(rate(ravel_ingest_abandoned_input_rejected_total[$__rate_interval]))"
         }
       ]
     },
