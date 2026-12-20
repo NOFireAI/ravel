@@ -43,6 +43,8 @@ use crate::attribution::{TenantCount, TenantPutAttribution, TenantTopK};
 use crate::compat::{CompatRefusalCounters, CompatRefusalReason, CompatRefusalSnapshot};
 use crate::generation::HandBackReason;
 use crate::log_latency::{FlushPhase, LogLatency, LogLatencySnapshot, StrictAckPhase};
+use crate::config::SizeLine;
+use crate::log_flush_ratio::RATIO_ONE;
 use crate::metrics::{FlushTrigger, ShardSkew, ShardSkewStats};
 
 #[derive(Debug, Default)]
@@ -51,6 +53,16 @@ pub struct LogIngestMetrics {
     /// Attempt-time: incremented at flush open, so it includes flushes later
     /// abandoned.
     flushes_by_size: AtomicU64,
+    /// `flushes_by_size` split by the line that cut the buffer (ADR-5200
+    /// decision 2): the object estimate reached the buffer's size target.
+    /// Attempt-time, same as `flushes_by_size`.
+    flushes_by_size_object_estimate: AtomicU64,
+    /// `flushes_by_size` split by the line that cut the buffer: the memory
+    /// backstop, with the object estimate under the size target.
+    flushes_by_size_memory_backstop: AtomicU64,
+    /// The stored ratio recorded at each completed flush, which the tenant's
+    /// next buffer on the shard is scaled by (ADR-5200 decision 2).
+    flush_size_ratio: FlushRatioHistogram,
     /// Flushes opened because the tenant buffer aged past `max_flush_delay`.
     /// Attempt-time, same as `flushes_by_size`.
     flushes_by_age: AtomicU64,
@@ -387,6 +399,15 @@ pub struct LogIngestMetrics {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LogIngestMetricsSnapshot {
     pub flushes_by_size: u64,
+    /// Size flushes cut by the object estimate reaching the buffer's size
+    /// target (ADR-5200 decision 2). With `flushes_by_size_memory_backstop`
+    /// it sums to `flushes_by_size`.
+    pub flushes_by_size_object_estimate: u64,
+    /// Size flushes cut by the memory backstop with the object estimate under
+    /// the size target.
+    pub flushes_by_size_memory_backstop: u64,
+    /// The stored ratio recorded at each completed flush.
+    pub flush_size_ratio: FlushRatioSnapshot,
     pub flushes_by_age: u64,
     pub flushes_by_age_floor: u64,
     pub flushes_by_arrival: u64,
@@ -547,6 +568,81 @@ pub struct LogIngestMetricsSnapshot {
     /// [`crate::FlushPhase`] and [`crate::StrictAckPhase`] for what each phase
     /// spans.
     pub latency: LogLatencySnapshot,
+}
+
+/// Upper bounds of [`FlushRatioSnapshot`]'s buckets, in units of
+/// `1 / FLUSH_RATIO_ONE`; the last bucket is unbounded.
+pub const FLUSH_RATIO_BUCKET_BOUNDS: [u64; 13] = {
+    const ONE: u64 = FLUSH_RATIO_ONE;
+    [
+        ONE,
+        ONE * 5 / 4,
+        ONE * 3 / 2,
+        2 * ONE,
+        3 * ONE,
+        4 * ONE,
+        6 * ONE,
+        8 * ONE,
+        10 * ONE,
+        12 * ONE,
+        16 * ONE,
+        24 * ONE,
+        32 * ONE,
+    ]
+};
+
+/// One, in the stored ratio's fixed-point units.
+pub const FLUSH_RATIO_ONE: u64 = RATIO_ONE;
+
+/// Buckets of [`FlushRatioSnapshot`]: one per bound plus the unbounded one.
+pub const FLUSH_RATIO_BUCKET_COUNT: usize = FLUSH_RATIO_BUCKET_BOUNDS.len() + 1;
+
+/// The stored ratios observed at flush completion, no tenant dimension.
+#[derive(Debug, Default)]
+struct FlushRatioHistogram {
+    buckets: [AtomicU64; FLUSH_RATIO_BUCKET_COUNT],
+    sum: AtomicU64,
+}
+
+impl FlushRatioHistogram {
+    fn observe(&self, ratio: u64) {
+        let slot = FLUSH_RATIO_BUCKET_BOUNDS
+            .iter()
+            .position(|&bound| ratio <= bound)
+            .unwrap_or(FLUSH_RATIO_BUCKET_BOUNDS.len());
+        self.buckets[slot].fetch_add(1, Ordering::Relaxed);
+        // Saturating: a sum that would wrap stays at the ceiling.
+        let _ = self
+            .sum
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |sum| {
+                Some(sum.saturating_add(ratio))
+            });
+    }
+
+    fn snapshot(&self) -> FlushRatioSnapshot {
+        FlushRatioSnapshot {
+            buckets: std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed)),
+            sum: self.sum.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Point-in-time copy of the stored-ratio histogram (ADR-5200 decision 2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlushRatioSnapshot {
+    /// Observations per bucket, not cumulative: bucket `i` counts ratios at
+    /// or under `FLUSH_RATIO_BUCKET_BOUNDS[i]` and above the bound before it.
+    pub buckets: [u64; FLUSH_RATIO_BUCKET_COUNT],
+    /// Sum of the observed ratios in units of `1 / FLUSH_RATIO_ONE`,
+    /// saturating.
+    pub sum: u64,
+}
+
+impl FlushRatioSnapshot {
+    /// Observations in all.
+    pub fn count(&self) -> u64 {
+        self.buckets.iter().fold(0, |n, b| n.saturating_add(*b))
+    }
 }
 
 /// Why a shard buffer refused a write at merge, when a buffer holding one
@@ -811,6 +907,22 @@ impl LogIngestMetrics {
     /// shard with no recorded activity is simply absent.
     pub fn shard_skew_by_shard(&self) -> Vec<(u32, ShardSkewStats)> {
         self.shard_skew.by_shard()
+    }
+
+    /// Counts a size flush under the line that cut it, beside the
+    /// `flushes_by_size` count [`Self::record_flush`] makes for it.
+    pub(crate) fn record_size_line(&self, line: SizeLine) {
+        let counter = match line {
+            SizeLine::ObjectEstimate => &self.flushes_by_size_object_estimate,
+            SizeLine::MemoryBackstop => &self.flushes_by_size_memory_backstop,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Observes the ratio a completed flush recorded, in units of
+    /// `1 / RATIO_ONE`.
+    pub(crate) fn record_flush_size_ratio(&self, ratio: u64) {
+        self.flush_size_ratio.observe(ratio);
     }
 
     pub(crate) fn record_flush(&self, shard: u32, trigger: FlushTrigger) {
@@ -1245,6 +1357,13 @@ impl LogIngestMetrics {
         let skew = self.shard_skew_by_shard();
         LogIngestMetricsSnapshot {
             flushes_by_size: self.flushes_by_size.load(Ordering::Relaxed),
+            flushes_by_size_object_estimate: self
+                .flushes_by_size_object_estimate
+                .load(Ordering::Relaxed),
+            flushes_by_size_memory_backstop: self
+                .flushes_by_size_memory_backstop
+                .load(Ordering::Relaxed),
+            flush_size_ratio: self.flush_size_ratio.snapshot(),
             flushes_by_age: self.flushes_by_age.load(Ordering::Relaxed),
             flushes_by_age_floor: self.flushes_by_age_floor.load(Ordering::Relaxed),
             flushes_by_arrival: self.flushes_by_arrival.load(Ordering::Relaxed),
