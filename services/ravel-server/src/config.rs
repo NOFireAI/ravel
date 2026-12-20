@@ -1396,7 +1396,9 @@ pub struct Cli {
     /// `cpu_peak_running`, `cpu_wait_ns`, `cpu_busy_ns` (the steps' wall
     /// time) and `cpu_busy_oncpu_ns` (their threads' on-CPU time over the
     /// same intervals; 0 off Linux and with the budget off). A unit the
-    /// two-level merge builds takes no budget.
+    /// two-level merge builds takes no budget. Refused at startup in a
+    /// process that runs no maintenance loop (`--mode query`, `--mode
+    /// gateway`, or `--mode all --disable-maintenance`).
     #[arg(long)]
     pub maintain_unit_cpu_budget: bool,
 
@@ -1432,7 +1434,9 @@ pub struct Cli {
     /// The line also reports `cpu_idle_peak_running`,
     /// `cpu_idle_busy_ns` and `cpu_idle_busy_oncpu_ns`. Requires
     /// `--maintain-unit-cpu-budget`: without it the process is refused at
-    /// startup. Off by default.
+    /// startup. Refused at startup in a process that runs no maintenance
+    /// loop (`--mode query`, `--mode gateway`, or `--mode all
+    /// --disable-maintenance`). Off by default.
     #[arg(long)]
     pub maintain_unit_cpu_idle_cores: bool,
 
@@ -1471,8 +1475,10 @@ pub struct Cli {
     /// `cpu_idle_peak_running` the most held at once, `cpu_idle_busy_ns` and
     /// `cpu_idle_busy_oncpu_ns` its steps' wall and on-CPU time,
     /// `cpu_wait_ns` the wait for a permit, and `cpu_budget_cores`,
-    /// `cpu_peak_running`, `cpu_busy_ns` and `cpu_busy_oncpu_ns` are 0. Off
-    /// by default.
+    /// `cpu_peak_running`, `cpu_busy_ns` and `cpu_busy_oncpu_ns` are 0.
+    /// Refused at startup in a process that runs no maintenance loop
+    /// (`--mode query`, `--mode gateway`, or `--mode all
+    /// --disable-maintenance`). Off by default.
     #[arg(long)]
     pub maintain_unit_cpu_low_priority: bool,
 
@@ -11292,6 +11298,15 @@ impl Cli {
                 ),
                 (m.maintain_rlog_scatter, "--maintain-rlog-scatter"),
                 (m.no_maintain_rlog_scatter, "--no-maintain-rlog-scatter"),
+                (self.maintain_unit_cpu_budget, "--maintain-unit-cpu-budget"),
+                (
+                    self.maintain_unit_cpu_idle_cores,
+                    "--maintain-unit-cpu-idle-cores",
+                ),
+                (
+                    self.maintain_unit_cpu_low_priority,
+                    "--maintain-unit-cpu-low-priority",
+                ),
             ] {
                 if set {
                     anyhow::bail!(
@@ -21470,6 +21485,56 @@ mod tests {
                     err.to_string()
                         .starts_with(&format!("{} was set with --mode", flag[0])),
                     "{args:?}: names the flag: {err}"
+                );
+            }
+        }
+    }
+
+    /// Issue #5318: the unit CPU flags follow `Cli::runs_maintenance` the way
+    /// the scratch and scatter route flags do: each validates in `--mode
+    /// maintain` and in `--mode all`, and refuses startup, naming itself and
+    /// the mode, in `all --disable-maintenance`, `query` and `gateway`, where
+    /// no maintenance loop runs.
+    #[test]
+    fn maintain_unit_cpu_flags_are_refused_where_no_maintenance_loop_runs() {
+        let key = fragment_key_tmp();
+        let key_path = key.path().to_str().expect("utf8");
+        let flags = [
+            "--maintain-unit-cpu-budget",
+            "--maintain-unit-cpu-idle-cores",
+            "--maintain-unit-cpu-low-priority",
+        ];
+        for flag in flags {
+            for base in [
+                &["--mode", "maintain", "--maintain-key-file", key_path][..],
+                &["--mode", "all"][..],
+                &[][..],
+            ] {
+                let mut args = base.to_vec();
+                args.push(flag);
+                cli(&args)
+                    .validate()
+                    .unwrap_or_else(|e| panic!("{args:?} validates: {e:#}"));
+            }
+            for (base, mode_debug) in [
+                (&["--mode", "all", "--disable-maintenance"][..], "All"),
+                (&["--mode", "query"][..], "Query"),
+                (&["--mode", "gateway"][..], "Gateway"),
+            ] {
+                let mut args = base.to_vec();
+                args.push(flag);
+                let err = cli(&args).validate().expect_err(
+                    "a maintain-unit-cpu flag where no maintenance loop runs must refuse startup",
+                );
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "{flag} was set with --mode {mode_debug}: only a process that runs the \
+                         maintenance loop (--mode maintain, or --mode all without \
+                         --disable-maintenance) compacts, so the flag would be inert. Drop \
+                         {flag}, or run the maintenance loop."
+                    ),
+                    "{args:?}"
                 );
             }
         }
