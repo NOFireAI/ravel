@@ -155,8 +155,8 @@ visible:
 | `--maintain-interval-secs` | `300` | The pause after a pass that compacted nothing, and the least time between two passes that run the per-interval work; see [how passes are paced](#how-passes-are-paced). `0` is refused at startup. |
 | `--maintain-cpu-share` | `0.375` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests: 3 of 8 at the default. Raise it on a node with CPU to spare beyond its ingest peak; `0.25` gives the 2 of 8 that was the default before, and `1.0` gives the units the whole machine. A logs or audit unit that cannot meet its deadline on the share stays alone on the share's cores when it can take the scatter route (the default); one that cannot take the route runs alone on the least cores that let it ([deadline widening](#deadline-widening)). The share needs unit admission: with `--no-maintain-unit-admission` it is off, and a value below 1.0 given with that flag is refused at startup. Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
 | `--maintain-unit-cpu-budget` | off | Bounds the CPU-bound steps of a logs or audit unit the scatter route builds to the unit's core share, and runs the build's window step on the blocking pool. Off by default: a budgeted build takes longer, and compaction fell behind in the one run that measured it beside ingest. With the flag on, unit admission prices the one-unit grant of a unit that can take the scatter route under the CPU share with the budgeted route model; it prices no other grant that way. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
-| `--maintain-unit-cpu-idle-cores` | off | Lets a unit under `--maintain-unit-cpu-budget` also run steps on the cores above its share, on threads at nice 19, while the budgeted units of the process together hold fewer permits than there are usable cores and the process's measured CPU leaves at least one physical core idle beyond the idle permits already held. Off Linux the CPU is not measured, so no idle permit is handed out and no step runs above the share. Refused at startup without `--maintain-unit-cpu-budget`. Nothing reserves those cores, so watch the compaction backlog. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
-| `--maintain-unit-cpu-low-priority` | off | Runs the CPU-bound steps of a logs or audit unit that the scatter route builds while the process ingests, and holds on its CPU share, on the `ravel-maint-cpu-N` threads at nice 19, with one permit per usable core and no read gate permit for its encodes and read-backs, and lets its spill run up to one more worker than the physical cores where that is above the share and fits its memory. Acts on no unit in `--mode maintain`, with a share of 1.0, or widened for its deadline. Refused at startup with `--maintain-unit-cpu-budget`. In the one run that measured it, compaction was faster and ingest still waited for CPU. See [the low-priority pool](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-unit-cpu-idle-cores` | off | Lets a unit under `--maintain-unit-cpu-budget` also run steps on the cores above its share, on threads under the idle scheduling policy (`SCHED_IDLE`), or at nice 19 where the kernel refuses the policy, while the budgeted units of the process together hold fewer permits than there are usable cores and the process's measured CPU leaves at least one physical core idle beyond the idle permits already held. Off Linux the CPU is not measured, so no idle permit is handed out and no step runs above the share. Refused at startup without `--maintain-unit-cpu-budget`. Nothing reserves those cores, so watch the compaction backlog. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-unit-cpu-low-priority` | off | Runs the CPU-bound steps of a logs or audit unit that the scatter route builds while the process ingests, and holds on its CPU share, on the `ravel-maint-cpu-N` threads under the idle scheduling policy (`SCHED_IDLE`), or at nice 19 where the kernel refuses the policy, with one permit per usable core and no read gate permit for its encodes and read-backs, and lets its spill run up to one more worker than the physical cores where that is above the share and fits its memory. Acts on no unit in `--mode maintain`, with a share of 1.0, or widened for its deadline. Refused at startup with `--maintain-unit-cpu-budget`. In the one run at nice 19, compaction was faster and ingest still waited for CPU; in the one run under the idle policy, ingest waited less than at nice 19. See [the low-priority pool](#one-pass-scatter-route-on-by-default-in-ravel-server). |
 | `--maintain-ingest-idle-secs` | `60` | How long an `all` process must see no ingest request before units planned after that may use the whole machine. `0` is refused at startup: it would widen every unit while ingest runs; `--maintain-cpu-share 1.0` turns the share off. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
 | `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. The estimate is the two-level merge model's, except at k = 1 under the CPU share for a unit that can take the scatter route, where it is the route model's. Every unit then starts at once with 1/m of the budget and cores, as before, and an `all` process holds no [CPU share](#the-maintenance-cpu-share), since nothing prices a unit to widen it past the share; startup logs a warn line saying so, and refuses `--maintain-cpu-share` below 1.0 given with this flag. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
@@ -1504,8 +1504,16 @@ A step under an idle permit runs on a pool of threads named
 `ravel-maint-cpu-N`, which the first unit with idle cores, or the first unit
 on the low-priority pool (below), starts, with as
 many threads as there are usable cores, each with a 2 MiB stack. On Linux
-each of those threads sets itself to nice 19, so ingest and queries are
-meant to win any core they also want. On other systems the process cannot
+each of those threads sets itself to the idle scheduling policy
+(`SCHED_IDLE`) and then to nice 19, so ingest and queries are meant to win
+any core they also want. When the kernel refuses the policy the thread runs
+at nice 19 alone and the process logs one warning:
+
+```text
+a maintenance CPU pool thread could not set the idle scheduling policy; the pool runs at nice 19
+```
+
+On other systems the process cannot
 measure its CPU, so a unit gets no idle tier and the pool is not started:
 every step waits for a permit of its share, as under the budget alone, and
 `cpu_idle_cores` is 0. A segment's
@@ -1521,7 +1529,7 @@ The route's line reports the idle tier:
 | `cpu_idle_cores` | An upper bound, shared with the other units: the usable cores less the unit's core share. The measured capacity, at most the physical cores the process owns, caps the idle tier below it, and the units running beside it draw on the same cores, so it is not what the unit gets. 0 with the flag off, off Linux, and for a unit planned on every usable core, except for a unit on the low-priority pool (below), for which this and the three fields below carry that unit's own permits, their peak and its steps' time. |
 | `cpu_idle_peak_running` | The most idle permits the unit held at once. 0 beside a `cpu_idle_cores` above 0 means no step found its share's permits all taken while the process had room, or every such step found the measured CPU without an idle core. |
 | `cpu_idle_busy_ns` | The time the unit's steps ran under idle permits, summed over the steps. `cpu_busy_ns` beside it counts only the steps under the share's permits. |
-| `cpu_idle_busy_oncpu_ns` | The time the threads of the steps under idle permits spent on a CPU, over the same intervals as `cpu_idle_busy_ns`. The gap to `cpu_idle_busy_ns` is the time those steps were runnable or blocked but off a CPU, which at nice 19 includes waiting for cores other work held. 0 off Linux. |
+| `cpu_idle_busy_oncpu_ns` | The time the threads of the steps under idle permits spent on a CPU, over the same intervals as `cpu_idle_busy_ns`. The gap to `cpu_idle_busy_ns` is the time those steps were runnable or blocked but off a CPU, which on the pool includes waiting for cores other work held. 0 off Linux. |
 
 Nothing reserves the idle cores. The route's estimate prices a budgeted unit
 on its share alone, and how much a unit gets above it depends on what
@@ -1546,7 +1554,7 @@ ingest alone; it compacted each hour in 3,518 to 3,536 s. The node under
 behind by about 6 minutes an hour.
 
 `--maintain-unit-cpu-low-priority` moves a unit's CPU-bound steps to the
-`ravel-maint-cpu-N` threads at nice 19 instead of capping them. It acts
+`ravel-maint-cpu-N` threads at low priority instead of capping them. It acts
 only on a logs or audit unit that the scatter route builds while the
 process ingests and holds the unit on its CPU share: a plan line with
 `cpu_share_reason` `share` or `share_route` on fewer cores than are usable.
@@ -1574,9 +1582,11 @@ runs as given. The range workers, the encode tasks and the window budget
 follow the share as before. The segments published are the same bytes with
 the flag and without it.
 
-The flag sets nice 19 and does not set the idle scheduling policy; the
-line reports `sched_idle` only when the kernel says the pool's threads
-already run under it. Off Linux, and when no pool thread could lower its
+Each pool thread sets the idle scheduling policy (`SCHED_IDLE`) and then
+nice 19 on itself, and reads both back. The line reports `sched_idle` when
+every thread read back the idle policy; when the kernel refused it the
+threads run at nice 19, the line reports `nice19`, and the process logs the
+warning above once. Off Linux, and when no pool thread could lower its
 priority, a unit runs as with the flag off and the process logs a warning
 once. The flag is refused together with `--maintain-unit-cpu-budget`:
 
@@ -1584,8 +1594,8 @@ once. The flag is refused together with `--maintain-unit-cpu-budget`:
 --maintain-unit-cpu-low-priority cannot be given with --maintain-unit-cpu-budget: the budget holds a compaction unit's steps to its cores on the default threads, and the low-priority pool runs them with no such cap
 ```
 
-A nice value orders threads that want the same logical CPU. It does not
-arbitrate the two threads of one physical core, so on a node with SMT a
+The idle policy and a nice value order threads that want the same logical
+CPU. Neither arbitrates the two threads of one physical core, so on a node with SMT a
 low-priority step can run on the sibling of a core ingest is using and slow
 it. No run has measured how much.
 
@@ -1594,7 +1604,7 @@ The `scatter route built the unit` line reports the mode:
 | Field | Meaning |
 |---|---|
 | `cpu_low_priority` | `true` for a unit that ran its steps on the pool. `false` with the flag off, for a unit the flag does not act on, and for a unit whose process has no low-priority pool. |
-| `cpu_sched_policy` | What the pool's threads read back when the pool started: `nice19`, or `sched_idle` when the kernel reports the idle policy. `none` when `cpu_low_priority` is `false`. |
+| `cpu_sched_policy` | What the pool's threads read back when the pool started: `sched_idle` when every thread reads back the idle policy, `nice19` when the kernel refused it and the threads read back nice 19. `none` when `cpu_low_priority` is `false`. |
 | `spill_worker_bound` | `physical_cores` when the spill ran one more worker than the physical cores, above the share. |
 
 For such a unit `cpu_idle_cores` is its permits, the usable cores,
@@ -1614,9 +1624,10 @@ the pool.
 
 Two nodes of 8 vCPUs on 4 physical cores, one with the flag and one
 without, ingested 150,000 log lines/s with buffered acknowledgement
-(measured 2026-12-20, one run):
+(measured 2026-12-20, one run, before the pool set the idle policy, so with
+its threads at nice 19):
 
-| | Flag off | Flag on |
+| | Flag off | Flag on, nice 19 |
 |---|---|---|
 | Time to compact each full hour of data | 3,429 to 3,633 s | 2,961 to 3,304 s |
 | Median spill, per unit | 362 s | 278 s |
@@ -1629,7 +1640,15 @@ The time saved is in the spill, which ran 5 workers instead of 3. The flag
 reorders the CPU work and does not reduce it. With ingest alone the async
 workers waited 0.06 to 0.08 times their run time. The target set before the
 run was at most 0.45 with the flag on, so the pool still delays ingest too
-much, and the flag stays off by default. Watch
+much at nice 19.
+
+A later run switched the pool's threads to the idle policy from a
+privileged pod on a node of 8 vCPUs ingesting 150,000 log lines/s with the
+flag, beside an identical node at nice 19. Ingest's async
+workers waited 0.42 to 0.44 times their run time in the 7 minutes before
+each built line under the idle policy, against 0.71 to 0.76 at nice 19, with
+0 lines dropped on both nodes, and the one full hour under load compacted in
+3,342 s against 3,217 s. The flag stays off by default. Watch
 `ravel_maintain_compaction_backlog_oldest_age_seconds` and
 `ravel_maintain_compaction_backlog_buckets`, not these fields, to know
 whether compaction keeps up.

@@ -3926,7 +3926,8 @@ tier, as many as there are usable cores and at least 1, whatever that
 unit's share is. The permits of I2 bound the work and not the threads, so a
 thread with no job waits on the pool's queue; each is started with a stack
 of 2 MiB (`MAINTAIN_CPU_STACK_BYTES`). On Linux each
-thread sets its own nice value to 19 before it takes a job, through
+thread sets its own nice value to 19 before it takes a job (after the idle
+policy since the idle policy amendment below), through
 `rustix::process::setpriority_process`, with no `unsafe` code; on Linux that
 call applies to the calling thread. On any other target the nice value is
 left as it is, and the pool runs its jobs at the priority its threads
@@ -4774,7 +4775,8 @@ today.
 L3. *The pool and its priority.* The steps run on the idle cores amendment's
 maintenance CPU pool (I3): `ravel-maint-cpu-N` threads, as many as there are
 usable cores, which the first unit of L2 starts when no unit with an idle
-tier has. Each thread sets its nice value to 19, as I3 says, and then reads
+tier has. Each thread sets its nice value to 19, as I3 says (after the idle
+policy since the idle policy amendment below), and then reads
 its nice value and its scheduling policy back from the kernel. The pool
 counts as low priority only when its threads read back nice 19 or the idle
 policy. When none does, and on any target but Linux, where this setting
@@ -4783,10 +4785,12 @@ process logs one warning.
 
 The approval of this amendment asked for the idle scheduling policy
 (`SCHED_IDLE`) first, with nice 19 as the fallback. This amendment does not
-set that policy. The workspace forbids `unsafe` code, and the syscall
-wrapper `ravel-maintain` uses, rustix 1.1.6, does not implement
+set that policy (see the idle policy amendment below). The workspace
+forbids `unsafe` code, and the syscall wrapper `ravel-maintain` uses, rustix
+1.1.6, does not implement
 `sched_setscheduler`. Setting the policy needs a new dependency, which is a
-decision of its own. Until then the fallback is what runs. The read-back
+decision of its own. Until then the fallback is what runs (see the idle
+policy amendment below). The read-back
 still reports the idle policy when the kernel says the pool's threads have
 it, as they do when the process itself was started under it.
 
@@ -4926,7 +4930,8 @@ In `crates/ravel-maintain/src/unit_cpu.rs`:
   and a tokio worker and a blocking thread keep theirs (L3).
 - `the_pool_reports_the_scheduling_its_threads_read_back`: `nice19`,
   `sched_idle` and no low priority, from fixture `stat` text, and on Linux a
-  started pool reports `nice19` (L3, L10).
+  started pool reports `nice19` (L3, L10; `sched_idle` since the idle policy
+  amendment below).
 - `a_panicking_low_priority_step_gives_its_permit_back` (L9).
 
 In `crates/ravel-maintain/src/rlog/scatter_build.rs`:
@@ -4968,3 +4973,123 @@ and 3 spill workers, and the route's line carries L10's fields in each leg
 In `services/ravel-server/src/config.rs`,
 `maintain_unit_cpu_low_priority_is_off_by_default_and_refused_with_the_unit_cpu_budget`
 pins L1.
+
+## Amendment (2026-12-21): the idle policy amendment, the maintenance CPU pool sets SCHED_IDLE itself (#5377)
+
+<!-- amendment-applies: sections="Amendment (2026-12-19): the low-priority amendment, a scatter route unit held on the CPU share can run its CPU-bound steps on low-priority threads with a permit per usable core (#3853)|Amendment (2026-12-14): the idle cores amendment, a route unit may run above its share on idle low-priority cores (#3853)" pointer="idle policy amendment" -->
+<!-- amendment-supersedes: phrase="This amendment does not set that policy" pointer="idle policy amendment" -->
+<!-- amendment-supersedes: phrase="Until then the fallback is what runs" pointer="idle policy amendment" -->
+<!-- amendment-supersedes: phrase="started pool reports `nice19`" pointer="idle policy amendment" -->
+<!-- amendment-supersedes: phrase="Each thread sets its nice value to 19, as I3 says" pointer="idle policy amendment" -->
+<!-- amendment-supersedes: phrase="thread sets its own nice value to 19 before it takes a job" pointer="idle policy amendment" -->
+
+The low-priority amendment's L3 records that its approval asked for the idle
+scheduling policy (`SCHED_IDLE`) first, with nice 19 as the fallback, and
+that setting the policy needed a new dependency, a decision of its own. This
+amendment takes that decision: each thread of the maintenance CPU pool sets
+the idle policy on itself, and nice 19 stays as the fallback.
+
+**Why: the measurement.** Run def13 (readout on issue #5326, comment
+7895556062) switched the pool's threads to `SCHED_IDLE` from a privileged
+pod on a node of 8 vCPUs ingesting 150,000 log lines/s with
+`--maintain-unit-cpu-low-priority`, beside an identical node whose pool ran
+at nice 19.
+
+| Figure | Pool under `SCHED_IDLE` | Pool at nice 19 | Source |
+|---|---|---|---|
+| Ingest's async workers, wait over run time, in the 7 minutes before each built line | 0.42 to 0.44 | 0.71 to 0.76 | def13, issue #5326 comment 7895556062 |
+| Lines dropped | 0 | 0 | def13, issue #5326 comment 7895556062 |
+| Time to compact the one full hour under load | 3,342 s | 3,217 s | def13, issue #5326 comment 7895556062 |
+
+So under the idle policy ingest's async workers waited about 40% less for
+each second they ran, and the one hour measured compacted 125 s (about 4%)
+slower. One hour is one sample, so that last figure says the hour still
+compacted inside the hour and not more.
+
+**Decision.**
+
+P1. *The setter.* On Linux, `set_idle_policy` in
+`crates/ravel-maintain/src/unit_cpu.rs` calls
+`thread_priority::set_thread_priority_and_policy` with
+`thread_priority::thread_native_id()`, `ThreadPriority::Min` and
+`ThreadSchedulePolicy::Normal(NormalThreadSchedulePolicy::Idle)`, which
+sets the policy of the calling thread, and returns its error as text. Off
+Linux it does nothing and returns `Ok`.
+
+P2. *The order.* Each pool thread, before it takes a job, (a) calls the
+setter, (b) lowers its nice value to 19 exactly as I3 says, with the same
+failure handling (a thread that cannot lower it takes no job), and (c)
+reads its nice value and policy back from `/proc/self/task/<tid>/stat`, as
+L3 says. The order is required. After it sets the policy the crate sets the
+thread's nice value to 0, so nice 19 has to come after it. A pool thread
+starts at its spawner's nice value, normally 0, and then the reset succeeds
+on any thread; it is refused only on an unprivileged thread that started
+above nice 0, and then the call returns an error after the policy was
+applied. A refused policy returns before the
+crate touches the nice value, so the fallback still ends at nice 19.
+
+P3. *The read-back decides.* Whether the policy took is judged by the
+read-back alone, the policy equal to `SCHED_IDLE` (5), never by the
+setter's result, which can be an error after the policy was applied (P2).
+The pool's priority (L3, L10) is computed from the readings as before:
+`sched_idle` when every thread that takes jobs reads back the idle policy,
+`nice19` when each reads back the idle policy or nice 19 and not every one
+the idle policy.
+
+P4. *The fallback.* A pool thread on Linux that reads back any other policy
+still takes jobs at nice 19. The process then logs one warning, once per
+process: "a maintenance CPU pool thread could not set the idle scheduling
+policy; the pool runs at nice 19", with the setter's error, if it returned
+one, as the `policy_error` field. The pool then reports `nice19`, and the
+`scatter route built the unit` line's `cpu_sched_policy` says so.
+
+P5. *The dependency.* `thread-priority` 3.1.1 (MIT), a dependency of
+`ravel-maintain` on Linux only, through the workspace's
+`[workspace.dependencies]`. rustix 1.1.6, the syscall wrapper
+`ravel-maintain` already uses, and nix, at both versions in the lockfile
+(0.26.4 and 0.31.3), do not wrap `sched_setscheduler`, and `unsafe` code is denied workspace-wide, so a
+crate whose safe API wraps the call is the one route. Its `windows`
+dependency enters the lockfiles, which are target-independent, and is built
+for Windows targets only. The user approved this change and this dependency
+on 2026-12-20.
+
+P6. *Who it changes.* The pool is the one I3 describes, and both settings
+that run steps on it share it: `--maintain-unit-cpu-low-priority` (the
+low-priority amendment) and `--maintain-unit-cpu-idle-cores` (the idle
+cores amendment). Both change, and only for a process that runs with one
+of them. Neither default changes: both flags stay off.
+
+P7. *The test seam.* `MaintainCpuPool::start` passes the real setter. The
+pools `start_reporting` starts, which tests use to state a priority, pass a
+setter that does nothing, so they never run under the idle policy. Tests
+start a pool with any setter through `start_with_policy_setter`, which
+`start` itself calls.
+
+**Not measured.** The idle cores tier under the idle policy. Any node but
+the def13 node type. An unprivileged pod under load: the tests below set the
+policy from an unprivileged thread (uid 999, no capabilities, Linux 7.0.0,
+2026-12-20), so the kernel grants it there, but no run has measured ingest
+beside such a pod.
+
+**Unchanged.** Everything else the low-priority and idle cores amendments
+decide: which units, the permits, where the steps run, the spill workers,
+the price, the parts and their bytes, the failures, and the line's fields.
+
+**Tests.** In `crates/ravel-maintain/src/unit_cpu.rs`, on Linux:
+
+- `a_started_pool_runs_its_threads_under_the_idle_policy`: a job on each of
+  a started pool of 2's threads reads back `SCHED_IDLE` and nice 19, and the
+  pool reports `sched_idle`; a pool whose setter records the thread's nice
+  value finds each thread still at the test thread's nice value when it set
+  the policy, so nice 19 came after it (P1, P2).
+- `a_refused_idle_policy_leaves_the_pool_at_nice_19`: a pool whose setter
+  applied the policy and then returned an error reports `sched_idle` and
+  logs no warning; a pool of 2 whose setter is refused has both threads take
+  jobs, each reading nice 19 and another policy, reports `nice19`, and logs
+  the warning with the setter's error once; a second refused pool logs no
+  second warning (P3, P4).
+- `the_pool_reports_the_scheduling_its_threads_read_back`: a started pool
+  now reports `sched_idle` (P3).
+- `a_low_priority_step_runs_at_nice_19_on_a_pool_thread` and
+  `an_idle_step_runs_at_nice_19_on_a_pool_thread_and_a_share_step_does_not`,
+  unchanged, still read nice 19 inside a step on a pool thread (P2).

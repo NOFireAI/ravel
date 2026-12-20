@@ -65,6 +65,11 @@ async-trait = { workspace = true }
 # budget's on-CPU figures and measured idle tier (issue #5202).
 rustix = { workspace = true, features = ["param", "thread", "time"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The maintenance CPU pool's threads set the idle scheduling policy
+# (SCHED_IDLE) on themselves (issue #5377).
+thread-priority = { workspace = true }
+
 [dev-dependencies]
 # The dev edge only adds `test-support`, so a test can store a key no
 # operation can address (`MemoryStore::insert_foreign`, ADR-4233 decision 6).

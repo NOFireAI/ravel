@@ -50,9 +50,10 @@
 //! with no permit given back, once per [`CPU_WINDOW`]
 //! (`a_waiting_step_takes_an_idle_permit_once_the_source_measures_one`).
 //! A step holds one permit, of one tier. Under an idle permit it runs on
-//! the process's [`MaintainCpuPool`], whose threads set themselves to nice
-//! [`MAINTAIN_CPU_NICE`] on Linux, and a part encode or read-back
-//! ([`UnitCpu::run_gated`]) runs there without the read gate.
+//! the process's [`MaintainCpuPool`], whose threads set themselves to the
+//! idle scheduling policy and nice [`MAINTAIN_CPU_NICE`] on Linux, and a
+//! part encode or read-back ([`UnitCpu::run_gated`]) runs there without the
+//! read gate.
 //!
 //! The process's source is `ProcSelfCpu` on Linux and `NoCpuSource`
 //! elsewhere, where the idle tier hands out no permit
@@ -62,9 +63,9 @@
 //! `ProcSelfCpu` measures the process, from `/proc/self/stat`, and not the
 //! node from `/proc/stat`: the usable cores it is compared against are the
 //! process's (`available_parallelism`, which follows the cgroup quota and
-//! the affinity mask), and nice 19 orders the pool's threads only against
-//! threads of the same cgroup, so a node figure would count load the pool
-//! does not yield to and cores the process cannot use. It leaves out the
+//! the affinity mask), and the pool's idle policy and nice 19 order its
+//! threads only against threads of the same cgroup, so a node figure would
+//! count load the pool does not yield to and cores the process cannot use. It leaves out the
 //! CPU the pool's own threads used (`/proc/self/task/<tid>/stat`), so a
 //! running idle step counts against the idle tier once, as its permit, and
 //! not twice. It measures over a [`CPU_WINDOW`] between two reads: a read
@@ -78,10 +79,10 @@
 //! `/sys/devices/system/cpu/cpu<N>/topology/thread_siblings_list` for each),
 //! capped by the usable cores, so by the cgroup CPU quota floored to whole
 //! cores (at least 1); the measured
-//! idle CPU is that capacity less the measured load. A nice-19 step on the
+//! idle CPU is that capacity less the measured load. A pool step on the
 //! SMT sibling of a busy core takes that core's execution units from the
-//! thread beside it, which nice cannot arbitrate, so a sibling of a busy
-//! core is not idle capacity. The 8-vCPU, 4-core node of issue #5202 thus
+//! thread beside it, which neither nice nor the idle policy can arbitrate,
+//! so a sibling of a busy core is not idle capacity. The 8-vCPU, 4-core node of issue #5202 thus
 //! has no idle core while ingest uses 4 vCPU (the test
 //! `the_proc_source_measures_the_process_less_its_idle_tier_threads_on_physical_cores`
 //! pins the arithmetic, and
@@ -127,8 +128,9 @@
 //! [`MAINTAIN_CPU_NICE`] or the idle scheduling policy
 //! ([`PoolPriority`]), and on Linux only: elsewhere, and when the pool's
 //! threads read back neither, the unit gets no budget and the process logs
-//! that once. This module lowers the nice value and does not set the idle
-//! policy; it only reads the policy back.
+//! that once. Each pool thread sets the idle policy and then nice 19 on
+//! itself, and the pool judges by what the threads read back, not by what
+//! the calls returned ([`MaintainCpuPool`]).
 //!
 //! [`UnitCpu`] is what a route stage carries: a budget or none. With none,
 //! every call site runs its step where it ran before the budget existed.
@@ -169,18 +171,26 @@ pub(crate) enum PoolJobError {
 
 /// Threads that run compaction steps at low priority (issue #3853).
 ///
-/// Each thread is named `ravel-maint-cpu-N` and, on Linux, sets its own nice
-/// value to [`MAINTAIN_CPU_NICE`] before it takes a job, through
+/// Each thread is named `ravel-maint-cpu-N` and, on Linux, before it takes a
+/// job, sets the idle scheduling policy (`SCHED_IDLE`) on itself through
+/// `thread_priority::set_thread_priority_and_policy`, then sets its own nice
+/// value to [`MAINTAIN_CPU_NICE`] through
 /// `rustix::process::setpriority_process`, which on Linux applies to the
-/// calling thread. An unprivileged thread cannot lower its nice value again,
-/// so the threads are owned by the pool until it is dropped and are never
-/// tokio's blocking pool's, which also runs the ingest flush encodes. On a
-/// target other than Linux the nice value is left as it is and the pool runs
-/// its jobs at the priority the threads were started with.
+/// calling thread. The order matters: setting the policy resets the nice
+/// value to 0, and a refused policy leaves the nice value alone, so the
+/// thread ends at nice 19 either way. An unprivileged thread cannot raise
+/// its priority again, so the threads are owned by the pool until it is
+/// dropped and are never tokio's blocking pool's, which also runs the
+/// ingest flush encodes. On a target other than Linux the policy and the
+/// nice value are left as they are and the pool runs its jobs at the
+/// priority the threads were started with.
 ///
-/// After lowering its nice value each thread reads its nice value and its
-/// scheduling policy back from the kernel, and the pool records what they
-/// read ([`PoolPriority`]).
+/// Then each thread reads its nice value and its scheduling policy back
+/// from the kernel, and the pool records what they read ([`PoolPriority`]).
+/// Whether the policy took is judged by that read-back alone, since the
+/// policy call can return an error after it applied the policy. When a
+/// thread on Linux reads back another policy the process logs one warning,
+/// once, and the pool runs at nice 19.
 ///
 /// The process's pool ([`Self::process`]) is started by the first unit that
 /// asks for it: one with an idle tier ([`UnitCpu::for_unit_with_idle`]) or
@@ -362,6 +372,61 @@ impl Drop for LowPriorityPoolScope {
 
 static PROCESS_POOL: OnceLock<Option<Arc<MaintainCpuPool>>> = OnceLock::new();
 
+/// Sets the idle scheduling policy on the calling thread; the error as text.
+type IdlePolicySetter = fn() -> Result<(), String>;
+
+/// Sets the idle scheduling policy (`SCHED_IDLE`) on the calling thread.
+/// The call also sets the thread's nice value to 0 after the policy, so a
+/// pool thread lowers its nice value after this. A refused policy returns
+/// before the nice value is touched.
+#[cfg(target_os = "linux")]
+fn set_idle_policy() -> Result<(), String> {
+    thread_priority::set_thread_priority_and_policy(
+        thread_priority::thread_native_id(),
+        thread_priority::ThreadPriority::Min,
+        thread_priority::ThreadSchedulePolicy::Normal(
+            thread_priority::NormalThreadSchedulePolicy::Idle,
+        ),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Off Linux the policy is left as it is.
+#[cfg(not(target_os = "linux"))]
+fn set_idle_policy() -> Result<(), String> {
+    Ok(())
+}
+
+/// Leaves the policy as it is: the pools of
+/// [`MaintainCpuPool::start_reporting`] never run under the idle policy.
+#[cfg(test)]
+fn keep_policy() -> Result<(), String> {
+    Ok(())
+}
+
+/// What a pool thread that lowered its priority reports to [`MaintainCpuPool::launch`].
+#[derive(Debug)]
+struct ThreadStarted {
+    reading: PriorityReading,
+    /// The idle policy setter's error, if it returned one.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    policy_error: Option<String>,
+}
+
+/// Logs, once per process, that a pool thread read back a policy other than
+/// the idle one; `policy_error` is the first such thread's setter error.
+#[cfg(target_os = "linux")]
+fn warn_idle_policy_refused(policy_error: Option<&str>) {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        tracing::warn!(
+            policy_error = policy_error.unwrap_or("none"),
+            "a maintenance CPU pool thread could not set the idle scheduling policy; the pool \
+             runs at nice 19"
+        );
+    });
+}
+
 #[cfg(target_os = "linux")]
 fn lower_thread_priority() -> std::io::Result<()> {
     rustix::process::setpriority_process(None, MAINTAIN_CPU_NICE).map_err(std::io::Error::from)
@@ -431,35 +496,55 @@ impl MaintainCpuPool {
     /// when that leaves none. Returns once every started thread has set its
     /// priority and read it back.
     pub(crate) fn start(threads: usize) -> Option<Arc<Self>> {
-        Self::launch(threads).map(Arc::new)
+        Self::start_with_policy_setter(threads, set_idle_policy)
     }
 
-    /// [`Self::start`], recording `priority` in place of what the threads
-    /// read back.
+    /// [`Self::start`], with `set_policy` in place of the idle policy
+    /// setter. When a thread that takes jobs reads back a policy other than
+    /// the idle one, on Linux, the process logs that once.
+    fn start_with_policy_setter(threads: usize, set_policy: IdlePolicySetter) -> Option<Arc<Self>> {
+        let (pool, started) = Self::launch(threads, set_policy)?;
+        #[cfg(target_os = "linux")]
+        if let Some(refused) = started
+            .iter()
+            .find(|t| t.reading.policy != Some(SCHED_IDLE_POLICY))
+        {
+            warn_idle_policy_refused(refused.policy_error.as_deref());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = started;
+        Some(Arc::new(pool))
+    }
+
+    /// A pool whose threads leave their scheduling policy as it is and
+    /// lower their nice value as under [`Self::start`], recording
+    /// `priority` in place of what the threads read back.
     #[cfg(test)]
     pub(crate) fn start_reporting(threads: usize, priority: PoolPriority) -> Option<Arc<Self>> {
-        Self::launch(threads).map(|pool| Arc::new(MaintainCpuPool { priority, ..pool }))
+        Self::launch(threads, keep_policy)
+            .map(|(pool, _)| Arc::new(MaintainCpuPool { priority, ..pool }))
     }
 
-    fn launch(threads: usize) -> Option<Self> {
+    fn launch(threads: usize, set_policy: IdlePolicySetter) -> Option<(Self, Vec<ThreadStarted>)> {
         let asked = threads.max(1);
         let (jobs, queue) = mpsc::channel::<PoolJob>();
         let queue = Arc::new(Mutex::new(queue));
-        let (ready, readied) = mpsc::channel::<Option<PriorityReading>>();
+        let (ready, readied) = mpsc::channel::<Option<ThreadStarted>>();
         for n in 0..asked {
             let queue = Arc::clone(&queue);
             let ready = ready.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("ravel-maint-cpu-{n}"))
                 .stack_size(MAINTAIN_CPU_STACK_BYTES)
-                .spawn(move || Self::work(&queue, ready));
+                .spawn(move || Self::work(&queue, ready, set_policy));
             if let Err(error) = spawned {
                 tracing::warn!(%error, thread = n, "could not start a maintenance CPU pool thread");
             }
         }
         drop(ready);
         // Each started thread reports once and drops its sender.
-        let readings: Vec<PriorityReading> = readied.iter().flatten().collect();
+        let started: Vec<ThreadStarted> = readied.iter().flatten().collect();
+        let readings: Vec<PriorityReading> = started.iter().map(|t| t.reading).collect();
         let live = readings.len();
         if live == 0 {
             tracing::warn!(
@@ -477,16 +562,30 @@ impl MaintainCpuPool {
             sched_policy = priority.label(),
             "maintenance CPU pool started"
         );
-        Some(MaintainCpuPool {
-            jobs,
-            threads: live,
-            priority,
-        })
+        Some((
+            MaintainCpuPool {
+                jobs,
+                threads: live,
+                priority,
+            },
+            started,
+        ))
     }
 
-    fn work(queue: &Mutex<mpsc::Receiver<PoolJob>>, ready: mpsc::Sender<Option<PriorityReading>>) {
+    /// The idle policy first and nice 19 after it, since setting the policy
+    /// resets the nice value to 0; then the read-back, which alone decides
+    /// whether the policy took.
+    fn work(
+        queue: &Mutex<mpsc::Receiver<PoolJob>>,
+        ready: mpsc::Sender<Option<ThreadStarted>>,
+        set_policy: IdlePolicySetter,
+    ) {
+        let policy = set_policy();
         let lowered = lower_thread_priority();
-        let _ = ready.send(lowered.as_ref().ok().map(|()| read_thread_priority()));
+        let _ = ready.send(lowered.as_ref().ok().map(|()| ThreadStarted {
+            reading: read_thread_priority(),
+            policy_error: policy.err(),
+        }));
         drop(ready);
         if let Err(error) = lowered {
             tracing::warn!(%error, "a maintenance CPU pool thread could not lower its priority");
@@ -594,7 +693,7 @@ pub(crate) trait CpuSource: Send + Sync {
     }
 }
 
-/// The threads of the process that run at nice [`MAINTAIN_CPU_NICE`], by
+/// The threads of the process that run at low priority, by
 /// thread id: the [`MaintainCpuPool`] threads, which register themselves
 /// once their priority is lowered and leave when they exit.
 #[cfg(target_os = "linux")]
@@ -4408,8 +4507,9 @@ mod tests {
     /// not be read leaves the nice value to decide. The stat parser reads the
     /// nice value and the policy from the 19th and 41st fields after a name
     /// holding spaces and a closing parenthesis, and a line short of the
-    /// 41st is an error. On Linux a started pool reports `nice19`, the test
-    /// thread itself not running under the idle policy.
+    /// 41st is an error. On Linux a started pool reports `sched_idle`, its
+    /// threads having set the idle policy on themselves, while the test
+    /// thread itself does not run under the idle policy.
     #[test]
     fn the_pool_reports_the_scheduling_its_threads_read_back() {
         let at = |policy: u32, nice: i32| PriorityReading {
@@ -4452,8 +4552,177 @@ mod tests {
             );
             let pool = MaintainCpuPool::start(2).expect("pool");
             assert_eq!(pool.threads(), 2);
-            assert_eq!(pool.priority().label(), "nice19");
+            assert_eq!(pool.priority().label(), "sched_idle");
         }
+    }
+
+    /// Runs `step` once on each of a pool of 2's threads: each job waits at
+    /// a barrier of 2, so the two cannot run on one thread. Returns what the
+    /// steps returned with the names of the threads they ran on.
+    #[cfg(target_os = "linux")]
+    fn on_both_threads<R: Send + 'static>(
+        pool: &MaintainCpuPool,
+        step: fn() -> R,
+    ) -> Vec<(R, String)> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let job = |barrier: Arc<std::sync::Barrier>| {
+            pool.run_joined(move || {
+                barrier.wait();
+                (step(), thread_name())
+            })
+        };
+        let (a, b) = runtime.block_on(async {
+            futures::join!(job(Arc::clone(&barrier)), job(Arc::clone(&barrier)))
+        });
+        let mut ran = vec![a.expect("first job"), b.expect("second job")];
+        ran.sort_by(|x, y| x.1.cmp(&y.1));
+        assert_eq!(
+            ran.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(),
+            ["ravel-maint-cpu-0", "ravel-maint-cpu-1"]
+        );
+        ran
+    }
+
+    /// The nice values pool threads had when
+    /// [`record_nice_then_set_idle_policy`] set their policy.
+    #[cfg(target_os = "linux")]
+    static NICE_AT_POLICY: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+    /// The real setter, after recording the calling thread's nice value.
+    #[cfg(target_os = "linux")]
+    fn record_nice_then_set_idle_policy() -> Result<(), String> {
+        NICE_AT_POLICY.lock().expect("nice lock").push(nice());
+        set_idle_policy()
+    }
+
+    /// Issue #5377. On Linux each thread of a started pool sets the idle
+    /// scheduling policy on itself and then nice 19: a job on each of a pool
+    /// of 2's threads reads back `SCHED_IDLE` and nice 19, and the pool
+    /// reports `sched_idle`, as does a low-priority unit on it, which is what
+    /// the route's built line logs as `cpu_sched_policy`. A pool that never
+    /// set the policy reads back
+    /// another policy. The policy call resets the nice value to 0 where the
+    /// thread may raise its priority, so a pool that set nice 19 first would
+    /// read back nice 0 on a privileged thread; on an unprivileged one the
+    /// reset is refused, so the order is pinned directly too: a pool whose
+    /// setter records the nice value finds each thread still at the test
+    /// thread's nice value when its policy is set.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_started_pool_runs_its_threads_under_the_idle_policy() {
+        let started_at = nice();
+        assert!(
+            started_at < MAINTAIN_CPU_NICE,
+            "the test needs to start below nice {MAINTAIN_CPU_NICE}, not at {started_at}"
+        );
+        let pool = MaintainCpuPool::start(2).expect("pool");
+        assert_eq!(pool.threads(), 2);
+        for (reading, name) in on_both_threads(&pool, read_thread_priority) {
+            assert_eq!(
+                reading.policy,
+                Some(SCHED_IDLE_POLICY),
+                "{name}: {reading:?}"
+            );
+            assert_eq!(reading.nice, Some(MAINTAIN_CPU_NICE), "{name}: {reading:?}");
+        }
+        assert_eq!(pool.priority(), PoolPriority::SchedIdle);
+        assert_eq!(pool.priority().label(), "sched_idle");
+        // What the scatter route's built line logs as `cpu_sched_policy`.
+        assert_eq!(
+            UnitCpu::low_priority_on(2, Arc::clone(&pool)).sched_policy(),
+            "sched_idle"
+        );
+
+        let recorded =
+            MaintainCpuPool::start_with_policy_setter(2, record_nice_then_set_idle_policy)
+                .expect("pool");
+        assert_eq!(recorded.priority(), PoolPriority::SchedIdle);
+        assert_eq!(
+            *NICE_AT_POLICY.lock().expect("nice lock"),
+            [started_at, started_at],
+            "the nice values the pool's threads set the idle policy at"
+        );
+    }
+
+    /// The real setter, then an error, as the policy call can return after
+    /// it applied the policy.
+    #[cfg(target_os = "linux")]
+    fn set_idle_policy_then_fail() -> Result<(), String> {
+        set_idle_policy()?;
+        Err("failed after the policy applied".to_string())
+    }
+
+    /// A setter the kernel refused.
+    #[cfg(target_os = "linux")]
+    fn refuse_idle_policy() -> Result<(), String> {
+        Err("refused by the test".to_string())
+    }
+
+    /// Issue #5377. Whether the idle policy took is read back, not taken from
+    /// the setter: a pool whose setter applied the policy and then returned
+    /// an error reports `sched_idle` and logs nothing. A pool of 2 whose
+    /// setter is refused still has both threads take jobs, each reading
+    /// nice 19 and a policy other than `SCHED_IDLE`, reports `nice19`, and
+    /// the process logs the refusal with the setter's error; a second
+    /// refused pool logs nothing more, the warning being once per process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_idle_policy_leaves_the_pool_at_nice_19() {
+        #[derive(Clone, Default)]
+        struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("log lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let text = || String::from_utf8(log.0.lock().expect("log lock").clone()).expect("utf8");
+        let warning = "a maintenance CPU pool thread could not set the idle scheduling policy; \
+                       the pool runs at nice 19";
+        tracing::subscriber::with_default(subscriber, || {
+            let applied = MaintainCpuPool::start_with_policy_setter(2, set_idle_policy_then_fail)
+                .expect("pool");
+            assert_eq!(applied.priority(), PoolPriority::SchedIdle);
+            assert_eq!(text().matches(warning).count(), 0, "{}", text());
+
+            let refused =
+                MaintainCpuPool::start_with_policy_setter(2, refuse_idle_policy).expect("pool");
+            assert_eq!(refused.threads(), 2);
+            assert_eq!(refused.priority(), PoolPriority::Nice19);
+            assert_eq!(
+                UnitCpu::low_priority_on(2, Arc::clone(&refused)).sched_policy(),
+                "nice19"
+            );
+            for (reading, name) in on_both_threads(&refused, read_thread_priority) {
+                assert_eq!(reading.nice, Some(MAINTAIN_CPU_NICE), "{name}: {reading:?}");
+                assert!(reading.policy.is_some(), "{name}: {reading:?}");
+                assert_ne!(
+                    reading.policy,
+                    Some(SCHED_IDLE_POLICY),
+                    "{name}: {reading:?}"
+                );
+            }
+            let logged = text();
+            assert_eq!(logged.matches(warning).count(), 1, "{logged}");
+            assert!(logged.contains("refused by the test"), "{logged}");
+
+            let again =
+                MaintainCpuPool::start_with_policy_setter(1, refuse_idle_policy).expect("pool");
+            assert_eq!(again.priority(), PoolPriority::Nice19);
+            assert_eq!(text().matches(warning).count(), 1, "{}", text());
+        });
     }
 
     /// Issue #5350. A step that panics under a low-priority permit resumes

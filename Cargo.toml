@@ -195,6 +195,10 @@ humantime = "2"
 # owner lock is std's `File::try_lock` and needs no dependency. ravel-server
 # raises its soft open-file limit with `rustix::process::setrlimit`.
 rustix = { version = "1", features = ["fs", "process"] }
+# The maintenance CPU pool sets the idle scheduling policy (SCHED_IDLE) on its
+# threads (issue #5377): neither rustix nor nix wraps sched_setscheduler, and
+# `unsafe_code` is denied, so this crate's safe wrapper is the one route.
+thread-priority = "3.1.1"
 
 # observability
 tracing = "0.1"
