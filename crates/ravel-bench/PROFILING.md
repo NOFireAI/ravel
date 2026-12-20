@@ -95,13 +95,16 @@ build. Both are refused rather than silently produced:
 
    Separately, and not explained by that removal: the four 2,000,000-line
    reruns of `logs_ingest_alloc` on a release frame-pointer build (issue
-   #5195) measured 2.52% to 3.83% unattributed, under either rule. Their
-   unattributed stacks were not inspected. In the 200,000-line release
-   diagnostic run the 44 unattributed samples were all one-frame stacks named
-   `Unknown` (benchmarks/logs-ingest-cpu/allocator.md). So an enforced
-   `ProfileSession::from_env` lane (ingest, query or SQL) on a similar
-   workload may refuse on `main` as well. That has not been measured on those
-   lanes.
+   #5195) measured 2.52% to 3.83% unattributed, under either rule. Issue
+   #5337 inspected two later runs at 997 Hz, which left 2.5% to 3.8%
+   unattributed: 777 of their 778 unattributed samples, over both runs and
+   both arms, had their leaf in `blake3_compress_in_place_avx512`,
+   hand-written assembly from the `blake3` crate with no `.cfi` directives,
+   so no unwind entry covers it. pprof unwinds from `.eh_frame`, stops at
+   that leaf, and names the stack's one frame `Unknown`. Such a leaf is now
+   named before the share is computed (see "Leaves named from the symbol
+   table" below). `logs_ingest_alloc` has not been re-measured with that
+   rule.
 
 Neither threshold is a bare number: each is a documented constant in
 `src/profiling.rs`, pinned by a test so a change is deliberate.
@@ -133,7 +136,10 @@ The text after the prefix and one space is a JSON object with these keys:
   thread at 97 Hz.
 - `wall_s`: wall time over the same interval.
 - `unattributed`, `unattributed_share`: samples no application frame explains,
-  and that count over `samples`.
+  and that count over `samples`, both after leaf naming.
+- `leaf_named`: samples whose interrupted frame was named from the
+  executable's symbol table (next section). They count as attributed, so
+  they are not in `unattributed`.
 - `enforced`: whether the session exits on an over-threshold profile
   (`from_env` sessions).
 - `refused`: `enforced` and `unattributed_share` above 0.02.
@@ -141,8 +147,8 @@ The text after the prefix and one space is a JSON object with these keys:
 `samples_ratio` counts the samples the report kept, so it falls below 1 for
 more than one reason and the line does not say which. Three limits are known;
 they are not a complete account. In measured `logs_ingest_alloc` runs at
-199 Hz (issue #5337) about 530 samples per second were delivered, below any
-1000 Hz tick cap, and 29 to 36 percent of the expected samples were still
+199 Hz (issue #5337) about 530 samples per wall second were delivered, below
+any 1000 Hz tick cap, and 29 to 36 percent of the expected samples were still
 missing.
 
 1. The sampler discards a signal on purpose when the interrupted address lies
@@ -159,6 +165,47 @@ missing.
    below the tick rate of a 100, 250 or 1000 Hz kernel.
 
 `finish_with_stats` returns the same figures as a `SessionStats`.
+
+## Leaves named from the symbol table
+
+pprof unwinds from `.eh_frame` (ravel-bench builds pprof without its
+frame-pointer unwinder). Code that no unwind entry covers, such as
+hand-written assembly without `.cfi` directives, stops the unwinder at the
+interrupted frame, and pprof's resolution can leave that frame named
+`Unknown`. Before anything is counted, a finished session takes each stack
+that is unattributed by the rule above, finds its interrupted frame (the
+leaf address, described with the table below) and looks that address up in
+the running executable's own symbol table. When a symbol holds it, the
+interrupted frame is renamed to that symbol, in the stacks the session counts
+and in the report the SVG and `LeafShare` are built from, and the stack
+counts as attributed and in `leaf_named`.
+
+The lookup reads only the executable (`std::env::current_exe`), never a
+shared library. The leaf's runtime address must lie in a mapping of the
+executable in `/proc/self/maps`; its file offset is converted to a virtual
+address through the `PT_LOAD` header that holds it (offset minus `p_offset`
+plus `p_vaddr`). The table is `.symtab`, or `.dynsym` when there is no
+`.symtab`; only ELF64 little-endian files are read. A symbol holds the
+address by the first rule that applies:
+
+1. a `FUNC` symbol whose `[st_value, st_value + st_size)` holds it, the one
+   starting last when several do;
+2. a `FUNC` symbol of size 0 at exactly that address;
+3. a `NOTYPE` symbol of size 0 in an executable section, from its address up
+   to the next symbol's start or its section's end. This is the label
+   hand-written assembly leaves when it declares neither type nor size, and
+   it is the form `blake3_compress_in_place_avx512` has in the `blake3`
+   crate's `.S` files, so without it the case above stays unnamed.
+
+A stack with no leaf address, a leaf outside the executable, or a leaf no
+symbol holds stays unattributed. The table is read once per session, only
+when a stack needs a name, after the sampler has stopped; a session that
+cannot read it says so on stderr and names nothing.
+
+A named leaf says which function was running. Its callers stay unknown:
+naming does not unwind any further. Where the unwinder stopped at that frame,
+as it does in code without unwind entries, the SVG shows the name directly
+under its thread, not under the code that called it.
 
 When `RAVEL_BENCH_PROFILE_UNATTRIBUTED_TSV` names a path (profiling feature
 only), each session also writes a tab-separated table of its unattributed
@@ -208,8 +255,9 @@ sample of each stack, not of every sample in `count`: the others can
 have their leaves elsewhere in the same function, and where a frame's
 enclosing function is unknown, in another module. Rows come largest count
 first. The last line is `total<TAB><sum of counts>`; the stacks and the
-stats line come from one snapshot of the sampler, so it equals `unattributed`
-in the stats line.
+stats line come from one snapshot of the sampler, after leaf naming, so it
+equals `unattributed` in the stats line, and a stack whose leaf was named has
+no row.
 
 The class is `exe` when the mapping is the running executable, tested first.
 Otherwise it follows the blocklist's matching: `libc`, `libgcc`, `pthread` or

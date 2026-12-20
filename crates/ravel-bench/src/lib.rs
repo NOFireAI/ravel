@@ -60,6 +60,7 @@ pub mod metrics_workload;
 pub mod pending_ack_shed;
 pub mod profiling;
 pub mod profiling_modules;
+pub mod profiling_symtab;
 pub mod promql_corpus;
 pub mod pushdown_crossover;
 pub mod query_latency;
