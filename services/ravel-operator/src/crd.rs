@@ -533,6 +533,12 @@ pub struct GatewaySpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_inflight_flushes_per_tenant: Option<u32>,
 
+    /// The acknowledgement an OTLP or OTAP request gets when it names no mode
+    /// (`--default-ingest-mode`). See [`DefaultIngestMode`], whose doc is the
+    /// schema description. Omit to render no flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_ingest_mode: Option<DefaultIngestMode>,
+
     /// Hands the gateway Deployment's replica count to a horizontal scaler
     /// (ADR-4314). See [`AutoscalingSpec`]. Omit to keep the operator
     /// applying `replicas`. Withheld, with the `AutoscalingWithheld`
@@ -553,7 +559,39 @@ impl Default for GatewaySpec {
             exposure: None,
             max_inflight_flushes: None,
             max_inflight_flushes_per_tenant: None,
+            default_ingest_mode: None,
             autoscaling: None,
+        }
+    }
+}
+
+/// The acknowledgement an OTLP or OTAP request gets when it names no mode
+/// (`--default-ingest-mode`, ADR-5361). `buffered` answers once rows are
+/// admitted to memory, so a crash can lose acknowledged rows. `strict`
+/// answers once the data and its commit record are in object storage, and is
+/// the setting for zero acknowledged loss in a crash. A request's
+/// `x-ravel-ingest-mode` header still decides for that request, and Remote
+/// Write is strict either way. Rendered on the gateway tier only, the one
+/// tier that serves OTLP and OTAP ingest. Omit to render no flag and keep
+/// `ravel-server`'s own default, `buffered`. The operator does not check
+/// the image's version: set this only with a `ravel-server` image that has
+/// `--default-ingest-mode`, since an older image refuses the unknown flag
+/// and its gateway pods restart-loop.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultIngestMode {
+    /// Acknowledge once admitted to memory. A crash can lose acknowledged rows.
+    Buffered,
+    /// Acknowledge once the data and its commit record are in object storage.
+    Strict,
+}
+
+impl DefaultIngestMode {
+    /// The `--default-ingest-mode` value this selects.
+    pub fn flag_value(self) -> &'static str {
+        match self {
+            DefaultIngestMode::Buffered => "buffered",
+            DefaultIngestMode::Strict => "strict",
         }
     }
 }
@@ -3418,6 +3456,82 @@ mod tests {
         }))
         .expect("deserialize with field");
         assert_eq!(spec.gateway.max_inflight_flushes_per_tenant, Some(2));
+    }
+
+    /// Issue #5365: `gateway.defaultIngestMode` is an optional string enum of
+    /// exactly `buffered` and `strict`, so the API server refuses any other
+    /// value at admission, and the operator's own parse refuses it too. No
+    /// other tier carries the property.
+    #[test]
+    fn default_ingest_mode_schema_admits_exactly_buffered_and_strict() {
+        let props = gateway_schema_props();
+        let schema = props
+            .get("defaultIngestMode")
+            .expect("defaultIngestMode prop");
+        let values: Vec<serde_json::Value> = schema
+            .enum_
+            .as_ref()
+            .expect("an enum")
+            .iter()
+            .map(|v| v.0.clone())
+            .collect();
+        assert_eq!(
+            values,
+            [serde_json::json!("buffered"), serde_json::json!("strict")]
+        );
+        assert_eq!(schema.type_.as_deref(), Some("string"));
+
+        let base = serde_json::json!({
+            "image": "ravel:dev",
+            "shards": 4,
+            "storage": { "s3": { "bucket": "b", "credentialsSecretRef": { "name": "creds" } } }
+        });
+        let spec: RavelClusterSpec = serde_json::from_value(base.clone()).expect("deserialize");
+        assert_eq!(spec.gateway.default_ingest_mode, None);
+        for (text, mode) in [
+            ("buffered", DefaultIngestMode::Buffered),
+            ("strict", DefaultIngestMode::Strict),
+        ] {
+            let mut with_field = base.clone();
+            with_field["gateway"] = serde_json::json!({ "defaultIngestMode": text });
+            let spec: RavelClusterSpec =
+                serde_json::from_value(with_field).expect("deserialize with field");
+            assert_eq!(spec.gateway.default_ingest_mode, Some(mode));
+            assert_eq!(mode.flag_value(), text);
+        }
+        for refused in ["Strict", "strict-aged", "strict-arrival", "bogus", ""] {
+            assert!(
+                !values.contains(&serde_json::json!(refused)),
+                "{refused:?} must not be admitted"
+            );
+            let mut with_field = base.clone();
+            with_field["gateway"] = serde_json::json!({ "defaultIngestMode": refused });
+            assert!(
+                serde_json::from_value::<RavelClusterSpec>(with_field).is_err(),
+                "{refused:?} must not parse"
+            );
+        }
+
+        let crd = ravel_cluster_crd();
+        let spec_props = crd.spec.versions[0]
+            .schema
+            .as_ref()
+            .and_then(|s| s.open_api_v3_schema.as_ref())
+            .and_then(|s| s.properties.as_ref())
+            .and_then(|p| p.get("spec"))
+            .and_then(|s| s.properties.as_ref())
+            .expect("spec properties");
+        assert!(!spec_props.contains_key("defaultIngestMode"));
+        for tier in ["query", "maintain"] {
+            let props = spec_props
+                .get(tier)
+                .and_then(|t| t.properties.as_ref())
+                .expect("tier properties");
+            assert!(
+                !props.contains_key("defaultIngestMode"),
+                "{tier} must not carry defaultIngestMode"
+            );
+        }
     }
 
     /// Rust mirror of [`FLUSH_SHARE_ABOVE_PERMITS_RULE`]: whether a gateway
