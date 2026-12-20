@@ -195,7 +195,13 @@ mod tests {
             (Mode::Absent, None, D::Strict, P::Aged, W::Strict),
             (Mode::Absent, None, D::Strict, P::Arrival, W::StrictArrival),
             (Mode::Absent, Some(b"k"), D::Buffered, P::Aged, W::Strict),
-            (Mode::Absent, Some(b"k\xff"), D::Buffered, P::Aged, W::Strict),
+            (
+                Mode::Absent,
+                Some(b"k\xff"),
+                D::Buffered,
+                P::Aged,
+                W::Strict,
+            ),
             (
                 Mode::Absent,
                 Some(b"k"),

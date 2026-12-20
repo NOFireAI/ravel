@@ -519,12 +519,24 @@ fn documents_stating_the_crash_window_name_the_loss_without_a_crash() {
          complete within its time budget";
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let documents: [(&str, &str, &str); 14] = [
-        ("docs/consistency-model.md", "about 40 s plus the flush", SENTENCE),
+        (
+            "docs/consistency-model.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
         ("docs/concepts.md", "about 40 s plus the flush", SENTENCE),
-        ("docs/architecture.md", "about 40 s plus the flush", SENTENCE),
+        (
+            "docs/architecture.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
         ("docs/ingest.md", "about 40 s plus the flush", SENTENCE),
         ("docs/otap-ingest.md", "about 40 s plus the flush", SENTENCE),
-        ("docs/reference/http-api.md", "about 40 s plus the flush", SENTENCE),
+        (
+            "docs/reference/http-api.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
         (
             "docs/reference/ravel-server-flags.md",
             "about 40 s plus the flush",
@@ -540,7 +552,11 @@ fn documents_stating_the_crash_window_name_the_loss_without_a_crash() {
             "about 40 s plus the flush",
             SENTENCE,
         ),
-        ("changelog.d/5361.changed.md", "about 40 s plus the flush", SENTENCE),
+        (
+            "changelog.d/5361.changed.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
         (
             "README.md",
             "about 40 s plus the flush",

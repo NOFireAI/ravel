@@ -256,12 +256,7 @@ async fn post(base: &str, sig: Sig, mode: Option<&str>, key: Option<&str>, ts_ns
 
 /// [`post`] with `headers` sent as given, in order: a name may repeat and a
 /// value need not be text.
-async fn post_raw(
-    base: &str,
-    sig: Sig,
-    headers: &[(&'static str, &[u8])],
-    ts_ns: i64,
-) -> Answer {
+async fn post_raw(base: &str, sig: Sig, headers: &[(&'static str, &[u8])], ts_ns: i64) -> Answer {
     let mut request = reqwest::Client::new()
         .post(format!("{base}{}", sig.path()))
         .header("authorization", format!("Bearer {TOKEN}"))
@@ -613,7 +608,11 @@ async fn a_grpc_export_keyed_with_non_text_bytes_is_strict_and_its_retry_stores_
         .await
         .expect("export accepted")
         .expect("a non-text key without a mode is strict");
-    assert_eq!(log_markers(&store).await, 1, "the strict keyed export marks");
+    assert_eq!(
+        log_markers(&store).await,
+        1,
+        "the strict keyed export marks"
+    );
     let objects = data_objects(&store, Sig::Logs).await;
     assert!(objects >= 1);
 
