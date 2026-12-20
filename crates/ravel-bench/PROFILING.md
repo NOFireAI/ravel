@@ -139,19 +139,24 @@ The text after the prefix and one space is a JSON object with these keys:
 - `refused`: `enforced` and `unattributed_share` above 0.02.
 
 `samples_ratio` counts the samples the report kept, so it falls below 1 for
-more than one reason and the line does not say which. Three limits apply:
+more than one reason and the line does not say which. Three limits are known;
+they are not a complete account. In measured `logs_ingest_alloc` runs at
+199 Hz (issue #5337) about 530 samples per second were delivered, below any
+1000 Hz tick cap, and 29 to 36 percent of the expected samples were still
+missing.
 
 1. The sampler discards a signal on purpose when the interrupted address lies
    in a blocklisted library. The blocklist is `libc`, `libgcc`, `pthread` and
    `vdso`, matched by substring on each loaded object's name, so `libcrypto`
    and `libc++` are dropped too.
 2. The signal handler drops a tick when it finds the sampler's lock busy.
-3. The kernel checks a process-wide `ITIMER_PROF` on its scheduler tick, so it
-   delivers at most about one signal per tick, `CONFIG_HZ` per second,
-   whatever `hz` is and however many cores are busy. At 997 Hz on a
-   `CONFIG_HZ=250` kernel that caps the ratio of one busy thread near 0.25
-   (250 over 997), and several busy threads lower the cap further. This is why the unit test samples
-   at 97 Hz, below the tick rate of a 100, 250 or 1000 Hz kernel.
+3. The kernel checks a process-wide `ITIMER_PROF` on its scheduler tick, so,
+   derived from that check rather than measured, it delivers at most about
+   one signal per tick, `CONFIG_HZ` per second, whatever `hz` is and however
+   many cores are busy. At 997 Hz on a `CONFIG_HZ=250` kernel that caps the
+   ratio of one busy thread near 0.25 (250 over 997), and several busy
+   threads lower the cap further. This is why the unit test samples at 97 Hz,
+   below the tick rate of a 100, 250 or 1000 Hz kernel.
 
 `finish_with_stats` returns the same figures as a `SessionStats`.
 
@@ -180,10 +185,18 @@ the pointer is the interrupted instruction itself, not a return address (the
 callers further out carry return addresses), so nothing is subtracted before
 the lookup. The handler frame is found by resolving the captured frames
 again: a frame that resolves to nothing on its own, and that hides a frame
-which does resolve when the two are resolved together, is the handler. When no handler is found, or the stack ends at the
-trampoline, the leaf is `none`. A real-sampler unit test checks that the
-leaves of at least 90% of the samples of a busy loop in the test executable
-land in the executable's mappings.
+which does resolve when the two are resolved together, is the handler. The
+leaf is `none` when the handler frame cannot be identified this way, even if
+it is present (no captured frame resolves on its own to pair it with, or no
+frame passes the test), or when the stack ends at the trampoline. A
+real-sampler unit test checks that the leaves of at least 90% of the samples
+of a busy loop in the test executable land in the executable's mappings and,
+resolved alone, name the busy-loop function, so a leaf taken from the handler
+frame or from the loop's caller fails it.
+
+The sampler is stopped right after the one snapshot of its stored stacks is
+taken, before any of them is resolved, so the resolution, the table and the
+SVG are not sampled.
 
 What one row is: pprof stores a sample on an existing stack when the thread,
 the number of captured frames and each frame's enclosing function address are
@@ -205,6 +218,8 @@ order, so `libcrypto` is class `libc`. The blocklist matches the name the
 dynamic loader reports for each object, the class matches the path in
 `/proc/self/maps`. The rest are `other_library` for any other file,
 `anonymous` for a mapping with no file or another bracketed name (`[stack]`,
-`[heap]`), and `unmapped` when no mapping holds the address, there is no
-address, or `/proc/self/maps` could not be read, which is reported on stderr.
-Per-class totals, largest first, are printed on stderr.
+`[heap]`), and `unmapped` when no mapping holds the address or
+`/proc/self/maps` could not be read, which is reported on stderr. A row with
+no leaf address (`leaf_addr` is `none`) is class `no_leaf`, whether or not
+the maps were read. Per-class totals, largest first, are printed on stderr,
+`no_leaf` and `unmapped` counted apart.

@@ -846,14 +846,16 @@ impl SessionStats {
     /// `samples / expected_samples`; `0.0` when nothing was expected.
     ///
     /// The figure counts samples the report kept, so it also falls for
-    /// reasons other than lost timer expiries, and it does not say which: the
-    /// sampler discards on purpose a signal whose interrupted address lies in
-    /// a blocklisted library (matched by substring: `libc`, `libgcc`,
-    /// `pthread`, `vdso`, which also catches `libcrypto` and `libc++`), and a
-    /// tick that finds the sampler's lock busy; and the kernel checks a
-    /// process-wide `ITIMER_PROF` on its scheduler tick, so it delivers at
-    /// most about one signal per tick (`CONFIG_HZ` per second) whatever `hz`
-    /// is and however many threads are busy.
+    /// reasons other than lost timer expiries, and it does not say which.
+    /// Three causes are known, and they do not account for every missing
+    /// sample: the sampler discards on purpose a signal whose interrupted
+    /// address lies in a blocklisted library (matched by substring: `libc`,
+    /// `libgcc`, `pthread`, `vdso`, which also catches `libcrypto` and
+    /// `libc++`), and a tick that finds the sampler's lock busy; and, derived
+    /// from how the kernel checks a process-wide `ITIMER_PROF` on its
+    /// scheduler tick rather than measured, at most about one signal per tick
+    /// (`CONFIG_HZ` per second) whatever `hz` is and however many threads are
+    /// busy.
     pub fn samples_ratio(&self) -> f64 {
         let expected = self.expected_samples();
         if expected == 0.0 {
@@ -941,18 +943,28 @@ mod imp {
         pub(super) stacks: Vec<RawSample>,
     }
 
-    /// Takes one snapshot of the collector (`build_unresolved`) and resolves
-    /// each stored stack with pprof's own resolution (`Frames::from`), merging
-    /// them into a report the way `ReportBuilder::build` does. Building both
-    /// from one snapshot keeps the stacks and the report in step while the
-    /// sampler still runs. The leaf address ([`signal_leaf_index`]) of a stack
+    /// Takes one snapshot of the collector (`build_unresolved`) and then
+    /// drops `guard`, which disarms the timer and stops the sampler, so the
+    /// symbol resolution, the table and the SVG that follow take no samples.
+    pub(super) fn snapshot(
+        guard: pprof::ProfilerGuard<'static>,
+    ) -> pprof::Result<pprof::UnresolvedReport> {
+        let unresolved = guard.report().build_unresolved();
+        drop(guard);
+        unresolved
+    }
+
+    /// Resolves each stored stack of a [`snapshot`] with pprof's own
+    /// resolution (`Frames::from`), merging them into a report the way
+    /// `ReportBuilder::build` does, so the stacks and the report come from the
+    /// same samples. `stacks` follows the iteration order of
+    /// `unresolved.data`. The leaf address ([`signal_leaf_index`]) of a stack
     /// is computed only when `want_leaf` accepts its resolved frames, since it
     /// resolves frames again.
-    pub(super) fn collect(
-        guard: &pprof::ProfilerGuard<'static>,
+    pub(super) fn resolve(
+        unresolved: &pprof::UnresolvedReport,
         want_leaf: impl Fn(&[Vec<String>]) -> bool,
-    ) -> pprof::Result<Collected> {
-        let unresolved = guard.report().build_unresolved()?;
+    ) -> Collected {
         let mut data: HashMap<pprof::Frames, isize> = HashMap::new();
         let mut stacks = Vec::with_capacity(unresolved.data.len());
         for (key, count) in &unresolved.data {
@@ -985,13 +997,13 @@ mod imp {
             });
             *data.entry(resolved).or_default() += *count;
         }
-        Ok(Collected {
+        Collected {
             report: pprof::Report {
                 data,
-                timing: unresolved.timing,
+                timing: unresolved.timing.clone(),
             },
             stacks,
-        })
+        }
     }
 
     /// Writes the unattributed-sample table for `stacks` to `path` and the
@@ -1011,7 +1023,7 @@ mod imp {
             Err(err) => {
                 let _ = writeln!(
                     out,
-                    "profiling: cannot read /proc/self/maps ({err}); every row is class unmapped"
+                    "profiling: cannot read /proc/self/maps ({err}); every row with a leaf address is class unmapped"
                 );
                 None
             }
@@ -1335,20 +1347,26 @@ mod imp {
             out: &mut dyn Write,
             exit: &mut dyn FnMut(i32),
         ) -> Option<(pprof::Report, Option<PathBuf>, SessionStats)> {
-            let active = self.active?;
-            let process_cpu_ns = process_cpu_ns().saturating_sub(active.cpu_start_ns);
-            let wall_ns = u64::try_from(active.wall_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            let want_table = active.meta.table.is_some();
-            let collected = match collect(&active.guard, |frames| {
-                want_table && unattributed_kept_depth(frames).0
-            }) {
-                Ok(collected) => collected,
+            let Active {
+                guard,
+                meta,
+                cpu_start_ns,
+                wall_start,
+            } = self.active?;
+            let process_cpu_ns = process_cpu_ns().saturating_sub(cpu_start_ns);
+            let wall_ns = u64::try_from(wall_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let unresolved = match snapshot(guard) {
+                Ok(unresolved) => unresolved,
                 Err(err) => {
                     let _ = writeln!(out, "profiling: could not build report: {err}");
                     return None;
                 }
             };
-            finish_collected(active.meta, collected, process_cpu_ns, wall_ns, out, exit)
+            let want_table = meta.table.is_some();
+            let collected = resolve(&unresolved, |frames| {
+                want_table && unattributed_kept_depth(frames).0
+            });
+            finish_collected(meta, collected, process_cpu_ns, wall_ns, out, exit)
         }
     }
 
@@ -2459,7 +2477,7 @@ mod stats_tests {
         use super::super::tests::PROFILER;
         use super::super::*;
         use crate::profiling_modules::{
-            CLASS_EXE, CLASS_UNMAPPED, RawSample, classify_module, locate, parse_maps,
+            CLASS_EXE, CLASS_NO_LEAF, RawSample, classify_module, locate, parse_maps,
         };
 
         #[inline(never)]
@@ -2478,14 +2496,17 @@ mod stats_tests {
         }
 
         /// Burns CPU on the calling thread for `wall` in a function of this
-        /// executable that calls nothing in its loop but the clock check.
+        /// executable whose inner loop calls nothing, not even a range
+        /// iterator, which an unoptimised build would leave out of line.
         #[inline(never)]
         fn spin_for(wall: Duration) -> u64 {
             let start = Instant::now();
             let mut acc: u64 = 1;
             while start.elapsed() < wall {
-                for i in 0..100_000u64 {
+                let mut i: u64 = 0;
+                while i < 100_000 {
                     acc = (acc ^ i) % 1_000_000_007 * 31;
+                    i += 1;
                 }
                 acc = std::hint::black_box(acc);
             }
@@ -2496,8 +2517,9 @@ mod stats_tests {
         fn real_sampler_stats_match_the_report() {
             let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
             let svg = tmp("stats.svg");
-            // 97 Hz, not the ingest lane's 997: a process-wide ITIMER_PROF
-            // delivers at most about one signal per scheduler tick, so at
+            // 97 Hz, not the ingest lane's 997: derived from how the kernel
+            // checks a process-wide ITIMER_PROF on its scheduler tick, not
+            // measured, it delivers at most about one signal per tick, so at
             // 997 Hz a CONFIG_HZ=250 kernel would give a ratio near 0.25 on
             // one busy thread. 97 Hz stays below the tick rate of a
             // CONFIG_HZ=100, 250 or 1000 kernel, so that cap does not bind.
@@ -2521,18 +2543,24 @@ mod stats_tests {
             eprintln!("{}", stats.to_line());
         }
 
-        /// The leaf address the table uses is a runtime address: for a busy
-        /// loop in this executable, the leaves of at least 90% of all samples,
-        /// attributed or not, sit in the executable's own mappings.
+        /// The leaf address the table uses is the interrupted instruction, as
+        /// a runtime address: for a busy loop, the leaves of at least 90% of
+        /// all samples, attributed or not, sit in the executable's own
+        /// mappings and resolve to `spin_for` itself. `spin_for` is
+        /// `#[inline(never)]`, and its address range is bounded by symbol
+        /// resolution: the leaf frame alone, resolved by pprof the way the
+        /// table's leaf search resolves it, must name `spin_for` in its
+        /// inline chain. The handler frame, or `spin_for`'s caller, would
+        /// resolve to another function.
         #[test]
-        fn leaf_addresses_of_a_busy_loop_land_in_the_exe() {
+        fn leaf_addresses_of_a_busy_loop_land_in_spin_for() {
             let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
             let svg = tmp("leaf-addr.svg");
             let session = ProfileSession::to_path_with_hz("leaf-addr-test", svg, 997);
             std::hint::black_box(spin_for(Duration::from_millis(1_500)));
             let active = session.active.expect("active session");
-            let collected = imp::collect(&active.guard, |_| true).expect("snapshot");
-            drop(active);
+            let unresolved = imp::snapshot(active.guard).expect("snapshot");
+            let collected = imp::resolve(&unresolved, |_| true);
             let maps = std::fs::read_to_string("/proc/self/maps").expect("maps");
             let entries = parse_maps(&maps).expect("parse maps");
             let exe = std::env::current_exe()
@@ -2541,14 +2569,34 @@ mod stats_tests {
                 .to_string();
             let mut total: u64 = 0;
             let mut in_exe: u64 = 0;
-            for stack in &collected.stacks {
+            let mut in_spin_for: u64 = 0;
+            assert_eq!(unresolved.data.len(), collected.stacks.len());
+            for ((key, _), stack) in unresolved.data.iter().zip(&collected.stacks) {
                 total += stack.count;
-                let class = stack
-                    .leaf_addr
-                    .and_then(|addr| locate(&entries, addr))
-                    .map(|l| classify_module(&l.path, &exe));
+                let Some(addr) = stack.leaf_addr else {
+                    continue;
+                };
+                let class = locate(&entries, addr).map(|l| classify_module(&l.path, &exe));
                 if class == Some(CLASS_EXE) {
                     in_exe += stack.count;
+                }
+                let Some(i) = key
+                    .frames
+                    .iter()
+                    .position(|f| f.ip() as usize as u64 == addr)
+                else {
+                    continue;
+                };
+                let mut probe = key.clone();
+                probe.frames.clear();
+                probe.frames.push(key.frames[i].clone());
+                let names_spin_for = pprof::Frames::from(probe)
+                    .frames
+                    .iter()
+                    .flatten()
+                    .any(|symbol| symbol.name().split("::").any(|part| part == "spin_for"));
+                if names_spin_for {
+                    in_spin_for += stack.count;
                 }
             }
             // 1.5 s of one busy thread gives about 150 samples even where the
@@ -2557,6 +2605,10 @@ mod stats_tests {
             assert!(
                 in_exe * 10 >= total * 9,
                 "{in_exe} of {total} sample leaves located in {exe}"
+            );
+            assert!(
+                in_spin_for * 10 >= total * 9,
+                "{in_spin_for} of {total} sample leaves resolve to spin_for"
             );
         }
 
@@ -2597,7 +2649,8 @@ mod stats_tests {
         fn collected_with(stacks: Vec<RawSample>) -> imp::Collected {
             let session = ProfileSession::to_path_with_hz("snapshot", tmp("unused.svg"), 97);
             let active = session.active.expect("active session");
-            let mut collected = imp::collect(&active.guard, |_| false).expect("snapshot");
+            let unresolved = imp::snapshot(active.guard).expect("snapshot");
+            let mut collected = imp::resolve(&unresolved, |_| false);
             collected.stacks = stacks;
             collected
         }
@@ -2686,32 +2739,45 @@ mod stats_tests {
             assert_eq!(stats.unattributed_share(), 0.03);
         }
 
-        /// Four busy threads: process CPU runs well ahead of wall time, and
-        /// the printed expected count follows process CPU.
+        /// The readings `finish_report_to` passes on, injected: process CPU of
+        /// four busy threads, four times wall time. The printed expected count
+        /// is `hz` times the CPU seconds, and wall time does not enter it.
         #[test]
-        fn expected_samples_follow_process_cpu_of_four_threads() {
+        fn expected_samples_follow_injected_process_cpu_not_wall() {
             let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
-            let svg = tmp("four.svg");
-            let session = ProfileSession::to_path_with_hz("four-threads", svg.clone(), 97);
-            std::thread::scope(|s| {
-                for _ in 0..4 {
-                    s.spawn(|| std::hint::black_box(spin_for(Duration::from_millis(600))));
-                }
-            });
-            let mut out = Vec::new();
-            let got = session.finish_report_to(&mut out, &mut |code| panic!("exit {code}"));
-            let _ = std::fs::remove_file(&svg);
-            assert!(got.is_some());
-            let text = String::from_utf8(out).expect("utf-8");
-            let line = text
-                .lines()
-                .find_map(|l| l.strip_prefix("profiling-stats: "))
-                .expect("stats line");
-            let v: serde_json::Value = serde_json::from_str(line).expect("json");
-            let cpu = v["process_cpu_s"].as_f64().expect("process_cpu_s");
-            let wall = v["wall_s"].as_f64().expect("wall_s");
-            assert!(cpu >= 2.5 * wall, "{line}");
-            assert_eq!(v["expected_samples"].as_f64(), Some(97.0 * cpu), "{line}");
+            let cpu_ns: u64 = 2_000_000_000;
+            let mut expected = Vec::new();
+            for wall_ns in [cpu_ns / 4, cpu_ns / 8] {
+                let svg = tmp(&format!("cpu-{wall_ns}.svg"));
+                let mut out = Vec::new();
+                let got = imp::finish_collected(
+                    meta("cpu", &svg, false),
+                    collected_with(stacks(0)),
+                    cpu_ns,
+                    wall_ns,
+                    &mut out,
+                    &mut |code| panic!("exit {code}"),
+                );
+                let _ = std::fs::remove_file(&svg);
+                let text = String::from_utf8(out).expect("utf-8");
+                let (_, _, stats) = got.expect("finished");
+                assert_eq!((stats.process_cpu_ns, stats.wall_ns), (cpu_ns, wall_ns));
+                assert_eq!(stats.expected_samples(), 97.0 * 2.0, "{text}");
+                let line = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("profiling-stats: "))
+                    .expect("stats line");
+                let v: serde_json::Value = serde_json::from_str(line).expect("json");
+                assert_eq!(v["process_cpu_s"].as_f64(), Some(2.0), "{line}");
+                assert_eq!(v["wall_s"].as_f64(), Some(wall_ns as f64 / 1e9), "{line}");
+                assert_eq!(v["expected_samples"].as_f64(), Some(194.0), "{line}");
+                assert_eq!(v["samples_ratio"].as_f64(), Some(100.0 / 194.0), "{line}");
+                expected.push(stats.expected_samples().to_bits());
+            }
+            assert_eq!(
+                expected[0], expected[1],
+                "wall time changed the expected count"
+            );
         }
 
         /// The table writer, fed stacks that hold unattributed ones, writes a
@@ -2731,7 +2797,7 @@ mod stats_tests {
             let _ = std::fs::remove_file(&tsv);
             let msgs = String::from_utf8(out).expect("utf-8");
             assert!(!msgs.contains("differs"), "{msgs}");
-            assert!(msgs.contains("exe=3"), "{msgs}");
+            assert!(msgs.contains("by module class: no_leaf=4 exe=3"), "{msgs}");
             let lines: Vec<&str> = text.lines().collect();
             assert_eq!(lines.len(), 1 + 2 + 1, "{text}");
             assert_eq!(lines[0], crate::profiling_modules::TSV_HEADER);
@@ -2740,7 +2806,8 @@ mod stats_tests {
                 .map(|l| l.split('\t').collect())
                 .collect();
             assert_eq!(rows[0][0], "4");
-            assert_eq!(rows[0][5], CLASS_UNMAPPED);
+            assert_eq!(rows[0][4], "none");
+            assert_eq!(rows[0][5], CLASS_NO_LEAF);
             assert_eq!(rows[1][0], "3");
             assert_eq!(rows[1][4], format!("{exe_addr:#x}"));
             assert_eq!(rows[1][5], CLASS_EXE);

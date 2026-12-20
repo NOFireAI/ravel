@@ -25,6 +25,9 @@ pub const CLASS_ANONYMOUS: &str = "anonymous";
 /// Module class for an address that no mapping contains, or when the mapping
 /// table could not be read.
 pub const CLASS_UNMAPPED: &str = "unmapped";
+/// Class of a row with no leaf address: [`signal_leaf_index`] found no
+/// interrupted frame.
+pub const CLASS_NO_LEAF: &str = "no_leaf";
 
 /// One line of `/proc/self/maps`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,8 +256,9 @@ pub struct TableRow {
 /// row whose count is the sum of theirs. A row is not one instruction: its
 /// leaf address is the leaf of one sample pprof stored for each of its
 /// stacks, and the samples merged into those stacks can have other leaves
-/// (see [`RawSample`]). `entries` is `None` when the maps table could not be
-/// read; every row is then class `unmapped`. Rows come largest count first.
+/// (see [`RawSample`]). A row with no leaf address is class `no_leaf`.
+/// `entries` is `None` when the maps table could not be read; every row with
+/// a leaf address is then class `unmapped`. Rows come largest count first.
 pub fn unattributed_rows(
     samples: impl IntoIterator<Item = RawSample>,
     entries: Option<&[MapEntry]>,
@@ -282,9 +286,10 @@ pub fn unattributed_rows(
                 let located = entries
                     .zip(leaf_addr)
                     .and_then(|(entries, addr)| locate(entries, addr));
-                let (class, module, offset) = match located {
-                    Some(l) => (classify_module(&l.path, exe), l.path, Some(l.offset)),
-                    None => (CLASS_UNMAPPED, String::new(), None),
+                let (class, module, offset) = match (leaf_addr, located) {
+                    (None, _) => (CLASS_NO_LEAF, String::new(), None),
+                    (Some(_), Some(l)) => (classify_module(&l.path, exe), l.path, Some(l.offset)),
+                    (Some(_), None) => (CLASS_UNMAPPED, String::new(), None),
                 };
                 TableRow {
                     count,
@@ -580,7 +585,8 @@ mod tests {
         assert_eq!(rows[0].offset, Some(0x28000 + 0x40));
         assert_eq!(rows[1].leaf_addr, None);
         assert_eq!((rows[1].frames_unwound, rows[1].frames_kept), (3, 0));
-        assert_eq!(rows[1].class, CLASS_UNMAPPED);
+        assert_eq!(rows[1].class, CLASS_NO_LEAF);
+        assert_eq!(rows[2].leaf_addr, Some(0x42));
         assert_eq!(rows[2].class, CLASS_UNMAPPED);
         let tsv = render_tsv(&rows);
         assert!(tsv.starts_with(TSV_HEADER), "{tsv}");
@@ -588,20 +594,25 @@ mod tests {
         assert_eq!(tsv.lines().count(), 1 + 3 + 1);
         assert_eq!(
             class_totals(&rows),
-            vec![(CLASS_LIBC, 7), (CLASS_UNMAPPED, 3)]
+            vec![(CLASS_LIBC, 7), (CLASS_NO_LEAF, 2), (CLASS_UNMAPPED, 1)]
         );
     }
 
     #[test]
-    fn unreadable_maps_make_every_row_unmapped() {
+    fn unreadable_maps_make_every_row_with_a_leaf_unmapped() {
         let rows = unattributed_rows(
-            vec![sample(&[&["Unknown"]], 4, Some(0x55d0a0100010), 5)],
+            vec![
+                sample(&[&["Unknown"]], 4, Some(0x55d0a0100010), 5),
+                sample(&[&["Unknown"]], 4, None, 2),
+            ],
             None,
             "/x",
         );
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].class, CLASS_UNMAPPED);
         assert_eq!(rows[0].leaf_addr, Some(0x55d0a0100010));
+        assert_eq!(rows[1].class, CLASS_NO_LEAF);
+        assert_eq!(rows[1].leaf_addr, None);
     }
 
     #[test]
