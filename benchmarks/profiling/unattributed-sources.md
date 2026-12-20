@@ -291,7 +291,7 @@ sample share and show order of magnitude only. Either way the gap is at least
 about 23 times. The smallest pairing, the direct-arm basis against the low end
 of the unattributed range, is 0.0267 over 0.00111 (0.015 over 13.46,
 unrounded), or 24.0, and 23 to 25 over the 0.0145 to 0.0155 spread of the
-`content_hash` figure. On the row-path basis the gap is 32 to 43 (0.0267 and
+`content_hash` figure. On the row-path basis the gap is 32 to 44 (0.0267 and
 0.0361 over 0.00083).
 
 Every non-test blake3 call reachable on the logs ingest path (3b), from
@@ -307,8 +307,10 @@ excluded:
 | `ravel-types/src/lib.rs` `TenantHashScheme::hash` (lines 175 and 181), through `TenantId::hash` | the tenant id (v1 adds a 15-byte domain; v2 is keyed) | the tenant id string, a few bytes | per request: `ravel-ingest/src/log_router.rs` runs it three times on each routed write (lines 691, 695 and 696); I did not count the requests the bench issues |
 | `ravel-ingest/src/idempotency.rs` `keyhash32` (line 237) | domain, tenant id and client key | under 128 bytes of client key plus the tenant id | not reached: it runs only for a request carrying an idempotency key, and the bench's request builder (`benches/common/logs_ingest_cpu.rs` lines 2495 to 2502) sets none |
 
-`ravel-codec/src/key_idx.rs` `key8_bytes` (line 116, called from
-`ravel-logseg/src/writer.rs` line 4219) is not reached at the default shape.
+`ravel-codec/src/key_idx.rs` `key8_bytes` (line 115, called through
+`key8_of` in `ravel-logseg/src/key_index.rs` line 75, which
+`ravel-logseg/src/writer.rs` calls at line 4219) is not reached at the default
+shape.
 `writer.rs` computes `key8` only when `index.key(slot)` is `Some`, which needs a
 declared key field. Both benches leave `declare_typed_columns` false
 (`logs_ingest_cpu.rs` line 1649; `logs_ingest_alloc.rs` line 977 builds its
@@ -363,10 +365,12 @@ The `--seed` option takes decimal only (`0x4956` is 18774 and is rejected as
 variable `RAVEL_BENCH_PROFILE_UNATTRIBUTED_TSV=.gate-logs/run<N>.tsv`. The
 tables above were produced from `.gate-logs/logs_ingest_alloc-b0f5720`; the
 rebuilt `.gate-logs/logs_ingest_alloc-17e9a28` has the same symbol and program
-header addresses, the same 8,353 FDEs, and its run 3 command printed 19 and 23
-unattributed samples (row, direct), 19 and 18 in the table above, with the
-same leaf: 39 of 42 resolved to `blake3_compress_in_place_avx512` and 3 were
-the row-arm `no_leaf` row. The analysis ran `readelf -lW`, `nm -n`, `nm -S`,
+header addresses and the same 8,353 FDEs. Its run 3 command printed 19 and 23
+unattributed samples (row, direct), against 19 and 18 in the table above. Of
+those 42, 39 resolved to `blake3_compress_in_place_avx512` and 3 were in the
+row-arm `no_leaf` row, where the original run 3 had none and the two large
+runs had 1 in 385. Whether 3 in 19 is noise at 200,000 lines or a difference
+of the rebuilt executable is not established. The analysis ran `readelf -lW`, `nm -n`, `nm -S`,
 `readelf --debug-dump=frames` and `addr2line -f -C -e` on those executables
 and the TSV files `.gate-logs/run<N>.logs_ingest_alloc_<arm>.tsv`, none
 committed.
