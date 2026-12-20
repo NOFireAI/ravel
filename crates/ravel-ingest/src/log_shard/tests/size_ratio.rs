@@ -861,7 +861,9 @@ mod scaled_cap {
         let mut next = CAP_FIRST_ROWS;
         buffer_cap_rows(&h, &tenant, next..next + cut, 1).await;
         next += cut;
-        gate.wait_until_held(1).await;
+        tokio::time::timeout(Duration::from_secs(30), gate.wait_until_held(1))
+            .await
+            .expect("the capped flush parks on its data PUT");
         assert_eq!(h.metrics.snapshot().flushes_by_size_scaled_buffer_cap, 1);
 
         // One row short of the cap: no line is crossed and nothing opens.
@@ -880,7 +882,9 @@ mod scaled_cap {
 
         let held = gate.held();
         gate.release(held[0]);
-        gate.wait_until_held(1).await;
+        tokio::time::timeout(Duration::from_secs(30), gate.wait_until_held(1))
+            .await
+            .expect("the exempt flush reaches its data PUT");
         for id in gate.held() {
             gate.release(id);
         }
