@@ -32,13 +32,20 @@ pub(crate) fn metadata_to_headers(metadata: &MetadataMap) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for entry in metadata.iter() {
         if let KeyAndValueRef::Ascii(key, value) = entry {
-            let Ok(value_str) = value.to_str() else {
-                continue;
-            };
             let Ok(name) = HeaderName::from_bytes(key.as_str().as_bytes()) else {
                 continue;
             };
-            let Ok(header_value) = HeaderValue::from_str(value_str) else {
+            let header_value = match value.to_str() {
+                Ok(value_str) => HeaderValue::from_str(value_str),
+                // A mode value that is not text is kept, so the resolver
+                // reads it as a value it does not know (strict) rather than
+                // as no header (the default mode), as on HTTP.
+                Err(_) if name == crate::otlp_http::INGEST_MODE_HEADER => {
+                    HeaderValue::from_bytes(value.as_bytes())
+                }
+                Err(_) => continue,
+            };
+            let Ok(header_value) = header_value else {
                 continue;
             };
             headers.insert(name, header_value);
@@ -69,7 +76,11 @@ impl MetricsService for GrpcMetricsService {
             &request,
             &headers,
         )?;
-        let mode = resolve_write_mode(&headers, self.state.strict_flush_policy);
+        let mode = resolve_write_mode(
+            &headers,
+            self.state.default_ingest_mode,
+            self.state.strict_flush_policy,
+        );
         // The pending strict-ack permit, the same way: normally the layer's,
         // taken on the head; on the direct-call path taken here, before
         // anything normalizes or submits the message (issue #2805).
@@ -167,6 +178,41 @@ mod tests {
     use crate::otlp_http::tests::{state_with_limits, value_kind_mismatch_request};
     use crate::wire_byte_count::WireByteCounter;
 
+    /// A mode value that is not text reaches the resolver as a value it
+    /// does not know, so it resolves strict under a buffered default, as the
+    /// same bytes do on HTTP. Dropping it would make the request buffered.
+    #[test]
+    fn a_non_text_mode_value_survives_and_resolves_strict() {
+        use crate::config::{DefaultIngestMode, StrictFlushPolicy};
+        use ravel_ingest::WriteMode;
+
+        let mut raw = HeaderMap::new();
+        raw.insert(
+            crate::otlp_http::INGEST_MODE_HEADER,
+            HeaderValue::from_bytes(b"str\xffict").expect("obs-text is a valid header value"),
+        );
+        raw.insert(
+            "x-other",
+            HeaderValue::from_bytes(b"\xff").expect("obs-text"),
+        );
+        let headers = metadata_to_headers(&MetadataMap::from_headers(raw));
+        assert_eq!(
+            headers
+                .get(crate::otlp_http::INGEST_MODE_HEADER)
+                .map(|v| v.as_bytes()),
+            Some(&b"str\xffict"[..])
+        );
+        assert!(headers.get("x-other").is_none());
+        assert_eq!(
+            resolve_write_mode(
+                &headers,
+                DefaultIngestMode::Buffered,
+                StrictFlushPolicy::Aged
+            ),
+            WriteMode::Strict
+        );
+    }
+
     /// A permanent, non-retryable write rejection
     /// (`WriteError::SeriesValueKindMismatch`) must stay outside the OTLP-spec
     /// retryable gRPC code set (CANCELLED, DEADLINE_EXCEEDED, ABORTED,
@@ -192,6 +238,10 @@ mod tests {
         request
             .extensions_mut()
             .insert(WireByteCounter::for_test_with_message(false, 64));
+        request.metadata_mut().insert(
+            crate::otlp_http::INGEST_MODE_HEADER,
+            tonic::metadata::MetadataValue::from_static("strict"),
+        );
 
         let result = service.export(request).await;
 
@@ -316,6 +366,7 @@ mod tests {
                     otap: false,
                 },
                 pending_ack.clone(),
+                state.default_ingest_mode,
                 state.strict_flush_policy,
             ))
             .add_service(LogsServiceServer::new(GrpcLogsService::new(state.clone())));

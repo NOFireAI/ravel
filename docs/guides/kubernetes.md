@@ -25,6 +25,17 @@ Deployments delete no durable data.
 The one delete that the gateway makes removes the admission snapshots of dead
 ingest processes.
 
+**Gateways acknowledge buffered by default.** The gateway pods run with the
+server's default `--default-ingest-mode buffered`: an OTLP or OTAP request
+without an `x-ravel-ingest-mode` header is answered once admitted to memory,
+and a gateway crash or eviction can lose acknowledged rows, about 2 s plus
+the flush for a buffer with at least 256 KiB of estimated object bytes and
+about 40 s plus the flush for a smaller one. The `RavelCluster` resource has
+no field for `--default-ingest-mode`, so a client that must not lose an
+acknowledged write sends `x-ravel-ingest-mode: strict`. A clean pod shutdown
+drains the buffers within `--shutdown-timeout`. Prometheus Remote Write is
+always strict.
+
 A cluster with `maintain.enabled: false` never compacts and never expires
 data. The same applies to a cluster scaled to zero maintain replicas. Its L0
 segments accumulate unmerged and nothing is reclaimed, whatever the retention

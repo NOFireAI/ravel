@@ -152,6 +152,7 @@ async fn start_test_server() -> ravel_server::Running {
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -270,6 +271,7 @@ async fn otlp_counter_is_suffixed_and_metadata_visible_over_http() {
     let otlp = export_counter_request("foo", "demo", "By", "bytes sent", 42.0, now_ns());
     let otlp_response = client
         .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(otlp.encode_to_vec())

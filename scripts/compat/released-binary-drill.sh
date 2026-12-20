@@ -228,7 +228,8 @@ drive() {
           -H 'X-Prometheus-Remote-Write-Version: 0.1.0' --data-binary "@$dir/body.$kind" "$url" || echo 000)
       else
         code=$(curl -sS -o /dev/null -w '%{http_code}' -m 30 -H "x-ravel-tenant: $TENANT" \
-          -H 'content-type: application/x-protobuf' --data-binary "@$dir/body.$kind" "$url" || echo 000)
+          -H 'content-type: application/x-protobuf' -H 'x-ravel-ingest-mode: strict' \
+          --data-binary "@$dir/body.$kind" "$url" || echo 000)
       fi
       printf '%s\t%s\t%s\n' "$(date -u +%s)" "$kind" "$code"
     done

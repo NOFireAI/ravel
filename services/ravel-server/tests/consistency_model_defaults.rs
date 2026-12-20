@@ -442,7 +442,7 @@ fn buffered_mode_loss_bound_in_the_ingest_guide_matches_the_consistency_model() 
 fn readme_does_not_claim_a_clean_shutdown_makes_buffered_loss_crash_only() {
     let readme = normalized_readme();
     assert!(
-        readme.contains("Buffered acknowledgement is opt-in per request."),
+        readme.contains("Buffered acknowledgement is the default for OTLP and OTAP."),
         "README.md is missing the buffered acknowledgement paragraph, so the \
          path is wrong or the section has been restructured"
     );
@@ -459,6 +459,52 @@ fn readme_does_not_claim_a_clean_shutdown_makes_buffered_loss_crash_only() {
         "README.md still says the buffered window is {README_STALE_BOUND_CLAUSE:?}. \
          The flush delay bounds when a flush is triggered, not when it completes."
     );
+}
+
+/// Every document that states the buffered default (ADR-5361) states, in
+/// the same document, the crash window under it and the flag value that
+/// removes it, and none still calls strict the default or buffered opt-in.
+#[test]
+fn documents_stating_the_buffered_default_name_the_window_and_the_strict_flag() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let documents = [
+        "README.md",
+        "docs/consistency-model.md",
+        "docs/concepts.md",
+        "docs/architecture.md",
+        "docs/ingest.md",
+        "docs/otap-ingest.md",
+        "docs/reference/http-api.md",
+        "docs/guides/ingest.md",
+        "docs/guides/getting-started.md",
+        "docs/guides/kubernetes.md",
+        "docs/guides/operations/configuration.md",
+    ];
+    for document in documents {
+        let text = normalized(&root.join(document));
+        for required in [
+            "--default-ingest-mode",
+            "about 2 s plus the flush for a buffer with at least 256 KiB of estimated object bytes",
+            "about 40 s plus the flush for a smaller one",
+        ] {
+            assert!(
+                text.contains(required),
+                "{document} states the default mode but not {required:?}"
+            );
+        }
+        for stale in [
+            "Strict acknowledgement is the default",
+            "Strict mode (default)",
+            "Buffered acknowledgement is opt-in",
+            "opt-in per request, named \"buffered\"",
+            "The default is strict.",
+        ] {
+            assert!(
+                !text.contains(stale),
+                "{document} still says {stale:?}, which ADR-5361 made false"
+            );
+        }
+    }
 }
 
 /// The claim the anchors rest on: the document really was read, and the

@@ -77,6 +77,17 @@ exporters:
   # appends the signal path to this base). Protobuf encoding, which is what
   # ExportMetricsServiceRequest::decode / ExportLogsServiceRequest::decode
   # expect.
+  #
+  # No `x-ravel-ingest-mode` header is sent, so ravel-server applies its
+  # `--default-ingest-mode`, `buffered` unless the operator set it: the
+  # export is acknowledged once admitted to memory, and a server crash can
+  # lose acknowledged points before their flush (about 2 s plus the flush for
+  # a buffer of at least 256 KiB, about 40 s plus the flush for a smaller
+  # one). Host metrics for a quickstart tolerate that. A pipeline that must
+  # not lose an acknowledged export adds
+  #   headers:
+  #     x-ravel-ingest-mode: strict
+  # here, or runs the server with `--default-ingest-mode strict`.
   otlphttp:
     endpoint: http://ravel-server:4318
     auth:
