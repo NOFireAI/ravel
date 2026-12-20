@@ -34,7 +34,7 @@ flowchart TD
     Q[OTLP or OTAP request] --> H{x-ravel-ingest-mode?}
     H -->|buffered| B[buffered: 2xx once admitted to memory]
     H -->|strict, strict-arrival, strict-aged| S[strict: 2xx once in object storage]
-    H -->|value Ravel does not know| S
+    H -->|any other value, empty or unreadable included| S
     H -->|absent| K{x-ravel-idempotency-key?}
     K -->|present| S
     K -->|absent| F{--default-ingest-mode}
@@ -62,6 +62,12 @@ A client that sends a value Ravel does not know asked for something. Reading
 a misspelt `strict` as buffered would lose the guarantee the client meant to
 request. It stays strict, as before.
 
+"Unknown" covers every mode header that is present and is not one of the
+four names, including an empty value and one that is not valid text. Only a
+request with no such header at all is "absent". The resolver of today reads
+an unreadable value and a missing header as the same case, which was
+harmless while both meant strict and is not any more.
+
 ### 3. A request with an idempotency key and no mode is strict
 
 The key deduplicates a retry through a marker written after the data commits
@@ -70,7 +76,8 @@ idempotency key"). A buffered request writes no marker. If a keyed request
 became buffered by default, the client's duplicate protection would stop
 without an error. So a key without a mode header selects strict. A request
 that sends the key and asks for `buffered` by name gets buffered and no
-marker, as today.
+marker, as today. The rule is the same on every surface, metrics included,
+where the key has no other effect, so one function still decides.
 
 ### 4. Remote Write stays strict
 
@@ -127,9 +134,10 @@ acknowledged rows and that strict is the setting that prevents it.
 
 | ID | title | crates | acceptance test | risk |
 |---|---|---|---|---|
-| T1 | the flag, the resolver and every document that states the default | ravel-server, the docs and scripts that rely on strict without asking, ravel-operator only if it passes server flags by name | on each OTLP/HTTP, OTLP/gRPC and OTAP surface with default flags: no header answers without a commit token, and a write whose process is dropped before its flush is absent; `strict` by header or by flag returns a token and the write survives; an unknown value and a keyed request without a mode are strict; Remote Write is strict under both flag values | high: changes the durability a client gets by default |
+| T1 | the flag, the resolver and every document that states the default | ravel-server, the docs and scripts that rely on strict without asking, ravel-operator only if it passes server flags by name | on each OTLP/HTTP, OTLP/gRPC and OTAP surface with default flags: no header answers without a commit token, and a write whose process is dropped before its flush is absent; `strict` by header or by flag returns a token and the write survives; an unknown, empty or unreadable mode value and a keyed request without a mode are strict; Remote Write is strict under both flag values | high: changes the durability a client gets by default |
 
 T1's acceptance test must fail against a resolver that still answers strict
 for an absent header, against one that treats an unknown value as the
-default, against one that ignores the key, and against one that applies the
+default, against one that reads an empty or unreadable value as absent,
+against one that ignores the key, and against one that applies the
 flag to Remote Write.
