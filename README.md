@@ -122,7 +122,7 @@ Run the server with `--default-ingest-mode strict`
 on a request. Ravel then answers a write only after its data object and
 commit record are in the bucket, and returns one commit token per shard the
 write went through. A query without the token sees the write once the
-catalog's listing picks up its commit record. A request with an
+catalog's listing picks up its commit record. A request with a non-empty
 `x-ravel-idempotency-key` and no mode header, and every Prometheus Remote
 Write request, is strict.
 

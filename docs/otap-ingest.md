@@ -301,7 +301,9 @@ classic histogram exploding into several series, not a separate rule.
   `buffered` unless the operator sets it. On a buffered stream a crash can
   lose acknowledged batches: about 2 s plus the flush for a buffer with at
   least 256 KiB of estimated object bytes, and about 40 s plus the flush for
-  a smaller one. Open the stream with `x-ravel-ingest-mode: strict`, or run
+  a smaller one. Acknowledged rows can also be lost without a crash, when a
+  flush cannot complete within its time budget (docs/consistency-model.md,
+  buffered mode). Open the stream with `x-ravel-ingest-mode: strict`, or run
   the server with `--default-ingest-mode strict`, for no acknowledged loss in
   a crash.
 - **Strict ack.** On a strict stream the gateway replies `BatchStatus` for a

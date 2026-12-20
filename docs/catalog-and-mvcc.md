@@ -3598,9 +3598,10 @@ tenant_hash, shard, writer_id, epoch, seq against the commit record.
 Token (opaque to clients): base64url of
 `v2:<shard>:<writer_id>:<epoch>:<seq>:<ingest_hour_bucket>`.
 
-A token fully determines its commit-record key. Ingest acks return one
-token per shard the request's points flushed through; the HTTP/gRPC surface
-carries them as a comma-separated list in `x-ravel-commit-token`.
+A token fully determines its commit-record key. A strict ingest ack returns
+one token per shard the request's points flushed through; the HTTP/gRPC
+surface carries them as a comma-separated list in `x-ravel-commit-token`. A
+buffered ack returns none.
 
 ## Snapshot resolution by listing
 

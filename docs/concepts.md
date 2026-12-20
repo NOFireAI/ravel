@@ -152,7 +152,8 @@ sets it, so a crash can lose acknowledged rows on a default install.
 `--default-ingest-mode strict` (`RAVEL_DEFAULT_INGEST_MODE=strict`), or
 `x-ravel-ingest-mode: strict` on each request, is the setting for no
 acknowledged loss in a crash. Any other header value, an empty or unreadable
-one included, is strict, and so is a request with an `x-ravel-idempotency-key` and no mode header.
+one included, is strict, and so is a request with a non-empty
+`x-ravel-idempotency-key` and no mode header.
 
 Strict acknowledgement waits for the store. An export is acknowledged only after
 every batch it contributed to has its L0 data object durably stored and its
@@ -169,7 +170,9 @@ It is never described as durable. A crash between the acknowledgement and the
 flush loses the buffered window: about 2 s plus the flush for a buffer with
 at least 256 KiB of estimated object bytes, and about 40 s plus the flush for
 a smaller one. A clean shutdown drains that window, so an orderly restart
-loses nothing. An abrupt process death does lose it.
+loses nothing. An abrupt process death does lose it. Acknowledged rows can
+also be lost without a crash, when a flush cannot complete within its time
+budget.
 
 Buffered mode is offered on OTLP and OTAP ingest only. Remote Write is
 strict-only: it ignores a buffered-mode header and `--default-ingest-mode`.

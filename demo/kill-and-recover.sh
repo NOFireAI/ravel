@@ -223,8 +223,8 @@ fi
 
 commit_token=$(grep -i '^x-ravel-commit-token:' "$headers" | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r' || true)
 if [[ -z "$commit_token" ]]; then
-  # Strict mode is the default and is the only mode that returns a token. No
-  # token means either the write was buffered (acknowledged but not durable) or
+  # The request names strict, the only mode that returns a token. No token
+  # means either the write was buffered (acknowledged but not durable) or
   # nothing flushed, and in both cases there is no durability claim left to
   # test, so the run is a failure rather than a pass.
   fail "ingest returned HTTP 200 but no x-ravel-commit-token header;" \

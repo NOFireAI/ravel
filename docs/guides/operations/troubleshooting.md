@@ -317,7 +317,8 @@ data. The data appears later, up to about 40 s after the write.
 buffered acknowledgement carries no token, and a buffer under 256 KiB of
 estimated object bytes flushes 40 s after its oldest row
 (`--max-flush-delay-idle`). Until that flush a crash can lose the
-acknowledged rows.
+acknowledged rows, and so can a flush that cannot complete within its time
+budget.
 
 **Confirm.** The startup log line `default ingest mode is buffered` on the
 process that took the write, and the absence of an `x-ravel-ingest-mode`
