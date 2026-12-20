@@ -428,8 +428,9 @@ It was reverted for three reasons:
   dictionaries held a median 62 MB inside `partition_columnar`.
 - That memory is invisible to the byte budget. `est_columnar_bytes`
   (`log_shard.rs`), the figure a shard buffer registers in `est_bytes` and
-  the write charges against the ADR-0069 ceiling, never reads
-  `dyn_col_dicts`. The goal of epic #2614 is memory a budget can bound.
+  the write charges against the ADR-0069 ceiling, did not read
+  `dyn_col_dicts` then (since ADR-5200 decision 1 it charges any
+  dictionary a batch holds; the split still drops them). The goal of epic #2614 is memory a budget can bound.
 - Carrying needed a carve-out: `ColumnarLogBatch::validate` checks
   dictionary entries against `Str` and `Bytes` cells only, so a shard whose
   share of a `Bytes` column held a `List` or `Map` cell had to get no
@@ -489,8 +490,7 @@ whole-batch equality, `dyn_col_dicts` included:
   merged into shard buffers. Each buffer's registered `est_bytes` must equal
   the sum of `est_columnar_bytes` over the batches it holds, and the
   buffers together must hold exactly the bytes the writes were charged. The
-  estimate does not read dictionaries, so the equality alone cannot see one;
-  the test also asserts no buffered batch carries a dictionary.
+  test also asserts no buffered batch carries a dictionary.
 
 Two mutants of the drop, each against the 17 partition and columnar tests
 (`cargo test -p ravel-ingest --lib -- partition columnar cloning`):
@@ -764,12 +764,14 @@ heap, is validity (6.4 MB), the fixed per-row vectors and reservation
 slack; it is not split further here. `after_drop=0` shows every byte the
 build allocated on that thread was the batch's.
 
-`est_columnar_bytes` for the same batch is 4,007 MB, 6.0 times the heap.
-It stays equal to the row path's `est_record_bytes` sum (an invariant its
-proptests pin), so it still charges every cell the row form's
-`(String, AttrValue)` header and key bytes, which the typed form does not
-allocate. A byte budget built on it (follow-up 3) would overcharge a typed
-batch about 6x on this corpus.
+`est_columnar_bytes` for the same batch was 4,007 MB, 6.0 times the heap.
+At the time it equalled the row path's `est_record_bytes` sum, so it
+charged every cell the row form's `(String, AttrValue)` header and key
+bytes, which the typed form does not allocate. A byte budget built on it
+(follow-up 3) would have overcharged a typed batch about 6x on this
+corpus. ADR-5200 decision 1 has since changed it to the lengths of the
+buffers the batch owns plus the batch struct; this figure was not
+re-measured.
 
 ### Against the expectations
 

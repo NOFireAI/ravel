@@ -648,7 +648,30 @@ Single task per shard. No locks on the hot path; all state actor-local:
   (two `String` headers, 48 bytes) plus its name and value bytes. Leaving the
   header term out understates a ten-label series by roughly 480 bytes against
   the 200 it counts, so the process-wide memory budget below would fire late
-  on exactly the label-heavy workloads it exists to bound.
+  on exactly the label-heavy workloads it exists to bound. A log buffer holds
+  rows or columnar batches, and each is charged what it holds (ADR-5200
+  decision 1). A row write is charged `est_record_bytes`: the body, severity
+  text and stream attribute blob, a `(String, AttrValue)` pair header plus key
+  and value bytes per attribute, and 32 fixed bytes. A columnar batch, the
+  shape the default OTLP/HTTP path buffers, is charged `est_columnar_bytes`:
+  the length of every buffer the batch owns times its element width, plus
+  the `ColumnarLogBatch` struct itself once per batch (472 bytes on a 64-bit
+  target), since a buffer holds one struct per batch and small pieces stay
+  separate batches until their run reaches a coalesce mark. That is
+  21 bytes per row for the fixed columns (two timestamps, severity number,
+  flags) and 4 for the stream reference; the value bytes of body, severity
+  text and every dynamic column, with 4 bytes per `u32` offset; the packed
+  trace and span ids and their presence bitmaps; one stream id, one blob
+  header and the blob's bytes per distinct stream; per dynamic column its
+  struct, its name once and its presence bitmap, 8 bytes per `I64` or `F64`
+  cell and 1 per `Bool` cell, and for a `List` or `Map` cell the original
+  value it keeps beside its canonical bytes; any column dictionary's
+  entries, distinct values and ids; and, per row, the header of its
+  residual attribute list, with each residual attribute at its pair header
+  plus key and value bytes. No pair header or column name is charged per
+  cell, because a batch holds neither per cell. Rows written into a columnar
+  buffer are converted to batches and keep the `est_record_bytes` charge
+  they were admitted with.
 - `flush_est_bytes`: running estimate of what the OBJECT will hold, the figure
   the size trigger reads. Same points, different model: label and attribute
   text once per series, no struct headers, 16 bytes per scalar sample, and a
@@ -1286,7 +1309,15 @@ exactly five places:
   writes the object byte for byte as pushing the rows one at a time would.
   The encode runs on the ADR-1702 write gate, sized by the flush's input
   bytes. Below the gate's inline floor (1 MiB by default on the server) it is one inline
-  job, sealing every column page serially. At or above the floor it is one
+  job, sealing every column page serially. The input bytes are the buffer's
+  `est_bytes`, the byte-budget charge above, on all three signals. Since a
+  columnar log batch is charged what it holds (ADR-5200 decision 1), a
+  columnar log flush under the default floor holds about 1,435 rows of
+  records modeled on the logs_ingest_cpu bench's cluster shape against about
+  409 before, and its
+  inline encode took 14.85 ms against 5.31 ms (median of 7, one thread,
+  release build, test `columnar_flush_under_the_inline_floor_encode_probe`
+  on an x86_64 16-vCPU fleet executor). At or above the floor it is one
   permitted job that splits each block's column pages into page jobs
   (ADR-3492 decision 7). The page jobs go into a shared queue, and the
   flush's job takes them from it and seals them under its own permit until
@@ -1492,8 +1523,9 @@ order:
 7. The projection charge is released (logs_ingest.rs:896).
 8. `submit_pieces` with the request's pending-ack permit
    (logs_ingest.rs:899). The router validates every piece in full and
-   charges `est_columnar_bytes`, which equals the row path's
-   `est_record_bytes` for the same records.
+   charges `est_columnar_bytes` summed over the pieces, the bytes they hold
+   (ADR-5200 decision 1), which is what each shard buffer adds to its
+   `est_bytes` for its piece.
 
 A request the walk does not take runs the row path on the same bytes, the
 inflate chunks still held. The walk does not take a malformed body (the
@@ -1544,7 +1576,7 @@ with the reasons `stream_collision_within_rows`,
 A columnar shard buffer merges the small pieces at its end (ADR-5213's
 coalesced pieces amendment; the code is ravel-ingest's `log_coalesce.rs`
 and `log_shard.rs`). A small batch is one under 4,096 rows and under 4 MiB
-of buffered estimate (`COALESCE_MARK_ROWS` and `COALESCE_MARK_BYTES`,
+of buffered estimate, the bytes its buffers hold (`COALESCE_MARK_ROWS` and `COALESCE_MARK_BYTES`,
 log_coalesce.rs:35 and :40). The buffer tracks the run of small batches at its end (`PieceTail`),
 and when a pushed batch takes a run of two or more batches to either mark,
 `merge_batches` replaces the run with one batch holding the same rows in
@@ -1878,7 +1910,7 @@ the two figures answer different questions (how much memory is held, versus
 how large an object a flush would write) and neither substitutes for the
 other. The charge here stays deliberately conservative: undercharging a
 memory ceiling is the unsafe direction. The log and span routers charge the same gauge with
-`est_record_bytes`/`est_span_bytes`, and those apply the identical per-attribute
+`est_record_bytes`/`est_span_bytes` for row writes, and those apply the identical per-attribute
 rule: each attribute costs its pair struct header (`(String, AttrValue)` for a
 log attribute, `(String, String)` for a span attribute, the latter byte-for-byte
 the same as a `Label`) plus its key/value bytes. Counting only the string bytes

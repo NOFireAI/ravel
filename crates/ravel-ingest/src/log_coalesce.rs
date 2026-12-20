@@ -45,9 +45,10 @@ use crate::log_metrics::{LogIngestMetrics, PieceMergeRefusal};
 /// into one. A batch of this many rows or more is never merged.
 pub(crate) const COALESCE_MARK_ROWS: usize = 4_096;
 
-/// Bytes of buffered estimate ([`crate::log_shard`]'s `est_columnar_bytes`) of
-/// small batches at the end of a shard buffer at which they are merged into
-/// one. A batch of this estimate or more is never merged.
+/// Bytes of buffered estimate ([`crate::log_shard`]'s `est_columnar_bytes`, the
+/// bytes a batch's buffers hold plus its struct) of small batches at the end of a shard buffer
+/// at which they are merged into one. A batch of this estimate or more is
+/// never merged.
 pub(crate) const COALESCE_MARK_BYTES: usize = 4 << 20;
 
 /// Rows and cells a merge may copy per column instance it removes (a
@@ -558,6 +559,23 @@ mod tests {
             .sum()
     }
 
+    /// The bytes [`est_columnar_bytes`] charges `b` once per batch rather than
+    /// per row or cell: the `ColumnarLogBatch` struct, its column directory
+    /// and bitmaps ([`directory_bytes`]), every offset of its body and
+    /// severity text, its trace and span id bitmaps, and its stream
+    /// directory. A merge keeps the rest, so the pieces' summed charge
+    /// exceeds the merged batch's by exactly the drop in this figure
+    /// (ADR-5200 decision 1).
+    fn per_batch_bytes(b: &ColumnarLogBatch) -> usize {
+        size_of::<ColumnarLogBatch>()
+            + directory_bytes(b)
+            + size_of::<u32>() * (b.body.offsets().len() + b.severity_text.offsets().len())
+            + b.trace_id_validity.bytes().len()
+            + b.span_id_validity.bytes().len()
+            + b.stream_ids.len() * (size_of::<LogStreamId>() + size_of::<Vec<u8>>())
+            + b.stream_attrs.iter().map(Vec::len).sum::<usize>()
+    }
+
     /// Rows `start..start + rows` of ADR-2467's sparse shape: 10 distinct
     /// attributes per row drawn from `keys` keys, over 100 streams, as
     /// tests/mixed_shape_memory.rs builds them.
@@ -585,18 +603,26 @@ mod tests {
     }
 
     /// Nine 500-row pieces at 1,000 keys merge into the batch `append` builds,
-    /// with the same buffered estimate, every buffer at its final size, and
-    /// fewer heap bytes than the pieces.
+    /// charged less than the pieces by exactly what the merge keeps once
+    /// instead of once per piece, every buffer at its final size, and fewer
+    /// heap bytes than the pieces.
     #[test]
     fn sparse_pieces_merge_into_the_appended_batch() {
         let pieces: Vec<ColumnarLogBatch> =
             (0..9).map(|p| sparse_piece(p * 500, 500, 1_000)).collect();
         let merged = merge_batches(&pieces).expect("the pieces merge");
         assert!(merged == appended(&pieces), "merge differs from append");
+        let dropped =
+            pieces.iter().map(est_columnar_bytes).sum::<usize>() - est_columnar_bytes(&merged);
         assert_eq!(
-            est_columnar_bytes(&merged),
-            pieces.iter().map(est_columnar_bytes).sum::<usize>()
+            dropped,
+            pieces.iter().map(per_batch_bytes).sum::<usize>() - per_batch_bytes(&merged)
         );
+        // Eight of the nine `ColumnarLogBatch` structs go, 472 bytes each on a
+        // 64-bit target; the rest is the column directories, offsets, bitmaps
+        // and stream directories the merge keeps once.
+        assert_eq!(size_of::<ColumnarLogBatch>(), 472);
+        assert_eq!(dropped, 8 * 472 + 1_323_992);
         assert!(at_final_size(&merged));
         let pieces_heap: usize = pieces.iter().map(ColumnarLogBatch::heap_bytes).sum();
         assert!(
@@ -682,8 +708,8 @@ mod tests {
 
     proptest! {
         /// Any run of batches merges into the batch `append` builds from it,
-        /// with the summed buffered estimate and every buffer at its final
-        /// size, unless the merge would hold more directory and bitmap bytes
+        /// charged the pieces' sum less what the merge keeps once instead of
+        /// once per piece, with every buffer at its final size, unless the merge would hold more directory and bitmap bytes
         /// than its inputs or copy too much per column it removes, the two
         /// refusals these inputs can reach.
         #[test]
@@ -695,8 +721,10 @@ mod tests {
                     prop_assert!(merged == oracle);
                     prop_assert!(merged.validate().is_ok());
                     prop_assert_eq!(
-                        est_columnar_bytes(&merged),
                         batches.iter().map(est_columnar_bytes).sum::<usize>()
+                            - est_columnar_bytes(&merged),
+                        batches.iter().map(per_batch_bytes).sum::<usize>()
+                            - per_batch_bytes(&merged)
                     );
                     prop_assert!(at_final_size(&merged));
                 }
