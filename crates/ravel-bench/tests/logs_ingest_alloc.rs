@@ -930,6 +930,15 @@ fn an_unverifiable_frame_pointer_check_is_not_evaluated_and_blocks_reading() {
         1,
         "one line: {text}"
     );
+    assert!(
+        table_line(&text, "row_alloc_share_in_band")
+            .contains("not evaluated: frame_pointers not evaluated"),
+        "{text}"
+    );
+    assert!(
+        text.contains("allocator us/line          not printed: frame_pointers not evaluated"),
+        "{text}"
+    );
 
     // Flag on.
     let on = parse_args(argv(&[
@@ -958,6 +967,19 @@ fn an_unverifiable_frame_pointer_check_is_not_evaluated_and_blocks_reading() {
     assert_eq!(v["ok"], json!(true));
     let text = report_text(&on, &host(), &build, &arms);
     assert_eq!(text.matches("build not verified").count(), 1, "{text}");
+    assert!(
+        table_line(&text, "row_alloc_share_in_band").contains(" pass "),
+        "{text}"
+    );
+    assert!(
+        !table_line(&text, "row_alloc_share_in_band").contains("frame_pointers"),
+        "{text}"
+    );
+    assert!(
+        text.contains("allocator us/line                 4.000"),
+        "{text}"
+    );
+    assert!(text.contains("direct_share_below_row true"), "{text}");
 
     // A verified build prints no such line and reports true.
     let verified = verified_build();
