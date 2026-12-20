@@ -113,9 +113,10 @@ struct ReportInner {
     /// Makes the process-start tokenizer check answer false.
     #[cfg(test)]
     tokenizer_mismatch: std::sync::atomic::AtomicBool,
-    /// The geometry fault each staging opened next is staged with, in order.
+    /// The geometry fault, if any, each staging opened next is staged with,
+    /// in order.
     #[cfg(test)]
-    geometry_faults: Mutex<std::collections::VecDeque<GeometryFault>>,
+    geometry_faults: Mutex<std::collections::VecDeque<Option<GeometryFault>>>,
     /// Each block check a commit ran, in commit order.
     #[cfg(test)]
     geometry_checks: Mutex<Vec<GeometryCheckSeen>>,
@@ -218,9 +219,10 @@ impl CountIndexReport {
         self.inner.tokenizer_mismatch.load(Ordering::Relaxed)
     }
 
-    /// Stages the next stagings opened with `faults`, one each, in order.
+    /// Stages the next stagings opened with `faults`, one each, in order;
+    /// `None` stages one as its bytes are.
     #[cfg(test)]
-    pub(crate) fn fault_geometry(&self, faults: impl IntoIterator<Item = GeometryFault>) {
+    pub(crate) fn fault_geometry(&self, faults: impl IntoIterator<Item = Option<GeometryFault>>) {
         lock(&self.inner.geometry_faults).extend(faults);
     }
 
@@ -434,7 +436,7 @@ impl CountIndexWorker {
         let fault = self
             .report
             .as_ref()
-            .and_then(|r| lock(&r.inner.geometry_faults).pop_front())
+            .and_then(|r| lock(&r.inner.geometry_faults).pop_front().flatten())
             .map(FaultState::new);
         Some(Arc::new(Mutex::new(PartStaging {
             worker: Arc::clone(&self.state),

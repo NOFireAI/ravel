@@ -2,7 +2,9 @@
 //! (docs/adrs/5255-persistent-count-index.md decision 7): every term's counts
 //! follow the bytes that are PUT, whichever encode produced them, across
 //! level-2 workers; a staging overflow abandons the index and the compaction
-//! completes; with the build off nothing is built.
+//! completes; a part whose staged blocks differ from its bytes abandons the
+//! index; a failed tokenizer check starts no builder; with the build off
+//! nothing is built.
 
 use ravel_codec::bloom::VALUE_MEMO_BYTES;
 use ravel_codec::count_index::{
@@ -12,8 +14,11 @@ use ravel_logseg::columns::ColumnSelection;
 use ravel_logseg::tokenizer::for_each_token;
 
 use super::*;
-use crate::rlog::count_index::NOT_BUILT_SHARE_TOO_SMALL;
-use crate::{CountIndexReport, CountIndexResult};
+use crate::rlog::count_index::{
+    GeometryFault, IndexPlan, NOT_BUILT_SHARE_TOO_SMALL, NOT_BUILT_TOKENIZER, plan_for,
+    tokenizer_check,
+};
+use crate::{BuiltOutput, CountIndexReport, CountIndexResult};
 
 /// Per published block, in OBJECTS order, each body token and the rows
 /// holding it: what a scan of the output counts.
@@ -767,4 +772,228 @@ async fn the_scatter_route_reports_no_index() {
         }]
     );
     assert_eq!(report.count_index_abandoned(), 0);
+}
+
+/// The one "count index abandoned" warning `log` holds.
+fn abandon_warning(log: &str) -> &str {
+    let warned: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("count index abandoned for this compaction output"))
+        .collect();
+    let [line] = warned.as_slice() else {
+        panic!("one abandon warning: {log}");
+    };
+    line
+}
+
+/// The stored-cap fixture's published part count.
+const PROBE_PARTS: usize = 5;
+
+/// Writer-scope amendment, the writer's block check: part 0 stages its first
+/// two blocks as one and part 1 stages its first block as two, so the staged
+/// blocks sum to the published total while one block has moved from the
+/// first part to the second. The commit of part 0 compares its staging with
+/// SKIP_IDX level 0 of the bytes it PUTs, abandons the index with
+/// `block_geometry`, and the compaction publishes the 5 parts the index-off
+/// merge publishes.
+#[tokio::test]
+async fn block_shifted_between_parts_abandons_index() {
+    let report = CountIndexReport::new();
+    report.fault_geometry([
+        Some(GeometryFault::JoinFirstTwo),
+        Some(GeometryFault::SplitFirst),
+    ]);
+    let config = probe_config(Some(PROBE_CAP), true, &report);
+    let (_, run, store) = compact_probe_inputs(&probe_inputs(), &config).await;
+    let (rec, _) = read_output(&store).await;
+    assert_eq!(rec.parts.len(), PROBE_PARTS);
+    let blocks = blocks_per_part(&store).await;
+
+    let checks = report.geometry_checks();
+    let [first] = checks.as_slice() else {
+        panic!("one block check, the abandoned part's: {checks:?}");
+    };
+    assert_eq!(first.part_index, 0);
+    assert_eq!(first.put.len() as u64, blocks[0], "{first:?}");
+    assert!(first.put.len() >= 2, "{first:?}");
+    assert_eq!(first.staged.len() + 1, first.put.len(), "{first:?}");
+    assert_eq!(first.staged[0], first.put[0] + first.put[1], "{first:?}");
+    assert_eq!(first.staged[1..], first.put[2..], "{first:?}");
+
+    let out = built(&report);
+    assert_eq!(out.abandoned, Some(AbandonCause::BlockGeometry));
+    assert_eq!(out.abandoned.map(|c| c.reason()), Some("block_geometry"));
+    assert!(out.terms.is_empty());
+    assert_eq!(report.count_index_abandoned(), 1);
+    assert_eq!(report.count_index_stagings(), 1, "no part stages after it");
+    let line = abandon_warning(&run.log);
+    for field in [
+        "WARN",
+        "reason=block_geometry",
+        "signal=Logs",
+        &format!("shard={}", bucket().shard),
+    ] {
+        assert!(line.contains(field), "{field} in {line}");
+    }
+
+    let (_, _, off_store, _) = compact_probe_fixture(Some(PROBE_CAP), false).await;
+    assert!(
+        output_of(&off_store).await == output_of(&store).await,
+        "both parts are published unchanged"
+    );
+}
+
+/// Writer-scope amendment, the writer's block check: part 1 stages as many
+/// blocks as its bytes hold, but the second block's first row in the first
+/// block. Part 0 matches its bytes and commits; part 1's rows per block
+/// differ from SKIP_IDX level 0 of its bytes, so the index is abandoned with
+/// `block_geometry` and the 5 parts are published as the index-off merge
+/// publishes them.
+#[tokio::test]
+async fn same_count_shifted_rows_abandons_index() {
+    let report = CountIndexReport::new();
+    report.fault_geometry([None, Some(GeometryFault::MoveRow)]);
+    let config = probe_config(Some(PROBE_CAP), true, &report);
+    let (_, run, store) = compact_probe_inputs(&probe_inputs(), &config).await;
+    let (rec, _) = read_output(&store).await;
+    assert_eq!(rec.parts.len(), PROBE_PARTS);
+
+    let checks = report.geometry_checks();
+    let [first, second] = checks.as_slice() else {
+        panic!("two block checks, up to the abandoned part's: {checks:?}");
+    };
+    assert_eq!(first.part_index, 0);
+    assert_eq!(first.staged, first.put, "{first:?}");
+    assert_eq!(second.part_index, 1);
+    assert_eq!(second.staged.len(), second.put.len(), "{second:?}");
+    assert!(second.put[1] >= 2, "{second:?}");
+    assert_eq!(second.staged[0], second.put[0] + 1, "{second:?}");
+    assert_eq!(second.staged[1], second.put[1] - 1, "{second:?}");
+    assert_eq!(second.staged[2..], second.put[2..], "{second:?}");
+
+    let out = built(&report);
+    assert_eq!(out.abandoned, Some(AbandonCause::BlockGeometry));
+    assert!(out.terms.is_empty());
+    assert_eq!(report.count_index_abandoned(), 1);
+    assert!(abandon_warning(&run.log).contains("reason=block_geometry"));
+
+    let (_, _, off_store, _) = compact_probe_fixture(Some(PROBE_CAP), false).await;
+    assert!(
+        output_of(&off_store).await == output_of(&store).await,
+        "the parts do not move"
+    );
+}
+
+/// Decision 2: a process whose tokenizer check fails plans no index for a
+/// logs output (`tokenizer`), starts no builder, opens no staging, runs no
+/// encode for one, and the compaction publishes the 5 parts the index-off
+/// merge publishes. The check passing plans the build.
+#[tokio::test]
+async fn tokenizer_digest_mismatch_at_start_disables_index() {
+    let report = CountIndexReport::new();
+    let config = probe_config(Some(PROBE_CAP), true, &report);
+    assert_eq!(NOT_BUILT_TOKENIZER, "tokenizer");
+    assert_eq!(
+        plan_for(&config, Signal::Logs, || false),
+        IndexPlan::NotBuilt(NOT_BUILT_TOKENIZER)
+    );
+    assert_eq!(plan_for(&config, Signal::Logs, || true), IndexPlan::Build);
+    assert!(tokenizer_check(&config), "this build's digest matches");
+
+    report.fail_tokenizer_check();
+    assert!(!tokenizer_check(&config));
+    let (_, run, store) = compact_probe_inputs(&probe_inputs(), &config).await;
+    assert!(run.tracker.stored_target_flushes() >= 4);
+    assert_eq!(
+        report.take_outputs(),
+        vec![CountIndexResult::NotBuilt {
+            reason: NOT_BUILT_TOKENIZER
+        }]
+    );
+    assert_eq!(report.count_index_stagings(), 0, "no builder ran");
+    assert_eq!(report.count_index_published_encodes(), 0, "no builder ran");
+    assert_eq!(report.count_index_abandoned(), 0);
+    let (rec, _) = read_output(&store).await;
+    assert_eq!(rec.parts.len(), PROBE_PARTS);
+    let (_, _, off_store, _) = compact_probe_fixture(Some(PROBE_CAP), false).await;
+    assert!(
+        output_of(&off_store).await == output_of(&store).await,
+        "the parts do not move"
+    );
+}
+
+/// `RlogCodec::build_parts` over the stored-cap fixture, as compaction calls
+/// it, on a fresh store.
+async fn build_probe_parts(config: &CompactorConfig) -> BuiltOutput {
+    let store = ProbeStore::new();
+    seed_inputs(&store, &probe_inputs()).await;
+    let b = bucket();
+    let commit_keys = crate::read::list_bucket(&store, &b)
+        .await
+        .expect("list")
+        .commit_keys;
+    let inputs = crate::read::load_inputs(&store, &b, &commit_keys, 1)
+        .await
+        .expect("inputs");
+    let hash = crate::read::input_set_hash(&inputs);
+    let mut catalogs = Vec::new();
+    for input in &inputs {
+        catalogs.push(
+            RlogCodec::load_input_catalog(&store, config, input)
+                .await
+                .expect("catalog"),
+        );
+    }
+    PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(Some(PROBE_PART_BLOCK)));
+    let built = RlogCodec::build_parts(&store, config, &b, &inputs, catalogs, &hash).await;
+    PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(None));
+    built.expect("build_parts")
+}
+
+/// `build_parts` returns the output's count index beside its parts: the
+/// output the installed report records when the plan built one, abandoned or
+/// not, and `None` when it did not (a failed tokenizer check) or with the
+/// build off. The parts are the same each time.
+#[tokio::test]
+async fn build_parts_returns_the_output_index() {
+    let hashes = |b: &BuiltOutput| -> Vec<Vec<u8>> {
+        b.parts.iter().map(|p| p.part.content_hash.clone()).collect()
+    };
+    let report = CountIndexReport::new();
+    let config = probe_config(Some(PROBE_CAP), true, &report);
+    let on = build_probe_parts(&config).await;
+    assert_eq!(on.parts.len(), PROBE_PARTS);
+    let on_hashes = hashes(&on);
+    let index = on.count_index.expect("the built index is returned");
+    assert_eq!(index.abandoned, None);
+    assert!(!index.terms.is_empty());
+    assert_eq!(report.take_outputs(), vec![CountIndexResult::Built(index)]);
+
+    report.fault_geometry([None, Some(GeometryFault::MoveRow)]);
+    let abandoned = build_probe_parts(&config).await;
+    assert_eq!(
+        abandoned.count_index.map(|i| i.abandoned),
+        Some(Some(AbandonCause::BlockGeometry))
+    );
+    assert_eq!(report.take_outputs().len(), 1);
+
+    report.fail_tokenizer_check();
+    let not_built = build_probe_parts(&config).await;
+    assert!(not_built.count_index.is_none());
+    assert_eq!(
+        report.take_outputs(),
+        vec![CountIndexResult::NotBuilt {
+            reason: NOT_BUILT_TOKENIZER
+        }]
+    );
+
+    let off = build_probe_parts(&CompactorConfig {
+        count_index_build: false,
+        ..config
+    })
+    .await;
+    assert!(off.count_index.is_none());
+    assert!(report.take_outputs().is_empty());
+    assert_eq!(on_hashes, hashes(&off));
+    assert_eq!(hashes(&not_built), hashes(&off));
 }

@@ -142,7 +142,11 @@ fn a_full_share_holds_staging_memo_and_merge_scratch() {
         merge_scratch_bytes(1)
     );
     for slot in stagings {
-        // The encodes end before their parts commit.
+        // The encodes end before their parts commit. An encode that staged no
+        // block closes no part: its staging is dropped.
+        if staged_blocks(&slot) == 0 {
+            continue;
+        }
         let object = object_of(staged_blocks(&slot), 8);
         worker.commit(slot, part, &object);
         part += 1;
