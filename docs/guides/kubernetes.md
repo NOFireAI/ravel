@@ -25,15 +25,37 @@ Deployments delete no durable data.
 The one delete that the gateway makes removes the admission snapshots of dead
 ingest processes.
 
-**Gateways acknowledge buffered by default.** The gateway pods run with the
-server's default `--default-ingest-mode buffered`: an OTLP or OTAP request
-without an `x-ravel-ingest-mode` header is answered once admitted to memory,
-and a gateway crash or eviction can lose acknowledged rows, about 2 s plus
-the flush for a buffer with at least 256 KiB of estimated object bytes and
-about 40 s plus the flush for a smaller one. The `RavelCluster` resource has
-no field for `--default-ingest-mode`, so a client that must not lose an
-acknowledged write sends `x-ravel-ingest-mode: strict`. A clean pod shutdown
-drains the buffers within `--shutdown-timeout`. Prometheus Remote Write is
+**Gateways acknowledge buffered by default.** With
+`spec.gateway.defaultIngestMode` unset, the operator renders no
+`--default-ingest-mode` flag and the gateway pods run with the server's
+default, `buffered`: an OTLP or OTAP request without an `x-ravel-ingest-mode`
+header is answered once admitted to memory. That default costs durability. A
+gateway crash or eviction can lose acknowledged rows, about 2 s plus the flush
+for a buffer with at least 256 KiB of estimated object bytes and about 40 s
+plus the flush for a smaller one, and acknowledged rows can also be lost
+without a crash when a flush cannot complete in its time budget
+(docs/consistency-model.md lists the cases). A clean pod shutdown drains the
+buffers within `--shutdown-timeout`.
+
+`strict` is the setting for zero acknowledged loss in a crash: a request is
+answered once its data and commit record are in object storage. To make it the
+default for every request that names no mode, set it on the cluster:
+
+```yaml
+spec:
+  gateway:
+    defaultIngestMode: strict   # or buffered
+```
+
+The operator then renders `--default-ingest-mode strict` on the gateway
+Deployment, the one tier it runs that serves OTLP and OTAP ingest, and the
+changed pod template rolls the gateway pods. The query and maintain
+Deployments, the ingest router and the qualification Job do not get the flag.
+The schema admits only `buffered` and `strict`. The operator does not check the
+image's version: set the field only with a `ravel-server` image that has
+`--default-ingest-mode`, because an older image refuses the unknown flag and
+the gateway pods restart-loop. A client can still choose per request with the
+`x-ravel-ingest-mode` header, in either direction. Prometheus Remote Write is
 always strict.
 
 A cluster with `maintain.enabled: false` never compacts and never expires
@@ -355,6 +377,7 @@ and an Azure one in
 | `spec.gateway.fold` | object | none | Retired, and refused rather than ignored: the scheduled fold runs on the maintain Deployment, and a `ravel-server` in `--mode gateway` refuses both fold flags at startup. Setting this block degrades the cluster with reason `GatewayFoldUnsupported` and renders nothing; move it to `spec.maintain.fold`. |
 | `spec.gateway.maxInflightFlushes` | integer | `8` | `--max-inflight-flushes`. Per-shard cap on concurrent flushes. This is the cross-tenant flush isolation control, not only a throughput knob: one tenant holds at most its per-tenant share of these permits, so a co-resident tenant's flush takes a free one while that tenant's prefix is stalled. At `1` there is no free permit and one stalled flush blocks every co-resident tenant on that shard; the server logs a warning. Gateway-only (ingest runs in no other tier). Omit to keep the server default of `8`; `0` is rejected at admission. |
 | `spec.gateway.maxInflightFlushesPerTenant` | integer | none | `--max-inflight-flushes-per-tenant`. How many of a shard's flush permits one tenant may hold; a trigger past it is deferred, not shed. Omit to keep the server default of `max(1, maxInflightFlushes - 1)`. `0` is rejected at admission, and so is a value above `maxInflightFlushes` (or above 8, the server default, when `maxInflightFlushes` is unset). Gateway-only. |
+| `spec.gateway.defaultIngestMode` | `buffered` or `strict` | none | `--default-ingest-mode`. The acknowledgement an OTLP or OTAP request without an `x-ravel-ingest-mode` header gets. `strict` answers once the data is in object storage, so a crash loses no acknowledged rows; `buffered` answers once rows are in memory, so a crash can lose acknowledged rows. Omit to render no flag and keep the server default, `buffered`; any other value is rejected at admission. Gateway-only. Needs a `ravel-server` image that has the flag; an older one restart-loops. |
 | `spec.gateway.ingestAffinity` | object | none | Layer-7 ingest affinity. Omit and nothing is rendered. Present, it pins tenant identity to a stable subset of gateway replicas, cutting flush PUTs by `replicas / subsetSize`, via one of two backends. Full reference, backend comparison, and sizing guidance in [ingest-affinity.md](ingest-affinity.md). |
 | `spec.gateway.ingestAffinity.enabled` | boolean | `true` | `false` deletes the rendered objects and returns to the affinity-absent render. |
 | `spec.gateway.ingestAffinity.backend` | string | `ingressNginx` | `ingressNginx` (deprecated, renders Ingress objects) or `ravelNative` (renders the `ravel-ingest-router` service). Omitting it keeps an existing CR's backend. |
