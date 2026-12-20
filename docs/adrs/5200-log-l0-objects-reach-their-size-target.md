@@ -1,6 +1,7 @@
 # ADR-5200: Log L0 objects reach their size target
 
-Status: Accepted (2026-12-19). Issue #5200, under #5174. The number is the
+Status: Accepted (2026-12-19); decision 1 shipped, decision 2 did not (client
+sweep amendment, 2026-12-20). Issue #5200, under #5174. The number is the
 issue number. This ADR changes no persistent format, no object key and no
 default flag value. It changes two things in the logs ingest path: what a
 columnar log buffer is charged against the ingest byte budget, and the
@@ -209,6 +210,8 @@ A test scrapes the real exposition for both.
 
 ### 3. A buffer with a strict waiter keeps today's trigger
 
+Moot while decision 2 is off: see the client sweep amendment below.
+
 A strict request is acknowledged when every shard it touched has
 committed. If its buffer waited for the scaled target, a client with few
 requests in flight would stop filling the buffer and wait for the 2 s age
@@ -350,6 +353,9 @@ re-run did shed; the lost-lines amendment below records it and replaces
 this rule for T3.
 
 ## Task decomposition
+
+T1 and T4 are done. T2 was built and measured but not merged, and T3 was
+not run: see the client sweep amendment below.
 
 | ID | title | crates | acceptance test | risk |
 |---|---|---|---|---|
@@ -496,6 +502,8 @@ step, lost no line at those steps (read from the run's exported series).
 
 ### What T3 is judged by now
 
+T3 was not run: the client sweep amendment below records why.
+
 This loosens the kill rule, after T2's miss, by the project owner's
 decision. Under the old rule a shed at T3 that the base does not have stops
 decision 2. Under this one, only lost data, a lower ceiling or a client
@@ -533,7 +541,7 @@ in two or more, decision 2 does not ship and T3 is not run (registered on
 
 ## Amendment (2026-12-20): the client sweep amendment, decision 2 does not ship
 
-<!-- amendment-applies: sections="2. The logs size trigger compares against stored bytes" pointer="client sweep amendment" -->
+<!-- amendment-applies: sections="2. The logs size trigger compares against stored bytes|3. A buffer with a strict waiter keeps today's trigger|Task decomposition" pointer="client sweep amendment" -->
 
 The sweep registered before T3 stopped decision 2. Buffered mode, default
 flags, `logs_ingest_cpu`, 4,000,000 lines, five repetitions per build and
