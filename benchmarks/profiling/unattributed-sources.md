@@ -23,7 +23,6 @@ Verdicts:
 - Build: `cargo profile-build --bench logs_ingest_alloc` from
   crates/ravel-bench, `RUSTFLAGS` unset, `CARGO_BUILD_JOBS=4`, release profile
   with debuginfo. Executable copied to `.gate-logs/logs_ingest_alloc-b0f5720`.
-  Frame-pointer check: 7,479 prologues.
 - All tables below are resolved against that copied executable.
 - Flags: cluster shape, seed `0x4956`, both arms, `--sample-hz 997`,
   `--samples-ratio-band 0.10,0.35`. Runs 1 and 2 add `--samples-band
@@ -237,11 +236,15 @@ resolved samples). Whether a frame-pointer unwinder would attribute them
 depends on whether the assembly leaves `rbp` alone. In
 `blake3_avx512_x86-64_unix.S`, lines 2390 to 2471 hold
 `blake3_compress_in_place_avx512`, and `grep -n rbp` finds no line in that
-range: the function neither reads nor writes `rbp`. The nearest uses are in
-`blake3_hash_many_avx512` (`push rbp; mov rbp, rsp` at lines 39 to 40, restored
-at 1090 to 1091) and in a later function (line 2649). So `rbp` still holds the
-caller's frame pointer inside the function; I did not run a frame-pointer
-unwinder on it, so I do not say what it would report.
+range: the function neither reads nor writes `rbp`. `blake3_hash_many_avx512`
+runs from line 32 to 2389, and the nearest earlier `rbp` use is the read at
+line 2305 (`movzx eax, byte ptr [rbp+0x40]`); the next use after the range is
+in a later function (line 2649). These line numbers come from the blake3 1.8.7
+copy of the file, the only one on the host that wrote this revision; the
+build's `Cargo.lock` names 1.8.5, whose lines I did not read. So `rbp` still
+holds the caller's frame pointer inside the function, if the caller set one; I
+did not run a frame-pointer unwinder on it, so I do not say what it would
+report.
 
 What follows: in these runs the unattributed share (0.0267 to 0.0361 over the
 four large-run stats lines above) is samples whose leaf is
@@ -269,42 +272,62 @@ logs_ingest_cpu` from commit `17e9a28`, run once at its default shape (cluster,
 | Figure | Value | Source |
 |---|---|---|
 | `content_hash`, each repetition | 0.015 µs/line over 198 objects | stage table, repetitions 1 to 3 |
-| `content_hash` total CPU | 0.030 s (0.015 x 2,000,000 lines; the figure has 3 decimals, so 0.029 to 0.031 s) | derived from the line above |
+| `content_hash` total CPU, per repetition | 0.030 s (0.015 x 2,000,000 lines; the figure has 3 decimals, so 0.029 to 0.031 s) | derived from the line above |
 | process CPU, repetition 1, 2, 3 | 18.12, 18.11, 18.09 µs/line (36.2 s) | `process CPU` line of each repetition |
-| content hash over process CPU | 0.00083 (0.015 over 18.12) | derived |
+| content hash over process CPU, row path | 0.00083 (0.015 over 18.12) | derived |
+| process CPU, direct arm of `logs_ingest_alloc` | 26.92 s over 2,000,000 lines, 13.46 µs/line | process CPU of that arm in the run |
+| content hash over process CPU, direct arm | 0.0011 (0.015 over 13.46) | derived |
 | unattributed share, large runs | 0.0267 to 0.0361 | stats lines above |
 
 Load average at the start of repetition 1 was 1.05 (0.97 at the last poll
 before the run, 1.39 at the end), slightly above the 1.0 the task set. The
 figure is thread CPU and was identical in all three repetitions. The content
 hash share is about 0.03 of the low end of the unattributed range (0.00083
-over 0.0267) and 0.02 of its high end, far below half of it.
+over 0.0267) and 0.02 of its high end, far below half of it on the row-path basis. On the direct-arm basis the share
+is about 0.0011, 0.04 of the low end. The unattributed share is a share of
+samples taken at a samples ratio near 0.19, not a CPU share, so these ratios
+compare a CPU share with a sample share and show order of magnitude only.
+Either way the gap is at least 24 times (0.0267 over 0.0011 is 24.3).
 
 Every non-test blake3 call reachable on the logs ingest path (3b), from
-`grep -rn blake3` over ravel-ingest, ravel-codec, ravel-logseg, ravel-commit
-and ravel-object-store, tests excluded:
+`grep -rn blake3` over ravel-ingest, ravel-codec, ravel-logseg, ravel-commit,
+ravel-object-store, ravel-otlp and ravel-types (all under `src`), tests
+excluded:
 
 | Call | What is hashed | Typical input | Frequency |
 |---|---|---|---|
 | `ravel-ingest/src/log_shard.rs` 1546, 1551 | the whole encoded RLOG data object | the object (198 objects of about 10,101 rows in the run above) | per object |
-| `ravel-codec/src/bloom.rs` `key_hash` (line 205), reached from the bloom build in `ravel-logseg/src/writer.rs` | seed (8 bytes), column id (4 bytes) and one token | 12 bytes plus the token, a short word or value | per distinct (column, token) key per block, not per insert |
-| `ravel-codec/src/key_idx.rs` `key8_bytes` (line 116), reached from `ravel-logseg/src/writer.rs` line 4219 | one stored value of a declared key field | the value, a short string or bytes | per value, only for declared key-index fields; I did not check that this bench declares any |
+| `ravel-codec/src/bloom.rs` `key_hash` (line 205), reached from the bloom build in `ravel-logseg/src/writer.rs` | seed (8 bytes), column id (4 bytes) and one token | 12 bytes plus the token, a short word or value | reached: `WriterLayout::unkeyed` uses `BloomScope::All` (`ravel-ingest/src/storage_layout.rs` line 51) and token blooms are on by default (`writer.rs` line 616). Keys staged in the arena are hashed once per distinct key per block; overflow keys are hashed once per overflow entry with no dedup (`bloom.rs` lines 860 to 870) |
+| `ravel-types/src/logstream.rs` `log_stream_id_from_preimage` (line 172), called at `ravel-otlp/src/logs_normalize.rs` line 487 (row arm) and `ravel-otlp/src/logs_direct.rs` line 1268 (direct arm) | the domain string `ravel-logstream-v1` (18 bytes) plus the stream preimage (resource attributes, scope name and version, scope attributes) | 18 bytes plus a short preimage | once per `ScopeLogs` in both arms |
+| `ravel-types/src/lib.rs` `TenantHashScheme::hash` (lines 175 and 181), through `TenantId::hash` | the tenant id (v1 adds a 15-byte domain; v2 is keyed) | the tenant id string, a few bytes | per request: `ravel-ingest/src/log_router.rs` line 691 runs it on each routed write; I did not count the requests the bench issues |
 | `ravel-ingest/src/idempotency.rs` `keyhash32` (line 237) | domain, tenant id and client key | under 128 bytes of client key plus the tenant id | per request carrying an idempotency key; I did not check that the bench sends one |
+
+`ravel-codec/src/key_idx.rs` `key8_bytes` (line 116, called from
+`ravel-logseg/src/writer.rs` line 4219) is not reached at the default shape.
+`writer.rs` computes `key8` only when `index.key(slot)` is `Some`, which needs a
+declared key field. Both benches leave `declare_typed_columns` false
+(`logs_ingest_cpu.rs` line 1649; `logs_ingest_alloc.rs` line 977 builds its
+config from `RunConfig::default()`), so no key field is declared.
 
 The other matches are not on the logs ingest path: `span_shard.rs`,
 `span_router.rs` (traces), `metrics_meta_sink.rs` (metrics), `didx.rs` (count
-index objects, 506, 556, 1164) and `erasure.rs` (compaction input set hashes),
-and `tokenizer.rs` `tables_digest`, whose only non-test caller is the query
-side `count_index_read.rs`. The matches in `page.rs`, `record.rs`,
-`compat_signal_tests.rs` and the `bloom.rs` tests are test code.
-`ravel-object-store/src` has no match.
+index objects, 506, 556, 1164), `erasure.rs` (compaction input set hashes),
+`SeriesId::compute` in `ravel-types/src/lib.rs` line 454 (metrics series
+identity), `logstream.rs` `log_stream_id` and line 384 (called outside the
+ingest path, from tests and oracle code), and `tokenizer.rs` `tables_digest`,
+whose only non-test caller is the query side `count_index_read.rs`. The
+matches in `page.rs`, `record.rs`, `compat_signal_tests.rs`, `writer.rs` line
+6213, `logs_normalize.rs` line 1649 and the `bloom.rs` tests are test code.
+`ravel-object-store/src` has one doc-comment match (`lib.rs` line 126) and no
+call.
 
-Verdict (3c): the content hash share, 0.00083, is below half of the
-unattributed share (0.0267 to 0.0361), so the content hash of whole data
-objects is not the source. The candidates are the small-input calls in the
-table, the bloom `key_hash` (one tiny hash per distinct key per block) and
-the key-index `key8` where a key field is declared. No measurement here
-singles one of them out, so none is named as the source.
+Verdict (3c): the content hash share, 0.00083 on the row-path basis and about
+0.0011 on the direct-arm basis, is below half of the unattributed share
+(0.0267 to 0.0361), so the content hash of whole data objects is not the
+source. The candidates are the small-input calls the table marks reached: the
+bloom `key_hash`, the stream-id hash, and the per-request tenant hash and
+idempotency hash where the bench reaches them. No measurement here singles one
+out, so none is named as the source.
 
 ## Reproduction
 
@@ -312,14 +335,16 @@ Commands run, from the repository root unless a directory is named, with
 `RUSTFLAGS` unset and `CARGO_BUILD_JOBS=4`:
 
 ```sh
-cd crates/ravel-bench && cargo profile-build --bench logs_ingest_alloc
+(cd crates/ravel-bench && cargo profile-build --bench logs_ingest_alloc)
 cp <cargo target dir>/release/build/ravel-bench/<hash>/out/logs_ingest_alloc-<hash> \
   .gate-logs/logs_ingest_alloc-17e9a28
 RAVEL_BENCH_PROFILE_UNATTRIBUTED_TSV=.gate-logs/run3.tsv \
   .gate-logs/logs_ingest_alloc-17e9a28 --shape cluster --seed 18774 \
   --arms row,direct --sample-hz 997 --samples-ratio-band 0.10,0.35 \
   --lines 200000
-cd crates/ravel-bench && cargo profile-build --bench logs_ingest_cpu
+(cd crates/ravel-bench && cargo profile-build --bench logs_ingest_cpu)
+cp <cargo target dir>/release/build/ravel-bench/<hash>/out/logs_ingest_cpu-<hash> \
+  .gate-logs/logs_ingest_cpu-17e9a28
 .gate-logs/logs_ingest_cpu-17e9a28 --shape cluster --lines 2000000
 ```
 
