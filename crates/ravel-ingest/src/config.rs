@@ -495,7 +495,15 @@ pub(crate) fn size_trigger_fires(
     config: &IngestConfig,
     ceiling: IngestByteBudgetLimit,
 ) -> bool {
-    size_trigger_line(flush_est_bytes, est_bytes, size_target, None, config, ceiling).is_some()
+    size_trigger_line(
+        flush_est_bytes,
+        est_bytes,
+        size_target,
+        None,
+        config,
+        ceiling,
+    )
+    .is_some()
 }
 
 /// Which line of [`size_trigger_fires`] a buffer crossed, `None` when none.
@@ -1512,11 +1520,11 @@ mod tests {
         // Rounded down: 15 bytes over a multiple of 16 are dropped.
         let odd = IngestByteBudgetLimit::Bounded(16 * 40 * mib as u64 + 15);
         assert_eq!(scaled_buffer_cap_bytes(&cfg, odd, 4), Some(40 * mib));
-        // A shard count of 0 is read as 1, and the largest count does not
-        // overflow the divisor.
+        // A shard count of 0 is read as 1 rather than dividing by zero, and
+        // the largest count does not overflow the divisor.
         assert_eq!(
-            scaled_buffer_cap_bytes(&cfg, IngestByteBudgetLimit::Bounded(160 * mib as u64), 0),
-            Some(40 * mib)
+            scaled_buffer_cap_bytes(&cfg, default_ceiling, 0),
+            scaled_buffer_cap_bytes(&cfg, default_ceiling, 1)
         );
         assert_eq!(
             scaled_buffer_cap_bytes(&cfg, IngestByteBudgetLimit::Bounded(u64::MAX - 1), u32::MAX),

@@ -510,3 +510,386 @@ async fn the_memory_backstop_cuts_a_no_waiter_buffer_whose_scaled_target_is_out_
     assert_eq!(snap.flushes_by_size_memory_backstop, 1);
     h.shutdown().await;
 }
+
+/// ADR-5200, the decision 2 fallback: the scaled-buffer cap. These tests use
+/// a record that compresses about nine times and carries five attributes,
+/// so its memory charge (a pair header per attribute) is well above its
+/// object estimate and the row at which each line is crossed is exact.
+mod scaled_cap {
+    use super::*;
+
+    /// Rows of the first object in these tests.
+    const CAP_FIRST_ROWS: usize = 2_000;
+
+    /// Shard count of the tenant, which the cap divides the ceiling's quarter by.
+    const SHARDS: u32 = 4;
+
+    fn cap_record(i: usize) -> NormalizedLogRecord {
+        let (a, b) = row_noise(i);
+        let mut r = norm_record(
+            &[("service.name", "api")],
+            "scope",
+            1_000 + i as i64,
+            &format!(
+                "GET /api/v1/items/{:04} status=200 took={:02}ms trace={:016x}{:012x}",
+                i % 500,
+                i % 40,
+                a,
+                b & 0xffff_ffff_ffff
+            ),
+        );
+        r.attrs = vec![
+            ("http.method".into(), AttrValue::Str("GET".into())),
+            ("http.status".into(), AttrValue::Str("200".into())),
+            ("region".into(), AttrValue::Str("eu-west-1".into())),
+            ("pod".into(), AttrValue::Str(format!("api-{}", i % 8))),
+            ("zone".into(), AttrValue::Str("b".into())),
+        ];
+        r
+    }
+
+    fn cap_object() -> usize {
+        est_record_object_bytes(&cap_record(0))
+    }
+
+    fn cap_charge() -> usize {
+        est_record_bytes(&cap_record(0))
+    }
+
+    fn cap_config() -> IngestConfig {
+        IngestConfig {
+            shard_count: SHARDS,
+            target_bytes: CAP_FIRST_ROWS * cap_object(),
+            ..ratio_config()
+        }
+    }
+
+    /// The ceiling whose share for one buffer, `ceiling / (4 * SHARDS)`, is
+    /// exactly `cap`.
+    fn ceiling_for(cap: usize) -> u64 {
+        4 * u64::from(SHARDS) * cap as u64
+    }
+
+    /// A cap past the first object's charge: a ratio-one buffer reaches
+    /// `target_bytes` of estimate long before it, and a scaled buffer
+    /// reaches it long before its scaled target. Not a whole number of rows.
+    fn cap_past_first() -> usize {
+        3 * CAP_FIRST_ROWS * cap_charge() + cap_charge() / 2
+    }
+
+    /// A cap under the first object's charge and above `target_bytes`: a
+    /// buffer subject to it is cut before its estimate reaches `target_bytes`.
+    fn cap_under_first() -> usize {
+        let cap = CAP_FIRST_ROWS * cap_charge() * 3 / 4 + cap_charge() / 2;
+        assert!(
+            cap > cap_config().target_bytes,
+            "charge {} per row against an estimate of {}",
+            cap_charge(),
+            cap_object()
+        );
+        assert!(cap < CAP_FIRST_ROWS * cap_charge());
+        cap
+    }
+
+    fn spawn_capped(
+        config: IngestConfig,
+        store: Arc<dyn ObjectStoreBackend>,
+        cap: usize,
+    ) -> Harness {
+        let ceiling = BufferBudgetCeiling::unlimited();
+        ceiling.set(IngestByteBudgetLimit::Bounded(ceiling_for(cap)));
+        assert_eq!(
+            crate::config::scaled_buffer_cap_bytes(&config, ceiling.get(), SHARDS),
+            Some(cap),
+            "the configured cap"
+        );
+        assert_eq!(
+            crate::config::buffer_memory_backstop_bytes(&config, ceiling.get()),
+            2 * cap,
+            "the backstop is an eighth of the ceiling, twice the cap"
+        );
+        Harness::spawn_under_ceiling(
+            config,
+            store,
+            TestClock::new(BASE_NS),
+            Uuid::new_v4(),
+            Arc::new(ravel_commit::rng::SystemRng),
+            ceiling,
+            |_| {},
+        )
+    }
+
+    async fn buffer_cap_rows(h: &Harness, tenant: &TenantId, rows: Range<usize>, per_write: usize) {
+        let rows: Vec<usize> = rows.collect();
+        for chunk in rows.chunks(per_write.max(1)) {
+            h.tx.send(LogShardMsg::Write {
+                arrival: false,
+                tenant: tenant.clone(),
+                records: chunk
+                    .iter()
+                    .map(|&i| cap_record(i))
+                    .collect::<Vec<_>>()
+                    .into(),
+                ack: None,
+                charge: None,
+            })
+            .await
+            .expect("send buffered write");
+        }
+    }
+
+    async fn rows_of(h: &Harness, tenant: &TenantId) -> Vec<u64> {
+        committed(h.store.as_ref(), tenant)
+            .await
+            .iter()
+            .map(|f| f.0)
+            .collect()
+    }
+
+    fn assert_size_split_sums(h: &Harness) {
+        let snap = h.metrics.snapshot();
+        assert_eq!(
+            snap.flushes_by_size_object_estimate
+                + snap.flushes_by_size_memory_backstop
+                + snap.flushes_by_size_scaled_buffer_cap,
+            snap.flushes_by_size,
+            "the three lines sum to the size flush count"
+        );
+    }
+
+    /// The first buffer of `tenant`, `CAP_FIRST_ROWS` rows with no waiter, is
+    /// cut at `target_bytes` of estimate; returns the ratio it recorded,
+    /// checked to be about nine.
+    async fn first_cap_flush(h: &Harness, tenant: &TenantId) -> u64 {
+        buffer_cap_rows(h, tenant, 0..CAP_FIRST_ROWS - 1, 1).await;
+        settle().await;
+        assert_eq!(
+            h.metrics.snapshot().flushes_by_size,
+            0,
+            "a ratio-one buffer is not cut under target_bytes"
+        );
+        buffer_cap_rows(h, tenant, CAP_FIRST_ROWS - 1..CAP_FIRST_ROWS, 1).await;
+        wait_for("the first flush's ratio", || ratios_recorded(h) == 1).await;
+        let flushes = committed(h.store.as_ref(), tenant).await;
+        assert_eq!(flushes.len(), 1);
+        assert_eq!(flushes[0].0, CAP_FIRST_ROWS as u64);
+        let ratio = ratio_of((CAP_FIRST_ROWS * cap_object()) as u64, flushes[0].1).expect("stored");
+        println!(
+            "record estimate {} bytes, charge {} bytes, ratio {:.4}",
+            cap_object(),
+            cap_charge(),
+            ratio as f64 / RATIO_ONE as f64
+        );
+        assert!(
+            (7 * RATIO_ONE..12 * RATIO_ONE).contains(&ratio),
+            "the fixture's ratio is about nine: {:.3}",
+            ratio as f64 / RATIO_ONE as f64
+        );
+        let snap = h.metrics.snapshot();
+        assert_eq!(snap.flushes_by_size_object_estimate, 1);
+        assert_eq!(snap.flushes_by_size_scaled_buffer_cap, 0);
+        ratio
+    }
+
+    /// End to end on the actor, with an injected clock that never moves:
+    /// after a first flush records a ratio of about nine, the next buffer
+    /// with no waiter is cut by the cap at the row whose charge reaches it,
+    /// short of its scaled target and of the memory backstop, and the cap
+    /// counter counts it.
+    #[tokio::test]
+    async fn a_scaled_buffer_is_cut_by_the_cap_at_the_row_whose_charge_reaches_it() {
+        let cap = cap_past_first();
+        let h = spawn_capped(cap_config(), Arc::new(MemoryStore::new()), cap);
+        let tenant = TenantId::new("acme");
+        let ratio = first_cap_flush(&h, &tenant).await;
+        let cut = cap.div_ceil(cap_charge());
+        assert_eq!(cut, 3 * CAP_FIRST_ROWS + 1);
+        let scaled = scaled_target(cap_config().target_bytes, ratio).div_ceil(cap_object());
+        let backstop_rows = (2 * cap).div_ceil(cap_charge());
+        assert!(cut < scaled && cut < backstop_rows);
+
+        let from = CAP_FIRST_ROWS;
+        buffer_cap_rows(&h, &tenant, from..from + cut - 1, 1).await;
+        settle().await;
+        assert_eq!(h.metrics.snapshot().flushes_by_size, 1);
+        buffer_cap_rows(&h, &tenant, from + cut - 1..from + cut, 1).await;
+        wait_for("the capped flush's ratio", || ratios_recorded(&h) == 2).await;
+
+        assert_eq!(
+            rows_of(&h, &tenant).await,
+            vec![CAP_FIRST_ROWS as u64, cut as u64]
+        );
+        let snap = h.metrics.snapshot();
+        assert_eq!(snap.flushes_by_size, 2);
+        assert_eq!(snap.flushes_by_size_object_estimate, 1);
+        assert_eq!(snap.flushes_by_size_memory_backstop, 0);
+        assert_eq!(snap.flushes_by_size_scaled_buffer_cap, 1);
+        assert_size_split_sums(&h);
+        h.shutdown().await;
+    }
+
+    /// A buffer whose tenant's ratio is one (its first) is not subject to
+    /// the cap: with the cap under the first object's charge, it is still cut
+    /// at `target_bytes` of estimate.
+    #[tokio::test]
+    async fn a_ratio_one_buffer_is_not_subject_to_the_cap() {
+        let cap = cap_under_first();
+        let h = spawn_capped(cap_config(), Arc::new(MemoryStore::new()), cap);
+        let tenant = TenantId::new("acme");
+        first_cap_flush(&h, &tenant).await;
+        assert_size_split_sums(&h);
+        h.shutdown().await;
+    }
+
+    /// A buffer holding a strict waiter is not subject to the cap, whether
+    /// the waiter arrived first or last; a buffer with no waiter on the same
+    /// actor, at the same ratio, is cut by it.
+    #[tokio::test]
+    async fn a_buffer_holding_a_strict_waiter_is_not_subject_to_the_cap() {
+        let cap = cap_under_first();
+        let h = spawn_capped(cap_config(), Arc::new(MemoryStore::new()), cap);
+        let tenant = TenantId::new("acme");
+        first_cap_flush(&h, &tenant).await;
+        let cut = cap.div_ceil(cap_charge());
+        assert!(cut < CAP_FIRST_ROWS);
+
+        // The waiter first, then buffered rows past the cap's row.
+        let mut next = CAP_FIRST_ROWS;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        h.tx.send(LogShardMsg::Write {
+            arrival: false,
+            tenant: tenant.clone(),
+            records: vec![cap_record(next)].into(),
+            ack: Some(ack_tx),
+            charge: None,
+        })
+        .await
+        .expect("send strict write");
+        buffer_cap_rows(&h, &tenant, next + 1..next + CAP_FIRST_ROWS, 1).await;
+        next += CAP_FIRST_ROWS;
+        tokio::time::timeout(Duration::from_secs(30), ack_rx)
+            .await
+            .expect("the waiter's buffer is cut at target_bytes")
+            .expect("ack")
+            .expect("committed");
+        wait_for("the strict flush's ratio", || ratios_recorded(&h) == 2).await;
+
+        // Buffered rows under the cap, then a strict write that lands on them
+        // and is joined by more buffered rows up to target_bytes.
+        buffer_cap_rows(&h, &tenant, next..next + cut - 1, 1).await;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        h.tx.send(LogShardMsg::Write {
+            arrival: false,
+            tenant: tenant.clone(),
+            records: vec![cap_record(next + cut - 1)].into(),
+            ack: Some(ack_tx),
+            charge: None,
+        })
+        .await
+        .expect("send strict write");
+        buffer_cap_rows(&h, &tenant, next + cut..next + CAP_FIRST_ROWS, 1).await;
+        next += CAP_FIRST_ROWS;
+        tokio::time::timeout(Duration::from_secs(30), ack_rx)
+            .await
+            .expect("the waiter's buffer is cut at target_bytes")
+            .expect("ack")
+            .expect("committed");
+        wait_for("the second strict flush's ratio", || {
+            ratios_recorded(&h) == 3
+        })
+        .await;
+
+        // The same actor cuts a buffer with no waiter at the cap.
+        buffer_cap_rows(&h, &tenant, next..next + cut, 1).await;
+        wait_for("the capped flush's ratio", || ratios_recorded(&h) == 4).await;
+        assert_eq!(
+            rows_of(&h, &tenant).await,
+            vec![
+                CAP_FIRST_ROWS as u64,
+                CAP_FIRST_ROWS as u64,
+                CAP_FIRST_ROWS as u64,
+                cut as u64
+            ]
+        );
+        let snap = h.metrics.snapshot();
+        assert_eq!(snap.flushes_by_size_object_estimate, 3);
+        assert_eq!(snap.flushes_by_size_scaled_buffer_cap, 1);
+        assert_size_split_sums(&h);
+        h.shutdown().await;
+    }
+
+    /// With an unlimited ceiling there is no share to take: a scaled buffer
+    /// runs past the row the cap would have cut at.
+    #[tokio::test]
+    async fn the_cap_does_not_apply_under_an_unlimited_ceiling() {
+        let h = Harness::spawn(cap_config());
+        let tenant = TenantId::new("acme");
+        let ratio = first_cap_flush(&h, &tenant).await;
+        let cut = cap_past_first().div_ceil(cap_charge());
+        let scaled = scaled_target(cap_config().target_bytes, ratio).div_ceil(cap_object());
+        assert!(cut + 1 < scaled);
+        buffer_cap_rows(&h, &tenant, CAP_FIRST_ROWS..CAP_FIRST_ROWS + cut + 1, 1).await;
+        settle().await;
+        let snap = h.metrics.snapshot();
+        assert_eq!(snap.flushes_by_size, 1, "no cut at the cap's row");
+        assert_eq!(snap.flushes_by_size_scaled_buffer_cap, 0);
+        h.shutdown().await;
+    }
+
+    /// With the tenant at its one-flush share, a buffer that crosses the cap
+    /// is exempt from the share deferral and the queued-flush cap, as a
+    /// memory-backstop crossing is; one row short of it, nothing is opened.
+    #[tokio::test]
+    async fn a_cap_crossing_is_exempt_from_the_tenant_share() {
+        let config = IngestConfig {
+            max_inflight_flushes: 1,
+            max_queued_flushes: 8,
+            ..cap_config()
+        };
+        assert_eq!(config.flush_share_per_tenant(), 1);
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+        let store: Arc<dyn ObjectStoreBackend> = fault.clone();
+        let cap = cap_past_first();
+        let h = spawn_capped(config, store, cap);
+        let tenant = TenantId::new("acme");
+        first_cap_flush(&h, &tenant).await;
+        let cut = cap.div_ceil(cap_charge());
+
+        // The second buffer is cut by the cap and parks on its data PUT,
+        // holding the tenant's share.
+        let gate = fault.hold(Op::Put, Some("/l0/".to_string()), Occurrence::Always);
+        let mut next = CAP_FIRST_ROWS;
+        buffer_cap_rows(&h, &tenant, next..next + cut, 1).await;
+        next += cut;
+        gate.wait_until_held(1).await;
+        assert_eq!(h.metrics.snapshot().flushes_by_size_scaled_buffer_cap, 1);
+
+        // One row short of the cap: no line is crossed and nothing opens.
+        buffer_cap_rows(&h, &tenant, next..next + cut - 1, 1).await;
+        settle().await;
+        assert_eq!(h.metrics.snapshot().flushes_by_size, 2);
+        // The row that reaches it opens a flush past the share.
+        buffer_cap_rows(&h, &tenant, next + cut - 1..next + cut, 1).await;
+        wait_for("the exempt flush to open", || {
+            h.metrics.snapshot().flushes_by_size == 3
+        })
+        .await;
+        let snap = h.metrics.snapshot();
+        assert_eq!(snap.flushes_by_size_scaled_buffer_cap, 2);
+        assert_eq!(snap.flush_trigger_deferred_total, 0, "never deferred");
+
+        let held = gate.held();
+        gate.release(held[0]);
+        gate.wait_until_held(1).await;
+        for id in gate.held() {
+            gate.release(id);
+        }
+        wait_for("the exempt flush's ratio", || ratios_recorded(&h) == 3).await;
+        assert_eq!(
+            rows_of(&h, &tenant).await,
+            vec![CAP_FIRST_ROWS as u64, cut as u64, cut as u64]
+        );
+        assert_size_split_sums(&h);
+        h.shutdown().await;
+    }
+}
