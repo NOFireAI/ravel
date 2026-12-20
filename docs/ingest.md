@@ -1016,11 +1016,12 @@ estimate, so without the cap every high-rate buffered buffer grows to the
 64 MiB backstop, and a flush stays charged against the ceiling until its PUTs
 complete. On the logs_ingest_cpu bench one high-rate tenant's buffers plus
 its flushes in flight then filled up to 98 percent of the ceiling and shed
-more requests than the unscaled trigger did (ADR-5200). The cap bounds that tenant's
-buffers on a server to a quarter of the ceiling in total (its `shard_count`
-buffers at `ceiling / (4 * shard_count)` each), leaving room under the
-ceiling for its flushes in flight, for requests being decoded and for every
-other tenant.
+more requests than the unscaled trigger did (ADR-5200). The cap cuts that tenant's
+buffers on a server once they hold a quarter of the ceiling between them
+(its `shard_count` buffers at `ceiling / (4 * shard_count)` each, give or
+take the last write each buffer takes, and more when the `target_bytes`
+floor below raises the cap), leaving room under the ceiling for its flushes
+in flight, for requests being decoded and for every other tenant.
 
 - It is never above the memory backstop, so it only ever cuts a buffer
   earlier than the backstop would, and never below `target_bytes`, the floor

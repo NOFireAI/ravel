@@ -531,11 +531,11 @@ pub(crate) fn size_trigger_line(
     }
 }
 
-/// The share of the ADR-0069 ceiling one tenant's log buffers on a server may
-/// hold in total once their size target is scaled (ADR-5200, the decision 2
-/// fallback): a quarter, so that tenant's buffers, plus the flushes they
-/// spawn while still charged, leave room under the ceiling for requests and
-/// for every other tenant.
+/// The share of the ADR-0069 ceiling at which one tenant's log buffers on a
+/// server, once their size target is scaled, are cut between them (ADR-5200,
+/// the decision 2 fallback): a quarter, so that tenant's buffers, plus the
+/// flushes they spawn while still charged, leave room under the ceiling for
+/// requests and for every other tenant.
 const SCALED_BUFFER_CEILING_DIVISOR: u64 = 4;
 
 /// The memory charge at which a log buffer with no strict waiter whose size
