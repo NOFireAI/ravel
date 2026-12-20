@@ -111,10 +111,12 @@ the sample is missing. The GIF above is a recording of it.
 
 Buffered acknowledgement is the default for OTLP and OTAP. Ravel answers a
 write once it is admitted to memory, before the flush, and returns no commit
-token. A crash before the flush loses acknowledged rows. The window is about
-2 s plus the flush for a buffer with at least 256 KiB of estimated object
-bytes, and about 40 s plus the flush for a smaller one. A flush that runs past its
-time budget is abandoned and loses its acknowledged rows without any crash.
+token. A crash before the flush loses acknowledged rows, and at the default
+flush settings the window is about 2 s plus the flush for a buffer with at least
+256 KiB of estimated object bytes, and about 40 s plus the flush for a smaller
+one. With `--idle-flush-byte-floor` set, a buffer below that floor can wait up
+to 1 h before its flush opens. A flush that runs past its time budget is
+abandoned and loses its acknowledged rows without any crash.
 
 Strict acknowledgement is the setting for no acknowledged loss in a crash.
 Run the server with `--default-ingest-mode strict`

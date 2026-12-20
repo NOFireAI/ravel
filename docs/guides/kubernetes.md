@@ -30,12 +30,15 @@ ingest processes.
 `--default-ingest-mode` flag and the gateway pods run with the server's
 default, `buffered`: an OTLP or OTAP request without an `x-ravel-ingest-mode`
 header is answered once admitted to memory. That default costs durability. A
-gateway crash or eviction can lose acknowledged rows, about 2 s plus the flush
-for a buffer with at least 256 KiB of estimated object bytes and about 40 s
-plus the flush for a smaller one. Acknowledged rows can also be lost without a
+gateway crash or eviction can lose acknowledged rows, at the default flush
+settings about 2 s plus the flush for a buffer with at least 256 KiB of
+estimated object bytes and about 40 s plus the flush for a smaller one. With
+`--idle-flush-byte-floor` set, a buffer below that floor can wait up to 1 h
+before its flush opens. Acknowledged rows can also be lost without a
 crash, when a flush cannot complete within its time budget
 (docs/consistency-model.md lists the cases). A clean pod shutdown drains the
-buffers within `--shutdown-timeout`.
+buffers within `--shutdown-timeout` (25 s by default); one that overruns it
+loses what is still buffered.
 
 `strict` is the setting for zero acknowledged loss in a crash: a request is
 answered once its data and commit record are in object storage. To make it the

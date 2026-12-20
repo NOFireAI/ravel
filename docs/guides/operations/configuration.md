@@ -817,12 +817,16 @@ Change it with a restart. Clients override it per request with the header,
 in both directions.
 
 - `buffered`, the default, answers once a write is admitted to memory and
-  returns no commit token. A crash can lose acknowledged rows: about 2 s plus
-  the flush for a buffer with at least 256 KiB of estimated object bytes, and
-  about 40 s plus the flush for a smaller one. Acknowledged rows can also
+  returns no commit token. A crash can lose acknowledged rows, at the
+  default flush settings about 2 s plus the flush for a buffer with at least
+  256 KiB of estimated object bytes, and about 40 s plus the flush for a
+  smaller one. With `--idle-flush-byte-floor` set, a buffer below that floor
+  can wait up to 1 h before its flush opens, so decide on `strict` before
+  setting the floor. Acknowledged rows can also
   be lost without a crash, when a flush cannot complete within its time
   budget (the [consistency model](../../consistency-model.md), buffered
-  mode). A small write is not queryable for up to about 40 s.
+  mode). At the default flush settings a small write is not queryable for up
+  to about 40 s.
 - `strict` answers only once the data object and its commit record are in
   object storage and returns a commit token. Choose it when no client may
   lose an acknowledged write in a crash: audit trails, billing events, data

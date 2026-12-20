@@ -54,9 +54,11 @@ Served in `all` and `gateway` modes.
   request gets the server's `--default-ingest-mode`
   (`RAVEL_DEFAULT_INGEST_MODE`), `buffered` unless the operator sets it.
 - A buffered 2xx means the request was admitted to memory. It carries no
-  commit token, and a crash can lose its rows until their flush: about 2 s
-  plus the flush for a buffer with at least 256 KiB of estimated object
-  bytes, and about 40 s plus the flush for a smaller one. Acknowledged rows
+  commit token, and a crash can lose its rows until their flush, at the
+  default flush settings about 2 s plus the flush for a buffer with at least
+  256 KiB of estimated object bytes, and about 40 s plus the flush for a
+  smaller one. With `--idle-flush-byte-floor` set, a buffer below that floor
+  can wait up to 1 h before its flush opens. Acknowledged rows
   can also be lost without a crash, when a flush cannot complete within its
   time budget ([consistency model](../consistency-model.md), buffered mode).
   Run the server with
