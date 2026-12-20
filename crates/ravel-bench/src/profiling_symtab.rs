@@ -22,8 +22,10 @@ use crate::profiling_modules::{
 const PT_LOAD: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_DYNSYM: u32 = 11;
+const STT_NOTYPE: u8 = 0;
 const STT_FUNC: u8 = 2;
 const SHN_UNDEF: u16 = 0;
+const SHF_EXECINSTR: u64 = 0x4;
 const EHDR_SIZE: usize = 64;
 const PHDR_SIZE: usize = 56;
 const SHDR_SIZE: usize = 64;
@@ -37,21 +39,29 @@ pub struct LoadSegment {
     pub filesz: u64,
 }
 
+/// What addresses a symbol covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Extent {
+    /// A `FUNC` symbol with a size: `[st_value, st_value + st_size)`.
+    Sized,
+    /// A `FUNC` symbol of size 0: its own address only.
+    Exact,
+    /// A size-0 `NOTYPE` symbol in an executable section, the label
+    /// hand-written assembly leaves when it declares no type or size: from
+    /// its address to the next symbol's, or to its section's end.
+    Label,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FuncSymbol {
     start: u64,
-    size: u64,
+    /// Exclusive end.
+    end: u64,
+    extent: Extent,
     name: String,
 }
 
-impl FuncSymbol {
-    /// Exclusive end. A zero-size symbol covers only its own address.
-    fn end(&self) -> u64 {
-        self.start.saturating_add(self.size.max(1))
-    }
-}
-
-/// The `PT_LOAD` segments and `FUNC` symbols of one ELF64 little-endian
+/// The `PT_LOAD` segments and code symbols of one ELF64 little-endian
 /// image, indexed for lookup by virtual address.
 #[derive(Clone, Debug, Default)]
 pub struct ElfSymbols {
@@ -93,6 +103,8 @@ fn table_len(count: u64, entry: usize) -> Result<usize, String> {
 /// A section header's type, file offset, size and linked section.
 struct Section {
     kind: u32,
+    flags: u64,
+    addr: u64,
     offset: u64,
     size: u64,
     link: u32,
@@ -183,6 +195,8 @@ impl ElfSymbols {
         for chunk in table.chunks_exact(shentsize) {
             sections.push(Section {
                 kind: u32_at(chunk, 0x04)?,
+                flags: u64_at(chunk, 0x08)?,
+                addr: u64_at(chunk, 0x10)?,
                 offset: u64_at(chunk, 0x18)?,
                 size: u64_at(chunk, 0x20)?,
                 link: u32_at(chunk, 0x28)?,
@@ -207,12 +221,31 @@ impl ElfSymbols {
 
         let mut funcs = Vec::new();
         for sym in syms.chunks_exact(SYM_SIZE) {
-            let info = sym.get(4).copied().unwrap_or(0);
-            if info & 0xf != STT_FUNC || u16_at(sym, 6)? == SHN_UNDEF {
+            let kind = sym.get(4).copied().unwrap_or(0) & 0xf;
+            let shndx = u16_at(sym, 6)?;
+            if shndx == SHN_UNDEF {
                 continue;
             }
             let start = u64_at(sym, 8)?;
             let size = u64_at(sym, 16)?;
+            let (extent, end) = match (kind, size) {
+                (STT_FUNC, 0) => (Extent::Exact, start.saturating_add(1)),
+                (STT_FUNC, size) => (Extent::Sized, start.saturating_add(size)),
+                (STT_NOTYPE, 0) => {
+                    let Some(section) = sections.get(usize::from(shndx)) else {
+                        continue;
+                    };
+                    let section_end = section.addr.saturating_add(section.size);
+                    if section.flags & SHF_EXECINSTR == 0
+                        || start < section.addr
+                        || start >= section_end
+                    {
+                        continue;
+                    }
+                    (Extent::Label, section_end)
+                }
+                _ => continue,
+            };
             let name_at = usize::try_from(u32_at(sym, 0)?).unwrap_or(usize::MAX);
             let Some(tail) = strings.get(name_at..) else {
                 continue;
@@ -222,17 +255,34 @@ impl ElfSymbols {
             if name.is_empty() {
                 continue;
             }
-            funcs.push(FuncSymbol { start, size, name });
+            funcs.push(FuncSymbol {
+                start,
+                end,
+                extent,
+                name,
+            });
         }
         Ok(Self::index(loads, funcs))
     }
 
     fn index(loads: Vec<LoadSegment>, mut funcs: Vec<FuncSymbol>) -> Self {
         funcs.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.name.cmp(&b.name)));
+        let next_starts: Vec<Option<u64>> = funcs
+            .iter()
+            .map(|f| {
+                let after = funcs.partition_point(|g| g.start <= f.start);
+                funcs.get(after).map(|g| g.start)
+            })
+            .collect();
+        for (f, next) in funcs.iter_mut().zip(next_starts) {
+            if let (Extent::Label, Some(next)) = (f.extent, next) {
+                f.end = f.end.min(next);
+            }
+        }
         let mut reach = Vec::with_capacity(funcs.len());
         let mut max = 0u64;
         for f in &funcs {
-            max = max.max(f.end());
+            max = max.max(f.end);
             reach.push(max);
         }
         ElfSymbols {
@@ -242,12 +292,12 @@ impl ElfSymbols {
         }
     }
 
-    /// Number of `FUNC` symbols indexed.
+    /// Number of symbols indexed: `FUNC` symbols and code labels.
     pub fn len(&self) -> usize {
         self.funcs.len()
     }
 
-    /// Whether no `FUNC` symbol was indexed.
+    /// Whether no symbol was indexed.
     pub fn is_empty(&self) -> bool {
         self.funcs.is_empty()
     }
@@ -262,27 +312,38 @@ impl ElfSymbols {
         (offset - seg.offset).checked_add(seg.vaddr)
     }
 
-    /// The name of the `FUNC` symbol whose `[st_value, st_value + st_size)`
-    /// holds `vaddr`. A zero-size symbol matches only its own address, and
-    /// only when no sized symbol holds `vaddr`. Among sized symbols that
-    /// hold it, the one starting last wins.
+    /// The name of the symbol holding `vaddr`, by the first rule that
+    /// gives one:
+    ///
+    /// 1. a `FUNC` symbol whose `[st_value, st_value + st_size)` holds it,
+    ///    the one starting last when several do;
+    /// 2. a `FUNC` symbol of size 0 at exactly `vaddr`;
+    /// 3. a size-0 `NOTYPE` symbol in an executable section at or before
+    ///    `vaddr`, with no other symbol starting after it and at or before
+    ///    `vaddr`, and `vaddr` inside the same section.
     pub fn name_at_vaddr(&self, vaddr: u64) -> Option<&str> {
         let upto = self.funcs.partition_point(|f| f.start <= vaddr);
-        let mut zero_size = None;
+        let mut exact = None;
+        let mut label = None;
         for i in (0..upto).rev() {
             if self.reach.get(i).is_none_or(|&r| r <= vaddr) {
                 break;
             }
             let f = self.funcs.get(i)?;
-            if f.size > 0 {
-                if vaddr < f.end() {
-                    return Some(&f.name);
+            if vaddr >= f.end {
+                continue;
+            }
+            match f.extent {
+                Extent::Sized => return Some(&f.name),
+                Extent::Exact => {
+                    exact = exact.or(Some(f.name.as_str()));
                 }
-            } else if f.start == vaddr && zero_size.is_none() {
-                zero_size = Some(f.name.as_str());
+                Extent::Label => {
+                    label = label.or(Some(f.name.as_str()));
+                }
             }
         }
-        zero_size
+        exact.or(label)
     }
 }
 
@@ -442,38 +503,51 @@ pub(crate) mod tests {
     pub(crate) const LOAD_VADDR: u64 = 0x40_1000;
     pub(crate) const LOAD_SIZE: u64 = 0x1000;
 
-    /// `(name, st_value, st_size, st_info)` of the synthetic image's symbols.
-    pub(crate) const SYMBOLS: [(&str, u64, u64, u8); 5] = [
-        ("first_fn", 0x40_1100, 0x40, STT_FUNC),
-        ("second_fn", 0x40_1200, 0x80, STT_FUNC),
-        ("zero_size_fn", 0x40_1300, 0, STT_FUNC),
+    /// Section indices of the synthetic image.
+    const TEXT: u16 = 1;
+    const DATA: u16 = 4;
+
+    /// `(name, st_value, st_size, st_info, st_shndx)` of the synthetic
+    /// image's symbols. `.text` spans the whole `PT_LOAD`, 0x401000 to
+    /// 0x402000; `.data` starts at 0x402000.
+    pub(crate) const SYMBOLS: [(&str, u64, u64, u8, u16); 8] = [
+        ("first_fn", 0x40_1100, 0x40, STT_FUNC, TEXT),
+        ("second_fn", 0x40_1200, 0x80, STT_FUNC, TEXT),
+        ("zero_size_fn", 0x40_1300, 0, STT_FUNC, TEXT),
         // An object, not a function: never a name.
-        ("a_global", 0x40_1400, 0x100, 1),
+        ("a_global", 0x40_1400, 0x100, 1, TEXT),
+        // Hand-written assembly: no type and no size, as blake3's are.
         (
             "blake3_compress_in_place_avx512",
             0x40_1600,
-            0x200,
-            STT_FUNC,
+            0,
+            STT_NOTYPE,
+            TEXT,
         ),
+        ("after_label_fn", 0x40_1900, 0x10, STT_FUNC, TEXT),
+        ("tail_label", 0x40_1f00, 0, STT_NOTYPE, TEXT),
+        // A label outside code: never a name.
+        ("data_label", 0x40_2010, 0, STT_NOTYPE, DATA),
     ];
 
-    /// A synthetic ELF64 LE image: header, one `PT_LOAD`, a `.symtab` with
-    /// [`SYMBOLS`] and its `.strtab`. A decoy function sits at the file
-    /// offset (as a virtual address) of `first_fn`, so a lookup that skips
-    /// the `PT_LOAD` conversion names the decoy instead.
+    /// A synthetic ELF64 LE image: header, one `PT_LOAD`, section headers
+    /// for `.text`, `.symtab` with [`SYMBOLS`], its `.strtab`, and `.data`.
+    /// A decoy function sits at the file offset (as a virtual address) of
+    /// `first_fn`, so a lookup that skips the `PT_LOAD` conversion names
+    /// the decoy instead.
     pub(crate) fn image() -> Vec<u8> {
-        let mut symbols: Vec<(&str, u64, u64, u8)> = SYMBOLS.to_vec();
-        symbols.push(("decoy_at_file_offset", 0x1100, 0x40, STT_FUNC));
+        let mut symbols: Vec<(&str, u64, u64, u8, u16)> = SYMBOLS.to_vec();
+        symbols.push(("decoy_at_file_offset", 0x1100, 0x40, STT_FUNC, TEXT));
         let mut strtab = vec![0u8];
         let mut symtab = vec![0u8; SYM_SIZE];
-        for (name, value, size, info) in &symbols {
+        for (name, value, size, info, shndx) in &symbols {
             let name_off = strtab.len() as u32;
             strtab.extend_from_slice(name.as_bytes());
             strtab.push(0);
             let mut sym = vec![0u8; SYM_SIZE];
             sym[0..4].copy_from_slice(&name_off.to_le_bytes());
             sym[4] = *info;
-            sym[6..8].copy_from_slice(&1u16.to_le_bytes());
+            sym[6..8].copy_from_slice(&shndx.to_le_bytes());
             sym[8..16].copy_from_slice(&value.to_le_bytes());
             sym[16..24].copy_from_slice(&size.to_le_bytes());
             symtab.extend_from_slice(&sym);
@@ -492,7 +566,7 @@ pub(crate) mod tests {
         img[0x36..0x38].copy_from_slice(&(PHDR_SIZE as u16).to_le_bytes());
         img[0x38..0x3A].copy_from_slice(&1u16.to_le_bytes());
         img[0x3A..0x3C].copy_from_slice(&(SHDR_SIZE as u16).to_le_bytes());
-        img[0x3C..0x3E].copy_from_slice(&3u16.to_le_bytes());
+        img[0x3C..0x3E].copy_from_slice(&5u16.to_le_bytes());
         let mut ph = vec![0u8; PHDR_SIZE];
         ph[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
         ph[4..8].copy_from_slice(&5u32.to_le_bytes());
@@ -504,17 +578,45 @@ pub(crate) mod tests {
         img.extend_from_slice(&ph);
         img.extend_from_slice(&symtab);
         img.extend_from_slice(&strtab);
-        let section = |kind: u32, off: usize, size: usize, link: u32| {
+        let section = |kind: u32, flags: u64, addr: u64, off: u64, size: u64, link: u32| {
             let mut sh = vec![0u8; SHDR_SIZE];
             sh[4..8].copy_from_slice(&kind.to_le_bytes());
-            sh[0x18..0x20].copy_from_slice(&(off as u64).to_le_bytes());
-            sh[0x20..0x28].copy_from_slice(&(size as u64).to_le_bytes());
+            sh[0x08..0x10].copy_from_slice(&flags.to_le_bytes());
+            sh[0x10..0x18].copy_from_slice(&addr.to_le_bytes());
+            sh[0x18..0x20].copy_from_slice(&off.to_le_bytes());
+            sh[0x20..0x28].copy_from_slice(&size.to_le_bytes());
             sh[0x28..0x2C].copy_from_slice(&link.to_le_bytes());
             sh
         };
-        img.extend_from_slice(&section(0, 0, 0, 0));
-        img.extend_from_slice(&section(SHT_SYMTAB, symtab_off, symtab.len(), 2));
-        img.extend_from_slice(&section(3, strtab_off, strtab.len(), 0));
+        const PROGBITS: u32 = 1;
+        const ALLOC: u64 = 0x2;
+        const WRITE: u64 = 0x1;
+        img.extend_from_slice(&section(0, 0, 0, 0, 0, 0));
+        img.extend_from_slice(&section(
+            PROGBITS,
+            ALLOC | SHF_EXECINSTR,
+            LOAD_VADDR,
+            LOAD_OFFSET,
+            LOAD_SIZE,
+            0,
+        ));
+        img.extend_from_slice(&section(
+            SHT_SYMTAB,
+            0,
+            0,
+            symtab_off as u64,
+            symtab.len() as u64,
+            3,
+        ));
+        img.extend_from_slice(&section(3, 0, 0, strtab_off as u64, strtab.len() as u64, 0));
+        img.extend_from_slice(&section(
+            PROGBITS,
+            ALLOC | WRITE,
+            LOAD_VADDR + LOAD_SIZE,
+            LOAD_OFFSET + LOAD_SIZE,
+            0x100,
+            0,
+        ));
         img
     }
 
@@ -540,14 +642,14 @@ pub(crate) mod tests {
     #[test]
     fn lookup_by_virtual_address() {
         let syms = ElfSymbols::from_image(&image()).unwrap();
-        assert_eq!(syms.len(), 5, "four FUNC symbols plus the decoy");
+        assert_eq!(syms.len(), 7, "five FUNC symbols, two code labels");
         let at = |v| syms.name_at_vaddr(v);
         assert_eq!(at(0x40_1100), Some("first_fn"), "at the start");
         assert_eq!(at(0x40_113f), Some("first_fn"), "last byte inside");
         assert_eq!(at(0x40_1140), None, "end is exclusive, gap after it");
         assert_eq!(at(0x40_1180), None, "in the gap");
         assert_eq!(at(0x40_1250), Some("second_fn"));
-        assert_eq!(at(0x40_10ff), None, "before the first symbol in the load");
+        assert_eq!(at(0x40_10ff), None, "before the first symbol in .text");
         assert_eq!(at(0x1100), Some("decoy_at_file_offset"));
         assert_eq!(
             at(0x40_1300),
@@ -556,8 +658,22 @@ pub(crate) mod tests {
         );
         assert_eq!(at(0x40_1301), None, "zero size one past its address");
         assert_eq!(at(0x40_1450), None, "an OBJECT symbol is not a name");
-        assert_eq!(at(0x40_17ff), Some("blake3_compress_in_place_avx512"));
         assert_eq!(at(0), None, "before every symbol");
+    }
+
+    #[test]
+    fn a_code_label_runs_to_the_next_symbol_or_its_section_end() {
+        let syms = ElfSymbols::from_image(&image()).unwrap();
+        let at = |v| syms.name_at_vaddr(v);
+        const LABEL: Option<&str> = Some("blake3_compress_in_place_avx512");
+        assert_eq!(at(0x40_1600), LABEL, "at the label");
+        assert_eq!(at(0x40_1650), LABEL);
+        assert_eq!(at(0x40_18ff), LABEL, "last byte before the next symbol");
+        assert_eq!(at(0x40_1900), Some("after_label_fn"), "the next symbol");
+        assert_eq!(at(0x40_1910), None, "a sized function's end is a gap");
+        assert_eq!(at(0x40_1fff), Some("tail_label"), "last byte of .text");
+        assert_eq!(at(0x40_2000), None, "past .text");
+        assert_eq!(at(0x40_2010), None, "a label outside code is not a name");
     }
 
     #[test]
@@ -602,21 +718,22 @@ pub(crate) mod tests {
         let from_file = ElfSymbols::from_file(&path);
         let _ = std::fs::remove_file(&path);
         let from_file = from_file.unwrap();
-        assert_eq!(from_file.len(), 5);
+        assert_eq!(from_file.len(), 7);
         assert_eq!(from_file.name_at_vaddr(0x40_1250), Some("second_fn"));
     }
 
-    /// A captured stack of `ips`, innermost first: two sampler frames, the
-    /// handler at index 2, the trampoline at 3, the interrupted frame at 4.
-    /// Only the frames in `resolves` resolve to a symbol on their own; the
-    /// handler drops itself and the frame after it.
-    pub(crate) fn fake_resolved_len(resolves: &'static [usize]) -> impl FnMut(&[usize]) -> usize {
-        const HANDLER: usize = 2;
+    /// `resolved_len` for a captured stack whose handler sits at `handler`:
+    /// pprof drops the handler and the frame after it, and of the other
+    /// frames only those in `resolves` resolve to a symbol on their own.
+    pub(crate) fn fake_resolved_len(
+        handler: usize,
+        resolves: &'static [usize],
+    ) -> impl FnMut(&[usize]) -> usize {
         move |indices: &[usize]| {
             let mut n = 0;
             let mut it = indices.iter();
             while let Some(&i) = it.next() {
-                if i == HANDLER {
+                if i == handler {
                     it.next();
                     continue;
                 }
@@ -637,7 +754,9 @@ pub(crate) mod tests {
         let syms = ElfSymbols::from_image(&image()).unwrap();
         let maps = maps();
         let mut lookup = lookup_in(&syms, &maps);
-        // Handler and trampoline sit in other functions than the leaf.
+        // Two sampler frames, the handler at index 2, the trampoline at 3, the
+        // interrupted frame at 4. Handler and trampoline sit in other
+        // functions than the leaf.
         let ips = [
             runtime(0x40_1110),
             runtime(0x40_1110),
@@ -651,7 +770,7 @@ pub(crate) mod tests {
         let got = name_leaf(
             &unknown,
             &ips,
-            fake_resolved_len(&[0, 1, 4, 5]),
+            fake_resolved_len(2, &[0, 1, 4, 5]),
             false,
             &mut lookup,
         );
@@ -669,7 +788,7 @@ pub(crate) mod tests {
         let got = name_leaf(
             &unknown,
             &ips,
-            fake_resolved_len(&[0, 5]),
+            fake_resolved_len(2, &[0, 5]),
             false,
             &mut lookup,
         );
@@ -680,7 +799,7 @@ pub(crate) mod tests {
         let got = name_leaf(
             &unknown,
             &gap,
-            fake_resolved_len(&[0, 4]),
+            fake_resolved_len(2, &[0, 4]),
             false,
             &mut lookup,
         );
@@ -691,7 +810,7 @@ pub(crate) mod tests {
         let got = name_leaf(
             &unknown,
             &lib,
-            fake_resolved_len(&[0, 4]),
+            fake_resolved_len(2, &[0, 4]),
             false,
             &mut lookup,
         );
@@ -700,7 +819,7 @@ pub(crate) mod tests {
         let got = name_leaf(
             &unknown,
             &ips[..4],
-            fake_resolved_len(&[0, 1]),
+            fake_resolved_len(2, &[0, 1]),
             false,
             &mut lookup,
         );
@@ -713,7 +832,13 @@ pub(crate) mod tests {
         );
         // An attributed stack keeps its frames.
         let named = vec![vec!["ravel::work".to_string()]];
-        let got = name_leaf(&named, &ips, fake_resolved_len(&[0, 4]), false, &mut lookup);
+        let got = name_leaf(
+            &named,
+            &ips,
+            fake_resolved_len(2, &[0, 4]),
+            false,
+            &mut lookup,
+        );
         assert_eq!(
             got,
             LeafNaming {
@@ -721,7 +846,13 @@ pub(crate) mod tests {
                 rename: None
             }
         );
-        let got = name_leaf(&named, &ips, fake_resolved_len(&[0, 4]), true, &mut lookup);
+        let got = name_leaf(
+            &named,
+            &ips,
+            fake_resolved_len(2, &[0, 4]),
+            true,
+            &mut lookup,
+        );
         assert_eq!((got.leaf_addr, got.rename), (Some(ips[4]), None));
     }
 

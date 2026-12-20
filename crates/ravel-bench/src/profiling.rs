@@ -2204,6 +2204,192 @@ mod tests {
         assert!(stack_is_attributed(["Unknown", "main"]));
         assert!(!stack_is_attributed(Vec::<String>::new()));
     }
+
+    /// One injected stack for [`imp::collect`]: its resolved frame names,
+    /// captured addresses, the handler's index and which other captured
+    /// frames resolve on their own, and its count.
+    #[cfg(feature = "profiling")]
+    fn captured(
+        names: &[&str],
+        ips: Vec<u64>,
+        handler: usize,
+        resolves: &'static [usize],
+        count: isize,
+    ) -> imp::Captured<'static> {
+        let symbol = |name: &str| pprof::Symbol {
+            name: Some(name.as_bytes().to_vec()),
+            addr: None,
+            lineno: None,
+            filename: None,
+        };
+        imp::Captured {
+            resolved: pprof::Frames {
+                frames: names.iter().map(|n| vec![symbol(n)]).collect(),
+                thread_name: "worker".to_string(),
+                thread_id: 1,
+                sample_timestamp: std::time::UNIX_EPOCH,
+            },
+            ips,
+            resolved_len: Box::new(crate::profiling_symtab::tests::fake_resolved_len(
+                handler, resolves,
+            )),
+            thread: "worker".to_string(),
+            count,
+        }
+    }
+
+    /// Acceptance for issue #5337: an `Unknown` stack whose interrupted frame
+    /// lies in a function of the executable's symbol table is named, in the
+    /// stored stacks and in the report, so the stats line, [`LeafShare`],
+    /// the unattributed table and the SVG all count it as attributed. A leaf
+    /// that is missing, in a gap or outside the executable stays
+    /// unattributed, and an attributed stack is untouched. The handler and
+    /// trampoline addresses sit inside other functions than the leaf.
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn an_unknown_leaf_is_named_from_the_symbol_table() {
+        use crate::profiling_symtab::tests::{EXE, image, maps, runtime};
+        use crate::profiling_symtab::{ElfSymbols, name_at_runtime};
+
+        const BLAKE3: &str = "blake3_compress_in_place_avx512";
+        let syms = ElfSymbols::from_image(&image()).expect("synthetic image");
+        let maps = maps();
+        let mut lookups = Vec::new();
+        let mut lookup = |addr: u64| {
+            lookups.push(addr);
+            name_at_runtime(&maps, EXE, &syms, addr).map(str::to_string)
+        };
+        let handler = runtime(0x40_1210);
+        let trampoline = runtime(0x40_1110);
+        let in_blake3 = runtime(0x40_1650);
+        let in_gap = runtime(0x40_1180);
+        let in_library = 0x7f12_0000_0100;
+        // Captured as pprof does for code with no unwind entry: handler,
+        // trampoline, interrupted frame; only the last resolves, to
+        // `Unknown`.
+        let input = vec![
+            captured(&["ravel::work", "main"], vec![1, 2, 3, 4], 0, &[2, 3], 900),
+            captured(
+                &["Unknown"],
+                vec![handler, trampoline, in_blake3],
+                0,
+                &[2],
+                30,
+            ),
+            captured(&["Unknown"], vec![handler, trampoline], 0, &[], 5),
+            captured(&["Unknown"], vec![handler, trampoline, in_gap], 0, &[2], 4),
+            captured(
+                &["Unknown"],
+                vec![handler, trampoline, in_library],
+                0,
+                &[2],
+                3,
+            ),
+            captured(
+                &["ravel::hash"],
+                vec![handler, trampoline, in_blake3],
+                0,
+                &[2],
+                58,
+            ),
+        ];
+
+        let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
+        let svg =
+            std::env::temp_dir().join(format!("ravel-bench-named-leaf-{}.svg", std::process::id()));
+        let tsv = svg.with_extension("tsv");
+        let session = ProfileSession::to_path_with_hz("named-leaf", svg.clone(), 97);
+        let active = session.active.expect("active session");
+        let mut report = imp::snapshot(active.guard)
+            .map(|unresolved| imp::resolve(&unresolved, |_| false, &mut |_| None).report)
+            .expect("snapshot");
+        report.data.clear();
+
+        let collected = imp::collect(report, input, |_| false, &mut lookup);
+        assert_eq!(
+            lookups,
+            vec![in_blake3, in_gap, in_library],
+            "only unattributed stacks with a leaf are looked up"
+        );
+        let leaves: Vec<(Vec<Vec<String>>, Option<u64>, bool)> = collected
+            .stacks
+            .iter()
+            .map(|s| (s.frames.clone(), s.leaf_addr, s.leaf_named))
+            .collect();
+        assert_eq!(
+            leaves,
+            vec![
+                (frames(&[&["ravel::work"], &["main"]]), None, false),
+                (frames(&[&[BLAKE3]]), Some(in_blake3), true),
+                (frames(&[&["Unknown"]]), None, false),
+                (frames(&[&["Unknown"]]), Some(in_gap), false),
+                (frames(&[&["Unknown"]]), Some(in_library), false),
+                (frames(&[&["ravel::hash"]]), None, false),
+            ]
+        );
+        let named_in_report: Vec<isize> = collected
+            .report
+            .data
+            .iter()
+            .filter(|(f, _)| f.frames.iter().flatten().any(|s| s.name() == BLAKE3))
+            .map(|(_, c)| *c)
+            .collect();
+        assert_eq!(named_in_report, vec![30], "the report holds the name");
+
+        let meta = imp::Meta {
+            path: svg.clone(),
+            label: "named-leaf".to_string(),
+            enforce: true,
+            hz: 97,
+            table: Some(tsv.clone()),
+        };
+        let mut out = Vec::new();
+        let mut exits = Vec::new();
+        let (report, written, stats) = imp::finish_collected(
+            meta,
+            collected,
+            1_000_000_000,
+            1_000_000_000,
+            &mut out,
+            &mut |code| exits.push(code),
+        )
+        .expect("finished");
+        let text = String::from_utf8(out).expect("utf-8");
+        let table = std::fs::read_to_string(&tsv).expect("table written");
+        let svg_text = std::fs::read_to_string(&svg).expect("svg written");
+        let _ = std::fs::remove_file(&tsv);
+        let _ = std::fs::remove_file(&svg);
+
+        // 42 of 1000 unattributed before naming would refuse at 4.2%; 12
+        // after naming passes.
+        assert_eq!(exits, Vec::<i32>::new(), "{text}");
+        assert_eq!(written, Some(svg));
+        assert!(svg_text.contains(BLAKE3), "the SVG shows the name");
+        let line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("profiling-stats: "))
+            .expect("stats line");
+        let v: serde_json::Value = serde_json::from_str(line).expect("json");
+        assert_eq!(v["samples"], 1_000, "{line}");
+        assert_eq!(v["unattributed"], 12, "{line}");
+        assert_eq!(v["leaf_named"], 30, "{line}");
+        assert_eq!(v["refused"], false, "{line}");
+        assert_eq!(
+            (stats.samples, stats.unattributed, stats.leaf_named),
+            (1_000, 12, 30)
+        );
+        let leaf = leaf_share(imp::report_samples(&report), |n| n == BLAKE3);
+        assert_eq!(
+            (leaf.total, leaf.unattributed, leaf.matched),
+            (1_000, 12, 30),
+            "LeafShare agrees with the stats line"
+        );
+        assert_eq!(table.lines().last(), Some("total\t12"), "{table}");
+        assert!(
+            !table.contains(&format!("{in_blake3:#x}")),
+            "a named leaf has no table row: {table}"
+        );
+    }
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -2689,6 +2875,92 @@ mod stats_tests {
             assert!(
                 in_spin_for * 10 >= total * 9,
                 "{in_spin_for} of {total} sample leaves resolve to spin_for"
+            );
+        }
+
+        /// Hashes 64-byte inputs with `blake3`, whose x86-64 compression
+        /// runs in hand-written assembly with no unwind entries on a host
+        /// with AVX-512 or AVX2. Every stack named from the symbol table
+        /// names the executable's own symbol for its leaf, and named,
+        /// attributed and unattributed samples add up to the total. Whether
+        /// any stack is named depends on the host's CPU, so that is printed,
+        /// not asserted.
+        #[test]
+        fn named_leaves_of_a_real_profile_come_from_the_executable() {
+            let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
+            let symbols = crate::profiling_symtab::ExeSymbols::load().expect("exe symbols");
+            let svg = tmp("blake3.svg");
+            let session = ProfileSession::to_path_with_hz("blake3-test", svg.clone(), 97);
+            let start = Instant::now();
+            let mut input = [0u8; 64];
+            let mut hashes: u64 = 0;
+            while start.elapsed() < Duration::from_millis(2_000) {
+                for _ in 0..1_000 {
+                    let out = blake3::hash(std::hint::black_box(&input));
+                    input[..32].copy_from_slice(out.as_bytes());
+                    hashes += 1;
+                }
+            }
+            let active = session.active.expect("active session");
+            let unresolved = imp::snapshot(active.guard).expect("snapshot");
+            let collected = imp::resolve(&unresolved, |_| false, &mut |addr| {
+                symbols.name_at(addr).map(str::to_string)
+            });
+            let maps = parse_maps(&std::fs::read_to_string("/proc/self/maps").expect("maps"))
+                .expect("parse maps");
+            let mut named: u64 = 0;
+            let mut attributed: u64 = 0;
+            let mut names = std::collections::BTreeSet::new();
+            for stack in &collected.stacks {
+                let (unattributed, _) =
+                    crate::profiling_modules::unattributed_kept_depth(&stack.frames);
+                if !unattributed {
+                    attributed += stack.count;
+                }
+                if !stack.leaf_named {
+                    continue;
+                }
+                named += stack.count;
+                assert!(!unattributed, "a named stack is attributed: {stack:?}");
+                let addr = stack.leaf_addr.expect("a named stack has a leaf");
+                let module = locate(&maps, addr).map(|l| l.path);
+                assert_eq!(module.as_deref(), Some(symbols.exe()), "{stack:?}");
+                let name = symbols.name_at(addr).expect("the leaf has a symbol");
+                names.insert(name.to_string());
+                let shown = pprof::Symbol {
+                    name: Some(name.as_bytes().to_vec()),
+                    addr: None,
+                    lineno: None,
+                    filename: None,
+                }
+                .name();
+                assert!(
+                    stack.frames.iter().any(|f| f == &vec![shown.clone()]),
+                    "{shown} in {stack:?}"
+                );
+            }
+            let mut out = Vec::new();
+            let (_, _, stats) = imp::finish_collected(
+                meta("blake3-test", &svg, false),
+                collected,
+                1_000_000_000,
+                1_000_000_000,
+                &mut out,
+                &mut |code| panic!("exit {code}"),
+            )
+            .expect("finished");
+            let _ = std::fs::remove_file(&svg);
+            assert_eq!(stats.leaf_named, named);
+            assert_eq!(stats.unattributed + attributed, stats.samples);
+            // 2 s of this thread's CPU at 97 Hz is about 194 samples; other
+            // tests' threads add process CPU and so samples, never fewer.
+            assert!(stats.samples >= 97, "{}", stats.to_line());
+            eprintln!(
+                "blake3 profile: {hashes} hashes, {} samples, {named} named ({names:?}), {} unattributed, {} symbols in {}",
+                stats.samples,
+                stats.unattributed,
+                symbols.symbols().len(),
+                symbols.exe()
             );
         }
 
