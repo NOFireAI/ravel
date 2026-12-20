@@ -330,9 +330,10 @@ flush gets an error and can retry; a buffered row cannot. Each of the five
 lifetime ran out waiting for a permit or the write gate), `hour_bound` (its
 permit came after its ingest hour's bound), `stale_provisioning` (its
 provisioning view stayed untrusted) and `input_rejected` (its rows could not
-be built into an object). The consistency model's buffered mode lists these
-cases. Any increase pages: the rows are gone, and the counter is the only
-place the loss shows.
+be built into an object). Any increase pages: the rows are gone, and no
+client reports it. The alert does not cover every way to lose acknowledged
+rows without a crash. Four rarer cases move other counters, and the
+troubleshooting guide names them.
 
 The rule ships as the `ravel-ingest-loss` group. It fires on the first
 increase, with no `for:`.
