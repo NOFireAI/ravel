@@ -2553,7 +2553,7 @@ pub struct CompactorConfig {
     pub rlog_unit_cpu_idle_cores: bool,
     /// Whether a scatter route unit held on the CPU share runs its CPU-bound
     /// steps on the maintenance CPU pool's low-priority threads (issue
-    /// #3853). It acts on a unit the route takes whose [`Self::unit_cpu`]
+    /// #5350). It acts on a unit the route takes whose [`Self::unit_cpu`]
     /// plan is limited, on fewer cores than are usable, with reason
     /// `Share` or `ShareRoute`, and only while [`Self::rlog_unit_cpu_budget`]
     /// is off; with the budget on it changes nothing. Such a unit has one

@@ -1212,8 +1212,8 @@ struct Counters {
     idle_busy_oncpu_ns: AtomicU64,
     #[cfg(test)]
     granted: AtomicU64,
-    /// Encodes and read-backs that ran under an idle permit, so without the
-    /// read gate.
+    /// Encodes and read-backs that ran under an idle or a low-priority
+    /// permit, so without the read gate.
     #[cfg(test)]
     off_gate: AtomicU64,
 }
@@ -1569,7 +1569,8 @@ impl std::fmt::Debug for UnitCpuBudget {
 /// A budget's share tier and its waits at one instant.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct UnitCpuSnapshot {
-    /// The share permits the budget was built with, 0 for no budget.
+    /// The share permits the budget was built with, 0 for no budget and for
+    /// a low-priority budget.
     pub(crate) cores: usize,
     /// The most share permits held at once.
     pub(crate) peak_running: u64,
@@ -1591,9 +1592,11 @@ pub(crate) struct UnitCpuIdleSnapshot {
     /// budget of the process draws on the same bound ([`ProcessCpu`]), so it
     /// is not reserved for this one. A low-priority budget's permits.
     pub(crate) cores: usize,
-    /// The most idle permits this budget's steps held at once.
+    /// The most idle permits this budget's steps held at once; for a
+    /// low-priority budget, the most of its permits.
     pub(crate) peak_running: u64,
-    /// Nanoseconds steps ran under an idle permit, summed over the steps.
+    /// Nanoseconds steps ran under an idle or a low-priority permit, summed
+    /// over the steps.
     pub(crate) busy_ns: u64,
 }
 
@@ -1605,7 +1608,7 @@ pub(crate) struct UnitCpuIdleSnapshot {
 pub(crate) struct UnitCpuOnCpuSnapshot {
     /// Nanoseconds on a CPU of steps under a share permit.
     pub(crate) busy_ns: u64,
-    /// Nanoseconds on a CPU of steps under an idle permit.
+    /// Nanoseconds on a CPU of steps under an idle or a low-priority permit.
     pub(crate) idle_busy_ns: u64,
 }
 
@@ -1830,7 +1833,8 @@ impl UnitCpuBudget {
         self.counters.idle_running.load(Ordering::Acquire)
     }
 
-    /// Encodes and read-backs that ran under an idle permit so far.
+    /// Encodes and read-backs that ran under an idle or a low-priority
+    /// permit so far.
     #[cfg(test)]
     pub(crate) fn off_gate(&self) -> u64 {
         self.counters.off_gate.load(Ordering::Relaxed)
