@@ -1405,6 +1405,42 @@ pub struct Cli {
     #[arg(long)]
     pub maintain_unit_cpu_idle_cores: bool,
 
+    /// Run the CPU-bound steps of a compaction unit held on its CPU share on
+    /// the maintenance CPU pool's low-priority threads (issue #5350). It acts
+    /// on a logs or audit unit that the scatter route builds while this
+    /// process ingests and holds the unit on its CPU share, so on nothing in
+    /// --mode maintain, with a share of 1.0, or for a unit widened for its
+    /// deadline. Such a unit has one permit per usable core, its own. The
+    /// spill's input decodes and group pushes, and the build's entry
+    /// listings, scratch reads, window steps, part encodes and part
+    /// read-backs, each hold one and run on a `ravel-maint-cpu-N` thread at
+    /// nice 19; a part encode or read-back takes no read gate permit. The
+    /// pool has one thread per usable core, so a step that holds a permit
+    /// can still wait for a thread. The unit's spill runs up to one worker
+    /// more than the physical cores of the process's affinity mask (counted
+    /// up to the usable cores) where that is above its share and the
+    /// workers fit the unit's memory: 5 on a node of 8 vCPUs on 4 physical
+    /// cores at a share of 3. Its range workers and encode tasks follow the
+    /// share, and its price and admission do not change. The flag does not
+    /// set the idle scheduling policy. Off Linux, and when no pool thread
+    /// could lower its priority, the unit runs as with the flag off and the
+    /// process logs a warning. Refused with --maintain-unit-cpu-budget. A
+    /// nice value does not arbitrate the two threads of one physical core,
+    /// so a low-priority step beside ingest on an SMT node can slow it. The
+    /// unit's "scatter route built the unit" line reports
+    /// `cpu_low_priority` (true for a unit that ran this way) and
+    /// `cpu_sched_policy` (`nice19`, or `sched_idle` when the pool's threads
+    /// read back the idle policy, and `none` for any other unit), and
+    /// `spill_worker_bound` `physical_cores` for a spill at that count; for
+    /// such a unit `cpu_idle_cores` is its permits,
+    /// `cpu_idle_peak_running` the most held at once, `cpu_idle_busy_ns` and
+    /// `cpu_idle_busy_oncpu_ns` its steps' wall and on-CPU time,
+    /// `cpu_wait_ns` the wait for a permit, and `cpu_budget_cores`,
+    /// `cpu_peak_running`, `cpu_busy_ns` and `cpu_busy_oncpu_ns` are 0. No
+    /// run has measured it. Off by default.
+    #[arg(long)]
+    pub maintain_unit_cpu_low_priority: bool,
+
     /// Seconds without an ingest request after which compaction units
     /// started later may use the whole machine (`--mode all`; issue #3853).
     /// Every request that asks the in-flight ingest limit for a permit
@@ -10309,8 +10345,16 @@ impl Cli {
                  compaction unit's steps are not bounded at all"
             );
         }
+        if self.maintain_unit_cpu_low_priority && self.maintain_unit_cpu_budget {
+            anyhow::bail!(
+                "--maintain-unit-cpu-low-priority cannot be given with --maintain-unit-cpu-budget: \
+                 the budget holds a compaction unit's steps to its cores on the default threads, \
+                 and the low-priority pool runs them with no such cap"
+            );
+        }
         config.rlog_unit_cpu_budget = self.maintain_unit_cpu_budget;
         config.rlog_unit_cpu_idle_cores = self.maintain_unit_cpu_idle_cores;
+        config.rlog_unit_cpu_low_priority = self.maintain_unit_cpu_low_priority;
         self.apply_maintain_scratch(&mut config)?;
         tracing::info!(
             setting = "rlog_l1_part_memory_target_bytes",
@@ -20555,6 +20599,54 @@ mod tests {
         let defaults = cli(&[]);
         assert!(!defaults.maintain_unit_cpu_budget && !defaults.maintain_unit_cpu_idle_cores);
         let err = Cli::try_parse_from(["ravel-server", "--maintain-unit-cpu-idle-cores", "true"])
+            .expect_err("the flag takes no value");
+        assert!(err.to_string().contains("unexpected argument"), "{err}");
+    }
+
+    /// Issue #5350: the low-priority setting is off unless
+    /// `--maintain-unit-cpu-low-priority` is given, in `--mode all` and in
+    /// `--mode maintain`. The flag alone reaches the compactor's config and
+    /// leaves the unit CPU budget off. With `--maintain-unit-cpu-budget`,
+    /// with or without `--maintain-unit-cpu-idle-cores`, it is refused when
+    /// the config is resolved, with a message naming both flags.
+    #[test]
+    fn maintain_unit_cpu_low_priority_is_off_by_default_and_refused_with_the_unit_cpu_budget() {
+        const REFUSED: &str = "--maintain-unit-cpu-low-priority cannot be given with \
+                               --maintain-unit-cpu-budget: the budget holds a compaction unit's \
+                               steps to its cores on the default threads, and the low-priority \
+                               pool runs them with no such cap";
+        for mode in ["all", "maintain"] {
+            let off = compactor(&["--mode", mode]).expect("resolve");
+            assert!(
+                !off.rlog_unit_cpu_low_priority,
+                "--mode {mode}: off by default"
+            );
+            let on =
+                compactor(&["--mode", mode, "--maintain-unit-cpu-low-priority"]).expect("resolve");
+            assert!(
+                on.rlog_unit_cpu_low_priority && !on.rlog_unit_cpu_budget,
+                "--mode {mode}: the flag alone"
+            );
+            let with_budget = [
+                "--mode",
+                mode,
+                "--maintain-unit-cpu-low-priority",
+                "--maintain-unit-cpu-budget",
+            ];
+            let refused = compactor(&with_budget).expect_err("refused with the budget");
+            assert_eq!(refused.to_string(), REFUSED, "--mode {mode}");
+            let with_idle = [
+                "--mode",
+                mode,
+                "--maintain-unit-cpu-low-priority",
+                "--maintain-unit-cpu-budget",
+                "--maintain-unit-cpu-idle-cores",
+            ];
+            let refused = compactor(&with_idle).expect_err("refused with the budget");
+            assert_eq!(refused.to_string(), REFUSED, "--mode {mode}, idle cores");
+        }
+        assert!(!cli(&[]).maintain_unit_cpu_low_priority);
+        let err = Cli::try_parse_from(["ravel-server", "--maintain-unit-cpu-low-priority", "true"])
             .expect_err("the flag takes no value");
         assert!(err.to_string().contains("unexpected argument"), "{err}");
     }
