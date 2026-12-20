@@ -55,6 +55,7 @@ Flags:
 | `--direct-samples-band LO,HI` | 15,000 to 50,000 | Direct arm samples band, used as given. |
 | `--direct-alloc-share-band LO,HI` | 0.03 to 0.30 | Direct arm allocator share band (inline-chain rule). |
 | `--samples-ratio-band LO,HI` | 0.10 to 0.35 at 997 Hz, 0.80 to 1.05 at 199 Hz | Samples over expected samples, both arms. At any other rate it has no default and must be given. |
+| `--allow-unverified-frame-pointers` | off | Lets an arm be read on a build whose `frame_pointers` check was not evaluated. Takes no value. A refused build stays unreadable. |
 
 Each arm builds its fixture, runs one unprofiled repetition, then one
 profiled repetition. In the profiled one a `WindowProbe` opens a
@@ -82,6 +83,20 @@ check passed. At 997 Hz with the default ratio band (0.10 to 0.35) that
 never includes the allocator share bands: an arm whose ratio check passes is
 below the 0.80 readable floor described below, and an arm whose ratio check
 fails makes the run exit 1.
+
+The `frame_pointers` check is not evaluated, not passed, when
+`frame_pointer_build_check` cannot verify the executable (a host that is not
+x86_64, or an executable that is not ELF). Without
+`--allow-unverified-frame-pointers` every arm is then unreadable, with the
+reason `frame_pointers not evaluated`; the arms still run, the bench prints one
+stderr line before the first arm saying so, and the exit code is unchanged
+because a check that is not evaluated is not a failure. With the flag, that one
+check no longer blocks reading; a refused build is unreadable either way. The
+text table prints `build not verified` whenever the check was not evaluated,
+and the JSON carries `frame_pointers_verified` (true only when the check
+verified the executable) and the flag under `flags`. On a host that is not
+x86_64 no arm is readable without the flag. On an x86_64 ELF build nothing
+changes.
 
 Checks: `profiling_feature`, `frame_pointers`, and per arm
 `<arm>_samples_in_band`, `<arm>_samples_ratio_in_band`,
