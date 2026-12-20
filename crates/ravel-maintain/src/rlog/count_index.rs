@@ -300,8 +300,8 @@ pub(crate) fn plan_for(
 
 /// The tokenizer check (decision 2): whether this build's tokenizer tables
 /// digest equals [`TOKENIZER_ID`]'s. The digest is computed once per process,
-/// the first time a logs output is planned with the build on. A test fails it
-/// through the installed report.
+/// by whichever caller asks first (this planner or the count-index reader). A
+/// test fails it through the installed report.
 pub(crate) fn tokenizer_check(config: &CompactorConfig) -> bool {
     #[cfg(test)]
     if config
