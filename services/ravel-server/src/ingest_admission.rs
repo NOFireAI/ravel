@@ -1207,27 +1207,19 @@ mod tests {
     /// The gRPC layer resolves a request's mode the way the handlers do,
     /// from the same metadata: with the only pending-ack permit held, the
     /// layer refuses exactly the requests ADR-5361 makes strict (a key with
-    /// no mode included) and passes the rest to the service behind it.
+    /// no mode, text or not, and a repeated mode with mixed values included)
+    /// and passes the rest to the service behind it, on every OTLP export.
     #[tokio::test]
     async fn grpc_layer_takes_the_pending_ack_permit_exactly_for_strict_requests() {
         use crate::config::{DefaultIngestMode, StrictFlushPolicy};
+        use crate::ingest_mode::agreement_cases::{CASES, apply, expected_strict};
 
-        const LOGS_EXPORT: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
-        let cases: [(Option<&[u8]>, Option<&str>); 10] = [
-            (None, None),
-            (None, Some("retry-1")),
-            (Some(b"buffered"), Some("retry-1")),
-            (Some(b"buffered"), None),
-            (Some(b"strict"), None),
-            (Some(b"strict-arrival"), None),
-            (Some(b"strct"), None),
-            (Some(b"str\xffict"), None),
-            (Some(b""), None),
-            (Some(b"strict"), Some("retry-1")),
-        ];
         let refusal = pending_ack_shed_status();
         for default in [DefaultIngestMode::Buffered, DefaultIngestMode::Strict] {
-            for (mode, key) in cases {
+            for (path, case) in OTLP_EXPORT_PATHS
+                .iter()
+                .flat_map(|path| CASES.iter().map(move |case| (*path, *case)))
+            {
                 let controller =
                     IngestConcurrencyController::shared(IngestConcurrencyLimit::Unlimited);
                 let budget = Arc::new(PendingAckBudget::new(1));
@@ -1243,26 +1235,11 @@ mod tests {
                 )
                 .layer(inner.clone());
                 let mut request =
-                    poisoned_request(LOGS_EXPORT, Arc::new(AtomicUsize::new(0)), Some(TOKEN));
-                if let Some(mode) = mode {
-                    request.headers_mut().insert(
-                        crate::otlp_http::INGEST_MODE_HEADER,
-                        HeaderValue::from_bytes(mode).expect("a valid header value"),
-                    );
-                }
-                if let Some(key) = key {
-                    request.headers_mut().insert(
-                        crate::otlp_http::IDEMPOTENCY_KEY_HEADER,
-                        HeaderValue::from_str(key).expect("a valid header value"),
-                    );
-                }
+                    poisoned_request(path, Arc::new(AtomicUsize::new(0)), Some(TOKEN));
+                apply(case, request.headers_mut());
                 let response = service.call(request).await.expect("infallible inner");
-                let strict = match mode {
-                    Some(b"buffered") => false,
-                    Some(_) => true,
-                    None => key.is_some() || default == DefaultIngestMode::Strict,
-                };
-                let case = format!("default {default:?}, mode {mode:?}, key {key:?}");
+                let strict = expected_strict(case, default);
+                let case = format!("{path}, default {default:?}, case {case:?}");
                 if strict {
                     assert_eq!(
                         grpc_status_of(&response),

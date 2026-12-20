@@ -812,15 +812,17 @@ SSE-KMS does not cover bytes written to the local read cache. See
 
 `--default-ingest-mode buffered|strict` (`RAVEL_DEFAULT_INGEST_MODE`) sets the
 acknowledgement mode of an OTLP or OTAP request that sends no
-`x-ravel-ingest-mode` header and no `x-ravel-idempotency-key`. Change it with
-a restart. Clients override it per request with the header, in both
-directions.
+`x-ravel-ingest-mode` header and no non-empty `x-ravel-idempotency-key`.
+Change it with a restart. Clients override it per request with the header,
+in both directions.
 
 - `buffered`, the default, answers once a write is admitted to memory and
   returns no commit token. A crash can lose acknowledged rows: about 2 s plus
   the flush for a buffer with at least 256 KiB of estimated object bytes, and
-  about 40 s plus the flush for a smaller one. A small write is not
-  queryable for up to about 40 s.
+  about 40 s plus the flush for a smaller one. Acknowledged rows can also
+  be lost without a crash, when a flush cannot complete within its time
+  budget (the [consistency model](../../consistency-model.md), buffered
+  mode). A small write is not queryable for up to about 40 s.
 - `strict` answers only once the data object and its commit record are in
   object storage and returns a commit token. Choose it when no client may
   lose an acknowledged write in a crash: audit trails, billing events, data
@@ -830,7 +832,8 @@ directions.
   requests in flight and the flush latency.
 
 A header value Ravel does not know, an empty or unreadable one included, is
-strict, and so is a request with an idempotency key and no mode header.
+strict, as is the header sent more than once with values that are not all
+the same, and so is a request with an idempotency key and no mode header.
 Prometheus Remote Write ignores the flag and is always strict. The process
 logs the mode it runs with once at startup, at `info`.
 

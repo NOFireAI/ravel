@@ -48,14 +48,18 @@ Served in `all` and `gateway` modes.
 
 - The OTLP routes take the acknowledgement mode from the
   `x-ravel-ingest-mode` header: `buffered`, `strict`, `strict-arrival` or
-  `strict-aged`. Any other value is strict. With no header, a request that
-  carries `x-ravel-idempotency-key` is strict, and any other request gets the
-  server's `--default-ingest-mode` (`RAVEL_DEFAULT_INGEST_MODE`), `buffered`
-  unless the operator sets it.
+  `strict-aged`. Any other value is strict, and so is the header sent more
+  than once with values that are not all the same. With no header, a request
+  that carries a non-empty `x-ravel-idempotency-key` is strict, and any other
+  request gets the server's `--default-ingest-mode`
+  (`RAVEL_DEFAULT_INGEST_MODE`), `buffered` unless the operator sets it.
 - A buffered 2xx means the request was admitted to memory. It carries no
   commit token, and a crash can lose its rows until their flush: about 2 s
   plus the flush for a buffer with at least 256 KiB of estimated object
-  bytes, and about 40 s plus the flush for a smaller one. Run the server with
+  bytes, and about 40 s plus the flush for a smaller one. Acknowledged rows
+  can also be lost without a crash, when a flush cannot complete within its
+  time budget ([consistency model](../consistency-model.md), buffered mode).
+  Run the server with
   `--default-ingest-mode strict`, or send `x-ravel-ingest-mode: strict`, for
   no acknowledged loss in a crash.
 - A strict 2xx means that the data object and its commit record are durably

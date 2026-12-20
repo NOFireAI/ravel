@@ -69,7 +69,7 @@ CARGO_BUILD_JOBS=4 cargo run --release -p ravel-bench --bin rlog_compaction_prof
 | `--gzip` | off | gzip request bodies and send `content-encoding: gzip` |
 | `--declare-typed-columns` | off | configure typed attribute columns: `duration_ms` and `response_bytes` (I64) for cluster, `http.status_code` (I64) and `k8s.pod.ready` (Bool) for grouped |
 | `--flush-delay-ms N` | server default (2,000) | `max_flush_delay`; every other flush setting stays at the server default |
-| `--mode strict\|buffered` | strict | strict sends no ingest-mode header, the server default; buffered sends `buffered` and flushes at the end |
+| `--mode strict\|buffered` | strict | strict sends `x-ravel-ingest-mode: strict` on every request; buffered sends `buffered` and flushes at the end |
 | `--rows-per-object-band LO,HI` | per shape: 5000,20000 cluster, 2000,10000 grouped | band for the rows-per-object check |
 | `--target-bytes N` | server default (8 MiB) | `IngestConfig::target_bytes` of the log router; refused (exit 2) unless `--rows-per-object-band` is also given, because the default bands are stated against 8 MiB |
 | `--max-ingest-buffer-bytes N` | unlimited | ceiling of the ingest byte budget shared by the three routers and the gateway state; 0 leaves it unlimited. It also sets each shard's buffer memory backstop, `max(min(N / 8, 64 MiB), target bytes)` (`buffer_memory_backstop_bytes`, `crates/ravel-ingest/src/config.rs`), so a value under 512 MiB lowers the backstop below 64 MiB and buffers seal on memory before the object estimate. Unlimited resolves to the 64 MiB cap, not to no backstop. The resolved value is reported as `backstop_bytes` |
