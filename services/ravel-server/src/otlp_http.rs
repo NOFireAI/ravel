@@ -2074,7 +2074,17 @@ pub(crate) mod tests {
             assert!(on_bytes == off_bytes, "bytes of {key}");
         }
         assert_eq!(on.in_flight_bytes, off.in_flight_bytes, "in_flight_bytes");
-        assert_eq!(on.peak_bytes, off.peak_bytes, "peak_bytes");
+        // The direct path buffers columnar pieces, charged the bytes their
+        // buffers hold; the row path charges a struct header per attribute
+        // (ADR-5200 decision 1). So the peaks differ, and on this input the
+        // direct arm's is the lower one.
+        assert!(on.peak_bytes > 0, "peak_bytes of the direct arm");
+        assert!(
+            on.peak_bytes < off.peak_bytes,
+            "peak_bytes: direct {} against row {}",
+            on.peak_bytes,
+            off.peak_bytes
+        );
         assert_eq!(on.shed_total, off.shed_total, "shed_total");
         assert_eq!(on.admission, off.admission, "logs admission usage");
     }
@@ -2149,8 +2159,10 @@ pub(crate) mod tests {
     /// and as gzip, then a request the active-stream cap admits in part.
     /// Asserted equal across the arms: every status, commit-token header and
     /// response body; every object key and its bytes after `flush_all`; the
-    /// byte budget's `in_flight_bytes`, `peak_bytes` and `shed_total`; and the
-    /// tenant's logs admission usage. The direct-path request counter is
+    /// byte budget's `in_flight_bytes` and `shed_total`; and the tenant's logs
+    /// admission usage. The budget's `peak_bytes` is lower on the direct arm,
+    /// whose columnar pieces are charged the bytes they hold (ADR-5200
+    /// decision 1). The direct-path request counter is
     /// non-zero only with the switch on, and the on arm counts each bail
     /// under its reason: the array values under `structured_value`, the
     /// malformed bodies under `truncated`, and nothing under any other.
