@@ -93,7 +93,8 @@ async fn abandoned_build(
     let catalogs = load_catalogs(store, config, &inputs).await;
     let parts = RlogCodec::build_parts(store, config, bucket, &inputs, catalogs, &hash)
         .await
-        .expect("abandoned build_parts");
+        .expect("abandoned build_parts")
+        .parts;
     // A fresh PUT of every part: none pre-existed, so none is flagged.
     for p in &parts {
         assert!(
@@ -148,7 +149,8 @@ async fn tombstone_deleting_an_already_exists_part_fails_loud() {
     let catalogs = load_catalogs(&store, &config, &inputs).await;
     let parts = RlogCodec::build_parts(&store, &config, &bucket, &inputs, catalogs, &hash)
         .await
-        .expect("build_parts");
+        .expect("build_parts")
+        .parts;
     assert!(
         parts.iter().all(|p| p.put_already_existed),
         "every rebuilt part's PUT must answer AlreadyExists"
@@ -236,7 +238,8 @@ async fn all_parts_already_exists_retry_retains_nothing_and_publishes() {
     let catalogs = load_catalogs(&store, &config, &inputs).await;
     let parts = RlogCodec::build_parts(&store, &config, &bucket, &inputs, catalogs, &hash)
         .await
-        .expect("retry build_parts");
+        .expect("retry build_parts")
+        .parts;
 
     // (a) every part PUT answered AlreadyExists.
     assert!(!parts.is_empty(), "the retry rebuilds the same parts");
@@ -314,7 +317,8 @@ async fn rerun_after_vanished_part_converges_by_presence() {
     let catalogs = load_catalogs(&store, &config, &inputs).await;
     let parts = RlogCodec::build_parts(&store, &config, &bucket, &inputs, catalogs, &hash)
         .await
-        .expect("race build_parts");
+        .expect("race build_parts")
+        .parts;
     store.delete(&vanished).await.expect("delete part");
 
     let clock = FixedClock::new(sealed_now_ns());
@@ -346,7 +350,8 @@ async fn rerun_after_vanished_part_converges_by_presence() {
     let rerun_parts =
         RlogCodec::build_parts(&store, &config, &bucket, &inputs, rerun_catalogs, &hash)
             .await
-            .expect("rerun build_parts");
+            .expect("rerun build_parts")
+            .parts;
     // The restored key was absent, so its PUT was fresh, not AlreadyExists.
     let restored = rerun_parts
         .iter()
@@ -432,7 +437,8 @@ async fn rerun_with_revanished_part_fails_typed_not_converged() {
     let catalogs = load_catalogs(&store, &config, &inputs).await;
     let parts = RlogCodec::build_parts(&store, &config, &bucket, &inputs, catalogs, &hash)
         .await
-        .expect("race build_parts");
+        .expect("race build_parts")
+        .parts;
     store.delete(&vanished).await.expect("delete part");
 
     let clock = FixedClock::new(sealed_now_ns());
@@ -459,7 +465,8 @@ async fn rerun_with_revanished_part_fails_typed_not_converged() {
     let rerun_parts =
         RlogCodec::build_parts(&store, &config, &bucket, &inputs, rerun_catalogs, &hash)
             .await
-            .expect("rerun build_parts");
+            .expect("rerun build_parts")
+            .parts;
     let ours = rerun_parts
         .iter()
         .find(|p| p.key == vanished)
@@ -562,9 +569,11 @@ async fn rseg_build(
     hash: &[u8; 32],
 ) -> Vec<ravel_maintain::build::BuiltPart> {
     let catalogs = load_rseg_catalogs(store, config, inputs).await;
-    RsegCodec::build_parts(store, config, bucket, inputs, catalogs, hash)
+    let built = RsegCodec::build_parts(store, config, bucket, inputs, catalogs, hash)
         .await
-        .expect("rseg build_parts")
+        .expect("rseg build_parts");
+    assert!(built.count_index.is_none(), "RSEG builds no count index");
+    built.parts
 }
 
 /// Issue #981: the RSEG (metrics) compaction path releases each finished part's

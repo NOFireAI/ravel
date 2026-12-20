@@ -146,7 +146,7 @@ use ravel_rspan::{
 
 use crate::bucket::Bucket;
 use crate::build::{BuiltPart, PartPutRetry, put_part_with_ledger};
-use crate::codec::SegmentCodec;
+use crate::codec::{BuiltOutput, SegmentCodec};
 use crate::config::{CompactorConfig, MergeCharges, MergeMemoryTracker};
 use crate::error::{MaintainError, Result};
 use crate::read::InputRecord;
@@ -213,7 +213,7 @@ impl SegmentCodec for SpanCodec {
         inputs: &[InputRecord],
         catalogs: Vec<Self::Catalog>,
         input_set_hash: &[u8; 32],
-    ) -> Result<Vec<BuiltPart>> {
+    ) -> Result<BuiltOutput> {
         if inputs.len() != catalogs.len() {
             return Err(MaintainError::Invariant(
                 "inputs and catalogs length mismatch".to_string(),
@@ -233,7 +233,10 @@ impl SegmentCodec for SpanCodec {
             &mut |_| Ok(true),
         )
         .await?;
-        Ok(merged.parts)
+        Ok(BuiltOutput {
+            parts: merged.parts,
+            count_index: None,
+        })
     }
 }
 
