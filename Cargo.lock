@@ -4966,6 +4966,8 @@ dependencies = [
  "ravel-sql",
  "ravel-types",
  "thiserror",
+ "tikv-jemalloc-ctl",
+ "tikv-jemallocator",
  "tokio",
  "tracing",
  "tracing-subscriber",

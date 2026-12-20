@@ -887,8 +887,9 @@ tail. Three things put a real tail past it:
 - The cap itself. The estimate at the shipped defaults is already 129,600
   entries.
 - The flush cadence term. It counts the age trigger only, while a shard also
-  flushes as soon as its estimated object bytes reach `target_bytes` (8 MiB by
-  default).
+  flushes as soon as its estimated object bytes reach its size target:
+  `target_bytes` (8 MiB by default), or for a buffered log tenant that times
+  its stored ratio (docs/ingest.md).
 - A fold that runs late. The three unsealed hours assume the catalog's seal
   parameters, a 1-hour flush lifetime, a 5-minute clock-skew allowance and a
   15-minute fold safety margin, so an hour seals 1h20m after it ends; it

@@ -1893,6 +1893,7 @@ impl ShardActor {
                 size_trigger_fires(
                     b.flush_est_bytes,
                     b.est_bytes,
+                    self.config.target_bytes,
                     &self.config,
                     self.backstop_ceiling.get(),
                 )
@@ -1989,6 +1990,7 @@ impl ShardActor {
             size_trigger_fires(
                 buf.flush_est_bytes,
                 buf.est_bytes,
+                self.config.target_bytes,
                 &self.config,
                 self.backstop_ceiling.get(),
             )
@@ -2615,7 +2617,7 @@ impl ShardActor {
             return false;
         }
         if memory_backstop_crossed(buf.est_bytes, &self.config, self.backstop_ceiling.get())
-            || object_backstop_crossed(buf.flush_est_bytes, &self.config)
+            || object_backstop_crossed(buf.flush_est_bytes, self.config.target_bytes, &self.config)
         {
             return false;
         }

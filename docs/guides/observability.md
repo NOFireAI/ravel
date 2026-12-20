@@ -186,7 +186,10 @@ OTLP/HTTP log requests process-wide, by `mode`, and the fallbacks family by
 
 | Metric | Meaning |
 |---|---|
-| `ravel_ingest_flushes_by_size_total` | Flushes opened because the tenant buffer reached target_bytes. |
+| `ravel_ingest_flushes_by_size_total` | Flushes opened because the tenant buffer reached its size target or its memory backstop. The size target is target_bytes, and for a logs buffer with no strict waiter target_bytes times the tenant's stored ratio. |
+| `ravel_ingest_flushes_by_size_object_estimate_total` | Logs only: size flushes cut because the object estimate reached the size target. With the memory backstop counter it sums to `ravel_ingest_flushes_by_size_total` for logs. |
+| `ravel_ingest_flushes_by_size_memory_backstop_total` | Logs only: size flushes cut because the buffer's memory charge reached the per-buffer memory backstop first. A rising share means buffers fill their memory share before the scaled target. |
+| `ravel_ingest_flush_size_ratio` | Logs only, histogram: the stored ratio each published flush recorded, object estimate over stored bytes, never below 1. No tenant label. |
 | `ravel_ingest_flushes_by_age_total` | Flushes opened because the tenant buffer aged past max_flush_delay. |
 | `ravel_ingest_flushes_by_age_floor_total` | Flushes opened because the tenant buffer aged past the sub-floor hold, which a buffer holding fewer object bytes than `--idle-flush-byte-floor` waits for instead of max_flush_delay_idle. Zero unless that flag is set. A rising figure means the floor is holding buffers, which is the point of setting it, and it is also the count of flushes whose rows sat in memory for up to an hour before the flush opened: it is how an operator sizes the buffered-mode loss window they accepted. |
 | `ravel_ingest_flushes_by_arrival_total` | Flushes opened by a strict write under the arrival policy (header `strict-arrival`, or `--strict-flush-policy arrival`), in the write handler when the tenant had no flush in flight on the shard, or on the reap of that flush for the writes that coalesced behind it. |

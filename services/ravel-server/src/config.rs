@@ -1511,14 +1511,16 @@ pub struct Cli {
     )]
     pub max_inflight_flushes_per_tenant: Option<usize>,
 
-    /// How many flush targets (`target_bytes`, 8 MiB, not a flag) of estimated
-    /// object a deferred buffer may hold before the object backstop exempts it
-    /// from the per-tenant share
+    /// How many flush targets of estimated object a deferred buffer may hold
+    /// before the object backstop exempts it from the per-tenant share
     /// (ADR-2708 D3, configurable since issue #3662,
     /// docs/adrs/2708-due-diligence-p1-fixes.md's 2026-11-02 amendment): once
     /// a tenant at its share's deferred buffer reaches this many multiples of
     /// the flush target, its trigger fires regardless of the share, the same
-    /// exemption the memory backstop already gets. Matches
+    /// exemption the memory backstop already gets. The flush target is the
+    /// figure the buffer's size trigger compares against: `target_bytes`
+    /// (8 MiB, not a flag), and for a logs buffer with no strict waiter
+    /// `target_bytes` times the tenant's stored ratio (ADR-5200). Matches
     /// [`ravel_ingest::IngestConfig::flush_object_backstop_multiple`]'s own
     /// default of 4. `0` is rejected by [`Cli::validate`]: it would fire the
     /// backstop on every buffer regardless of size, defeating the per-tenant

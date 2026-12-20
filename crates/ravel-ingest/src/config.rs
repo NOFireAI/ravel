@@ -421,8 +421,12 @@ pub(crate) const OBJECT_BACKSTOP_TARGET_MULTIPLE: usize = 4;
 
 /// Whether a buffer whose flush would write `flush_est_bytes` of object has
 /// reached [`IngestConfig::flush_object_backstop_multiple`] times
-/// `target_bytes`, the object counterpart of [`memory_backstop_crossed`]
-/// (ADR-2708 D3).
+/// `size_target`, the object counterpart of [`memory_backstop_crossed`]
+/// (ADR-2708 D3). `size_target` is the figure the caller's size trigger
+/// compares `flush_est_bytes` against: `target_bytes` for the metrics and
+/// span actors, and for a log buffer the scaled target of ADR-5200 decision 2
+/// (`log_shard`'s `size_target`), so the backstop never sits below the
+/// trigger it backs.
 ///
 /// A buffer whose object estimate outruns its memory charge (a native
 /// histogram charges 16 bytes per point against far more object bytes) never
@@ -430,11 +434,12 @@ pub(crate) const OBJECT_BACKSTOP_TARGET_MULTIPLE: usize = 4;
 /// nothing else would stop the object growing. Each shard actor treats a
 /// crossing the way it treats a memory-backstop crossing: the flush fires and
 /// is exempt from both the per-tenant share deferral and the queued-flush cap.
-pub(crate) fn object_backstop_crossed(flush_est_bytes: usize, config: &IngestConfig) -> bool {
-    flush_est_bytes
-        >= config
-            .target_bytes
-            .saturating_mul(config.flush_object_backstop_multiple)
+pub(crate) fn object_backstop_crossed(
+    flush_est_bytes: usize,
+    size_target: usize,
+    config: &IngestConfig,
+) -> bool {
+    flush_est_bytes >= size_target.saturating_mul(config.flush_object_backstop_multiple)
 }
 
 /// The deadline a flush pinned to ingest hour `ingest_hour_bucket` carries
@@ -461,18 +466,20 @@ pub(crate) fn grant_deadline_ns(
 
 /// The size trigger, shared by the metrics, log, and span shard actors:
 /// `flush_est_bytes` is the object-bytes estimate for the flush this buffer
-/// would write and gates `target_bytes`; `est_bytes` is the buffered-memory
-/// figure the ADR-0069 ceiling charges and gates only the memory backstop,
-/// whose bound comes from `ceiling`. Per signal that figure is: for metrics,
-/// 16 bytes per sample, each new series' labels with their `Label` headers,
-/// and each exemplar's struct and attribute bytes; for spans,
-/// `est_span_bytes` (span_shard.rs), with a pair
-/// header per attribute; for a log row buffer, `est_record_bytes`, with a
-/// pair header per attribute; for a columnar log buffer,
-/// `est_columnar_bytes`, the lengths of the buffers its batches own plus one
-/// `ColumnarLogBatch` struct per batch, and `est_record_bytes` for rows it
-/// converted. Keeping both here keeps
-/// one rule in one place rather than three copies that drift (issue #1305).
+/// would write and gates `size_target`, which is `target_bytes` for the
+/// metrics and span actors and for a log buffer holding a strict waiter, and
+/// `target_bytes` times the tenant's stored ratio for any other log buffer
+/// (ADR-5200 decision 2, `log_shard`'s `size_target`); `est_bytes` is the
+/// buffered-memory figure the ADR-0069 ceiling charges and gates only the
+/// memory backstop, whose bound comes from `ceiling`. Per signal that figure
+/// is: for metrics, 16 bytes per sample, each new series' labels with their
+/// `Label` headers, and each exemplar's struct and attribute bytes; for
+/// spans, `est_span_bytes` (span_shard.rs), with a pair header per attribute;
+/// for a log row buffer, `est_record_bytes`, with a pair header per
+/// attribute; for a columnar log buffer, `est_columnar_bytes`, the lengths of
+/// the buffers its batches own plus one `ColumnarLogBatch` struct per batch,
+/// and `est_record_bytes` for rows it converted. Keeping both here keeps one
+/// rule in one place rather than three copies that drift (issue #1305).
 ///
 /// The backstop can only pre-empt the target when a buffer holds more memory
 /// than the object bytes it would write, which is the case it exists for. The
@@ -484,10 +491,40 @@ pub(crate) fn grant_deadline_ns(
 pub(crate) fn size_trigger_fires(
     flush_est_bytes: usize,
     est_bytes: usize,
+    size_target: usize,
     config: &IngestConfig,
     ceiling: IngestByteBudgetLimit,
 ) -> bool {
-    flush_est_bytes >= config.target_bytes || memory_backstop_crossed(est_bytes, config, ceiling)
+    size_trigger_line(flush_est_bytes, est_bytes, size_target, config, ceiling).is_some()
+}
+
+/// Which line of [`size_trigger_fires`] a buffer crossed, `None` when neither.
+/// The object estimate is reported when both are crossed: it is the trigger's
+/// own line, and the memory backstop only names the cuts it made alone.
+pub(crate) fn size_trigger_line(
+    flush_est_bytes: usize,
+    est_bytes: usize,
+    size_target: usize,
+    config: &IngestConfig,
+    ceiling: IngestByteBudgetLimit,
+) -> Option<SizeLine> {
+    if flush_est_bytes >= size_target {
+        Some(SizeLine::ObjectEstimate)
+    } else if memory_backstop_crossed(est_bytes, config, ceiling) {
+        Some(SizeLine::MemoryBackstop)
+    } else {
+        None
+    }
+}
+
+/// The line of the size trigger that cut a size flush (ADR-5200 decision 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SizeLine {
+    /// The object estimate reached the buffer's size target.
+    ObjectEstimate,
+    /// The buffered-memory charge reached the per-buffer memory backstop
+    /// while the object estimate was under the size target.
+    MemoryBackstop,
 }
 
 /// The age threshold, and the trigger to record, for a buffer with no
@@ -852,8 +889,10 @@ pub struct IngestConfig {
     /// flag. This field records the default an embedder passes to
     /// [`crate::PendingAckBudget::new`].
     pub max_pending_strict_acks: u64,
-    /// How many `target_bytes` of object a buffer may hold before
-    /// [`object_backstop_crossed`] fires (ADR-2708 D3; configurable since
+    /// How many size targets of object a buffer may hold before
+    /// [`object_backstop_crossed`] fires: `target_bytes`, or for a log buffer
+    /// with no strict waiter its scaled target (ADR-5200 decision 2)
+    /// (ADR-2708 D3; configurable since
     /// issue #3662, docs/adrs/2708-due-diligence-p1-fixes.md's 2026-11-02
     /// amendment). Read by the metrics, log, and span shard actors on every
     /// trigger check. Default [`OBJECT_BACKSTOP_TARGET_MULTIPLE`]; must be at
@@ -1244,23 +1283,37 @@ mod tests {
         assert!(!size_trigger_fires(
             cfg.target_bytes - 1,
             0,
+            cfg.target_bytes,
             &cfg,
             default_ceiling
         ));
         assert!(size_trigger_fires(
             cfg.target_bytes,
             0,
+            cfg.target_bytes,
             &cfg,
             default_ceiling
         ));
         assert!(
-            !size_trigger_fires(0, cfg.target_bytes, &cfg, default_ceiling),
+            !size_trigger_fires(0, cfg.target_bytes, cfg.target_bytes, &cfg, default_ceiling),
             "buffered bytes at target_bytes no longer fire the trigger"
         );
 
         // Backstop decides when the buffer runs far past the payload it holds.
-        assert!(!size_trigger_fires(0, backstop - 1, &cfg, default_ceiling));
-        assert!(size_trigger_fires(0, backstop, &cfg, default_ceiling));
+        assert!(!size_trigger_fires(
+            0,
+            backstop - 1,
+            cfg.target_bytes,
+            &cfg,
+            default_ceiling
+        ));
+        assert!(size_trigger_fires(
+            0,
+            backstop,
+            cfg.target_bytes,
+            &cfg,
+            default_ceiling
+        ));
 
         // A target above the cap raises the backstop with it, so the
         // backstop can never pre-empt the trigger it backs.
@@ -1297,13 +1350,20 @@ mod tests {
             "one buffer holds an eighth of the budget, leaving seven eighths"
         );
         assert!(
-            size_trigger_fires(0, backstop, &cfg, IngestByteBudgetLimit::Bounded(small)),
+            size_trigger_fires(
+                0,
+                backstop,
+                cfg.target_bytes,
+                &cfg,
+                IngestByteBudgetLimit::Bounded(small)
+            ),
             "the buffer flushes at an eighth of the budget"
         );
         assert!(
             size_trigger_fires(
                 0,
                 small as usize - 1,
+                cfg.target_bytes,
                 &cfg,
                 IngestByteBudgetLimit::Bounded(small)
             ),
@@ -1372,8 +1432,16 @@ mod tests {
         let cfg = IngestConfig::default();
         assert_eq!(OBJECT_BACKSTOP_TARGET_MULTIPLE, 4);
         assert_eq!(cfg.flush_object_backstop_multiple, 4);
-        assert!(!object_backstop_crossed(4 * cfg.target_bytes - 1, &cfg));
-        assert!(object_backstop_crossed(4 * cfg.target_bytes, &cfg));
+        assert!(!object_backstop_crossed(
+            4 * cfg.target_bytes - 1,
+            cfg.target_bytes,
+            &cfg
+        ));
+        assert!(object_backstop_crossed(
+            4 * cfg.target_bytes,
+            cfg.target_bytes,
+            &cfg
+        ));
     }
 
     /// Issue #3662: `flush_object_backstop_multiple` is a server flag now,
@@ -1385,8 +1453,16 @@ mod tests {
             flush_object_backstop_multiple: 1,
             ..IngestConfig::default()
         };
-        assert!(!object_backstop_crossed(cfg.target_bytes - 1, &cfg));
-        assert!(object_backstop_crossed(cfg.target_bytes, &cfg));
+        assert!(!object_backstop_crossed(
+            cfg.target_bytes - 1,
+            cfg.target_bytes,
+            &cfg
+        ));
+        assert!(object_backstop_crossed(
+            cfg.target_bytes,
+            cfg.target_bytes,
+            &cfg
+        ));
     }
 
     /// Issue #3662: a `flush_object_backstop_multiple` of 0 would fire the

@@ -26,6 +26,7 @@ mod lifecycle;
 mod log_coalesce;
 mod log_declared_stats;
 mod log_error;
+mod log_flush_ratio;
 mod log_latency;
 mod log_metrics;
 mod log_router;
@@ -87,6 +88,7 @@ pub use lifecycle::{
 pub use log_error::LogWriteError;
 pub use log_latency::{FlushPhase, LatencyHistogramSnapshot, LogLatencySnapshot, StrictAckPhase};
 pub use log_metrics::{
+    FLUSH_RATIO_BUCKET_BOUNDS, FLUSH_RATIO_BUCKET_COUNT, FLUSH_RATIO_ONE, FlushRatioSnapshot,
     FlushTriggerMix, LinesRefusedReason, LinesRefusedSnapshot, LogIngestMetrics,
     LogIngestMetricsSnapshot, PieceMergeRefusal, PieceMergesSnapshot,
 };
