@@ -310,7 +310,8 @@ tell this case apart from data that was never written.
 
 **Symptom.** An OTLP or OTAP export returns 2xx with no
 `x-ravel-commit-token` header, and a query right after it does not see the
-data. The data appears later, up to about 40 s after the write.
+data. The data appears later, at the default flush settings up to about 40 s
+after the write (up to 1 h with `--idle-flush-byte-floor` set).
 
 **Cause.** The request named no acknowledgement mode, so it got the server's
 `--default-ingest-mode`, which is `buffered` unless an operator set it. A

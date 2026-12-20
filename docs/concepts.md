@@ -167,12 +167,15 @@ object store survives.
 Buffered acknowledgement is the default for OTLP and OTAP. The response comes
 after admission and enqueue to a shard actor, and it returns no commit token.
 It is never described as durable. A crash between the acknowledgement and the
-flush loses the buffered window: about 2 s plus the flush for a buffer with
-at least 256 KiB of estimated object bytes, and about 40 s plus the flush for
-a smaller one. A clean shutdown drains that window, so an orderly restart
-loses nothing. An abrupt process death does lose it. Acknowledged rows can
-also be lost without a crash, when a flush cannot complete within its time
-budget.
+flush loses the buffered window, at the default flush settings about 2 s plus
+the flush for a buffer with at least 256 KiB of estimated object bytes, and
+about 40 s plus the flush for a smaller one. With `--idle-flush-byte-floor`
+set, a buffer below that floor can wait up to 1 h before its flush opens. A
+clean shutdown drains that window, so an orderly restart that finishes
+within `--shutdown-timeout` (25 s by default) loses nothing; a shutdown that
+overruns it loses what is still buffered, and an abrupt process death loses
+it too. Acknowledged rows can also be lost without a crash, when a flush
+cannot complete within its time budget.
 
 Buffered mode is offered on OTLP and OTAP ingest only. Remote Write is
 strict-only: it ignores a buffered-mode header and `--default-ingest-mode`.
@@ -198,8 +201,9 @@ query sees all of a segment's rows or none of them. Visibility latency is the
 flush delay plus the data PUT plus the commit PUT. The flush delay is a
 budget that the operator configures, and is not a fixed constant. A buffered
 write in a buffer under 256 KiB of estimated object bytes and with no strict
-waiter waits for the 40 s idle delay, so a small write under the default mode
-can take about 40 s to become visible.
+waiter waits for the 40 s idle delay, so at the default flush settings a small
+write under the default mode can take about 40 s to become visible, and up to
+1 h below a non-zero `--idle-flush-byte-floor`.
 
 The two properties combine as follows:
 
