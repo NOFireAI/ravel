@@ -306,6 +306,28 @@ A query that pins a commit token reads that commit key directly and not
 through the snapshot, so it still returns the data. Use that difference to
 tell this case apart from data that was never written.
 
+### A write returns no commit token, or is not visible for up to 40 s
+
+**Symptom.** An OTLP or OTAP export returns 2xx with no
+`x-ravel-commit-token` header, and a query right after it does not see the
+data. The data appears later, up to about 40 s after the write.
+
+**Cause.** The request named no acknowledgement mode, so it got the server's
+`--default-ingest-mode`, which is `buffered` unless an operator set it. A
+buffered acknowledgement carries no token, and a buffer under 256 KiB of
+estimated object bytes flushes 40 s after its oldest row
+(`--max-flush-delay-idle`). Until that flush a crash can lose the
+acknowledged rows.
+
+**Confirm.** The startup log line `default ingest mode is buffered` on the
+process that took the write, and the absence of an `x-ravel-ingest-mode`
+header on the request.
+
+**Action.** Send `x-ravel-ingest-mode: strict` on a request that needs its
+token or an immediate read-back. Run the server with
+`--default-ingest-mode strict` (`RAVEL_DEFAULT_INGEST_MODE=strict`) when no
+client may lose an acknowledged write in a crash.
+
 ### Sealed commits missing from the snapshot
 
 **Symptom.** A query over a recent window returns fewer series or rows than
@@ -1661,7 +1683,9 @@ Coverage is not complete, so a zero reading is not proof of isolation:
 buffered-mode rows that were already acknowledged to the client.
 
 **Cause.** The clock of the node stepped back past the monotonic flush-open
-floor on every retry pass of the drain. Each pass refused to open a flush and
+floor on every retry pass of the drain. Buffered mode is the default for an
+OTLP or OTAP request without an `x-ravel-ingest-mode` header, so any such
+client is exposed. Each pass refused to open a flush and
 re-inserted the tenant's buffer. Those rows were acked at enqueue in buffered
 mode and are gone when the process exits (see
 [Consistency model](../../consistency-model.md)).

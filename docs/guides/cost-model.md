@@ -49,7 +49,14 @@ A buffer has priority in two cases, and either one is enough:
 The two cases share one threshold. The bands are:
 
 - **Idle clock**: `max_flush_delay_idle` (40s default). Applies to a buffer
-  with no priority: no waiter, and not yet at `min_flush_bytes`.
+  with no priority: no waiter, and not yet at `min_flush_bytes`. A low-volume
+  tenant whose clients send no `x-ravel-ingest-mode` header lands here, since
+  such a request is buffered under the default `--default-ingest-mode`, and
+  pays the idle clock's PUT rate at the price of a crash window of about 40 s
+  plus the flush for its acknowledged rows. Under
+  `--default-ingest-mode strict`, or with `x-ravel-ingest-mode: strict` on
+  each request, the same tenant pays the priority rate and loses no
+  acknowledged row in a crash.
 - **Priority**: `max_flush_delay` (2s default). Applies to a buffer with a
   waiter, with enough bytes, or both.
 - **Adaptive priority** (off by default, metrics only): with adaptive flush

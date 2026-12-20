@@ -130,6 +130,7 @@ curl --silent --show-error --fail \
   -X POST "http://127.0.0.1:${GATEWAY_PORT}/v1/metrics" \
   -H "Authorization: Bearer ${TENANT_TOKEN}" \
   -H "Content-Type: application/x-protobuf" \
+  -H "x-ravel-ingest-mode: strict" \
   --data-binary "@${FIXTURE_PATH}"
 
 commit_token="$(grep -i '^x-ravel-commit-token:' "$export_headers_file" |

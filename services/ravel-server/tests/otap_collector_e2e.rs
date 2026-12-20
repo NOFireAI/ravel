@@ -192,7 +192,9 @@ async fn start_test_server() -> ravel_server::Running {
 /// compression (issue #3163). `arrow.disable_downgrade` because the exporter
 /// otherwise falls back to plain OTLP when the Arrow stream is refused, and
 /// this server also serves OTLP on the same listener, so a pass would not
-/// prove the OTAP path ran.
+/// prove the OTAP path ran. `x-ravel-ingest-mode: strict` because the poll
+/// below allows 10 s, and under the server's default buffered mode a
+/// one-point buffer flushes only after the 40 s idle delay.
 fn collector_config(ravel_grpc_port: u16) -> String {
     format!(
         r#"
@@ -210,6 +212,7 @@ exporters:
       insecure: true
     headers:
       authorization: 'Bearer {TOKEN}'
+      x-ravel-ingest-mode: strict
     arrow:
       num_streams: 1
       disable_downgrade: true

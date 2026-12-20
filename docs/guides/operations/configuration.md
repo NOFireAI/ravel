@@ -21,6 +21,7 @@ and [the generated CLI flag reference](../../reference/ravel-cli-flags.md).
 | Choose the tenant hash scheme (permanent) | [Tenant hash scheme](#tenant-hash-scheme) |
 | Fix a tenant's shard count (permanent) | [Durable shard count](#durable-shard-count) |
 | Set retention and audit retention | [Retention and garbage-collection configuration](#retention-and-garbage-collection-configuration), [Age-based retention](#age-based-retention), [audit guide](../audit.md) |
+| Choose what an acknowledged write survives | [Acknowledgement mode](#acknowledgement-mode) |
 | Cap a tenant's ingest | [Admission limits](#admission-limits) |
 | Size memory, caches and spill | [Read cache tiers](#read-cache-tiers), [SQL spill](#sql-spill), [Compaction scratch](#compaction-scratch), [Process memory budget](#process-memory-budget) |
 | Tune log reads and query limits | [Logs fetch policy and store cost profile](#logs-fetch-policy-and-store-cost-profile), [Indexed fields and typed attribute columns](#indexed-fields-and-typed-attribute-columns), [Per-query budgets](#per-query-budgets) |
@@ -806,6 +807,32 @@ default encryption:
 
 SSE-KMS does not cover bytes written to the local read cache. See
 [read cache tiers](#read-cache-tiers).
+
+## Acknowledgement mode
+
+`--default-ingest-mode buffered|strict` (`RAVEL_DEFAULT_INGEST_MODE`) sets the
+acknowledgement mode of an OTLP or OTAP request that sends no
+`x-ravel-ingest-mode` header and no `x-ravel-idempotency-key`. Change it with
+a restart. Clients override it per request with the header, in both
+directions.
+
+- `buffered`, the default, answers once a write is admitted to memory and
+  returns no commit token. A crash can lose acknowledged rows: about 2 s plus
+  the flush for a buffer with at least 256 KiB of estimated object bytes, and
+  about 40 s plus the flush for a smaller one. A small write is not
+  queryable for up to about 40 s.
+- `strict` answers only once the data object and its commit record are in
+  object storage and returns a commit token. Choose it when no client may
+  lose an acknowledged write in a crash: audit trails, billing events, data
+  someone must be able to prove was kept. Its guarantee is the one the
+  [consistency model](../../consistency-model.md#acknowledgement-semantics)
+  states. It costs client throughput: a client's rate is bounded by its
+  requests in flight and the flush latency.
+
+A header value Ravel does not know is strict, and so is a request with an
+idempotency key and no mode header. Prometheus Remote Write ignores the flag
+and is always strict. The process logs the mode it runs with once at startup,
+at `info`.
 
 ## Admission limits
 

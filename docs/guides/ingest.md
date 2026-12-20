@@ -179,11 +179,26 @@ with this flag set.
 
 ## Strict vs. buffered acknowledgement
 
-Every write has an acknowledgement mode. The default is strict. To use
-buffered mode for one request, send `x-ravel-ingest-mode: buffered` as an
-HTTP header or as gRPC metadata on the export. For strict mode, omit it or
-send any other value. Ravel honors the header for any tenant. No per-tenant
-setting enables or refuses buffered mode.
+Every write has an acknowledgement mode. Choose it for one request with the
+`x-ravel-ingest-mode` header, as an HTTP header or as gRPC metadata on the
+export: `buffered`, or `strict` (with the `strict-arrival` and `strict-aged`
+variants below). A request that sends no header gets the server's
+`--default-ingest-mode` (`RAVEL_DEFAULT_INGEST_MODE`), which is `buffered`
+unless the operator sets it. Under buffered mode a crash can lose
+acknowledged rows: about 2 s plus the flush for a buffer with at least
+256 KiB of estimated object bytes, and about 40 s plus the flush for a
+smaller one. For no acknowledged loss in a crash, run the server with
+`--default-ingest-mode strict` or send `x-ravel-ingest-mode: strict` on each
+request.
+
+Two cases are strict whatever the flag says. A header value Ravel does not
+know is strict, so a misspelt `strict` keeps its guarantee. A request with an
+`x-ravel-idempotency-key` and no mode header is strict, because only a strict
+write records the key's marker; to send a key on a buffered write, name
+`buffered`, and the key then deduplicates nothing. Ravel honors the header
+for any tenant. No per-tenant setting enables or refuses buffered mode.
+Prometheus Remote Write ignores both the header and the flag and is always
+strict.
 
 **Strict.** The HTTP or gRPC call does not return until every shard that
 your points landed in has flushed. A flush writes the segment object and the
@@ -200,8 +215,9 @@ buffer reaches its age threshold (`--max-flush-delay`, 2s by default) or its
 size trigger. Under `arrival` the flush opens as soon as your write is
 buffered, or as soon as your tenant's flush already in flight on that shard
 completes. The server flag `--strict-flush-policy aged|arrival` (default
-`aged`) sets the policy for `x-ravel-ingest-mode: strict`, for a request
-with no header, and for an unknown value. Send `strict-arrival` or
+`aged`) sets the policy for `x-ravel-ingest-mode: strict`, for an unknown
+value, and for a request with no header that is strict (under
+`--default-ingest-mode strict`, or because it carries an idempotency key). Send `strict-arrival` or
 `strict-aged` to choose the policy for one request. Prometheus Remote Write
 reads no header and always uses the flag.
 
@@ -215,12 +231,17 @@ reads no header and always uses the flag.
 
 **Buffered.** The call returns as soon as Ravel admits the request and
 enqueues it to its shard actor, before any flush. Latency is lower, but the
-write is not durable, and Ravel issues no commit token.
+write is not durable, and Ravel issues no commit token. A small buffered
+write is not queryable until its flush, up to about 40 s later; a guide
+that sends a record and reads it straight back sends `strict`.
 
 Acked buffered rows can be lost in these cases:
 
-- **A crash between the ack and the flush.** `max_flush_delay` (2s default)
-  bounds when the flush of the shard is triggered, not when it completes.
+- **A crash between the ack and the flush.** `--max-flush-delay` (2s
+  default) bounds when the flush of a buffer with at least
+  `--min-flush-bytes` (256 KiB) of estimated object bytes is triggered, and
+  `--max-flush-delay-idle` (40s default) that of a smaller buffer, not when
+  either completes.
   The flush task then waits for a `max_inflight_flushes` permit on its shard
   before it issues its store calls. A shard whose permits are held by a
   stalled flush widens the window that a crash loses.
@@ -599,12 +620,15 @@ differs.
 curl -X POST http://127.0.0.1:4318/v1/logs \
   -H 'authorization: Bearer devtoken' \
   -H 'content-type: application/x-protobuf' \
+  -H 'x-ravel-ingest-mode: strict' \
   --data-binary @logs.pb
 ```
 
 A strict-mode log export returns `200` with a binary
 `ExportLogsServiceResponse` body and one `x-ravel-commit-token` for each
-shard that flushed, like a metrics export. The error responses:
+shard that flushed, like a metrics export. Without the header the server's
+`--default-ingest-mode` decides, `buffered` by default, which returns `200`
+with no token. The error responses:
 
 - An unresolvable tenant returns `401`.
 - An undecodable protobuf body returns `400`.
