@@ -739,6 +739,9 @@ Loop over `select!`:
   backstop fires is the one trigger the queued-flush cap never refuses
   ("Pipelined flushes (ADR-0067)" below): the backstop is the
   only bound on one buffer's resident memory, so it spawns even at the cap.
+  A log buffer with a scaled size target is also cut at the smaller
+  scaled-buffer cap, `ceiling / (4 * shard_count)` clamped to between
+  `target_bytes` and the backstop ("The scaled-buffer cap" below).
   Before merging, each point's series_id is checked against the
   canonical label set that id already claims in the buffer; a mismatch
   (hash collision) rejects the point with a typed error and increments
@@ -966,8 +969,9 @@ bytes (10.7 times on the cluster shape measured above).
 
 - The ratio is held in units of 1/65,536, rounded down, and raised to 1 when
   the stored object is larger than its estimate, so a scaled target is never
-  below `target_bytes`. It has no upper clamp: the memory backstop and the
-  age clock bound what a buffer holds and for how long. The scaled target is
+  below `target_bytes`. It has no upper clamp: the scaled-buffer cap below,
+  the memory backstop and the age clock bound what a buffer holds and for how
+  long. The scaled target is
   `target_bytes` times the ratio, rounded down, saturating, in integer
   arithmetic.
 - It is recorded when the actor reaps a flush that published its data object
@@ -993,20 +997,73 @@ bytes (10.7 times on the cluster shape measured above).
 - Metrics and span buffers are unchanged: their trigger compares against
   `target_bytes`.
 
+#### The scaled-buffer cap
+
+A log buffer with no strict waiter whose tenant's ratio is above 1 (so its
+size target is scaled) is also cut, as a size flush, when its memory charge
+`est_bytes` reaches the scaled-buffer cap:
+
+    cap = max(target_bytes, min(memory backstop, ceiling / (4 * shard_count)))
+
+where `ceiling` is the configured `--max-ingest-buffer-bytes` and
+`shard_count` is the tenant's log shard count. The division is integer
+division, rounded down; a shard count of 0 is read as 1. At the defaults that
+is 512 MiB / (4 * 4) = 32 MiB, against the 64 MiB memory backstop.
+
+It exists because a scaled target can sit past the memory backstop: at a
+stored ratio of 9.5, `target_bytes` times the ratio is about 76 MiB of
+estimate, so without the cap every high-rate buffered buffer grows to the
+64 MiB backstop, and a flush stays charged against the ceiling until its PUTs
+complete. On the logs_ingest_cpu bench one high-rate tenant's buffers plus
+its flushes in flight then filled up to 98 percent of the ceiling and shed
+more requests than the unscaled trigger did (ADR-5200). The cap bounds that tenant's
+buffers on a server to a quarter of the ceiling in total (its `shard_count`
+buffers at `ceiling / (4 * shard_count)` each), leaving room under the
+ceiling for its flushes in flight, for requests being decoded and for every
+other tenant.
+
+- It is never above the memory backstop, so it only ever cuts a buffer
+  earlier than the backstop would, and never below `target_bytes`, the floor
+  the backstop has, so a large shard count or a small ceiling cannot cut a
+  buffer earlier than the unscaled trigger's own scale.
+- With an unlimited ceiling (`--max-ingest-buffer-bytes 0`) there is no
+  ceiling to take a share of: the cap does not apply and the memory backstop
+  alone stands.
+- A buffer holding a strict waiter is not subject to it; that buffer is cut
+  at `target_bytes` of estimate.
+- A buffer whose tenant's ratio is 1 (no flush completed yet on the shard,
+  every recorded flush stored at least its estimate, or the ratio was
+  dropped) is not subject to it, so behaviour before the tenant's first
+  completed flush is exactly that of the unscaled trigger.
+- The shard count is the size of the shard-actor set the buffer's actor
+  belongs to. The router builds one set per tenant shard count and routes a
+  tenant to the set of its count, so it is the tenant's current count. While
+  a tenant moves to a new shard count, buffers in the set of the old count
+  still hold rows under that count's cap, so for that window the tenant's
+  buffers across both sets can hold more than a quarter of the ceiling.
+- A crossing of the cap is exempt from the per-tenant flush share and the
+  queued-flush cap, as a memory-backstop crossing is: deferring it would let
+  the buffer grow past the bound the cap exists to keep.
+
 What an operator sees: object size now depends on the ack mode and the rate.
 A buffered tenant whose shard buffer fills before the 2 s age clock writes
-objects cut at the scaled target, or at the memory backstop
-(`max(target_bytes, min(64 MiB, ceiling / 8))` of buffered memory) when that
-is reached first, or by age when the rate is too low for either. A strict
-tenant's objects are cut where they were. `/metrics` splits the size flushes
-by the line that cut them, `ravel_ingest_flushes_by_size_object_estimate_total`
-and `ravel_ingest_flushes_by_size_memory_backstop_total` (by `{mode, signal}`,
-logs only; they sum to `ravel_ingest_flushes_by_size_total` for logs), and
-exports the ratios recorded as the histogram `ravel_ingest_flush_size_ratio`
-(by `{mode, signal}`, no tenant label, buckets from 1 to 32 and `+Inf`). A
-memory backstop count that rises against the object estimate count means
-buffers fill their memory share before the scaled target, which is the
-expected cut at high rates on wide records.
+objects cut at the scaled target, or at the scaled-buffer cap or the memory
+backstop (`max(target_bytes, min(64 MiB, ceiling / 8))` of buffered memory)
+when one of those is reached first, or by age when the rate is too low for
+any. A strict tenant's objects are cut where they were. `/metrics` splits the
+size flushes by the line that cut them,
+`ravel_ingest_flushes_by_size_object_estimate_total`,
+`ravel_ingest_flushes_by_size_memory_backstop_total` and
+`ravel_ingest_flushes_by_size_scaled_buffer_cap_total` (by `{mode, signal}`,
+logs only; they sum to `ravel_ingest_flushes_by_size_total` for logs). A
+size flush that crossed more than one line is counted under the first in
+that order, so the cap counts only cuts the object estimate and the memory
+backstop did not make. `/metrics` also exports the ratios recorded as the
+histogram `ravel_ingest_flush_size_ratio` (by `{mode, signal}`, no tenant
+label, buckets from 1 to 32 and `+Inf`). A scaled-buffer cap count that
+rises against the object estimate count means scaled buffers reach their
+quarter-of-the-ceiling share before the scaled target, which is the expected
+cut at high rates on wide records.
 
 ### Pipelined flushes (ADR-0067)
 
@@ -1128,7 +1185,9 @@ encodes (16 bytes charged a point against up to
 deferred object at about `flush_object_backstop_multiple` times the size
 target plus one batch. A log buffer still flushes at its memory backstop,
 which reads `est_bytes` and is exempt the same way, whatever its object
-backstop.
+backstop, and a log buffer the scaled-buffer cap applies to (ADR-5200, "The
+scaled-buffer cap" above) is exempt the same way when its `est_bytes`
+reaches that cap.
 `flushes_queued` reading above the cap while `flush_trigger_deferred` stays
 flat is this exemption, not a queue that lost its bound. Both are exported:
 `/metrics` renders them as `ravel_ingest_queued_flushes` (gauge) and
@@ -2727,11 +2786,12 @@ Counters recorded today:
   a later-abandoned flush is counted here as well as in an `abandoned_*`
   counter. Successful flushes = the six trigger counters minus the four
   `abandoned_*` counters, minus `flush_gate_faults`.
-- `flushes_by_size_object_estimate`, `flushes_by_size_memory_backstop` (logs
-  only): `flushes_by_size` split by the line that cut the buffer, the object
-  estimate against the buffer's size target or the memory backstop with the
-  object estimate under it; attempt-time like `flushes_by_size`, and the two
-  sum to it. `flush_size_ratio` (logs only): a histogram of the stored ratio
+- `flushes_by_size_object_estimate`, `flushes_by_size_memory_backstop`,
+  `flushes_by_size_scaled_buffer_cap` (logs only): `flushes_by_size` split by
+  the line that cut the buffer, the object estimate against the buffer's size
+  target, the memory backstop with the object estimate under it, or the
+  scaled-buffer cap with both under theirs; attempt-time like
+  `flushes_by_size`, and the three sum to it. `flush_size_ratio` (logs only): a histogram of the stored ratio
   each published flush recorded ("The logs stored ratio" above), with no
   tenant dimension.
 - `flush_gate_faults`: flush whose encode the ADR-1702 write gate returned no
