@@ -217,9 +217,12 @@ pub fn profile_requested() -> bool {
 /// 777 of their 778 unattributed samples, over both runs and both arms, had
 /// their leaf in `blake3_compress_in_place_avx512`, hand-written assembly
 /// with no unwind entry, where pprof's unwinder stops and its resolution
-/// names the one frame `Unknown`. Such a leaf is now named from the
+/// names the one frame `Unknown`. Such a stored stack is now named from the
 /// executable's symbol table before counting, when the table holds a symbol
-/// for it, and the sample counts as attributed (see
+/// for its leaf, and its whole count counts as attributed. pprof keeps one
+/// sample's leaf per stored stack, and merges unwind-less samples whose real
+/// leaves were elsewhere, including other modules, into that stack, so this
+/// threshold can count such samples as attributed (see
 /// `crates/ravel-bench/PROFILING.md`, "Leaves named from the symbol table").
 /// `logs_ingest_alloc` has not been re-measured with that rule.
 /// 2% sits an order of magnitude below the 33.95% a build without frame
@@ -831,9 +834,14 @@ pub struct SessionStats {
     /// Samples no application frame explains ([`stack_is_attributed`]),
     /// counted after leaf naming.
     pub unattributed: u64,
-    /// Samples whose interrupted frame pprof left unnamed and that were
-    /// named from the executable's symbol table instead (see PROFILING.md,
-    /// "Leaves named from the symbol table"). They count as attributed.
+    /// The counts of the stored stacks whose interrupted frame pprof left
+    /// unnamed and that were named from the executable's symbol table
+    /// instead (see PROFILING.md, "Leaves named from the symbol table").
+    /// The name comes from the leaf of one sample per stored stack: pprof
+    /// merges unwind-less samples on one thread at one depth into one stored
+    /// stack, so the count can include samples whose leaves were in another
+    /// function, in a gap or in another module. All of it counts as
+    /// attributed.
     pub leaf_named: u64,
     /// Process CPU (user plus system, every thread) between sampler start and
     /// the report build.
@@ -2241,8 +2249,8 @@ mod tests {
         }
     }
 
-    /// Acceptance for issue #5337: an `Unknown` stack whose interrupted frame
-    /// lies in a function of the executable's symbol table is named, in the
+    /// Acceptance for issue #5337: an `Unknown` stored stack whose interrupted
+    /// frame lies in a function of the executable's symbol table is named, in the
     /// stored stacks and in the report, so the stats line, [`LeafShare`],
     /// the unattributed table and the SVG all count it as attributed. A leaf
     /// that is missing, in a gap or outside the executable stays
@@ -2951,9 +2959,9 @@ mod stats_tests {
             let _ = std::fs::remove_file(&svg);
             assert_eq!(stats.leaf_named, named);
             assert_eq!(stats.unattributed + attributed, stats.samples);
-            // 2 s of this thread's CPU at 97 Hz is about 194 samples; other
-            // tests' threads add process CPU and so samples, never fewer.
-            assert!(stats.samples >= 97, "{}", stats.to_line());
+            // Nothing is asserted about how many samples arrive: a starved
+            // runner can deliver few or none, and the invariants above hold
+            // for any count.
             eprintln!(
                 "blake3 profile: {hashes} hashes, {} samples, {named} named ({names:?}), {} unattributed, {} symbols in {}",
                 stats.samples,

@@ -9,8 +9,16 @@
 //! [`ExeSymbols`] reads it from there. Only ELF64 little-endian images are
 //! read; anything else gives no name.
 //!
-//! Everything here is safe Rust over bytes and runs after the sampler has
-//! stopped, never inside its signal handler.
+//! Everything here is safe Rust over bytes. Nothing in this module keeps it
+//! out of a signal handler: that it runs only after the sampler has stopped
+//! is the caller's guarantee (`snapshot` in `profiling.rs` drops the
+//! profiler guard before anything is resolved, and [`ExeSymbols`] is loaded
+//! lazily inside that resolution's lookup).
+//!
+//! A name given here describes one address. pprof keeps one sample's
+//! instruction pointers per stored stack, so a caller that names a stored
+//! stack from its leaf names every sample merged into it (see
+//! `crates/ravel-bench/PROFILING.md`, "Leaves named from the symbol table").
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -48,7 +56,10 @@ enum Extent {
     Exact,
     /// A size-0 `NOTYPE` symbol in an executable section, the label
     /// hand-written assembly leaves when it declares no type or size: from
-    /// its address to the next symbol's, or to its section's end.
+    /// its address to the start of the next indexed symbol (a `FUNC` symbol
+    /// or another label), or to its section's end when none follows in it.
+    /// Other symbols, such as an `OBJECT` or a sized `NOTYPE`, do not end
+    /// it.
     Label,
 }
 
@@ -226,6 +237,17 @@ impl ElfSymbols {
             if shndx == SHN_UNDEF {
                 continue;
             }
+            let name_at = usize::try_from(u32_at(sym, 0)?).unwrap_or(usize::MAX);
+            let Some(tail) = strings.get(name_at..) else {
+                continue;
+            };
+            let len = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+            let name = String::from_utf8_lossy(&tail[..len]).into_owned();
+            // A leading `$` marks an ARM mapping symbol (`$x`, `$d`), a local
+            // size-0 NOTYPE symbol that is not a function.
+            if name.is_empty() || name.starts_with('$') {
+                continue;
+            }
             let start = u64_at(sym, 8)?;
             let size = u64_at(sym, 16)?;
             let (extent, end) = match (kind, size) {
@@ -246,15 +268,6 @@ impl ElfSymbols {
                 }
                 _ => continue,
             };
-            let name_at = usize::try_from(u32_at(sym, 0)?).unwrap_or(usize::MAX);
-            let Some(tail) = strings.get(name_at..) else {
-                continue;
-            };
-            let len = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-            let name = String::from_utf8_lossy(&tail[..len]).into_owned();
-            if name.is_empty() {
-                continue;
-            }
             funcs.push(FuncSymbol {
                 start,
                 end,
@@ -292,7 +305,8 @@ impl ElfSymbols {
         }
     }
 
-    /// Number of symbols indexed: `FUNC` symbols and code labels.
+    /// Number of symbols indexed: `FUNC` symbols and code labels, neither
+    /// named with a leading `$`.
     pub fn len(&self) -> usize {
         self.funcs.len()
     }
@@ -319,8 +333,14 @@ impl ElfSymbols {
     ///    the one starting last when several do;
     /// 2. a `FUNC` symbol of size 0 at exactly `vaddr`;
     /// 3. a size-0 `NOTYPE` symbol in an executable section at or before
-    ///    `vaddr`, with no other symbol starting after it and at or before
-    ///    `vaddr`, and `vaddr` inside the same section.
+    ///    `vaddr`, with no other indexed symbol (a `FUNC` symbol or another
+    ///    such label) starting after it and at or before `vaddr`, and `vaddr`
+    ///    inside the same section. A symbol that is not indexed, such as an
+    ///    `OBJECT` or a sized `NOTYPE`, does not end the label, so code with
+    ///    no indexed symbol after it is named up to the section end.
+    ///
+    /// No symbol whose name starts with `$` is indexed: on aarch64 those are
+    /// the mapping symbols `$x` and `$d`, which would otherwise match rule 3.
     pub fn name_at_vaddr(&self, vaddr: u64) -> Option<&str> {
         let upto = self.funcs.partition_point(|f| f.start <= vaddr);
         let mut exact = None;
@@ -538,9 +558,14 @@ pub(crate) mod tests {
     pub(crate) fn image() -> Vec<u8> {
         let mut symbols: Vec<(&str, u64, u64, u8, u16)> = SYMBOLS.to_vec();
         symbols.push(("decoy_at_file_offset", 0x1100, 0x40, STT_FUNC, TEXT));
+        image_with(&symbols)
+    }
+
+    /// The synthetic image's layout with `symbols` as its `.symtab`.
+    fn image_with(symbols: &[(&str, u64, u64, u8, u16)]) -> Vec<u8> {
         let mut strtab = vec![0u8];
         let mut symtab = vec![0u8; SYM_SIZE];
-        for (name, value, size, info, shndx) in &symbols {
+        for (name, value, size, info, shndx) in symbols {
             let name_off = strtab.len() as u32;
             strtab.extend_from_slice(name.as_bytes());
             strtab.push(0);
@@ -674,6 +699,47 @@ pub(crate) mod tests {
         assert_eq!(at(0x40_1fff), Some("tail_label"), "last byte of .text");
         assert_eq!(at(0x40_2000), None, "past .text");
         assert_eq!(at(0x40_2010), None, "a label outside code is not a name");
+    }
+
+    #[test]
+    fn a_non_indexed_symbol_does_not_end_a_code_label() {
+        const OBJECT: u8 = 1;
+        let syms = ElfSymbols::from_image(&image_with(&[
+            ("asm_label", 0x40_1100, 0, STT_NOTYPE, TEXT),
+            ("table_in_text", 0x40_1200, 0x40, OBJECT, TEXT),
+            ("sized_notype", 0x40_1300, 0x40, STT_NOTYPE, TEXT),
+            ("next_fn", 0x40_1800, 0x10, STT_FUNC, TEXT),
+            ("last_label", 0x40_1a00, 0, STT_NOTYPE, TEXT),
+            ("constant_after", 0x40_1c00, 0x10, OBJECT, TEXT),
+        ]))
+        .unwrap();
+        assert_eq!(syms.len(), 3, "one FUNC symbol, two code labels");
+        let at = |v| syms.name_at_vaddr(v);
+        assert_eq!(at(0x40_1210), Some("asm_label"), "over the OBJECT");
+        assert_eq!(at(0x40_1310), Some("asm_label"), "over the sized NOTYPE");
+        assert_eq!(at(0x40_17ff), Some("asm_label"), "up to the FUNC symbol");
+        assert_eq!(at(0x40_1800), Some("next_fn"));
+        assert_eq!(at(0x40_1c08), Some("last_label"), "over a later OBJECT");
+        assert_eq!(at(0x40_1fff), Some("last_label"), "to the section end");
+        assert_eq!(at(0x40_2000), None, "past .text");
+    }
+
+    #[test]
+    fn mapping_symbols_are_not_indexed() {
+        let syms = ElfSymbols::from_image(&image_with(&[
+            ("asm_fn", 0x40_1100, 0, STT_NOTYPE, TEXT),
+            ("$x", 0x40_1180, 0, STT_NOTYPE, TEXT),
+            ("$d", 0x40_1400, 0, STT_NOTYPE, TEXT),
+            ("$x.42", 0x40_1500, 0, STT_NOTYPE, TEXT),
+            ("next_fn", 0x40_1800, 0x10, STT_FUNC, TEXT),
+        ]))
+        .unwrap();
+        assert_eq!(syms.len(), 2, "mapping symbols are skipped");
+        let at = |v| syms.name_at_vaddr(v);
+        assert_eq!(at(0x40_1180), Some("asm_fn"), "not the $x label");
+        assert_eq!(at(0x40_1400), Some("asm_fn"), "not the $d label");
+        assert_eq!(at(0x40_1510), Some("asm_fn"), "not the $x.42 label");
+        assert_eq!(at(0x40_1800), Some("next_fn"));
     }
 
     #[test]

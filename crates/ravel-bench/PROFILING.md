@@ -101,9 +101,10 @@ build. Both are refused rather than silently produced:
    both arms, had their leaf in `blake3_compress_in_place_avx512`,
    hand-written assembly from the `blake3` crate with no `.cfi` directives,
    so no unwind entry covers it. pprof unwinds from `.eh_frame`, stops at
-   that leaf, and names the stack's one frame `Unknown`. Such a leaf is now
-   named before the share is computed (see "Leaves named from the symbol
-   table" below). `logs_ingest_alloc` has not been re-measured with that
+   that leaf, and names the stack's one frame `Unknown`. Such a stored stack
+   is now named from its one recorded leaf before the share is computed, and
+   its whole count is then attributed, including any merged samples whose
+   leaves were elsewhere (see "Leaves named from the symbol table" below). `logs_ingest_alloc` has not been re-measured with that
    rule.
 
 Neither threshold is a bare number: each is a documented constant in
@@ -137,9 +138,11 @@ The text after the prefix and one space is a JSON object with these keys:
 - `wall_s`: wall time over the same interval.
 - `unattributed`, `unattributed_share`: samples no application frame explains,
   and that count over `samples`, both after leaf naming.
-- `leaf_named`: samples whose interrupted frame was named from the
-  executable's symbol table (next section). They count as attributed, so
-  they are not in `unattributed`.
+- `leaf_named`: the counts of the stored stacks whose interrupted frame was
+  named from the executable's symbol table (next section). They count as
+  attributed, so they are not in `unattributed`. The name comes from one
+  sample's leaf per stored stack, so this count can include samples whose
+  leaves were elsewhere (next section, "One leaf per stored stack").
 - `enforced`: whether the session exits on an over-threshold profile
   (`from_env` sessions).
 - `refused`: `enforced` and `unattributed_share` above 0.02.
@@ -177,8 +180,10 @@ that is unattributed by the rule above, finds its interrupted frame (the
 leaf address, described with the table below) and looks that address up in
 the running executable's own symbol table. When a symbol holds it, the
 interrupted frame is renamed to that symbol, in the stacks the session counts
-and in the report the SVG and `LeafShare` are built from, and the stack
-counts as attributed and in `leaf_named`.
+and in the report the SVG and `LeafShare` are built from, and the stack's
+whole count counts as attributed and in `leaf_named`. A stored stack is not
+one sample; see "One leaf per stored stack" below for what that means for
+every claim in this section.
 
 The lookup reads only the executable (`std::env::current_exe`), never a
 shared library. The leaf's runtime address must lie in a mapping of the
@@ -192,20 +197,44 @@ address by the first rule that applies:
    starting last when several do;
 2. a `FUNC` symbol of size 0 at exactly that address;
 3. a `NOTYPE` symbol of size 0 in an executable section, from its address up
-   to the next symbol's start or its section's end. This is the label
-   hand-written assembly leaves when it declares neither type nor size, and
-   it is the form `blake3_compress_in_place_avx512` has in the `blake3`
-   crate's `.S` files, so without it the case above stays unnamed.
+   to the start of the next indexed symbol (a `FUNC` symbol or another such
+   label), or to its section's end when no indexed symbol follows it there.
+   A symbol that is not indexed, such as an `OBJECT` or a sized `NOTYPE`,
+   does not end the label. This is the label hand-written assembly leaves
+   when it declares neither type nor size, and it is the form
+   `blake3_compress_in_place_avx512` has in the `blake3` crate's `.S` files,
+   so without it the case above stays unnamed.
 
-A stack with no leaf address, a leaf outside the executable, or a leaf no
-symbol holds stays unattributed. The table is read once per session, only
-when a stack needs a name, after the sampler has stopped; a session that
-cannot read it says so on stderr and names nothing.
+No symbol whose name starts with `$` is indexed, so none can name a leaf or
+end a label: on aarch64 those are the mapping symbols `$x` and `$d`, local
+size-0 `NOTYPE` symbols that rule 3 would otherwise match.
 
-A named leaf says which function was running. Its callers stay unknown:
-naming does not unwind any further. Where the unwinder stopped at that frame,
-as it does in code without unwind entries, the SVG shows the name directly
-under its thread, not under the code that called it.
+A stored stack whose recorded leaf address is missing, outside the
+executable, or held by no symbol stays unattributed. The table is read once
+per session, only when a stack needs a name, after the sampler has stopped;
+a session that cannot read it says so on stderr and names nothing.
+
+A named leaf says which function the one recorded sample of its stored stack
+was running. Its callers stay unknown: naming does not unwind any further.
+Where the unwinder stopped at that frame, as it does in code without unwind
+entries, the SVG shows the name directly under its thread, not under the
+code that called it.
+
+One leaf per stored stack. pprof stores a sample on an existing stack when
+the thread, the number of captured frames and each frame's enclosing
+function address are equal, and a frame with no unwind entry has a NULL
+enclosing function address. It keeps the instruction pointers of one of
+those samples. So every sample on one thread whose leaf has no unwind entry,
+at the same depth, lands in one stored stack, and naming looks up only the
+leaf of the sample pprof kept. The name and `leaf_named` describe that one
+sample's leaf, but cover the stack's whole count, which can include
+unwind-less samples whose leaves were in another unwind-less function, in a
+gap between symbols, or in another module. Those samples carry the kept
+sample's name and leave the `unattributed` count with it, and the 2% refusal
+counts them as attributed. A leaf outside the executable or held by no
+symbol keeps its stack unattributed only when it is the kept sample's leaf.
+This cannot be undone from pprof's stored stacks. The table's `leaf_addr`
+has the same limit (see "What one row is" below).
 
 When `RAVEL_BENCH_PROFILE_UNATTRIBUTED_TSV` names a path (profiling feature
 only), each session also writes a tab-separated table of its unattributed
@@ -253,7 +282,9 @@ stacks with equal `thread`, `frames_unwound`, `frames_kept` and `leaf_addr`,
 and its count is the sum of their counts. So `leaf_addr` is the leaf of one
 sample of each stack, not of every sample in `count`: the others can
 have their leaves elsewhere in the same function, and where a frame's
-enclosing function is unknown, in another module. Rows come largest count
+enclosing function is unknown, in another module. Leaf naming has the same
+limit, since it names a stack from this one leaf (see "One leaf per stored
+stack" above). Rows come largest count
 first. The last line is `total<TAB><sum of counts>`; the stacks and the
 stats line come from one snapshot of the sampler, after leaf naming, so it
 equals `unattributed` in the stats line, and a stack whose leaf was named has
