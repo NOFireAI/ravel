@@ -212,12 +212,16 @@ pub fn profile_requested() -> bool {
 ///
 /// Separately, the four 2,000,000-line reruns of `logs_ingest_alloc` on a
 /// release frame-pointer build (issue #5195) measured 2.52% to 3.83%
-/// unattributed under either rule, above this threshold. Their unattributed
-/// stacks were not inspected; in the 200,000-line release diagnostic run the
-/// 44 unattributed samples were all one-frame stacks named `Unknown`
-/// (benchmarks/logs-ingest-cpu/allocator.md). An enforced [`ProfileSession::from_env`] lane on a
-/// similar workload may therefore refuse on `main` as well; that has not been
-/// measured on those lanes.
+/// unattributed under either rule, above this threshold. Issue #5337
+/// inspected two later runs at 997 Hz, which left 2.5% to 3.8% unattributed:
+/// 777 of their 778 unattributed samples, over both runs and both arms, had
+/// their leaf in `blake3_compress_in_place_avx512`, hand-written assembly
+/// with no unwind entry, where pprof's unwinder stops and its resolution
+/// names the one frame `Unknown`. Such a leaf is now named from the
+/// executable's symbol table before counting, when the table holds a symbol
+/// for it, and the sample counts as attributed (see
+/// `crates/ravel-bench/PROFILING.md`, "Leaves named from the symbol table").
+/// `logs_ingest_alloc` has not been re-measured with that rule.
 /// 2% sits an order of magnitude below the 33.95% a build without frame
 /// pointers produced. The constant is pinned by a test so loosening it is a
 /// deliberate edit, not a silent drift.
@@ -850,17 +854,10 @@ impl SessionStats {
 
     /// `samples / expected_samples`; `0.0` when nothing was expected.
     ///
-    /// The figure counts samples the report kept, so it also falls for
-    /// reasons other than lost timer expiries, and it does not say which.
-    /// Three causes are known, and they do not account for every missing
-    /// sample: the sampler discards on purpose a signal whose interrupted
-    /// address lies in a blocklisted library (matched by substring: `libc`,
-    /// `libgcc`, `pthread`, `vdso`, which also catches `libcrypto` and
-    /// `libc++`), and a tick that finds the sampler's lock busy; and, derived
-    /// from how the kernel checks a process-wide `ITIMER_PROF` on its
-    /// scheduler tick rather than measured, at most about one signal per tick
-    /// (`CONFIG_HZ` per second) whatever `hz` is and however many threads are
-    /// busy.
+    /// The figure counts samples the report kept, so it falls below 1 for
+    /// more than one reason and does not say which. The known limits are in
+    /// `crates/ravel-bench/PROFILING.md`, "Reading the stats line and the
+    /// unattributed table".
     pub fn samples_ratio(&self) -> f64 {
         let expected = self.expected_samples();
         if expected == 0.0 {
@@ -1291,9 +1288,11 @@ mod imp {
             self.active.is_some()
         }
 
-        /// Starts a session writing to an explicit path, ignoring the
-        /// environment. Used by the crate's own test and by any caller that has
-        /// already resolved an output path. Does not enforce the
+        /// Starts a session writing to an explicit path. It does not read
+        /// [`PROFILE_ENV`]; it does read [`UNATTRIBUTED_TSV_ENV`] for the
+        /// unattributed table, as every session does. Used by the crate's own
+        /// test and by any caller that has already resolved an output path.
+        /// Does not enforce the
         /// unattributed-share check on `finish` (it reports the share instead)
         /// nor the frame-pointer build check, so a test can drive the sampler
         /// without the process exiting under it.
@@ -2783,12 +2782,8 @@ mod stats_tests {
         fn real_sampler_stats_match_the_report() {
             let _turn = PROFILER.lock().unwrap_or_else(|e| e.into_inner());
             let svg = tmp("stats.svg");
-            // 97 Hz, not the ingest lane's 997: derived from how the kernel
-            // checks a process-wide ITIMER_PROF on its scheduler tick, not
-            // measured, it delivers at most about one signal per tick, so at
-            // 997 Hz a CONFIG_HZ=250 kernel would give a ratio near 0.25 on
-            // one busy thread. 97 Hz stays below the tick rate of a
-            // CONFIG_HZ=100, 250 or 1000 kernel, so that cap does not bind.
+            // 97 Hz, below the scheduler tick rate that caps delivery; see
+            // the tick limit in PROFILING.md, "Reading the stats line".
             let session = ProfileSession::to_path_with_hz("stats-test", svg.clone(), 97);
             std::hint::black_box(spin_for(Duration::from_millis(1_500)));
             let (report, _, stats) = session.finish_report().expect("active session");
