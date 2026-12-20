@@ -87,6 +87,8 @@ Selection:
   value `strict`, an absent header, and any unknown value all mean "strict
   under the process default", so `strict` is not an opt-out of
   `--strict-flush-policy arrival`; `strict-aged` is.
+  An absent header no longer means strict by default: see the
+  buffered-default amendment below.
 
 A per-tenant setting is deliberately not part of this ADR. `TenantConfig`
 is a protobuf record whose field set is versioned (`proto/ravel/sys.proto`
@@ -738,3 +740,15 @@ The doc comment on the over-ceiling case in
 the shed path's credential check has no side effect. That is true of that
 test's own request, which carries no credential, but not of the shed path
 in general. It is corrected with the next change to that file.
+
+## Amendment (2026-12-20): the buffered-default amendment (ADR-5361)
+
+<!-- amendment-applies: sections="Decision" pointer="buffered-default amendment" -->
+
+Decision 1 read an absent `x-ravel-ingest-mode` header as "strict under the
+process default". ADR-5361 gives that case to a new flag,
+`--default-ingest-mode`, whose default is `buffered`. A request that names
+no mode but carries `x-ravel-idempotency-key` is strict. The rest of
+decision 1 stands: `strict` and any unknown value mean strict under
+`--strict-flush-policy`, the two explicit strict values override that
+policy, and Remote Write is strict and reads only that policy.
