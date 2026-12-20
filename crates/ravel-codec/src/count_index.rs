@@ -104,6 +104,25 @@ pub enum AbandonCause {
     /// The builder refused a call its caller made; the caller dropped the index
     /// rather than fail the output.
     BuilderError,
+    /// A part's staged blocks differ from the blocks SKIP_IDX level 0 of the
+    /// bytes it is PUT with lists, in number or in rows per block, or those
+    /// bytes' SKIP_IDX does not decode (ADR-5255 writer-scope amendment).
+    BlockGeometry,
+}
+
+impl AbandonCause {
+    /// The cause's reported reason: one snake_case word per cause, as logs
+    /// and reports name it.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::StagingOverflow => "staging_overflow",
+            Self::MergeOverBudget => "merge_over_budget",
+            Self::CommitOrder => "commit_order",
+            Self::CommitMismatch => "commit_mismatch",
+            Self::BuilderError => "builder_error",
+            Self::BlockGeometry => "block_geometry",
+        }
+    }
 }
 
 impl fmt::Display for AbandonCause {
@@ -114,6 +133,7 @@ impl fmt::Display for AbandonCause {
             Self::CommitOrder => "a worker committed its parts out of part order",
             Self::CommitMismatch => "the committed parts are not the published parts",
             Self::BuilderError => "the builder refused a call",
+            Self::BlockGeometry => "the staged blocks differ from the part's bytes",
         })
     }
 }
@@ -570,6 +590,30 @@ impl StagedPart {
     /// Blocks staged so far, the open one included.
     pub fn blocks(&self) -> u64 {
         u64::from(self.blocks)
+    }
+
+    /// Whether a block is open: begun and not ended.
+    pub fn has_open_block(&self) -> bool {
+        self.open
+    }
+
+    /// Whether the part was staged by a builder that had abandoned the index,
+    /// or abandoned it while staging; such a part keeps no blocks.
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned
+    }
+
+    /// The rows of each closed block, in staging order, read from its staged
+    /// counts: `None` for a block whose staged bytes do not decode. Once the
+    /// part or its builder abandons the index, no later block is kept, so the
+    /// rows then cover fewer blocks than [`Self::blocks`] counts.
+    pub fn closed_block_rows(&self) -> impl Iterator<Item = Option<u32>> + '_ {
+        self.closed.iter().map(|block| {
+            let mut pos = 0;
+            get_uvarint(block, &mut pos)
+                .ok()
+                .and_then(|rows| u32::try_from(rows).ok())
+        })
     }
 
     /// Heap bytes the part holds, from its allocations' capacities.
@@ -3321,5 +3365,53 @@ mod tests {
         assert_eq!(out.abandoned, Some(AbandonCause::CommitOrder));
         assert!(out.terms.is_empty());
         assert_eq!(out.total_blocks, 6);
+    }
+
+    /// A staged part lists each closed block's rows from its staged counts,
+    /// empty rows included, and no block it has not closed.
+    #[test]
+    fn closed_block_rows_are_the_staged_rows() {
+        let mut b = builder(1 << 20);
+        let mut s = b.stage_part();
+        for rows in [2usize, 0, 5] {
+            b.stage_begin_block(&mut s).unwrap();
+            for _ in 0..rows {
+                b.stage_row(&mut s, ["error", "code"]).unwrap();
+            }
+            b.stage_end_block(&mut s).unwrap();
+        }
+        b.stage_begin_block(&mut s).unwrap();
+        b.stage_row(&mut s, ["open"]).unwrap();
+        assert!(s.has_open_block());
+        assert_eq!(s.blocks(), 4);
+        assert_eq!(
+            s.closed_block_rows().collect::<Vec<_>>(),
+            vec![Some(2), Some(0), Some(5)]
+        );
+        b.stage_end_block(&mut s).unwrap();
+        assert!(!s.has_open_block());
+        assert_eq!(s.closed_block_rows().count(), 4);
+        assert!(!s.is_abandoned());
+    }
+
+    /// Each abandon cause reports one distinct snake_case reason.
+    #[test]
+    fn abandon_reasons_are_distinct() {
+        let causes = [
+            AbandonCause::StagingOverflow,
+            AbandonCause::MergeOverBudget,
+            AbandonCause::CommitOrder,
+            AbandonCause::CommitMismatch,
+            AbandonCause::BuilderError,
+            AbandonCause::BlockGeometry,
+        ];
+        let reasons: BTreeSet<&str> = causes.iter().map(AbandonCause::reason).collect();
+        assert_eq!(reasons.len(), causes.len());
+        assert_eq!(AbandonCause::BlockGeometry.reason(), "block_geometry");
+        assert!(
+            reasons
+                .iter()
+                .all(|r| r.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'))
+        );
     }
 }

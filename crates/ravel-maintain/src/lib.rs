@@ -93,7 +93,7 @@ pub use audit_retention::{AuditRetentionOutcome, sweep_audit_retention};
 pub use bucket::Bucket;
 pub use claim_guard::{Acquire, Checkpoint, ClaimGuard, ClaimSkip, ClaimSkipReason, Verdict};
 pub use clock::{Clock, FixedClock};
-pub use codec::{RsegCodec, SegmentCodec};
+pub use codec::{BuiltOutput, RsegCodec, SegmentCodec};
 pub use compact::{
     COMPACTION_INPUT_SKIP_SIGNALS, ClaimAcquisition, ClaimedCompaction, CompactionInputSkipReason,
     CompactionOutcome, CompactionRefusedReason, buckets_held_out_of_window_total,

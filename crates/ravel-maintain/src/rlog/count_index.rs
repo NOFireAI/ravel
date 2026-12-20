@@ -37,13 +37,15 @@ use ravel_codec::count_index::{
     AbandonCause, CountIndexBuilder, CountIndexError, CountIndexOutput, CountIndexStats,
     StagedPart, WorkerResult, merge_scratch_bytes, merge_workers,
 };
-use ravel_codec::tokenizer::TOKENIZER_ID;
+use ravel_codec::tokenizer::{TOKENIZER_ID, tokenizer_id_matches_runtime};
 use ravel_logseg::bloom::TokenSink;
 use ravel_logseg::columns::ColumnSelection;
 use ravel_logseg::encoding::Enc;
 use ravel_logseg::page_dir::PageLoc;
 use ravel_logseg::record::{COL_BODY, COL_STREAM_REF, COL_TS, FIRST_DYNAMIC_COL};
+use ravel_logseg::reader::MAX_BLOCKS;
 use ravel_logseg::rlog_codec::MAX_DICT_ENTRIES;
+use ravel_logseg::skip_index::SkipIndex;
 use ravel_logseg::tokenizer::for_each_token_bytes;
 use ravel_logseg::{
     BodyTokenSink, LogSegError, Predicate, RlogConfig, RlogReader, SegmentDirectories,
@@ -61,6 +63,9 @@ pub const NOT_BUILT_SIGNAL: &str = "signal_not_logs";
 /// [`CountIndexResult::NotBuilt`] reason: a builder's share of the budget is
 /// under the builder's minimum, or cannot hold its part of the merge scratch.
 pub const NOT_BUILT_SHARE_TOO_SMALL: &str = "share_too_small";
+/// [`CountIndexResult::NotBuilt`] reason: this process's tokenizer tables
+/// digest differs from [`TOKENIZER_ID`], so it starts no builder (decision 2).
+pub const NOT_BUILT_TOKENIZER: &str = "tokenizer";
 
 /// What one compaction output's count index came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,8 +76,8 @@ pub enum CountIndexResult {
     /// only the blocks committed before.
     Built(CountIndexOutput),
     /// The output got no index and its parts carry no counts: `reason` is
-    /// [`NOT_BUILT_SCATTER`], [`NOT_BUILT_SIGNAL`] or
-    /// [`NOT_BUILT_SHARE_TOO_SMALL`].
+    /// [`NOT_BUILT_SCATTER`], [`NOT_BUILT_SIGNAL`],
+    /// [`NOT_BUILT_SHARE_TOO_SMALL`] or [`NOT_BUILT_TOKENIZER`].
     NotBuilt { reason: &'static str },
 }
 
@@ -105,6 +110,15 @@ struct ReportInner {
     /// The run tracker's live probe term as each read-back started.
     #[cfg(test)]
     probe_terms: Mutex<Vec<u64>>,
+    /// Makes the process-start tokenizer check answer false.
+    #[cfg(test)]
+    tokenizer_mismatch: std::sync::atomic::AtomicBool,
+    /// The geometry fault each staging opened next is staged with, in order.
+    #[cfg(test)]
+    geometry_faults: Mutex<std::collections::VecDeque<GeometryFault>>,
+    /// Each block check a commit ran, in commit order.
+    #[cfg(test)]
+    geometry_checks: Mutex<Vec<GeometryCheckSeen>>,
 }
 
 impl CountIndexReport {
@@ -194,6 +208,27 @@ impl CountIndexReport {
         lock(&self.inner.probe_terms).clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_tokenizer_check(&self) {
+        self.inner.tokenizer_mismatch.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn fails_tokenizer_check(&self) -> bool {
+        self.inner.tokenizer_mismatch.load(Ordering::Relaxed)
+    }
+
+    /// Stages the next stagings opened with `faults`, one each, in order.
+    #[cfg(test)]
+    pub(crate) fn fault_geometry(&self, faults: impl IntoIterator<Item = GeometryFault>) {
+        lock(&self.inner.geometry_faults).extend(faults);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn geometry_checks(&self) -> Vec<GeometryCheckSeen> {
+        lock(&self.inner.geometry_checks).clone()
+    }
+
     /// Every output's result recorded so far, oldest first, leaving none.
     pub fn take_outputs(&self) -> Vec<CountIndexResult> {
         std::mem::take(&mut *lock(&self.inner.outputs))
@@ -234,15 +269,41 @@ pub(crate) enum IndexPlan {
 }
 
 /// The plan for a compaction output of `signal`: only logs outputs build
-/// (decision 1), and only with `count_index_build` on.
-pub(crate) fn plan_for(config: &CompactorConfig, signal: Signal) -> IndexPlan {
+/// (decision 1), only with `count_index_build` on, and only in a process
+/// whose tokenizer check passed (decision 2). `tokenizer_ok` is that check,
+/// [`tokenizer_check`] outside tests, asked only for a logs output with the
+/// build on.
+pub(crate) fn plan_for(
+    config: &CompactorConfig,
+    signal: Signal,
+    tokenizer_ok: impl FnOnce() -> bool,
+) -> IndexPlan {
     if !config.count_index_build {
         IndexPlan::Off
     } else if signal != Signal::Logs {
         IndexPlan::NotBuilt(NOT_BUILT_SIGNAL)
+    } else if !tokenizer_ok() {
+        IndexPlan::NotBuilt(NOT_BUILT_TOKENIZER)
     } else {
         IndexPlan::Build
     }
+}
+
+/// The process-start tokenizer check (decision 2): whether this build's
+/// tokenizer tables digest equals [`TOKENIZER_ID`]'s, computed once per
+/// process. A test fails it through the installed report.
+pub(crate) fn tokenizer_check(config: &CompactorConfig) -> bool {
+    #[cfg(test)]
+    if config
+        .count_index_report
+        .as_ref()
+        .is_some_and(CountIndexReport::fails_tokenizer_check)
+    {
+        return false;
+    }
+    #[cfg(not(test))]
+    let _ = config;
+    tokenizer_id_matches_runtime()
 }
 
 /// The `count` workers an output's `plan` starts with, each with an equal
@@ -369,6 +430,12 @@ impl CountIndexWorker {
         if let Some(report) = &self.report {
             report.inner.stagings.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(test)]
+        let fault = self
+            .report
+            .as_ref()
+            .and_then(|r| lock(&r.inner.geometry_faults).pop_front())
+            .map(FaultState::new);
         Some(Arc::new(Mutex::new(PartStaging {
             worker: Arc::clone(&self.state),
             staged: Some(staged),
@@ -379,14 +446,20 @@ impl CountIndexWorker {
             buffers_charged: 0,
             buffers_refused: false,
             error: None,
+            #[cfg(test)]
+            fault,
         })))
     }
 
     /// Commits the staging of the encode whose bytes are PUT as part
-    /// `part_index`; its encode must have ended. A staging still held, or one
-    /// the builder refused, abandons the index
-    /// ([`AbandonCause::BuilderError`]); the compaction goes on either way.
-    pub(crate) fn commit(&self, slot: StagingSlot, part_index: u32) {
+    /// `part_index`; its encode must have ended, and `object` is the part's
+    /// bytes. A staging still held, or one the builder refused, abandons the
+    /// index ([`AbandonCause::BuilderError`]). So does a staging whose blocks
+    /// differ from the blocks SKIP_IDX level 0 of `object` lists, in number or
+    /// in rows per block ([`AbandonCause::BlockGeometry`]): that check decodes
+    /// the footer and SKIP_IDX of `object`, once per committed part. The
+    /// compaction goes on either way.
+    pub(crate) fn commit(&self, slot: StagingSlot, part_index: u32, object: &[u8]) {
         let Ok(staging) = Arc::try_unwrap(slot) else {
             self.abandon(AbandonCause::BuilderError);
             return;
@@ -396,6 +469,20 @@ impl CountIndexWorker {
         let staged = staging.staged.take();
         staging.release_charges();
         drop(staging);
+        // Checked outside the worker's lock, and only for a staging that kept
+        // its blocks: one with a block open is abandoned below, and one whose
+        // builder abandoned commits nothing.
+        let geometry_ok = match &staged {
+            Some(s)
+                if error.is_none()
+                    && !s.is_abandoned()
+                    && !s.has_open_block()
+                    && !lock(&self.state).builder.is_abandoned() =>
+            {
+                Some(self.blocks_match(s, part_index, object))
+            }
+            _ => None,
+        };
         let mut state = lock(&self.state);
         let Some(staged) = staged else {
             state.builder.abandon_with(AbandonCause::BuilderError);
@@ -406,12 +493,43 @@ impl CountIndexWorker {
             state.builder.abandon_with(AbandonCause::BuilderError);
             return;
         }
+        if geometry_ok == Some(false) {
+            let _ = state.builder.discard_staged(staged);
+            state.builder.abandon_with(AbandonCause::BlockGeometry);
+            return;
+        }
         let blocks = staged.blocks();
         match state.builder.commit_staged(staged) {
             Ok(()) | Err(CountIndexError::Abandoned(_)) => {}
             Err(_) => state.builder.abandon_with(AbandonCause::BuilderError),
         }
         state.parts.push((part_index, blocks));
+    }
+
+    /// Whether `staged`'s closed blocks are the blocks SKIP_IDX level 0 of
+    /// `object` lists, in number and in rows per block. Bytes whose SKIP_IDX
+    /// does not decode do not match.
+    fn blocks_match(&self, staged: &StagedPart, part_index: u32, object: &[u8]) -> bool {
+        let put = put_skip_index(object);
+        let ok = put.as_ref().is_ok_and(|skip| {
+            staged
+                .closed_block_rows()
+                .eq(skip.l0.iter().map(|e| Some(e.record_count)))
+        });
+        #[cfg(test)]
+        if let Some(report) = &self.report {
+            lock(&report.inner.geometry_checks).push(GeometryCheckSeen {
+                part_index,
+                staged: staged.closed_block_rows().map(|r| r.unwrap_or(u32::MAX)).collect(),
+                put: put.map_or_else(
+                    |_| Vec::new(),
+                    |skip| skip.l0.iter().map(|e| e.record_count).collect(),
+                ),
+            });
+        }
+        #[cfg(not(test))]
+        let _ = part_index;
+        ok
     }
 
     fn abandon(&self, cause: AbandonCause) {
@@ -443,6 +561,17 @@ impl CountIndexWorker {
             }
         }
     }
+}
+
+/// The SKIP_IDX of `object`, an encoded RLOG part, whose level 0 lists each
+/// block's rows: the footer and SKIP_IDX are decoded, nothing else.
+fn put_skip_index(object: &[u8]) -> std::result::Result<SkipIndex, LogSegError> {
+    let footer = ravel_logseg::footer::open(object)?;
+    let desc = footer
+        .section(ravel_logseg::footer::kind::SKIP_IDX)
+        .ok_or_else(|| LogSegError::Corrupted("count-index block check: no SKIP_IDX".into()))?;
+    let raw = ravel_logseg::reader::read_section(object, desc, &RlogConfig::default())?;
+    SkipIndex::decode(&raw, MAX_BLOCKS)
 }
 
 /// A finished worker and the parts it committed. `worker` is `None` for a
@@ -1009,6 +1138,64 @@ pub(crate) struct PartStaging {
     /// The first builder error other than abandonment; staging stops there
     /// and the commit abandons the index.
     error: Option<CountIndexError>,
+    /// Moves the staged block boundaries away from the bytes'.
+    #[cfg(test)]
+    fault: Option<FaultState>,
+}
+
+/// How a test moves a staging's block boundaries away from those of the
+/// bytes it stages, so the commit's block check sees the difference.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GeometryFault {
+    /// The part's first two blocks are staged as one: one block fewer.
+    JoinFirstTwo,
+    /// The part's first block is staged as two, split after its first row:
+    /// one block more.
+    SplitFirst,
+    /// The second block's first row is staged in the first block: as many
+    /// blocks, one row more in the first and one fewer in the second.
+    MoveRow,
+}
+
+/// A [`GeometryFault`] and where the bytes' blocks and rows stand.
+#[cfg(test)]
+pub(crate) struct FaultState {
+    fault: GeometryFault,
+    /// Blocks of the bytes begun so far.
+    blocks: u32,
+    /// Rows of the bytes' current block begun so far.
+    rows: u32,
+}
+
+#[cfg(test)]
+impl FaultState {
+    fn new(fault: GeometryFault) -> Self {
+        Self {
+            fault,
+            blocks: 0,
+            rows: 0,
+        }
+    }
+
+    /// Whether the bytes' block `blocks - 1` joins the one before it.
+    fn joins(&self, block: u32) -> bool {
+        matches!(
+            self.fault,
+            GeometryFault::JoinFirstTwo | GeometryFault::MoveRow
+        ) && block == 1
+    }
+}
+
+/// One block check a commit ran: the staged rows per block (`u32::MAX` for a
+/// staged block that does not decode) and the rows SKIP_IDX level 0 of the
+/// PUT bytes lists, empty when it does not decode.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GeometryCheckSeen {
+    pub(crate) part_index: u32,
+    pub(crate) staged: Vec<u32>,
+    pub(crate) put: Vec<u32>,
 }
 
 impl PartStaging {
@@ -1142,20 +1329,57 @@ impl TokenSink for PartStaging {
     }
 }
 
-impl BodyTokenSink for PartStaging {
-    fn begin_block(&mut self) {
+impl PartStaging {
+    fn staged_begin_block(&mut self) {
         self.close_row();
         self.stage(|b, s| b.stage_begin_block(s));
     }
 
+    fn staged_end_block(&mut self) {
+        self.close_row();
+        self.stage(|b, s| b.stage_end_block(s));
+    }
+}
+
+impl BodyTokenSink for PartStaging {
+    fn begin_block(&mut self) {
+        #[cfg(test)]
+        if let Some(f) = self.fault.as_mut() {
+            f.blocks += 1;
+            f.rows = 0;
+            if f.joins(f.blocks - 1) {
+                return;
+            }
+        }
+        self.staged_begin_block();
+    }
+
     fn begin_row(&mut self) {
+        #[cfg(test)]
+        if let Some(f) = self.fault.as_mut() {
+            f.rows += 1;
+            let splits = match f.fault {
+                GeometryFault::SplitFirst => f.blocks == 1,
+                GeometryFault::MoveRow => f.blocks == 2,
+                GeometryFault::JoinFirstTwo => false,
+            };
+            if splits && f.rows == 2 {
+                self.staged_end_block();
+                self.staged_begin_block();
+            }
+        }
         self.close_row();
         self.in_row = true;
     }
 
     fn end_block(&mut self) {
-        self.close_row();
-        self.stage(|b, s| b.stage_end_block(s));
+        #[cfg(test)]
+        if let Some(f) = self.fault.as_ref()
+            && f.joins(f.blocks)
+        {
+            return;
+        }
+        self.staged_end_block();
     }
 }
 

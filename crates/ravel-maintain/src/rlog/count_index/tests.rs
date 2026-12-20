@@ -34,6 +34,27 @@ fn used(worker: &CountIndexWorker) -> u64 {
     state.builder.accounted_bytes() + state.builder.reserved_bytes()
 }
 
+/// The blocks `slot` has staged.
+fn staged_blocks(slot: &StagingSlot) -> u64 {
+    lock(slot).staged.as_ref().map_or(0, StagedPart::blocks)
+}
+
+/// An RLOG part of one stream holding `blocks` blocks of `rows` rows each,
+/// as SKIP_IDX level 0 of its bytes lists them.
+fn object_of(blocks: u64, rows: usize) -> Vec<u8> {
+    let mut w = part_writer(rows, true);
+    for i in 0..blocks as usize * rows {
+        w.push(record(0, i as i64, "error code")).expect("push");
+    }
+    let (object, _) = w
+        .finish_compacted_with_stats(1, HASH.to_vec(), 0)
+        .expect("encode");
+    let skip = put_skip_index(&object).expect("SKIP_IDX");
+    let listed: Vec<u32> = skip.l0.iter().map(|e| e.record_count).collect();
+    assert_eq!(listed, vec![rows as u32; blocks as usize], "the part's blocks");
+    object
+}
+
 /// One row of `tokens` into `slot`.
 fn row(slot: &StagingSlot, tokens: &[Vec<u8>]) {
     let mut s = lock(slot);
@@ -94,7 +115,8 @@ fn a_full_share_holds_staging_memo_and_merge_scratch() {
         // starts.
         if blk % 4 == 3 {
             let slot = stagings.remove(0);
-            worker.commit(slot, part);
+            let object = object_of(staged_blocks(&slot), 8);
+            worker.commit(slot, part, &object);
             part += 1;
             stagings.push(worker.stage().expect("staging"));
             check(&stagings);
@@ -121,7 +143,8 @@ fn a_full_share_holds_staging_memo_and_merge_scratch() {
     );
     for slot in stagings {
         // The encodes end before their parts commit.
-        worker.commit(slot, part);
+        let object = object_of(staged_blocks(&slot), 8);
+        worker.commit(slot, part, &object);
         part += 1;
     }
     let published: Vec<u32> = (0..part).collect();
@@ -170,7 +193,8 @@ fn a_share_that_overflows_abandons_within_the_share() {
         worker.stage().is_none(),
         "an abandoned worker stages nothing"
     );
-    worker.commit(slot, 0);
+    // The builder has abandoned, so the commit checks no bytes.
+    worker.commit(slot, 0, &[]);
     let out = merge_output(vec![worker.finish()], &[0]);
     assert_eq!(out.abandoned, Some(AbandonCause::StagingOverflow));
     assert!(out.terms.is_empty());
@@ -190,7 +214,7 @@ fn commit_part(worker: &CountIndexWorker, part: u32, term: &str, rows: u32) {
         }
         s.end_block();
     }
-    worker.commit(slot, part);
+    worker.commit(slot, part, &object_of(1, rows as usize));
 }
 
 fn term_counts(out: &CountIndexOutput, term: &str) -> Vec<u64> {
@@ -255,7 +279,7 @@ fn a_staging_still_held_at_commit_abandons_the_output() {
     let worker = CountIndexWorker::new(1 << 20, 1).expect("worker");
     let slot = worker.stage().expect("staging");
     let held_by_encode = Arc::clone(&slot);
-    worker.commit(slot, 0);
+    worker.commit(slot, 0, &[]);
     drop(held_by_encode);
     let out = merge_output(vec![worker.finish()], &[0]);
     assert_eq!(out.abandoned, Some(AbandonCause::BuilderError));
@@ -297,7 +321,7 @@ fn only_logs_outputs_build() {
         count_index_build: true,
         ..CompactorConfig::default()
     };
-    assert_eq!(plan_for(&on, Signal::Logs), IndexPlan::Build);
+    assert_eq!(plan_for(&on, Signal::Logs, || true), IndexPlan::Build);
     for signal in [
         Signal::Audit,
         Signal::Alerts,
@@ -306,13 +330,13 @@ fn only_logs_outputs_build() {
         Signal::Profiles,
     ] {
         assert_eq!(
-            plan_for(&on, signal),
+            plan_for(&on, signal, || true),
             IndexPlan::NotBuilt(NOT_BUILT_SIGNAL),
             "{signal:?}"
         );
     }
     assert_eq!(
-        plan_for(&CompactorConfig::default(), Signal::Logs),
+        plan_for(&CompactorConfig::default(), Signal::Logs, || true),
         IndexPlan::Off
     );
 }
@@ -431,14 +455,14 @@ fn assert_read_back_is_the_writer(make: &dyn Fn() -> RlogWriter, what: &str) -> 
 
     let by_writer = CountIndexWorker::new(1 << 20, 1).expect("worker");
     let slot = by_writer.stage().expect("staging");
-    make()
+    let (staged_bytes, _) = make()
         .finish_compacted_with_token_sink(1, HASH.to_vec(), 0, &mut *lock(&slot))
         .expect("encode into the staging");
-    by_writer.commit(slot, 0);
+    by_writer.commit(slot, 0, &staged_bytes);
     let by_read = CountIndexWorker::new(1 << 20, 1).expect("worker");
     let slot = by_read.stage_read_back().expect("staging");
     let outcome = stage_object(&slot, &probe).expect("read back");
-    by_read.commit(slot, 0);
+    by_read.commit(slot, 0, &probe);
     assert_eq!(outcome.blocks_decoded, written.blocks.len() as u64);
     assert!(!outcome.refused);
     let a = merge_output(vec![by_writer.finish()], &[0]);
@@ -624,7 +648,7 @@ fn a_read_back_block_that_cannot_fit_is_refused_before_it_is_decoded() {
     );
     assert!(outcome.peak_reserved <= bounds.iter().take(fits).max().copied().unwrap_or(0));
     assert!(lock(&worker.state).builder.is_abandoned());
-    worker.commit(slot, 0);
+    worker.commit(slot, 0, &object);
     assert_nothing_charged(&worker);
     let out = merge_output(vec![worker.finish()], &[0]);
     assert_eq!(out.abandoned, Some(AbandonCause::StagingOverflow));
@@ -710,7 +734,7 @@ fn a_large_row_group_dictionary_reads_back_within_a_level2_share() {
     );
     assert_eq!(outcome.blocks_decoded, blocks as u64);
     assert_eq!(outcome.peak_reserved, bound);
-    worker.commit(slot, 0);
+    worker.commit(slot, 0, &object);
     assert!(!lock(&worker.state).builder.is_abandoned());
     let mut done = vec![worker.finish()];
     done.extend(level2.into_iter().map(CountIndexWorker::finish));
@@ -808,7 +832,7 @@ fn a_read_back_decode_error_abandons_the_index() {
     let slot = worker.stage_read_back().expect("staging");
     let err = stage_object(&slot, &bad).expect_err("a corrupt page");
     assert!(err.to_string().contains("crc"), "{err}");
-    worker.commit(slot, 0);
+    worker.commit(slot, 0, &object);
     assert_nothing_charged(&worker);
     let out = merge_output(vec![worker.finish()], &[0]);
     assert_eq!(out.abandoned, Some(AbandonCause::BuilderError));
