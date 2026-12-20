@@ -269,7 +269,8 @@ to 32 times the PUTs).
   near the backstop plus the flushes in flight. T3 measures the peak
   against the default ceiling. If it sheds at default flags before the
   rate at which it sheds today, the change does not ship as designed (see
-  the kill rule under Expected figures).
+  the kill rule under Expected figures); the
+  lost-lines amendment below replaces that test for T3.
 - A flush encodes and uploads a larger object. Today a flush takes about
   240 ms end to end at the 120,000 step (encode 105 ms, data PUT 74 ms,
   commit 61 ms). Encode time grows with rows. The time a buffered line
@@ -460,7 +461,7 @@ hour after its fold, which cost it 9 LISTs per try against 1.
 
 ## Amendment (2026-12-20): the lost-lines amendment, T2's result and what T3 is judged by
 
-<!-- amendment-applies: sections="Context|Expected figures" pointer="lost-lines amendment" -->
+<!-- amendment-applies: sections="Context|Consequences|Expected figures" pointer="lost-lines amendment" -->
 
 ### T2 missed its shed test
 
@@ -511,6 +512,10 @@ after its retries (`logbench_send_line_errors_total`).
 | PUTs per million lines before compaction, capped buffered, 120,000 step | 30 to 50 | predicted, as registered above; 46 on the bench | above 50: the saving is not what the bench showed, read the trigger split before shipping |
 | sheds per step, both arms | reported | predicted: the capped arm sheds more at 170,000 | no verdict |
 | the 180,000 step | reported | measured 2026-12-19: identical builds lost 0.71M to 4.61M lines | no verdict |
+
+The two T3 rows of the registered table that this one leaves out, L0
+stored bytes per line and compaction GETs per million lines, are still
+reported against their registered bands and still give no verdict.
 
 The run gives no verdict if a base instance loses a line before the 180,000
 step or misses the 170,000 step, if any instance restarts, or if the
