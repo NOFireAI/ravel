@@ -201,6 +201,7 @@ and the `--default-ingest-mode strict` value that prevents it) or
 | `ravel_ingest_flushes_manual_total` | Flushes opened by an explicit, shutdown, or drop-path drain. |
 | `ravel_ingest_put_retries_total` | Retried PUT attempts on the data-object or commit-record path. |
 | `ravel_ingest_abandoned_retry_exhausted_total` | Flushes abandoned by retry-budget or lifetime exhaustion. |
+| `ravel_ingest_abandoned_queue_deadline_total` | Flushes abandoned before any store call because their lifetime ran out while they were queued for a permit or waiting on the write gate. Their already-acknowledged buffered rows are dropped; see [the acknowledged-loss alert](#the-acknowledged-loss-alert). |
 | `ravel_ingest_abandoned_hour_bound_total` | Flushes abandoned at permit grant, before any store call, because the grant came after their pinned ingest hour's end plus `max_flush_lifetime`. The flush is not moved to a later hour, so a buffered flush queued behind a long stall drops its already-acknowledged rows here instead of publishing into an hour the catalog has sealed. Any increase means a shard's permits were held past an hour's bound, normally by a stall on the tenant's own prefix. |
 | `ravel_ingest_abandoned_input_rejected_total` | Flushes abandoned because the input could not build a durable object. |
 | `ravel_ingest_buffered_bytes_total` | Bytes admitted into shard buffers at enqueue time. |
@@ -317,6 +318,51 @@ The other two clock-lag counters do not page:
   moves on a process that is already exiting, so an alert on it fires after
   the process that could act on it is gone. Read it after a rollout, beside
   the history of the refusal counter.
+
+#### The acknowledged-loss alert
+
+A buffered write is acknowledged when it is admitted to memory, so a flush
+that is dropped unwritten loses rows the client was already told were
+accepted, and no client sees an error for them. A strict waiter in the same
+flush gets an error and can retry; a buffered row cannot. Each of the five
+`ravel_ingest_abandoned_*_total` counters counts such a dropped flush:
+`retry_exhausted` (its store calls did not land), `queue_deadline` (its
+lifetime ran out waiting for a permit or the write gate), `hour_bound` (its
+permit came after its ingest hour's bound), `stale_provisioning` (its
+provisioning view stayed untrusted) and `input_rejected` (its rows could not
+be built into an object). The consistency model's buffered mode lists these
+cases. Any increase pages: the rows are gone, and the counter is the only
+place the loss shows.
+
+The rule ships as the `ravel-ingest-loss` group. It fires on the first
+increase, with no `for:`.
+
+```yaml
+groups:
+  - name: ravel-ingest-loss
+    rules:
+      - alert: RavelIngestAcknowledgedRowsDropped
+        expr: |
+          sum by (signal) (increase(ravel_ingest_abandoned_retry_exhausted_total[10m])) > 0
+          or sum by (signal) (increase(ravel_ingest_abandoned_queue_deadline_total[10m])) > 0
+          or sum by (signal) (increase(ravel_ingest_abandoned_hour_bound_total[10m])) > 0
+          or sum by (signal) (increase(ravel_ingest_abandoned_stale_provisioning_total[10m])) > 0
+          or sum by (signal) (increase(ravel_ingest_abandoned_input_rejected_total[10m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: >-
+            Ravel dropped a {{ $labels.signal }} flush unwritten, losing any
+            buffered rows it had already acknowledged
+```
+
+The counters count flushes, not rows, and a flush that held only strict
+waiters loses nothing acknowledged: those waiters were answered with an
+error. On a server under `--default-ingest-mode strict` whose clients never
+send `x-ravel-ingest-mode: buffered`, an increase means writes were refused,
+not lost. The
+[troubleshooting guide](operations/troubleshooting.md#acknowledged-rows-dropped-without-a-crash)
+has the procedure.
 
 #### Per-tenant PUT attribution (`ravel_ingest_attribution_puts_total`)
 

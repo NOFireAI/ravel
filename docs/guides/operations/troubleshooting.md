@@ -330,6 +330,37 @@ token or an immediate read-back. Run the server with
 `--default-ingest-mode strict` (`RAVEL_DEFAULT_INGEST_MODE=strict`) when no
 client may lose an acknowledged write in a crash.
 
+### Acknowledged rows dropped without a crash
+
+**Symptom.** The `RavelIngestAcknowledgedRowsDropped` alert fires, or a
+buffered write that was acknowledged never becomes queryable although no
+process crashed. No client saw an error for those rows.
+
+**Cause.** A flush was dropped unwritten after its buffered rows were
+acknowledged. One of the five `ravel_ingest_abandoned_*_total` counters
+names why: `retry_exhausted` (the data or commit PUT did not land within
+its retries or `max_flush_lifetime`), `queue_deadline` (its lifetime ran out
+queued for a permit or the write gate), `hour_bound` (its permit came after
+its ingest hour's bound), `stale_provisioning` (its provisioning view stayed
+untrusted) or `input_rejected` (its rows could not be built into an object).
+The [consistency model](../../consistency-model.md), buffered mode, lists
+these cases.
+
+**Confirm.** `increase(ravel_ingest_abandoned_<cause>_total[10m]) > 0` on
+the process, by signal.
+
+**Action.**
+
+1. Fix the cause the counter names: a slow or failing store for
+   `retry_exhausted`, a stalled shard for `queue_deadline` and
+   `hour_bound`, failing provisioning reads for `stale_provisioning`, a
+   broken host clock or a writer defect for `input_rejected`.
+2. The dropped rows are not recoverable from Ravel. Have the sender
+   re-send the window if it can.
+3. For writes that must not be lost this way, run the server with
+   `--default-ingest-mode strict` or send `x-ravel-ingest-mode: strict`: a
+   strict write in a dropped flush is answered with an error instead.
+
 ### Sealed commits missing from the snapshot
 
 **Symptom.** A query over a recent window returns fewer series or rows than
