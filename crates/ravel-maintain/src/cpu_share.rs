@@ -94,9 +94,11 @@ pub enum CpuShareReason {
     DeadlineWidening,
     /// Ingest was active, a lone unit's estimate fits the admission limit at
     /// no grant on the share's cores, and the route is available to it
-    /// (switched on and configured, with no route refusal and no
-    /// `share_route` lifetime abandon recorded for its bucket): the share's
-    /// cores, alone, whether or not a count above the share would fit. The
+    /// (switched on and configured, with no route refusal, no `share_route`
+    /// lifetime abandon and no lifetime abandon of a route-priced attempt
+    /// recorded for its bucket): the share's cores, alone, whether or not a
+    /// count above the share would fit. Its estimate at `k = 1` is the route
+    /// model's where the route's sizing accepts the unit. The
     /// merge calls the route there when the unit's geometry sends it to the
     /// two-level merge, and the route's own checks decide whether the route
     /// builds it.

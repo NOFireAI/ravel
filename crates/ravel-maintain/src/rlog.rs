@@ -2102,8 +2102,9 @@ pub(crate) fn predicted_level_workers(
 /// with under a resident `ceiling` and a core `share`, sized as the route
 /// sizes its own run; `None` when the route's sizing refuses the unit.
 ///
-/// At admission only the bucket listing is at hand, so `largest_input` is
-/// the listing's largest stored size, as in [`listing_level1_shape`], where
+/// At admission `largest_input` is the listing's largest stored size, as in
+/// [`listing_level1_shape`], or the decoded per-input cost an earlier
+/// attempt of the bucket learned, where
 /// the route at merge time sizes the spill on the largest input's decoded
 /// group price. The stored size is below the decoded price, so the spill
 /// workers predicted from the listing are at or above the route's own. The

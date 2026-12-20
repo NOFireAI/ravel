@@ -7129,9 +7129,10 @@ fn render_maintain_safety_family(
          every usable core when it fits at none. Its plan line logs \
          cpu_share_reason=\"deadline_widening\" with the cores chosen and the share's cores, and \
          each admitted attempt is counted. A unit that can take the scatter route stays on the \
-         share's cores (cpu_share_reason=\"share_route\") whether or not a count above the share \
-         would fit, and is not counted; an attempt of its bucket planned deadline_widening \
-         after a route refusal or a lifetime abandon of that run is counted. It does not move \
+         share's cores (cpu_share_reason=\"share\" or \"share_route\") whether or not a count \
+         above the share would fit, and is not counted; an attempt of its bucket planned \
+         deadline_widening after a route refusal, or after a lifetime abandon of an attempt \
+         planned share_route or priced by the route model, is counted. It does not move \
          in --mode maintain or for a unit planned while ingest is idle.",
         "counter",
     );
@@ -18194,9 +18195,10 @@ mod tests {
         ));
         assert!(body.contains(
             "A unit that can take the scatter route stays on the share's cores \
-             (cpu_share_reason=\"share_route\") whether or not a count above the share would \
-             fit, and is not counted; an attempt of its bucket planned deadline_widening after \
-             a route refusal or a lifetime abandon of that run is counted."
+             (cpu_share_reason=\"share\" or \"share_route\") whether or not a count above the \
+             share would fit, and is not counted; an attempt of its bucket planned \
+             deadline_widening after a route refusal, or after a lifetime abandon of an attempt \
+             planned share_route or priced by the route model, is counted."
         ));
         assert!(body.contains("# TYPE ravel_maintain_compaction_deadline_widened_total counter\n"));
         assert!(
