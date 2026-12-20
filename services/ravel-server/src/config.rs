@@ -431,6 +431,31 @@ impl StrictFlushPolicy {
     }
 }
 
+/// The `--default-ingest-mode` values (ADR-5361 decision 1): the write mode
+/// of an OTLP or OTAP request that names none in `x-ravel-ingest-mode` and
+/// carries no `x-ravel-idempotency-key`. [`crate::ingest_mode::resolve_write_mode`]
+/// is the one place that applies it. Prometheus Remote Write ignores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum DefaultIngestMode {
+    /// Acknowledge once the write is admitted to memory. A crash can lose
+    /// acknowledged rows that have not flushed yet.
+    #[default]
+    Buffered,
+    /// Acknowledge once the data object and its commit record are in object
+    /// storage, under `--strict-flush-policy`.
+    Strict,
+}
+
+impl DefaultIngestMode {
+    /// The flag value as an operator spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DefaultIngestMode::Buffered => "buffered",
+            DefaultIngestMode::Strict => "strict",
+        }
+    }
+}
+
 /// The `--sql-spill` values (ADR-0954, amended by issue #2416).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum SqlSpillArg {
@@ -1598,6 +1623,27 @@ pub struct Cli {
         default_value_t = StrictFlushPolicy::Aged
     )]
     pub strict_flush_policy: StrictFlushPolicy,
+
+    /// The acknowledgement mode of an OTLP or OTAP request that names none
+    /// (ADR-5361). `buffered` (the default) answers once the write is
+    /// admitted to memory: a crash can lose acknowledged rows until their
+    /// flush, about 2 s plus the flush for a buffer of at least 256 KiB of
+    /// estimated object bytes (`--max-flush-delay`) and about 40 s plus the
+    /// flush for a smaller one (`--max-flush-delay-idle`). `strict` answers
+    /// once the data object and its commit record are in object storage, as
+    /// every request without a header was answered before ADR-5361; it is
+    /// the setting for no acknowledged loss in a crash. A request's
+    /// `x-ravel-ingest-mode` header overrides this flag in both directions,
+    /// a header value Ravel does not know is strict, and a request with an
+    /// `x-ravel-idempotency-key` and no mode header is strict. Prometheus
+    /// Remote Write ignores this flag and is always strict
+    #[arg(
+        long = "default-ingest-mode",
+        value_enum,
+        env = "RAVEL_DEFAULT_INGEST_MODE",
+        default_value_t = DefaultIngestMode::Buffered
+    )]
+    pub default_ingest_mode: DefaultIngestMode,
 
     #[command(flatten)]
     pub ingest: IngestArgs,

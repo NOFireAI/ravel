@@ -170,6 +170,7 @@ fn server_config(agents: AgentsConfig, mode: Mode) -> ServerConfig {
     ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: QueryBudgets {

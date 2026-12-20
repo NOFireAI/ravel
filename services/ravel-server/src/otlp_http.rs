@@ -105,9 +105,13 @@ pub struct GatewayState {
     pub write_gate: Option<Arc<WriteGate>>,
     /// The process default strict flush policy (ADR-2793 decision 1),
     /// resolved from `--strict-flush-policy`. [`resolve_write_mode`] applies
-    /// it to a request whose `x-ravel-ingest-mode` header does not name a
-    /// mode explicitly.
+    /// it to a request it resolves to strict without the header naming
+    /// `strict-arrival` or `strict-aged`.
     pub strict_flush_policy: crate::config::StrictFlushPolicy,
+    /// The process `--default-ingest-mode` (ADR-5361 decision 1).
+    /// [`resolve_write_mode`] applies it to a request that names no mode and
+    /// carries no idempotency key.
+    pub default_ingest_mode: crate::config::DefaultIngestMode,
 }
 
 impl crate::ingest_admission::IngestAdmissionState for GatewayState {
@@ -128,7 +132,8 @@ impl crate::ingest_admission::IngestAdmissionState for GatewayState {
 
     /// The handlers resolve the mode the same way from the same headers.
     fn strict_write(&self, headers: &HeaderMap) -> bool {
-        resolve_write_mode(headers, self.strict_flush_policy) != ravel_ingest::WriteMode::Buffered
+        resolve_write_mode(headers, self.default_ingest_mode, self.strict_flush_policy)
+            != ravel_ingest::WriteMode::Buffered
     }
 }
 
@@ -244,7 +249,11 @@ async fn export_metrics(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let mode = resolve_write_mode(&headers, state.strict_flush_policy);
+    let mode = resolve_write_mode(
+        &headers,
+        state.default_ingest_mode,
+        state.strict_flush_policy,
+    );
 
     // Layer 2 (ADR-0051 section 2) plus gzip dispatch (ADR-0084): charge the
     // byte rate and return the OTLP protobuf bytes, decompressing first when
@@ -344,7 +353,11 @@ async fn export_logs(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let mode = resolve_write_mode(&headers, state.strict_flush_policy);
+    let mode = resolve_write_mode(
+        &headers,
+        state.default_ingest_mode,
+        state.strict_flush_policy,
+    );
     let direct = state.logs_ingest.normalize_metrics.logs_direct().enabled();
     // The wire body, kept for a direct-path request the router hands back
     // after the inflate chunks are gone. `Bytes` clones share the buffer.
@@ -595,7 +608,11 @@ async fn export_traces(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let mode = resolve_write_mode(&headers, state.strict_flush_policy);
+    let mode = resolve_write_mode(
+        &headers,
+        state.default_ingest_mode,
+        state.strict_flush_policy,
+    );
 
     // Layer 2 (ADR-0051 section 2) plus gzip dispatch (ADR-0084): byte rate
     // applies uniformly to every signal including spans (even though spans get
@@ -838,6 +855,7 @@ pub(crate) mod tests {
             ingest_byte_metrics: Arc::new(IngestByteMetrics::new()),
             write_gate: None,
             strict_flush_policy: crate::config::StrictFlushPolicy::Aged,
+            default_ingest_mode: crate::config::DefaultIngestMode::Buffered,
         })
     }
 

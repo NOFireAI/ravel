@@ -421,6 +421,7 @@ fn server_config(cli: &Cli, mode: Mode, tenant: &TenantId) -> anyhow::Result<Ser
     Ok(ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: cli.strict_flush_policy,
+        default_ingest_mode: cli.default_ingest_mode,
         audit_pipeline: None,
         audit_text: Default::default(),
         query_budgets: QueryBudgets {

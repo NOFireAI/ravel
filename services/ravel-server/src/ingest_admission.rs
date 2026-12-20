@@ -679,8 +679,8 @@ fn grpc_head_headers(headers: &HeaderMap) -> HeaderMap {
 /// request over it is shed even when its credentials are also bad.
 ///
 /// After the tenant, a unary export the handler will write strictly (by
-/// `resolve_write_mode` over its metadata under the layer's strict flush
-/// policy) takes its pending strict-ack permit from the routers' shared
+/// `resolve_write_mode` over its metadata under the layer's default ingest
+/// mode and strict flush policy, the handlers' own) takes its pending strict-ack permit from the routers' shared
 /// budget (issue #2805). Over the bound it is refused with the pending-ack
 /// `RESOURCE_EXHAUSTED` once its in-flight permit is released, before tonic
 /// reads its message. The permit reaches the handler in a [`PendingAckHeld`]
@@ -702,6 +702,7 @@ pub struct GrpcIngestAdmissionLayer {
     resolver: Arc<dyn TenantResolver>,
     services: GrpcIngestServices,
     pending_ack: Arc<PendingAckBudget>,
+    default_ingest_mode: crate::config::DefaultIngestMode,
     strict_flush_policy: crate::config::StrictFlushPolicy,
 }
 
@@ -717,13 +718,14 @@ pub struct GrpcIngestServices {
 
 impl GrpcIngestAdmissionLayer {
     /// `pending_ack` is the budget the routers behind the listener hold, and
-    /// `strict_flush_policy` the default their handlers resolve a write's
-    /// mode under.
+    /// `default_ingest_mode` and `strict_flush_policy` the defaults their
+    /// handlers resolve a write's mode under.
     pub fn new(
         controller: Arc<IngestConcurrencyController>,
         resolver: Arc<dyn TenantResolver>,
         services: GrpcIngestServices,
         pending_ack: Arc<PendingAckBudget>,
+        default_ingest_mode: crate::config::DefaultIngestMode,
         strict_flush_policy: crate::config::StrictFlushPolicy,
     ) -> Self {
         GrpcIngestAdmissionLayer {
@@ -731,6 +733,7 @@ impl GrpcIngestAdmissionLayer {
             resolver,
             services,
             pending_ack,
+            default_ingest_mode,
             strict_flush_policy,
         }
     }
@@ -746,6 +749,7 @@ impl<S> Layer<S> for GrpcIngestAdmissionLayer {
             resolver: self.resolver.clone(),
             services: self.services,
             pending_ack: self.pending_ack.clone(),
+            default_ingest_mode: self.default_ingest_mode,
             strict_flush_policy: self.strict_flush_policy,
         }
     }
@@ -758,6 +762,7 @@ pub struct GrpcIngestAdmissionService<S> {
     resolver: Arc<dyn TenantResolver>,
     services: GrpcIngestServices,
     pending_ack: Arc<PendingAckBudget>,
+    default_ingest_mode: crate::config::DefaultIngestMode,
     strict_flush_policy: crate::config::StrictFlushPolicy,
 }
 
@@ -851,8 +856,11 @@ where
         let Some(permit) = permit else {
             return Box::pin(self.inner.call(http::Request::from_parts(parts, body)));
         };
-        let strict = crate::ingest_mode::resolve_write_mode(&headers, self.strict_flush_policy)
-            != ravel_ingest::WriteMode::Buffered;
+        let strict = crate::ingest_mode::resolve_write_mode(
+            &headers,
+            self.default_ingest_mode,
+            self.strict_flush_policy,
+        ) != ravel_ingest::WriteMode::Buffered;
         let pending_ack = if strict {
             match self.pending_ack.try_acquire() {
                 Some(pending_ack) => PendingAckHandle::new(pending_ack),
@@ -1090,6 +1098,7 @@ mod tests {
             resolver(),
             ALL_INGEST_SERVICES,
             Arc::new(PendingAckBudget::new(0)),
+            crate::config::DefaultIngestMode::default(),
             crate::config::StrictFlushPolicy::default(),
         )
     }
@@ -1458,6 +1467,7 @@ mod tests {
                 otap: false,
             },
             Arc::new(PendingAckBudget::new(0)),
+            crate::config::DefaultIngestMode::default(),
             crate::config::StrictFlushPolicy::default(),
         )
         .layer(inner.clone());
@@ -1547,8 +1557,11 @@ mod tests {
         }
 
         fn strict_write(&self, headers: &HeaderMap) -> bool {
-            crate::ingest_mode::resolve_write_mode(headers, crate::config::StrictFlushPolicy::Aged)
-                != ravel_ingest::WriteMode::Buffered
+            crate::ingest_mode::resolve_write_mode(
+                headers,
+                crate::config::DefaultIngestMode::default(),
+                crate::config::StrictFlushPolicy::Aged,
+            ) != ravel_ingest::WriteMode::Buffered
         }
     }
 

@@ -1548,7 +1548,7 @@ fn grouped_request(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// No ingest-mode header: the server default, a durable ack per request.
+    /// `strict` ingest-mode header: a durable ack per request.
     Strict,
     /// `buffered` ingest-mode header; the run flushes everything at the end.
     Buffered,
@@ -1834,6 +1834,7 @@ fn gateway_state(
     let state = Arc::new(GatewayState {
         tenant_resolver: Arc::new(FixedTenant),
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         ingest: ravel_server::ingest::IngestState {
             router: Arc::new(metrics_router),
             limits: IngestLimits::default(),
@@ -2497,9 +2498,13 @@ async fn timed_run(
                 if gzip {
                     req = req.header("content-encoding", "gzip");
                 }
-                if mode == Mode::Buffered {
-                    req = req.header(INGEST_MODE_HEADER, "buffered");
-                }
+                req = req.header(
+                    INGEST_MODE_HEADER,
+                    match mode {
+                        Mode::Strict => "strict",
+                        Mode::Buffered => "buffered",
+                    },
+                );
                 let ok = match req.body(Body::from(body.clone())) {
                     Ok(req) => match PollCpu::new(&poll_clock, app.clone().oneshot(req)).await {
                         Ok(resp) => resp.status().is_success(),

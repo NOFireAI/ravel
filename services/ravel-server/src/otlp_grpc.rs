@@ -69,7 +69,11 @@ impl MetricsService for GrpcMetricsService {
             &request,
             &headers,
         )?;
-        let mode = resolve_write_mode(&headers, self.state.strict_flush_policy);
+        let mode = resolve_write_mode(
+            &headers,
+            self.state.default_ingest_mode,
+            self.state.strict_flush_policy,
+        );
         // The pending strict-ack permit, the same way: normally the layer's,
         // taken on the head; on the direct-call path taken here, before
         // anything normalizes or submits the message (issue #2805).
@@ -316,6 +320,7 @@ mod tests {
                     otap: false,
                 },
                 pending_ack.clone(),
+                state.default_ingest_mode,
                 state.strict_flush_policy,
             ))
             .add_service(LogsServiceServer::new(GrpcLogsService::new(state.clone())));

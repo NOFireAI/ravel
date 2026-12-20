@@ -49,7 +49,11 @@ impl LogsService for GrpcLogsService {
             &request,
             &headers,
         )?;
-        let mode = resolve_write_mode(&headers, self.state.strict_flush_policy);
+        let mode = resolve_write_mode(
+            &headers,
+            self.state.default_ingest_mode,
+            self.state.strict_flush_policy,
+        );
         // See `otlp_grpc::export`: the layer's pending strict-ack permit, or
         // one taken here on the direct-call path (issue #2805).
         let pending_ack = crate::ingest_admission::admit_grpc_pending_ack(
