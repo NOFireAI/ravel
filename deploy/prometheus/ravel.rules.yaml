@@ -398,9 +398,10 @@ groups:
   - name: ravel-ingest-loss
     # Each of the five abandoned-flush counters counts a flush dropped
     # unwritten. A buffered row is acknowledged at enqueue, so its loss reaches
-    # no client as an error; these counters and the server log are the only
-    # signals. A flush with only strict waiters answers them with an error and
-    # loses nothing acknowledged, so an increase is an upper bound on loss.
+    # no client as an error. These counters are the only signal for every
+    # reason; a stale-provisioning drop is also logged at ERROR. A flush with
+    # only strict waiters answers them with an error and loses nothing
+    # acknowledged, so an increase is an upper bound on loss.
     rules:
       - alert: RavelIngestAcknowledgedRowsDropped
         expr: |
