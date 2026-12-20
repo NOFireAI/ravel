@@ -1465,8 +1465,8 @@ pub struct Cli {
     /// `cpu_idle_peak_running` the most held at once, `cpu_idle_busy_ns` and
     /// `cpu_idle_busy_oncpu_ns` its steps' wall and on-CPU time,
     /// `cpu_wait_ns` the wait for a permit, and `cpu_budget_cores`,
-    /// `cpu_peak_running`, `cpu_busy_ns` and `cpu_busy_oncpu_ns` are 0. No
-    /// run has measured it. Off by default.
+    /// `cpu_peak_running`, `cpu_busy_ns` and `cpu_busy_oncpu_ns` are 0. Off
+    /// by default.
     #[arg(long)]
     pub maintain_unit_cpu_low_priority: bool,
 
