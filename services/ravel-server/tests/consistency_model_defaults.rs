@@ -511,8 +511,9 @@ fn documents_stating_the_buffered_default_name_the_window_and_the_strict_flag() 
 /// same document, that acknowledged rows are lost with no crash when a flush
 /// cannot complete within its time budget (docs/consistency-model.md,
 /// buffered mode), so the window does not read as the only way to lose them.
-/// The changelog fragment and the generated flag reference carry the
-/// `--default-ingest-mode` help, so the help is held to it too.
+/// The generated flag reference carries the `--default-ingest-mode` help, so
+/// the help is held to it too. No changelog fragment is listed: a release
+/// folds and deletes them.
 #[test]
 fn documents_stating_the_crash_window_name_the_loss_without_a_crash() {
     const SENTENCE: &str = "Acknowledged rows can also be lost without a crash, when a flush cannot \
@@ -553,7 +554,7 @@ fn documents_stating_the_crash_window_name_the_loss_without_a_crash() {
             SENTENCE,
         ),
         (
-            "changelog.d/5361.changed.md",
+            "docs/guides/kubernetes.md",
             "about 40 s plus the flush",
             SENTENCE,
         ),
