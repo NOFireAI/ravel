@@ -458,6 +458,8 @@ curl -G http://127.0.0.1:4318/api/v1/query \
 
 To guarantee that a query sees a write, pass the commit token from the
 `x-ravel-commit-token` header of the ingest response as `min_commit_token`.
+Only a strict write's response carries one; a buffered write, the OTLP and
+OTAP default, has no token to pass.
 Repeat the parameter if you have more than one token, for example from a
 request that flushed to multiple shards.
 

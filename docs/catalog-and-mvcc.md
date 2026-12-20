@@ -3511,7 +3511,8 @@ kept at least until a fold re-lists those hours.
      previous attempt landed; ack path continues). Different: fatal
      split-brain; crash loudly. With identity pinned, this cannot fire on a
      benign retry.
-4. Ack all requests in the flush with the commit token.
+4. Ack every strict request waiting on the flush with the commit token. A
+   buffered request in the flush was answered at enqueue, with no token.
 
 Crash between 2 and 3 leaves an orphan data object: invisible, GC-eligible
 only after `grace + max_flush_lifetime` with a re-verify before delete
