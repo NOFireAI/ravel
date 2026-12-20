@@ -293,6 +293,44 @@ fn a_staging_still_held_at_commit_abandons_the_output() {
     assert_eq!(out.abandoned, Some(AbandonCause::BuilderError));
 }
 
+/// The block check reads the committed part's bytes: a staging that matches
+/// SKIP_IDX level 0 of them commits, and the same staging against bytes of
+/// another geometry, or against bytes whose SKIP_IDX does not decode,
+/// abandons the output with `BlockGeometry`.
+#[test]
+fn the_block_check_reads_the_committed_bytes() {
+    let stage = |worker: &CountIndexWorker| {
+        let slot = worker.stage().expect("staging");
+        {
+            let mut s = lock(&slot);
+            s.begin_block();
+            for _ in 0..3 {
+                s.begin_row();
+                s.token(b"error");
+            }
+            s.end_block();
+        }
+        slot
+    };
+    let matching = CountIndexWorker::new(1 << 20, 1).expect("worker");
+    matching.commit(stage(&matching), 0, &object_of(1, 3));
+    let out = merge_output(vec![matching.finish()], &[0]);
+    assert_eq!(out.abandoned, None);
+    assert_eq!(term_counts(&out, "error"), [3]);
+
+    for (what, object) in [
+        ("two blocks of three rows", object_of(2, 3)),
+        ("one block of two rows", object_of(1, 2)),
+        ("bytes that do not decode", b"not an rlog part".to_vec()),
+    ] {
+        let worker = CountIndexWorker::new(1 << 20, 1).expect("worker");
+        worker.commit(stage(&worker), 0, &object);
+        let out = merge_output(vec![worker.finish()], &[0]);
+        assert_eq!(out.abandoned, Some(AbandonCause::BlockGeometry), "{what}");
+        assert!(out.terms.is_empty(), "{what}");
+    }
+}
+
 /// A share under the builder's minimum, or one that cannot hold its part of
 /// the merge scratch, starts no worker: the output is `NotBuilt` with
 /// `share_too_small`.
