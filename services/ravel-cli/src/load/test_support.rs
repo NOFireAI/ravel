@@ -312,10 +312,10 @@ pub(super) fn sorted_by_shard_fixture(
 /// `payload_len` bytes of filler per row is what makes the shard buffer's
 /// footprint estimate large enough for the `--target-bytes` regimes to be
 /// distinguishable at unit-test row counts: the estimate charges every
-/// attribute occurrence's key and uncompressed value bytes once per row,
-/// dictionary-encoded or not (`est_columnar_bytes`,
-/// crates/ravel-ingest/src/log_shard.rs), so one row's footprint is about
-/// `payload_len` and one (batch, shard) slice's is that times its rows.
+/// string cell's uncompressed value bytes once per row, and a column's key
+/// once per batch (`est_columnar_bytes`, crates/ravel-ingest/src/log_shard.rs),
+/// so one row's footprint is about `payload_len` and one (batch, shard)
+/// slice's is that times its rows.
 /// `payload` is a record attribute, not a resource attribute, so stream
 /// identity and therefore the shard each row lands on are unchanged.
 pub(super) fn fat_attr_sorted_by_shard_fixture(
