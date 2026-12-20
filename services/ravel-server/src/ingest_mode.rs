@@ -189,8 +189,9 @@ mod tests {
         use DefaultIngestMode as D;
         use StrictFlushPolicy as P;
         use WriteMode as W;
+        type Key = Option<&'static [u8]>;
 
-        let rows: [(Mode, Option<&'static [u8]>, D, P, W); 11] = [
+        let rows: [(Mode, Key, D, P, W); 11] = [
             (Mode::Absent, None, D::Buffered, P::Aged, W::Buffered),
             (Mode::Absent, None, D::Strict, P::Aged, W::Strict),
             (Mode::Absent, None, D::Strict, P::Arrival, W::StrictArrival),
