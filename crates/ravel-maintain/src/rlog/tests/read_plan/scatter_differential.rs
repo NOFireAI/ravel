@@ -2169,6 +2169,227 @@ async fn f2_scatter_under_a_unit_cpu_budget_publishes_the_same_bytes_and_logs_it
     }
 }
 
+/// Issue #5350: F9 built by the route on a CPU share of 3 of 8 usable cores
+/// of 4 physical ones, three times, each on a fresh store and scratch
+/// directory: with [`CompactorConfig::rlog_unit_cpu_low_priority`] off, on
+/// with the low-priority seam giving a pool of 8 stated nice 19, and on with
+/// the seam giving no pool. F9's ceiling holds 13 spill workers at scale 1
+/// (`f9_scatter_sizes_its_workers_under_the_ceiling`), so the cap of 5 the
+/// mode derives here is reachable. The unit is planned alone on the share's
+/// 3 cores, under an admission limit of 1 ms its estimate does not fit, a
+/// clock that never passes the lifetime and a resident ceiling a one-unit
+/// grant keeps. Its reason is `share_route` here, a unit that does not fit
+/// the limit on the share and can take the route; a change to how admission
+/// prices it can plan it `share` instead, which holds it on the same 3
+/// cores and is a unit the mode takes too, so either is accepted. The three
+/// legs leave the same
+/// objects, byte for byte. The route's line carries `cpu_low_priority` and
+/// `cpu_sched_policy` once each: `true` and `nice19` only in the leg on the
+/// pool, with the permits (8) as `cpu_idle_cores`, an idle peak from 1 to 8,
+/// the steps' time as idle busy time, the share figures 0, 5 spill workers
+/// bound by `physical_cores`, and a CPU source asked 0 times; `false` and
+/// `none` in the other two, with 3 spill workers bound by `cores`.
+#[tokio::test]
+async fn f9_scatter_on_the_low_priority_pool_publishes_the_same_bytes_and_logs_its_fields() {
+    type Pool = crate::unit_cpu::MaintainCpuPool;
+
+    /// One leg: the store it published to, the route's built line, and how
+    /// often the low-priority seam was asked.
+    async fn run(
+        fixture: &[Seeded],
+        base: &CompactorConfig,
+        name: &str,
+        low_priority: bool,
+        pool: Option<Arc<Pool>>,
+    ) -> (MemoryStore, String, u64) {
+        let dir = fresh_scratch(name);
+        let ledger = RequestLedger::new();
+        let activity = Arc::new(crate::cpu_share::IngestActivity::new(Arc::new(
+            FixedClock::new(sealed_now_ns()),
+        )));
+        let pacing = crate::compact::UnitPacing::new(Arc::new(FixedClock::new(sealed_now_ns())))
+            .with_admission(0.001 / 3_600.0, Some(8))
+            .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
+                // 3 of 8 cores.
+                0.375,
+                crate::cpu_share::DEFAULT_INGEST_IDLE,
+                activity,
+            ));
+        let config = CompactorConfig {
+            rlog_unit_cpu_low_priority: low_priority,
+            scratch_dir: Some(dir.clone()),
+            unit_pacing: Some(Arc::new(pacing)),
+            request_ledger: Some(ledger.clone()),
+            merge_memory_tracker: Some(MergeMemoryTracker::new()),
+            ..base.clone()
+        };
+        let store = MemoryStore::new();
+        seed_fixture(&store, fixture).await;
+        let (seam, _scope) = Pool::scoped_low_priority(pool);
+        USABLE_CORES_OVERRIDE.with(|c| c.set(Some(8)));
+        crate::unit_cpu::PHYSICAL_CORES_OVERRIDE.with(|c| c.set(Some(Some(4))));
+        let (outcome, log) = compact_captured(&store, &config, false).await;
+        crate::unit_cpu::PHYSICAL_CORES_OVERRIDE.with(|c| c.set(None));
+        USABLE_CORES_OVERRIDE.with(|c| c.set(None));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(
+                outcome,
+                Ok(CompactionOutcome::Compacted {
+                    publish: crate::PublishOutcome::Published,
+                    ..
+                })
+            ),
+            "{name}: {outcome:?}\n{log}"
+        );
+        let run = Run {
+            report: ledger.report(),
+            tracker: MergeMemoryTracker::new(),
+            log,
+        };
+        let plan = run.line("compaction unit planned under a CPU share");
+        assert!(
+            plan.contains("cpu_share_reason=\"share_route\"")
+                || plan.contains("cpu_share_reason=\"share\""),
+            "{name}: {plan}"
+        );
+        assert_eq!(
+            (
+                log_field(&plan, "cpu_share_cores"),
+                log_field(&plan, "usable_cores"),
+                log_field(&plan, "unit_concurrency"),
+            ),
+            (3, 8, 1),
+            "{name}: {plan}"
+        );
+        assert_eq!(run.report.scatter_rows, unit_rows(fixture), "{name}");
+        let built = run.line("scatter route built the unit");
+        println!(
+            "{name}: {}",
+            plan.split_whitespace()
+                .find(|f| f.starts_with("cpu_share_reason="))
+                .unwrap_or("no reason")
+        );
+        (store, built, seam.asked())
+    }
+
+    /// The line's `cpu_low_priority` and `cpu_sched_policy`, each of which
+    /// it must carry exactly once.
+    fn mode_fields(line: &str) -> (bool, String) {
+        for name in ["cpu_low_priority", "cpu_sched_policy"] {
+            let times = line.matches(&format!(" {name}=")).count();
+            assert_eq!(times, 1, "{name} appears {times} times in {line}");
+        }
+        let value = |name: &str| {
+            line.split(&format!(" {name}="))
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or_default()
+                .trim_matches('"')
+                .to_string()
+        };
+        (
+            value("cpu_low_priority") == "true",
+            value("cpu_sched_policy"),
+        )
+    }
+
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+    let source = crate::unit_cpu::FakeCpuSource::reporting(0);
+    let (_process, _own_process) = crate::unit_cpu::ProcessCpu::scoped_with_source(Arc::clone(
+        &source,
+    )
+        as Arc<dyn crate::unit_cpu::CpuSource>);
+    let fixture = f9();
+    let ceiling = two_level_ceiling(&fixture, 12, 1).await;
+    let base = CompactorConfig {
+        rlog_l1_part_memory_target_bytes: Some(ceiling / 8 - 64),
+        rlog_max_l1_part_bytes: Some(ceiling),
+        rlog_range_records: RANGE_QUANTUM,
+        rlog_scatter_route: true,
+        rlog_scatter_scratch_need_percent: 400,
+        merge_cursor_budget_bytes: ceiling,
+        ..two_level_config(ceiling, TWO_LEVEL_RUN_TARGET, None)
+    };
+    let same_objects =
+        |name: &str, reference: &BTreeMap<String, Bytes>, objects: &BTreeMap<String, Bytes>| {
+            assert_eq!(
+                objects.keys().collect::<Vec<_>>(),
+                reference.keys().collect::<Vec<_>>(),
+                "{name}: the same keys"
+            );
+            for (key, bytes) in reference {
+                assert!(objects.get(key) == Some(bytes), "{name}: {key} differs");
+            }
+        };
+
+    let name = "scatter-f9-low-priority-off";
+    let nice19 = Pool::start_reporting(8, crate::unit_cpu::PoolPriority::Nice19).expect("pool");
+    let (store, line, asked) = run(&fixture, &base, name, false, Some(Arc::clone(&nice19))).await;
+    let reference = snapshot(&store).await;
+    assert!(reference.len() > fixture.len(), "the unit was published");
+    assert_eq!(
+        mode_fields(&line),
+        (false, "none".to_string()),
+        "{name}: {line}"
+    );
+    assert_eq!(cpu_fields(&line), [0, 0, 0, 0], "{name}: {line}");
+    assert_eq!(cpu_idle_fields(&line), [0, 0, 0], "{name}: {line}");
+    assert_eq!(log_field_once(&line, "spill_workers"), 3, "{name}: {line}");
+    assert!(
+        line.contains("spill_worker_bound=\"cores\""),
+        "{name}: {line}"
+    );
+    assert_eq!(asked, 0, "{name}: the seam was asked");
+
+    let name = "scatter-f9-low-priority-nice19";
+    let (store, line, asked) = run(&fixture, &base, name, true, Some(nice19)).await;
+    same_objects(name, &reference, &snapshot(&store).await);
+    assert_eq!(
+        mode_fields(&line),
+        (true, "nice19".to_string()),
+        "{name}: {line}"
+    );
+    let [budget, peak, _wait_ns, busy_ns] = cpu_fields(&line);
+    assert_eq!((budget, peak, busy_ns), (0, 0, 0), "{name}: {line}");
+    let [idle_cores, idle_peak, idle_busy_ns] = cpu_idle_fields(&line);
+    assert_eq!(idle_cores, 8, "{name}: {line}");
+    assert!((1..=8).contains(&idle_peak), "{name}: {line}");
+    assert!(idle_busy_ns > 0, "{name}: {line}");
+    let [oncpu_ns, idle_oncpu_ns] = cpu_oncpu_fields(&line);
+    assert_eq!(oncpu_ns, 0, "{name}: {line}");
+    if cfg!(target_os = "linux") {
+        assert!(idle_oncpu_ns > 0, "{name}: {line}");
+    }
+    assert_eq!(log_field_once(&line, "spill_workers"), 5, "{name}: {line}");
+    assert!(
+        line.contains("spill_worker_bound=\"physical_cores\""),
+        "{name}: {line}"
+    );
+    assert_eq!(asked, 1, "{name}");
+    assert_eq!(source.asked(), 0, "{name}: the CPU source was asked");
+
+    let name = "scatter-f9-low-priority-no-pool";
+    let (store, line, asked) = run(&fixture, &base, name, true, None).await;
+    same_objects(name, &reference, &snapshot(&store).await);
+    assert_eq!(
+        mode_fields(&line),
+        (false, "none".to_string()),
+        "{name}: {line}"
+    );
+    assert_eq!(cpu_idle_fields(&line), [0, 0, 0], "{name}: {line}");
+    assert_eq!(log_field_once(&line, "spill_workers"), 3, "{name}: {line}");
+    assert!(
+        line.contains("spill_worker_bound=\"cores\""),
+        "{name}: {line}"
+    );
+    assert_eq!(asked, 1, "{name}");
+    println!(
+        "{} objects the same in the three legs; {idle_peak} of 8 permits at once on the pool",
+        reference.len()
+    );
+}
+
 /// The two on-CPU fields of a route line, each of which the line carries
 /// exactly once: `cpu_busy_oncpu_ns` and `cpu_idle_busy_oncpu_ns`.
 fn cpu_oncpu_fields(line: &str) -> [u64; 2] {

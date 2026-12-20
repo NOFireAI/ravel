@@ -1122,9 +1122,11 @@ where
     Ok(scratch_blocking(move || Ok(job())).await?)
 }
 
-/// Run the CPU-bound step `job` of a spill worker on the blocking pool. With
-/// a unit CPU budget it waits for a permit first and runs under it; with
-/// none it runs as [`blocking`] runs it. Either way a panic in `job` is the
+/// Run the CPU-bound step `job` of a spill worker. With a unit CPU budget it
+/// waits for a permit first and runs under it, on the blocking pool under a
+/// share permit and on the maintenance CPU pool under an idle or a
+/// low-priority one; with none it runs on the blocking pool as [`blocking`]
+/// runs it. Either way a panic in `job` is the
 /// invariant error [`scratch_blocking`] reports. `first_held` marks the
 /// steps a test's probe may hold.
 async fn cpu_step<R, F>(cpu: UnitCpu, first_held: bool, job: F) -> Result<R, SpillError>

@@ -56,7 +56,9 @@
 //! step
 //! ([`WindowWork::emit`]: order, append and cut), a part's encode and a
 //! part's read-back in `finalize_part`. The window step then runs on the
-//! blocking pool; with no budget it runs on the range worker's own task.
+//! blocking pool, or under a low-priority budget, or an idle permit, on the
+//! maintenance CPU pool, where an encode and a read-back run too, without
+//! the read gate; with no budget it runs on the range worker's own task.
 //! Either way it is the same step, and it stops at the first batch whose
 //! cut closes a part, so the closed parts are queued behind the worker's
 //! encoding parts before the rows after them are cut.
@@ -430,9 +432,10 @@ fn cpu_error(e: UnitCpuError) -> ScatterBuildError {
 }
 
 /// Run the CPU-bound step `job` of a range worker. With a unit CPU budget it
-/// waits for a permit and runs on tokio's blocking pool under it, logging to
-/// the caller's tracing dispatcher, and a panic in it resumes here. With
-/// none it runs where `unbudgeted` says.
+/// waits for a permit and runs under it, logging to the caller's tracing
+/// dispatcher: on tokio's blocking pool under a share permit, on the
+/// maintenance CPU pool under an idle or a low-priority one. A panic in it
+/// resumes here. With none it runs where `unbudgeted` says.
 async fn cpu_step<R, F>(
     cpu: &UnitCpu,
     unbudgeted: Unbudgeted,

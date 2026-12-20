@@ -1648,7 +1648,9 @@ pub struct RouteUnitEstimate {
 /// `largest_input`: the listing's largest stored size for a shape from the
 /// listing ([`crate::rlog::listing_level1_shape`]), which is below the
 /// decoded group price the route sizes its spill on, so the spill workers
-/// here are at or above the route's own and the seconds at or below; and
+/// here are at or above the route's own (but for a unit on the low-priority
+/// pool, whose spill can run more workers than are priced here, which the
+/// route model prices at the same seconds) and the seconds at or below; and
 /// the decoded per-input cost for a shape an earlier two-level attempt of
 /// the bucket learned.
 ///
