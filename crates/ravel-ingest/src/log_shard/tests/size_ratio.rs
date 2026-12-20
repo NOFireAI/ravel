@@ -384,8 +384,11 @@ async fn the_ratio_starts_at_one_again_after_the_tenants_state_is_dropped() {
 /// cut at the ratio the last completed flush recorded.
 #[tokio::test]
 async fn a_failed_flush_leaves_the_ratio_unchanged() {
+    // Retry backoff sleeps on the injected clock, which does not move here.
     let config = IngestConfig {
         put_retry_max_attempts: 1,
+        put_retry_base_delay: Duration::ZERO,
+        put_retry_max_delay: Duration::ZERO,
         ..ratio_config()
     };
     // The second flush's data PUT and its one retry, the 2nd and 3rd data
