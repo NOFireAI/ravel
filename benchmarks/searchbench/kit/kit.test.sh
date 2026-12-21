@@ -1387,6 +1387,49 @@ ca_case "compare-all fails a statement whose text differs between the runs" 1 \
 ca_case "compare-all says a LIMIT with no ORDER BY leaves the rows open" 1 \
   '^DIFF Q76: .* \(a LIMIT with no ORDER BY: SQL leaves open which rows are returned\)$' \
   "$(ca_patch Q76 '[[1, "cart", "x"], [3, "ad", "w"]]')"
+# An ORDER BY key that is not an output column leaves no tie to see, so rows
+# compare in order. Catches: an unknown key read as no key, which would make
+# every row one tie group.
+rm -rf "$CA/a" "$CA/b"
+ca_q57='/* Q57 */ SELECT \"scope.name\" FROM logs GROUP BY \"scope.name\" ORDER BY count(*) DESC;'
+python3 "$CA/gen.py" "$CA/a" "{\"round\": 0, \"tag\": \"Q57\", \"entry\": {\"text\": \"$ca_q57\", \"columns\": [\"scope.name\"], \"rows\": [[\"cart\"], [\"ad\"]]}}"
+python3 "$CA/gen.py" "$CA/b" "{\"round\": 0, \"tag\": \"Q57\", \"entry\": {\"text\": \"$ca_q57\", \"columns\": [\"scope.name\"], \"rows\": [[\"ad\"], [\"cart\"]]}}"
+code=0
+python3 "$KIT_SRC/compare-all" "$CA/a" "$CA/b" >"$CA/out.txt" 2>&1 || code=$?
+if [ "$code" = 1 ] && grep -qF 'row 1 differs: the reference holds ["cart"] and this answer ["ad"] (ORDER BY count(*) names no output column, so rows compare in order)' "$CA/out.txt"; then
+  pass "compare-all compares rows in order when an ORDER BY key is not an output column"
+else
+  fail "compare-all unknown ORDER BY key" "exit $code; $(cat "$CA/out.txt")"
+fi
+# Every try is compared, not only the first of a round. Catches: one answer
+# per round read.
+rm -rf "$CA/a" "$CA/b"
+python3 "$CA/gen.py" "$CA/a" && python3 "$CA/gen.py" "$CA/b"
+sed -i '2s/\["ERROR", 3\]/["ERROR", 4]/' "$CA/b/round-2.rows.jsonl"
+code=0
+python3 "$KIT_SRC/compare-all" "$CA/a" "$CA/b" >"$CA/out.txt" 2>&1 || code=$?
+if [ "$code" = 1 ] && grep -q '^DIFF Q56: RUN_B round-2\.rows\.jsonl line 2 against RUN_A round-1\.rows\.jsonl line 1: ' "$CA/out.txt"; then
+  pass "compare-all compares every try of a round"
+else
+  fail "compare-all every try" "exit $code; $(cat "$CA/out.txt")"
+fi
+# Cells compare as parsed JSON values written again: 0.5 and 0.50 are one
+# value, 0.0 and -0.0 are not.
+rm -rf "$CA/a" "$CA/b"
+python3 "$CA/gen.py" "$CA/a" '{"round": 0, "tag": "Q56", "entry": {"text": "/* Q56 */ SELECT severity_text, avg(x) AS m FROM logs GROUP BY severity_text;", "columns": ["severity_text", "m"], "rows": [["INFO", 0.5], ["ERROR", 0.0]]}}'
+cp -r "$CA/a" "$CA/b"
+sed -i 's/\["INFO", 0\.5\]/["INFO", 0.50]/' "$CA/b/round-1.rows.jsonl" "$CA/b/round-2.rows.jsonl"
+code=0
+python3 "$KIT_SRC/compare-all" "$CA/a" "$CA/b" >"$CA/out.txt" 2>&1 || code=$?
+sed -i 's/\["ERROR", 0\.0\]/["ERROR", -0.0]/' "$CA/b/round-2.rows.jsonl"
+code2=0
+python3 "$KIT_SRC/compare-all" "$CA/a" "$CA/b" >"$CA/out2.txt" 2>&1 || code2=$?
+if [ "$code" = 0 ] && grep -q '0\.50' "$CA/b/round-1.rows.jsonl" \
+  && [ "$code2" = 1 ] && grep -qF 'row ["ERROR", 0.0] is held 1 time(s) by the reference and 0 by this answer' "$CA/out2.txt"; then
+  pass "compare-all reads 0.5 and 0.50 as one value and 0.0 and -0.0 as two"
+else
+  fail "compare-all float cells" "exits $code $code2; $(cat "$CA/out.txt" "$CA/out2.txt")"
+fi
 rm -rf "$CA/a" "$CA/b" && mkdir -p "$CA/a" && python3 "$CA/gen.py" "$CA/b"
 code=0
 python3 "$KIT_SRC/compare-all" "$CA/a" "$CA/b" >"$CA/out.txt" 2>&1 || code=$?
@@ -1395,12 +1438,22 @@ python3 "$CA/gen.py" "$CA/a" && rm "$CA/a/round-2.rows.jsonl"
 python3 "$KIT_SRC/compare-all" "$CA/a" "$CA/b" >"$CA/out2.txt" 2>&1 || code2=$?
 code3=0
 python3 "$KIT_SRC/compare-all" "$CA/a" >"$CA/out3.txt" 2>&1 || code3=$?
+python3 "$CA/gen.py" "$CA/a"
+echo '{"tag": "Q56", "rows": []}' >>"$CA/a/round-1.rows.jsonl"
+code4=0
+python3 "$KIT_SRC/compare-all" "$CA/a" "$CA/b" >"$CA/out4.txt" 2>&1 || code4=$?
+python3 "$CA/gen.py" "$CA/a"
+echo '{"tag": "Q99", "call": 1, "columns": [], "rows": []}' >>"$CA/a/round-1.rows.jsonl"
+code5=0
+python3 "$KIT_SRC/compare-all" "$CA/a" "$CA/b" >"$CA/out5.txt" 2>&1 || code5=$?
 if [ "$code" = 2 ] && grep -q 'holds no round-N.results.log' "$CA/out.txt" \
   && [ "$code2" = 2 ] && grep -q 'round 2 of .*round-2.rows.jsonl' "$CA/out2.txt" \
-  && [ "$code3" = 64 ]; then
+  && [ "$code3" = 64 ] \
+  && [ "$code4" = 2 ] && grep -q 'round-1.rows.jsonl line 13 is not an answer' "$CA/out4.txt" \
+  && [ "$code5" = 2 ] && grep -q 'holds an answer for Q99, which round-1.results.log does not name' "$CA/out5.txt"; then
   pass "compare-all exits 2 on an input it cannot read and 64 on bad usage"
 else
-  fail "compare-all unreadable input" "exits $code $code2 $code3; $(cat "$CA/out.txt" "$CA/out2.txt")"
+  fail "compare-all unreadable input" "exits $code $code2 $code3 $code4 $code5; $(cat "$CA/out.txt" "$CA/out2.txt" "$CA/out4.txt" "$CA/out5.txt")"
 fi
 
 # --- fetch.sh --------------------------------------------------------------

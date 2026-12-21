@@ -17,7 +17,8 @@ repository's adapter (`benchmarks/searchbench/ravel/`) into the clone as
 | `fetch.sh RUN_ID` | Downloads `out/`, refuses a failed run, runs `judge` and the hits check. |
 | `judge` | Asserts the run's figures against `prereg.toml`. |
 | `prereg.toml` | The pre-registered bands per dataset, and for `otel_logs_1b` the threshold-route statements and their per-statement band tables (ADR-5173). |
-| `compare-rows FIRST SECOND` | Compares the rows two runs returned for the `ORDER BY ts LIMIT k` statements, tie-aware (ADR-5173 decision 3). Not part of `fetch.sh`. |
+| `compare-rows FIRST SECOND` | Compares the rows two runs returned for the `ORDER BY ts LIMIT k` statements only, tie-aware (ADR-5173 decision 3). Not part of `fetch.sh`. |
+| `compare-all RUN_A RUN_B` | Compares every statement of two runs: each answer row by row, each refusal by its text (ADR-5255 decision 11, experiment S3). Not part of `fetch.sh`. |
 | `teardown.sh RUN_ID [--yes]` | Empties the data bucket and terminates a leftover instance. |
 | `lanes.sh` | Runs named statements cold in several GET-permit and SQL-partition cells against a kept tenant, then runs `lanes-judge`. Not part of the launch flow. |
 | `lanes-judge` | Asserts a lane session's figures against `lanes-prereg.toml` and prints the verdict. |
@@ -200,6 +201,61 @@ statement with a further sort key is compared row for row. `--answers N`
 fails a run that holds another number of answers for a statement (9 for three
 rounds of three tries). It exits 0 when every statement is the same, 1 on any
 `DIFF`, 2 on an input it cannot read.
+
+### Every statement: `compare-all`
+
+`compare-rows` covers the `ORDER BY ts ... LIMIT k` statements and nothing
+else. `compare-all` covers every statement of two fetched `out/` directories,
+answered or refused, as experiment S3 of ADR-5255 (decision 11) needs: every
+statement and round of a run against a forced-scan reference on the same
+tenant and build.
+
+```sh
+benchmarks/searchbench/kit/compare-all runs/REFERENCE/out runs/CANDIDATE/out
+```
+
+It reads every `round-N.results.log` with the `round-N.rows.jsonl` beside it.
+The results log names each statement and its text, and a text that starts
+`UNSUPPORTED:` is that statement's refusal: the adapter sends nothing and
+writes no rows for it. Statements are matched by tag, and every answer and
+refusal of both runs, in every round and try, is compared with the first one
+RUN_A holds for the statement. A statement differs when:
+
+- it is absent from one run, or from one round of a run;
+- its text differs between the two runs;
+- it is refused on one side and answered on the other, or its refusal text
+  differs by any character;
+- a round logged it with no answer (`rows: err`, `rows: timeout`);
+- it has no ORDER BY and the answers hold different multisets of rows: how
+  many times a row appears counts, the order does not;
+- it has an ORDER BY and the answers differ in order. Consecutive rows that
+  tie on every ORDER BY key form a group whose rows may come in any order. When
+  both answers hold the full LIMIT, the last group (and the first, under an
+  OFFSET) may hold other rows as long as it holds as many, which is the cut
+  rule of ADR-5173 decision 3. An ORDER BY key that is not an output column
+  hides the ties, so the rows then compare in order.
+
+Cells compare the way `compare-rows` compares them: each row is parsed as JSON
+and serialised again with `json.dumps`, with no tolerance. `7` and `7.0`
+differ, as do `0.0` and `-0.0`; two spellings of one float value (`0.5` and
+`0.50`) do not.
+
+It prints one `DIFF Qnn: ...` line per differing statement, naming the first
+difference and the two lines it compared, then
+`compare-all: N statement(s) compared, I identical, D different`. A statement
+in one run only counts once in N and once in D. It exits 0 when no statement
+differs, 1 on any difference, 2 on an input it cannot read (no
+`round-N.results.log`, a results log without its rows file, a rows line that is
+not an answer or whose tag the round's log does not name) and 64 on bad usage.
+
+Validate the reference before using it, off against off: run the reference
+configuration twice on the same tenant and build and compare the two runs.
+The expected result is 0 differences. A difference there is the reference
+disagreeing with itself, not a wrong answer of the candidate, and has to be
+explained before an on-against-off comparison means anything. Q76 to Q83 carry
+a LIMIT and no ORDER BY, so SQL does not say which rows they return; their
+`DIFF` lines say so, and this step shows whether the reference returns the
+same rows twice.
 
 The tail-cache ratio is judged per phase: `hot_tail_section_ratio_plan`,
 `hot_tail_section_ratio_probe` and `hot_tail_section_ratio_keyindex` each sum

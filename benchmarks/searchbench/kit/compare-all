@@ -15,7 +15,7 @@ Statements are matched by tag. Every answer and every refusal of both runs is
 compared with the first one RUN_A holds for the statement, so the rounds and
 tries of one run are compared with each other too. A statement:
 
-  - must be in both runs, with the same text;
+  - must be in every round of both runs, with the same text;
   - refused in either run must be refused in every round of both, with the
     same refusal text, character for character;
   - logged with no answer (rows: err, rows: timeout) is a difference;
@@ -61,7 +61,7 @@ HEADER = re.compile(r"^===== Q(\d+) \(rows: ([^)]*)\) =====$")
 LOG_FILE = re.compile(r"round-([0-9]+)\.results\.log$")
 REFUSAL = "UNSUPPORTED:"
 _ORDER_BY = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
-_CLAUSE_END = re.compile(r"\b(?:LIMIT|OFFSET)\b|;|\)", re.IGNORECASE)
+_CLAUSE_END = re.compile(r"\b(?:LIMIT|OFFSET)\b|;", re.IGNORECASE)
 _LIMIT_N = re.compile(r"\bLIMIT\s+(\d+)\b", re.IGNORECASE)
 _OFFSET_N = re.compile(r"\bOFFSET\s+(\d+)\b", re.IGNORECASE)
 _KEY_SUFFIX = re.compile(r"\s+(?:ASC|DESC)?\s*(?:NULLS\s+(?:FIRST|LAST))?\s*$", re.IGNORECASE)
@@ -78,8 +78,17 @@ def order_spec(text):
     start = orders[-1].end()
     end = _CLAUSE_END.search(code, start)
     clause = code[start:end.start() if end else len(code)]
+    items, depth, cur = [], 0, ""
+    for ch in clause:
+        depth += {"(": 1, ")": -1}.get(ch, 0)
+        if ch == "," and depth == 0:
+            items.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    items.append(cur)
     keys = []
-    for item in clause.split(","):
+    for item in items:
         item = _KEY_SUFFIX.sub("", " " + item.strip()).strip()
         if len(item) > 1 and item[0] == item[-1] == '"':
             item = item[1:-1]
