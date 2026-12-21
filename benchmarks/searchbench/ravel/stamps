@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Print the S3 state stamps (ADR-5255 decision 11), one key=value line each,
+# each key exactly once, and append them to stamps.log as one line:
+#
+#   ./stamps before|after
+#
+# From the store: objects (every object under the tenant's prefix),
+# l0_objects, live_objects and live_bytes (the logs data objects the catalog
+# resolves, from `rlog footprint --tenant --json`), cidx_objects (keys under
+# logs/cidx/), pending_erasure (logs/del/*.dreq with no .done) and
+# fold_watermark (the logs HEAD's watermark_hour, `none` before a fold).
+# From the last start-maintain server log (server_log names it, `none` when
+# there is none, and every output count is then 0): outputs_route_scatter
+# ("scatter route built the unit"), outputs_index_published,
+# outputs_index_not_published, outputs_index_abandoned, and
+# outputs_not_published_by_reason and outputs_not_built_by_reason as
+# reason:count pairs or `none`. The only not-built reason the server logs per
+# output is the scatter route. compat_status is family:version pairs from
+# `compat status --json`, or `absent`.
+set -uo pipefail
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "$(dirname "$0")/lib.sh"
+phase="${1:-}"
+case "$phase" in
+  before | after) ;;
+  *) sb_die "usage: stamps before|after" ;;
+esac
+sb_require RAVEL_SB_CLI_BIN RAVEL_SB_TENANT RAVEL_SB_SHARDS
+sb_state
+sb_store_env
+[ -x "$RAVEL_SB_CLI_BIN" ] || sb_die "RAVEL_SB_CLI_BIN is not executable: $RAVEL_SB_CLI_BIN"
+command -v aws >/dev/null 2>&1 || sb_die "stamps needs the aws CLI on PATH"
+sb_tenancy_args
+state="$RAVEL_SB_STATE_DIR"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+prefix="$(sb_tenant_listing "$work/listing.json")" || exit 1
+keys() { jq -rs '.[] | .Contents[]?.Key' "$work/listing.json"; }
+keys >"$work/keys" || sb_die "cannot read the listing of s3://$RAVEL_SB_BUCKET/$prefix"
+objects="$(wc -l <"$work/keys" | tr -d ' ')"
+cidx="$(grep -c "^${prefix}logs/cidx/" "$work/keys")"
+pending=0
+while read -r k; do
+  grep -qxF "${k%.dreq}.done" "$work/keys" || pending=$((pending + 1))
+done < <(grep -E "^${prefix}logs/del/[^/]+\.dreq$" "$work/keys")
+
+sb_cli rlog footprint --tenant "$RAVEL_SB_TENANT" --shards "$RAVEL_SB_SHARDS" --json \
+  >"$work/footprint.json" 2>"$work/footprint.err" \
+  || { tail -n 20 "$work/footprint.err" >&2; sb_die "rlog footprint failed"; }
+read -r live_objects live_bytes l0 < <(jq -r \
+  '"\(.total.object_count) \(.total.total_bytes) \([.objects[] | select(.level == 0)] | length)"' \
+  "$work/footprint.json") || sb_die "cannot read the rlog footprint report"
+
+sb_cli catalog inspect --tenant "$RAVEL_SB_TENANT" --signal logs --json \
+  >"$work/head.json" 2>"$work/head.err" \
+  || { tail -n 20 "$work/head.err" >&2; sb_die "catalog inspect failed"; }
+watermark="$(jq -r 'if .head == null then "none" else .head.watermark_hour end' "$work/head.json")" \
+  || sb_die "cannot read the catalog inspect report"
+
+sb_cli compat status --json >"$work/compat.json" 2>"$work/compat.err" \
+  || { tail -n 20 "$work/compat.err" >&2; sb_die "compat status failed"; }
+compat="$(jq -r 'if .outcome == "absent" then "absent"
+  else [.families[] | "\(.family):\(.active_write_version)"] | join(",") end' "$work/compat.json")" \
+  || sb_die "cannot read the compat status report"
+
+# reasons PATTERN: reason:count pairs of the log lines carrying PATTERN, or none.
+log="$(sb_maintain_log)"
+reasons() {
+  local r
+  [ -n "$log" ] || { printf 'none'; return 0; }
+  r="$(sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -F "$1" | sed -n 's/.* reason=\([A-Za-z0-9_]*\).*/\1/p' \
+    | sort | uniq -c | awk '{ printf "%s%s:%s", (NR > 1 ? "," : ""), $2, $1 }')"
+  printf '%s' "${r:-none}"
+}
+lines() {
+  [ -n "$log" ] || { printf 0; return 0; }
+  sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -cF "$1"
+}
+scatter="$(lines 'scatter route built the unit')"
+not_built="none"
+[ "$scatter" = 0 ] || not_built="scatter:$scatter"
+
+out="$work/stamps"
+{
+  printf 'stamp_phase=%s\n' "$phase"
+  printf 'objects=%s\n' "$objects"
+  printf 'l0_objects=%s\n' "$l0"
+  printf 'live_objects=%s\n' "$live_objects"
+  printf 'live_bytes=%s\n' "$live_bytes"
+  printf 'cidx_objects=%s\n' "$cidx"
+  printf 'pending_erasure=%s\n' "$pending"
+  printf 'fold_watermark=%s\n' "$watermark"
+  printf 'server_log=%s\n' "${log:-none}"
+  printf 'outputs_route_scatter=%s\n' "$scatter"
+  printf 'outputs_index_published=%s\n' "$(lines 'count index published')"
+  printf 'outputs_index_not_published=%s\n' "$(lines 'count index not published')"
+  printf 'outputs_index_abandoned=%s\n' "$(lines 'count index abandoned')"
+  printf 'outputs_not_published_by_reason=%s\n' "$(reasons 'count index not published')"
+  printf 'outputs_not_built_by_reason=%s\n' "$not_built"
+  printf 'compat_status=%s\n' "$compat"
+} >"$out"
+cat "$out"
+printf '%s stamps %s\n' "$(sb_utc_now)" "$(paste -sd' ' "$out")" >>"$state/stamps.log"

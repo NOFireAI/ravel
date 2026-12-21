@@ -79,9 +79,80 @@ sb_aws() {
   )
 }
 
+# sb_tenancy_args: sets SB_TENANCY_ARGS, the tenant-hash flags every ravel-cli
+# and ravel-server invocation carries. With RAVEL_SB_TENANT_HASH_KEY_FILE it is
+# --tenant-hash-key-file with that file as an absolute path (start runs the
+# server from the state directory); without it, --tenant-hash-unkeyed.
+sb_tenancy_args() {
+  local f="${RAVEL_SB_TENANT_HASH_KEY_FILE:-}"
+  if [ -z "$f" ]; then
+    SB_TENANCY_ARGS=(--tenant-hash-unkeyed)
+    return 0
+  fi
+  [ -r "$f" ] || sb_die "RAVEL_SB_TENANT_HASH_KEY_FILE is not a readable file: $f"
+  [[ "$f" == /* ]] || f="$PWD/$f"
+  SB_TENANCY_ARGS=(--tenant-hash-key-file "$f")
+}
+
 # sb_cli ARGS...: ravel-cli against the configured store.
 sb_cli() {
-  "$RAVEL_SB_CLI_BIN" --store s3 --tenant-hash-unkeyed "$@"
+  sb_tenancy_args
+  "$RAVEL_SB_CLI_BIN" --store s3 "${SB_TENANCY_ARGS[@]}" "$@"
+}
+
+# sb_epoch: the wall clock in whole epoch seconds. sb_sleep SECONDS: wait.
+# RAVEL_SB_TEST_CLOCK names a file holding epoch seconds, a test hook: sb_epoch
+# reads it and sb_sleep adds to it instead of sleeping.
+sb_epoch() {
+  if [ -n "${RAVEL_SB_TEST_CLOCK:-}" ]; then
+    cat "$RAVEL_SB_TEST_CLOCK"
+  else
+    date +%s
+  fi
+}
+sb_sleep() {
+  if [ -n "${RAVEL_SB_TEST_CLOCK:-}" ]; then
+    printf '%s\n' "$(($(cat "$RAVEL_SB_TEST_CLOCK") + $1))" >"$RAVEL_SB_TEST_CLOCK"
+  else
+    sleep "$1"
+  fi
+}
+
+# sb_tenant_listing OUT: list-objects-v2 (every page) of the tenant's prefix
+# into OUT, and the prefix on stdout. Call sb_store_env first.
+sb_tenant_listing() {
+  local prefix
+  prefix="$(sb_cli tenancy resolve "$RAVEL_SB_TENANT")" || sb_die "ravel-cli tenancy resolve failed"
+  [[ "$prefix" =~ ^t/[0-9a-zA-Z_-]+/$ ]] || sb_die "tenancy resolve printed no t/<hash>/ prefix: $prefix"
+  sb_aws s3api list-objects-v2 --bucket "$RAVEL_SB_BUCKET" --prefix "$prefix" \
+    --output json >"$1" || sb_die "listing s3://$RAVEL_SB_BUCKET/$prefix failed"
+  printf '%s' "$prefix"
+}
+
+# sb_server_log_failures LOG: prints every line of LOG (ANSI colour removed)
+# that fails a server-compacted load: a count index not published or abandoned
+# (ADR-5255 decision 7, ravel-maintain publish.rs and rlog.rs), a run abandoned
+# past max_compaction_lifetime (publish.rs, erasure_rewrite.rs), or a unit
+# admitted by a forced grant (compact.rs). Exit 0 when it printed any.
+SB_SERVER_FAILURE_PATTERNS=(
+  'count index not published'
+  'count index abandoned'
+  'abandoning without publish'
+  'compaction admitted a unit whose estimate passes the admission limit'
+)
+sb_server_log_failures() {
+  local p args=()
+  for p in "${SB_SERVER_FAILURE_PATTERNS[@]}"; do args+=(-e "$p"); done
+  sed 's/\x1b\[[0-9;]*m//g' "$1" | grep -F "${args[@]}"
+}
+
+# sb_maintain_log: the log of the last start-maintain server, or nothing.
+sb_maintain_log() {
+  local n
+  n="$(cat "$RAVEL_SB_STATE_DIR/maintain.count" 2>/dev/null)" || return 0
+  [[ "$n" =~ ^[0-9]+$ ]] && [ -f "$RAVEL_SB_STATE_DIR/server-$n.log" ] \
+    && printf '%s' "$RAVEL_SB_STATE_DIR/server-$n.log"
+  return 0
 }
 
 # sb_compact_until_sealed STATE_DIR: maintain compact-tenant, repeated until no
