@@ -60,6 +60,17 @@
 //! unit, which gives the reservation back, before it returns, logs one line
 //! and counts the unit's rows as fallback rows on the request ledger.
 //! Errors other than refusals propagate unchanged.
+//!
+//! # The count index
+//!
+//! With [`CompactorConfig::count_index_scatter_build`] and
+//! [`CompactorConfig::count_index_build`] both on, the build of a logs output
+//! also builds its count index ([`ScatterUnit::index_plan`],
+//! docs/adrs/5255-persistent-count-index.md decision 7), under one builder
+//! budget its range workers share and [`build_sizing`] takes out of the
+//! unit's ceiling. The result is for the installed report alone
+//! ([`MergeOutput::report_only_index`]): the output is published without an
+//! index, and publishing one waits for the route's own census cell (#5340).
 
 use std::ops::Range;
 use std::path::Path;
@@ -68,6 +79,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ravel_logseg::{LogStreamId, RlogConfig};
 use ravel_object_store::{ObjectStoreBackend, StoreError};
 
+use super::count_index::IndexPlan;
 use super::scatter_build::{
     ScatterBuildError, ScatterBuildPlan, ScatterBuildStats, WindowPlan, build_parts, plan_windows,
 };
@@ -184,7 +196,7 @@ impl ScatterRefusal {
 /// What [`scatter_merge`] did with a unit.
 pub(super) enum ScatterOutcome {
     /// The route published the unit.
-    Built(MergeOutput),
+    Built(Box<MergeOutput>),
     /// The route declined the unit and released its scratch; the two-level
     /// merge builds it. [`fall_back`] has logged the refusal and put its
     /// label on the request ledger.
@@ -203,6 +215,9 @@ pub(super) struct ScatterUnit<'a> {
     pub(super) catalogs: &'a Arc<[RlogInputCatalog]>,
     pub(super) stream_ids: &'a [LogStreamId],
     pub(super) range_cut: RangeCut,
+    /// [`IndexPlan::Build`] builds the output's count index beside its parts,
+    /// for the report alone.
+    pub(super) index_plan: IndexPlan,
 }
 
 /// Settings a test pins in place of the route's derived ones.
@@ -343,8 +358,17 @@ fn sizing_at(
 /// largest count up to `share` whose share fits that, so it falls with
 /// memory, down to 1. A configured count is not lowered. When the count does
 /// not fit, the route refuses with [`ScatterRefusal::WorkerMemory`].
+///
+/// `index_budget` is what the unit's count-index builders may hold together,
+/// 0 when the route builds none ([`scatter_index_budget`]). It is taken out
+/// of `U` once, before `U` is divided, so `S = (U - index_budget) / W` and
+/// the workers' shares plus the builders' stay within `U` at any `W`. Each
+/// worker's builder then gets `index_budget / W` of it when the build starts
+/// ([`super::count_index::start`]), beside its `S` and not out of it. A
+/// refusal's need counts the budget too.
 fn build_sizing(
     ceiling: u64,
+    index_budget: u64,
     part_target: u64,
     share: usize,
     configured: Option<usize>,
@@ -354,9 +378,11 @@ fn build_sizing(
         stage: "build",
         workers,
         need: range_worker_need(part_target, encode_tasks.unwrap_or(2))
-            .saturating_mul(workers as u64),
+            .saturating_mul(workers as u64)
+            .saturating_add(index_budget),
         ceiling,
     };
+    let ceiling = ceiling.saturating_sub(index_budget);
     if let Some(workers) = configured {
         let workers = workers.max(1);
         return sizing_at(ceiling, part_target, share, workers, encode_tasks)
@@ -379,6 +405,21 @@ fn build_sizing(
             ..s
         })
         .ok_or_else(|| refuse(1))
+}
+
+/// The bytes a route run under `config` keeps for its count-index builders:
+/// one [`CompactorConfig::count_index_builder_budget_bytes`] with both
+/// [`CompactorConfig::count_index_build`] and
+/// [`CompactorConfig::count_index_scatter_build`] on, else 0. It reads the
+/// configuration alone, so the route's plan and admission's prediction of it
+/// ([`predicted_route_workers`]) agree; a unit that then starts no builder,
+/// one of another signal say, runs with that much less.
+fn scatter_index_budget(config: &CompactorConfig) -> u64 {
+    if config.count_index_build && config.count_index_scatter_build {
+        config.count_index_builder_budget_bytes
+    } else {
+        0
+    }
 }
 
 /// The spill knobs [`CompactorConfig`] sets: unlike a [`RouteTuning`] pin,
@@ -471,7 +512,9 @@ fn spill_sizing_capped(
 /// `spill_cap`) and the build sizing ([`build_sizing`]) of a route run under
 /// `ceiling` on `share` cores, with `largest_input` the largest input's
 /// group price and the configured knobs of `config`. The spill is sized
-/// first, so a unit both stages refuse reports the spill's refusal.
+/// first, so a unit both stages refuse reports the spill's refusal. The
+/// count-index budget is taken out of the build's ceiling only: the builders
+/// start with the build, after the spill has ended.
 /// [`RoutePlan::new`] and [`predicted_route_workers`] both size through it;
 /// only the first passes a cap above the share.
 fn route_sizing(
@@ -496,6 +539,7 @@ fn route_sizing(
     )?;
     let build = build_sizing(
         ceiling,
+        scatter_index_budget(config),
         config.rlog_memory_target_bytes(),
         share,
         config.level2_workers,
@@ -928,7 +972,12 @@ struct SpillRead {
 /// spill's read figures, or a refusal with the rows the spill had read when
 /// it was decided (`None` when the spill stopped partway).
 enum InUnit {
-    Built(MergeOutput, Box<ScatterBuildStats>, WindowPlan, SpillRead),
+    Built(
+        Box<MergeOutput>,
+        Box<ScatterBuildStats>,
+        WindowPlan,
+        SpillRead,
+    ),
     Refused(ScatterRefusal, Option<u64>),
 }
 
@@ -1277,18 +1326,20 @@ async fn run_in_unit(
         &spilled.stream_rows,
         &build_plan,
         output,
+        unit.index_plan,
     )
     .await;
     drop_readers(readers).await;
     let built = built.map_err(build_error)?;
     Ok(InUnit::Built(
-        MergeOutput {
+        Box::new(MergeOutput {
             parts: built.parts,
             input_record_count: unit_rows,
             output_record_count: built.stats.rows,
             count_index: None,
             count_index_parts: Vec::new(),
-        },
+            report_only_index: built.count_index,
+        }),
         Box::new(built.stats),
         windows,
         spill_read,
@@ -1305,6 +1356,71 @@ mod tests {
             scratch_dir: Some(std::path::PathBuf::from("/scratch")),
             ..CompactorConfig::default()
         }
+    }
+
+    /// With a count-index budget `B` the build is sized as it is under
+    /// `U - B` without one: a derived worker count falls to fit it, and a
+    /// refusal names the need with `B` in it against the whole ceiling. The
+    /// budget is taken once whatever the worker count, only with both
+    /// switches on, and admission's prediction takes it too.
+    #[test]
+    fn the_count_index_budget_comes_out_of_the_build_ceiling_once() {
+        let gib = 1u64 << 30;
+        let budget = 2 * gib;
+        for (ceiling, configured) in [
+            (16 * gib, None),
+            (64 * gib, None),
+            (16 * gib, Some(4)),
+            (64 * gib, Some(4)),
+        ] {
+            let with = build_sizing(ceiling, budget, MEASURED_PART, 16, configured, None);
+            let less = build_sizing(ceiling - budget, 0, MEASURED_PART, 16, configured, None);
+            assert_eq!(with, less, "{ceiling} {configured:?}");
+            let sized = with.expect("fits");
+            assert!(
+                sized.worker_share_bytes * sized.range_workers as u64 + budget <= ceiling,
+                "{sized:?}"
+            );
+        }
+        let workers = |ceiling, budget| {
+            build_sizing(ceiling, budget, MEASURED_PART, 16, None, None)
+                .expect("fits")
+                .range_workers
+        };
+        assert_eq!((workers(16 * gib, 0), workers(16 * gib, budget)), (5, 4));
+
+        let need = range_worker_need(MEASURED_PART, 2);
+        for (ceiling, budget) in [(need + 99, 100), (50, 100)] {
+            assert_eq!(
+                build_sizing(ceiling, budget, MEASURED_PART, 16, None, None),
+                Err(ScatterRefusal::WorkerMemory {
+                    stage: "build",
+                    workers: 1,
+                    need: need + budget,
+                    ceiling,
+                })
+            );
+        }
+        assert!(build_sizing(need + 100, 100, MEASURED_PART, 16, None, None).is_ok());
+
+        let at = |build, scatter_build| CompactorConfig {
+            count_index_build: build,
+            count_index_scatter_build: scatter_build,
+            count_index_builder_budget_bytes: budget,
+            rlog_l1_part_memory_target_bytes: Some(MEASURED_PART),
+            level2_workers: None,
+            ..config()
+        };
+        for (build, scatter_build, want) in [
+            (true, true, 4),
+            (true, false, 5),
+            (false, true, 5),
+            (false, false, 5),
+        ] {
+            let got = predicted_route_workers(&at(build, scatter_build), 16 * gib, 16, 0);
+            assert_eq!(got.map(|w| w.1), Some(want), "{build} {scatter_build}");
+        }
+        assert!(!CompactorConfig::default().count_index_scatter_build);
     }
 
     /// The part target of the measured shard-hour run (ADR-3853, #4982
@@ -1417,7 +1533,7 @@ mod tests {
             ),
         ];
         for (cores, ceiling, configured, encode, (w, e, budget, share, bound)) in table {
-            let got = build_sizing(ceiling, MEASURED_PART, cores, configured, encode);
+            let got = build_sizing(ceiling, 0, MEASURED_PART, cores, configured, encode);
             assert_eq!(
                 got,
                 Ok(BuildSizing {
@@ -1435,7 +1551,7 @@ mod tests {
             assert!(share * w as u64 <= ceiling);
         }
         assert_eq!(
-            build_sizing(need - 1, MEASURED_PART, 16, None, None),
+            build_sizing(need - 1, 0, MEASURED_PART, 16, None, None),
             Err(ScatterRefusal::WorkerMemory {
                 stage: "build",
                 workers: 1,
@@ -1444,7 +1560,7 @@ mod tests {
             })
         );
         assert_eq!(
-            build_sizing(4 * gib, MEASURED_PART, 16, Some(2), None),
+            build_sizing(4 * gib, 0, MEASURED_PART, 16, Some(2), None),
             Err(ScatterRefusal::WorkerMemory {
                 stage: "build",
                 workers: 2,
@@ -1455,7 +1571,7 @@ mod tests {
         // A configured E that no single range worker's share holds refuses, as
         // does one a configured range worker count's shares do not.
         assert_eq!(
-            build_sizing(4 * gib, MEASURED_PART, 16, None, Some(5)),
+            build_sizing(4 * gib, 0, MEASURED_PART, 16, None, Some(5)),
             Err(ScatterRefusal::WorkerMemory {
                 stage: "build",
                 workers: 1,
@@ -1464,7 +1580,7 @@ mod tests {
             })
         );
         assert_eq!(
-            build_sizing(64 * gib, MEASURED_PART, 16, Some(16), Some(5)),
+            build_sizing(64 * gib, 0, MEASURED_PART, 16, Some(16), Some(5)),
             Err(ScatterRefusal::WorkerMemory {
                 stage: "build",
                 workers: 16,
