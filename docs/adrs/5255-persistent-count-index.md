@@ -1796,11 +1796,12 @@ rewrite builder; the force-2 builder. S3 and S5 may run once compaction's
 writer and the server switch are on main. Step 6, the default flip, also
 needs the erasure and force-2 builders, the `cidx/` walk in `verify-custody`
 (moved here from step 2), and either a scatter builder at GO or the owner's
-acceptance of the scatter share S5 reports.
+acceptance of the scatter share S5 reports. (Since amended: the flip needs
+the scatter builder at GO; see the S3-setup amendment below.)
 
 ## Amendment (2026-12-21): S3's setup, the scatter builder's budget and the flip conditions (S3-setup amendment)
 
-<!-- amendment-applies: sections="7. The builder inside compaction|11. Go/no-go rules, pre-registered|12. Delivery order: readers and protection before any writer" pointer="S3-setup amendment" -->
+<!-- amendment-applies: sections="7. The builder inside compaction|11. Go/no-go rules, pre-registered|12. Delivery order: readers and protection before any writer|Amendment (2026-12-19): the writer's scope (writer-scope amendment)" pointer="S3-setup amendment" -->
 
 Owner decisions taken on 2026-12-21, after the five writer steps landed
 (#5379, #5384, #5387, #5393, #5395).
@@ -1841,8 +1842,9 @@ The harness for this is #5400, #5401 and #5402.
 
 **Decision 7, the scatter builder's budget.** Live ingest builds every
 full-hour unit on the scatter route: def5 planned 21 of 21 units
-`share_route` at 120k lines/s (#3853 comment 7691181615), and two logsbench
-runs at 160k lines/s logged the scatter route for every full-hour unit. So
+`share_route` at 120k lines/s (#3853 comment 7691181615), and def13 at
+150k lines/s planned every full-hour unit with the route model and built it
+with spill workers (#5326 comment 7895556062). So
 the scatter route gets a builder (#5340), wired only after its own census
 cell reads GO, as the writer-scope amendment requires. A scatter unit's
 range workers share one `count_index_builder_budget_bytes` equally, as a
