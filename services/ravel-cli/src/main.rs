@@ -9309,6 +9309,67 @@ mod tests {
         }
     }
 
+    /// `--count-index-build` is a ravel-server flag only: `maintain
+    /// compact-bucket` and `compact-tenant` refuse it as an unknown argument,
+    /// since the CLI installs no compat policy and its compactions would
+    /// publish every record without an index (reason `no_policy`). The same
+    /// argument vectors parse without the flag, so the refusal is the flag's.
+    #[test]
+    fn count_index_build_flag_is_refused_on_both_compact_commands() {
+        let bucket = [
+            "ravel",
+            "maintain",
+            "compact-bucket",
+            "--tenant",
+            "acme",
+            "--signal",
+            "logs",
+            "--shard",
+            "0",
+            "--hour",
+            "100",
+        ];
+        let tenant = [
+            "ravel",
+            "maintain",
+            "compact-tenant",
+            "--tenant",
+            "acme",
+            "--signal",
+            "logs",
+        ];
+        for base in [&bucket[..], &tenant[..]] {
+            Cli::try_parse_from(base).expect("parses without the flag");
+            let mut argv = base.to_vec();
+            argv.push("--count-index-build");
+            let err = Cli::try_parse_from(argv).expect_err("--count-index-build is refused");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{base:?}: {err}"
+            );
+        }
+    }
+
+    /// The CLI's compactor config leaves the count-index writer off.
+    #[test]
+    fn cli_compactor_config_keeps_count_index_build_off() {
+        let (config, _) = maintain::build_compactor_config(
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(32 * GIB),
+            1,
+            DEFAULT_LEASE,
+            &maintain::ScratchOptions::default(),
+        )
+        .expect("builds");
+        assert!(!config.count_index_build);
+    }
+
     /// `--no-claim` on `compact-bucket`, and its absence, reach the
     /// `ClaimOptions` the command runs with (issue #1034).
     ///

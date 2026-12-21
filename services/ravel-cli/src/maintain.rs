@@ -528,8 +528,8 @@ fn two_level_figures(config: &CompactorConfig) -> Option<String> {
 /// `concurrent_merges`, because [`per_bucket_config_for`] splits it between
 /// them, or `concurrent_merges` times an explicit
 /// [`ScratchOptions::merge_cursor_budget_bytes`], which each bucket holds
-/// undivided), floored at zero before the division by `concurrent_merges`;
-/// the claim lease caps the result at what the lease supports
+/// undivided), floored at zero before the division by `concurrent_merges`.
+/// The claim lease caps the result at what the lease supports
 /// ([`ravel_maintain::derive_l1_part_memory_target`]). A 32 GiB host at one
 /// merge divides `32 - 2 - 20 = 10 GiB` and derives 1.25 GiB. An unknown host
 /// memory falls back to 256 MiB. The RSPAN merge keeps 256 MiB unless the
@@ -583,6 +583,10 @@ pub fn build_compactor_config(
         // No `ravel-cli maintain` flag turns the scatter route on, and its
         // cost report splits a two-level merge's levels.
         rlog_scatter_route: false,
+        // No `ravel-cli maintain` flag turns the count-index writer on: this
+        // config installs no compat policy, so every record would publish
+        // without its index (ADR-5255, reason `no_policy`).
+        count_index_build: false,
         ..CompactorConfig::default()
     };
     if let Some(ns) = max_flush_lifetime_ns {
