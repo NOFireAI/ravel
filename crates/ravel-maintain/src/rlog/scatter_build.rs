@@ -39,6 +39,13 @@
 //! part-index order. A reader
 //! range's scratch is released once every stream in it is built.
 //!
+//! When the caller asks for a count index ([`build_parts`]'s `index_plan`),
+//! each range worker runs one [`CountIndexWorker`] over the parts it writes,
+//! as a two-level merge's level-2 workers do: an encode stages the body
+//! tokens the writer hands it, [`PartLanding`] commits them once their
+//! blocks match the bytes the part is PUT with, and the workers' builders
+//! merge once every part has landed.
+//!
 //! [`super::scatter::scatter_merge`] runs this stage when
 //! `CompactorConfig::rlog_scatter_route` is on, after [`plan_windows`] has
 //! replayed its windows and found no carry over the budget. The route sets
@@ -77,12 +84,15 @@ use ravel_logseg::{
 use ravel_object_store::ObjectStoreBackend;
 use tracing::instrument::WithSubscriber;
 
+use super::count_index::{
+    self, CountIndexResult, CountIndexWorker, IndexPlan, StagingSlot, WorkerDone,
+};
 use super::scatter_emit::{DeclaredRuns, ScatterError, ScatterIneligible, run_row_estimates};
 use super::{
     DeclaredSchema, DeclaredStatAccum, LevelStop, OutputSpec, PartBuilder, PartLanding,
     PartWriterSettings, PendingEncode, PendingPart, RangeCutter, RangeWindows, RenewalSpacing,
     StoreProxy, TwoLevelTarget, lease_renewal_spacing, level2_assignment, level2_ranges,
-    level2_streams, part_keys, serve_store_calls,
+    level2_streams, note_published_encode, part_keys, serve_store_calls,
 };
 use crate::bucket::Bucket;
 use crate::build::BuiltPart;
@@ -249,7 +259,9 @@ pub(super) struct ScatterBuildStats {
     pub(super) encode_ns: u64,
     /// Each part's encode split by section and the staging counts of its
     /// block blooms, summed over the parts that encoded. Every part's
-    /// sections lie inside its share of [`Self::encode_ns`].
+    /// sections lie inside its share of [`Self::encode_ns`]. A part encoded
+    /// into a count-index staging adds nothing here: the writer's token-sink
+    /// encode returns no split.
     pub(super) encode: EncodeStats,
 }
 
@@ -308,6 +320,9 @@ pub(super) struct ScratchReleaseNote {
 pub(super) struct ScatterBuild {
     pub(super) parts: Vec<BuiltPart>,
     pub(super) stats: ScatterBuildStats,
+    /// The workers' merged count index, or why there is none; `None` when
+    /// the caller's plan was [`IndexPlan::Off`].
+    pub(super) count_index: Option<CountIndexResult>,
     /// Every reader range's release, in release order.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) scratch_releases: Vec<ScratchReleaseNote>,
@@ -1396,6 +1411,8 @@ struct Landing<'a> {
     encode_ns: Arc<AtomicU64>,
     encode_totals: Arc<std::sync::Mutex<EncodeStats>>,
     cpu: &'a UnitCpu,
+    /// This range worker's count-index builder, when the build has one.
+    count_index: Option<CountIndexWorker>,
     #[cfg(test)]
     hold: Option<Arc<EncodeHold>>,
     /// Whether this worker has yet to spawn its first encode, and that
@@ -1418,7 +1435,9 @@ impl Landing<'_> {
             }
             t.add_writer_in_flight(part.estimate);
         }
-        let task = self.spawn_encode(part.writer, part.part_index, part.estimate);
+        let staging = self.count_index.as_ref().and_then(CountIndexWorker::stage);
+        note_published_encode(self.config, self.count_index.as_ref());
+        let task = self.spawn_encode(part.writer, part.part_index, part.estimate, staging.clone());
         self.pending.push_back(PendingPart {
             encoded: PendingEncode::Task(task),
             part_index: part.part_index,
@@ -1426,7 +1445,7 @@ impl Landing<'_> {
             last_stream_id: part.last_stream_id,
             declared_accum: part.declared_accum,
             charged: part.estimate,
-            staging: None,
+            staging,
         });
         #[cfg(test)]
         if let Some(entered) = self.first_entered.take() {
@@ -1441,7 +1460,8 @@ impl Landing<'_> {
     }
 
     /// Encode `writer` on its own task, through the read gate, sized by the
-    /// part's memory estimate. Under a unit CPU budget the task takes a
+    /// part's memory estimate, staging its body tokens into `staging` when
+    /// there is one. Under a unit CPU budget the task takes a
     /// permit before it asks the gate and gives it back once the gate has
     /// returned, so no more of the unit's encodes are at the gate than the
     /// budget has share permits. An encode that gets a permit of the
@@ -1452,6 +1472,7 @@ impl Landing<'_> {
         writer: RlogWriter,
         part_index: u32,
         size: u64,
+        staging: Option<StagingSlot>,
     ) -> tokio::task::JoinHandle<Result<(Vec<u8>, WriteStats), MaintainError>> {
         let gate = self.config.read_gate.clone();
         let input_set_hash = *self.input_set_hash;
@@ -1494,9 +1515,22 @@ impl Landing<'_> {
                         inside
                     });
                     let started = std::time::Instant::now();
-                    let encoded = writer
-                        .finish_compacted_with_encode_stats(1, input_set_hash.to_vec(), part_index)
-                        .map_err(MaintainError::from);
+                    let encoded = match staging {
+                        Some(slot) => PartBuilder::finish_part(
+                            writer,
+                            &input_set_hash,
+                            part_index,
+                            Some(slot),
+                        )
+                        .map(|(bytes, stats)| (bytes, stats, EncodeStats::default())),
+                        None => writer
+                            .finish_compacted_with_encode_stats(
+                                1,
+                                input_set_hash.to_vec(),
+                                part_index,
+                            )
+                            .map_err(MaintainError::from),
+                    };
                     encode_ns.fetch_add(elapsed_ns(started), Ordering::Relaxed);
                     encoded.map(|(bytes, stats, encode)| {
                         encode_totals
@@ -1541,18 +1575,21 @@ impl Landing<'_> {
             tracker: self.tracker,
             stop: Some(self.stop),
             cpu: Some(self.cpu),
-            count_index: None,
+            count_index: self.count_index.as_ref(),
         };
         let built = landing.land(part).await?;
         self.parts.push(built);
         Ok(())
     }
 
-    async fn finish(mut self) -> Result<Vec<BuiltPart>, ScatterBuildError> {
+    /// Land every part still encoding, then end the count-index builder,
+    /// whose stagings are all committed by then.
+    async fn finish(mut self) -> Result<(Vec<BuiltPart>, Option<WorkerDone>), ScatterBuildError> {
         while !self.pending.is_empty() {
             self.land_oldest().await?;
         }
-        Ok(std::mem::take(&mut self.parts))
+        let index = self.count_index.take().map(CountIndexWorker::finish);
+        Ok((std::mem::take(&mut self.parts), index))
     }
 }
 
@@ -1884,13 +1921,15 @@ impl Emitter<'_> {
 /// `config`, the worker's share of the build's. The cutter is seeded at the
 /// first assigned range, so the parts are numbered as level 2's range worker
 /// numbers them. The stop token is checked before each range and each window,
-/// and by `finalize_part` before each part PUT.
+/// and by `finalize_part` before each part PUT. `count_index` is the worker's
+/// count-index builder, when the build has one.
 async fn build_worker_ranges(
     work: &BuildWork<'_>,
     assigned: Range<usize>,
     config: &CompactorConfig,
     output: OutputSpec,
-) -> Result<(Vec<BuiltPart>, ScatterBuildStats), ScatterBuildError> {
+    count_index: Option<CountIndexWorker>,
+) -> Result<WorkerOutput, ScatterBuildError> {
     let plan = work.plan;
     let w = plan.width_ns;
     let streams = level2_streams(work.ranges, &assigned);
@@ -1947,6 +1986,7 @@ async fn build_worker_ranges(
             encode_ns: Arc::new(AtomicU64::new(0)),
             encode_totals: Arc::default(),
             cpu: &plan.cpu,
+            count_index,
             #[cfg(test)]
             hold: plan.encode_hold.clone(),
             #[cfg(test)]
@@ -2019,12 +2059,12 @@ async fn build_worker_ranges(
     drop(work);
     let encode_ns = Arc::clone(&landing.encode_ns);
     let encode_totals = Arc::clone(&landing.encode_totals);
-    let parts = landing.finish().await?;
+    let (parts, index) = landing.finish().await?;
     stats.encode_ns = encode_ns.load(Ordering::Relaxed);
     stats.encode = *encode_totals
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Ok((parts, stats))
+    Ok((parts, stats, index))
 }
 
 /// Build stream `ordinal` from its entries `pending`, sorted as
@@ -2140,9 +2180,11 @@ struct BuildShared {
     scratch: Arc<ScratchLive>,
 }
 
-type WorkerOutput = (Vec<BuiltPart>, ScatterBuildStats);
+/// A range worker's parts, what it did, and its ended count-index builder.
+type WorkerOutput = (Vec<BuiltPart>, ScatterBuildStats, Option<WorkerDone>);
 
-/// One range worker task: `worker` of `workers`. An error stops every worker
+/// One range worker task: `worker` of `workers`, building into `count_index`
+/// when given. An error stops every worker
 /// through the shared token and yields `None`.
 async fn build_worker(
     shared: Arc<BuildShared>,
@@ -2150,6 +2192,7 @@ async fn build_worker(
     workers: usize,
     config: CompactorConfig,
     output: OutputSpec,
+    count_index: Option<CountIndexWorker>,
 ) -> Option<WorkerOutput> {
     let work = BuildWork {
         store: &shared.store,
@@ -2167,7 +2210,7 @@ async fn build_worker(
         scratch: &shared.scratch,
     };
     let assigned = level2_assignment(shared.ranges.len(), workers, worker);
-    match build_worker_ranges(&work, assigned, &config, output).await {
+    match build_worker_ranges(&work, assigned, &config, output, count_index).await {
         Ok(done) => Some(done),
         Err(e) => {
             shared.stop.fail(e);
@@ -2211,6 +2254,12 @@ impl Drop for BuildTasks {
 /// the order the two-level merge emits them, under `plan`. Returns the parts
 /// in part-index order.
 ///
+/// Under [`IndexPlan::Build`] the range workers started, however many of the
+/// plan's the ranges leave, share one
+/// [`CompactorConfig::count_index_builder_budget_bytes`] equally. The merged
+/// index, or the reason there is none, comes back in
+/// [`ScatterBuild::count_index`]; no failure of it fails the build.
+///
 /// Refused before any read: a stored-size target below the memory split
 /// target ([`ScatterIneligible::StoredTargetBelowMemory`]), a width that is
 /// not positive, more streams than `u32` ordinals, a reader range past the
@@ -2226,6 +2275,7 @@ pub(super) async fn build_parts(
     stream_records: &[u64],
     plan: &ScatterBuildPlan,
     output: OutputSpec,
+    index_plan: IndexPlan,
 ) -> Result<ScatterBuild, ScatterBuildError> {
     let config = target.config;
     let memory_target = config.rlog_memory_target_bytes();
@@ -2276,6 +2326,13 @@ pub(super) async fn build_parts(
             ..config.clone()
         })
         .collect();
+    let (index_workers, not_built) = count_index::start(
+        index_plan,
+        config.count_index_builder_budget_bytes,
+        workers,
+        config.count_index_report.as_ref(),
+    );
+    let mut index_workers = index_workers.into_iter();
     let stop = Arc::new(BuildStop::new());
     let done: Vec<WorkerOutput> = if workers == 1 {
         let work = BuildWork {
@@ -2296,7 +2353,14 @@ pub(super) async fn build_parts(
         let Some(worker_config) = configs.first() else {
             return Err(invariant("scatter build planned no worker".to_string()));
         };
-        let done = build_worker_ranges(&work, 0..ranges.len(), worker_config, output).await;
+        let done = build_worker_ranges(
+            &work,
+            0..ranges.len(),
+            worker_config,
+            output,
+            index_workers.next(),
+        )
+        .await;
         if let Some(t) = tracker {
             t.absorb_level2_workers(&trackers);
         }
@@ -2331,8 +2395,15 @@ pub(super) async fn build_parts(
                         writer: Arc::clone(&output.writer),
                     };
                     tokio::spawn(
-                        build_worker(Arc::clone(&shared), worker, workers, worker_config, output)
-                            .with_current_subscriber(),
+                        build_worker(
+                            Arc::clone(&shared),
+                            worker,
+                            workers,
+                            worker_config,
+                            output,
+                            index_workers.next(),
+                        )
+                        .with_current_subscriber(),
                     )
                 })
                 .collect(),
@@ -2353,9 +2424,11 @@ pub(super) async fn build_parts(
     };
     let mut stats = ScatterBuildStats::default();
     let mut parts: Vec<BuiltPart> = Vec::new();
-    for (worker_parts, worker_stats) in done {
+    let mut indexes: Vec<WorkerDone> = Vec::new();
+    for (worker_parts, worker_stats, index) in done {
         stats.absorb(&worker_stats);
         parts.extend(worker_parts);
+        indexes.extend(index);
     }
     // A range worker's tracker takes decoded charges from its windows alone.
     if tracker.is_some() {
@@ -2381,6 +2454,8 @@ pub(super) async fn build_parts(
         )));
     }
     scratch.check_drained()?;
+    let published: Vec<u32> = parts.iter().map(|p| p.part.part_index).collect();
+    let (count_index, _) = count_index::finish_output(not_built, indexes, &published);
     tracing::info!(
         rows = stats.rows,
         batches = stats.batches,
@@ -2391,6 +2466,7 @@ pub(super) async fn build_parts(
     Ok(ScatterBuild {
         parts,
         stats,
+        count_index,
         scratch_releases: scratch.take_notes(),
     })
 }
@@ -3030,7 +3106,15 @@ mod tests {
             retain_bytes: true,
             scratch_dir: unit,
         };
-        build_parts(&target, readers, &fx.stream_records(), plan, output(fx)).await
+        build_parts(
+            &target,
+            readers,
+            &fx.stream_records(),
+            plan,
+            output(fx),
+            IndexPlan::Off,
+        )
+        .await
     }
 
     /// The parts agree in count, order, key, bytes and published metadata.

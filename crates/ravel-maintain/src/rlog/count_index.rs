@@ -11,7 +11,8 @@
 //! sink that writes published L1 parts holds one [`CountIndexWorker`]: a
 //! single-level merge one, and each level-2 range worker its own, with an
 //! equal share of [`CompactorConfig::count_index_builder_budget_bytes`]
-//! ([`workers`]).
+//! ([`workers`]). With [`CompactorConfig::count_index_scatter_build`] on, the
+//! scatter route's range workers hold theirs the same way.
 //! Level-1 runs hold none. Counts are staged only for the bytes that are PUT,
 //! once per published part, through a [`PartStaging`]. A part encoded to be
 //! closed (a memory-target close or the trailing part) stages through the
@@ -44,6 +45,8 @@
 //! and the force-2 re-encode's logs merge does inside
 //! `rewrite::reencode_and_publish`, and the publish step encodes, PUTs and names it ([`crate::publish`]),
 //! reporting the outcome here ([`CountIndexReport::take_publications`]).
+//! What the scatter route builds is not returned that way: it is left in the
+//! report alone, and publishing it waits for the route's census cell (#5340).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -70,8 +73,10 @@ use ravel_types::Signal;
 
 use crate::CompactorConfig;
 
-/// [`CountIndexResult::NotBuilt`] reason: the scatter route writes the output
-/// and builds no index.
+/// [`CountIndexResult::NotBuilt`] reason: the scatter route wrote the output,
+/// which is published without an index. With
+/// [`CompactorConfig::count_index_scatter_build`] on, the installed report
+/// carries what the route's builders came to in place of this.
 pub const NOT_BUILT_SCATTER: &str = "scatter";
 /// [`CountIndexResult::NotBuilt`] reason: the output is not of the logs
 /// signal (decision 1).

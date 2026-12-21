@@ -558,8 +558,15 @@ impl SegmentCodec for RlogCodec {
             &mut |_| Ok(true),
         )
         .await?;
-        let count_index =
-            output_count_index(config, bucket, merged.count_index, merged.count_index_parts);
+        let count_index = match &merged.report_only_index {
+            Some(result) => {
+                note_count_index(config, bucket, result);
+                None
+            }
+            None => {
+                output_count_index(config, bucket, merged.count_index, merged.count_index_parts)
+            }
+        };
         Ok(BuiltOutput {
             parts: merged.parts,
             count_index,
@@ -1308,6 +1315,12 @@ pub(crate) struct MergeOutput {
     /// commit's block check, ascending by part index; empty unless
     /// `count_index` is built.
     pub count_index_parts: Vec<(u32, u64)>,
+    /// What the scatter route's own builders came to, when
+    /// [`CompactorConfig::count_index_scatter_build`] ran them. It is left in
+    /// the installed report in place of `count_index`, which then says
+    /// [`count_index::NOT_BUILT_SCATTER`], and no publish step sees it:
+    /// publishing a scatter index waits for its census cell (#5340).
+    pub report_only_index: Option<CountIndexResult>,
 }
 
 /// The shared k-way block-streaming merge: every input's records, in
@@ -1618,10 +1631,16 @@ async fn merge_catalogs_with_geometry(
                 catalogs: shared,
                 stream_ids: &stream_ids,
                 range_cut,
+                index_plan: match index_plan {
+                    IndexPlan::Build if config.count_index_scatter_build => IndexPlan::Build,
+                    _ => IndexPlan::Off,
+                },
             };
             if let scatter::ScatterOutcome::Built(mut merged) =
                 scatter::scatter_merge(&unit, &output).await?
             {
+                // Whatever the route built, the output is published without
+                // an index until the route's census cell reads GO (#5340).
                 merged.count_index = match index_plan {
                     IndexPlan::Off => None,
                     IndexPlan::Build => Some(CountIndexResult::NotBuilt {
@@ -1714,6 +1733,7 @@ async fn merge_catalogs_with_geometry(
         output_record_count: counts.output,
         count_index,
         count_index_parts,
+        report_only_index: None,
     })
 }
 
@@ -4970,6 +4990,7 @@ async fn merge_in_unit(
         output_record_count: level2.output,
         count_index,
         count_index_parts,
+        report_only_index: None,
     })
 }
 
