@@ -1203,6 +1203,8 @@ check "load-paced: a slice whose load ends in the next hour fails after recordin
   eval '[ "$RC" = 1 ] && grep -q "slice 1 ran from $((H * 3600 + 3000)) to $(((H + 1) * 3600 + 100)), past the end of its ingest hour $H" "$TMP/err" \
     && grep -q "load-paced slice=1 .* start_hour=$H end_hour=$((H + 1)) " "$S3T/state/stamps.log" \
     && [ "$(grep -c "load --parquet" "$S3T/cli.argv")" = 1 ]'
+check "load-paced: the hour-crossing failure tells the operator to rerun on a fresh, empty bucket" \
+  grep -qF "rerun from compat-setup on a fresh, empty bucket" "$TMP/err"
 s3t_reset
 printf '%s\n' $((H * 3600)) >"$S3T/clock"
 RC=0
@@ -1257,6 +1259,8 @@ printf '%s\n' "$RESOLVED_LINE" "$PUBLISHED_LINE" \
   ' INFO ravel_maintain::rlog::scatter: scatter route built the unit signal=Logs shard=1' >"$S3T/maintain-log.txt"
 s3t_sm_run
 check "start-maintain: one published plus one scatter output of two passes" eq "$RC" 0
+check "start-maintain: with RAVEL_SB_MIN_INDEXED_OUTPUTS unset, prints the published and scatter split" \
+  grep -qF "RAVEL_SB_MIN_INDEXED_OUTPUTS is unset, so only 1 published index is required: 1 of 2 outputs published an index and 1 took the scatter route" "$TMP/err"
 s3t_stop
 # Catches: a done check that passes when every output took the scatter route,
 # so no count index exists and every query scans.
