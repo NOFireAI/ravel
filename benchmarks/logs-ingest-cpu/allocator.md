@@ -1,7 +1,8 @@
 # Allocator share of logs ingest CPU (`logs_ingest_alloc`)
 
-No run so far is a readable profile, and the allocator share of logs ingest
-CPU has not been measured. Two reasons hold in every run: samples were lost
+The 2026-12-21 confirmation run at the 49 Hz default is readable in both arms
+(see "Confirmation run, 2026-12-21" at the end). The two 2026-12-19 runs are
+not readable. Two reasons hold in every one of those runs: samples were lost
 at both rates (samples over expected 0.186 to 0.204 at 997 Hz and 0.643 to
 0.706 at 199 Hz, against the 0.80 the pre-registration requires before a
 share is read), and the unattributed share was above its 0.02 maximum in
@@ -30,7 +31,8 @@ cd crates/ravel-bench
 CARGO_BUILD_JOBS=4 cargo profile-build --bench logs_ingest_alloc \
   --message-format json > /path/to/build.json
 BIN=$(jq -r 'select(.executable != null and .target.name == "logs_ingest_alloc") | .executable' /path/to/build.json)
-"$BIN"                                  # both arms, 997 Hz, default bands
+"$BIN"                                  # both arms, 49 Hz, default bands
+"$BIN" --sample-hz 997                  # both arms, 997 Hz, bands for 997 Hz
 "$BIN" --sample-hz 199                  # both arms, 199 Hz, bands for 199 Hz
 "$BIN" --arms direct --lines 500000     # one arm, samples band scaled
 ```
@@ -49,12 +51,12 @@ Flags:
 | `--lines N` | 2,000,000 | Lines per repetition. Scales the default samples bands linearly. |
 | `--seed N` | `0x4956` | Fixture seed. |
 | `--arms row,direct` | both | Arms to run; the row arm runs first whatever the order given. |
-| `--sample-hz N` | 997 | Sampling rate of the profiled repetition (`ProfileSession::to_path_with_hz`). Scales the default samples bands linearly. |
+| `--sample-hz N` | 49 | Sampling rate of the profiled repetition (`ProfileSession::to_path_with_hz`). Scales the default samples bands linearly. |
 | `--samples-band LO,HI` | 25,000 to 50,000 | Row arm samples band, used as given (not scaled). |
 | `--alloc-share-band LO,HI` | 0.05 to 0.30 | Row arm allocator share band (inline-chain rule). |
 | `--direct-samples-band LO,HI` | 15,000 to 50,000 | Direct arm samples band, used as given. |
-| `--direct-alloc-share-band LO,HI` | 0.03 to 0.30 | Direct arm allocator share band (inline-chain rule). |
-| `--samples-ratio-band LO,HI` | 0.10 to 0.35 at 997 Hz, 0.80 to 1.05 at 199 Hz | Samples over expected samples, both arms. At any other rate it has no default and must be given. |
+| `--direct-alloc-share-band LO,HI` | 0.015 to 0.30 | Direct arm allocator share band (inline-chain rule). |
+| `--samples-ratio-band LO,HI` | 0.80 to 1.05 at 49 Hz, 0.10 to 0.35 at 997 Hz, 0.80 to 1.05 at 199 Hz | Samples over expected samples, both arms. At any other rate it has no default and must be given. |
 | `--allow-unverified-frame-pointers` | off | Lets an arm be read on a build whose `frame_pointers` check was not evaluated. Takes no value. A refused build stays unreadable. |
 
 Each arm builds its fixture, runs one unprofiled repetition, then one
@@ -79,7 +81,7 @@ check with one of three results: pass, fail, or not evaluated (`pass`,
 `fail` and `not_evaluated` in the JSON). A check that was not evaluated counts
 neither as a pass nor as a failure. The bench exits 1 when any evaluated
 check fails, and `ok` in the JSON is false then. Exit 0 means every evaluated
-check passed. At 997 Hz with the default ratio band (0.10 to 0.35) that
+check passed. At 997 Hz with its ratio band (0.10 to 0.35) that
 never includes the allocator share bands: an arm whose ratio check passes is
 below the 0.80 readable floor described below, and an arm whose ratio check
 fails makes the run exit 1.
@@ -183,12 +185,15 @@ allocator µs per line.
 | Samples, 2,000,000 cluster lines, 997 Hz | direct | 15,000 to 50,000 | issue #5195, comments 7728413577 and 7856754426 |
 | Samples, 2,000,000 cluster lines, 199 Hz | row | 4,990 to 9,980 (the 997 Hz band times 199/997) | issue #5195, comment 7858149854 |
 | Samples, 2,000,000 cluster lines, 199 Hz | direct | 2,990 to 9,980 (the 997 Hz band times 199/997; the code default is 2,994 to 9,980, see below) | issue #5195, comment 7858149854 |
+| Samples, 2,000,000 cluster lines, 49 Hz (the default) | row | 1,229 to 2,457 (the 997 Hz band times 49/997) | issue #5337, comment 7909631427, scaled from issue #5195 comments 7728413577 and 7856754426 |
+| Samples, 2,000,000 cluster lines, 49 Hz (the default) | direct | 737 to 2,457 (the 997 Hz band times 49/997) | issue #5337, comment 7909631427, scaled from issue #5195 comments 7728413577 and 7856754426 |
+| Samples over expected, 49 Hz (the default) | both | 0.80 to 1.05; measured 0.8785 to 0.9166 in eight arm runs on two hosts | issue #5337, comments 7909631427 (band), 7905858966 (T9) and 7885251208 (T2) |
 | Samples over expected, 997 Hz | both | 0.10 to 0.35 | issue #5195, comment 7858149854 |
 | Samples over expected, 199 Hz | both | 0.80 to 1.05 | issue #5195, comment 7858149854 |
 | Samples per wall second, 997 Hz, row against direct | both | within 15% of each other (reported, not a bench check) | issue #5195, comment 7858149854 |
 | Unattributed share | both | at most 0.02 | `MAX_UNATTRIBUTED_SHARE`, crates/ravel-bench/src/profiling.rs |
-| Allocator share, inline-chain rule | row | 0.05 to 0.30, read only at 199 Hz and only if that run's ratio band held | issue #5195, comments 7728413577, 7856754426 and 7858149854 |
-| Allocator share, inline-chain rule | direct | 0.03 to 0.30, read only at 199 Hz and only if that run's ratio band held | issue #5195, comments 7728413577, 7856754426 and 7858149854 |
+| Allocator share, inline-chain rule | row | 0.05 to 0.30, read only at 49 Hz or 199 Hz and only if that run's ratio band held | issue #5195, comments 7728413577, 7856754426 and 7858149854 |
+| Allocator share, inline-chain rule | direct | 0.015 to 0.30 (floor lowered from 0.03: seven T9 direct readings were 0.0208 to 0.0385, and at 49 Hz an arm keeps about 1,200 samples, where a share of 0.025 has a binomial standard deviation of about 0.0045), read only at 49 Hz or 199 Hz and only if that run's ratio band held | issue #5195, comments 7728413577, 7856754426 and 7858149854; floor from issue #5337, comment 7909631427 |
 | Direction: direct share below row share | both | reported, not checked, only when both arms are readable (see "readable" above) | issue #5195, comments 7728413577, 7856754426 and 7858149854 |
 
 The registered 199 Hz direct band starts at 2,990, the product 15,000 x
@@ -351,3 +356,48 @@ samples the inline-chain rule counts and the leaf rule does not. The
 200,000-line diagnostic run checked 8 such samples against a fixed list of
 jemalloc names, so it does not establish what the rest of the difference
 is.
+
+## Confirmation run, 2026-12-21: default 49 Hz
+
+Pre-registered on issue #5337, comment 7909631427. One run of the built
+`logs_ingest_alloc` bench with no `--sample-hz` and no band flags: cluster
+shape, 2,000,000 lines, seed `0x4956`, both arms, built with `cargo
+profile-build --bench logs_ingest_alloc` from the commit that sets the 49 Hz
+default, and run as the built binary. Host `ravel-fleet-amd64-3`, AMD EPYC 9R14, 16 CPUs,
+`CONFIG_HZ=1000`. One-minute load average `0.89` before and `2.55` after
+(the run began once it was below 1.0). The bands were not moved.
+
+profiling-stats lines, verbatim:
+
+```
+profiling-stats: {"enforced":false,"expected_samples":1824.494397117,"hz":49,"label":"logs_ingest_alloc_row","leaf_named":25,"process_cpu_s":37.234579533,"refused":false,"samples":1603,"samples_ratio":0.8785995739603271,"unattributed":0,"unattributed_share":0.0,"wall_s":9.247168912}
+profiling-stats: {"enforced":false,"expected_samples":1330.066001586,"hz":49,"label":"logs_ingest_alloc_direct","leaf_named":38,"process_cpu_s":27.144204114,"refused":false,"samples":1212,"samples_ratio":0.9112329753221151,"unattributed":0,"unattributed_share":0.0,"wall_s":7.531785475}
+```
+
+| Figure | Row | Row band | Row result | Direct | Direct band | Direct result |
+|---|---|---|---|---|---|---|
+| Sample rate used | 49 | 49 | held | 49 | 49 | held |
+| Samples | 1,603 | 1,229 to 2,457 | held | 1,212 | 737 to 2,457 | held |
+| Samples over expected | 0.8786 | 0.85 to 0.95 | held | 0.9112 | 0.85 to 0.95 | held |
+| Unattributed share | 0 | 0 to 0.005 | held | 0 | 0 to 0.005 | held |
+| Readable | yes | yes | held | yes | yes | held |
+| Allocator share (inline-chain rule) | 0.1447 | 0.05 to 0.30 | held | 0.0198 | 0.015 to 0.30 | held |
+| Bench exit code | 0 | 0 | held | | | |
+
+The bench's own bands (ratio 0.80 to 1.05, unattributed at most 0.02, samples
+and allocator share as above) held in both arms and `ok` is true. Other
+figures: expected samples 1,824.5 (row) and 1,330.1 (direct); wall seconds
+9.247 and 7.532; leaf allocator share 0.0412 and 0.0025; allocator µs per
+line 2.676 and 0.267; profiled CPU µs per line 18.617 and 13.572; unprofiled
+CPU µs per line 18.492 and 13.469. The direction (direct share below row
+share, reported, not checked) holds: 0.0198 against 0.1447. The sample
+counts are 1,603 and 1,212, under 2,000; the line count was not raised, by
+the run's pre-registration.
+
+Two figures missed the pre-registration's predictions while holding their
+bands. The row ratio, 0.8786, is just under the predicted 0.88 to 0.92. The
+direct allocator share, 0.0198, is under the predicted 0.025 to 0.04 and
+under every direct reading of the two-host rerun before it, 0.0208 to 0.0385
+(issue #5337, comment 7905858966). It has a binomial standard deviation near
+0.004 at 1,212 samples, so it sits about 1.2 deviations above the 0.015
+floor, not the two the floor was placed for.

@@ -9,17 +9,23 @@ mod alloc_bench;
 
 use alloc_bench::logs_ingest_cpu::RequestShape;
 use alloc_bench::{
-    AllocCheck, Arm, ArmBands, ArmFigures, ArmOutput, BAND_LINES, BAND_SAMPLE_HZ, CheckResult,
-    DEFAULT_SAMPLE_HZ, DIRECT_ALLOC_SHARE_BAND, DIRECT_SAMPLES_BAND, Direction, Host,
-    MIN_READABLE_SAMPLES_RATIO, ROW_ALLOC_SHARE_BAND, ROW_SAMPLES_BAND, SAMPLES_RATIO_BAND_199,
-    SAMPLES_RATIO_BAND_997, arm_checks, arm_figures, build_checks, direction, parse_args,
-    report_json, report_text, scaled_samples_band,
+    AllocCheck, Args, Arm, ArmBands, ArmFigures, ArmOutput, BAND_LINES, BAND_SAMPLE_HZ,
+    CheckResult, DEFAULT_SAMPLE_HZ, DIRECT_ALLOC_SHARE_BAND, DIRECT_SAMPLES_BAND, Direction, Host,
+    MIN_READABLE_SAMPLES_RATIO, ROW_ALLOC_SHARE_BAND, ROW_SAMPLES_BAND, SAMPLES_RATIO_BAND_49,
+    SAMPLES_RATIO_BAND_199, SAMPLES_RATIO_BAND_997, arm_checks, arm_figures, build_checks,
+    default_samples_ratio_band, direction, parse_args, report_json, report_text,
+    scaled_samples_band,
 };
 use ravel_bench::profiling::{FramePointerCheck, LeafShare, MAX_UNATTRIBUTED_SHARE};
 use serde_json::{Value, json};
 
 fn argv(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| a.to_string()).collect()
+}
+
+/// The arguments at the 997 Hz reference rate, whose figures `passing` states.
+fn args_997() -> Args {
+    parse_args(argv(&["--sample-hz", "997"])).unwrap()
 }
 
 #[test]
@@ -29,21 +35,28 @@ fn defaults_are_both_arms_and_the_pre_registered_bands() {
     assert_eq!(a.lines, 2_000_000);
     assert_eq!(a.seed, 0x4956);
     assert_eq!(a.arms, vec![Arm::Row, Arm::Direct]);
-    assert_eq!(a.sample_hz, 997);
-    assert_eq!(DEFAULT_SAMPLE_HZ, 997);
+    assert_eq!(a.sample_hz, 49);
+    assert_eq!(DEFAULT_SAMPLE_HZ, 49);
     assert_eq!(BAND_SAMPLE_HZ, 997);
-    assert_eq!(a.samples_ratio_band, (0.10, 0.35));
+    assert_eq!(a.samples_ratio_band, (0.80, 1.05));
+    assert_eq!(a.samples_ratio_band, SAMPLES_RATIO_BAND_49);
+    assert_eq!(
+        Some(a.samples_ratio_band),
+        default_samples_ratio_band(DEFAULT_SAMPLE_HZ)
+    );
     assert!(!a.samples_ratio_band_given);
-    assert_eq!(a.row.samples, (25_000.0, 50_000.0));
+    let k = 49.0 / 997.0;
+    assert_eq!(a.row.samples, (25_000.0 * k, 50_000.0 * k));
     assert_eq!(a.row.alloc_share, (0.05, 0.30));
-    assert_eq!(a.direct.samples, (15_000.0, 50_000.0));
-    assert_eq!(a.direct.alloc_share, (0.03, 0.30));
+    assert_eq!(a.direct.samples, (15_000.0 * k, 50_000.0 * k));
+    assert_eq!(a.direct.alloc_share, (0.015, 0.30));
     assert!(!a.row.samples_given && !a.row.alloc_share_given);
     assert!(!a.direct.samples_given && !a.direct.alloc_share_given);
     assert_eq!(ROW_SAMPLES_BAND, (25_000.0, 50_000.0));
     assert_eq!(ROW_ALLOC_SHARE_BAND, (0.05, 0.30));
     assert_eq!(DIRECT_SAMPLES_BAND, (15_000.0, 50_000.0));
-    assert_eq!(DIRECT_ALLOC_SHARE_BAND, (0.03, 0.30));
+    assert_eq!(DIRECT_ALLOC_SHARE_BAND, (0.015, 0.30));
+    assert_eq!(SAMPLES_RATIO_BAND_49, (0.80, 1.05));
     assert_eq!(SAMPLES_RATIO_BAND_997, (0.10, 0.35));
     assert_eq!(SAMPLES_RATIO_BAND_199, (0.80, 1.05));
 }
@@ -134,6 +147,10 @@ fn bad_arguments_are_refused() {
 
 #[test]
 fn the_samples_ratio_band_follows_the_rate_unless_given() {
+    let a = parse_args(argv(&["--sample-hz", "49"])).unwrap();
+    assert_eq!(a.samples_ratio_band, (0.80, 1.05));
+    let a = parse_args(argv(&["--sample-hz", "997"])).unwrap();
+    assert_eq!(a.samples_ratio_band, (0.10, 0.35));
     let a = parse_args(argv(&["--sample-hz", "199"])).unwrap();
     assert_eq!(a.samples_ratio_band, (0.80, 1.05));
     let a = parse_args(argv(&[
@@ -154,12 +171,33 @@ fn default_samples_bands_scale_with_lines_and_rate_and_given_ones_do_not() {
         scaled_samples_band((25_000.0, 50_000.0), 500_000, 997),
         (6_250.0, 12_500.0)
     );
-    let a = parse_args(argv(&["--lines", "4000000"])).unwrap();
+    // The default rate is 49 Hz: the 997 Hz reference band times 49 over 997.
+    let a = parse_args(argv(&[])).unwrap();
+    let k49 = 49.0 / 997.0;
+    assert_eq!(a.row.samples, (25_000.0 * k49, 50_000.0 * k49));
+    assert_eq!(a.direct.samples, (15_000.0 * k49, 50_000.0 * k49));
+    assert_eq!(
+        (a.row.samples.0.round(), a.row.samples.1.round()),
+        (1_229.0, 2_457.0)
+    );
+    assert_eq!(
+        (a.direct.samples.0.round(), a.direct.samples.1.round()),
+        (737.0, 2_457.0)
+    );
+    let a = parse_args(argv(&["--lines", "4000000", "--sample-hz", "997"])).unwrap();
     assert_eq!(a.row.samples, (50_000.0, 100_000.0));
     assert_eq!(a.direct.samples, (30_000.0, 100_000.0));
     // Share bands do not scale.
     assert_eq!(a.row.alloc_share, (0.05, 0.30));
-    let a = parse_args(argv(&["--lines", "1000000", "--samples-band", "10,20"])).unwrap();
+    let a = parse_args(argv(&[
+        "--lines",
+        "1000000",
+        "--sample-hz",
+        "997",
+        "--samples-band",
+        "10,20",
+    ]))
+    .unwrap();
     assert_eq!(a.row.samples, (10.0, 20.0));
     assert_eq!(a.direct.samples, (7_500.0, 25_000.0));
     // At 199 Hz the 2,000,000-line bands scale by 199/997: the
@@ -178,7 +216,8 @@ fn default_samples_bands_scale_with_lines_and_rate_and_given_ones_do_not() {
     );
 }
 
-/// A report inside every default band of both arms at 997 Hz.
+/// A report inside every default band of both arms at the 997 Hz reference
+/// rate.
 fn passing(samples: u64, share: f64) -> ArmFigures {
     ArmFigures {
         sample_hz: 997,
@@ -206,7 +245,7 @@ fn failed_names(arm: Arm, f: &ArmFigures, b: &ArmBands, ratio: (f64, f64)) -> Ve
 
 #[test]
 fn each_band_and_the_unattributed_maximum_fail_their_check_for_each_arm() {
-    let defaults = parse_args(argv(&[])).unwrap();
+    let defaults = args_997();
     let ratio = defaults.samples_ratio_band;
     for arm in [Arm::Row, Arm::Direct] {
         let b = defaults.bands(arm);
@@ -364,7 +403,7 @@ fn verified_build() -> Vec<AllocCheck> {
 }
 
 fn output(arm: Arm, f: ArmFigures) -> ArmOutput {
-    let args = parse_args(argv(&[])).unwrap();
+    let args = args_997();
     ArmOutput {
         arm,
         figures: Some(f),
@@ -415,7 +454,13 @@ fn a_lossy_arm_that_passes_its_ratio_band_is_not_readable() {
         ])
     );
     // A band given on the command line does not lower the floor.
-    let args = parse_args(argv(&["--samples-ratio-band", "0.10,1.05"])).unwrap();
+    let args = parse_args(argv(&[
+        "--sample-hz",
+        "997",
+        "--samples-ratio-band",
+        "0.10,1.05",
+    ]))
+    .unwrap();
     let mut f = passing(30_000, 0.20);
     f.samples_ratio = 0.79;
     let o = ArmOutput {
@@ -706,7 +751,7 @@ fn table_line<'a>(text: &'a str, name: &str) -> &'a str {
 /// outside the band it does not fail the run, inside it does not pass.
 #[test]
 fn an_unreadable_arm_s_share_band_is_not_evaluated() {
-    let args = parse_args(argv(&[])).unwrap();
+    let args = args_997();
     let build = verified_build();
     let direct = output(Arm::Direct, passing(30_000, 0.10));
 

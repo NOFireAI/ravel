@@ -155,7 +155,10 @@ more than one reason and the line does not say which. Three limits are known;
 they are not a complete account. In measured `logs_ingest_alloc` runs at
 199 Hz (issue #5337) about 530 samples per wall second were delivered, below
 any 1000 Hz tick cap, and 29 to 36 percent of the expected samples were still
-missing.
+missing. At 49 Hz the same bench kept 0.88 to 0.92 of the expected samples
+(issue #5337, T2 and T9), so `logs_ingest_alloc` defaults to 49 Hz while the
+`from_env` lanes keep their own constants (`SAMPLE_HZ` 997, `QUERY_SAMPLE_HZ`
+199).
 
 1. The sampler discards a signal on purpose when the interrupted address lies
    in a blocklisted library. The blocklist is `libc`, `libgcc`, `pthread` and
