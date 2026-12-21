@@ -17136,6 +17136,7 @@ mod tests {
         use crate::{ClaimParticipant, MergeLiveBytes, RequestLedger, RunRequestReport};
 
         mod count_index;
+        mod count_index_erasure;
         mod count_index_publish;
         mod heap_merge;
         mod scatter_differential;
