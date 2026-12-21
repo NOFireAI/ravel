@@ -237,8 +237,9 @@ impl MaintainCompatPolicy {
     /// version bounds what the run emits rather than naming it, because the
     /// run writes the version its content needs, at or below the active one.
     /// A ceiling whose active version is not writable refuses the run like a
-    /// written family; a ceiling owes no fence, since nothing above its
-    /// baseline is written under it.
+    /// written family. A ceiling owes no fence, also when the run's content
+    /// takes a record above the family's baseline: a compaction record that
+    /// names a count index is version 3 (docs/compatibility.md).
     pub(crate) fn begin_with_ceilings(
         &self,
         run: &'static str,
@@ -762,7 +763,7 @@ pub(crate) async fn begin_bucket_run_with_ceilings(
 /// publishes a compaction record, the shape compaction, migrate and
 /// `rewrite_and_publish` use: `compaction-record` is a ceiling, since the
 /// record is written at the version its content needs (version 1 for these
-/// runs), never above the active one.
+/// runs, or 3 when it names a count index), never above the active one.
 pub(crate) async fn begin_compaction_run(
     store: &dyn ObjectStoreBackend,
     config: &CompactorConfig,

@@ -12,7 +12,7 @@ t/<tenant_hash>/m/l1/<shard>/<ingest_hour>/<input_set_hash16>.<part:04>.<hash16>
 t/<tenant_hash>/m/c/<shard>/<ingest_hour>/l1.<input_set_hash16>.cmt       compaction record
 t/<tenant_hash>/m/c/<shard>/<ingest_hour>/rw.<input_set_hash16>.cmt       rewrite record (selective erasure; ADR-0064)
 t/<tenant_hash>/m/c/<shard>/<ingest_hour>/retire.tmb                      retention tombstone
-t/<tenant_hash>/<signal>/cidx/<shard>/<ingest_hour>/<input_set_hash16>.<blake3_16>.cidx   derived count index (immutable, logs only; ADR-5255; no writer emits it yet, see "Derived-index objects")
+t/<tenant_hash>/<signal>/cidx/<shard>/<ingest_hour>/<input_set_hash16>.<blake3_16>.cidx   derived count index (immutable, logs only; ADR-5255; written only with `count_index_build` on, see "Derived-index objects")
 t/<tenant_hash>/m/maint/<shard>/cursor                                    advisory scan cursor
 t/<tenant_hash>/<signal>/maint/migrate/<family>/cursor                  advisory migrate cursor (one per tenant, signal and format family; CAS-mutable)
 t/<tenant_hash>/<signal>/maint/unn/<shard>/<ingest_hour>/retire.unn     retention unnamed-since marker (CreateIfAbsent, immutable; ADR-1133)
@@ -771,10 +771,14 @@ and the CAS read/write helpers.
   rewrite record through `decode_rewrite`, though not on the four raw-decode
   paths named above. A build with this change reads both versions but does
   not yet delete a count-index object when its record is superseded, retired
-  or erased: ADR-5255 decision 8 adds that, and no writer sets `count_index`
-  before the writer wiring of decision 12 step 4. Until then records that
-  carry it exist only in test fixtures, and every record this build writes is
-  version 1 or 2 (compaction) and version 1 (rewrite).
+  or erased: ADR-5255 decision 8 adds that. A compaction record is version
+  3 exactly when its run published a count index, which needs
+  `CompactorConfig::count_index_build` on and `didx` active at 1 under a
+  `compaction-record` ceiling of 3 or more (compaction and `maintain
+  migrate`, `crates/ravel-maintain/src/publish.rs`). No server or CLI
+  command turns the build on yet, so the records those binaries write are
+  version 1 or 2 (compaction). No writer sets the rewrite record's
+  `count_index` yet: every rewrite record this build writes is version 1.
 - Selective-erasure request and completion records (ADR-0064 decision 1) live
   under a separate `t/<tenant_hash>/<signal>/del/` prefix, not in `c/`, so the
   bucket-resolution LIST never sees them; the resolver LISTs `del/` once per
@@ -3006,9 +3010,10 @@ index, and ADR-5255 decision 8 keys deletion of an index on the records, not
 on the catalog. An empty list encodes byte for byte what the pre-field
 writer wrote (a checked-in part written by the pre-field encoder,
 `crates/ravel-catalog/tests/fixtures/pre_count_index_part_v1.csnap`, pins
-it), so no existing part changes its content address. No production writer
-sets field 12 yet, so on a store written by this build every part's list is
-empty.
+it), so no existing part changes its content address. A record carries field 12
+only when its run had `count_index_build` on, which no server or CLI command
+of this build sets, so on a store this build's servers and CLI wrote every
+part's list is empty.
 
 Config discipline: `max_flush_lifetime` and `clock_skew_allowance` may only
 be raised for writers after every folder's seal computation uses the raised
@@ -4578,10 +4583,10 @@ attempts. A retried `Timeout` re-sends the whole part.
 
 Normative layout of the derived-index container (`didx`) and its first kind,
 the count index (ADR-5255 decisions 3 and 4). The codec is
-`ravel_codec::didx`. No writer emits this format yet: the compaction writer
-(ADR-5255 decision 12 step 4) and the query reader of decision 9 are later
-changes, as is the `ravel-cli` inspector, so the codec and its tests are its
-only users. ADR-5255 decision 1 builds the count index for the logs signal
+`ravel_codec::didx`. Compaction and `maintain migrate` write it for an RLOG
+output when `CompactorConfig::count_index_build` is on and `didx` is active
+at 1 (`crates/ravel-maintain/src/publish.rs`, ADR-5255 decision 12 step 4);
+no server or CLI command turns the build on yet. ADR-5255 decision 1 builds the count index for the logs signal
 only; alerts and audit RLOG objects get none. The codec itself does not
 check the signal.
 

@@ -1775,6 +1775,7 @@ storage, as two `INFO` lines written when the run ends. Both carry `bucket`
 | `publish` | The compaction record's PUT, and the HEADs and GETs of the publish protocol. |
 | `coordinate` | The advisory claim's requests, such as its acquisition, renewals and completion. |
 | `floor_read` | The format-floor read of the provisioning record. |
+| `count_index` | The count index's PUT, the HEAD and re-PUT after the record when that PUT found the key present, and a losing run's HEAD of the winner's index (ADR-5255). |
 
 `ravel-server` logs the two lines for every unit whose merge started, once,
 when the unit ends, whatever the merge returned. A visit that stops before
@@ -4614,11 +4615,11 @@ The procedure, for family F from version N to N+1:
 The `didx` family governs the logs count index's derived-index container. Its baseline
 is 0, which means "write no index": `compat init` writes no entry for it,
 so `compat status` lists no `didx` family on a store until it is
-activated, and an existing store's `init` sees no difference. This release
-writes no index whatever the family's state: no writer builds one until a
-later release wires one, behind both the `didx` activation
-and that release's `count_index_build` switch. Activating `didx` here
-records the decision and changes nothing any writer emits.
+activated, and an existing store's `init` sees no difference. In this
+release compaction and `maintain migrate` write an index only when `didx`
+is active at 1 and their `count_index_build` switch is on, and no server or
+CLI command turns that switch on. Activating `didx` here records the
+decision and changes nothing a server or CLI run emits.
 
 `compat activate --family didx --version 1` refuses with
 `PrerequisiteNotActive` (exit 5) unless `compaction-record` is active at 3
@@ -4640,7 +4641,7 @@ step.
 | `compat activate --family compaction-record --version 2`, if it is at 1 | unchanged: a plain compaction writes version 1, a `--reencode-compaction-parts` run version 2 |
 | `compat activate --family compaction-record --version 3` | unchanged: no record carries an index yet |
 | `compat activate --family rewrite-record --version 2` | unchanged: an erasure rewrite still writes version 1 |
-| `compat activate --family didx --version 1` | unchanged in this release; a release with the writer wired writes version 3 compaction records with an index when its build switch is on |
+| `compat activate --family didx --version 1` | unchanged from a server or CLI run, which leaves `count_index_build` off; with the build switch on, compaction and `maintain migrate` write version 3 compaction records with an index |
 
 The first `didx` activation inserts the family's entry at version 1.
 `compat activate` refuses `--version 0` for any family (`ZeroTarget`), and

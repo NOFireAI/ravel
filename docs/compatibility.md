@@ -156,8 +156,8 @@ index, at the version its other content needs, and does not fail the run
 (ADR-5255 writer-scope amendment). A `--reencode-compaction-parts`
 run, which writes version 2, is refused unless `compaction-record` is
 active at 2 or 3. The erasure rewrite treats `rewrite-record` as a ceiling:
-it writes version 1 records whatever the active version, because no writer
-sets `count_index` yet, and it is refused when `rewrite-record` is active
+it writes version 1 records whatever the active version, because it builds
+no count index yet, and it is refused when `rewrite-record` is active
 at a version this build cannot write. A run that takes its record family
 as a ceiling owes a bucket no fence for that family. A
 `--reencode-compaction-parts` run that starts its own compat run takes

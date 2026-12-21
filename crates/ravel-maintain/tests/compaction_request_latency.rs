@@ -141,8 +141,9 @@ fn assert_latency_matches(
 }
 
 /// A claimed RLOG compaction with a format-floor policy installed issues
-/// requests in all eight phases, and each phase's latency is exact: every
-/// request timed, a sum of `requests * 7 ms` and a maximum of 7 ms.
+/// requests in every phase but `count_index` (no index is built), and each
+/// phase's latency is exact: every request timed, a sum of `requests * 7 ms`
+/// and a maximum of 7 ms.
 ///
 /// The request counts are the headline fixture's
 /// (`compaction_request_ledger.rs`): `list` 2, `record_read` 2,
@@ -200,8 +201,9 @@ async fn each_phase_times_every_request_at_the_stores_delay() {
         .collect();
     assert_eq!(
         counts,
-        vec![2, 2, 2, 2, 1, 1 + record_rereads, 2, 1],
-        "list, record_read, catalog_read, block_read, part_put, publish, coordinate, floor_read"
+        vec![2, 2, 2, 2, 1, 1 + record_rereads, 2, 1, 0],
+        "list, record_read, catalog_read, block_read, part_put, publish, coordinate, floor_read, \
+         count_index"
     );
     let latency = ledger.latency_report();
     assert_eq!(latency.list, delayed(2));
