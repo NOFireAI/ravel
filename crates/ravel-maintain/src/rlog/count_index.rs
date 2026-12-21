@@ -1,8 +1,10 @@
-//! The count-index builder inside compaction
-//! (docs/adrs/5255-persistent-count-index.md decisions 1 and 7).
+//! The count-index builder inside compaction and the erasure rewrite
+//! (docs/adrs/5255-persistent-count-index.md decisions 1, 7 and 8).
 //!
-//! Only compaction of a logs output builds ([`plan_for`]), and only in a
-//! process whose tokenizer check passed ([`tokenizer_check`]); any other
+//! Only a logs output of a merge whose caller asks builds ([`plan_for`],
+//! `rlog::CountIndexChoice`): compaction's, and the erasure rewrite's over the
+//! rows it keeps. It builds only in a process whose tokenizer check passed
+//! ([`tokenizer_check`]); any other
 //! signal, or a failed check, reports [`CountIndexResult::NotBuilt`]. Each
 //! sink that writes published L1 parts holds one [`CountIndexWorker`]: a
 //! single-level merge one, and each level-2 range worker its own, with an
@@ -35,9 +37,10 @@
 //! Nothing here encodes or PUTs an index object or sets a record field.
 //! Compaction's part build returns the result, with each committed part's
 //! block count from its block check, to its caller
-//! ([`crate::codec::BuiltOutput::count_index`]), and the publish step
-//! encodes, PUTs and names it ([`crate::publish`]), reporting the outcome
-//! here ([`CountIndexReport::take_publications`]).
+//! ([`crate::codec::BuiltOutput::count_index`]), as the erasure rewrite's
+//! logs build does ([`crate::erasure_rewrite::RewriteBuild::count_index`]),
+//! and the publish step encodes, PUTs and names it ([`crate::publish`]),
+//! reporting the outcome here ([`CountIndexReport::take_publications`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -87,9 +90,10 @@ pub const NOT_PUBLISHED_DIDX_REFUSED: &str = "didx_refused";
 /// [`CountIndexPublication::NotPublished`] reason: no compat policy is
 /// installed, so nothing activates `didx`.
 pub const NOT_PUBLISHED_NO_POLICY: &str = "no_policy";
-/// [`CountIndexPublication::NotPublished`] reason: the `compaction-record`
-/// ceiling the run started with is below 3, the version a record naming an
-/// index needs.
+/// [`CountIndexPublication::NotPublished`] reason: the record ceiling the run
+/// started with is below the version a record naming an index needs:
+/// `compaction-record` below 3 for compaction, `rewrite-record` below 2 for
+/// the erasure rewrite.
 pub const NOT_PUBLISHED_RECORD_CEILING: &str = "record_ceiling";
 /// [`CountIndexPublication::NotPublished`] reason: the index PUT failed with
 /// an error other than `AlreadyExists`.
@@ -167,7 +171,8 @@ pub enum CountIndexPublication {
     NotPublished { reason: &'static str },
 }
 
-/// Where compaction leaves each output's [`CountIndexResult`] and counts
+/// Where compaction and the erasure rewrite leave each output's
+/// [`CountIndexResult`] and its publication, and count
 /// abandoned indexes, for tests and the census (#5263). Installed through
 /// [`CompactorConfig::count_index_report`]; clones share one report.
 #[derive(Clone, Debug, Default)]
@@ -438,17 +443,19 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether a compaction output builds a count index.
+/// Whether a merge output builds a count index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IndexPlan {
-    /// `count_index_build` is off: no builder runs and nothing is reported.
+    /// `count_index_build` is off, or the caller asked for no index: no
+    /// builder runs and nothing is reported.
     Off,
     Build,
     /// The build is on and this output gets none, for the reason given.
     NotBuilt(&'static str),
 }
 
-/// The plan for a compaction output of `signal`: only logs outputs build
+/// The plan for an output of `signal` whose merge asks for an index
+/// (compaction's or the erasure rewrite's): only logs outputs build
 /// (decision 1), only with `count_index_build` on, and only in a process
 /// whose tokenizer check passed (decision 2). `tokenizer_ok` is that check,
 /// [`tokenizer_check`] outside tests, asked only for a logs output with the
