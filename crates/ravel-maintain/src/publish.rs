@@ -17,8 +17,10 @@ use ravel_catalog::compat::{FAMILY_COMPACTION_RECORD, FAMILY_DIDX};
 use ravel_codec::count_index::AbandonCause;
 use ravel_codec::didx::{
     CONTAINER_VERSION_1, COUNT_INDEX_KIND, CountIndexBinding, CountIndexMeta, CoveredObject,
-    encode_count_index, encode_working_bytes, encoded_count_index_len,
+    DICT_BLOCK_TERMS, DictEntry, ENCODE_TABLE_BYTES, MAX_OBJECTS, encode_count_index,
+    encode_scratch_bytes, encode_working_bytes, encoded_count_index_len,
 };
+use ravel_codec::tokenizer::TOKEN_MAX_BYTES;
 use ravel_commit::keys;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, StoreError, UploadChecksum};
 use ravel_proto::commit::v1::{CompactionInputIdentity, CompactionRecord, CountIndexRef};
@@ -281,9 +283,12 @@ pub(crate) async fn publish_superseding_record(
 /// `count_index` is the output's built index. Past the conservation gate,
 /// and outside a dry run, [`stage_count_index`] encodes and PUTs it when
 /// `didx` is active and the run's `compaction-record` ceiling allows 3, and
-/// the record names it in field 12. The `max_compaction_lifetime` deadline is
-/// checked again after the index is staged, so a run past it publishes no
-/// record and leaves the index to the unreferenced sweep. Once the record is
+/// the record names it in field 12. When `count_index` is `Some`, the
+/// `max_compaction_lifetime` deadline is checked again after the staging,
+/// whether it PUT the index or not, so a run past it publishes no record and
+/// leaves any index it PUT to the unreferenced sweep. The record's
+/// `created_unix_ns` is the clock reading of the last deadline check before
+/// the record PUT. Once the record is
 /// this run's, an index whose PUT answered that the key exists is
 /// HEAD-checked and PUT again if absent, also when a part fails its check;
 /// once it is another run's, the index the winner names is HEAD-checked
@@ -357,22 +362,29 @@ async fn publish_compaction_record(
     } else {
         stage_count_index(store, config, bucket, input_set_hash, parts, count_index).await?
     };
-    if let Some(staged) = &staged_index {
-        // The index encode and PUT, with its retries, ran after the check
-        // above, so the deadline is checked again before the record PUT. An
-        // index already PUT is left to the unreferenced sweep.
+    // The index's sizing, encode and PUT, with the PUT's retries, run after
+    // the check above whatever their outcome, so a run that had an index
+    // checks the deadline again before the record PUT. The record's
+    // `created_unix_ns` is the reading of the last check it passed. An index
+    // already PUT is left to the unreferenced sweep; one that was not already
+    // has its reason on the report.
+    if count_index.is_some() {
         let now = clock.now_ns();
         if past_deadline(config, now, start_ns) {
-            note_publication(
-                config,
-                bucket,
-                CountIndexPublication::NotPublished {
-                    reason: NOT_PUBLISHED_DEADLINE,
-                },
-            );
+            if staged_index.is_some() {
+                note_publication(
+                    config,
+                    bucket,
+                    CountIndexPublication::NotPublished {
+                        reason: NOT_PUBLISHED_DEADLINE,
+                    },
+                );
+            }
             return Ok(PublishOutcome::Abandoned);
         }
         record.created_unix_ns = now;
+    }
+    if let Some(staged) = &staged_index {
         record.count_index = Some(staged.reference.clone());
     }
     ravel_commit::record::stamp_compaction_format_version(&mut record);
@@ -586,12 +598,51 @@ fn covered_objects(parts: &[BuiltPart], part_blocks: &[(u32, u64)]) -> Option<Ve
         .collect()
 }
 
+/// The most raw bytes one DICT block encodes to before compression: a
+/// two-byte entry count and, for each of [`DICT_BLOCK_TERMS`] entries, two
+/// one-byte prefix lengths, a term suffix of at most [`TOKEN_MAX_BYTES`], four
+/// varints of at most 10 bytes, the form byte and the payload CRC.
+const MAX_DICT_BLOCK_RAW_BYTES: u64 =
+    (2 + DICT_BLOCK_TERMS * (2 + TOKEN_MAX_BYTES + 4 * 10 + 1 + 4)) as u64;
+
+/// What the zstd context compressing one DICT block is charged: the most a
+/// level 3 context built for an input of [`MAX_DICT_BLOCK_RAW_BYTES`] holds,
+/// rounded up (`dict_zstd_context_fits_its_charge` measures it). A thread
+/// that already holds a larger level 3 context reuses it and allocates
+/// nothing for it.
+const DICT_ZSTD_CONTEXT_BYTES: u64 = 1 << 20;
+
+/// The most bytes [`encoded_count_index_len`] holds at once beside its
+/// arguments over `total_blocks` blocks, charged before it runs: one term's
+/// [`encode_scratch_bytes`]; one DICT block of [`DICT_BLOCK_TERMS`] entries
+/// with their terms; the block's raw bytes and its frame, each under twice
+/// [`MAX_DICT_BLOCK_RAW_BYTES`] with growth slack; the duplicate-object check
+/// over at most [`MAX_OBJECTS`] hashes; and [`DICT_ZSTD_CONTEXT_BYTES`]. Its
+/// tables fit in [`ENCODE_TABLE_BYTES`] (the assertion below), so it is at
+/// most the encode's charge, [`encode_working_bytes`] plus
+/// [`DICT_ZSTD_CONTEXT_BYTES`], and its check abandons no index the encode's
+/// check would admit.
+fn sizing_working_bytes(total_blocks: u64) -> u64 {
+    encode_scratch_bytes(total_blocks)
+        .saturating_add(SIZING_TABLE_BYTES)
+        .saturating_add(DICT_ZSTD_CONTEXT_BYTES)
+}
+
+/// The table part of [`sizing_working_bytes`].
+const SIZING_TABLE_BYTES: u64 = (DICT_BLOCK_TERMS
+    * (std::mem::size_of::<DictEntry>() + TOKEN_MAX_BYTES)
+    + 2 * MAX_OBJECTS * (32 + 8)) as u64
+    + 4 * MAX_DICT_BLOCK_RAW_BYTES;
+
+const _: () = assert!(SIZING_TABLE_BYTES <= ENCODE_TABLE_BYTES);
+
 /// Encodes `count_index` and PUTs it `CreateIfAbsent` at its `cidx/` key,
 /// returning what the record names it by, or `None`, with the reason
 /// reported, when the output publishes without it: an index abandoned by the
 /// build, the [`count_index_gate`], parts that do not pair with the
-/// committed block counts, an encode whose [`encode_working_bytes`] would
-/// pass the builder budget left beside the output (abandoned,
+/// committed block counts, a sizing pass whose [`sizing_working_bytes`] or an
+/// encode whose [`encode_working_bytes`] and [`DICT_ZSTD_CONTEXT_BYTES`]
+/// would pass the builder budget left beside the output (abandoned,
 /// [`AbandonCause::EncodeBudget`]), an encoder refusal, or a PUT error other
 /// than `AlreadyExists`. Only the compat check before the PUT fails the run.
 async fn stage_count_index(
@@ -635,15 +686,9 @@ async fn stage_count_index(
         builder_budget_bytes: output.stats.share_bytes,
         builder_id: COUNT_INDEX_BUILDER_ID.to_string(),
     };
-    let len = match encoded_count_index_len(&binding, &objects, output, &meta) {
-        Ok(len) => len,
-        Err(err) => {
-            tracing::warn!(error = %err, "count index: the encoder refused the output");
-            return skip(NOT_PUBLISHED_ENCODE_FAILED);
-        }
-    };
-    // Decision 7, "Memory budget": the encoder is charged to the builder
-    // budget, beside the finished output and its OBJECTS list.
+    // Decision 7, "Memory budget": the sizing pass and the encoder are
+    // charged to the builder budget, beside the finished output and its
+    // OBJECTS list, each before it runs.
     let held = output
         .heap_bytes()
         .saturating_add((objects.len() * std::mem::size_of::<CoveredObject>()) as u64);
@@ -655,7 +700,29 @@ async fn stage_count_index(
         .and_then(crate::CountIndexReport::encode_budget_override)
         .unwrap_or(budget);
     let left = budget.saturating_sub(held);
-    let needed = encode_working_bytes(len, output.total_blocks);
+    let sizing = sizing_working_bytes(output.total_blocks);
+    #[cfg(test)]
+    if let Some(report) = &config.count_index_report {
+        report.note_sizing_charge(held, sizing);
+    }
+    if sizing > left {
+        tracing::warn!(
+            sizing_bytes = sizing,
+            held_bytes = held,
+            left_bytes = left,
+            "count index abandoned: sizing its encode would pass the builder budget"
+        );
+        return skip(AbandonCause::EncodeBudget.reason());
+    }
+    let len = match encoded_count_index_len(&binding, &objects, output, &meta) {
+        Ok(len) => len,
+        Err(err) => {
+            tracing::warn!(error = %err, "count index: the encoder refused the output");
+            return skip(NOT_PUBLISHED_ENCODE_FAILED);
+        }
+    };
+    let needed =
+        encode_working_bytes(len, output.total_blocks).saturating_add(DICT_ZSTD_CONTEXT_BYTES);
     #[cfg(test)]
     if let Some(report) = &config.count_index_report {
         report.note_encode_charge(held, needed);

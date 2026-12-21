@@ -214,6 +214,13 @@ struct ReportInner {
     /// the last encode check charged them.
     #[cfg(test)]
     encode_charge: Mutex<Option<(u64, u64)>>,
+    /// The bytes held beside the output and the sizing pass's working bytes,
+    /// as the last sizing check charged them.
+    #[cfg(test)]
+    sizing_charge: Mutex<Option<(u64, u64)>>,
+    /// A clock the next encode check sets, and the time it sets it to.
+    #[cfg(test)]
+    clock_at_encode_charge: Mutex<Option<(crate::clock::FixedClock, i64)>>,
 }
 
 impl CountIndexReport {
@@ -336,6 +343,27 @@ impl CountIndexReport {
     #[cfg(test)]
     pub(crate) fn note_encode_charge(&self, held: u64, needed: u64) {
         *lock(&self.inner.encode_charge) = Some((held, needed));
+        if let Some((clock, now_ns)) = lock(&self.inner.clock_at_encode_charge).take() {
+            clock.set(now_ns);
+        }
+    }
+
+    /// Makes the next encode check set `clock` to `now_ns` once it has
+    /// charged the encode.
+    #[cfg(test)]
+    pub(crate) fn set_clock_at_encode_charge(&self, clock: crate::clock::FixedClock, now_ns: i64) {
+        *lock(&self.inner.clock_at_encode_charge) = Some((clock, now_ns));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_sizing_charge(&self, held: u64, sizing: u64) {
+        *lock(&self.inner.sizing_charge) = Some((held, sizing));
+    }
+
+    /// The last sizing check's held and sizing bytes.
+    #[cfg(test)]
+    pub(crate) fn sizing_charge(&self) -> Option<(u64, u64)> {
+        *lock(&self.inner.sizing_charge)
     }
 
     /// The last encode check's held and needed bytes.
@@ -738,7 +766,7 @@ pub(crate) struct WorkerDone {
 }
 
 /// An abandoned output with no workers to report on.
-fn abandoned_output(cause: AbandonCause, total_blocks: u64) -> CountIndexOutput {
+pub(crate) fn abandoned_output(cause: AbandonCause, total_blocks: u64) -> CountIndexOutput {
     CountIndexOutput {
         total_blocks,
         terms: Vec::new(),
