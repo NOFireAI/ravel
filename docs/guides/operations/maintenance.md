@@ -3135,6 +3135,29 @@ its commit record pointing at an object that no longer exists. Retention
 expiry deletes it with the rest of its bucket. Until then, every request it
 holds stays pending, with its `.dreq` and query-time filter in place.
 
+### A live rewrite record that names an absent part
+
+An erasure pass over a bucket whose live rewrite record names a pending
+erasure request HEADs each part that record names before it does anything
+else with the bucket. When a part is absent, the pass fails with
+`RewriteLiveRecordPartMissing`, which names the bucket, the record and the
+part, and builds and publishes nothing. The server defers completion: every
+pending erasure request of that tenant and signal stays pending (its `.dreq`
+and its query-time filter stay, and no `.done` is written), so
+`RavelMaintainErasureRequestPastDeadline` fires once the request passes its
+deadline. Each later pass fails the same way while the part is absent,
+unless the bucket is held, carries a retention tombstone or is not yet
+sealed.
+
+No shipped command repairs the part. The superseded-input sweep deletes the
+inputs that record supersedes once they pass the protection horizon, which
+makes the loss permanent. While those inputs are still stored, place a legal
+hold on the bucket's shard (`ravel-cli hold set --tenant <tenant> --signal
+<signal> --shard <shard>`): a held bucket keeps the request pending and the
+inputs in storage until the part is rebuilt under the same key from them. A
+store error on the HEAD also defers completion, for that pass only; the next
+pass checks again.
+
 ### An input outside this build's reader window
 
 During a rolling upgrade across a format bump, the newer side can write an L0

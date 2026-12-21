@@ -8651,68 +8651,6 @@ mod tests {
         }
     }
 
-    /// Forge a `RewriteRecord` at `(Metrics, shard 0, hour 0)` that supersedes
-    /// ONLY `superseded` (a single L0 identity) and names `request_id` in its
-    /// drops, with one non-empty output part overlapping the subject's event
-    /// time. This is a deliberately inconsistent bucket state -- a real rewrite
-    /// pass always supersedes the whole live input set -- constructed to expose
-    /// the F1 divergence: ravel-maintain's one-hop `resolve_live_record` picks
-    /// this record as the single live generation and reports the request
-    /// `AlreadyApplied`, while the catalog resolver excludes only the one named
-    /// L0 and keeps serving the subject out of any other live L0.
-    async fn forge_partial_rewrite(
-        store: &dyn ObjectStoreBackend,
-        tenant: &TenantHash,
-        superseded: &ravel_proto::commit::v1::CompactionInputIdentity,
-        request_id: Uuid,
-    ) {
-        let part = ravel_proto::commit::v1::CompactionPart {
-            part_index: 0,
-            first_series_id: vec![0u8; 16],
-            last_series_id: vec![0xffu8; 16],
-            content_hash: vec![0u8; 32],
-            object_size: 64,
-            sample_count: 1,
-            series_count: 1,
-            run_count: 1,
-            min_event_ts_ns: 1_000,
-            max_event_ts_ns: 1_000,
-            segment_format_version: 3,
-            declared_column_stats: Vec::new(),
-        };
-        let inputs = vec![superseded.clone()];
-        let applied = vec![request_id.to_string()];
-        let input_set_hash =
-            ravel_commit::erasure::compute_rewrite_input_set_hash(&inputs, None, &applied);
-        let record = ravel_proto::commit::v1::RewriteRecord {
-            format_version: 1,
-            tenant_hash: tenant.0.to_vec(),
-            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
-            shard: 0,
-            ingest_hour_bucket: 0,
-            inputs,
-            input_set_hash: input_set_hash.to_vec(),
-            parts: vec![part],
-            drops: vec![ravel_proto::commit::v1::RewriteDrop {
-                request_id: request_id.to_string(),
-                dropped_count: 1,
-            }],
-            created_unix_ns: 20,
-            superseded_record_key: String::new(),
-            count_index: None,
-        };
-        ravel_commit::erasure::validate_rewrite(&record).expect("forged rewrite is valid");
-        let key = keys::rewrite_record_key_for(&record).expect("rewrite record key");
-        store
-            .put(
-                &key,
-                ravel_commit::erasure::encode_rewrite(&record),
-                PutOptions::create_if_absent(),
-            )
-            .await
-            .expect("put forged rewrite");
-    }
-
     /// ADR-0064 §4 (2026-08-08 F1 correction): a `.done` is written ONLY when
     /// the CATALOG resolver -- the same `resolve_rewrite_supersession` a snapshot
     /// resolve runs -- agrees every in-scope bucket is erased, never when only
@@ -8747,7 +8685,8 @@ mod tests {
         let request_id = Uuid::from_u128(0xF10);
         // A rewrite that supersedes only l0_one and names the request. l0_two
         // stays live and keeps serving the subject.
-        forge_partial_rewrite(&store, &tenant, &l0_one, request_id).await;
+        crate::erasure_e2e::forge_partial_rewrite(&store, &tenant_id, &l0_one, request_id, 1_000)
+            .await;
 
         let dreq_key = submit_erasure_request(
             &store,
@@ -9101,7 +9040,8 @@ mod tests {
         let l0_one = publish_subject_l0(store, tenant_id, 1).await;
         let _l0_two = publish_subject_l0(store, tenant_id, 2).await;
         let request_id = Uuid::from_u128(0x1375);
-        forge_partial_rewrite(store, &tenant, &l0_one, request_id).await;
+        crate::erasure_e2e::forge_partial_rewrite(store, tenant_id, &l0_one, request_id, 1_000)
+            .await;
         submit_erasure_request(
             store,
             &tenant,
