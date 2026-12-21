@@ -21801,7 +21801,7 @@ mod tests {
     /// reduced budget. Rules out a deduction applied to the derived target
     /// instead of the budget (the target would move by 160 MiB, not by 160
     /// MiB / 8), and one builder budget at any concurrency (the concurrency-4
-    /// row would read `(28 GiB - 160 MiB) / 32` = 933,756,928).
+    /// row would read `(28 GiB - 160 MiB) / 32` = 934,281,216).
     #[test]
     fn count_index_build_deducts_budget_before_part_target() {
         const GIB: u64 = 1 << 30;
