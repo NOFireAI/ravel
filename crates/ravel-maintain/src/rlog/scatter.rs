@@ -1287,6 +1287,7 @@ async fn run_in_unit(
             input_record_count: unit_rows,
             output_record_count: built.stats.rows,
             count_index: None,
+            count_index_parts: Vec::new(),
         },
         Box::new(built.stats),
         windows,

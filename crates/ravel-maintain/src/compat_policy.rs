@@ -237,8 +237,9 @@ impl MaintainCompatPolicy {
     /// version bounds what the run emits rather than naming it, because the
     /// run writes the version its content needs, at or below the active one.
     /// A ceiling whose active version is not writable refuses the run like a
-    /// written family; a ceiling owes no fence, since nothing above its
-    /// baseline is written under it.
+    /// written family. A ceiling owes no fence, also when the run's content
+    /// takes a record above the family's baseline: a compaction record that
+    /// names a count index is version 3 (docs/compatibility.md).
     pub(crate) fn begin_with_ceilings(
         &self,
         run: &'static str,
@@ -334,6 +335,7 @@ impl MaintainCompatPolicy {
                 ceilings: ceiling_versions,
                 bucket,
                 bucket_compat_epoch: record.map_or(0, |r| r.compat_epoch),
+                bucket_record: record.cloned(),
                 fence,
             }),
         })
@@ -471,6 +473,10 @@ struct RunInner {
     /// The bucket's provisioning-record `compat_epoch` when the run began; 0
     /// for a run with no provisioning record.
     bucket_compat_epoch: u64,
+    /// The bucket's provisioning record as the run read it, for the families
+    /// a publisher asks about later without failing the run
+    /// ([`CompatRun::optional_version`]).
+    bucket_record: Option<sysproto::ProvisioningRecord>,
     fence: Option<PendingFence>,
 }
 
@@ -514,6 +520,25 @@ impl CompatRun {
             .iter()
             .find(|(f, _)| *f == family)
             .map(|(_, v)| *v)
+    }
+
+    /// The version `family` answers now for this run's bucket through the
+    /// view's write policy, for a family the run did not start with because
+    /// its refusal must not fail the run: the count index's `didx` (ADR-5255
+    /// writer-scope amendment). A refusal is returned, not counted or logged.
+    pub(crate) fn optional_version(&self, family: &str) -> std::result::Result<u16, CompatRefusal> {
+        let policy = &self.inner.policy;
+        let (writable, baseline) = policy
+            .families
+            .get(family)
+            .map_or((&[][..], 0), |v| (v.writable.as_slice(), v.baseline));
+        policy.view.write_policy(
+            policy.now_unix_ns(),
+            family,
+            writable,
+            baseline,
+            self.inner.bucket_record.as_ref(),
+        )
     }
 
     /// Whether this run checked `family`, as a written family or a ceiling.
@@ -738,7 +763,7 @@ pub(crate) async fn begin_bucket_run_with_ceilings(
 /// publishes a compaction record, the shape compaction, migrate and
 /// `rewrite_and_publish` use: `compaction-record` is a ceiling, since the
 /// record is written at the version its content needs (version 1 for these
-/// runs), never above the active one.
+/// runs, or 3 when it names a count index), never above the active one.
 pub(crate) async fn begin_compaction_run(
     store: &dyn ObjectStoreBackend,
     config: &CompactorConfig,
@@ -1178,6 +1203,7 @@ mod tests {
                 ceilings: run.inner.ceilings.clone(),
                 bucket: run.inner.bucket,
                 bucket_compat_epoch,
+                bucket_record: run.inner.bucket_record.clone(),
                 fence: fence_epoch.map(|compat_epoch| PendingFence {
                     tenant_hash,
                     signal,

@@ -321,7 +321,7 @@ use crate::unit_cpu::UnitCpu;
 use ravel_cpu_gate::ReadSite;
 
 pub(crate) mod count_index;
-use count_index::{CountIndexResult, CountIndexWorker, IndexPlan, StagingSlot};
+use count_index::{CountIndexResult, CountIndexWorker, IndexPlan, OutputCountIndex, StagingSlot};
 mod scatter;
 mod scatter_build;
 mod scatter_emit;
@@ -557,10 +557,14 @@ impl SegmentCodec for RlogCodec {
             &mut |_| Ok(true),
         )
         .await?;
+        let part_blocks = merged.count_index_parts;
         let count_index = merged.count_index.and_then(|result| {
             note_count_index(config, bucket, &result);
             match result {
-                CountIndexResult::Built(out) => Some(out),
+                CountIndexResult::Built(output) => Some(OutputCountIndex {
+                    output,
+                    part_blocks,
+                }),
                 CountIndexResult::NotBuilt { .. } => None,
             }
         });
@@ -1286,6 +1290,10 @@ pub(crate) struct MergeOutput {
     /// The output's count index, when compaction built one, or why it did not
     /// when `count_index_build` asked for one; `None` otherwise.
     pub count_index: Option<CountIndexResult>,
+    /// Each part the index's builders committed and its block count from the
+    /// commit's block check, ascending by part index; empty unless
+    /// `count_index` is built.
+    pub count_index_parts: Vec<(u32, u64)>,
 }
 
 /// The shared k-way block-streaming merge: every input's records, in
@@ -1669,12 +1677,13 @@ async fn merge_catalogs_with_geometry(
         .map(CountIndexWorker::finish)
         .into_iter()
         .collect();
-    let count_index = count_index::finish_output(not_built, done, &published);
+    let (count_index, count_index_parts) = count_index::finish_output(not_built, done, &published);
     Ok(MergeOutput {
         parts,
         input_record_count: counts.input,
         output_record_count: counts.output,
         count_index,
+        count_index_parts,
     })
 }
 
@@ -4923,12 +4932,14 @@ async fn merge_in_unit(
         )));
     }
     let published: Vec<u32> = parts.iter().map(|p| p.part.part_index).collect();
-    let count_index = count_index::finish_output(not_built, indexes, &published);
+    let (count_index, count_index_parts) =
+        count_index::finish_output(not_built, indexes, &published);
     Ok(MergeOutput {
         parts,
         input_record_count: level1.input,
         output_record_count: level2.output,
         count_index,
+        count_index_parts,
     })
 }
 
@@ -17100,6 +17111,7 @@ mod tests {
         use crate::{ClaimParticipant, MergeLiveBytes, RequestLedger, RunRequestReport};
 
         mod count_index;
+        mod count_index_publish;
         mod heap_merge;
         mod scatter_differential;
 

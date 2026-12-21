@@ -32,9 +32,12 @@
 //! small to start reports `NotBuilt`, and every later fault abandons the
 //! index.
 //!
-//! The result is held in memory only: nothing here encodes or PUTs an index
-//! object or sets a record field. Compaction's part build returns it to its
-//! caller ([`crate::codec::BuiltOutput::count_index`]).
+//! Nothing here encodes or PUTs an index object or sets a record field.
+//! Compaction's part build returns the result, with each committed part's
+//! block count from its block check, to its caller
+//! ([`crate::codec::BuiltOutput::count_index`]), and the publish step
+//! encodes, PUTs and names it ([`crate::publish`]), reporting the outcome
+//! here ([`CountIndexReport::take_publications`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -74,6 +77,41 @@ pub const NOT_BUILT_SHARE_TOO_SMALL: &str = "share_too_small";
 /// digest differs from [`TOKENIZER_ID`], so it starts no builder (decision 2).
 pub const NOT_BUILT_TOKENIZER: &str = "tokenizer";
 
+/// [`CountIndexPublication::NotPublished`] reason: `sys/compat` answers 0
+/// for `didx` (ADR-5255 decision 6): the index is not activated.
+pub const NOT_PUBLISHED_DIDX_INACTIVE: &str = "didx_inactive";
+/// [`CountIndexPublication::NotPublished`] reason: the `didx` write policy
+/// refused (a stale view, an absent record, an active version this build
+/// does not write).
+pub const NOT_PUBLISHED_DIDX_REFUSED: &str = "didx_refused";
+/// [`CountIndexPublication::NotPublished`] reason: no compat policy is
+/// installed, so nothing activates `didx`.
+pub const NOT_PUBLISHED_NO_POLICY: &str = "no_policy";
+/// [`CountIndexPublication::NotPublished`] reason: the `compaction-record`
+/// ceiling the run started with is below 3, the version a record naming an
+/// index needs.
+pub const NOT_PUBLISHED_RECORD_CEILING: &str = "record_ceiling";
+/// [`CountIndexPublication::NotPublished`] reason: the index PUT failed with
+/// an error other than `AlreadyExists`.
+pub const NOT_PUBLISHED_PUT_FAILED: &str = "put_failed";
+/// [`CountIndexPublication::NotPublished`] reason: the committed parts' block
+/// counts do not pair, in number or part order, with the parts the record
+/// names.
+pub const NOT_PUBLISHED_OBJECTS_MISMATCH: &str = "objects_mismatch";
+/// [`CountIndexPublication::NotPublished`] reason: the encoder refused the
+/// output, or no `cidx/` key could be derived for it.
+pub const NOT_PUBLISHED_ENCODE_FAILED: &str = "encode_failed";
+/// [`CountIndexPublication::NotPublished`] reason: the index was PUT, and
+/// the `max_compaction_lifetime` deadline passed before the record PUT, so
+/// the run abandoned. The index is left to the unreferenced sweep.
+pub const NOT_PUBLISHED_DEADLINE: &str = "deadline";
+/// [`CountIndexPublication::NotConfirmed`] reason: the HEAD after the record
+/// failed with an error other than not-found.
+pub const NOT_CONFIRMED_HEAD_FAILED: &str = "head_failed";
+/// [`CountIndexPublication::NotConfirmed`] reason: the HEAD after the record
+/// found the index absent and its re-PUT failed or was refused.
+pub const NOT_CONFIRMED_REPUT_FAILED: &str = "reput_failed";
+
 /// What one compaction output's count index came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CountIndexResult {
@@ -86,6 +124,47 @@ pub enum CountIndexResult {
     /// [`NOT_BUILT_SCATTER`], [`NOT_BUILT_SIGNAL`],
     /// [`NOT_BUILT_SHARE_TOO_SMALL`] or [`NOT_BUILT_TOKENIZER`].
     NotBuilt { reason: &'static str },
+}
+
+/// An output's built count index with what its publication pairs it with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputCountIndex {
+    pub output: CountIndexOutput,
+    /// Each committed part's index and block count, ascending by part index.
+    /// While `output` is not abandoned every count is the one SKIP_IDX level
+    /// 0 of the bytes the part was PUT with lists.
+    pub part_blocks: Vec<(u32, u64)>,
+}
+
+/// What the publish step did with one output's count index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CountIndexPublication {
+    /// This run's record names the index at `key`, of `size` bytes, and the
+    /// object was present: written by this run's PUT, or, when that PUT
+    /// answered that the key exists, found by the HEAD after the record.
+    /// `reput`: that HEAD found it absent and a re-PUT wrote it. A re-PUT
+    /// answering that the key exists again leaves `reput` false.
+    Published { key: String, size: u64, reput: bool },
+    /// This run's record names the index at `key`, of `size` bytes, and its
+    /// presence was not confirmed: the index PUT answered that the key
+    /// exists, and the check after the record failed for `reason`
+    /// ([`NOT_CONFIRMED_HEAD_FAILED`] or [`NOT_CONFIRMED_REPUT_FAILED`]). An
+    /// absent index reads `missing` and scans.
+    NotConfirmed {
+        key: String,
+        size: u64,
+        reason: &'static str,
+    },
+    /// Another run's record won: `own_key` is the index this run PUT, if any,
+    /// left to the unreferenced sweep when no record names it; `winner` is
+    /// the index the winner's record names and whether its HEAD found it.
+    LostRace {
+        own_key: Option<String>,
+        winner: Option<(String, bool)>,
+    },
+    /// The record names no index of this run, for `reason`: a `NOT_PUBLISHED_*`
+    /// constant, or an [`AbandonCause::reason`].
+    NotPublished { reason: &'static str },
 }
 
 /// Where compaction leaves each output's [`CountIndexResult`] and counts
@@ -102,6 +181,7 @@ struct ReportInner {
     stagings: AtomicU64,
     published_encodes: AtomicU64,
     outputs: Mutex<Vec<CountIndexResult>>,
+    publications: Mutex<Vec<CountIndexPublication>>,
     #[cfg(test)]
     part_probes: Mutex<Vec<PartProbes>>,
     /// Hands each read-back a corrupted copy of the probe's bytes; the bytes
@@ -127,6 +207,23 @@ struct ReportInner {
     /// Each block check a commit ran, in commit order.
     #[cfg(test)]
     geometry_checks: Mutex<Vec<GeometryCheckSeen>>,
+    /// Replaces the builder budget the publish step charges the encode to.
+    #[cfg(test)]
+    encode_budget_override: Mutex<Option<u64>>,
+    /// The bytes held beside the output and the encode's working bytes, as
+    /// the last encode check charged them.
+    #[cfg(test)]
+    encode_charge: Mutex<Option<(u64, u64)>>,
+    /// The bytes held beside the output and the sizing pass's working bytes,
+    /// as the last sizing check charged them.
+    #[cfg(test)]
+    sizing_charge: Mutex<Option<(u64, u64)>>,
+    /// Sizing passes run.
+    #[cfg(test)]
+    sizing_passes: AtomicU64,
+    /// A clock the next encode check sets, and the time it sets it to.
+    #[cfg(test)]
+    clock_at_encode_charge: Mutex<Option<(crate::clock::FixedClock, i64)>>,
 }
 
 impl CountIndexReport {
@@ -233,6 +330,61 @@ impl CountIndexReport {
         lock(&self.inner.geometry_faults).extend(faults);
     }
 
+    /// Makes the publish step charge the encode to a builder budget of
+    /// `bytes`, from which it still takes the bytes held beside the output.
+    /// The build itself keeps the configured budget.
+    #[cfg(test)]
+    pub(crate) fn override_encode_budget(&self, bytes: u64) {
+        *lock(&self.inner.encode_budget_override) = Some(bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode_budget_override(&self) -> Option<u64> {
+        *lock(&self.inner.encode_budget_override)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_encode_charge(&self, held: u64, needed: u64) {
+        *lock(&self.inner.encode_charge) = Some((held, needed));
+        if let Some((clock, now_ns)) = lock(&self.inner.clock_at_encode_charge).take() {
+            clock.set(now_ns);
+        }
+    }
+
+    /// Makes the next encode check set `clock` to `now_ns` once it has
+    /// charged the encode.
+    #[cfg(test)]
+    pub(crate) fn set_clock_at_encode_charge(&self, clock: crate::clock::FixedClock, now_ns: i64) {
+        *lock(&self.inner.clock_at_encode_charge) = Some((clock, now_ns));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_sizing_charge(&self, held: u64, sizing: u64) {
+        *lock(&self.inner.sizing_charge) = Some((held, sizing));
+    }
+
+    /// The last sizing check's held and sizing bytes.
+    #[cfg(test)]
+    pub(crate) fn sizing_charge(&self) -> Option<(u64, u64)> {
+        *lock(&self.inner.sizing_charge)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_sizing_pass(&self) {
+        self.inner.sizing_passes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sizing_passes(&self) -> u64 {
+        self.inner.sizing_passes.load(Ordering::Relaxed)
+    }
+
+    /// The last encode check's held and needed bytes.
+    #[cfg(test)]
+    pub(crate) fn encode_charge(&self) -> Option<(u64, u64)> {
+        *lock(&self.inner.encode_charge)
+    }
+
     #[cfg(test)]
     pub(crate) fn geometry_checks(&self) -> Vec<GeometryCheckSeen> {
         lock(&self.inner.geometry_checks).clone()
@@ -241,6 +393,25 @@ impl CountIndexReport {
     /// Every output's result recorded so far, oldest first, leaving none.
     pub fn take_outputs(&self) -> Vec<CountIndexResult> {
         std::mem::take(&mut *lock(&self.inner.outputs))
+    }
+
+    /// Every output's publication recorded so far, oldest first, leaving
+    /// none.
+    pub fn take_publications(&self) -> Vec<CountIndexPublication> {
+        std::mem::take(&mut *lock(&self.inner.publications))
+    }
+
+    /// Records `publication`; an index abandoned at the encode counts in
+    /// [`Self::count_index_abandoned`].
+    pub(crate) fn note_publication(&self, publication: CountIndexPublication) {
+        if publication
+            == (CountIndexPublication::NotPublished {
+                reason: AbandonCause::EncodeBudget.reason(),
+            })
+        {
+            self.inner.abandoned.fetch_add(1, Ordering::Relaxed);
+        }
+        lock(&self.inner.publications).push(publication);
     }
 
     pub(crate) fn record(&self, result: CountIndexResult) {
@@ -346,19 +517,26 @@ pub(crate) fn start(
 
 /// The output's result: `not_built` when [`start`] gave one, else the merge
 /// of `done` over the `published` part indexes, else `None` (the build is
-/// off).
+/// off). Beside it, every part the workers committed with its checked block
+/// count, ascending by part index; empty unless the result is built.
 pub(crate) fn finish_output(
     not_built: Option<CountIndexResult>,
     done: Vec<WorkerDone>,
     published: &[u32],
-) -> Option<CountIndexResult> {
+) -> (Option<CountIndexResult>, Vec<(u32, u64)>) {
     if not_built.is_some() {
-        return not_built;
+        return (not_built, Vec::new());
     }
     if done.is_empty() {
-        return None;
+        return (None, Vec::new());
     }
-    Some(CountIndexResult::Built(merge_output(done, published)))
+    let mut part_blocks: Vec<(u32, u64)> =
+        done.iter().flat_map(|d| d.parts.iter().copied()).collect();
+    part_blocks.sort_unstable();
+    (
+        Some(CountIndexResult::Built(merge_output(done, published))),
+        part_blocks,
+    )
 }
 
 /// `count` workers for one output, each with an equal share of `budget`, or
@@ -482,14 +660,14 @@ impl CountIndexWorker {
         // Checked outside the worker's lock, and only for a staging that kept
         // its blocks: one with a block open is abandoned below, and one whose
         // builder abandoned commits nothing.
-        let geometry_ok = match &staged {
+        let checked = match &staged {
             Some(s)
                 if error.is_none()
                     && !s.is_abandoned()
                     && !s.has_open_block()
                     && !lock(&self.state).builder.is_abandoned() =>
             {
-                Some(self.blocks_match(s, part_index, object))
+                Some(self.checked_blocks(s, part_index, object))
             }
             _ => None,
         };
@@ -503,12 +681,15 @@ impl CountIndexWorker {
             state.builder.abandon_with(AbandonCause::BuilderError);
             return;
         }
-        if geometry_ok == Some(false) {
+        if checked == Some(None) {
             let _ = state.builder.discard_staged(staged);
             state.builder.abandon_with(AbandonCause::BlockGeometry);
             return;
         }
-        let blocks = staged.blocks();
+        // The block count the publish step lists the part with is SKIP_IDX
+        // level 0's, from the check; an unchecked staging's index is
+        // abandoned and never encoded.
+        let blocks = checked.flatten().unwrap_or_else(|| staged.blocks());
         match state.builder.commit_staged(staged) {
             Ok(()) | Err(CountIndexError::Abandoned(_)) => {}
             Err(_) => state.builder.abandon_with(AbandonCause::BuilderError),
@@ -516,15 +697,17 @@ impl CountIndexWorker {
         state.parts.push((part_index, blocks));
     }
 
-    /// Whether `staged`'s closed blocks are the blocks SKIP_IDX level 0 of
-    /// `object` lists, in number and in rows per block. Bytes whose SKIP_IDX
-    /// does not decode do not match.
-    fn blocks_match(&self, staged: &StagedPart, part_index: u32, object: &[u8]) -> bool {
+    /// The number of blocks SKIP_IDX level 0 of `object` lists, when
+    /// `staged`'s closed blocks are those blocks in number and in rows per
+    /// block; `None` when they differ. Bytes whose SKIP_IDX does not decode
+    /// do not match.
+    fn checked_blocks(&self, staged: &StagedPart, part_index: u32, object: &[u8]) -> Option<u64> {
         let put = put_skip_index(object);
-        let ok = put.as_ref().is_ok_and(|skip| {
+        let ok = put.as_ref().ok().and_then(|skip| {
             staged
                 .closed_block_rows()
                 .eq(skip.l0.iter().map(|e| Some(e.record_count)))
+                .then_some(skip.l0.len() as u64)
         });
         #[cfg(test)]
         if let Some(report) = &self.report {
@@ -596,7 +779,7 @@ pub(crate) struct WorkerDone {
 }
 
 /// An abandoned output with no workers to report on.
-fn abandoned_output(cause: AbandonCause, total_blocks: u64) -> CountIndexOutput {
+pub(crate) fn abandoned_output(cause: AbandonCause, total_blocks: u64) -> CountIndexOutput {
     CountIndexOutput {
         total_blocks,
         terms: Vec::new(),
