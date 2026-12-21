@@ -37,7 +37,8 @@ findings unaddressed this way. The script asks for the review itself: after
 opening the PR it posts one comment whose whole body is
 `@claude-fleet review`, which is the trigger (ADR-1586; anything after
 `review` is parsed as arguments, and an unrecognized word gets a confused
-reaction and no review). Wait for the `claude-fleet[bot]` review, then fix
+reaction and no review; see "Asking for the next round" below for the two
+scope words). Wait for the `claude-fleet[bot]` review, then fix
 or explicitly answer every finding not marked `nit` (each inline comment
 starts with its severity; one with no severity counts as actionable). A
 review whose findings are all nits is clean: the bot runs Claude Opus 5,
@@ -62,6 +63,39 @@ means the script reached no verdict.
 behavior for the rare case that genuinely does not need to wait for a
 review; do not set it out of impatience. The review still arrives, after
 the merge, so sweep it rather than skipping it.
+
+### Asking for the next round
+
+A push never starts a review. After pushing fixes for a round's findings,
+ask for the next round with `bin/agent-cli pr-review <pr> --scope delta`,
+which posts `@claude-fleet review delta`. A delta round looks for new
+findings only in the change since the last completed review, and still
+carries and re-classifies every earlier finding, so the approval rules do
+not change. A plain `@claude-fleet review` follows the repository's
+setting, which reads the whole pull request again unless the bot operator
+listed this repository for delta-first reviews; the word makes the choice
+explicit either way.
+
+The bot decides whether the delta holds, not the reviewer. It reads the
+whole diff anyway when the branch was rebased or force-pushed, when the
+base branch was merged into it, when the change is over 400 added and
+deleted lines or over half the pull request, or when GitHub cannot compare
+the two heads. So push fixes as new commits on top of the reviewed head:
+an amend, a rebase or a merge of `main` costs a whole-diff round as well as
+the CI cycle. The task comment's `Scope:` line says what the round read.
+A comment with no `Scope:` line was not a delta-first round.
+
+Only a review that finished with a structured result counts as the last
+completed review. After a dead task or an unstructured review, a delta
+round compares against the last structured one, so `--scope delta` is
+still safe there. On a first review the scope word changes nothing.
+
+Ask for `--scope full` instead when the fix changes a contract that code
+outside the change relies on: a function's signature or error cases, an
+invariant, a format, or a doc claim that other files repeat. The delta
+prompt tells the reviewer to read unchanged code only as far as the
+changed lines depend on it, so code that depends on the changed lines,
+such as a caller the fix left untouched, is not read again.
 
 ## Result-branch history is cleaned before the PR is opened
 

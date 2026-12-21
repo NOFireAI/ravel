@@ -404,16 +404,21 @@ def cmd_pr_reply(a):
     return 0
 
 
+def review_trigger(scope):
+    return "@claude-fleet review" + (f" {scope}" if scope else "") + "\n"
+
+
 def cmd_pr_review(a):
     o = Out(a.json)
-    path = write_temp("@claude-fleet review\n")
+    body = review_trigger(a.scope)
+    path = write_temp(body)
     try:
         rc, out, err = run(["gh", "pr", "comment", str(a.number), "--body-file", path])
     finally:
         os.unlink(path)
     if rc != 0:
         raise CliError(f"gh pr comment: {last_line(err)}")
-    o.data = {"url": out.strip()}
+    o.data = {"url": out.strip(), "body": body.strip()}
     o.text(f"review requested {out.strip()}")
     o.emit()
     return 0
@@ -1635,8 +1640,14 @@ def build_parser():
     sp.add_argument("comment", type=int)
     sp.add_argument("body")
 
-    sp = add("pr-review", cmd_pr_review, "post '@claude-fleet review' on a PR (a push never starts one)")
+    sp = add("pr-review", cmd_pr_review, "post '@claude-fleet review' on a PR (a push never starts one)",
+             "Posts the trigger as the whole comment body. --scope delta asks a second or later "
+             "round to look for new findings only in the change since the last completed review; "
+             "the bot reads the whole diff anyway after a rebase, a merge of the base branch, or a "
+             "change over 400 lines or half the PR, and its task comment's Scope: line says which. "
+             "--scope full forces the whole diff. A first review ignores the scope.")
     sp.add_argument("number", type=int)
+    sp.add_argument("--scope", choices=["delta", "full"])
 
     sp = add("pr-wait", cmd_pr_wait, "wait until CI has no pending check and a review exists at head",
              "Bounded poll (default 540 s, inside the Bash tool's 600 s cap). Exit 0 settled or "

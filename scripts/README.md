@@ -176,7 +176,12 @@ connection, a pushed-but-broken main).
   `claude-fleet[bot]` review and fix or answer every finding not marked
   `nit`. A review whose findings are all nits is clean: do not push for
   the nits and do not ask for another round, since a push moves the head
-  and needs a fresh review. After 3 review rounds on
+  and needs a fresh review. After pushing fixes, ask for the next round
+  with `bin/agent-cli pr-review <pr> --scope delta`
+  (`@claude-fleet review delta`): it looks for new findings only in the
+  change since the last completed review, unless a rebase, a merge of the
+  base branch or a large fix makes the bot read the whole diff. The
+  merge-fleet-result skill has the rules. After 3 review rounds on
   one PR, stop and hand it to a person. Check with
   `scripts/pr-review-status.sh <pr-number>`, then run the exact merge
   command it prints once clean (it pins `--match-head-commit` to the SHA
@@ -210,7 +215,9 @@ connection, a pushed-but-broken main).
   none/running/done/dead/unknown so a missing review says whether to wait,
   to re-trigger, that nobody asked, or that the state needs reading by
   hand. A push never starts a review, so a head that moved after the last
-  request needs a fresh `@claude-fleet review` comment. Freshness is `review.commit_id` against `headRefOid`, and the
+  request needs a fresh `@claude-fleet review` comment (`review delta`
+  after a fix push; the task comment then carries a `Scope:` line, which
+  the task-state parser ignores). Freshness is `review.commit_id` against `headRefOid`, and the
   bot never approves, so COMMENTED is the success state. The REST
   comments endpoint carries no resolved/unresolved field (that's a
   GraphQL review-thread concept), so a nonzero comment count needs a

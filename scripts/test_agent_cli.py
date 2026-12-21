@@ -1062,6 +1062,35 @@ class Task(unittest.TestCase):
             self.assertEqual(data["class"], "done")
 
 
+class PrReview(unittest.TestCase):
+    """cmd_pr_review against a stubbed run: no gh call is made."""
+
+    def post(self, argv):
+        bodies = []
+
+        def fake_run(cmd, **_kw):
+            bodies.append(pathlib.Path(cmd[cmd.index("--body-file") + 1]).read_text())
+            return 0, "https://github.com/o/r/pull/1#issuecomment-1\n", ""
+
+        with mock.patch.object(cli, "run", fake_run):
+            rc, _, _ = capture_main(["pr-review", "1", *argv])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(bodies), 1)
+        return bodies[0]
+
+    def test_the_scope_word_follows_the_trigger(self):
+        self.assertEqual(self.post([]), "@claude-fleet review\n")
+        # FLIP: dropping the scope, or posting it anywhere but straight after
+        # `review`, leaves the bot on the repository's setting.
+        self.assertEqual(self.post(["--scope", "delta"]), "@claude-fleet review delta\n")
+        self.assertEqual(self.post(["--scope", "full"]), "@claude-fleet review full\n")
+
+    def test_an_unknown_scope_is_refused_before_posting(self):
+        # The bot answers an unknown word with a confused reaction and no review.
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            cli.build_parser().parse_args(["pr-review", "1", "--scope", "diff"])
+
+
 class Parser(unittest.TestCase):
     def test_json_before_or_after_the_subcommand_is_honoured(self):
         parser = cli.build_parser()
