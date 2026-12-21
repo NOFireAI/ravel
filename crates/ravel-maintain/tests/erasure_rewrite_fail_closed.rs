@@ -479,6 +479,22 @@ impl OnePartRun {
             !self.pass_would_complete().await,
             "the pass writes no .done on the fail-closed outcome"
         );
+        // The error text's claim: the next pass builds nothing for this bucket.
+        let mut memo = MaintainMemo::with_default_interval();
+        let next = erasure_rewrite_bucket(
+            self.store.inner(),
+            &self.clock,
+            &self.config,
+            &NoLeases,
+            &self.bucket,
+            &self.pending,
+            &mut memo,
+        )
+        .await;
+        assert!(
+            matches!(next, Ok(ErasureRewriteOutcome::AlreadyApplied)),
+            "{next:?}"
+        );
         reput_outcome.clone()
     }
 }
