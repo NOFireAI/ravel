@@ -363,8 +363,9 @@ pub struct DefaultServerParts {
     /// The merge memory budget the writer-off target was derived from;
     /// `None` when the target is a fallback or a flag.
     pub merge_memory_budget_bytes: Option<u64>,
-    /// What `deduct_count_index_budget` took from that budget: the builder
-    /// budget times the unit concurrency (ADR-5255 decision 7).
+    /// What the server's `--count-index-build` took from that budget: the
+    /// writer-off target's merge budget less the writer-on target's, the
+    /// builder budget times the unit concurrency (ADR-5255 decision 7).
     pub count_index_deduction_bytes: u64,
     /// The memory target with the writer on, derived from the merge memory
     /// budget less the deduction, and its source and bound; the cell runs at
@@ -437,72 +438,89 @@ impl DefaultServerParts {
     }
 }
 
-/// The part settings `ravel-server` derives at startup with default flags on
-/// `host`, with the count-index writer on: its own `Cli` parse of no
-/// arguments, then `resolve_performance` on `host`'s profile,
-/// `resolve_gc_runtime` and `resolve_compactor_config`, the sequence its
-/// `main` runs, which derives the writer-off memory target. The writer-on
-/// target is then derived as ADR-5255 decision 7 has the writer-on server
-/// derive it: the same merge memory budget, less `deduct_count_index_budget`
-/// of the builder budget over the unit concurrency, through
-/// `ResolvedL1PartMemoryTarget::resolve` and `apply_to`.
-pub fn derive_default_server_parts(host: ServerHost) -> Result<DefaultServerParts, String> {
+/// One `ravel-server` startup resolution on a census host: the parsed `Cli`,
+/// its performance defaults, the compactor config `resolve_compactor_config`
+/// builds, and that config's RLOG memory target with its provenance.
+struct ServerResolution {
+    cli: ravel_server::Cli,
+    performance: ravel_server::config::ResolvedPerformanceDefaults,
+    config: CompactorConfig,
+    target: ResolvedL1PartMemoryTarget,
+}
+
+/// `ravel-server`'s own parse of `flags`, then `resolve_performance` on
+/// `host`'s profile, `resolve_gc_runtime` and `resolve_compactor_config`, the
+/// sequence its `main` runs. The target's provenance comes from
+/// `resolve_l1_part_memory_target`, and is refused when its bytes differ from
+/// the config's.
+fn resolve_server(host: &ServerHost, flags: &[&str]) -> Result<ServerResolution, String> {
     use clap::Parser;
-    let cli = ravel_server::Cli::try_parse_from(["ravel-server"])
-        .map_err(|e| format!("ravel-server default flags: {e}"))?;
+    let argv = std::iter::once("ravel-server").chain(flags.iter().copied());
+    let cli = ravel_server::Cli::try_parse_from(argv)
+        .map_err(|e| format!("ravel-server flags {flags:?}: {e}"))?;
     let performance = cli
         .resolve_performance(host.profile())
         .map_err(|e| format!("ravel-server performance defaults: {e:#}"))?;
     let gc = cli
         .resolve_gc_runtime(performance.query_deadline)
         .map_err(|e| format!("ravel-server gc runtime: {e:#}"))?;
-    let mut config = cli
+    let config = cli
         .resolve_compactor_config(&gc, &performance)
         .map_err(|e| format!("ravel-server compactor config: {e:#}"))?;
-    let writer_off = cli
+    let target = cli
         .resolve_l1_part_memory_target(
             &performance,
             config.claim_lease_duration,
             config.merge_cursor_budget_bytes,
+            config.count_index_builder_budget_bytes,
         )
         .map_err(|e| format!("ravel-server memory target: {e:#}"))?;
-    if writer_off.bytes != config.rlog_memory_target_bytes() {
+    if target.bytes != config.rlog_memory_target_bytes() {
         return Err(format!(
             "ravel-server memory target {} differs from its compactor configuration's {}",
-            writer_off.bytes,
+            target.bytes,
             config.rlog_memory_target_bytes()
         ));
     }
-    let (writer_on, merge_memory_budget_bytes, deduction) = match writer_off.source {
-        L1PartMemoryTargetSource::Derived {
-            memory_budget_bytes,
-            concurrent_merges,
-            claim_lease_duration,
-            ..
-        } => {
-            let budget = deduct_count_index_budget(
-                memory_budget_bytes,
-                true,
-                config.count_index_builder_budget_bytes,
-                concurrent_merges,
-            );
-            (
-                ResolvedL1PartMemoryTarget::resolve(
-                    None,
-                    Some(budget),
-                    concurrent_merges,
-                    claim_lease_duration,
-                ),
-                Some(memory_budget_bytes),
-                memory_budget_bytes.saturating_sub(budget),
-            )
-        }
+    Ok(ServerResolution {
+        cli,
+        performance,
+        config,
+        target,
+    })
+}
+
+/// The part settings `ravel-server` derives at startup with default flags on
+/// `host`, with the count-index writer on ([`resolve_server`]). A parse of
+/// no flags gives the writer-off memory target; a parse of
+/// `--count-index-build` alone gives the writer-on target and the config, the
+/// server having deducted the builder budget over the unit concurrency from
+/// the merge memory budget itself (ADR-5255 decision 7).
+pub fn derive_default_server_parts(host: ServerHost) -> Result<DefaultServerParts, String> {
+    let writer_off = resolve_server(&host, &[])?.target;
+    let ServerResolution {
+        cli,
+        performance,
+        config,
+        target: writer_on,
+    } = resolve_server(&host, &["--count-index-build"])?;
+    if !config.count_index_build {
+        return Err("ravel-server's --count-index-build did not reach its compactor".to_string());
+    }
+    let (merge_memory_budget_bytes, deduction) = match (writer_off.source, writer_on.source) {
+        (
+            L1PartMemoryTargetSource::Derived {
+                memory_budget_bytes: off,
+                ..
+            },
+            L1PartMemoryTargetSource::Derived {
+                memory_budget_bytes: on,
+                ..
+            },
+        ) => (Some(off), off.saturating_sub(on)),
         // No derived budget to deduct from: the fallback and the flag stand.
-        L1PartMemoryTargetSource::Fallback | L1PartMemoryTargetSource::Flag => {
-            (writer_off, None, 0)
-        }
+        _ => (None, 0),
     };
-    writer_on.apply_to(&mut config);
     let steady_plan = plan_unit_cpu(cli.maintain_cpu_share_policy().as_ref(), host.cores);
     if !cli.maintain_unit_admission {
         return Err("ravel-server's default flags turned unit admission off".to_string());

@@ -2435,6 +2435,25 @@ enum CommitCommand {
     },
 }
 
+/// The count-index writer switch (ADR-5255 decisions 7 and 12), taken by
+/// `maintain compact-bucket` and `maintain compact-tenant`.
+#[derive(Debug, Clone, Copy, Default, clap::Args)]
+struct CountIndexBuildArgs {
+    /// Build the logs count index during compaction and publish it with the
+    /// output, as ravel-server's --count-index-build does. Publication also
+    /// needs the didx family activated in sys/compat (`compat activate
+    /// --family didx --version 1`); otherwise each output publishes without
+    /// its index, and the compaction still completes. With the switch on,
+    /// 160 MiB (the builder budget) per concurrent merge (1 for
+    /// compact-bucket, --bucket-concurrency for compact-tenant) is deducted
+    /// from the merge memory budget before the log part memory target is
+    /// derived; an explicit --l1-part-memory-target-bytes is not changed,
+    /// and a derived target already at its 256 MiB floor stays there. Off by
+    /// default.
+    #[arg(long)]
+    count_index_build: bool,
+}
+
 /// The two-level RLOG merge's scratch flags (ADR-3853), taken by
 /// `maintain compact-bucket` and `maintain compact-tenant`.
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -2513,6 +2532,7 @@ impl ScratchArgs {
             merge_cursor_budget_bytes: None,
             geometry_floor_decoded_rows: None,
             declared_stat_aggregates: maintain::DeclaredStatAggregates::default(),
+            count_index_build: false,
         };
         options.validate()?;
         Ok(options)
@@ -2757,6 +2777,8 @@ enum MaintainCommand {
         #[arg(long = "no-declared-stat-aggregates", action = clap::ArgAction::SetFalse)]
         emit_declared_stat_aggregates: bool,
         #[command(flatten)]
+        count_index: CountIndexBuildArgs,
+        #[command(flatten)]
         scratch: ScratchArgs,
         #[command(flatten)]
         tenant_kms: store::TenantKmsArgs,
@@ -2934,6 +2956,8 @@ enum MaintainCommand {
         /// ignores the flag.
         #[arg(long = "no-declared-stat-aggregates", action = clap::ArgAction::SetFalse)]
         emit_declared_stat_aggregates: bool,
+        #[command(flatten)]
+        count_index: CountIndexBuildArgs,
         #[command(flatten)]
         scratch: ScratchArgs,
         #[command(flatten)]
@@ -4214,6 +4238,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     max_l1_part_bytes,
                     compaction_zstd_level,
                     emit_declared_stat_aggregates,
+                    count_index,
                     scratch,
                     tenant_kms,
                 },
@@ -4223,6 +4248,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 declared_stat_aggregates: maintain::DeclaredStatAggregates::from_emit(
                     emit_declared_stat_aggregates,
                 ),
+                count_index_build: count_index.count_index_build,
                 ..scratch.options()?
             };
             maintain::compact_with_part_split_targets(
@@ -4270,6 +4296,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     merge_cursor_budget_bytes,
                     compaction_zstd_level,
                     emit_declared_stat_aggregates,
+                    count_index,
                     scratch,
                     tenant_kms,
                 },
@@ -4279,6 +4306,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 declared_stat_aggregates: maintain::DeclaredStatAggregates::from_emit(
                     emit_declared_stat_aggregates,
                 ),
+                count_index_build: count_index.count_index_build,
                 merge_cursor_budget_bytes,
                 ..scratch.options()?
             };

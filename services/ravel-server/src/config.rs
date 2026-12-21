@@ -2316,6 +2316,22 @@ pub struct MaintenanceArgs {
     #[arg(long = "maintain-l1-part-memory-target-bytes", value_name = "BYTES")]
     pub maintain_l1_part_memory_target_bytes: Option<u64>,
 
+    /// Build the logs count index during compaction and publish it with the
+    /// output (ADR-5255 decisions 7 and 12, the writer side of
+    /// `--count-index-reads`). Publication also needs the `didx` family
+    /// activated in `sys/compat` (`ravel-cli compat activate --family didx
+    /// --version 1`); otherwise each output publishes without its index, and
+    /// the compaction still completes. With the switch on, 160 MiB (the
+    /// builder budget) per concurrent merge, times
+    /// --maintain-unit-concurrency, is deducted from the merge memory budget
+    /// before the log part memory target is derived; an explicit
+    /// --maintain-l1-part-memory-target-bytes is not changed, and a derived
+    /// target already at its 256 MiB floor stays there. The startup log's
+    /// `performance default resolved` line names the switch and the bytes
+    /// deducted. Off by default.
+    #[arg(long, env = "RAVEL_COUNT_INDEX_BUILD")]
+    pub count_index_build: bool,
+
     /// The local directory the scatter route and the two-level RLOG merge
     /// (the maintenance loop of `--mode maintain`, and of `--mode all`
     /// without `--disable-maintenance`; ADR-3853) write their scratch under.
@@ -10287,11 +10303,18 @@ impl Cli {
     /// maintenance merge may hold in its cursors; it is deducted once, so at
     /// `--maintain-unit-concurrency` above 1 the derivation undercounts the
     /// cursor memory that many concurrent merges can hold together.
+    ///
+    /// With `--count-index-build`, `count_index_builder_budget_bytes` times
+    /// `--maintain-unit-concurrency` is deducted from that merge budget
+    /// ([`ravel_maintain::deduct_count_index_budget`]) before the target is
+    /// derived from it (ADR-5255 decision 7, "Memory budget"). The flag value
+    /// and the fallback do not change.
     pub fn resolve_l1_part_memory_target(
         &self,
         performance: &ResolvedPerformanceDefaults,
         claim_lease_duration: Duration,
         merge_cursor_budget_bytes: u64,
+        count_index_builder_budget_bytes: u64,
     ) -> anyhow::Result<ravel_maintain::ResolvedL1PartMemoryTarget> {
         if self.maintenance.maintain_l1_part_memory_target_bytes == Some(0) {
             anyhow::bail!(
@@ -10300,18 +10323,65 @@ impl Cli {
                  before any record is buffered"
             );
         }
-        let budget = (performance.sources.memory_budget_bytes != PERF_SOURCE_FALLBACK
+        let concurrent_merges = self.maintain_unit_concurrency.max(1);
+        let budget = self
+            .merge_memory_budget(performance, merge_cursor_budget_bytes)
+            .map(|budget| {
+                ravel_maintain::deduct_count_index_budget(
+                    budget,
+                    self.maintenance.count_index_build,
+                    count_index_builder_budget_bytes,
+                    concurrent_merges,
+                )
+            });
+        Ok(ravel_maintain::ResolvedL1PartMemoryTarget::resolve(
+            self.maintenance.maintain_l1_part_memory_target_bytes,
+            budget,
+            concurrent_merges,
+            claim_lease_duration,
+        ))
+    }
+
+    /// The merge memory budget the part memory target is derived from,
+    /// before any count-index deduction: the derived memory budget less
+    /// `merge_cursor_budget_bytes`, or `None` when the budget is a fallback
+    /// or not applicable.
+    fn merge_memory_budget(
+        &self,
+        performance: &ResolvedPerformanceDefaults,
+        merge_cursor_budget_bytes: u64,
+    ) -> Option<u64> {
+        (performance.sources.memory_budget_bytes != PERF_SOURCE_FALLBACK
             && !performance.memory_budget_not_applicable)
             .then_some(ravel_maintain::merge_memory_budget_bytes(
                 performance.memory_budget_bytes,
                 merge_cursor_budget_bytes,
-            ));
-        Ok(ravel_maintain::ResolvedL1PartMemoryTarget::resolve(
-            self.maintenance.maintain_l1_part_memory_target_bytes,
-            budget,
-            self.maintain_unit_concurrency.max(1),
-            claim_lease_duration,
-        ))
+            ))
+    }
+
+    /// The bytes `--count-index-build` took from the merge memory budget
+    /// `memory_target` was derived from: that budget before the deduction
+    /// less the one the target records. 0 when the switch is off, and when
+    /// the target is the flag's or the fallback, which no deduction moves.
+    fn count_index_deduction_bytes(
+        &self,
+        performance: &ResolvedPerformanceDefaults,
+        merge_cursor_budget_bytes: u64,
+        memory_target: &ravel_maintain::ResolvedL1PartMemoryTarget,
+    ) -> u64 {
+        match (
+            memory_target.source,
+            self.merge_memory_budget(performance, merge_cursor_budget_bytes),
+        ) {
+            (
+                ravel_maintain::L1PartMemoryTargetSource::Derived {
+                    memory_budget_bytes,
+                    ..
+                },
+                Some(budget),
+            ) => budget.saturating_sub(memory_budget_bytes),
+            _ => 0,
+        }
     }
 
     /// Resolve the [`ravel_maintain::CompactorConfig`] the maintenance loop
@@ -10369,11 +10439,18 @@ impl Cli {
             unit_request_report: true,
             ..ravel_maintain::CompactorConfig::default()
         };
+        config.count_index_build = self.maintenance.count_index_build;
         let memory_target = self.resolve_l1_part_memory_target(
             performance,
             config.claim_lease_duration,
             config.merge_cursor_budget_bytes,
+            config.count_index_builder_budget_bytes,
         )?;
+        let count_index_deduction_bytes = self.count_index_deduction_bytes(
+            performance,
+            config.merge_cursor_budget_bytes,
+            &memory_target,
+        );
         memory_target.apply_to(&mut config);
         // Up to `--maintain-unit-concurrency` merges run at once in this
         // process, so each one's resident row groups get that share of the
@@ -10430,6 +10507,8 @@ impl Cli {
             rlog_max_l1_part_bytes = config.rlog_stored_target_bytes(),
             rspan_l1_part_memory_target_bytes = config.l1_part_memory_target_bytes,
             max_l1_part_bytes = config.max_l1_part_bytes,
+            count_index_build = config.count_index_build,
+            count_index_deduction_bytes,
             "performance default resolved"
         );
         // Only a process that runs the maintenance loop compacts
@@ -21578,6 +21657,7 @@ mod tests {
                 &performance,
                 ravel_maintain::config::DEFAULT_CLAIM_LEASE_DURATION,
                 ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES,
+                ravel_maintain::DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES,
             )
             .expect("fallback");
         assert_eq!(target.bytes, 268_435_456);
@@ -21608,6 +21688,7 @@ mod tests {
                     performance,
                     ravel_maintain::config::DEFAULT_CLAIM_LEASE_DURATION,
                     ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES,
+                    ravel_maintain::DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES,
                 )
                 .expect("resolves")
         };
@@ -21656,10 +21737,191 @@ mod tests {
                 &performance,
                 ravel_maintain::config::DEFAULT_CLAIM_LEASE_DURATION,
                 ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES,
+                ravel_maintain::DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES,
             )
             .expect("resolves");
         assert_eq!(target.source_name(), "derived");
         assert_eq!(target.bytes, 402_653_184);
+    }
+
+    /// The compactor config `args` resolves to on a host whose memory budget
+    /// is `--memory-budget-bytes budget_bytes` exactly, through
+    /// `resolve_compactor_config` as `main` calls it.
+    fn compactor_at_budget(budget_bytes: u64, args: &[&str]) -> ravel_maintain::CompactorConfig {
+        let budget = budget_bytes.to_string();
+        let mut argv = vec!["--memory-budget-bytes", budget.as_str()];
+        argv.extend_from_slice(args);
+        let cli = cli(&argv);
+        let performance = cli
+            .resolve_performance(HostProfile::new(16, None, None, None, None, None))
+            .expect("performance defaults resolve");
+        assert_eq!(performance.sources.memory_budget_bytes, PERF_SOURCE_FLAG);
+        let gc_runtime = cli
+            .resolve_gc_runtime(Duration::from_secs(30))
+            .expect("gc runtime");
+        cli.resolve_compactor_config(&gc_runtime, &performance)
+            .expect("compactor config")
+    }
+
+    /// `--count-index-build` is off without the flag and reaches the
+    /// resolved `CompactorConfig::count_index_build` with it. The
+    /// `RAVEL_COUNT_INDEX_BUILD` spelling is tested in
+    /// `tests/count_index_build_flag.rs`, in a child process, since setting a
+    /// variable here would leak into every other test of this binary.
+    #[test]
+    fn count_index_build_flag_defaults_off_and_parses() {
+        assert!(!cli(&[]).maintenance.count_index_build);
+        assert!(!compactor(&[]).expect("default").count_index_build);
+        assert!(
+            compactor(&["--count-index-build"])
+                .expect("flag")
+                .count_index_build
+        );
+        assert!(
+            compactor(&["--mode", "maintain", "--count-index-build"])
+                .expect("maintain mode")
+                .count_index_build
+        );
+    }
+
+    /// ADR-5255 decision 7: with `--count-index-build` the builder budget of
+    /// every concurrent merge is taken from the merge memory budget before
+    /// the RLOG part memory target is derived. Budgets are flagged, so the
+    /// merge budget is the flag less the 20 GiB cursor budget exactly:
+    ///
+    /// - 30 GiB at concurrency 1: 10 GiB, `/ 8` is 1,342,177,280 off; on,
+    ///   `(10 GiB - 160 MiB) / 8` is 1,321,205,760.
+    /// - 48 GiB at concurrency 4: 28 GiB, `/ 8 / 4` is 939,524,096 off; on,
+    ///   `(28 GiB - 640 MiB) / 32` is 918,552,576.
+    /// - 28 GiB at concurrency 4: 8 GiB, `/ 32` is the 256 MiB floor off, and
+    ///   `(8 GiB - 640 MiB) / 32` is below it, so the target stays 256 MiB.
+    /// - An explicit target is unchanged at either budget.
+    ///
+    /// Each on-figure also equals `derive_l1_part_memory_target` of the
+    /// reduced budget. Rules out a deduction applied to the derived target
+    /// instead of the budget (the target would move by 160 MiB, not by 160
+    /// MiB / 8), and one builder budget at any concurrency (the concurrency-4
+    /// row would read `(28 GiB - 160 MiB) / 32` = 933,756,928).
+    #[test]
+    fn count_index_build_deducts_budget_before_part_target() {
+        const GIB: u64 = 1 << 30;
+        const BUILDER: u64 = ravel_maintain::DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES;
+        let lease = ravel_maintain::config::DEFAULT_CLAIM_LEASE_DURATION;
+        let target = |budget: u64, args: &[&str]| {
+            compactor_at_budget(budget, args).rlog_memory_target_bytes()
+        };
+        for (budget, concurrency, off, on) in [
+            (30 * GIB, 1usize, 1_342_177_280u64, 1_321_205_760u64),
+            (48 * GIB, 4, 939_524_096, 918_552_576),
+        ] {
+            let k = concurrency.to_string();
+            let merge = budget - ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES;
+            let (derived, bound) = ravel_maintain::derive_l1_part_memory_target(
+                merge - BUILDER * concurrency as u64,
+                concurrency,
+                lease,
+            );
+            assert_eq!(bound, ravel_maintain::L1PartMemoryTargetBound::MemoryShare);
+            assert_eq!(derived, on, "{budget} at {concurrency}");
+            assert_eq!(
+                target(budget, &["--maintain-unit-concurrency", &k]),
+                off,
+                "{budget} at {concurrency}"
+            );
+            assert_eq!(
+                target(
+                    budget,
+                    &["--maintain-unit-concurrency", &k, "--count-index-build"]
+                ),
+                on,
+                "{budget} at {concurrency}"
+            );
+            assert_eq!(
+                target(
+                    budget,
+                    &[
+                        "--maintain-unit-concurrency",
+                        &k,
+                        "--count-index-build",
+                        "--maintain-l1-part-memory-target-bytes",
+                        "16777216",
+                    ]
+                ),
+                16_777_216
+            );
+        }
+        let floor = ravel_maintain::config::DEFAULT_L1_PART_MEMORY_TARGET_BYTES;
+        assert_eq!(
+            target(28 * GIB, &["--maintain-unit-concurrency", "4"]),
+            floor
+        );
+        assert_eq!(
+            target(
+                28 * GIB,
+                &["--maintain-unit-concurrency", "4", "--count-index-build"]
+            ),
+            floor
+        );
+    }
+
+    /// The `performance default resolved` line names the switch and the bytes
+    /// it deducted: 0 off; on, 160 MiB at concurrency 1 and 640 MiB at 4,
+    /// also where the target sits at its floor; and 0 for an explicit target,
+    /// which no deduction moves.
+    #[test]
+    fn count_index_build_is_named_on_the_resolved_line() {
+        const GIB: u64 = 1 << 30;
+        let line = |budget: u64, args: &[&str]| {
+            let (lines, guard) = capture_events(tracing::Level::INFO);
+            compactor_at_budget(budget, args);
+            drop(guard);
+            let lines = lines.lock().clone();
+            let resolved: Vec<String> = lines
+                .into_iter()
+                .filter(|l| {
+                    l.contains("performance default resolved")
+                        && l.contains("setting=\"rlog_l1_part_memory_target_bytes\"")
+                })
+                .collect();
+            assert_eq!(resolved.len(), 1, "exactly one resolved line: {resolved:?}");
+            resolved[0].clone()
+        };
+        let off = line(30 * GIB, &["--maintain-unit-concurrency", "1"]);
+        assert!(off.contains(" count_index_build=false"), "{off}");
+        assert!(off.contains(" count_index_deduction_bytes=0"), "{off}");
+        let one = line(
+            30 * GIB,
+            &["--maintain-unit-concurrency", "1", "--count-index-build"],
+        );
+        assert!(one.contains(" count_index_build=true"), "{one}");
+        assert!(
+            one.contains(" count_index_deduction_bytes=167772160"),
+            "{one}"
+        );
+        assert!(one.contains(" value=1321205760"), "{one}");
+        let floor = line(
+            28 * GIB,
+            &["--maintain-unit-concurrency", "4", "--count-index-build"],
+        );
+        assert!(floor.contains(" count_index_build=true"), "{floor}");
+        assert!(
+            floor.contains(" count_index_deduction_bytes=671088640"),
+            "{floor}"
+        );
+        assert!(floor.contains(" value=268435456"), "{floor}");
+        let explicit = line(
+            28 * GIB,
+            &[
+                "--count-index-build",
+                "--maintain-l1-part-memory-target-bytes",
+                "16777216",
+            ],
+        );
+        assert!(explicit.contains(" count_index_build=true"), "{explicit}");
+        assert!(
+            explicit.contains(" count_index_deduction_bytes=0"),
+            "{explicit}"
+        );
     }
 
     /// The available-memory `memory_budget_bytes` derivation sums
