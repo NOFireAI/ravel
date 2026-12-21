@@ -607,9 +607,8 @@ const MAX_DICT_BLOCK_RAW_BYTES: u64 =
 
 /// What the zstd context compressing one DICT block is charged: the most a
 /// level 3 context built for an input of [`MAX_DICT_BLOCK_RAW_BYTES`] holds,
-/// rounded up (`dict_zstd_context_fits_its_charge` measures it). A thread
-/// that already holds a larger level 3 context reuses it and allocates
-/// nothing for it.
+/// rounded up (`dict_zstd_context_fits_its_charge` measures it). The encode
+/// compresses the same blocks through the thread's same level 3 context.
 pub(crate) const DICT_ZSTD_CONTEXT_BYTES: u64 = 1 << 20;
 
 /// The most bytes [`encoded_count_index_len`] holds at once beside its
@@ -617,8 +616,8 @@ pub(crate) const DICT_ZSTD_CONTEXT_BYTES: u64 = 1 << 20;
 /// [`encode_scratch_bytes`]; one DICT block of [`DICT_BLOCK_TERMS`] entries
 /// with their terms; the block's raw bytes and its frame, each under twice
 /// [`MAX_DICT_BLOCK_RAW_BYTES`] with growth slack; the duplicate-object check
-/// over at most [`MAX_OBJECTS`] hashes; and [`DICT_ZSTD_CONTEXT_BYTES`]. Its
-/// tables fit in [`ENCODE_TABLE_BYTES`] (the assertion below), so it is at
+/// over at most [`MAX_OBJECTS`] hashes; the header it sizes, under
+/// [`SIZING_HEADER_BYTES`]; and [`DICT_ZSTD_CONTEXT_BYTES`]. Its tables fit in [`ENCODE_TABLE_BYTES`] (the assertion below), so it is at
 /// most the encode's charge, [`encode_working_bytes`] plus
 /// [`DICT_ZSTD_CONTEXT_BYTES`], and its check abandons no index the encode's
 /// check would admit.
@@ -632,7 +631,12 @@ fn sizing_working_bytes(total_blocks: u64) -> u64 {
 const SIZING_TABLE_BYTES: u64 = (DICT_BLOCK_TERMS
     * (std::mem::size_of::<DictEntry>() + TOKEN_MAX_BYTES)
     + 2 * MAX_OBJECTS * (32 + 8)) as u64
-    + 4 * MAX_DICT_BLOCK_RAW_BYTES;
+    + 4 * MAX_DICT_BLOCK_RAW_BYTES
+    + SIZING_HEADER_BYTES;
+
+/// The heap a count index header holds: two 32-byte hashes, the objects
+/// digest, the 16-byte tokenizer tables and the column name, rounded up.
+const SIZING_HEADER_BYTES: u64 = 1024;
 
 const _: () = assert!(SIZING_TABLE_BYTES <= ENCODE_TABLE_BYTES);
 

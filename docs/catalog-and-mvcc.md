@@ -4586,9 +4586,9 @@ the count index (ADR-5255 decisions 3 and 4). The codec is
 `ravel_codec::didx`. Compaction and `maintain migrate` write it for an RLOG
 output when `CompactorConfig::count_index_build` is on and `didx` is active
 at 1 (`crates/ravel-maintain/src/publish.rs`, ADR-5255 decision 12 step 4);
-no server or CLI command turns the build on yet. ADR-5255 decision 1 builds the count index for the logs signal
-only; alerts and audit RLOG objects get none. The codec itself does not
-check the signal.
+no server or CLI command turns the build on yet. ADR-5255 decision 1 builds
+the count index for the logs signal only; alerts and audit RLOG objects get
+none. The codec itself does not check the signal.
 
 ### Key
 

@@ -5,8 +5,9 @@
 //! publishes the record without it, at version 1, and the compaction
 //! completes; a key that already exists is HEAD-checked after the record,
 //! and a failed HEAD or re-PUT is reported as not confirmed; the deadline is
-//! checked again after the index PUT; the loser of a record race leaves its
-//! own index to the unreferenced sweep; an encode over the budget left
+//! checked again after the index step, whether its PUT succeeded, failed or
+//! never ran; the loser of a record race leaves its own index to the
+//! unreferenced sweep; a sizing pass or an encode over the budget left
 //! abandons the index; the index's requests are counted under their own
 //! ledger phase; and `maintain migrate`'s republish goes through the same
 //! path.
