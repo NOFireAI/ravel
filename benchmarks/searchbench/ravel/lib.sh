@@ -129,19 +129,56 @@ sb_tenant_listing() {
   printf '%s' "$prefix"
 }
 
+# sb_logs_key_segment FOOTPRINT PREFIX: the logs signal's segment of the
+# tenant's object keys (PREFIX<segment>/...), read from the keys of the data
+# objects in FOOTPRINT (`rlog footprint --json`), which the server's key
+# builders wrote. With no object listed (before the first load) it is `l`,
+# Signal::Logs.key_prefix() in crates/ravel-types/src/lib.rs. Fails when a key
+# lies outside PREFIX or the keys disagree.
+sb_logs_key_segment() {
+  local segs n
+  segs="$(jq -r --arg p "$2" '[.objects[]? | .key
+      | if type == "string" and startswith($p) then ltrimstr($p) | split("/")[0]
+        else error("footprint object key \(.) is not under \($p)") end]
+    | unique | .[]' "$1")" || sb_die "cannot read the object keys of $1"
+  n="$(printf '%s' "$segs" | grep -c .)"
+  case "$n" in
+    0) printf 'l' ;;
+    1)
+      [[ "$segs" =~ ^[0-9A-Za-z_-]+$ ]] || sb_die "the footprint's object keys carry the signal segment '$segs'"
+      printf '%s' "$segs"
+      ;;
+    *) sb_die "the footprint's object keys carry $n signal segments: $(printf '%s' "$segs" | paste -sd' ' -)" ;;
+  esac
+}
+
+# sb_backlog_outputs_total BACKLOG: the compaction outputs a `maintain backlog
+# --json` report counts, the sum of every bucket's winning_compaction_records
+# (each winning compaction record names one output). Fails when a bucket
+# carries no such number.
+sb_backlog_outputs_total() {
+  jq -r '[.buckets[] | .winning_compaction_records]
+    | if all(type == "number") then add // 0
+      else error("a bucket carries no winning_compaction_records") end' "$1"
+}
+
 # sb_server_log_failures LOG: prints every line of LOG (ANSI colour removed)
-# that fails a server-compacted load: a count index not published or abandoned
-# (ADR-5255 decision 7, ravel-maintain publish.rs and rlog.rs), a run abandoned
-# past max_compaction_lifetime (publish.rs, erasure_rewrite.rs), or a unit
-# admitted by a forced grant (compact.rs). Exit 0 when it printed any.
+# that fails a server-compacted load: a count index not published, abandoned,
+# or named by its record and not confirmed present (ADR-5255 decision 7,
+# ravel-maintain publish.rs and rlog.rs), a run abandoned past
+# max_compaction_lifetime (publish.rs, erasure_rewrite.rs), or a unit admitted
+# by a forced grant (compact.rs). Exit 0 when it printed any, 1 when LOG has
+# none, 2 when LOG cannot be read.
 SB_SERVER_FAILURE_PATTERNS=(
   'count index not published'
   'count index abandoned'
+  'and not confirmed present'
   'abandoning without publish'
   'compaction admitted a unit whose estimate passes the admission limit'
 )
 sb_server_log_failures() {
   local p args=()
+  [ -r "$1" ] || { printf 'ravel adapter: cannot read server log %s\n' "$1" >&2; return 2; }
   for p in "${SB_SERVER_FAILURE_PATTERNS[@]}"; do args+=(-e "$p"); done
   sed 's/\x1b\[[0-9;]*m//g' "$1" | grep -F "${args[@]}"
 }

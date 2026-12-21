@@ -8,8 +8,10 @@
 # Refuses a tenant that already holds objects (sb_refuse_nonempty_tenant), and
 # declares the columns as load does (typed-attr-column set --from-mapping
 # --key-index service.name --readers-rolled-out) before the first slice. It
-# runs no compaction and no fold. Fails unless the rows_written total equals
-# the rows the slices' Parquet footers declare.
+# runs no compaction and no fold. Fails when a slice's load ends in a later
+# hour than it started in (after recording that slice), and unless the
+# rows_written total equals the rows the slices' Parquet footers declare.
+# Needs RAVEL_SB_TENANT_HASH_KEY_FILE, as every S3 verb does.
 #
 # Writes into the state directory: load-paced-<step>.out per step, window.json
 # (start: the corpus's first day or the load's start if earlier; end: an hour
@@ -19,7 +21,7 @@
 set -uo pipefail
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname "$0")/lib.sh"
-sb_require RAVEL_SB_CLI_BIN RAVEL_SB_TENANT RAVEL_SB_SHARDS RAVEL_SB_SLICES
+sb_require RAVEL_SB_CLI_BIN RAVEL_SB_TENANT RAVEL_SB_SHARDS RAVEL_SB_SLICES RAVEL_SB_TENANT_HASH_KEY_FILE
 sb_state
 sb_store_env
 [ -x "$RAVEL_SB_CLI_BIN" ] || sb_die "RAVEL_SB_CLI_BIN is not executable: $RAVEL_SB_CLI_BIN"
@@ -87,6 +89,8 @@ for part in "${slices[@]}"; do
   jq -nc --arg f "$(basename "$part")" --argjson s "$start" --argjson e "$end" --argjson w "$waited" \
     --argjson r "$rows" '{file: $f, start: $s, end: $e, waited_s: $w, rows: $r}' >>"$records" \
     || sb_die "cannot record slice $i"
+  [ $((start / 3600)) = $((end / 3600)) ] \
+    || sb_die "slice $i ran from $start to $end, past the end of its ingest hour $((start / 3600)): its rows span two ingest hours"
   prev_end="$end"
 done
 [ "$written" = "$expected" ] \

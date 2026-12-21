@@ -12,13 +12,20 @@
 # (default 60) until every (shard, hour) bucket of the tenant is sealed and
 # compacted (a winning compaction record, and no eligible, unsealed or
 # stranded rows), for at most RAVEL_SB_MAINTAIN_WAIT seconds (default 21600).
-# It stops the server, runs catalog fold --writers-stopped, starts a query
-# server (./start) and requires SELECT count(*) FROM logs to equal the rows
-# load-paced wrote.
+# It stops the server and takes outputs_total, the sum of the last backlog's
+# winning_compaction_records, and fails unless it is above 0 and equals the
+# log's "count index published" lines plus its "scatter route built the unit"
+# lines: an output that built no index for share_too_small or tokenizer logs
+# neither. It runs catalog fold --writers-stopped, fails if `rlog footprint`
+# still resolves an L0 object, starts a query server (./start) and requires
+# SELECT count(*) FROM logs to equal the rows load-paced wrote.
 #
 # Fails, stopping the server, as soon as its log carries a line
-# sb_server_log_failures matches: a count index not published or abandoned,
-# a run abandoned past max_compaction_lifetime, or a forced grant.
+# sb_server_log_failures matches (a count index not published, abandoned or
+# not confirmed present, a run abandoned past max_compaction_lifetime, or a
+# forced grant) or cannot be read, and as soon as a backlog poll reports no
+# bucket or any late_rows (late commits are counted apart from the eligible,
+# unsealed and stranded rows, and no compactor takes them).
 set -uo pipefail
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -95,8 +102,13 @@ fail() {
 }
 # check_log: fail on any line sb_server_log_failures matches.
 check_log() {
-  local hits
-  hits="$(sb_server_log_failures "$log")" || return 0
+  local hits rc=0
+  hits="$(sb_server_log_failures "$log")" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) return 0 ;;
+    *) fail "cannot read the server log $log (exit $rc)" ;;
+  esac
   printf '%s\n' "$hits" | head -n 20 >&2
   fail "server log $log carries $(printf '%s\n' "$hits" | wc -l | tr -d ' ') count-index or compaction failure line(s), above"
 }
@@ -140,11 +152,17 @@ while :; do
   progress="$(jq -r '[(.buckets | length),
       ([.buckets[] | select(.sealed and .winning_compaction_records >= 1
         and .eligible_outstanding_rows == 0 and .unsealed_rows == 0
-        and .stranded_rows == 0 and (.tombstoned | not))] | length)] | "\(.[0]) \(.[1])"' "$out")" \
+        and .stranded_rows == 0 and (.tombstoned | not))] | length),
+      ([.buckets[] | .late_rows] | if all(type == "number") then add // 0
+        else error("a bucket carries no late_rows") end)] | "\(.[0]) \(.[1]) \(.[2])"' "$out")" \
     || fail "cannot read $out"
-  total="${progress%% *}" done_n="${progress#* }"
-  printf 'ravel adapter: poll %s: %s of %s buckets sealed and compacted\n' "$passes" "$done_n" "$total" >&2
-  [ "$total" -gt 0 ] && [ "$done_n" = "$total" ] && break
+  read -r total done_n late <<<"$progress"
+  printf 'ravel adapter: poll %s: %s of %s buckets sealed and compacted, %s late rows\n' \
+    "$passes" "$done_n" "$total" "$late" >&2
+  [ "$total" -gt 0 ] || fail "maintain backlog reports no bucket for tenant $RAVEL_SB_TENANT (poll $passes); see $out"
+  [ "$late" = 0 ] \
+    || fail "maintain backlog reports $late late row(s) (poll $passes): no compactor takes a late commit, so its rows stay in L0 and every query scans them; see $out"
+  [ "$done_n" = "$total" ] && break
   [ $(($(sb_epoch) - t0)) -lt "$cap" ] \
     || fail "buckets not all sealed and compacted after ${cap}s ($done_n of $total); see $out"
   sb_sleep "$poll"
@@ -152,11 +170,25 @@ done
 check_log
 "$SB_HERE/stop" >/dev/null 2>&1 || sb_die "stopping the maintain server failed"
 check_log
-printf '%s maintain compacted buckets=%s polls=%s\n' "$(sb_utc_now)" "$total" "$passes" >>"$state/stamps.log"
+outputs_total="$(sb_backlog_outputs_total "$out")" || sb_die "cannot read the outputs total from $out"
+published="$(plain_log | grep -cF 'count index published')"
+scatter="$(plain_log | grep -cF 'scatter route built the unit')"
+printf '%s maintain compacted buckets=%s polls=%s outputs_total=%s outputs_index_published=%s outputs_route_scatter=%s\n' \
+  "$(sb_utc_now)" "$total" "$passes" "$outputs_total" "$published" "$scatter" >>"$state/stamps.log"
+[ "$outputs_total" -gt 0 ] || sb_die "the last backlog ($out) counts no winning compaction record"
+[ $((published + scatter)) = "$outputs_total" ] \
+  || sb_die "of $outputs_total compaction outputs (winning records in $out), $published published a count index and $scatter took the scatter route; the rest built none, and the server logs no line for share_too_small or tokenizer; see $log"
 
 sb_cli catalog fold --tenant "$RAVEL_SB_TENANT" --shards "$RAVEL_SB_SHARDS" --signal logs \
   --writers-stopped >"$state/maintain-fold.out" 2>&1 \
   || { tail -n 20 "$state/maintain-fold.out" >&2; sb_die "catalog fold failed; see $state/maintain-fold.out"; }
+sb_cli rlog footprint --tenant "$RAVEL_SB_TENANT" --shards "$RAVEL_SB_SHARDS" --json \
+  >"$state/maintain-footprint.json" 2>"$state/maintain-footprint.err" \
+  || { tail -n 20 "$state/maintain-footprint.err" >&2; sb_die "rlog footprint after the fold failed"; }
+live_l0="$(jq -r '[.objects[] | select(.level == 0)] | length' "$state/maintain-footprint.json")" \
+  || sb_die "cannot read $state/maintain-footprint.json"
+[ "$live_l0" = 0 ] \
+  || sb_die "after the fold the catalog still resolves $live_l0 L0 object(s), which every query scans; see $state/maintain-footprint.json"
 
 "$SB_HERE/start" >"$state/maintain-restart.out" 2>&1 \
   || { tail -n 20 "$state/maintain-restart.out" >&2; sb_die "starting the query server for the count check failed"; }

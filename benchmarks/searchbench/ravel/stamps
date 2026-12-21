@@ -7,8 +7,12 @@
 # From the store: objects (every object under the tenant's prefix),
 # l0_objects, live_objects and live_bytes (the logs data objects the catalog
 # resolves, from `rlog footprint --tenant --json`), cidx_objects (keys under
-# logs/cidx/), pending_erasure (logs/del/*.dreq with no .done) and
-# fold_watermark (the logs HEAD's watermark_hour, `none` before a fold).
+# <prefix><l>/cidx/), pending_erasure (<prefix><l>/del/*.dreq with no .done),
+# where <l> is the logs signal's key segment (sb_logs_key_segment: the segment
+# the footprint's object keys carry, `l` when it lists none), fold_watermark
+# (the logs HEAD's watermark_hour, `none` before a fold) and outputs_total
+# (the sum of winning_compaction_records over `maintain backlog --json`).
+# test_clock is `set` when RAVEL_SB_TEST_CLOCK is set, `unset` otherwise.
 # From the last start-maintain server log (server_log names it, `none` when
 # there is none, and every output count is then 0): outputs_route_scatter
 # ("scatter route built the unit"), outputs_index_published,
@@ -25,7 +29,7 @@ case "$phase" in
   before | after) ;;
   *) sb_die "usage: stamps before|after" ;;
 esac
-sb_require RAVEL_SB_CLI_BIN RAVEL_SB_TENANT RAVEL_SB_SHARDS
+sb_require RAVEL_SB_CLI_BIN RAVEL_SB_TENANT RAVEL_SB_SHARDS RAVEL_SB_TENANT_HASH_KEY_FILE
 sb_state
 sb_store_env
 [ -x "$RAVEL_SB_CLI_BIN" ] || sb_die "RAVEL_SB_CLI_BIN is not executable: $RAVEL_SB_CLI_BIN"
@@ -39,11 +43,6 @@ prefix="$(sb_tenant_listing "$work/listing.json")" || exit 1
 keys() { jq -rs '.[] | .Contents[]?.Key' "$work/listing.json"; }
 keys >"$work/keys" || sb_die "cannot read the listing of s3://$RAVEL_SB_BUCKET/$prefix"
 objects="$(wc -l <"$work/keys" | tr -d ' ')"
-cidx="$(grep -c "^${prefix}logs/cidx/" "$work/keys")"
-pending=0
-while read -r k; do
-  grep -qxF "${k%.dreq}.done" "$work/keys" || pending=$((pending + 1))
-done < <(grep -E "^${prefix}logs/del/[^/]+\.dreq$" "$work/keys")
 
 sb_cli rlog footprint --tenant "$RAVEL_SB_TENANT" --shards "$RAVEL_SB_SHARDS" --json \
   >"$work/footprint.json" 2>"$work/footprint.err" \
@@ -51,6 +50,19 @@ sb_cli rlog footprint --tenant "$RAVEL_SB_TENANT" --shards "$RAVEL_SB_SHARDS" --
 read -r live_objects live_bytes l0 < <(jq -r \
   '"\(.total.object_count) \(.total.total_bytes) \([.objects[] | select(.level == 0)] | length)"' \
   "$work/footprint.json") || sb_die "cannot read the rlog footprint report"
+
+seg="$(sb_logs_key_segment "$work/footprint.json" "$prefix")" || exit 1
+cidx="$(grep -c "^${prefix}${seg}/cidx/" "$work/keys")"
+pending=0
+while read -r k; do
+  grep -qxF "${k%.dreq}.done" "$work/keys" || pending=$((pending + 1))
+done < <(grep -E "^${prefix}${seg}/del/[^/]+\.dreq$" "$work/keys")
+
+sb_cli maintain backlog --tenant "$RAVEL_SB_TENANT" --signal logs --json \
+  --cache-file "$state/maintain-backlog-cache.json" >"$work/backlog.json" 2>"$work/backlog.err" \
+  || { tail -n 20 "$work/backlog.err" >&2; sb_die "maintain backlog failed"; }
+outputs_total="$(sb_backlog_outputs_total "$work/backlog.json")" \
+  || sb_die "cannot read the maintain backlog report"
 
 sb_cli catalog inspect --tenant "$RAVEL_SB_TENANT" --signal logs --json \
   >"$work/head.json" 2>"$work/head.err" \
@@ -81,6 +93,8 @@ scatter="$(lines 'scatter route built the unit')"
 not_built="none"
 [ "$scatter" = 0 ] || not_built="scatter:$scatter"
 
+test_clock=unset
+[ -z "${RAVEL_SB_TEST_CLOCK:-}" ] || test_clock=set
 out="$work/stamps"
 {
   printf 'stamp_phase=%s\n' "$phase"
@@ -91,6 +105,7 @@ out="$work/stamps"
   printf 'cidx_objects=%s\n' "$cidx"
   printf 'pending_erasure=%s\n' "$pending"
   printf 'fold_watermark=%s\n' "$watermark"
+  printf 'outputs_total=%s\n' "$outputs_total"
   printf 'server_log=%s\n' "${log:-none}"
   printf 'outputs_route_scatter=%s\n' "$scatter"
   printf 'outputs_index_published=%s\n' "$(lines 'count index published')"
@@ -99,6 +114,7 @@ out="$work/stamps"
   printf 'outputs_not_published_by_reason=%s\n' "$(reasons 'count index not published')"
   printf 'outputs_not_built_by_reason=%s\n' "$not_built"
   printf 'compat_status=%s\n' "$compat"
+  printf 'test_clock=%s\n' "$test_clock"
 } >"$out"
 cat "$out"
 printf '%s stamps %s\n' "$(sb_utc_now)" "$(paste -sd' ' "$out")" >>"$state/stamps.log"
