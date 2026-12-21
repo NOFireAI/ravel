@@ -216,9 +216,10 @@ pub(crate) async fn publish_identities_with_conservation(
     .await
 }
 
-/// Publish a version 2 compaction record (ADR-0066, the force 2 amendment)
-/// that supersedes `predecessor`, the record at `predecessor_key`, with
-/// `parts` as its re-encoded part set.
+/// Publish a compaction record (ADR-0066, the force 2 amendment) that
+/// supersedes `predecessor`, the record at `predecessor_key`, with `parts` as
+/// its re-encoded part set: version 2, or version 3 when it names a count
+/// index.
 ///
 /// The record's inputs are copied verbatim from the predecessor, its
 /// `superseded_record_key` names it, and its `input_set_hash` is the version 2
@@ -275,18 +276,23 @@ pub(crate) async fn publish_superseding_record(
     .await
 }
 
-/// The publish protocol both record versions share. `input_sample_counts` is
-/// what the record's parts must conserve; `superseded_record_key` is `Some`
-/// for a version 2 record and `None` for version 1. `level` is the record's
-/// level: 1 for a compaction of L0 inputs, the predecessor's for a version 2
-/// record. Every compaction record today is at level 1, which is also what
-/// the logs and spans codecs stamp in their part footers and what the query
-/// path's L1 identity check accepts.
+/// The publish protocol every compaction record version shares.
+/// `input_sample_counts` is what the record's parts must conserve;
+/// `superseded_record_key` is `Some` for a superseding record (version 2, or
+/// 3 with an index) and `None` for a compaction of L0 inputs (version 1, or 3
+/// with an index). `level` is the record's level: 1 for a compaction of L0
+/// inputs, the predecessor's for a superseding record. Every compaction
+/// record today is at level 1, which is also what the logs and spans codecs
+/// stamp in their part footers and what the query path's L1 identity check
+/// accepts.
 ///
 /// `count_index` is the output's built index. Past the conservation gate,
 /// and outside a dry run, [`stage_count_index`] encodes and PUTs it when
-/// `didx` is active and the run's `compaction-record` ceiling allows 3, and
-/// the record names it in field 12. When `count_index` is `Some`, the
+/// `didx` is active and the run allows `compaction-record` 3, and the record
+/// names it in field 12. Compaction's run allows it through its
+/// `compaction-record` ceiling; the force-2 re-encode's run checks
+/// `compaction-record` as a written family, so it allows 3 only when that
+/// family's active version is 3 ([`count_index_gate`]). When `count_index` is `Some`, the
 /// `max_compaction_lifetime` deadline is checked again after the staging,
 /// whether it PUT the index or not, so a run past it publishes no record and
 /// leaves any index it PUT to the unreferenced sweep. The record's
@@ -416,10 +422,10 @@ async fn publish_compaction_record(
 
     // Dry-run: the record and its key are assembled identically, but the
     // publishing PUT is skipped and the outcome reported is Published; the
-    // convergence/repair path is never dry-run reachable. A version 1 record
-    // reaches here only for a bucket with no compaction record
-    // (compact_bucket returns AlreadyCompacted otherwise). A version 2 record
-    // reaches here for a bucket that holds its predecessor, but only when the
+    // convergence/repair path is never dry-run reachable. A record over L0
+    // inputs reaches here only for a bucket with no compaction record
+    // (compact_bucket returns AlreadyCompacted otherwise). A superseding
+    // record reaches here for a bucket that holds its predecessor, but only when the
     // planning listing held no record superseding that predecessor (the
     // selector would have excluded the predecessor and the run planned from
     // the superseding record instead), so no record existed at this key when
@@ -1608,8 +1614,9 @@ pub(crate) mod tests {
         .await
     }
 
-    /// Publishes a version 2 record superseding a record over [`one_input`],
-    /// under `clock`, with `count_index`, from a run that started at 0.
+    /// Publishes a record superseding a record over [`one_input`], under
+    /// `clock`, with `count_index`, from a run that started at 0: version 2,
+    /// or version 3 when the gate lets `count_index` through.
     async fn publish_superseding(
         store: &MemoryStore,
         clock: &dyn Clock,

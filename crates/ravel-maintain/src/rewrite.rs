@@ -59,7 +59,8 @@
 //! [`reencode_compaction_parts`] is ADR-0066's force 2 (the 2026-09-28
 //! amendment): a bucket whose one compaction record has parts below the
 //! current segment format version gets those parts re-encoded at the current
-//! version and a version 2 compaction record that supersedes the old one. It
+//! version and a compaction record that supersedes the old one, at version 2,
+//! or version 3 when it names a count index. It
 //! sits behind [`CompactorConfig::reencode_writer_enabled`], off by default.
 //! Its caller is the `migrate` walk ([`crate::migrate::migrate_family`]), and
 //! `ravel-cli maintain migrate --reencode-compaction-parts` turns the switch on
@@ -1237,7 +1238,7 @@ pub enum ReencodeOutcome {
     /// [`migrate_bucket_format`]'s.
     NoCompactionRecord,
     /// An overlap component holds more than one compaction record once the
-    /// records a version 2 record supersedes are set aside (ADR-0066 force 2
+    /// records a superseding record names are set aside (ADR-0066 force 2
     /// amendment, item 4): a new record's hash could lose the tie-break to the
     /// old loser.
     ContestedOverlap { largest_component: usize },
@@ -1254,7 +1255,7 @@ pub enum ReencodeOutcome {
     /// [`PublishOutcome::Abandoned`] the run passed its
     /// `max_compaction_lifetime_ns` deadline before the record PUT, published
     /// nothing, and the predecessor is still the record served. Only
-    /// `Published` and `Converged` leave a version 2 record in the bucket.
+    /// `Published` and `Converged` leave a superseding record in the bucket.
     Reencoded {
         superseded_record_key: String,
         parts: usize,
@@ -1286,14 +1287,14 @@ pub(crate) fn current_part_version(signal: Signal) -> Result<u32> {
 }
 
 /// ADR-0066 force 2: re-encode the parts of `bucket`'s one compaction record at
-/// the current segment format version and publish a version 2 compaction
-/// record superseding it.
+/// the current segment format version and publish a compaction record
+/// superseding it, at version 2, or version 3 when it names a count index.
 ///
 /// It runs only when [`CompactorConfig::reencode_writer_enabled`] is on, and
 /// only when the force 2 amendment says it applies: no tombstone, no rewrite
 /// record in the bucket (ADR-1331), exactly one compaction record once the
 /// shared selector ([`select_authoritative_compaction_records`]) has set aside
-/// the records a version 2 record supersedes (item 4), and at least one of that
+/// the records a superseding record names (item 4), and at least one of that
 /// record's parts below the current version. Every other case returns the
 /// [`ReencodeOutcome`] that names it, having written nothing. A part recorded
 /// above the current version is [`MaintainError::NewerThanWritable`] naming the
@@ -1359,9 +1360,10 @@ pub(crate) async fn reencode_compaction_parts_toward(
 }
 
 /// Start a force 2 re-encode's compat run (ADR-4233 decision 3) over the
-/// bucket's part family and `compaction-record`. The run writes a version 2
-/// compaction record, so it is refused unless `compaction-record` is active at
-/// 2 or 3 (ADR-5255 decision 6). An outer run that took `compaction-record` as a ceiling answers with its
+/// bucket's part family and `compaction-record`. The run writes a compaction
+/// record at version 2, or version 3 when it names a count index, so it is
+/// refused unless `compaction-record` is active at 2 or 3 (ADR-5255 decision
+/// 6). An outer run that took `compaction-record` as a ceiling answers with its
 /// ceiling. The view must be fresh, and a `target_version` other than the part
 /// family's active write version is refused. With no policy installed nothing
 /// is checked, as before.
@@ -1785,7 +1787,6 @@ async fn reencode_and_publish(
         conserve_exact(),
     )
     .await?;
-    drop(count_index);
     Ok(FencedRewrite::Ran(RewriteOutcome {
         parts: parts.len(),
         publish,

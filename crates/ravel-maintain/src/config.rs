@@ -2462,10 +2462,13 @@ pub struct CompactorConfig {
     /// too small to start a builder. No failure of the index fails the run.
     /// The result is left in [`Self::count_index_report`], and the publish
     /// step encodes and PUTs a finished index and names it in the record only
-    /// when `didx` is active and the run's record ceiling allows the version a
-    /// record naming it needs: `compaction-record` 3 for compaction and the
-    /// force-2 re-encode, `rewrite-record` 2 for the erasure rewrite
-    /// ([`crate::publish`]). With it off no builder, sink or staging exists.
+    /// when `didx` is active and the run allows the version a record naming
+    /// it needs: `compaction-record` 3 for compaction and the force-2
+    /// re-encode, `rewrite-record` 2 for the erasure rewrite
+    /// ([`crate::publish`]). Compaction and the erasure rewrite are bounded
+    /// by their run's ceiling for that family; the force-2 re-encode checks
+    /// `compaction-record` as a written family, so it is bounded by that
+    /// family's active version. With it off no builder, sink or staging exists.
     /// Default `false`. `ravel-server --count-index-build` sets it for the
     /// maintenance loop. `ravel-cli maintain` keeps it off, and the
     /// `ravel-bench` S1c census sets it and installs no compat policy.
@@ -2858,14 +2861,15 @@ pub struct CompactorConfig {
     /// by hand claims nothing, because the acquisition happens in the driver.
     /// Default `None`, which makes every checkpoint a single `Option` check.
     pub claim_guard: Option<crate::claim_guard::ClaimGuard>,
-    /// Whether this process may write a version 2 (superseding) compaction
-    /// record: ADR-0066's force 2 re-encode of a below-target compaction part
+    /// Whether this process may write a superseding compaction record
+    /// (version 2, or version 3 when it names a count index): ADR-0066's
+    /// force 2 re-encode of a below-target compaction part
     /// set ([`crate::rewrite::reencode_compaction_parts`]). Default `false`.
     /// The force 2 amendment's rollout rule (item 8) applies: a build that
     /// cannot read version 2 records fails every resolve over a bucket holding
     /// one, and the record is immutable, so this is turned on only once every
     /// node and the release before the running one read version 2. Turning it
-    /// off stops new version 2 records and leaves existing ones in place.
+    /// off stops new superseding records and leaves existing ones in place.
     pub reencode_writer_enabled: bool,
     /// The `sys/compat` write policy (ADR-4233 decisions 3, 4 and 7). When
     /// set, compaction, migrate, the force 2 re-encode and the erasure rewrite
