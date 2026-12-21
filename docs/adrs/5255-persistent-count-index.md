@@ -536,7 +536,8 @@ when it republishes an output. Each of these writes new parts, and the
 index is built from the same encode. No path builds an index for parts it
 does not write (decision 8). Nothing on the ingest or acknowledgement path
 builds or reads an index. (Since amended for the scatter route and the
-writer's block check: see the writer-scope amendment below.)
+writer's block check: see the writer-scope amendment below. The scatter
+builder's budget split is in the S3-setup amendment below.)
 
 **S1c gates the builder.** S1b's GO does not cover this builder (Context).
 S1c measures it in the census, on all six cells, against S1b's bands,
@@ -1093,7 +1094,9 @@ The census's order row is read by the seed-order amendment below.
   CLI with `--max-l1-part-bytes 5500000`, which is how A2 was compacted
   (comment 7742628245). The server is how production compacts, and S3
   measures what production would serve. The expected part size is 5.42 to
-  5.54 MB, as the def4 runs measured (`5060.md:43-46`). The load and its
+  5.54 MB, as the def4 runs measured (`5060.md:43-46`). (Since amended: the
+  load, the boxes and the part-size expectation are replaced by the S3-setup
+  amendment below.) The load and its
   expected rows, objects and part-size range are registered on #5255 before
   it starts.
 - State stamps before the first round and after the last: objects, L0
@@ -1164,7 +1167,8 @@ in decision 7 on every pull request, not by S5.
 ADR-5060's ordering rule (`5060.md:231-233`) and #855 apply.
 
 Steps 1 and 2 run in parallel. Step 4 waits on both, and on an S1c GO.
-(Steps 4 to 6 since amended: see the writer-scope amendment below.)
+(Steps 4 to 6 since amended: see the writer-scope amendment below, and the
+S3-setup amendment below for the flip's force-2 and scatter conditions.)
 
 1. **The builder track, no format.** The tokenizer identifier and its two
    tests. The one-pass builder as a library with its memory test. S1c in
@@ -1793,3 +1797,70 @@ writer and the server switch are on main. Step 6, the default flip, also
 needs the erasure and force-2 builders, the `cidx/` walk in `verify-custody`
 (moved here from step 2), and either a scatter builder at GO or the owner's
 acceptance of the scatter share S5 reports.
+
+## Amendment (2026-12-21): S3's setup, the scatter builder's budget and the flip conditions (S3-setup amendment)
+
+<!-- amendment-applies: sections="7. The builder inside compaction|11. Go/no-go rules, pre-registered|12. Delivery order: readers and protection before any writer" pointer="S3-setup amendment" -->
+
+Owner decisions taken on 2026-12-21, after the five writer steps landed
+(#5379, #5384, #5387, #5393, #5395).
+
+**Decision 11, S3's tenant and boxes.** A default server cannot compact the
+1B SearchBench corpus loaded into one ingest hour. That load puts about
+125M rows in each shard-hour, and S1c cell A3, on this tenant at the
+default-server geometry, priced its units at 3,505 to 8,068 s against a
+2,160 s admission limit and a 3,600 s `max_compaction_lifetime`. All 8 units
+were force-admitted (#5263 comment 7895676462). A strided load does not
+help, because the late-commit fence, on by default, classifies a commit by
+the store's stamp. S3 therefore runs this way:
+
+- The bucket is keyed, and `compat init` plus the activations
+  (`compaction-record` 2 then 3, `rewrite-record` 2, `didx` 1) finish
+  before the first load. An unkeyed bucket installs no compat policy and
+  publishes no index.
+- The corpus is split into 4 slices, loaded with `ravel-cli load` one per
+  wall-clock hour. That is a mean of 31.25M and at most about 45.4M rows
+  per shard-hour (derived from A3's per-shard counts), under the 48.6M
+  rows the admission limit allows at A3's 44.4 µs per row on the 3-core
+  share (derived). This keeps the loader's order, which S1c gated.
+- Compaction runs on a separate m8gd.2xlarge (8 vCPU, 32 GiB): `ravel-server`
+  at its defaults plus `--count-index-build`, the production
+  n2d-standard-8 memory profile. Queries run on the m8gd.4xlarge as
+  registered.
+- The part-size expectation of 5.42 to 5.54 MB is withdrawn. It was the
+  logs-bench corpus at about 139 B per row on def4's host, not SearchBench.
+  S3 registers the part memory target the compaction server logs at
+  startup, and predicts 1,700 to 2,100 parts at a mean of 6.5 to 8.5 MB
+  (predicted). A3 measured 1,834 parts for 1B rows at the 256 MiB floor,
+  about 7.4 MB each (derived: 13,597,424,992 live bytes / 1,834).
+- S3's loader-order tenant is predicted to take the scatter route on 0
+  outputs. It does not represent live ingest, so S3 does not measure the
+  scatter share. The scatter builder's census cell and S5 do.
+
+The harness for this is #5400, #5401 and #5402.
+
+**Decision 7, the scatter builder's budget.** Live ingest builds every
+full-hour unit on the scatter route: def5 planned 21 of 21 units
+`share_route` at 120k lines/s (#3853 comment 7691181615), and two logsbench
+runs at 160k lines/s logged the scatter route for every full-hour unit. So
+the scatter route gets a builder (#5340), wired only after its own census
+cell reads GO, as the writer-scope amendment requires. A scatter unit's
+range workers share one `count_index_builder_budget_bytes` equally, as a
+two-level merge's level-2 workers do, so the deduction from the merge
+memory budget stays the budget times the concurrent merges.
+
+**Decision 12, the flip conditions.**
+
+- *Scatter.* The flip needs the scatter builder at GO. Accepting the share
+  is no longer an option: on a live-ingested tenant it would leave almost
+  no full-hour unit indexed.
+- *Force-2.* The force-2 builder on main (#5395) satisfies the "force-2
+  builder" condition. In the shipped binaries it runs only through
+  `ravel-cli maintain migrate --reencode-compaction-parts`. ravel-cli
+  installs no compat policy, so it publishes no index there (#5396).
+  - The re-encode touches only a bucket whose parts are below the target
+    version, which happens after an RLOG part-version bump, and no indexed
+    output exists before the flip.
+  - The CLI compat-policy fix lands before the next RLOG part-version bump.
+  - The flip pull request states the interim cost: a force-2 re-encoded
+    logs output publishes without its index and is scanned.
