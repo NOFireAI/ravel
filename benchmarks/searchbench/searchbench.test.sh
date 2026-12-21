@@ -16,6 +16,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ADAPTER="${SB_TEST_ADAPTER_DIR:-$HERE/ravel}"
 QUERIES="$ADAPTER/queries.sql"
 TMP="$(mktemp -d)"
+# SB_TEST_COMPARE_ALL does the same for kit/compare-all.
+COMPARE_ALL="${SB_TEST_COMPARE_ALL:-$HERE/kit/compare-all}"
 STUB_PID=""
 cleanup() {
   [ -z "$STUB_PID" ] || kill "$STUB_PID" 2>/dev/null
@@ -286,6 +288,20 @@ run_query "$q01"
 check "query count: a null or string figure and a missing scan entry write no key; the one numeric counter is written" \
   eq "$(last_stats | jq -c "[$TOPK_HAS, .thresholdUnitsDecoded]")" '[[false,false,false,false,true,false,false,false,false,false,false,false],7]'
 
+# ADR-5255 decision 9: the count index's own figures. Catches: a copy that
+# drops or renames a field, or keeps only some of them.
+COUNT_INDEX='{"outputs":{"covered":3,"erasure_pending":1,"no_index":0},"coveredRows":41,"rowsTotalOutputs":2,"reads":{"probe":{"getRequests":5,"wireBytes":6007},"plan":{"getRequests":8,"wireBytes":909}},"verifyBlocksDecoded":10,"edgeBlocksDecoded":11,"voidedOutputs":0,"scanSegments":12}'
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"countIndex":'"$COUNT_INDEX"',"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}]}}'
+run_query "$q01"
+check "query count: stats line carries stats.countIndex verbatim beside the other fields" \
+  eq "$(last_stats | jq -c '[.countIndex, .s3GetRequests]')" "[$COUNT_INDEX,2]"
+# Catches: a copy that writes zeros, or null, when the server returned no
+# countIndex: that reads as an index that was asked and covered nothing.
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},'"$PHASES"'}'
+run_query "$q01"
+check "query count: a response with no stats.countIndex writes no such key" \
+  eq "$(last_stats | jq -c '[has("countIndex"), .s3GetRequests]')" '[false,10]'
+
 # The rows of every answered call, for kit/compare-rows. Catches: the count
 # recorded and the rows dropped, a line keyed by another call than the stats
 # line's, and cells rewritten the way stdout escapes them (a tab, a null).
@@ -365,11 +381,11 @@ want_sha="$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.arg
 check "start: a relative RAVEL_SB_SERVER_BIN starts" eq "$RC" 0
 check "start: stamps the launched binary's sha256" grep -q "sha256=$want_sha " "$STATE/stamps.log"
 "$ADAPTER/stop"
-# ADR-5087 decision 2: the read cache holds tail sections only. tail_cache_argv
-# FILE passes when the argv in FILE (one argument per line) sets each cache
-# flag once: --cache-admit tail, a positive --cache-max-bytes (the server
-# refuses tail with a zero cache) and --decoded-cache-max-bytes 0, with no
-# --disable-cache.
+# ADR-5087 decision 2: a driver run's read cache holds tail sections only, which
+# start sets when no cache mode is given. tail_cache_argv FILE passes when the
+# argv in FILE (one argument per line) sets each cache flag once: --cache-admit
+# tail, a positive --cache-max-bytes (the server refuses tail with a zero cache)
+# and --decoded-cache-max-bytes 0, with no --disable-cache.
 tail_cache_argv() {
   awk '
     prev == "--cache-max-bytes" { cmb = $0; ncmb++ }
@@ -388,8 +404,14 @@ printf -- '--cache-max-bytes\n0\n--cache-admit\ntail\n--decoded-cache-max-bytes\
 check "start cache flags: the check refuses tail with --cache-max-bytes 0" eval '! tail_cache_argv "$TMP/argv-zero"'
 printf -- '--cache-max-bytes\n1073741824\n--cache-admit\nall\n--decoded-cache-max-bytes\n0\n' >"$TMP/argv-all"
 check "start cache flags: the check refuses --cache-admit all" eval '! tail_cache_argv "$TMP/argv-all"'
+printf -- '--cache-max-bytes\n1\n--cache-admit\ntail\n--decoded-cache-max-bytes\n0\n' >"$TMP/argv-once"
+check "start cache flags: the check accepts the tail flags once" tail_cache_argv "$TMP/argv-once"
+cat "$TMP/argv-once" "$TMP/argv-once" >"$TMP/argv-twice"
+check "start cache flags: the check refuses the tail flags twice" eval '! tail_cache_argv "$TMP/argv-twice"'
 printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"%s"\nexec sleep 30\n' "$TMP/argv-start" >"$TMP/srvbin/argv-server"
 chmod +x "$TMP/srvbin/argv-server"
+TAIL_FLAGS="--cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0"
+unset RAVEL_SB_CACHE_MODE RAVEL_SB_COUNT_INDEX_READS
 RC=0
 RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
   RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
@@ -398,9 +420,13 @@ RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=
 # launched fake server has written its argv: wait for the file, bounded.
 for _ in $(seq 1 50); do [ -s "$TMP/argv-start" ] && break; sleep 0.1; done
 check "start: launches the server with the argv recorded" eval '[ "$RC" = 0 ] && [ -s "$TMP/argv-start" ]'
-check "start: passes --cache-admit tail, a non-zero --cache-max-bytes and --decoded-cache-max-bytes 0" \
+check "start: with no cache mode the tail-only flags are each set once in the argv" \
   tail_cache_argv "$TMP/argv-start"
-check "start: stamps --cache-admit tail in the flag list" grep -q 'cache-admit\\ tail' "$STATE/stamps.log"
+check "start: with no cache mode stamps the tail-only flags as its own, and no extra flags" \
+  eq "$(grep ' start n=' "$STATE/stamps.log" | tail -n 1 | sed 's/\\ / /g; s/.* 127\.0\.0\.1:[0-9]* //')" \
+  "$TAIL_FLAGS --mode query cache_mode=tail count_index_reads=false extra=''"
+check "README: gives the tail mode's flags as start passes them" \
+  eval 'grep "^| .RAVEL_SB_CACHE_MODE. |" "$ADAPTER/README.md" | grep -qF -- "\`tail\` (the default): \`$TAIL_FLAGS\`"'
 "$ADAPTER/stop"
 # An executable it cannot read passes start's -x check and fails only the hash.
 # Root reads any file, so the case needs an unprivileged user (CI's runner).
@@ -545,6 +571,92 @@ for ok_env in "RAVEL_AUDIT_MODE=off" "RAVEL_AUDIT_MODE=" "-"; do
     eval '[ "$RC" = 0 ] && mode_argv "$TMP/argv-start" && [ -s "$FRESH/token" ] && [ -s "$FRESH/server.count" ]'
   RAVEL_SB_STATE_DIR="$FRESH" "$ADAPTER/stop"
 done
+
+# --- start: cache mode and count-index reads ----------------------------------
+# flag_words FILE: the cache and count-index words of the argv in FILE, each
+# with the word after it when that is not another flag, on one line.
+flag_words() {
+  awk '
+    /^--/ { on = ($0 ~ /^--(cache-|decoded-cache-|disable-cache|count-index-)/) }
+    on { printf "%s%s", sep, $0; sep = " " }' "$1"
+}
+COLD_FLAGS="--cache-max-bytes 0 --decoded-cache-max-bytes 0"
+# mode_case LABEL CACHE_MODE READS WANT_FLAGS WANT_STAMP: the argv's cache and
+# count-index words, and the resolved flags in the start record.
+mode_case() {
+  RAVEL_SB_CACHE_MODE="$2" RAVEL_SB_COUNT_INDEX_READS="$3" start_fresh "" -
+  check "start: $1 starts" eq "$RC" 0
+  check "start: $1 passes exactly [$4]" eq "$(flag_words "$TMP/argv-start")" "$4"
+  stamped="$(grep ' start n=1 ' "$FRESH/stamps.log" | sed 's/\\ / /g')"
+  check "start: $1 stamps the same flags" \
+    grep -qE -- " flags=.* 127\.0\.0\.1:[0-9]+ ${4:+$4 }--mode query $5 extra=" <<<"$stamped"
+  RAVEL_SB_STATE_DIR="$FRESH" "$ADAPTER/stop"
+}
+# Catches: a default that is warm, whose hot tries the kit's judge would count
+# as leaks (ADR-5087 decision 2).
+mode_case "with neither variable set" "" "" "$TAIL_FLAGS" "cache_mode=tail count_index_reads=false"
+mode_case "tail with reads false" tail false "$TAIL_FLAGS" "cache_mode=tail count_index_reads=false"
+mode_case "tail with reads true" tail true "$TAIL_FLAGS --count-index-reads" "cache_mode=tail count_index_reads=true"
+# Catches: a warm mode that still passes any cache flag of the adapter's.
+mode_case "warm with reads false" warm false "" "cache_mode=warm count_index_reads=false"
+mode_case "warm with reads true" warm true "--count-index-reads" "cache_mode=warm count_index_reads=true"
+mode_case "cold with reads false" cold false "$COLD_FLAGS" "cache_mode=cold count_index_reads=false"
+mode_case "cold with reads true" cold true "$COLD_FLAGS --count-index-reads" "cache_mode=cold count_index_reads=true"
+refuse_case "a cache mode that is not tail, warm or cold" "" RAVEL_SB_CACHE_MODE=hot "RAVEL_SB_CACHE_MODE"
+refuse_case "a reads value that is neither true nor false" "" RAVEL_SB_COUNT_INDEX_READS=on "RAVEL_SB_COUNT_INDEX_READS"
+# Catches: reads turned on behind a start record that says they are off.
+refuse_case "--count-index-reads in the extra flags" "--count-index-reads" - "RAVEL_SB_COUNT_INDEX_READS"
+refuse_case "an inherited RAVEL_COUNT_INDEX_READS" "" RAVEL_COUNT_INDEX_READS=true "RAVEL_COUNT_INDEX_READS"
+# Catches: the cache flags passed to the server twice, and extra flags that change the caches behind a start record that names the mode.
+for m in "" warm cold; do
+  for w in "$TAIL_FLAGS" "--cache-max-bytes=5" "--store-get-concurrency 8 --cache-admit all" "--cache-admit=all" \
+    "--decoded-cache-max-bytes 5" "--decoded-cache-max-bytes=5" "--disable-cache"; do
+    refuse_case "the extra flags '$w' with cache mode '${m:-unset}'" "$w" "RAVEL_SB_CACHE_MODE=$m" \
+      "RAVEL_SB_SERVER_EXTRA_FLAGS carries .*use RAVEL_SB_CACHE_MODE"
+  done
+done
+
+# running_case HAVE WANT: with a server running in mode HAVE, start in mode WANT
+# ("" for none given; that is tail) is left alone when the modes are the same and
+# refused, naming the recorded mode, when they differ. The server stays up and
+# nothing is launched or stamped either way.
+running_case() {
+  local have="${1:-tail}" want="${2:-tail}"
+  stamps_before="$(wc -l <"$STATE/stamps.log")"
+  pid_before="$(cat "$STATE/server.pid")"
+  RAVEL_SB_CACHE_MODE="$2" start_extra ""
+  untouched='[ "$(wc -l <"$STATE/stamps.log")" = "$stamps_before" ] && [ "$(cat "$STATE/server.pid")" = "$pid_before" ] && kill -0 "$pid_before"'
+  if [ "$have" = "$want" ]; then
+    check "start: a running $have server is left alone when '$2' is asked for" eval "[ \"\$RC\" = 0 ] && $untouched"
+  else
+    check "start: a running $have server is refused when '$2' is asked for" \
+      eval "[ \"\$RC\" = 1 ] && grep -q 'started with cache_mode=$have .*not cache_mode=$want .*run ./stop first' \"\$TMP/err\" && $untouched"
+  fi
+}
+for have in "" warm cold; do
+  RAVEL_SB_CACHE_MODE="$have" start_extra ""
+  check "start: starts in mode '$have' for the running-server cases" eq "$RC" 0
+  for want in "" tail warm cold; do running_case "$have" "$want"; done
+  "$ADAPTER/stop"
+done
+
+RAVEL_SB_CACHE_MODE=warm start_extra ""
+RAVEL_SB_CACHE_MODE=warm RAVEL_SB_COUNT_INDEX_READS=true start_extra ""
+check "start: a running reads-off server is refused when reads are asked for" \
+  eval '[ "$RC" = 1 ] && grep -q "count_index_reads=false.*run ./stop first" "$TMP/err"'
+# Catches: a running server from an adapter whose warm mode set the caches,
+# left alone as if it ran at the server's defaults.
+cp "$STATE/stamps.log" "$TMP/stamps.keep"
+sed "s/ flags=/ flags=--cache-max-bytes\\\\ 1073741824\\\\ /" "$TMP/stamps.keep" >"$STATE/stamps.log"
+RAVEL_SB_CACHE_MODE=warm start_extra ""
+check "start: a running warm server whose record shows adapter cache flags is refused" \
+  eval '[ "$RC" = 1 ] && grep -q "cache flags of the adapter.*run ./stop first" "$TMP/err"'
+# Catches: a record with no cache_mode= field read as warm.
+sed 's/ cache_mode=[a-z]* count_index_reads=[a-z]*//' "$TMP/stamps.keep" >"$STATE/stamps.log"
+running_case tail ""
+running_case tail warm
+cp "$TMP/stamps.keep" "$STATE/stamps.log"
+"$ADAPTER/stop"
 
 # The kit reads a start's extra= field back with kit/lanes.sh lines 145 to 150
 # (stamp from stamps.log, then the sed that undoes printf %q's escaped spaces);
@@ -1454,6 +1566,222 @@ RC=0
 check "stamps: refuses without RAVEL_SB_TENANT_HASH_KEY_FILE" \
   eval '[ "$RC" = 1 ] && grep -q "RAVEL_SB_TENANT_HASH_KEY_FILE is not set" "$TMP/err"'
 unset RAVEL_SB_TENANT_HASH_KEY_FILE
+
+# --- rounds: cold and warm tries ----------------------------------------------
+# The adapter copy with three statements (Q13 is UNSUPPORTED) and fakes of sync
+# and sudo that log each call to events. The sudo line records how many servers
+# start had launched by then and whether the state directory's server was alive.
+awk '/^-- (Q01|Q13|Q68) / { print; getline; print }' "$QUERIES" >"$S3T/adapter/queries.sql"
+cat >"$S3T/bin/sync" <<'FAKE'
+#!/usr/bin/env bash
+echo sync >>"$FAKE_DIR/events"
+FAKE
+cat >"$S3T/bin/sudo" <<'FAKE'
+#!/usr/bin/env bash
+alive=no
+[ ! -s "$RAVEL_SB_STATE_DIR/server.pid" ] || ! kill -0 "$(cat "$RAVEL_SB_STATE_DIR/server.pid")" || alive=yes
+printf 'drop starts=%s alive=%s argv=%s\n' \
+  "$(grep -c ' start n=' "$RAVEL_SB_STATE_DIR/stamps.log")" "$alive" "$*" >>"$FAKE_DIR/events"
+exit "${FAKE_SUDO_RC:-0}"
+FAKE
+chmod +x "$S3T/bin/sync" "$S3T/bin/sudo"
+# rounds_prep: a fresh loaded state directory and no recorded request.
+rounds_prep() {
+  s3t_reset
+  rm -f "$S3T/events"
+  printf '{"start": 1758585600, "end": 1796744503}\n' >"$S3T/state/window.json"
+  requests_before="$(requests)"
+}
+# sent: the statements the stub received since rounds_prep, one tag (or
+# SELECT1, start's check) per request, in order.
+sent() {
+  local i
+  for i in $(seq $((requests_before + 1)) "$(requests)"); do
+    jq -r '.query | if . == "SELECT 1" then "SELECT1" else ltrimstr("/* ")[0:3] end' "$STUB/request-$i.json"
+  done | paste -sd' ' -
+}
+tries() { grep ' try ' "$1" | sed -E "s/.* try $2.*/$3/" | paste -sd' ' -; }
+
+RD="$TMP/rounds"
+rm -rf "$RD"
+mkdir -p "$RD"
+answer() { # COUNT: the stub's answer to every statement, with countIndex figures
+  respond 200 '{"status":"success","data":{"columns":[{"name":"n","type":"Int64"}],"rows":[['"$1"']]},"stats":{"countIndex":'"$COUNT_INDEX"',"phases":[]}}'
+}
+answer 42
+rounds_prep
+RAVEL_SB_ROUNDS=2 RAVEL_SB_COUNT_INDEX_READS=true s3t_run rounds "$RD/on"
+check "rounds: two rounds of three statements exit 0" eq "$RC" 0
+# Catches: a restart once per round (drops at starts=0 and starts=6 only), a
+# drop before the stop (alive=yes), and a drop after the start (starts=1).
+check "rounds: every cold try syncs, then drops the page cache, with the old server stopped and the cold one not started" \
+  eq "$(cat "$S3T/events" 2>/dev/null)" "$(for n in 0 2 4 6 8 10; do
+    printf 'sync\ndrop starts=%s alive=no argv=-n sh -c echo 3 >/proc/sys/vm/drop_caches\n' "$n"
+  done)"
+check "rounds: the restart counter goes up by one before every cold try and equals the cold tries" \
+  eq "$(tries "$RD/on/stamps.log" '.* cache_mode=cold .* restarts=([0-9]+) ' '\1' | tr ' ' '\n' | grep -xE '[0-9]+' | paste -sd' ' -)" "1 2 3 4 5 6"
+check "rounds: the end stamp's restarts equal the 6 cold tries" \
+  grep -q ' rounds end rounds=2 statements=3 restarts=6 failed=0 primes_failed=0$' "$S3T/state/stamps.log"
+check "rounds: starts a cold server, then a warm one, for every statement" \
+  eq "$(grep ' start n=' "$S3T/state/stamps.log" | sed -E 's/.* cache_mode=([a-z]+) count_index_reads=([a-z]+) .*/\1:\2/' | paste -sd' ' -)" \
+  "$(for _ in 1 2 3 4 5 6; do printf 'cold:true warm:true '; done | sed 's/ $//')"
+# SELECT1 is start's check, so it marks a new server process. Catches: no
+# priming run, and one on another server than the recorded try's.
+check "rounds: each statement runs cold, then a restart, the priming run and the warm try on one server; the refused one sends nothing" \
+  eq "$(sent)" "$(for _ in 1 2; do printf 'SELECT1 Q01 SELECT1 Q01 Q01 SELECT1 SELECT1 SELECT1 Q68 SELECT1 Q68 Q68 '; done | sed 's/ $//')"
+check "rounds: each try's stamp carries the round, statement, cache mode, reads flag, drop and outcome" \
+  eq "$(tries "$RD/on/stamps.log" 'round=([0-9]+) tag=(Q[0-9]+) cache_mode=([a-z]+) count_index_reads=([a-z]+) restarts=([0-9]+) drop_caches=([a-z-]+) .* outcome=([a-z]+)' '\1\/\2\/\3\/\4\/\5\/\6\/\7')" \
+  "1/Q01/cold/true/1/on/answered 1/Q01/warm/true/1/-/answered 1/Q13/cold/true/2/on/refused 1/Q13/warm/true/2/-/refused 1/Q68/cold/true/3/on/answered 1/Q68/warm/true/3/-/answered 2/Q01/cold/true/4/on/answered 2/Q01/warm/true/4/-/answered 2/Q13/cold/true/5/on/refused 2/Q13/warm/true/5/-/refused 2/Q68/cold/true/6/on/answered 2/Q68/warm/true/6/-/answered"
+check "rounds: stamps primed=1 on every warm try and primed=- on every cold one" \
+  eq "$(tries "$RD/on/stamps.log" '.* cache_mode=([a-z]+) .* primed=([^ ]+) ' '\1:\2' | tr ' ' '\n' | grep -E '^(cold|warm):' | paste -sd' ' -)" \
+  "$(for _ in 1 2 3 4 5 6; do printf 'cold:- warm:1 '; done | sed 's/ $//')"
+check "rounds: writes cold/ and warm/ with three files per round, and stamps.log" \
+  eq "$(cd "$RD/on" 2>/dev/null && find . -type f | sort | paste -sd' ' -)" \
+  "./cold/round-1.results.log ./cold/round-1.rows.jsonl ./cold/round-1.stats.jsonl ./cold/round-2.results.log ./cold/round-2.rows.jsonl ./cold/round-2.stats.jsonl ./stamps.log ./warm/round-1.results.log ./warm/round-1.rows.jsonl ./warm/round-1.stats.jsonl ./warm/round-2.results.log ./warm/round-2.rows.jsonl ./warm/round-2.stats.jsonl"
+check "rounds: a round's stats lines are its own statements', with stats.countIndex" \
+  eq "$(jq -c '[.tag, .call, .countIndex.coveredRows]' "$RD/on/warm/round-2.stats.jsonl" 2>/dev/null | paste -sd' ' -)" '["Q01",6,41] ["Q68",8,41]'
+check "rounds: leaves no server running" eval '[ ! -e "$S3T/state/server.pid" ]'
+s3t_stop
+
+rounds_prep
+RAVEL_SB_ROUNDS=2 RAVEL_SB_COUNT_INDEX_READS=false s3t_run rounds "$RD/off"
+check "rounds: the reads-off reference stamps count_index_reads=false on every try" \
+  eq "$RC $(grep -c ' try .* count_index_reads=false ' "$RD/off/stamps.log" 2>/dev/null)" "0 12"
+# run_ca A B: compare-all; exit code in RC, output in $TMP/out.
+run_ca() {
+  RC=0
+  python3 -I "$COMPARE_ALL" "$1" "$2" >"$TMP/out" 2>&1 || RC=$?
+}
+for mode in cold warm; do
+  run_ca "$RD/off/$mode" "$RD/on/$mode"
+  check "rounds: compare-all reads the $mode output of a reads-off and a reads-on run" \
+    eq "$RC $(cat "$TMP/out")" "0 compare-all: 3 statement(s) compared, 3 identical, 0 tied, 0 open, 0 different"
+done
+# Catches: rows files compare-all accepts but that do not hold the answers.
+answer 43
+rounds_prep
+RAVEL_SB_ROUNDS=2 RAVEL_SB_DROP_CACHES=off s3t_run rounds "$RD/other"
+run_ca "$RD/off/cold" "$RD/other/cold"
+check "rounds: compare-all names both answered statements when the second run answered otherwise" \
+  eval '[ "$RC" = 1 ] && grep -q "^DIFF Q1:" "$TMP/out" && grep -q "^DIFF Q68:" "$TMP/out" && ! grep -q "Q13" "$TMP/out"'
+check "rounds: RAVEL_SB_DROP_CACHES=off drops nothing and stamps every cold try drop_caches=off" \
+  eval '[ ! -e "$S3T/events" ] && [ "$(grep -c " try .* cache_mode=cold .* drop_caches=off " "$RD/other/stamps.log")" = 6 ]'
+
+# Catches: a drop whose failure is ignored, which measures a warm page cache
+# as cold.
+answer 42
+rounds_prep
+FAKE_SUDO_RC=7 RAVEL_SB_ROUNDS=2 s3t_run rounds "$RD/nodrop"
+check "rounds: a failed page-cache drop fails the run before any server starts or statement runs" \
+  eval '[ "$RC" = 1 ] && grep -q "dropping the OS page cache failed (exit 7)" "$TMP/err" \
+    && ! grep -q " start n=" "$S3T/state/stamps.log" && [ "$(requests)" = "$requests_before" ] \
+    && grep -q " rounds failed drop_caches=failed exit=7 " "$S3T/state/stamps.log"'
+
+# A curl that numbers the statements it sends (start's SELECT 1 apart) and
+# writes the number over the answer's 42; the FAKE_CURL_FAIL-th fails as a
+# timeout does, before it is sent.
+cat >"$S3T/bin/curl" <<FAKE
+#!/usr/bin/env bash
+real="$(command -v curl)"
+FAKE
+cat >>"$S3T/bin/curl" <<'FAKE'
+[ -n "${FAKE_CURL_FAIL:-}" ] || exec "$real" "$@"
+out="" data="" prev=""
+for a in "$@"; do
+  case "$prev" in -o) out="$a" ;; --data-binary) data="${a#@}" ;; esac
+  prev="$a"
+done
+[ "$(jq -r .query "$data")" != "SELECT 1" ] || exec "$real" "$@"
+echo x >>"$FAKE_DIR/curl-calls"
+n="$(wc -l <"$FAKE_DIR/curl-calls" | tr -d ' ')"
+[ "$n" != "$FAKE_CURL_FAIL" ] || { printf '000 0.1'; exit 28; }
+"$real" "$@" || exit
+sed "s/\[\[42\]\]/[[$n]]/" "$out" >"$out.new" && mv "$out.new" "$out"
+FAKE
+chmod +x "$S3T/bin/curl"
+# numbers DIR MODE: the numbers of the statements recorded in round 1, from the
+# rows file and then from the results log.
+numbers() {
+  { jq -r '.rows[0][0]' "$1/$2/round-1.rows.jsonl"; grep -xE '[0-9]+' "$1/$2/round-1.results.log"; } 2>/dev/null | paste -sd' ' -
+}
+# Statements 1 to 3 are Q01's cold try, priming run and warm try, 4 to 6 Q68's.
+# Catches: the priming run recorded beside the try, or in place of it.
+rounds_prep
+rm -f "$S3T/curl-calls"
+FAKE_CURL_FAIL=none RAVEL_SB_ROUNDS=1 s3t_run rounds "$RD/numbered"
+check "rounds: the results, rows and stats files hold the recorded tries only, not the priming runs" \
+  eq "$RC $(numbers "$RD/numbered" cold) / $(numbers "$RD/numbered" warm) / $(wc -l <"$RD/numbered/warm/round-1.stats.jsonl")" "0 1 4 1 4 / 3 6 3 6 / 2"
+check "rounds: the state directory's stats, rows and call counter hold the 4 recorded tries only" \
+  eq "$(wc -l <"$S3T/state/stats.jsonl") $(wc -l <"$S3T/state/rows.jsonl") $(cat "$S3T/state/query.calls")" "4 4 4"
+# Catches: a priming run whose exit status is dropped, and one whose failure
+# ends the run or skips the recorded try.
+rounds_prep
+rm -f "$S3T/curl-calls"
+FAKE_CURL_FAIL=2 RAVEL_SB_ROUNDS=1 s3t_run rounds "$RD/primefail"
+check "rounds: a failed priming run is logged, every try still runs, and the run exits 1" \
+  eval '[ "$RC" = 1 ] && grep -q "round 1 warm Q01: priming run: timeout: " "$TMP/err" \
+    && grep -q "0 of 6 tries failed or timed out, and 1 of 3 priming runs" "$TMP/err" \
+    && grep -qE " prime failed round=1 tag=Q01 server_n=2 outcome=timeout\$" "$RD/primefail/stamps.log" \
+    && grep -q " rounds end .* failed=0 primes_failed=1\$" "$RD/primefail/stamps.log" \
+    && [ "$(numbers "$RD/primefail" warm)" = "3 6 3 6" ]'
+check "rounds: the warm try after a failed priming run is stamped primed=0, the others primed=1" \
+  eq "$(grep ' try .* cache_mode=warm ' "$RD/primefail/stamps.log" | sed -E 's/.* tag=(Q[0-9]+) .* primed=([^ ]+) .*/\1:\2/' | paste -sd' ' -)" "Q01:0 Q13:1 Q68:1"
+
+# Catches: a failed statement that ends the run, or that a run exits 0 on.
+# start's SELECT 1 needs an answer, so the failure is one query rejects: a
+# count statement whose cell is no number.
+respond 200 '{"status":"success","data":{"columns":[{"name":"n","type":"Utf8"}],"rows":[["x"]]}}'
+rounds_prep
+RAVEL_SB_ROUNDS=1 s3t_run rounds "$RD/fail"
+check "rounds: a statement that fails is logged as rows: err, the others still run, and the run exits 1" \
+  eval '[ "$RC" = 1 ] && grep -q "2 of 6 tries failed" "$TMP/err" \
+    && grep -qx "===== Q1 (rows: err) =====" "$RD/fail/cold/round-1.results.log" \
+    && grep -qx "===== Q68 (rows: 1) =====" "$RD/fail/warm/round-1.results.log"'
+
+# Catches: extra flags that change the caches of a run stamped cold and warm.
+for w in "--cache-max-bytes 5" "--cache-admit=tail" "--decoded-cache-max-bytes 5" "--disable-cache" "--store-get-concurrency 8 --cache-dir /x"; do
+  rounds_prep
+  RAVEL_SB_SERVER_EXTRA_FLAGS="$w" s3t_run rounds "$RD/extra"
+  check "rounds: refuses the extra flags '$w' before anything runs" \
+    eval '[ "$RC" = 1 ] && grep -q "RAVEL_SB_SERVER_EXTRA_FLAGS carries .*cache" "$TMP/err" && [ ! -e "$RD/extra" ] && [ ! -e "$S3T/state/stamps.log" ]'
+done
+
+rounds_prep
+s3t_run rounds "$RD/on"
+check "rounds: refuses an output directory that holds files" \
+  eval '[ "$RC" = 1 ] && grep -q "not an empty directory" "$TMP/err" && [ ! -e "$S3T/events" ]'
+RAVEL_SB_ROUNDS=0 s3t_run rounds "$RD/zero"
+check "rounds: refuses RAVEL_SB_ROUNDS=0" eval '[ "$RC" = 1 ] && grep -q "RAVEL_SB_ROUNDS must be" "$TMP/err"'
+answer 42
+awk '/^-- Q01 / { print; getline; print }' "$QUERIES" >"$S3T/adapter/queries.sql"
+rounds_prep
+s3t_run rounds "$RD/default"
+check "rounds: RAVEL_SB_ROUNDS defaults to 5 rounds" \
+  eval '[ "$RC" = 0 ] && [ "$(find "$RD/default" -name "round-*.results.log" | wc -l | tr -d " ")" = 10 ]'
+# Catches: a timeout logged as any other failure; ADR-5255 counts timeouts.
+printf '0.6' >"$STUB/delay"
+rounds_prep
+RAVEL_SB_CURL_MAX_TIME=0.2 RAVEL_SB_ROUNDS=1 s3t_run rounds "$RD/timeout"
+rm -f "$STUB/delay"
+check "rounds: a statement past curl's --max-time is logged as rows: timeout and fails the run" \
+  eval '[ "$RC" = 1 ] && grep -qx "===== Q1 (rows: timeout) =====" "$RD/timeout/cold/round-1.results.log" \
+    && [ "$(grep -c " try .* outcome=timeout$" "$RD/timeout/stamps.log")" = 2 ]'
+s3t_stop
+
+# compare-all: rows for a statement the log refuses. Catches: the message that
+# says the log does not name the tag, when it does.
+CAF="$TMP/ca-refused"
+mkdir -p "$CAF"
+printf '===== Q13 (rows: err) =====\nUNSUPPORTED: fixture\n----- result -----\n\n' >"$CAF/round-1.results.log"
+printf '{"tag":"Q13","call":1,"columns":["n"],"rows":[[1]]}\n' >"$CAF/round-1.rows.jsonl"
+run_ca "$CAF" "$CAF"
+check "compare-all: rows for a refused statement exit 2 and say the log records it as refused" \
+  eval '[ "$RC" = 2 ] && grep -q "holds an answer for Q13, which round-1.results.log records as refused" "$TMP/out" \
+    && ! grep -q "does not name" "$TMP/out"'
+printf '{"tag":"Q99","call":1,"columns":["n"],"rows":[[1]]}\n' >"$CAF/round-1.rows.jsonl"
+run_ca "$CAF" "$CAF"
+check "compare-all: rows for a tag the log lacks still say it does not name it" \
+  eval '[ "$RC" = 2 ] && grep -q "holds an answer for Q99, which round-1.results.log does not name" "$TMP/out"'
 
 # --- check-hits ---------------------------------------------------------------
 

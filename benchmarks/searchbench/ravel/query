@@ -104,7 +104,10 @@ stats_line() {
          | map(. as $k | [$s.phases[]? | select(.phase == $k.phase)] as $p
                | if ($p | length) > 0 and ($p | all((.[$k.from] | type) == "number"))
                  then {($k.to): ([$p[][$k.from]] | add)} else {} end)
-         | add)' "$body")" \
+         | add)
+      # The figures of the count index (ADR-5255 decision 9), as the server
+      # wrote them. No key when the statement planned no index read.
+      + (if ($s.countIndex | type) == "object" then {countIndex: $s.countIndex} else {} end)' "$body")" \
       || stats='{}'
   fi
   jq -nc --arg tag "$tag" --arg task "$task" --argjson call "$call" --arg elapsed "$elapsed" \

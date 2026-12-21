@@ -149,7 +149,7 @@ def read_run(path):
             if not isinstance(columns, list) or not isinstance(rows, list):
                 raise sbkit.Refusal("%s line %d: columns and rows must be arrays" % (rows_file, ln))
             answers.setdefault(tag, []).append(("round-%d.rows.jsonl line %d" % (n, ln), columns, rows))
-        named = set()
+        named, refused = set(), set()
         for i, line in enumerate(lines):
             m = HEADER.match(line)
             if not m:
@@ -163,6 +163,7 @@ def read_run(path):
             named.add(tag)
             if text.startswith(REFUSAL):
                 st["outcomes"].append((where, "refusal", text))
+                refused.add(tag)
                 continue
             if st["text"] is None:
                 st["text"] = text
@@ -176,6 +177,9 @@ def read_run(path):
             for a_where, columns, rows in mine:
                 st["outcomes"].append((a_where, "answer", (columns, rows)))
         for tag in answers:
+            if tag in refused:
+                raise sbkit.Refusal("%s holds an answer for %s, which round-%d.results.log records as refused (%s)"
+                                    % (rows_file, tag, n, REFUSAL))
             raise sbkit.Refusal("%s holds an answer for %s, which round-%d.results.log does not name"
                                 % (rows_file, tag, n))
         if not named:
