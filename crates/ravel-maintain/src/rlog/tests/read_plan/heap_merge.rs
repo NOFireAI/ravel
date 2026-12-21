@@ -110,6 +110,7 @@ async fn merge(
         false,
         true,
         RangeCut::Off,
+        CountIndexChoice::Off,
         &mut keep,
     )
     .await;

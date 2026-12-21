@@ -10,10 +10,13 @@
 //! record, which then names it in field 12 and is version 3. The `didx`
 //! answer and the `compaction-record` ceiling gate only that: an output
 //! they leave without an index publishes as it would with the build off, and
-//! the run goes on (the ADR's writer-scope amendment).
+//! the run goes on (the ADR's writer-scope amendment). The erasure rewrite
+//! of a logs output publishes its index through the same staging, finish and
+//! winner-check steps, gated on the `rewrite-record` ceiling allowing
+//! version 2 ([`IndexCarrier`]).
 
 use prost::Message;
-use ravel_catalog::compat::{FAMILY_COMPACTION_RECORD, FAMILY_DIDX};
+use ravel_catalog::compat::{FAMILY_COMPACTION_RECORD, FAMILY_DIDX, FAMILY_REWRITE_RECORD};
 use ravel_codec::count_index::AbandonCause;
 use ravel_codec::didx::{
     CONTAINER_VERSION_1, COUNT_INDEX_KIND, CountIndexBinding, CountIndexMeta, CoveredObject,
@@ -360,7 +363,16 @@ async fn publish_compaction_record(
     let staged_index = if config.dry_run {
         None
     } else {
-        stage_count_index(store, config, bucket, input_set_hash, parts, count_index).await?
+        stage_count_index(
+            store,
+            config,
+            bucket,
+            IndexCarrier::Compaction,
+            input_set_hash,
+            parts,
+            count_index,
+        )
+        .await?
     };
     // The index's sizing, encode and PUT, with the PUT's retries, run after
     // the check above whatever their outcome, so a run that had an index
@@ -375,6 +387,7 @@ async fn publish_compaction_record(
                 note_publication(
                     config,
                     bucket,
+                    IndexCarrier::Compaction,
                     CountIndexPublication::NotPublished {
                         reason: NOT_PUBLISHED_DEADLINE,
                     },
@@ -442,7 +455,8 @@ async fn publish_compaction_record(
             // The record names the index whether or not every part verified,
             // so the index is checked on both paths.
             if let Some(staged) = staged_index {
-                finish_published_index(store, config, bucket, staged).await;
+                finish_published_index(store, config, bucket, IndexCarrier::Compaction, staged)
+                    .await;
             }
             verified?;
             tracing::info!(key = %record_key, parts = parts.len(), "compaction record published");
@@ -487,18 +501,72 @@ const COUNT_INDEX_BUILDER_ID: &str = concat!("ravel-maintain ", env!("CARGO_PKG_
 
 /// A count index PUT before its record, held until the record's PUT
 /// resolves.
-struct StagedIndex {
+pub(crate) struct StagedIndex {
     /// Field 12 of the record that names it.
-    reference: CountIndexRef,
-    key: String,
+    pub(crate) reference: CountIndexRef,
+    pub(crate) key: String,
     bytes: bytes::Bytes,
     /// The PUT answered that the key exists.
     already_existed: bool,
 }
 
+/// The record that names an output's count index in field 12: its
+/// `sys/compat` family, and the version a record carrying the field is
+/// stamped at, which that family's ceiling must allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexCarrier {
+    /// A `CompactionRecord`, version 3 with field 12.
+    Compaction,
+    /// An erasure rewrite's `RewriteRecord`, version 2 with field 12.
+    Rewrite,
+}
+
+impl IndexCarrier {
+    fn family(self) -> &'static str {
+        match self {
+            IndexCarrier::Compaction => FAMILY_COMPACTION_RECORD,
+            IndexCarrier::Rewrite => FAMILY_REWRITE_RECORD,
+        }
+    }
+
+    fn version(self) -> u32 {
+        match self {
+            IndexCarrier::Compaction => ravel_commit::record::COMPACTION_COUNT_INDEX_FORMAT_VERSION,
+            IndexCarrier::Rewrite => ravel_commit::erasure::REWRITE_COUNT_INDEX_FORMAT_VERSION,
+        }
+    }
+
+    /// The record's name in log lines.
+    fn record(self) -> &'static str {
+        match self {
+            IndexCarrier::Compaction => "compaction record",
+            IndexCarrier::Rewrite => "rewrite record",
+        }
+    }
+
+    /// The index the record encoded as `bytes` names, or `None` when it names
+    /// none or does not decode.
+    fn named_index(self, bytes: &[u8]) -> Option<crate::count_index_gc::IndexTarget> {
+        match self {
+            IndexCarrier::Compaction => ravel_commit::record::decode_compaction(bytes)
+                .ok()
+                .and_then(|w| crate::count_index_gc::compaction_index(&w).ok().flatten()),
+            IndexCarrier::Rewrite => ravel_proto::commit::v1::RewriteRecord::decode(bytes)
+                .ok()
+                .and_then(|w| crate::count_index_gc::rewrite_index(&w).ok().flatten()),
+        }
+    }
+}
+
 /// Leaves `publication` of `bucket`'s output on the installed report, with
-/// its log line.
-fn note_publication(config: &CompactorConfig, bucket: &Bucket, publication: CountIndexPublication) {
+/// its log line naming the `carrier` record.
+pub(crate) fn note_publication(
+    config: &CompactorConfig,
+    bucket: &Bucket,
+    carrier: IndexCarrier,
+    publication: CountIndexPublication,
+) {
+    let record = carrier.record();
     match &publication {
         CountIndexPublication::Published { key, size, reput } => tracing::info!(
             signal = ?bucket.signal,
@@ -507,7 +575,7 @@ fn note_publication(config: &CompactorConfig, bucket: &Bucket, publication: Coun
             key = %key,
             size,
             reput,
-            "count index published; the compaction record names it"
+            "count index published; the {record} names it"
         ),
         CountIndexPublication::NotConfirmed { key, size, reason } => tracing::warn!(
             signal = ?bucket.signal,
@@ -516,7 +584,7 @@ fn note_publication(config: &CompactorConfig, bucket: &Bucket, publication: Coun
             key = %key,
             size,
             reason = %reason,
-            "count index named by the compaction record and not confirmed present"
+            "count index named by the {record} and not confirmed present"
         ),
         CountIndexPublication::LostRace { own_key, winner } => tracing::info!(
             signal = ?bucket.signal,
@@ -525,14 +593,14 @@ fn note_publication(config: &CompactorConfig, bucket: &Bucket, publication: Coun
             own_key = ?own_key,
             winner_key = ?winner.as_ref().map(|w| &w.0),
             winner_present = ?winner.as_ref().map(|w| w.1),
-            "count index not named: another run's compaction record won"
+            "count index not named: another run's {record} won"
         ),
         CountIndexPublication::NotPublished { reason } => tracing::warn!(
             signal = ?bucket.signal,
             shard = bucket.shard,
             ingest_hour_bucket = bucket.ingest_hour_bucket,
             reason = %reason,
-            "count index not published; the compaction record is published without it"
+            "count index not published; the {record} is published without it"
         ),
     }
     if let Some(report) = &config.count_index_report {
@@ -541,14 +609,19 @@ fn note_publication(config: &CompactorConfig, bucket: &Bucket, publication: Coun
 }
 
 /// The `didx` container version this run's records may name an index at:
-/// the version `didx` answers for the bucket, when the `compaction-record`
-/// ceiling the run started with allows version 3. Otherwise the reason the
-/// output publishes without one. No answer fails the run.
-fn count_index_gate(config: &CompactorConfig) -> std::result::Result<u8, &'static str> {
+/// the version `didx` answers for the bucket, when the ceiling the run
+/// started with for `family`, the family of the record that names the index,
+/// allows `version`, the version that record is then stamped at. Otherwise
+/// the reason the output publishes without one. No answer fails the run.
+fn count_index_gate(
+    config: &CompactorConfig,
+    family: &'static str,
+    version: u32,
+) -> std::result::Result<u8, &'static str> {
     if config.compat_policy.is_none() {
         return Err(NOT_PUBLISHED_NO_POLICY);
     }
-    // A policy without a run started no ceiling, so allows no version 3.
+    // A policy without a run started no ceiling, so allows no higher version.
     let Some(run) = config.compat_run.as_ref() else {
         return Err(NOT_PUBLISHED_RECORD_CEILING);
     };
@@ -564,12 +637,8 @@ fn count_index_gate(config: &CompactorConfig) -> std::result::Result<u8, &'stati
         Ok(0) => Err(NOT_PUBLISHED_DIDX_INACTIVE),
         // This build encodes container version 1 only.
         Ok(v) if v != u16::from(CONTAINER_VERSION_1) => Err(NOT_PUBLISHED_DIDX_REFUSED),
-        Ok(_) => match run.ceiling(FAMILY_COMPACTION_RECORD) {
-            Some(c)
-                if u32::from(c) >= ravel_commit::record::COMPACTION_COUNT_INDEX_FORMAT_VERSION =>
-            {
-                Ok(CONTAINER_VERSION_1)
-            }
+        Ok(_) => match run.ceiling(family) {
+            Some(c) if u32::from(c) >= version => Ok(CONTAINER_VERSION_1),
             _ => Err(NOT_PUBLISHED_RECORD_CEILING),
         },
     }
@@ -649,10 +718,12 @@ const _: () = assert!(SIZING_TABLE_BYTES <= ENCODE_TABLE_BYTES);
 /// would pass the builder budget left beside the output (abandoned,
 /// [`AbandonCause::EncodeBudget`]), an encoder refusal, or a PUT error other
 /// than `AlreadyExists`. Only the compat check before the PUT fails the run.
-async fn stage_count_index(
+/// `carrier` is the record that will name the index.
+pub(crate) async fn stage_count_index(
     store: &dyn ObjectStoreBackend,
     config: &CompactorConfig,
     bucket: &Bucket,
+    carrier: IndexCarrier,
     input_set_hash: &[u8; 32],
     parts: &[BuiltPart],
     count_index: Option<&OutputCountIndex>,
@@ -664,6 +735,7 @@ async fn stage_count_index(
         note_publication(
             config,
             bucket,
+            carrier,
             CountIndexPublication::NotPublished { reason },
         );
         Ok(None)
@@ -672,7 +744,7 @@ async fn stage_count_index(
     if let Some(cause) = output.abandoned {
         return skip(cause.reason());
     }
-    let container_version = match count_index_gate(config) {
+    let container_version = match count_index_gate(config, carrier.family(), carrier.version()) {
         Ok(v) => v,
         Err(reason) => return skip(reason),
     };
@@ -818,10 +890,11 @@ async fn put_index(
 /// [`CountIndexPublication::NotConfirmed`] when the HEAD or the re-PUT
 /// failed. Nothing here fails the run: a record whose index is absent reads
 /// `missing` and scans.
-async fn finish_published_index(
+pub(crate) async fn finish_published_index(
     store: &dyn ObjectStoreBackend,
     config: &CompactorConfig,
     bucket: &Bucket,
+    carrier: IndexCarrier,
     staged: StagedIndex,
 ) {
     let confirmed = if staged.already_existed {
@@ -842,7 +915,7 @@ async fn finish_published_index(
             reason,
         },
     };
-    note_publication(config, bucket, publication);
+    note_publication(config, bucket, carrier, publication);
 }
 
 /// The HEAD, and the re-PUT when it answers not-found, of an index whose PUT
@@ -896,17 +969,17 @@ async fn confirm_existing_index(
 /// when it is absent. It is not compared with this run's index, and this
 /// run's own index, at `own_key` when it PUT one, is left to the
 /// unreferenced sweep when the winner names another key. Reported when this
-/// run PUT an index; nothing here fails the run.
-async fn check_winner_index(
+/// run PUT an index; nothing here fails the run. `winner` is the encoded
+/// record of the `carrier` family.
+pub(crate) async fn check_winner_index(
     store: &dyn ObjectStoreBackend,
     config: &CompactorConfig,
     bucket: &Bucket,
+    carrier: IndexCarrier,
     winner: &[u8],
     own_key: Option<String>,
 ) {
-    let named = ravel_commit::record::decode_compaction(winner)
-        .ok()
-        .and_then(|w| crate::count_index_gc::compaction_index(&w).ok().flatten());
+    let named = carrier.named_index(winner);
     let winner_index = match named {
         Some(target) => {
             let ledger = config.request_ledger.as_ref();
@@ -918,8 +991,9 @@ async fn check_winner_index(
                 Err(StoreError::NotFound) => {
                     tracing::warn!(
                         key = %target.key,
-                        "the count index the winning compaction record names is absent; \
-                         that output reads missing and scans"
+                        "the count index the winning {} names is absent; \
+                         that output reads missing and scans",
+                        carrier.record()
                     );
                     false
                 }
@@ -940,6 +1014,7 @@ async fn check_winner_index(
         note_publication(
             config,
             bucket,
+            carrier,
             CountIndexPublication::LostRace {
                 own_key,
                 winner: winner_index,
@@ -1145,7 +1220,15 @@ async fn resolve_already_exists(
         ])
     );
     if outcome.is_ok() {
-        check_winner_index(store, config, bucket, &existing.data, own_index).await;
+        check_winner_index(
+            store,
+            config,
+            bucket,
+            IndexCarrier::Compaction,
+            &existing.data,
+            own_index,
+        )
+        .await;
     }
     outcome
 }
