@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# Compact a load-paced tenant with ravel-server itself, as production does
+# (ADR-5255 decision 11, S3), then fold and verify the count.
+#
+# Starts ravel-server --mode maintain (or --mode all, without
+# --disable-maintenance, when RAVEL_SB_SERVER_EXTRA_FLAGS says so), keyed,
+# with --count-index-build, then RAVEL_SB_SERVER_EXTRA_FLAGS, logging to
+# server-<n>.log in the state directory. It prints the server's startup
+# "performance default resolved" line for rlog_l1_part_memory_target_bytes
+# and fails unless that line carries count_index_build=true. It then polls
+# `maintain backlog --json` (read-only) every RAVEL_SB_SEAL_POLL seconds
+# (default 60) until every (shard, hour) bucket of the tenant is sealed and
+# compacted (a winning compaction record, and no eligible, unsealed or
+# stranded rows), for at most RAVEL_SB_MAINTAIN_WAIT seconds (default 21600).
+# It stops the server and takes outputs_total, the sum of the last backlog's
+# winning_compaction_records, and fails unless it is above 0 and equals the
+# log's "count index published" lines plus its "scatter route built the unit"
+# lines: an output that built no index for share_too_small or tokenizer logs
+# neither. It runs catalog fold --writers-stopped, fails if `rlog footprint`
+# still resolves an L0 object, starts a query server (./start) and requires
+# SELECT count(*) FROM logs to equal the rows load-paced wrote.
+#
+# Fails, stopping the server, as soon as its log carries a line
+# sb_server_log_failures matches (a count index not published, abandoned or
+# not confirmed present, a run abandoned past max_compaction_lifetime, or a
+# forced grant) or cannot be read, and as soon as a backlog poll reports no
+# bucket or any late_rows (late commits are counted apart from the eligible,
+# unsealed and stranded rows, and no compactor takes them).
+set -uo pipefail
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "$(dirname "$0")/lib.sh"
+sb_require RAVEL_SB_SERVER_BIN RAVEL_SB_CLI_BIN RAVEL_SB_TENANT RAVEL_SB_SHARDS RAVEL_SB_HTTP_PORT \
+  RAVEL_SB_TENANT_HASH_KEY_FILE
+sb_state
+sb_store_env
+for b in "$RAVEL_SB_SERVER_BIN" "$RAVEL_SB_CLI_BIN"; do
+  [ -x "$b" ] || sb_die "not executable: $b"
+done
+sb_tenancy_args
+state="$RAVEL_SB_STATE_DIR"
+[ -s "$state/load-paced.json" ] || sb_die "no $state/load-paced.json: run ./load-paced first"
+expected="$(jq -r '.rows_written' "$state/load-paced.json")"
+[[ "$expected" =~ ^[0-9]+$ ]] || sb_die "rows_written in $state/load-paced.json is not a whole number: $expected"
+window="$(sb_window_file)" || exit 1
+
+running="$(sb_server_pid)"
+[ -z "$running" ] || sb_die "a server this state directory started still runs (pid $running); run ./stop first"
+
+case "${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" in
+  *$'\n'*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS holds a newline: only its first line would be checked and passed" ;;
+esac
+extra=()
+if [ -n "${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" ]; then
+  read -r -a extra <<<"$RAVEL_SB_SERVER_EXTRA_FLAGS"
+fi
+modes=0
+want_value=0
+for w in ${extra[@]+"${extra[@]}"}; do
+  if [ "$want_value" = 1 ]; then
+    want_value=0
+    case "$w" in
+      maintain | all) continue ;;
+      *) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '--mode $w': start-maintain runs the maintenance loop, so only --mode maintain or --mode all" ;;
+    esac
+  fi
+  case "$w" in
+    --mode) modes=$((modes + 1)); want_value=1 ;;
+    --mode=maintain | --mode=all) modes=$((modes + 1)) ;;
+    --mode=*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': start-maintain runs the maintenance loop, so only --mode maintain or --mode all" ;;
+    --disable-maintenance | --disable-maintenance=*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': without the maintenance loop the server compacts nothing and --count-index-build builds nothing" ;;
+  esac
+done
+[ "$want_value" = 0 ] || sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS ends in '--mode' with no value"
+[ "$modes" -le 1 ] || sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries $modes mode words"
+
+flags=(--store s3 "${SB_TENANCY_ARGS[@]}" --shards "$RAVEL_SB_SHARDS"
+  --listen-http "127.0.0.1:$RAVEL_SB_HTTP_PORT" --count-index-build)
+[ "$modes" = 1 ] || flags+=(--mode maintain)
+
+server_bin="$RAVEL_SB_SERVER_BIN"
+[[ "$server_bin" == /* ]] || server_bin="$PWD/$server_bin"
+sha="$(sha256sum "$server_bin")" || sb_die "cannot hash $server_bin"
+sha="${sha%% *}"
+n=$(($(cat "$state/server.count" 2>/dev/null || echo 0) + 1))
+printf '%s\n' "$n" >"$state/server.count"
+printf '%s\n' "$n" >"$state/maintain.count"
+log="$state/server-$n.log"
+(
+  cd "$state" || exit 1
+  exec nohup "$server_bin" "${flags[@]}" ${extra[@]+"${extra[@]}"} </dev/null >"$log" 2>&1
+) &
+pid=$!
+printf '%s\n' "$pid" >"$state/server.pid"
+printf '%s start-maintain n=%s pid=%s bin=%s sha256=%s flags=%q extra=%q\n' \
+  "$(sb_utc_now)" "$n" "$pid" "$server_bin" "$sha" "${flags[*]}" \
+  "${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" >>"$state/stamps.log"
+
+# fail MESSAGE: stop the server, then die.
+fail() {
+  "$SB_HERE/stop" >/dev/null 2>&1
+  sb_die "$*"
+}
+# check_log: fail on any line sb_server_log_failures matches.
+check_log() {
+  local hits rc=0
+  hits="$(sb_server_log_failures "$log")" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) return 0 ;;
+    *) fail "cannot read the server log $log (exit $rc)" ;;
+  esac
+  printf '%s\n' "$hits" | head -n 20 >&2
+  fail "server log $log carries $(printf '%s\n' "$hits" | wc -l | tr -d ' ') count-index or compaction failure line(s), above"
+}
+plain_log() { sed 's/\x1b\[[0-9;]*m//g' "$log"; }
+
+resolved=""
+deadline=$(($(sb_epoch) + ${RAVEL_SB_START_TIMEOUT:-180}))
+while :; do
+  resolved="$(plain_log | grep -F 'performance default resolved' \
+    | grep -F 'setting="rlog_l1_part_memory_target_bytes"' | head -n 1)" || resolved=""
+  [ -z "$resolved" ] || break
+  if ! kill -0 "$pid" 2>/dev/null; then
+    tail -n 20 "$log" >&2
+    rm -f "$state/server.pid"
+    sb_die "ravel-server exited before it logged its rlog_l1_part_memory_target_bytes default; see $log"
+  fi
+  [ "$(sb_epoch)" -lt "$deadline" ] \
+    || fail "ravel-server logged no rlog_l1_part_memory_target_bytes default within ${RAVEL_SB_START_TIMEOUT:-180}s; see $log"
+  sleep 0.5
+done
+printf '%s\n' "$resolved"
+plain_log | grep -E 'resolved' >"$state/settings-$n.txt" || true
+case " $resolved " in
+  *" count_index_build=true "*) ;;
+  *) fail "the server's rlog_l1_part_memory_target_bytes line does not show count_index_build=true; see $log" ;;
+esac
+printf '%s ready-maintain n=%s pid=%s\n' "$(sb_utc_now)" "$n" "$pid" >>"$state/stamps.log"
+
+poll="${RAVEL_SB_SEAL_POLL:-60}"
+cap="${RAVEL_SB_MAINTAIN_WAIT:-21600}"
+t0="$(sb_epoch)"
+passes=0
+while :; do
+  check_log
+  kill -0 "$pid" 2>/dev/null || { tail -n 20 "$log" >&2; rm -f "$state/server.pid"; sb_die "ravel-server exited while compacting; see $log"; }
+  passes=$((passes + 1))
+  out="$state/maintain-backlog-$passes.json"
+  sb_cli maintain backlog --tenant "$RAVEL_SB_TENANT" --signal logs --json \
+    --cache-file "$state/maintain-backlog-cache.json" >"$out" 2>"$out.err" \
+    || { tail -n 20 "$out.err" >&2; fail "maintain backlog failed (poll $passes); see $out.err"; }
+  progress="$(jq -r '[(.buckets | length),
+      ([.buckets[] | select(.sealed and .winning_compaction_records >= 1
+        and .eligible_outstanding_rows == 0 and .unsealed_rows == 0
+        and .stranded_rows == 0 and (.tombstoned | not))] | length),
+      ([.buckets[] | .late_rows] | if all(type == "number") then add // 0
+        else error("a bucket carries no late_rows") end)] | "\(.[0]) \(.[1]) \(.[2])"' "$out")" \
+    || fail "cannot read $out"
+  read -r total done_n late <<<"$progress"
+  printf 'ravel adapter: poll %s: %s of %s buckets sealed and compacted, %s late rows\n' \
+    "$passes" "$done_n" "$total" "$late" >&2
+  [ "$total" -gt 0 ] || fail "maintain backlog reports no bucket for tenant $RAVEL_SB_TENANT (poll $passes); see $out"
+  [ "$late" = 0 ] \
+    || fail "maintain backlog reports $late late row(s) (poll $passes): no compactor takes a late commit, so its rows stay in L0 and every query scans them; see $out"
+  [ "$done_n" = "$total" ] && break
+  [ $(($(sb_epoch) - t0)) -lt "$cap" ] \
+    || fail "buckets not all sealed and compacted after ${cap}s ($done_n of $total); see $out"
+  sb_sleep "$poll"
+done
+check_log
+"$SB_HERE/stop" >/dev/null 2>&1 || sb_die "stopping the maintain server failed"
+check_log
+outputs_total="$(sb_backlog_outputs_total "$out")" || sb_die "cannot read the outputs total from $out"
+published="$(plain_log | grep -cF 'count index published')"
+scatter="$(plain_log | grep -cF 'scatter route built the unit')"
+printf '%s maintain compacted buckets=%s polls=%s outputs_total=%s outputs_index_published=%s outputs_route_scatter=%s\n' \
+  "$(sb_utc_now)" "$total" "$passes" "$outputs_total" "$published" "$scatter" >>"$state/stamps.log"
+[ "$outputs_total" -gt 0 ] || sb_die "the last backlog ($out) counts no winning compaction record"
+[ $((published + scatter)) = "$outputs_total" ] \
+  || sb_die "of $outputs_total compaction outputs (winning records in $out), $published published a count index and $scatter took the scatter route; the rest built none, and the server logs no line for share_too_small or tokenizer; see $log"
+min_indexed="${RAVEL_SB_MIN_INDEXED_OUTPUTS:-1}"
+[[ "$min_indexed" =~ ^[0-9]+$ ]] || sb_die "RAVEL_SB_MIN_INDEXED_OUTPUTS must be a whole number: $min_indexed"
+[ "$published" -ge "$min_indexed" ] \
+  || sb_die "only $published of $outputs_total compaction outputs published a count index ($scatter took the scatter route); RAVEL_SB_MIN_INDEXED_OUTPUTS requires at least $min_indexed, so queries would measure scans; see $log"
+
+sb_cli catalog fold --tenant "$RAVEL_SB_TENANT" --shards "$RAVEL_SB_SHARDS" --signal logs \
+  --writers-stopped >"$state/maintain-fold.out" 2>&1 \
+  || { tail -n 20 "$state/maintain-fold.out" >&2; sb_die "catalog fold failed; see $state/maintain-fold.out"; }
+sb_cli rlog footprint --tenant "$RAVEL_SB_TENANT" --shards "$RAVEL_SB_SHARDS" --json \
+  >"$state/maintain-footprint.json" 2>"$state/maintain-footprint.err" \
+  || { tail -n 20 "$state/maintain-footprint.err" >&2; sb_die "rlog footprint after the fold failed"; }
+live_l0="$(jq -r '[.objects[] | select(.level == 0)] | length' "$state/maintain-footprint.json")" \
+  || sb_die "cannot read $state/maintain-footprint.json"
+[ "$live_l0" = 0 ] \
+  || sb_die "after the fold the catalog still resolves $live_l0 L0 object(s), which every query scans; see $state/maintain-footprint.json"
+
+"$SB_HERE/start" >"$state/maintain-restart.out" 2>&1 \
+  || { tail -n 20 "$state/maintain-restart.out" >&2; sb_die "starting the query server for the count check failed"; }
+body="$(mktemp)"
+trap 'rm -f "$body"' EXIT
+deadline=$(($(date +%s) + ${RAVEL_SB_DECLARE_WAIT:-240}))
+while :; do
+  res="$(sb_post_sql 'SELECT "service.name", "scope.name", "k8s.pod.name" FROM logs LIMIT 1' "$body" "$window")" || res="000 0"
+  [ "${res%% *}" = 200 ] && break
+  [ "$(date +%s)" -lt "$deadline" ] \
+    || sb_die "the declared columns are not queryable after ${RAVEL_SB_DECLARE_WAIT:-240}s: HTTP ${res%% *} $(head -c 400 "$body")"
+  sleep 2
+done
+res="$(sb_post_sql 'SELECT count(*) FROM logs' "$body" "$window")" || sb_die "count(*) request failed"
+[ "${res%% *}" = 200 ] || sb_die "count(*) answered HTTP ${res%% *}: $(head -c 400 "$body")"
+counted="$(jq -r '.data.rows[0][0] // empty' "$body")"
+[[ "$counted" =~ ^[0-9]+$ ]] || sb_die "count(*) returned no whole number: $(head -c 400 "$body")"
+[ "$counted" = "$expected" ] \
+  || sb_die "SELECT count(*) FROM logs answers $counted; load-paced wrote $expected"
+printf '%s maintain count rows=%s\n' "$(sb_utc_now)" "$counted" >>"$state/stamps.log"

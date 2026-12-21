@@ -26,6 +26,8 @@ set -uo pipefail
 sb_require RAVEL_SB_SERVER_BIN RAVEL_SB_TENANT RAVEL_SB_SHARDS RAVEL_SB_HTTP_PORT
 sb_state
 sb_store_env
+# Before anything is written: an unreadable key file is refused here.
+sb_tenancy_args
 [ -x "$RAVEL_SB_SERVER_BIN" ] || sb_die "RAVEL_SB_SERVER_BIN is not executable: $RAVEL_SB_SERVER_BIN"
 
 running="$(sb_server_pid)"
@@ -99,7 +101,7 @@ fi
 
 # The read cache admits data-object tail sections only, never BLOCKS bytes or
 # whole objects, and no decoded block is cached (ADR-5087, ADR-4991 decision 3).
-flags=(--store s3 --tenant-hash-unkeyed --shards "$RAVEL_SB_SHARDS"
+flags=(--store s3 "${SB_TENANCY_ARGS[@]}" --shards "$RAVEL_SB_SHARDS"
   --tenant-token-file "$state/tenant-tokens"
   --listen-http "127.0.0.1:$RAVEL_SB_HTTP_PORT"
   --cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0)
