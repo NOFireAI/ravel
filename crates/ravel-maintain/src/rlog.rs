@@ -600,7 +600,8 @@ fn note_count_index(config: &CompactorConfig, bucket: &Bucket, result: &CountInd
             ingest_hour_bucket = bucket.ingest_hour_bucket,
             reason = %cause.reason(),
             cause = %cause,
-            "count index abandoned for this compaction, erasure rewrite or force-2 output; \
+            "count index abandoned for this compaction output, erasure rewrite output or \
+             force-2 re-encode output; \
              the output is published without it"
         );
     }

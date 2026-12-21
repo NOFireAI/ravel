@@ -25,7 +25,8 @@ use ravel_logseg::tokenizer::for_each_token;
 use ravel_proto::sys::v1 as sysproto;
 
 use super::count_index::{
-    PROBE_CAP, PROBE_PART_BLOCK, assert_counts_follow_the_scan, built, probe_config, probe_inputs,
+    PROBE_CAP, PROBE_PART_BLOCK, PROBE_PARTS, assert_counts_follow_the_scan, built, probe_config,
+    probe_inputs,
 };
 use super::*;
 use crate::compat_policy::test_support::{ManualClock, T0, family, policy, write_compat};
@@ -43,6 +44,22 @@ const HOUR_NS: i64 = 3_600_000_000_000;
 /// their rows in different blocks and an index over the superseded output
 /// does not describe the re-encoded one.
 const REENCODE_PART_BLOCK: usize = 2 * PROBE_PART_BLOCK;
+
+/// Blocks the superseded compaction's [`PROBE_PARTS`] parts hold under
+/// [`PROBE_PART_BLOCK`].
+const PREDECESSOR_BLOCKS: u64 = 228;
+
+/// Parts and blocks the re-encode writes under [`REENCODE_PART_BLOCK`].
+const REENCODED_PARTS: usize = 3;
+const REENCODED_BLOCKS: u64 = 114;
+
+/// Terms the re-encoded output's index selects: those in at least 1/16 of
+/// its blocks.
+const INDEXED_TERMS: usize = 12;
+
+/// Rows of the stored-cap fixture whose body holds `error`: every ordinary
+/// record, 2 inputs of 4 streams of 900 ([`probe_inputs`]).
+const ERROR_ROWS: u64 = 2 * 4 * 900;
 
 /// A store that keeps every PUT and DELETE it passed on, in order, and can
 /// move a clock right after the `nth` PUT of a `.cidx` key is answered.
@@ -443,11 +460,14 @@ async fn assert_index_reads_back(
 /// record, and the successor's stays.
 ///
 /// Rules out a re-encode that passes `CountIndexChoice::Off` (version 2, no
-/// field 12), a superseding record that names the superseded output's index
-/// (its key, binding and blocks are the predecessor's: the re-encode writes
-/// under another block target), and a gate that only reads a
-/// `compaction-record` ceiling (the force-2 run checks the family as a
-/// written one, so that gate never lets an index through).
+/// field 12); an index built over the superseded inputs as the predecessor
+/// laid them out (the re-encode writes 3 parts of 114 blocks under another
+/// block target, the predecessor 5 of 228, so its objects do not pair with
+/// the record's parts and the record is version 2); a superseding record
+/// that names the superseded output's index (no object at the key its
+/// record derives); and a gate that only reads a `compaction-record`
+/// ceiling (the force-2 run checks the family as a written one, so that
+/// gate never lets an index through).
 #[tokio::test]
 async fn force2_reencode_builds_index_when_it_runs() {
     let policy = didx_active().await;
@@ -478,11 +498,25 @@ async fn force2_reencode_builds_index_when_it_runs() {
     let built = built(&report);
     assert_eq!(built.abandoned, None);
     let (key, terms) = assert_index_reads_back(&store, &record, &parts, &built).await;
-    assert!(terms > 0);
+    assert_eq!(terms, INDEXED_TERMS);
+    assert_eq!(
+        built
+            .terms
+            .iter()
+            .find(|t| t.term == b"error")
+            .map(|t| t.rows_total),
+        Some(ERROR_ROWS),
+        "the re-encode keeps every row"
+    );
     assert_ne!(key, predecessor_index);
     let reencoded_blocks = blocks_of(&parts).iter().sum::<u64>();
-    assert_ne!(
-        reencoded_blocks, predecessor_blocks,
+    assert_eq!(
+        (predecessor.parts.len(), predecessor_blocks),
+        (PROBE_PARTS, PREDECESSOR_BLOCKS)
+    );
+    assert_eq!(
+        (record.parts.len(), reencoded_blocks),
+        (REENCODED_PARTS, REENCODED_BLOCKS),
         "the re-encode's blocks differ from the predecessor's"
     );
     assert_eq!(built.total_blocks, reencoded_blocks);
@@ -594,6 +628,7 @@ async fn force2_with_didx_inactive_publishes_v2_without_index() {
     );
     assert_eq!(record.format_version, 2);
     assert_eq!(record.count_index, None);
+    assert_eq!(record.parts.len(), REENCODED_PARTS);
     let puts = store.take_puts();
     assert_eq!(
         puts.iter().filter(|p| is_cidx_key(p)).count(),
@@ -637,15 +672,11 @@ async fn force2_deadline_passed_after_index_put_publishes_nothing() {
         start + config.max_compaction_lifetime_ns + 1,
     ));
     let outcome = reencode(&store, &clock, &config).await;
-    let ReencodeOutcome::Reencoded { parts, .. } = &outcome else {
-        panic!("{outcome:?}");
-    };
-    assert!(*parts > 1, "{outcome:?}");
     assert_eq!(
         outcome,
         ReencodeOutcome::Reencoded {
             superseded_record_key: predecessor_key.clone(),
-            parts: *parts,
+            parts: REENCODED_PARTS,
             publish: PublishOutcome::Abandoned,
         }
     );
