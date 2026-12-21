@@ -39,8 +39,8 @@ unset exits non-zero and names it (`sb_require` in `lib.sh`).
 | `RAVEL_SB_MAINTAIN_WAIT` | no | Seconds `start-maintain` waits for every bucket to be sealed and compacted (default 21600) |
 | `RAVEL_SB_MIN_INDEXED_OUTPUTS` | no | The fewest compaction outputs that must publish a count index for `start-maintain` to pass (default 1). Set it to the pre-registered count less the predicted scatter outputs, so a run whose outputs all took the scatter route, or built no index, fails |
 | `RAVEL_SB_TEST_CLOCK` | no | Test hook: a file holding epoch seconds that `load-paced` and `start-maintain` read as the clock and add to instead of sleeping, and whose presence `stamps` records as `test_clock`. Never set it in a run |
-| `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log`. It must not carry a `--mode` other than `query`, a second `--mode`, `--disable-maintenance`, `--audit-mode`, `--alert-rules-file` or a newline: `start` refuses them. `start` also refuses a `RAVEL_AUDIT_MODE` other than `off` |
-| `RAVEL_SB_CACHE_MODE` | no | The cache flags `start` passes. `warm` (the default): none, so the server runs at its own cache defaults. `cold`: `--cache-max-bytes 0 --decoded-cache-max-bytes 0`. Any other value is refused. `rounds` sets it for each start |
+| `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log`. It must not carry a `--mode` other than `query`, a second `--mode`, `--disable-maintenance`, `--audit-mode`, `--alert-rules-file`, `--cache-max-bytes`, `--cache-admit`, `--decoded-cache-max-bytes`, `--disable-cache` or a newline: `start` refuses them. `start` also refuses a `RAVEL_AUDIT_MODE` other than `off` |
+| `RAVEL_SB_CACHE_MODE` | no | The cache flags `start` passes. `tail` (the default): `--cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0`, the cache ADR-5087 decision 2 sets for the ordinary driver's runs. `warm`: none, so the server runs at its own cache defaults. `cold`: `--cache-max-bytes 0 --decoded-cache-max-bytes 0`. Any other value is refused. The ordinary driver sets no mode and so gets `tail`; `rounds` sets `cold` or `warm` for each start |
 | `RAVEL_SB_COUNT_INDEX_READS` | no | `true` makes `start` pass `--count-index-reads`; `false` or unset leaves it out. Any other value is refused. `start` also refuses `--count-index-reads` in `RAVEL_SB_SERVER_EXTRA_FLAGS` and a non-empty `RAVEL_COUNT_INDEX_READS`, which the server would read itself |
 | `RAVEL_SB_ROUNDS` | no | Rounds that `rounds` runs (default 5) |
 | `RAVEL_SB_DROP_CACHES` | no | `off` makes `rounds` skip the page-cache drop, for tests; each cold try's stamp then reads `drop_caches=off`. Default `on`. Never turn it off in a run |
@@ -69,7 +69,8 @@ and `load`, the `aws` CLI. `install` checks all of them.
 - `start` launches `ravel-server --store s3 --tenant-hash-unkeyed --shards N
   --tenant-token-file <state>/tenant-tokens --listen-http 127.0.0.1:PORT
   --mode query`, then `RAVEL_SB_SERVER_EXTRA_FLAGS`
-  (`RAVEL_SB_CACHE_MODE=cold` adds the cache flags in the table above;
+  (`RAVEL_SB_CACHE_MODE` adds the cache flags in the table above, for `tail`,
+  the default, and `cold`;
   `RAVEL_SB_COUNT_INDEX_READS=true` adds `--count-index-reads`; with
   `RAVEL_SB_TENANT_HASH_KEY_FILE` set, `--tenant-hash-key-file <file>` in
   place of `--tenant-hash-unkeyed`). Every server runs in
@@ -84,19 +85,25 @@ and `load`, the `aws` CLI. `install` checks all of them.
   `--mode=maintain`, a trailing `--mode`), more than one mode word, or
   `--disable-maintenance` (mode all with it still runs the scheduled fold),
   `--audit-mode` or `--alert-rules-file` in either spelling (`--flag value`,
-  `--flag=value`), a newline in the extra flags, or a `RAVEL_AUDIT_MODE` in the
+  `--flag=value`), a cache flag the mode decides (`--cache-max-bytes`,
+  `--cache-admit`, `--decoded-cache-max-bytes` or `--disable-cache`, in any
+  cache mode: `RAVEL_SB_CACHE_MODE` picks them), a newline in the extra flags, or a `RAVEL_AUDIT_MODE` in the
   environment that is set and is neither empty nor `off`. Each message names the flag or
   variable. It
   prints one line on stderr at each launch naming the mode. It passes no `--cache-dir`, and it leaves
-  the catalog cache at its default. In warm mode it passes no
-  `--cache-max-bytes`, `--cache-admit` or `--decoded-cache-max-bytes`, so the
-  server's defaults apply: a read cache sized from the host's memory that
-  admits row data as well as metadata, and no decoded cache.
-  `settings-<n>.txt` records the resolved sizes. A driver run
-  judged under ADR-5087 (its hot tries may be served metadata, not row data)
-  needs the tail-only read cache, which this mode does not set: pass
-  `RAVEL_SB_SERVER_EXTRA_FLAGS="--cache-max-bytes 1073741824 --cache-admit tail
-  --decoded-cache-max-bytes 0"`, on one line. With those flags an object whose
+  the catalog cache at its default. `RAVEL_SB_CACHE_MODE` has three values:
+  - `tail`, the default, is what the ordinary SearchBench driver runs with,
+    because it calls `start` with no mode. ADR-5087 decision 2 sets these flags:
+    a 1 GiB read cache that admits log objects' tail sections and no row data,
+    and no decoded cache. The kit's judge counts row data served to a hot try as
+    a leak, so a driver run needs this mode.
+  - `warm` is the warm try of S3's `rounds` (ADR-5255 decision 11). It passes no
+    `--cache-max-bytes`, `--cache-admit` or `--decoded-cache-max-bytes`, so the
+    server's defaults apply: a read cache sized from the host's memory that
+    admits row data as well as metadata, and no decoded cache.
+  - `cold` is the cold try of S3's `rounds`: both caches at 0.
+
+  `settings-<n>.txt` records the resolved sizes. In `tail` mode an object whose
   tail is shorter than the server's suffix probe
   (128 to 256 KiB, sized per object) gets no tail caching (#5115). The server
   runs with the state directory as its working
@@ -105,7 +112,7 @@ and `load`, the `aws` CLI. `install` checks all of them.
   already runs is left alone when its start record in `stamps.log` (the line
   for the `server.count` start) shows `mode=query` or `--mode query` in its
   `extra=` field, and the cache mode and reads flag asked for (a line without
-  those two fields counts as warm with reads off), and, for warm, no
+  those two fields counts as tail with reads off), and, for warm, no
   `--cache-max-bytes` before `extra=` (an earlier adapter's warm mode passed
   one); otherwise, or when
   `server.count` or that line is missing,

@@ -382,11 +382,10 @@ check "start: a relative RAVEL_SB_SERVER_BIN starts" eq "$RC" 0
 check "start: stamps the launched binary's sha256" grep -q "sha256=$want_sha " "$STATE/stamps.log"
 "$ADAPTER/stop"
 # ADR-5087 decision 2: a driver run's read cache holds tail sections only, which
-# README.md sets through RAVEL_SB_SERVER_EXTRA_FLAGS. tail_cache_argv
-# FILE passes when the argv in FILE (one argument per line) sets each cache
-# flag once: --cache-admit tail, a positive --cache-max-bytes (the server
-# refuses tail with a zero cache) and --decoded-cache-max-bytes 0, with no
-# --disable-cache.
+# start sets when no cache mode is given. tail_cache_argv FILE passes when the
+# argv in FILE (one argument per line) sets each cache flag once: --cache-admit
+# tail, a positive --cache-max-bytes (the server refuses tail with a zero cache)
+# and --decoded-cache-max-bytes 0, with no --disable-cache.
 tail_cache_argv() {
   awk '
     prev == "--cache-max-bytes" { cmb = $0; ncmb++ }
@@ -405,25 +404,29 @@ printf -- '--cache-max-bytes\n0\n--cache-admit\ntail\n--decoded-cache-max-bytes\
 check "start cache flags: the check refuses tail with --cache-max-bytes 0" eval '! tail_cache_argv "$TMP/argv-zero"'
 printf -- '--cache-max-bytes\n1073741824\n--cache-admit\nall\n--decoded-cache-max-bytes\n0\n' >"$TMP/argv-all"
 check "start cache flags: the check refuses --cache-admit all" eval '! tail_cache_argv "$TMP/argv-all"'
+printf -- '--cache-max-bytes\n1\n--cache-admit\ntail\n--decoded-cache-max-bytes\n0\n' >"$TMP/argv-once"
+check "start cache flags: the check accepts the tail flags once" tail_cache_argv "$TMP/argv-once"
+cat "$TMP/argv-once" "$TMP/argv-once" >"$TMP/argv-twice"
+check "start cache flags: the check refuses the tail flags twice" eval '! tail_cache_argv "$TMP/argv-twice"'
 printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"%s"\nexec sleep 30\n' "$TMP/argv-start" >"$TMP/srvbin/argv-server"
 chmod +x "$TMP/srvbin/argv-server"
 TAIL_FLAGS="--cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0"
+unset RAVEL_SB_CACHE_MODE RAVEL_SB_COUNT_INDEX_READS
 RC=0
-RAVEL_SB_SERVER_EXTRA_FLAGS="$TAIL_FLAGS" \
-  RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
   RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
   "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
 # start returns once the stub answers SELECT 1, which can be before the
 # launched fake server has written its argv: wait for the file, bounded.
 for _ in $(seq 1 50); do [ -s "$TMP/argv-start" ] && break; sleep 0.1; done
 check "start: launches the server with the argv recorded" eval '[ "$RC" = 0 ] && [ -s "$TMP/argv-start" ]'
-check "start: the tail-only extra flags are each set once in the argv" \
+check "start: with no cache mode the tail-only flags are each set once in the argv" \
   tail_cache_argv "$TMP/argv-start"
-check "start: stamps the tail-only flags as extra flags, and none as its own" \
+check "start: with no cache mode stamps the tail-only flags as its own, and no extra flags" \
   eq "$(grep ' start n=' "$STATE/stamps.log" | tail -n 1 | sed 's/\\ / /g; s/.* 127\.0\.0\.1:[0-9]* //')" \
-  "--mode query cache_mode=warm count_index_reads=false extra=$TAIL_FLAGS"
-check "README: gives the tail-only extra flags the case above starts with" \
-  eval 'tr -s "\n " " " <"$ADAPTER/README.md" | grep -qF -- "RAVEL_SB_SERVER_EXTRA_FLAGS=\"$TAIL_FLAGS\""'
+  "$TAIL_FLAGS --mode query cache_mode=tail count_index_reads=false extra=''"
+check "README: gives the tail mode's flags as start passes them" \
+  eval 'grep "^| .RAVEL_SB_CACHE_MODE. |" "$ADAPTER/README.md" | grep -qF -- "\`tail\` (the default): \`$TAIL_FLAGS\`"'
 "$ADAPTER/stop"
 # An executable it cannot read passes start's -x check and fails only the hash.
 # Root reads any file, so the case needs an unprivileged user (CI's runner).
@@ -589,35 +592,70 @@ mode_case() {
     grep -qE -- " flags=.* 127\.0\.0\.1:[0-9]+ ${4:+$4 }--mode query $5 extra=" <<<"$stamped"
   RAVEL_SB_STATE_DIR="$FRESH" "$ADAPTER/stop"
 }
+# Catches: a default that is warm, whose hot tries the kit's judge would count
+# as leaks (ADR-5087 decision 2).
+mode_case "with neither variable set" "" "" "$TAIL_FLAGS" "cache_mode=tail count_index_reads=false"
+mode_case "tail with reads false" tail false "$TAIL_FLAGS" "cache_mode=tail count_index_reads=false"
+mode_case "tail with reads true" tail true "$TAIL_FLAGS --count-index-reads" "cache_mode=tail count_index_reads=true"
 # Catches: a warm mode that still passes any cache flag of the adapter's.
-mode_case "with neither variable set" "" "" "" "cache_mode=warm count_index_reads=false"
 mode_case "warm with reads false" warm false "" "cache_mode=warm count_index_reads=false"
 mode_case "warm with reads true" warm true "--count-index-reads" "cache_mode=warm count_index_reads=true"
 mode_case "cold with reads false" cold false "$COLD_FLAGS" "cache_mode=cold count_index_reads=false"
 mode_case "cold with reads true" cold true "$COLD_FLAGS --count-index-reads" "cache_mode=cold count_index_reads=true"
-refuse_case "a cache mode that is neither warm nor cold" "" RAVEL_SB_CACHE_MODE=hot "RAVEL_SB_CACHE_MODE"
+refuse_case "a cache mode that is not tail, warm or cold" "" RAVEL_SB_CACHE_MODE=hot "RAVEL_SB_CACHE_MODE"
 refuse_case "a reads value that is neither true nor false" "" RAVEL_SB_COUNT_INDEX_READS=on "RAVEL_SB_COUNT_INDEX_READS"
 # Catches: reads turned on behind a start record that says they are off.
 refuse_case "--count-index-reads in the extra flags" "--count-index-reads" - "RAVEL_SB_COUNT_INDEX_READS"
 refuse_case "an inherited RAVEL_COUNT_INDEX_READS" "" RAVEL_COUNT_INDEX_READS=true "RAVEL_COUNT_INDEX_READS"
-# Catches: a running warm server left alone when a cold one was asked for.
-start_extra ""
-RAVEL_SB_CACHE_MODE=cold start_extra ""
-check "start: a running warm server is refused when cold is asked for" \
-  eval '[ "$RC" = 1 ] && grep -q "cache_mode=warm.*run ./stop first" "$TMP/err"'
-RAVEL_SB_COUNT_INDEX_READS=true start_extra ""
+# Catches: the cache flags passed to the server twice, and extra flags that change the caches behind a start record that names the mode.
+for m in "" warm cold; do
+  for w in "$TAIL_FLAGS" "--cache-max-bytes=5" "--store-get-concurrency 8 --cache-admit all" "--cache-admit=all" \
+    "--decoded-cache-max-bytes 5" "--decoded-cache-max-bytes=5" "--disable-cache"; do
+    refuse_case "the extra flags '$w' with cache mode '${m:-unset}'" "$w" "RAVEL_SB_CACHE_MODE=$m" \
+      "RAVEL_SB_SERVER_EXTRA_FLAGS carries .*use RAVEL_SB_CACHE_MODE"
+  done
+done
+
+# running_case HAVE WANT: with a server running in mode HAVE, start in mode WANT
+# ("" for none given; that is tail) is left alone when the modes are the same and
+# refused, naming the recorded mode, when they differ. The server stays up and
+# nothing is launched or stamped either way.
+running_case() {
+  local have="${1:-tail}" want="${2:-tail}"
+  stamps_before="$(wc -l <"$STATE/stamps.log")"
+  pid_before="$(cat "$STATE/server.pid")"
+  RAVEL_SB_CACHE_MODE="$2" start_extra ""
+  untouched='[ "$(wc -l <"$STATE/stamps.log")" = "$stamps_before" ] && [ "$(cat "$STATE/server.pid")" = "$pid_before" ] && kill -0 "$pid_before"'
+  if [ "$have" = "$want" ]; then
+    check "start: a running $have server is left alone when '$2' is asked for" eval "[ \"\$RC\" = 0 ] && $untouched"
+  else
+    check "start: a running $have server is refused when '$2' is asked for" \
+      eval "[ \"\$RC\" = 1 ] && grep -q 'started with cache_mode=$have .*not cache_mode=$want .*run ./stop first' \"\$TMP/err\" && $untouched"
+  fi
+}
+for have in "" warm cold; do
+  RAVEL_SB_CACHE_MODE="$have" start_extra ""
+  check "start: starts in mode '$have' for the running-server cases" eq "$RC" 0
+  for want in "" tail warm cold; do running_case "$have" "$want"; done
+  "$ADAPTER/stop"
+done
+
+RAVEL_SB_CACHE_MODE=warm start_extra ""
+RAVEL_SB_CACHE_MODE=warm RAVEL_SB_COUNT_INDEX_READS=true start_extra ""
 check "start: a running reads-off server is refused when reads are asked for" \
   eval '[ "$RC" = 1 ] && grep -q "count_index_reads=false.*run ./stop first" "$TMP/err"'
 # Catches: a running server from an adapter whose warm mode set the caches,
 # left alone as if it ran at the server's defaults.
 cp "$STATE/stamps.log" "$TMP/stamps.keep"
-sed -i "s/ flags=/ flags=--cache-max-bytes\\\\ 1073741824\\\\ /" "$STATE/stamps.log"
-start_extra ""
+sed "s/ flags=/ flags=--cache-max-bytes\\\\ 1073741824\\\\ /" "$TMP/stamps.keep" >"$STATE/stamps.log"
+RAVEL_SB_CACHE_MODE=warm start_extra ""
 check "start: a running warm server whose record shows adapter cache flags is refused" \
   eval '[ "$RC" = 1 ] && grep -q "cache flags of the adapter.*run ./stop first" "$TMP/err"'
+# Catches: a record with no cache_mode= field read as warm.
+sed 's/ cache_mode=[a-z]* count_index_reads=[a-z]*//' "$TMP/stamps.keep" >"$STATE/stamps.log"
+running_case tail ""
+running_case tail warm
 cp "$TMP/stamps.keep" "$STATE/stamps.log"
-start_extra ""
-check "start: a running warm server at the cache defaults is left alone" eq "$RC" 0
 "$ADAPTER/stop"
 
 # The kit reads a start's extra= field back with kit/lanes.sh lines 145 to 150
@@ -1658,7 +1696,7 @@ echo x >>"$FAKE_DIR/curl-calls"
 n="$(wc -l <"$FAKE_DIR/curl-calls" | tr -d ' ')"
 [ "$n" != "$FAKE_CURL_FAIL" ] || { printf '000 0.1'; exit 28; }
 "$real" "$@" || exit
-sed -i "s/\[\[42\]\]/[[$n]]/" "$out"
+sed "s/\[\[42\]\]/[[$n]]/" "$out" >"$out.new" && mv "$out.new" "$out"
 FAKE
 chmod +x "$S3T/bin/curl"
 # numbers DIR MODE: the numbers of the statements recorded in round 1, from the
