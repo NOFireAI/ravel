@@ -1438,7 +1438,7 @@ reader. Both are off by default.
 
 | Flag | Env | Default | What it does |
 |---|---|---|---|
-| `--count-index-build` | `RAVEL_COUNT_INDEX_BUILD` | off | The maintenance loop builds a count index while it compacts a logs bucket and publishes it with the output. `ravel-cli maintain compact-bucket` and `compact-tenant` take the same `--count-index-build` flag. |
+| `--count-index-build` | `RAVEL_COUNT_INDEX_BUILD` | off | The maintenance loop builds a count index while it compacts a logs bucket and publishes it with the output. This server flag is the only writer switch: `ravel-cli maintain` has none. |
 | `--count-index-reads` | `RAVEL_COUNT_INDEX_READS` | off | `SELECT count(*) FROM logs WHERE has_word(body, '<word>')` is answered from the index for the outputs it covers ([query engine](../../query-engine.md#the-sql-shortcut---count-index-reads)). |
 
 `RAVEL_COUNT_INDEX_BUILD` takes `true` or `false`; any other value, `1`

@@ -464,12 +464,16 @@ executor against the same statement with the switch off, and
 metric on the HTTP response and on `/metrics`.
 
 The indexes this reader reads are written by compaction when its writer
-switch is on: ravel-server's `--count-index-build`
-(`RAVEL_COUNT_INDEX_BUILD`, off by default), or the same flag on
-`ravel-cli maintain compact-bucket` and `compact-tenant`. A compaction
-publishes an index only when the `didx` family is activated in
-`sys/compat`; otherwise its output is published without one and reads
-`missing` here, so its rows are scanned. With the switch on, the builders'
+switch is on. ravel-server's `--count-index-build`
+(`RAVEL_COUNT_INDEX_BUILD`, off by default) is the only such switch, and
+it acts in the server's maintenance loop; `ravel-cli maintain` has none.
+A compaction publishes an index only when the `didx` family is activated
+in `sys/compat` and a compat policy is installed, as the maintenance loop
+installs one; with no policy the reason is `no_policy`. Otherwise its
+output is published without an index and reads `missing` here, so its
+rows are scanned.
+An output the scatter route writes has no index either (reason
+`scatter`). With the switch on, the builders'
 budget, 160 MiB per concurrent merge, is deducted from the merge memory
 budget before the part memory target is derived (ADR-5255 decision 7;
 [Count index switches](guides/operations/configuration.md#count-index-switches)).
