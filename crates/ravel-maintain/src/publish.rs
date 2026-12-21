@@ -610,7 +610,7 @@ const MAX_DICT_BLOCK_RAW_BYTES: u64 =
 /// rounded up (`dict_zstd_context_fits_its_charge` measures it). A thread
 /// that already holds a larger level 3 context reuses it and allocates
 /// nothing for it.
-const DICT_ZSTD_CONTEXT_BYTES: u64 = 1 << 20;
+pub(crate) const DICT_ZSTD_CONTEXT_BYTES: u64 = 1 << 20;
 
 /// The most bytes [`encoded_count_index_len`] holds at once beside its
 /// arguments over `total_blocks` blocks, charged before it runs: one term's
@@ -714,7 +714,12 @@ async fn stage_count_index(
         );
         return skip(AbandonCause::EncodeBudget.reason());
     }
-    let len = match encoded_count_index_len(&binding, &objects, output, &meta) {
+    let sized = encoded_count_index_len(&binding, &objects, output, &meta);
+    #[cfg(test)]
+    if let Some(report) = &config.count_index_report {
+        report.note_sizing_pass();
+    }
+    let len = match sized {
         Ok(len) => len,
         Err(err) => {
             tracing::warn!(error = %err, "count index: the encoder refused the output");
@@ -1445,6 +1450,215 @@ pub(crate) mod tests {
             let listed = list_all(&store, "").await.expect("list");
             assert_eq!(listed.len(), 1, "exactly the record object: {listed:?}");
         }
+    }
+
+    /// A clock that answers `readings` in order, then the last one again.
+    struct ReadingsClock {
+        readings: Vec<i64>,
+        next: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ReadingsClock {
+        fn new(readings: &[i64]) -> Self {
+            ReadingsClock {
+                readings: readings.to_vec(),
+                next: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn reads(&self) -> usize {
+            self.next.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Clock for ReadingsClock {
+        fn now_ns(&self) -> i64 {
+            let i = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.readings[i.min(self.readings.len() - 1)]
+        }
+    }
+
+    /// An index whose build abandoned it: the staging publishes nothing for
+    /// it and PUTs nothing.
+    fn abandoned_index() -> OutputCountIndex {
+        OutputCountIndex {
+            output: crate::rlog::count_index::abandoned_output(AbandonCause::StagingOverflow, 1),
+            part_blocks: vec![(0, 1)],
+        }
+    }
+
+    /// One logs input of 5 records, one part carrying them, and its hash.
+    fn one_input() -> (Bucket, Vec<InputRecord>, Vec<BuiltPart>) {
+        let bucket = bucket(Signal::Logs);
+        let inputs = vec![input(1, 5, &bucket)];
+        (bucket, inputs, vec![part(0, 5)])
+    }
+
+    /// Publishes [`one_input`] as a version 1 record under `clock`, with
+    /// `count_index`, from a run that started at 0.
+    async fn publish_plain(
+        store: &MemoryStore,
+        clock: &dyn Clock,
+        count_index: Option<&OutputCountIndex>,
+    ) -> Result<PublishOutcome> {
+        let (bucket, inputs, parts) = one_input();
+        publish_identities_with_conservation(
+            store,
+            &CompactorConfig::default(),
+            clock,
+            &bucket,
+            &inputs,
+            input_identities(&inputs),
+            &[7u8; 32],
+            &parts,
+            count_index,
+            0,
+            conserve_exact(),
+        )
+        .await
+    }
+
+    /// Publishes a version 2 record superseding a record over [`one_input`],
+    /// under `clock`, with `count_index`, from a run that started at 0.
+    async fn publish_superseding(
+        store: &MemoryStore,
+        clock: &dyn Clock,
+        count_index: Option<&OutputCountIndex>,
+    ) -> Result<PublishOutcome> {
+        let (bucket, inputs, parts) = one_input();
+        let predecessor = CompactionRecord {
+            format_version: 1,
+            tenant_hash: bucket.tenant_hash.0.to_vec(),
+            signal: ravel_commit::signal::to_proto(bucket.signal) as i32,
+            shard: bucket.shard,
+            ingest_hour_bucket: bucket.ingest_hour_bucket,
+            level: 1,
+            inputs: input_identities(&inputs),
+            input_set_hash: vec![7u8; 32],
+            parts: parts.iter().map(|p| p.part.clone()).collect(),
+            ..CompactionRecord::default()
+        };
+        let predecessor_key = keys::compaction_record_key_for(&predecessor).expect("key");
+        let hash = ravel_commit::erasure::compute_superseding_compaction_input_set_hash(
+            &predecessor.inputs,
+            &predecessor_key,
+        );
+        publish_superseding_record(
+            store,
+            &CompactorConfig::default(),
+            clock,
+            &bucket,
+            &predecessor_key,
+            &predecessor,
+            &hash,
+            &parts,
+            count_index,
+            0,
+            conserve_exact(),
+        )
+        .await
+    }
+
+    /// The one compaction record `store` holds.
+    async fn only_record(store: &MemoryStore) -> CompactionRecord {
+        let listed = list_all(store, "").await.expect("list");
+        let [meta] = listed.as_slice() else {
+            panic!("one record: {listed:?}");
+        };
+        let got = store.get(&meta.key, GetRange::Full).await.expect("record");
+        CompactionRecord::decode(got.data.as_ref()).expect("decode")
+    }
+
+    /// The deadline is checked again before the record PUT whenever the run
+    /// had an index, also when the staging PUT none (here the build
+    /// abandoned it), for a version 1 record and for a superseding one. The
+    /// clock is inside the deadline at the first check and past it at the
+    /// second: neither record kind publishes.
+    ///
+    /// Rules out the recheck left inside the branch of a staged index (both
+    /// publish) and a recheck on the version 1 path only (the superseding one
+    /// publishes). `maintain migrate`'s force-2 re-encode, today the one
+    /// caller of `publish_superseding_record`, passes no index, so this test
+    /// is how that path is covered.
+    #[tokio::test]
+    async fn deadline_rechecked_after_an_index_that_was_not_put() {
+        let past = CompactorConfig::default().max_compaction_lifetime_ns + 1;
+        let index = abandoned_index();
+
+        let store = MemoryStore::new();
+        let clock = ReadingsClock::new(&[1, past]);
+        let outcome = publish_plain(&store, &clock, Some(&index)).await;
+        assert_eq!(outcome.expect("publish"), PublishOutcome::Abandoned);
+        assert_eq!(clock.reads(), 2);
+        assert!(list_all(&store, "").await.expect("list").is_empty());
+
+        let store = MemoryStore::new();
+        let clock = ReadingsClock::new(&[1, past]);
+        let outcome = publish_superseding(&store, &clock, Some(&index)).await;
+        assert_eq!(outcome.expect("publish"), PublishOutcome::Abandoned);
+        assert_eq!(clock.reads(), 2);
+        assert!(list_all(&store, "").await.expect("list").is_empty());
+    }
+
+    /// `created_unix_ns` is the reading of the last deadline check before
+    /// the record PUT: the second one for a run that had an index, the only
+    /// one for a run without, on both record kinds.
+    ///
+    /// Rules out stamping the first check's reading on the index path (10,
+    /// not 20) and a clock read after the check (30).
+    #[tokio::test]
+    async fn created_unix_ns_is_the_last_deadline_check_reading() {
+        let index = abandoned_index();
+        for with_index in [false, true] {
+            let expected = if with_index { 20 } else { 10 };
+            let count_index = with_index.then_some(&index);
+
+            let store = MemoryStore::new();
+            let clock = ReadingsClock::new(&[10, 20, 30]);
+            let outcome = publish_plain(&store, &clock, count_index).await;
+            assert_eq!(outcome.expect("publish"), PublishOutcome::Published);
+            assert_eq!(only_record(&store).await.created_unix_ns, expected);
+
+            let store = MemoryStore::new();
+            let clock = ReadingsClock::new(&[10, 20, 30]);
+            let outcome = publish_superseding(&store, &clock, count_index).await;
+            assert_eq!(outcome.expect("publish"), PublishOutcome::Published);
+            let record = only_record(&store).await;
+            assert_eq!(record.created_unix_ns, expected);
+            assert!(!record.superseded_record_key.is_empty());
+        }
+    }
+
+    /// The zstd context one DICT block's compression builds, at the DICT
+    /// level (3) for the largest raw block, fits [`DICT_ZSTD_CONTEXT_BYTES`];
+    /// so does its frame, under twice the raw bytes. Measured on a thread
+    /// that holds no context, as the sizing pass's first block finds one.
+    #[test]
+    fn dict_zstd_context_fits_its_charge() {
+        let (built, held_bytes, frame) = std::thread::spawn(|| {
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            let raw: Vec<u8> = (0..MAX_DICT_BLOCK_RAW_BYTES)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            let frame = ravel_codec::zstd_frame::compress(&raw, 3).expect("compress");
+            let stats = ravel_codec::zstd_frame::compress_context_stats();
+            (stats.built, stats.held_bytes as u64, frame.len() as u64)
+        })
+        .join()
+        .expect("thread");
+        assert_eq!(built, 1);
+        assert!(held_bytes > 0);
+        assert!(
+            held_bytes <= DICT_ZSTD_CONTEXT_BYTES,
+            "a DICT block's context holds {held_bytes} B"
+        );
+        assert!(frame < 2 * MAX_DICT_BLOCK_RAW_BYTES, "{frame}");
+        eprintln!("DICT block zstd context: {held_bytes} B of {DICT_ZSTD_CONTEXT_BYTES} B");
     }
 
     /// The OBJECTS list pairs each part's content hash with the committed

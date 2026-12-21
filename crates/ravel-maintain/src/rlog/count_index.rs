@@ -218,6 +218,9 @@ struct ReportInner {
     /// as the last sizing check charged them.
     #[cfg(test)]
     sizing_charge: Mutex<Option<(u64, u64)>>,
+    /// Sizing passes run.
+    #[cfg(test)]
+    sizing_passes: AtomicU64,
     /// A clock the next encode check sets, and the time it sets it to.
     #[cfg(test)]
     clock_at_encode_charge: Mutex<Option<(crate::clock::FixedClock, i64)>>,
@@ -364,6 +367,16 @@ impl CountIndexReport {
     #[cfg(test)]
     pub(crate) fn sizing_charge(&self) -> Option<(u64, u64)> {
         *lock(&self.inner.sizing_charge)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_sizing_pass(&self) {
+        self.inner.sizing_passes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sizing_passes(&self) -> u64 {
+        self.inner.sizing_passes.load(Ordering::Relaxed)
     }
 
     /// The last encode check's held and needed bytes.

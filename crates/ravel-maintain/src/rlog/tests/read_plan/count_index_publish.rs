@@ -621,8 +621,8 @@ async fn index_put_failure_publishes_without_index() {
 }
 
 /// Decision 7, "Memory budget": the encode is charged
-/// `encode_working_bytes` of the index's exact size against the builder
-/// budget less the bytes held beside it (the finished output and its OBJECTS
+/// `encode_working_bytes` of the index's exact size, plus the DICT blocks'
+/// zstd context, against the builder budget less the bytes held beside it (the finished output and its OBJECTS
 /// list). The budget the encode is charged to is set to exactly the held
 /// bytes plus the bytes needed: the index is published. One byte less and it
 /// is abandoned as `encode_budget`, counted as abandoned, nothing is PUT
@@ -646,7 +646,10 @@ async fn encode_over_budget_abandons_index() {
     );
     let (record, _) = read_output(&sizing).await;
     let size = record.count_index.as_ref().expect("field 12").size;
-    assert_eq!(needed, encode_working_bytes(size, out.total_blocks));
+    assert_eq!(
+        needed,
+        encode_working_bytes(size, out.total_blocks) + crate::publish::DICT_ZSTD_CONTEXT_BYTES
+    );
     report.take_outputs();
     report.take_publications();
 
@@ -765,8 +768,8 @@ fn is_part_key(key: &str) -> bool {
 /// Compacts the seeded bucket on `store` under `config`, with the clock
 /// moved past `max_compaction_lifetime` once the `nth` PUT of a key `matches`
 /// accepts has been answered.
-async fn compact_past_deadline_after(
-    store: &OrderStore<MemoryStore>,
+async fn compact_past_deadline_after<S: ObjectStoreBackend>(
+    store: &OrderStore<S>,
     config: &CompactorConfig,
     matches: fn(&str) -> bool,
     nth: usize,
@@ -844,9 +847,175 @@ async fn deadline_passed_after_index_put_publishes_nothing() {
     );
 }
 
-/// The superseding record `maintain migrate` publishes takes the same second
-/// deadline check: past it after the index PUT, the migration publishes
-/// nothing and leaves the index.
+/// The outcome of a run of the fixture whose clock passes the deadline after
+/// its last part PUT, before the first deadline check.
+async fn abandoned_before_the_first_check(policy: &MaintainCompatPolicy) -> CompactionOutcome {
+    let report = CountIndexReport::new();
+    let store = seeded().await;
+    let outcome = compact_past_deadline_after(
+        &store,
+        &config(&report, Some(policy.clone())),
+        is_part_key,
+        PROBE_PARTS,
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        CompactionOutcome::Compacted {
+            parts: PROBE_PARTS,
+            publish: PublishOutcome::Abandoned,
+        }
+    );
+    assert_eq!(records_and_indexes(&store).await, (0, 0));
+    outcome
+}
+
+/// The deadline is checked again before the record PUT when the index PUT
+/// failed, the path whose retries spend the most time: the `.cidx` PUT fails
+/// and the clock passes the deadline during it. No record is published, the
+/// outcome is that of a run past the deadline at the first check, nothing is
+/// left under `cidx/`, and the report says `put_failed` only, not
+/// `deadline`, as no index was PUT.
+///
+/// Rules out the recheck left inside the branch of a staged index: that run
+/// publishes a version 1 record.
+#[tokio::test]
+async fn deadline_passed_after_failed_index_put_publishes_nothing() {
+    let policy = didx_active().await;
+    let before = abandoned_before_the_first_check(&policy).await;
+
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(Op::Put, ScriptedFault::Transient("cidx put".into()))
+            .with_key_contains("/cidx/")
+            .with_occurrence(Occurrence::Nth(1)),
+    );
+    let store = OrderStore::new(FaultStore::new(MemoryStore::new(), plan));
+    seed_inputs(&store, &probe_inputs()).await;
+    store.take_puts();
+    let report = CountIndexReport::new();
+    let outcome =
+        compact_past_deadline_after(&store, &config(&report, Some(policy)), is_cidx_key, 1).await;
+    assert_eq!(store.inner.fault_count(Op::Put, FaultKind::Transient), 1);
+    assert_eq!(outcome, before);
+    assert_eq!(records_and_indexes(&store).await, (0, 0));
+    let puts = store.puts();
+    assert_eq!(puts.len(), PROBE_PARTS + 1, "parts and the index: {puts:?}");
+    assert_eq!(puts.iter().filter(|p| is_record_key(p)).count(), 0);
+    assert_eq!(
+        report.take_publications(),
+        vec![CountIndexPublication::NotPublished {
+            reason: NOT_PUBLISHED_PUT_FAILED
+        }]
+    );
+}
+
+/// The deadline is checked again before the record PUT when the encode was
+/// refused as over the budget: the clock passes the deadline as the encode
+/// is charged. No record is published, the outcome is that of a run past the
+/// deadline at the first check, nothing is PUT under `cidx/`, and the report
+/// says `encode_budget` only.
+///
+/// Rules out the recheck left inside the branch of a staged index: that run
+/// publishes a version 1 record.
+#[tokio::test]
+async fn deadline_passed_after_refused_encode_publishes_nothing() {
+    let policy = didx_active().await;
+    let before = abandoned_before_the_first_check(&policy).await;
+
+    let report = CountIndexReport::new();
+    compact_on(&seeded().await, &config(&report, Some(policy.clone()))).await;
+    let (held, needed) = report.encode_charge().expect("the encode was charged");
+    report.take_outputs();
+    report.take_publications();
+
+    report.override_encode_budget(held + needed - 1);
+    let start = sealed_now_ns();
+    let clock = FixedClock::new(start);
+    let config = config(&report, Some(policy));
+    report.set_clock_at_encode_charge(clock.clone(), start + config.max_compaction_lifetime_ns + 1);
+    let store = seeded().await;
+    store.take_puts();
+    PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(Some(PROBE_PART_BLOCK)));
+    let outcome = compact_bucket(&store, &clock, &config, &bucket()).await;
+    PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(None));
+    assert_eq!(
+        clock.now_ns(),
+        start + config.max_compaction_lifetime_ns + 1
+    );
+    assert_eq!(outcome.expect("compact"), before);
+    assert_eq!(records_and_indexes(&store).await, (0, 0));
+    let puts = store.puts();
+    assert_eq!(puts.len(), PROBE_PARTS, "the parts only: {puts:?}");
+    assert_eq!(
+        report.take_publications(),
+        vec![CountIndexPublication::NotPublished {
+            reason: "encode_budget"
+        }]
+    );
+    assert_eq!(report.count_index_abandoned(), 1);
+}
+
+/// Decision 7, "Memory budget": the sizing pass is charged
+/// `sizing_working_bytes` against the builder budget less the held bytes
+/// before it runs. At exactly held plus that charge it runs and the encode
+/// is charged; one byte less and the index is abandoned as `encode_budget`
+/// with no sizing pass run and no encode charged, nothing under `cidx/`, a
+/// version 1 record and its log line.
+///
+/// Rules out a sizing pass run before its charge is checked (one pass runs
+/// at one byte less), no sizing charge (the encode is charged at one byte
+/// less) and a sizing check against the whole budget (it passes at one byte
+/// less).
+#[tokio::test]
+async fn sizing_pass_is_charged_before_it_runs() {
+    let policy = didx_active().await;
+    let report = CountIndexReport::new();
+    compact_on(&seeded().await, &config(&report, Some(policy.clone()))).await;
+    let (held, sizing) = report.sizing_charge().expect("the sizing pass was charged");
+    let (encode_held, needed) = report.encode_charge().expect("the encode was charged");
+    assert_eq!(encode_held, held);
+    assert!(sizing <= needed, "{sizing} > {needed}");
+    assert!(
+        sizing > crate::publish::DICT_ZSTD_CONTEXT_BYTES,
+        "the scratch and the tables are charged: {sizing}"
+    );
+
+    let fits = CountIndexReport::new();
+    fits.override_encode_budget(held + sizing);
+    compact_on(&seeded().await, &config(&fits, Some(policy.clone()))).await;
+    assert_eq!(fits.sizing_charge(), Some((held, sizing)));
+    assert_eq!(fits.sizing_passes(), 1);
+    assert_eq!(fits.encode_charge(), Some((held, needed)));
+
+    let over = CountIndexReport::new();
+    over.override_encode_budget(held + sizing - 1);
+    let store = seeded().await;
+    let (_, run) = compact_on(&store, &config(&over, Some(policy))).await;
+    assert_eq!(over.sizing_charge(), Some((held, sizing)));
+    assert_eq!(over.sizing_passes(), 0);
+    assert_eq!(over.encode_charge(), None);
+    let (record, _) = read_output(&store).await;
+    assert_eq!(record.format_version, 1);
+    assert_eq!(cidx_keys(&store).await, Vec::<String>::new());
+    assert_eq!(
+        over.take_publications(),
+        vec![CountIndexPublication::NotPublished {
+            reason: "encode_budget"
+        }]
+    );
+    assert_eq!(over.count_index_abandoned(), 1);
+    let line = run.line("count index abandoned: sizing its encode would pass the builder budget");
+    assert!(line.contains(&format!("sizing_bytes={sizing}")), "{line}");
+    assert!(
+        line.contains(&format!("left_bytes={}", sizing - 1)),
+        "{line}"
+    );
+}
+
+/// `maintain migrate`'s republish, a record with no predecessor published
+/// through `publish_identities_with_conservation`, takes the same second deadline
+/// check: past it after the index PUT, the migration publishes nothing and
+/// leaves the index.
 #[tokio::test]
 async fn migrate_deadline_passed_after_index_put_publishes_nothing() {
     let store = seeded().await;
