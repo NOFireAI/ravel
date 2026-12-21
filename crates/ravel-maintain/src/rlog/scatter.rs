@@ -196,7 +196,7 @@ impl ScatterRefusal {
 /// What [`scatter_merge`] did with a unit.
 pub(super) enum ScatterOutcome {
     /// The route published the unit.
-    Built(MergeOutput),
+    Built(Box<MergeOutput>),
     /// The route declined the unit and released its scratch; the two-level
     /// merge builds it. [`fall_back`] has logged the refusal and put its
     /// label on the request ledger.
@@ -972,7 +972,12 @@ struct SpillRead {
 /// spill's read figures, or a refusal with the rows the spill had read when
 /// it was decided (`None` when the spill stopped partway).
 enum InUnit {
-    Built(MergeOutput, Box<ScatterBuildStats>, WindowPlan, SpillRead),
+    Built(
+        Box<MergeOutput>,
+        Box<ScatterBuildStats>,
+        WindowPlan,
+        SpillRead,
+    ),
     Refused(ScatterRefusal, Option<u64>),
 }
 
@@ -1327,14 +1332,14 @@ async fn run_in_unit(
     drop_readers(readers).await;
     let built = built.map_err(build_error)?;
     Ok(InUnit::Built(
-        MergeOutput {
+        Box::new(MergeOutput {
             parts: built.parts,
             input_record_count: unit_rows,
             output_record_count: built.stats.rows,
             count_index: None,
             count_index_parts: Vec::new(),
             report_only_index: built.count_index,
-        },
+        }),
         Box::new(built.stats),
         windows,
         spill_read,

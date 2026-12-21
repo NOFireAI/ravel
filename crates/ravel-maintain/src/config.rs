@@ -2458,8 +2458,9 @@ pub struct CompactorConfig {
     /// rows it keeps, and the force-2 re-encode's over its re-encoded output.
     /// Each of these reports [`crate::CountIndexResult::NotBuilt`] instead: an
     /// output of any other signal (the query-audit shard), the scatter route
-    /// (see [`Self::count_index_scatter_build`]), and a per-worker share of [`Self::count_index_builder_budget_bytes`]
-    /// too small to start a builder. No failure of the index fails the run.
+    /// (see [`Self::count_index_scatter_build`]), and a per-worker share of
+    /// [`Self::count_index_builder_budget_bytes`] too small to start a
+    /// builder. No failure of the index fails the run.
     /// The result is left in [`Self::count_index_report`], and the publish
     /// step encodes and PUTs a finished index and names it in the record only
     /// when `didx` is active and the run allows the version a record naming
@@ -2479,19 +2480,20 @@ pub struct CompactorConfig {
     /// (docs/adrs/5255-persistent-count-index.md decision 7, writer-scope and
     /// S3-setup amendments). Read only when [`Self::count_index_build`] is on.
     ///
-    /// The result goes to [`Self::count_index_report`] and nowhere else. The
-    /// output is published as it is with this off: no index is PUT and its
-    /// record names none. Publication of a scatter index waits for the
-    /// route's own census cell to read GO (#5340).
+    /// The result goes to [`Self::count_index_report`] and nowhere else: for
+    /// an output the route writes, no index is PUT and the record names none,
+    /// as with this off. Publication of a scatter index waits for the route's
+    /// own census cell to read GO (#5340).
     ///
     /// The range workers share one [`Self::count_index_builder_budget_bytes`]
     /// equally, and the route takes that budget out of the unit's resident
     /// ceiling ([`Self::merge_resident_ceiling`]) before it sizes its range
     /// workers, so a unit can run fewer of them, or be refused to the
-    /// two-level merge as `worker_memory`, where it was not with this off.
+    /// two-level merge as `worker_memory`, where it was not with this off. The
+    /// two-level merge then builds and publishes its own index.
     ///
     /// Default `false`. No flag or environment variable sets it in any
-    /// binary; tests set it, and the scatter census cell will.
+    /// binary: it is for tests and the scatter census cell.
     pub count_index_scatter_build: bool,
     /// The bytes one concurrent merge's count index may hold: the builders'
     /// tables, evicted-term filters and staged counts, the value-cache memo

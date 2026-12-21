@@ -1648,7 +1648,7 @@ async fn merge_catalogs_with_geometry(
                     }),
                     IndexPlan::NotBuilt(reason) => Some(CountIndexResult::NotBuilt { reason }),
                 };
-                return Ok(merged);
+                return Ok(*merged);
             }
         }
         let Some(scratch_root) = config.scratch_root() else {
