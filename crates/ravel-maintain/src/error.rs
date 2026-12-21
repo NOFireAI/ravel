@@ -421,7 +421,7 @@ pub enum MaintainError {
         part_key: String,
     },
     #[error(
-        "erasure rewrite part {part_key:?} of bucket {bucket:?} answered AlreadyExists at PUT (an abandoned run had already uploaded it) but was gone when HEAD-verified after the rewrite record {record_key:?} was published: a tenant tombstone or the unreferenced-part sweep deleted it between this run's part PUT and its record PUT. The rewrite record is published and now references the absent part, leaving the bucket's kept rows unreadable. No shipped command repairs that today: the next erasure pass over the bucket finds the live rewrite record already naming every pending request, reports AlreadyApplied and builds nothing, and the superseded-input sweep deletes the inputs that record supersedes once it is older than the protection horizon, which makes the loss permanent. Before the next maintenance pass, place a legal hold on the bucket's shard (ravel-cli hold set --tenant <tenant> --signal <signal> --shard <shard>, which every maintenance delete batch that re-reads holds after it is written honors): a held bucket keeps the erasure request pending and those inputs in storage. A repair has to rebuild the part under the same content-addressed key from those inputs"
+        "erasure rewrite part {part_key:?} of bucket {bucket:?} answered AlreadyExists at PUT (an abandoned run had already uploaded it) but was gone when HEAD-verified after the rewrite record {record_key:?} was published: a tenant tombstone or the unreferenced-part sweep deleted it between this run's part PUT and its record PUT. This run then re-PUT the part from the bytes it still held, and that in-run repair also failed: {reput_outcome}. The rewrite record is published and references the absent part, leaving the bucket's kept rows unreadable. No shipped command repairs that today: the next erasure pass over the bucket finds the live rewrite record already naming every pending request, reports AlreadyApplied and builds nothing, and the superseded-input sweep deletes the inputs that record supersedes once it is older than the protection horizon, which makes the loss permanent. Before the next maintenance pass, place a legal hold on the bucket's shard (ravel-cli hold set --tenant <tenant> --signal <signal> --shard <shard>, which every maintenance delete batch that re-reads holds after it is written honors): a held bucket keeps the erasure request pending and those inputs in storage. A repair has to rebuild the part under the same content-addressed key from those inputs"
     )]
     RewriteAlreadyExistsPartVanished {
         /// The bucket's commit prefix.
@@ -429,8 +429,12 @@ pub enum MaintainError {
         /// Key of the rewrite record this run published.
         record_key: String,
         /// Part key that answered `AlreadyExists` at PUT but was absent at
-        /// post-publish HEAD verification.
+        /// post-publish HEAD verification, and that this run's re-PUT did not
+        /// restore.
         part_key: String,
+        /// How the in-run re-PUT failed: its error, or a HEAD after a
+        /// successful re-PUT that still found the part absent.
+        reput_outcome: String,
     },
     #[error(
         "bounded RLOG compaction merge for stream {stream_id} would exceed its cursor-memory budget: {open_cursors} cursors already open charging {charged_bytes} bytes, and {site} needs {required_bytes} bytes total against a budget of {budget_bytes} ({inputs_carrying_stream} inputs carry this stream); nothing published, the L0 inputs stay live, any parts already PUT age out under the unreferenced-part sweep (ADR-0979 decision 4). Raise merge_cursor_budget_bytes to at least {required_bytes} to compact this bucket"

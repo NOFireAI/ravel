@@ -2207,13 +2207,13 @@ pub async fn publish_rewrite_record(
     // leave a published `RewriteRecord` pointing at a part object that does
     // not exist. `put_part` is idempotent (`AlreadyExists` is success), so
     // re-running this on a retry is safe. A part that answered `AlreadyExists`
-    // is HEAD-verified once the record is published.
-    let mut already_existed: Vec<&str> = Vec::new();
+    // is HEAD-verified once the record is published, and re-PUT if absent.
+    let mut already_existed: Vec<&BuiltPart> = Vec::new();
     for part in &build.parts {
         let retry = crate::build::PartPutRetry::default().with_claim_checkpoint(config);
         match crate::build::put_part(store, part, config.compat_run.as_ref(), retry).await? {
             crate::build::PartPut::Created => {}
-            crate::build::PartPut::AlreadyExisted => already_existed.push(&part.key),
+            crate::build::PartPut::AlreadyExisted => already_existed.push(part),
         }
     }
 
@@ -2279,9 +2279,14 @@ pub async fn publish_rewrite_record(
             // A part that answered `AlreadyExists` carries an abandoned run's
             // age, so the unreferenced-part sweep or a tenant tombstone can
             // delete it before the record lands (ADR-0979 decision 3).
-            let verified =
-                verify_already_existed_rewrite_parts(store, bucket, &record_key, &already_existed)
-                    .await;
+            let verified = verify_already_existed_rewrite_parts(
+                store,
+                config,
+                bucket,
+                &record_key,
+                &already_existed,
+            )
+            .await;
             // The record names the index whether or not every part verified.
             if let Some(staged) = staged_index {
                 publish::finish_published_index(
@@ -2330,23 +2335,53 @@ fn rewrite_past_deadline(config: &CompactorConfig, now: i64, start_ns: i64) -> b
 /// `AlreadyExists`, the rewrite's form of
 /// `publish.rs::verify_already_existed_parts`. A fresh-PUT part is age-zero
 /// and out of the unreferenced-part sweep's reach for the run's duration, so
-/// only these need the check. A missing one is
-/// [`MaintainError::RewriteAlreadyExistsPartVanished`].
+/// only these need the check. A missing one is re-PUT from the bytes this run
+/// holds (rewrite parts are built with `retain_bytes`, and the key is
+/// content-addressed, so the re-PUT writes exactly what the record names) and
+/// HEAD-checked again. It is
+/// [`MaintainError::RewriteAlreadyExistsPartVanished`] only when the re-PUT
+/// fails or the part is still absent afterwards.
 async fn verify_already_existed_rewrite_parts(
     store: &dyn ObjectStoreBackend,
+    config: &CompactorConfig,
     bucket: &Bucket,
     record_key: &str,
-    part_keys: &[&str],
+    parts: &[&BuiltPart],
 ) -> Result<()> {
-    for part_key in part_keys {
-        match store.head(part_key).await {
-            Ok(_) => {}
+    let vanished =
+        |part: &BuiltPart, reput_outcome: String| MaintainError::RewriteAlreadyExistsPartVanished {
+            bucket: bucket_prefix_for_error(bucket),
+            record_key: record_key.to_string(),
+            part_key: part.key.clone(),
+            reput_outcome,
+        };
+    for part in parts {
+        match store.head(&part.key).await {
+            Ok(_) => continue,
+            Err(StoreError::NotFound) => {}
+            Err(e) => return Err(MaintainError::Store(e)),
+        }
+        let retry = crate::build::PartPutRetry::default().with_claim_checkpoint(config);
+        if let Err(e) = crate::build::put_part(store, part, config.compat_run.as_ref(), retry).await
+        {
+            return Err(vanished(part, format!("the re-PUT failed: {e}")));
+        }
+        match store.head(&part.key).await {
+            Ok(_) => {
+                tracing::warn!(
+                    key = %part.key,
+                    record_key,
+                    "erasure rewrite part that answered AlreadyExists was gone after the \
+                     record PUT; re-PUT it from this run's bytes"
+                );
+            }
             Err(StoreError::NotFound) => {
-                return Err(MaintainError::RewriteAlreadyExistsPartVanished {
-                    bucket: bucket_prefix_for_error(bucket),
-                    record_key: record_key.to_string(),
-                    part_key: (*part_key).to_string(),
-                });
+                return Err(vanished(
+                    part,
+                    "the re-PUT returned success but a HEAD after it still found the part \
+                     absent"
+                        .to_string(),
+                ));
             }
             Err(e) => return Err(MaintainError::Store(e)),
         }
