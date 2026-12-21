@@ -1,0 +1,479 @@
+//! The count-index builder on the scatter route
+//! (docs/adrs/5255-persistent-count-index.md decision 7, writer-scope and
+//! S3-setup amendments, #5340): with
+//! [`CompactorConfig::count_index_scatter_build`] on, one builder per range
+//! worker stages what the route's encodes write, the workers merge as a
+//! two-level merge's do, and the result reaches the installed report and
+//! nothing else. With it off the route is as it was.
+
+use ravel_codec::bloom::VALUE_MEMO_BYTES;
+use ravel_codec::count_index::{AbandonCause, MIN_SHARE_BYTES, merge_scratch_bytes};
+
+use super::count_index::{
+    abandon_warning, assert_counts_follow_the_scan, blocks_per_part, built, scanned_counts,
+};
+use super::count_index_publish::{OrderStore, cidx_keys, didx_active, is_cidx_key};
+use super::*;
+use crate::rlog::count_index::{GeometryFault, NOT_BUILT_SCATTER, NOT_BUILT_SHARE_TOO_SMALL};
+use crate::{CountIndexPublication, CountIndexReport, CountIndexResult};
+
+/// The records per published block, so a part holds several.
+const BLOCK: usize = 16;
+
+/// One unit's builder budget: room for up to three builders, each with its
+/// part of the merge scratch, on top of what the fixture's counts take. It is one
+/// byte past a multiple of 2 and of 3, so a share is rounded down.
+const BUDGET: u64 = (4 << 20) + 1;
+
+/// The bytes of each record's `pad` attribute. The two-level ceilings are
+/// cut against an input's decoded cost, and this raises it until the ceiling
+/// holds [`BUDGET`] beside three range workers of [`PART`].
+const PAD: usize = 8 << 10;
+
+/// The route's scratch need, as a percentage of the inputs' stored bytes.
+const NEED_PERCENT: u64 = 400;
+
+/// The published part memory target: about 125 records.
+const PART: u64 = 1 << 20;
+
+/// 60 inputs of 40 streams, one record per stream, as [`two_level_inputs`],
+/// with bodies that repeat a word (`error`, in every row), name the input
+/// (`in<i>`, in every stream), one of 5 codes, and the stream (`s<n>`, in
+/// that stream's rows alone, so in too few blocks to be selected). Each
+/// carries a `pad` attribute of its own, which compresses to almost nothing.
+fn inputs() -> Vec<L0Input> {
+    let records = (0..60u32)
+        .map(|i| {
+            (0..40u32)
+                .map(|s| {
+                    record(
+                        s,
+                        1_000 + i64::from(i % 3),
+                        &format!("error error in{i} s{s} code{}", i % 5),
+                        vec![(
+                            "pad".to_string(),
+                            AttrValue::Str(format!("{i}.{s}.{}", "x".repeat(PAD))),
+                        )],
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    blocked(records, 40)
+}
+
+/// The fixture's config with the index build and the scatter route on,
+/// `workers` range workers and `budget` for the builders, reporting into the
+/// returned report. `scatter_build` is the switch under test.
+async fn config(
+    workers: usize,
+    budget: u64,
+    scatter_build: bool,
+    name: &str,
+) -> (CompactorConfig, CountIndexReport) {
+    let store = MemoryStore::new();
+    let keys = seed_inputs(&store, &inputs()).await;
+    let per_input = level1_per_input(&store, &keys).await;
+    let report = CountIndexReport::new();
+    let base = range_worker_config(
+        per_input,
+        workers,
+        fresh_scratch(&format!("scatter-count-index-{name}")),
+    );
+    let config = CompactorConfig {
+        rlog_scatter_route: true,
+        count_index_build: true,
+        count_index_scatter_build: scatter_build,
+        count_index_builder_budget_bytes: budget,
+        count_index_report: Some(report.clone()),
+        rlog_l1_part_memory_target_bytes: Some(PART),
+        ..base
+    };
+    (config, report)
+}
+
+/// Compacts the fixture under `config` on 4 cores with blocks of [`BLOCK`]
+/// records, which must publish.
+async fn compact_on(store: &dyn ObjectStoreBackend, config: &CompactorConfig) -> Run {
+    USABLE_CORES_OVERRIDE.with(|c| c.set(Some(4)));
+    PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(Some(BLOCK)));
+    SCRATCH_NEED_PERCENT.with(|p| p.set(Some(NEED_PERCENT)));
+    let (outcome, run) = compact_logged(store, config).await;
+    SCRATCH_NEED_PERCENT.with(|p| p.set(None));
+    PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(None));
+    USABLE_CORES_OVERRIDE.with(|c| c.set(None));
+    assert!(
+        matches!(
+            outcome,
+            Ok(CompactionOutcome::Compacted {
+                publish: crate::PublishOutcome::Published,
+                ..
+            })
+        ),
+        "{outcome:?}\n{}",
+        run.log
+    );
+    run
+}
+
+/// [`compact_on`] a freshly seeded store.
+async fn compact(config: &CompactorConfig) -> (Run, MemoryStore) {
+    let store = MemoryStore::new();
+    seed_inputs(&store, &inputs()).await;
+    let run = compact_on(&store, config).await;
+    (run, store)
+}
+
+/// [`compact`], which the scatter route must have built whole with `workers`
+/// range workers; also the route's own log line.
+async fn compact_scatter(config: &CompactorConfig, workers: u64) -> (Run, MemoryStore, String) {
+    let (run, store) = compact(config).await;
+    let line = assert_scatter(&run, workers);
+    (run, store, line)
+}
+
+fn assert_scatter(run: &Run, workers: u64) -> String {
+    let r = &run.report;
+    assert_eq!(
+        (r.scatter_rows, r.fallback_rows, r.level1_groups),
+        (2_400, 0, 0),
+        "{r:?}\n{}",
+        run.log
+    );
+    let line = run.line("scatter route built the unit");
+    assert_eq!(log_field(&line, "range_workers"), workers, "{line}");
+    line
+}
+
+/// The terms CI(1/16, 4,096) selects over the fixture's [`BLOCKS`] blocks:
+/// `error`, the 5 codes and the 60 inputs' names.
+fn selected_terms() -> BTreeSet<Vec<u8>> {
+    (0..60)
+        .map(|i| format!("in{i}"))
+        .chain((0..5).map(|c| format!("code{c}")))
+        .chain(["error".to_string()])
+        .map(String::into_bytes)
+        .collect()
+}
+
+/// The fixture's published parts: 4 ranges of 600 records in 5 parts each.
+const PARTS: usize = 20;
+
+/// The blocks of each range's parts, and of the output.
+const RANGE_BLOCKS: [u64; 5] = [8, 8, 8, 8, 7];
+const BLOCKS: u64 = 156;
+
+/// The distinct body terms of the fixture: the 66 selected and the 40
+/// streams' names.
+const DISTINCT: usize = 106;
+
+/// Decision 7, "Counts follow the bytes that are PUT", on the scatter route
+/// with two range workers of two ranges each, with three, whose shares of the
+/// ranges differ, and with one: every selected term's count in every block
+/// equals a scan of the published parts, each worker's blocks at its first
+/// part's place in OBJECTS, and the selected set is the CI rule's over the
+/// merged counts, the 66 terms of [`selected_terms`] of 106. `error`, twice
+/// in every body, counts each of the 2,400 rows once. Every part's staged
+/// blocks were checked against the bytes it was PUT with, and the parts are
+/// those the route publishes with the switch off.
+///
+/// Rules out worker ordinals that all start at 0 (the per-block counts, or an
+/// index the merge refuses) and a selection made per worker.
+#[tokio::test]
+async fn scatter_builder_counts_follow_put_bytes() {
+    let (off, _) = config(2, BUDGET, false, "counts-off").await;
+    let (_, off_store, _) = compact_scatter(&off, 2).await;
+    for workers in [2usize, 3, 1] {
+        let (config, report) = config(workers, BUDGET, true, &format!("counts-{workers}")).await;
+        let (_, store, _) = compact_scatter(&config, workers as u64).await;
+        assert_eq!(
+            blocks_per_part(&store).await,
+            RANGE_BLOCKS.repeat(PARTS / RANGE_BLOCKS.len()),
+            "{workers} workers"
+        );
+        let scanned = scanned_counts(&store).await;
+        let distinct: BTreeSet<&Vec<u8>> = scanned.iter().flat_map(|b| b.keys()).collect();
+        assert_eq!(distinct.len(), DISTINCT, "{workers} workers");
+
+        let out = built(&report);
+        assert_counts_follow_the_scan(&out, &scanned);
+        assert_eq!(out.total_blocks, BLOCKS, "{workers} workers");
+        let selected: BTreeSet<Vec<u8>> = out.terms.iter().map(|t| t.term.clone()).collect();
+        assert_eq!(selected, selected_terms(), "{workers} workers");
+        let error = out
+            .terms
+            .iter()
+            .find(|t| t.term == b"error")
+            .expect("error is selected");
+        assert_eq!((error.df, error.rows_total), (BLOCKS, 2_400));
+
+        // One staging, one encode and one passed block check per part.
+        assert_eq!(report.count_index_stagings(), PARTS as u64);
+        assert_eq!(report.count_index_published_encodes(), PARTS as u64);
+        let checks = report.geometry_checks();
+        assert_eq!(checks.len(), PARTS, "{checks:?}");
+        assert!(checks.iter().all(|c| c.staged == c.put), "{checks:?}");
+        assert_eq!(report.count_index_abandoned(), 0);
+
+        assert!(
+            output_of(&store).await == output_of(&off_store).await,
+            "{workers} workers: the parts do not move"
+        );
+    }
+}
+
+/// Writer-scope amendment: with `didx` active, `compaction-record` active at
+/// 3 and the writer on, a unit the scatter route builds with its builders on
+/// reports the finished index and publishes nothing of it. The run PUTs its
+/// 20 parts and the record and no `cidx/` object, the record is version 1
+/// with no field 12, and the publish step has no publication to report. The
+/// same unit through the two-level merge under the same policy does publish
+/// its index, so it is the route and not a gate that keeps this one back.
+#[tokio::test]
+async fn scatter_builder_publishes_nothing() {
+    let (base, report) = config(2, BUDGET, true, "publishes-nothing").await;
+    let scatter = CompactorConfig {
+        compat_policy: Some(didx_active().await),
+        ..base
+    };
+    let store = OrderStore::new(MemoryStore::new());
+    seed_inputs(&store, &inputs()).await;
+    let seeded = store.puts().len();
+    let run = compact_on(&store, &scatter).await;
+    assert_scatter(&run, 2);
+    let puts = store.puts().split_off(seeded);
+    assert!(!puts.iter().any(|k| is_cidx_key(k)), "{puts:?}");
+    assert_eq!(puts.len(), PARTS + 1, "the parts and the record: {puts:?}");
+    assert_eq!(cidx_keys(&store).await, Vec::<String>::new());
+    let (record, _) = read_output(&store).await;
+    assert_eq!(record.count_index, None);
+    assert_eq!(record.format_version, 1);
+    let out = built(&report);
+    assert_eq!(out.abandoned, None);
+    assert_eq!(out.terms.len(), selected_terms().len());
+    assert_eq!(report.take_publications(), Vec::new());
+
+    let two_level = CompactorConfig {
+        rlog_scatter_route: false,
+        ..scatter
+    };
+    let store = OrderStore::new(MemoryStore::new());
+    seed_inputs(&store, &inputs()).await;
+    let run = compact_on(&store, &two_level).await;
+    assert!(run.report.level1_groups > 0, "{:?}", run.report);
+    let (record, _) = read_output(&store).await;
+    assert!(record.count_index.is_some());
+    assert_eq!(record.format_version, 3);
+    assert_eq!(cidx_keys(&store).await.len(), 1);
+    let publications = report.take_publications();
+    assert!(
+        matches!(
+            publications.as_slice(),
+            [CountIndexPublication::Published { .. }]
+        ),
+        "{publications:?}"
+    );
+    assert_eq!(
+        built(&report).terms,
+        out.terms,
+        "both routes build one index"
+    );
+}
+
+/// S3-setup amendment: the range workers' builders share one
+/// `count_index_builder_budget_bytes`. Their shares sum to the budget less
+/// the rounding, the builders' accounted peaks and the merge's stay inside
+/// it, and the route takes the budget out of the unit's ceiling before it
+/// sizes a range worker: a worker's share is `(U - budget) / W`, its tracked
+/// peak stays in that, and with the switch off it is `U / W`.
+///
+/// Rules out builders that each get the whole budget (the share sum) and a
+/// sizing that leaves the budget out (the worker's share).
+#[tokio::test]
+async fn scatter_builder_memory_within_budget() {
+    for workers in [1u64, 2, 3] {
+        let (on, report) =
+            config(workers as usize, BUDGET, true, &format!("memory-{workers}")).await;
+        let ceiling = on.merge_resident_ceiling();
+        let (run, _, line) = compact_scatter(&on, workers).await;
+        let out = built(&report);
+        assert_eq!(out.abandoned, None);
+        let stats = out.stats;
+        assert_eq!(stats.share_bytes, BUDGET / workers * workers, "{stats:?}");
+        assert!(stats.peak_accounted_bytes > 0, "{stats:?}");
+        assert!(stats.peak_accounted_bytes <= BUDGET, "{stats:?}");
+        assert!(stats.merge_peak_bytes <= BUDGET, "{stats:?}");
+
+        let share = (ceiling - BUDGET) / workers;
+        assert_eq!(log_field(&line, "worker_share_bytes"), share, "{line}");
+        let peaks = run.tracker.level2_worker_peak_bytes();
+        assert_eq!(peaks.len() as u64, workers);
+        assert!(
+            peaks.iter().all(|p| *p > 0 && *p <= share),
+            "range worker peaks {peaks:?} over the share {share}"
+        );
+
+        let off = CompactorConfig {
+            count_index_scatter_build: false,
+            ..on
+        };
+        let (_, _, line) = compact_scatter(&off, workers).await;
+        assert_eq!(
+            log_field(&line, "worker_share_bytes"),
+            ceiling / workers,
+            "{line}"
+        );
+    }
+}
+
+/// A unit whose ceiling holds its range workers but not the builder budget
+/// beside them is refused by the route as `worker_memory`, with the budget in
+/// the need it names, and the route builds it with the switch off.
+#[tokio::test]
+async fn scatter_builder_budget_past_the_ceiling_refuses_the_route() {
+    let (base, _) = config(2, BUDGET, true, "ceiling").await;
+    let ceiling = base.merge_resident_ceiling();
+    let need = 2 * (PART * 8).div_ceil(3);
+    let on = CompactorConfig {
+        count_index_builder_budget_bytes: ceiling - need + 1,
+        ..base
+    };
+    let (run, _) = compact(&on).await;
+    let r = &run.report;
+    assert_eq!(
+        (r.scatter_rows, r.fallback_rows, r.fallback_reason),
+        (0, 2_400, Some("worker_memory")),
+        "{r:?}"
+    );
+    let line = run.line("scatter route refused the unit");
+    assert!(
+        line.contains(&format!(
+            "2 build workers need {} bytes, over the unit's ceiling of {ceiling}",
+            ceiling + 1
+        )),
+        "{line}"
+    );
+    let off = CompactorConfig {
+        count_index_scatter_build: false,
+        ..on
+    };
+    compact_scatter(&off, 2).await;
+}
+
+/// With the switch off and `count_index_build` on, the route builds as it
+/// does with the index build off altogether: the output is `NotBuilt` with
+/// reason `scatter`, no staging is opened, the plan's sizes are the same,
+/// and the parts, their keys and the record are the bytes of that run and
+/// the parts those of the two-level merge.
+#[tokio::test]
+async fn scatter_builder_off_is_unchanged() {
+    let (off, report) = config(2, BUDGET, false, "off").await;
+    let (_, store, line) = compact_scatter(&off, 2).await;
+    assert_eq!(
+        report.take_outputs(),
+        vec![CountIndexResult::NotBuilt {
+            reason: NOT_BUILT_SCATTER
+        }]
+    );
+    assert_eq!(report.take_publications(), Vec::new());
+    assert_eq!(report.count_index_stagings(), 0);
+    assert_eq!(report.count_index_published_encodes(), 0);
+    assert_eq!(report.count_index_abandoned(), 0);
+
+    // The scatter switch is read only with the index build on.
+    let no_index = CompactorConfig {
+        count_index_build: false,
+        count_index_scatter_build: true,
+        ..off.clone()
+    };
+    let (_, plain_store, plain_line) = compact_scatter(&no_index, 2).await;
+    assert!(report.take_outputs().is_empty());
+    for field in [
+        "worker_share_bytes",
+        "window_budget_bytes",
+        "encode_tasks",
+        "windows",
+    ] {
+        assert_eq!(
+            log_field(&line, field),
+            log_field(&plain_line, field),
+            "{field}"
+        );
+    }
+    let (record, _) = read_output(&store).await;
+    assert_eq!(record, read_output(&plain_store).await.0);
+    let published_off = published(&store).await;
+    assert_eq!(published_off.0.len(), PARTS);
+    assert!(published_off == published(&plain_store).await);
+
+    let two_level = CompactorConfig {
+        rlog_scatter_route: false,
+        ..no_index
+    };
+    let (run, oracle) = compact(&two_level).await;
+    assert!(run.report.level1_groups > 0, "{:?}", run.report);
+    assert!(published_off == published(&oracle).await);
+}
+
+/// Decision 7, "When a share fills", on the scatter route: a share that
+/// holds its filter, its part of the merge scratch and one encode's value
+/// memo, but not one part's staged counts, abandons the output's index with
+/// `staging_overflow`, and a share under the builder's minimum starts none
+/// and reports `share_too_small`. Either way the route publishes the parts it
+/// publishes with the switch off, and only the first counts as abandoned.
+#[tokio::test]
+async fn scatter_builder_share_too_small_abandons_the_index_not_the_compaction() {
+    let (off, _) = config(2, BUDGET, false, "share-off").await;
+    let (_, off_store, _) = compact_scatter(&off, 2).await;
+    let expected = output_of(&off_store).await;
+
+    let share = (merge_scratch_bytes(2).div_ceil(2) + VALUE_MEMO_BYTES) * 5 / 4 + 4 * 1024;
+    let (overflow, report) = config(2, 2 * share, true, "share-overflow").await;
+    let (run, store, _) = compact_scatter(&overflow, 2).await;
+    let out = built(&report);
+    assert_eq!(out.abandoned, Some(AbandonCause::StagingOverflow));
+    assert!(out.terms.is_empty());
+    assert_eq!(out.stats.share_bytes, 2 * share);
+    assert_eq!(report.count_index_abandoned(), 1);
+    let line = abandon_warning(&run.log);
+    assert!(line.contains("reason=staging_overflow"), "{line}");
+    assert!(output_of(&store).await == expected);
+
+    let (tiny, report) = config(2, 2 * MIN_SHARE_BYTES - 2, true, "share-tiny").await;
+    let (_, store, _) = compact_scatter(&tiny, 2).await;
+    assert_eq!(
+        report.take_outputs(),
+        vec![CountIndexResult::NotBuilt {
+            reason: NOT_BUILT_SHARE_TOO_SMALL
+        }]
+    );
+    assert_eq!(report.count_index_abandoned(), 0);
+    assert!(output_of(&store).await == expected);
+}
+
+/// Writer-scope amendment, the writer's block check, on the scatter route:
+/// the first staging opened holds its part's first two blocks as one, so its
+/// blocks are not the ones SKIP_IDX level 0 of the PUT bytes lists. The
+/// index is abandoned with `block_geometry` and the parts are published as
+/// with the switch off.
+#[tokio::test]
+async fn scatter_builder_block_check_abandons_the_index() {
+    let (off, _) = config(2, BUDGET, false, "geometry-off").await;
+    let (_, off_store, _) = compact_scatter(&off, 2).await;
+    let (on, report) = config(2, BUDGET, true, "geometry").await;
+    report.fault_geometry([Some(GeometryFault::JoinFirstTwo)]);
+    let (run, store, _) = compact_scatter(&on, 2).await;
+    let out = built(&report);
+    assert_eq!(out.abandoned, Some(AbandonCause::BlockGeometry));
+    assert!(out.terms.is_empty());
+    assert_eq!(report.count_index_abandoned(), 1);
+    let checks = report.geometry_checks();
+    let failed: Vec<_> = checks.iter().filter(|c| c.staged != c.put).collect();
+    let [failed] = failed.as_slice() else {
+        panic!("one failed check: {checks:?}");
+    };
+    assert_eq!(failed.staged.len() + 1, failed.put.len(), "{failed:?}");
+    let line = abandon_warning(&run.log);
+    assert!(line.contains("reason=block_geometry"), "{line}");
+    assert!(output_of(&store).await == output_of(&off_store).await);
+}

@@ -1353,6 +1353,71 @@ mod tests {
         }
     }
 
+    /// With a count-index budget `B` the build is sized as it is under
+    /// `U - B` without one: a derived worker count falls to fit it, and a
+    /// refusal names the need with `B` in it against the whole ceiling. The
+    /// budget is taken once whatever the worker count, only with both
+    /// switches on, and admission's prediction takes it too.
+    #[test]
+    fn the_count_index_budget_comes_out_of_the_build_ceiling_once() {
+        let gib = 1u64 << 30;
+        let budget = 2 * gib;
+        for (ceiling, configured) in [
+            (16 * gib, None),
+            (64 * gib, None),
+            (16 * gib, Some(4)),
+            (64 * gib, Some(4)),
+        ] {
+            let with = build_sizing(ceiling, budget, MEASURED_PART, 16, configured, None);
+            let less = build_sizing(ceiling - budget, 0, MEASURED_PART, 16, configured, None);
+            assert_eq!(with, less, "{ceiling} {configured:?}");
+            let sized = with.expect("fits");
+            assert!(
+                sized.worker_share_bytes * sized.range_workers as u64 + budget <= ceiling,
+                "{sized:?}"
+            );
+        }
+        let workers = |ceiling, budget| {
+            build_sizing(ceiling, budget, MEASURED_PART, 16, None, None)
+                .expect("fits")
+                .range_workers
+        };
+        assert_eq!((workers(16 * gib, 0), workers(16 * gib, budget)), (5, 4));
+
+        let need = range_worker_need(MEASURED_PART, 2);
+        for (ceiling, budget) in [(need + 99, 100), (50, 100)] {
+            assert_eq!(
+                build_sizing(ceiling, budget, MEASURED_PART, 16, None, None),
+                Err(ScatterRefusal::WorkerMemory {
+                    stage: "build",
+                    workers: 1,
+                    need: need + budget,
+                    ceiling,
+                })
+            );
+        }
+        assert!(build_sizing(need + 100, 100, MEASURED_PART, 16, None, None).is_ok());
+
+        let at = |build, scatter_build| CompactorConfig {
+            count_index_build: build,
+            count_index_scatter_build: scatter_build,
+            count_index_builder_budget_bytes: budget,
+            rlog_l1_part_memory_target_bytes: Some(MEASURED_PART),
+            level2_workers: None,
+            ..config()
+        };
+        for (build, scatter_build, want) in [
+            (true, true, 4),
+            (true, false, 5),
+            (false, true, 5),
+            (false, false, 5),
+        ] {
+            let got = predicted_route_workers(&at(build, scatter_build), 16 * gib, 16, 0);
+            assert_eq!(got.map(|w| w.1), Some(want), "{build} {scatter_build}");
+        }
+        assert!(!CompactorConfig::default().count_index_scatter_build);
+    }
+
     /// The part target of the measured shard-hour run (ADR-3853, #4982
     /// correction).
     const MEASURED_PART: u64 = 1_160_184_320;

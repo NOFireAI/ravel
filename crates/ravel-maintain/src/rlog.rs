@@ -17166,6 +17166,7 @@ mod tests {
         mod count_index_force2;
         mod count_index_publish;
         mod heap_merge;
+        mod scatter_count_index;
         mod scatter_differential;
 
         /// The rlog memory target (pass floor) of the unkeyed fixtures. A pass
