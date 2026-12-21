@@ -7,12 +7,14 @@
 //!    [`MaintainError::RewriteConvergedWinnerPartMissing`], and the server's
 //!    erasure pass writes no `.done` on that outcome.
 //! 2. After this run publishes its record, every part whose PUT answered
-//!    `AlreadyExists` is HEAD-verified; an absent one is
+//!    `AlreadyExists` is HEAD-verified; an absent one is re-PUT from the bytes
+//!    this run holds and HEAD-checked again. Only a failed re-PUT or a part
+//!    still absent after it is
 //!    [`MaintainError::RewriteAlreadyExistsPartVanished`].
 //!
-//! Both tests drive `erasure_rewrite_bucket`, the entry point the server's
+//! Every test drives `erasure_rewrite_bucket`, the entry point the server's
 //! maintenance loop runs for pending erasure requests, through a `FaultStore`
-//! and assert what the store saw.
+//! and asserts what the store saw.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 mod common;
@@ -28,11 +30,13 @@ use ravel_maintain::{
     PendingErasureRequest, PublishOutcome, bucket_erasure_completion, erasure_rewrite_bucket,
 };
 use ravel_object_store::fault::{
-    FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+    FaultKind, FaultPlan, FaultStore, Occurrence, Op, ScriptedFault, Sequence,
 };
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError, list_all};
-use ravel_proto::commit::v1::{ErasurePredicateMatcher, ErasureRequest, RewriteRecord};
+use ravel_proto::commit::v1::{
+    CompactionPart, ErasurePredicateMatcher, ErasureRequest, RewriteRecord,
+};
 use ravel_types::Signal;
 use uuid::Uuid;
 
@@ -151,6 +155,10 @@ fn record_part_keys(record: &RewriteRecord) -> BTreeSet<String> {
 /// pre-#5394 code), and a fix that refuses to converge but reports an outcome
 /// the pass completes on, such as `AlreadyApplied`. The completion assertion
 /// fails on both.
+///
+/// It also pins the gap this fix leaves open: the next unheld pass reports
+/// `AlreadyApplied` and would complete the request while the winner's part is
+/// still absent. Only an operator hold keeps the request pending.
 #[tokio::test]
 async fn rewrite_loser_with_missing_winner_part_fails_closed() {
     let store = FaultStore::new(MemoryStore::new(), FaultPlan::empty());
@@ -300,6 +308,24 @@ async fn rewrite_loser_with_missing_winner_part_fails_closed() {
         matches!(next, Ok(ErasureRewriteOutcome::AlreadyApplied)),
         "{next:?}"
     );
+    // The remaining gap: nothing re-PUTs the winner's part, and that unheld
+    // pass completes the request with the part still absent.
+    assert!(matches!(
+        store.inner().head(part_key).await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(
+        pass_would_complete(
+            store.inner(),
+            &clock,
+            &loser_config,
+            &bucket,
+            &pending,
+            &next,
+        )
+        .await,
+        "an unheld next pass completes the request while the part is missing"
+    );
     let held = erasure_rewrite_bucket(
         store.inner(),
         &clock,
@@ -325,88 +351,254 @@ async fn rewrite_loser_with_missing_winner_part_fails_closed() {
     );
 }
 
-/// The rewrite's only part PUT answers `AlreadyExists` (the `FaultStore` rule
-/// rejects the conditional write without applying it, so the part is as absent
-/// as one a sweep deleted after an abandoned run uploaded it), the record PUT
-/// then succeeds, and the post-record HEAD finds the part gone. The run
-/// returns `RewriteAlreadyExistsPartVanished` naming it, and the pass writes
-/// no `.done`.
+/// A metrics bucket whose erasure rewrite keeps one series, run once through a
+/// `FaultStore` whose PUTs of part objects (keys under `/l1/`) follow
+/// `part_puts`, step by step. The first step is always a
+/// `FailedConditionalWrite`: the part PUT answers `AlreadyExists` without
+/// writing, so the part is as absent as one a sweep deleted after an abandoned
+/// run uploaded it. The second step governs the post-record re-PUT; a third
+/// PUT, if any, would consume the third.
+struct OnePartRun {
+    store: FaultStore<MemoryStore>,
+    result: Result<ErasureRewriteOutcome>,
+    bucket: ravel_maintain::Bucket,
+    pending: Vec<PendingErasureRequest>,
+    clock: FixedClock,
+    config: CompactorConfig,
+}
+
+impl OnePartRun {
+    async fn new(reput: Sequence) -> Self {
+        let part_puts = reput.with_key_contains("/l1/");
+        assert!(matches!(
+            part_puts.steps.first(),
+            Some(ravel_object_store::fault::SequenceStep::Fault(
+                ScriptedFault::FailedConditionalWrite
+            ))
+        ));
+        let store = FaultStore::new(
+            MemoryStore::new(),
+            FaultPlan::empty().with_sequence(part_puts),
+        );
+        seed_input(
+            store.inner(),
+            &InputSpec::new(
+                Uuid::from_u128(1),
+                1,
+                1,
+                vec![
+                    raw_series("alpha", &[], &[(10, 1.0), (20, 2.0)]),
+                    raw_series("beta", &[], &[(15, 9.5)]),
+                ],
+            ),
+        )
+        .await;
+        let bucket = bucket();
+        let pending = pending_request(Signal::Metrics, "__name__", "alpha");
+        let clock = FixedClock::new(sealed_now_ns());
+        let config = CompactorConfig::default();
+        let mut memo = MaintainMemo::with_default_interval();
+        let result = erasure_rewrite_bucket(
+            &store, &clock, &config, &NoLeases, &bucket, &pending, &mut memo,
+        )
+        .await;
+        OnePartRun {
+            store,
+            result,
+            bucket,
+            pending,
+            clock,
+            config,
+        }
+    }
+
+    /// The published rewrite record's key, its only part, and that part's key.
+    async fn published(&self) -> (String, CompactionPart, String) {
+        let (record_key, record) = only_rewrite_record(self.store.inner(), &self.bucket).await;
+        assert_eq!(record.parts.len(), 1, "the rewrite builds one part");
+        let part = record.parts[0].clone();
+        let part_key = keys::reconstruct_rewrite_part_key(&record, &part).expect("part key");
+        (record_key, part, part_key)
+    }
+
+    async fn pass_would_complete(&self) -> bool {
+        pass_would_complete(
+            self.store.inner(),
+            &self.clock,
+            &self.config,
+            &self.bucket,
+            &self.pending,
+            &self.result,
+        )
+        .await
+    }
+
+    /// Asserts the run returned `RewriteAlreadyExistsPartVanished` for the
+    /// published record's only part, with the operator text, and returns the
+    /// variant's `reput_outcome`.
+    async fn assert_vanished(&self) -> String {
+        let (record_key_published, _, only_part) = self.published().await;
+        assert!(matches!(
+            self.store.inner().head(&only_part).await,
+            Err(StoreError::NotFound)
+        ));
+        let err = match &self.result {
+            Err(err) => err,
+            Ok(outcome) => panic!("the run must fail closed, got {outcome:?}"),
+        };
+        let MaintainError::RewriteAlreadyExistsPartVanished {
+            bucket: bucket_prefix,
+            record_key,
+            part_key,
+            reput_outcome,
+        } = err
+        else {
+            panic!("expected RewriteAlreadyExistsPartVanished, got {err:?}");
+        };
+        assert_eq!(part_key, &only_part);
+        assert_eq!(record_key, &record_key_published);
+        let expected_prefix =
+            keys::commit_shard_hour_prefix(&tenant_hash(), Signal::Metrics, SHARD, HOUR).unwrap();
+        assert_eq!(bucket_prefix, &expected_prefix);
+        let text = err.to_string();
+        assert!(text.contains(part_key.as_str()) && text.contains(expected_prefix.as_str()));
+        assert!(
+            text.contains("re-PUT the part from the bytes it still held")
+                && text.contains(reput_outcome.as_str()),
+            "says the in-run re-PUT failed and how: {text}"
+        );
+        assert!(
+            text.contains("reports AlreadyApplied"),
+            "says the next pass reports AlreadyApplied"
+        );
+        assert!(
+            text.contains("ravel-cli hold set"),
+            "names the operator step"
+        );
+        assert!(
+            !self.pass_would_complete().await,
+            "the pass writes no .done on the fail-closed outcome"
+        );
+        reput_outcome.clone()
+    }
+}
+
+/// The rewrite's only part PUT answers `AlreadyExists` without writing, the
+/// record PUT succeeds, and the post-record HEAD finds the part gone. The run
+/// re-PUTs it from the bytes it holds: exactly one more part PUT, the part is
+/// present afterwards with the bytes the record's content hash names, the run
+/// reports `Published`, and the pass completes the request.
 ///
-/// Shown failing against: no post-record check (the pre-#5394 code), and a
-/// check that HEADs only the parts this run PUT fresh; both return
-/// `Rewritten { publish: Published }` and fail the variant check.
+/// Shown failing against: the dbc4155 check that fails closed without a
+/// re-PUT (the run returns `RewriteAlreadyExistsPartVanished`), and no
+/// post-record check at all (the part stays absent).
 #[tokio::test]
-async fn rewrite_already_existed_part_gone_after_record_fails_closed() {
-    let store = FaultStore::new(
-        MemoryStore::new(),
-        FaultPlan::empty().with_rule(
-            Rule::new(Op::Put, ScriptedFault::FailedConditionalWrite)
-                .with_key_contains("/l1/")
-                .with_occurrence(Occurrence::Nth(1)),
-        ),
-    );
-    seed_input(
-        store.inner(),
-        &InputSpec::new(
-            Uuid::from_u128(1),
-            1,
-            1,
-            vec![
-                raw_series("alpha", &[], &[(10, 1.0), (20, 2.0)]),
-                raw_series("beta", &[], &[(15, 9.5)]),
-            ],
-        ),
+async fn rewrite_already_existed_part_gone_after_record_is_reput() {
+    let run = OnePartRun::new(
+        Sequence::new(Op::Put)
+            .then_fault(ScriptedFault::FailedConditionalWrite)
+            .then_passthrough()
+            .then_passthrough(),
     )
     .await;
-    let b = bucket();
-    let pending = pending_request(Signal::Metrics, "__name__", "alpha");
-    let clock = FixedClock::new(sealed_now_ns());
-    let config = CompactorConfig::default();
-    let mut memo = MaintainMemo::with_default_interval();
 
-    let result =
-        erasure_rewrite_bucket(&store, &clock, &config, &NoLeases, &b, &pending, &mut memo).await;
-
+    assert!(
+        matches!(
+            run.result,
+            Ok(ErasureRewriteOutcome::Rewritten {
+                publish: PublishOutcome::Published,
+                ..
+            })
+        ),
+        "the re-PUT repairs the part, got {:?}",
+        run.result
+    );
     assert_eq!(
-        store.fault_count(Op::Put, FaultKind::FailedConditionalWrite),
+        run.store
+            .fault_count(Op::Put, FaultKind::FailedConditionalWrite),
         1,
         "the part PUT answered AlreadyExists"
     );
-    let (record_key_published, record) = only_rewrite_record(store.inner(), &b).await;
-    let parts = record_part_keys(&record);
-    assert_eq!(parts.len(), 1);
-    let only_part = parts.iter().next().unwrap();
-    assert!(matches!(
-        store.inner().head(only_part).await,
-        Err(StoreError::NotFound)
-    ));
-
-    let err = match &result {
-        Err(err) => err,
-        Ok(outcome) => panic!("the run must fail closed, got {outcome:?}"),
-    };
-    let MaintainError::RewriteAlreadyExistsPartVanished {
-        bucket: bucket_prefix,
-        record_key,
-        part_key,
-    } = err
-    else {
-        panic!("expected RewriteAlreadyExistsPartVanished, got {err:?}");
-    };
-    assert_eq!(part_key, only_part);
-    assert_eq!(record_key, &record_key_published);
-    let expected_prefix =
-        keys::commit_shard_hour_prefix(&tenant_hash(), Signal::Metrics, SHARD, HOUR).unwrap();
-    assert_eq!(bucket_prefix, &expected_prefix);
-    let text = err.to_string();
-    assert!(text.contains(part_key.as_str()) && text.contains(expected_prefix.as_str()));
-    assert!(
-        text.contains("ravel-cli hold set"),
-        "names the operator step"
+    assert_eq!(
+        run.store.sequence_progress(0),
+        2,
+        "the part PUT and exactly one re-PUT"
     );
+    let (_, part, part_key) = run.published().await;
+    let stored = run
+        .store
+        .inner()
+        .get(&part_key, GetRange::Full)
+        .await
+        .expect("the re-PUT part is present")
+        .data;
+    assert_eq!(
+        blake3::hash(stored.as_ref()).as_bytes().as_slice(),
+        part.content_hash.as_slice(),
+        "the re-PUT wrote the bytes the record names"
+    );
+    assert!(run.pass_would_complete().await);
+}
 
+/// As above, but the re-PUT fails with a non-retryable store error. The run
+/// returns `RewriteAlreadyExistsPartVanished` carrying that error.
+///
+/// Shown failing against: a re-PUT whose error is ignored and that skips the
+/// second HEAD (the run reports `Published`).
+#[tokio::test]
+async fn rewrite_already_existed_part_reput_fails_closed() {
+    let run = OnePartRun::new(
+        Sequence::new(Op::Put)
+            .then_fault(ScriptedFault::FailedConditionalWrite)
+            .then_fault(ScriptedFault::Permanent("re-PUT refused".to_string()))
+            .then_passthrough(),
+    )
+    .await;
+
+    assert_eq!(
+        run.store
+            .fault_count(Op::Put, FaultKind::FailedConditionalWrite),
+        1
+    );
+    assert_eq!(
+        run.store.fault_count(Op::Put, FaultKind::Permanent),
+        1,
+        "the re-PUT failed once and was not retried"
+    );
+    assert_eq!(run.store.sequence_progress(0), 2);
+    let reput_outcome = run.assert_vanished().await;
     assert!(
-        !pass_would_complete(store.inner(), &clock, &config, &b, &pending, &result).await,
-        "the pass writes no .done on the fail-closed outcome"
+        reput_outcome.contains("re-PUT refused"),
+        "carries the re-PUT error: {reput_outcome}"
+    );
+}
+
+/// As above, but the re-PUT answers `AlreadyExists` without writing, so
+/// `put_part` returns success and the part is still absent. The second HEAD
+/// finds it gone and the run returns `RewriteAlreadyExistsPartVanished`.
+///
+/// Shown failing against: a re-PUT with no second HEAD (the run reports
+/// `Published`).
+#[tokio::test]
+async fn rewrite_already_existed_part_still_absent_after_reput_fails_closed() {
+    let run = OnePartRun::new(
+        Sequence::new(Op::Put)
+            .then_fault(ScriptedFault::FailedConditionalWrite)
+            .then_fault(ScriptedFault::FailedConditionalWrite)
+            .then_passthrough(),
+    )
+    .await;
+
+    assert_eq!(
+        run.store
+            .fault_count(Op::Put, FaultKind::FailedConditionalWrite),
+        2,
+        "the part PUT and its re-PUT both answered AlreadyExists"
+    );
+    assert_eq!(run.store.sequence_progress(0), 2);
+    let reput_outcome = run.assert_vanished().await;
+    assert!(
+        reput_outcome.contains("still found the part absent"),
+        "{reput_outcome}"
     );
 }
