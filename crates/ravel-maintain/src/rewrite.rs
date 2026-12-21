@@ -271,6 +271,8 @@ pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bo
             coordinate_requests = r.coordinate.requests,
             floor_read_requests = r.floor_read.requests,
             floor_read_wire_bytes_received = r.floor_read.wire_bytes_received,
+            count_index_requests = r.count_index.requests,
+            count_index_wire_bytes_sent = r.count_index.wire_bytes_sent,
             total_requests = r.total_requests(),
             total_wire_bytes_received = r.total_wire_bytes_received(),
             total_wire_bytes_sent = r.total_wire_bytes_sent(),
@@ -331,6 +333,9 @@ pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bo
         floor_read_timed_requests = l.floor_read.timed_requests,
         floor_read_latency_ns_sum = l.floor_read.latency_ns_sum,
         floor_read_latency_ns_max = l.floor_read.latency_ns_max,
+        count_index_timed_requests = l.count_index.timed_requests,
+        count_index_latency_ns_sum = l.count_index.latency_ns_sum,
+        count_index_latency_ns_max = l.count_index.latency_ns_max,
         "compaction store request latency by phase (call-site durations, nanoseconds)"
     );
 }

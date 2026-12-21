@@ -96,7 +96,8 @@
 //!
 //! The instrumented paths are the shared compaction pipeline: the bucket
 //! listing, input commit-record reads, per-input catalog reads, the merge's
-//! block reads, part PUTs, and the publish protocol. The erasure rewrite
+//! block reads, part PUTs, the publish protocol, and the count index's PUT
+//! and HEADs. The erasure rewrite
 //! (`crate::erasure_rewrite`) reuses several of those helpers, so a ledger
 //! installed while it runs collects the shared parts of its traffic and not its
 //! own listing or publish; install one per compaction run.
@@ -129,9 +130,7 @@ pub enum RequestPhase {
     PartPut,
     /// The publish protocol: the compaction record's `CreateIfAbsent` PUT, the
     /// post-publish HEAD verification of `AlreadyExists` parts, and, on the
-    /// converging path, the winner-record GET and its per-part HEADs. The
-    /// count index's PUT, its HEAD and re-PUT after the record, and a loser's
-    /// HEAD of the winner's index count here too.
+    /// converging path, the winner-record GET and its per-part HEADs.
     Publish,
     /// The advisory claim protocol (ADR-1029 decision 4): the acquisition
     /// `CreateIfAbsent` PUT, the contention path's claim GET and `head()`, each
@@ -143,11 +142,16 @@ pub enum RequestPhase {
     /// a run builds anything (ADR-1746 decision 4), issued only when a
     /// [`crate::config::CompactorConfig::format_floor`] policy is installed.
     FloorRead,
+    /// The persistent count index (ADR-5255 decision 7): the index's
+    /// `CreateIfAbsent` PUT before the record, the HEAD and any re-PUT after
+    /// the record when that PUT answered that the key exists, and a losing
+    /// run's HEAD of the index the winner's record names.
+    CountIndex,
 }
 
 impl RequestPhase {
     /// Every phase, in report order.
-    pub const ALL: [RequestPhase; 8] = [
+    pub const ALL: [RequestPhase; 9] = [
         RequestPhase::List,
         RequestPhase::RecordRead,
         RequestPhase::CatalogRead,
@@ -156,6 +160,7 @@ impl RequestPhase {
         RequestPhase::Publish,
         RequestPhase::Coordinate,
         RequestPhase::FloorRead,
+        RequestPhase::CountIndex,
     ];
 
     /// Stable snake_case name, used as the tracing field prefix.
@@ -169,6 +174,7 @@ impl RequestPhase {
             RequestPhase::Publish => "publish",
             RequestPhase::Coordinate => "coordinate",
             RequestPhase::FloorRead => "floor_read",
+            RequestPhase::CountIndex => "count_index",
         }
     }
 
@@ -182,6 +188,7 @@ impl RequestPhase {
             RequestPhase::Publish => 5,
             RequestPhase::Coordinate => 6,
             RequestPhase::FloorRead => 7,
+            RequestPhase::CountIndex => 8,
         }
     }
 }
@@ -233,6 +240,8 @@ pub struct RunRequestReport {
     pub coordinate: PhaseRequests,
     /// The format-floor read ([`RequestPhase::FloorRead`]).
     pub floor_read: PhaseRequests,
+    /// The count index's requests ([`RequestPhase::CountIndex`]).
+    pub count_index: PhaseRequests,
     /// RLOG merge stream-range passes run (ADR-3819 D2). Not a request count.
     pub merge_passes: u64,
     /// RLOG raw row-group bytes the merge held resident for its whole run
@@ -308,6 +317,7 @@ impl RunRequestReport {
             RequestPhase::Publish => self.publish,
             RequestPhase::Coordinate => self.coordinate,
             RequestPhase::FloorRead => self.floor_read,
+            RequestPhase::CountIndex => self.count_index,
         }
     }
 
@@ -374,6 +384,8 @@ pub struct RunLatencyReport {
     pub coordinate: PhaseLatency,
     /// The format-floor read ([`RequestPhase::FloorRead`]).
     pub floor_read: PhaseLatency,
+    /// The count index's requests ([`RequestPhase::CountIndex`]).
+    pub count_index: PhaseLatency,
 }
 
 impl RunLatencyReport {
@@ -388,6 +400,7 @@ impl RunLatencyReport {
             RequestPhase::Publish => self.publish,
             RequestPhase::Coordinate => self.coordinate,
             RequestPhase::FloorRead => self.floor_read,
+            RequestPhase::CountIndex => self.count_index,
         }
     }
 }
@@ -581,6 +594,7 @@ impl RequestLedger {
             publish: read(RequestPhase::Publish),
             coordinate: read(RequestPhase::Coordinate),
             floor_read: read(RequestPhase::FloorRead),
+            count_index: read(RequestPhase::CountIndex),
         }
     }
 
@@ -828,6 +842,7 @@ impl RequestLedger {
             publish: read(RequestPhase::Publish),
             coordinate: read(RequestPhase::Coordinate),
             floor_read: read(RequestPhase::FloorRead),
+            count_index: read(RequestPhase::CountIndex),
             merge_passes: self.inner.merge_passes.load(Ordering::Relaxed),
             merge_resident_bytes: self.inner.merge_resident_bytes.load(Ordering::Relaxed),
             level1_groups: self.inner.level1_groups.load(Ordering::Relaxed),

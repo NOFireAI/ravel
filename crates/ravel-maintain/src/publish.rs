@@ -33,7 +33,8 @@ use crate::request_ledger::{
     RequestLedger, RequestPhase, note_get, note_metadata, note_put, request_timer,
 };
 use crate::rlog::count_index::{
-    CountIndexPublication, NOT_PUBLISHED_DIDX_INACTIVE, NOT_PUBLISHED_DIDX_REFUSED,
+    CountIndexPublication, NOT_CONFIRMED_HEAD_FAILED, NOT_CONFIRMED_REPUT_FAILED,
+    NOT_PUBLISHED_DEADLINE, NOT_PUBLISHED_DIDX_INACTIVE, NOT_PUBLISHED_DIDX_REFUSED,
     NOT_PUBLISHED_ENCODE_FAILED, NOT_PUBLISHED_NO_POLICY, NOT_PUBLISHED_OBJECTS_MISMATCH,
     NOT_PUBLISHED_PUT_FAILED, NOT_PUBLISHED_RECORD_CEILING, OutputCountIndex,
 };
@@ -280,11 +281,14 @@ pub(crate) async fn publish_superseding_record(
 /// `count_index` is the output's built index. Past the conservation gate,
 /// and outside a dry run, [`stage_count_index`] encodes and PUTs it when
 /// `didx` is active and the run's `compaction-record` ceiling allows 3, and
-/// the record names it in field 12. Once the record is this run's, an index
-/// whose PUT answered that the key exists is HEAD-checked and PUT again if
-/// absent; once it is another run's, the index the winner names is
-/// HEAD-checked ([`check_winner_index`]). No outcome of the index fails the
-/// run beyond the compat check every PUT makes.
+/// the record names it in field 12. The `max_compaction_lifetime` deadline is
+/// checked again after the index is staged, so a run past it publishes no
+/// record and leaves the index to the unreferenced sweep. Once the record is
+/// this run's, an index whose PUT answered that the key exists is
+/// HEAD-checked and PUT again if absent, also when a part fails its check;
+/// once it is another run's, the index the winner names is HEAD-checked
+/// ([`check_winner_index`]). No outcome of the index fails the run beyond the
+/// compat check every PUT makes.
 #[allow(clippy::too_many_arguments)]
 async fn publish_compaction_record(
     store: &dyn ObjectStoreBackend,
@@ -301,15 +305,8 @@ async fn publish_compaction_record(
     start_ns: i64,
     conservation: impl ConservationPredicate,
 ) -> Result<PublishOutcome> {
-    // Abandonment mirror of the writer interlock: past the deadline, a run
-    // must never publish, so the sweeper's unreferenced-part rule stays safe.
     let now = clock.now_ns();
-    if now.saturating_sub(start_ns) > config.max_compaction_lifetime_ns {
-        tracing::warn!(
-            elapsed_ns = now.saturating_sub(start_ns),
-            "compaction run exceeded max_compaction_lifetime; abandoning without publish"
-        );
-        crate::compact::note_lifetime_abandon(config);
+    if past_deadline(config, now, start_ns) {
         return Ok(PublishOutcome::Abandoned);
     }
 
@@ -361,6 +358,21 @@ async fn publish_compaction_record(
         stage_count_index(store, config, bucket, input_set_hash, parts, count_index).await?
     };
     if let Some(staged) = &staged_index {
+        // The index encode and PUT, with its retries, ran after the check
+        // above, so the deadline is checked again before the record PUT. An
+        // index already PUT is left to the unreferenced sweep.
+        let now = clock.now_ns();
+        if past_deadline(config, now, start_ns) {
+            note_publication(
+                config,
+                bucket,
+                CountIndexPublication::NotPublished {
+                    reason: NOT_PUBLISHED_DEADLINE,
+                },
+            );
+            return Ok(PublishOutcome::Abandoned);
+        }
+        record.created_unix_ns = now;
         record.count_index = Some(staged.reference.clone());
     }
     ravel_commit::record::stamp_compaction_format_version(&mut record);
@@ -414,10 +426,13 @@ async fn publish_compaction_record(
             // parts now that the record is durable; a missing one fails loud with
             // a re-runnable typed error rather than leaving the record pointing
             // at a part the bounded compactor can no longer repair.
-            verify_already_existed_parts(store, parts, ledger).await?;
+            let verified = verify_already_existed_parts(store, parts, ledger).await;
+            // The record names the index whether or not every part verified,
+            // so the index is checked on both paths.
             if let Some(staged) = staged_index {
                 finish_published_index(store, config, bucket, staged).await;
             }
+            verified?;
             tracing::info!(key = %record_key, parts = parts.len(), "compaction record published");
             Ok(PublishOutcome::Published)
         }
@@ -437,6 +452,22 @@ async fn publish_compaction_record(
         }
         Err(e) => Err(MaintainError::Store(e)),
     }
+}
+
+/// Abandonment mirror of the writer interlock: past the
+/// `max_compaction_lifetime` deadline at `now`, a run must never publish, so
+/// the sweeper's unreferenced-part rule stays safe. Logs and counts the
+/// abandonment when it is past.
+fn past_deadline(config: &CompactorConfig, now: i64, start_ns: i64) -> bool {
+    if now.saturating_sub(start_ns) <= config.max_compaction_lifetime_ns {
+        return false;
+    }
+    tracing::warn!(
+        elapsed_ns = now.saturating_sub(start_ns),
+        "compaction run exceeded max_compaction_lifetime; abandoning without publish"
+    );
+    crate::compact::note_lifetime_abandon(config);
+    true
 }
 
 /// What the META of an index this build writes names it by.
@@ -465,6 +496,15 @@ fn note_publication(config: &CompactorConfig, bucket: &Bucket, publication: Coun
             size,
             reput,
             "count index published; the compaction record names it"
+        ),
+        CountIndexPublication::NotConfirmed { key, size, reason } => tracing::warn!(
+            signal = ?bucket.signal,
+            shard = bucket.shard,
+            ingest_hour_bucket = bucket.ingest_hour_bucket,
+            key = %key,
+            size,
+            reason = %reason,
+            "count index named by the compaction record and not confirmed present"
         ),
         CountIndexPublication::LostRace { own_key, winner } => tracing::info!(
             signal = ?bucket.signal,
@@ -607,18 +647,24 @@ async fn stage_count_index(
     let held = output
         .heap_bytes()
         .saturating_add((objects.len() * std::mem::size_of::<CoveredObject>()) as u64);
-    let left = config.count_index_builder_budget_bytes.saturating_sub(held);
+    let budget = config.count_index_builder_budget_bytes;
     #[cfg(test)]
-    let left = config
+    let budget = config
         .count_index_report
         .as_ref()
-        .and_then(crate::CountIndexReport::encode_budget_limit)
-        .map_or(left, |limit| left.min(limit));
+        .and_then(crate::CountIndexReport::encode_budget_override)
+        .unwrap_or(budget);
+    let left = budget.saturating_sub(held);
     let needed = encode_working_bytes(len, output.total_blocks);
+    #[cfg(test)]
+    if let Some(report) = &config.count_index_report {
+        report.note_encode_charge(held, needed);
+    }
     if needed > left {
         tracing::warn!(
             encoded_bytes = len,
             needed_bytes = needed,
+            held_bytes = held,
             left_bytes = left,
             "count index abandoned: its encode would pass the builder budget"
         );
@@ -659,9 +705,10 @@ async fn stage_count_index(
     }
 }
 
-/// One `CreateIfAbsent` PUT of an index, after the run's compat check: the
-/// outer error is that check's refusal; the inner result is whether the
-/// store answered that the key exists, or its other error.
+/// One `CreateIfAbsent` PUT of an index, after the run's compat check, under
+/// [`RequestPhase::CountIndex`]: the outer error is that check's refusal; the
+/// inner result is whether the store answered that the key exists, or its
+/// other error.
 async fn put_index(
     store: &dyn ObjectStoreBackend,
     config: &CompactorConfig,
@@ -679,7 +726,7 @@ async fn put_index(
             PutOptions::create_if_absent().with_checksum(checksum),
         )
         .await;
-    note_put(ledger, RequestPhase::Publish, timer, bytes.len() as u64);
+    note_put(ledger, RequestPhase::CountIndex, timer, bytes.len() as u64);
     Ok(match put {
         Ok(_) => Ok(false),
         Err(StoreError::AlreadyExists) => Ok(true),
@@ -689,8 +736,11 @@ async fn put_index(
 
 /// After this run's record named `staged`: an index whose PUT answered that
 /// the key exists may be an abandoned run's object the unreferenced sweep
-/// was deleting, so it is HEAD-checked and PUT again if absent. A failure
-/// here is logged, not returned: a record whose index is absent reads
+/// was deleting, so it is HEAD-checked and PUT again if absent. It is
+/// reported [`CountIndexPublication::Published`] only when the object was
+/// found or written, with `reput` set only when the re-PUT wrote it, and
+/// [`CountIndexPublication::NotConfirmed`] when the HEAD or the re-PUT
+/// failed. Nothing here fails the run: a record whose index is absent reads
 /// `missing` and scans.
 async fn finish_published_index(
     store: &dyn ObjectStoreBackend,
@@ -698,45 +748,71 @@ async fn finish_published_index(
     bucket: &Bucket,
     staged: StagedIndex,
 ) {
-    let mut reput = false;
-    if staged.already_existed {
-        let ledger = config.request_ledger.as_ref();
-        let timer = request_timer(ledger);
-        let head = store.head(&staged.key).await;
-        note_metadata(ledger, RequestPhase::Publish, timer);
-        match head {
-            Ok(_) => {}
-            Err(StoreError::NotFound) => {
-                match put_index(store, config, &staged.key, &staged.bytes).await {
-                    Ok(Ok(_)) => reput = true,
-                    Ok(Err(err)) => tracing::warn!(
+    let confirmed = if staged.already_existed {
+        confirm_existing_index(store, config, &staged).await
+    } else {
+        Ok(false)
+    };
+    let StagedIndex { key, reference, .. } = staged;
+    let publication = match confirmed {
+        Ok(reput) => CountIndexPublication::Published {
+            key,
+            size: reference.size,
+            reput,
+        },
+        Err(reason) => CountIndexPublication::NotConfirmed {
+            key,
+            size: reference.size,
+            reason,
+        },
+    };
+    note_publication(config, bucket, publication);
+}
+
+/// The HEAD, and the re-PUT when it answers not-found, of an index whose PUT
+/// answered that the key exists, under [`RequestPhase::CountIndex`]. `Ok`
+/// with whether a re-PUT wrote the object, or the `NOT_CONFIRMED_*` reason.
+async fn confirm_existing_index(
+    store: &dyn ObjectStoreBackend,
+    config: &CompactorConfig,
+    staged: &StagedIndex,
+) -> std::result::Result<bool, &'static str> {
+    let ledger = config.request_ledger.as_ref();
+    let timer = request_timer(ledger);
+    let head = store.head(&staged.key).await;
+    note_metadata(ledger, RequestPhase::CountIndex, timer);
+    match head {
+        Ok(_) => Ok(false),
+        Err(StoreError::NotFound) => {
+            match put_index(store, config, &staged.key, &staged.bytes).await {
+                Ok(Ok(already_existed)) => Ok(!already_existed),
+                Ok(Err(err)) => {
+                    tracing::warn!(
                         key = %staged.key,
                         error = %err,
                         "count index absent after its record and its re-PUT failed"
-                    ),
-                    Err(err) => tracing::warn!(
+                    );
+                    Err(NOT_CONFIRMED_REPUT_FAILED)
+                }
+                Err(err) => {
+                    tracing::warn!(
                         key = %staged.key,
                         error = %err,
                         "count index absent after its record and its re-PUT was refused"
-                    ),
+                    );
+                    Err(NOT_CONFIRMED_REPUT_FAILED)
                 }
             }
-            Err(err) => tracing::warn!(
+        }
+        Err(err) => {
+            tracing::warn!(
                 key = %staged.key,
                 error = %err,
                 "count index HEAD after its record failed"
-            ),
+            );
+            Err(NOT_CONFIRMED_HEAD_FAILED)
         }
     }
-    note_publication(
-        config,
-        bucket,
-        CountIndexPublication::Published {
-            key: staged.key,
-            size: staged.reference.size,
-            reput,
-        },
-    );
 }
 
 /// A losing publish's check of the index the winner's record `winner` names
@@ -760,7 +836,7 @@ async fn check_winner_index(
             let ledger = config.request_ledger.as_ref();
             let timer = request_timer(ledger);
             let head = store.head(&target.key).await;
-            note_metadata(ledger, RequestPhase::Publish, timer);
+            note_metadata(ledger, RequestPhase::CountIndex, timer);
             let present = match head {
                 Ok(_) => true,
                 Err(StoreError::NotFound) => {
@@ -1304,10 +1380,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A record whose identities do not pair one-to-one with the inputs whose
-    /// sample counts the gate sums is refused with the typed error, before the
-    /// conservation gate (the counts here conserve) and before any PUT, in both
-    /// directions.
     /// The OBJECTS list pairs each part's content hash with the committed
     /// block count of the same part index, in part order, and is refused
     /// when the counts list other parts, another order or another length.
@@ -1339,6 +1411,10 @@ pub(crate) mod tests {
         }
     }
 
+    /// A record whose identities do not pair one-to-one with the inputs whose
+    /// sample counts the gate sums is refused with the typed error, before the
+    /// conservation gate (the counts here conserve) and before any PUT, in both
+    /// directions.
     #[tokio::test]
     async fn identities_not_one_per_input_refuse_publish() {
         let bucket = bucket(Signal::Metrics);

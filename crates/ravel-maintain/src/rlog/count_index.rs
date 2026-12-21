@@ -101,6 +101,16 @@ pub const NOT_PUBLISHED_OBJECTS_MISMATCH: &str = "objects_mismatch";
 /// [`CountIndexPublication::NotPublished`] reason: the encoder refused the
 /// output, or no `cidx/` key could be derived for it.
 pub const NOT_PUBLISHED_ENCODE_FAILED: &str = "encode_failed";
+/// [`CountIndexPublication::NotPublished`] reason: the index was PUT, and
+/// the `max_compaction_lifetime` deadline passed before the record PUT, so
+/// the run abandoned. The index is left to the unreferenced sweep.
+pub const NOT_PUBLISHED_DEADLINE: &str = "deadline";
+/// [`CountIndexPublication::NotConfirmed`] reason: the HEAD after the record
+/// failed with an error other than not-found.
+pub const NOT_CONFIRMED_HEAD_FAILED: &str = "head_failed";
+/// [`CountIndexPublication::NotConfirmed`] reason: the HEAD after the record
+/// found the index absent and its re-PUT failed or was refused.
+pub const NOT_CONFIRMED_REPUT_FAILED: &str = "reput_failed";
 
 /// What one compaction output's count index came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,10 +139,22 @@ pub struct OutputCountIndex {
 /// What the publish step did with one output's count index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CountIndexPublication {
-    /// This run's record names the index at `key`, of `size` bytes. `reput`:
-    /// the index PUT answered that the key exists, the HEAD after the record
-    /// found it absent, and it was PUT again.
+    /// This run's record names the index at `key`, of `size` bytes, and the
+    /// object was present: written by this run's PUT, or, when that PUT
+    /// answered that the key exists, found by the HEAD after the record.
+    /// `reput`: that HEAD found it absent and a re-PUT wrote it. A re-PUT
+    /// answering that the key exists again leaves `reput` false.
     Published { key: String, size: u64, reput: bool },
+    /// This run's record names the index at `key`, of `size` bytes, and its
+    /// presence was not confirmed: the index PUT answered that the key
+    /// exists, and the check after the record failed for `reason`
+    /// ([`NOT_CONFIRMED_HEAD_FAILED`] or [`NOT_CONFIRMED_REPUT_FAILED`]). An
+    /// absent index reads `missing` and scans.
+    NotConfirmed {
+        key: String,
+        size: u64,
+        reason: &'static str,
+    },
     /// Another run's record won: `own_key` is the index this run PUT, if any,
     /// left to the unreferenced sweep when no record names it; `winner` is
     /// the index the winner's record names and whether its HEAD found it.
@@ -185,9 +207,13 @@ struct ReportInner {
     /// Each block check a commit ran, in commit order.
     #[cfg(test)]
     geometry_checks: Mutex<Vec<GeometryCheckSeen>>,
-    /// Caps the bytes the publish step finds left for the encode.
+    /// Replaces the builder budget the publish step charges the encode to.
     #[cfg(test)]
-    encode_budget_limit: Mutex<Option<u64>>,
+    encode_budget_override: Mutex<Option<u64>>,
+    /// The bytes held beside the output and the encode's working bytes, as
+    /// the last encode check charged them.
+    #[cfg(test)]
+    encode_charge: Mutex<Option<(u64, u64)>>,
 }
 
 impl CountIndexReport {
@@ -294,16 +320,28 @@ impl CountIndexReport {
         lock(&self.inner.geometry_faults).extend(faults);
     }
 
-    /// Caps the builder budget the publish step finds left for the encode
-    /// at `bytes`.
+    /// Makes the publish step charge the encode to a builder budget of
+    /// `bytes`, from which it still takes the bytes held beside the output.
+    /// The build itself keeps the configured budget.
     #[cfg(test)]
-    pub(crate) fn limit_encode_budget(&self, bytes: u64) {
-        *lock(&self.inner.encode_budget_limit) = Some(bytes);
+    pub(crate) fn override_encode_budget(&self, bytes: u64) {
+        *lock(&self.inner.encode_budget_override) = Some(bytes);
     }
 
     #[cfg(test)]
-    pub(crate) fn encode_budget_limit(&self) -> Option<u64> {
-        *lock(&self.inner.encode_budget_limit)
+    pub(crate) fn encode_budget_override(&self) -> Option<u64> {
+        *lock(&self.inner.encode_budget_override)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_encode_charge(&self, held: u64, needed: u64) {
+        *lock(&self.inner.encode_charge) = Some((held, needed));
+    }
+
+    /// The last encode check's held and needed bytes.
+    #[cfg(test)]
+    pub(crate) fn encode_charge(&self) -> Option<(u64, u64)> {
+        *lock(&self.inner.encode_charge)
     }
 
     #[cfg(test)]
