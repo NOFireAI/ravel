@@ -1775,7 +1775,7 @@ storage, as two `INFO` lines written when the run ends. Both carry `bucket`
 | `publish` | The compaction record's PUT, and the HEADs and GETs of the publish protocol. |
 | `coordinate` | The advisory claim's requests, such as its acquisition, renewals and completion. |
 | `floor_read` | The format-floor read of the provisioning record. |
-| `count_index` | The count index's PUT, the HEAD and re-PUT after the record when that PUT found the key present, and a losing run's HEAD of the winner's index (ADR-5255). |
+| `count_index` | The count index's PUT, the HEAD and re-PUT after the record when that PUT found the key present, and a losing run's HEAD of the winner's index. |
 
 `ravel-server` logs the two lines for every unit whose merge started, once,
 when the unit ends, whatever the merge returned. A visit that stops before

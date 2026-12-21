@@ -3,10 +3,13 @@
 //! `didx` active, compaction PUTs the index `CreateIfAbsent` before its
 //! record, which names it in field 12 at version 3; every gate that says no
 //! publishes the record without it, at version 1, and the compaction
-//! completes; a key that already exists is HEAD-checked after the record;
-//! the loser of a record race leaves its own index to the unreferenced sweep;
-//! an encode over the budget left abandons the index; and `maintain
-//! migrate`'s republish goes through the same path.
+//! completes; a key that already exists is HEAD-checked after the record,
+//! and a failed HEAD or re-PUT is reported as not confirmed; the deadline is
+//! checked again after the index PUT; the loser of a record race leaves its
+//! own index to the unreferenced sweep; an encode over the budget left
+//! abandons the index; the index's requests are counted under their own
+//! ledger phase; and `maintain migrate`'s republish goes through the same
+//! path.
 //!
 //! The index is read back through the codec's own reader
 //! (`ravel_codec::didx`), the one `ravel_query::count_index_read` is built
