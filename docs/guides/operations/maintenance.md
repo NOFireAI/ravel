@@ -4636,9 +4636,30 @@ is 0, which means "write no index": `compat init` writes no entry for it,
 so `compat status` lists no `didx` family on a store until it is
 activated, and an existing store's `init` sees no difference. In this
 release compaction and `maintain migrate` write an index only when `didx`
-is active at 1 and their `count_index_build` switch is on, and no server or
-CLI command turns that switch on. Activating `didx` here records the
-decision and changes nothing a server or CLI run emits.
+is active at 1 and their `count_index_build` switch is on. The switch is
+off by default. `ravel-server --count-index-build`
+(`RAVEL_COUNT_INDEX_BUILD=true`) turns it on for the server's maintenance
+loop, and `ravel-cli maintain compact-bucket` and `compact-tenant` take
+the same `--count-index-build` flag; `ravel-cli maintain migrate` has no
+such flag and writes no index. With the switch on and `didx` not active,
+each output publishes without its index and the compaction completes. So
+activating `didx` changes nothing a server or CLI run emits until a run
+with the switch on compacts.
+
+The switch reserves memory for the index builders. With it on, the
+builder budget, 160 MiB per concurrent merge, is deducted from the merge
+memory budget before the log part memory target is derived: 160 MiB times
+`--maintain-unit-concurrency` on the server (640 MiB at the default 4),
+and 160 MiB times the concurrent buckets for `ravel-cli` (1 for
+`compact-bucket`, `--bucket-concurrency` for `compact-tenant`). An explicit
+part memory target (`--maintain-l1-part-memory-target-bytes`,
+`--l1-part-memory-target-bytes`) is not changed. Where the derived target
+sits at its 256 MiB floor, the deduction does not lower it, so the builders'
+memory adds to the process's there (ADR-5255 decision 7). The server's
+startup line `performance default resolved` names the switch as
+`count_index_build` and the bytes taken from the budget as
+`count_index_deduction_bytes`, 0 when the target is the flag's or the
+fallback.
 
 `compat activate --family didx --version 1` refuses with
 `PrerequisiteNotActive` (exit 5) unless `compaction-record` is active at 3
@@ -4660,7 +4681,7 @@ step.
 | `compat activate --family compaction-record --version 2`, if it is at 1 | unchanged: a plain compaction writes version 1, a `--reencode-compaction-parts` run version 2 |
 | `compat activate --family compaction-record --version 3` | unchanged: no record carries an index yet |
 | `compat activate --family rewrite-record --version 2` | unchanged: an erasure rewrite still writes version 1 |
-| `compat activate --family didx --version 1` | unchanged from a server or CLI run, which leaves `count_index_build` off; with the build switch on, compaction and `maintain migrate` write version 3 compaction records with an index |
+| `compat activate --family didx --version 1` | unchanged from a server or CLI run with `count_index_build` off, the default; with `--count-index-build`, compaction writes version 3 compaction records with an index |
 
 The first `didx` activation inserts the family's entry at version 1.
 `compat activate` refuses `--version 0` for any family (`ZeroTarget`), and
