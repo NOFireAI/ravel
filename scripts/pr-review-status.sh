@@ -344,7 +344,7 @@ elif [[ "${reviews_at_head}" == "0" ]]; then # PROVE-FLIP
   case "${task_state}" in
     none)
       if [[ "${task_comments_anywhere}" != "0" ]]; then
-        echo "  -> the head moved after the last review request (${task_comments_anywhere} task comment(s) at earlier commits, none for ${head_sha}): comment \`@claude-fleet review\` again, since a push never starts a review"
+        echo "  -> the head moved after the last review request (${task_comments_anywhere} task comment(s) at earlier commits, none for ${head_sha}): ask again with \`bin/agent-cli pr-review ${pr} --scope delta\` (posts \`@claude-fleet review delta\`; see the merge-fleet-result skill for when to ask for full), since a push never starts a review"
       elif [[ "${triggers}" == "0" ]]; then
         echo "  -> no review at head and nobody asked for one: comment \`@claude-fleet review\` on the PR (that exact body, arguments after \`review\` are parsed and an unrecognized word gets a confused reaction and no review)"
       else

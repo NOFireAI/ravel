@@ -75,6 +75,22 @@ check_task "done with the review posted is done" "done" "$(cat <<EOF
 EOF
 )"
 
+# A delta-first round adds a Scope: line between Model: and Executor:
+# (reviewbot/format.go, InfoComment). It must not change the classification.
+DELTA_HEAD="Review task queued.\n\nTask: t2\nCommit: ${SHA}\nModel: opus (effort medium)\nScope: the change since the last review\nExecutor: pimox5"
+check_task "a delta round with no status line is running" running "$(cat <<EOF
+[{"user":{"login":"${BOT}"},"body":"${DELTA_HEAD}"}]
+EOF
+)"
+check_task "a delta round with the review posted is done" "done" "$(cat <<EOF
+[{"user":{"login":"${BOT}"},"body":"${DELTA_HEAD}\nStatus: done. Review posted."}]
+EOF
+)"
+check_task "a delta round that failed is dead" dead "$(cat <<EOF
+[{"user":{"login":"${BOT}"},"body":"${DELTA_HEAD}\nStatus: failed (setup). No review posted."}]
+EOF
+)"
+
 # The bot posts the agent's raw text as the review when it cannot parse a
 # structured result, so a review DOES exist and the gate must read it.
 check_task "done (unstructured) is done, because a review was still posted" "done" "$(cat <<EOF
@@ -519,7 +535,7 @@ unset E2E_ISSUE_COMMENTS
 E2E_REVIEWS='[]'
 
 check_eq "head moved after the last request: says ask again, not malformed" \
-  "  -> the head moved after the last review request (1 task comment(s) at earlier commits, none for ${SHA}): comment \`@claude-fleet review\` again, since a push never starts a review" \
+  "  -> the head moved after the last review request (1 task comment(s) at earlier commits, none for ${SHA}): ask again with \`bin/agent-cli pr-review 908 --scope delta\` (posts \`@claude-fleet review delta\`; see the merge-fleet-result skill for when to ask for full), since a push never starts a review" \
   "$(printf '%s\n' "${headmoved_out}" | sed -n 2p)"
 check_eq "head moved after the last request: no merge command offered" \
   "0" \
@@ -593,7 +609,7 @@ check_eq "review at an older commit: reported on the summary line" \
   "PR #908 @ ${SHA}: state=OPEN mergeState=CLEAN CI=1 pass/0 pending/0 fail | review: task@head=none reviews@head=0 last=none inline_comments=0 reviews_at_older_commits=1" \
   "$(printf '%s\n' "${stalereview_out}" | sed -n 1p)"
 check_eq "review at an older commit: does not clear the head" \
-  "  -> the head moved after the last review request (1 task comment(s) at earlier commits, none for ${SHA}): comment \`@claude-fleet review\` again, since a push never starts a review" \
+  "  -> the head moved after the last review request (1 task comment(s) at earlier commits, none for ${SHA}): ask again with \`bin/agent-cli pr-review 908 --scope delta\` (posts \`@claude-fleet review delta\`; see the merge-fleet-result skill for when to ask for full), since a push never starts a review" \
   "$(printf '%s\n' "${stalereview_out}" | sed -n 2p)"
 check_eq "review at an older commit: the head-moved note is printed" \
   "     (1 review(s) exist at older commits; the head moved after them, so they do not cover it)" \
