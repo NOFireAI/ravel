@@ -713,12 +713,18 @@ Deletion bounds (ADR-5255 decision 8, amending ADR-4747 decision (e)):
 | Named by a superseded compaction or rewrite record | the superseded-input rule, with that record's parts | `.done` + `protection_horizon` + up to two full sweeps (row 1's bound) |
 | Unreferenced (a crash before its record, or a builder race's loser) | the unreferenced-part rule | `max(T_write + grace + max_compaction_lifetime, T_first_record) + S_full`, where `S_full` is the full-pass interval (`DEFAULT_INTERIOR_REVERIFY_NS`, 6 h); about 31 h after the write at the defaults (24 h grace + 1 h `max_compaction_lifetime` + 6 h, derived in ADR-5255) |
 
-No writer emits index objects or records with field 12 yet (ADR-5255
-decision 12 orders readers and protection first). The server's maintain
-loop and the `ravel-cli` maintain commands run these rules today, so on a
-store written by this build the logs `cidx/` prefixes are empty, the extra
-LISTs find nothing and no delete outcome changes; that changes once the writer
-lands.
+Compaction and `migrate` write an index, and a record naming it, only with
+`count_index_build` on, which no binary sets yet, and with `didx` active
+(ADR-5255 decisions 6 and 12). The writer PUTs the index `CreateIfAbsent`
+before the record. When that PUT answers that the key exists, it HEADs the
+key once the record is published and PUTs it again if it is absent; that
+check is not atomic with the unreferenced rule, so a record can still name
+an index that rule deleted, which reads `missing` and scans. The loser of a
+record race HEADs the index the winner's record names and leaves its own,
+when its key differs, to the unreferenced rule. The server's maintain loop
+and the `ravel-cli` maintain commands run these rules today, so on a store
+written by a default build the logs `cidx/` prefixes are empty, the extra
+LISTs find nothing and no delete outcome changes.
 
 ## Retention sweep order
 

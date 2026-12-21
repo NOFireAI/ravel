@@ -2459,9 +2459,11 @@ pub struct CompactorConfig {
     /// small to start a builder. The erasure rewrite and the force-2
     /// re-encode build none and report nothing (#5268 adds them). No failure
     /// of the index fails the compaction. The result is left in
-    /// [`Self::count_index_report`] and nothing is encoded or PUT. With it
-    /// off no builder, sink or staging exists. Default `false`, and no binary
-    /// sets it.
+    /// [`Self::count_index_report`], and the publish step encodes and PUTs a
+    /// finished index and names it in the record only when `didx` is active
+    /// and the run's `compaction-record` ceiling allows version 3
+    /// ([`crate::publish`]). With it off no builder, sink or staging exists.
+    /// Default `false`, and no binary sets it.
     pub count_index_build: bool,
     /// The bytes one concurrent merge's count index may hold: the builders'
     /// tables, evicted-term filters and staged counts, the value-cache memo
@@ -2479,9 +2481,9 @@ pub struct CompactorConfig {
     /// that derives the part target). Read only when
     /// [`Self::count_index_build`] is on.
     pub count_index_builder_budget_bytes: u64,
-    /// Where compaction records each output's count-index result and the
-    /// `count_index_abandoned` count, for tests and the census. `None` in
-    /// every binary. Default `None`.
+    /// Where compaction records each output's count-index result, its
+    /// publication and the `count_index_abandoned` count, for tests and the
+    /// census. `None` in every binary. Default `None`.
     pub count_index_report: Option<crate::CountIndexReport>,
     /// Scratch the scatter route reserves before it spills, as a percentage of
     /// its inputs' stored bytes. Default
