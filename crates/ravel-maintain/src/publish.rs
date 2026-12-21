@@ -295,7 +295,9 @@ pub(crate) async fn publish_superseding_record(
 /// family's active version is 3 ([`count_index_gate`]). When `count_index` is `Some`, the
 /// `max_compaction_lifetime` deadline is checked again after the staging,
 /// whether it PUT the index or not, so a run past it publishes no record and
-/// leaves any index it PUT to the unreferenced sweep. The record's
+/// leaves any index it PUT to the unreferenced sweep. A dry run stages
+/// nothing but keeps this recheck, so it reports the `Abandoned` a real run
+/// would. The record's
 /// `created_unix_ns` is the clock reading of the last deadline check before
 /// the record PUT. Once the record is
 /// this run's, an index whose PUT answered that the key exists is
@@ -1597,10 +1599,20 @@ pub(crate) mod tests {
         clock: &dyn Clock,
         count_index: Option<&OutputCountIndex>,
     ) -> Result<PublishOutcome> {
+        publish_plain_with(store, &CompactorConfig::default(), clock, count_index).await
+    }
+
+    /// [`publish_plain`] into any store under `config`.
+    async fn publish_plain_with(
+        store: &dyn ObjectStoreBackend,
+        config: &CompactorConfig,
+        clock: &dyn Clock,
+        count_index: Option<&OutputCountIndex>,
+    ) -> Result<PublishOutcome> {
         let (bucket, inputs, parts) = one_input();
         publish_identities_with_conservation(
             store,
-            &CompactorConfig::default(),
+            config,
             clock,
             &bucket,
             &inputs,
@@ -1619,6 +1631,16 @@ pub(crate) mod tests {
     /// or version 3 when the gate lets `count_index` through.
     async fn publish_superseding(
         store: &MemoryStore,
+        clock: &dyn Clock,
+        count_index: Option<&OutputCountIndex>,
+    ) -> Result<PublishOutcome> {
+        publish_superseding_with(store, &CompactorConfig::default(), clock, count_index).await
+    }
+
+    /// [`publish_superseding`] into any store under `config`.
+    async fn publish_superseding_with(
+        store: &dyn ObjectStoreBackend,
+        config: &CompactorConfig,
         clock: &dyn Clock,
         count_index: Option<&OutputCountIndex>,
     ) -> Result<PublishOutcome> {
@@ -1642,7 +1664,7 @@ pub(crate) mod tests {
         );
         publish_superseding_record(
             store,
-            &CompactorConfig::default(),
+            config,
             clock,
             &bucket,
             &predecessor_key,
@@ -1695,6 +1717,64 @@ pub(crate) mod tests {
         assert_eq!(outcome.expect("publish"), PublishOutcome::Abandoned);
         assert_eq!(clock.reads(), 2);
         assert!(list_all(&store, "").await.expect("list").is_empty());
+    }
+
+    /// A dry run keeps the deadline recheck after the index step: it predicts
+    /// what a real run would do, and a real run whose clock passes the
+    /// deadline between the index step and the record step publishes
+    /// nothing. So a dry run under that clock reports `Abandoned`, on both
+    /// record kinds, and a dry run inside the deadline reports `Published`.
+    /// Neither issues a PUT of any kind: every PUT fails and is counted.
+    ///
+    /// Rules out a dry run that skips the recheck: it reports `Published`
+    /// under the clock that passes the deadline.
+    #[tokio::test]
+    async fn dry_run_keeps_the_deadline_recheck_and_writes_nothing() {
+        use ravel_object_store::fault::{
+            FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault,
+        };
+
+        let config = CompactorConfig {
+            dry_run: true,
+            ..CompactorConfig::default()
+        };
+        let past = config.max_compaction_lifetime_ns + 1;
+        let index = abandoned_index();
+        let no_put = || {
+            FaultStore::new(
+                MemoryStore::new(),
+                FaultPlan::empty().with_rule(Rule::new(
+                    Op::Put,
+                    ScriptedFault::Permanent("a dry run must not PUT".into()),
+                )),
+            )
+        };
+        for (readings, expected) in [
+            ([1, past], PublishOutcome::Abandoned),
+            ([1, 2], PublishOutcome::Published),
+        ] {
+            for superseding in [false, true] {
+                let store = no_put();
+                let clock = ReadingsClock::new(&readings);
+                let outcome = if superseding {
+                    publish_superseding_with(&store, &config, &clock, Some(&index)).await
+                } else {
+                    publish_plain_with(&store, &config, &clock, Some(&index)).await
+                };
+                let what = format!("superseding={superseding} readings={readings:?}");
+                assert_eq!(outcome.expect("dry run"), expected, "{what}");
+                assert_eq!(clock.reads(), 2, "{what}");
+                assert_eq!(
+                    store.fault_count(Op::Put, FaultKind::Permanent),
+                    0,
+                    "{what}"
+                );
+                assert!(
+                    list_all(store.inner(), "").await.expect("list").is_empty(),
+                    "{what}"
+                );
+            }
+        }
     }
 
     /// `created_unix_ns` is the reading of the last deadline check before
