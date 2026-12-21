@@ -1269,12 +1269,10 @@ pub const DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES: u64 = 160 * 1024 * 1024;
 /// count-index builder budget of every concurrent merge, floored at zero, when
 /// `count_index_build` is on; unchanged when it is off. ADR-5255 decision 7
 /// ("Memory budget") deducts the builder budget before the part memory target
-/// is derived. Both binaries that derive the part target call this before
-/// [`derive_l1_part_memory_target`] divides the budget: `ravel-server`'s
-/// `resolve_l1_part_memory_target` with `--count-index-build` and
-/// `--maintain-unit-concurrency`, and `ravel-cli maintain`'s
-/// `build_compactor_config` with `--count-index-build` and its concurrent
-/// buckets.
+/// is derived. `ravel-server`'s `resolve_l1_part_memory_target` calls this
+/// with `--count-index-build` and `--maintain-unit-concurrency` before
+/// [`derive_l1_part_memory_target`] divides the budget. `ravel-cli maintain`
+/// has no count-index switch and does not call it.
 ///
 /// At the defaults, `ravel-server` on a 30 GiB host at
 /// `--maintain-unit-concurrency` 4 has 8 GiB, less `4 * 160 MiB = 640 MiB`, so
@@ -2467,9 +2465,8 @@ pub struct CompactorConfig {
     /// and the run's `compaction-record` ceiling allows version 3
     /// ([`crate::publish`]). With it off no builder, sink or staging exists.
     /// Default `false`. `ravel-server --count-index-build` sets it for the
-    /// maintenance loop, and `ravel-cli maintain compact-bucket` and
-    /// `compact-tenant` take the same flag; the `ravel-bench` S1c census sets
-    /// it and installs no compat policy.
+    /// maintenance loop. `ravel-cli maintain` keeps it off, and the
+    /// `ravel-bench` S1c census sets it and installs no compat policy.
     pub count_index_build: bool,
     /// The bytes one concurrent merge's count index may hold: the builders'
     /// tables, evicted-term filters and staged counts, the value-cache memo
@@ -2483,7 +2480,7 @@ pub struct CompactorConfig {
     /// Default [`DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES`], 160 MiB. ADR-5255
     /// takes it out of the merge memory budget before the part memory target
     /// is derived; [`deduct_count_index_budget`] computes that figure, and
-    /// both binaries call it where they derive the part target. No flag sets
+    /// `ravel-server` calls it where it derives the part target. No flag sets
     /// this budget. Read only when [`Self::count_index_build`] is on.
     pub count_index_builder_budget_bytes: u64,
     /// Where compaction records each output's count-index result, its
