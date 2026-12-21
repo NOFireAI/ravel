@@ -608,6 +608,12 @@ async fn stage_count_index(
         .heap_bytes()
         .saturating_add((objects.len() * std::mem::size_of::<CoveredObject>()) as u64);
     let left = config.count_index_builder_budget_bytes.saturating_sub(held);
+    #[cfg(test)]
+    let left = config
+        .count_index_report
+        .as_ref()
+        .and_then(crate::CountIndexReport::encode_budget_limit)
+        .map_or(left, |limit| left.min(limit));
     let needed = encode_working_bytes(len, output.total_blocks);
     if needed > left {
         tracing::warn!(

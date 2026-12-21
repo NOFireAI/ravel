@@ -184,6 +184,9 @@ struct ReportInner {
     /// Each block check a commit ran, in commit order.
     #[cfg(test)]
     geometry_checks: Mutex<Vec<GeometryCheckSeen>>,
+    /// Caps the bytes the publish step finds left for the encode.
+    #[cfg(test)]
+    encode_budget_limit: Mutex<Option<u64>>,
 }
 
 impl CountIndexReport {
@@ -288,6 +291,18 @@ impl CountIndexReport {
     #[cfg(test)]
     pub(crate) fn fault_geometry(&self, faults: impl IntoIterator<Item = Option<GeometryFault>>) {
         lock(&self.inner.geometry_faults).extend(faults);
+    }
+
+    /// Caps the builder budget the publish step finds left for the encode
+    /// at `bytes`.
+    #[cfg(test)]
+    pub(crate) fn limit_encode_budget(&self, bytes: u64) {
+        *lock(&self.inner.encode_budget_limit) = Some(bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode_budget_limit(&self) -> Option<u64> {
+        *lock(&self.inner.encode_budget_limit)
     }
 
     #[cfg(test)]
