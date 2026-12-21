@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Compare every statement two searchbench runs answered or refused, row by
+row (ADR-5255 decision 11, experiment S3).
+
+usage: compare-all RUN_A RUN_B
+
+RUN_A and RUN_B are each a run's out/ directory as fetch.sh downloads it.
+Every round-N.results.log in it is read, with the round-N.rows.jsonl beside
+it, in round order. The results log names each statement of the round and
+its text; a text that starts "UNSUPPORTED:" is the statement's refusal, and
+the adapter writes no rows for it. Every other statement's answers, one per
+try, are the rows.jsonl lines carrying its tag.
+
+Statements are matched by tag. Every answer and every refusal of both runs is
+compared with the first one RUN_A holds for the statement, so the rounds and
+tries of one run are compared with each other too. A statement:
+
+  - must be in both runs, with the same text;
+  - refused in either run must be refused in every round of both, with the
+    same refusal text, character for character;
+  - logged with no answer (rows: err, rows: timeout) is a difference;
+  - without ORDER BY: the answers must hold the same multiset of rows (how
+    many times a row appears counts, the order does not);
+  - with ORDER BY: the answers must hold the same rows in the same order,
+    where consecutive rows tying on every ORDER BY key form a group whose
+    rows may come in any order among themselves. When both answers hold the
+    full LIMIT, the last group (and, under an OFFSET, the first) may hold
+    other rows, as long as it holds as many: SQL leaves open which rows tying
+    there are returned (ADR-5173 decision 3, as compare-rows applies it to
+    ORDER BY ts). A key that is not an output column makes the comparison
+    row for row, in order.
+
+Cells compare as compare-rows compares them: each row is parsed as JSON and
+re-serialised with json.dumps, with no tolerance. 1 and 1.0 differ, and so do
+0.0 and -0.0; two spellings of one float (0.5 and 0.50) do not.
+
+Output: one DIFF line per differing statement, naming it and its first
+difference, then one summary line:
+
+  compare-all: N statement(s) compared, I identical, D different
+
+Exit codes: 0 no statement differs (a statement in one run only differs);
+1 any difference; 2 an input that cannot be read (no round-N.results.log, a
+results log without its rows file, a rows line that is not an answer or whose
+tag the round's log does not name); 64 usage.
+"""
+
+import argparse
+import collections
+import glob
+import json
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "lib"))
+import sbkit  # noqa: E402
+
+HEADER = re.compile(r"^===== Q(\d+) \(rows: ([^)]*)\) =====$")
+LOG_FILE = re.compile(r"round-([0-9]+)\.results\.log$")
+REFUSAL = "UNSUPPORTED:"
+_ORDER_BY = re.compile(r"\bORDER\s+BY\b", re.IGNORECASE)
+_CLAUSE_END = re.compile(r"\b(?:LIMIT|OFFSET)\b|;|\)", re.IGNORECASE)
+_LIMIT_N = re.compile(r"\bLIMIT\s+(\d+)\b", re.IGNORECASE)
+_OFFSET_N = re.compile(r"\bOFFSET\s+(\d+)\b", re.IGNORECASE)
+_KEY_SUFFIX = re.compile(r"\s+(?:ASC|DESC)?\s*(?:NULLS\s+(?:FIRST|LAST))?\s*$", re.IGNORECASE)
+
+
+def order_spec(text):
+    """None for a statement without ORDER BY, else {"keys": [expression, ...],
+    "limit": k or None, "offset": m}. The last ORDER BY counts; keywords inside
+    a string literal do not."""
+    code = sbkit.STRING_LITERAL.sub("''", text)
+    orders = list(_ORDER_BY.finditer(code))
+    if not orders:
+        return None
+    start = orders[-1].end()
+    end = _CLAUSE_END.search(code, start)
+    clause = code[start:end.start() if end else len(code)]
+    keys = []
+    for item in clause.split(","):
+        item = _KEY_SUFFIX.sub("", " " + item.strip()).strip()
+        if len(item) > 1 and item[0] == item[-1] == '"':
+            item = item[1:-1]
+        keys.append(item)
+    limit = _LIMIT_N.search(code, start)
+    offset = _OFFSET_N.search(code, start)
+    return {"keys": keys, "limit": int(limit.group(1)) if limit else None,
+            "offset": int(offset.group(1)) if offset else 0}
+
+
+def row_key(row):
+    return json.dumps(row, sort_keys=True)
+
+
+def multiset(keys):
+    return collections.Counter(keys)
+
+
+def read_run(path):
+    """{tag: {"text", "outcomes": [(where, kind, value)], "rounds", "missing"}}
+    where missing lists the run's rounds whose log does not name the tag and kind is
+    "refusal" (value: its text), "answer" (value: (columns, rows)) or "error"
+    (value: what the log recorded)."""
+    if not os.path.isdir(path):
+        raise sbkit.Refusal("%s is not a run's out/ directory" % path)
+    logs = [f for f in glob.glob(os.path.join(path, "round-*.results.log")) if LOG_FILE.search(f)]
+    logs.sort(key=lambda f: int(LOG_FILE.search(f).group(1)))
+    if not logs:
+        raise sbkit.Refusal("%s holds no round-N.results.log" % path)
+    run = {}
+    for log in logs:
+        n = int(LOG_FILE.search(log).group(1))
+        rows_file = os.path.join(path, "round-%d.rows.jsonl" % n)
+        try:
+            lines = open(log).read().splitlines()
+            raw_rows = open(rows_file).read().splitlines()
+        except OSError as e:
+            raise sbkit.Refusal("round %d of %s: %s" % (n, path, e))
+        answers = {}
+        for ln, raw in enumerate(raw_rows, 1):
+            if not raw.strip():
+                continue
+            try:
+                rec = json.loads(raw)
+                tag, columns, rows = sbkit.norm_tag(rec["tag"]), rec["columns"], rec["rows"]
+            except (ValueError, KeyError, TypeError) as e:
+                raise sbkit.Refusal("%s line %d is not an answer (%s)" % (rows_file, ln, e))
+            if not isinstance(columns, list) or not isinstance(rows, list):
+                raise sbkit.Refusal("%s line %d: columns and rows must be arrays" % (rows_file, ln))
+            answers.setdefault(tag, []).append(("round-%d.rows.jsonl line %d" % (n, ln), columns, rows))
+        named = set()
+        for i, line in enumerate(lines):
+            m = HEADER.match(line)
+            if not m:
+                continue
+            tag, logged = "Q%d" % int(m.group(1)), m.group(2).strip()
+            text = lines[i + 1].strip() if i + 1 < len(lines) else ""
+            where = "round-%d.results.log line %d" % (n, i + 1)
+            st = run.setdefault(tag, {"text": None, "outcomes": [], "rounds": set()})
+            st["rounds"].add(n)
+            named.add(tag)
+            if text.startswith(REFUSAL):
+                st["outcomes"].append((where, "refusal", text))
+                continue
+            if st["text"] is None:
+                st["text"] = text
+            elif st["text"] != text:
+                st["outcomes"].append((where, "error", "its text differs from the run's first: %r" % text))
+            mine = answers.pop(tag, [])
+            if not mine:
+                st["outcomes"].append((where, "error", "rows: %s and no answer in round-%d.rows.jsonl"
+                                       % (logged, n)))
+            for a_where, columns, rows in mine:
+                st["outcomes"].append((a_where, "answer", (columns, rows)))
+        for tag in answers:
+            raise sbkit.Refusal("%s holds an answer for %s, which round-%d.results.log does not name"
+                                % (rows_file, tag, n))
+        if not named:
+            raise sbkit.Refusal("%s names no statement" % log)
+    rounds = [int(LOG_FILE.search(f).group(1)) for f in logs]
+    for st in run.values():
+        st["missing"] = [r for r in rounds if r not in st["rounds"]]
+    return run
+
+
+def compare_unordered(cols, ref_rows, rows):
+    a, b = multiset(row_key(r) for r in ref_rows), multiset(row_key(r) for r in rows)
+    if a == b:
+        return None
+    for k in list(a) + list(b):
+        if a[k] != b[k]:
+            return "row %s is held %d time(s) by the reference and %d by this answer" % (k, a[k], b[k])
+    return "the rows differ"
+
+
+def groups(rows, idx):
+    out = []
+    for r in rows:
+        key = None if idx is None else [row_key(r[i]) for i in idx]
+        if out and idx is not None and out[-1][0] == key:
+            out[-1][1].append(row_key(r))
+        else:
+            out.append((key, [row_key(r)]))
+    return [(k, multiset(v), len(v)) for k, v in out]
+
+
+def compare_ordered(spec, cols, ref_rows, rows):
+    """(difference or None, rows at a cut differ)."""
+    idx = []
+    for k in spec["keys"]:
+        if k not in cols:
+            idx = None
+            break
+        idx.append(cols.index(k))
+    for r in ref_rows + rows:
+        if not isinstance(r, list) or len(r) != len(cols):
+            return "a row does not have %d cells" % len(cols), False
+    ga, gb = groups(ref_rows, idx), groups(rows, idx)
+    full = spec["limit"] is not None and len(ref_rows) == len(rows) == spec["limit"]
+    cuts = set()
+    if full and ga:
+        cuts.add(len(ga) - 1)
+        if spec["offset"]:
+            cuts.add(0)
+    tied = False
+    pos = 1
+    for g in range(max(len(ga), len(gb))):
+        if g >= len(ga) or g >= len(gb):
+            return "row %d: one answer ends there, the reference holds %d rows and this one %d" \
+                % (pos, len(ref_rows), len(rows)), False
+        (ka, ma, na), (kb, mb, nb) = ga[g], gb[g]
+        if idx is None:
+            if ma != mb:
+                return ("row %d differs: the reference holds %s and this answer %s (ORDER BY %s names no "
+                        "output column, so rows compare in order)"
+                        % (pos, next(iter(ma)), next(iter(mb)), ", ".join(spec["keys"]))), False
+        elif ka != kb or na != nb:
+            return ("row %d: the reference holds %d row(s) with ORDER BY key %s there and this answer %d "
+                    "with key %s" % (pos, na, "[%s]" % ", ".join(ka), nb, "[%s]" % ", ".join(kb))), False
+        elif ma != mb:
+            if g in cuts:
+                tied = True
+            else:
+                return ("rows %d to %d tie on ORDER BY key [%s] and hold other rows: the reference holds %s "
+                        "and this answer %s" % (pos, pos + na - 1, ", ".join(ka),
+                                                sorted(ma - mb)[0], sorted(mb - ma)[0])), False
+        pos += na
+    return None, tied
+
+
+def compare_statement(spec, ref, other):
+    """(difference or None, tied) of one outcome against the reference
+    outcome; each is (where, kind, value)."""
+    (_, rkind, rval), (_, kind, val) = ref, other
+    if kind == "error":
+        return val, False
+    if rkind == "error":
+        return "the reference holds no answer: %s" % rval, False
+    if rkind != kind:
+        what = {"refusal": "refused (%r)", "answer": "answered (%s rows)"}
+        return ("the reference %s, this %s" % (what[rkind] % (rval if rkind == "refusal" else len(rval[1])),
+                                               what[kind] % (val if kind == "refusal" else len(val[1])))), False
+    if kind == "refusal":
+        return (None if rval == val else "the refusal text differs: %r against the reference's %r"
+                % (val, rval)), False
+    (rcols, rrows), (cols, rows) = rval, val
+    if rcols != cols:
+        return "the columns differ: %s against the reference's %s" % (json.dumps(cols), json.dumps(rcols)), False
+    if spec is None:
+        return compare_unordered(cols, rrows, rows), False
+    return compare_ordered(spec, cols, rrows, rows)
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("run_a")
+    ap.add_argument("run_b")
+    try:
+        args = ap.parse_args(argv[1:])
+    except SystemExit as e:
+        return 64 if e.code else 0
+    try:
+        runs = (read_run(args.run_a), read_run(args.run_b))
+    except sbkit.Refusal as e:
+        print("compare-all: %s" % e, file=sys.stderr)
+        return 2
+    tags = sorted(set(runs[0]) | set(runs[1]), key=lambda t: int(t[1:]))
+    bad = tied_statements = 0
+    for tag in tags:
+        a, b = runs[0].get(tag), runs[1].get(tag)
+        diff = None
+        if a is None or b is None:
+            diff = "absent from %s" % ("RUN_A" if a is None else "RUN_B")
+        elif a["missing"] or b["missing"]:
+            name, st = ("RUN_A", a) if a["missing"] else ("RUN_B", b)
+            diff = "absent from %s round-%d.results.log" % (name, st["missing"][0])
+        elif a["text"] != b["text"]:
+            diff = "the statement text differs: RUN_A %s, RUN_B %s" % tuple(
+                repr(t) if t is not None else "refused it in every round" for t in (a["text"], b["text"]))
+        else:
+            spec = order_spec(a["text"]) if a["text"] is not None else None
+            ref = a["outcomes"][0]
+            tied = False
+            for name, st in (("RUN_A", a), ("RUN_B", b)):
+                for out in st["outcomes"]:
+                    d, t = compare_statement(spec, ref, out)
+                    tied = tied or t
+                    if d is not None:
+                        diff = "%s %s against RUN_A %s: %s" % (name, out[0], ref[0], d)
+                        if spec is None and a["text"] and _LIMIT_N.search(sbkit.STRING_LITERAL.sub("''", a["text"])):
+                            diff += " (a LIMIT with no ORDER BY: SQL leaves open which rows are returned)"
+                        break
+                if diff:
+                    break
+            tied_statements += 1 if tied and not diff else 0
+        if diff:
+            bad += 1
+            print("DIFF %s: %s" % (tag, diff))
+    print("compare-all: %d statement(s) compared, %d identical, %d different%s"
+          % (len(tags), len(tags) - bad, bad,
+             "; %d identical statement(s) hold other rows tying at a LIMIT cut, which SQL leaves open"
+             % tied_statements if tied_statements else ""))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

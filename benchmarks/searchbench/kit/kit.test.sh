@@ -1252,6 +1252,157 @@ else
   fail "compare-rows refusals" "$(cat "$CR/out.txt")"
 fi
 
+# --- compare-all (ADR-5255 decision 11) ----------------------------------------
+
+CA="$TMP/ca"
+mkdir -p "$CA"
+# gen.py DIR [PATCH_JSON]: a fetched out/ with two rounds of five statements,
+# three tries each. PATCH_JSON is {"round": N, "tag": T, "entry": E}: E
+# replaces T's entry in round N (every round for 0), and null drops T. An entry is
+# {"text": ..., "columns": [...], "rows": [...]}, a text starting
+# UNSUPPORTED: (no rows), or {"text": ..., "logged": "err"} (no answer).
+cat >"$CA/gen.py" <<'PY'
+import json, os, sys
+out = sys.argv[1]
+patch = json.loads(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
+COLS = ["ts", "service.name", "body"]
+base = {
+    "Q13": "UNSUPPORTED: proximity -- no word-distance predicate",
+    "Q56": {"text": "/* Q56 */ SELECT severity_text, count(*) AS cnt FROM logs GROUP BY severity_text;",
+            "columns": ["severity_text", "cnt"], "rows": [["INFO", 7], ["ERROR", 3], ["INFO", 7]]},
+    "Q57": {"text": "/* Q57 */ SELECT \"scope.name\", count(*) AS cnt FROM logs GROUP BY \"scope.name\" "
+                    "ORDER BY cnt DESC LIMIT 20;",
+            "columns": ["scope.name", "cnt"], "rows": [["cart", 9], ["ad", 4], ["email", 4], ["quote", 1]]},
+    "Q70": {"text": "/* Q70 */ SELECT ts, \"service.name\", body FROM logs ORDER BY ts DESC LIMIT 3;",
+            "columns": COLS, "rows": [[50, "cart", "a"], [40, "ad", "b"], [30, "ad", "c"]]},
+    "Q76": {"text": "/* Q76 */ SELECT ts, \"service.name\", body FROM logs LIMIT 100;",
+            "columns": COLS, "rows": [[1, "cart", "x"], [2, "ad", "y"]]},
+}
+os.makedirs(out, exist_ok=True)
+for r in (1, 2):
+    stmts = dict(base)
+    if patch and patch["round"] in (r, 0):
+        if patch["entry"] is None:
+            stmts.pop(patch["tag"], None)
+        else:
+            stmts[patch["tag"]] = patch["entry"]
+    log, rows = [], []
+    for tag in sorted(stmts, key=lambda t: int(t[1:])):
+        e = stmts[tag]
+        text = e if isinstance(e, str) else e["text"]
+        logged = "err" if isinstance(e, str) else e.get("logged", str(len(e.get("rows", []))))
+        log += ["===== Q%d (rows: %s) =====" % (int(tag[1:]), logged), text, "----- result -----", logged, ""]
+        if isinstance(e, dict) and "rows" in e:
+            for call in range(3):
+                rows.append(json.dumps({"tag": tag, "call": call + 1, "columns": e["columns"], "rows": e["rows"]}))
+    open(os.path.join(out, "round-%d.results.log" % r), "w").write("\n".join(log) + "\n")
+    open(os.path.join(out, "round-%d.rows.jsonl" % r), "w").write("".join(x + "\n" for x in rows))
+PY
+ca_case() { # NAME WANT_CODE WANT_LINE PATCH_JSON: RUN_A the base run, RUN_B patched
+  local code=0
+  rm -rf "$CA/a" "$CA/b"
+  python3 "$CA/gen.py" "$CA/a" && python3 "$CA/gen.py" "$CA/b" "$4" || { fail "$1" "fixture"; return; }
+  python3 "$KIT_SRC/compare-all" "$CA/a" "$CA/b" >"$CA/out.txt" 2>&1 || code=$?
+  if [ "$code" = "$2" ] && grep -qE -- "$3" "$CA/out.txt"; then
+    pass "$1"
+  else
+    fail "$1" "want exit $2 and /$3/, got exit $code; $(cat "$CA/out.txt")"
+  fi
+}
+ca_patch() { # TAG ROWS_JSON: RUN_B's round 2 holds ROWS for TAG, same text and columns
+  python3 - "$CA/gen.py" "$1" "$2" <<'PY'
+import json, re, sys
+src = open(sys.argv[1]).read()
+base = eval(re.search(r"^base = (\{.*?^\})$", src, re.S | re.M).group(1), {"COLS": ["ts", "service.name", "body"]})
+e = dict(base[sys.argv[2]])
+e["rows"] = json.loads(sys.argv[3])
+print(json.dumps({"round": 2, "tag": sys.argv[2], "entry": e}))
+PY
+}
+
+# Off against off: two identical runs give no difference.
+ca_case "compare-all passes two identical runs and exits 0" 0 \
+  '^compare-all: 5 statement\(s\) compared, 5 identical, 0 different$' ''
+# Multiplicity counts in a statement without ORDER BY. Catches: rows compared
+# as sets, where INFO twice and INFO once with ERROR twice are one set.
+ca_case "compare-all fails a multiplicity difference in an unordered statement" 1 \
+  '^DIFF Q56: RUN_B round-2\.rows\.jsonl line [0-9]+ against RUN_A round-1\.rows\.jsonl line [0-9]+: row \["INFO", 7\] is held 2 time\(s\) by the reference and 1 by this answer$' \
+  "$(ca_patch Q56 '[["INFO", 7], ["ERROR", 3], ["ERROR", 3]]')"
+ca_case "compare-all passes an unordered statement's rows in another order" 0 \
+  '^compare-all: 5 statement\(s\) compared, 5 identical, 0 different$' \
+  "$(ca_patch Q56 '[["INFO", 7], ["INFO", 7], ["ERROR", 3]]')"
+# Order counts in an ORDER BY statement. Catches: rows sorted before they are
+# compared, which reads two orders of one multiset as the same.
+ca_case "compare-all fails an order difference in an ordered statement" 1 \
+  '^DIFF Q57: RUN_B .*: row 1: the reference holds 1 row\(s\) with ORDER BY key \[9\] there and this answer 2 with key \[4\]$' \
+  "$(ca_patch Q57 '[["ad", 4], ["email", 4], ["cart", 9], ["quote", 1]]')"
+# Rows tying on every ORDER BY key are a group in any order. Catches: an
+# ordered comparison row for row.
+ca_case "compare-all passes rows tying on every ORDER BY key in another order" 0 \
+  '^compare-all: 5 statement\(s\) compared, 5 identical, 0 different$' \
+  "$(ca_patch Q57 '[["cart", 9], ["email", 4], ["ad", 4], ["quote", 1]]')"
+# ... but a tie group with other rows, away from a LIMIT cut, differs.
+ca_case "compare-all fails a tie group holding other rows away from a cut" 1 \
+  '^DIFF Q57: .*rows 2 to 3 tie on ORDER BY key \[4\] and hold other rows' \
+  "$(ca_patch Q57 '[["cart", 9], ["ad", 4], ["frontend", 4], ["quote", 1]]')"
+# At a full LIMIT the last tie group may hold other rows (ADR-5173 decision
+# 3), and the summary says so.
+ca_case "compare-all leaves the rows tying at a full LIMIT's cut open" 0 \
+  '^compare-all: 5 statement\(s\) compared, 5 identical, 0 different; 1 identical statement\(s\) hold other rows tying at a LIMIT cut' \
+  "$(ca_patch Q70 '[[50, "cart", "a"], [40, "ad", "b"], [30, "cart", "z"]]')"
+ca_case "compare-all fails a row that differs before the cut" 1 \
+  '^DIFF Q70: .*rows 2 to 2 tie on ORDER BY key \[40\] and hold other rows' \
+  "$(ca_patch Q70 '[[50, "cart", "a"], [40, "ad", "q"], [30, "ad", "c"]]')"
+# Floats compare as compare-rows compares cells: no tolerance, 7 and 7.0 differ.
+ca_case "compare-all fails a count of 7.0 against 7" 1 \
+  '^DIFF Q56: .*row \["INFO", 7\] is held 2 time\(s\) by the reference and 0 by this answer$' \
+  "$(ca_patch Q56 '[["INFO", 7.0], ["ERROR", 3], ["INFO", 7.0]]')"
+# The refusal text must match exactly. Catches: a refusal read as an empty
+# answer, which two refusals with different texts would both be.
+ca_case "compare-all fails a changed refusal text" 1 \
+  "^DIFF Q13: RUN_B round-2\.results\.log line [0-9]+ against RUN_A round-1\.results\.log line [0-9]+: the refusal text differs: 'UNSUPPORTED: proximity' against the reference's 'UNSUPPORTED: proximity -- no word-distance predicate'$" \
+  '{"round": 2, "tag": "Q13", "entry": "UNSUPPORTED: proximity"}'
+# Catches the same: a refusal on one side and an empty answer on the other.
+ca_case "compare-all fails a refusal answered with no rows on the other side" 1 \
+  "^DIFF Q13: the statement text differs: RUN_A refused it in every round, RUN_B 'SELECT 1 FROM logs WHERE false;'$" \
+  '{"round": 2, "tag": "Q13", "entry": {"text": "SELECT 1 FROM logs WHERE false;", "columns": [], "rows": []}}'
+ca_case "compare-all fails a statement missing from one run" 1 \
+  '^DIFF Q57: absent from RUN_B$' '{"round": 0, "tag": "Q57", "entry": null}'
+if [ "$(grep -c '^DIFF' "$CA/out.txt")" = 1 ] \
+  && grep -q '^compare-all: 5 statement(s) compared, 4 identical, 1 different$' "$CA/out.txt"; then
+  pass "compare-all counts a missing statement once, in the summary"
+else
+  fail "compare-all missing statement summary" "$(cat "$CA/out.txt")"
+fi
+# Catches: a statement's presence taken from any round, so a round that
+# lost it reads as complete.
+ca_case "compare-all fails a statement missing from one round of a run" 1 \
+  '^DIFF Q57: absent from RUN_B round-2\.results\.log$' '{"round": 2, "tag": "Q57", "entry": null}'
+ca_case "compare-all fails a statement logged with no answer" 1 \
+  '^DIFF Q70: RUN_B round-2\.results\.log line [0-9]+ against .*: rows: err and no answer in round-2\.rows\.jsonl$' \
+  '{"round": 2, "tag": "Q70", "entry": {"text": "/* Q70 */ SELECT ts, \"service.name\", body FROM logs ORDER BY ts DESC LIMIT 3;", "logged": "err"}}'
+ca_case "compare-all fails a statement whose text differs between the runs" 1 \
+  "^DIFF Q76: .*its text differs from the run's first" \
+  '{"round": 2, "tag": "Q76", "entry": {"text": "SELECT 1;", "columns": ["ts", "service.name", "body"], "rows": [[1, "cart", "x"], [2, "ad", "y"]]}}'
+ca_case "compare-all says a LIMIT with no ORDER BY leaves the rows open" 1 \
+  '^DIFF Q76: .* \(a LIMIT with no ORDER BY: SQL leaves open which rows are returned\)$' \
+  "$(ca_patch Q76 '[[1, "cart", "x"], [3, "ad", "w"]]')"
+rm -rf "$CA/a" "$CA/b" && mkdir -p "$CA/a" && python3 "$CA/gen.py" "$CA/b"
+code=0
+python3 "$KIT_SRC/compare-all" "$CA/a" "$CA/b" >"$CA/out.txt" 2>&1 || code=$?
+code2=0
+python3 "$CA/gen.py" "$CA/a" && rm "$CA/a/round-2.rows.jsonl"
+python3 "$KIT_SRC/compare-all" "$CA/a" "$CA/b" >"$CA/out2.txt" 2>&1 || code2=$?
+code3=0
+python3 "$KIT_SRC/compare-all" "$CA/a" >"$CA/out3.txt" 2>&1 || code3=$?
+if [ "$code" = 2 ] && grep -q 'holds no round-N.results.log' "$CA/out.txt" \
+  && [ "$code2" = 2 ] && grep -q 'round 2 of .*round-2.rows.jsonl' "$CA/out2.txt" \
+  && [ "$code3" = 64 ]; then
+  pass "compare-all exits 2 on an input it cannot read and 64 on bad usage"
+else
+  fail "compare-all unreadable input" "exits $code $code2 $code3; $(cat "$CA/out.txt" "$CA/out2.txt")"
+fi
+
 # --- fetch.sh --------------------------------------------------------------
 
 OUTDIR="$FAKE_S3/kit-test-bucket/searchbench-kit/runs/$RUN_ID/out"
