@@ -7,7 +7,9 @@
 //! nothing else. With it off the route is as it was.
 
 use ravel_codec::bloom::VALUE_MEMO_BYTES;
-use ravel_codec::count_index::{AbandonCause, MIN_SHARE_BYTES, merge_scratch_bytes};
+use ravel_codec::count_index::{
+    AbandonCause, CountIndexOutput, MIN_SHARE_BYTES, merge_scratch_bytes,
+};
 
 use super::count_index::{
     abandon_warning, assert_counts_follow_the_scan, blocks_per_part, built, scanned_counts,
@@ -39,9 +41,14 @@ const PART: u64 = 1 << 20;
 /// 60 inputs of 40 streams, one record per stream, as [`two_level_inputs`],
 /// with bodies that repeat a word (`error`, in every row), name the input
 /// (`in<i>`, in every stream), one of 5 codes, and the stream (`s<n>`, in
-/// that stream's rows alone, so in too few blocks to be selected). Each
-/// carries a `pad` attribute of its own, which compresses to almost nothing.
+/// that stream's rows alone, so in too few blocks to be selected). The rows
+/// of the first range's streams also hold [`HEAD`] and those of the last
+/// range's hold [`TAIL`]; every other selected term depends on the input
+/// alone, so it counts the same in every range. Each record carries a `pad`
+/// attribute of its own, which compresses to almost nothing.
 fn inputs() -> Vec<L0Input> {
+    let marks = range_marks();
+    let mark = |s: u32| marks.get(&s).cloned().unwrap_or_default();
     let records = (0..60u32)
         .map(|i| {
             (0..40u32)
@@ -49,7 +56,7 @@ fn inputs() -> Vec<L0Input> {
                     record(
                         s,
                         1_000 + i64::from(i % 3),
-                        &format!("error error in{i} s{s} code{}", i % 5),
+                        &format!("error error in{i} s{s} code{}{}", i % 5, mark(s)),
                         vec![(
                             "pad".to_string(),
                             AttrValue::Str(format!("{i}.{s}.{}", "x".repeat(PAD))),
@@ -60,6 +67,20 @@ fn inputs() -> Vec<L0Input> {
         })
         .collect();
     blocked(records, 40)
+}
+
+/// The body suffix of each stream in the first and the last range. The route
+/// cuts its ranges over the streams in id order, [`RANGE_STREAMS`] of them
+/// per range, so a stream's range is its id's rank and not its number.
+fn range_marks() -> BTreeMap<u32, String> {
+    let mut by_id: Vec<u32> = (0..40).collect();
+    by_id.sort_by_key(|s| stream_ident(*s).0);
+    let first = by_id.iter().take(RANGE_STREAMS);
+    let last = by_id.iter().rev().take(RANGE_STREAMS);
+    first
+        .map(|s| (*s, format!(" {HEAD}")))
+        .chain(last.map(|s| (*s, format!(" {TAIL}"))))
+        .collect()
 }
 
 /// The fixture's config with the index build and the scatter route on,
@@ -146,12 +167,12 @@ fn assert_scatter(run: &Run, workers: u64) -> String {
 }
 
 /// The terms CI(1/16, 4,096) selects over the fixture's [`BLOCKS`] blocks:
-/// `error`, the 5 codes and the 60 inputs' names.
+/// `error`, the 5 codes, the 60 inputs' names, [`HEAD`] and [`TAIL`].
 fn selected_terms() -> BTreeSet<Vec<u8>> {
     (0..60)
         .map(|i| format!("in{i}"))
         .chain((0..5).map(|c| format!("code{c}")))
-        .chain(["error".to_string()])
+        .chain(["error", HEAD, TAIL].map(str::to_string))
         .map(String::into_bytes)
         .collect()
 }
@@ -159,26 +180,83 @@ fn selected_terms() -> BTreeSet<Vec<u8>> {
 /// The fixture's published parts: 4 ranges of 600 records in 5 parts each.
 const PARTS: usize = 20;
 
-/// The blocks of each range's parts, and of the output.
+/// The blocks of each part of a range, the same in all 4 ranges, so the block
+/// layout alone does not tell one range from another: [`HEAD`] and [`TAIL`]
+/// do. Then the blocks of one range and of the output.
 const RANGE_BLOCKS: [u64; 5] = [8, 8, 8, 8, 7];
+const ONE_RANGE: u64 = 39;
 const BLOCKS: u64 = 156;
 
-/// The distinct body terms of the fixture: the 66 selected and the 40
+/// The streams of each range: 600 records at 60 per stream.
+const RANGE_STREAMS: usize = 10;
+
+/// The records of each range.
+const RANGE_RECORDS: u64 = 600;
+
+/// A term in every row of the first range and in no other row.
+const HEAD: &str = "head";
+
+/// A term in every row of the last range and in no other row.
+const TAIL: &str = "tail";
+
+/// The distinct body terms of the fixture: the 68 selected and the 40
 /// streams' names.
-const DISTINCT: usize = 106;
+const DISTINCT: usize = 108;
+
+/// [`HEAD`] is selected with its counts in the first range's blocks alone and
+/// [`TAIL`] in the last range's alone: in each of those blocks every row, as
+/// the scan's count of `error` (in every row) gives them, and 0 in every
+/// other block. The scan is held to the same figures, so it and not only the
+/// index shows that no other range holds the term.
+fn assert_range_terms_sit_in_their_ranges(
+    out: &CountIndexOutput,
+    scanned: &[BTreeMap<Vec<u8>, u64>],
+) {
+    for (name, range) in [(HEAD, 0..ONE_RANGE), (TAIL, BLOCKS - ONE_RANGE..BLOCKS)] {
+        let term = out
+            .terms
+            .iter()
+            .find(|t| t.term == name.as_bytes())
+            .unwrap_or_else(|| panic!("{name} is not selected"));
+        assert_eq!((term.df, term.rows_total), (ONE_RANGE, RANGE_RECORDS));
+        for (b, block) in (0u64..).zip(scanned) {
+            let want = if range.contains(&b) {
+                block[b"error".as_slice()]
+            } else {
+                0
+            };
+            let scan = block.get(name.as_bytes()).copied().unwrap_or(0);
+            assert_eq!(scan, want, "{name} in the scan of block {b}");
+            assert_eq!(term.count_at(b).expect("count"), want, "{name} block {b}");
+        }
+    }
+}
 
 /// Decision 7, "Counts follow the bytes that are PUT", on the scatter route
 /// with two range workers of two ranges each, with three, whose shares of the
-/// ranges differ, and with one: every selected term's count in every block
-/// equals a scan of the published parts, each worker's blocks at its first
-/// part's place in OBJECTS, and the selected set is the CI rule's over the
-/// merged counts, the 66 terms of [`selected_terms`] of 106. `error`, twice
-/// in every body, counts each of the 2,400 rows once. Every part's staged
-/// blocks were checked against the bytes it was PUT with, and the parts are
-/// those the route publishes with the switch off.
+/// ranges differ, and with one:
 ///
-/// Rules out worker ordinals that all start at 0 (the per-block counts, or an
-/// index the merge refuses) and a selection made per worker.
+/// - Every selected term's count in every block equals a scan of the
+///   published parts, and the selected set is the CI rule's over the merged
+///   counts ([`assert_counts_follow_the_scan`]): the 68 terms of
+///   [`selected_terms`] of [`DISTINCT`].
+/// - Each worker's blocks sit at its first part's place in OBJECTS
+///   ([`assert_range_terms_sit_in_their_ranges`]): the first worker alone
+///   holds [`HEAD`] and the last alone [`TAIL`], so exchanging any two of the
+///   workers moves one of them. The other selected terms count the same in
+///   every range and pin no worker's place.
+/// - With two or three workers, a term only one worker saw is selected with
+///   the others counting zero. No worker evicted or refused a term (the three
+///   zeros in the stats), so a worker whose blocks lack [`HEAD`] never saw it.
+/// - The rule is not applied per worker: [`HEAD`] is in none of the later
+///   workers' blocks and is selected, and each stream's name is in over a
+///   sixteenth of one range's blocks, which is all a worker of three may
+///   hold, and is not selected.
+/// - `error`, twice in every body, counts each of the 2,400 rows once (its
+///   `rows_total`).
+/// - Every part's staged blocks were checked against the bytes it was PUT
+///   with (`geometry_checks`), and the parts are those the route publishes
+///   with the switch off (`output_of`).
 #[tokio::test]
 async fn scatter_builder_counts_follow_put_bytes() {
     let (off, _) = config(2, BUDGET, false, "counts-off").await;
@@ -197,6 +275,18 @@ async fn scatter_builder_counts_follow_put_bytes() {
 
         let out = built(&report);
         assert_counts_follow_the_scan(&out, &scanned);
+        assert_range_terms_sit_in_their_ranges(&out, &scanned);
+        let s = &out.stats;
+        assert_eq!(
+            (s.evictions, s.room_refusals, s.filter_refusals),
+            (0, 0, 0),
+            "{workers} workers: {s:?}"
+        );
+        for stream in 0..40 {
+            let name = format!("s{stream}").into_bytes();
+            let df = scanned.iter().filter(|b| b.contains_key(&name)).count() as u64;
+            assert!(df * 16 > ONE_RANGE && df * 16 < BLOCKS, "s{stream}: {df}");
+        }
         assert_eq!(out.total_blocks, BLOCKS, "{workers} workers");
         let selected: BTreeSet<Vec<u8>> = out.terms.iter().map(|t| t.term.clone()).collect();
         assert_eq!(selected, selected_terms(), "{workers} workers");
