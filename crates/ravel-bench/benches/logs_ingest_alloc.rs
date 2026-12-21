@@ -40,9 +40,10 @@ const USAGE: &str = "logs_ingest_alloc [--shape cluster|grouped] [--lines N] [--
 [--direct-samples-band LO,HI] [--direct-alloc-share-band LO,HI] [--samples-ratio-band LO,HI] \
 [--allow-unverified-frame-pointers]";
 
-/// The default sampling rate, the ingest lane's (`SAMPLE_HZ` in
-/// ravel_bench::profiling).
-pub const DEFAULT_SAMPLE_HZ: u32 = 997;
+/// The default sampling rate. The ingest lane keeps 997 Hz (`SAMPLE_HZ` in
+/// ravel_bench::profiling); at 49 Hz the profiler kept 0.88 to 0.92 of the
+/// samples it expected (issue #5337, comments 7885251208 and 7905858966).
+pub const DEFAULT_SAMPLE_HZ: u32 = 49;
 
 /// The rate the default samples bands are stated for.
 pub const BAND_SAMPLE_HZ: u32 = 997;
@@ -51,16 +52,26 @@ pub const BAND_SAMPLE_HZ: u32 = 997;
 pub const BAND_LINES: usize = 2_000_000;
 
 /// Pre-registered on issue #5195, comments 7728413577 and 7856754426, for the
-/// cluster shape at 2,000,000 lines and 997 Hz.
+/// cluster shape at 2,000,000 lines and 997 Hz. The row allocator share band
+/// and both samples bands keep that source.
 pub const ROW_SAMPLES_BAND: (f64, f64) = (25_000.0, 50_000.0);
 pub const ROW_ALLOC_SHARE_BAND: (f64, f64) = (0.05, 0.30);
 pub const DIRECT_SAMPLES_BAND: (f64, f64) = (15_000.0, 50_000.0);
-pub const DIRECT_ALLOC_SHARE_BAND: (f64, f64) = (0.03, 0.30);
+/// Floor lowered from 0.03 to 0.015 by issue #5337, comment 7909631427. Seven
+/// T9 direct readings were 0.0208 to 0.0385, and at 49 Hz an arm keeps about
+/// 1,200 samples, where a share of 0.025 has a binomial standard deviation of
+/// about 0.0045, so a 0.03 floor fails runs on sampling noise.
+pub const DIRECT_ALLOC_SHARE_BAND: (f64, f64) = (0.015, 0.30);
 
 /// Samples over expected samples, both arms, pre-registered on issue #5195
 /// (comments 7856754426 and 7858149854) at 997 Hz and at 199 Hz.
 pub const SAMPLES_RATIO_BAND_997: (f64, f64) = (0.10, 0.35);
 pub const SAMPLES_RATIO_BAND_199: (f64, f64) = (0.80, 1.05);
+/// Samples over expected at 49 Hz, both arms: 0.8785 to 0.9166 in eight arm
+/// runs on two hosts (issue #5337, comment 7905858966, task T9) and 0.88 to
+/// 0.92 in the T2 sweep (comment 7885251208). The band is the maintainer's
+/// decision on that issue (comment 7909631427).
+pub const SAMPLES_RATIO_BAND_49: (f64, f64) = (0.80, 1.05);
 
 /// The lowest samples over expected at which an arm's allocator share is read
 /// (issue #5195, comment 7858149854), whatever ratio band the run passed.
@@ -71,6 +82,7 @@ pub const MIN_READABLE_SAMPLES_RATIO: f64 = 0.80;
 pub fn default_samples_ratio_band(hz: u32) -> Option<(f64, f64)> {
     match hz {
         997 => Some(SAMPLES_RATIO_BAND_997),
+        49 => Some(SAMPLES_RATIO_BAND_49),
         199 => Some(SAMPLES_RATIO_BAND_199),
         _ => None,
     }
@@ -183,7 +195,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(argv: I) -> Result<Args, Strin
         seed: 0x4956,
         arms: vec![Arm::Row, Arm::Direct],
         sample_hz: DEFAULT_SAMPLE_HZ,
-        samples_ratio_band: SAMPLES_RATIO_BAND_997,
+        samples_ratio_band: SAMPLES_RATIO_BAND_49,
         samples_ratio_band_given: false,
         row: ArmBands::defaults(Arm::Row),
         direct: ArmBands::defaults(Arm::Direct),
