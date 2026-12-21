@@ -34,7 +34,7 @@ use crate::rewrite::{ReencodeOutcome, reencode_compaction_parts};
 use crate::sweep::NoLeases;
 use crate::{
     CountIndexPublication, CountIndexReport, MaintainCompatPolicy, NOT_PUBLISHED_DEADLINE,
-    NOT_PUBLISHED_DIDX_INACTIVE, PublishOutcome,
+    NOT_PUBLISHED_DIDX_INACTIVE, NOT_PUBLISHED_RECORD_CEILING, PublishOutcome,
 };
 
 const HOUR_NS: i64 = 3_600_000_000_000;
@@ -645,6 +645,68 @@ async fn force2_with_didx_inactive_publishes_v2_without_index() {
         report.take_publications(),
         vec![CountIndexPublication::NotPublished {
             reason: NOT_PUBLISHED_DIDX_INACTIVE,
+        }]
+    );
+    assert_eq!(built(&report).abandoned, None);
+}
+
+/// `compaction-record` active at 2 with `didx` at 1: the force-2 run checks
+/// `compaction-record` as a written family, so the gate bounds a record that
+/// names an index by that family's active version, 2, below the 3 such a
+/// record needs. The re-encode builds its index, publishes its superseding
+/// record at version 2 without field 12, PUTs no index, reports
+/// `record_ceiling` exactly once, and completes.
+///
+/// `compat activate` cannot reach this state: it refuses `didx` 1 until
+/// `compaction-record` is active at 3 (ADR-5255 decision 6). The policy
+/// reads it without refusing, so the gate is the only bound left.
+///
+/// Rules out a gate that falls back to version 3 when the run has no
+/// `compaction-record` ceiling, and one that compares the family's version
+/// with 2 rather than with the version the record would be stamped at: each
+/// lets the index through and publishes a version 3 record here. The
+/// predecessor is compacted with `didx` inactive, so compaction's own pass
+/// through the same gate leaves it at version 1 under either wrong gate, and
+/// only the re-encode's record tells them apart.
+#[tokio::test]
+async fn force2_with_compaction_record_2_publishes_v2_without_index() {
+    let (store, predecessor_key, predecessor) =
+        eligible(&config(&CountIndexReport::new(), didx_inactive().await)).await;
+    let policy = compat(vec![
+        family(FAMILY_COMPACTION_RECORD, 2),
+        family(FAMILY_DIDX, 1),
+    ])
+    .await;
+    assert_eq!(predecessor.format_version, 1);
+    assert_eq!(predecessor.count_index, None);
+
+    let report = CountIndexReport::new();
+    let clock = FixedClock::new(sealed_now_ns());
+    let outcome = reencode(&store, &clock, &config(&report, policy)).await;
+    let (_, record) = superseding(&store, &outcome, &predecessor_key).await;
+    assert_eq!(
+        record.format_version,
+        ravel_commit::record::COMPACTION_SUPERSEDING_FORMAT_VERSION
+    );
+    assert_eq!(record.format_version, 2);
+    assert_eq!(record.count_index, None);
+    assert_eq!(record.parts.len(), REENCODED_PARTS);
+    let puts = store.take_puts();
+    assert_eq!(
+        puts.iter().filter(|p| is_cidx_key(p)).count(),
+        0,
+        "{puts:?}"
+    );
+    assert_eq!(
+        puts.iter().filter(|p| is_compaction_record_key(p)).count(),
+        1,
+        "{puts:?}"
+    );
+    assert_eq!(cidx_keys(&store).await, Vec::<String>::new());
+    assert_eq!(
+        report.take_publications(),
+        vec![CountIndexPublication::NotPublished {
+            reason: NOT_PUBLISHED_RECORD_CEILING,
         }]
     );
     assert_eq!(built(&report).abandoned, None);
