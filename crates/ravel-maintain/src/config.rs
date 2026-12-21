@@ -2450,20 +2450,22 @@ pub struct CompactorConfig {
     /// ravel-server turns it off with `--no-maintain-rlog-scatter`;
     /// `ravel-cli maintain` keeps it off.
     pub rlog_scatter_route: bool,
-    /// Whether RLOG compaction of a logs output builds a count index over its
-    /// body tokens while it encodes the parts
-    /// (docs/adrs/5255-persistent-count-index.md decisions 1 and 7). The
-    /// single-level merge and the two-level merge's level 2 build it. Each of
-    /// these reports [`crate::CountIndexResult::NotBuilt`] instead: an output
-    /// of any other signal (the query-audit shard), the scatter route, and a
-    /// per-worker share of [`Self::count_index_builder_budget_bytes`] too
-    /// small to start a builder. The erasure rewrite and the force-2
-    /// re-encode build none and report nothing (#5268 adds them). No failure
-    /// of the index fails the compaction. The result is left in
-    /// [`Self::count_index_report`], and the publish step encodes and PUTs a
-    /// finished index and names it in the record only when `didx` is active
-    /// and the run's `compaction-record` ceiling allows version 3
-    /// ([`crate::publish`]). With it off no builder, sink or staging exists.
+    /// Whether RLOG compaction and the erasure rewrite of a logs output build
+    /// a count index over its body tokens while they encode the parts
+    /// (docs/adrs/5255-persistent-count-index.md decisions 1, 7 and 8). The
+    /// single-level merge and the two-level merge's level 2 build it; the
+    /// erasure rewrite's single-level merge builds it over the rows it keeps.
+    /// Each of these reports [`crate::CountIndexResult::NotBuilt`] instead: an
+    /// output of any other signal (the query-audit shard), the scatter route,
+    /// and a per-worker share of [`Self::count_index_builder_budget_bytes`]
+    /// too small to start a builder. The force-2 re-encode builds none and
+    /// reports nothing. No failure of the index fails the run. The result is
+    /// left in [`Self::count_index_report`], and the publish step encodes and
+    /// PUTs a finished index and names it in the record only when `didx` is
+    /// active and the run's record ceiling allows the version a record naming
+    /// it needs: `compaction-record` 3 for compaction, `rewrite-record` 2 for
+    /// the erasure rewrite ([`crate::publish`]). With it off no builder, sink
+    /// or staging exists.
     /// Default `false`. `ravel-server --count-index-build` sets it for the
     /// maintenance loop. `ravel-cli maintain` keeps it off, and the
     /// `ravel-bench` S1c census sets it and installs no compat policy.
@@ -2483,9 +2485,10 @@ pub struct CompactorConfig {
     /// `ravel-server` calls it where it derives the part target. No flag sets
     /// this budget. Read only when [`Self::count_index_build`] is on.
     pub count_index_builder_budget_bytes: u64,
-    /// Where compaction records each output's count-index result, its
-    /// publication and the `count_index_abandoned` count, for tests and the
-    /// census. `None` in every binary. Default `None`.
+    /// Where compaction and the erasure rewrite record each output's
+    /// count-index result, its publication and the `count_index_abandoned`
+    /// count, for tests and the census. `None` in every binary. Default
+    /// `None`.
     pub count_index_report: Option<crate::CountIndexReport>,
     /// Scratch the scatter route reserves before it spills, as a percentage of
     /// its inputs' stored bytes. Default

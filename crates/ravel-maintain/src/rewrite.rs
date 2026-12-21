@@ -1697,6 +1697,7 @@ async fn reencode_and_publish(
                 config.dry_run,
                 false,
                 crate::rlog::RangeCut::Off,
+                crate::rlog::CountIndexChoice::Off,
                 &mut |_| Ok(true),
             )
             .await?
