@@ -1316,10 +1316,10 @@ pub(crate) struct MergeOutput {
     /// `count_index` is built.
     pub count_index_parts: Vec<(u32, u64)>,
     /// What the scatter route's own builders came to, when
-    /// [`CompactorConfig::count_index_scatter_build`] ran them. It is left in
-    /// the installed report in place of `count_index`, which then says
-    /// [`count_index::NOT_BUILT_SCATTER`], and no publish step sees it:
-    /// publishing a scatter index waits for its census cell (#5340).
+    /// [`CompactorConfig::count_index_scatter_build`] ran them; `count_index`
+    /// is then `None`. It is left in the installed report as the output's one
+    /// result, so [`count_index::NOT_BUILT_SCATTER`] is not reported, and no
+    /// publish step sees it (that field's doc says why).
     pub report_only_index: Option<CountIndexResult>,
 }
 
@@ -1636,13 +1636,16 @@ async fn merge_catalogs_with_geometry(
                     _ => IndexPlan::Off,
                 },
             };
+            // Boxed: held inline, the route's future is the largest part of
+            // the compaction future of every signal.
             if let scatter::ScatterOutcome::Built(mut merged) =
-                scatter::scatter_merge(&unit, &output).await?
+                Box::pin(scatter::scatter_merge(&unit, &output)).await?
             {
-                // Whatever the route built, the output is published without
-                // an index until the route's census cell reads GO (#5340).
+                // The output is published without an index either way; see
+                // [`CompactorConfig::count_index_scatter_build`].
                 merged.count_index = match index_plan {
                     IndexPlan::Off => None,
+                    IndexPlan::Build if merged.report_only_index.is_some() => None,
                     IndexPlan::Build => Some(CountIndexResult::NotBuilt {
                         reason: count_index::NOT_BUILT_SCATTER,
                     }),
@@ -1663,7 +1666,8 @@ async fn merge_catalogs_with_geometry(
             retain_bytes,
             scratch_dir: scratch_root.path(),
         };
-        return two_level_merge(
+        // Boxed for the same reason as the scatter route.
+        return Box::pin(two_level_merge(
             &target,
             &scratch_root,
             shared,
@@ -1671,7 +1675,7 @@ async fn merge_catalogs_with_geometry(
             width_ns,
             output,
             index_plan,
-        )
+        ))
         .await;
     }
     let (index_workers, not_built) = count_index::start(
@@ -10811,6 +10815,24 @@ mod tests {
         let (_rec, mut parts) = read_output(store).await;
         assert_eq!(parts.len(), 1, "one stream never straddles parts");
         (a_bytes, b_bytes, parts.remove(0))
+    }
+
+    /// [`compact_bucket`]'s future holds the merge of every signal inline, and
+    /// an unoptimised build puts it on the caller's stack several times over,
+    /// so a merge route it grows by has to be boxed. The bound is under the
+    /// size with either the scatter route or the two-level merge held inline.
+    #[test]
+    fn compaction_future_stays_under_its_size_bound() {
+        const BOUND: usize = 12 << 10;
+        let store = MemoryStore::new();
+        let clock = FixedClock::new(sealed_now_ns());
+        let config = CompactorConfig::default();
+        let bucket = bucket();
+        let size = std::mem::size_of_val(&compact_bucket(&store, &clock, &config, &bucket));
+        assert!(
+            size <= BOUND,
+            "compaction future is {size} bytes, over {BOUND}: box what it grew by"
+        );
     }
 
     /// Every record matching `pred` in `objects`, as a canonical multiset.

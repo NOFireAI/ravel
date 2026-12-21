@@ -70,7 +70,7 @@
 //! budget its range workers share and [`build_sizing`] takes out of the
 //! unit's ceiling. The result is for the installed report alone
 //! ([`MergeOutput::report_only_index`]): the output is published without an
-//! index, and publishing one waits for the route's own census cell (#5340).
+//! index, for the reason the switch's doc gives.
 
 use std::ops::Range;
 use std::path::Path;

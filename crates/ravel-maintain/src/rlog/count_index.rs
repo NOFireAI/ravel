@@ -46,7 +46,7 @@
 //! `rewrite::reencode_and_publish`, and the publish step encodes, PUTs and names it ([`crate::publish`]),
 //! reporting the outcome here ([`CountIndexReport::take_publications`]).
 //! What the scatter route builds is not returned that way: it is left in the
-//! report alone, and publishing it waits for the route's census cell (#5340).
+//! report alone ([`CompactorConfig::count_index_scatter_build`] says why).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
