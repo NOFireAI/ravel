@@ -212,7 +212,12 @@ hand, with `RAVEL_SB_TENANT_HASH_KEY_FILE` set for every one of them, on a
 fresh bucket:
 
 1. `install`, as for any run (keyed, so the store's tenancy is keyed from
-   its first write).
+   its first write). ravel-cli refuses a tenant-hash key on a bucket with no
+   `sys/tenancy` marker, and only a server start writes it, so on a fresh
+   keyed bucket `install` checks that nothing is stored under `t/`, runs
+   `store qualify`, then starts and stops the server once to pin the keyed
+   tenancy, and fails unless `sys/tenancy` then exists. A bucket with data
+   under `t/` and no marker is unkeyed and is refused.
 2. `compat-setup` runs `compat init` and then `compat activate` for
    `compaction-record` 2 (only when init left it at 1), `compaction-record`
    3, `rewrite-record` 2 and `didx` 1, in that order, each with
