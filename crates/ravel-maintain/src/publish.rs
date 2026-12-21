@@ -617,10 +617,10 @@ pub(crate) const DICT_ZSTD_CONTEXT_BYTES: u64 = 1 << 20;
 /// with their terms; the block's raw bytes and its frame, each under twice
 /// [`MAX_DICT_BLOCK_RAW_BYTES`] with growth slack; the duplicate-object check
 /// over at most [`MAX_OBJECTS`] hashes; the header it sizes, under
-/// [`SIZING_HEADER_BYTES`]; and [`DICT_ZSTD_CONTEXT_BYTES`]. Its tables fit in [`ENCODE_TABLE_BYTES`] (the assertion below), so it is at
-/// most the encode's charge, [`encode_working_bytes`] plus
-/// [`DICT_ZSTD_CONTEXT_BYTES`], and its check abandons no index the encode's
-/// check would admit.
+/// [`SIZING_HEADER_BYTES`]; and [`DICT_ZSTD_CONTEXT_BYTES`]. Its tables fit
+/// in [`ENCODE_TABLE_BYTES`] (the assertion below), so it is at most the
+/// encode's charge, [`encode_working_bytes`] plus [`DICT_ZSTD_CONTEXT_BYTES`],
+/// and its check abandons no index the encode's check would admit.
 fn sizing_working_bytes(total_blocks: u64) -> u64 {
     encode_scratch_bytes(total_blocks)
         .saturating_add(SIZING_TABLE_BYTES)

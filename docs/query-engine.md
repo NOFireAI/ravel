@@ -463,6 +463,19 @@ executor against the same statement with the switch off, and
 (`q01_zero_body_pages_through_sql_handler`) asserts the stats and the
 metric on the HTTP response and on `/metrics`.
 
+The indexes this reader reads are written by compaction when its writer
+switch is on: ravel-server's `--count-index-build`
+(`RAVEL_COUNT_INDEX_BUILD`, off by default), or the same flag on
+`ravel-cli maintain compact-bucket` and `compact-tenant`. A compaction
+publishes an index only when the `didx` family is activated in
+`sys/compat`; otherwise its output is published without one and reads
+`missing` here, so its rows are scanned. With the switch on, the builders'
+budget, 160 MiB per concurrent merge, is deducted from the merge memory
+budget before the part memory target is derived (ADR-5255 decision 7;
+[Count index switches](guides/operations/configuration.md#count-index-switches)).
+`services/ravel-server/tests/count_index_build_e2e.rs` runs the switch
+through the server's maintenance loop with `didx` active and not.
+
 The tests in `crates/ravel-query/tests/count_index_read.rs` build real RLOG
 parts and `.cidx` objects in a `MemoryStore`, fold them with the catalog
 and plan over the real resolve. They pin every row of decision 10's table

@@ -1431,6 +1431,36 @@ A cluster run by the Kubernetes operator sets the flag with
 `spec.noDeclaredStatAggregates: true`, which renders it on the gateway and
 maintain pods ([Kubernetes guide](../kubernetes.md#withholding-stamp-sums)).
 
+## Count index switches
+
+The logs count index has one switch for its writer and one for its
+reader. Both are off by default.
+
+| Flag | Env | Default | What it does |
+|---|---|---|---|
+| `--count-index-build` | `RAVEL_COUNT_INDEX_BUILD` | off | The maintenance loop builds a count index while it compacts a logs bucket and publishes it with the output. `ravel-cli maintain compact-bucket` and `compact-tenant` take the same `--count-index-build` flag. |
+| `--count-index-reads` | `RAVEL_COUNT_INDEX_READS` | off | `SELECT count(*) FROM logs WHERE has_word(body, '<word>')` is answered from the index for the outputs it covers ([query engine](../../query-engine.md#the-sql-shortcut---count-index-reads)). |
+
+`RAVEL_COUNT_INDEX_BUILD` takes `true` or `false`; any other value, `1`
+included, is refused at startup.
+
+An index is published only when the `didx` family is activated in
+`sys/compat` ([Activating the count
+index](maintenance.md#activating-the-count-index-didx)). With
+`--count-index-build` on and `didx` not activated, each output publishes
+without its index and the compaction completes.
+
+`--count-index-build` takes memory from the part size. With it on, 160 MiB
+per concurrent merge (times `--maintain-unit-concurrency`, 640 MiB at the
+default 4) is deducted from the merge memory budget before the log part
+memory target is derived. Where the memory share binds (budget / 8 /
+merges), the target drops by 20 MiB at any concurrency. An explicit
+`--maintain-l1-part-memory-target-bytes` is not changed, and a derived
+target already at its 256 MiB floor stays there, so on such a host the
+builders' memory adds to the process's. The startup line `performance
+default resolved` carries `count_index_build` and
+`count_index_deduction_bytes`.
+
 ## Retention and garbage-collection configuration
 
 These values govern when the bytes of a deleted object go away. They must
