@@ -33,11 +33,11 @@ unset exits non-zero and names it (`sb_require` in `lib.sh`).
 | `RAVEL_SB_SHARDS` | yes | `--shards` for the server, the load, the compaction and the fold |
 | `RAVEL_SB_HTTP_PORT` | yes | Port of the server's HTTP listener, bound on 127.0.0.1 |
 | `RAVEL_SB_STATE_DIR` | yes | Local directory for the adapter's state and evidence (below) |
-| `RAVEL_SB_TENANT_HASH_KEY_FILE` | for `compat-setup` and `start-maintain` | The tenant-hash key file. Set, every `ravel-cli` and `ravel-server` invocation of every verb passes `--tenant-hash-key-file` with it (as an absolute path) instead of `--tenant-hash-unkeyed`; a file that is not readable fails the verb. Unset, every invocation passes `--tenant-hash-unkeyed`. A store's tenancy is fixed at its first write, and `compat init` refuses an unkeyed store, so the S3 sequence below needs it from `install` on |
+| `RAVEL_SB_TENANT_HASH_KEY_FILE` | for the S3 verbs (`compat-setup`, `load-paced`, `start-maintain` and `stamps`, the verbs of the S3 section below) | The tenant-hash key file. Set, every `ravel-cli` and `ravel-server` invocation of every verb passes `--tenant-hash-key-file` with it (as an absolute path) instead of `--tenant-hash-unkeyed`; a file that is not readable fails the verb. Unset, every invocation passes `--tenant-hash-unkeyed`. A store's tenancy is fixed at its first write, and `compat init` refuses an unkeyed store, so the S3 sequence below needs it from `install` on |
 | `RAVEL_SB_SLICES` | for `load-paced` | Directory of pre-split `part_*.parquet` slices, loaded in name order |
 | `RAVEL_SB_SLICE_MARGIN_SECS` | no | Seconds past the hour boundary `load-paced` waits before the next slice (default 120, below 3600) |
 | `RAVEL_SB_MAINTAIN_WAIT` | no | Seconds `start-maintain` waits for every bucket to be sealed and compacted (default 21600) |
-| `RAVEL_SB_TEST_CLOCK` | no | Test hook: a file holding epoch seconds that `load-paced` and `start-maintain` read as the clock and add to instead of sleeping. Never set it in a run |
+| `RAVEL_SB_TEST_CLOCK` | no | Test hook: a file holding epoch seconds that `load-paced` and `start-maintain` read as the clock and add to instead of sleeping, and whose presence `stamps` records as `test_clock`. Never set it in a run |
 | `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log`. It must not carry a `--mode` other than `query`, a second `--mode`, `--disable-maintenance`, `--audit-mode`, `--alert-rules-file` or a newline: `start` refuses them. `start` also refuses a `RAVEL_AUDIT_MODE` other than `off` |
 | `RAVEL_SB_START_TIMEOUT` | no | Seconds `start` waits for `check` to pass (default 180) |
 | `RAVEL_SB_SCRATCH_DIR` | no | Local directory for the two-level RLOG merge's level-1 runs (`--scratch-dir`). Without it, compaction refuses a bucket whose merge would decode too many rows per input record, which fails the load. Put it on a local volume with about 1.3 times the largest bucket's input bytes free. With `RAVEL_SB_COMPACT_BUCKET_CONCURRENCY` at N, every bucket in flight uses this one directory, so size it for about 1.3 times the sum of the N largest buckets' input bytes |
@@ -203,7 +203,9 @@ fresh bucket:
    after the previous slice ended, plus `RAVEL_SB_SLICE_MARGIN_SECS`, so no
    two slices share an ingest hour. It refuses a tenant that holds objects,
    declares the columns as `load` does, runs no compaction and no fold, and
-   fails unless the `rows_written` total equals the footers' rows. It writes
+   fails when a slice's load ends in a later hour than it started in (after
+   recording that slice in `stamps.log`) and unless the `rows_written` total
+   equals the footers' rows. It writes
    `window.json` (start as for `load`, end an hour past the last slice) and
    `load-paced.json`.
 4. `start-maintain` starts `ravel-server --store s3 --tenant-hash-key-file
@@ -215,26 +217,43 @@ fresh bucket:
    unless that line shows `count_index_build=true`. It polls `maintain
    backlog --json` every `RAVEL_SB_SEAL_POLL` seconds until every (shard,
    hour) bucket is sealed and has a winning compaction record with no
-   eligible, unsealed or stranded rows, stops the server, runs `catalog fold
-   --writers-stopped`, starts a query server with `start`, and requires
-   `SELECT count(*) FROM logs` to equal the rows `load-paced` wrote. It stops
-   the server and fails as soon as the server log carries any of these
-   lines, which ravel-maintain writes: `count index not published` (any
-   reason), `count index abandoned`, `abandoning without publish` (a run past
-   `max_compaction_lifetime`) or `compaction admitted a unit whose estimate
-   passes the admission limit` (a forced grant).
+   eligible, unsealed or stranded rows, and stops the server. It then takes
+   `outputs_total`, the sum of the last backlog report's
+   `winning_compaction_records`, records it in `stamps.log`, and fails unless
+   it is above 0 and equals the server log's `count index published` lines
+   plus its `scatter route built the unit` lines: an output that built no
+   count index because its share was too small or for its tokenizer logs
+   neither line. It runs `catalog fold --writers-stopped`, fails if `rlog
+   footprint` still resolves an L0 object, starts a query server with
+   `start`, and requires `SELECT count(*) FROM logs` to equal the rows
+   `load-paced` wrote. It stops the server and fails as soon as the server
+   log cannot be read or carries any of these lines, which ravel-maintain
+   writes: `count index not published` (any reason), `count index
+   abandoned`, `count index named by the ... and not confirmed present`,
+   `abandoning without publish` (a run past `max_compaction_lifetime`) or
+   `compaction admitted a unit whose estimate passes the admission limit` (a
+   forced grant). It also fails at the first poll whose backlog report holds
+   no bucket, or any `late_rows`: late commits are counted apart from the
+   eligible, unsealed and stranded rows, and no compactor takes them, so
+   their rows would stay in L0.
 5. `stamps before`, then the existing query flow (`./benchmark.sh` without
    `--index`), then `stamps after`. `stamps` prints one `key=value` line per key, each key once, and
    appends them to `stamps.log`: `stamp_phase`, `objects` (every object
    under the tenant's prefix), `l0_objects`, `live_objects` and `live_bytes`
    (the logs data objects the catalog resolves, from `rlog footprint`),
-   `cidx_objects`, `pending_erasure` (`.dreq` with no `.done`),
-   `fold_watermark` (the logs HEAD's `watermark_hour`), `server_log` (the
+   `cidx_objects` (keys under `t/<hash>/l/cidx/`), `pending_erasure`
+   (`t/<hash>/l/del/*.dreq` with no `.done`), where `l` is the logs signal's
+   key segment, read from the keys `rlog footprint` lists (and `l`, the
+   server's `Signal::Logs` key prefix, when it lists none),
+   `fold_watermark` (the logs HEAD's `watermark_hour`), `outputs_total` (the
+   sum of `winning_compaction_records` over `maintain backlog --json`),
+   `server_log` (the
    maintain server's log), `outputs_route_scatter`, `outputs_index_published`,
    `outputs_index_not_published`, `outputs_index_abandoned`,
    `outputs_not_published_by_reason`, `outputs_not_built_by_reason` (each a
    count of that server log's lines, the last two as `reason:count` pairs or
-   `none`) and `compat_status` (`family:version` pairs, or `absent`). The
+   `none`), `compat_status` (`family:version` pairs, or `absent`) and
+   `test_clock` (`set` when `RAVEL_SB_TEST_CLOCK` is set, else `unset`). The
    only not-built reason the server logs per output is the scatter route
    (`scatter route built the unit`); `signal_not_logs`, `share_too_small`
    and `tokenizer` are not logged per output and do not appear.
@@ -254,7 +273,7 @@ Every `query` and the load's own count send that window.
 
 | File | Written by | Contents |
 |---|---|---|
-| `stamps.log` | every verb that changes state | One line per install, start (binary, sha256, `mode=query`, every flag, then the extra flags last), ready, load start and load end; per `compat-setup` step; per `load-paced` slice (its start, end, hours, wait and rows); per `start-maintain` start (binary, sha256, flags, extra flags), ready, compaction and count; and per `stamps` call (every key) |
+| `stamps.log` | every verb that changes state | One line per install, start (binary, sha256, `mode=query`, every flag, then the extra flags last), ready, load start and load end; per `compat-setup` step; per `load-paced` slice (its start, end, hours, wait and rows); per `start-maintain` start (binary, sha256, flags, extra flags), ready, compaction (buckets, polls, `outputs_total` and the published and scatter counts) and count; and per `stamps` call (every key) |
 | `server-<n>.log` | `start` | The server's own log for its n-th start |
 | `settings-<n>.txt` | `start` | The `resolved` lines of that log: every performance default and cache size the server settled on, and where each came from |
 | `qualify.out` | `install` | `ravel-cli store qualify` output, or the `head-object` answer for `sys/qualification` when the step was skipped |
@@ -267,7 +286,7 @@ Every `query` and the load's own count send that window.
 | `load-paced-*.out`, `load-paced.json` | `load-paced` | Each step's output; the footer rows, `rows_written`, and each slice's start, end and wait in epoch seconds |
 | `maintain.count` | `start-maintain` | The `n` of the maintain server's `server-<n>.log`, which `stamps` reads |
 | `maintain-backlog-<k>.json`, `maintain-backlog-cache.json` | `start-maintain` | The k-th `maintain backlog --json` report, and its record cache |
-| `maintain-fold.out`, `maintain-restart.out` | `start-maintain` | The fold's output, and the query server start for the count check |
+| `maintain-fold.out`, `maintain-footprint.json`, `maintain-restart.out` | `start-maintain` | The fold's output, the `rlog footprint --json` report after it, and the query server start for the count check |
 
 A `stats.jsonl` line carries these fields:
 

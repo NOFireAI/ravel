@@ -93,8 +93,8 @@ scatter="$(lines 'scatter route built the unit')"
 not_built="none"
 [ "$scatter" = 0 ] || not_built="scatter:$scatter"
 
-test_clock=unset
-[ -z "${RAVEL_SB_TEST_CLOCK:-}" ] || test_clock=set
+test_clock='unset'
+[ -z "${RAVEL_SB_TEST_CLOCK:-}" ] || test_clock='set'
 out="$work/stamps"
 {
   printf 'stamp_phase=%s\n' "$phase"

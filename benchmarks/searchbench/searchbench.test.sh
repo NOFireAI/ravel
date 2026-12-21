@@ -1204,8 +1204,9 @@ check "load-paced: a slice whose load ends in the next hour fails after recordin
     && grep -q "load-paced slice=1 .* start_hour=$H end_hour=$((H + 1)) " "$S3T/state/stamps.log" \
     && [ "$(grep -c "load --parquet" "$S3T/cli.argv")" = 1 ]'
 s3t_reset
+printf '%s\n' $((H * 3600)) >"$S3T/clock"
 RC=0
-(unset RAVEL_SB_TENANT_HASH_KEY_FILE; s3t_run load-paced; exit "$RC") || RC=$?
+(unset RAVEL_SB_TENANT_HASH_KEY_FILE; RAVEL_SB_TEST_CLOCK="$S3T/clock" s3t_run load-paced; exit "$RC") || RC=$?
 check "load-paced: refuses without RAVEL_SB_TENANT_HASH_KEY_FILE and calls nothing" \
   eval '[ "$RC" = 1 ] && grep -q "RAVEL_SB_TENANT_HASH_KEY_FILE is not set" "$TMP/err" && [ ! -e "$S3T/cli.argv" ]'
 
@@ -1421,6 +1422,11 @@ printf '{"total":{"object_count":1,"total_bytes":1},"objects":[{"key":"t/other/l
 FAKE_LISTING="$S3T/stamps-listing.json" s3t_run stamps after
 check "stamps: a footprint object key outside the tenant's prefix fails" \
   eval '[ "$RC" = 1 ] && grep -q "cannot read the object keys" "$TMP/err"'
+printf '{"total":{"object_count":2,"total_bytes":2},"objects":[%s,%s]}\n' \
+  '{"key":"t/abc123/l/l1/0/1/a.0000.b.rseg","level":1}' '{"key":"t/abc123/logs/l1/0/1/c.0000.d.rseg","level":1}' >"$S3T/footprint.json"
+FAKE_LISTING="$S3T/stamps-listing.json" s3t_run stamps after
+check "stamps: footprint object keys that disagree on the signal segment fail" \
+  eval '[ "$RC" = 1 ] && grep -q "carry 2 signal segments: l logs" "$TMP/err"'
 RC=0
 (unset RAVEL_SB_TENANT_HASH_KEY_FILE; s3t_run stamps after; exit "$RC") || RC=$?
 check "stamps: refuses without RAVEL_SB_TENANT_HASH_KEY_FILE" \
