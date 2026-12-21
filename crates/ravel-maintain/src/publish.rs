@@ -613,6 +613,9 @@ pub(crate) fn note_publication(
 /// started with for `family`, the family of the record that names the index,
 /// allows `version`, the version that record is then stamped at. Otherwise
 /// the reason the output publishes without one. No answer fails the run.
+/// A run that checked `family` as a written family rather than a ceiling, as
+/// the force-2 re-encode checks `compaction-record`, is bounded by that
+/// family's active version the same way.
 fn count_index_gate(
     config: &CompactorConfig,
     family: &'static str,
@@ -637,7 +640,7 @@ fn count_index_gate(
         Ok(0) => Err(NOT_PUBLISHED_DIDX_INACTIVE),
         // This build encodes container version 1 only.
         Ok(v) if v != u16::from(CONTAINER_VERSION_1) => Err(NOT_PUBLISHED_DIDX_REFUSED),
-        Ok(_) => match run.ceiling(family) {
+        Ok(_) => match run.ceiling(family).or_else(|| run.version(family)) {
             Some(c) if u32::from(c) >= version => Ok(CONTAINER_VERSION_1),
             _ => Err(NOT_PUBLISHED_RECORD_CEILING),
         },
