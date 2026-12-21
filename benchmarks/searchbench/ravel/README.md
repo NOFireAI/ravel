@@ -39,7 +39,11 @@ unset exits non-zero and names it (`sb_require` in `lib.sh`).
 | `RAVEL_SB_MAINTAIN_WAIT` | no | Seconds `start-maintain` waits for every bucket to be sealed and compacted (default 21600) |
 | `RAVEL_SB_MIN_INDEXED_OUTPUTS` | no | The fewest compaction outputs that must publish a count index for `start-maintain` to pass (default 1). Set it to the pre-registered count less the predicted scatter outputs, so a run whose outputs all took the scatter route, or built no index, fails |
 | `RAVEL_SB_TEST_CLOCK` | no | Test hook: a file holding epoch seconds that `load-paced` and `start-maintain` read as the clock and add to instead of sleeping, and whose presence `stamps` records as `test_clock`. Never set it in a run |
-| `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log`. It must not carry a `--mode` other than `query`, a second `--mode`, `--disable-maintenance`, `--audit-mode`, `--alert-rules-file` or a newline: `start` refuses them. `start` also refuses a `RAVEL_AUDIT_MODE` other than `off` |
+| `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log`. It must not carry a `--mode` other than `query`, a second `--mode`, `--disable-maintenance`, `--audit-mode`, `--alert-rules-file`, `--cache-max-bytes`, `--cache-admit`, `--decoded-cache-max-bytes`, `--disable-cache` or a newline: `start` refuses them. `start` also refuses a `RAVEL_AUDIT_MODE` other than `off` |
+| `RAVEL_SB_CACHE_MODE` | no | The cache flags `start` passes. `tail` (the default): `--cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0`, the cache ADR-5087 decision 2 sets for the ordinary driver's runs. `warm`: none, so the server runs at its own cache defaults. `cold`: `--cache-max-bytes 0 --decoded-cache-max-bytes 0`. Any other value is refused. The ordinary driver sets no mode and so gets `tail`; `rounds` sets `cold` or `warm` for each start |
+| `RAVEL_SB_COUNT_INDEX_READS` | no | `true` makes `start` pass `--count-index-reads`; `false` or unset leaves it out. Any other value is refused. `start` also refuses `--count-index-reads` in `RAVEL_SB_SERVER_EXTRA_FLAGS` and a non-empty `RAVEL_COUNT_INDEX_READS`, which the server would read itself |
+| `RAVEL_SB_ROUNDS` | no | Rounds that `rounds` runs (default 5) |
+| `RAVEL_SB_DROP_CACHES` | no | `off` makes `rounds` skip the page-cache drop, for tests; each cold try's stamp then reads `drop_caches=off`. Default `on`. Never turn it off in a run |
 | `RAVEL_SB_START_TIMEOUT` | no | Seconds `start` waits for `check` to pass (default 180) |
 | `RAVEL_SB_SCRATCH_DIR` | no | Local directory for the two-level RLOG merge's level-1 runs (`--scratch-dir`). Without it, compaction refuses a bucket whose merge would decode too many rows per input record, which fails the load. Put it on a local volume with about 1.3 times the largest bucket's input bytes free. With `RAVEL_SB_COMPACT_BUCKET_CONCURRENCY` at N, every bucket in flight uses this one directory, so size it for about 1.3 times the sum of the N largest buckets' input bytes |
 | `RAVEL_SB_SEAL_WAIT` | no | Seconds `load` may spend waiting between compaction passes while buckets are unsealed (default 5400). The passes themselves do not count against it |
@@ -64,8 +68,10 @@ and `load`, the `aws` CLI. `install` checks all of them.
   under `sys/qualify/`.
 - `start` launches `ravel-server --store s3 --tenant-hash-unkeyed --shards N
   --tenant-token-file <state>/tenant-tokens --listen-http 127.0.0.1:PORT
-  --cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0
-  --mode query`, then `RAVEL_SB_SERVER_EXTRA_FLAGS` (with
+  --mode query`, then `RAVEL_SB_SERVER_EXTRA_FLAGS`
+  (`RAVEL_SB_CACHE_MODE` adds the cache flags in the table above, for `tail`,
+  the default, and `cold`;
+  `RAVEL_SB_COUNT_INDEX_READS=true` adds `--count-index-reads`; with
   `RAVEL_SB_TENANT_HASH_KEY_FILE` set, `--tenant-hash-key-file <file>` in
   place of `--tenant-hash-unkeyed`). Every server runs in
   `--mode query`, which runs no maintenance loop and no scheduled fold (any other
@@ -79,23 +85,40 @@ and `load`, the `aws` CLI. `install` checks all of them.
   `--mode=maintain`, a trailing `--mode`), more than one mode word, or
   `--disable-maintenance` (mode all with it still runs the scheduled fold),
   `--audit-mode` or `--alert-rules-file` in either spelling (`--flag value`,
-  `--flag=value`), a newline in the extra flags, or a `RAVEL_AUDIT_MODE` in the
+  `--flag=value`), a cache flag the mode decides (`--cache-max-bytes`,
+  `--cache-admit`, `--decoded-cache-max-bytes` or `--disable-cache`, in any
+  cache mode: `RAVEL_SB_CACHE_MODE` picks them), a newline in the extra flags, or a `RAVEL_AUDIT_MODE` in the
   environment that is set and is neither empty nor `off`. Each message names the flag or
   variable. It
   prints one line on stderr at each launch naming the mode. It passes no `--cache-dir`, and it leaves
-  the catalog cache at its default. The 1 GiB read cache admits only the tail
-  sections of log data objects (trailer, footer, FIELD_DIR, PAGE_DIR,
-  SKIP_IDX, STREAM_DIR, BLOOM, POSTINGS and KEY_IDX), never a BLOCKS byte or
-  a whole-object read, and no decoded block is cached, so a hot try is served
-  metadata, not row data, from memory (ADR-5087; ADR-4991 decision 3 as
-  amended). An object whose tail is shorter than the server's suffix probe
+  the catalog cache at its default. `RAVEL_SB_CACHE_MODE` has three values:
+  - `tail`, the default, is what the ordinary SearchBench driver runs with,
+    because it calls `start` with no mode. ADR-5087 decision 2 sets these flags:
+    a 1 GiB read cache that admits log objects' tail sections and no row data,
+    and no decoded cache. The kit's judge counts row data served to a hot try as
+    a leak, so a driver run needs this mode.
+  - `warm` is the warm try of S3's `rounds` (ADR-5255 decision 11). It passes no
+    `--cache-max-bytes`, `--cache-admit` or `--decoded-cache-max-bytes`, so the
+    server's defaults apply: a read cache sized from the host's memory that
+    admits row data as well as metadata, and no decoded cache.
+  - `cold` is the cold try of S3's `rounds`: both caches at 0. The catalog's
+    byte, column-statistics and record caches keep their default sizes; they
+    start empty only because every cold try runs in a fresh server process,
+    and within one statement they can still reuse what that statement read.
+
+  `settings-<n>.txt` records the resolved sizes. In `tail` mode an object whose
+  tail is shorter than the server's suffix probe
   (128 to 256 KiB, sized per object) gets no tail caching (#5115). The server
   runs with the state directory as its working
   directory. `start` returns once `check` passes. It fails if the server exits
   first or `RAVEL_SB_START_TIMEOUT` passes. A server this state directory
   already runs is left alone when its start record in `stamps.log` (the line
   for the `server.count` start) shows `mode=query` or `--mode query` in its
-  `extra=` field; otherwise, or when `server.count` or that line is missing,
+  `extra=` field, and the cache mode and reads flag asked for (a line without
+  those two fields counts as tail with reads off), and, for warm, no
+  `--cache-max-bytes` before `extra=` (an earlier adapter's warm mode passed
+  one); otherwise, or when
+  `server.count` or that line is missing,
   `start` exits 1 and says to run `./stop` first. The bearer token is random, made on the first
   start and kept in `<state>/token`.
 - `stop` sends SIGTERM, waits up to 60 s, then sends SIGKILL. With no server
@@ -171,6 +194,8 @@ and `load`, the `aws` CLI. `install` checks all of them.
   with the server's message on stderr. A statement that starts
   `UNSUPPORTED:` sends nothing. Its reason goes to stderr with no timing
   line, and it exits 0, which the driver records as a null timing.
+- `rounds OUT` runs every statement cold and then warm, `RAVEL_SB_ROUNDS`
+  times, for experiment S3 (below).
 - `data-size` resolves the tenant's prefix with `ravel-cli tenancy resolve`.
   It then sums the sizes of every object under that prefix (data objects,
   commit records and catalog objects) with `aws s3api list-objects-v2`.
@@ -237,8 +262,28 @@ fresh bucket:
    no bucket, or any `late_rows`: late commits are counted apart from the
    eligible, unsealed and stranded rows, and no compactor takes them, so
    their rows would stay in L0.
-5. `stamps before`, then the existing query flow (`./benchmark.sh` without
-   `--index`), then `stamps after`. `stamps` prints one `key=value` line per key, each key once, and
+5. `stamps before`, then the rounds twice on the same tenant, with the count
+   index's reads on and then off, then `stamps after`, and `compare-all`
+   between the two runs. The run with reads off is the reference:
+
+   ```sh
+   ./stamps before
+   RAVEL_SB_COUNT_INDEX_READS=true  ./rounds /data/s3/reads-on
+   RAVEL_SB_COUNT_INDEX_READS=false ./rounds /data/s3/reads-off
+   ./stamps after
+   # from a Ravel checkout:
+   benchmarks/searchbench/kit/compare-all /data/s3/reads-off/cold /data/s3/reads-on/cold
+   benchmarks/searchbench/kit/compare-all /data/s3/reads-off/warm /data/s3/reads-on/warm
+   ```
+
+   Run on one arm, then the other, drift over hours (other tenants on the
+   host, the object store's own load) lands on one arm only and moves the
+   comparison of cold walls. For a pre-registered result, split the rounds:
+   run `RAVEL_SB_ROUNDS=1` per call and alternate the arms round by round
+   (on then off, then off then on), each into its own output directory, and
+   record each call's start and end time.
+
+   `stamps` prints one `key=value` line per key, each key once, and
    appends them to `stamps.log`: `stamp_phase`, `objects` (every object
    under the tenant's prefix), `l0_objects`, `live_objects` and `live_bytes`
    (the logs data objects the catalog resolves, from `rlog footprint`),
@@ -259,6 +304,63 @@ fresh bucket:
    (`scatter route built the unit`); `signal_not_logs`, `share_too_small`
    and `tokenizer` are not logged per output and do not appear.
 
+### `rounds`
+
+`rounds OUT` takes a directory that is absent or empty and needs the state
+directory's `window.json`. In each round it takes the statements in file order,
+and for each one:
+
+1. Cold try: `stop`, then the page-cache drop, `sync && sudo -n sh -c 'echo 3
+   >/proc/sys/vm/drop_caches'`, then `start` with `RAVEL_SB_CACHE_MODE=cold`,
+   then the statement once. The server is a new process with its read and
+   decoded caches at 0.
+2. Warm try: `stop`, `start` with `RAVEL_SB_CACHE_MODE=warm` (the server's own
+   cache defaults), then the same statement twice on that server. The first is
+   the priming run, which fills the caches with whatever the server's defaults
+   admit: its output is discarded, and
+   neither `OUT/warm` nor the state directory's `stats.jsonl`, `rows.jsonl`
+   and `query.calls` get anything from it. The second is the recorded try.
+
+Each warm try therefore costs one extra run of its statement: three requests
+per supported statement and round, two of them recorded.
+
+The S3 host needs passwordless `sudo` for the user that runs `rounds`: the
+page-cache drop uses `sudo -n`, which fails rather than prompt, and a failed
+drop stops the run.
+
+`rounds` refuses `RAVEL_SB_SERVER_EXTRA_FLAGS` when a flag in it names a cache
+(`--cache-max-bytes`, `--disable-cache`, `--catalog-cache-max-bytes` and so
+on), because the tries would then not run at the settings above.
+
+An `UNSUPPORTED` statement goes through the same restarts and sends nothing.
+`rounds` stops the server when it ends.
+
+| Path under `OUT` | Contents |
+|---|---|
+| `cold/round-N.results.log`, `warm/round-N.results.log` | Per statement: `===== Qn (rows: R) =====`, its text, `----- result -----` and its output. `R` is the rows returned, or `timeout` when curl's `--max-time` fired, or `err` for any other failure and for an `UNSUPPORTED` statement |
+| `cold/round-N.rows.jsonl`, `warm/round-N.rows.jsonl` | The try's `rows.jsonl` lines |
+| `cold/round-N.stats.jsonl`, `warm/round-N.stats.jsonl` | The try's `stats.jsonl` lines |
+| `stamps.log` | The `rounds` and `try` lines, which the state directory's `stamps.log` also gets |
+
+`OUT/cold` and `OUT/warm` are each a run as the kit's `compare-all` reads one.
+A `try` line carries `round`, `tag`, `cache_mode`, `count_index_reads`,
+`restarts` (the restarts made for a cold try so far, so it goes up by one at
+each cold try), `drop_caches` (`on` or `off`, `-` for a warm try), `primed` (`1` for a
+warm try whose priming run succeeded, `0` when it failed, `-` for a cold try;
+an `UNSUPPORTED` statement's priming run succeeds and sends nothing), `server_n`
+(the `n` of the start line), `call` (the counter in `stats.jsonl`, `-` when
+nothing was sent) and `outcome` (`answered`, `refused`, `err` or `timeout`).
+
+A try that fails or times out is logged and the run goes on; `rounds`
+then exits 1 at the end with the number of failed tries. A failed priming run
+does the same: it is reported on stderr, `stamps.log` gets a `prime failed`
+line with its `round`, `tag`, `server_n` and `outcome`, the recorded try still
+runs with `primed=0`, and the `rounds end` line counts it in `primes_failed`. The run stops at once,
+with exit 1, when the page-cache drop fails (the message names its exit
+status, and `stamps.log` gets `rounds failed drop_caches=failed exit=N`), when
+`start` fails or launches no new server, or when a try did not add the
+`stats.jsonl` and `rows.jsonl` lines its outcome calls for.
+
 ## The query window
 
 Ravel buckets rows that `ravel-cli load` writes by load time, not by their own
@@ -274,7 +376,7 @@ Every `query` and the load's own count send that window.
 
 | File | Written by | Contents |
 |---|---|---|
-| `stamps.log` | every verb that changes state | One line per install, start (binary, sha256, `mode=query`, every flag, then the extra flags last), ready, load start and load end; per `compat-setup` step; per `load-paced` slice (its start, end, hours, wait and rows); per `start-maintain` start (binary, sha256, flags, extra flags), ready, compaction (buckets, polls, `outputs_total` and the published and scatter counts) and count; and per `stamps` call (every key) |
+| `stamps.log` | every verb that changes state | One line per install, start (binary, sha256, `mode=query`, every flag, `cache_mode`, `count_index_reads`, then the extra flags last), ready, load start and load end; per `compat-setup` step; per `load-paced` slice (its start, end, hours, wait and rows); per `start-maintain` start (binary, sha256, flags, extra flags), ready, compaction (buckets, polls, `outputs_total` and the published and scatter counts) and count; per `stamps` call (every key); and per `rounds` run and try |
 | `server-<n>.log` | `start` | The server's own log for its n-th start |
 | `settings-<n>.txt` | `start` | The `resolved` lines of that log: every performance default and cache size the server settled on, and where each came from |
 | `qualify.out` | `install` | `ravel-cli store qualify` output, or the `head-object` answer for `sys/qualification` when the step was skipped |
@@ -340,6 +442,17 @@ A `stats.jsonl` line carries these fields:
     `unplannedGetRequests`.
   - From the `plan` entry: `planWholeObjectWireBytes`, its
     `wholeObjectWireBytes`.
+- `countIndex`: the response's `stats.countIndex` object, unchanged. The key is
+  absent when the response has no such object, which is how the server answers
+  a statement that planned no count-index read. S3 reads these from it
+  (docs/query-engine.md):
+  - `outputs`, the compaction outputs per outcome, and `coveredRows`, the rows
+    counted from the index.
+  - `reads.probe.getRequests` and `reads.plan.getRequests`: the GETs of the
+    index objects, and of the block index of objects that straddle the window.
+  - `verifyBlocksDecoded` and `edgeBlocksDecoded`: the body blocks decoded for
+    outputs with a pending erasure, and at the window's edges.
+  - `scanSegments`: the segments handed whole to the scan.
 
 A `rows.jsonl` line carries `tag`, `call` (the same counter as the stats line
 of that call), `columns` (the column names) and `rows` (the rows as the

@@ -94,6 +94,26 @@ sb_tenancy_args() {
   SB_TENANCY_ARGS=(--tenant-hash-key-file "$f")
 }
 
+# sb_cache_mode: sets SB_CACHE_MODE from RAVEL_SB_CACHE_MODE: tail (the
+# default), warm or cold.
+sb_cache_mode() {
+  SB_CACHE_MODE="${RAVEL_SB_CACHE_MODE:-tail}"
+  case "$SB_CACHE_MODE" in
+    tail | warm | cold) ;;
+    *) sb_die "RAVEL_SB_CACHE_MODE must be tail, warm or cold, got '$SB_CACHE_MODE'" ;;
+  esac
+}
+
+# sb_count_index_reads: sets SB_COUNT_INDEX_READS from
+# RAVEL_SB_COUNT_INDEX_READS, true or false (the default).
+sb_count_index_reads() {
+  SB_COUNT_INDEX_READS="${RAVEL_SB_COUNT_INDEX_READS:-false}"
+  case "$SB_COUNT_INDEX_READS" in
+    true | false) ;;
+    *) sb_die "RAVEL_SB_COUNT_INDEX_READS must be true or false, got '$SB_COUNT_INDEX_READS'" ;;
+  esac
+}
+
 # sb_cli ARGS...: ravel-cli against the configured store.
 sb_cli() {
   sb_tenancy_args
