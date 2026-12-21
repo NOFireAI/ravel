@@ -5142,8 +5142,9 @@ mod tests {
     /// superseded target, publishing a genuinely new second-generation no-op
     /// record rather than colliding with the first.
     ///
-    /// Flip-line proof: deleting the `live_rewrite_naming_all` skip
-    /// guard in `erasure_rewrite_bucket` makes the second pass publish a second
+    /// Flip-line proof: deleting the skip in `erasure_rewrite_bucket` that
+    /// returns `AlreadyApplied` when the live rewrite record names every
+    /// overlapping request makes the second pass publish a second
     /// `RewriteRecord`, growing `rewrite_record_keys` to 2 and failing the
     /// `len() == 1` assertion below (and returning `Rewritten`, failing the
     /// `AlreadyApplied` assertion).
