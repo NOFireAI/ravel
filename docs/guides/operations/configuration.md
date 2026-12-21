@@ -1450,6 +1450,15 @@ index](maintenance.md#activating-the-count-index-didx)). With
 `--count-index-build` on and `didx` not activated, each output publishes
 without its index and the compaction completes.
 
+The flag has effect only in a process that runs the maintenance loop
+(`--mode maintain`, or `--mode all` without `--disable-maintenance`),
+because that loop is where the compat policy a publication checks is
+installed. A compaction without an installed compat policy publishes no
+index and reports reason `no_policy`. An output the scatter route
+(`--maintain-rlog-scatter`, on by default in the maintenance loop) writes
+gets no index (reason `scatter`), and the memory deduction below still
+applies.
+
 `--count-index-build` takes memory from the part size. With it on, 160 MiB
 per concurrent merge (times `--maintain-unit-concurrency`, 640 MiB at the
 default 4) is deducted from the merge memory budget before the log part
