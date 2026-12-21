@@ -2450,22 +2450,25 @@ pub struct CompactorConfig {
     /// ravel-server turns it off with `--no-maintain-rlog-scatter`;
     /// `ravel-cli maintain` keeps it off.
     pub rlog_scatter_route: bool,
-    /// Whether RLOG compaction and the erasure rewrite of a logs output build
-    /// a count index over its body tokens while they encode the parts
-    /// (docs/adrs/5255-persistent-count-index.md decisions 1, 7 and 8). The
-    /// single-level merge and the two-level merge's level 2 build it; the
-    /// erasure rewrite's single-level merge builds it over the rows it keeps.
+    /// Whether RLOG compaction, the erasure rewrite and the force-2 re-encode
+    /// of a logs output build a count index over its body tokens while they
+    /// encode the parts (docs/adrs/5255-persistent-count-index.md decisions 1,
+    /// 7 and 8). The single-level merge and the two-level merge's level 2
+    /// build it; the erasure rewrite's single-level merge builds it over the
+    /// rows it keeps, and the force-2 re-encode's over its re-encoded output.
     /// Each of these reports [`crate::CountIndexResult::NotBuilt`] instead: an
     /// output of any other signal (the query-audit shard), the scatter route,
     /// and a per-worker share of [`Self::count_index_builder_budget_bytes`]
-    /// too small to start a builder. The force-2 re-encode builds none and
-    /// reports nothing. No failure of the index fails the run. The result is
-    /// left in [`Self::count_index_report`], and the publish step encodes and
-    /// PUTs a finished index and names it in the record only when `didx` is
-    /// active and the run's record ceiling allows the version a record naming
-    /// it needs: `compaction-record` 3 for compaction, `rewrite-record` 2 for
-    /// the erasure rewrite ([`crate::publish`]). With it off no builder, sink
-    /// or staging exists.
+    /// too small to start a builder. No failure of the index fails the run.
+    /// The result is left in [`Self::count_index_report`], and the publish
+    /// step encodes and PUTs a finished index and names it in the record only
+    /// when `didx` is active and the run allows the version a record naming
+    /// it needs: `compaction-record` 3 for compaction and the force-2
+    /// re-encode, `rewrite-record` 2 for the erasure rewrite
+    /// ([`crate::publish`]). Compaction and the erasure rewrite are bounded
+    /// by their run's ceiling for that family; the force-2 re-encode checks
+    /// `compaction-record` as a written family, so it is bounded by that
+    /// family's active version. With it off no builder, sink or staging exists.
     /// Default `false`. `ravel-server --count-index-build` sets it for the
     /// maintenance loop. `ravel-cli maintain` keeps it off, and the
     /// `ravel-bench` S1c census sets it and installs no compat policy.
@@ -2485,8 +2488,8 @@ pub struct CompactorConfig {
     /// `ravel-server` calls it where it derives the part target. No flag sets
     /// this budget. Read only when [`Self::count_index_build`] is on.
     pub count_index_builder_budget_bytes: u64,
-    /// Where compaction and the erasure rewrite record each output's
-    /// count-index result, its publication and the `count_index_abandoned`
+    /// Where compaction, the erasure rewrite and the force-2 re-encode record
+    /// each output's count-index result, its publication and the `count_index_abandoned`
     /// count, for tests and the census. `None` in every binary. Default
     /// `None`.
     pub count_index_report: Option<crate::CountIndexReport>,
@@ -2858,14 +2861,15 @@ pub struct CompactorConfig {
     /// by hand claims nothing, because the acquisition happens in the driver.
     /// Default `None`, which makes every checkpoint a single `Option` check.
     pub claim_guard: Option<crate::claim_guard::ClaimGuard>,
-    /// Whether this process may write a version 2 (superseding) compaction
-    /// record: ADR-0066's force 2 re-encode of a below-target compaction part
+    /// Whether this process may write a superseding compaction record
+    /// (version 2, or version 3 when it names a count index): ADR-0066's
+    /// force 2 re-encode of a below-target compaction part
     /// set ([`crate::rewrite::reencode_compaction_parts`]). Default `false`.
     /// The force 2 amendment's rollout rule (item 8) applies: a build that
     /// cannot read version 2 records fails every resolve over a bucket holding
     /// one, and the record is immutable, so this is turned on only once every
     /// node and the release before the running one read version 2. Turning it
-    /// off stops new version 2 records and leaves existing ones in place.
+    /// off stops new superseding records and leaves existing ones in place.
     pub reencode_writer_enabled: bool,
     /// The `sys/compat` write policy (ADR-4233 decisions 3, 4 and 7). When
     /// set, compaction, migrate, the force 2 re-encode and the erasure rewrite
