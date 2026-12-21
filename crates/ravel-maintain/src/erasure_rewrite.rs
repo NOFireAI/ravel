@@ -60,6 +60,17 @@
 //! compaction's record ranges, because its keep drops erased records and the
 //! range cut's record count is the inputs' footer sum, not its output.
 //!
+//! ## The count index of a logs output
+//!
+//! With `count_index_build` on, the logs merge builds the count index of the
+//! rewritten output over the records it kept (ADR-5255 decision 8), so an
+//! erased row is never counted. [`publish_rewrite_record`] PUTs it
+//! `CreateIfAbsent` before the record, which names it in field 12 at
+//! `format_version` 2, under the gates compaction's publish uses with the
+//! `rewrite-record` ceiling in place of `compaction-record`'s. An index any
+//! gate or fault leaves out publishes the record at version 1 without it, and
+//! the rewrite goes on. Metrics and spans outputs carry none.
+//!
 //! ## Exemplars are filtered by the erasure predicate
 //!
 //! An erasure rewrite must drop matching exemplars along with matching
@@ -106,12 +117,13 @@ use crate::clock::Clock;
 use crate::compact::{ClaimAcquisition, CompactionInputSkipReason};
 use crate::config::{CompactorConfig, NS_PER_HOUR};
 use crate::error::{MaintainError, Result};
-use crate::publish::PublishOutcome;
+use crate::publish::{self, IndexCarrier, PublishOutcome};
 use crate::reachability::{
     HeadRead, SnapshotBlock, SnapshotGate, SnapshotObject, SnapshotReachability,
 };
 use crate::read::{BucketListing, InputCatalog, RunPlan, SeriesPlan};
 use crate::rewrite::relist_changed;
+use crate::rlog::count_index::{CountIndexPublication, NOT_PUBLISHED_DEADLINE, OutputCountIndex};
 use crate::scan::MaintainMemo;
 use crate::sweep::{LeaseCheck, SweepMode, canonical_request_id, gather_superseded_groups};
 use crate::{rlog, rspan_codec};
@@ -1100,6 +1112,9 @@ fn first_dropping_request(
 /// the round-one over-retention was silent precisely because nothing counted
 /// exemplars. Always zero on the logs/spans build paths, which carry no
 /// metrics-style exemplar section.
+///
+/// `count_index` is the logs output's built count index with its parts' block
+/// counts, when the merge built one; metrics and spans builds carry none.
 #[derive(Debug)]
 pub struct RewriteBuild {
     pub parts: Vec<BuiltPart>,
@@ -1108,6 +1123,7 @@ pub struct RewriteBuild {
     pub drops: Vec<RewriteDrop>,
     pub exemplars_kept: u64,
     pub exemplars_dropped: u64,
+    pub count_index: Option<OutputCountIndex>,
 }
 
 /// Decode-filter-reencode one bucket's live record set against every
@@ -1506,6 +1522,7 @@ pub async fn build_rewrite(
         drops,
         exemplars_kept,
         exemplars_dropped,
+        count_index: None,
     })
 }
 
@@ -1760,6 +1777,9 @@ pub async fn build_rewrite_logs(
         // after the conservation gate passes (ADR-0979 decision 3).
         true,
         rlog::RangeCut::Off,
+        // The rewritten output's count index (ADR-5255 decision 8), built
+        // over the kept records only.
+        rlog::CountIndexChoice::Plan,
         &mut |record| match first_dropping_log_request(requests, record, &mut last_view)? {
             Some(i) => {
                 dropped_counts[i] += 1;
@@ -1781,6 +1801,8 @@ pub async fn build_rewrite_logs(
         })
         .collect();
 
+    let count_index =
+        rlog::output_count_index(config, bucket, merged.count_index, merged.count_index_parts);
     Ok(RewriteBuild {
         parts: merged.parts,
         input_sample_count: merged.input_record_count,
@@ -1789,6 +1811,7 @@ pub async fn build_rewrite_logs(
         // Logs/spans carry no metrics-style exemplar section on this path.
         exemplars_kept: 0,
         exemplars_dropped: 0,
+        count_index,
     })
 }
 
@@ -1913,6 +1936,7 @@ pub async fn build_rewrite_spans(
         // Logs/spans carry no metrics-style exemplar section on this path.
         exemplars_kept: 0,
         exemplars_dropped: 0,
+        count_index: None,
     })
 }
 
@@ -2056,11 +2080,7 @@ pub async fn publish_rewrite_record(
     start_ns: i64,
 ) -> Result<PublishOutcome> {
     let now = clock.now_ns();
-    if now.saturating_sub(start_ns) > config.max_compaction_lifetime_ns {
-        tracing::warn!(
-            elapsed_ns = now.saturating_sub(start_ns),
-            "erasure rewrite run exceeded max_compaction_lifetime; abandoning without publish"
-        );
+    if rewrite_past_deadline(config, now, start_ns) {
         return Ok(PublishOutcome::Abandoned);
     }
 
@@ -2167,16 +2187,16 @@ pub async fn publish_rewrite_record(
     erasure::stamp_rewrite_format_version(&mut record);
     check_rewrite_record_ceiling(config.compat_run.as_ref(), record.format_version)?;
 
+    // Field 12 is outside the `input_set_hash` preimage (ADR-5255 decision
+    // 5), so naming an index below leaves this key unchanged.
     let record_key = keys::rewrite_record_key_for(&record)?;
-    let payload = record.encode_to_vec();
-    let checksum = UploadChecksum::Crc32c(crc32c::crc32c(&payload));
-    let opts = PutOptions::create_if_absent().with_checksum(checksum);
 
     // Dry-run: assembled identically, publishing PUT skipped, exactly like
     // `publish_record_with_conservation`'s dry-run short-circuit. Applies to
     // the parts too: `build.rs`'s own build path skips `put_part` under
     // `dry_run` for the same reason (a dry run reports what it would have
-    // written, without writing it).
+    // written, without writing it). The index is PUT only for a record that
+    // is PUT, so a dry run assembles the record without it.
     if config.dry_run {
         return Ok(PublishOutcome::Published);
     }
@@ -2192,6 +2212,51 @@ pub async fn publish_rewrite_record(
         crate::build::put_part(store, part, config.compat_run.as_ref(), retry).await?;
     }
 
+    // The logs output's count index, PUT `CreateIfAbsent` after its parts and
+    // before the record that names it (ADR-5255 decision 8 and the
+    // writer-scope amendment). Every gate or fault that leaves it out
+    // publishes the record at version 1 without field 12.
+    let staged_index = publish::stage_count_index(
+        store,
+        config,
+        bucket,
+        IndexCarrier::Rewrite,
+        &input_set_hash,
+        &build.parts,
+        build.count_index.as_ref(),
+    )
+    .await?;
+    // The index step runs after the deadline check above whatever its
+    // outcome, so a rewrite that had an index checks again before the record
+    // PUT. An index already PUT is left to the unreferenced sweep.
+    if build.count_index.is_some() {
+        let now = clock.now_ns();
+        if rewrite_past_deadline(config, now, start_ns) {
+            if staged_index.is_some() {
+                publish::note_publication(
+                    config,
+                    bucket,
+                    IndexCarrier::Rewrite,
+                    CountIndexPublication::NotPublished {
+                        reason: NOT_PUBLISHED_DEADLINE,
+                    },
+                );
+            }
+            return Ok(PublishOutcome::Abandoned);
+        }
+        record.created_unix_ns = now;
+    }
+    if let Some(staged) = &staged_index {
+        record.count_index = Some(staged.reference.clone());
+        // Version 2; the gate that staged the index required a
+        // `rewrite-record` ceiling of 2, so this check passes.
+        erasure::stamp_rewrite_format_version(&mut record);
+        check_rewrite_record_ceiling(config.compat_run.as_ref(), record.format_version)?;
+    }
+    let payload = record.encode_to_vec();
+    let checksum = UploadChecksum::Crc32c(crc32c::crc32c(&payload));
+    let opts = PutOptions::create_if_absent().with_checksum(checksum);
+
     crate::compat_policy::before_put(config.compat_run.as_ref(), store).await?;
     match store.put(&record_key, payload.into(), opts).await {
         Ok(_) => {
@@ -2199,12 +2264,23 @@ pub async fn publish_rewrite_record(
                 key = %record_key,
                 parts = record.parts.len(),
                 drops = record.drops.len(),
+                format_version = record.format_version,
                 "erasure rewrite record published"
             );
             ravel_invariant::inv_reachable!(
                 "erasure: a rewrite record published",
                 std::collections::BTreeMap::from([("record_key", record_key.clone())])
             );
+            if let Some(staged) = staged_index {
+                publish::finish_published_index(
+                    store,
+                    config,
+                    bucket,
+                    IndexCarrier::Rewrite,
+                    staged,
+                )
+                .await;
+            }
             Ok(PublishOutcome::Published)
         }
         Err(StoreError::AlreadyExists) => {
@@ -2214,11 +2290,27 @@ pub async fn publish_rewrite_record(
                 &input_set_hash,
                 &build.parts,
                 config,
+                bucket,
+                staged_index.map(|s| s.key),
             )
             .await
         }
         Err(e) => Err(MaintainError::Store(e)),
     }
+}
+
+/// The rewrite's `max_compaction_lifetime` deadline: past it at `now`, the
+/// run must not publish, so the unreferenced sweep stays safe. Logs when it
+/// is past.
+fn rewrite_past_deadline(config: &CompactorConfig, now: i64, start_ns: i64) -> bool {
+    if now.saturating_sub(start_ns) <= config.max_compaction_lifetime_ns {
+        return false;
+    }
+    tracing::warn!(
+        elapsed_ns = now.saturating_sub(start_ns),
+        "erasure rewrite run exceeded max_compaction_lifetime; abandoning without publish"
+    );
+    true
 }
 
 /// GET the rewrite record that beat us. Same `input_set_hash`: HEAD every
@@ -2229,12 +2321,19 @@ pub async fn publish_rewrite_record(
 /// never a `CompactionRecord`). Different `input_set_hash`: a sealed bucket
 /// cannot legitimately hold two rewrite generations at once, so alarm and
 /// stop without deleting anything.
+///
+/// Once converged, the index the winner names is HEAD-checked
+/// ([`publish::check_winner_index`]). `own_index`, the key of the index this
+/// run PUT, is never named or deleted here: when the winner names another
+/// key it is left to the unreferenced sweep.
 async fn resolve_already_exists_rewrite(
     store: &dyn ObjectStoreBackend,
     record_key: &str,
     our_hash: &[u8; 32],
     our_parts: &[BuiltPart],
     config: &CompactorConfig,
+    bucket: &Bucket,
+    own_index: Option<String>,
 ) -> Result<PublishOutcome> {
     let winner = get_rewrite_record(store, record_key).await?;
 
@@ -2270,6 +2369,15 @@ async fn resolve_already_exists_rewrite(
         parts_repaired = repaired,
         "converged on prior erasure rewrite record"
     );
+    publish::check_winner_index(
+        store,
+        config,
+        bucket,
+        IndexCarrier::Rewrite,
+        &winner.encode_to_vec(),
+        own_index,
+    )
+    .await;
     Ok(PublishOutcome::Converged {
         parts_repaired: repaired,
     })
@@ -4528,6 +4636,7 @@ mod tests {
             }],
             exemplars_kept: 0,
             exemplars_dropped: 0,
+            count_index: None,
         };
 
         let err = publish_rewrite_record(
@@ -4589,6 +4698,7 @@ mod tests {
             // on exemplar disposition, only on the supersession guard.
             exemplars_kept: 0,
             exemplars_dropped: 0,
+            count_index: None,
         };
 
         let err = publish_rewrite_record(
@@ -5635,6 +5745,7 @@ mod tests {
             }],
             exemplars_kept: 0,
             exemplars_dropped: 0,
+            count_index: None,
         };
 
         let err = publish_rewrite_record(
@@ -6986,6 +7097,7 @@ mod tests {
             }],
             exemplars_kept: 0,
             exemplars_dropped: 0,
+            count_index: None,
         };
 
         let err = publish_rewrite_record(

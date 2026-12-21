@@ -550,6 +550,7 @@ impl SegmentCodec for RlogCodec {
             // RAM.
             false,
             GeometryCheck::Refuse(&catalogs),
+            CountIndexChoice::Plan,
             // Compaction keeps every record, so the inputs' footer sum is its
             // output count and its parts cut into ranges the same on both
             // routes.
@@ -557,17 +558,8 @@ impl SegmentCodec for RlogCodec {
             &mut |_| Ok(true),
         )
         .await?;
-        let part_blocks = merged.count_index_parts;
-        let count_index = merged.count_index.and_then(|result| {
-            note_count_index(config, bucket, &result);
-            match result {
-                CountIndexResult::Built(output) => Some(OutputCountIndex {
-                    output,
-                    part_blocks,
-                }),
-                CountIndexResult::NotBuilt { .. } => None,
-            }
-        });
+        let count_index =
+            output_count_index(config, bucket, merged.count_index, merged.count_index_parts);
         Ok(BuiltOutput {
             parts: merged.parts,
             count_index,
@@ -575,9 +567,29 @@ impl SegmentCodec for RlogCodec {
     }
 }
 
+/// The built count index of one merge's output, paired with its committed
+/// parts' block counts for the publish step, after the result is reported
+/// ([`note_count_index`]). `None` when the merge built none.
+pub(crate) fn output_count_index(
+    config: &CompactorConfig,
+    bucket: &Bucket,
+    result: Option<CountIndexResult>,
+    part_blocks: Vec<(u32, u64)>,
+) -> Option<OutputCountIndex> {
+    result.and_then(|result| {
+        note_count_index(config, bucket, &result);
+        match result {
+            CountIndexResult::Built(output) => Some(OutputCountIndex {
+                output,
+                part_blocks,
+            }),
+            CountIndexResult::NotBuilt { .. } => None,
+        }
+    })
+}
+
 /// Logs an abandoned count index and leaves the output's result in the
-/// installed report (ADR-5255 decision 7). The compaction itself goes on
-/// either way.
+/// installed report (ADR-5255 decision 7). The run itself goes on either way.
 fn note_count_index(config: &CompactorConfig, bucket: &Bucket, result: &CountIndexResult) {
     if let CountIndexResult::Built(out) = result
         && let Some(cause) = out.abandoned
@@ -588,7 +600,8 @@ fn note_count_index(config: &CompactorConfig, bucket: &Bucket, result: &CountInd
             ingest_hour_bucket = bucket.ingest_hour_bucket,
             reason = %cause.reason(),
             cause = %cause,
-            "count index abandoned for this compaction output; the output is published without it"
+            "count index abandoned for this compaction output or erasure rewrite output; \
+             the output is published without it"
         );
     }
     if let Some(report) = &config.count_index_report {
@@ -1330,10 +1343,11 @@ pub(crate) struct MergeOutput {
 /// [`BuiltPart::put_already_existed`] flags it for the caller's post-publish
 /// HEAD verification, since a dropped-bytes part cannot be repaired from RAM.
 ///
-/// This route runs with the geometry check off and builds no count index,
-/// whatever `count_index_build` says. The erasure rewrite and the force-2
-/// re-encode reach the merge through it, so they publish without one though
-/// ADR-5255 decision 7 lists them as builders; #5268 adds them.
+/// This route runs with the geometry check off, so its output is single-level
+/// with no range cut unless `range_cut` asks. `count_index` is the caller's
+/// choice: [`CountIndexChoice::Plan`] builds the output's count index when
+/// [`count_index::plan_for`] allows it, over the records `keep` kept, and
+/// [`CountIndexChoice::Off`] builds none whatever `count_index_build` says.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn merge_catalogs(
     store: &dyn ObjectStoreBackend,
@@ -1346,6 +1360,7 @@ pub(crate) async fn merge_catalogs(
     dry_run: bool,
     retain_bytes: bool,
     range_cut: RangeCut,
+    count_index: CountIndexChoice,
     keep: &mut (dyn FnMut(&LogRecord) -> Result<bool> + Send),
 ) -> Result<MergeOutput> {
     merge_catalogs_with_geometry(
@@ -1359,10 +1374,22 @@ pub(crate) async fn merge_catalogs(
         dry_run,
         retain_bytes,
         GeometryCheck::Off,
+        count_index,
         range_cut,
         keep,
     )
     .await
+}
+
+/// Whether a merge's caller asks for its output's count index (ADR-5255
+/// decisions 7 and 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CountIndexChoice {
+    /// No builder runs and nothing is reported.
+    Off,
+    /// Build when [`count_index::plan_for`] allows it: `count_index_build`
+    /// on, a logs output, and a passing tokenizer check.
+    Plan,
 }
 
 /// Whether [`merge_catalogs_with_geometry`] refuses a cursor plan whose
@@ -1426,6 +1453,7 @@ async fn merge_catalogs_with_geometry(
     dry_run: bool,
     retain_bytes: bool,
     geometry: GeometryCheck<'_>,
+    count_index: CountIndexChoice,
     range_cut: RangeCut,
     keep: &mut (dyn FnMut(&LogRecord) -> Result<bool> + Send),
 ) -> Result<MergeOutput> {
@@ -1551,16 +1579,13 @@ async fn merge_catalogs_with_geometry(
         )?),
         RangeCut::Off => None,
     };
-    // Only compaction asks for the D0 refusal, and only compaction of a logs
-    // output builds a count index (ADR-5255 decisions 1 and 7). The erasure
-    // rewrite and the force-2 re-encode reach this merge through
-    // `merge_catalogs` with the check off and build none, though decision 7
-    // lists them; #5268 adds them.
-    let index_plan = match geometry {
-        GeometryCheck::Refuse(_) => count_index::plan_for(config, bucket.signal, || {
+    // Only a logs output builds a count index (ADR-5255 decision 1), and
+    // only for a caller that asks: compaction and the erasure rewrite.
+    let index_plan = match count_index {
+        CountIndexChoice::Plan => count_index::plan_for(config, bucket.signal, || {
             count_index::tokenizer_check(config)
         }),
-        GeometryCheck::Off => IndexPlan::Off,
+        CountIndexChoice::Off => IndexPlan::Off,
     };
     // Only a bucket the D0 refusal would stop merges in two levels, and only
     // when the process has scratch to hold the runs (ADR-3853 D0, D1); every
