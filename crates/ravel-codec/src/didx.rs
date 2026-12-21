@@ -39,8 +39,8 @@
 //! decode the header and check its fields, kind 1's directory shape and the
 //! sections.
 //!
-//! No writer emits this format yet: #5268 adds the writer and #5267 the
-//! reader.
+//! Compaction's publish step writes it (`ravel-maintain`, #5268) and
+//! `ravel_query::count_index_read` reads it (#5267).
 
 use std::fmt;
 use std::ops::Range;
@@ -50,7 +50,7 @@ use ravel_proto::catalog::v1::{
     DerivedIndexBindingKind, DerivedIndexHeader, DerivedIndexTokenClass,
 };
 
-use crate::count_index::{CI_CAP, CI_DIVISOR, CountIndexOutput, CountStream};
+use crate::count_index::{CI_CAP, CI_DIVISOR, CountIndexOutput, CountStream, IndexedTerm};
 use crate::tokenizer::{TOKEN_MAX_BYTES, TOKENIZER_ID};
 use crate::varint::{get_uvarint, put_uvarint};
 
@@ -356,103 +356,24 @@ pub struct ParsedTail {
 /// them: strictly ascending, at most [`CI_CAP`], each of 1 to 64 bytes and
 /// passing `df * CI_DIVISOR > total_blocks`, with `df` and `rows_total`
 /// matching its counts. Each term's payload is the smaller of the bitset and
-/// dense forms, the bitset form on a tie.
+/// dense forms, the bitset form on a tie. The object is
+/// [`encoded_count_index_len`] bytes long, and the encode holds at most
+/// [`encode_working_bytes`] of it at once.
 pub fn encode_count_index(
     binding: &CountIndexBinding,
     objects: &[CoveredObject],
     output: &CountIndexOutput,
     meta: &CountIndexMeta,
 ) -> Result<EncodedCountIndex, DidxError> {
-    if let Some(cause) = &output.abandoned {
-        return Err(encode_err(format!(
-            "the output's index is abandoned: {cause}"
-        )));
-    }
-    if objects.is_empty() || objects.len() > MAX_OBJECTS {
-        return Err(encode_err(format!(
-            "{} objects, expected 1 to {MAX_OBJECTS}",
-            objects.len()
-        )));
-    }
-    let mut seen = std::collections::HashSet::with_capacity(objects.len());
-    let mut block_sum = 0u64;
-    for o in objects {
-        if !seen.insert(o.content_hash) {
-            return Err(encode_err("an object is listed twice"));
-        }
-        block_sum += u64::from(o.block_count);
-    }
-    let total_blocks = output.total_blocks;
-    // A reader refuses META with no blocks as corrupt.
-    if total_blocks == 0 {
-        return Err(encode_err("the output holds no blocks"));
-    }
-    if block_sum != total_blocks {
-        return Err(encode_err(format!(
-            "objects hold {block_sum} blocks, the output {total_blocks}"
-        )));
-    }
-    if output.terms.len() > CI_CAP {
-        return Err(encode_err(format!(
-            "{} terms, the cap is {CI_CAP}",
-            output.terms.len()
-        )));
-    }
-    if meta.builder_id.len() > MAX_BUILDER_ID_BYTES {
-        return Err(encode_err(format!(
-            "builder id of {} bytes, at most {MAX_BUILDER_ID_BYTES}",
-            meta.builder_id.len()
-        )));
-    }
+    let total_blocks = check_encode_inputs(objects, output, meta)?;
 
     // PAYLOAD and the entries naming it.
     let mut payload = Vec::new();
     let mut entries: Vec<DictEntry> = Vec::with_capacity(output.terms.len());
     let mut prev: Option<&[u8]> = None;
     for t in &output.terms {
-        if t.term.is_empty() || t.term.len() > TOKEN_MAX_BYTES {
-            return Err(encode_err(format!(
-                "a term of {} bytes, expected 1 to {TOKEN_MAX_BYTES}",
-                t.term.len()
-            )));
-        }
-        if prev.is_some_and(|p| p >= t.term.as_slice()) {
-            return Err(encode_err("terms are not strictly ascending"));
-        }
+        entries.push(term_entry(t, prev, total_blocks, 0, &mut payload)?);
         prev = Some(&t.term);
-        let counts: Vec<(u64, u64)> = t
-            .counts
-            .iter()
-            .collect::<Result<_, _>>()
-            .map_err(|e| encode_err(format!("a term's counts: {e}")))?;
-        let df = counts.len() as u64;
-        let rows: u64 = counts
-            .iter()
-            .try_fold(0u64, |acc, &(_, r)| acc.checked_add(r))
-            .ok_or_else(|| encode_err("a term's rows overflow"))?;
-        if df != t.df || rows != t.rows_total || df == 0 {
-            return Err(encode_err(format!(
-                "a term's df {} and rows_total {} disagree with its counts ({df}, {rows})",
-                t.df, t.rows_total
-            )));
-        }
-        if df.saturating_mul(CI_DIVISOR) <= total_blocks {
-            return Err(encode_err(format!(
-                "a term in {df} of {total_blocks} blocks fails CI(1/{CI_DIVISOR})"
-            )));
-        }
-        let offset = payload.len() as u64;
-        let form = encode_payload(&counts, total_blocks, &mut payload)?;
-        let len = payload.len() as u64 - offset;
-        entries.push(DictEntry {
-            term: t.term.clone(),
-            df,
-            rows_total: rows,
-            form,
-            payload_offset: offset,
-            payload_len: len,
-            payload_crc32c: crc32c::crc32c(&payload[offset as usize..]),
-        });
     }
 
     // DICT and SPARSE.
@@ -465,46 +386,18 @@ pub fn encode_count_index(
         sparse.push(first.len() as u8);
         sparse.extend_from_slice(first);
         sparse.extend_from_slice(&(dict.len() as u64).to_le_bytes());
-        let raw = encode_dict_block(block);
-        let frame = crate::zstd_frame::compress(&raw, DICT_ZSTD_LEVEL)
-            .map_err(|e| encode_err(format!("DICT block compression: {e}")))?;
+        let frame = dict_frame(block)?;
         dict.extend_from_slice(&frame);
         dict.extend_from_slice(&crc32c::crc32c(&frame).to_le_bytes());
     }
 
-    // OBJECTS.
-    let mut objects_bytes = Vec::with_capacity(4 + objects.len() * OBJECT_ENTRY_LEN);
-    objects_bytes.extend_from_slice(&(objects.len() as u32).to_le_bytes());
-    for o in objects {
-        objects_bytes.extend_from_slice(&o.content_hash);
-        objects_bytes.extend_from_slice(&o.block_count.to_le_bytes());
-    }
-
-    // META.
-    let mut meta_bytes = Vec::with_capacity(META_FIXED_LEN + meta.builder_id.len());
-    meta_bytes.extend_from_slice(&COUNT_INDEX_GRAMMAR_VERSION.to_le_bytes());
-    meta_bytes.extend_from_slice(&CI_DIVISOR.to_le_bytes());
-    meta_bytes.extend_from_slice(&(CI_CAP as u64).to_le_bytes());
-    meta_bytes.extend_from_slice(&meta.builder_budget_bytes.to_le_bytes());
-    meta_bytes.extend_from_slice(&total_blocks.to_le_bytes());
-    meta_bytes.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-    meta_bytes.push(meta.builder_id.len() as u8);
-    meta_bytes.extend_from_slice(meta.builder_id.as_bytes());
-
-    let tokenizer = output.stats.tokenizer;
-    let header = DerivedIndexHeader {
-        tenant_hash: binding.tenant_hash.to_vec(),
-        signal: binding.signal,
-        shard: binding.shard,
-        ingest_hour: binding.ingest_hour,
-        input_set_hash: binding.input_set_hash.to_vec(),
-        binding_kind: DerivedIndexBindingKind::DataObjects as i32,
-        column_id: COUNT_INDEX_COLUMN.to_string(),
-        token_class: DerivedIndexTokenClass::Word as i32,
-        tokenizer_rules: u32::from(tokenizer.rules),
-        tokenizer_tables: tokenizer.tables.to_vec(),
-        objects_digest: blake3::hash(&objects_bytes).as_bytes().to_vec(),
-    }
+    let objects_bytes = objects_section(objects);
+    let meta_bytes = meta_section(meta, total_blocks, entries.len());
+    let header = header_for(
+        binding,
+        output,
+        blake3::hash(&objects_bytes).as_bytes().to_vec(),
+    )
     .encode_to_vec();
 
     let mut out = Vec::with_capacity(
@@ -555,6 +448,240 @@ pub fn encode_count_index(
     out.extend_from_slice(&TRAILER_MAGIC);
     let blake3 = *blake3::hash(&out).as_bytes();
     Ok(EncodedCountIndex { bytes: out, blake3 })
+}
+
+/// The exact length of the object [`encode_count_index`] returns for the
+/// same arguments, and the same refusals, without holding the object: it
+/// builds one term's payload and one DICT block at a time, so it holds at
+/// most [`encode_scratch_bytes`] of `output.total_blocks` and one DICT block
+/// beside its arguments. A writer sizes an encode against its budget with it
+/// before allocating the object.
+pub fn encoded_count_index_len(
+    binding: &CountIndexBinding,
+    objects: &[CoveredObject],
+    output: &CountIndexOutput,
+    meta: &CountIndexMeta,
+) -> Result<u64, DidxError> {
+    let total_blocks = check_encode_inputs(objects, output, meta)?;
+    let mut scratch = Vec::new();
+    let mut payload_len = 0u64;
+    let mut dict_len = 0u64;
+    let mut sparse_len = 4u64;
+    let mut block: Vec<DictEntry> = Vec::with_capacity(DICT_BLOCK_TERMS.min(output.terms.len()));
+    let mut close_block = |block: &mut Vec<DictEntry>| -> Result<(), DidxError> {
+        if let Some(first) = block.first() {
+            sparse_len += 1 + first.term.len() as u64 + 8;
+            dict_len += dict_frame(block)?.len() as u64 + 4;
+            block.clear();
+        }
+        Ok(())
+    };
+    let mut prev: Option<&[u8]> = None;
+    for t in &output.terms {
+        scratch.clear();
+        block.push(term_entry(
+            t,
+            prev,
+            total_blocks,
+            payload_len,
+            &mut scratch,
+        )?);
+        payload_len += scratch.len() as u64;
+        prev = Some(&t.term);
+        if block.len() == DICT_BLOCK_TERMS {
+            close_block(&mut block)?;
+        }
+    }
+    close_block(&mut block)?;
+    let objects_len = (4 + objects.len() * OBJECT_ENTRY_LEN) as u64;
+    let meta_len = (META_FIXED_LEN + meta.builder_id.len()) as u64;
+    // The digest is 32 bytes whatever its value, so a zero one sizes it.
+    let header_len = header_for(binding, output, vec![0; 32]).encoded_len() as u64;
+    Ok(dict_len
+        + payload_len
+        + objects_len
+        + sparse_len
+        + meta_len
+        + (PREFIX_LEN + DIR_LEN + TRAILER_LEN) as u64
+        + header_len)
+}
+
+/// An upper bound on the bytes one term's payload encode holds at once, over
+/// `total_blocks` blocks: its decoded counts, both payload forms with the
+/// dense form's unpacked values, and the growth slack of each buffer.
+pub fn encode_scratch_bytes(total_blocks: u64) -> u64 {
+    // Per block: a decoded count pair (16), an unpacked dense value (8), a
+    // count minus one (8), and three packed buffers (the two forms and the
+    // payload they are copied to), each at most 9 bytes a block with its run
+    // width and bitset bytes, doubled by a buffer's growth (54).
+    total_blocks.saturating_mul(16 + 8 + 8 + 3 * 2 * 9) + 4096
+}
+
+/// The most bytes [`encode_count_index`] holds at once for an object of
+/// `encoded_len` bytes over `total_blocks` blocks: its sections and the
+/// object it joins them into, at most `encoded_len` each, and one term's
+/// [`encode_scratch_bytes`].
+pub fn encode_working_bytes(encoded_len: u64, total_blocks: u64) -> u64 {
+    encoded_len
+        .saturating_mul(2)
+        .saturating_add(encode_scratch_bytes(total_blocks))
+}
+
+/// The refusals [`encode_count_index`] and [`encoded_count_index_len`]
+/// share before any term is encoded; returns the output's block count.
+fn check_encode_inputs(
+    objects: &[CoveredObject],
+    output: &CountIndexOutput,
+    meta: &CountIndexMeta,
+) -> Result<u64, DidxError> {
+    if let Some(cause) = &output.abandoned {
+        return Err(encode_err(format!(
+            "the output's index is abandoned: {cause}"
+        )));
+    }
+    if objects.is_empty() || objects.len() > MAX_OBJECTS {
+        return Err(encode_err(format!(
+            "{} objects, expected 1 to {MAX_OBJECTS}",
+            objects.len()
+        )));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(objects.len());
+    let mut block_sum = 0u64;
+    for o in objects {
+        if !seen.insert(o.content_hash) {
+            return Err(encode_err("an object is listed twice"));
+        }
+        block_sum += u64::from(o.block_count);
+    }
+    let total_blocks = output.total_blocks;
+    // A reader refuses META with no blocks as corrupt.
+    if total_blocks == 0 {
+        return Err(encode_err("the output holds no blocks"));
+    }
+    if block_sum != total_blocks {
+        return Err(encode_err(format!(
+            "objects hold {block_sum} blocks, the output {total_blocks}"
+        )));
+    }
+    if output.terms.len() > CI_CAP {
+        return Err(encode_err(format!(
+            "{} terms, the cap is {CI_CAP}",
+            output.terms.len()
+        )));
+    }
+    if meta.builder_id.len() > MAX_BUILDER_ID_BYTES {
+        return Err(encode_err(format!(
+            "builder id of {} bytes, at most {MAX_BUILDER_ID_BYTES}",
+            meta.builder_id.len()
+        )));
+    }
+    Ok(total_blocks)
+}
+
+/// Appends `t`'s payload to `payload` and returns its DICT entry. `base` is
+/// the PAYLOAD offset of `payload[0]`; `prev` is the term before it.
+fn term_entry(
+    t: &IndexedTerm,
+    prev: Option<&[u8]>,
+    total_blocks: u64,
+    base: u64,
+    payload: &mut Vec<u8>,
+) -> Result<DictEntry, DidxError> {
+    if t.term.is_empty() || t.term.len() > TOKEN_MAX_BYTES {
+        return Err(encode_err(format!(
+            "a term of {} bytes, expected 1 to {TOKEN_MAX_BYTES}",
+            t.term.len()
+        )));
+    }
+    if prev.is_some_and(|p| p >= t.term.as_slice()) {
+        return Err(encode_err("terms are not strictly ascending"));
+    }
+    let counts: Vec<(u64, u64)> = t
+        .counts
+        .iter()
+        .collect::<Result<_, _>>()
+        .map_err(|e| encode_err(format!("a term's counts: {e}")))?;
+    let df = counts.len() as u64;
+    let rows: u64 = counts
+        .iter()
+        .try_fold(0u64, |acc, &(_, r)| acc.checked_add(r))
+        .ok_or_else(|| encode_err("a term's rows overflow"))?;
+    if df != t.df || rows != t.rows_total || df == 0 {
+        return Err(encode_err(format!(
+            "a term's df {} and rows_total {} disagree with its counts ({df}, {rows})",
+            t.df, t.rows_total
+        )));
+    }
+    if df.saturating_mul(CI_DIVISOR) <= total_blocks {
+        return Err(encode_err(format!(
+            "a term in {df} of {total_blocks} blocks fails CI(1/{CI_DIVISOR})"
+        )));
+    }
+    let start = payload.len();
+    let form = encode_payload(&counts, total_blocks, payload)?;
+    Ok(DictEntry {
+        term: t.term.clone(),
+        df,
+        rows_total: rows,
+        form,
+        payload_offset: base + start as u64,
+        payload_len: (payload.len() - start) as u64,
+        payload_crc32c: crc32c::crc32c(&payload[start..]),
+    })
+}
+
+/// One DICT block's zstd frame, without its crc32c.
+fn dict_frame(block: &[DictEntry]) -> Result<Vec<u8>, DidxError> {
+    let raw = encode_dict_block(block);
+    crate::zstd_frame::compress(&raw, DICT_ZSTD_LEVEL)
+        .map_err(|e| encode_err(format!("DICT block compression: {e}")))
+}
+
+/// OBJECTS: the count, then each object's content hash and block count.
+fn objects_section(objects: &[CoveredObject]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + objects.len() * OBJECT_ENTRY_LEN);
+    out.extend_from_slice(&(objects.len() as u32).to_le_bytes());
+    for o in objects {
+        out.extend_from_slice(&o.content_hash);
+        out.extend_from_slice(&o.block_count.to_le_bytes());
+    }
+    out
+}
+
+/// META: the grammar version, the rule, the budget, the block and term
+/// counts, then the builder id.
+fn meta_section(meta: &CountIndexMeta, total_blocks: u64, terms: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(META_FIXED_LEN + meta.builder_id.len());
+    out.extend_from_slice(&COUNT_INDEX_GRAMMAR_VERSION.to_le_bytes());
+    out.extend_from_slice(&CI_DIVISOR.to_le_bytes());
+    out.extend_from_slice(&(CI_CAP as u64).to_le_bytes());
+    out.extend_from_slice(&meta.builder_budget_bytes.to_le_bytes());
+    out.extend_from_slice(&total_blocks.to_le_bytes());
+    out.extend_from_slice(&(terms as u64).to_le_bytes());
+    out.push(meta.builder_id.len() as u8);
+    out.extend_from_slice(meta.builder_id.as_bytes());
+    out
+}
+
+fn header_for(
+    binding: &CountIndexBinding,
+    output: &CountIndexOutput,
+    objects_digest: Vec<u8>,
+) -> DerivedIndexHeader {
+    let tokenizer = output.stats.tokenizer;
+    DerivedIndexHeader {
+        tenant_hash: binding.tenant_hash.to_vec(),
+        signal: binding.signal,
+        shard: binding.shard,
+        ingest_hour: binding.ingest_hour,
+        input_set_hash: binding.input_set_hash.to_vec(),
+        binding_kind: DerivedIndexBindingKind::DataObjects as i32,
+        column_id: COUNT_INDEX_COLUMN.to_string(),
+        token_class: DerivedIndexTokenClass::Word as i32,
+        tokenizer_rules: u32::from(tokenizer.rules),
+        tokenizer_tables: tokenizer.tables.to_vec(),
+        objects_digest,
+    }
 }
 
 /// `header_crc32c` covers the prefix's first 16 bytes (magic through
