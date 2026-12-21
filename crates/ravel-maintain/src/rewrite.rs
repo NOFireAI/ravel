@@ -59,7 +59,8 @@
 //! [`reencode_compaction_parts`] is ADR-0066's force 2 (the 2026-09-28
 //! amendment): a bucket whose one compaction record has parts below the
 //! current segment format version gets those parts re-encoded at the current
-//! version and a version 2 compaction record that supersedes the old one. It
+//! version and a compaction record that supersedes the old one, at version 2,
+//! or version 3 when it names a count index. It
 //! sits behind [`CompactorConfig::reencode_writer_enabled`], off by default.
 //! Its caller is the `migrate` walk ([`crate::migrate::migrate_family`]), and
 //! `ravel-cli maintain migrate --reencode-compaction-parts` turns the switch on
@@ -67,6 +68,11 @@
 //! Its logs merge numbers parts 0, 1, 2, ... without compaction's record
 //! ranges: it re-encodes one record's parts at a new version and makes no
 //! claim that its parts match the ones a compaction of the same inputs writes.
+//! With [`CompactorConfig::count_index_build`] on, that merge builds the count
+//! index of its re-encoded output, and the superseding record names it at
+//! version 3 when `didx` is active and `compaction-record` is active at 3
+//! (ADR-5255 decisions 6 and 8); otherwise the record is version 2. Its
+//! eligibility and its `UpToDate` termination do not depend on an index.
 
 use std::collections::BTreeMap;
 
@@ -1232,7 +1238,7 @@ pub enum ReencodeOutcome {
     /// [`migrate_bucket_format`]'s.
     NoCompactionRecord,
     /// An overlap component holds more than one compaction record once the
-    /// records a version 2 record supersedes are set aside (ADR-0066 force 2
+    /// records a superseding record names are set aside (ADR-0066 force 2
     /// amendment, item 4): a new record's hash could lose the tie-break to the
     /// old loser.
     ContestedOverlap { largest_component: usize },
@@ -1243,12 +1249,13 @@ pub enum ReencodeOutcome {
     /// segment format version.
     UpToDate,
     /// The parts of the record at `superseded_record_key` were re-encoded into
-    /// `parts` current-version parts, and the version 2 record naming it
-    /// resolved as `publish` says. `publish` carries the result: with
+    /// `parts` current-version parts, and the superseding record naming it,
+    /// version 2 or version 3 when it names a count index, resolved as
+    /// `publish` says. `publish` carries the result: with
     /// [`PublishOutcome::Abandoned`] the run passed its
     /// `max_compaction_lifetime_ns` deadline before the record PUT, published
     /// nothing, and the predecessor is still the record served. Only
-    /// `Published` and `Converged` leave a version 2 record in the bucket.
+    /// `Published` and `Converged` leave a superseding record in the bucket.
     Reencoded {
         superseded_record_key: String,
         parts: usize,
@@ -1280,14 +1287,14 @@ pub(crate) fn current_part_version(signal: Signal) -> Result<u32> {
 }
 
 /// ADR-0066 force 2: re-encode the parts of `bucket`'s one compaction record at
-/// the current segment format version and publish a version 2 compaction
-/// record superseding it.
+/// the current segment format version and publish a compaction record
+/// superseding it, at version 2, or version 3 when it names a count index.
 ///
 /// It runs only when [`CompactorConfig::reencode_writer_enabled`] is on, and
 /// only when the force 2 amendment says it applies: no tombstone, no rewrite
 /// record in the bucket (ADR-1331), exactly one compaction record once the
 /// shared selector ([`select_authoritative_compaction_records`]) has set aside
-/// the records a version 2 record supersedes (item 4), and at least one of that
+/// the records a superseding record names (item 4), and at least one of that
 /// record's parts below the current version. Every other case returns the
 /// [`ReencodeOutcome`] that names it, having written nothing. A part recorded
 /// above the current version is [`MaintainError::NewerThanWritable`] naming the
@@ -1353,9 +1360,10 @@ pub(crate) async fn reencode_compaction_parts_toward(
 }
 
 /// Start a force 2 re-encode's compat run (ADR-4233 decision 3) over the
-/// bucket's part family and `compaction-record`. The run writes a version 2
-/// compaction record, so it is refused unless `compaction-record` is active at
-/// 2 or 3 (ADR-5255 decision 6). An outer run that took `compaction-record` as a ceiling answers with its
+/// bucket's part family and `compaction-record`. The run writes a compaction
+/// record at version 2, or version 3 when it names a count index, so it is
+/// refused unless `compaction-record` is active at 2 or 3 (ADR-5255 decision
+/// 6). An outer run that took `compaction-record` as a ceiling answers with its
 /// ceiling. The view must be fresh, and a `target_version` other than the part
 /// family's active write version is refused. With no policy installed nothing
 /// is checked, as before.
@@ -1625,10 +1633,16 @@ async fn read_compaction_records(
     Ok(records)
 }
 
-/// Re-encode `predecessor`'s parts and publish the version 2 record over them,
-/// fenced by the claim checkpoints in `config` and by the pre-publish re-list
-/// against `planned`. May unwind with [`MaintainError::ClaimLost`] from any
-/// checkpoint.
+/// Re-encode `predecessor`'s parts and publish the superseding record over
+/// them, fenced by the claim checkpoints in `config` and by the pre-publish
+/// re-list against `planned`. May unwind with [`MaintainError::ClaimLost`]
+/// from any checkpoint.
+///
+/// A logs re-encode builds the count index of its re-encoded output when
+/// `count_index_build` is on (ADR-5255 decision 8), and the record names it
+/// in field 12 at version 3 only when the publish step's `didx` and
+/// `compaction-record` gate allows it; otherwise the record is version 2.
+/// Metrics and spans outputs build none.
 #[allow(clippy::too_many_arguments)]
 async fn reencode_and_publish(
     store: &dyn ObjectStoreBackend,
@@ -1654,10 +1668,11 @@ async fn reencode_and_publish(
         .iter()
         .map(|p| keys::reconstruct_l1_part_key(predecessor, p))
         .collect::<std::result::Result<Vec<String>, _>>()?;
-    let parts = match bucket.signal {
-        Signal::Metrics => {
-            reencode_rseg_parts(store, config, bucket, predecessor, &part_keys, &hash).await?
-        }
+    let (parts, count_index) = match bucket.signal {
+        Signal::Metrics => (
+            reencode_rseg_parts(store, config, bucket, predecessor, &part_keys, &hash).await?,
+            None,
+        ),
         Signal::Logs => {
             let pending = predecessor
                 .parts
@@ -1686,7 +1701,7 @@ async fn reencode_and_publish(
                 .collect();
             indexed_fields.sort();
             indexed_fields.dedup();
-            crate::rlog::merge_catalogs(
+            let merged = crate::rlog::merge_catalogs(
                 store,
                 config,
                 bucket,
@@ -1697,11 +1712,17 @@ async fn reencode_and_publish(
                 config.dry_run,
                 false,
                 crate::rlog::RangeCut::Off,
-                crate::rlog::CountIndexChoice::Off,
+                crate::rlog::CountIndexChoice::Plan,
                 &mut |_| Ok(true),
             )
-            .await?
-            .parts
+            .await?;
+            let count_index = crate::rlog::output_count_index(
+                config,
+                bucket,
+                merged.count_index,
+                merged.count_index_parts,
+            );
+            (merged.parts, count_index)
         }
         Signal::Spans => {
             let pending = predecessor
@@ -1725,7 +1746,7 @@ async fn reencode_and_publish(
                 .buffered(config.input_read_concurrency.max(1))
                 .try_collect()
                 .await?;
-            crate::rspan_codec::merge(
+            let parts = crate::rspan_codec::merge(
                 store,
                 config,
                 bucket,
@@ -1735,7 +1756,8 @@ async fn reencode_and_publish(
                 &mut |_| Ok(true),
             )
             .await?
-            .parts
+            .parts;
+            (parts, None)
         }
         other => {
             return Err(MaintainError::Invariant(format!(
@@ -1760,9 +1782,7 @@ async fn reencode_and_publish(
         predecessor,
         &hash,
         &parts,
-        // The force-2 re-encode builds no index until its own builder lands
-        // (ADR-5255 writer-scope amendment, decision 8).
-        None,
+        count_index.as_ref(),
         start_ns,
         conserve_exact(),
     )

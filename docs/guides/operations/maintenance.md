@@ -3688,8 +3688,9 @@ compaction owes the bucket no fence for it. A `--reencode-compaction-parts`
 run started on its own writes `compaction-record` rather than taking it as
 a ceiling, so it raises the bucket's fence as described above. The erasure
 rewrite treats `rewrite-record` the same
-way: it writes version 1 rewrite records, since none carries a count index
-yet, is refused (`active_version_not_writable`) when `rewrite-record` is
+way: it writes version 1 rewrite records, or version 2 when the record
+names a count index (with `count_index_build` on and `didx` active), is
+refused (`active_version_not_writable`) when `rewrite-record` is
 active at a version this build cannot write (it writes 1 and 2), and owes
 no fence when `rewrite-record` is activated.
 
@@ -4635,8 +4636,9 @@ The `didx` family governs the logs count index's derived-index container. Its ba
 is 0, which means "write no index": `compat init` writes no entry for it,
 so `compat status` lists no `didx` family on a store until it is
 activated, and an existing store's `init` sees no difference. In this
-release compaction and `maintain migrate` write an index only when `didx`
-is active at 1 and their `count_index_build` switch is on. The switch is
+release compaction, `maintain migrate`, the erasure rewrite and the force-2
+re-encode write an index only when `didx` is active at 1 and their
+`count_index_build` switch is on. The switch is
 off by default. `ravel-server --count-index-build`
 (`RAVEL_COUNT_INDEX_BUILD=true`) is the only way to turn it on, and it
 acts only in a process that runs the maintenance loop (`--mode maintain`,
