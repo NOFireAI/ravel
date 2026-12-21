@@ -11,9 +11,10 @@
 //!    this run holds and HEAD-checked again. Only a failed re-PUT or a part
 //!    still absent after it is
 //!    [`MaintainError::RewriteAlreadyExistsPartVanished`].
-//! 3. A pass over a bucket whose live rewrite record already names every
-//!    pending request HEADs each part that record names before it reports
-//!    `AlreadyApplied` (issue #5403). An absent part is
+//! 3. A pass over a bucket whose live rewrite record names at least one
+//!    pending request HEADs each part that record names before it filters the
+//!    requests by overlap (issue #5403), so a windowed request whose rows were
+//!    all dropped is covered too. An absent part is
 //!    [`MaintainError::RewriteLiveRecordPartMissing`], so the request stays
 //!    pending while the part is missing.
 //!
@@ -33,7 +34,8 @@ use ravel_commit::keys;
 use ravel_maintain::error::{MaintainError, Result};
 use ravel_maintain::{
     CompactorConfig, ErasureRewriteOutcome, FixedClock, LeaseCheck, MaintainMemo, NoLeases,
-    PendingErasureRequest, PublishOutcome, bucket_erasure_completion, erasure_rewrite_bucket,
+    PendingErasureRequest, PublishOutcome, bucket_erasure_completion, bucket_may_overlap,
+    erasure_rewrite_bucket,
 };
 use ravel_object_store::fault::{
     FaultKind, FaultPlan, FaultStore, Occurrence, Op, ScriptedFault, Sequence, SequenceStep,
@@ -56,7 +58,15 @@ impl LeaseCheck for HoldEverything {
 }
 
 fn pending_request(signal: Signal, key: &str, value: &str) -> Vec<PendingErasureRequest> {
-    let request_id = Uuid::from_u128(0x5394);
+    pending_request_with_id(Uuid::from_u128(0x5394), signal, key, value)
+}
+
+fn pending_request_with_id(
+    request_id: Uuid,
+    signal: Signal,
+    key: &str,
+    value: &str,
+) -> Vec<PendingErasureRequest> {
     let request = ErasureRequest {
         format_version: 1,
         tenant_hash: tenant_hash().0.to_vec(),
@@ -175,6 +185,7 @@ fn assert_live_part_missing(
         expected_bucket,
         expected_record,
         expected_part,
+        "naming at least one pending erasure request, whether or not that request still overlaps",
         "ravel-cli hold set",
         "keeps the erasure request pending and those inputs in storage",
     ] {
@@ -675,7 +686,42 @@ struct AppliedBucket {
 }
 
 impl AppliedBucket {
+    /// Rewritten for a windowless request, which overlaps every bucket.
     async fn new() -> Self {
+        Self::rewritten_for(pending_request(Signal::Logs, "service.name", "svc0")).await
+    }
+
+    /// Rewritten for a request whose window holds only the record the rewrite
+    /// dropped (event time 10). The kept parts span event times 20 to 30, so
+    /// the request no longer overlaps the live record's parts.
+    async fn windowed() -> Self {
+        let mut pending = pending_request(Signal::Logs, "service.name", "svc0");
+        pending[0].request.window_start_ns = 5;
+        pending[0].request.window_end_ns = 15;
+        let applied = Self::rewritten_for(pending).await;
+        let (_, record) = only_rewrite_record(&applied.store, &applied.bucket).await;
+        assert_eq!(record.drops.len(), 1);
+        assert_eq!(
+            (
+                record.drops[0].request_id.as_str(),
+                record.drops[0].dropped_count
+            ),
+            (applied.pending[0].request.request_id.as_str(), 1),
+            "the rewrite dropped the request's only in-window record"
+        );
+        assert!(
+            record.parts.iter().all(|p| !bucket_may_overlap(
+                p.min_event_ts_ns,
+                p.max_event_ts_ns,
+                &applied.pending[0].request
+            )),
+            "every kept part lies outside the window: {:?}",
+            record.parts
+        );
+        applied
+    }
+
+    async fn rewritten_for(pending: Vec<PendingErasureRequest>) -> Self {
         let store = Arc::new(MemoryStore::with_page_size(2));
         seed_rlog_input(
             &store,
@@ -694,7 +740,6 @@ impl AppliedBucket {
         )
         .await;
         let bucket = logs_bucket();
-        let pending = pending_request(Signal::Logs, "service.name", "svc0");
         let clock = FixedClock::new(sealed_now_ns());
         // A one-byte target closes a part per record.
         let config = CompactorConfig {
@@ -908,4 +953,151 @@ async fn applied_bucket_part_head_error_propagates_as_a_store_error() {
         "{retry:?}"
     );
     assert!(applied.would_complete(store.inner(), &retry).await);
+}
+
+/// A windowed request whose in-window rows the live rewrite record already
+/// dropped, with every kept part outside the window and present: the request
+/// overlaps nothing left in the bucket, so the pass reports
+/// `NoApplicableRequests` and the request completes. The part check costs one
+/// HEAD per part.
+///
+/// Shown failing against: a check left after the overlap filter (every count
+/// is 0).
+#[tokio::test]
+async fn windowed_request_with_every_kept_part_present_completes() {
+    let applied = AppliedBucket::windowed().await;
+    let store = FaultStore::new(
+        applied.store.clone(),
+        applied.head_plan(|_| SequenceStep::Passthrough),
+    );
+    let next = applied.pass(&store).await;
+    assert!(
+        matches!(next, Ok(ErasureRewriteOutcome::NoApplicableRequests)),
+        "{next:?}"
+    );
+    assert!(applied.would_complete(&store, &next).await);
+    assert_eq!(applied.heads(&store), vec![1, 1, 1, 0]);
+}
+
+/// As above, with one kept part absent, each position in turn: the pass
+/// returns `RewriteLiveRecordPartMissing` naming that part and the request does
+/// not complete. A held bucket still reports `Held` and pays no HEAD.
+///
+/// Shown failing against: a check left after the overlap filter
+/// (`NoApplicableRequests`, and the request completes).
+#[tokio::test]
+async fn windowed_request_with_a_kept_part_missing_fails_closed() {
+    for missing in 0..3 {
+        let applied = AppliedBucket::windowed().await;
+        let missing_key = &applied.parts[missing];
+        applied.store.delete(missing_key).await.expect("delete");
+        let store = FaultStore::new(
+            applied.store.clone(),
+            applied.head_plan(|_| SequenceStep::Passthrough),
+        );
+        let held = erasure_rewrite_bucket(
+            &store,
+            &applied.clock,
+            &applied.config,
+            &HoldEverything,
+            &applied.bucket,
+            &applied.pending,
+            &mut MaintainMemo::with_default_interval(),
+        )
+        .await;
+        assert!(matches!(held, Ok(ErasureRewriteOutcome::Held)), "{held:?}");
+        assert_eq!(applied.heads(&store), vec![0, 0, 0, 0], "held");
+
+        let next = applied.pass(&store).await;
+        assert!(
+            !applied.would_complete(store.inner(), &next).await,
+            "part {missing} missing: no .done, got {next:?}"
+        );
+        assert_live_part_missing(
+            &next,
+            &applied.bucket_prefix,
+            &applied.record_key,
+            missing_key,
+        );
+        let mut expected: Vec<u64> = (0..3).map(|i| u64::from(i <= missing)).collect();
+        expected.push(0);
+        assert_eq!(applied.heads(&store), expected, "part {missing} missing");
+    }
+}
+
+/// One pending request the live rewrite record names is enough to run the
+/// check. A second pending request the record does not name, whether it
+/// overlaps the kept parts or not, does not turn it off.
+///
+/// Shown failing against: a check that runs only when the record names every
+/// pending request, and one that runs only when it names an overlapping one.
+#[tokio::test]
+async fn a_second_unnamed_request_does_not_skip_the_part_check() {
+    for (window_start_ns, window_end_ns) in [(100, 200), (0, 0)] {
+        let mut applied = AppliedBucket::windowed().await;
+        let mut second = pending_request_with_id(
+            Uuid::from_u128(0x5403),
+            Signal::Logs,
+            "service.name",
+            "svc1",
+        );
+        second[0].request.window_start_ns = window_start_ns;
+        second[0].request.window_end_ns = window_end_ns;
+        applied.pending.splice(0..0, second);
+        let missing_key = &applied.parts[1];
+        applied.store.delete(missing_key).await.expect("delete");
+        let next = applied.pass(&applied.store).await;
+        assert_live_part_missing(
+            &next,
+            &applied.bucket_prefix,
+            &applied.record_key,
+            missing_key,
+        );
+    }
+}
+
+/// The live rewrite record names no pending request: the pass HEADs none of
+/// the record's parts, whether the pending request overlaps the kept parts
+/// (the pass rewrites them) or not (`NoApplicableRequests`).
+///
+/// Shown failing against: a check that runs for every live rewrite record
+/// (each part is HEADed once).
+#[tokio::test]
+async fn a_live_rewrite_naming_no_pending_request_costs_no_part_head() {
+    for overlaps in [false, true] {
+        let mut applied = AppliedBucket::windowed().await;
+        applied.pending = pending_request_with_id(
+            Uuid::from_u128(0x5403),
+            Signal::Logs,
+            "service.name",
+            "svc1",
+        );
+        if !overlaps {
+            applied.pending[0].request.window_start_ns = 100;
+            applied.pending[0].request.window_end_ns = 200;
+        }
+        let store = FaultStore::new(
+            applied.store.clone(),
+            applied.head_plan(|_| SequenceStep::Passthrough),
+        );
+        let next = applied.pass(&store).await;
+        if overlaps {
+            assert!(
+                matches!(
+                    next,
+                    Ok(ErasureRewriteOutcome::Rewritten {
+                        publish: PublishOutcome::Published,
+                        ..
+                    })
+                ),
+                "{next:?}"
+            );
+        } else {
+            assert!(
+                matches!(next, Ok(ErasureRewriteOutcome::NoApplicableRequests)),
+                "{next:?}"
+            );
+        }
+        assert_eq!(applied.heads(&store)[..3], [0, 0, 0], "overlaps {overlaps}");
+    }
 }

@@ -782,16 +782,9 @@ fn is_empty_raw_l0(live: &LiveInputs) -> bool {
     matches!(live, LiveInputs::RawL0(inputs) if inputs.is_empty())
 }
 
-/// A bucket's live [`RewriteRecord`] and its key, when its `drops` already
-/// name every request in `overlapping`; `None` when they do not, or when the
-/// live record is raw L0 or a compaction record (nothing has been rewritten
-/// yet, so no request has been applied here). [`erasure_rewrite_bucket`] uses
-/// this to skip a bucket already rewritten for every overlapping request,
-/// so a completed generation never churns a fresh no-op record.
-fn live_rewrite_naming_all<'a>(
-    live: &'a LiveInputs,
-    overlapping: &[&PendingErasureRequest],
-) -> Option<(&'a str, &'a RewriteRecord)> {
+/// A bucket's live [`RewriteRecord`], its key, and the request ids its `drops`
+/// name; `None` when the live record is raw L0 or a compaction record.
+fn live_rewrite_record(live: &LiveInputs) -> Option<(&str, &RewriteRecord, HashSet<&str>)> {
     let LiveInputs::Existing {
         key,
         body: LiveRecordBody::Rewrite(record),
@@ -799,22 +792,18 @@ fn live_rewrite_naming_all<'a>(
     else {
         return None;
     };
-    let applied: HashSet<&str> = record.drops.iter().map(|d| d.request_id.as_str()).collect();
-    overlapping
-        .iter()
-        .all(|p| applied.contains(p.request.request_id.as_str()))
-        .then_some((key.as_str(), record.as_ref()))
+    let named = record.drops.iter().map(|d| d.request_id.as_str()).collect();
+    Some((key.as_str(), record.as_ref(), named))
 }
 
 /// HEAD the parts a bucket's live rewrite record names, in record order,
-/// before [`erasure_rewrite_bucket`] reports the bucket
-/// [`ErasureRewriteOutcome::AlreadyApplied`]. The first absent one is
-/// [`MaintainError::RewriteLiveRecordPartMissing`]; any other HEAD error
-/// propagates as [`MaintainError::Store`].
+/// before [`erasure_rewrite_bucket`] filters the pending requests by overlap.
+/// The first absent one is [`MaintainError::RewriteLiveRecordPartMissing`]; any
+/// other HEAD error propagates as [`MaintainError::Store`].
 ///
 /// Cost: one HEAD per part the record names when all are present, on each pass
-/// over a bucket whose live rewrite record names every pending request that
-/// overlaps it. Any other bucket pays nothing here.
+/// that resolves a live rewrite record whose `drops` name at least one pending
+/// request. Any other bucket pays nothing here.
 async fn check_live_rewrite_parts_present(
     store: &dyn ObjectStoreBackend,
     bucket: &Bucket,
@@ -2532,7 +2521,9 @@ pub enum ErasureRewriteOutcome {
     /// No pending request's [`bucket_may_overlap`] prefilter overlapped this
     /// bucket, or the bucket is an empty RawL0 set (zero L0 commits, never
     /// compacted) that a windowless request would otherwise select with nothing
-    /// to erase ([`is_empty_raw_l0`]); nothing to do.
+    /// to erase ([`is_empty_raw_l0`]); nothing to do. When the bucket's live
+    /// record is a rewrite whose `drops` name a pending request, a HEAD of each
+    /// part that record names found it present.
     NoApplicableRequests,
     /// The bucket (or some object still listed in it) is under legal hold
     /// ([`bucket_is_held`]); skipped, every applicable `.dreq` stays pending,
@@ -2541,9 +2532,8 @@ pub enum ErasureRewriteOutcome {
     Held,
     /// Every pending request that overlaps this bucket is already named in the
     /// bucket's live [`RewriteRecord`]'s `drops`, and a HEAD of each part that
-    /// record names found it present: the bucket
-    /// has already been rewritten for all of them, so there is nothing new to
-    /// erase. Skipped without any build or publish. Without this skip, a second
+    /// record names found it present: the bucket has already been rewritten for
+    /// all of them, so there is nothing new to erase. Skipped without any build or publish. Without this skip, a second
     /// pass over an already-rewritten bucket recomputes a *different*
     /// `input_set_hash` (its live record set is now the rewrite output -- the
     /// superseded target -- not the original L0 inputs) and lands a no-op
@@ -2756,13 +2746,13 @@ fn invalidate_after_publish(memo: &mut MaintainMemo, bucket: &Bucket, publish: &
 /// changed publishes nothing and reports `Rewritten { parts: 0, publish:
 /// Abandoned, .. }` with the reason in `abandoned`.
 ///
-/// A bucket whose live rewrite record already names every overlapping request
-/// is reported [`ErasureRewriteOutcome::AlreadyApplied`] only after one HEAD
-/// per part that record names finds each present. An absent part is
-/// [`MaintainError::RewriteLiveRecordPartMissing`] and any other HEAD error is
-/// [`MaintainError::Store`]; the server's pass writes no `.done` on either, so
-/// the request stays pending. A bucket no pending request overlaps does
-/// not pay those HEADs.
+/// When the bucket's live record is a rewrite whose `drops` name at least one
+/// pending request, the pass HEADs each part that record names once before the
+/// overlap prefilter, whether or not that request still overlaps the surviving
+/// parts. An absent part is [`MaintainError::RewriteLiveRecordPartMissing`] and
+/// any other HEAD error is [`MaintainError::Store`]; the server's pass writes no
+/// `.done` on either, so the request stays pending. A bucket whose live record
+/// names no pending request does not pay those HEADs.
 pub async fn erasure_rewrite_bucket(
     store: &dyn ObjectStoreBackend,
     clock: &dyn Clock,
@@ -2799,11 +2789,26 @@ pub async fn erasure_rewrite_bucket(
         return Ok(ErasureRewriteOutcome::NotSealed);
     }
 
+    let live = resolve_live_inputs(store, bucket, &listing, config.input_read_concurrency).await?;
+
+    // The completion gate reads records, not parts, and does not block a
+    // request the live rewrite names, so the parts are checked here. This has
+    // to precede the overlap filter: the bounds below come from the parts that
+    // survived the drop, so a windowed request whose rows were all dropped may
+    // no longer overlap them.
+    let live_rewrite = live_rewrite_record(&live);
+    if let Some((record_key, record, named)) = &live_rewrite
+        && pending
+            .iter()
+            .any(|p| named.contains(p.request.request_id.as_str()))
+    {
+        check_live_rewrite_parts_present(store, bucket, record_key, record).await?;
+    }
+
     // Record-derived overlap check (ADR-0064 GDPR fix): this needs the live
     // record set's actual event-time bounds, not the bucket's ingest-hour
     // key, so it can only run after `resolve_live_inputs`'s cheap metadata
     // GET, unlike the old purely key-derived prefilter this replaced.
-    let live = resolve_live_inputs(store, bucket, &listing, config.input_read_concurrency).await?;
     let (min_event_ts_ns, max_event_ts_ns) = live_input_event_bounds(&live);
     let overlapping: Vec<&PendingErasureRequest> = pending
         .iter()
@@ -2836,11 +2841,11 @@ pub async fn erasure_rewrite_bucket(
     // rewrite whose `drops` name every overlapping request, including the
     // already-applied ones with dropped_count 0, so the sibling-case
     // completion condition (ADR-0064 §4) stays satisfiable.
-    //
-    // The caller may complete the request on this outcome, so the record's
-    // parts are checked first: the completion gate reads records, not parts.
-    if let Some((record_key, record)) = live_rewrite_naming_all(&live, &overlapping) {
-        check_live_rewrite_parts_present(store, bucket, record_key, record).await?;
+    if let Some((_, _, named)) = &live_rewrite
+        && overlapping
+            .iter()
+            .all(|p| named.contains(p.request.request_id.as_str()))
+    {
         return Ok(ErasureRewriteOutcome::AlreadyApplied);
     }
 
