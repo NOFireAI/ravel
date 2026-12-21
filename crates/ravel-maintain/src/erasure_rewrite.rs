@@ -782,20 +782,60 @@ fn is_empty_raw_l0(live: &LiveInputs) -> bool {
     matches!(live, LiveInputs::RawL0(inputs) if inputs.is_empty())
 }
 
-/// The set of `request_id`s a bucket's live record already names in its
-/// `drops`, when that live record is a [`RewriteRecord`]; `None` when the live
-/// record is raw L0 or a compaction record (nothing has been rewritten yet, so
-/// no request has been applied here). [`erasure_rewrite_bucket`] uses this to
-/// skip a bucket already rewritten for every overlapping request,
+/// A bucket's live [`RewriteRecord`] and its key, when its `drops` already
+/// name every request in `overlapping`; `None` when they do not, or when the
+/// live record is raw L0 or a compaction record (nothing has been rewritten
+/// yet, so no request has been applied here). [`erasure_rewrite_bucket`] uses
+/// this to skip a bucket already rewritten for every overlapping request,
 /// so a completed generation never churns a fresh no-op record.
-fn live_rewrite_applied_request_ids(live: &LiveInputs) -> Option<HashSet<String>> {
-    match live {
-        LiveInputs::Existing {
-            body: LiveRecordBody::Rewrite(r),
-            ..
-        } => Some(r.drops.iter().map(|d| d.request_id.clone()).collect()),
-        _ => None,
+fn live_rewrite_naming_all<'a>(
+    live: &'a LiveInputs,
+    overlapping: &[&PendingErasureRequest],
+) -> Option<(&'a str, &'a RewriteRecord)> {
+    let LiveInputs::Existing {
+        key,
+        body: LiveRecordBody::Rewrite(record),
+    } = live
+    else {
+        return None;
+    };
+    let applied: HashSet<&str> = record.drops.iter().map(|d| d.request_id.as_str()).collect();
+    overlapping
+        .iter()
+        .all(|p| applied.contains(p.request.request_id.as_str()))
+        .then_some((key.as_str(), record.as_ref()))
+}
+
+/// HEAD the parts a bucket's live rewrite record names, in record order,
+/// before [`erasure_rewrite_bucket`] reports the bucket
+/// [`ErasureRewriteOutcome::AlreadyApplied`]. The first absent one is
+/// [`MaintainError::RewriteLiveRecordPartMissing`]; any other HEAD error
+/// propagates as [`MaintainError::Store`].
+///
+/// Cost: one HEAD per part the record names when all are present, on each pass
+/// over a bucket whose live rewrite record names every pending request that
+/// overlaps it. Any other bucket pays nothing here.
+async fn check_live_rewrite_parts_present(
+    store: &dyn ObjectStoreBackend,
+    bucket: &Bucket,
+    record_key: &str,
+    record: &RewriteRecord,
+) -> Result<()> {
+    for part in &record.parts {
+        let part_key = keys::reconstruct_rewrite_part_key(record, part)?;
+        match store.head(&part_key).await {
+            Ok(_) => {}
+            Err(StoreError::NotFound) => {
+                return Err(MaintainError::RewriteLiveRecordPartMissing {
+                    bucket: bucket_prefix_for_error(bucket),
+                    record_key: record_key.to_string(),
+                    part_key,
+                });
+            }
+            Err(e) => return Err(MaintainError::Store(e)),
+        }
     }
+    Ok(())
 }
 
 /// Resolve `live` down to both the [`InputCatalog`]s [`build_rewrite`]
@@ -2395,7 +2435,9 @@ async fn verify_already_existed_rewrite_parts(
 /// `publish.rs::resolve_already_exists`, generalized here to
 /// `RewriteRecord`/`reconstruct_rewrite_part_key` since a rewrite's winner is
 /// never a `CompactionRecord`). A missing part this run did not build is
-/// [`MaintainError::RewriteConvergedWinnerPartMissing`], never a convergence.
+/// [`MaintainError::RewriteConvergedWinnerPartMissing`], never a convergence,
+/// and a missing part this run built but holds no bytes for is
+/// [`MaintainError::Invariant`].
 /// Different `input_set_hash`: a sealed bucket cannot legitimately hold two
 /// rewrite generations at once, so alarm and stop without deleting anything.
 ///
@@ -2433,9 +2475,19 @@ async fn resolve_already_exists_rewrite(
                     crate::build::put_part(store, ours, config.compat_run.as_ref(), retry).await?;
                     repaired += 1;
                 }
+                // Rewrite parts are built with `retain_bytes`, so a part this
+                // run built without its bytes is a bug in the build.
+                Some(_) => {
+                    return Err(MaintainError::Invariant(format!(
+                        "erasure rewrite of bucket {:?} converged on rewrite record \
+                         {record_key:?}, which names absent part {part_key:?}; this run built \
+                         that part but no longer holds its bytes, so it cannot re-PUT it",
+                        bucket_prefix_for_error(bucket)
+                    )));
+                }
                 // Converging here would let the erasure request complete while
                 // the live rewrite record names an absent part.
-                Some(_) | None => {
+                None => {
                     return Err(MaintainError::RewriteConvergedWinnerPartMissing {
                         bucket: bucket_prefix_for_error(bucket),
                         record_key: record_key.to_string(),
@@ -2488,7 +2540,8 @@ pub enum ErasureRewriteOutcome {
     /// queries in the meantime.
     Held,
     /// Every pending request that overlaps this bucket is already named in the
-    /// bucket's live [`RewriteRecord`]'s `drops`: the bucket
+    /// bucket's live [`RewriteRecord`]'s `drops`, and a HEAD of each part that
+    /// record names found it present: the bucket
     /// has already been rewritten for all of them, so there is nothing new to
     /// erase. Skipped without any build or publish. Without this skip, a second
     /// pass over an already-rewritten bucket recomputes a *different*
@@ -2702,6 +2755,14 @@ fn invalidate_after_publish(memo: &mut MaintainMemo, bucket: &Bucket, publish: &
 /// cannot take the claim, loses it, or whose re-list finds the record set
 /// changed publishes nothing and reports `Rewritten { parts: 0, publish:
 /// Abandoned, .. }` with the reason in `abandoned`.
+///
+/// A bucket whose live rewrite record already names every overlapping request
+/// is reported [`ErasureRewriteOutcome::AlreadyApplied`] only after one HEAD
+/// per part that record names finds each present. An absent part is
+/// [`MaintainError::RewriteLiveRecordPartMissing`] and any other HEAD error is
+/// [`MaintainError::Store`]; the server's pass writes no `.done` on either, so
+/// the request stays pending. Those HEADs are the only cost, and a bucket no
+/// pending request overlaps does not pay them.
 pub async fn erasure_rewrite_bucket(
     store: &dyn ObjectStoreBackend,
     clock: &dyn Clock,
@@ -2775,11 +2836,11 @@ pub async fn erasure_rewrite_bucket(
     // rewrite whose `drops` name every overlapping request, including the
     // already-applied ones with dropped_count 0, so the sibling-case
     // completion condition (ADR-0064 §4) stays satisfiable.
-    if let Some(applied) = live_rewrite_applied_request_ids(&live)
-        && overlapping
-            .iter()
-            .all(|p| applied.contains(&p.request.request_id))
-    {
+    //
+    // The caller may complete the request on this outcome, so the record's
+    // parts are checked first: the completion gate reads records, not parts.
+    if let Some((record_key, record)) = live_rewrite_naming_all(&live, &overlapping) {
+        check_live_rewrite_parts_present(store, bucket, record_key, record).await?;
         return Ok(ErasureRewriteOutcome::AlreadyApplied);
     }
 
@@ -4971,6 +5032,94 @@ mod tests {
         );
     }
 
+    /// A converging run that built the winner's part but holds no bytes for it
+    /// reports an invariant breach when that part is absent, not
+    /// `RewriteConvergedWinnerPartMissing`, whose text says the run did not
+    /// build it. With the bytes held, the same call re-PUTs the part.
+    ///
+    /// Shown failing against: the two arms merged as `Some(_) | None`.
+    #[tokio::test]
+    async fn converging_without_the_bytes_of_a_part_it_built_is_an_invariant_breach() {
+        let store = MemoryStore::new();
+        seed(
+            &store,
+            1,
+            vec![series("alpha", &[(10, 1.0)]), series("beta", &[(15, 9.5)])],
+        )
+        .await;
+        let pending = vec![PendingErasureRequest {
+            request_key: "unused-in-memory-only".to_string(),
+            request: erasure_request(7, "alpha"),
+        }];
+        let config = CompactorConfig::default();
+        erasure_rewrite_bucket(
+            &store,
+            &FixedClock::new(sealed_now_ns()),
+            &config,
+            &NoLeases,
+            &bucket(),
+            &pending,
+            &mut MaintainMemo::with_default_interval(),
+        )
+        .await
+        .expect("rewrite");
+
+        let record = read_rewrite_record(&store).await;
+        let record_key = keys::rewrite_record_key_for(&record).expect("record key");
+        let part_key =
+            keys::reconstruct_rewrite_part_key(&record, &record.parts[0]).expect("part key");
+        let bytes = store
+            .get(&part_key, GetRange::Full)
+            .await
+            .expect("get part")
+            .data;
+        store.delete(&part_key).await.expect("delete part");
+        let our_hash: [u8; 32] = record.input_set_hash.as_slice().try_into().expect("hash");
+        let mut ours = vec![BuiltPart {
+            key: part_key.clone(),
+            bytes: None,
+            part: record.parts[0].clone(),
+            put_already_existed: false,
+        }];
+
+        let err = resolve_already_exists_rewrite(
+            &store,
+            &record_key,
+            &our_hash,
+            &ours,
+            &config,
+            &bucket(),
+            None,
+        )
+        .await
+        .expect_err("an absent part this run cannot re-PUT is not a convergence");
+        let MaintainError::Invariant(text) = &err else {
+            panic!("expected Invariant, got {err:?}");
+        };
+        assert!(
+            text.contains(&bucket_prefix_for_error(&bucket()))
+                && text.contains(&record_key)
+                && text.contains(&part_key)
+                && text.contains("this run built that part"),
+            "{text}"
+        );
+
+        ours[0].bytes = Some(bytes);
+        let outcome = resolve_already_exists_rewrite(
+            &store,
+            &record_key,
+            &our_hash,
+            &ours,
+            &config,
+            &bucket(),
+            None,
+        )
+        .await
+        .expect("re-PUT from held bytes");
+        assert_eq!(outcome, PublishOutcome::Converged { parts_repaired: 1 });
+        store.head(&part_key).await.expect("the part is back");
+    }
+
     /// Idempotence/termination regression: a completed
     /// generation must not churn. After one full `erasure_rewrite_bucket` pass
     /// publishes a `RewriteRecord` naming the request, a SECOND pass with the
@@ -4988,7 +5137,7 @@ mod tests {
     /// superseded target, publishing a genuinely new second-generation no-op
     /// record rather than colliding with the first.
     ///
-    /// Flip-line proof: deleting the `live_rewrite_applied_request_ids` skip
+    /// Flip-line proof: deleting the `live_rewrite_naming_all` skip
     /// guard in `erasure_rewrite_bucket` makes the second pass publish a second
     /// `RewriteRecord`, growing `rewrite_record_keys` to 2 and failing the
     /// `len() == 1` assertion below (and returning `Rewritten`, failing the

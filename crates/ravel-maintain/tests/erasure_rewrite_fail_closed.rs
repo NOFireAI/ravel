@@ -11,6 +11,11 @@
 //!    this run holds and HEAD-checked again. Only a failed re-PUT or a part
 //!    still absent after it is
 //!    [`MaintainError::RewriteAlreadyExistsPartVanished`].
+//! 3. A pass over a bucket whose live rewrite record already names every
+//!    pending request HEADs each part that record names before it reports
+//!    `AlreadyApplied` (issue #5403). An absent part is
+//!    [`MaintainError::RewriteLiveRecordPartMissing`], so the request stays
+//!    pending while the part is missing.
 //!
 //! Every test drives `erasure_rewrite_bucket`, the entry point the server's
 //! maintenance loop runs for pending erasure requests, through a `FaultStore`
@@ -20,6 +25,7 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use common::*;
 use prost::Message;
@@ -30,7 +36,7 @@ use ravel_maintain::{
     PendingErasureRequest, PublishOutcome, bucket_erasure_completion, erasure_rewrite_bucket,
 };
 use ravel_object_store::fault::{
-    FaultKind, FaultPlan, FaultStore, Occurrence, Op, ScriptedFault, Sequence,
+    FaultKind, FaultPlan, FaultStore, Occurrence, Op, ScriptedFault, Sequence, SequenceStep,
 };
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError, list_all};
@@ -140,6 +146,42 @@ fn record_part_keys(record: &RewriteRecord) -> BTreeSet<String> {
         .collect()
 }
 
+/// Asserts `result` is `RewriteLiveRecordPartMissing` for exactly this bucket,
+/// record and part, with a text that names all three and the operator step.
+fn assert_live_part_missing(
+    result: &Result<ErasureRewriteOutcome>,
+    expected_bucket: &str,
+    expected_record: &str,
+    expected_part: &str,
+) {
+    let err = match result {
+        Err(err) => err,
+        Ok(outcome) => panic!("the pass must fail closed, got {outcome:?}"),
+    };
+    let MaintainError::RewriteLiveRecordPartMissing {
+        bucket,
+        record_key,
+        part_key,
+    } = err
+    else {
+        panic!("expected RewriteLiveRecordPartMissing, got {err:?}");
+    };
+    assert_eq!(
+        (bucket.as_str(), record_key.as_str(), part_key.as_str()),
+        (expected_bucket, expected_record, expected_part)
+    );
+    let text = err.to_string();
+    for named in [
+        expected_bucket,
+        expected_record,
+        expected_part,
+        "ravel-cli hold set",
+        "keeps the erasure request pending and those inputs in storage",
+    ] {
+        assert!(text.contains(named), "the text names {named:?}: {text}");
+    }
+}
+
 /// Two rewrites of one logs bucket race for the same rewrite record key. The
 /// winner ran with a one-byte RLOG part memory target, so it closes a part per
 /// record, and none of its content-addressed part keys is one the loser built.
@@ -156,9 +198,10 @@ fn record_part_keys(record: &RewriteRecord) -> BTreeSet<String> {
 /// the pass completes on, such as `AlreadyApplied`. The completion assertion
 /// fails on both.
 ///
-/// It also pins the gap this fix leaves open: the next unheld pass reports
-/// `AlreadyApplied` and would complete the request while the winner's part is
-/// still absent. Only an operator hold keeps the request pending.
+/// The next unheld pass finds the winner's record live and naming the request,
+/// and must return `RewriteLiveRecordPartMissing` (issue #5403) rather than
+/// `AlreadyApplied`, so the request does not complete while the part is
+/// absent.
 #[tokio::test]
 async fn rewrite_loser_with_missing_winner_part_fails_closed() {
     let store = FaultStore::new(MemoryStore::new(), FaultPlan::empty());
@@ -247,9 +290,9 @@ async fn rewrite_loser_with_missing_winner_part_fails_closed() {
             (Op::Put, winner_key.as_str())
         );
         assert!(gate.release(held[0].0));
-        (winner_key, winner_parts)
+        (winner_key, winner_record, winner_parts)
     };
-    let (loser_result, (winner_key, winner_parts)) = tokio::join!(loser, race);
+    let (loser_result, (winner_key, winner_record, winner_parts)) = tokio::join!(loser, race);
     assert_eq!(gate.held_count(), 0);
 
     // Judged first, so a fix that refuses to converge but returns an outcome
@@ -291,8 +334,9 @@ async fn rewrite_loser_with_missing_winner_part_fails_closed() {
         "names the operator step"
     );
 
-    // The error text's claims: the next pass builds nothing for this bucket,
-    // and a hold over it keeps the request pending.
+    // The error text's claims: the next pass fails on the absent part and
+    // builds nothing, and a hold over the bucket keeps the request pending.
+    let parts_before = l1_keys(store.inner()).await;
     let mut memo = MaintainMemo::with_default_interval();
     let next = erasure_rewrite_bucket(
         store.inner(),
@@ -305,17 +349,7 @@ async fn rewrite_loser_with_missing_winner_part_fails_closed() {
     )
     .await;
     assert!(
-        matches!(next, Ok(ErasureRewriteOutcome::AlreadyApplied)),
-        "{next:?}"
-    );
-    // The remaining gap: nothing re-PUTs the winner's part, and that unheld
-    // pass completes the request with the part still absent.
-    assert!(matches!(
-        store.inner().head(part_key).await,
-        Err(StoreError::NotFound)
-    ));
-    assert!(
-        pass_would_complete(
+        !pass_would_complete(
             store.inner(),
             &clock,
             &loser_config,
@@ -324,7 +358,16 @@ async fn rewrite_loser_with_missing_winner_part_fails_closed() {
             &next,
         )
         .await,
-        "an unheld next pass completes the request while the part is missing"
+        "an unheld next pass writes no .done while the part is missing, got {next:?}"
+    );
+    let first_part = keys::reconstruct_rewrite_part_key(&winner_record, &winner_record.parts[0])
+        .expect("part key");
+    assert_live_part_missing(&next, &expected_prefix, &winner_key, &first_part);
+    assert_eq!(l1_keys(store.inner()).await, parts_before, "builds nothing");
+    assert_eq!(
+        only_rewrite_record(store.inner(), &bucket).await.0,
+        winner_key,
+        "publishes nothing"
     );
     let held = erasure_rewrite_bucket(
         store.inner(),
@@ -468,8 +511,8 @@ impl OnePartRun {
             "says the in-run re-PUT failed and how: {text}"
         );
         assert!(
-            text.contains("reports AlreadyApplied"),
-            "says the next pass reports AlreadyApplied"
+            text.contains("fails with RewriteLiveRecordPartMissing"),
+            "says how a later pass fails: {text}"
         );
         assert!(
             text.contains("ravel-cli hold set"),
@@ -479,7 +522,7 @@ impl OnePartRun {
             !self.pass_would_complete().await,
             "the pass writes no .done on the fail-closed outcome"
         );
-        // The error text's claim: the next pass builds nothing for this bucket.
+        // The error text's claim: a later pass fails on the absent part.
         let mut memo = MaintainMemo::with_default_interval();
         let next = erasure_rewrite_bucket(
             self.store.inner(),
@@ -491,10 +534,7 @@ impl OnePartRun {
             &mut memo,
         )
         .await;
-        assert!(
-            matches!(next, Ok(ErasureRewriteOutcome::AlreadyApplied)),
-            "{next:?}"
-        );
+        assert_live_part_missing(&next, &expected_prefix, record_key, &only_part);
         reput_outcome.clone()
     }
 }
@@ -617,4 +657,249 @@ async fn rewrite_already_existed_part_still_absent_after_reput_fails_closed() {
         reput_outcome.contains("still found the part absent"),
         "{reput_outcome}"
     );
+}
+
+/// A logs bucket whose erasure rewrite has published a record naming at least
+/// two parts, all stored: the state the next pass finds while the request is
+/// still pending.
+struct AppliedBucket {
+    store: Arc<MemoryStore>,
+    bucket: ravel_maintain::Bucket,
+    bucket_prefix: String,
+    pending: Vec<PendingErasureRequest>,
+    clock: FixedClock,
+    config: CompactorConfig,
+    record_key: String,
+    /// The record's part keys, in record order.
+    parts: Vec<String>,
+}
+
+impl AppliedBucket {
+    async fn new() -> Self {
+        let store = Arc::new(MemoryStore::with_page_size(2));
+        seed_rlog_input(
+            &store,
+            Uuid::from_u128(1),
+            1,
+            1,
+            &[log_record(0, 10, "alpha"), log_record(1, 20, "bravo")],
+        )
+        .await;
+        seed_rlog_input(
+            &store,
+            Uuid::from_u128(2),
+            1,
+            2,
+            &[log_record(1, 25, "delta"), log_record(2, 30, "echo")],
+        )
+        .await;
+        let bucket = logs_bucket();
+        let pending = pending_request(Signal::Logs, "service.name", "svc0");
+        let clock = FixedClock::new(sealed_now_ns());
+        // A one-byte target closes a part per record.
+        let config = CompactorConfig {
+            rlog_l1_part_memory_target_bytes: Some(1),
+            ..CompactorConfig::default()
+        };
+        let outcome = erasure_rewrite_bucket(
+            &store,
+            &clock,
+            &config,
+            &NoLeases,
+            &bucket,
+            &pending,
+            &mut MaintainMemo::with_default_interval(),
+        )
+        .await
+        .expect("rewrite");
+        assert!(
+            matches!(
+                outcome,
+                ErasureRewriteOutcome::Rewritten {
+                    publish: PublishOutcome::Published,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        let (record_key, record) = only_rewrite_record(&store, &bucket).await;
+        let parts: Vec<String> = record
+            .parts
+            .iter()
+            .map(|p| keys::reconstruct_rewrite_part_key(&record, p).expect("part key"))
+            .collect();
+        assert_eq!(parts.len(), 3, "one part per surviving record");
+        assert_eq!(
+            parts.iter().collect::<BTreeSet<_>>().len(),
+            parts.len(),
+            "distinct part keys"
+        );
+        AppliedBucket {
+            store,
+            bucket,
+            bucket_prefix: keys::commit_shard_hour_prefix(
+                &tenant_hash(),
+                Signal::Logs,
+                SHARD,
+                HOUR,
+            )
+            .unwrap(),
+            pending,
+            clock,
+            config,
+            record_key,
+            parts,
+        }
+    }
+
+    /// A plan that counts HEADs: sequence `i` consumes the first
+    /// [`COUNTED_HEADS`] HEADs of part `i`, and the last sequence those of any
+    /// other key. `first_head` is what part `i`'s first HEAD answers.
+    fn head_plan(&self, first_head: impl Fn(usize) -> SequenceStep) -> FaultPlan {
+        let mut plan = FaultPlan::empty();
+        for (i, key) in self.parts.iter().enumerate() {
+            let mut steps = vec![first_head(i)];
+            steps.resize(COUNTED_HEADS, SequenceStep::Passthrough);
+            plan = plan.with_sequence(
+                Sequence::new(Op::Head)
+                    .with_key_contains(key.clone())
+                    .with_steps(steps),
+            );
+        }
+        plan.with_sequence(
+            Sequence::new(Op::Head).with_steps(vec![SequenceStep::Passthrough; COUNTED_HEADS]),
+        )
+    }
+
+    /// HEADs of each part in record order, then of every other key.
+    fn heads(&self, store: &FaultStore<Arc<MemoryStore>>) -> Vec<u64> {
+        (0..=self.parts.len())
+            .map(|i| store.sequence_progress(i))
+            .collect()
+    }
+
+    async fn pass(&self, store: &dyn ObjectStoreBackend) -> Result<ErasureRewriteOutcome> {
+        erasure_rewrite_bucket(
+            store,
+            &self.clock,
+            &self.config,
+            &NoLeases,
+            &self.bucket,
+            &self.pending,
+            &mut MaintainMemo::with_default_interval(),
+        )
+        .await
+    }
+
+    async fn would_complete(
+        &self,
+        store: &dyn ObjectStoreBackend,
+        rewrite: &Result<ErasureRewriteOutcome>,
+    ) -> bool {
+        pass_would_complete(
+            store,
+            &self.clock,
+            &self.config,
+            &self.bucket,
+            &self.pending,
+            rewrite,
+        )
+        .await
+    }
+}
+
+/// More steps than any correct pass consumes, so a repeated HEAD shows up in
+/// the count.
+const COUNTED_HEADS: usize = 4;
+
+/// Every part of the live rewrite record is present: the pass reports
+/// `AlreadyApplied`, the request completes, and the check costs exactly one
+/// HEAD per part and no other HEAD.
+///
+/// Shown failing against: no check (every count is 0) and a check that HEADs
+/// only the first part (the other counts are 0).
+#[tokio::test]
+async fn applied_bucket_with_every_part_present_completes_with_one_head_per_part() {
+    let applied = AppliedBucket::new().await;
+    let store = FaultStore::new(
+        applied.store.clone(),
+        applied.head_plan(|_| SequenceStep::Passthrough),
+    );
+    let next = applied.pass(&store).await;
+    assert!(
+        matches!(next, Ok(ErasureRewriteOutcome::AlreadyApplied)),
+        "{next:?}"
+    );
+    assert_eq!(applied.heads(&store), vec![1, 1, 1, 0]);
+    assert!(applied.would_complete(store.inner(), &next).await);
+}
+
+/// One part of the live rewrite record is absent, each position in turn: the
+/// pass returns `RewriteLiveRecordPartMissing` naming that part, HEADs each
+/// part up to it once and none after, and the request does not complete.
+///
+/// Shown failing against: no check (`AlreadyApplied`) and a check that HEADs
+/// only the first part (`AlreadyApplied` with the second part missing).
+#[tokio::test]
+async fn applied_bucket_with_one_part_missing_fails_closed() {
+    for missing in 0..3 {
+        let applied = AppliedBucket::new().await;
+        let missing_key = &applied.parts[missing];
+        applied.store.delete(missing_key).await.expect("delete");
+        let store = FaultStore::new(
+            applied.store.clone(),
+            applied.head_plan(|_| SequenceStep::Passthrough),
+        );
+        let next = applied.pass(&store).await;
+        assert!(
+            !applied.would_complete(store.inner(), &next).await,
+            "part {missing} missing: no .done, got {next:?}"
+        );
+        assert_live_part_missing(
+            &next,
+            &applied.bucket_prefix,
+            &applied.record_key,
+            missing_key,
+        );
+        let mut expected: Vec<u64> = (0..3).map(|i| u64::from(i <= missing)).collect();
+        expected.push(0);
+        assert_eq!(applied.heads(&store), expected, "part {missing} missing");
+    }
+}
+
+/// A HEAD of the second part fails with an error that is not `NotFound`: the
+/// pass returns that store error, not a missing part, and the request does not
+/// complete. The part is stored, so the next pass reports `AlreadyApplied`.
+///
+/// Shown failing against: a check that treats any HEAD error as a missing part
+/// (`RewriteLiveRecordPartMissing` for a part that is stored) and one that
+/// ignores any error but `NotFound` (`AlreadyApplied`).
+#[tokio::test]
+async fn applied_bucket_part_head_error_propagates_as_a_store_error() {
+    let applied = AppliedBucket::new().await;
+    let store = FaultStore::new(
+        applied.store.clone(),
+        applied.head_plan(|i| {
+            if i == 1 {
+                SequenceStep::Fault(ScriptedFault::Permanent("HEAD refused".to_string()))
+            } else {
+                SequenceStep::Passthrough
+            }
+        }),
+    );
+    let next = applied.pass(&store).await;
+    let Err(MaintainError::Store(StoreError::Permanent(detail))) = &next else {
+        panic!("expected the store error, got {next:?}");
+    };
+    assert!(detail.contains("HEAD refused"), "{detail}");
+    assert_eq!(store.fault_count(Op::Head, FaultKind::Permanent), 1);
+    assert_eq!(applied.heads(&store), vec![1, 1, 0, 0]);
+    assert!(!applied.would_complete(store.inner(), &next).await);
+
+    let retry = applied.pass(&store).await;
+    assert!(
+        matches!(retry, Ok(ErasureRewriteOutcome::AlreadyApplied)),
+        "{retry:?}"
+    );
+    assert!(applied.would_complete(store.inner(), &retry).await);
 }
