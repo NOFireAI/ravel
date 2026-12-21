@@ -48,7 +48,7 @@ const HOUR_NS: i64 = 3_600_000_000_000;
 /// A store that keeps every PUT and DELETE it passed on, in order, can
 /// delete one key right after the first compaction record PUT is answered,
 /// and can move a clock right after a chosen PUT is answered.
-struct OrderStore<S> {
+pub(super) struct OrderStore<S> {
     inner: S,
     puts: Mutex<Vec<String>>,
     deletes: Mutex<Vec<String>>,
@@ -66,7 +66,7 @@ struct ClockHook {
 }
 
 impl<S> OrderStore<S> {
-    fn new(inner: S) -> Self {
+    pub(super) fn new(inner: S) -> Self {
         OrderStore {
             inner,
             puts: Mutex::new(Vec::new()),
@@ -76,7 +76,7 @@ impl<S> OrderStore<S> {
         }
     }
 
-    fn puts(&self) -> Vec<String> {
+    pub(super) fn puts(&self) -> Vec<String> {
         self.puts.lock().expect("lock").clone()
     }
 
@@ -96,7 +96,7 @@ fn is_record_key(key: &str) -> bool {
     )
 }
 
-fn is_cidx_key(key: &str) -> bool {
+pub(super) fn is_cidx_key(key: &str) -> bool {
     key.contains("/cidx/")
 }
 
@@ -172,7 +172,7 @@ async fn compat(families: Vec<sysproto::CompatFamily>) -> MaintainCompatPolicy {
 
 /// `compaction-record` active at 3 and `didx` at 1: the state ADR-5255
 /// decision 6's activation order ends in.
-async fn didx_active() -> MaintainCompatPolicy {
+pub(super) async fn didx_active() -> MaintainCompatPolicy {
     compat(vec![
         family(FAMILY_COMPACTION_RECORD, 3),
         family(FAMILY_DIDX, 1),
@@ -213,7 +213,7 @@ async fn seeded() -> OrderStore<MemoryStore> {
 }
 
 /// Every `.cidx` key in the store.
-async fn cidx_keys(store: &dyn ObjectStoreBackend) -> Vec<String> {
+pub(super) async fn cidx_keys(store: &dyn ObjectStoreBackend) -> Vec<String> {
     list_all(store, "")
         .await
         .expect("list")

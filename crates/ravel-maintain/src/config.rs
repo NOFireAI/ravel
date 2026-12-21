@@ -2457,9 +2457,10 @@ pub struct CompactorConfig {
     /// build it; the erasure rewrite's single-level merge builds it over the
     /// rows it keeps, and the force-2 re-encode's over its re-encoded output.
     /// Each of these reports [`crate::CountIndexResult::NotBuilt`] instead: an
-    /// output of any other signal (the query-audit shard), the scatter route,
-    /// and a per-worker share of [`Self::count_index_builder_budget_bytes`]
-    /// too small to start a builder. No failure of the index fails the run.
+    /// output of any other signal (the query-audit shard), the scatter route
+    /// with [`Self::count_index_scatter_build`] off, and a per-worker share of
+    /// [`Self::count_index_builder_budget_bytes`] too small to start a
+    /// builder. No failure of the index fails the run.
     /// The result is left in [`Self::count_index_report`], and the publish
     /// step encodes and PUTs a finished index and names it in the record only
     /// when `didx` is active and the run allows the version a record naming
@@ -2473,6 +2474,28 @@ pub struct CompactorConfig {
     /// maintenance loop. `ravel-cli maintain` keeps it off, and the
     /// `ravel-bench` S1c census sets it and installs no compat policy.
     pub count_index_build: bool,
+    /// Whether the scatter route ([`Self::rlog_scatter_route`]) also builds
+    /// the count index of a logs output, one builder per range worker, merged
+    /// as the two-level merge's level-2 builders are
+    /// (docs/adrs/5255-persistent-count-index.md decision 7, writer-scope and
+    /// S3-setup amendments). Read only when [`Self::count_index_build`] is on.
+    ///
+    /// The result goes to [`Self::count_index_report`], in place of the
+    /// not-built reason `scatter` the route reports with this off, and nowhere
+    /// else: for an output the route writes, no index is PUT and the record
+    /// names none, as with this off. Publication of a scatter index waits for
+    /// the route's own census cell to read GO (#5340).
+    ///
+    /// The range workers share one [`Self::count_index_builder_budget_bytes`]
+    /// equally, and the route takes that budget out of the unit's resident
+    /// ceiling ([`Self::merge_resident_ceiling`]) before it sizes its range
+    /// workers, so a unit can run fewer of them, or be refused to the
+    /// two-level merge as `worker_memory`, where it was not with this off. The
+    /// two-level merge then builds and publishes its own index.
+    ///
+    /// Default `false`. No flag or environment variable sets it in any
+    /// binary: it is for tests and the scatter census cell.
+    pub count_index_scatter_build: bool,
     /// The bytes one concurrent merge's count index may hold: the builders'
     /// tables, evicted-term filters and staged counts, the value-cache memo
     /// of each encode in flight, each staging's row token buffers, and the
@@ -2481,7 +2504,8 @@ pub struct CompactorConfig {
     /// merge scratch starts no builder and the output reports
     /// [`crate::CountIndexResult::NotBuilt`]; any later reservation that does
     /// not fit abandons the index. A two-level merge's level-2 workers each
-    /// get an equal share.
+    /// get an equal share, as do the scatter route's range workers under
+    /// [`Self::count_index_scatter_build`].
     /// Default [`DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES`], 160 MiB. ADR-5255
     /// takes it out of the merge memory budget before the part memory target
     /// is derived; [`deduct_count_index_budget`] computes that figure, and
@@ -2932,6 +2956,7 @@ impl Default for CompactorConfig {
             rlog_run_token_blooms: true,
             rlog_scatter_route: true,
             count_index_build: false,
+            count_index_scatter_build: false,
             count_index_builder_budget_bytes: DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES,
             count_index_report: None,
             rlog_scatter_scratch_need_percent: DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT,
