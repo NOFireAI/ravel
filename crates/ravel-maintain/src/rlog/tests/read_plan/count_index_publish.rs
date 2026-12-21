@@ -18,8 +18,8 @@ use std::sync::Mutex;
 use ravel_catalog::compat::{FAMILY_COMPACTION_RECORD, FAMILY_DIDX};
 use ravel_codec::count_index::CountIndexOutput;
 use ravel_codec::didx::{
-    CONTAINER_VERSION_1, COUNT_INDEX_KIND, CountIndexBinding, TailRead, encode_working_bytes,
-    parse_tail,
+    CONTAINER_VERSION_1, COUNT_INDEX_KIND, CountIndexBinding, CoveredObject, TailRead,
+    encode_working_bytes, parse_tail,
 };
 use ravel_object_store::fault::{FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule};
 use ravel_proto::commit::v1::CommitRecord;
@@ -33,20 +33,32 @@ use super::*;
 use crate::compat_policy::FamilyVersions;
 use crate::compat_policy::test_support::{ManualClock, T0, family, policy, write_compat};
 use crate::{
-    CountIndexPublication, CountIndexReport, MaintainCompatPolicy, NOT_PUBLISHED_DIDX_INACTIVE,
+    CountIndexPublication, CountIndexReport, MaintainCompatPolicy, NOT_CONFIRMED_HEAD_FAILED,
+    NOT_CONFIRMED_REPUT_FAILED, NOT_PUBLISHED_DEADLINE, NOT_PUBLISHED_DIDX_INACTIVE,
     NOT_PUBLISHED_DIDX_REFUSED, NOT_PUBLISHED_NO_POLICY, NOT_PUBLISHED_PUT_FAILED,
-    NOT_PUBLISHED_RECORD_CEILING, PublishOutcome,
+    NOT_PUBLISHED_RECORD_CEILING, PhaseRequests, PublishOutcome,
 };
 
 const HOUR_NS: i64 = 3_600_000_000_000;
 
-/// A store that keeps every PUT and DELETE it passed on, in order, and can
-/// delete one key right after the first compaction record PUT is answered.
+/// A store that keeps every PUT and DELETE it passed on, in order, can
+/// delete one key right after the first compaction record PUT is answered,
+/// and can move a clock right after a chosen PUT is answered.
 struct OrderStore<S> {
     inner: S,
     puts: Mutex<Vec<String>>,
     deletes: Mutex<Vec<String>>,
     delete_after_record: Mutex<Option<String>>,
+    clock_after: Mutex<Option<ClockHook>>,
+}
+
+/// Sets `clock` to `now_ns` once the `nth` PUT (from 1) of a key `matches`
+/// accepts has been answered.
+struct ClockHook {
+    matches: fn(&str) -> bool,
+    nth: usize,
+    clock: FixedClock,
+    now_ns: i64,
 }
 
 impl<S> OrderStore<S> {
@@ -56,6 +68,7 @@ impl<S> OrderStore<S> {
             puts: Mutex::new(Vec::new()),
             deletes: Mutex::new(Vec::new()),
             delete_after_record: Mutex::new(None),
+            clock_after: Mutex::new(None),
         }
     }
 
@@ -93,6 +106,18 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for OrderStore<S> {
     ) -> std::result::Result<PutOutcome, StoreError> {
         self.puts.lock().expect("lock").push(key.to_string());
         let put = self.inner.put(key, data, opts).await;
+        {
+            let mut armed = self.clock_after.lock().expect("lock");
+            if let Some(hook) = armed.as_mut()
+                && (hook.matches)(key)
+            {
+                hook.nth -= 1;
+                if hook.nth == 0 {
+                    hook.clock.set(hook.now_ns);
+                    *armed = None;
+                }
+            }
+        }
         if put.is_ok() && is_record_key(key) {
             let armed = self.delete_after_record.lock().expect("lock").take();
             if let Some(victim) = armed {
@@ -313,6 +338,14 @@ async fn compaction_publishes_index_with_v3_record() {
     assert_eq!(report.count_index_abandoned(), 0);
     let line = run.line("count index published");
     assert!(line.contains(&key), "{line}");
+    assert_eq!(
+        run.report.count_index,
+        PhaseRequests {
+            requests: 1,
+            wire_bytes_received: 0,
+            wire_bytes_sent: size,
+        }
+    );
     eprintln!(
         "largest test output: index {size} B, encode needs {} B of the {} B budget",
         encode_working_bytes(size, out.total_blocks),
@@ -585,32 +618,52 @@ async fn index_put_failure_publishes_without_index() {
 }
 
 /// Decision 7, "Memory budget": the encode is charged
-/// `encode_working_bytes` of the index's exact size against the budget left.
-/// With exactly that much left the index is published; with one byte less
-/// it is abandoned as `encode_budget`, counted as abandoned, nothing is
-/// encoded or PUT under `cidx/`, and the record is version 1.
+/// `encode_working_bytes` of the index's exact size against the builder
+/// budget less the bytes held beside it (the finished output and its OBJECTS
+/// list). The budget the encode is charged to is set to exactly the held
+/// bytes plus the bytes needed: the index is published. One byte less and it
+/// is abandoned as `encode_budget`, counted as abandoned, nothing is PUT
+/// under `cidx/`, and the record is version 1. The build keeps the default
+/// budget in every run, so the three runs build the same output.
+///
+/// Rules out a check that compares the needed bytes with the whole budget:
+/// with one byte less it would still find `held + needed - 1 >= needed` and
+/// publish.
 #[tokio::test]
 async fn encode_over_budget_abandons_index() {
     let policy = didx_active().await;
     let sizing = seeded().await;
     let report = CountIndexReport::new();
     compact_on(&sizing, &config(&report, Some(policy.clone()))).await;
+    let (held, needed) = report.encode_charge().expect("the encode was charged");
+    let out = built(&report);
+    assert!(
+        held > (PROBE_PARTS * std::mem::size_of::<CoveredObject>()) as u64,
+        "held is the output and its OBJECTS list: {held}"
+    );
     let (record, _) = read_output(&sizing).await;
     let size = record.count_index.as_ref().expect("field 12").size;
-    let needed = encode_working_bytes(size, built(&report).total_blocks);
-    report.take_publications();
-
-    report.limit_encode_budget(needed);
-    let fits = seeded().await;
-    compact_on(&fits, &config(&report, Some(policy.clone()))).await;
-    assert_eq!(read_output(&fits).await.0.format_version, 3);
-    assert_eq!(cidx_keys(&fits).await.len(), 1);
+    assert_eq!(needed, encode_working_bytes(size, out.total_blocks));
     report.take_outputs();
     report.take_publications();
 
-    report.limit_encode_budget(needed - 1);
+    report.override_encode_budget(held + needed);
+    let fits = seeded().await;
+    compact_on(&fits, &config(&report, Some(policy.clone()))).await;
+    assert_eq!(report.encode_charge(), Some((held, needed)));
+    assert_eq!(read_output(&fits).await.0.format_version, 3);
+    assert_eq!(cidx_keys(&fits).await.len(), 1);
+    assert!(matches!(
+        report.take_publications().as_slice(),
+        [CountIndexPublication::Published { reput: false, .. }]
+    ));
+    assert_eq!(report.count_index_abandoned(), 0);
+    report.take_outputs();
+
+    report.override_encode_budget(held + needed - 1);
     let over = seeded().await;
     let (_, run) = compact_on(&over, &config(&report, Some(policy))).await;
+    assert_eq!(report.encode_charge(), Some((held, needed)));
     let (record, _) = read_output(&over).await;
     assert_eq!(record.format_version, 1);
     assert_eq!(record.count_index, None);
@@ -622,23 +675,22 @@ async fn encode_over_budget_abandons_index() {
         }]
     );
     assert_eq!(report.count_index_abandoned(), 1);
+    assert_eq!(run.report.count_index, PhaseRequests::default());
     let line = run.line("count index abandoned: its encode would pass the builder budget");
     assert!(line.contains(&format!("needed_bytes={needed}")), "{line}");
+    assert!(line.contains(&format!("held_bytes={held}")), "{line}");
     assert!(
         line.contains(&format!("left_bytes={}", needed - 1)),
         "{line}"
     );
 }
 
-/// `maintain migrate`'s republish shares compaction's publish path: with the
-/// build on and `didx` active, migrating inputs recorded one RLOG version
-/// below the current one publishes a version 3 record naming an index whose
-/// counts equal a scan of the parts.
-#[tokio::test]
-async fn migrate_republish_publishes_index() {
-    let store = seeded().await;
+/// Re-records every input of the seeded bucket one RLOG version below the
+/// current one, so `maintain migrate` rewrites it; returns the current
+/// version.
+async fn recorded_below_current(store: &dyn ObjectStoreBackend) -> u32 {
     let current = u32::from(ravel_logseg::footer::WriteVersion::CURRENT.number());
-    let commit_keys = crate::read::list_bucket(&store, &bucket())
+    let commit_keys = crate::read::list_bucket(store, &bucket())
         .await
         .expect("list")
         .commit_keys;
@@ -656,6 +708,17 @@ async fn migrate_republish_publishes_index() {
             .await
             .expect("re-record below the current version");
     }
+    current
+}
+
+/// `maintain migrate`'s republish shares compaction's publish path: with the
+/// build on and `didx` active, migrating inputs recorded one RLOG version
+/// below the current one publishes a version 3 record naming an index whose
+/// counts equal a scan of the parts.
+#[tokio::test]
+async fn migrate_republish_publishes_index() {
+    let store = seeded().await;
+    let current = recorded_below_current(&store).await;
     let report = CountIndexReport::new();
     let clock = FixedClock::new(sealed_now_ns());
     PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(Some(PROBE_PART_BLOCK)));
@@ -688,6 +751,519 @@ async fn migrate_republish_publishes_index() {
             key,
             size: record.count_index.as_ref().expect("field 12").size,
             reput: false,
+        }]
+    );
+}
+
+fn is_part_key(key: &str) -> bool {
+    !is_cidx_key(key) && !is_record_key(key)
+}
+
+/// Compacts the seeded bucket on `store` under `config`, with the clock
+/// moved past `max_compaction_lifetime` once the `nth` PUT of a key `matches`
+/// accepts has been answered.
+async fn compact_past_deadline_after(
+    store: &OrderStore<MemoryStore>,
+    config: &CompactorConfig,
+    matches: fn(&str) -> bool,
+    nth: usize,
+) -> CompactionOutcome {
+    let start = sealed_now_ns();
+    let clock = FixedClock::new(start);
+    *store.clock_after.lock().expect("lock") = Some(ClockHook {
+        matches,
+        nth,
+        clock: clock.clone(),
+        now_ns: start + config.max_compaction_lifetime_ns + 1,
+    });
+    PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(Some(PROBE_PART_BLOCK)));
+    let outcome = compact_bucket(store, &clock, config, &bucket()).await;
+    PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(None));
+    assert!(store.clock_after.lock().expect("lock").is_none(), "fired");
+    outcome.expect("compact")
+}
+
+/// Every key the store holds, by kind: compaction records, `.cidx` objects.
+async fn records_and_indexes(store: &dyn ObjectStoreBackend) -> (usize, usize) {
+    let all = list_all(store, "").await.expect("list");
+    (
+        all.iter().filter(|m| is_record_key(&m.key)).count(),
+        all.iter().filter(|m| is_cidx_key(&m.key)).count(),
+    )
+}
+
+/// The `max_compaction_lifetime` deadline is checked again after the index
+/// is PUT and before the record PUT. A run whose clock passes the deadline
+/// between the two publishes no record and has the outcome of a run that
+/// passed it before the first check (after its last part PUT): the parts and
+/// the index it PUT stay, for the unreferenced sweep, and the report says
+/// `deadline`.
+///
+/// Rules out a deadline check left only before the index staging: that run
+/// would publish a version 3 record.
+#[tokio::test]
+async fn deadline_passed_after_index_put_publishes_nothing() {
+    let policy = didx_active().await;
+    let before_report = CountIndexReport::new();
+    let before_store = seeded().await;
+    let before = compact_past_deadline_after(
+        &before_store,
+        &config(&before_report, Some(policy.clone())),
+        is_part_key,
+        PROBE_PARTS,
+    )
+    .await;
+    assert_eq!(
+        before,
+        CompactionOutcome::Compacted {
+            parts: PROBE_PARTS,
+            publish: PublishOutcome::Abandoned,
+        }
+    );
+    assert_eq!(records_and_indexes(&before_store).await, (0, 0));
+    assert_eq!(before_report.take_publications(), Vec::new());
+
+    let report = CountIndexReport::new();
+    let store = seeded().await;
+    store.take_puts();
+    let outcome =
+        compact_past_deadline_after(&store, &config(&report, Some(policy)), is_cidx_key, 1).await;
+    assert_eq!(outcome, before);
+    assert_eq!(records_and_indexes(&store).await, (0, 1));
+    let puts = store.puts();
+    assert_eq!(puts.len(), PROBE_PARTS + 1, "parts and the index: {puts:?}");
+    assert_eq!(puts.iter().filter(|p| is_record_key(p)).count(), 0);
+    assert_eq!(
+        report.take_publications(),
+        vec![CountIndexPublication::NotPublished {
+            reason: NOT_PUBLISHED_DEADLINE
+        }]
+    );
+}
+
+/// The superseding record `maintain migrate` publishes takes the same second
+/// deadline check: past it after the index PUT, the migration publishes
+/// nothing and leaves the index.
+#[tokio::test]
+async fn migrate_deadline_passed_after_index_put_publishes_nothing() {
+    let store = seeded().await;
+    let current = recorded_below_current(&store).await;
+    let report = CountIndexReport::new();
+    let config = config(&report, Some(didx_active().await));
+    let start = sealed_now_ns();
+    let clock = FixedClock::new(start);
+    *store.clock_after.lock().expect("lock") = Some(ClockHook {
+        matches: is_cidx_key,
+        nth: 1,
+        clock: clock.clone(),
+        now_ns: start + config.max_compaction_lifetime_ns + 1,
+    });
+    PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(Some(PROBE_PART_BLOCK)));
+    let outcome = crate::migrate_bucket_format(&store, &clock, &config, &bucket(), current).await;
+    PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(None));
+    assert!(store.clock_after.lock().expect("lock").is_none(), "fired");
+    assert!(
+        matches!(
+            outcome.expect("migrate"),
+            crate::MigrateOutcome::Rewritten {
+                publish: PublishOutcome::Abandoned,
+                ..
+            }
+        ),
+        "migrate abandoned"
+    );
+    assert_eq!(records_and_indexes(&store).await, (0, 1));
+    assert_eq!(
+        report.take_publications(),
+        vec![CountIndexPublication::NotPublished {
+            reason: NOT_PUBLISHED_DEADLINE
+        }]
+    );
+}
+
+/// The index's PUT, its HEAD after the record and its re-PUT are charged to
+/// [`crate::RequestPhase::CountIndex`], not to the part PUTs or the record's
+/// publish phase, and the run's request and latency lines carry the phase.
+/// The index key exists, so its PUT answers `AlreadyExists`, and the key is
+/// deleted before the HEAD, so the re-PUT runs.
+///
+/// Rules out charging any of the three to `part_put` (5 requests there) or
+/// to `publish` (the record PUT and its re-read only).
+#[tokio::test]
+async fn index_requests_are_charged_to_the_count_index_phase() {
+    let first = seeded().await;
+    let policy = didx_active().await;
+    compact_on(
+        &first,
+        &config(&CountIndexReport::new(), Some(policy.clone())),
+    )
+    .await;
+    let [key] = cidx_keys(&first).await.try_into().expect("one index");
+    let object = first.get(&key, GetRange::Full).await.expect("index").data;
+
+    let store = seeded().await;
+    store
+        .put(&key, object.clone(), PutOptions::default())
+        .await
+        .expect("an abandoned run's index");
+    *store.delete_after_record.lock().expect("lock") = Some(key.clone());
+    let report = CountIndexReport::new();
+    let (_, run) = compact_on(&store, &config(&report, Some(policy))).await;
+
+    let size = object.len() as u64;
+    assert_eq!(
+        report.take_publications(),
+        vec![CountIndexPublication::Published {
+            key: key.clone(),
+            size,
+            reput: true,
+        }]
+    );
+    assert_eq!(
+        run.report.count_index,
+        PhaseRequests {
+            requests: 3,
+            wire_bytes_received: 0,
+            wire_bytes_sent: 2 * size,
+        }
+    );
+    assert_eq!(run.report.part_put.requests, PROBE_PARTS as u64);
+    let (record, _) = read_output(&store).await;
+    let record_key = keys::compaction_record_key_for(&record).expect("record key");
+    let record_size = store.head(&record_key).await.expect("record").size;
+    let rereads = u64::from(ravel_invariant::EVALUATES);
+    assert_eq!(run.report.publish.requests, 1 + rereads);
+    assert_eq!(run.report.publish.wire_bytes_sent, record_size);
+    let requests = run.line("compaction store requests by phase");
+    assert!(requests.contains("count_index_requests=3"), "{requests}");
+    assert!(
+        requests.contains(&format!("count_index_wire_bytes_sent={}", 2 * size)),
+        "{requests}"
+    );
+    let latency = run.line("compaction store request latency by phase");
+    assert!(
+        latency.contains("count_index_timed_requests=3"),
+        "{latency}"
+    );
+}
+
+/// Decision 7, "Crash and competition", with the winner's index gone: the
+/// loser HEADs the index the winner's record names, finds it absent and
+/// reports it, names nothing (the record is the winner's, unchanged),
+/// deletes nothing, and converges. Its own index stays for the sweep.
+///
+/// Rules out a loser that reports the winner's index present, one that
+/// deletes or replaces anything to repair it, and one that fails the run.
+#[tokio::test]
+async fn loser_reports_the_winners_absent_index_and_converges() {
+    let store = seeded().await;
+    let commit_keys = crate::read::list_bucket(&store, &bucket())
+        .await
+        .expect("list")
+        .commit_keys;
+    let policy = didx_active().await;
+    let winner_report = CountIndexReport::new();
+    compact_on(&store, &config(&winner_report, Some(policy.clone()))).await;
+    let (winner, _) = read_output(&store).await;
+    let [winner_key] = cidx_keys(&store).await.try_into().expect("one index");
+    store
+        .delete(&winner_key)
+        .await
+        .expect("the winner's index goes");
+    store.take_deletes();
+    store.take_puts();
+
+    let loser_report = CountIndexReport::new();
+    let ledger = RequestLedger::new();
+    let loser_config = CompactorConfig {
+        count_index_builder_budget_bytes: CompactorConfig::default()
+            .count_index_builder_budget_bytes
+            / 2,
+        request_ledger: Some(ledger.clone()),
+        ..config(&loser_report, Some(policy))
+    };
+    let clock = FixedClock::new(sealed_now_ns());
+    PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(Some(PROBE_PART_BLOCK)));
+    let outcome = crate::rewrite::rewrite_and_publish::<RlogCodec>(
+        &store,
+        &clock,
+        &loser_config,
+        &bucket(),
+        &commit_keys,
+        crate::publish::conserve_exact(),
+        clock.now_ns(),
+    )
+    .await;
+    PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(None));
+    let outcome = outcome.expect("the loser converges");
+    assert_eq!(
+        outcome.publish,
+        PublishOutcome::Converged { parts_repaired: 0 }
+    );
+
+    let (record, _) = read_output(&store).await;
+    assert_eq!(record, winner, "one record, the winner's");
+    let [loser_key] = cidx_keys(&store).await.try_into().expect("the loser's");
+    assert_ne!(loser_key, winner_key);
+    assert_eq!(
+        loser_report.take_publications(),
+        vec![CountIndexPublication::LostRace {
+            own_key: Some(loser_key.clone()),
+            winner: Some((winner_key.clone(), false)),
+        }]
+    );
+    assert_eq!(store.take_deletes(), Vec::<String>::new());
+    let puts = store.take_puts();
+    assert_eq!(
+        puts.iter().filter(|p| is_cidx_key(p)).collect::<Vec<_>>(),
+        vec![&loser_key],
+        "the loser PUT only its own index"
+    );
+    assert_eq!(ledger.report().count_index.requests, 2, "its PUT, the HEAD");
+}
+
+/// A store of seeded inputs whose `.cidx` operations fault as `plan` says,
+/// holding at `key` an abandoned run's index `object`, written past the
+/// faults.
+async fn faulted_with_index(
+    plan: FaultPlan,
+    key: &str,
+    object: &Bytes,
+) -> OrderStore<FaultStore<MemoryStore>> {
+    let store = OrderStore::new(FaultStore::new(MemoryStore::new(), plan));
+    seed_inputs(&store, &probe_inputs()).await;
+    store
+        .inner
+        .inner()
+        .put(key, object.clone(), PutOptions::default())
+        .await
+        .expect("an abandoned run's index");
+    store
+}
+
+/// The key and bytes of the index a clean run publishes for the fixture.
+async fn fixture_index(policy: &MaintainCompatPolicy) -> (String, Bytes) {
+    let first = seeded().await;
+    compact_on(
+        &first,
+        &config(&CountIndexReport::new(), Some(policy.clone())),
+    )
+    .await;
+    let [key] = cidx_keys(&first).await.try_into().expect("one index");
+    let object = first.get(&key, GetRange::Full).await.expect("index").data;
+    (key, object)
+}
+
+/// Writer-scope amendment, report accuracy: the index PUT answers that the
+/// key exists and the HEAD after the record fails. The record names the
+/// index (version 3) and the run completes, and the report says
+/// `NotConfirmed` with `head_failed`, never `Published`.
+///
+/// Rules out a report that marks a failed HEAD as published.
+#[tokio::test]
+async fn index_head_failure_after_record_reports_not_confirmed() {
+    let policy = didx_active().await;
+    let (key, object) = fixture_index(&policy).await;
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(Op::Head, ScriptedFault::Transient("cidx head".into()))
+            .with_key_contains("/cidx/")
+            .with_occurrence(Occurrence::Nth(1)),
+    );
+    let store = faulted_with_index(plan, &key, &object).await;
+    let report = CountIndexReport::new();
+    let (_, run) = compact_on(&store, &config(&report, Some(policy))).await;
+
+    assert_eq!(store.inner.fault_count(Op::Head, FaultKind::Transient), 1);
+    let (record, _) = read_output(&store).await;
+    assert_eq!(record.format_version, 3);
+    assert_eq!(
+        crate::count_index_gc::compaction_index(&record)
+            .expect("key")
+            .expect("named")
+            .key,
+        key
+    );
+    assert_eq!(
+        report.take_publications(),
+        vec![CountIndexPublication::NotConfirmed {
+            key: key.clone(),
+            size: object.len() as u64,
+            reason: NOT_CONFIRMED_HEAD_FAILED,
+        }]
+    );
+    assert_eq!(
+        store.puts().iter().filter(|p| **p == key).count(),
+        1,
+        "no re-PUT after a failed HEAD"
+    );
+    assert_eq!(run.report.count_index.requests, 2, "the PUT and the HEAD");
+    let line = run.line("count index named by the compaction record and not confirmed present");
+    assert!(line.contains("reason=head_failed"), "{line}");
+    assert!(line.contains(&key), "{line}");
+}
+
+/// The index PUT answers that the key exists, the key is deleted before the
+/// HEAD after the record, and the re-PUT fails. The record names the index
+/// (version 3), the index is absent, the run completes, and the report says
+/// `NotConfirmed` with `reput_failed`.
+///
+/// Rules out a report that counts an absent index as published.
+#[tokio::test]
+async fn index_reput_failure_after_record_reports_not_confirmed() {
+    let policy = didx_active().await;
+    let (key, object) = fixture_index(&policy).await;
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(Op::Put, ScriptedFault::Transient("cidx re-put".into()))
+            .with_key_contains("/cidx/")
+            .with_occurrence(Occurrence::Nth(2)),
+    );
+    let store = faulted_with_index(plan, &key, &object).await;
+    *store.delete_after_record.lock().expect("lock") = Some(key.clone());
+    let report = CountIndexReport::new();
+    let (_, run) = compact_on(&store, &config(&report, Some(policy))).await;
+
+    assert_eq!(store.inner.fault_count(Op::Put, FaultKind::Transient), 1);
+    let (record, _) = read_output(&store).await;
+    assert_eq!(record.format_version, 3);
+    assert_eq!(cidx_keys(&store).await, Vec::<String>::new());
+    assert_eq!(
+        report.take_publications(),
+        vec![CountIndexPublication::NotConfirmed {
+            key: key.clone(),
+            size: object.len() as u64,
+            reason: NOT_CONFIRMED_REPUT_FAILED,
+        }]
+    );
+    assert_eq!(store.puts().iter().filter(|p| **p == key).count(), 2);
+    assert_eq!(run.report.count_index.requests, 3);
+    let line = run.line("count index named by the compaction record and not confirmed present");
+    assert!(line.contains("reason=reput_failed"), "{line}");
+}
+
+/// The re-PUT answers that the key exists again (another writer restored it
+/// after the HEAD): the index is present, so the report says `Published`,
+/// with `reput` false because this run's re-PUT wrote nothing.
+#[tokio::test]
+async fn index_reput_already_existing_is_published_without_reput() {
+    let policy = didx_active().await;
+    let (key, object) = fixture_index(&policy).await;
+    let store = seeded().await;
+    store
+        .put(&key, object.clone(), PutOptions::default())
+        .await
+        .expect("an abandoned run's index");
+    // Nothing deletes the key, and the HEAD is made to answer not-found, so
+    // the re-PUT finds the key there.
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(Op::Head, ScriptedFault::NotFoundBlip)
+            .with_key_contains("/cidx/")
+            .with_occurrence(Occurrence::Nth(1)),
+    );
+    let faulted = OrderStore::new(FaultStore::new(store, plan));
+    let report = CountIndexReport::new();
+    let (_, run) = compact_on(&faulted, &config(&report, Some(policy))).await;
+
+    assert_eq!(
+        faulted.inner.fault_count(Op::Head, FaultKind::NotFoundBlip),
+        1
+    );
+    assert_eq!(read_output(&faulted).await.0.format_version, 3);
+    assert_eq!(
+        report.take_publications(),
+        vec![CountIndexPublication::Published {
+            key,
+            size: object.len() as u64,
+            reput: false,
+        }]
+    );
+    assert_eq!(run.report.count_index.requests, 3);
+}
+
+/// A part whose PUT answered that the key exists is found absent after the
+/// record is published, so the run fails with `AlreadyExistsPartVanished` as
+/// before; the index the record names, whose PUT also answered that the key
+/// exists, is still HEAD-checked and re-PUT on that path.
+///
+/// Rules out a writer that returns the part error before checking the
+/// index: the index would stay absent and nothing would be reported.
+#[tokio::test]
+async fn index_is_checked_when_a_part_fails_its_check() {
+    let policy = didx_active().await;
+    let first = seeded().await;
+    compact_on(
+        &first,
+        &config(&CountIndexReport::new(), Some(policy.clone())),
+    )
+    .await;
+    let [key] = cidx_keys(&first).await.try_into().expect("one index");
+    let object = first.get(&key, GetRange::Full).await.expect("index").data;
+    let (record, parts) = read_output(&first).await;
+    let part_key = keys::reconstruct_l1_part_key(&record, &record.parts[0]).expect("part key");
+
+    let store = seeded().await;
+    store
+        .put(&key, object.clone(), PutOptions::default())
+        .await
+        .expect("an abandoned run's index");
+    store
+        .put(&part_key, parts[0].clone(), PutOptions::default())
+        .await
+        .expect("an abandoned run's part");
+    // One delete after the record: the part. The index is deleted through
+    // the same hook by a second store wrapper below.
+    *store.delete_after_record.lock().expect("lock") = Some(part_key.clone());
+    let outer = OrderStore::new(store);
+    *outer.delete_after_record.lock().expect("lock") = Some(key.clone());
+    let report = CountIndexReport::new();
+    PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(Some(PROBE_PART_BLOCK)));
+    let (outcome, _) = compact_logged(&outer, &config(&report, Some(policy))).await;
+    PART_BLOCK_TARGET_OVERRIDE.with(|c| c.set(None));
+
+    match outcome {
+        Err(crate::MaintainError::AlreadyExistsPartVanished { part_key: vanished }) => {
+            assert_eq!(vanished, part_key)
+        }
+        other => panic!("expected AlreadyExistsPartVanished, got {other:?}"),
+    }
+    let records: Vec<String> = list_all(&outer, "")
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|m| m.key)
+        .filter(|k| is_record_key(k))
+        .collect();
+    let [record_key] = records.try_into().expect("one record");
+    let published = CompactionRecord::decode(
+        outer
+            .get(&record_key, GetRange::Full)
+            .await
+            .expect("record")
+            .data
+            .as_ref(),
+    )
+    .expect("decode");
+    assert_eq!(published.format_version, 3);
+    assert_eq!(
+        crate::count_index_gc::compaction_index(&published)
+            .expect("key")
+            .expect("named")
+            .key,
+        key
+    );
+    assert!(matches!(
+        outer.head(&part_key).await,
+        Err(StoreError::NotFound)
+    ));
+    assert_eq!(
+        outer.get(&key, GetRange::Full).await.expect("re-PUT").data,
+        object
+    );
+    assert_eq!(
+        report.take_publications(),
+        vec![CountIndexPublication::Published {
+            key,
+            size: object.len() as u64,
+            reput: true,
         }]
     );
 }
