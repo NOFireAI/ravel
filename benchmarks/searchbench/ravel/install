@@ -22,9 +22,24 @@ done
 [[ "$RAVEL_SB_SHARDS" =~ ^[1-9][0-9]*$ ]] || sb_die "RAVEL_SB_SHARDS is not a positive integer"
 [[ "$RAVEL_SB_HTTP_PORT" =~ ^[1-9][0-9]*$ ]] || sb_die "RAVEL_SB_HTTP_PORT is not a port number"
 
-# Before anything is stopped or cleared, so a refused run leaves the previous
-# run's server and state as they were.
-sb_refuse_nonempty_tenant
+# A keyed run on a fresh bucket: ravel-cli refuses a tenant-hash key on a bucket
+# with no sys/tenancy marker, and only a ravel-server start writes that marker
+# (the documented bootstrap order: store qualify, then the first server start).
+# Such a bucket holds no tenant data (no t/ object), so its tenant is empty by
+# construction; the marker is pinned below, after qualify.
+pin_tenancy=0
+if [ -n "${RAVEL_SB_TENANT_HASH_KEY_FILE:-}" ] \
+  && ! sb_aws s3api head-object --bucket "$RAVEL_SB_BUCKET" --key sys/tenancy >/dev/null 2>&1; then
+  listing="$(sb_aws s3api list-objects-v2 --bucket "$RAVEL_SB_BUCKET" --prefix t/ --max-items 1 --output json)" \
+    || sb_die "cannot list s3://$RAVEL_SB_BUCKET/t/ to check the unpinned bucket is empty"
+  [ "$(jq -r '(.Contents // []) | length' <<<"$listing")" = 0 ] \
+    || sb_die "s3://$RAVEL_SB_BUCKET has tenant data under t/ but no sys/tenancy marker: it is an unkeyed bucket, and a keyed run cannot use it"
+  pin_tenancy=1
+else
+  # Before anything is stopped or cleared, so a refused run leaves the
+  # previous run's server and state as they were.
+  sb_refuse_nonempty_tenant
+fi
 
 "$SB_HERE/stop"
 find "$RAVEL_SB_STATE_DIR" -mindepth 1 -maxdepth 1 ! -name stamps.log -exec rm -rf {} + \
@@ -47,3 +62,12 @@ else
   printf '%s qualify ran\n' "$(sb_utc_now)" >>"$RAVEL_SB_STATE_DIR/stamps.log"
 fi
 
+# Pin the keyed tenancy: one server start writes sys/tenancy on a fresh store.
+if [ "$pin_tenancy" = 1 ]; then
+  "$SB_HERE/start" >"$RAVEL_SB_STATE_DIR/pin-tenancy.out" 2>&1 \
+    || { tail -n 20 "$RAVEL_SB_STATE_DIR/pin-tenancy.out" >&2; sb_die "starting ravel-server to pin the keyed tenancy failed"; }
+  "$SB_HERE/stop" >/dev/null 2>&1 || sb_die "stopping the server that pinned the tenancy failed"
+  sb_aws s3api head-object --bucket "$RAVEL_SB_BUCKET" --key sys/tenancy >/dev/null 2>&1 \
+    || sb_die "the server started, but s3://$RAVEL_SB_BUCKET/sys/tenancy is still absent"
+  printf '%s tenancy pinned keyed\n' "$(sb_utc_now)" >>"$RAVEL_SB_STATE_DIR/stamps.log"
+fi

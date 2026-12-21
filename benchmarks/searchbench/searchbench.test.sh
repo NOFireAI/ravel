@@ -1106,6 +1106,7 @@ FAKE
 cat >"$S3T/ravel-server" <<'FAKE'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$FAKE_DIR/server.argv"
+: >"$FAKE_DIR/tenancy-pinned"
 case " $* " in
   *" --mode maintain "* | *" --mode all "*) cat "$FAKE_DIR/maintain-log.txt" ;;
 esac
@@ -1114,6 +1115,9 @@ FAKE
 cat >"$S3T/bin/aws" <<'FAKE'
 #!/usr/bin/env bash
 case " $* " in
+  *" head-object "*" --key sys/tenancy "*)
+    # FAKE_UNPINNED: a fresh bucket with no marker until a server has started.
+    if [ -n "${FAKE_UNPINNED:-}" ] && [ ! -e "$FAKE_DIR/tenancy-pinned" ]; then exit 254; fi ;;
   *" list-objects-v2 "*) cat "$FAKE_LISTING" ;;
 esac
 exit 0
@@ -1191,6 +1195,26 @@ s3t_run install
 check "keyed: install exits 0" eq "$RC" 0
 check "keyed: every install ravel-cli call carries --tenant-hash-key-file" all_keyed "$S3T/cli.argv"
 rm -f "$S3T/cli.argv"
+# A fresh keyed bucket has no sys/tenancy, and ravel-cli refuses a key there:
+# install pins the tenancy with one server start after qualify. Catches: an
+# install that measures the tenant through ravel-cli (refused on a real
+# store), one that never starts the server, and one that pins a bucket that
+# already holds tenant data.
+rm -f "$S3T/server.argv" "$S3T/tenancy-pinned"
+FAKE_UNPINNED=1 s3t_run install
+check "keyed: install on an unpinned empty bucket exits 0" eq "$RC" 0
+check "keyed: install on an unpinned bucket starts the server once to pin the tenancy" \
+  eq "$(grep -c -- '--mode query' "$S3T/server.argv")" 1
+check "keyed: install on an unpinned bucket never asks ravel-cli to resolve the tenant" \
+  eval '! grep -q "tenancy resolve" "$S3T/cli.argv"'
+check "keyed: install stamps the pinned tenancy" grep -q ' tenancy pinned keyed$' "$S3T/state/stamps.log"
+"$S3T/adapter/stop" >/dev/null 2>&1 || true
+rm -f "$S3T/cli.argv" "$S3T/server.argv" "$S3T/tenancy-pinned"
+printf '{"Contents":[{"Key":"t/abc/l/x"}]}\n' >"$S3T/listing-t.json"
+FAKE_UNPINNED=1 FAKE_LISTING="$S3T/listing-t.json" s3t_run install
+check "keyed: install refuses an unpinned bucket that holds tenant data, and starts no server" \
+  eval '[ "$RC" = 1 ] && grep -q "has tenant data under t/ but no sys/tenancy marker" "$TMP/err" && [ ! -s "$S3T/server.argv" ]'
+rm -f "$S3T/cli.argv" "$S3T/tenancy-pinned"
 s3t_run compat-setup
 check "keyed: compat-setup exits 0" eq "$RC" 0
 check "keyed: every compat-setup ravel-cli call carries --tenant-hash-key-file" all_keyed "$S3T/cli.argv"
