@@ -3782,6 +3782,145 @@ async fn check_object(store: &dyn ObjectStoreBackend, key: &str) -> anyhow::Resu
     }
 }
 
+/// The `cidx/` key of the count index a record's field 12 names (ADR-5255
+/// decision 4), derived from the record's own bucket and `input_set_hash`
+/// plus the reference's `blake3`, the derivation the writer and the sweeps
+/// use.
+fn count_index_key(
+    tenant_hash: &[u8],
+    signal: i32,
+    shard: u32,
+    ingest_hour_bucket: u32,
+    input_set_hash: &[u8],
+    index: &ravel_proto::commit::v1::CountIndexRef,
+) -> anyhow::Result<String> {
+    let tenant: [u8; 16] = tenant_hash
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("tenant hash is not 16 bytes"))?;
+    let signal = ravel_commit::signal::from_proto(signal)
+        .map_err(|_| anyhow::anyhow!("unknown signal {signal}"))?;
+    let input_set_hash: [u8; 32] = input_set_hash
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("input_set_hash is not 32 bytes"))?;
+    let blake3: [u8; 32] = index
+        .blake3
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("count index blake3 is not 32 bytes"))?;
+    ravel_codec::didx::cidx_key(
+        &tenant,
+        signal.key_prefix(),
+        shard,
+        ingest_hour_bucket,
+        &input_set_hash,
+        &blake3,
+    )
+    .map_err(|err| anyhow::anyhow!("count index key: {err}"))
+}
+
+/// The outcome of re-hashing one count index a live record names.
+enum IndexCheck {
+    /// Its bytes hash to the record's `blake3`, their length is the record's
+    /// `size`, and the key's blake3 component is the bytes' hash prefix.
+    Verified,
+    /// Present, but one of the three comparisons above fails.
+    Mismatch(String),
+    /// Not found. A record's index can be absent without corruption (ADR-5255,
+    /// writer-scope amendment), and the reader then scans the output.
+    Absent,
+}
+
+/// `verify-custody`'s count-index figures (ADR-5255 decision 8).
+#[derive(Default)]
+struct IndexCustody {
+    /// Named by a live record, present, and matching its reference.
+    verified: usize,
+    /// Present but not matching its reference: content-hash anomalies, folded
+    /// into the command's content-hash count.
+    mismatches: usize,
+    /// Named by a live record and not found: coverage only.
+    absent: usize,
+    /// Listed under `cidx/` and named by no live record.
+    unreferenced: usize,
+}
+
+impl IndexCustody {
+    /// Check the index `index_key` that the live record at `record_key` names,
+    /// print a line for a mismatch or an absence, and return whether the
+    /// index is present (so the caller applies the key-epoch check to it).
+    async fn check_named(
+        &mut self,
+        out: &mut dyn Write,
+        store: &dyn ObjectStoreBackend,
+        record_key: &str,
+        index_key: &str,
+        index: &ravel_proto::commit::v1::CountIndexRef,
+    ) -> anyhow::Result<bool> {
+        match check_count_index(store, index_key, index).await? {
+            IndexCheck::Verified => {
+                self.verified += 1;
+                Ok(true)
+            }
+            IndexCheck::Mismatch(detail) => {
+                self.mismatches += 1;
+                writeln!(
+                    out,
+                    "  CONTENT MISMATCH (cidx) {index_key}: {detail}, named by {record_key}  \
+                     <-- ANOMALY"
+                )?;
+                Ok(true)
+            }
+            IndexCheck::Absent => {
+                self.absent += 1;
+                writeln!(
+                    out,
+                    "  INDEX ABSENT (cidx) {index_key}: named by {record_key}; the reader reads \
+                     it as missing and scans (coverage only, not an anomaly)"
+                )?;
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// GET the count index at `key` and compare its bytes against the record's
+/// field 12 and against the blake3 component its key embeds.
+async fn check_count_index(
+    store: &dyn ObjectStoreBackend,
+    key: &str,
+    index: &ravel_proto::commit::v1::CountIndexRef,
+) -> anyhow::Result<IndexCheck> {
+    let got = match store.get(key, GetRange::Full).await {
+        Ok(got) => got,
+        Err(StoreError::NotFound) => return Ok(IndexCheck::Absent),
+        Err(err) => return Err(anyhow::anyhow!("failed to fetch {key}: {err}")),
+    };
+    let filename = key.rsplit('/').next().unwrap_or(key);
+    let key_blake3_16 = filename
+        .strip_suffix(ravel_codec::didx::CIDX_KEY_SUFFIX)
+        .and_then(|stem| stem.strip_suffix('.'))
+        .and_then(|stem| stem.rsplit('.').next())
+        .filter(|s| s.len() == 16)
+        .ok_or_else(|| anyhow::anyhow!("count index key {key} has no blake3 component"))?;
+    let actual = blake3::hash(got.data.as_ref());
+    let actual_len = got.data.len() as u64;
+    let actual_16 = hex::encode(&actual.as_bytes()[..8]);
+    if actual.as_bytes().as_slice() == index.blake3.as_slice()
+        && actual_len == index.size
+        && actual_16 == key_blake3_16
+    {
+        Ok(IndexCheck::Verified)
+    } else {
+        Ok(IndexCheck::Mismatch(format!(
+            "record blake3={} size={}, key blake3_16={key_blake3_16}, content blake3={} size={}",
+            hex::encode(&index.blake3),
+            index.size,
+            actual.to_hex(),
+            actual_len,
+        )))
+    }
+}
+
 /// Check one live object's write time against the tenant's recorded key-epoch
 /// history (ADR-0062 decision 1b). When `epochs` is `None` the tenant has no
 /// `t/<hash>/enc` record, so every object was written under the deployment
@@ -3802,29 +3941,40 @@ async fn check_object(store: &dyn ObjectStoreBackend, key: &str) -> anyhow::Resu
 /// the default for months before opting into a per-tenant key -- reads as a
 /// false-positive anomaly here, since it predates the (wrongly late) epoch 0.
 fn check_object_epoch(
+    out: &mut dyn Write,
     epochs: Option<&[ravel_catalog::KeyEpoch]>,
     write_ns: i64,
     level: &str,
     object_key: &str,
-    located: &mut usize,
-    inconsistencies: &mut usize,
+    tally: &mut EpochTally,
     anomalies: &mut usize,
-) {
+) -> std::io::Result<()> {
     let Some(epochs) = epochs else {
-        return;
+        return Ok(());
     };
     match ravel_catalog::epoch_for_write(epochs, write_ns) {
-        Some(_) => *located += 1,
+        Some(_) => tally.located += 1,
         None => {
-            *inconsistencies += 1;
+            tally.inconsistencies += 1;
             *anomalies += 1;
             let first = epochs.first().map(|e| e.activated_ns).unwrap_or(0);
-            println!(
+            writeln!(
+                out,
                 "  EPOCH INCONSISTENCY ({level}) {object_key}: write time {write_ns} ns predates \
                  the tenant's first recorded key epoch (activated_ns {first})  <-- ANOMALY"
-            );
+            )?;
         }
     }
+    Ok(())
+}
+
+/// [`check_object_epoch`]'s counts.
+#[derive(Default)]
+struct EpochTally {
+    /// Live objects whose write time locates in a recorded epoch.
+    located: usize,
+    /// Live objects whose write time predates every recorded epoch: ANOMALY.
+    inconsistencies: usize,
 }
 
 /// Printed by `verify-custody` for a tenant with a recorded key epoch: what
@@ -3855,7 +4005,11 @@ const UNROUTED_WRITES_NOTE: &str = "control records: the provisioning records, l
 ///
 /// - **content-hash mismatch** (ANOMALY): an object that exists but whose
 ///   bytes no longer hash to the `hash16` its key embeds. Post-write
-///   corruption; the write-time CRC cannot catch it.
+///   corruption; the write-time CRC cannot catch it. For a count index a
+///   live compaction or rewrite record names in its field 12 (ADR-5255
+///   decision 8), a present index whose bytes' blake3 or length differ from
+///   the reference's `blake3` and `size`, or whose hash prefix differs from
+///   the blake3 component of its `cidx/` key.
 /// - **missing-and-unexpected** (ANOMALY): a live data object (referenced by a
 ///   surviving commit or compaction record) that is absent from the store.
 ///   A surviving record must have its object.
@@ -3867,11 +4021,23 @@ const UNROUTED_WRITES_NOTE: &str = "control records: the provisioning records, l
 ///   default key, so there is no contradiction to check. Requires the epoch-0
 ///   bootstrap discipline documented on [`check_object_epoch`] -- otherwise
 ///   this reports a false positive for every pre-existing object once a
-///   tenant's first per-tenant key is configured.
+///   tenant's first per-tenant key is configured. A present count index is
+///   checked too, with its record's `created_unix_ns` as its write time, as
+///   for the record's parts.
 /// - **missing-but-expected** (NOT an anomaly): a compaction record's recorded
 ///   input identity that no longer resolves to a present object. The sweeper
 ///   legitimately reclaims superseded inputs once past their protection
 ///   horizon, so this is steady-state behavior, reported as a count only.
+/// - **named-but-absent count index** (NOT an anomaly): a count index a live
+///   record names that the store does not hold. The writer's re-check after
+///   the record is not atomic with the unreferenced-index sweep (ADR-5255,
+///   writer-scope amendment), and the reader reads such an index as missing
+///   and scans the output, so the loss is coverage, never an answer. Counted
+///   and printed per index.
+/// - **unreferenced count index** (NOT an anomaly): an object under a walked
+///   shard's `cidx/` prefix that no live record names, such as a builder that
+///   lost a race or crashed before its record. The unreferenced-index sweep
+///   reclaims it; reported as a count only.
 /// - **recoverable-prior-version** (ANOMALY, versioning-aware mode only): on a
 ///   versioned bucket, a Ravel delete leaves a recoverable prior version that
 ///   the content-addressed walk above cannot see (ADR-0064 §7, S4-12). Its own
@@ -3891,8 +4057,28 @@ pub async fn verify_custody(
     shards: u32,
     versioning_aware: bool,
 ) -> anyhow::Result<()> {
+    verify_custody_to(
+        &mut std::io::stdout(),
+        store,
+        selection,
+        tenant,
+        shards,
+        versioning_aware,
+    )
+    .await
+}
+
+/// [`verify_custody`] writing its report to `out`.
+pub async fn verify_custody_to(
+    out: &mut dyn Write,
+    store: Arc<dyn ObjectStoreBackend>,
+    selection: StoreSelection,
+    tenant: &str,
+    shards: u32,
+    versioning_aware: bool,
+) -> anyhow::Result<()> {
     let tenant_hash = TenantId::new(tenant).hash();
-    selection.print_header();
+    writeln!(out, "{}", selection.header())?;
     require_tenant_data_present(
         selection,
         store.as_ref(),
@@ -3917,17 +4103,19 @@ pub async fn verify_custody(
         })?;
     match &key_epochs {
         Some(epochs) => {
-            println!(
+            writeln!(
+                out,
                 "key-epoch history: {} epoch(s) recorded; checking every live object's write \
                  time against it",
                 epochs.len()
-            );
-            println!("{UNROUTED_WRITES_NOTE}");
+            )?;
+            writeln!(out, "{UNROUTED_WRITES_NOTE}")?;
         }
-        None => println!(
+        None => writeln!(
+            out,
             "key-epoch history: none recorded; every object is under the deployment default key \
              (no epoch check)"
-        ),
+        )?,
     }
 
     // Aggregate counters for the closing summary.
@@ -3936,12 +4124,12 @@ pub async fn verify_custody(
     let mut missing_live_objects = 0usize; // surviving record, object gone: ANOMALY
     let mut inputs_verified = 0usize; // compaction input resolved and hash matches
     let mut inputs_swept = 0usize; // compaction input no longer present: expected
-    let mut epoch_objects_located = 0usize; // live object located in a recorded epoch
-    let mut epoch_inconsistencies = 0usize; // live object outside every recorded epoch: ANOMALY
+    let mut epochs = EpochTally::default();
+    let mut indexes = IndexCustody::default();
     let mut recoverable_prior_versions = 0usize; // noncurrent version under a swept key: ANOMALY
 
     for signal in [Signal::Metrics, Signal::Logs] {
-        println!("== signal {:?} ==", signal);
+        writeln!(out, "== signal {:?} ==", signal)?;
         // Generation-aware scan range (ADR-0052 section 4), not the static
         // `--shards`: custody must be verified across every shard any
         // generation ever wrote, so a reshard-increase's new shards are not
@@ -3979,6 +4167,9 @@ pub async fn verify_custody(
             let metas = list_all(store.as_ref(), &prefix)
                 .await
                 .map_err(|err| anyhow::anyhow!("failed to list {prefix}: {err}"))?;
+            // Count-index keys the shard's live records name (ADR-5255
+            // decision 8); the `cidx/` listing below counts the rest.
+            let mut named_indexes: HashSet<String> = HashSet::new();
             for meta in metas {
                 match keys::partition_bucket_entry(&meta.key) {
                     Ok(keys::BucketEntry::CommitRecord(_)) => {
@@ -3999,19 +4190,21 @@ pub async fn verify_custody(
                             ObjectCheck::Mismatch { expected, actual } => {
                                 content_mismatches += 1;
                                 anomalies += 1;
-                                println!(
+                                writeln!(
+                                    out,
                                     "  CONTENT MISMATCH (l0) {data_key}: key hash16={expected} \
                                      content hash16={actual}  <-- ANOMALY"
-                                );
+                                )?;
                             }
                             ObjectCheck::Missing => {
                                 missing_live_objects += 1;
                                 anomalies += 1;
-                                println!(
+                                writeln!(
+                                    out,
                                     "  MISSING LIVE OBJECT (l0) {data_key}: referenced by \
                                      surviving commit record {}  <-- ANOMALY",
                                     meta.key
-                                );
+                                )?;
                             }
                         }
                         // Key-epoch consistency: the commit record's
@@ -4025,14 +4218,14 @@ pub async fn verify_custody(
                         // activation but committed just after is attributed
                         // to the later epoch), never produce a false anomaly.
                         check_object_epoch(
+                            out,
                             key_epochs.as_deref(),
                             record.created_unix_ns,
                             "l0",
                             &data_key,
-                            &mut epoch_objects_located,
-                            &mut epoch_inconsistencies,
+                            &mut epochs,
                             &mut anomalies,
-                        );
+                        )?;
                     }
                     Ok(keys::BucketEntry::CompactionRecord(_)) => {
                         let got = store.get(&meta.key, GetRange::Full).await.map_err(|err| {
@@ -4055,19 +4248,21 @@ pub async fn verify_custody(
                                 ObjectCheck::Mismatch { expected, actual } => {
                                     content_mismatches += 1;
                                     anomalies += 1;
-                                    println!(
+                                    writeln!(
+                                        out,
                                         "  CONTENT MISMATCH (l1) {part_key}: key hash16={expected} \
                                          content hash16={actual}  <-- ANOMALY"
-                                    );
+                                    )?;
                                 }
                                 ObjectCheck::Missing => {
                                     missing_live_objects += 1;
                                     anomalies += 1;
-                                    println!(
+                                    writeln!(
+                                        out,
                                         "  MISSING LIVE OBJECT (l1) {part_key}: referenced by \
                                          surviving compaction record {}  <-- ANOMALY",
                                         meta.key
-                                    );
+                                    )?;
                                 }
                             }
                             // Key-epoch consistency: an L1 part's write time
@@ -4077,14 +4272,46 @@ pub async fn verify_custody(
                             // above), shared by every part the record
                             // produced.
                             check_object_epoch(
+                                out,
                                 key_epochs.as_deref(),
                                 record.created_unix_ns,
                                 "l1",
                                 &part_key,
-                                &mut epoch_objects_located,
-                                &mut epoch_inconsistencies,
+                                &mut epochs,
                                 &mut anomalies,
-                            );
+                            )?;
+                        }
+
+                        // The count index the record names, if any. The
+                        // record's created_unix_ns stands in for its write
+                        // time, as for the parts.
+                        if let Some(index) = &record.count_index {
+                            let index_key = count_index_key(
+                                &record.tenant_hash,
+                                record.signal,
+                                record.shard,
+                                record.ingest_hour_bucket,
+                                &record.input_set_hash,
+                                index,
+                            )
+                            .map_err(|err| {
+                                anyhow::anyhow!("compaction record {}: {err}", meta.key)
+                            })?;
+                            if indexes
+                                .check_named(out, store.as_ref(), &meta.key, &index_key, index)
+                                .await?
+                            {
+                                check_object_epoch(
+                                    out,
+                                    key_epochs.as_deref(),
+                                    record.created_unix_ns,
+                                    "cidx",
+                                    &index_key,
+                                    &mut epochs,
+                                    &mut anomalies,
+                                )?;
+                            }
+                            named_indexes.insert(index_key);
                         }
 
                         // Recorded inputs: resolve each identity to the L0 key
@@ -4112,10 +4339,11 @@ pub async fn verify_custody(
                                 ObjectCheck::Mismatch { expected, actual } => {
                                     content_mismatches += 1;
                                     anomalies += 1;
-                                    println!(
+                                    writeln!(
+                                        out,
                                         "  CONTENT MISMATCH (input) {input_key}: key \
                                          hash16={expected} content hash16={actual}  <-- ANOMALY"
-                                    );
+                                    )?;
                                 }
                                 // Listed a moment ago but gone on GET: a
                                 // concurrent sweep raced us. Expected, not an
@@ -4150,30 +4378,58 @@ pub async fn verify_custody(
                                 ObjectCheck::Mismatch { expected, actual } => {
                                     content_mismatches += 1;
                                     anomalies += 1;
-                                    println!(
+                                    writeln!(
+                                        out,
                                         "  CONTENT MISMATCH (l1 rewrite) {part_key}: key \
                                          hash16={expected} content hash16={actual}  <-- ANOMALY"
-                                    );
+                                    )?;
                                 }
                                 ObjectCheck::Missing => {
                                     missing_live_objects += 1;
                                     anomalies += 1;
-                                    println!(
+                                    writeln!(
+                                        out,
                                         "  MISSING LIVE OBJECT (l1 rewrite) {part_key}: referenced \
                                          by surviving rewrite record {}  <-- ANOMALY",
                                         meta.key
-                                    );
+                                    )?;
                                 }
                             }
                             check_object_epoch(
+                                out,
                                 key_epochs.as_deref(),
                                 record.created_unix_ns,
                                 "l1",
                                 &part_key,
-                                &mut epoch_objects_located,
-                                &mut epoch_inconsistencies,
+                                &mut epochs,
                                 &mut anomalies,
-                            );
+                            )?;
+                        }
+                        if let Some(index) = &record.count_index {
+                            let index_key = count_index_key(
+                                &record.tenant_hash,
+                                record.signal,
+                                record.shard,
+                                record.ingest_hour_bucket,
+                                &record.input_set_hash,
+                                index,
+                            )
+                            .map_err(|err| anyhow::anyhow!("rewrite record {}: {err}", meta.key))?;
+                            if indexes
+                                .check_named(out, store.as_ref(), &meta.key, &index_key, index)
+                                .await?
+                            {
+                                check_object_epoch(
+                                    out,
+                                    key_epochs.as_deref(),
+                                    record.created_unix_ns,
+                                    "cidx",
+                                    &index_key,
+                                    &mut epochs,
+                                    &mut anomalies,
+                                )?;
+                            }
+                            named_indexes.insert(index_key);
                         }
                     }
                     Ok(keys::BucketEntry::Tombstone(_)) => {}
@@ -4182,8 +4438,28 @@ pub async fn verify_custody(
                     }
                 }
             }
+
+            // Every index object under the shard's `cidx/` prefix that no
+            // live record above names: unreferenced, which the
+            // unreferenced-index sweep reclaims.
+            let cidx_prefix = format!(
+                "t/{}/{}/{}/{:04}/",
+                tenant_hash.to_hex(),
+                signal.key_prefix(),
+                ravel_codec::didx::CIDX_KEY_DIR,
+                shard,
+            );
+            let cidx_objects = list_all(store.as_ref(), &cidx_prefix)
+                .await
+                .map_err(|err| anyhow::anyhow!("failed to list {cidx_prefix}: {err}"))?;
+            indexes.unreferenced += cidx_objects
+                .iter()
+                .filter(|meta| !named_indexes.contains(&meta.key))
+                .count();
         }
     }
+    content_mismatches += indexes.mismatches;
+    anomalies += indexes.mismatches;
 
     // Versioning-aware pass (ADR-0064 §7, S4-12): on a versioned bucket, list
     // noncurrent versions under the tenant's keys and report each as the
@@ -4193,40 +4469,84 @@ pub async fn verify_custody(
     // prior versions it holds.
     if versioning_aware {
         let tenant_prefix = format!("t/{}/", tenant_hash.to_hex());
-        println!("== versioning-aware: noncurrent versions under {tenant_prefix} ==");
+        writeln!(
+            out,
+            "== versioning-aware: noncurrent versions under {tenant_prefix} =="
+        )?;
         let report = check_noncurrent_versions(store.as_ref(), &tenant_prefix).await?;
         if report.supported {
             recoverable_prior_versions = report.recoverable_versions;
             anomalies += recoverable_prior_versions;
         } else {
-            println!(
+            writeln!(
+                out,
                 "  backend cannot enumerate noncurrent versions through the ObjectStoreBackend \
                  contract (object_store 0.14 has no versioned listing); reporting an honest gap, \
                  not an anomaly. On a versioned bucket, confirm noncurrent-version expiration is \
                  configured (ADR-0064 §7) out of band"
-            );
+            )?;
         }
     }
 
-    println!("verify-custody summary:");
-    println!("  live data objects verified (content hash matches key): {data_objects_verified}");
-    println!("  compaction inputs resolved and verified: {inputs_verified}");
-    println!(
+    let EpochTally {
+        located: epoch_objects_located,
+        inconsistencies: epoch_inconsistencies,
+    } = epochs;
+    writeln!(out, "verify-custody summary:")?;
+    writeln!(
+        out,
+        "  live data objects verified (content hash matches key): {data_objects_verified}"
+    )?;
+    writeln!(
+        out,
+        "  compaction inputs resolved and verified: {inputs_verified}"
+    )?;
+    writeln!(
+        out,
         "  compaction inputs no longer present (expected; legitimately swept): {inputs_swept}"
-    );
-    println!("  content-hash mismatches (ANOMALY): {content_mismatches}");
-    println!("  live objects missing from store (ANOMALY): {missing_live_objects}");
+    )?;
+    writeln!(
+        out,
+        "  count indexes named by live records and verified (blake3 and size match the record): \
+         {}",
+        indexes.verified
+    )?;
+    writeln!(
+        out,
+        "  count indexes named by live records but absent (coverage only; the reader scans): {}",
+        indexes.absent
+    )?;
+    writeln!(
+        out,
+        "  count indexes no live record names (unreferenced; the sweep reclaims them): {}",
+        indexes.unreferenced
+    )?;
+    writeln!(
+        out,
+        "  content-hash mismatches (ANOMALY): {content_mismatches}"
+    )?;
+    writeln!(
+        out,
+        "  live objects missing from store (ANOMALY): {missing_live_objects}"
+    )?;
     if key_epochs.is_some() {
-        println!("  live objects located in a recorded key epoch: {epoch_objects_located}");
-        println!("  key-epoch inconsistencies (ANOMALY): {epoch_inconsistencies}");
+        writeln!(
+            out,
+            "  live objects located in a recorded key epoch: {epoch_objects_located}"
+        )?;
+        writeln!(
+            out,
+            "  key-epoch inconsistencies (ANOMALY): {epoch_inconsistencies}"
+        )?;
     }
     if versioning_aware {
-        println!(
+        writeln!(
+            out,
             "  recoverable prior versions (ANOMALY, recoverable-prior-version): \
              {recoverable_prior_versions}"
-        );
+        )?;
     }
-    println!("  total anomalies: {anomalies}");
+    writeln!(out, "  total anomalies: {anomalies}")?;
 
     if anomalies > 0 {
         anyhow::bail!(
@@ -4240,7 +4560,10 @@ pub async fn verify_custody(
              bucket that a prior-version restore could resurrect, ADR-0064 §7)"
         );
     }
-    println!("verify-custody: content-addressed chain intact for every live object");
+    writeln!(
+        out,
+        "verify-custody: content-addressed chain intact for every live object"
+    )?;
     Ok(())
 }
 
@@ -6066,6 +6389,322 @@ mod tests {
         verify_custody(store.clone(), MEMORY, tenant, 1, false)
             .await
             .expect("no epoch record means no epoch check; the object passes clean");
+    }
+
+    /// Which record names the count index in the fixtures below.
+    #[derive(Clone, Copy, Debug)]
+    enum IndexOwner {
+        Compaction,
+        Rewrite,
+    }
+
+    /// PUT a logs record of `owner`'s kind in shard 0, hour 100, created at
+    /// `created_unix_ns`, with no parts, naming in its field 12 a count index
+    /// over `index_bytes`. `set_byte` decides its `input_set_hash` (the
+    /// compaction record's fill byte, the rewrite record's one input's
+    /// sequence number), so records with distinct bytes have distinct keys.
+    /// The index itself is not written. Returns the record's key and the
+    /// index's key.
+    async fn put_record_naming_index(
+        store: &MemoryStore,
+        tenant_hash: &TenantHash,
+        owner: IndexOwner,
+        set_byte: u8,
+        created_unix_ns: i64,
+        index_bytes: &[u8],
+    ) -> (String, String) {
+        use prost::Message;
+        use ravel_object_store::PutOptions;
+        use ravel_proto::commit::v1::{
+            CompactionInputIdentity, CompactionRecord, CountIndexRef, RewriteDrop, RewriteRecord,
+        };
+
+        let hour = 100;
+        let rewrite_inputs = vec![CompactionInputIdentity {
+            writer_id: Uuid::from_u128(1).to_string(),
+            writer_epoch: 1,
+            writer_seq: u64::from(set_byte),
+        }];
+        let rewrite_drops = vec![RewriteDrop {
+            request_id: Uuid::from_u128(2).to_string(),
+            dropped_count: 1,
+        }];
+        let input_set_hash = match owner {
+            IndexOwner::Compaction => vec![set_byte; 32],
+            IndexOwner::Rewrite => ravel_commit::erasure::compute_rewrite_input_set_hash(
+                &rewrite_inputs,
+                None,
+                &[rewrite_drops[0].request_id.clone()],
+            )
+            .to_vec(),
+        };
+        let index = CountIndexRef {
+            kind: 1,
+            container_version: 1,
+            blake3: blake3::hash(index_bytes).as_bytes().to_vec(),
+            size: index_bytes.len() as u64,
+        };
+        let signal = ravel_commit::signal::to_proto(Signal::Logs) as i32;
+        let index_key = count_index_key(&tenant_hash.0, signal, 0, hour, &input_set_hash, &index)
+            .expect("index key");
+        let hash16 = hex::encode(&input_set_hash[..8]);
+        let (key, bytes) = match owner {
+            IndexOwner::Compaction => {
+                let record = CompactionRecord {
+                    format_version: ravel_commit::record::COMPACTION_COUNT_INDEX_FORMAT_VERSION,
+                    tenant_hash: tenant_hash.0.to_vec(),
+                    signal,
+                    shard: 0,
+                    ingest_hour_bucket: hour,
+                    level: 1,
+                    inputs: Vec::new(),
+                    input_set_hash,
+                    parts: Vec::new(),
+                    created_unix_ns,
+                    superseded_record_key: String::new(),
+                    count_index: Some(index),
+                };
+                let key = keys::compaction_record_key(tenant_hash, Signal::Logs, 0, hour, &hash16)
+                    .expect("compaction record key");
+                (key, record.encode_to_vec())
+            }
+            IndexOwner::Rewrite => {
+                let record = RewriteRecord {
+                    format_version: ravel_commit::erasure::REWRITE_COUNT_INDEX_FORMAT_VERSION,
+                    tenant_hash: tenant_hash.0.to_vec(),
+                    signal,
+                    shard: 0,
+                    ingest_hour_bucket: hour,
+                    inputs: rewrite_inputs,
+                    input_set_hash,
+                    parts: Vec::new(),
+                    drops: rewrite_drops,
+                    created_unix_ns,
+                    superseded_record_key: String::new(),
+                    count_index: Some(index),
+                };
+                let key = keys::rewrite_record_key(tenant_hash, Signal::Logs, 0, hour, &hash16)
+                    .expect("rewrite record key");
+                (key, record.encode_to_vec())
+            }
+        };
+        store
+            .put(&key, bytes.into(), PutOptions::create_if_absent())
+            .await
+            .expect("put record");
+        (key, index_key)
+    }
+
+    async fn put_index(store: &MemoryStore, key: &str, bytes: &[u8]) {
+        store
+            .put(
+                key,
+                bytes::Bytes::copy_from_slice(bytes),
+                ravel_object_store::PutOptions::create_if_absent(),
+            )
+            .await
+            .expect("put index");
+    }
+
+    /// Run verify-custody over one shard, returning its result and report.
+    async fn custody_report(
+        store: &Arc<MemoryStore>,
+        tenant: &str,
+    ) -> (anyhow::Result<()>, String) {
+        let mut out = Vec::new();
+        let result = verify_custody_to(&mut out, store.clone(), MEMORY, tenant, 1, false).await;
+        (result, String::from_utf8(out).expect("utf-8 report"))
+    }
+
+    const INDEX_BYTES: &[u8] = b"count index fixture bytes";
+
+    /// ADR-5255 decision 8: a count index a live record names gets the
+    /// key-epoch check its record's parts get. Written at hour 100 under an
+    /// epoch 0 activated at hour 200, it is a key-epoch anomaly and the
+    /// command fails; under an epoch 0 activated at hour 50 it is located and
+    /// the command passes. The records carry no parts, so the index is the
+    /// only object the epoch check can count. Both record kinds name one.
+    #[tokio::test]
+    async fn verify_custody_checks_cidx_epoch() {
+        for owner in [IndexOwner::Compaction, IndexOwner::Rewrite] {
+            for (epoch_hour, inconsistent) in [(200, true), (50, false)] {
+                let store = Arc::new(MemoryStore::new());
+                let tenant = "cli-custody-cidx-epoch";
+                let tenant_hash = TenantId::new(tenant).hash();
+                let (_, index_key) = put_record_naming_index(
+                    &store,
+                    &tenant_hash,
+                    owner,
+                    0x11,
+                    100 * NS_PER_HOUR,
+                    INDEX_BYTES,
+                )
+                .await;
+                put_index(&store, &index_key, INDEX_BYTES).await;
+                ravel_catalog::record_key_epoch(
+                    store.as_ref(),
+                    &tenant_hash,
+                    ARN,
+                    epoch_hour * NS_PER_HOUR,
+                    0,
+                )
+                .await
+                .expect("record epoch 0");
+
+                let (result, out) = custody_report(&store, tenant).await;
+                let flagged = format!("  EPOCH INCONSISTENCY (cidx) {index_key}: write time");
+                let verified = "  count indexes named by live records and verified (blake3 and \
+                                size match the record): 1\n";
+                assert!(out.contains(verified), "{owner:?}: {out}");
+                if inconsistent {
+                    let msg = result
+                        .expect_err("an index predating the first epoch")
+                        .to_string();
+                    assert!(
+                        msg.contains("1 key-epoch inconsistency"),
+                        "{owner:?}: {msg}"
+                    );
+                    assert!(msg.contains("0 content-hash mismatch"), "{owner:?}: {msg}");
+                    assert!(out.contains(&flagged), "{owner:?}: {out}");
+                    assert!(
+                        out.contains("  key-epoch inconsistencies (ANOMALY): 1\n"),
+                        "{owner:?}: {out}"
+                    );
+                    assert!(out.contains("  total anomalies: 1\n"), "{owner:?}: {out}");
+                } else {
+                    result.unwrap_or_else(|err| panic!("{owner:?}: {err}\n{out}"));
+                    assert!(!out.contains(&flagged), "{owner:?}: {out}");
+                    assert!(
+                        out.contains("  live objects located in a recorded key epoch: 1\n"),
+                        "{owner:?}: {out}"
+                    );
+                    assert!(
+                        out.contains("  key-epoch inconsistencies (ANOMALY): 0\n"),
+                        "{owner:?}: {out}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An index whose bytes no longer hash to its record's field 12 `blake3`
+    /// is a content-hash anomaly, the class a data object's mismatch is
+    /// counted in, and the command fails. The stored bytes have the
+    /// reference's length, so only the hash differs.
+    #[tokio::test]
+    async fn verify_custody_flags_cidx_content_mismatch() {
+        for owner in [IndexOwner::Compaction, IndexOwner::Rewrite] {
+            let store = Arc::new(MemoryStore::new());
+            let tenant = "cli-custody-cidx-mismatch";
+            let tenant_hash = TenantId::new(tenant).hash();
+            let (_, index_key) = put_record_naming_index(
+                &store,
+                &tenant_hash,
+                owner,
+                0x22,
+                100 * NS_PER_HOUR,
+                INDEX_BYTES,
+            )
+            .await;
+            let mut corrupt = INDEX_BYTES.to_vec();
+            corrupt[0] ^= 0xff;
+            put_index(&store, &index_key, &corrupt).await;
+
+            let (result, out) = custody_report(&store, tenant).await;
+            let msg = result
+                .expect_err("an index that no longer matches its record")
+                .to_string();
+            assert!(msg.contains("1 content-hash mismatch"), "{owner:?}: {msg}");
+            assert!(
+                msg.contains("0 key-epoch inconsistency"),
+                "{owner:?}: {msg}"
+            );
+            assert!(
+                out.contains(&format!("  CONTENT MISMATCH (cidx) {index_key}: ")),
+                "{owner:?}: {out}"
+            );
+            assert!(
+                out.contains("  content-hash mismatches (ANOMALY): 1\n"),
+                "{owner:?}: {out}"
+            );
+            assert!(
+                out.contains(
+                    "  count indexes named by live records and verified (blake3 and size match \
+                     the record): 0\n"
+                ),
+                "{owner:?}: {out}"
+            );
+            assert!(out.contains("  total anomalies: 1\n"), "{owner:?}: {out}");
+        }
+    }
+
+    /// A live record naming an absent index, and an index object no live
+    /// record names, are both counted and neither is an anomaly (ADR-5255,
+    /// writer-scope amendment): the command exits zero and prints 1 and 1. A
+    /// third record's present index is verified and is not counted as
+    /// unreferenced, though the same `cidx/` listing returns it.
+    #[tokio::test]
+    async fn verify_custody_counts_absent_and_unreferenced_indexes() {
+        let store = Arc::new(MemoryStore::new());
+        let tenant = "cli-custody-cidx-counts";
+        let tenant_hash = TenantId::new(tenant).hash();
+        let created = 100 * NS_PER_HOUR;
+        let (absent_record, absent_key) = put_record_naming_index(
+            &store,
+            &tenant_hash,
+            IndexOwner::Compaction,
+            0x33,
+            created,
+            INDEX_BYTES,
+        )
+        .await;
+        let (_, present_key) = put_record_naming_index(
+            &store,
+            &tenant_hash,
+            IndexOwner::Rewrite,
+            0x44,
+            created,
+            INDEX_BYTES,
+        )
+        .await;
+        put_index(&store, &present_key, INDEX_BYTES).await;
+        let orphan_key = count_index_key(
+            &tenant_hash.0,
+            ravel_commit::signal::to_proto(Signal::Logs) as i32,
+            0,
+            100,
+            &[0x55; 32],
+            &ravel_proto::commit::v1::CountIndexRef {
+                kind: 1,
+                container_version: 1,
+                blake3: blake3::hash(INDEX_BYTES).as_bytes().to_vec(),
+                size: INDEX_BYTES.len() as u64,
+            },
+        )
+        .expect("orphan key");
+        put_index(&store, &orphan_key, INDEX_BYTES).await;
+
+        let (result, out) = custody_report(&store, tenant).await;
+        result.unwrap_or_else(|err| {
+            panic!("absent and unreferenced indexes are no anomaly: {err}\n{out}")
+        });
+        assert!(
+            out.contains(&format!(
+                "  INDEX ABSENT (cidx) {absent_key}: named by {absent_record}; "
+            )),
+            "{out}"
+        );
+        for line in [
+            "  count indexes named by live records and verified (blake3 and size match the \
+             record): 1\n",
+            "  count indexes named by live records but absent (coverage only; the reader \
+             scans): 1\n",
+            "  count indexes no live record names (unreferenced; the sweep reclaims them): 1\n",
+            "  content-hash mismatches (ANOMALY): 0\n",
+            "  total anomalies: 0\n",
+        ] {
+            assert!(out.contains(line), "missing {line:?} in:\n{out}");
+        }
     }
 
     /// The versioning-aware recoverable-prior-version anomaly (ADR-0064 §7,
