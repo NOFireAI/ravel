@@ -246,12 +246,14 @@ fn assert_range_terms_sit_in_their_ranges(
 ///   workers moves one of them. The other selected terms count the same in
 ///   every range and pin no worker's place.
 /// - With two or three workers, a term only one worker saw is selected with
-///   the others counting zero. No worker evicted or refused a term (the three
-///   zeros in the stats), so a worker whose blocks lack [`HEAD`] never saw it.
-/// - The rule is not applied per worker: [`HEAD`] is in none of the later
-///   workers' blocks and is selected, and each stream's name is in over a
-///   sixteenth of one range's blocks, which is all a worker of three may
-///   hold, and is not selected.
+///   the others counting zero (the same helper). No worker evicted or refused
+///   a term (the three zeros in the stats), so a worker whose blocks lack
+///   [`HEAD`] never saw it.
+/// - The rule is not applied per worker (the same helper, and `selected`
+///   against [`selected_terms`]): [`HEAD`] is in none of the later workers'
+///   blocks and is selected, and each stream's name is in over a sixteenth of
+///   one range's blocks, all that the first of three workers holds, but in
+///   under a sixteenth of the output's (the `df` bounds), and is not selected.
 /// - `error`, twice in every body, counts each of the 2,400 rows once (its
 ///   `rows_total`).
 /// - Every part's staged blocks were checked against the bytes it was PUT
@@ -274,8 +276,9 @@ async fn scatter_builder_counts_follow_put_bytes() {
         assert_eq!(distinct.len(), DISTINCT, "{workers} workers");
 
         let out = built(&report);
-        assert_counts_follow_the_scan(&out, &scanned);
+        assert_eq!(out.abandoned, None, "{workers} workers: {:?}", out.stats);
         assert_range_terms_sit_in_their_ranges(&out, &scanned);
+        assert_counts_follow_the_scan(&out, &scanned);
         let s = &out.stats;
         assert_eq!(
             (s.evictions, s.room_refusals, s.filter_refusals),
