@@ -90,7 +90,7 @@ for part in "${slices[@]}"; do
     --argjson r "$rows" '{file: $f, start: $s, end: $e, waited_s: $w, rows: $r}' >>"$records" \
     || sb_die "cannot record slice $i"
   [ $((start / 3600)) = $((end / 3600)) ] \
-    || sb_die "slice $i ran from $start to $end, past the end of its ingest hour $((start / 3600)): its rows span two ingest hours; the tenant now holds rows, so rerun with a fresh RAVEL_SB_TENANT"
+    || sb_die "slice $i ran from $start to $end, past the end of its ingest hour $((start / 3600)): its rows span two ingest hours; the bucket now holds rows and sys/compat, and a maintain server compacts every tenant it finds there, so rerun from compat-setup on a fresh, empty bucket"
   prev_end="$end"
 done
 [ "$written" = "$expected" ] \

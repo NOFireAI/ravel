@@ -179,6 +179,9 @@ printf '%s maintain compacted buckets=%s polls=%s outputs_total=%s outputs_index
 [ $((published + scatter)) = "$outputs_total" ] \
   || sb_die "of $outputs_total compaction outputs (winning records in $out), $published published a count index and $scatter took the scatter route; the rest built none, and the server logs no line for share_too_small or tokenizer; see $log"
 min_indexed="${RAVEL_SB_MIN_INDEXED_OUTPUTS:-1}"
+[ -n "${RAVEL_SB_MIN_INDEXED_OUTPUTS:-}" ] \
+  || printf 'ravel adapter: RAVEL_SB_MIN_INDEXED_OUTPUTS is unset, so only 1 published index is required: %s of %s outputs published an index and %s took the scatter route; set it from the pre-registered count\n' \
+    "$published" "$outputs_total" "$scatter" >&2
 [[ "$min_indexed" =~ ^[0-9]+$ ]] || sb_die "RAVEL_SB_MIN_INDEXED_OUTPUTS must be a whole number: $min_indexed"
 [ "$published" -ge "$min_indexed" ] \
   || sb_die "only $published of $outputs_total compaction outputs published a count index ($scatter took the scatter route); RAVEL_SB_MIN_INDEXED_OUTPUTS requires at least $min_indexed, so queries would measure scans; see $log"
