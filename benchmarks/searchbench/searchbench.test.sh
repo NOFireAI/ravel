@@ -944,6 +944,7 @@ cat >"$S3T/ravel-cli" <<'FAKE'
 d="$FAKE_DIR"
 printf '%s\n' "$*" >>"$d/cli.argv"
 args=" $* "
+case "$args" in *"${FAKE_FAIL_MATCH:-%none%}"*) echo "refused: fake" >&2; exit 5 ;; esac
 compat_json() {
   if [ ! -s "$d/compat-state" ]; then printf '{"outcome":"absent"}\n'; return; fi
   read -r cr rr dx <"$d/compat-state"
@@ -1031,13 +1032,16 @@ s3t_reset() {
 # binaries; extra NAME=VALUE settings come from the environment of the call.
 # Exit code in RC, stdout in $TMP/out, stderr in $TMP/err.
 s3t_run() {
+  local verb="$1"
+  shift
   RC=0
-  (export PATH="$S3T/bin:$PATH" FAKE_DIR="$S3T" FAKE_LISTING="${FAKE_LISTING:-$S3T/empty-listing.json}" \
+  # shellcheck disable=SC2031 # PATH is read here, not set: refuse_run's subshell set its own
+  env PATH="$S3T/bin:$PATH" FAKE_DIR="$S3T" FAKE_LISTING="${FAKE_LISTING:-$S3T/empty-listing.json}" \
     RAVEL_SB_CLI_BIN="$S3T/ravel-cli" RAVEL_SB_SERVER_BIN="$S3T/ravel-server" RAVEL_SB_TENANT=t \
     RAVEL_SB_SHARDS=2 RAVEL_SB_BUCKET=b RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 \
     RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s RAVEL_SB_STATE_DIR="$S3T/state" \
-    RAVEL_SB_SLICES="$S3T/slices" SEARCHBENCH_DATA_DIR="$S3T/slices" RAVEL_SB_SEAL_POLL=0
-    "$S3T/adapter/$@") >"$TMP/out" 2>"$TMP/err" || RC=$?
+    RAVEL_SB_SLICES="$S3T/slices" SEARCHBENCH_DATA_DIR="$S3T/slices" RAVEL_SB_SEAL_POLL=0 \
+    "$S3T/adapter/$verb" "$@" >"$TMP/out" 2>"$TMP/err" || RC=$?
 }
 s3t_stop() { RAVEL_SB_STATE_DIR="$S3T/state" "$S3T/adapter/stop" >/dev/null 2>&1; }
 # all_keyed FILE: FILE has lines, each carries --tenant-hash-key-file KEY
@@ -1133,6 +1137,10 @@ FAKE_COMPAT_DROP=didx s3t_run compat-setup
 check "compat-setup: a final status missing didx fails, naming it" \
   eval '[ "$RC" = 1 ] && grep -q "didx is active at none, not 1" "$TMP/err"'
 s3t_reset
+FAKE_FAIL_MATCH='--family rewrite-record' s3t_run compat-setup
+check "compat-setup: a failing activation stops the sequence there and fails, naming the step" \
+  eval '[ "$RC" = 1 ] && grep -q "step activate-rewrite-record-2 failed" "$TMP/err" && ! grep -q -- "--family didx" "$S3T/cli.argv"'
+s3t_reset
 printf '1 0 0\n' >"$S3T/compat-state"
 s3t_run compat-setup
 check "compat-setup: a store whose sys/compat exists is refused before init" \
@@ -1224,6 +1232,17 @@ printf '{"start":1,"end":2}\n' >"$S3T/state/window.json"
 RAVEL_SB_SERVER_EXTRA_FLAGS='--mode query' s3t_run start-maintain
 check "start-maintain: refuses --mode query in the extra flags and launches nothing" \
   eval '[ "$RC" = 1 ] && grep -q "only --mode maintain or --mode all" "$TMP/err" && [ ! -e "$S3T/server.argv" ]'
+RAVEL_SB_SERVER_EXTRA_FLAGS='--mode all --disable-maintenance' s3t_run start-maintain
+check "start-maintain: refuses --disable-maintenance in the extra flags and launches nothing" \
+  eval '[ "$RC" = 1 ] && grep -q "disable-maintenance" "$TMP/err" && [ ! -e "$S3T/server.argv" ]'
+# Catches: a count check that is skipped or compares against the footers'
+# rows rather than the rows load-paced wrote.
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[29]]}}'
+s3t_start_maintain
+check "start-maintain: a count that differs from the rows load-paced wrote fails" \
+  eval '[ "$RC" = 1 ] && grep -q "answers 29; load-paced wrote 30" "$TMP/err"'
+s3t_stop
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[30]]}}'
 
 # stamps: each key exactly once, values from the store and the server log.
 s3t_reset
@@ -1242,7 +1261,7 @@ once_each() {
     n="$(grep -c "^$k=" "$TMP/out")"
     [ "$n" = 1 ] || { echo "     $k appears $n times"; return 1; }
   done
-  [ "$(wc -l <"$TMP/out" | tr -d ' ')" = "$(set -- $STAMP_KEYS; echo $#)" ] || { echo "     extra lines"; return 1; }
+  [ "$(wc -l <"$TMP/out" | tr -d ' ')" = "$(wc -w <<<"$STAMP_KEYS" | tr -d ' ')" ] || { echo "     extra lines"; return 1; }
 }
 FAKE_LISTING="$S3T/stamps-listing.json" s3t_run stamps before
 check "stamps before: exits 0" eq "$RC" 0

@@ -24,8 +24,9 @@ sb_state
 sb_store_env
 [ -x "$RAVEL_SB_CLI_BIN" ] || sb_die "RAVEL_SB_CLI_BIN is not executable: $RAVEL_SB_CLI_BIN"
 margin="${RAVEL_SB_SLICE_MARGIN_SECS:-120}"
-[[ "$margin" =~ ^[0-9]+$ ]] && [ "$margin" -lt 3600 ] \
-  || sb_die "RAVEL_SB_SLICE_MARGIN_SECS must be a whole number of seconds below 3600, got '$margin'"
+if ! [[ "$margin" =~ ^[0-9]+$ ]] || [ "$margin" -ge 3600 ]; then
+  sb_die "RAVEL_SB_SLICE_MARGIN_SECS must be a whole number of seconds below 3600, got '$margin'"
+fi
 sb_tenancy_args
 
 sb_refuse_nonempty_tenant
