@@ -1696,9 +1696,7 @@ pub(crate) mod tests {
     ///
     /// Rules out the recheck left inside the branch of a staged index (both
     /// publish) and a recheck on the version 1 path only (the superseding one
-    /// publishes). `maintain migrate`'s force-2 re-encode, today the one
-    /// caller of `publish_superseding_record`, passes no index, so this test
-    /// is how that path is covered.
+    /// publishes).
     #[tokio::test]
     async fn deadline_rechecked_after_an_index_that_was_not_put() {
         let past = CompactorConfig::default().max_compaction_lifetime_ns + 1;

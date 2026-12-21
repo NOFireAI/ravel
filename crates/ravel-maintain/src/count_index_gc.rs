@@ -39,26 +39,6 @@ pub fn record_count_index_key(
     input_set_hash: &[u8],
     index: &CountIndexRef,
 ) -> Result<String> {
-    record_index_target(
-        tenant_hash,
-        signal,
-        shard,
-        ingest_hour_bucket,
-        input_set_hash,
-        index,
-    )
-    .map(|target| target.key)
-}
-
-fn record_index_target(
-    tenant_hash: &[u8],
-    signal: i32,
-    shard: u32,
-    ingest_hour_bucket: u32,
-    input_set_hash: &[u8],
-    index: &CountIndexRef,
-) -> Result<IndexTarget> {
-    let invalid = |what: &str| MaintainError::Invariant(format!("count index key: {what}"));
     let tenant: [u8; 16] = tenant_hash
         .try_into()
         .map_err(|_| invalid("tenant hash is not 16 bytes"))?;
@@ -72,7 +52,7 @@ fn record_index_target(
         .as_slice()
         .try_into()
         .map_err(|_| invalid("blake3 is not 32 bytes"))?;
-    let key = cidx_key(
+    cidx_key(
         &tenant,
         signal.key_prefix(),
         shard,
@@ -80,8 +60,30 @@ fn record_index_target(
         &input_set_hash,
         &blake3,
     )
-    .map_err(|e| invalid(&e.to_string()))?;
-    let object = index_object(shard, ingest_hour_bucket, &input_set_hash, &blake3)
+    .map_err(|e| invalid(&e.to_string()))
+}
+
+fn invalid(what: &str) -> MaintainError {
+    MaintainError::Invariant(format!("count index key: {what}"))
+}
+
+fn record_index_target(
+    tenant_hash: &[u8],
+    signal: i32,
+    shard: u32,
+    ingest_hour_bucket: u32,
+    input_set_hash: &[u8],
+    index: &CountIndexRef,
+) -> Result<IndexTarget> {
+    let key = record_count_index_key(
+        tenant_hash,
+        signal,
+        shard,
+        ingest_hour_bucket,
+        input_set_hash,
+        index,
+    )?;
+    let object = index_object(shard, ingest_hour_bucket, input_set_hash, &index.blake3)
         .ok_or_else(|| invalid("hashes shorter than 8 bytes"))?;
     Ok(IndexTarget {
         key,
