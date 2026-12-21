@@ -148,9 +148,9 @@ fn record_part_keys(record: &RewriteRecord) -> BTreeSet<String> {
 /// not `Converged`, and the server's pass must write no `.done` on it.
 ///
 /// Shown failing against: the loser logging and returning `Converged` (the
-/// pre-#5394 code; the `expect_err` fails), and a fix that refuses to converge
-/// but reports an outcome the pass completes on, such as `AlreadyApplied` (the
-/// completion assertion fails).
+/// pre-#5394 code), and a fix that refuses to converge but reports an outcome
+/// the pass completes on, such as `AlreadyApplied`. The completion assertion
+/// fails on both.
 #[tokio::test]
 async fn rewrite_loser_with_missing_winner_part_fails_closed() {
     let store = FaultStore::new(MemoryStore::new(), FaultPlan::empty());
@@ -242,6 +242,22 @@ async fn rewrite_loser_with_missing_winner_part_fails_closed() {
         (winner_key, winner_parts)
     };
     let (loser_result, (winner_key, winner_parts)) = tokio::join!(loser, race);
+    assert_eq!(gate.held_count(), 0);
+
+    // Judged first, so a fix that refuses to converge but returns an outcome
+    // the pass completes on fails here rather than on the variant check.
+    assert!(
+        !pass_would_complete(
+            store.inner(),
+            &clock,
+            &loser_config,
+            &bucket,
+            &pending,
+            &loser_result,
+        )
+        .await,
+        "the pass writes no .done on the loser's outcome, got {loser_result:?}"
+    );
 
     let err = match &loser_result {
         Err(err) => err,
@@ -265,20 +281,6 @@ async fn rewrite_loser_with_missing_winner_part_fails_closed() {
     assert!(
         text.contains("ravel-cli hold set"),
         "names the operator step"
-    );
-    assert_eq!(gate.held_count(), 0);
-
-    assert!(
-        !pass_would_complete(
-            store.inner(),
-            &clock,
-            &loser_config,
-            &bucket,
-            &pending,
-            &loser_result,
-        )
-        .await,
-        "the pass writes no .done on the fail-closed outcome"
     );
 
     // The error text's claims: the next pass builds nothing for this bucket,
@@ -332,7 +334,7 @@ async fn rewrite_loser_with_missing_winner_part_fails_closed() {
 ///
 /// Shown failing against: no post-record check (the pre-#5394 code), and a
 /// check that HEADs only the parts this run PUT fresh; both return
-/// `Rewritten { publish: Published }` and fail the `expect_err`.
+/// `Rewritten { publish: Published }` and fail the variant check.
 #[tokio::test]
 async fn rewrite_already_existed_part_gone_after_record_fails_closed() {
     let store = FaultStore::new(
