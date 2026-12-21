@@ -85,6 +85,25 @@ pub(crate) fn compaction_index(record: &CompactionRecord) -> Result<Option<Index
         .transpose()
 }
 
+/// The key of the index `index` names for an output of `bucket` published
+/// under `input_set_hash`: the key [`compaction_index`] derives from the
+/// record that carries `index`, so the writer PUTs where the sweeps look.
+pub(crate) fn output_index_key(
+    bucket: &crate::bucket::Bucket,
+    input_set_hash: &[u8; 32],
+    index: &CountIndexRef,
+) -> Result<String> {
+    record_index_target(
+        &bucket.tenant_hash.0,
+        ravel_commit::signal::to_proto(bucket.signal) as i32,
+        bucket.shard,
+        bucket.ingest_hour_bucket,
+        input_set_hash,
+        index,
+    )
+    .map(|target| target.key)
+}
+
 /// The index a rewrite record names, or `None` when it carries no field 12.
 pub(crate) fn rewrite_index(record: &RewriteRecord) -> Result<Option<IndexTarget>> {
     record

@@ -969,14 +969,29 @@ async fn build_parts_returns_the_output_index() {
     assert_eq!(on.parts.len(), PROBE_PARTS);
     let on_hashes = hashes(&on);
     let index = on.count_index.expect("the built index is returned");
-    assert_eq!(index.abandoned, None);
-    assert!(!index.terms.is_empty());
-    assert_eq!(report.take_outputs(), vec![CountIndexResult::Built(index)]);
+    assert_eq!(index.output.abandoned, None);
+    assert!(!index.output.terms.is_empty());
+    // Every published part, in part order, with its checked block count.
+    assert_eq!(
+        index.part_blocks.iter().map(|p| p.0).collect::<Vec<_>>(),
+        on.parts
+            .iter()
+            .map(|p| p.part.part_index)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        index.part_blocks.iter().map(|p| p.1).sum::<u64>(),
+        index.output.total_blocks
+    );
+    assert_eq!(
+        report.take_outputs(),
+        vec![CountIndexResult::Built(index.output)]
+    );
 
     report.fault_geometry([None, Some(GeometryFault::MoveRow)]);
     let abandoned = build_probe_parts(&config).await;
     assert_eq!(
-        abandoned.count_index.map(|i| i.abandoned),
+        abandoned.count_index.map(|i| i.output.abandoned),
         Some(Some(AbandonCause::BlockGeometry))
     );
     assert_eq!(report.take_outputs().len(), 1);
