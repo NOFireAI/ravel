@@ -600,7 +600,8 @@ fn note_count_index(config: &CompactorConfig, bucket: &Bucket, result: &CountInd
             ingest_hour_bucket = bucket.ingest_hour_bucket,
             reason = %cause.reason(),
             cause = %cause,
-            "count index abandoned for this compaction output or erasure rewrite output; \
+            "count index abandoned for this compaction output, erasure rewrite output or \
+             force-2 re-encode output; \
              the output is published without it"
         );
     }
@@ -1385,7 +1386,10 @@ pub(crate) async fn merge_catalogs(
 /// decisions 7 and 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CountIndexChoice {
-    /// No builder runs and nothing is reported.
+    /// No builder runs and nothing is reported. Every production merge
+    /// asks for [`Self::Plan`]; tests that pin a merge without the builder
+    /// pass this.
+    #[cfg_attr(not(test), allow(dead_code))]
     Off,
     /// Build when [`count_index::plan_for`] allows it: `count_index_build`
     /// on, a logs output, and a passing tokenizer check.
@@ -1580,7 +1584,8 @@ async fn merge_catalogs_with_geometry(
         RangeCut::Off => None,
     };
     // Only a logs output builds a count index (ADR-5255 decision 1), and
-    // only for a caller that asks: compaction and the erasure rewrite.
+    // only for a caller that asks: compaction, the erasure rewrite and the
+    // force-2 re-encode.
     let index_plan = match count_index {
         CountIndexChoice::Plan => count_index::plan_for(config, bucket.signal, || {
             count_index::tokenizer_check(config)
@@ -17137,6 +17142,7 @@ mod tests {
 
         mod count_index;
         mod count_index_erasure;
+        mod count_index_force2;
         mod count_index_publish;
         mod heap_merge;
         mod scatter_differential;
