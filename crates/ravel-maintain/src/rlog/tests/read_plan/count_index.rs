@@ -778,7 +778,7 @@ async fn the_scatter_route_reports_no_index() {
 }
 
 /// The one "count index abandoned" warning `log` holds.
-fn abandon_warning(log: &str) -> &str {
+pub(super) fn abandon_warning(log: &str) -> &str {
     let warned: Vec<&str> = log
         .lines()
         .filter(|l| l.contains("count index abandoned for this compaction output"))
