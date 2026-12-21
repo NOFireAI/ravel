@@ -1640,6 +1640,14 @@ rounds_prep
 s3t_run rounds "$RD/default"
 check "rounds: RAVEL_SB_ROUNDS defaults to 5 rounds" \
   eval '[ "$RC" = 0 ] && [ "$(find "$RD/default" -name "round-*.results.log" | wc -l | tr -d " ")" = 10 ]'
+# Catches: a timeout logged as any other failure; ADR-5255 counts timeouts.
+printf '0.6' >"$STUB/delay"
+rounds_prep
+RAVEL_SB_CURL_MAX_TIME=0.2 RAVEL_SB_ROUNDS=1 s3t_run rounds "$RD/timeout"
+rm -f "$STUB/delay"
+check "rounds: a statement past curl's --max-time is logged as rows: timeout and fails the run" \
+  eval '[ "$RC" = 1 ] && grep -qx "===== Q1 (rows: timeout) =====" "$RD/timeout/cold/round-1.results.log" \
+    && [ "$(grep -c " try .* outcome=timeout$" "$RD/timeout/stamps.log")" = 2 ]'
 s3t_stop
 
 # compare-all: rows for a statement the log refuses. Catches: the message that

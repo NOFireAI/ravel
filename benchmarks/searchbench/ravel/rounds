@@ -6,8 +6,8 @@
 #
 # Before each cold try: stop the server, drop the OS page cache, start the
 # server with RAVEL_SB_CACHE_MODE=cold. The warm try that follows restarts the
-# server with RAVEL_SB_CACHE_MODE=warm and runs the same statement once, so its
-# caches start empty. RAVEL_SB_COUNT_INDEX_READS applies to both.
+# server with RAVEL_SB_CACHE_MODE=warm and runs the same statement once, so it
+# is that statement's first read with the caches enabled. RAVEL_SB_COUNT_INDEX_READS applies to both.
 #
 # OUT (absent or empty) receives cold/ and warm/, each laid out as
 # kit/compare-all reads a run: round-N.results.log and round-N.rows.jsonl, with
@@ -99,7 +99,7 @@ run_try() {
 
   if [ "$rc" != 0 ]; then
     outcome=err
-    ! grep -q 'request failed (curl exit 28)' "$tmp/err" || outcome=timeout
+    ! grep -q 'request failed (curl exit 28)' "$tmp/err" || outcome="timeout"
     logged="$outcome"
     failed=$((failed + 1))
     printf 'ravel adapter: round %s %s %s: %s: %s\n' "$r" "$mode" "$tag" "$outcome" \
