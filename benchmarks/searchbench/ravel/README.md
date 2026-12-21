@@ -442,6 +442,10 @@ A `stats.jsonl` line carries these fields:
     `unplannedGetRequests`.
   - From the `plan` entry: `planWholeObjectWireBytes`, its
     `wholeObjectWireBytes`.
+- `blocksScanned`: the response's `stats.pruning.blocksScanned`, the body
+  blocks the scan decoded, when the response carries it as a number. A count
+  the count index fully covers leaves it at 0; S3 reads its body-page figure
+  from it (ADR-5255 decision 11).
 - `countIndex`: the response's `stats.countIndex` object, unchanged. The key is
   absent when the response has no such object, which is how the server answers
   a statement that planned no count-index read. S3 reads these from it

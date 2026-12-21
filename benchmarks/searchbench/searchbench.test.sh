@@ -288,6 +288,22 @@ run_query "$q01"
 check "query count: a null or string figure and a missing scan entry write no key; the one numeric counter is written" \
   eq "$(last_stats | jq -c "[$TOPK_HAS, .thresholdUnitsDecoded]")" '[[false,false,false,false,true,false,false,false,false,false,false,false],7]'
 
+# ADR-5255 decision 11: S3's body-page figure is stats.pruning.blocksScanned.
+# Catches: a copy that drops it, and one that writes 0 when it is absent (which
+# would read as a fully covered count).
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}],"pruning":{"blocksScanned":17}}}'
+run_query "$q01"
+check "query count: stats line carries pruning.blocksScanned" \
+  eq "$(last_stats | jq -c '.blocksScanned')" 17
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}],"pruning":{"blocksScanned":0}}}'
+run_query "$q01"
+check "query count: a blocksScanned of 0 is written as 0" \
+  eq "$(last_stats | jq -c '.blocksScanned')" 0
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}]}}'
+run_query "$q01"
+check "query count: no pruning object writes no blocksScanned key" \
+  eq "$(last_stats | jq -c 'has("blocksScanned")')" false
+
 # ADR-5255 decision 9: the count index's own figures. Catches: a copy that
 # drops or renames a field, or keeps only some of them.
 COUNT_INDEX='{"outputs":{"covered":3,"erasure_pending":1,"no_index":0},"coveredRows":41,"rowsTotalOutputs":2,"reads":{"probe":{"getRequests":5,"wireBytes":6007},"plan":{"getRequests":8,"wireBytes":909}},"verifyBlocksDecoded":10,"edgeBlocksDecoded":11,"voidedOutputs":0,"scanSegments":12}'

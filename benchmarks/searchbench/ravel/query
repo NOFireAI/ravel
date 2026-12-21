@@ -87,12 +87,15 @@ stats_line() {
            then {s3GetHttpRequests: ([$p[].s3GetHttpRequests] | add)} else {} end)
       # The figures of the threshold route (ADR-5173 decision 6) follow the
       # same rule, each on its own: a key is written only when the response
-      # carries the figure as a number. The counters come from stats.pruning;
+      # carries the figure as a number. The counters come from stats.pruning
+      # (blocksScanned is the body blocks the scan decoded, which a count the
+      # count index fully covers leaves at 0, ADR-5255 decision 11);
       # the scan entry gives its own GET wire bytes and the split of them by
       # kind of open, the plan entry its whole-object bytes.
       + (($s.pruning // {}) as $pr
          | [("segmentsSkippedByThreshold", "blocksSkippedByThreshold", "blocksSkippedBeforeFetch",
-             "thresholdUnitsFetched", "thresholdUnitsDecoded", "unplannedSegmentsOpened")
+             "thresholdUnitsFetched", "thresholdUnitsDecoded", "unplannedSegmentsOpened",
+             "blocksScanned")
             | select(($pr | type) == "object" and ($pr[.] | type) == "number") | {(.): $pr[.]}]
          | add // {})
       + ([{phase: "scan", from: "s3GetWireBytes", to: "scanS3GetWireBytes"},
