@@ -1144,3 +1144,48 @@ fn a_malformed_cidx_key_never_parses() {
         assert_eq!(parse_cidx_hour(&prefix, &bad), None, "{bad}");
     }
 }
+
+/// The writer's key, the sweeps' key for a compaction and a rewrite record,
+/// and the public key `maintain verify-custody` walks are one key, written
+/// out here by hand so a change to the shared derivation fails this test
+/// rather than moving every caller together.
+#[test]
+fn every_index_key_path_derives_the_literal_key() {
+    const LITERAL: &str = "t/c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1/l/cidx/0003/19700102T17/\
+                           abababababababab.cdcdcdcdcdcdcdcd.cidx";
+    let input_set_hash = [0xab; 32];
+    let index = index_ref(0xcd);
+    let signal = ravel_commit::signal::to_proto(SIGNAL) as i32;
+
+    let public =
+        record_count_index_key(&tenant().0, signal, SHARD, HOUR, &input_set_hash, &index).unwrap();
+    assert_eq!(public, LITERAL);
+
+    let bucket = Bucket::new(tenant(), SIGNAL, SHARD, HOUR);
+    assert_eq!(
+        output_index_key(&bucket, &input_set_hash, &index).unwrap(),
+        LITERAL
+    );
+
+    let compaction = CompactionRecord {
+        tenant_hash: tenant().0.to_vec(),
+        signal,
+        shard: SHARD,
+        ingest_hour_bucket: HOUR,
+        input_set_hash: input_set_hash.to_vec(),
+        count_index: Some(index.clone()),
+        ..CompactionRecord::default()
+    };
+    assert_eq!(compaction_index(&compaction).unwrap().unwrap().key, LITERAL);
+
+    let rewrite = RewriteRecord {
+        tenant_hash: tenant().0.to_vec(),
+        signal,
+        shard: SHARD,
+        ingest_hour_bucket: HOUR,
+        input_set_hash: input_set_hash.to_vec(),
+        count_index: Some(index),
+        ..RewriteRecord::default()
+    };
+    assert_eq!(rewrite_index(&rewrite).unwrap().unwrap().key, LITERAL);
+}

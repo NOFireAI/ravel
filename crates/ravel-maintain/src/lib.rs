@@ -125,6 +125,9 @@ pub use config::{
     validate_rlog_level2_settings, validate_rlog_run_block_target_records,
     validate_rlog_zstd_level,
 };
+pub use count_index_gc::{
+    cidx_shard_prefix, parse_cidx_hour, record_count_index_key, signal_carries_count_indexes,
+};
 pub use discover::discover_tenants;
 pub use erasure_rewrite::{
     ApplicableRequest, BucketErasureCompletion, ERASURE_UNWRITABLE_SIGNALS, ErasureAbandon,
