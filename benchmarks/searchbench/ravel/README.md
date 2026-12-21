@@ -40,7 +40,7 @@ unset exits non-zero and names it (`sb_require` in `lib.sh`).
 | `RAVEL_SB_MIN_INDEXED_OUTPUTS` | no | The fewest compaction outputs that must publish a count index for `start-maintain` to pass (default 1). Set it to the pre-registered count less the predicted scatter outputs, so a run whose outputs all took the scatter route, or built no index, fails |
 | `RAVEL_SB_TEST_CLOCK` | no | Test hook: a file holding epoch seconds that `load-paced` and `start-maintain` read as the clock and add to instead of sleeping, and whose presence `stamps` records as `test_clock`. Never set it in a run |
 | `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log`. It must not carry a `--mode` other than `query`, a second `--mode`, `--disable-maintenance`, `--audit-mode`, `--alert-rules-file` or a newline: `start` refuses them. `start` also refuses a `RAVEL_AUDIT_MODE` other than `off` |
-| `RAVEL_SB_CACHE_MODE` | no | The cache flags `start` passes. `warm` (the default): `--cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0`. `cold`: `--cache-max-bytes 0 --decoded-cache-max-bytes 0`, with no `--cache-admit`. Any other value is refused. `rounds` sets it for each start |
+| `RAVEL_SB_CACHE_MODE` | no | The cache flags `start` passes. `warm` (the default): none, so the server runs at its own cache defaults. `cold`: `--cache-max-bytes 0 --decoded-cache-max-bytes 0`. Any other value is refused. `rounds` sets it for each start |
 | `RAVEL_SB_COUNT_INDEX_READS` | no | `true` makes `start` pass `--count-index-reads`; `false` or unset leaves it out. Any other value is refused. `start` also refuses `--count-index-reads` in `RAVEL_SB_SERVER_EXTRA_FLAGS` and a non-empty `RAVEL_COUNT_INDEX_READS`, which the server would read itself |
 | `RAVEL_SB_ROUNDS` | no | Rounds that `rounds` runs (default 5) |
 | `RAVEL_SB_DROP_CACHES` | no | `off` makes `rounds` skip the page-cache drop, for tests; each cold try's stamp then reads `drop_caches=off`. Default `on`. Never turn it off in a run |
@@ -68,9 +68,8 @@ and `load`, the `aws` CLI. `install` checks all of them.
   under `sys/qualify/`.
 - `start` launches `ravel-server --store s3 --tenant-hash-unkeyed --shards N
   --tenant-token-file <state>/tenant-tokens --listen-http 127.0.0.1:PORT
-  --cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0
-  --mode query`, then `RAVEL_SB_SERVER_EXTRA_FLAGS` (the cache flags are those
-  of `RAVEL_SB_CACHE_MODE=warm`; `cold` passes the ones in the table above;
+  --mode query`, then `RAVEL_SB_SERVER_EXTRA_FLAGS`
+  (`RAVEL_SB_CACHE_MODE=cold` adds the cache flags in the table above;
   `RAVEL_SB_COUNT_INDEX_READS=true` adds `--count-index-reads`; with
   `RAVEL_SB_TENANT_HASH_KEY_FILE` set, `--tenant-hash-key-file <file>` in
   place of `--tenant-hash-unkeyed`). Every server runs in
@@ -89,12 +88,16 @@ and `load`, the `aws` CLI. `install` checks all of them.
   environment that is set and is neither empty nor `off`. Each message names the flag or
   variable. It
   prints one line on stderr at each launch naming the mode. It passes no `--cache-dir`, and it leaves
-  the catalog cache at its default. In warm mode, the 1 GiB read cache admits
-  only the tail sections of log data objects (trailer, footer, FIELD_DIR, PAGE_DIR,
-  SKIP_IDX, STREAM_DIR, BLOOM, POSTINGS and KEY_IDX), never a BLOCKS byte or
-  a whole-object read, and no decoded block is cached, so a hot try is served
-  metadata, not row data, from memory (ADR-5087; ADR-4991 decision 3 as
-  amended). An object whose tail is shorter than the server's suffix probe
+  the catalog cache at its default. In warm mode it passes no
+  `--cache-max-bytes`, `--cache-admit` or `--decoded-cache-max-bytes`, so the
+  server's defaults apply: a read cache sized from the host's memory that
+  admits row data as well as metadata, and no decoded cache.
+  `settings-<n>.txt` records the resolved sizes. A driver run
+  judged under ADR-5087 (its hot tries may be served metadata, not row data)
+  needs the tail-only read cache, which this mode does not set: pass
+  `RAVEL_SB_SERVER_EXTRA_FLAGS="--cache-max-bytes 1073741824 --cache-admit tail
+  --decoded-cache-max-bytes 0"`, on one line. With those flags an object whose
+  tail is shorter than the server's suffix probe
   (128 to 256 KiB, sized per object) gets no tail caching (#5115). The server
   runs with the state directory as its working
   directory. `start` returns once `check` passes. It fails if the server exits
@@ -102,7 +105,9 @@ and `load`, the `aws` CLI. `install` checks all of them.
   already runs is left alone when its start record in `stamps.log` (the line
   for the `server.count` start) shows `mode=query` or `--mode query` in its
   `extra=` field, and the cache mode and reads flag asked for (a line without
-  those two fields counts as warm with reads off); otherwise, or when
+  those two fields counts as warm with reads off), and, for warm, no
+  `--cache-max-bytes` before `extra=` (an earlier adapter's warm mode passed
+  one); otherwise, or when
   `server.count` or that line is missing,
   `start` exits 1 and says to run `./stop` first. The bearer token is random, made on the first
   start and kept in `<state>/token`.
@@ -290,13 +295,25 @@ and for each one:
 
 1. Cold try: `stop`, then the page-cache drop, `sync && sudo -n sh -c 'echo 3
    >/proc/sys/vm/drop_caches'`, then `start` with `RAVEL_SB_CACHE_MODE=cold`,
-   then the statement once. `sudo -n` never prompts, so the user needs
-   passwordless `sudo`.
-2. Warm try: `stop`, `start` with `RAVEL_SB_CACHE_MODE=warm`, then the same
-   statement once. The cache sizes are server flags, so this server is a new
-   process that has run only `start`'s `SELECT 1` before the statement. The
-   warm figure is therefore the statement's first read with the caches
-   enabled, not a repeat served from them.
+   then the statement once. The server is a new process with its read and
+   decoded caches at 0.
+2. Warm try: `stop`, `start` with `RAVEL_SB_CACHE_MODE=warm` (the server's own
+   cache defaults), then the same statement twice on that server. The first is
+   the priming run, which fills the caches with whatever the server's defaults
+   admit: its output is discarded, and
+   neither `OUT/warm` nor the state directory's `stats.jsonl`, `rows.jsonl`
+   and `query.calls` get anything from it. The second is the recorded try.
+
+Each warm try therefore costs one extra run of its statement: three requests
+per supported statement and round, two of them recorded.
+
+The S3 host needs passwordless `sudo` for the user that runs `rounds`: the
+page-cache drop uses `sudo -n`, which fails rather than prompt, and a failed
+drop stops the run.
+
+`rounds` refuses `RAVEL_SB_SERVER_EXTRA_FLAGS` when a flag in it names a cache
+(`--cache-max-bytes`, `--disable-cache`, `--catalog-cache-max-bytes` and so
+on), because the tries would then not run at the settings above.
 
 An `UNSUPPORTED` statement goes through the same restarts and sends nothing.
 `rounds` stops the server when it ends.
@@ -311,12 +328,17 @@ An `UNSUPPORTED` statement goes through the same restarts and sends nothing.
 `OUT/cold` and `OUT/warm` are each a run as the kit's `compare-all` reads one.
 A `try` line carries `round`, `tag`, `cache_mode`, `count_index_reads`,
 `restarts` (the restarts made for a cold try so far, so it goes up by one at
-each cold try), `drop_caches` (`on` or `off`, `-` for a warm try), `server_n`
+each cold try), `drop_caches` (`on` or `off`, `-` for a warm try), `primed` (`1` for a
+warm try whose priming run succeeded, `0` when it failed, `-` for a cold try;
+an `UNSUPPORTED` statement's priming run succeeds and sends nothing), `server_n`
 (the `n` of the start line), `call` (the counter in `stats.jsonl`, `-` when
 nothing was sent) and `outcome` (`answered`, `refused`, `err` or `timeout`).
 
-A statement that fails or times out is logged and the run goes on; `rounds`
-then exits 1 at the end with the number of failed tries. The run stops at once,
+A try that fails or times out is logged and the run goes on; `rounds`
+then exits 1 at the end with the number of failed tries. A failed priming run
+does the same: it is reported on stderr, `stamps.log` gets a `prime failed`
+line with its `round`, `tag`, `server_n` and `outcome`, the recorded try still
+runs with `primed=0`, and the `rounds end` line counts it in `primes_failed`. The run stops at once,
 with exit 1, when the page-cache drop fails (the message names its exit
 status, and `stamps.log` gets `rounds failed drop_caches=failed exit=N`), when
 `start` fails or launches no new server, or when a try did not add the

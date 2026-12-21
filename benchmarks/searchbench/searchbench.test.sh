@@ -381,7 +381,8 @@ want_sha="$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.arg
 check "start: a relative RAVEL_SB_SERVER_BIN starts" eq "$RC" 0
 check "start: stamps the launched binary's sha256" grep -q "sha256=$want_sha " "$STATE/stamps.log"
 "$ADAPTER/stop"
-# ADR-5087 decision 2: the read cache holds tail sections only. tail_cache_argv
+# ADR-5087 decision 2: a driver run's read cache holds tail sections only, which
+# README.md sets through RAVEL_SB_SERVER_EXTRA_FLAGS. tail_cache_argv
 # FILE passes when the argv in FILE (one argument per line) sets each cache
 # flag once: --cache-admit tail, a positive --cache-max-bytes (the server
 # refuses tail with a zero cache) and --decoded-cache-max-bytes 0, with no
@@ -406,17 +407,23 @@ printf -- '--cache-max-bytes\n1073741824\n--cache-admit\nall\n--decoded-cache-ma
 check "start cache flags: the check refuses --cache-admit all" eval '! tail_cache_argv "$TMP/argv-all"'
 printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"%s"\nexec sleep 30\n' "$TMP/argv-start" >"$TMP/srvbin/argv-server"
 chmod +x "$TMP/srvbin/argv-server"
+TAIL_FLAGS="--cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0"
 RC=0
-RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+RAVEL_SB_SERVER_EXTRA_FLAGS="$TAIL_FLAGS" \
+  RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
   RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
   "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
 # start returns once the stub answers SELECT 1, which can be before the
 # launched fake server has written its argv: wait for the file, bounded.
 for _ in $(seq 1 50); do [ -s "$TMP/argv-start" ] && break; sleep 0.1; done
 check "start: launches the server with the argv recorded" eval '[ "$RC" = 0 ] && [ -s "$TMP/argv-start" ]'
-check "start: passes --cache-admit tail, a non-zero --cache-max-bytes and --decoded-cache-max-bytes 0" \
+check "start: the tail-only extra flags are each set once in the argv" \
   tail_cache_argv "$TMP/argv-start"
-check "start: stamps --cache-admit tail in the flag list" grep -q 'cache-admit\\ tail' "$STATE/stamps.log"
+check "start: stamps the tail-only flags as extra flags, and none as its own" \
+  eq "$(grep ' start n=' "$STATE/stamps.log" | tail -n 1 | sed 's/\\ / /g; s/.* 127\.0\.0\.1:[0-9]* //')" \
+  "--mode query cache_mode=warm count_index_reads=false extra=$TAIL_FLAGS"
+check "README: gives the tail-only extra flags the case above starts with" \
+  eval 'tr -s "\n " " " <"$ADAPTER/README.md" | grep -qF -- "RAVEL_SB_SERVER_EXTRA_FLAGS=\"$TAIL_FLAGS\""'
 "$ADAPTER/stop"
 # An executable it cannot read passes start's -x check and fails only the hash.
 # Root reads any file, so the case needs an unprivileged user (CI's runner).
@@ -570,7 +577,6 @@ flag_words() {
     /^--/ { on = ($0 ~ /^--(cache-|decoded-cache-|disable-cache|count-index-)/) }
     on { printf "%s%s", sep, $0; sep = " " }' "$1"
 }
-WARM_FLAGS="--cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0"
 COLD_FLAGS="--cache-max-bytes 0 --decoded-cache-max-bytes 0"
 # mode_case LABEL CACHE_MODE READS WANT_FLAGS WANT_STAMP: the argv's cache and
 # count-index words, and the resolved flags in the start record.
@@ -580,12 +586,13 @@ mode_case() {
   check "start: $1 passes exactly [$4]" eq "$(flag_words "$TMP/argv-start")" "$4"
   stamped="$(grep ' start n=1 ' "$FRESH/stamps.log" | sed 's/\\ / /g')"
   check "start: $1 stamps the same flags" \
-    grep -qE -- " flags=.* 127\.0\.0\.1:[0-9]+ $4 --mode query $5 extra=" <<<"$stamped"
+    grep -qE -- " flags=.* 127\.0\.0\.1:[0-9]+ ${4:+$4 }--mode query $5 extra=" <<<"$stamped"
   RAVEL_SB_STATE_DIR="$FRESH" "$ADAPTER/stop"
 }
-mode_case "with neither variable set" "" "" "$WARM_FLAGS" "cache_mode=warm count_index_reads=false"
-mode_case "warm with reads false" warm false "$WARM_FLAGS" "cache_mode=warm count_index_reads=false"
-mode_case "warm with reads true" warm true "$WARM_FLAGS --count-index-reads" "cache_mode=warm count_index_reads=true"
+# Catches: a warm mode that still passes any cache flag of the adapter's.
+mode_case "with neither variable set" "" "" "" "cache_mode=warm count_index_reads=false"
+mode_case "warm with reads false" warm false "" "cache_mode=warm count_index_reads=false"
+mode_case "warm with reads true" warm true "--count-index-reads" "cache_mode=warm count_index_reads=true"
 mode_case "cold with reads false" cold false "$COLD_FLAGS" "cache_mode=cold count_index_reads=false"
 mode_case "cold with reads true" cold true "$COLD_FLAGS --count-index-reads" "cache_mode=cold count_index_reads=true"
 refuse_case "a cache mode that is neither warm nor cold" "" RAVEL_SB_CACHE_MODE=hot "RAVEL_SB_CACHE_MODE"
@@ -601,6 +608,16 @@ check "start: a running warm server is refused when cold is asked for" \
 RAVEL_SB_COUNT_INDEX_READS=true start_extra ""
 check "start: a running reads-off server is refused when reads are asked for" \
   eval '[ "$RC" = 1 ] && grep -q "count_index_reads=false.*run ./stop first" "$TMP/err"'
+# Catches: a running server from an adapter whose warm mode set the caches,
+# left alone as if it ran at the server's defaults.
+cp "$STATE/stamps.log" "$TMP/stamps.keep"
+sed -i "s/ flags=/ flags=--cache-max-bytes\\\\ 1073741824\\\\ /" "$STATE/stamps.log"
+start_extra ""
+check "start: a running warm server whose record shows adapter cache flags is refused" \
+  eval '[ "$RC" = 1 ] && grep -q "cache flags of the adapter.*run ./stop first" "$TMP/err"'
+cp "$TMP/stamps.keep" "$STATE/stamps.log"
+start_extra ""
+check "start: a running warm server at the cache defaults is left alone" eq "$RC" 0
 "$ADAPTER/stop"
 
 # The kit reads a start's extra= field back with kit/lanes.sh lines 145 to 150
@@ -1566,15 +1583,20 @@ check "rounds: every cold try syncs, then drops the page cache, with the old ser
 check "rounds: the restart counter goes up by one before every cold try and equals the cold tries" \
   eq "$(tries "$RD/on/stamps.log" '.* cache_mode=cold .* restarts=([0-9]+) ' '\1' | tr ' ' '\n' | grep -xE '[0-9]+' | paste -sd' ' -)" "1 2 3 4 5 6"
 check "rounds: the end stamp's restarts equal the 6 cold tries" \
-  grep -q ' rounds end rounds=2 statements=3 restarts=6 failed=0$' "$S3T/state/stamps.log"
+  grep -q ' rounds end rounds=2 statements=3 restarts=6 failed=0 primes_failed=0$' "$S3T/state/stamps.log"
 check "rounds: starts a cold server, then a warm one, for every statement" \
   eq "$(grep ' start n=' "$S3T/state/stamps.log" | sed -E 's/.* cache_mode=([a-z]+) count_index_reads=([a-z]+) .*/\1:\2/' | paste -sd' ' -)" \
   "$(for _ in 1 2 3 4 5 6; do printf 'cold:true warm:true '; done | sed 's/ $//')"
-check "rounds: each statement runs cold, then warm, once on each server; the refused one sends nothing" \
-  eq "$(sent)" "$(for _ in 1 2; do printf 'SELECT1 Q01 SELECT1 Q01 SELECT1 SELECT1 SELECT1 Q68 SELECT1 Q68 '; done | sed 's/ $//')"
+# SELECT1 is start's check, so it marks a new server process. Catches: no
+# priming run, and one on another server than the recorded try's.
+check "rounds: each statement runs cold, then a restart, the priming run and the warm try on one server; the refused one sends nothing" \
+  eq "$(sent)" "$(for _ in 1 2; do printf 'SELECT1 Q01 SELECT1 Q01 Q01 SELECT1 SELECT1 SELECT1 Q68 SELECT1 Q68 Q68 '; done | sed 's/ $//')"
 check "rounds: each try's stamp carries the round, statement, cache mode, reads flag, drop and outcome" \
   eq "$(tries "$RD/on/stamps.log" 'round=([0-9]+) tag=(Q[0-9]+) cache_mode=([a-z]+) count_index_reads=([a-z]+) restarts=([0-9]+) drop_caches=([a-z-]+) .* outcome=([a-z]+)' '\1\/\2\/\3\/\4\/\5\/\6\/\7')" \
   "1/Q01/cold/true/1/on/answered 1/Q01/warm/true/1/-/answered 1/Q13/cold/true/2/on/refused 1/Q13/warm/true/2/-/refused 1/Q68/cold/true/3/on/answered 1/Q68/warm/true/3/-/answered 2/Q01/cold/true/4/on/answered 2/Q01/warm/true/4/-/answered 2/Q13/cold/true/5/on/refused 2/Q13/warm/true/5/-/refused 2/Q68/cold/true/6/on/answered 2/Q68/warm/true/6/-/answered"
+check "rounds: stamps primed=1 on every warm try and primed=- on every cold one" \
+  eq "$(tries "$RD/on/stamps.log" '.* cache_mode=([a-z]+) .* primed=([^ ]+) ' '\1:\2' | tr ' ' '\n' | grep -E '^(cold|warm):' | paste -sd' ' -)" \
+  "$(for _ in 1 2 3 4 5 6; do printf 'cold:- warm:1 '; done | sed 's/ $//')"
 check "rounds: writes cold/ and warm/ with three files per round, and stamps.log" \
   eq "$(cd "$RD/on" 2>/dev/null && find . -type f | sort | paste -sd' ' -)" \
   "./cold/round-1.results.log ./cold/round-1.rows.jsonl ./cold/round-1.stats.jsonl ./cold/round-2.results.log ./cold/round-2.rows.jsonl ./cold/round-2.stats.jsonl ./stamps.log ./warm/round-1.results.log ./warm/round-1.rows.jsonl ./warm/round-1.stats.jsonl ./warm/round-2.results.log ./warm/round-2.rows.jsonl ./warm/round-2.stats.jsonl"
@@ -1617,6 +1639,56 @@ check "rounds: a failed page-cache drop fails the run before any server starts o
     && ! grep -q " start n=" "$S3T/state/stamps.log" && [ "$(requests)" = "$requests_before" ] \
     && grep -q " rounds failed drop_caches=failed exit=7 " "$S3T/state/stamps.log"'
 
+# A curl that numbers the statements it sends (start's SELECT 1 apart) and
+# writes the number over the answer's 42; the FAKE_CURL_FAIL-th fails as a
+# timeout does, before it is sent.
+cat >"$S3T/bin/curl" <<FAKE
+#!/usr/bin/env bash
+real="$(command -v curl)"
+FAKE
+cat >>"$S3T/bin/curl" <<'FAKE'
+[ -n "${FAKE_CURL_FAIL:-}" ] || exec "$real" "$@"
+out="" data="" prev=""
+for a in "$@"; do
+  case "$prev" in -o) out="$a" ;; --data-binary) data="${a#@}" ;; esac
+  prev="$a"
+done
+[ "$(jq -r .query "$data")" != "SELECT 1" ] || exec "$real" "$@"
+echo x >>"$FAKE_DIR/curl-calls"
+n="$(wc -l <"$FAKE_DIR/curl-calls" | tr -d ' ')"
+[ "$n" != "$FAKE_CURL_FAIL" ] || { printf '000 0.1'; exit 28; }
+"$real" "$@" || exit
+sed -i "s/\[\[42\]\]/[[$n]]/" "$out"
+FAKE
+chmod +x "$S3T/bin/curl"
+# numbers DIR MODE: the numbers of the statements recorded in round 1, from the
+# rows file and then from the results log.
+numbers() {
+  { jq -r '.rows[0][0]' "$1/$2/round-1.rows.jsonl"; grep -xE '[0-9]+' "$1/$2/round-1.results.log"; } 2>/dev/null | paste -sd' ' -
+}
+# Statements 1 to 3 are Q01's cold try, priming run and warm try, 4 to 6 Q68's.
+# Catches: the priming run recorded beside the try, or in place of it.
+rounds_prep
+rm -f "$S3T/curl-calls"
+FAKE_CURL_FAIL=none RAVEL_SB_ROUNDS=1 s3t_run rounds "$RD/numbered"
+check "rounds: the results, rows and stats files hold the recorded tries only, not the priming runs" \
+  eq "$RC $(numbers "$RD/numbered" cold) / $(numbers "$RD/numbered" warm) / $(wc -l <"$RD/numbered/warm/round-1.stats.jsonl")" "0 1 4 1 4 / 3 6 3 6 / 2"
+check "rounds: the state directory's stats, rows and call counter hold the 4 recorded tries only" \
+  eq "$(wc -l <"$S3T/state/stats.jsonl") $(wc -l <"$S3T/state/rows.jsonl") $(cat "$S3T/state/query.calls")" "4 4 4"
+# Catches: a priming run whose exit status is dropped, and one whose failure
+# ends the run or skips the recorded try.
+rounds_prep
+rm -f "$S3T/curl-calls"
+FAKE_CURL_FAIL=2 RAVEL_SB_ROUNDS=1 s3t_run rounds "$RD/primefail"
+check "rounds: a failed priming run is logged, every try still runs, and the run exits 1" \
+  eval '[ "$RC" = 1 ] && grep -q "round 1 warm Q01: priming run: timeout: " "$TMP/err" \
+    && grep -q "0 of 6 tries failed or timed out, and 1 of 3 priming runs" "$TMP/err" \
+    && grep -qE " prime failed round=1 tag=Q01 server_n=2 outcome=timeout\$" "$RD/primefail/stamps.log" \
+    && grep -q " rounds end .* failed=0 primes_failed=1\$" "$RD/primefail/stamps.log" \
+    && [ "$(numbers "$RD/primefail" warm)" = "3 6 3 6" ]'
+check "rounds: the warm try after a failed priming run is stamped primed=0, the others primed=1" \
+  eq "$(grep ' try .* cache_mode=warm ' "$RD/primefail/stamps.log" | sed -E 's/.* tag=(Q[0-9]+) .* primed=([^ ]+) .*/\1:\2/' | paste -sd' ' -)" "Q01:0 Q13:1 Q68:1"
+
 # Catches: a failed statement that ends the run, or that a run exits 0 on.
 # start's SELECT 1 needs an answer, so the failure is one query rejects: a
 # count statement whose cell is no number.
@@ -1627,6 +1699,14 @@ check "rounds: a statement that fails is logged as rows: err, the others still r
   eval '[ "$RC" = 1 ] && grep -q "2 of 6 tries failed" "$TMP/err" \
     && grep -qx "===== Q1 (rows: err) =====" "$RD/fail/cold/round-1.results.log" \
     && grep -qx "===== Q68 (rows: 1) =====" "$RD/fail/warm/round-1.results.log"'
+
+# Catches: extra flags that change the caches of a run stamped cold and warm.
+for w in "--cache-max-bytes 5" "--cache-admit=tail" "--decoded-cache-max-bytes 5" "--disable-cache" "--store-get-concurrency 8 --cache-dir /x"; do
+  rounds_prep
+  RAVEL_SB_SERVER_EXTRA_FLAGS="$w" s3t_run rounds "$RD/extra"
+  check "rounds: refuses the extra flags '$w' before anything runs" \
+    eval '[ "$RC" = 1 ] && grep -q "RAVEL_SB_SERVER_EXTRA_FLAGS carries .*cache" "$TMP/err" && [ ! -e "$RD/extra" ] && [ ! -e "$S3T/state/stamps.log" ]'
+done
 
 rounds_prep
 s3t_run rounds "$RD/on"

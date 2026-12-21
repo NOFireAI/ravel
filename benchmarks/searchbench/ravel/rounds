@@ -6,8 +6,11 @@
 #
 # Before each cold try: stop the server, drop the OS page cache, start the
 # server with RAVEL_SB_CACHE_MODE=cold. The warm try that follows restarts the
-# server with RAVEL_SB_CACHE_MODE=warm and runs the same statement once, so it
-# is that statement's first read with the caches enabled. RAVEL_SB_COUNT_INDEX_READS applies to both.
+# server with RAVEL_SB_CACHE_MODE=warm (the server's own cache defaults), runs
+# the same statement once unrecorded (the priming run, for the caches), then
+# runs it again on that server and records it. RAVEL_SB_COUNT_INDEX_READS
+# applies to both. A flag naming a cache in RAVEL_SB_SERVER_EXTRA_FLAGS is
+# refused: it would change what cold and warm mean.
 #
 # OUT (absent or empty) receives cold/ and warm/, each laid out as
 # kit/compare-all reads a run: round-N.results.log and round-N.rows.jsonl, with
@@ -17,8 +20,8 @@
 # RAVEL_SB_DROP_CACHES=off skips the page-cache drop, for tests; every cold
 # try's stamp then reads drop_caches=off.
 #
-# Exit 0: every statement was answered or is UNSUPPORTED. Exit 1: a statement
-# failed or timed out (the run still finishes), or the run stopped early
+# Exit 0: every statement was answered or is UNSUPPORTED. Exit 1: a try or a
+# priming run failed or timed out (the run still finishes), or it stopped early
 # because the page cache could not be dropped, the server could not be
 # restarted or a try's output could not be recorded. 64: usage.
 set -uo pipefail
@@ -36,6 +39,12 @@ case "$drop" in
   on | off) ;;
   *) sb_die "RAVEL_SB_DROP_CACHES must be on or off, got '$drop'" ;;
 esac
+read -r -d '' -a extra <<<"${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" || true
+for w in ${extra[@]+"${extra[@]}"}; do
+  case "$w" in
+    --*cache*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': rounds runs cold tries with the caches at 0 and warm tries at the server's cache defaults" ;;
+  esac
+done
 if [ -e "$1" ] && { [ ! -d "$1" ] || [ -n "$(ls -A "$1")" ]; }; then
   sb_die "$1 exists and is not an empty directory"
 fi
@@ -85,6 +94,27 @@ restart_server() {
   [ "$after" = $((before + 1)) ] || sb_die "start launched no new server (server.count $before, then $after)"
 }
 
+# failure ERR: how a failed ./query whose stderr is in ERR failed.
+failure() {
+  if grep -q 'request failed (curl exit 28)' "$1"; then echo timeout; else echo err; fi
+}
+
+# prime ROUND TAG STATEMENT: the statement once on the running server, to fill
+# its caches. ./query runs with a state directory of its own, so the state
+# directory and OUT get none of its output. Sets primed to 1, or to 0 when the
+# run failed.
+prime() {
+  local r="$1" tag="$2" outcome
+  primed=1
+  printf '%s\n' "$3" | RAVEL_SB_STATE_DIR="$tmp/prime" "$SB_HERE/query" >/dev/null 2>"$tmp/err" && return 0
+  primed=0
+  primes_failed=$((primes_failed + 1))
+  outcome="$(failure "$tmp/err")"
+  printf 'ravel adapter: round %s warm %s: priming run: %s: %s\n' "$r" "$tag" "$outcome" \
+    "$(tail -n 1 "$tmp/err")" >&2
+  stamp "prime failed round=$r tag=$tag server_n=$(cat "$state/server.count") outcome=$outcome"
+}
+
 # run_try ROUND MODE TAG STATEMENT: one statement, once, on the running
 # server, and its lines in OUT/MODE/round-ROUND.*.
 run_try() {
@@ -98,8 +128,7 @@ run_try() {
   rows_added=$(($(n_lines "$state/rows.jsonl") - rows0))
 
   if [ "$rc" != 0 ]; then
-    outcome=err
-    ! grep -q 'request failed (curl exit 28)' "$tmp/err" || outcome="timeout"
+    outcome="$(failure "$tmp/err")"
     logged="$outcome"
     failed=$((failed + 1))
     printf 'ravel adapter: round %s %s %s: %s: %s\n' "$r" "$mode" "$tag" "$outcome" \
@@ -127,21 +156,27 @@ run_try() {
 
   [ "$want_stats" = 0 ] || call="$(cat "$state/query.calls")"
   [ "$mode" = warm ] || dropped="$drop"
-  stamp "try round=$r tag=$tag cache_mode=$mode count_index_reads=$SB_COUNT_INDEX_READS restarts=$restarts drop_caches=$dropped server_n=$(cat "$state/server.count") call=$call outcome=$outcome"
+  stamp "try round=$r tag=$tag cache_mode=$mode count_index_reads=$SB_COUNT_INDEX_READS restarts=$restarts drop_caches=$dropped primed=$primed server_n=$(cat "$state/server.count") call=$call outcome=$outcome"
 }
 
 tmp="$(mktemp -d)" || sb_die "cannot create a temporary directory"
 trap '"$SB_HERE/stop"; rm -rf "$tmp"' EXIT
+# What ./query reads from the state directory; start writes the token.
+{ mkdir "$tmp/prime" && ln -s "$state/token" "$state/window.json" "$tmp/prime/"; } \
+  || sb_die "cannot create the priming run's state directory"
 
 restarts=0 # server restarts made for a cold try
 failed=0
+primes_failed=0
 stamp "rounds start rounds=$rounds statements=$n_statements count_index_reads=$SB_COUNT_INDEX_READS drop_caches=$drop"
 for ((r = 1; r <= rounds; r++)); do
   for ((i = 0; i < n_statements; i++)); do
     restart_server cold
     restarts=$((restarts + 1))
+    primed=-
     run_try "$r" cold "${tags[i]}" "${statements[i]}"
     restart_server warm
+    prime "$r" "${tags[i]}" "${statements[i]}"
     run_try "$r" warm "${tags[i]}" "${statements[i]}"
   done
 done
@@ -150,5 +185,6 @@ for mode in cold warm; do
   [ "$n" = $((rounds * n_statements)) ] \
     || sb_die "$out/stamps.log holds $n $mode tries, not $((rounds * n_statements))"
 done
-stamp "rounds end rounds=$rounds statements=$n_statements restarts=$restarts failed=$failed"
-[ "$failed" = 0 ] || sb_die "$failed of $((2 * rounds * n_statements)) tries failed or timed out"
+stamp "rounds end rounds=$rounds statements=$n_statements restarts=$restarts failed=$failed primes_failed=$primes_failed"
+[ "$failed $primes_failed" = "0 0" ] \
+  || sb_die "$failed of $((2 * rounds * n_statements)) tries failed or timed out, and $primes_failed of $((rounds * n_statements)) priming runs"

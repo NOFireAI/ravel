@@ -4,9 +4,9 @@
 # provided its start record shows --mode query and the cache mode and
 # count-index reads asked for.
 #
-# RAVEL_SB_CACHE_MODE picks the cache flags: warm (the default) keeps a 1 GiB
-# tail-only read cache, cold passes a zero read cache. Both keep the decoded
-# cache at zero. RAVEL_SB_COUNT_INDEX_READS=true adds --count-index-reads.
+# RAVEL_SB_CACHE_MODE picks the cache flags: warm (the default) passes none, so
+# the server runs at its own cache defaults; cold passes a zero read cache and a
+# zero decoded cache. RAVEL_SB_COUNT_INDEX_READS=true adds --count-index-reads.
 #
 # Every server runs in --mode query: it serves queries and runs no maintenance
 # loop and no scheduled fold; any other mode can write to the tenant. The flag is
@@ -61,11 +61,16 @@ if [ -n "$running" ]; then
     *" --mode query "*) query_mode=1 ;;
   esac
   if [ "$query_mode" = 1 ]; then
-    # A record without these fields is a start with the defaults' flags.
+    # A record without these fields counts as warm with reads off.
     was_cache="$(sed -n 's/.* cache_mode=\([a-z]*\) .*/\1/p' <<<"$stamp")"
     was_reads="$(sed -n 's/.* count_index_reads=\([a-z]*\) .*/\1/p' <<<"$stamp")"
     [ "${was_cache:-warm} ${was_reads:-false}" = "$SB_CACHE_MODE $SB_COUNT_INDEX_READS" ] \
       || sb_die "the running server pid $running was started with cache_mode=${was_cache:-warm} count_index_reads=${was_reads:-false}, not cache_mode=$SB_CACHE_MODE count_index_reads=$SB_COUNT_INDEX_READS; run ./stop first"
+    # A warm start passes no cache flag. A record that shows one before its
+    # extra= field comes from an adapter whose warm mode set the caches.
+    case "$SB_CACHE_MODE ${stamp%% extra=*}" in
+      "warm "*--cache-max-bytes*) sb_die "the running server pid $running was started with cache flags of the adapter's own, not at the server's cache defaults; run ./stop first" ;;
+    esac
     exit 0
   fi
   sb_die "the running server pid $running was not started in query mode (no mode=query or --mode query in its start record for n=${cur:-unknown}); run ./stop first"
@@ -121,18 +126,13 @@ fi
   printf '%s=%s\n' "$(cat "$state/token")" "$RAVEL_SB_TENANT" >"$state/tenant-tokens"
 ) || sb_die "cannot write $state/tenant-tokens"
 
-# Warm, the read cache admits data-object tail sections only, never BLOCKS bytes
-# or whole objects, and no decoded block is cached (ADR-5087, ADR-4991 decision
-# 3). Cold, the read and decoded caches are both zero; the server refuses
-# --cache-admit tail with a zero read cache.
-case "$SB_CACHE_MODE" in
-  warm) cache_flags=(--cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0) ;;
-  cold) cache_flags=(--cache-max-bytes 0 --decoded-cache-max-bytes 0) ;;
-esac
+# Warm is the server at its own cache defaults (ADR-5255 decision 11).
+cache_flags=()
+[ "$SB_CACHE_MODE" = warm ] || cache_flags=(--cache-max-bytes 0 --decoded-cache-max-bytes 0)
 flags=(--store s3 "${SB_TENANCY_ARGS[@]}" --shards "$RAVEL_SB_SHARDS"
   --tenant-token-file "$state/tenant-tokens"
   --listen-http "127.0.0.1:$RAVEL_SB_HTTP_PORT"
-  "${cache_flags[@]}")
+  ${cache_flags[@]+"${cache_flags[@]}"})
 [ "$SB_COUNT_INDEX_READS" = false ] || flags+=(--count-index-reads)
 [ "$have_mode" = 1 ] || flags+=(--mode query)
 
