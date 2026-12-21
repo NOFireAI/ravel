@@ -8,7 +8,9 @@
 # decision 2) passes a 1 GiB tail-admitted read cache and a zero decoded cache,
 # as the ordinary driver's runs are judged with; warm passes none, so the server
 # runs at its own cache defaults (S3's warm try, ADR-5255 decision 11); cold
-# passes a zero read cache and a zero decoded cache. RAVEL_SB_COUNT_INDEX_READS=true adds --count-index-reads.
+# passes a zero read cache and a zero decoded cache. The four flags that decide
+# those caches are refused in RAVEL_SB_SERVER_EXTRA_FLAGS in every mode.
+# RAVEL_SB_COUNT_INDEX_READS=true adds --count-index-reads.
 #
 # Every server runs in --mode query: it serves queries and runs no maintenance
 # loop and no scheduled fold; any other mode can write to the tenant. The flag is
@@ -111,6 +113,9 @@ for w in ${extra[@]+"${extra[@]}"}; do
     --audit-mode | --audit-mode=*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': the adapter refuses --audit-mode with any value, off included, because a server with the audit on writes audit objects and commit records under the tenant; leave the flag out (the audit is off by default)" ;;
     --alert-rules-file | --alert-rules-file=*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': the alert evaluator writes to the tenant" ;;
     --count-index-reads | --count-index-reads=*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': use RAVEL_SB_COUNT_INDEX_READS, which the start record shows" ;;
+    --cache-max-bytes | --cache-max-bytes=* | --cache-admit | --cache-admit=* | \
+      --decoded-cache-max-bytes | --decoded-cache-max-bytes=* | --disable-cache | --disable-cache=*)
+      sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': use RAVEL_SB_CACHE_MODE (tail, warm or cold), which picks the cache flags and which the start record shows" ;;
     --disable-maintenance | --disable-maintenance=*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': the adapter starts servers only in --mode query because any other mode can write to the tenant" ;;
   esac
 done

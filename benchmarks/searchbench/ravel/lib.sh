@@ -94,8 +94,8 @@ sb_tenancy_args() {
   SB_TENANCY_ARGS=(--tenant-hash-key-file "$f")
 }
 
-# sb_cache_mode: sets SB_CACHE_MODE from RAVEL_SB_CACHE_MODE, warm (the
-# default) or cold.
+# sb_cache_mode: sets SB_CACHE_MODE from RAVEL_SB_CACHE_MODE: tail (the
+# default), warm or cold.
 sb_cache_mode() {
   SB_CACHE_MODE="${RAVEL_SB_CACHE_MODE:-tail}"
   case "$SB_CACHE_MODE" in
