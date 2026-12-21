@@ -78,9 +78,9 @@ public beside it; a constant marked crate-private is not public at all.
 | RSPAN trailer | spans data objects | {5} | 5 | A | `rspan` | `ravel_rspan::footer::VERSION`, `ravel_rspan::footer::SUPPORTED_VERSIONS`, `ravel_ingest::SPAN_SEGMENT_FORMAT_VERSION`, `ravel_maintain::rspan_codec::OUTPUT_FORMAT_VERSION` |
 | Format-drill version | test builds only | N and N+1 | N+1 once activated | A | `rseg`, `rlog`, `rspan` | `ravel_segment::VERSION_DRILL`, `ravel_logseg::footer::VERSION_DRILL`, `ravel_rspan::footer::VERSION_DRILL` |
 | Commit record | `c/<shard>/<hour>/…cmt` | {1} | 1 | C, immutable | `commit-record` | `ravel_commit::record::FORMAT_VERSION` |
-| Compaction record | `l1.<h16>.cmt` | {1,2,3} | by content: 1, or 2 for a `--reencode-compaction-parts` run; 3 (a record carrying `count_index`, ADR-5255 decision 5) only from test fixtures, no production writer sets it | C, immutable | `compaction-record` | `ravel_commit::record::COMPACTION_FORMAT_VERSION`, `COMPACTION_SUPERSEDING_FORMAT_VERSION`, `COMPACTION_COUNT_INDEX_FORMAT_VERSION` |
+| Compaction record | `l1.<h16>.cmt` | {1,2,3} | by content: 1, or 2 for a `--reencode-compaction-parts` run; 3 for a compaction or `migrate` record carrying `count_index` (ADR-5255 decision 5), written only with `count_index_build` on, which no server or CLI command sets yet (the `ravel-bench` S1c census sets it with no compat policy, so it names none), `didx` active at 1 and the run's `compaction-record` ceiling at 3 or more | C, immutable | `compaction-record` | `ravel_commit::record::COMPACTION_FORMAT_VERSION`, `COMPACTION_SUPERSEDING_FORMAT_VERSION`, `COMPACTION_COUNT_INDEX_FORMAT_VERSION` |
 | Rewrite record | `rw.` | {1,2} | by content: 1; 2 (a record carrying `count_index`, ADR-5255 decision 5) only from test fixtures, no production writer sets it | C, immutable | `rewrite-record` | `ravel_commit::erasure::FORMAT_VERSION`, `REWRITE_COUNT_INDEX_FORMAT_VERSION` |
-| Derived-index container (count index, kind 1) | `<signal>/cidx/…cidx` | container {1}, kind {1}, count-index grammar {1} | nothing: the family's baseline is 0, and no writer builds an index before ADR-5255 decision 12 step 4 | derived; converges as A does, by retention and rewrites (ADR-5255) | `didx` | `ravel_catalog::compat::FAMILY_DIDX`, `DIDX_CONTAINER_VERSIONS`, `BASELINE_ZERO_FAMILIES`; `ravel_codec::didx::CONTAINER_VERSIONS`, `CONTAINER_VERSION_1`, `COUNT_INDEX_KIND`, `COUNT_INDEX_GRAMMAR_VERSION` |
+| Derived-index container (count index, kind 1) | `<signal>/cidx/…cidx` | container {1}, kind {1}, count-index grammar {1} | nothing at the baseline 0; at 1, compaction and `migrate` write an index for an RLOG output whose builder finished, when `count_index_build` is on, which no server or CLI command sets yet (ADR-5255 decision 12 step 4) | derived; converges as A does, by retention and rewrites (ADR-5255) | `didx` | `ravel_catalog::compat::FAMILY_DIDX`, `DIDX_CONTAINER_VERSIONS`, `BASELINE_ZERO_FAMILIES`; `ravel_codec::didx::CONTAINER_VERSIONS`, `CONTAINER_VERSION_1`, `COUNT_INDEX_KIND`, `COUNT_INDEX_GRAMMAR_VERSION` |
 | Erasure request, completion | `del/` | {1} | 1, whatever `rewrite-record`'s active version: the writers stamp `FORMAT_VERSION` | C, immutable | `rewrite-record` | `ravel_commit::erasure::FORMAT_VERSION` |
 | Retention tombstone | `retire.tmb` | {1} | 1 | C, immutable | `retention-tombstone` | `ravel_commit::record::TOMBSTONE_FORMAT_VERSION` |
 | Catalog HEAD | `catalog/<signal>/HEAD` | {1,2} | by content: 2 only when a part ref carries a retired hour | B | `catalog-head` | `ravel_catalog::HEAD_FORMAT_VERSIONS`, `HEAD_FORMAT_VERSION_1`, `HEAD_FORMAT_VERSION_2` |
@@ -147,11 +147,17 @@ one or the active version is outside its read set. So the fold accepts as
 active any version it reads at or above the one it writes: for `kidx`,
 which it writes at 2, that is 2 and 3. Compaction and `migrate` treat
 `compaction-record` as a ceiling: a plain compaction writes version 1
-records whatever the active version, and a `--reencode-compaction-parts`
+records whatever the active version, or version 3 when the record names a
+count index, which it does only when the ceiling the run started with is 3
+or more and `didx` answers 1. The `didx` answer is asked at the record's
+publish and is not one of the run's families: an answer of 0, a refusal,
+no installed policy or a ceiling below 3 publishes the record without the
+index, at the version its other content needs, and does not fail the run
+(ADR-5255 writer-scope amendment). A `--reencode-compaction-parts`
 run, which writes version 2, is refused unless `compaction-record` is
 active at 2 or 3. The erasure rewrite treats `rewrite-record` as a ceiling:
-it writes version 1 records whatever the active version, because no writer
-sets `count_index` yet, and it is refused when `rewrite-record` is active
+it writes version 1 records whatever the active version, because it builds
+no count index yet, and it is refused when `rewrite-record` is active
 at a version this build cannot write. A run that takes its record family
 as a ceiling owes a bucket no fence for that family. A
 `--reencode-compaction-parts` run that starts its own compat run takes

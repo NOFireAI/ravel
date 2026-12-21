@@ -22,7 +22,7 @@ use crate::{BuiltOutput, CountIndexReport, CountIndexResult};
 
 /// Per published block, in OBJECTS order, each body token and the rows
 /// holding it: what a scan of the output counts.
-async fn scanned_counts(store: &dyn ObjectStoreBackend) -> Vec<BTreeMap<Vec<u8>, u64>> {
+pub(super) async fn scanned_counts(store: &dyn ObjectStoreBackend) -> Vec<BTreeMap<Vec<u8>, u64>> {
     let (rec, parts) = read_output(store).await;
     let indexes: Vec<u32> = rec.parts.iter().map(|p| p.part_index).collect();
     let mut sorted = indexes.clone();
@@ -58,7 +58,10 @@ async fn scanned_counts(store: &dyn ObjectStoreBackend) -> Vec<BTreeMap<Vec<u8>,
 /// scan's, and the selection is CI(1/16, 4,096) over the scan: every term
 /// the scan finds in at least a sixteenth of the blocks is selected (the
 /// fixtures stay under the cap).
-fn assert_counts_follow_the_scan(out: &CountIndexOutput, scanned: &[BTreeMap<Vec<u8>, u64>]) {
+pub(super) fn assert_counts_follow_the_scan(
+    out: &CountIndexOutput,
+    scanned: &[BTreeMap<Vec<u8>, u64>],
+) {
     assert_eq!(out.abandoned, None, "{:?}", out.stats);
     assert_eq!(out.total_blocks, scanned.len() as u64);
     assert!(!out.terms.is_empty());
@@ -94,7 +97,7 @@ fn assert_counts_follow_the_scan(out: &CountIndexOutput, scanned: &[BTreeMap<Vec
     assert_eq!(selected, passing);
 }
 
-fn built(report: &CountIndexReport) -> CountIndexOutput {
+pub(super) fn built(report: &CountIndexReport) -> CountIndexOutput {
     let mut outputs = report.take_outputs();
     assert_eq!(outputs.len(), 1, "{outputs:?}");
     match outputs.pop() {
@@ -265,10 +268,10 @@ async fn counts_follow_put_bytes_on_a_single_level_merge() {
 
 /// The records per block the stored-cap fixture's parts are written with, so
 /// each part holds several blocks.
-const PROBE_PART_BLOCK: usize = 32;
+pub(super) const PROBE_PART_BLOCK: usize = 32;
 
 /// The stored cap of the stored-cap fixture.
-const PROBE_CAP: u64 = 24 << 10;
+pub(super) const PROBE_CAP: u64 = 24 << 10;
 
 /// The stored-cap fixture: 2 inputs of 4 streams, 900 records per stream per
 /// input, whose bodies repeat a handful of words and compress far below the
@@ -282,7 +285,7 @@ const PROBE_CAP: u64 = 24 << 10;
 /// Those 32 keep the proxy under [`PROBE_CAP`], and the one record takes the
 /// proxy past it with bytes that barely compress, so the first part closes on
 /// its first probe.
-fn probe_inputs() -> Vec<L0Input> {
+pub(super) fn probe_inputs() -> Vec<L0Input> {
     probe_inputs_with(|_, _, body| body)
 }
 
@@ -359,7 +362,7 @@ async fn compact_probe_fixture(
 }
 
 /// The stored-cap fixture's configuration, reporting into `report`.
-fn probe_config(
+pub(super) fn probe_config(
     stored_cap: Option<u64>,
     build: bool,
     report: &CountIndexReport,
@@ -393,7 +396,7 @@ async fn compact_probe_inputs(
 }
 
 /// Each published part's block count, in part order.
-async fn blocks_per_part(store: &dyn ObjectStoreBackend) -> Vec<u64> {
+pub(super) async fn blocks_per_part(store: &dyn ObjectStoreBackend) -> Vec<u64> {
     let (_, parts) = read_output(store).await;
     parts
         .iter()
@@ -787,7 +790,7 @@ fn abandon_warning(log: &str) -> &str {
 }
 
 /// The stored-cap fixture's published part count.
-const PROBE_PARTS: usize = 5;
+pub(super) const PROBE_PARTS: usize = 5;
 
 /// Writer-scope amendment, the writer's block check: part 0 stages its first
 /// two blocks as one and part 1 stages its first block as two, so the staged
@@ -969,14 +972,29 @@ async fn build_parts_returns_the_output_index() {
     assert_eq!(on.parts.len(), PROBE_PARTS);
     let on_hashes = hashes(&on);
     let index = on.count_index.expect("the built index is returned");
-    assert_eq!(index.abandoned, None);
-    assert!(!index.terms.is_empty());
-    assert_eq!(report.take_outputs(), vec![CountIndexResult::Built(index)]);
+    assert_eq!(index.output.abandoned, None);
+    assert!(!index.output.terms.is_empty());
+    // Every published part, in part order, with its checked block count.
+    assert_eq!(
+        index.part_blocks.iter().map(|p| p.0).collect::<Vec<_>>(),
+        on.parts
+            .iter()
+            .map(|p| p.part.part_index)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        index.part_blocks.iter().map(|p| p.1).sum::<u64>(),
+        index.output.total_blocks
+    );
+    assert_eq!(
+        report.take_outputs(),
+        vec![CountIndexResult::Built(index.output)]
+    );
 
     report.fault_geometry([None, Some(GeometryFault::MoveRow)]);
     let abandoned = build_probe_parts(&config).await;
     assert_eq!(
-        abandoned.count_index.map(|i| i.abandoned),
+        abandoned.count_index.map(|i| i.output.abandoned),
         Some(Some(AbandonCause::BlockGeometry))
     );
     assert_eq!(report.take_outputs().len(), 1);

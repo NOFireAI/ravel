@@ -271,6 +271,8 @@ pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bo
             coordinate_requests = r.coordinate.requests,
             floor_read_requests = r.floor_read.requests,
             floor_read_wire_bytes_received = r.floor_read.wire_bytes_received,
+            count_index_requests = r.count_index.requests,
+            count_index_wire_bytes_sent = r.count_index.wire_bytes_sent,
             total_requests = r.total_requests(),
             total_wire_bytes_received = r.total_wire_bytes_received(),
             total_wire_bytes_sent = r.total_wire_bytes_sent(),
@@ -331,6 +333,9 @@ pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bo
         floor_read_timed_requests = l.floor_read.timed_requests,
         floor_read_latency_ns_sum = l.floor_read.latency_ns_sum,
         floor_read_latency_ns_max = l.floor_read.latency_ns_max,
+        count_index_timed_requests = l.count_index.timed_requests,
+        count_index_latency_ns_sum = l.count_index.latency_ns_sum,
+        count_index_latency_ns_max = l.count_index.latency_ns_max,
         "compaction store request latency by phase (call-site durations, nanoseconds)"
     );
 }
@@ -690,12 +695,8 @@ async fn rewrite_and_publish_guarded<C: SegmentCodec>(
         hash = ravel_commit::erasure::compute_compaction_input_set_hash(&identities);
     }
 
-    // The output's count index is not published yet: #5268's W2 PUTs it
-    // before the record and names it there.
-    let BuiltOutput {
-        parts,
-        count_index: _,
-    } = C::build_parts(store, config, bucket, &inputs, catalogs, &hash).await?;
+    let BuiltOutput { parts, count_index } =
+        C::build_parts(store, config, bucket, &inputs, catalogs, &hash).await?;
 
     // Cancellation checkpoint 5 (ADR-1029 decision 3): the last quiescent
     // point before the record PUT. A claim lost here stops the run with every
@@ -727,10 +728,12 @@ async fn rewrite_and_publish_guarded<C: SegmentCodec>(
         identities,
         &hash,
         &parts,
+        count_index.as_ref(),
         start_ns,
         conservation,
     )
     .await?;
+    drop(count_index);
 
     // Issue #977: surface the compaction's peak memory split by phase. Every
     // term is populated by now (catalog load before build_parts, cursor/writer/
@@ -1756,6 +1759,9 @@ async fn reencode_and_publish(
         predecessor,
         &hash,
         &parts,
+        // The force-2 re-encode builds no index until its own builder lands
+        // (ADR-5255 writer-scope amendment, decision 8).
+        None,
         start_ns,
         conserve_exact(),
     )

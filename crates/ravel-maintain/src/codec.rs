@@ -68,7 +68,6 @@
 //! `bucket.signal` to whichever of the three it picked and runs the identical
 //! shared pipeline around it.
 
-use ravel_codec::count_index::CountIndexOutput;
 use ravel_object_store::ObjectStoreBackend;
 
 use crate::bucket::Bucket;
@@ -77,6 +76,7 @@ use crate::compact::CompactionInputSkipReason;
 use crate::config::CompactorConfig;
 use crate::error::Result;
 use crate::read::InputRecord;
+use crate::rlog::count_index::OutputCountIndex;
 
 /// What [`SegmentCodec::build_parts`] built for one output.
 #[derive(Debug)]
@@ -84,13 +84,14 @@ pub struct BuiltOutput {
     /// Every part built and PUT, in part-index order.
     pub parts: Vec<BuiltPart>,
     /// The output's count index (docs/adrs/5255-persistent-count-index.md
-    /// decision 7), abandoned or not: `Some` only for an RLOG output whose
-    /// plan built one (a compaction output, or a migrate output, which
-    /// `migrate_bucket_format` drops). `None` for RSEG and RSPAN, for an output
-    /// the scatter route wrote, for an output that got no index for another
-    /// not-built reason, and with `count_index_build` off. Nothing PUTs it
-    /// yet: the publication step of #5268 (W2) does.
-    pub count_index: Option<CountIndexOutput>,
+    /// decision 7), abandoned or not, with each committed part's checked
+    /// block count: `Some` only for an RLOG output whose plan built one (a
+    /// compaction output, or a `migrate_bucket_format` output). `None` for
+    /// RSEG and RSPAN, for an output the scatter route wrote, for an output
+    /// that got no index for another not-built reason, and with
+    /// `count_index_build` off. The publish step encodes, PUTs and names it
+    /// when `didx` is active ([`crate::publish`]).
+    pub count_index: Option<OutputCountIndex>,
 }
 
 /// The format-specific half of the compactor, implemented once per signal.
