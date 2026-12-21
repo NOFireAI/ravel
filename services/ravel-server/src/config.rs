@@ -2321,12 +2321,17 @@ pub struct MaintenanceArgs {
     /// `--count-index-reads`). Publication also needs the `didx` family
     /// activated in `sys/compat` (`ravel-cli compat activate --family didx
     /// --version 1`); otherwise each output publishes without its index, and
-    /// the compaction still completes. With the switch on, 160 MiB (the
-    /// builder budget) per concurrent merge, times
+    /// the compaction still completes. The switch has effect only in a
+    /// process that runs the maintenance loop (`--mode maintain`, or `--mode
+    /// all` without `--disable-maintenance`), the one place a compat policy is
+    /// installed; ravel-cli has no such switch. With the switch on, 160 MiB
+    /// (the builder budget) per concurrent merge, times
     /// --maintain-unit-concurrency, is deducted from the merge memory budget
     /// before the log part memory target is derived; an explicit
     /// --maintain-l1-part-memory-target-bytes is not changed, and a derived
-    /// target already at its 256 MiB floor stays there. The startup log's
+    /// target already at its 256 MiB floor stays there. An output the scatter
+    /// route (--maintain-rlog-scatter) writes gets no index (reason
+    /// `scatter`), and the deduction still applies. The startup log's
     /// `performance default resolved` line names the switch and the bytes
     /// deducted. Off by default.
     #[arg(long, env = "RAVEL_COUNT_INDEX_BUILD")]

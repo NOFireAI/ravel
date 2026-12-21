@@ -426,11 +426,6 @@ pub struct ScratchOptions {
     /// when set. No flag sets it; a test sets `Some(0)` so a small bucket
     /// reaches the geometry check instead of the cursor path.
     pub geometry_floor_decoded_rows: Option<u64>,
-    /// `--count-index-build`: [`CompactorConfig::count_index_build`], and the
-    /// builder budget deducted per concurrent merge from the merge memory
-    /// budget before the part memory target is derived
-    /// ([`build_compactor_config`]). Off by default.
-    pub count_index_build: bool,
 }
 
 impl ScratchOptions {
@@ -534,10 +529,7 @@ fn two_level_figures(config: &CompactorConfig) -> Option<String> {
 /// them, or `concurrent_merges` times an explicit
 /// [`ScratchOptions::merge_cursor_budget_bytes`], which each bucket holds
 /// undivided), floored at zero before the division by `concurrent_merges`.
-/// With [`ScratchOptions::count_index_build`] that budget is first reduced by
-/// the count-index builder budget times `concurrent_merges`
-/// ([`ravel_maintain::deduct_count_index_budget`], ADR-5255 decision 7);
-/// the claim lease caps the result at what the lease supports
+/// The claim lease caps the result at what the lease supports
 /// ([`ravel_maintain::derive_l1_part_memory_target`]). A 32 GiB host at one
 /// merge divides `32 - 2 - 20 = 10 GiB` and derives 1.25 GiB. An unknown host
 /// memory falls back to 256 MiB. The RSPAN merge keeps 256 MiB unless the
@@ -591,7 +583,10 @@ pub fn build_compactor_config(
         // No `ravel-cli maintain` flag turns the scatter route on, and its
         // cost report splits a two-level merge's levels.
         rlog_scatter_route: false,
-        count_index_build: scratch.count_index_build,
+        // No `ravel-cli maintain` flag turns the count-index writer on: this
+        // config installs no compat policy, so every record would publish
+        // without its index (ADR-5255, reason `no_policy`).
+        count_index_build: false,
         ..CompactorConfig::default()
     };
     if let Some(ns) = max_flush_lifetime_ns {
@@ -618,18 +613,13 @@ pub fn build_compactor_config(
         config.merge_cursor_budget_bytes = per_bucket_bytes;
     }
     let memory_budget = host_memory_total_bytes.map(|total| {
-        ravel_maintain::deduct_count_index_budget(
-            ravel_maintain::merge_memory_budget_bytes(
-                ravel_maintain::host_memory_budget_bytes(total),
-                merge_cursor_budget_total_bytes_for(
-                    &config,
-                    concurrent_merges,
-                    scratch.merge_cursor_budget_bytes.is_some(),
-                ),
+        ravel_maintain::merge_memory_budget_bytes(
+            ravel_maintain::host_memory_budget_bytes(total),
+            merge_cursor_budget_total_bytes_for(
+                &config,
+                concurrent_merges,
+                scratch.merge_cursor_budget_bytes.is_some(),
             ),
-            config.count_index_build,
-            config.count_index_builder_budget_bytes,
-            concurrent_merges,
         )
     });
     let memory_target = ResolvedL1PartMemoryTarget::resolve(

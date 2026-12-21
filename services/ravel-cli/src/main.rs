@@ -2435,25 +2435,6 @@ enum CommitCommand {
     },
 }
 
-/// The count-index writer switch (ADR-5255 decisions 7 and 12), taken by
-/// `maintain compact-bucket` and `maintain compact-tenant`.
-#[derive(Debug, Clone, Copy, Default, clap::Args)]
-struct CountIndexBuildArgs {
-    /// Build the logs count index during compaction and publish it with the
-    /// output, as ravel-server's --count-index-build does. Publication also
-    /// needs the didx family activated in sys/compat (`compat activate
-    /// --family didx --version 1`); otherwise each output publishes without
-    /// its index, and the compaction still completes. With the switch on,
-    /// 160 MiB (the builder budget) per concurrent merge (1 for
-    /// compact-bucket, --bucket-concurrency for compact-tenant) is deducted
-    /// from the merge memory budget before the log part memory target is
-    /// derived; an explicit --l1-part-memory-target-bytes is not changed,
-    /// and a derived target already at its 256 MiB floor stays there. Off by
-    /// default.
-    #[arg(long)]
-    count_index_build: bool,
-}
-
 /// The two-level RLOG merge's scratch flags (ADR-3853), taken by
 /// `maintain compact-bucket` and `maintain compact-tenant`.
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -2532,7 +2513,6 @@ impl ScratchArgs {
             merge_cursor_budget_bytes: None,
             geometry_floor_decoded_rows: None,
             declared_stat_aggregates: maintain::DeclaredStatAggregates::default(),
-            count_index_build: false,
         };
         options.validate()?;
         Ok(options)
@@ -2777,8 +2757,6 @@ enum MaintainCommand {
         #[arg(long = "no-declared-stat-aggregates", action = clap::ArgAction::SetFalse)]
         emit_declared_stat_aggregates: bool,
         #[command(flatten)]
-        count_index: CountIndexBuildArgs,
-        #[command(flatten)]
         scratch: ScratchArgs,
         #[command(flatten)]
         tenant_kms: store::TenantKmsArgs,
@@ -2956,8 +2934,6 @@ enum MaintainCommand {
         /// ignores the flag.
         #[arg(long = "no-declared-stat-aggregates", action = clap::ArgAction::SetFalse)]
         emit_declared_stat_aggregates: bool,
-        #[command(flatten)]
-        count_index: CountIndexBuildArgs,
         #[command(flatten)]
         scratch: ScratchArgs,
         #[command(flatten)]
@@ -4238,7 +4214,6 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     max_l1_part_bytes,
                     compaction_zstd_level,
                     emit_declared_stat_aggregates,
-                    count_index,
                     scratch,
                     tenant_kms,
                 },
@@ -4248,7 +4223,6 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 declared_stat_aggregates: maintain::DeclaredStatAggregates::from_emit(
                     emit_declared_stat_aggregates,
                 ),
-                count_index_build: count_index.count_index_build,
                 ..scratch.options()?
             };
             maintain::compact_with_part_split_targets(
@@ -4296,7 +4270,6 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     merge_cursor_budget_bytes,
                     compaction_zstd_level,
                     emit_declared_stat_aggregates,
-                    count_index,
                     scratch,
                     tenant_kms,
                 },
@@ -4306,7 +4279,6 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 declared_stat_aggregates: maintain::DeclaredStatAggregates::from_emit(
                     emit_declared_stat_aggregates,
                 ),
-                count_index_build: count_index.count_index_build,
                 merge_cursor_budget_bytes,
                 ..scratch.options()?
             };
@@ -9337,125 +9309,65 @@ mod tests {
         }
     }
 
-    /// `--count-index-build` parses on `compact-bucket` and `compact-tenant`
-    /// and is off without it.
+    /// `--count-index-build` is a ravel-server flag only: `maintain
+    /// compact-bucket` and `compact-tenant` refuse it as an unknown argument,
+    /// since the CLI installs no compat policy and its compactions would
+    /// publish every record without an index (reason `no_policy`). The same
+    /// argument vectors parse without the flag, so the refusal is the flag's.
     #[test]
-    fn count_index_build_flag_parses_on_both_compact_commands() {
-        let bucket = |extra: &[&str]| {
-            let mut argv = vec![
-                "ravel",
-                "maintain",
-                "compact-bucket",
-                "--tenant",
-                "acme",
-                "--signal",
-                "logs",
-                "--shard",
-                "0",
-                "--hour",
-                "100",
-            ];
-            argv.extend_from_slice(extra);
-            let cli = Cli::try_parse_from(argv).expect("compact-bucket parses");
-            let Command::Maintain {
-                command: super::MaintainCommand::CompactBucket { count_index, .. },
-            } = cli.command
-            else {
-                panic!("expected the maintain compact-bucket subcommand");
-            };
-            count_index.count_index_build
-        };
-        assert!(!bucket(&[]));
-        assert!(bucket(&["--count-index-build"]));
-
-        let tenant = |extra: &[&str]| {
-            let mut argv = vec![
-                "ravel",
-                "maintain",
-                "compact-tenant",
-                "--tenant",
-                "acme",
-                "--signal",
-                "logs",
-            ];
-            argv.extend_from_slice(extra);
-            let cli = Cli::try_parse_from(argv).expect("compact-tenant parses");
-            let Command::Maintain {
-                command: super::MaintainCommand::CompactTenant { count_index, .. },
-            } = cli.command
-            else {
-                panic!("expected the maintain compact-tenant subcommand");
-            };
-            count_index.count_index_build
-        };
-        assert!(!tenant(&[]));
-        assert!(tenant(&["--count-index-build"]));
+    fn count_index_build_flag_is_refused_on_both_compact_commands() {
+        let bucket = [
+            "ravel",
+            "maintain",
+            "compact-bucket",
+            "--tenant",
+            "acme",
+            "--signal",
+            "logs",
+            "--shard",
+            "0",
+            "--hour",
+            "100",
+        ];
+        let tenant = [
+            "ravel",
+            "maintain",
+            "compact-tenant",
+            "--tenant",
+            "acme",
+            "--signal",
+            "logs",
+        ];
+        for base in [&bucket[..], &tenant[..]] {
+            Cli::try_parse_from(base).expect("parses without the flag");
+            let mut argv = base.to_vec();
+            argv.push("--count-index-build");
+            let err = Cli::try_parse_from(argv).expect_err("--count-index-build is refused");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{base:?}: {err}"
+            );
+        }
     }
 
-    /// With [`maintain::ScratchOptions::count_index_build`] on,
-    /// `build_compactor_config` sets `CompactorConfig::count_index_build` and
-    /// deducts 160 MiB per concurrent merge from the merge memory budget
-    /// before the target is derived (ADR-5255 decision 7):
-    ///
-    /// - 32 GiB at 1 merge: `10 GiB - 160 MiB` is 10,569,646,080, `/ 8` is
-    ///   1,321,205,760 (1,342,177,280 off).
-    /// - 30 GiB at 2 merges: `8 GiB - 320 MiB` is 8,254,390,272, `/ 8 / 2` is
-    ///   515,899,392 (536,870,912 off). One budget at any concurrency would
-    ///   read `(8 GiB - 160 MiB) / 16` = 526,385,152.
-    /// - An explicit target is unchanged.
+    /// The CLI's compactor config leaves the count-index writer off.
     #[test]
-    fn count_index_build_deducts_before_the_cli_part_target() {
-        let on = maintain::ScratchOptions {
-            count_index_build: true,
-            ..maintain::ScratchOptions::default()
-        };
-        let build = |host: u64, merges: usize, explicit: Option<u64>, scratch| {
-            maintain::build_compactor_config(
-                false,
-                None,
-                explicit,
-                None,
-                None,
-                None,
-                Some(host),
-                merges,
-                DEFAULT_LEASE,
-                scratch,
-            )
-            .expect("builds")
-        };
-        let off = maintain::ScratchOptions::default();
-        for (host, merges, want_off, want_on, budget_on) in [
-            (
-                32 * GIB,
-                1,
-                1_342_177_280u64,
-                1_321_205_760u64,
-                10_569_646_080u64,
-            ),
-            (30 * GIB, 2, 536_870_912, 515_899_392, 8_254_390_272),
-        ] {
-            let (config, _) = build(host, merges, None, &off);
-            assert!(!config.count_index_build);
-            assert_eq!(config.rlog_memory_target_bytes(), want_off);
-            let (config, resolved) = build(host, merges, None, &on);
-            assert!(config.count_index_build);
-            assert_eq!(config.rlog_memory_target_bytes(), want_on);
-            assert_eq!(
-                config.rlog_memory_target_bytes(),
-                ravel_maintain::derive_l1_part_memory_target(budget_on, merges, DEFAULT_LEASE).0
-            );
-            let merge_word = if merges == 1 { "merge" } else { "merges" };
-            assert!(
-                resolved.to_string().starts_with(&format!(
-                    "{want_on} (resolved from a memory budget of {budget_on} over {merges} \
-                     concurrent {merge_word};"
-                )),
-                "{resolved}"
-            );
-            let (config, _) = build(host, merges, Some(16 * MIB), &on);
-            assert_eq!(config.rlog_memory_target_bytes(), 16 * MIB);
-        }
+    fn cli_compactor_config_keeps_count_index_build_off() {
+        let (config, _) = maintain::build_compactor_config(
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(32 * GIB),
+            1,
+            DEFAULT_LEASE,
+            &maintain::ScratchOptions::default(),
+        )
+        .expect("builds");
+        assert!(!config.count_index_build);
     }
 
     /// `--no-claim` on `compact-bucket`, and its absence, reach the
