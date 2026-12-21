@@ -2458,7 +2458,7 @@ pub struct CompactorConfig {
     /// rows it keeps, and the force-2 re-encode's over its re-encoded output.
     /// Each of these reports [`crate::CountIndexResult::NotBuilt`] instead: an
     /// output of any other signal (the query-audit shard), the scatter route
-    /// (see [`Self::count_index_scatter_build`]), and a per-worker share of
+    /// with [`Self::count_index_scatter_build`] off, and a per-worker share of
     /// [`Self::count_index_builder_budget_bytes`] too small to start a
     /// builder. No failure of the index fails the run.
     /// The result is left in [`Self::count_index_report`], and the publish
@@ -2480,9 +2480,10 @@ pub struct CompactorConfig {
     /// (docs/adrs/5255-persistent-count-index.md decision 7, writer-scope and
     /// S3-setup amendments). Read only when [`Self::count_index_build`] is on.
     ///
-    /// The result goes to [`Self::count_index_report`] and nowhere else: for
-    /// an output the route writes, no index is PUT and the record names none,
-    /// as with this off. Publication of a scatter index waits for the route's
+    /// The result goes to [`Self::count_index_report`], in place of the
+    /// not-built reason `scatter` the route reports with this off, and nowhere
+    /// else: for an output the route writes, no index is PUT and the record
+    /// names none, as with this off. Publication of a scatter index waits for the route's
     /// own census cell to read GO (#5340).
     ///
     /// The range workers share one [`Self::count_index_builder_budget_bytes`]
