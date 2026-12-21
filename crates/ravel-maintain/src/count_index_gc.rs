@@ -26,15 +26,19 @@ pub(crate) struct IndexTarget {
     pub(crate) size: u64,
 }
 
-fn record_index_target(
+/// The `cidx/` key of the count index `index` that a compaction or rewrite
+/// record names in its field 12, from the record's own `tenant_hash`,
+/// `signal`, `shard`, `ingest_hour_bucket` and `input_set_hash` plus the
+/// reference's `blake3` (ADR-5255 decision 4). The writer PUTs at this key,
+/// the delete paths delete it and `maintain verify-custody` fetches it.
+pub fn record_count_index_key(
     tenant_hash: &[u8],
     signal: i32,
     shard: u32,
     ingest_hour_bucket: u32,
     input_set_hash: &[u8],
     index: &CountIndexRef,
-) -> Result<IndexTarget> {
-    let invalid = |what: &str| MaintainError::Invariant(format!("count index key: {what}"));
+) -> Result<String> {
     let tenant: [u8; 16] = tenant_hash
         .try_into()
         .map_err(|_| invalid("tenant hash is not 16 bytes"))?;
@@ -48,7 +52,7 @@ fn record_index_target(
         .as_slice()
         .try_into()
         .map_err(|_| invalid("blake3 is not 32 bytes"))?;
-    let key = cidx_key(
+    cidx_key(
         &tenant,
         signal.key_prefix(),
         shard,
@@ -56,8 +60,30 @@ fn record_index_target(
         &input_set_hash,
         &blake3,
     )
-    .map_err(|e| invalid(&e.to_string()))?;
-    let object = index_object(shard, ingest_hour_bucket, &input_set_hash, &blake3)
+    .map_err(|e| invalid(&e.to_string()))
+}
+
+fn invalid(what: &str) -> MaintainError {
+    MaintainError::Invariant(format!("count index key: {what}"))
+}
+
+fn record_index_target(
+    tenant_hash: &[u8],
+    signal: i32,
+    shard: u32,
+    ingest_hour_bucket: u32,
+    input_set_hash: &[u8],
+    index: &CountIndexRef,
+) -> Result<IndexTarget> {
+    let key = record_count_index_key(
+        tenant_hash,
+        signal,
+        shard,
+        ingest_hour_bucket,
+        input_set_hash,
+        index,
+    )?;
+    let object = index_object(shard, ingest_hour_bucket, input_set_hash, &index.blake3)
         .ok_or_else(|| invalid("hashes shorter than 8 bytes"))?;
     Ok(IndexTarget {
         key,
@@ -93,7 +119,7 @@ pub(crate) fn output_index_key(
     input_set_hash: &[u8; 32],
     index: &CountIndexRef,
 ) -> Result<String> {
-    record_index_target(
+    record_count_index_key(
         &bucket.tenant_hash.0,
         ravel_commit::signal::to_proto(bucket.signal) as i32,
         bucket.shard,
@@ -101,7 +127,6 @@ pub(crate) fn output_index_key(
         input_set_hash,
         index,
     )
-    .map(|target| target.key)
 }
 
 /// The index a rewrite record names, or `None` when it carries no field 12.
@@ -170,12 +195,12 @@ pub(crate) fn live_index_refs<'a>(
 /// Whether `signal` can hold count indexes. ADR-5255 decision 1 builds them
 /// for logs only, so the delete paths LIST `cidx/` for logs and for no other
 /// signal: a LIST there on any other signal is a request that finds nothing.
-pub(crate) fn signal_carries_count_indexes(signal: Signal) -> bool {
+pub fn signal_carries_count_indexes(signal: Signal) -> bool {
     signal == Signal::Logs
 }
 
 /// `t/<tenant_hash_hex>/<signal>/cidx/<shard>/`.
-pub(crate) fn cidx_shard_prefix(tenant: &TenantHash, signal: Signal, shard: u32) -> Result<String> {
+pub fn cidx_shard_prefix(tenant: &TenantHash, signal: Signal, shard: u32) -> Result<String> {
     if shard > 9999 {
         return Err(MaintainError::Key(keys::KeyError::ShardOutOfRange(shard)));
     }
@@ -205,7 +230,7 @@ pub(crate) fn cidx_bucket_prefix(
 /// [`cidx_shard_prefix`]), or `None` when the rest of the key is not
 /// `<ingest_hour>/<16 hex>.<16 hex>.cidx`. A key that does not parse is never
 /// a delete candidate.
-pub(crate) fn parse_cidx_hour(shard_prefix: &str, key: &str) -> Option<u32> {
+pub fn parse_cidx_hour(shard_prefix: &str, key: &str) -> Option<u32> {
     let rest = key.strip_prefix(shard_prefix)?;
     let (hour, file) = rest.split_once('/')?;
     let hour = keys::parse_ingest_hour_string(hour).ok()?;

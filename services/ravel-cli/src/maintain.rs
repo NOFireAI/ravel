@@ -3782,42 +3782,6 @@ async fn check_object(store: &dyn ObjectStoreBackend, key: &str) -> anyhow::Resu
     }
 }
 
-/// The `cidx/` key of the count index a record's field 12 names (ADR-5255
-/// decision 4), derived from the record's own bucket and `input_set_hash`
-/// plus the reference's `blake3`, the derivation the writer and the sweeps
-/// use.
-fn count_index_key(
-    tenant_hash: &[u8],
-    signal: i32,
-    shard: u32,
-    ingest_hour_bucket: u32,
-    input_set_hash: &[u8],
-    index: &ravel_proto::commit::v1::CountIndexRef,
-) -> anyhow::Result<String> {
-    let tenant: [u8; 16] = tenant_hash
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("tenant hash is not 16 bytes"))?;
-    let signal = ravel_commit::signal::from_proto(signal)
-        .map_err(|_| anyhow::anyhow!("unknown signal {signal}"))?;
-    let input_set_hash: [u8; 32] = input_set_hash
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("input_set_hash is not 32 bytes"))?;
-    let blake3: [u8; 32] = index
-        .blake3
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("count index blake3 is not 32 bytes"))?;
-    ravel_codec::didx::cidx_key(
-        &tenant,
-        signal.key_prefix(),
-        shard,
-        ingest_hour_bucket,
-        &input_set_hash,
-        &blake3,
-    )
-    .map_err(|err| anyhow::anyhow!("count index key: {err}"))
-}
-
 /// The outcome of re-hashing one count index a live record names.
 enum IndexCheck {
     /// Its bytes hash to the record's `blake3`, their length is the record's
@@ -3840,8 +3804,12 @@ struct IndexCustody {
     mismatches: usize,
     /// Named by a live record and not found: coverage only.
     absent: usize,
-    /// Listed under `cidx/` and named by no live record.
+    /// Listed under `cidx/`, parsed as a count-index key, and named by no
+    /// live record.
     unreferenced: usize,
+    /// Listed under `cidx/` but not a count-index key: the sweep logs such a
+    /// key and never deletes it.
+    unparseable: usize,
 }
 
 impl IndexCustody {
@@ -3953,6 +3921,7 @@ fn check_object_epoch(
         return Ok(());
     };
     match ravel_catalog::epoch_for_write(epochs, write_ns) {
+        Some(_) if level == CIDX_LEVEL => tally.indexes_located += 1,
         Some(_) => tally.located += 1,
         None => {
             tally.inconsistencies += 1;
@@ -3971,11 +3940,18 @@ fn check_object_epoch(
 /// [`check_object_epoch`]'s counts.
 #[derive(Default)]
 struct EpochTally {
-    /// Live objects whose write time locates in a recorded epoch.
+    /// Live data objects whose write time locates in a recorded epoch.
     located: usize,
-    /// Live objects whose write time predates every recorded epoch: ANOMALY.
+    /// Present count indexes a live record names whose write time locates in
+    /// a recorded epoch.
+    indexes_located: usize,
+    /// Live data objects and present count indexes whose write time predates
+    /// every recorded epoch: ANOMALY.
     inconsistencies: usize,
 }
+
+/// The `level` [`check_object_epoch`] is given for a count index.
+const CIDX_LEVEL: &str = "cidx";
 
 /// Printed by `verify-custody` for a tenant with a recorded key epoch: what
 /// ravel-cli writes under the tenant's prefix without routing it through the
@@ -4023,7 +3999,8 @@ const UNROUTED_WRITES_NOTE: &str = "control records: the provisioning records, l
 ///   this reports a false positive for every pre-existing object once a
 ///   tenant's first per-tenant key is configured. A present count index is
 ///   checked too, with its record's `created_unix_ns` as its write time, as
-///   for the record's parts.
+///   for the record's parts, and the summary counts located indexes apart
+///   from located data objects.
 /// - **missing-but-expected** (NOT an anomaly): a compaction record's recorded
 ///   input identity that no longer resolves to a present object. The sweeper
 ///   legitimately reclaims superseded inputs once past their protection
@@ -4034,10 +4011,15 @@ const UNROUTED_WRITES_NOTE: &str = "control records: the provisioning records, l
 ///   writer-scope amendment), and the reader reads such an index as missing
 ///   and scans the output, so the loss is coverage, never an answer. Counted
 ///   and printed per index.
-/// - **unreferenced count index** (NOT an anomaly): an object under a walked
-///   shard's `cidx/` prefix that no live record names, such as a builder that
-///   lost a race or crashed before its record. The unreferenced-index sweep
-///   reclaims it; reported as a count only.
+/// - **unreferenced count index** (NOT an anomaly): a count-index key under a
+///   walked logs shard's `cidx/` prefix that no live record names, such as a
+///   builder that lost a race or crashed before its record. The
+///   unreferenced-index sweep reclaims it; reported as a count only. Count
+///   indexes are built for logs only, so no other signal's `cidx/` prefix is
+///   listed.
+/// - **key under `cidx/` that is not a count-index key** (NOT an anomaly):
+///   printed and counted on its own, never as unreferenced, because the sweep
+///   logs such a key and never deletes it.
 /// - **recoverable-prior-version** (ANOMALY, versioning-aware mode only): on a
 ///   versioned bucket, a Ravel delete leaves a recoverable prior version that
 ///   the content-addressed walk above cannot see (ADR-0064 §7, S4-12). Its own
@@ -4286,7 +4268,7 @@ pub async fn verify_custody_to(
                         // record's created_unix_ns stands in for its write
                         // time, as for the parts.
                         if let Some(index) = &record.count_index {
-                            let index_key = count_index_key(
+                            let index_key = ravel_maintain::record_count_index_key(
                                 &record.tenant_hash,
                                 record.signal,
                                 record.shard,
@@ -4305,7 +4287,7 @@ pub async fn verify_custody_to(
                                     out,
                                     key_epochs.as_deref(),
                                     record.created_unix_ns,
-                                    "cidx",
+                                    CIDX_LEVEL,
                                     &index_key,
                                     &mut epochs,
                                     &mut anomalies,
@@ -4406,7 +4388,7 @@ pub async fn verify_custody_to(
                             )?;
                         }
                         if let Some(index) = &record.count_index {
-                            let index_key = count_index_key(
+                            let index_key = ravel_maintain::record_count_index_key(
                                 &record.tenant_hash,
                                 record.signal,
                                 record.shard,
@@ -4423,7 +4405,7 @@ pub async fn verify_custody_to(
                                     out,
                                     key_epochs.as_deref(),
                                     record.created_unix_ns,
-                                    "cidx",
+                                    CIDX_LEVEL,
                                     &index_key,
                                     &mut epochs,
                                     &mut anomalies,
@@ -4439,23 +4421,31 @@ pub async fn verify_custody_to(
                 }
             }
 
-            // Every index object under the shard's `cidx/` prefix that no
+            // Every count-index key under the shard's `cidx/` prefix that no
             // live record above names: unreferenced, which the
-            // unreferenced-index sweep reclaims.
-            let cidx_prefix = format!(
-                "t/{}/{}/{}/{:04}/",
-                tenant_hash.to_hex(),
-                signal.key_prefix(),
-                ravel_codec::didx::CIDX_KEY_DIR,
-                shard,
-            );
+            // unreferenced-index sweep reclaims. Count indexes are built for
+            // logs only, so no other signal's prefix is listed.
+            if !ravel_maintain::signal_carries_count_indexes(signal) {
+                continue;
+            }
+            let cidx_prefix = ravel_maintain::cidx_shard_prefix(&tenant_hash, signal, shard)
+                .map_err(|err| anyhow::anyhow!("failed to build cidx/ prefix: {err}"))?;
             let cidx_objects = list_all(store.as_ref(), &cidx_prefix)
                 .await
                 .map_err(|err| anyhow::anyhow!("failed to list {cidx_prefix}: {err}"))?;
-            indexes.unreferenced += cidx_objects
-                .iter()
-                .filter(|meta| !named_indexes.contains(&meta.key))
-                .count();
+            for meta in &cidx_objects {
+                if ravel_maintain::parse_cidx_hour(&cidx_prefix, &meta.key).is_none() {
+                    indexes.unparseable += 1;
+                    writeln!(
+                        out,
+                        "  NOT A COUNT INDEX KEY (cidx) {}: listed under {cidx_prefix}; the \
+                         sweep never deletes it (not an anomaly)",
+                        meta.key
+                    )?;
+                } else if !named_indexes.contains(&meta.key) {
+                    indexes.unreferenced += 1;
+                }
+            }
         }
     }
     content_mismatches += indexes.mismatches;
@@ -4490,6 +4480,7 @@ pub async fn verify_custody_to(
 
     let EpochTally {
         located: epoch_objects_located,
+        indexes_located: epoch_indexes_located,
         inconsistencies: epoch_inconsistencies,
     } = epochs;
     writeln!(out, "verify-custody summary:")?;
@@ -4523,6 +4514,11 @@ pub async fn verify_custody_to(
     )?;
     writeln!(
         out,
+        "  keys under cidx/ that are not count index keys (the sweep never deletes them): {}",
+        indexes.unparseable
+    )?;
+    writeln!(
+        out,
         "  content-hash mismatches (ANOMALY): {content_mismatches}"
     )?;
     writeln!(
@@ -4532,7 +4528,11 @@ pub async fn verify_custody_to(
     if key_epochs.is_some() {
         writeln!(
             out,
-            "  live objects located in a recorded key epoch: {epoch_objects_located}"
+            "  live data objects located in a recorded key epoch: {epoch_objects_located}"
+        )?;
+        writeln!(
+            out,
+            "  count indexes located in a recorded key epoch: {epoch_indexes_located}"
         )?;
         writeln!(
             out,
@@ -6445,8 +6445,15 @@ mod tests {
             size: index_bytes.len() as u64,
         };
         let signal = ravel_commit::signal::to_proto(Signal::Logs) as i32;
-        let index_key = count_index_key(&tenant_hash.0, signal, 0, hour, &input_set_hash, &index)
-            .expect("index key");
+        let index_key = ravel_maintain::record_count_index_key(
+            &tenant_hash.0,
+            signal,
+            0,
+            hour,
+            &input_set_hash,
+            &index,
+        )
+        .expect("index key");
         let hash16 = hex::encode(&input_set_hash[..8]);
         let (key, bytes) = match owner {
             IndexOwner::Compaction => {
@@ -6575,7 +6582,11 @@ mod tests {
                     result.unwrap_or_else(|err| panic!("{owner:?}: {err}\n{out}"));
                     assert!(!out.contains(&flagged), "{owner:?}: {out}");
                     assert!(
-                        out.contains("  live objects located in a recorded key epoch: 1\n"),
+                        out.contains("  live data objects located in a recorded key epoch: 0\n"),
+                        "{owner:?}: {out}"
+                    );
+                    assert!(
+                        out.contains("  count indexes located in a recorded key epoch: 1\n"),
                         "{owner:?}: {out}"
                     );
                     assert!(
@@ -6668,7 +6679,7 @@ mod tests {
         )
         .await;
         put_index(&store, &present_key, INDEX_BYTES).await;
-        let orphan_key = count_index_key(
+        let orphan_key = ravel_maintain::record_count_index_key(
             &tenant_hash.0,
             ravel_commit::signal::to_proto(Signal::Logs) as i32,
             0,
@@ -6701,6 +6712,148 @@ mod tests {
              scans): 1\n",
             "  count indexes no live record names (unreferenced; the sweep reclaims them): 1\n",
             "  content-hash mismatches (ANOMALY): 0\n",
+            "  total anomalies: 0\n",
+        ] {
+            assert!(out.contains(line), "missing {line:?} in:\n{out}");
+        }
+    }
+
+    /// The walk fetches a record's index at the key written out here by hand,
+    /// the key `ravel_maintain::record_count_index_key` pins to the same
+    /// literal for the writer and the sweeps, so the walk and the writer
+    /// cannot drift apart together.
+    #[tokio::test]
+    async fn verify_custody_fetches_the_literal_index_key() {
+        let store = Arc::new(MemoryStore::new());
+        let tenant = "cli-custody-cidx-literal";
+        let tenant_hash = TenantId::new(tenant).hash();
+        let (record_key, _) = put_record_naming_index(
+            &store,
+            &tenant_hash,
+            IndexOwner::Compaction,
+            0x66,
+            100 * NS_PER_HOUR,
+            INDEX_BYTES,
+        )
+        .await;
+
+        let (result, out) = custody_report(&store, tenant).await;
+        result.unwrap_or_else(|err| panic!("an absent index is no anomaly: {err}\n{out}"));
+        let literal = "t/50ecda0d82da19f1b9b2bf946b327e02/l/cidx/0000/19700105T04/\
+                       6666666666666666.bca9f47ce7586d66.cidx";
+        assert!(
+            out.contains(&format!(
+                "  INDEX ABSENT (cidx) {literal}: named by {record_key}; "
+            )),
+            "{out}"
+        );
+    }
+
+    /// Run verify-custody over one shard of any store.
+    async fn custody_report_of(
+        store: Arc<dyn ObjectStoreBackend>,
+        tenant: &str,
+    ) -> (anyhow::Result<()>, String) {
+        let mut out = Vec::new();
+        let result = verify_custody_to(&mut out, store, MEMORY, tenant, 1, false).await;
+        (result, String::from_utf8(out).expect("utf-8 report"))
+    }
+
+    /// Count indexes are built for logs only, so the walk LISTs the logs
+    /// shard's `cidx/` prefix once and the metrics shard's not at all.
+    #[tokio::test]
+    async fn verify_custody_lists_cidx_for_logs_shards_only() {
+        use ravel_object_store::fault::{FaultPlan, FaultStore, Op, Sequence};
+
+        let mem = MemoryStore::new();
+        let tenant = "cli-custody-cidx-metrics";
+        let tenant_hash = TenantId::new(tenant).hash();
+        provision_one_shard(&mem, &tenant_hash).await;
+        publish_commit_created_at(&mem, &tenant_hash, 0, rseg_newest(), 100 * NS_PER_HOUR).await;
+        let (_, index_key) = put_record_naming_index(
+            &mem,
+            &tenant_hash,
+            IndexOwner::Compaction,
+            0x77,
+            100 * NS_PER_HOUR,
+            INDEX_BYTES,
+        )
+        .await;
+        put_index(&mem, &index_key, INDEX_BYTES).await;
+        let tenant_prefix =
+            |signal: Signal| format!("t/{}/{}/", tenant_hash.to_hex(), signal.key_prefix());
+        let metrics = tenant_prefix(Signal::Metrics);
+        let logs = tenant_prefix(Signal::Logs);
+        let counting = |prefix: String| {
+            Sequence::new(Op::List)
+                .with_key_contains(prefix)
+                .then_passthrough()
+                .then_passthrough()
+                .then_passthrough()
+        };
+        let plan = FaultPlan::empty()
+            .with_sequence(counting(format!("{metrics}cidx/")))
+            .with_sequence(counting(format!("{logs}cidx/")))
+            .with_sequence(counting(format!("{metrics}l0/")));
+        let store = Arc::new(FaultStore::new(mem, plan));
+
+        let (result, out) = custody_report_of(store.clone(), tenant).await;
+        result.unwrap_or_else(|err| panic!("{err}\n{out}"));
+        assert_eq!(store.sequence_progress(0), 0, "metrics cidx/ LISTs");
+        assert_eq!(store.sequence_progress(1), 1, "logs cidx/ LISTs");
+        assert_eq!(store.sequence_progress(2), 1, "the metrics shard is walked");
+        assert!(
+            out.contains(
+                "  count indexes named by live records and verified (blake3 and size match the \
+                 record): 1\n"
+            ),
+            "{out}"
+        );
+    }
+
+    /// A key under `cidx/` that does not parse as a count-index key is
+    /// printed and counted on its own line, not as unreferenced: the sweep
+    /// never deletes it, so counting it as something the sweep reclaims would
+    /// misreport. Neither is an anomaly.
+    #[tokio::test]
+    async fn verify_custody_counts_unparseable_cidx_keys_apart() {
+        let store = Arc::new(MemoryStore::new());
+        let tenant = "cli-custody-cidx-unparseable";
+        let tenant_hash = TenantId::new(tenant).hash();
+        let (_, index_key) = put_record_naming_index(
+            &store,
+            &tenant_hash,
+            IndexOwner::Compaction,
+            0x88,
+            100 * NS_PER_HOUR,
+            INDEX_BYTES,
+        )
+        .await;
+        put_index(&store, &index_key, INDEX_BYTES).await;
+        let prefix = format!(
+            "t/{}/{}/cidx/0000/",
+            tenant_hash.to_hex(),
+            Signal::Logs.key_prefix()
+        );
+        let strays = [
+            format!("{prefix}19700105T04/notes.txt"),
+            format!("{prefix}not-an-hour/0123456789abcdef.0123456789abcdef.cidx"),
+        ];
+        for stray in &strays {
+            put_index(&store, stray, b"stray").await;
+        }
+
+        let (result, out) = custody_report(&store, tenant).await;
+        result.unwrap_or_else(|err| panic!("a stray key is no anomaly: {err}\n{out}"));
+        for stray in &strays {
+            assert!(
+                out.contains(&format!("  NOT A COUNT INDEX KEY (cidx) {stray}: ")),
+                "{out}"
+            );
+        }
+        for line in [
+            "  count indexes no live record names (unreferenced; the sweep reclaims them): 0\n",
+            "  keys under cidx/ that are not count index keys (the sweep never deletes them): 2\n",
             "  total anomalies: 0\n",
         ] {
             assert!(out.contains(line), "missing {line:?} in:\n{out}");
