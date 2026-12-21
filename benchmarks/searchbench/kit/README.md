@@ -221,41 +221,60 @@ writes no rows for it. Statements are matched by tag, and every answer and
 refusal of both runs, in every round and try, is compared with the first one
 RUN_A holds for the statement. A statement differs when:
 
-- it is absent from one run, or from one round of a run;
+- it is absent from one run, or from one round of a run, or the two runs hold
+  different rounds;
 - its text differs between the two runs;
+- a round holds another number of answers for it in one run than in the
+  other: a missing try is a difference;
 - it is refused on one side and answered on the other, or its refusal text
   differs by any character;
 - a round logged it with no answer (`rows: err`, `rows: timeout`);
 - it has no ORDER BY and the answers hold different multisets of rows: how
-  many times a row appears counts, the order does not;
+  many times a row appears counts, the order does not. The one exception is
+  `OPEN`, below;
 - it has an ORDER BY and the answers differ in order. Consecutive rows that
   tie on every ORDER BY key form a group whose rows may come in any order. When
   both answers hold the full LIMIT, the last group (and the first, under an
   OFFSET) may hold other rows as long as it holds as many, which is the cut
-  rule of ADR-5173 decision 3. An ORDER BY key that is not an output column
-  hides the ties, so the rows then compare in order.
+  rule of ADR-5173 decision 3; such a statement is `TIED`, below. An ORDER BY
+  key that is not an output column hides the ties, so the rows then compare in
+  order.
+
+Two outcomes are not differences, and each is named on its own line so it can
+be checked by hand:
+
+- `OPEN`: the statement has a LIMIT k and no ORDER BY, both answers are
+  answers (not refusals), each holds exactly k rows, and they hold other rows.
+  SQL leaves open which k rows such a statement returns. Any other difference
+  on such a statement, such as an answer shorter than k against one of k rows,
+  or an answer against a refusal, is a `DIFF`.
+- `TIED`: the statement has an ORDER BY, both answers hold the full LIMIT, and
+  the last tie group (or the first, under an OFFSET) holds other rows.
 
 Cells compare the way `compare-rows` compares them: each row is parsed as JSON
 and serialised again with `json.dumps`, with no tolerance. `7` and `7.0`
 differ, as do `0.0` and `-0.0`; two spellings of one float value (`0.5` and
 `0.50`) do not.
 
-It prints one `DIFF Qnn: ...` line per differing statement, naming the first
-difference and the two lines it compared, then
-`compare-all: N statement(s) compared, I identical, D different`. A statement
-in one run only counts once in N and once in D. It exits 0 when no statement
-differs, 1 on any difference, 2 on an input it cannot read (no
-`round-N.results.log`, a results log without its rows file, a rows line that is
-not an answer or whose tag the round's log does not name) and 64 on bad usage.
+It prints one `DIFF Qnn: ...`, `OPEN Qnn: ...` or `TIED Qnn: ...` line per
+statement that is not identical, naming the first difference and the two lines
+it compared (a statement with a `DIFF` prints only its `DIFF` line), then
+`compare-all: N statement(s) compared, I identical, T tied, O open, D different`.
+A statement in one run only counts once in N and once in D. It exits 0 when no
+statement differs (`OPEN` and `TIED` statements included), 1 on any `DIFF`, 2
+on an input it cannot read (no `round-N.results.log`, a results log without its
+rows file, a rows line that is not an answer or whose tag the round's log does
+not name) and 64 on bad usage.
 
 Validate the reference before using it, off against off: run the reference
 configuration twice on the same tenant and build and compare the two runs.
 The expected result is 0 differences. A difference there is the reference
 disagreeing with itself, not a wrong answer of the candidate, and has to be
 explained before an on-against-off comparison means anything. Q76 to Q83 carry
-a LIMIT and no ORDER BY, so SQL does not say which rows they return; their
-`DIFF` lines say so, and this step shows whether the reference returns the
-same rows twice.
+`LIMIT 100` and no ORDER BY, so SQL does not say which rows they return: two
+answers of 100 rows each that hold other rows print as `OPEN` and do not fail
+the comparison, while an answer of fewer rows against one of 100 is a `DIFF`.
+This step shows whether the reference returns the same rows twice.
 
 The tail-cache ratio is judged per phase: `hot_tail_section_ratio_plan`,
 `hot_tail_section_ratio_probe` and `hot_tail_section_ratio_keyindex` each sum

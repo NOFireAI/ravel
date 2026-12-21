@@ -15,34 +15,42 @@ Statements are matched by tag. Every answer and every refusal of both runs is
 compared with the first one RUN_A holds for the statement, so the rounds and
 tries of one run are compared with each other too. A statement:
 
-  - must be in every round of both runs, with the same text;
+  - must be in every round of both runs, with the same text, and the two runs
+    must hold the same rounds;
+  - must have the same number of answers in each round of both runs (a
+    missing try is a difference);
   - refused in either run must be refused in every round of both, with the
     same refusal text, character for character;
   - logged with no answer (rows: err, rows: timeout) is a difference;
   - without ORDER BY: the answers must hold the same multiset of rows (how
-    many times a row appears counts, the order does not);
+    many times a row appears counts, the order does not). With a LIMIT k and
+    no ORDER BY, two answers that each hold exactly k rows and hold other
+    rows are OPEN, not a difference: SQL leaves open which rows are returned.
+    Any other difference there (a shorter answer, an answer against a
+    refusal) is a difference;
   - with ORDER BY: the answers must hold the same rows in the same order,
     where consecutive rows tying on every ORDER BY key form a group whose
     rows may come in any order among themselves. When both answers hold the
     full LIMIT, the last group (and, under an OFFSET, the first) may hold
     other rows, as long as it holds as many: SQL leaves open which rows tying
     there are returned (ADR-5173 decision 3, as compare-rows applies it to
-    ORDER BY ts). A key that is not an output column makes the comparison
-    row for row, in order.
+    ORDER BY ts), and the statement is TIED. A key that is not an output
+    column makes the comparison row for row, in order.
 
 Cells compare as compare-rows compares them: each row is parsed as JSON and
 re-serialised with json.dumps, with no tolerance. 1 and 1.0 differ, and so do
 0.0 and -0.0; two spellings of one float (0.5 and 0.50) do not.
 
-Output: one DIFF line per differing statement, naming it and its first
-difference, then one summary line:
+Output: one line per statement that is not identical, naming it and its first
+difference, as DIFF, OPEN or TIED (a statement with a DIFF prints only that),
+then one summary line:
 
-  compare-all: N statement(s) compared, I identical, D different
+  compare-all: N statement(s) compared, I identical, T tied, O open, D different
 
-Exit codes: 0 no statement differs (a statement in one run only differs);
-1 any difference; 2 an input that cannot be read (no round-N.results.log, a
-results log without its rows file, a rows line that is not an answer or whose
-tag the round's log does not name); 64 usage.
+Exit codes: 0 no statement differs, OPEN and TIED included (a statement in
+one run only differs); 1 any DIFF; 2 an input that cannot be read (no
+round-N.results.log, a results log without its rows file, a rows line that is
+not an answer or whose tag the round's log does not name); 64 usage.
 """
 
 import argparse
