@@ -129,7 +129,9 @@ pub enum RequestPhase {
     PartPut,
     /// The publish protocol: the compaction record's `CreateIfAbsent` PUT, the
     /// post-publish HEAD verification of `AlreadyExists` parts, and, on the
-    /// converging path, the winner-record GET and its per-part HEADs.
+    /// converging path, the winner-record GET and its per-part HEADs. The
+    /// count index's PUT, its HEAD and re-PUT after the record, and a loser's
+    /// HEAD of the winner's index count here too.
     Publish,
     /// The advisory claim protocol (ADR-1029 decision 4): the acquisition
     /// `CreateIfAbsent` PUT, the contention path's claim GET and `head()`, each

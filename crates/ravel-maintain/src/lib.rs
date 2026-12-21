@@ -186,8 +186,11 @@ pub use retention::{
 pub use rewrite::{MigrateOutcome, RewriteOutcome, migrate_bucket_format, rewrite_and_publish};
 pub use rlog::RlogCodec;
 pub use rlog::count_index::{
-    CountIndexReport, CountIndexResult, NOT_BUILT_SCATTER, NOT_BUILT_SHARE_TOO_SMALL,
-    NOT_BUILT_SIGNAL, NOT_BUILT_TOKENIZER,
+    CountIndexPublication, CountIndexReport, CountIndexResult, NOT_BUILT_SCATTER,
+    NOT_BUILT_SHARE_TOO_SMALL, NOT_BUILT_SIGNAL, NOT_BUILT_TOKENIZER, NOT_PUBLISHED_DIDX_INACTIVE,
+    NOT_PUBLISHED_DIDX_REFUSED, NOT_PUBLISHED_ENCODE_FAILED, NOT_PUBLISHED_NO_POLICY,
+    NOT_PUBLISHED_OBJECTS_MISMATCH, NOT_PUBLISHED_PUT_FAILED, NOT_PUBLISHED_RECORD_CEILING,
+    OutputCountIndex,
 };
 #[doc(hidden)]
 pub use rlog::count_index::{ReadBackOutcome, count_index_read_back_blocks};

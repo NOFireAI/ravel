@@ -14,14 +14,19 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use common::*;
+use ravel_catalog::compat::{
+    COMPAT_FORMAT_VERSION, CompatClock, CompatKeys, CompatView, FAMILY_COMPACTION_RECORD,
+    FAMILY_DIDX, create_compat,
+};
 use ravel_logseg::LogRecord;
 use ravel_maintain::{
-    CompactionOutcome, CompactorConfig, CountIndexReport, CountIndexResult,
-    DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES, FixedClock, MergeMemoryTracker, RequestLedger,
-    compact_bucket,
+    CompactionOutcome, CompactorConfig, CountIndexPublication, CountIndexReport, CountIndexResult,
+    DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES, FixedClock, MaintainCompatPolicy, MergeMemoryTracker,
+    RequestLedger, compact_bucket,
 };
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, list_all};
+use ravel_proto::sys::v1 as sysproto;
 use stats_alloc::{INSTRUMENTED_SYSTEM, StatsAlloc};
 use uuid::Uuid;
 
@@ -152,9 +157,51 @@ fn scratch(name: &str) -> std::path::PathBuf {
     dir
 }
 
+/// A fixed compat clock, at the instant `sys/compat` is read.
+struct AtT0;
+
+const T0: i64 = 1_800_000_000_000_000_000;
+
+impl CompatClock for AtT0 {
+    fn now_unix_ns(&self) -> i64 {
+        T0
+    }
+}
+
+/// A policy over a `sys/compat` with `compaction-record` active at 3 and
+/// `didx` at 1, so a finished index is published (ADR-5255 decision 6).
+fn didx_active(rt: &tokio::runtime::Runtime) -> MaintainCompatPolicy {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let keys = CompatKeys::from_file_keys(&[[7; 32]]).expect("one key");
+    let family = |name: &str, version: u32| sysproto::CompatFamily {
+        family: name.to_string(),
+        active_write_version: version,
+        ..Default::default()
+    };
+    rt.block_on(create_compat(
+        store.as_ref(),
+        &keys,
+        sysproto::CompatRecord {
+            format_version: COMPAT_FORMAT_VERSION,
+            baseline_release_major: 0,
+            baseline_release_minor: 34,
+            families: vec![family(FAMILY_COMPACTION_RECORD, 3), family(FAMILY_DIDX, 1)],
+            max_publish_lifetime_ns: 3_600_000_000_000,
+            ..Default::default()
+        },
+    ))
+    .expect("create sys/compat");
+    let clock = Arc::new(AtT0);
+    let view = CompatView::new(store, keys, clock.clone());
+    rt.block_on(view.refresh()).expect("refresh the view");
+    MaintainCompatPolicy::new(view, clock)
+}
+
 struct Run {
     peak: usize,
     parts: u64,
+    /// The record's format version and whether it carries field 12.
+    record: (u32, bool),
     stored_flushes: u64,
     report: ravel_maintain::RunRequestReport,
 }
@@ -181,6 +228,7 @@ fn compact(rt: &tokio::runtime::Runtime, template: &MemoryStore, config: &Compac
     Run {
         peak,
         parts: record.parts.len() as u64,
+        record: (record.format_version, record.count_index.is_some()),
         stored_flushes: tracker.stored_target_flushes(),
         report: ledger.report(),
     }
@@ -213,9 +261,17 @@ fn two_level(level2_workers: usize, name: &str) -> CompactorConfig {
     }
 }
 
-fn within_budget(rt: &tokio::runtime::Runtime, template: &MemoryStore, workers: usize) {
+fn within_budget(
+    rt: &tokio::runtime::Runtime,
+    template: &MemoryStore,
+    workers: usize,
+    policy: &MaintainCompatPolicy,
+) {
     let budget = DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES;
-    let off_config = two_level(workers, &format!("off-{workers}"));
+    let off_config = CompactorConfig {
+        compat_policy: Some(policy.clone()),
+        ..two_level(workers, &format!("off-{workers}"))
+    };
     assert!(!off_config.count_index_build);
     assert_eq!(off_config.count_index_builder_budget_bytes, budget);
     let off = compact(rt, template, &off_config);
@@ -223,6 +279,7 @@ fn within_budget(rt: &tokio::runtime::Runtime, template: &MemoryStore, workers: 
     let on_config = CompactorConfig {
         count_index_build: true,
         count_index_report: Some(report.clone()),
+        compat_policy: Some(policy.clone()),
         ..two_level(workers, &format!("on-{workers}"))
     };
     let on = compact(rt, template, &on_config);
@@ -262,6 +319,19 @@ fn within_budget(rt: &tokio::runtime::Runtime, template: &MemoryStore, workers: 
         );
     }
     assert!(out.abandoned.is_none(), "{:?}", out.abandoned);
+    // Decision 7: the run that stayed in its budget published the index,
+    // encode included, and its record names it.
+    assert_eq!(on.record, (3, true));
+    assert_eq!(off.record, (1, false));
+    let publications = report.take_publications();
+    assert!(
+        matches!(
+            publications.as_slice(),
+            [CountIndexPublication::Published { reput: false, .. }]
+        ),
+        "{publications:?}"
+    );
+    assert_eq!(report.count_index_abandoned(), 0);
     assert!(out.stats.evictions > 0, "{:?}", out.stats);
     assert!(out.stats.filter_refusals > 0, "{:?}", out.stats);
     // The workers' shares split the budget, each rounded down.
@@ -276,8 +346,9 @@ fn within_budget(rt: &tokio::runtime::Runtime, template: &MemoryStore, workers: 
 /// the stored-target probe, over a corpus with more distinct body terms than
 /// the default budget holds, peaks at most the budget above the same
 /// compaction with the index off, and still finishes an index that evicted
-/// and refused terms rather than abandoning it. Once with one level-2 worker
-/// and once with three, whose builders split the budget.
+/// and refused terms rather than abandoning it, then encodes and publishes
+/// it: the record carries field 12. Once with one level-2 worker and once
+/// with three, whose builders split the budget.
 #[test]
 fn count_index_builder_memory_within_budget() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -286,6 +357,7 @@ fn count_index_builder_memory_within_budget() {
         .build()
         .expect("runtime");
     let template = rt.block_on(seeded(&inputs()));
-    within_budget(&rt, &template, 1);
-    within_budget(&rt, &template, 3);
+    let policy = didx_active(&rt);
+    within_budget(&rt, &template, 1, &policy);
+    within_budget(&rt, &template, 3, &policy);
 }

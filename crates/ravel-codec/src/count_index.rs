@@ -108,6 +108,10 @@ pub enum AbandonCause {
     /// bytes it is PUT with lists, in number or in rows per block, or those
     /// bytes' SKIP_IDX does not decode (ADR-5255 writer-scope amendment).
     BlockGeometry,
+    /// Encoding the finished index would hold more than the builder budget
+    /// leaves beside the output (decision 7, "Memory budget": the budget
+    /// covers the encoder).
+    EncodeBudget,
 }
 
 impl AbandonCause {
@@ -121,6 +125,7 @@ impl AbandonCause {
             Self::CommitMismatch => "commit_mismatch",
             Self::BuilderError => "builder_error",
             Self::BlockGeometry => "block_geometry",
+            Self::EncodeBudget => "encode_budget",
         }
     }
 }
@@ -134,6 +139,7 @@ impl fmt::Display for AbandonCause {
             Self::CommitMismatch => "the committed parts are not the published parts",
             Self::BuilderError => "the builder refused a call",
             Self::BlockGeometry => "the staged blocks differ from the part's bytes",
+            Self::EncodeBudget => "the encode would pass the builder budget",
         })
     }
 }
@@ -3404,10 +3410,12 @@ mod tests {
             AbandonCause::CommitMismatch,
             AbandonCause::BuilderError,
             AbandonCause::BlockGeometry,
+            AbandonCause::EncodeBudget,
         ];
         let reasons: BTreeSet<&str> = causes.iter().map(AbandonCause::reason).collect();
         assert_eq!(reasons.len(), causes.len());
         assert_eq!(AbandonCause::BlockGeometry.reason(), "block_geometry");
+        assert_eq!(AbandonCause::EncodeBudget.reason(), "encode_budget");
         assert!(
             reasons
                 .iter()
