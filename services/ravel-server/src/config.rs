@@ -2311,6 +2311,22 @@ pub struct MaintenanceArgs {
     #[arg(long = "maintain-compaction-zstd-level", value_name = "LEVEL")]
     pub maintain_compaction_zstd_level: Option<i32>,
 
+    /// The group memory of the scatter route's spill, in bytes: what the
+    /// decode estimates of the inputs one spill worker reads as one group may
+    /// sum to, a group holding at least one input whatever its estimate.
+    /// Omitted, each unit derives it as the smaller of 256 MiB and the unit's
+    /// resident ceiling divided by its spill workers. This is a measurement
+    /// setting: leave it unset outside a sweep. A set value is used as given:
+    /// a unit's spill worker count falls until its workers fit the ceiling
+    /// together, and a unit whose ceiling one worker does not fit is refused
+    /// by the scatter route (`worker_memory`) and built by the two-level
+    /// merge. A value below 1 MiB or above the merge cursor budget (20 GiB)
+    /// is refused at startup, and so is the flag with
+    /// `--no-maintain-rlog-scatter`, with no scratch directory to use, or in
+    /// a process that does not run the maintenance loop.
+    #[arg(long = "maintain-scatter-group-memory-bytes", value_name = "BYTES")]
+    pub maintain_scatter_group_memory_bytes: Option<u64>,
+
     /// The decoded record-heap size at which an L1 log or span compaction
     /// closes an in-progress part (the memory split target; a log part also
     /// closes at the stored-size target, whichever comes first). Omitted, the
@@ -6397,6 +6413,9 @@ pub const DERIVED_MAX_SEGMENTS: usize = 1_000_000;
 /// [`DERIVED_MAX_SEGMENTS`].
 pub const DERIVED_QUERY_DEADLINE: Duration = Duration::from_secs(11 * 60);
 
+/// The least `--maintain-scatter-group-memory-bytes` startup accepts, 1 MiB.
+pub const MIN_MAINTAIN_SCATTER_GROUP_MEMORY_BYTES: u64 = 1 << 20;
+
 /// [`ResolvedPerformanceDefaults`] source: the operator set the flag, and its
 /// value is used verbatim.
 pub const PERF_SOURCE_FLAG: &str = "flag";
@@ -10232,6 +10251,44 @@ impl Cli {
         }
     }
 
+    /// Parse `--maintain-scatter-group-memory-bytes` into
+    /// [`ravel_maintain::CompactorConfig::rlog_scatter_group_memory_bytes`],
+    /// `None` when unset. Refuses a value below
+    /// [`MIN_MAINTAIN_SCATTER_GROUP_MEMORY_BYTES`], one above
+    /// `merge_cursor_budget_bytes`, the most any unit's resident ceiling can
+    /// be, and any value with the scatter route off.
+    pub fn parse_maintain_scatter_group_memory_bytes(
+        &self,
+        merge_cursor_budget_bytes: u64,
+    ) -> anyhow::Result<Option<u64>> {
+        let Some(bytes) = self.maintenance.maintain_scatter_group_memory_bytes else {
+            return Ok(None);
+        };
+        if self.maintenance.no_maintain_rlog_scatter {
+            anyhow::bail!(
+                "--maintain-scatter-group-memory-bytes has no effect with \
+                 --no-maintain-rlog-scatter: only the scatter route's spill reads it. Drop one \
+                 of the two"
+            );
+        }
+        if bytes < MIN_MAINTAIN_SCATTER_GROUP_MEMORY_BYTES {
+            anyhow::bail!(
+                "--maintain-scatter-group-memory-bytes {bytes} must be at least \
+                 {MIN_MAINTAIN_SCATTER_GROUP_MEMORY_BYTES} (1 MiB): a group smaller than one \
+                 input's decode estimate holds that one input"
+            );
+        }
+        if bytes > merge_cursor_budget_bytes {
+            anyhow::bail!(
+                "--maintain-scatter-group-memory-bytes {bytes} must be at most the merge cursor \
+                 budget, {merge_cursor_budget_bytes} bytes: no unit's resident ceiling is above \
+                 it, so one spill worker would never fit and the scatter route would refuse \
+                 every unit"
+            );
+        }
+        Ok(Some(bytes))
+    }
+
     /// Parse `--alert-retention` into nanoseconds (ADR-1688 decision 5),
     /// defaulting to [`ravel_maintain::config::DEFAULT_ALERT_RETENTION_NS`].
     /// Zero is accepted and returned verbatim: it is the documented "disable
@@ -10459,6 +10516,8 @@ impl Cli {
         };
         config.count_index_build = self.maintenance.count_index_build;
         config.count_index_scatter_build = config.count_index_build;
+        config.rlog_scatter_group_memory_bytes =
+            self.parse_maintain_scatter_group_memory_bytes(config.merge_cursor_budget_bytes)?;
         let memory_target = self.resolve_l1_part_memory_target(
             performance,
             config.claim_lease_duration,
@@ -10530,6 +10589,19 @@ impl Cli {
             count_index_deduction_bytes,
             "performance default resolved"
         );
+        if config.rlog_scatter_route {
+            // `value` is absent under `derived`: each unit derives its own.
+            tracing::info!(
+                setting = "rlog_scatter_group_memory_bytes",
+                value = config.rlog_scatter_group_memory_bytes,
+                source = if config.rlog_scatter_group_memory_bytes.is_some() {
+                    PERF_SOURCE_FLAG
+                } else {
+                    PERF_SOURCE_DERIVED
+                },
+                "performance default resolved"
+            );
+        }
         // Only a process that runs the maintenance loop compacts
         // (`MaintenanceTaskConfig::enabled`), so only there is a fallback
         // target worth a warning.
@@ -10594,7 +10666,8 @@ impl Cli {
     /// Also write the scatter route, on in a process that runs the
     /// maintenance loop unless `--no-maintain-rlog-scatter` is the later of
     /// it and `--maintain-rlog-scatter`, refusing an explicit
-    /// `--maintain-rlog-scatter` without a directory.
+    /// `--maintain-rlog-scatter`, or a
+    /// `--maintain-scatter-group-memory-bytes`, without a directory.
     fn apply_maintain_scratch(
         &self,
         config: &mut ravel_maintain::CompactorConfig,
@@ -10619,6 +10692,10 @@ impl Cli {
                 (
                     m.maintain_run_block_records.is_some(),
                     "--maintain-run-block-records",
+                ),
+                (
+                    m.maintain_scatter_group_memory_bytes.is_some(),
+                    "--maintain-scatter-group-memory-bytes",
                 ),
             ] {
                 if set {
@@ -11306,6 +11383,10 @@ impl Cli {
                 ),
                 (m.maintain_rlog_scatter, "--maintain-rlog-scatter"),
                 (m.no_maintain_rlog_scatter, "--no-maintain-rlog-scatter"),
+                (
+                    m.maintain_scatter_group_memory_bytes.is_some(),
+                    "--maintain-scatter-group-memory-bytes",
+                ),
                 (self.maintain_unit_cpu_budget, "--maintain-unit-cpu-budget"),
                 (
                     self.maintain_unit_cpu_idle_cores,
@@ -21460,12 +21541,13 @@ mod tests {
     fn scratch_flags_are_refused_where_no_maintenance_loop_runs() {
         let key = fragment_key_tmp();
         let key_path = key.path().to_str().expect("utf8");
-        let flags: [&[&str]; 5] = [
+        let flags: [&[&str]; 6] = [
             &["--maintain-scratch-dir", "/scratch"],
             &["--no-maintain-scratch-dir"],
             &["--maintain-scratch-max-bytes", "1073741824"],
             &["--maintain-rlog-scatter"],
             &["--no-maintain-rlog-scatter"],
+            &["--maintain-scatter-group-memory-bytes", "1073741824"],
         ];
         for flag in flags {
             for base in [
@@ -22392,6 +22474,137 @@ mod tests {
                 .expect_err("out of range is refused");
             let text = format!("{err:#}");
             assert!(text.contains("--maintain-compaction-zstd-level"), "{text}");
+        }
+    }
+
+    /// `--maintain-scatter-group-memory-bytes` unset leaves
+    /// `CompactorConfig::rlog_scatter_group_memory_bytes` at `None`, and a set
+    /// value reaches it as given in both modes that run the maintenance loop,
+    /// from the 1 MiB floor to the 20 GiB merge cursor budget inclusive. The
+    /// startup log names it once: the value under `flag`, no value under
+    /// `derived`, and no line where the route is off.
+    #[test]
+    fn maintain_scatter_group_memory_reaches_the_compactor() {
+        const FLAG: &str = "--maintain-scatter-group-memory-bytes";
+        let resolve = |args: &[&str]| {
+            let (captured, guard) = capture_events(tracing::Level::INFO);
+            let config = compactor(args).expect("resolves");
+            drop(guard);
+            let lines: Vec<String> = captured
+                .lock()
+                .iter()
+                .filter(|l| l.contains("setting=\"rlog_scatter_group_memory_bytes\""))
+                .cloned()
+                .collect();
+            (config.rlog_scatter_group_memory_bytes, lines)
+        };
+        for mode in ["all", "maintain"] {
+            let (unset, lines) = resolve(&["--mode", mode]);
+            assert_eq!(unset, None, "{mode}");
+            assert_eq!(lines.len(), 1, "{mode}: {lines:?}");
+            assert!(lines[0].contains("source=\"derived\""), "{lines:?}");
+            assert!(!lines[0].contains("value="), "{lines:?}");
+
+            for bytes in [1u64 << 20, 1 << 30, 20 << 30] {
+                let value = bytes.to_string();
+                let (set, lines) = resolve(&["--mode", mode, FLAG, &value]);
+                assert_eq!(set, Some(bytes), "{mode}");
+                assert_eq!(lines.len(), 1, "{mode}: {lines:?}");
+                assert!(
+                    lines[0].contains(&format!("value={bytes} source=\"flag\"")),
+                    "{lines:?}"
+                );
+            }
+        }
+        let (off, lines) = resolve(&["--mode", "all", "--no-maintain-rlog-scatter"]);
+        assert_eq!((off, lines.len()), (None, 0), "{lines:?}");
+    }
+
+    /// `--maintain-scatter-group-memory-bytes` outside 1 MiB to the merge
+    /// cursor budget fails startup naming the flag and the bound it missed.
+    /// The upper bound is the merge cursor budget, 21,474,836,480 bytes, and
+    /// not the process memory budget: it is the same under a process budget
+    /// above it and under one below it.
+    #[test]
+    fn maintain_scatter_group_memory_outside_its_bounds_is_refused() {
+        const FLAG: &str = "--maintain-scatter-group-memory-bytes";
+        let budget = 20u64 << 30;
+        assert_eq!(
+            ravel_maintain::CompactorConfig::default().merge_cursor_budget_bytes,
+            budget
+        );
+        for process_budget in [64u64 << 30, 8 << 30] {
+            let process_budget = process_budget.to_string();
+            let resolve = |bytes: u64| {
+                compactor(&[
+                    "--memory-budget-bytes",
+                    &process_budget,
+                    FLAG,
+                    &bytes.to_string(),
+                ])
+            };
+            for (bytes, bound) in [
+                (0, "must be at least 1048576 (1 MiB)"),
+                ((1 << 20) - 1, "must be at least 1048576 (1 MiB)"),
+                (
+                    budget + 1,
+                    "must be at most the merge cursor budget, 21474836480 bytes",
+                ),
+            ] {
+                let err = resolve(bytes).expect_err("out of bounds is refused");
+                let text = format!("{err:#}");
+                assert!(
+                    text.starts_with(&format!("{FLAG} {bytes} {bound}")),
+                    "process budget {process_budget}: {text}"
+                );
+            }
+            assert_eq!(
+                resolve(budget)
+                    .expect("the budget itself is accepted")
+                    .rlog_scatter_group_memory_bytes,
+                Some(budget),
+                "process budget {process_budget}"
+            );
+        }
+    }
+
+    /// `--maintain-scatter-group-memory-bytes` is refused when the scatter
+    /// route is off, by `--no-maintain-rlog-scatter` or for want of a scratch
+    /// directory, and accepted when a later `--maintain-rlog-scatter` turns
+    /// the route back on. `scratch_flags_are_refused_where_no_maintenance_loop_runs`
+    /// covers the modes that run no maintenance loop.
+    #[test]
+    fn maintain_scatter_group_memory_is_refused_with_the_route_off() {
+        const FLAG: &str = "--maintain-scatter-group-memory-bytes";
+        for mode in ["all", "maintain"] {
+            for (off, want) in [
+                (
+                    "--no-maintain-rlog-scatter",
+                    "has no effect with --no-maintain-rlog-scatter",
+                ),
+                (
+                    "--no-maintain-scratch-dir",
+                    "has no effect without --maintain-scratch-dir",
+                ),
+            ] {
+                let err = compactor(&["--mode", mode, FLAG, "1073741824", off])
+                    .expect_err("refused with the route off");
+                let text = format!("{err:#}");
+                assert!(
+                    text.starts_with(&format!("{FLAG} {want}")),
+                    "{mode} {off}: {text}"
+                );
+            }
+            let on = compactor(&[
+                "--mode",
+                mode,
+                "--no-maintain-rlog-scatter",
+                "--maintain-rlog-scatter",
+                FLAG,
+                "1073741824",
+            ])
+            .expect("the later route flag wins");
+            assert_eq!(on.rlog_scatter_group_memory_bytes, Some(1 << 30), "{mode}");
         }
     }
 
