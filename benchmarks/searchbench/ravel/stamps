@@ -17,9 +17,10 @@
 # there is none, and every output count is then 0): outputs_route_scatter
 # ("scatter route built the unit"), outputs_index_published,
 # outputs_index_not_published, outputs_index_abandoned, and
-# outputs_not_published_by_reason and outputs_not_built_by_reason as
-# reason:count pairs or `none`. The only not-built reason the server logs per
-# output is the scatter route. compat_status is family:version pairs from
+# outputs_not_published_by_reason as reason:count pairs or `none`. Every
+# compaction route builds the index, and an output that built none logs no
+# per-output line (start-maintain's published-equals-outputs check catches
+# it), so there is no not-built count. compat_status is family:version pairs from
 # `compat status --json`, or `absent`.
 set -uo pipefail
 # shellcheck source-path=SCRIPTDIR source=lib.sh
@@ -90,8 +91,6 @@ lines() {
   sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -cF "$1"
 }
 scatter="$(lines 'scatter route built the unit')"
-not_built="none"
-[ "$scatter" = 0 ] || not_built="scatter:$scatter"
 
 test_clock='unset'
 [ -z "${RAVEL_SB_TEST_CLOCK:-}" ] || test_clock='set'
@@ -112,7 +111,6 @@ out="$work/stamps"
   printf 'outputs_index_not_published=%s\n' "$(lines 'count index not published')"
   printf 'outputs_index_abandoned=%s\n' "$(lines 'count index abandoned')"
   printf 'outputs_not_published_by_reason=%s\n' "$(reasons 'count index not published')"
-  printf 'outputs_not_built_by_reason=%s\n' "$not_built"
   printf 'compat_status=%s\n' "$compat"
   printf 'test_clock=%s\n' "$test_clock"
 } >"$out"
