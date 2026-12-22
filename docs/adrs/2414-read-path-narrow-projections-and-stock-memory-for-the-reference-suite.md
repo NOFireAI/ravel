@@ -98,7 +98,8 @@ current one decodes, bounded by its share of the store GET concurrency
 (`store_get_concurrency / partitions`, at least 2), so a partition's wall
 time is its bytes over its share of throughput, not its round trips times
 the latency. Once the coverage-verdict amendment below is built, read-ahead
-on a full drain waits for the statement's first coverage verdict. Pinned by a
+on a full drain waits for the statement's route decision, and the pin below
+changes with it. Pinned by a
 `FaultStore::hold` test: with a partition owning
 three segments and the first segment's range GET held, the second segment's
 range GETs are issued before the hold releases; today they are not.
@@ -373,7 +374,7 @@ does and is routed ranged; if its pages then cover 75% of the object the
 coverage crossover reads it whole after the probe and directory reads, and
 below that it pays the ranged requests for a smaller saving than estimated.
 The coverage-verdict amendment below, once built, routes a full drain's
-later segments whole once the statement's own covered verdicts lead.
+later segments whole when most of its first ranged opens read whole.
 Lowering the break-even from five request costs to three widens the band of
 object sizes where that misroute can happen. On the reference box the two
 wide statements of the suite moved inside their noise (4.83 and 6.02 s cold
@@ -480,32 +481,48 @@ on this route they took 91.95 s against 85.39 s (comment 7928994101). The
 catalog carries no per-column byte sizes (`SegmentRef`), so the estimate
 cannot be weighted by bytes before any I/O without a catalog format change.
 
-**Decision.** Each full drain keeps, shared by its partitions, two verdict
-counts and one switch:
+**Decision.** Each full drain decides its route once, from a fixed sample of
+its own ranged opens, shared by its partitions:
 
+- **Sample.** The sample is the first S segments of the drain that
+  `ranged_projection_pays` routes ranged, in the order partitions take them
+  from the queue, where S is the smaller of the statement's partition count
+  and the number of such segments. Read-ahead claims nothing before the
+  decision, so only takes fill the sample. The queue is taken from its head
+  in order, largest first, so the sample is the S largest ranged-routed
+  segments whatever order their opens finish in.
 - **Verdicts.** A fast-path ranged open reaches the fetcher through
   `tenant_bytes_with_footer` and `fetch_object_with_footer_impl`, which sends
   a version-4 object to `fetch_object_v4`. There, after the probe and
   directory reads and before any data read, the coverage crossover decides.
   It either sends the open to `read_v4_whole` (either of its two crossovers;
-  `FetchStats::whole_object` is then set), which records a covered verdict,
-  or places ranges, which records a ranged verdict. The verdict is recorded
-  when the crossover decides, not when the open resolves. A verdict is
-  recorded once per open; a retry or an `attrs_raw` reopen of the same
-  segment does not record a second one.
-- **Switch.** At each take from the queue and each read-ahead claim, if the
-  covered count exceeds the ranged count, the switch is set. It is one-way:
-  ranged verdicts from opens already in flight do not clear it. Once it is
-  set, a segment `ranged_projection_pays` routes ranged is opened whole, with
-  no probe.
-- **Read-ahead hold.** On a full drain no read-ahead is claimed until the
-  statement has recorded its first verdict, or until a ranged open of the
-  statement has ended without one (an error, or an open that read nothing).
-  Decision A2 is otherwise unchanged. Read-ahead claims only ranged heads, so
-  once the switch is set none are claimed.
+  `BlockRangeStats::whole_object` is then set), which records a covered
+  verdict, or places ranges, which records a ranged verdict. The verdict is
+  recorded when the crossover decides, not when the open resolves, and once
+  per open: a retry or an `attrs_raw` reopen of the same segment does not
+  record a second one. A sample open that ends without a verdict (an error,
+  an object below version 4, or an open that read nothing) counts as ranged.
+- **Decision.** When every sample open has a verdict or has ended, the route
+  is decided, once: if covered verdicts are more than half of the sample,
+  every segment taken after the decision that `ranged_projection_pays`
+  routes ranged is opened whole, with no probe; otherwise every segment
+  taken after it routes as today. A tie routes as today. The decision is
+  final for the statement.
+- **Before the decision.** No read-ahead is claimed. A take past the sample
+  does not wait for the decision, because the decision can need a sibling
+  partition's consumer to keep polling it: the take opens ranged, as today.
+  After a decision for whole opens no read-ahead is claimed, since A2 claims
+  only ranged heads; after the other decision A2 runs as today.
 
-So at most one ranged open per partition is issued before the first verdict,
-and a statement whose first verdicts are covered claims no read-ahead.
+So the decision, and the route of every segment taken after it, depends on
+the sample's coverage and the partition count, not on which probe finishes
+first. The number of ranged opens does depend on timing: a take past the
+sample before the decision adds one, and the rule does not bound how many
+there are. On a drain whose partitions are all polled, a partition takes its
+second segment only after its first open has read its data, and on the
+reference drains that open reads 24.57 MB or more after its probe, so the
+sample's probe and directory reads have normally finished by then and the
+drain issues about S ranged opens.
 
 **Not chosen.**
 
@@ -516,29 +533,43 @@ and a statement whose first verdicts are covered claims no read-ahead.
 - Letting read-ahead claim whole-object heads past the route boundary: of the
   9 to 12.5 s per round it would address only the pauses at the boundary,
   3.7 to 5.6 s, and not decode finishing after the call's last byte.
-- The switch without the hold: every partition would claim a ranged
-  read-ahead behind its first open before any verdict, so at 64 partitions
+- A running count, switching at the first take where covered verdicts lead:
+  at one covered verdict to none it switches, and one-way, so on a tenant of
+  mixed coverage the route, GET count and bytes moved would depend on which
+  probe finished first and could differ between identical cold runs.
+- Deciding without holding read-ahead: every partition would claim a ranged
+  read-ahead behind its first open before the decision, so at 64 partitions
   the 128 largest objects, 7.70 GB of 13.61 GB, would still be read with
   read-ahead.
+- Letting read-ahead claims fill the sample: `top_up_prefetch` claims on the
+  first pending poll of a partition's current open, so at 64 partitions the
+  first partitions polled would fill the 64-segment sample with their takes
+  and claims, and the rest would take past it before the decision, ranged.
+- A take past the sample waiting for the decision: the decision can need a
+  sibling partition's consumer to keep polling it, the dependency the fan-out
+  narrowing amendment bounds at 30 seconds.
 - `request-minimal` as the default policy: it gives up the ranged route for
   the statements that save bytes on it (decision A3).
 
-**Cost.** A tenant whose objects differ in how much of them one projection
-covers can have a segment opened whole after covered verdicts lead that would
-have read ranged below 0.75 coverage. That segment moves up to its whole size
-where the ranged read would have moved its projected pages, and pays one
-request where the ranged read would have paid several. The queue is largest
-first, so the verdicts that decide come from the largest objects.
+**Cost.** On a tenant whose objects differ in how much of them one
+projection covers, the route of every later segment follows the majority of
+the S largest. When most of those read whole, a later segment that would have
+read ranged below 0.75 coverage is opened whole: it moves up to its whole
+size where the ranged read would have moved its projected pages, and pays one
+request where the ranged read would have paid several. When most of the
+sample reads ranged, later covered segments keep today's probe. Because S is
+the partition count, the same statement on the same tenant can route its
+later segments differently at 32 and at 64 partitions.
 
 The hold costs every full drain that does read ranged, the statements A2
-exists for. Each partition's first read-ahead starts after the statement's
-first verdict instead of with its first open: one probe and directory read
-later, about one to two request latencies (70 ms each on the reference
-profile). The A3 one-column statement (`SELECT COUNT(*) FROM logs WHERE
-"AdvEngineID" <> 0`) is such a drain, since a `NumNotEq` arm is
-route-neutral. It is bound by requests and measured 1.97 s cold in a probe
-and 2.05 s in the sweep, at the edge of A3's under-2 s band. It may move by
-up to about 0.2 s.
+exists for. A partition's read-ahead starts after the decision instead of
+with its first open: after the slowest sample open's
+probe and directory reads, about one to two request latencies (70 ms each on
+the reference profile) when the sample's opens start together. The A3
+one-column statement (`SELECT COUNT(*) FROM logs WHERE "AdvEngineID" <> 0`)
+is such a drain, since a `NumNotEq` arm is route-neutral. It is bound by
+requests and measured 1.97 s cold in a probe and 2.05 s in the sweep, at the
+edge of A3's under-2 s band. It may move by up to about 0.2 s.
 
 **Expected** (predicted, from the srv2 cells in comment 7928994101; a server
 run measures them against a pre-registration on #5398 before this is called
@@ -549,8 +580,8 @@ built):
 | ten full scans, sum at 64/64 over 32/32 (cost-based, cache on) | about 0.99 | above 1.02 | predicted from the request-minimal cells, 0.994, comment 7928994101 |
 | ten full scans, sum at 32/32 | 85.4 s plus or minus 3% | outside | predicted from the cost-based cell, 85.39 s, comment 7928994101; base-a rounds spread 292 to 300 s |
 | GETs per full scan without the cache | request-minimal count plus at most the partition count | above | predicted from the decision; counts in comment 7930678285 |
-| ranged opens per full scan | at most the partition count | above | predicted from the decision |
-| the A3 one-column statement, route | ranged and whole open counts as today | any change | predicted: its verdicts are ranged, so the switch stays clear |
+| ranged opens per full scan | at most the partition count | above | predicted from the decision: the sample's opens, with no take past the sample before the decision |
+| the A3 one-column statement, route | ranged and whole open counts as today | any change | predicted: its sample's verdicts are ranged, so the route stays as today |
 | the A3 one-column statement, cold wall | at most 0.2 s above its 2.05 s sweep figure | above | predicted from the hold, one to two request latencies |
 
 **What this makes false elsewhere, fixed with the code change.** The
@@ -558,30 +589,57 @@ built):
 read route chosen for it below" and that a cold full drain's GET count
 equals the static deal's; both gain the full-drain exception. ADR-0102's
 #5335 amendment says the same two things and carries a pointer here, as
-does ADR-0904 decision 3 ("opens by column chunk ... exactly when"). The
-`ranged_opens` row in `crates/ravel-bench/cost_regression_bands.toml` pins
-request-minimal at zero and is unchanged.
+does ADR-0904 decision 3 ("opens by column chunk ... exactly when").
+`docs/query-engine.md` describes the route as the column-count estimate
+followed only by the per-object coverage crossover (the projected-fraction
+paragraph of the break-even section), and says a partition issues its next
+segments' ranged opens each time after the current open has been polled
+("The ranged fast path's per-partition pipeline"); both gain the full-drain
+sample and decision. The `ranged_opens` row in
+`crates/ravel-bench/cost_regression_bands.toml` pins request-minimal at zero
+and is unchanged.
 
-**Tests the code change adds.** In ravel-sql `logs_scan`: a full drain over
-objects narrow by count and wide by bytes, partitions polled in turn,
-issues at most one ranged open per partition and then only whole opens, and
-claims no read-ahead; the same drain over objects narrow by bytes too opens
-every one ranged and claims read-ahead as before; a static-deal scan of the
-first fixture routes exactly as today. The tests the three-request-cost
-amendment names stand unchanged. The server-level check follows
-`logs_fetch_policy_e2e`, which already asserts both open counters.
+**Tests the code change adds.** In ravel-sql `logs_scan`:
+
+- A full drain over objects narrow by count and wide by bytes, partitions
+  polled in turn, issues S ranged opens and then only whole opens with no
+  probe, and claims no read-ahead.
+- The same drain over objects narrow by bytes too opens every one ranged,
+  claims no read-ahead before the decision and claims it as today after.
+- A mixed drain whose sample holds one covered object among ranged ones,
+  run twice with the covered object's probe finishing first and then last:
+  in both runs every segment taken after the decision routes as today.
+- A mixed drain whose sample is mostly covered, run with the ranged objects'
+  probes finishing first and then last: in both runs every segment taken
+  after the decision opens whole.
+- A static-deal scan of the first fixture routes exactly as today.
+
+The tests the three-request-cost amendment names are expected to stand. Decision
+A2's pins change: `a_partition_prefetches_its_next_segments_ranges` and
+`the_share_is_at_least_two` (ravel-sql `logs_scan::scan`) run partition 0 of
+two alone on a full drain with the first segment's GETs held from its probe,
+so no decision is reached and, under this rule, no read-ahead is claimed.
+The code change rewrites them so that the route is decided before the held
+GET, and lists every other `logs_scan` test that holds a full drain's first
+GET and expects read-ahead, with how each changes. The sequential walk those
+pins compare against keeps the static deal and is unchanged. The
+server-level check follows `logs_fetch_policy_e2e`, which already asserts
+both open counters.
 
 ```mermaid
 flowchart LR
     T[full drain takes or claims a segment] --> P{ranged_projection_pays?}
     P -->|no| W[whole-object open]
-    P -->|yes| V{covered verdicts > ranged verdicts?}
-    V -->|yes| W
-    V -->|no| R[ranged open: probe, directories]
-    R --> C{coverage crossover}
-    C -->|covered| CW[record covered; read whole]
-    C -->|ranged| CR[record ranged; place ranges]
-    R -.-> H{read-ahead: any verdict yet?}
-    H -->|no| N[hold]
+    P -->|yes| S{in the first S ranged-routed segments?}
+    S -->|yes| R[ranged open: probe, directories]
+    S -->|no| D{route decided?}
+    D -->|no| R
+    D -->|yes: most of the sample covered| W
+    D -->|yes: otherwise| R
+    T -.-> H{read-ahead claim: route decided?}
+    H -->|no| N[not claimed]
     H -->|yes| A[A2 claim, ranged heads only]
+    R --> C{coverage crossover}
+    C -->|covered| CW[sample open: record covered; read whole]
+    C -->|ranged| CR[sample open: record ranged; place ranges]
 ```
