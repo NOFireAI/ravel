@@ -472,10 +472,10 @@ use ravel_query::key_index_route::{
     route, route_with_max_parts,
 };
 use ravel_query::{
-    BlockRangeStats, CarriedWholeObject, ColumnarBlockOutcome, KeyEquals, KeyIn, KeyIndexPruning,
-    LogFetchError, LogLeafRangeReader, LogQuery, LogSegmentFetcher, LogSegmentScan,
-    PhaseAccounting, ProbePhase, QueryPhase, RefetchPartition, RowBlockOutcome, log_key_in_set,
-    log_key_set,
+    BlockRangeStats, CarriedWholeObject, ColumnarBlockOutcome, CoverageVerdictSink, KeyEquals,
+    KeyIn, KeyIndexPruning, LogFetchError, LogLeafRangeReader, LogQuery, LogSegmentFetcher,
+    LogSegmentScan, PhaseAccounting, ProbePhase, QueryPhase, RefetchPartition, RowBlockOutcome,
+    log_key_in_set, log_key_set,
 };
 use ravel_types::TenantHash;
 use ravel_types::accounting::{AccountedOp, QueryAccounting};
@@ -498,6 +498,7 @@ use ravel_logseg::record::canonical_value_bytes;
 
 mod batch;
 mod count_index;
+mod drain_route;
 mod limit_hint;
 mod partition_topk;
 mod plan;
@@ -506,6 +507,7 @@ mod scan;
 mod threshold;
 
 use batch::*;
+use drain_route::{DrainDecision, DrainRoute, SampleOpen};
 pub(crate) use plan::ScanExecutions;
 use plan::*;
 pub(crate) use row_filter::RowFilters;
@@ -4195,6 +4197,8 @@ impl ExecutionPlan for LogsScanExec {
             topk: self.active_topk().cloned(),
             prefetch_pool: Arc::clone(&self.prefetch_pool),
             current_by_chunk: false,
+            sample_open: None,
+            read_ahead_held: false,
             retrying: false,
             retry_releases: 0,
             admission_deadline: None,
@@ -4342,6 +4346,13 @@ struct LogScanStream {
     /// Whether the current fast-path segment was opened ranged, the
     /// precondition for prefetching behind it.
     current_by_chunk: bool,
+    /// The current segment's place in the full drain's sample
+    /// ([`DrainRoute`]), held from its take until its open resolves.
+    sample_open: Option<SampleOpen>,
+    /// Whether a read-ahead claim behind the current segment was skipped
+    /// because the drain's route was undecided
+    /// ([`Self::resume_read_ahead`]).
+    read_ahead_held: bool,
     /// Whether the open in flight is [`Self::on_open_refused`]'s one retry of
     /// a refused open. Cleared when an open resolves and at the next segment.
     retrying: bool,

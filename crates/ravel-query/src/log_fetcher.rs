@@ -52,7 +52,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::config::CacheAdmission;
 use crate::config::EngineConfigError;
@@ -1113,6 +1113,52 @@ pub enum LogFetchError {
     },
 }
 
+/// What a ranged open's coverage crossover decided (ADR-2414's coverage-verdict
+/// amendment).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoverageVerdict {
+    /// The projected pages cover enough of the object that the open reads it
+    /// whole.
+    Covered,
+    /// The open places ranges.
+    Ranged,
+}
+
+/// Where a ranged open reports its [`CoverageVerdict`], attached to the
+/// fetcher the open runs on
+/// ([`LogSegmentFetcher::with_coverage_verdict_sink`]).
+///
+/// The verdict is reported when the crossover of the version-4 read decides:
+/// after the probe and directory reads and before any data read. A sink
+/// reports once however many opens carry it or a clone of it, so a retried
+/// open given the same sink does not report a second verdict. An open that
+/// fails before the crossover, reads an object below version 4, or finds no
+/// page to read reports nothing.
+#[derive(Clone)]
+pub struct CoverageVerdictSink(Arc<CoverageVerdictSinkInner>);
+
+struct CoverageVerdictSinkInner {
+    reported: AtomicBool,
+    report: Box<dyn Fn(CoverageVerdict) + Send + Sync>,
+}
+
+impl CoverageVerdictSink {
+    /// A sink that calls `report` with the first verdict it is given, on the
+    /// task polling the open.
+    pub fn new(report: impl Fn(CoverageVerdict) + Send + Sync + 'static) -> Self {
+        CoverageVerdictSink(Arc::new(CoverageVerdictSinkInner {
+            reported: AtomicBool::new(false),
+            report: Box::new(report),
+        }))
+    }
+
+    fn report(&self, verdict: CoverageVerdict) {
+        if !self.0.reported.swap(true, Ordering::AcqRel) {
+            (self.0.report)(verdict);
+        }
+    }
+}
+
 /// Fetches and scans one RLOG log segment at a time. Constructed with the same
 /// [`ObjectStoreBackend`] trait object [`crate::SegmentFetcher`] takes.
 #[derive(Clone)]
@@ -1217,6 +1263,24 @@ impl LogSegmentFetcher {
         self.block_range.refetch = Some(scope.clone());
         self.refetch = Some(scope);
         self
+    }
+
+    /// This fetcher reporting the coverage verdict of its next ranged open to
+    /// `sink`. Set on the clone one open runs on; the fetcher it was cloned
+    /// from is unchanged. Changes no read.
+    #[must_use]
+    pub fn with_coverage_verdict_sink(mut self, sink: CoverageVerdictSink) -> Self {
+        self.block_range.coverage_verdict = Some(sink);
+        self
+    }
+
+    /// The projection break-even set by
+    /// [`Self::with_projection_break_even_bytes`]: `Some` only when the
+    /// cost-based policy took its rate from the store cost profile
+    /// ([`crate::ResolvedLogsFetch::projection_break_even_bytes`]).
+    #[must_use]
+    pub fn projection_break_even_bytes(&self) -> Option<u64> {
+        self.block_range.projection_break_even
     }
 
     /// This fetcher with its re-fetch scope charging `entry`
@@ -1898,6 +1962,7 @@ impl LogSegmentFetcher {
             .with_memory_budget(Arc::clone(&self.memory_budget))
             .with_cache_admission(self.admission);
         block_range.refetch = self.refetch.clone();
+        block_range.coverage_verdict = self.block_range.coverage_verdict.take();
         self.block_range = match &self.read_gate {
             Some(gate) => block_range.with_read_gate(Arc::clone(gate)),
             None => block_range,
@@ -6590,6 +6655,11 @@ pub struct BlockRangeFetcher {
     /// GET to (issue #5093). Set by the owning
     /// [`LogSegmentFetcher::with_refetch_scope`]; `None` tracks nothing.
     refetch: Option<RefetchScope>,
+    /// Where [`Self::fetch_object_v4`] reports its coverage crossover's
+    /// decision. Set by the owning
+    /// [`LogSegmentFetcher::with_coverage_verdict_sink`]; `None` reports
+    /// nothing.
+    coverage_verdict: Option<CoverageVerdictSink>,
 }
 
 impl BlockRangeFetcher {
@@ -6615,6 +6685,7 @@ impl BlockRangeFetcher {
             memory_budget: Arc::new(ravel_memory::MemoryBudget::unlimited()),
             read_gate: None,
             refetch: None,
+            coverage_verdict: None,
         }
     }
 
@@ -9647,6 +9718,9 @@ impl BlockRangeFetcher {
                 .read_v4_whole(seg_ref, tenant_hash, phases, pin, asm, accounting, stats)
                 .await;
         }
+        if !wanted.is_empty() {
+            self.report_coverage(CoverageVerdict::Ranged);
+        }
 
         self.place_scan_sections(
             seg_ref,
@@ -9686,7 +9760,14 @@ impl BlockRangeFetcher {
         Ok((bytes, stats))
     }
 
-    /// The version-4 coverage crossover's whole-object read. Everything this
+    fn report_coverage(&self, verdict: CoverageVerdict) {
+        if let Some(sink) = &self.coverage_verdict {
+            sink.report(verdict);
+        }
+    }
+
+    /// The version-4 coverage crossover's whole-object read, reported as
+    /// [`CoverageVerdict::Covered`] before its GET. Everything this
     /// read needs is owned rather than borrowed from `asm`, so dropping the
     /// assembler first is safe, as the version-3 coverage crossover does: it
     /// releases the placed regions and their reservation guards BEFORE the
@@ -9702,6 +9783,7 @@ impl BlockRangeFetcher {
         accounting: &QueryAccounting,
         mut stats: BlockRangeStats,
     ) -> Result<(LogObjectBytes, BlockRangeStats), LogFetchError> {
+        self.report_coverage(CoverageVerdict::Covered);
         drop(asm);
         // Bounded by the fetch bound (ADR-0996 decision 2), like the
         // version-3 coverage crossover.
