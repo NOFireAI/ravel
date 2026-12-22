@@ -1275,7 +1275,7 @@ mod tests {
     async fn a_gcs_run_writes_nothing_to_the_store() {
         let fake = FakeGcs::start(BUCKET).await.unwrap();
         let tenant = TenantId::new(TENANT).hash();
-        publish_fixture(Arc::new(GcsStore::new(fake.config()).unwrap()), tenant)
+        let layout = publish_fixture(Arc::new(GcsStore::new(fake.config()).unwrap()), tenant)
             .await
             .unwrap();
         // The endpoint records the writes a run would issue.
@@ -1333,14 +1333,15 @@ mod tests {
             let calls = metrics.snapshot();
             assert_eq!((calls.put.calls, calls.delete.calls), (0, 0), "{case}");
             assert!(calls.get.calls > 0 && calls.list_calls() > 0, "{case}");
-            // The fixture serves four data objects, one of them in output 1/1.
-            let read: std::collections::BTreeSet<String> = fake
-                .requests()
-                .into_iter()
-                .map(|r| r.path)
-                .filter(|p| p.ends_with(".rseg"))
+            // Of the fixture's served objects, the last is output 1/1's.
+            let requests = fake.requests();
+            let read: Vec<bool> = layout
+                .served
+                .iter()
+                .map(|o| requests.iter().any(|r| r.is_object(BUCKET, &o.key)))
                 .collect();
-            assert_eq!(read.len(), output.map_or(4, |_| 1), "{case}: {read:?}");
+            let unnamed = output.is_none();
+            assert_eq!(read, [unnamed, unnamed, unnamed, true], "{case}");
             assert_eq!(writes(&fake), Vec::<String>::new(), "{case}");
 
             let json: serde_json::Value =
