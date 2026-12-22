@@ -2169,6 +2169,70 @@ async fn f2_scatter_under_a_unit_cpu_budget_publishes_the_same_bytes_and_logs_it
     }
 }
 
+/// The route line's `scratch_punch`, `scratch_punch_calls` and
+/// `scratch_punch_bytes`, each of which the line carries exactly once.
+fn punch_fields(line: &str) -> (bool, u64, u64) {
+    let times = line.matches(" scratch_punch=").count();
+    assert_eq!(times, 1, "scratch_punch appears {times} times in {line}");
+    let on = line.contains(" scratch_punch=true");
+    assert!(on || line.contains(" scratch_punch=false"), "{line}");
+    (
+        on,
+        log_field_once(line, "scratch_punch_calls"),
+        log_field_once(line, "scratch_punch_bytes"),
+    )
+}
+
+/// Issue #5385: F2 built by the route with the unit CPU budget off, then
+/// under it, both cut into ranges of [`RANGE_QUANTUM`] records so a worker's
+/// extent holds several ranges. The line says the first punched holes in released scratch and,
+/// on Linux, how many and how many bytes; under the budget it says the route
+/// chose not to, and the readers' summed punch counters are 0. Both legs
+/// spill the same bytes and publish the same objects.
+#[tokio::test]
+async fn f2_scatter_under_the_cpu_budget_punches_no_scratch_and_publishes_the_same_bytes() {
+    let fixture = f2();
+    let off = CompactorConfig {
+        rlog_scatter_route: true,
+        rlog_range_records: RANGE_QUANTUM,
+        ..f2_config(&fixture).await
+    };
+    let on = CompactorConfig {
+        rlog_unit_cpu_budget: true,
+        ..off.clone()
+    };
+    let mut legs = Vec::new();
+    for (name, config) in [("scatter-punch-on", &off), ("scatter-punch-off", &on)] {
+        let knobs = Knobs {
+            cores: Some(3),
+            ..Knobs::default()
+        };
+        let leg = leg(&fixture, config, fresh_scratch(name), knobs).await;
+        assert_eq!(leg.run.report.scatter_rows, unit_rows(&fixture), "{name}");
+        let line = leg.run.line("scatter route built the unit");
+        let spill = leg.run.line("scatter spill wrote the unit's rows");
+        println!("{name}: {:?}", punch_fields(&line));
+        legs.push((
+            punch_fields(&line),
+            log_field(&spill, "scratch_bytes"),
+            snapshot(&leg.store).await,
+        ));
+    }
+    let (punched, spilled, reference) = &legs[0];
+    let (unpunched, same_spill, objects) = &legs[1];
+    if cfg!(target_os = "linux") {
+        let (chosen, calls, bytes) = *punched;
+        assert!(chosen && calls > 0, "{punched:?}");
+        assert!((calls..=*spilled).contains(&bytes), "{punched:?}");
+    } else {
+        assert_eq!(*punched, (true, 0, 0));
+    }
+    assert_eq!(*unpunched, (false, 0, 0));
+    assert_eq!(spilled, same_spill);
+    assert!(reference.len() > fixture.len(), "the unit was published");
+    assert!(objects == reference, "the budgeted leg's objects differ");
+}
+
 /// Issue #5350: F9 built by the route on a CPU share of 3 of 8 usable cores
 /// of 4 physical ones, three times, each on a fresh store and scratch
 /// directory: with [`CompactorConfig::rlog_unit_cpu_low_priority`] off, on

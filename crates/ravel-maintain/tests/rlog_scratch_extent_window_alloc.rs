@@ -37,6 +37,7 @@ fn reader(unit: &Path, fragments: u32) -> ExtentReader {
         extent_target_bytes: 1 << 20,
         directory_memory_budget_bytes: 1 << 30,
         zstd_level: Some(1),
+        ..ExtentConfig::default()
     };
     let mut w = ExtentWriter::create(
         unit,

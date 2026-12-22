@@ -2868,6 +2868,7 @@ mod tests {
             extent_target_bytes: 64 << 10,
             directory_memory_budget_bytes: 512,
             zstd_level: Some(1),
+            ..ExtentConfig::default()
         }
     }
 
