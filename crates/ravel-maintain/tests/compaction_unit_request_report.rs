@@ -18,13 +18,18 @@ mod common;
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use common::{InputSpec, NS_PER_HOUR, bucket_at, raw_series, seed_input};
+use common::{
+    InputSpec, NS_PER_HOUR, bucket_at, raw_series, rlog_catalog_decode_floor_ns, seed_input,
+    seed_rlog_like_inputs, seed_rspan_two_inputs,
+};
 use ravel_commit::keys;
 use ravel_maintain::{
     Bucket, CompactionOutcome, CompactorConfig, FixedClock, PublishOutcome, RequestLedger,
     RequestPhase, RunRequestReport, compact_bucket,
 };
-use ravel_object_store::fault::{FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault};
+use ravel_object_store::fault::{
+    FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+};
 use ravel_object_store::memory::MemoryStore;
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
@@ -233,6 +238,109 @@ async fn a_merged_unit_logs_both_lines_once_and_a_gated_visit_logs_none() {
         .expect("second visit");
     assert_eq!(again, CompactionOutcome::AlreadyCompacted);
     the_two_lines(&bucket);
+}
+
+/// The two catalog load fields, in line order.
+const CATALOG_LOAD_FIELDS: [&str; 2] = ["catalog_load_wall_ns", "catalog_decode_ns_sum"];
+
+/// `bucket`'s catalog load wall and decode sum, asserting the unit logged each
+/// field exactly once, on its latency line.
+fn catalog_load(bucket: &Bucket) -> (u64, u64) {
+    let (requests, latency) = the_two_lines(bucket);
+    let [wall, decode] = CATALOG_LOAD_FIELDS.map(|name| {
+        let named = format!(" {name}=");
+        assert_eq!(latency.matches(&named).count(), 1, "{name}: {latency}");
+        assert_eq!(requests.matches(&named).count(), 0, "{name}: {requests}");
+        num(&latency, name)
+    });
+    (wall, decode)
+}
+
+/// A logs unit's latency line carries the wall time of its catalog load and
+/// the decode time summed over its inputs. With one load in flight over the
+/// in-memory store, the sum is at least the per-input floor times the inputs
+/// and at most the wall.
+///
+/// Fails against a `RequestLedger::record_catalog_decode` that stores instead
+/// of adding: the sum reads one input's time, an eighth of the unit's.
+#[tokio::test]
+async fn a_logs_unit_logs_its_catalog_load_wall_and_decode_sum_once() {
+    const INPUTS: u64 = 8;
+    let _serial = SERIAL.lock().await;
+    capture();
+    let store = MemoryStore::new();
+    let bucket = seed_rlog_like_inputs(&store, FIRST_HOUR + 8, INPUTS).await;
+    let floor = rlog_catalog_decode_floor_ns(&store, &bucket).await;
+    let config = CompactorConfig {
+        input_read_concurrency: 1,
+        ..unit_reporting()
+    };
+
+    let outcome = compact_bucket(&store, &sealed_clock(), &config, &bucket)
+        .await
+        .expect("compact");
+    assert!(published(&outcome), "{outcome:?}");
+
+    let (wall, decode) = catalog_load(&bucket);
+    assert!(
+        decode >= INPUTS * floor,
+        "{decode} ns decoded over {INPUTS} inputs, floor {floor} ns each"
+    );
+    assert!(decode <= wall, "{decode} ns decoded in a {wall} ns load");
+}
+
+/// Metrics and spans units report the wall of their catalog load and 0 for the
+/// decode sum: their loads have no decode timer.
+#[tokio::test]
+async fn metrics_and_spans_units_log_the_wall_and_no_decode() {
+    let _serial = SERIAL.lock().await;
+    capture();
+    let store = MemoryStore::new();
+    let metrics = seed(&store, FIRST_HOUR + 9, 0x900, 2).await;
+    let spans = seed_rspan_two_inputs(&store).await;
+    for bucket in [metrics, spans] {
+        let outcome = compact_bucket(&store, &sealed_clock(), &unit_reporting(), &bucket)
+            .await
+            .expect("compact");
+        assert!(published(&outcome), "{outcome:?}");
+        let (wall, decode) = catalog_load(&bucket);
+        assert!(wall > 0, "{:?}", bucket.signal);
+        assert_eq!(decode, 0, "{:?}", bucket.signal);
+    }
+}
+
+/// A unit whose second catalog load fails still logs the wall up to that
+/// failure and the decode time of the loads that ran.
+///
+/// Fails against a fan-out that returns the load's error before it notes the
+/// wall: the wall reads 0.
+#[tokio::test]
+async fn a_failed_catalog_load_logs_the_wall_and_decode_it_spent() {
+    let _serial = SERIAL.lock().await;
+    capture();
+    let store = FaultStore::new(
+        MemoryStore::new(),
+        FaultPlan::empty().with_rule(
+            Rule::new(Op::Get, ScriptedFault::Permanent("injected".to_string()))
+                .with_key_contains("/l0/")
+                .with_occurrence(Occurrence::Nth(2)),
+        ),
+    );
+    let bucket = seed_rlog_like_inputs(store.inner(), FIRST_HOUR + 10, 3).await;
+    let config = CompactorConfig {
+        input_read_concurrency: 1,
+        ..unit_reporting()
+    };
+
+    let err = compact_bucket(&store, &sealed_clock(), &config, &bucket)
+        .await
+        .expect_err("the second input's GET fails");
+    assert!(err.to_string().contains("injected"), "{err}");
+    assert_eq!(store.fault_count(Op::Get, FaultKind::Permanent), 1);
+
+    let (wall, decode) = catalog_load(&bucket);
+    assert!(decode > 0, "the first input was decoded");
+    assert!(decode <= wall, "{decode} ns decoded in a {wall} ns load");
 }
 
 /// With the setting left off and no ledger installed, a merged bucket logs
