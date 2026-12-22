@@ -55,7 +55,9 @@ Read from the code, the constant (`BlockRangeFetcher::request_cost_bytes`,
    `object_size * (1 - projected_fraction)`, exceed the same
    `effective_whole_object_threshold`. This is decision 2's question
    generalized: a narrower projection changes what the ranged path saves,
-   never what it costs.
+   never what it costs. (Once ADR-2414's coverage-verdict amendment is
+   built, a full drain's route also follows the statement's own coverage
+   verdicts.)
 
 All three are instances of one question -- "is one round trip worth `b`
 saved bytes?" -- and the code already derives them from the one field so
