@@ -930,5 +930,119 @@ class TestChangelogScope(RepoCase):
         self.assertTrue(self.rules(f, "SUPERLATIVE"))
 
 
+class TestMetricsCoverage(RepoCase):
+    """Bidirectional metric coverage between services/ravel-server/src/metrics.rs
+    and docs/guides/observability.md."""
+
+    METRICS_RS = "services/ravel-server/src/metrics.rs"
+    OBS_MD = "docs/guides/observability.md"
+
+    def test_matching_metrics_and_histograms_clean(self):
+        rs = (
+            'fn render(out: &mut String) {\n'
+            '    write_header(out, "ravel_cache_hits_total", "Hits.", "counter");\n'
+            '    write_header(out, "ravel_query_stage_seconds", "Stages.", "histogram");\n'
+            '    write_sample(out, "ravel_query_stage_seconds_bucket", &[], 0);\n'
+            '    write_sample(out, "ravel_query_stage_seconds_count", &[], 0);\n'
+            '    write_sample(out, "ravel_query_stage_seconds_sum", &[], 0);\n'
+            '}\n'
+        )
+        md = (
+            "# Observability\n\n"
+            "### Read cache (`ravel_cache_*`)\n\n"
+            "See [read cache](#read-cache-ravel_cache_) and `ravel_server::diag`.\n\n"
+            "- `ravel_cache_hits_total`\n"
+            "- `ravel_query_stage_seconds_bucket`\n"
+        )
+        f = self.findings({self.METRICS_RS: rs, self.OBS_MD: md})
+        self.assertEqual(self.rules(f, "METRICS"), [])
+
+    def test_undocumented_rendered_metric_fires(self):
+        rs = (
+            'fn render(out: &mut String) {\n'
+            '    write_header(out, "ravel_cache_hits_total", "Hits.", "counter");\n'
+            '    write_header(out, "ravel_cache_max_bytes", "Cap.", "gauge");\n'
+            '}\n'
+        )
+        md = "# Observability\n\n- `ravel_cache_hits_total`\n"
+        f = self.findings({self.METRICS_RS: rs, self.OBS_MD: md})
+        self.assertEqual(
+            [x.key for x in self.rules(f, "METRICS")],
+            ["ravel_cache_max_bytes (undocumented)"],
+        )
+
+    def test_documented_unrendered_metric_fires(self):
+        rs = 'fn render(out: &mut String) { write_header(out, "ravel_cache_hits_total", "H", "counter"); }\n'
+        md = "# Observability\n\n- `ravel_cache_hits_total`\n- `ravel_cache_ghost_total`\n"
+        f = self.findings({self.METRICS_RS: rs, self.OBS_MD: md})
+        self.assertEqual(
+            [x.key for x in self.rules(f, "METRICS")],
+            ["ravel_cache_ghost_total (not rendered)"],
+        )
+
+    def test_test_module_and_comments_ignored_in_metrics_rs(self):
+        rs = (
+            '// "ravel_comment_only_total"\n'
+            '/* nested /* "ravel_nested_block_total" */ comment */\n'
+            'fn render(out: &mut String) {\n'
+            '    write_header(out, "ravel_cache_hits_total", "Hits.", "counter"); // "ravel_trailing_total"\n'
+            '}\n'
+            '#[cfg(test)]\n'
+            'mod tests {\n'
+            '    const X: &str = "ravel_test_only_total";\n'
+            '}\n'
+        )
+        md = (
+            "# Observability\n\n"
+            "- `ravel_cache_hits_total`\n"
+            "- `ravel_test_only_total`\n"
+            "- `ravel_trailing_total`\n"
+            "- `ravel_nested_block_total`\n"
+        )
+        f = self.findings({self.METRICS_RS: rs, self.OBS_MD: md})
+        self.assertEqual(
+            [x.key for x in self.rules(f, "METRICS")],
+            [
+                "ravel_nested_block_total (not rendered)",
+                "ravel_test_only_total (not rendered)",
+                "ravel_trailing_total (not rendered)",
+            ],
+        )
+
+    def test_production_fn_after_cfg_test_module_still_checked(self):
+        rs = (
+            'fn render(out: &mut String) {\n'
+            '    write_header(out, "ravel_cache_hits_total", "Hits.", "counter");\n'
+            '}\n'
+            '#[cfg(test)]\n'
+            '#[allow(clippy::expect_used)]\n'
+            'pub(crate) mod scrape_test_support {\n'
+            '    const BRACES: &str = "}";\n'
+            '    const RAW: &str = r#"{ "ravel_test_ignored_total" }"#;\n'
+            '    const CHAR_BRACE: char = \'}\';\n'
+            '    fn helper() { let _ = "ravel_test_helper_total"; }\n'
+            '}\n'
+            'fn render_tail(out: &mut String) {\n'
+            '    write_header(out, "ravel_tail_undocumented_total", "Tail.", "counter");\n'
+            '}\n'
+        )
+        md = "# Observability\n\n- `ravel_cache_hits_total`\n"
+        f = self.findings({self.METRICS_RS: rs, self.OBS_MD: md})
+        self.assertEqual(
+            [x.key for x in self.rules(f, "METRICS")],
+            ["ravel_tail_undocumented_total (undocumented)"],
+        )
+
+    def test_missing_metrics_source_raises(self):
+        with self.assertRaises(check_docs.CheckError):
+            self.findings({self.OBS_MD: "# Observability\n\n- `ravel_cache_hits_total`\n"})
+
+    def test_missing_observability_doc_raises(self):
+        with self.assertRaises(check_docs.CheckError):
+            self.findings({
+                self.METRICS_RS: 'fn render(out: &mut String) { write_header(out, "ravel_cache_hits_total", "H", "counter"); }\n',
+            })
+
+
 if __name__ == "__main__":
     unittest.main()
