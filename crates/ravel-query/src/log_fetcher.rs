@@ -21905,3 +21905,305 @@ mod failed_get_accounting_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod coverage_verdict_tests {
+    //! ADR-2414's coverage-verdict amendment: a ranged open reports what its
+    //! coverage crossover decided when it decides, before any data read, and
+    //! at most once per sink.
+
+    use super::*;
+    use ravel_catalog::SegmentLevel;
+    use ravel_logseg::writer::ObjectIdentity;
+    use ravel_logseg::{RlogWriter, stream_attrs_bytes};
+    use ravel_object_store::fault::{
+        FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+    };
+    use ravel_object_store::memory::MemoryStore;
+    use ravel_object_store::{ObjectStoreBackend, PutOptions};
+    use ravel_types::logstream::log_stream_id;
+    use std::sync::Mutex;
+    use uuid::Uuid;
+
+    const TENANT: TenantHash = TenantHash([7u8; 16]);
+    const KEY: &str = "t/verdict.rlog";
+    /// The records' timestamps, one block each.
+    const TS: [i64; 4] = [0, 100, 200, 300];
+
+    /// Four one-record blocks whose bytes are nearly all in `body`.
+    fn object() -> Vec<u8> {
+        let cfg = RlogConfig {
+            block_target_records: 1,
+            ..RlogConfig::default()
+        };
+        let mut w = RlogWriter::new(
+            cfg,
+            ObjectIdentity {
+                tenant_hash: TENANT.0,
+                shard: 0,
+                writer_id: [2u8; 16],
+                writer_epoch: 1,
+                writer_seq: 1,
+            },
+        );
+        let resource = vec![("service.name".to_string(), AttrValue::Str("svc".into()))];
+        let mut state = 1u64;
+        for ts in TS {
+            let body = (0..16_384)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    char::from(b'0' + ((state >> 58) as u8))
+                })
+                .collect();
+            w.push(LogRecord {
+                stream_id: log_stream_id(&resource, "scope", "1.0", &[]),
+                stream_attrs: stream_attrs_bytes(&resource, "scope", "1.0", &[]),
+                ts_ns: ts,
+                observed_ts_ns: ts,
+                severity_num: 9,
+                severity_text: "INFO".into(),
+                body,
+                trace_id: None,
+                span_id: None,
+                flags: 0,
+                attrs: Vec::new(),
+            })
+            .expect("push");
+        }
+        w.finish().expect("finish")
+    }
+
+    async fn backend(faults: FaultPlan) -> (Arc<FaultStore<MemoryStore>>, SegmentRef) {
+        let bytes = object();
+        let seg = SegmentRef {
+            data_object_key: KEY.to_string(),
+            object_size: bytes.len() as u64,
+            min_event_ts_ns: TS[0],
+            max_event_ts_ns: TS[3],
+            ingest_hour_bucket: 0,
+            sample_count: 4,
+            series_count: 1,
+            shard: 0,
+            content_hash: *blake3::hash(&bytes).as_bytes(),
+            writer_id: Uuid::from_u128(1),
+            writer_epoch: 1,
+            writer_seq: 1,
+            created_unix_ns: 0,
+            level: SegmentLevel::L0,
+            segment_format_version: u32::from(ravel_logseg::footer::VERSION),
+            declared_column_stats: Default::default(),
+        };
+        let store = Arc::new(FaultStore::new(MemoryStore::new(), faults));
+        store
+            .put(KEY, Bytes::from(bytes), PutOptions::default())
+            .await
+            .expect("put");
+        (store, seg)
+    }
+
+    fn fetcher(store: &Arc<FaultStore<MemoryStore>>) -> LogSegmentFetcher {
+        let store = Arc::clone(store) as Arc<dyn ObjectStoreBackend>;
+        LogSegmentFetcher::new(Arc::clone(&store))
+            .with_block_range(
+                BlockRangeFetcher::new(store)
+                    .with_suffix_len(256)
+                    .with_coalesce_gap(0)
+                    .with_whole_object_threshold(0),
+            )
+            .with_block_range_threshold(0)
+    }
+
+    fn body() -> ColumnSelection {
+        ColumnSelection::fixed_only().with_body()
+    }
+
+    fn severity() -> ColumnSelection {
+        ColumnSelection::fixed_only().with_severity_num()
+    }
+
+    type Verdicts = Arc<Mutex<Vec<CoverageVerdict>>>;
+
+    fn recorder() -> (Verdicts, CoverageVerdictSink) {
+        let verdicts = Verdicts::default();
+        let seen = Arc::clone(&verdicts);
+        let sink = CoverageVerdictSink::new(move |v| seen.lock().expect("lock").push(v));
+        (verdicts, sink)
+    }
+
+    fn seen(verdicts: &Verdicts) -> Vec<CoverageVerdict> {
+        verdicts.lock().expect("lock").clone()
+    }
+
+    /// With every GET held and released one at a time, the verdict is out
+    /// while the open's first data GET is still held: the bytes read so far
+    /// are the probe's and the directories', and the open is unresolved.
+    ///
+    /// Fails against reporting where the open resolves, or after
+    /// `read_v4_whole`'s GET: no verdict is out until the data arrives.
+    #[tokio::test]
+    async fn a_verdict_is_reported_while_the_data_get_is_held() {
+        for (columns, expected) in [
+            (body(), CoverageVerdict::Covered),
+            (severity(), CoverageVerdict::Ranged),
+        ] {
+            let (store, seg) = backend(FaultPlan::empty()).await;
+            let size = seg.object_size;
+            let gate = store.hold(Op::Get, Some(KEY.into()), Occurrence::Always);
+            let (verdicts, sink) = recorder();
+            let fetcher = fetcher(&store).with_coverage_verdict_sink(sink);
+            let accounting = QueryAccounting::new();
+            let reads = accounting.clone();
+            let open = tokio::spawn(async move {
+                let query = LogQuery::new(i64::MIN, i64::MAX);
+                fetcher
+                    .scan_accounted_with_tenant(&seg, TENANT, &query, &columns, &reads)
+                    .await
+            });
+            let wait = std::time::Duration::from_secs(30);
+            let mut released = 0;
+            loop {
+                tokio::time::timeout(wait, gate.wait_until_held(1))
+                    .await
+                    .expect("the open's next GET");
+                if !seen(&verdicts).is_empty() {
+                    break;
+                }
+                for id in gate.held() {
+                    gate.release(id);
+                    released += 1;
+                }
+            }
+            assert_eq!(seen(&verdicts), [expected]);
+            assert!(released >= 1, "the probe came first");
+            assert!(!open.is_finished(), "the open waits on its data GET");
+            let before = accounting.snapshot().s3_bytes(AccountedOp::Get);
+            assert!(
+                before * 8 < size,
+                "{expected:?}: no data read yet, {before} of {size} bytes"
+            );
+
+            let releaser = tokio::spawn(async move {
+                loop {
+                    gate.wait_until_held(1).await;
+                    for id in gate.held() {
+                        gate.release(id);
+                    }
+                }
+            });
+            let scan = tokio::time::timeout(wait, open)
+                .await
+                .expect("the open ends")
+                .expect("task")
+                .expect("open");
+            releaser.abort();
+            assert!(scan.is_some());
+            assert_eq!(seen(&verdicts), [expected], "still one verdict");
+            let read = accounting.snapshot().s3_bytes(AccountedOp::Get) - before;
+            assert_eq!(
+                read == size,
+                expected == CoverageVerdict::Covered,
+                "{expected:?} read {read} of {size}"
+            );
+        }
+    }
+
+    /// Opens carrying one sink report one verdict between them, whichever of
+    /// them reaches the crossover first: a first open that fails on its probe
+    /// reports none, its retry does, and a further reopen adds nothing.
+    #[tokio::test]
+    async fn a_sink_reports_one_verdict_across_retries() {
+        let faults = FaultPlan::empty().with_rule(
+            Rule::new(Op::Get, ScriptedFault::Permanent("injected".into()))
+                .with_occurrence(Occurrence::Nth(1)),
+        );
+        let (store, seg) = backend(faults).await;
+        let (verdicts, sink) = recorder();
+        let fetcher = fetcher(&store).with_coverage_verdict_sink(sink);
+        let query = LogQuery::new(i64::MIN, i64::MAX);
+        let accounting = QueryAccounting::new();
+        let open = |columns: ColumnSelection| {
+            let (fetcher, seg, query, accounting) = (&fetcher, &seg, &query, &accounting);
+            async move {
+                fetcher
+                    .scan_accounted_with_tenant(seg, TENANT, query, &columns, accounting)
+                    .await
+                    .map(|scan| scan.is_some())
+            }
+        };
+        assert!(open(body()).await.is_err());
+        assert_eq!(store.fault_count(Op::Get, FaultKind::Permanent), 1);
+        assert!(seen(&verdicts).is_empty(), "failed before the crossover");
+        assert!(open(body()).await.expect("retry"));
+        assert_eq!(seen(&verdicts), [CoverageVerdict::Covered]);
+        assert!(open(severity()).await.expect("reopen"));
+        assert_eq!(seen(&verdicts), [CoverageVerdict::Covered]);
+    }
+
+    /// An open with no coverage decision reports none: one outside the
+    /// object's window, one whose window holds no block, one read whole under
+    /// the routing threshold, and one on the whole-object entry point.
+    #[tokio::test]
+    async fn an_open_without_a_coverage_decision_reports_nothing() {
+        let (store, seg) = backend(FaultPlan::empty()).await;
+        let accounting = QueryAccounting::new();
+        let all = LogQuery::new(i64::MIN, i64::MAX);
+        let (verdicts, sink) = recorder();
+        let ranged = fetcher(&store).with_coverage_verdict_sink(sink);
+        for (query, opens) in [
+            (LogQuery::new(1_000, 2_000), false),
+            (LogQuery::new(140, 160), true),
+        ] {
+            let scan = ranged
+                .scan_accounted_with_tenant(&seg, TENANT, &query, &body(), &accounting)
+                .await
+                .expect("open");
+            assert_eq!(scan.is_some(), opens);
+        }
+        let under_threshold = ranged.clone().with_block_range_threshold(seg.object_size);
+        for scan in [
+            under_threshold
+                .scan_accounted_with_tenant(&seg, TENANT, &all, &body(), &accounting)
+                .await,
+            ranged
+                .scan_whole_accounted_with_tenant(&seg, TENANT, &all, &body(), &accounting)
+                .await,
+        ] {
+            assert!(scan.expect("open").is_some());
+        }
+        assert!(seen(&verdicts).is_empty(), "{:?}", seen(&verdicts));
+
+        // The control: the same sink on the same object does report.
+        ranged
+            .scan_accounted_with_tenant(&seg, TENANT, &all, &body(), &accounting)
+            .await
+            .expect("open");
+        assert_eq!(seen(&verdicts), [CoverageVerdict::Covered]);
+    }
+
+    /// Replacing the block-range fetcher keeps the sink, as it keeps the
+    /// re-fetch scope.
+    #[tokio::test]
+    async fn the_sink_survives_a_block_range_replacement() {
+        let (store, seg) = backend(FaultPlan::empty()).await;
+        let (verdicts, sink) = recorder();
+        let base = fetcher(&store);
+        let replaced = LogSegmentFetcher::new(Arc::clone(&store) as Arc<dyn ObjectStoreBackend>)
+            .with_coverage_verdict_sink(sink)
+            .with_block_range(base.block_range_fetcher().clone())
+            .with_block_range_threshold(0);
+        replaced
+            .scan_accounted_with_tenant(
+                &seg,
+                TENANT,
+                &LogQuery::new(i64::MIN, i64::MAX),
+                &body(),
+                &QueryAccounting::new(),
+            )
+            .await
+            .expect("open");
+        assert_eq!(seen(&verdicts), [CoverageVerdict::Covered]);
+    }
+}

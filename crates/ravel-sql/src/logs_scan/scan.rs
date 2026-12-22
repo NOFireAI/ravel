@@ -3188,6 +3188,10 @@ mod unit_tallies_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
+mod coverage_verdict_tests;
+
+#[cfg(test)]
 #[allow(clippy::expect_used)]
 mod fast_path_prefetch_tests {
     //! ADR-2414 decision A2: on the ranged whole-segment fast path a partition

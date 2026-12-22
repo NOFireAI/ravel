@@ -155,3 +155,74 @@ impl Drop for SampleOpen {
         self.route.settle(self.ordinal, false);
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use futures::task::noop_waker;
+
+    /// The decision once the sample's opens settle with `verdicts`, `None`
+    /// for one dropped without a verdict.
+    fn decide(verdicts: &[Option<bool>]) -> Option<DrainDecision> {
+        let route = Arc::new(DrainRoute::new(0..verdicts.len(), 1));
+        for (ordinal, verdict) in verdicts.iter().enumerate() {
+            assert_eq!(route.decision(), None, "undecided before the last");
+            let open = route.sample_open(ordinal).expect("in the sample");
+            if let Some(covered) = verdict {
+                route.settle(ordinal, *covered);
+            }
+            drop(open);
+        }
+        route.decision()
+    }
+
+    #[test]
+    fn whole_needs_more_than_half_of_the_sample_covered() {
+        use DrainDecision::{PerSegment, Whole};
+        let (c, r) = (Some(true), Some(false));
+        for (verdicts, expected) in [
+            (vec![c], Whole),
+            (vec![r], PerSegment),
+            (vec![None], PerSegment),
+            (vec![c, r], PerSegment),
+            (vec![c, None], PerSegment),
+            (vec![c, c, r], Whole),
+            (vec![r, c, c], Whole),
+            (vec![c, None, None], PerSegment),
+            (vec![c, c, None], Whole),
+        ] {
+            assert_eq!(decide(&verdicts), Some(expected), "{verdicts:?}");
+        }
+    }
+
+    /// A segment settles once: neither its open ending nor a second verdict
+    /// changes what the first one counted, and one outside the sample counts
+    /// nothing.
+    #[test]
+    fn a_segment_counts_once() {
+        let route = Arc::new(DrainRoute::new([3, 5, 7], 1));
+        assert!(route.sample_open(4).is_none());
+        for ordinal in [3, 3, 4, 3, 5] {
+            route.settle(ordinal, true);
+        }
+        assert!(route.sample_open(3).is_none(), "already settled");
+        assert_eq!(route.decision(), None, "segment 7 is still out");
+        route.settle(7, false);
+        assert_eq!(route.decision(), Some(DrainDecision::Whole));
+        for ordinal in [3, 5, 7] {
+            route.settle(ordinal, false);
+        }
+        assert_eq!(route.decision(), Some(DrainDecision::Whole), "final");
+    }
+
+    #[test]
+    fn an_empty_sample_is_decided_at_once() {
+        let route = DrainRoute::new([], 2);
+        let waker = noop_waker();
+        assert_eq!(
+            route.poll_decision(0, &Context::from_waker(&waker)),
+            Some(DrainDecision::PerSegment)
+        );
+    }
+}
