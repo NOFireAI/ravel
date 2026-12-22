@@ -13,7 +13,8 @@ changes.
 Implemented: A1 to A3 in `crates/ravel-query/src/config.rs`,
 `crates/ravel-query/src/log_fetcher.rs` and `crates/ravel-sql/src/logs_scan/`,
 B1 in `services/ravel-server/src/config.rs`, B2 as revised by the #2416
-amendment, and B3 in `docs/internal/clickbench-aws-runbook.md`.
+amendment, and B3 in `docs/internal/clickbench-aws-runbook.md`. The
+coverage-verdict amendment (2026-12-22) is proposed and not built.
 
 ## Context
 
@@ -96,7 +97,9 @@ whole-segment fast path prefetches the ranges of its next segments while the
 current one decodes, bounded by its share of the store GET concurrency
 (`store_get_concurrency / partitions`, at least 2), so a partition's wall
 time is its bytes over its share of throughput, not its round trips times
-the latency. Pinned by a `FaultStore::hold` test: with a partition owning
+the latency. Once the coverage-verdict amendment below is built, read-ahead
+on a full drain waits for the statement's first coverage verdict. Pinned by a
+`FaultStore::hold` test: with a partition owning
 three segments and the first segment's range GET held, the second segment's
 range GETs are issued before the hold releases; today they are not.
 Within one statement a current open is reported refused by the fetch memory
@@ -369,6 +372,8 @@ columns holding most of an object's bytes) is estimated to skip more than it
 does and is routed ranged; if its pages then cover 75% of the object the
 coverage crossover reads it whole after the probe and directory reads, and
 below that it pays the ranged requests for a smaller saving than estimated.
+The coverage-verdict amendment below, once built, routes a full drain's
+later segments whole once the statement's own covered verdicts lead.
 Lowering the break-even from five request costs to three widens the band of
 object sizes where that misroute can happen. On the reference box the two
 wide statements of the suite moved inside their noise (4.83 and 6.02 s cold
@@ -436,3 +441,147 @@ Pinned by `an_open_refused_by_its_own_fan_out_waits_for_a_turn`,
 `a_narrowed_wait_is_bounded` and `a_stale_narrowed_head_delays_a_sibling_once`
 (ravel-sql `logs_scan::scan`). The scan counts each narrowing in
 `fan_out_narrowings`, which `SqlStats::scan_timing` sums over partitions.
+
+## Amendment (2026-12-22): a full drain routes on its own coverage verdicts (issue #5398)
+
+<!-- amendment-applies: sections="Track A: narrow projections|Amendment (2026-10-04): the cost-based projection break-even is three request costs (issue #2555)" pointer="coverage-verdict amendment" -->
+
+Status: proposed (2026-12-22), not built. The text below states the rule
+the code change is to build; until it merges, the code routes as the
+sections above describe.
+
+This is the coverage-verdict amendment. It changes how a full drain on the
+whole-segment fast path (ADR-0102's #5335 amendment: no pushed fetch, no
+limit hint, no confirmed TopK) chooses between a ranged and a whole-object
+open, and when decision A2's read-ahead may start on one. The static deal
+(a fetch, a limit hint or a confirmed TopK) is unchanged. So are
+`ranged_projection_pays`, the break-even, the 0.75 coverage crossover and
+every query answer: only the route of later segments and the timing of
+read-ahead change.
+
+**Why.** The three-request-cost amendment's known limit, a statement narrow by
+column count and wide by bytes, is the shape of the searchbench full scans.
+Nine of them read `body`, `ts` and `stream_ref`, 3 of the tenant's 13 object
+columns (10 fixed and 3 declared by the searchbench load), so the count
+ratio is 0.23 and every object above 24.57 MB routes ranged: 263 of 395.
+Q58 reads one more column, so its cut is 27.30 MB and 252 objects route
+ranged. `body` holds most of each object's bytes, so every one of those
+opens reads the whole object after its probe. Without the read cache each
+costs exactly one more GET than request-minimal (688 to 691 against 425 to
+428 per statement, 677 to 680 for Q58; issue #5398 comment 7930678285).
+The route saves no bytes. What it adds is a probe per object and A2's
+read-ahead, which runs only behind a ranged open and claims only ranged
+queue heads. At 64 partitions and 64 GET permits, the srv2 server run spent
+9 to 12.5 s per round of 30 calls with the network idle and at least 6 cores
+busy, against 1.1 to 2.6 s with every object read whole. While busy, the
+network ran at the same 1.87 GB/s in every cell. With every object read
+whole, the ten statements took 85.41 s at 64/64 against 85.96 s at 32/32;
+on this route they took 91.95 s against 85.39 s (comment 7928994101). The
+catalog carries no per-column byte sizes (`SegmentRef`), so the estimate
+cannot be weighted by bytes before any I/O without a catalog format change.
+
+**Decision.** Each full drain keeps, shared by its partitions, two verdict
+counts and one switch:
+
+- **Verdicts.** A fast-path ranged open reaches the fetcher through
+  `tenant_bytes_with_footer` and `fetch_object_with_footer_impl`, which sends
+  a version-4 object to `fetch_object_v4`. There, after the probe and
+  directory reads and before any data read, the coverage crossover decides.
+  It either sends the open to `read_v4_whole` (either of its two crossovers;
+  `FetchStats::whole_object` is then set), which records a covered verdict,
+  or places ranges, which records a ranged verdict. The verdict is recorded
+  when the crossover decides, not when the open resolves. A verdict is
+  recorded once per open; a retry or an `attrs_raw` reopen of the same
+  segment does not record a second one.
+- **Switch.** At each take from the queue and each read-ahead claim, if the
+  covered count exceeds the ranged count, the switch is set. It is one-way:
+  ranged verdicts from opens already in flight do not clear it. Once it is
+  set, a segment `ranged_projection_pays` routes ranged is opened whole, with
+  no probe.
+- **Read-ahead hold.** On a full drain no read-ahead is claimed until the
+  statement has recorded its first verdict, or until a ranged open of the
+  statement has ended without one (an error, or an open that read nothing).
+  Decision A2 is otherwise unchanged. Read-ahead claims only ranged heads, so
+  once the switch is set none are claimed.
+
+So at most one ranged open per partition is issued before the first verdict,
+and a statement whose first verdicts are covered claims no read-ahead.
+
+**Not chosen.**
+
+- Weighting the fraction by per-column bytes from the catalog: it needs a
+  catalog format change and the ingest and fold work to fill it, for a
+  figure the statement's own first probe already measures.
+- A fixed weight per column (`body` heavy): a guess about one tenant's data.
+- Letting read-ahead claim whole-object heads past the route boundary: of the
+  9 to 12.5 s per round it would address only the pauses at the boundary,
+  3.7 to 5.6 s, and not decode finishing after the call's last byte.
+- The switch without the hold: every partition would claim a ranged
+  read-ahead behind its first open before any verdict, so at 64 partitions
+  the 128 largest objects, 7.70 GB of 13.61 GB, would still be read with
+  read-ahead.
+- `request-minimal` as the default policy: it gives up the ranged route for
+  the statements that save bytes on it (decision A3).
+
+**Cost.** A tenant whose objects differ in how much of them one projection
+covers can have a segment opened whole after covered verdicts lead that would
+have read ranged below 0.75 coverage. That segment moves up to its whole size
+where the ranged read would have moved its projected pages, and pays one
+request where the ranged read would have paid several. The queue is largest
+first, so the verdicts that decide come from the largest objects.
+
+The hold costs every full drain that does read ranged, the statements A2
+exists for. Each partition's first read-ahead starts after the statement's
+first verdict instead of with its first open: one probe and directory read
+later, about one to two request latencies (70 ms each on the reference
+profile). The A3 one-column statement (`SELECT COUNT(*) FROM logs WHERE
+"AdvEngineID" <> 0`) is such a drain, since a `NumNotEq` arm is
+route-neutral. It is bound by requests and measured 1.97 s cold in a probe
+and 2.05 s in the sweep, at the edge of A3's under-2 s band. It may move by
+up to about 0.2 s.
+
+**Expected** (predicted, from the srv2 cells in comment 7928994101; a server
+run measures them against a pre-registration on #5398 before this is called
+built):
+
+| figure | expected | miss | basis |
+|---|---|---|---|
+| ten full scans, sum at 64/64 over 32/32 (cost-based, cache on) | about 0.99 | above 1.02 | predicted from the request-minimal cells, 0.994, comment 7928994101 |
+| ten full scans, sum at 32/32 | 85.4 s plus or minus 3% | outside | predicted from the cost-based cell, 85.39 s, comment 7928994101; base-a rounds spread 292 to 300 s |
+| GETs per full scan without the cache | request-minimal count plus at most the partition count | above | predicted from the decision; counts in comment 7930678285 |
+| ranged opens per full scan | at most the partition count | above | predicted from the decision |
+| the A3 one-column statement, route | ranged and whole open counts as today | any change | predicted: its verdicts are ranged, so the switch stays clear |
+| the A3 one-column statement, cold wall | at most 0.2 s above its 2.05 s sweep figure | above | predicted from the hold, one to two request latencies |
+
+**What this makes false elsewhere, fixed with the code change.** The
+`logs_scan` module doc says every relevant segment is opened "through the
+read route chosen for it below" and that a cold full drain's GET count
+equals the static deal's; both gain the full-drain exception. ADR-0102's
+#5335 amendment says the same two things and carries a pointer here, as
+does ADR-0904 decision 3 ("opens by column chunk ... exactly when"). The
+`ranged_opens` row in `crates/ravel-bench/cost_regression_bands.toml` pins
+request-minimal at zero and is unchanged.
+
+**Tests the code change adds.** In ravel-sql `logs_scan`: a full drain over
+objects narrow by count and wide by bytes, partitions polled in turn,
+issues at most one ranged open per partition and then only whole opens, and
+claims no read-ahead; the same drain over objects narrow by bytes too opens
+every one ranged and claims read-ahead as before; a static-deal scan of the
+first fixture routes exactly as today. The tests the three-request-cost
+amendment names stand unchanged. The server-level check follows
+`logs_fetch_policy_e2e`, which already asserts both open counters.
+
+```mermaid
+flowchart LR
+    T[full drain takes or claims a segment] --> P{ranged_projection_pays?}
+    P -->|no| W[whole-object open]
+    P -->|yes| V{covered verdicts > ranged verdicts?}
+    V -->|yes| W
+    V -->|no| R[ranged open: probe, directories]
+    R --> C{coverage crossover}
+    C -->|covered| CW[record covered; read whole]
+    C -->|ranged| CR[record ranged; place ranges]
+    R -.-> H{read-ahead: any verdict yet?}
+    H -->|no| N[hold]
+    H -->|yes| A[A2 claim, ranged heads only]
+```
