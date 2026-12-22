@@ -38,7 +38,7 @@ unset exits non-zero and names it (`sb_require` in `lib.sh`).
 | `RAVEL_SB_SLICE_MARGIN_SECS` | no | Seconds past the hour boundary `load-paced` waits before the next slice (default 120, below 3600) |
 | `RAVEL_SB_MAINTAIN_KEY_FILE` | no | For `start-maintain`: the maintain key file (ADR-3130) the maintain server signs its registry record with. Unset, `start-maintain` writes a fresh key to `maintain.key` in the state directory. It must not be passed in `RAVEL_SB_SERVER_EXTRA_FLAGS`, which the count check's query server also reads |
 | `RAVEL_SB_MAINTAIN_WAIT` | no | Seconds `start-maintain` waits for every bucket to be sealed and compacted (default 21600) |
-| `RAVEL_SB_MIN_INDEXED_OUTPUTS` | no | The fewest compaction outputs that must publish a count index for `start-maintain` to pass (default 1). Set it to the pre-registered count less the predicted scatter outputs, so a run whose outputs all took the scatter route, or built no index, fails |
+| `RAVEL_SB_MIN_INDEXED_OUTPUTS` | no | The fewest compaction outputs that must publish a count index for `start-maintain` to pass (default 1). Set it to the pre-registered output count, so a run whose outputs built no index fails |
 | `RAVEL_SB_TEST_CLOCK` | no | Test hook: a file holding epoch seconds that `load-paced` and `start-maintain` read as the clock and add to instead of sleeping, and whose presence `stamps` records as `test_clock`. Never set it in a run |
 | `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log`. It must not carry a `--mode` other than `query`, a second `--mode`, `--disable-maintenance`, `--audit-mode`, `--alert-rules-file`, `--cache-max-bytes`, `--cache-admit`, `--decoded-cache-max-bytes`, `--disable-cache` or a newline: `start` refuses them. `start` also refuses a `RAVEL_AUDIT_MODE` other than `off` |
 | `RAVEL_SB_CACHE_MODE` | no | The cache flags `start` passes. `tail` (the default): `--cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0`, the cache ADR-5087 decision 2 sets for the ordinary driver's runs. `warm`: none, so the server runs at its own cache defaults. `cold`: `--cache-max-bytes 0 --decoded-cache-max-bytes 0`. Any other value is refused. The ordinary driver sets no mode and so gets `tail`; `rounds` sets `cold` or `warm` for each start |
@@ -261,10 +261,11 @@ fresh bucket:
    eligible, unsealed or stranded rows, and stops the server. It then takes
    `outputs_total`, the sum of the last backlog report's
    `winning_compaction_records`, records it in `stamps.log`, and fails unless
-   it is above 0 and equals the server log's `count index published` lines
-   plus its `scatter route built the unit` lines: an output that built no
-   count index because its share was too small or for its tokenizer logs
-   neither line. It runs `catalog fold --writers-stopped`, fails if `rlog
+   it is above 0 and equals the server log's `count index published` lines.
+   Every compaction route, the scatter route included, builds and publishes
+   the index, so an output with no such line built none (its share was too
+   small or its tokenizer check failed, neither of which logs a line) or
+   did not publish it. It runs `catalog fold --writers-stopped`, fails if `rlog
    footprint` still resolves an L0 object, starts a query server with
    `start`, and requires `SELECT count(*) FROM logs` to equal the rows
    `load-paced` wrote. It stops the server and fails as soon as the server
@@ -311,13 +312,15 @@ fresh bucket:
    `server_log` (the
    maintain server's log), `outputs_route_scatter`, `outputs_index_published`,
    `outputs_index_not_published`, `outputs_index_abandoned`,
-   `outputs_not_published_by_reason`, `outputs_not_built_by_reason` (each a
-   count of that server log's lines, the last two as `reason:count` pairs or
-   `none`), `compat_status` (`family:version` pairs, or `absent`) and
+   `outputs_not_published_by_reason` (each a count of that server log's
+   lines, the last as `reason:count` pairs or `none`), `compat_status` (`family:version` pairs, or `absent`) and
    `test_clock` (`set` when `RAVEL_SB_TEST_CLOCK` is set, else `unset`). The
-   only not-built reason the server logs per output is the scatter route
-   (`scatter route built the unit`); `signal_not_logs`, `share_too_small`
-   and `tokenizer` are not logged per output and do not appear.
+   server logs no per-output line for an output that built no index
+   (`signal_not_logs`, `share_too_small`, `tokenizer`), so there is no
+   not-built count; `start-maintain` fails on such an output.
+   `outputs_route_scatter` counts the outputs the scatter route built, each
+   of which also counts under `outputs_index_published` when its index
+   published.
 
 ### `rounds`
 

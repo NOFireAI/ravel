@@ -202,11 +202,11 @@ scatter="$(plain_log | grep -cF 'scatter route built the unit')"
 printf '%s maintain compacted buckets=%s polls=%s outputs_total=%s outputs_index_published=%s outputs_route_scatter=%s\n' \
   "$(sb_utc_now)" "$total" "$passes" "$outputs_total" "$published" "$scatter" >>"$state/stamps.log"
 [ "$outputs_total" -gt 0 ] || sb_die "the last backlog ($out) counts no winning compaction record"
-[ $((published + scatter)) = "$outputs_total" ] \
-  || sb_die "of $outputs_total compaction outputs (winning records in $out), $published published a count index and $scatter took the scatter route; the rest built none, and the server logs no line for share_too_small or tokenizer; see $log"
+[ "$published" = "$outputs_total" ] \
+  || sb_die "of $outputs_total compaction outputs (winning records in $out), $published published a count index ($scatter took the scatter route); every route builds one, so the rest built none or did not publish it, and the server logs no line for share_too_small or tokenizer; see $log"
 min_indexed="${RAVEL_SB_MIN_INDEXED_OUTPUTS:-1}"
 [ -n "${RAVEL_SB_MIN_INDEXED_OUTPUTS:-}" ] \
-  || printf 'ravel adapter: RAVEL_SB_MIN_INDEXED_OUTPUTS is unset, so only 1 published index is required: %s of %s outputs published an index and %s took the scatter route; set it from the pre-registered count\n' \
+  || printf 'ravel adapter: RAVEL_SB_MIN_INDEXED_OUTPUTS is unset, so only 1 published index is required: %s of %s outputs published an index (%s took the scatter route); set it from the pre-registered count\n' \
     "$published" "$outputs_total" "$scatter" >&2
 [[ "$min_indexed" =~ ^[0-9]+$ ]] || sb_die "RAVEL_SB_MIN_INDEXED_OUTPUTS must be a whole number: $min_indexed"
 [ "$published" -ge "$min_indexed" ] \

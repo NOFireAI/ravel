@@ -1437,23 +1437,34 @@ RAVEL_SB_MAINTAIN_KEY_FILE="$S3T/mkey" s3t_sm_run
 check "start-maintain: RAVEL_SB_MAINTAIN_KEY_FILE reaches the maintain server and not the query server" \
   eval '[ "$RC" = 0 ] && head -n 1 "$S3T/server.argv" | grep -q -- "--maintain-key-file $S3T/mkey" && ! grep -- "--mode query" "$S3T/server.argv" | grep -q -- "--maintain-key-file"'
 s3t_stop
-# Catches: a done check that ignores outputs without a log line. Two winning
-# records, one published count index, no scatter line: one output built no
-# index (share_too_small or tokenizer) and logged nothing.
+# Catches: a done check that ignores outputs without a published index. Two
+# winning records, one published count index: the other built none
+# (share_too_small or tokenizer) and logged nothing.
 s3t_sm_prep
 printf '%s\n' "$RESOLVED_LINE" "$PUBLISHED_LINE" >"$S3T/maintain-log.txt"
 s3t_sm_run
-check "start-maintain: published plus scatter below outputs_total fails before the fold" \
-  eval '[ "$RC" = 1 ] && grep -q "of 2 compaction outputs (winning records in .*), 1 published a count index and 0 took the scatter route" "$TMP/err" \
+check "start-maintain: published below outputs_total fails before the fold" \
+  eval '[ "$RC" = 1 ] && grep -q "of 2 compaction outputs (winning records in .*), 1 published a count index (0 took the scatter route)" "$TMP/err" \
     && ! grep -q "catalog fold" "$S3T/cli.argv"'
 s3t_stop
+# Catches: a check that counts a scatter output as done without its index.
+# The scatter route builds and publishes the index like every route, so a
+# scatter line does not stand in for a published line.
 s3t_sm_prep
 printf '%s\n' "$RESOLVED_LINE" "$PUBLISHED_LINE" \
   ' INFO ravel_maintain::rlog::scatter: scatter route built the unit signal=Logs shard=1' >"$S3T/maintain-log.txt"
 s3t_sm_run
-check "start-maintain: one published plus one scatter output of two passes" eq "$RC" 0
-check "start-maintain: with RAVEL_SB_MIN_INDEXED_OUTPUTS unset, prints the published and scatter split" \
-  grep -qF "RAVEL_SB_MIN_INDEXED_OUTPUTS is unset, so only 1 published index is required: 1 of 2 outputs published an index and 1 took the scatter route" "$TMP/err"
+check "start-maintain: a scatter output with no published index fails before the fold" \
+  eval '[ "$RC" = 1 ] && grep -q "of 2 compaction outputs (winning records in .*), 1 published a count index (1 took the scatter route)" "$TMP/err" \
+    && ! grep -q "catalog fold" "$S3T/cli.argv"'
+s3t_stop
+s3t_sm_prep
+printf '%s\n' "$RESOLVED_LINE" "$PUBLISHED_LINE" "$PUBLISHED_LINE" \
+  ' INFO ravel_maintain::rlog::scatter: scatter route built the unit signal=Logs shard=1' >"$S3T/maintain-log.txt"
+s3t_sm_run
+check "start-maintain: two published indexes of two outputs, one on the scatter route, passes" eq "$RC" 0
+check "start-maintain: with RAVEL_SB_MIN_INDEXED_OUTPUTS unset, prints the published count and the scatter route's share" \
+  grep -qF "RAVEL_SB_MIN_INDEXED_OUTPUTS is unset, so only 1 published index is required: 2 of 2 outputs published an index (1 took the scatter route)" "$TMP/err"
 s3t_stop
 # Catches: a done check that passes when every output took the scatter route,
 # so no count index exists and every query scans.
@@ -1463,15 +1474,14 @@ printf '%s\n' "$RESOLVED_LINE" \
   ' INFO ravel_maintain::rlog::scatter: scatter route built the unit signal=Logs shard=1' >"$S3T/maintain-log.txt"
 s3t_sm_run
 check "start-maintain: an all-scatter run with no published index fails before the fold" \
-  eval '[ "$RC" = 1 ] && grep -q "only 0 of 2 compaction outputs published a count index (2 took the scatter route)" "$TMP/err" \
+  eval '[ "$RC" = 1 ] && grep -q "of 2 compaction outputs (winning records in .*), 0 published a count index (2 took the scatter route)" "$TMP/err" \
     && ! grep -q "catalog fold" "$S3T/cli.argv"'
 s3t_stop
 s3t_sm_prep
-printf '%s\n' "$RESOLVED_LINE" "$PUBLISHED_LINE" \
-  ' INFO ravel_maintain::rlog::scatter: scatter route built the unit signal=Logs shard=1' >"$S3T/maintain-log.txt"
-RAVEL_SB_MIN_INDEXED_OUTPUTS=2 s3t_sm_run
+printf '%s\n' "$RESOLVED_LINE" "$PUBLISHED_LINE" "$PUBLISHED_LINE" >"$S3T/maintain-log.txt"
+RAVEL_SB_MIN_INDEXED_OUTPUTS=3 s3t_sm_run
 check "start-maintain: fewer published indexes than RAVEL_SB_MIN_INDEXED_OUTPUTS fails" \
-  eval '[ "$RC" = 1 ] && grep -q "requires at least 2" "$TMP/err"'
+  eval '[ "$RC" = 1 ] && grep -q "requires at least 3" "$TMP/err"'
 s3t_stop
 # Catches: a done check that ignores late_rows. Both buckets are otherwise
 # done on the first poll.
@@ -1585,7 +1595,7 @@ printf '{"total":{"object_count":3,"total_bytes":4567},"objects":[%s,%s,%s]}\n' 
   '{"key":"t/abc123/l/l1/1/491000/c.0000.d.rseg","level":1}' >"$S3T/footprint.json"
 rm -f "$S3T/backlog-1.json"
 printf '{"buckets":[%s,%s]}\n' "$(bucket_json 0 true 1 0)" "$(bucket_json 1 true 2 0)" >"$S3T/backlog-last.json"
-STAMP_KEYS="stamp_phase objects l0_objects live_objects live_bytes cidx_objects pending_erasure fold_watermark outputs_total server_log outputs_route_scatter outputs_index_published outputs_index_not_published outputs_index_abandoned outputs_not_published_by_reason outputs_not_built_by_reason compat_status test_clock"
+STAMP_KEYS="stamp_phase objects l0_objects live_objects live_bytes cidx_objects pending_erasure fold_watermark outputs_total server_log outputs_route_scatter outputs_index_published outputs_index_not_published outputs_index_abandoned outputs_not_published_by_reason compat_status test_clock"
 once_each() {
   local k n
   for k in $STAMP_KEYS; do
@@ -1599,7 +1609,7 @@ check "stamps before: exits 0" eq "$RC" 0
 check "stamps before: prints each key exactly once" once_each
 check "stamps before: with no maintain server log every output count is 0" \
   eq "$(grep -E '^(server_log|outputs_[a-z]+_)' "$TMP/out" | paste -sd' ' -)" \
-  "server_log=none outputs_route_scatter=0 outputs_index_published=0 outputs_index_not_published=0 outputs_index_abandoned=0 outputs_not_published_by_reason=none outputs_not_built_by_reason=none"
+  "server_log=none outputs_route_scatter=0 outputs_index_published=0 outputs_index_not_published=0 outputs_index_abandoned=0 outputs_not_published_by_reason=none"
 mkdir -p "$S3T/state"
 printf '7\n' >"$S3T/state/maintain.count"
 {
@@ -1616,7 +1626,7 @@ check "stamps after: store figures" \
   "stamp_phase=after objects=8 l0_objects=1 live_objects=3 live_bytes=4567 cidx_objects=2 pending_erasure=1 fold_watermark=491002 outputs_total=3"
 check "stamps after: outputs by route and reason from the server log" \
   eq "$(grep -E '^outputs_[a-z]+_' "$TMP/out" | paste -sd' ' -)" \
-  "outputs_route_scatter=1 outputs_index_published=2 outputs_index_not_published=1 outputs_index_abandoned=0 outputs_not_published_by_reason=record_ceiling:1 outputs_not_built_by_reason=scatter:1"
+  "outputs_route_scatter=1 outputs_index_published=2 outputs_index_not_published=1 outputs_index_abandoned=0 outputs_not_published_by_reason=record_ceiling:1"
 check "stamps after: compat_status=absent on a store with no sys/compat" \
   grep -qx 'compat_status=absent' "$TMP/out"
 check "stamps: appends one stamps line per call to stamps.log" \
