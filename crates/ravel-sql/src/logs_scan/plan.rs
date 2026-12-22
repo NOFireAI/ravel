@@ -1418,13 +1418,30 @@ impl PlanCounts {
 /// is published and only shrinks; a partition that finds it empty is done.
 pub(super) struct UnitQueue {
     units: std::sync::Mutex<VecDeque<OwnedSeg>>,
+    route: Option<Arc<DrainRoute>>,
 }
 
 impl UnitQueue {
     pub(super) fn new(units: VecDeque<OwnedSeg>) -> Self {
         UnitQueue {
             units: std::sync::Mutex::new(units),
+            route: None,
         }
+    }
+
+    /// [`Self::new`] for a full drain that decides its route from `route`'s
+    /// sample (ADR-2414's coverage-verdict amendment).
+    pub(super) fn with_route(units: VecDeque<OwnedSeg>, route: Arc<DrainRoute>) -> Self {
+        UnitQueue {
+            route: Some(route),
+            ..UnitQueue::new(units)
+        }
+    }
+
+    /// The drain's shared route decision; `None` for every queue whose
+    /// segments each keep their own route.
+    pub(super) fn route(&self) -> Option<&Arc<DrainRoute>> {
+        self.route.as_ref()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<OwnedSeg>> {
@@ -1541,15 +1558,17 @@ impl RoundTicket {
         self.rounds.members
     }
 
-    /// The round's queue, published by `publish` on the round's first call.
+    /// The round's queue of the units `publish` returns on the round's first
+    /// call.
     pub(super) fn queue(&self, publish: impl FnOnce() -> VecDeque<OwnedSeg>) -> Arc<UnitQueue> {
+        self.queue_with(|| UnitQueue::new(publish()))
+    }
+
+    /// The round's queue, built by `publish` on the round's first call.
+    pub(super) fn queue_with(&self, publish: impl FnOnce() -> UnitQueue) -> Arc<UnitQueue> {
         let mut state = self.rounds.lock();
         match state.rounds.get_mut(self.round) {
-            Some(round) => Arc::clone(
-                round
-                    .queue
-                    .get_or_insert_with(|| Arc::new(UnitQueue::new(publish()))),
-            ),
+            Some(round) => Arc::clone(round.queue.get_or_insert_with(|| Arc::new(publish()))),
             None => Arc::new(UnitQueue::new(VecDeque::new())),
         }
     }

@@ -37,7 +37,7 @@
 #![cfg(feature = "sql")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,6 +47,7 @@ use ravel_commit::record::NewCommitRecord;
 use ravel_commit::{keys, publish, record};
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{AttrValue, LogRecord, RlogConfig, RlogWriter, stream_attrs_bytes};
+use ravel_object_store::fault::{FaultPlan, FaultStore, GateHandle, Occurrence, Op};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{ObjectStoreBackend, PutOptions};
 use ravel_query::http::StaticBearerTokenResolver;
@@ -207,10 +208,23 @@ struct Routed {
 /// Publish the fixture, resolve `argv` the way `ravel_server::start` does, and
 /// run the narrow-projection statement through the resulting SQL state.
 async fn run(argv: &[&str]) -> Routed {
-    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    // `ts` alone: the narrow projection the route hinges on. No predicate, so
+    // the whole-segment fast path is not rejected for a block predicate.
+    let store = Arc::new(MemoryStore::new());
+    run_statement(argv, store, SEGMENTS, "SELECT ts FROM logs").await
+}
+
+/// [`run`] of `sql`, whose first column is `ts`, over `segments` fixture
+/// objects published to `store`.
+async fn run_statement(
+    argv: &[&str],
+    store: Arc<dyn ObjectStoreBackend>,
+    segments: usize,
+    sql: &str,
+) -> Routed {
     let tenant = TenantId::new("acme");
-    let mut object_sizes = Vec::with_capacity(SEGMENTS);
-    for seg in 0..SEGMENTS {
+    let mut object_sizes = Vec::with_capacity(segments);
+    for seg in 0..segments {
         object_sizes.push(publish_segment(store.as_ref(), &tenant, seg).await);
     }
 
@@ -275,10 +289,7 @@ async fn run(argv: &[&str]) -> Routed {
         .execute(
             tenant.hash(),
             &SqlRequest {
-                // `ts` alone: the narrow projection the route hinges on. No
-                // predicate, so the whole-segment fast path is not rejected for
-                // a block predicate.
-                sql: "SELECT ts FROM logs".to_string(),
+                sql: sql.to_string(),
                 window: TimeRange {
                     start_ns: 0,
                     end_ns: NOW_NS,
@@ -516,4 +527,110 @@ async fn an_explicit_request_cost_flag_keeps_its_deployment_on_the_ranged_route(
         (SEGMENTS as u64, 0),
         "an object under 18,900,000 bytes still opens ranged under the explicit flag"
     );
+}
+
+/// Releases the data-object GETs `gate` holds, two at a time, until a third
+/// object is asked for, and every one as it comes from then on.
+///
+/// At two partitions the first two objects asked for are the drain's sample.
+/// Their opens issue the same GETs, so in pairs both reach their coverage
+/// crossover before either reads its data, and no partition finishes its
+/// first segment, and takes a third, before the route is decided.
+async fn release_the_sample_in_step(gate: GateHandle) {
+    let mut objects = BTreeSet::new();
+    loop {
+        gate.wait_until_held(if objects.len() > 2 { 1 } else { 2 })
+            .await;
+        let held = gate.held_details();
+        objects.extend(held.iter().map(|(_, _, key)| key.clone()));
+        for (id, _, _) in held {
+            gate.release(id);
+        }
+    }
+}
+
+/// ADR-2414's coverage-verdict amendment through the server's own config
+/// path: a statement narrow by column count and wide by bytes (`ts`, `body`
+/// and `stream_ref`, 3 of 10 columns, with `body` nearly the whole object)
+/// opens ranged one object per partition under `cost-based`, whose break-even
+/// comes from the store cost profile, and the rest whole. `byte-minimal`, and
+/// `cost-based` with an explicit `--logs-request-cost-bytes`, open every
+/// object of the same fixture ranged.
+///
+/// The profile's timings put a request at 100,000 bytes, so three of them sit
+/// under the 512 KiB routing threshold and the break-even is the threshold:
+/// the fixture's objects route ranged, as 25 MB objects do on the reference
+/// profile.
+///
+/// Fails without the sample's decision, and with it applied where there is no
+/// profile-derived break-even.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cost_based_full_drain_samples_one_ranged_open_per_partition() {
+    const PARTITIONS: u64 = 2;
+    const OBJECTS: usize = 6;
+    const SQL: &str = "SELECT ts, length(body) FROM logs";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("cost-profile.toml");
+    std::fs::write(
+        &path,
+        r#"name = "near-store"
+put_class_nanodollars = 5000
+get_class_nanodollars = 400
+delete_class_nanodollars = 0
+transfer_nanodollars_per_gib = 0
+retrieval_nanodollars_per_gib = 0
+request_latency_micros = 1000
+per_connection_throughput_bytes_per_s = 100000000
+timings_measured = "test fixture"
+"#,
+    )
+    .expect("write profile");
+    let profile = ["--store-cost-profile", path.to_str().expect("utf-8 path")];
+
+    let store = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+    let gate = store.hold(Op::Get, Some("/l0/".to_string()), Occurrence::Always);
+    let releaser = tokio::spawn(release_the_sample_in_step(gate));
+    let argv = [BASE_ARGV.as_slice(), &profile].concat();
+    let cost_based = tokio::time::timeout(
+        Duration::from_secs(120),
+        run_statement(&argv, store, OBJECTS, SQL),
+    )
+    .await
+    .expect("the statement ends");
+    releaser.abort();
+    assert_eq!(cost_based.engine.logs_request_cost_bytes, 100_000);
+    assert_eq!(
+        cost_based.engine.logs_projection_break_even_bytes,
+        Some(BYTE_MINIMAL_CROSSOVER)
+    );
+    assert_eq!(
+        (cost_based.ranged_opens, cost_based.whole_object_opens),
+        (PARTITIONS, OBJECTS as u64 - PARTITIONS),
+        "one ranged open per partition, then whole objects"
+    );
+
+    let mut expected = cost_based.timestamps;
+    expected.sort_unstable();
+    assert_eq!(expected.len(), OBJECTS * RECORDS_PER_SEGMENT);
+    let explicit = ["--logs-request-cost-bytes", "100000"];
+    for argv in [
+        [
+            BASE_ARGV.as_slice(),
+            &["--logs-fetch-policy", "byte-minimal"],
+        ]
+        .concat(),
+        [BASE_ARGV.as_slice(), &profile, &explicit].concat(),
+    ] {
+        let store = Arc::new(MemoryStore::new());
+        let run = run_statement(&argv, store, OBJECTS, SQL).await;
+        assert_eq!(run.engine.logs_projection_break_even_bytes, None);
+        assert_eq!(
+            (run.ranged_opens, run.whole_object_opens),
+            (OBJECTS as u64, 0),
+            "{argv:?}"
+        );
+        let mut rows = run.timestamps;
+        rows.sort_unstable();
+        assert_eq!(rows, expected, "{argv:?}: the same rows");
+    }
 }
