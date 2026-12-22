@@ -1294,7 +1294,7 @@ such an error, not a refusal.
 | `column_overflow` | A gathered row carries a residual attribute with no column in its input object. |
 | `column_pairs` | The unit holds more distinct dynamic column `(name, type)` pairs than the writer's column cap. |
 | `carry_over_budget` | A stream would carry more than the window budget into its next window. |
-| `worker_memory` | One worker of the spill or the build does not fit the merge's resident ceiling, or a configured `level2_workers` count does not. `detail` names the stage, the workers and the bytes they need. |
+| `worker_memory` | One worker of the spill or the build does not fit the merge's resident ceiling, or a configured `level2_workers` count does not. With `--count-index-build` on, the count-index builder budget (160 MiB) is taken out of that ceiling before the build's workers are sized. `detail` names the stage, the workers and the bytes they need. |
 | `estimate_over_lifetime` | With unit admission on, the elapsed time plus the route's own estimate (`rows * 13.1 / min(spill workers, share) + rows * 7.6 / min(range workers, share)` microseconds, the route model of the deadline section below), at the route's spill and range worker counts, passes `max_compaction_lifetime`. Under `--maintain-unit-cpu-budget` the estimate is that section's budgeted model, `rows * 13.1 / min(spill workers, share) + rows * 20.1 / share` microseconds. `detail` names the worker counts and both times in milliseconds. |
 
 The spill writes one fragment per stream per group of inputs, so a unit whose
@@ -1328,6 +1328,9 @@ between them. For a unit on the low-priority pool
 (`--maintain-unit-cpu-low-priority`, below) the limit is one more than the
 physical cores under the process's affinity mask, counted up to the usable
 cores, where that is above the core share. The build gives each range worker an equal share `U / W`.
+With `--count-index-build` on, the count-index builder budget (160 MiB) is
+taken out of `U` before that division, and the range workers' index builders
+share it equally.
 A quarter of that share is kept for the ordering window, and the rest must
 hold at least two segments at the memory split target: one being filled and
 one being encoded. The encode tasks per worker are the segments that rest
@@ -4712,8 +4715,10 @@ has no such switch: `compact-bucket`, `compact-tenant` and `migrate`
 write no index. A compaction also needs the compat policy the maintenance
 loop installs: one without an installed policy publishes no index and
 reports reason `no_policy`. With the switch on and `didx` not active,
-each output publishes without its index and the compaction completes. An
-output the scatter route writes gets no index either (reason `scatter`).
+each output publishes without its index and the compaction completes. The
+switch and these conditions are the same on every compaction route: an
+output the [scatter route](#one-pass-scatter-route-on-by-default-in-ravel-server)
+writes publishes its index as a single-level or two-level output does.
 So activating `didx` changes nothing a server or CLI run emits until a
 server with the switch on compacts.
 

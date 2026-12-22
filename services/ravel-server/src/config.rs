@@ -2341,11 +2341,12 @@ pub struct MaintenanceArgs {
     /// --maintain-unit-concurrency, is deducted from the merge memory budget
     /// before the log part memory target is derived; an explicit
     /// --maintain-l1-part-memory-target-bytes is not changed, and a derived
-    /// target already at its 256 MiB floor stays there. An output the scatter
-    /// route (--maintain-rlog-scatter) writes gets no index (reason
-    /// `scatter`), and the deduction still applies. The startup log's
-    /// `performance default resolved` line names the switch and the bytes
-    /// deducted. Off by default.
+    /// target already at its 256 MiB floor stays there. The scatter route
+    /// (--maintain-rlog-scatter) builds and publishes the index of the outputs
+    /// it writes too: its range workers share one builder budget, which the
+    /// route takes out of the unit's memory ceiling before it sizes them. The
+    /// startup log's `performance default resolved` line names the switch and
+    /// the bytes deducted. Off by default.
     #[arg(long, env = "RAVEL_COUNT_INDEX_BUILD")]
     pub count_index_build: bool,
 
@@ -10457,6 +10458,7 @@ impl Cli {
             ..ravel_maintain::CompactorConfig::default()
         };
         config.count_index_build = self.maintenance.count_index_build;
+        config.count_index_scatter_build = config.count_index_build;
         let memory_target = self.resolve_l1_part_memory_target(
             performance,
             config.claim_lease_duration,
@@ -21840,23 +21842,23 @@ mod tests {
     }
 
     /// `--count-index-build` is off without the flag and reaches the
-    /// resolved `CompactorConfig::count_index_build` with it. The
+    /// resolved `CompactorConfig::count_index_build` with it, and
+    /// `count_index_scatter_build` has the same value either way. The
     /// `RAVEL_COUNT_INDEX_BUILD` spelling is tested in
     /// `tests/count_index_build_flag.rs`, in a child process, since setting a
     /// variable here would leak into every other test of this binary.
     #[test]
     fn count_index_build_flag_defaults_off_and_parses() {
         assert!(!cli(&[]).maintenance.count_index_build);
-        assert!(!compactor(&[]).expect("default").count_index_build);
-        assert!(
-            compactor(&["--count-index-build"])
-                .expect("flag")
-                .count_index_build
-        );
-        assert!(
-            compactor(&["--mode", "maintain", "--count-index-build"])
-                .expect("maintain mode")
-                .count_index_build
+        let switches = |args: &[&str]| {
+            let config = compactor(args).expect("resolves");
+            (config.count_index_build, config.count_index_scatter_build)
+        };
+        assert_eq!(switches(&[]), (false, false));
+        assert_eq!(switches(&["--count-index-build"]), (true, true));
+        assert_eq!(
+            switches(&["--mode", "maintain", "--count-index-build"]),
+            (true, true)
         );
     }
 

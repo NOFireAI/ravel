@@ -560,18 +560,14 @@ impl SegmentCodec for RlogCodec {
             &mut |_| Ok(true),
         )
         .await?;
-        let count_index = match &merged.report_only_index {
-            Some(result) => {
-                note_count_index(config, bucket, result);
-                None
-            }
-            None => {
-                output_count_index(config, bucket, merged.count_index, merged.count_index_parts)
-            }
-        };
         Ok(BuiltOutput {
             parts: merged.parts,
-            count_index,
+            count_index: output_count_index(
+                config,
+                bucket,
+                merged.count_index,
+                merged.count_index_parts,
+            ),
         })
     }
 }
@@ -1302,12 +1298,6 @@ pub(crate) struct MergeOutput {
     /// commit's block check, ascending by part index; empty unless
     /// `count_index` is built.
     pub count_index_parts: Vec<(u32, u64)>,
-    /// What the scatter route's own builders came to, when
-    /// [`CompactorConfig::count_index_scatter_build`] ran them; `count_index`
-    /// is then `None`. It is left in the installed report as the output's one
-    /// result, so [`count_index::NOT_BUILT_SCATTER`] is not reported, and no
-    /// publish step sees it (that field's doc says why).
-    pub report_only_index: Option<CountIndexResult>,
 }
 
 /// The shared k-way block-streaming merge: every input's records, in
@@ -1619,25 +1609,17 @@ async fn merge_catalogs_with_geometry(
                 stream_ids: &stream_ids,
                 range_cut,
                 index_plan: match index_plan {
-                    IndexPlan::Build if config.count_index_scatter_build => IndexPlan::Build,
-                    _ => IndexPlan::Off,
+                    IndexPlan::Build if !config.count_index_scatter_build => {
+                        IndexPlan::NotBuilt(count_index::NOT_BUILT_SCATTER)
+                    }
+                    plan => plan,
                 },
             };
             // Boxed: held inline, the route's future is the largest part of
             // the compaction future of every signal.
-            if let scatter::ScatterOutcome::Built(mut merged) =
+            if let scatter::ScatterOutcome::Built(merged) =
                 Box::pin(scatter::scatter_merge(&unit, &output)).await?
             {
-                // The output is published without an index either way; see
-                // [`CompactorConfig::count_index_scatter_build`].
-                merged.count_index = match index_plan {
-                    IndexPlan::Off => None,
-                    IndexPlan::Build if merged.report_only_index.is_some() => None,
-                    IndexPlan::Build => Some(CountIndexResult::NotBuilt {
-                        reason: count_index::NOT_BUILT_SCATTER,
-                    }),
-                    IndexPlan::NotBuilt(reason) => Some(CountIndexResult::NotBuilt { reason }),
-                };
                 return Ok(*merged);
             }
         }
@@ -1724,7 +1706,6 @@ async fn merge_catalogs_with_geometry(
         output_record_count: counts.output,
         count_index,
         count_index_parts,
-        report_only_index: None,
     })
 }
 
@@ -4981,7 +4962,6 @@ async fn merge_in_unit(
         output_record_count: level2.output,
         count_index,
         count_index_parts,
-        report_only_index: None,
     })
 }
 
