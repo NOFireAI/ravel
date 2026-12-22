@@ -4425,6 +4425,8 @@ pub fn store_getter(
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
+    use ravel_codec::count_index::AbandonCause;
+
     use super::*;
 
     fn gates(repeat: usize) -> S1cGates<'static> {
@@ -5003,6 +5005,254 @@ mod tests {
         .await
         .expect("run");
         assert_eq!((missing.mismatches, missing.exactness_runs), (0, 1));
+    }
+
+    /// An output of 32,000 rows over 32 interleaved streams that the scatter
+    /// route builds, and cell S1's geometry at `budget_bytes`: the
+    /// default-server geometry of an 8-core, 32 GiB host with its part targets
+    /// lowered, under a 16 MiB resident ceiling. `None` on a host without the
+    /// three cores its grant plans.
+    async fn scatter_output(name: &str, budget_bytes: u64) -> Option<(SeededOutput, S1cGeometry)> {
+        const HOUR: u32 = 495_000;
+        const STREAMS: u64 = 32;
+        if census_cores() < 3 {
+            eprintln!("skipped: the scatter geometry needs 3 cores");
+            return None;
+        }
+        let tenant = TenantHash([7; 16]);
+        let mut w = RlogWriter::new(
+            RlogConfig::default(),
+            ObjectIdentity {
+                tenant_hash: tenant.0,
+                shard: 0,
+                writer_id: [0x51; 16],
+                writer_epoch: 1,
+                writer_seq: 1,
+            },
+        );
+        let base = i64::from(HOUR) * NS_PER_HOUR;
+        for n in (0..STREAMS).flat_map(|s| (0..1_000).map(move |k| k * STREAMS + s)) {
+            let resource = vec![(
+                "service.name".to_string(),
+                AttrValue::Str(format!("svc{}", n % STREAMS)),
+            )];
+            let word = if n.is_multiple_of(3) { " error" } else { "" };
+            // Hex of a hash per row, so the parts keep their stored bytes.
+            let noise: String = (0..3u64)
+                .map(|k| {
+                    blake3::hash(&(n * 3 + k).to_le_bytes())
+                        .to_hex()
+                        .to_string()
+                })
+                .collect();
+            w.push(LogRecord {
+                stream_id: ravel_types::logstream::log_stream_id(&resource, "s1c", "1", &[]),
+                stream_attrs: ravel_logseg::stream_attrs_bytes(&resource, "s1c", "1", &[]),
+                ts_ns: base + n as i64 * 1_000,
+                observed_ts_ns: base + n as i64 * 1_000,
+                severity_num: 9,
+                severity_text: String::new(),
+                body: format!("request code{}{word}", n % 5),
+                trace_id: None,
+                span_id: None,
+                flags: 0,
+                attrs: vec![("noise".to_string(), AttrValue::Str(noise))],
+            })
+            .expect("push");
+        }
+        let host = ServerHost {
+            cores: 8,
+            mem_total_bytes: Some(33_658_269_696),
+            mem_available_bytes: Some(32_392_822_784),
+            own_rss_bytes: Some(20_791_296),
+            cgroup_limit_bytes: None,
+            flags: Vec::new(),
+        };
+        let dir =
+            std::env::temp_dir().join(format!("ravel-s1c-unit-{}-{name}", std::process::id()));
+        let mut g = S1cGeometry::default_server(host, dir, None)
+            .and_then(S1cGeometry::with_scatter_route)
+            .expect("geometry");
+        g.budget_bytes = budget_bytes;
+        g.memory_target_bytes = 512 << 10;
+        g.stored_target_bytes = g.memory_target_bytes;
+        g.seed_input_rows = 1_000;
+        g.overrides = S1cOverrides {
+            merge_resident_ceiling_bytes: Some(16 << 20),
+            geometry_floor_decoded_rows: Some(0),
+            rlog_range_records: Some(4_000),
+            level1_workers: Some(1),
+            rlog_run_memory_target_bytes: Some(1 << 20),
+        };
+        let key = OutputKey {
+            shard: 0,
+            ingest_hour_bucket: HOUR,
+        };
+        let src = S1cSource {
+            key: "source".into(),
+            declared: Vec::new(),
+        };
+        let bytes = Bytes::from(w.finish().expect("finish"));
+        let mut seeded = seed_output(tenant, key, &g, &[(src, bytes)])
+            .await
+            .expect("seed");
+        // Priced as a full-hour unit, so its grant is a lone unit's.
+        seeded.input_records = vec![1_000_000; 117];
+        seeded.input_object_sizes = vec![60_000_000; 117];
+        Some((seeded, g))
+    }
+
+    /// Cell S1 of `out` alone, its CPU pairs pinned equal, decided as
+    /// `--cell S1 --repeat 5 --expect-rows error=10667` would.
+    fn decide_s1(
+        g: &S1cGeometry,
+        seeded: &SeededOutput,
+        mut out: S1cOutput,
+    ) -> (Vec<Figure>, Vec<String>, Option<Decision>) {
+        out.cpu_on_s = vec![1.0; out.cpu_on_s.len()];
+        out.cpu_off_s = out.cpu_on_s.clone();
+        let cell = S1cCell {
+            geometry: g.clone(),
+            live_bytes: seeded.source_bytes,
+            outputs: vec![out],
+        };
+        let expects = [ExpectRows {
+            token: "error".into(),
+            rows: 10_667,
+        }];
+        let figs = s1c_figures(&cell, &["error".to_string()], &expects);
+        let (lines, d) = s1c_decide(
+            &figs,
+            &S1cGates {
+                expect_rows: &expects,
+                budget_bytes: g.budget_bytes,
+                parts: S1cPartsKind::DefaultServer,
+                part_closings: cell.part_closings(),
+                cell: Some(S1cCellName::S1),
+                expect_route: ExpectRoute::Any,
+                level2_workers: None,
+                order_offenders: cell.order_offenders(),
+                not_built: cell.not_built(),
+                scatter_route: true,
+                mixed_route_pairs: cell.mixed_route_pairs(),
+                mixed_worker_pairs: cell.mixed_worker_pairs(),
+                ..gates(5)
+            },
+        );
+        (figs, lines, d)
+    }
+
+    /// The abandoned and not_built rows read every index-on run: an output
+    /// whose first run builds its index and whose later runs do not counts
+    /// once in its row, however many runs fell short, and keeps a cell S1 that
+    /// is otherwise GO from going: STOP on an abandoned run, between on one
+    /// not built.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_run_without_an_index_gates_the_s1_cell() {
+        let Some((seeded, g)) = scatter_output("later-runs", 6 << 20).await else {
+            return;
+        };
+        let toks = ["error".to_string()];
+        let not_go = |lines: &[String]| -> Vec<String> {
+            lines
+                .iter()
+                .filter(|l| l.starts_with("ci_decide ") && !l.contains(" GO s1c_"))
+                .filter(|l| !l.contains(" GO probe_") && !l.contains(" GO w2_"))
+                .filter(|l| !l.contains(" GO cell="))
+                .cloned()
+                .collect()
+        };
+
+        let abandoned = run_output_with(&seeded, &g, &toks, 3, |pass, run| {
+            if pass > 0
+                && let [CountIndexResult::Built(built)] = run.results.as_mut_slice()
+            {
+                built.abandoned = Some(AbandonCause::StagingOverflow);
+            }
+        })
+        .await
+        .expect("run");
+        let line = abandoned.line();
+        assert_eq!(abandoned.route, S1cRoute::Scatter, "{line}");
+        assert_eq!(abandoned.result, S1cResult::Indexed, "{line}");
+        assert!(
+            line.contains(" result=indexed abandoned_runs=2 not_built_runs=0 "),
+            "{line}"
+        );
+
+        // The same runs with none abandoned: the cell goes.
+        let mut clean = abandoned.clone();
+        clean.repeat_results = vec![S1cResult::Indexed; 2];
+        let (figs, lines, d) = decide_s1(&g, &seeded, clean);
+        assert_eq!(d, Some(Decision::Go), "{lines:#?}");
+        assert_eq!(
+            crate::token_census::figure(&figs, "s1c_abandoned_outputs"),
+            Some(0.0)
+        );
+
+        let (figs, lines, d) = decide_s1(&g, &seeded, abandoned);
+        assert_eq!(d, Some(Decision::Stop), "{lines:#?}");
+        assert_eq!(
+            not_go(&lines),
+            [
+                "ci_decide s1c.abandoned STOP s1c_abandoned_outputs=1 (GO 0, STOP any (server \
+              parts))"
+            ]
+        );
+        assert_eq!(
+            crate::token_census::figure(&figs, "s1c_not_built_outputs"),
+            Some(0.0)
+        );
+
+        let not_built = run_output_with(&seeded, &g, &toks, 2, |pass, run| {
+            if pass == 1 {
+                run.results = vec![CountIndexResult::NotBuilt { reason: "test" }];
+            }
+        })
+        .await
+        .expect("run");
+        let _ = std::fs::remove_dir_all(&g.scratch_dir);
+        let line = not_built.line();
+        assert!(
+            line.contains(" result=indexed abandoned_runs=0 not_built_runs=1 "),
+            "{line}"
+        );
+        let (_, lines, d) = decide_s1(&g, &seeded, not_built);
+        assert_eq!(d, Some(Decision::Experimental), "{lines:#?}");
+        assert_eq!(
+            not_go(&lines),
+            [
+                "ci_decide s1c.not_built EXPERIMENTAL s1c_not_built_outputs=1 (GO 0, any is \
+              between; not built: 0/495000=test)"
+            ]
+        );
+    }
+
+    /// The index-off runs take the range worker count the first index-on run
+    /// started, not the one the route's sizing gives. At this budget the
+    /// sizing gives an index-on run two workers; each index-on run is made to
+    /// read three, and the index-off runs then run three, so no pair is lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_index_off_pin_is_the_count_the_index_on_run_started() {
+        // Two workers' equal shares of the budget also divide by three.
+        let Some((seeded, g)) = scatter_output("observed-pin", (13 << 20) + 2).await else {
+            return;
+        };
+        let mut started = Vec::new();
+        let out = run_output_with(&seeded, &g, &[], 2, |_, run| {
+            started.push(run.range_workers());
+            run.tracker
+                .absorb_level2_workers(&[MergeMemoryTracker::new()]);
+        })
+        .await
+        .expect("run");
+        let _ = std::fs::remove_dir_all(&g.scratch_dir);
+        let line = out.line();
+        assert_eq!(started, [2, 2], "{line}");
+        assert_eq!(out.range_workers_on, [3, 3], "{line}");
+        assert_eq!(out.range_workers_off_pin, Some(3), "{line}");
+        assert_eq!(out.range_workers_off, [3, 3], "{line}");
+        assert!(out.cpu_paired(), "{line}");
     }
 
     /// A later run whose parts are not the first run's is compared with a

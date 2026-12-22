@@ -1903,6 +1903,10 @@ async fn a_scatter_output_is_exact_and_the_s1_cell_goes() {
     let off = g.config(false, &report, &tracker, &ledger);
     assert!(off.rlog_scatter_route && !off.count_index_build && !off.count_index_scatter_build);
     assert_eq!(field(&line, "off_route_runs"), "0");
+    assert_eq!(field(&line, "index_on_encode_tasks"), "3", "{line}");
+    assert_eq!(field(&line, "index_off_encode_tasks"), "3", "{line}");
+    assert_eq!(field(&line, "abandoned_runs"), "0");
+    assert_eq!(field(&line, "not_built_runs"), "0");
     assert_eq!((o.level1_groups, o.rows), (0, INTERLEAVED_ROWS), "{line}");
 
     // The shares are one budget split over the workers, not one each.
@@ -1939,7 +1943,7 @@ async fn a_scatter_output_is_exact_and_the_s1_cell_goes() {
         ("grant_unit_concurrency", "1"),
         ("grant_core_share", "3"),
         ("scatter_lifetime_check", "not_run"),
-        ("index_off_range_workers_source", "index_on_plan"),
+        ("index_off_range_workers_source", "index_on_run"),
     ] {
         assert_eq!(field(&stamp, name), want, "{name}: {stamp}");
     }
@@ -2205,7 +2209,8 @@ async fn a_mixed_s1_cell_decides_on_its_scatter_outputs() {
 /// The route sizes its range workers with the builder budget taken out only
 /// when it builds an index. At a budget that leaves the index-on run memory
 /// for two workers, an index-off run left alone plans three; the census runs
-/// it on two, in both run orders, and the line says so.
+/// it on two, in both run orders, and the line says so, with the encode tasks
+/// each run took.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_index_off_run_takes_the_index_on_runs_range_workers() {
     if too_few_cores() {
@@ -2243,6 +2248,11 @@ async fn an_index_off_run_takes_the_index_on_runs_range_workers() {
     assert_eq!(field(&line, "index_on_range_workers"), "2,2", "{line}");
     assert_eq!(field(&line, "index_off_range_workers"), "2,2", "{line}");
     assert_eq!(field(&line, "index_off_range_workers_pin"), "2");
+    // The index-on workers split the 3 MiB the budget leaves, room for two
+    // part targets each; the index-off ones split all 16 MiB, room for one
+    // per core of the share.
+    assert_eq!(field(&line, "index_on_encode_tasks"), "2,2", "{line}");
+    assert_eq!(field(&line, "index_off_encode_tasks"), "3,3", "{line}");
     assert_eq!(field(&line, "exactness_runs"), "2");
     assert_eq!(field(&line, "mismatches"), "0");
     assert_eq!(o.range_worker_mismatches(), 0);
@@ -2345,7 +2355,7 @@ fn cell_s1_runs_the_scatter_route_and_takes_the_operators_totals() {
         ("scatter_outputs", "0"),
         ("single_outputs", "3"),
         ("scatter_lifetime_check", "not_run"),
-        ("index_off_range_workers_source", "index_on_plan"),
+        ("index_off_range_workers_source", "index_on_run"),
         ("server_count_index_deduction_bytes", "671088640"),
         ("cell", "S1"),
     ] {
@@ -2371,6 +2381,9 @@ fn cell_s1_runs_the_scatter_route_and_takes_the_operators_totals() {
         "ci_decide s1c.ci_share EXPERIMENTAL s1c_scatter_ci_share=none ",
         "ci_decide s1c.cpu EXPERIMENTAL s1c_scatter_build_cpu_us_per_row=none ",
         "s1c_band s1c_scatter_outputs GO >= 1, 0 is between ",
+        "s1c_band s1c_abandoned_outputs GO 0 STOP any with --server-parts or \
+         --default-server-parts, else any is between; an output abandoned in any index-on run ",
+        "s1c_band s1c_not_built_outputs GO 0, any is between, no STOP; an output not built in ",
         "s1c_band route GO every output on --expect-route single, two-level or scatter, ",
         "s1c_band cell GO with --cell S1 and --expect-rows, ",
         "ci_decide s1c.expect_rows.error GO s1c_expect_rows.error=4 ",
@@ -2389,7 +2402,23 @@ fn cell_s1_runs_the_scatter_route_and_takes_the_operators_totals() {
     for o in outputs {
         assert_eq!(field(o, "route"), "single", "{o}");
         assert_eq!(field(o, "range_workers"), "none", "{o}");
+        assert_eq!(field(o, "index_on_encode_tasks"), "0", "{o}");
+        assert_eq!(field(o, "index_off_encode_tasks"), "0", "{o}");
+        assert_eq!(field(o, "abandoned_runs"), "0", "{o}");
+        assert_eq!(field(o, "not_built_runs"), "0", "{o}");
     }
+    let cpu_band = lines
+        .iter()
+        .find(|l| l.starts_with("s1c_band s1c_scatter_build_cpu_us_per_row "))
+        .expect("the cpu band");
+    assert!(
+        cpu_band.contains(
+            "each of its workers' share of the ceiling is larger than its index-on run's, and \
+             its encode tasks can differ (index_on_encode_tasks and index_off_encode_tasks on \
+             each s1c_output line)"
+        ),
+        "{cpu_band}"
+    );
 
     for (args, code, want) in [
         (
