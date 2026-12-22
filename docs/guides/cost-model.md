@@ -301,11 +301,11 @@ bytes saturates and yields to the time term. Three cases matter:
     three extra requests.
   - A one-column statement over 35 MB objects therefore reads only its column
     ranges.
-  - The skipped bytes are estimated from column counts. A scan that reads every
-    segment to its end checks that estimate against its first ranged opens, at
-    most one per partition. If more than half of them turn out to cover their
-    object, as when a statement reads `body`, it reads every later segment
-    whole, with no probe.
+  - The skipped bytes are estimated from column counts. A full scan on the
+    whole-segment fast path checks that estimate against its first ranged
+    opens, as many as it has partitions. If more than half of them turn out to
+    cover their object, as when a statement reads `body`, it reads every
+    segment it takes after that decision whole, with no probe.
   - The blocks of every object of 18,900,000 bytes or less are still read in
     one whole-object GET, with no tail probe. This applies on the
     whole-segment fast path, on the planned route (any statement that the

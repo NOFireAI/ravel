@@ -1554,8 +1554,8 @@ impl LogScanStream {
     /// round's first caller publishes [`full_drain_units`]; every other
     /// member gets the same queue. When the fetcher's projection break-even
     /// came from the store cost profile the queue carries a [`DrainRoute`],
-    /// whose sample is the first ranged-routed segments of the queue, at most
-    /// one per partition.
+    /// whose sample is the first ranged-routed segments of the queue, as many
+    /// as the round has partitions.
     fn publish_drain_queue(&mut self) {
         if !self.fast_whole_segment || self.queue.is_some() {
             return;

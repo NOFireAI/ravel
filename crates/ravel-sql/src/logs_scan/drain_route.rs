@@ -1,8 +1,8 @@
 //! The route decision of a full drain whose projection break-even comes from
 //! the store cost profile (ADR-2414's coverage-verdict amendment).
 //!
-//! The drain's first ranged-routed segments, at most one per partition, are
-//! its sample. Each sample open reports whether its projection covered the
+//! The drain's first ranged-routed segments, as many as it has partitions,
+//! are its sample. Each sample open reports whether its projection covered the
 //! object, and once every one has reported or ended, the drain's route is
 //! decided for good: whole objects when more than half were covered, the
 //! per-segment route of [`PartitionCtx`](super::scan::PartitionCtx) otherwise.
