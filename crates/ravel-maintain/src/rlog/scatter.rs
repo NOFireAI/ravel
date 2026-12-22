@@ -68,9 +68,9 @@
 //! also builds its count index ([`ScatterUnit::index_plan`],
 //! docs/adrs/5255-persistent-count-index.md decision 7), under one builder
 //! budget its range workers share and [`build_sizing`] takes out of the
-//! unit's ceiling. The result is for the installed report alone
-//! ([`MergeOutput::report_only_index`]): the output is published without an
-//! index, for the reason the switch's doc gives.
+//! unit's ceiling. The result leaves in [`MergeOutput::count_index`] with the
+//! committed parts' block counts, as a two-level merge's does, and the
+//! publish step takes it from there ([`crate::publish`]).
 
 use std::ops::Range;
 use std::path::Path;
@@ -217,8 +217,8 @@ pub(super) struct ScatterUnit<'a> {
     pub(super) catalogs: &'a Arc<[RlogInputCatalog]>,
     pub(super) stream_ids: &'a [LogStreamId],
     pub(super) range_cut: RangeCut,
-    /// [`IndexPlan::Build`] builds the output's count index beside its parts,
-    /// for the report alone.
+    /// [`IndexPlan::Build`] builds the output's count index beside its parts;
+    /// [`IndexPlan::NotBuilt`] reports its reason and builds none.
     pub(super) index_plan: IndexPlan,
 }
 
@@ -1372,9 +1372,8 @@ async fn run_in_unit(
             parts: built.parts,
             input_record_count: unit_rows,
             output_record_count: built.stats.rows,
-            count_index: None,
-            count_index_parts: Vec::new(),
-            report_only_index: built.count_index,
+            count_index: built.count_index,
+            count_index_parts: built.count_index_parts,
         }),
         Box::new(built.stats),
         windows,
