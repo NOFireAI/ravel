@@ -36,6 +36,7 @@ unset exits non-zero and names it (`sb_require` in `lib.sh`).
 | `RAVEL_SB_TENANT_HASH_KEY_FILE` | for the S3 verbs (`compat-setup`, `load-paced`, `start-maintain` and `stamps`, the verbs of the S3 section below) | The tenant-hash key file. Set, every `ravel-cli` and `ravel-server` invocation of every verb passes `--tenant-hash-key-file` with it (as an absolute path) instead of `--tenant-hash-unkeyed`; a file that is not readable fails the verb. Unset, every invocation passes `--tenant-hash-unkeyed`. A store's tenancy is fixed at its first write, and `compat init` refuses an unkeyed store, so the S3 sequence below needs it from `install` on |
 | `RAVEL_SB_SLICES` | for `load-paced` | Directory of pre-split `part_*.parquet` slices, loaded in name order |
 | `RAVEL_SB_SLICE_MARGIN_SECS` | no | Seconds past the hour boundary `load-paced` waits before the next slice (default 120, below 3600) |
+| `RAVEL_SB_MAINTAIN_KEY_FILE` | no | For `start-maintain`: the maintain key file (ADR-3130) the maintain server signs its registry record with. Unset, `start-maintain` writes a fresh key to `maintain.key` in the state directory. It must not be passed in `RAVEL_SB_SERVER_EXTRA_FLAGS`, which the count check's query server also reads |
 | `RAVEL_SB_MAINTAIN_WAIT` | no | Seconds `start-maintain` waits for every bucket to be sealed and compacted (default 21600) |
 | `RAVEL_SB_MIN_INDEXED_OUTPUTS` | no | The fewest compaction outputs that must publish a count index for `start-maintain` to pass (default 1). Set it to the pre-registered count less the predicted scatter outputs, so a run whose outputs all took the scatter route, or built no index, fails |
 | `RAVEL_SB_TEST_CLOCK` | no | Test hook: a file holding epoch seconds that `load-paced` and `start-maintain` read as the clock and add to instead of sleeping, and whose presence `stamps` records as `test_clock`. Never set it in a run |
@@ -238,11 +239,13 @@ fresh bucket:
    <file> --shards N --listen-http 127.0.0.1:PORT --count-index-build --mode
    maintain --maintain-key-file <state>/maintain.key`, then
    `RAVEL_SB_SERVER_EXTRA_FLAGS`. `--mode maintain` requires a maintain key
-   file (ADR-3130); a one-process run shares it with nobody, so
-   `start-maintain` writes a fresh 64-hex-character key to `maintain.key`
-   unless the extra flags name `--maintain-key-file`. The extra flags which may carry `--mode
-   maintain` or `--mode all` and refuses any other mode and
-   `--disable-maintenance`. It prints the server's startup `performance
+   file (ADR-3130). `RAVEL_SB_MAINTAIN_KEY_FILE` names one; without it, a
+   one-process run shares the key with nobody, so `start-maintain` writes a
+   fresh 64-hex-character key to `maintain.key`. The extra flags may carry
+   `--mode maintain` or `--mode all`; `start-maintain` refuses any other
+   mode, `--disable-maintenance` and `--maintain-key-file` (the query server
+   it starts for the count check gets the same extra flags and would refuse
+   that one). It prints the server's startup `performance
    default resolved` line for `rlog_l1_part_memory_target_bytes` and fails
    unless that line shows `count_index_build=true`. It polls `maintain
    backlog --json` every `RAVEL_SB_SEAL_POLL` seconds until every (shard,

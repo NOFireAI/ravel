@@ -1367,6 +1367,8 @@ check "start-maintain: launches the server in --mode maintain with --count-index
 # real ravel-server --mode maintain refuses at startup (ADR-3130).
 check "start-maintain: passes a --maintain-key-file holding one 64-hex-character key" \
   eval 'k="$(head -n 1 "$S3T/server.argv" | sed -n "s/.*--maintain-key-file \([^ ]*\).*/\1/p")"; [ -n "$k" ] && grep -qxE "[0-9a-f]{64}" "$k"'
+check "start-maintain: the count check's query server gets no --maintain-key-file" \
+  eval '! grep -- "--mode query" "$S3T/server.argv" | grep -q -- "--maintain-key-file"'
 check "start-maintain: polls the backlog until the second report shows every bucket done" \
   eq "$(grep -c 'maintain backlog --tenant t --signal logs --json' "$S3T/cli.argv")" 2
 check "start-maintain: folds with --writers-stopped after the last poll" \
@@ -1375,6 +1377,20 @@ check "start-maintain: stamps.log records outputs_total and the published and sc
   grep -q ' maintain compacted buckets=2 polls=2 outputs_total=2 outputs_index_published=2 outputs_route_scatter=0$' "$S3T/state/stamps.log"
 check "start-maintain: checks the footprint for live L0 after the fold" \
   eq "$(grep -oE 'catalog fold|rlog footprint' "$S3T/cli.argv" | paste -sd'|' -)" "catalog fold|rlog footprint"
+s3t_stop
+# Catches: --maintain-key-file passed through the extra flags, which the count
+# check's query server would refuse hours into a run.
+s3t_sm_prep
+RAVEL_SB_SERVER_EXTRA_FLAGS="--maintain-key-file $S3T/key" s3t_sm_run
+check "start-maintain: refuses --maintain-key-file in the extra flags before starting a server" \
+  eval '[ "$RC" = 1 ] && grep -q "set RAVEL_SB_MAINTAIN_KEY_FILE instead" "$TMP/err" && [ ! -s "$S3T/server.argv" ]'
+s3t_stop
+# Catches: RAVEL_SB_MAINTAIN_KEY_FILE ignored, or passed to the query server.
+s3t_sm_prep
+printf '%064d\n' 7 >"$S3T/mkey"
+RAVEL_SB_MAINTAIN_KEY_FILE="$S3T/mkey" s3t_sm_run
+check "start-maintain: RAVEL_SB_MAINTAIN_KEY_FILE reaches the maintain server and not the query server" \
+  eval '[ "$RC" = 0 ] && head -n 1 "$S3T/server.argv" | grep -q -- "--maintain-key-file $S3T/mkey" && ! grep -- "--mode query" "$S3T/server.argv" | grep -q -- "--maintain-key-file"'
 s3t_stop
 # Catches: a done check that ignores outputs without a log line. Two winning
 # records, one published count index, no scatter line: one output built no
