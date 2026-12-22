@@ -64,6 +64,7 @@
 
 pub mod count_index;
 pub mod s1c;
+pub mod selection;
 
 use std::collections::{BTreeMap, HashMap};
 

@@ -1277,12 +1277,75 @@ so its run decides STOP on any machine (`token_census_cli`).
 ```sh
 RAVEL_S3_BUCKET=... token_census --tenant-hash <hex> \
     --decide --term error --out tenant.json
+token_census --store gcs --gcs-bucket <bucket> --tenant-hash <hex> \
+    --output 0/494801 --term error --out one-output.json
 token_census --fixture --decide    # the built-in fixture tenant
 ```
 
+### Selecting outputs and the store (issue #5340)
+
+`--output SHARD/HOUR` runs the named compaction output only, and is
+repeatable. `HOUR` is the `ingest_hour_bucket` number, so the pair is the
+`shard=` and `hour=` of an `s1c_output` line. It applies to the census passes
+and to `--s1c`. The tenant is resolved in full as without the flag; the
+outputs not named are then dropped, and their data objects are not read
+(`a_gcs_run_writes_nothing_to_the_store`, in the binary's own tests). The
+named outputs run by shard, then hour, in whatever order they were given
+(`token_census_cli::output_runs_the_named_outputs_only`,
+`token_census_s1c::s1c_output_runs_the_named_output_only`). Without the flag
+every served output runs.
+
+Refused, with a non-zero exit and nothing on stdout:
+
+- an output the tenant does not serve, by name, also when others named with
+  it are served; no output runs
+  (`token_census_cli::an_unserved_a_repeated_and_a_malformed_output_are_refused`);
+- an output named twice, and a value that is not two numbers (same test);
+- `--output` with `--cell A`, `A2` or `A3`, whose registered totals are the
+  whole tenant's (`token_census_s1c::cells_with_registered_totals_refuse_output`).
+  The other cells register no totals and take it (C1 and S1 in the same
+  test).
+
+`--expect-rows` and `--expect-indexed` are held against the selected outputs,
+so a whole tenant's total reads unequal on a part of it unless every row of
+the token lies in the selected outputs. With `--output`, a `decide` line and a
+C or D cell's `ci_decide` lines decide on the selected outputs only; the
+stamp's `counts_cover` says which.
+
+The stamp line of both runs ends with four fields, and the JSON report carries
+`store`, `outputs_selected` and `counts_cover` too (in `stamp` for the census,
+at the top level for `--s1c`):
+
+| field | value |
+|---|---|
+| `store` | `s3` or `gcs`; `memory` for `--fixture`, which reads its own in-memory store (`--store gcs` still needs `--gcs-bucket` there) |
+| `outputs_selected` | `all`, or the selected outputs as `SHARD/HOUR,SHARD/HOUR` |
+| `counts_cover` | `all_served_outputs` without `--output`, `selected_outputs_only` with it |
+| `rows` | the rows of the outputs run |
+
+Under `counts_cover=selected_outputs_only` the stamp's `objects`,
+`objects_l0`, `objects_l1`, `live_bytes`, `groups` and `rows`, and the census
+stamp's `largest_group_*` and `peak_tracked_bytes_sum`, count the selected
+outputs and are not the tenant's totals. `shard_count`, `shard_generations`,
+`shard_source`, `watermark_hour` and `pending_erasure` are the tenant's either
+way
+(`token_census_tenant::a_selection_narrows_the_counts_and_refuses_an_unserved_output`).
+
+`--store gcs --gcs-bucket NAME` reads the tenant from a GCS bucket through
+`GcsStore` at `GcsConfig::new`'s defaults, with Application Default
+Credentials: the key file `GOOGLE_APPLICATION_CREDENTIALS` names, else what
+the environment supplies. `--gcs-bucket` is required with `--store gcs` and
+refused with `--store s3`, the default
+(`token_census_cli::the_gcs_bucket_goes_with_the_gcs_store_only`). A run over
+GCS issues no PUT and no DELETE to the bucket, checked on a fake GCS endpoint
+for the census and `--s1c`, with and without `--output`
+(`a_gcs_run_writes_nothing_to_the_store`).
+
 ### S1c: the shipping count-index builder (issue #5263, ADR-5255 decision 11)
 
-`--s1c` runs S1c instead of the census passes, over the same served outputs.
+`--s1c` runs S1c instead of the census passes, over the same served outputs,
+or over the ones `--output SHARD/HOUR` names ("Selecting outputs and the
+store" above, with `--store gcs`).
 Report-only: the tenant's store is only read, and the builder's output stays
 in memory. Per output (`token_census::s1c`):
 
@@ -1521,7 +1584,8 @@ Under `--cell S1` the bands above apply unchanged, with these differences:
   `two-level` or `scatter`, the route row gates as in the other cells, so
   one output on another route makes the cell between.
 - S1 has no registered corpus: its totals come from `--expect-rows`, and
-  without them the `cell` row is between.
+  without them the `cell` row is between. With `--output` those are the
+  selected outputs' totals, and the decision covers those outputs only.
 
 The CPU row's 5-repeat floor is `s1c::tests::the_cpu_row_decides_only_at_five_repeats`,
 the route row's listing `s1c::tests::a_route_mismatch_is_between_and_listed`,
@@ -1552,7 +1616,8 @@ amendment); the `--server-host-*` flags may be given with them. The ADR
 registers no token totals for C1, C2, C3, D1, D2 or D3, so their rows are
 exactness and the bands above. `--cell` cannot be given with
 `--expect-rows`, `--expect-indexed`, `--server-parts` or
-`--default-server-parts`
+`--default-server-parts`, and `--cell A`, `A2` and `A3` cannot be given with
+`--output`, since their totals are the whole tenant's
 (`s1c_cell_presets_the_rows_and_refuses_overrides`,
 `cell_a3_runs_at_the_default_server_geometry`,
 `s1c::tests::cell_presets_carry_the_adr_rows`).
@@ -1567,8 +1632,13 @@ decision lines.
 RAVEL_S3_BUCKET=... token_census --tenant-hash <hex> --s1c --repeat 5 \
     --cell A --level2-workers <W2> --expect-route two-level \
     --term error --out s1c-a.json
+token_census --store gcs --gcs-bucket <bucket> --tenant-hash <hex> --s1c \
+    --repeat 5 --cell S1 --output 0/494801 --expect-rows error=<N> \
+    --out s1c-s1.json
 token_census --fixture --s1c --term error --expect-rows error=4
 ```
+
+`<N>` is the token's row total over the named outputs.
 
 `<W2>` is the level-2 worker count production compaction runs for that
 cell's geometry, read from its request ledger's `level2_workers`; the census

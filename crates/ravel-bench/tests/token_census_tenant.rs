@@ -7,7 +7,8 @@
 
 use std::sync::Arc;
 
-use ravel_bench::token_census::{self, CensusConfig};
+use ravel_bench::token_census::selection::{OutputRefusal, OutputSelection};
+use ravel_bench::token_census::{self, CensusConfig, OutputKey};
 use ravel_bench::token_census_tenant::{
     FIXTURE_NOW_NS, FixtureObject, ShardSource, publish_fixture, resolve_served,
 };
@@ -181,5 +182,57 @@ async fn shard_count_flag_is_refused_against_the_record_and_required_without_one
             flagged.segments.len()
         ),
         (3, ShardSource::Flag, 0)
+    );
+}
+
+fn key(shard: u32, ingest_hour_bucket: u32) -> OutputKey {
+    OutputKey {
+        shard,
+        ingest_hour_bucket,
+    }
+}
+
+/// Selecting outputs narrows the objects and every count taken from them, and
+/// leaves the tenant's shard, watermark and erasure fields alone; an output
+/// the tenant does not serve is refused by name, beside one it does serve too.
+#[tokio::test]
+async fn a_selection_narrows_the_counts_and_refuses_an_unserved_output() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::with_page_size(2));
+    let layout = publish_fixture(Arc::clone(&store), tenant()).await.unwrap();
+    let resolve = || resolve_served(Arc::clone(&store), tenant(), FIXTURE_NOW_NS, None);
+
+    let all = resolve().await.unwrap();
+    assert_eq!(all.selection, OutputSelection::All);
+    let all = all.select(OutputSelection::All).unwrap();
+    assert_eq!(all.segments.len(), 4);
+
+    // Hour 1 on shard 0: the one L1 part, the fixture's third served object.
+    let only = OutputSelection::new(&[key(0, 1)]).unwrap();
+    let one = resolve().await.unwrap().select(only.clone()).unwrap();
+    assert_eq!(one.selection, only);
+    let keys: Vec<OutputKey> = one.outputs().iter().map(|(k, _)| *k).collect();
+    assert_eq!(keys, [key(0, 1)]);
+    assert_eq!(one.segments[0].data_object_key, layout.served[2].key);
+    assert_eq!(one.live_bytes(), layout.served[2].size);
+    assert_eq!((one.objects_l0, one.objects_l1), (0, 1));
+    assert_eq!(
+        (
+            one.shard_count,
+            one.shard_generations,
+            one.watermark_hour,
+            one.pending_erasure
+        ),
+        (2, 2, Some(0), 1)
+    );
+
+    // Shard 1 has no hour 0: refused though 0/1 is served.
+    let some = OutputSelection::new(&[key(1, 0), key(0, 1), key(0, 7)]).unwrap();
+    let refused = resolve().await.unwrap().select(some).err();
+    assert_eq!(
+        refused,
+        Some(OutputRefusal::NotServed {
+            missing: vec![key(0, 7), key(1, 0)],
+            served: 3,
+        })
     );
 }
