@@ -1328,6 +1328,9 @@ between them. For a unit on the low-priority pool
 (`--maintain-unit-cpu-low-priority`, below) the limit is one more than the
 physical cores under the process's affinity mask, counted up to the usable
 cores, where that is above the core share. The build gives each range worker an equal share `U / W`.
+With `--count-index-build` on, the count-index builder budget (160 MiB) is
+taken out of `U` before that division, and the range workers' index builders
+share it equally.
 A quarter of that share is kept for the ordering window, and the rest must
 hold at least two segments at the memory split target: one being filled and
 one being encoded. The encode tasks per worker are the segments that rest

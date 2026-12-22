@@ -623,7 +623,9 @@ impl S1cGrant {
 /// for a unit with no learned shape. `level2_workers` pins `W2` in the
 /// pricing as it pins it in the run, and `scatter_build` is the run's
 /// `count_index_scatter_build`, whose budget the route model takes out of the
-/// ceiling before it predicts the range workers.
+/// ceiling before it predicts the range workers. It replaces the server's own
+/// value, which `--count-index-build` sets, so a run with the scatter route
+/// off is priced without that budget.
 pub fn server_grant(
     d: &DefaultServerParts,
     level2_workers: Option<usize>,
