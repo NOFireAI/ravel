@@ -16890,6 +16890,35 @@ mod tests {
             assert_eq!(CompactorConfig::default().footer_probe_bytes, 65_536);
         }
 
+        /// A load handed no ledger, as the two-level merge loads its runs from
+        /// scratch, leaves every figure of the ledger in its config at zero;
+        /// the same load through the config's ledger does not.
+        ///
+        /// Fails against a `load_catalog_noted` that builds its `CatalogGets`
+        /// from `config.request_ledger`.
+        #[tokio::test]
+        async fn a_load_noted_nowhere_adds_nothing_to_the_configs_ledger() {
+            let store = MemoryStore::new();
+            put(&store, &input(true)).await;
+            let (config, ledger) = ledgered(DEFAULT_RLOG_FOOTER_PROBE_BYTES);
+
+            load_catalog_noted(&store, &config, None, KEY.to_string(), true)
+                .await
+                .expect("load catalog");
+            assert_eq!(
+                ledger.latency_report(),
+                crate::request_ledger::RunLatencyReport::default()
+            );
+            assert_eq!(
+                ledger.report(),
+                crate::request_ledger::RunRequestReport::default()
+            );
+
+            load(&store, &config).await;
+            assert!(ledger.latency_report().catalog_decode_ns_sum > 0);
+            assert_eq!(ledger.report().catalog_read.requests, 1);
+        }
+
         /// Every section the load reads (STREAM_DIR, FIELD_DIR, SKIP_IDX,
         /// PAGE_DIR, POSTINGS, the KEY_IDX prefix) and the bloom scope's
         /// BLOOM list sit inside the default probe: the probe is the only GET,

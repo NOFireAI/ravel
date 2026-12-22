@@ -1296,8 +1296,8 @@ mod tests {
     }
 
     /// Three GETs of 5, 20 and 7 ms under `catalog_read`, two PUTs of 11 and
-    /// 3 ms under `part_put`, one 9 ms listing page, and one 30 ms claim call
-    /// that issued three requests.
+    /// 3 ms under `part_put`, one 9 ms listing page, one 30 ms claim call
+    /// that issued three requests, and one [`record_catalog_load`].
     async fn record_timed_run(ledger: &RequestLedger) {
         for ms in [5, 20, 7] {
             timed_request(ledger, RequestPhase::CatalogRead, "get", ms).await;
@@ -1309,6 +1309,30 @@ mod tests {
         let timer = request_timer(Some(ledger));
         tokio::time::advance(std::time::Duration::from_millis(30)).await;
         note_coordinate(Some(ledger), 3, timer);
+        record_catalog_load(ledger).await;
+    }
+
+    /// A 40 ms catalog fan-out of two loads. The first decodes for 4 ms,
+    /// waits 21 ms with its timer stopped, then decodes for 6 ms up to its
+    /// return; the second decodes for 9 ms.
+    async fn record_catalog_load(ledger: &RequestLedger) {
+        let ms = |ms| tokio::time::advance(std::time::Duration::from_millis(ms));
+        let wall = request_timer(Some(ledger));
+        {
+            let mut decode = CatalogDecodeTimer::new(Some(ledger));
+            decode.start();
+            ms(4).await;
+            decode.stop();
+            ms(21).await;
+            decode.start();
+            ms(6).await;
+        }
+        {
+            let mut decode = CatalogDecodeTimer::new(Some(ledger));
+            decode.start();
+            ms(9).await;
+        }
+        note_catalog_load_wall(Some(ledger), wall);
     }
 
     fn latency(timed_requests: u64, sum_ms: u64, max_ms: u64) -> PhaseLatency {
@@ -1321,10 +1345,13 @@ mod tests {
 
     /// Each phase keeps its own count, sum and maximum of the timed
     /// durations, a phase that issued nothing stays at zero, and every timed
-    /// request is also a counted one.
+    /// request is also a counted one. The catalog load keeps its wall time and
+    /// the sum of both loads' decode stretches, the stopped 21 ms left out.
     ///
     /// Fails against a `request_timer` that never reads the clock
-    /// (`started: None`): every figure reads zero.
+    /// (`started: None`): every figure reads zero. Fails against a
+    /// `record_catalog_decode` that stores instead of adding: the decode sum
+    /// reads the second load's 9 ms.
     #[tokio::test(start_paused = true)]
     async fn latency_is_counted_summed_and_maxed_per_phase() {
         let ledger = RequestLedger::new();
@@ -1339,6 +1366,8 @@ mod tests {
                 catalog_read: latency(3, 32, 20),
                 part_put: latency(2, 14, 11),
                 coordinate: latency(3, 30, 30),
+                catalog_load_wall_ns: 40 * MS,
+                catalog_decode_ns_sum: 19 * MS,
                 ..RunLatencyReport::default()
             },
             "count, sum and max per phase"
@@ -1358,8 +1387,9 @@ mod tests {
     /// `reset_for_run`, and a `reset_for_run_unless_open` that opens the
     /// scope. One that finds the scope open clears nothing.
     ///
-    /// Fails against a `zero_counters` that leaves the three latency atomics
-    /// alone: the first run's figures are still there after the reset.
+    /// Fails against a `zero_counters` that leaves the three latency atomics,
+    /// or either catalog load atomic, alone: the first run's figures are still
+    /// there after the reset.
     #[tokio::test(start_paused = true)]
     async fn both_clear_paths_clear_the_latency() {
         let ledger = RequestLedger::new();
@@ -1367,6 +1397,10 @@ mod tests {
         record_timed_run(&ledger).await;
         let first = ledger.latency_report();
         assert_eq!(first.catalog_read, latency(3, 32, 20));
+        assert_eq!(
+            (first.catalog_load_wall_ns, first.catalog_decode_ns_sum),
+            (40 * MS, 19 * MS)
+        );
 
         ledger.reset_for_run();
         assert_eq!(
