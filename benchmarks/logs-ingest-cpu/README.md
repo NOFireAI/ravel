@@ -76,7 +76,7 @@ CARGO_BUILD_JOBS=4 cargo run --release -p ravel-bench --bin rlog_compaction_prof
 | `--replay-requests N` | 200 | requests the request-side replay times |
 | `--cpu-remainder-band LO,HI` | per shape: 0,0.5 cluster, 0,0.5 grouped (µs per line) | band for `cpu_tasks_remainder_in_band`; LO above HI is refused (exit 2). The shape bands were measured on an AMD EPYC 7R13 Processor; on another model, or an unreadable one, a stage-timing run prints a note saying so |
 | `--enforce-cpu-band` | off | fail the run when CPU per line is outside the shape's band: 15.5 to 20.5 µs cluster, 6.5 to 9 µs grouped. The bands are stated for the default flags on an AMD EPYC 9R14; with `--gzip`, `--declare-typed-columns`, the stage-timing feature or another or unreadable CPU model the bench prints a note saying so, and a healthy run may fail |
-| `--direct-decode` | off | build the gateway state with the server's `--logs-direct-decode` on: `NormalizeRejectMetrics::with_logs_direct_decode(DirectDecode::On)`, as `ravel_server::start` builds it, so `POST /v1/logs` walks each request straight into columnar pieces (ADR-5213) |
+| `--direct-decode` | off | build the gateway state with the server's `--logs-direct-decode` on: `NormalizeRejectMetrics::with_logs_direct_decode(DirectDecode::On)`, as `ravel_server::start` builds it, so `POST /v1/logs` walks each request straight into columnar pieces (ADR-5213). The server decodes OTLP/HTTP logs direct by default, so the bench's default arm, without this flag, measures the row path and not the server's default |
 | `--paired` | off | run the direct-decode comparison instead of `--reps` repetitions, see Paired direct-decode comparison; refused with `--direct-decode` or `--reps` |
 | `--rounds N` | 5 | paired rounds; at least 5 |
 | `--expect FIGURE=LO,HI` | none | a band for one paired figure, repeatable; a figure name the paired mode does not report is refused (exit 2) |
@@ -365,36 +365,47 @@ A repetition fails, and the bench exits 1, when any of these does not hold:
   strict mode, 32 clients, 2,000,000 lines, seed `0x4956`, no `--gzip`, no
   `--declare-typed-columns`, no `--direct-decode`, and no flush or write gate
   override (`--flush-delay-ms`, `--target-bytes`, `--max-ingest-buffer-bytes`,
-  write permits, write inline floor); repetitions are not part of it. A run
-  that differs in any of these skips only the band comparison, because the
-  remainder is runtime and scheduler CPU that no task row reads and it moves
-  with them. The other checks still run: a missing row, a row not available,
-  a task row without samples (`page_tasks_cpu` excepted), a missing
+  write permits, write inline floor); repetitions are not part of it. The
+  server decodes OTLP/HTTP logs direct by default (`--logs-direct-decode`, on
+  unless set to `false`), while the bench's default arm, which these bands
+  are stated for, measures the row path. A run that differs in any of these
+  skips only the band comparison, because the remainder is runtime and
+  scheduler CPU that no task row reads and it moves with them. The other
+  checks still run: a missing row (see below for `page_tasks_cpu`), a row not
+  available, a task row without samples (`page_tasks_cpu` excepted), a missing
   `cpu_tasks` account, and a sum above process CPU or a remainder below zero
   fail the check. When none of them does, the check reports `not evaluated`
   and the detail names every setting that differs.
   `--cpu-remainder-band LO,HI` replaces the band and is evaluated whatever
-  else the run changed. The check reports `not evaluated` and does not fail when
-  the build lacks stage-timing, when the shape has no band and no flag gave
-  one, or when the run could not have produced a page task: fewer than two
-  write permits (`max(1, cores / 2)` by default, so a 2 or 3 core host), a
+  else the run changed, except on a run that could not have produced a page
+  task. The check reports `not evaluated` and does not fail when the build
+  lacks stage-timing, or when the shape has no band and no flag gave one. A
+  run that could not have produced a page task has one of these reasons: fewer
+  than two write permits (`max(1, cores / 2)` by default, so a 2 or 3 core host), a
   buffer memory backstop below the write gate's inline floor (a small
   `--max-ingest-buffer-bytes`), a `--target-bytes` below the floor (size
   triggered flushes all encode inline), or a set `--flush-delay-ms` (an
-  age-sealed flush may stay under the floor). Those reasons skip the row
-  checks too, because the page row may legitimately be empty, and the detail
-  names the reason, followed by the differing settings when the run is also
-  off the measured configuration.
+  age-sealed flush may stay under the floor). In this check, such a run is
+  excused the `page_tasks_cpu` samples, the `page_tasks_cpu` row's presence
+  and the band comparison, including a `--cpu-remainder-band` one;
+  `stage_figures_once` still fails a report with no `page_tasks_cpu` row. The check still fails on
+  another task row that is missing or has no samples, a row not available, a
+  missing `cpu_tasks` account, or a sum above process CPU. When none of those
+  holds, it reports `not evaluated` and the detail names the reason, followed
+  by the differing settings when the run is also off the measured
+  configuration.
   A page task takes a job only if it wins one from the flush thread, which
   drains the same queue, so a healthy run can leave `page_tasks_cpu` empty.
-  The bench reads no count of split flushes or page jobs, so a present
-  `page_tasks_cpu` row with no samples, and no other gap, is also `not
-  evaluated`, with the detail `page_tasks_cpu has no samples: no page task
-  won a job from the flush thread`, followed by the differing settings when
-  the run is also off the measured configuration. On a run in the measured
-  configuration, a row missing from the report, another task row without
-  samples, a sum above process CPU, or a remainder outside the band fails the
-  check; on a run off it, all of those but the band comparison do;
+  The bench reads no count of split flushes or page jobs, so on a run that
+  could have produced a page task, a present `page_tasks_cpu` row with no
+  samples, and no other gap, is also `not evaluated`, with the detail
+  `page_tasks_cpu has no samples: no page task won a job from the flush
+  thread`, followed by the differing settings when the run is also off the
+  measured configuration. On a run that could have produced a page task, a
+  row missing from the report, another task row without samples or a sum
+  above process CPU fails the check, and so does a remainder outside the band
+  when the run is in the measured configuration or `--cpu-remainder-band`
+  gave the band;
 - `encode_job_rows_within_parent`: the 13 rows of the `encode_job` account are
   present and their sum does not exceed `encode_job_cpu`. It reports `not
   evaluated`, and does not fail, in a build without stage-timing.

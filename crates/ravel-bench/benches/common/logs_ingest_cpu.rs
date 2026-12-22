@@ -3480,9 +3480,14 @@ const MEASURED_SEED: u64 = 0x4956;
 /// measured with none of them changed. Every differing setting is named in
 /// one reason. Repetitions are exempt: they change the sample count, not the
 /// work of one run. A band set with `--cpu-remainder-band` is the caller's
-/// choice for their run, so it is never waived here. A `--paired` run's arms
-/// are the measured configuration with `--direct-decode` off and on, so the
-/// `direct_decode` setting covers its on arm.
+/// choice for their run, so it is never waived here. A `--paired` run's round
+/// arms are the given configuration with `--direct-decode` off and on, so the
+/// `direct_decode` setting covers its on arm. Its two byte-comparison arms run
+/// 1 client, buffered mode, a 600 s flush delay and a pinned writer; without
+/// `--cpu-remainder-band`, the clients, mode and flush-delay entries are
+/// named here. With or without it, their flush delay makes
+/// `page_tasks_impossible` give a reason, so the band is never compared on
+/// them.
 fn cpu_remainder_band_unmeasured(r: &RunReport) -> Option<String> {
     if r.cpu_remainder_band_given {
         return None;
@@ -3542,8 +3547,13 @@ fn cpu_remainder_band_unmeasured(r: &RunReport) -> Option<String> {
 /// count only the jobs that ran off the flush thread, and
 /// `FlushInputBytes` records a flush's input size, which says whether a flush
 /// was eligible to split and not whether a task won a job. So a present row
-/// with no samples is reported as not evaluated, and only a row missing from
-/// the report fails.
+/// with no samples is reported as not evaluated, and a row missing from the
+/// report fails.
+///
+/// When [`page_tasks_impossible`] gives a reason, the page row needs neither
+/// samples nor presence and the band is not compared. The other rows, the
+/// account and the remainder's sign are still checked, and a run that passes
+/// them is not evaluated.
 fn cpu_tasks_check(r: &RunReport) -> Check {
     const NAME: &str = "cpu_tasks_remainder_in_band";
     if !r.stage_timing {
@@ -3556,13 +3566,7 @@ fn cpu_tasks_check(r: &RunReport) -> Check {
         );
     };
     let unmeasured = cpu_remainder_band_unmeasured(r);
-    if let Some(why) = page_tasks_impossible(r) {
-        let detail = match unmeasured {
-            Some(unmeasured) => format!("{why}; {unmeasured}"),
-            None => why,
-        };
-        return not_evaluated(NAME, detail);
-    }
+    let impossible = page_tasks_impossible(r);
     let mut problems = Vec::new();
     let mut page_tasks_empty = false;
     for name in CPU_TASK_ROWS {
@@ -3574,6 +3578,7 @@ fn cpu_tasks_check(r: &RunReport) -> Check {
             {
                 page_tasks_empty = true;
             }
+            None if name == "page_tasks_cpu" && impossible.is_some() => {}
             None => problems.push(format!("{name} missing")),
             Some(s) if matches!(s.source, Source::NotAvailable(_)) => {
                 problems.push(format!("{name} not available"));
@@ -3601,18 +3606,20 @@ fn cpu_tasks_check(r: &RunReport) -> Check {
             us(account.total_ns_per_line)
         ));
     }
-    if unmeasured.is_none() && (remainder_us < lo || remainder_us > hi) {
+    let compare_band = impossible.is_none() && unmeasured.is_none();
+    if compare_band && (remainder_us < lo || remainder_us > hi) {
         problems.push(format!("remainder outside [{lo}, {hi}]"));
     }
-    if problems.is_empty() && (page_tasks_empty || unmeasured.is_some()) {
-        let mut reasons = Vec::new();
-        if page_tasks_empty {
-            reasons.push(
+    if problems.is_empty() && (page_tasks_empty || !compare_band) {
+        // A run that could not produce a page task says why, not that no task
+        // won a job.
+        let page_reason = impossible.or_else(|| {
+            page_tasks_empty.then(|| {
                 "page_tasks_cpu has no samples: no page task won a job from the flush thread"
-                    .to_string(),
-            );
-        }
-        reasons.extend(unmeasured);
+                    .to_string()
+            })
+        });
+        let reasons: Vec<String> = page_reason.into_iter().chain(unmeasured).collect();
         return not_evaluated(NAME, reasons.join("; "));
     }
     Check {

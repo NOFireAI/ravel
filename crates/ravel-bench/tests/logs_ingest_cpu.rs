@@ -2507,6 +2507,69 @@ fn an_impossible_page_task_and_an_unmeasured_run_are_both_named() {
     assert!(c.detail.ends_with("--gzip (measured: unset)"), "{c:?}");
 }
 
+/// The reason a one-permit run gives for waiving the page-task row and the
+/// band.
+const ONE_PERMIT_REASON: &str =
+    "1 write permit(s): a page task needs a permit besides the flush job's own";
+
+/// A run that could not have produced a page task still fails when its rows
+/// sum above process CPU. The remainder is also below the band, which the
+/// waiver does not compare.
+#[test]
+fn a_page_task_waived_run_whose_rows_sum_above_process_cpu_fails() {
+    let mut r = fixed_report();
+    r.write_permits = 1;
+    r.process_cpu_ns = 30_000 * FIXED_LINES;
+    let c = cpu_tasks_check(&r);
+    assert!(c.evaluated && !c.ok, "{c:?}");
+    assert_eq!(
+        c.detail,
+        "remainder -1.900 µs/line, band [0.5, 3]: rows sum 31.900 µs/line above process CPU \
+         30.000"
+    );
+    assert_eq!(failed(&r), vec!["cpu_tasks_remainder_in_band"]);
+}
+
+/// A run that could not have produced a page task still fails when another
+/// task row is missing. A missing `page_tasks_cpu` row alone does not.
+#[test]
+fn a_page_task_waived_run_with_a_missing_task_row_fails() {
+    let mut r = fixed_report();
+    r.write_permits = 1;
+    let mut no_flush = r.clone();
+    no_flush.stages.retain(|s| s.name != "flush_task_cpu");
+    let c = cpu_tasks_check(&no_flush);
+    assert!(c.evaluated && !c.ok, "{c:?}");
+    assert_eq!(
+        c.detail,
+        "remainder 2.830 µs/line, band [0.5, 3]: flush_task_cpu missing"
+    );
+
+    let mut no_page = r;
+    no_page.stages.retain(|s| s.name != "page_tasks_cpu");
+    let c = cpu_tasks_check(&no_page);
+    assert!(!c.evaluated && c.ok, "{c:?}");
+    assert_eq!(c.detail, format!("not evaluated: {ONE_PERMIT_REASON}"));
+}
+
+/// A sound run that could not have produced a page task is not evaluated and
+/// names why, with or without page-task samples and with its remainder
+/// outside the band.
+#[test]
+fn a_clean_page_task_waived_run_is_not_evaluated_and_names_the_reason() {
+    let mut r = fixed_report();
+    r.write_permits = 1;
+    let mut empty = r.clone();
+    set_row(&mut empty, "page_tasks_cpu", 0, 0);
+    let mut outside = r.clone();
+    outside.process_cpu_ns += 2_000 * FIXED_LINES;
+    for r in [r, empty, outside] {
+        let c = cpu_tasks_check(&r);
+        assert!(!c.evaluated && c.ok, "{c:?}");
+        assert_eq!(c.detail, format!("not evaluated: {ONE_PERMIT_REASON}"));
+    }
+}
+
 /// A band given with `--cpu-remainder-band` is evaluated whatever else the
 /// run changed.
 #[test]
