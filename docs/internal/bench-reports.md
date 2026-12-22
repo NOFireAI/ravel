@@ -1477,7 +1477,7 @@ The gated rows (`s1c::s1c_decide`):
 | `s1c_abandoned_outputs` | 0 | any with `--server-parts` or `--default-server-parts`; otherwise any is between |
 | `part_closing`, with `--default-server-parts` only: per output, the published parts closed on the memory target, on a probe and at the end of a range or input | no published part of any output closed on a probe | any probe-closed published part, or no output; the line lists each output as `shard/hour=parts:P,memory:M,probe:Q,end:E,probes:R,ranges:N`, with probes run and ranges reported, not gated |
 | `not_built`: `s1c_not_built_outputs` | 0 | none; any output whose builder reported NotBuilt is between and listed as `shard/hour=reason` |
-| `route` | `--expect-route single` or `two-level`, every output on it | none; an output off it is between and listed, and `--expect-route any` (the default) is between |
+| `route` | `--expect-route single`, `two-level` or `scatter`, every output on it | none; an output off it is between and listed, and `--expect-route any` (the default) is between, except under `--cell S1`, where it prints no route line |
 | `w2` | `--level2-workers` given, or `--default-server-parts` (W2 derived on each output's server grant) | none; otherwise W2 was derived on the census host and the row is between |
 | `order`: `s1c_order_out_of_hour_rows`, `s1c_order_fallback_rows` | each at most 0.1 % of every output's rows | none; an output above it is between and listed as `shard/hour=out_of_hour:fallback/rows` |
 | `cell` | `--cell` given (for `--cell S1`, with `--expect-rows` too) | none; without `--cell` it is between |
@@ -1516,8 +1516,10 @@ Under `--cell S1` the bands above apply unchanged, with these differences:
   figure and counted in `s1c_cpu_excluded_outputs`.
 - `s1c_scatter_outputs`: GO with at least one scatter output; 0 is between
   (a cell where no output took the route measures nothing of the route).
-- S1 prints no route decision line: outputs are reported by route, not
-  gated on `--expect-route`.
+- Under the default `--expect-route any`, S1 prints no route decision
+  line: outputs are reported by route, not gated. Given `single`,
+  `two-level` or `scatter`, the route row gates as in the other cells, so
+  one output on another route makes the cell between.
 - S1 has no registered corpus: its totals come from `--expect-rows`, and
   without them the `cell` row is between.
 
@@ -1535,7 +1537,8 @@ a single-level output cut into several ranges, GO, and the same output
 closing parts on probes, STOP), and the cell row
 `s1c::tests::no_cell_cannot_go`. So a cell decides GO only with `--cell`,
 `--level2-workers` or `--default-server-parts`, `--expect-route single` or
-`two-level`, and no output reported NotBuilt. The order
+`two-level` (for S1, `--expect-route any` or the route the outputs took),
+and no output reported NotBuilt. The order
 row questions the measurement, not the index, so it never stops a cell. The
 `--fixture` tenant's hour-1 outputs hold rows whose observed times lie
 outside hour 1, so its order row is between.
