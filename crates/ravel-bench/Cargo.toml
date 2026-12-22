@@ -292,6 +292,9 @@ ravel-cpu-gate = { workspace = true }
 # An --all-targets build compiles the bins with it on, so a bin must not use
 # the recorder: `cargo build --bins` would fail.
 ravel-ingest = { workspace = true, features = ["flush-input-bytes"] }
+# `token_census`'s read-only test runs it against the in-process fake GCS
+# endpoint (`gcs::fake`, issue #5340).
+ravel-object-store = { workspace = true, features = ["test-support"] }
 axum = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 flate2 = { workspace = true }

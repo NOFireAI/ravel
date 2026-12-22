@@ -97,6 +97,12 @@ fn fixture_run_prints_every_figure_once_and_decides() {
         stamp.contains(" ci_sketch_width=1048576 ci_hwm_reset="),
         "{stamp}"
     );
+    assert!(
+        stamp.ends_with(
+            " store=memory outputs_selected=all counts_cover=all_served_outputs rows=13"
+        ),
+        "{stamp}"
+    );
     let hwm: f64 = lines
         .iter()
         .find_map(|l| l.strip_prefix("figure ci_bounded_process_hwm_bytes "))
@@ -576,4 +582,199 @@ fn two_terms_with_one_token_are_refused() {
         "{stderr}"
     );
     assert!(out.stdout.is_empty());
+}
+
+/// Runs the binary; its exit code, stdout and stderr.
+fn census(args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+        .args(args)
+        .output()
+        .expect("run token_census");
+    (
+        out.status.code(),
+        String::from_utf8(out.stdout).expect("utf-8 stdout"),
+        String::from_utf8(out.stderr).expect("utf-8 stderr"),
+    )
+}
+
+/// `(shard, hour, objects, rows)` of each of a report's groups.
+fn groups(report: &serde_json::Value) -> Vec<(u64, u64, u64, u64)> {
+    report["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            (
+                g["output"]["shard"].as_u64().unwrap(),
+                g["output"]["ingest_hour_bucket"].as_u64().unwrap(),
+                g["objects"].as_u64().unwrap(),
+                g["rows"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// `--output` runs exactly the named outputs, by shard then hour whatever the
+/// order given: the groups, the stamp's counts, the figures and the JSON
+/// report are those outputs', the stamp says so, and `--expect-rows` holds
+/// their rows to the total. `error` is in 4 of the tenant's rows, 1 of them
+/// in output 1/1.
+#[test]
+fn output_runs_the_named_outputs_only() {
+    let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "token_census_cli_output_{}.json",
+        std::process::id()
+    ));
+    let path = out_path.to_str().unwrap();
+    let base = [
+        "--fixture",
+        "--repeat",
+        "1",
+        "--term",
+        "error",
+        "--out",
+        path,
+    ];
+    let report = || -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(&out_path).expect("report written"))
+            .expect("report is JSON")
+    };
+
+    let run = |extra: &[&str]| census(&[&base[..], extra].concat());
+    let (code, stdout, stderr) = run(&["--output", "1/1", "--expect-rows", "error=1"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let one = report();
+    assert_eq!(groups(&one), [(1, 1, 1, 2)]);
+    let stamp = stdout.lines().next().unwrap();
+    assert!(
+        stamp.contains(
+            " shard_count=2 shard_generations=2 shard_source=record watermark_hour=0 \
+             pending_erasure=1 objects=1 objects_l0=1 objects_l1=0 live_bytes=568 \
+             unit=compaction_output groups=1 largest_group_rows=2 largest_group_objects=1 "
+        ),
+        "{stamp}"
+    );
+    assert!(
+        stamp.ends_with(
+            " store=memory outputs_selected=1/1 counts_cover=selected_outputs_only rows=2"
+        ),
+        "{stamp}"
+    );
+    for figure in ["figure live_bytes 568", "figure rows 2"] {
+        assert_eq!(
+            stdout.lines().filter(|l| *l == figure).count(),
+            1,
+            "{stdout}"
+        );
+    }
+    assert!(stderr.contains(" groups=1 "), "{stderr}");
+    let s = &one["stamp"];
+    assert_eq!(s["store"], "memory");
+    assert_eq!(s["outputs_selected"], "1/1");
+    assert_eq!(s["counts_cover"], "selected_outputs_only");
+    assert_eq!(
+        (s["objects"].as_u64(), s["rows"].as_u64()),
+        (Some(1), Some(2))
+    );
+    assert_eq!(s["groups"].as_u64(), Some(1));
+
+    // The tenant's total is not the selected output's.
+    let (code, stdout, _) = run(&["--output", "1/1", "--expect-rows", "error=4"]);
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(
+        stdout.contains("ci_expect_rows token=\"error\" expected=4 rows_sum=1 unequal"),
+        "{stdout}"
+    );
+
+    let (code, stdout, stderr) = run(&["--output", "1/1", "--output", "0/0"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert_eq!(groups(&report()), [(0, 0, 2, 8), (1, 1, 1, 2)]);
+    assert!(
+        stdout.contains(" outputs_selected=0/0,1/1 counts_cover=selected_outputs_only rows=10\n"),
+        "{stdout}"
+    );
+    let _ = std::fs::remove_file(&out_path);
+}
+
+/// An output the tenant does not serve is refused by name, beside a served
+/// one too, by the census and by `--s1c`: nothing on stdout and no report.
+/// One named twice, and one that is not two numbers, are refused as well.
+#[test]
+fn an_unserved_a_repeated_and_a_malformed_output_are_refused() {
+    let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "token_census_cli_output_refused_{}.json",
+        std::process::id()
+    ));
+    let path = out_path.to_str().unwrap();
+    for (extra, want_code, want) in [
+        (
+            &["--output", "1/1", "--output", "1/0"][..],
+            1,
+            "error: --output 1/0 not served by the tenant, which serves 3 outputs",
+        ),
+        (
+            &["--s1c", "--output", "1/1", "--output", "1/0"][..],
+            1,
+            "error: --output 1/0 not served by the tenant, which serves 3 outputs",
+        ),
+        (
+            &["--output", "0/9", "--output", "7/0"][..],
+            1,
+            "error: --output 0/9,7/0 not served by the tenant",
+        ),
+        (
+            &["--output", "1/1", "--output", "1/1"][..],
+            1,
+            "error: --output names 1/1 twice; name each output once",
+        ),
+        (&["--output", "report.json"][..], 2, "is not SHARD/HOUR"),
+    ] {
+        let args = [&["--fixture", "--repeat", "1", "--out", path][..], extra].concat();
+        let (code, stdout, stderr) = census(&args);
+        assert_eq!(code, Some(want_code), "{extra:?}: {stderr}");
+        assert!(stderr.contains(want), "{extra:?}: {stderr}");
+        assert!(stdout.is_empty(), "{extra:?}: {stdout}");
+        assert!(!out_path.exists(), "{extra:?}");
+    }
+}
+
+/// `--store gcs` needs `--gcs-bucket`, and `--gcs-bucket` needs `--store
+/// gcs`. With both, `main` builds the GCS store from the environment's
+/// Application Default Credentials: a key file that is not there fails it.
+#[test]
+fn the_gcs_bucket_goes_with_the_gcs_store_only() {
+    for (args, want) in [
+        (
+            &["--fixture", "--store", "gcs"][..],
+            "required arguments were not provided",
+        ),
+        (
+            &["--fixture", "--store", "s3", "--gcs-bucket", "b"][..],
+            "'--gcs-bucket <GCS_BUCKET>' cannot be used with '--store s3'",
+        ),
+        (
+            &["--fixture", "--gcs-bucket", "b"][..],
+            "'--gcs-bucket <GCS_BUCKET>' cannot be used with '--store s3'",
+        ),
+    ] {
+        let (code, stdout, stderr) = census(args);
+        assert_eq!(code, Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(want), "{args:?}: {stderr}");
+        assert!(stderr.contains("--gcs-bucket"), "{args:?}: {stderr}");
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+        .args(["--store", "gcs", "--gcs-bucket", "b", "--tenant", "t"])
+        .env(
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-such-key.json"),
+        )
+        .output()
+        .expect("run token_census");
+    let stderr = String::from_utf8(out.stderr).expect("utf-8 stderr");
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("error: GCS store: ") && stderr.contains("\"b\""),
+        "{stderr}"
+    );
 }
