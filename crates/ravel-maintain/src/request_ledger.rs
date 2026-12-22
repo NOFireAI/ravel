@@ -1665,6 +1665,116 @@ mod tests {
         );
     }
 
+    /// Every step of a pre-spill stretch, in order, with a length in
+    /// milliseconds no other step or run of steps shares.
+    const STEP_MS: [(PrespillStep, u64); PrespillStep::COUNT] = [
+        (PrespillStep::Listing, 1),
+        (PrespillStep::Gates, 2),
+        (PrespillStep::RecordReads, 4),
+        (PrespillStep::AdmitAndClaim, 8),
+        (PrespillStep::ValidateAndHash, 16),
+        (PrespillStep::InputSetCheckpoint, 32),
+        (PrespillStep::CatalogLoad, 64),
+        (PrespillStep::UnwritableCheck, 128),
+        (PrespillStep::FieldUnion, 256),
+        (PrespillStep::StreamUnion, 512),
+        (PrespillStep::DeclaredSchema, 1_024),
+        (PrespillStep::BloomScope, 2_048),
+        (PrespillStep::PlanRowGroups, 4_096),
+        (PrespillStep::PlanStreams, 8_192),
+    ];
+
+    /// Drive `steps` on the paused clock, each ending after its length.
+    async fn record_prespill(ledger: &RequestLedger, steps: &[(PrespillStep, u64)]) {
+        let mut began = request_timer(Some(ledger));
+        for &(step, ms) in steps {
+            tokio::time::advance(std::time::Duration::from_millis(ms)).await;
+            if step == PrespillStep::CatalogLoad {
+                note_catalog_load_wall(Some(ledger), began);
+            } else {
+                began = note_prespill(Some(ledger), step);
+            }
+        }
+    }
+
+    /// Each interval reads its own step's length, the catalog load's under
+    /// `catalog_load_wall_ns`, and they add up to the stretch, 2^14 - 1 ms. A
+    /// stretch cut short reads 0 for the rest and ends at its last step.
+    ///
+    /// Fails against a `cut_prespill` that leaves `last_cut` where it was
+    /// (every interval then starts at the stretch's start), and against one
+    /// that does not add some step's length.
+    #[tokio::test(start_paused = true)]
+    async fn the_prespill_intervals_tile_the_stretch() {
+        let ledger = RequestLedger::new();
+        ledger.reset_for_run();
+        tokio::time::advance(std::time::Duration::from_millis(77)).await;
+        start_prespill(Some(&ledger));
+        record_prespill(&ledger, &STEP_MS).await;
+        assert_eq!(
+            ledger.latency_report(),
+            RunLatencyReport {
+                catalog_load_wall_ns: 64 * MS,
+                prespill: PrespillWalls {
+                    listing_wall_ns: MS,
+                    gates_wall_ns: 2 * MS,
+                    record_reads_wall_ns: 4 * MS,
+                    admit_and_claim_wall_ns: 8 * MS,
+                    validate_and_hash_wall_ns: 16 * MS,
+                    input_set_checkpoint_wall_ns: 32 * MS,
+                    unwritable_check_wall_ns: 128 * MS,
+                    field_union_wall_ns: 256 * MS,
+                    stream_union_wall_ns: 512 * MS,
+                    declared_schema_wall_ns: 1_024 * MS,
+                    bloom_scope_wall_ns: 2_048 * MS,
+                    plan_row_groups_wall_ns: 4_096 * MS,
+                    plan_streams_wall_ns: 8_192 * MS,
+                    wall_ns: 16_383 * MS,
+                },
+                ..RunLatencyReport::default()
+            }
+        );
+
+        ledger.reset_for_run();
+        assert_eq!(ledger.latency_report(), RunLatencyReport::default());
+        start_prespill(Some(&ledger));
+        record_prespill(&ledger, &STEP_MS[..3]).await;
+        tokio::time::advance(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            ledger.latency_report().prespill,
+            PrespillWalls {
+                listing_wall_ns: MS,
+                gates_wall_ns: 2 * MS,
+                record_reads_wall_ns: 4 * MS,
+                wall_ns: 7 * MS,
+                ..PrespillWalls::default()
+            }
+        );
+    }
+
+    /// With no stretch open, before the first and after the run's scope
+    /// closes, a step records nothing and a catalog load still records its
+    /// own wall.
+    ///
+    /// Fails against an `end_run` that leaves the stretch open.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_outside_a_stretch_records_nothing() {
+        let ledger = RequestLedger::new();
+        ledger.reset_for_run();
+        record_prespill(&ledger, &STEP_MS).await;
+        let load_only = RunLatencyReport {
+            catalog_load_wall_ns: 64 * MS,
+            ..RunLatencyReport::default()
+        };
+        assert_eq!(ledger.latency_report(), load_only);
+
+        ledger.reset_for_run();
+        start_prespill(Some(&ledger));
+        ledger.end_run();
+        record_prespill(&ledger, &STEP_MS).await;
+        assert_eq!(ledger.latency_report(), load_only);
+    }
+
     /// A request recorded with no started timer is counted and not timed:
     /// through the `record_*` methods, and through a hook handed a timer that
     /// was started with no ledger installed. Such a timer holds no clock
