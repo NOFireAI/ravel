@@ -89,7 +89,7 @@ impl<S> OrderStore<S> {
     }
 }
 
-fn is_record_key(key: &str) -> bool {
+pub(super) fn is_record_key(key: &str) -> bool {
     matches!(
         keys::partition_bucket_entry(key),
         Ok(keys::BucketEntry::CompactionRecord(_))
@@ -164,7 +164,7 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for OrderStore<S> {
 
 /// A policy over a `sys/compat` holding `families`, on its own store, read
 /// once at [`T0`] and fresh for the whole test.
-async fn compat(families: Vec<sysproto::CompatFamily>) -> MaintainCompatPolicy {
+pub(super) async fn compat(families: Vec<sysproto::CompatFamily>) -> MaintainCompatPolicy {
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
     write_compat(store.as_ref(), families, HOUR_NS).await;
     policy(store, ManualClock::at(T0)).await
@@ -233,6 +233,30 @@ fn binding_of(record: &CompactionRecord) -> CountIndexBinding {
     }
 }
 
+/// The block count of each object the index `record` names lists in OBJECTS,
+/// in part order; empty when `record` names no index.
+pub(super) async fn listed_blocks(
+    store: &dyn ObjectStoreBackend,
+    record: &CompactionRecord,
+) -> Vec<u64> {
+    let Some(target) = crate::count_index_gc::compaction_index(record).expect("key") else {
+        return Vec::new();
+    };
+    let bytes = store
+        .get(&target.key, GetRange::Full)
+        .await
+        .expect("the index is present")
+        .data;
+    match parse_tail(&bytes, bytes.len() as u64, &binding_of(record)).expect("tail") {
+        TailRead::Parsed(tail) => tail
+            .objects
+            .iter()
+            .map(|o| u64::from(o.block_count))
+            .collect(),
+        TailRead::NeedMore(range) => panic!("the whole object is given: {range:?}"),
+    }
+}
+
 /// Reads the index `record` names back through the codec's reader and
 /// checks it against the record, the published parts and `built`, the
 /// output the builder reported: field 12's blake3 and size are the object's,
@@ -240,7 +264,7 @@ fn binding_of(record: &CompactionRecord) -> CountIndexBinding {
 /// part's content hash with the blocks its bytes hold, and every term
 /// decodes to the builder's counts, which equal a scan of the parts. Returns
 /// the key.
-async fn assert_index_reads_back(
+pub(super) async fn assert_index_reads_back(
     store: &dyn ObjectStoreBackend,
     record: &CompactionRecord,
     built: &CountIndexOutput,

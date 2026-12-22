@@ -3005,15 +3005,15 @@ part that breaks any of these with a typed `SnapshotFormatError`, and the
 encoder refuses to write one. The field is additive, with no `.csnap`
 envelope, `SnapshotPartHeader.format_version` or HEAD version bump: a part an
 older fold wrote, or rebuilt without the field, decodes with an empty list,
-which ADR-5255 decision 9's reader (not yet built) is to report as a missing
-index, and ADR-5255 decision 8 keys deletion of an index on the records, not
+which ADR-5255 decision 9's reader reports as a missing index, and ADR-5255 decision 8 keys deletion of an index on the records, not
 on the catalog. An empty list encodes byte for byte what the pre-field
 writer wrote (a checked-in part written by the pre-field encoder,
 `crates/ravel-catalog/tests/fixtures/pre_count_index_part_v1.csnap`, pins
 it), so no existing part changes its content address. A record carries field 12
-only when its run had `count_index_build` on, which no server or CLI command
-of this build sets, so on a store this build's servers and CLI wrote every
-part's list is empty.
+only when its run had `count_index_build` on, which only
+`ravel-server --count-index-build` sets (off by default; `ravel-cli` never sets
+it), so on a store no server compacted with that flag every part's list is
+empty.
 
 Config discipline: `max_flush_lifetime` and `clock_skew_allowance` may only
 be raised for writers after every folder's seal computation uses the raised

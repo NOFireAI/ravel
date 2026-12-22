@@ -235,7 +235,7 @@ pub enum S1cPartsKind {
     /// admission grant it gives each unit ([`DefaultServerParts`]). Two
     /// settings diverge from that server: the scatter route stays off (a
     /// default server sends a unit that fails the geometry check to the route
-    /// first and reports `NOT_BUILT_SCATTER` for it), unless
+    /// first, and with the writer on builds its index there), unless
     /// [`S1cGeometry::with_scatter_route`] turns it on, and the unit is
     /// compacted alone, with no other unit's grant held.
     DefaultServer,
@@ -623,7 +623,9 @@ impl S1cGrant {
 /// for a unit with no learned shape. `level2_workers` pins `W2` in the
 /// pricing as it pins it in the run, and `scatter_build` is the run's
 /// `count_index_scatter_build`, whose budget the route model takes out of the
-/// ceiling before it predicts the range workers.
+/// ceiling before it predicts the range workers. It replaces the server's own
+/// value, which `--count-index-build` sets, so a run with the scatter route
+/// off is priced without that budget.
 pub fn server_grant(
     d: &DefaultServerParts,
     level2_workers: Option<usize>,
@@ -849,7 +851,7 @@ impl S1cGeometry {
     }
 
     /// This geometry with the scatter route on, as a default server has it, and
-    /// the route's count-index builders on, which no binary's flag turns on.
+    /// the route's count-index builders on, as `--count-index-build` sets them.
     /// Refused on any other geometry: the route refuses a stored target below
     /// the memory target, and `ravel-cli maintain` keeps it off.
     ///

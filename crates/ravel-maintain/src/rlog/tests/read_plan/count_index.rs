@@ -752,7 +752,8 @@ async fn index_off_builds_nothing() {
     assert_eq!(report.count_index_abandoned(), 0);
 }
 
-/// The scatter route builds no index and says so.
+/// With `count_index_scatter_build` off, the scatter route builds no index
+/// and says so.
 #[tokio::test]
 async fn the_scatter_route_reports_no_index() {
     let (_, _, per_input) = single_level_oracle().await;
