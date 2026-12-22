@@ -974,12 +974,15 @@ fn route_need_percent(config: &CompactorConfig) -> u64 {
     u64::from(config.rlog_scatter_scratch_need_percent)
 }
 
-/// The spill's wall time and what its read windows measured, as
+/// The spill's wall time, stage times and what its read windows measured, as
 /// [`super::scatter_spill::Spilled`] reports them, for the route's line.
 #[derive(Debug, Clone, Copy)]
 struct SpillRead {
     wall_ns: u64,
     fetch_wait_ns: u64,
+    decode_ns_sum: u64,
+    partition_ns_sum: u64,
+    push_ns_sum: u64,
     read_ahead_inputs_max: usize,
     read_ahead_bytes_peak: u64,
     carry_inputs: usize,
@@ -1142,6 +1145,9 @@ pub(super) async fn scatter_merge(
                 range_worker_bound = plan.range_bound.label(),
                 spill_wall_ns = spill_read.wall_ns,
                 spill_fetch_wait_ns = spill_read.fetch_wait_ns,
+                spill_decode_ns_sum = spill_read.decode_ns_sum,
+                spill_partition_ns_sum = spill_read.partition_ns_sum,
+                spill_push_ns_sum = spill_read.push_ns_sum,
                 read_ahead_inputs_max = spill_read.read_ahead_inputs_max,
                 read_ahead_bytes_peak = spill_read.read_ahead_bytes_peak,
                 spill_carry_inputs = spill_read.carry_inputs,
@@ -1263,6 +1269,9 @@ async fn run_in_unit(
     let spill_read = SpillRead {
         wall_ns: spilled.spill_wall_ns,
         fetch_wait_ns: spilled.fetch_wait_ns,
+        decode_ns_sum: spilled.decode_ns_sum,
+        partition_ns_sum: spilled.partition_ns_sum,
+        push_ns_sum: spilled.push_ns_sum,
         read_ahead_inputs_max: spilled.read_ahead_inputs_max,
         read_ahead_bytes_peak: spilled.read_ahead_bytes_peak,
         carry_inputs: spilled.carry_inputs,
