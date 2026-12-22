@@ -150,6 +150,7 @@ fn geometry(name: &str, stored_target_bytes: u64, budget_bytes: u64) -> S1cGeome
         seed_spill_rows: SEED_SPILL_ROWS,
         level2_workers: None,
         overrides: S1cOverrides::default(),
+        scatter_route: false,
         grant: None,
     }
 }
@@ -176,6 +177,8 @@ fn gates<'a>(
         level2_workers: Some(2),
         order_offenders: Vec::new(),
         not_built: Vec::new(),
+        scatter_route: false,
+        mixed_route_pairs: Vec::new(),
     }
 }
 
@@ -280,8 +283,8 @@ async fn s1c_exact_on_a_small_tenant() {
         outputs: 2,
     }];
     let figs = s1c_figures(&cell, &toks, &expects);
-    assert!(s1c_complete(&figs, &toks, &expects), "{figs:?}");
-    assert_eq!(figs.len(), s1c_figure_names(&toks, &expects).len());
+    assert!(s1c_complete(&figs, &toks, &expects, false), "{figs:?}");
+    assert_eq!(figs.len(), s1c_figure_names(&toks, &expects, false).len());
     assert_eq!(value(&figs, "s1c_exactness_mismatches"), 0.0);
     assert_eq!(value(&figs, "s1c_error_outputs_indexed"), 2.0);
     assert_eq!(value(&figs, "s1c_error_rows_scanned"), 0.0);
@@ -371,7 +374,7 @@ async fn out_of_hour_rows_make_order_experimental() {
     };
     let expects = expect_rows(1);
     let figs = s1c_figures(&cell, &toks, &expects);
-    assert!(s1c_complete(&figs, &toks, &expects), "{figs:?}");
+    assert!(s1c_complete(&figs, &toks, &expects, false), "{figs:?}");
     assert_eq!(value(&figs, "s1c_order_out_of_hour_rows"), 3_000.0);
     assert_eq!(value(&figs, "s1c_order_fallback_rows"), 0.0);
     assert_eq!(
@@ -430,7 +433,7 @@ async fn s1c_counts_an_abandoned_output_as_not_indexed() {
     };
     let expects = expect_rows(1);
     let figs = s1c_figures(&cell, &toks, &expects);
-    assert!(s1c_complete(&figs, &toks, &expects));
+    assert!(s1c_complete(&figs, &toks, &expects, false));
     assert_eq!(value(&figs, "s1c_abandoned_outputs"), 1.0);
     assert_eq!(value(&figs, "s1c_outputs_indexed"), 0.0);
     assert_eq!(value(&figs, "s1c_error_outputs_indexed"), 0.0);
@@ -537,7 +540,7 @@ async fn s1c_flags_a_mismatch() {
 fn s1c_missing_figure_fails() {
     let toks = tokens();
     let expects = expect_rows(1);
-    let names = s1c_figure_names(&toks, &expects);
+    let names = s1c_figure_names(&toks, &expects, false);
     let full: Vec<Figure> = names
         .iter()
         .map(|n| Figure {
@@ -546,14 +549,14 @@ fn s1c_missing_figure_fails() {
             noisy: false,
         })
         .collect();
-    assert!(s1c_complete(&full, &toks, &expects));
+    assert!(s1c_complete(&full, &toks, &expects, false));
     for gated in [
         "s1c_ci_share",
         "s1c_exactness_mismatches",
         "s1c_expect_rows.error",
     ] {
         let missing: Vec<Figure> = full.iter().filter(|f| f.name != gated).cloned().collect();
-        assert!(!s1c_complete(&missing, &toks, &expects), "{gated}");
+        assert!(!s1c_complete(&missing, &toks, &expects, false), "{gated}");
         let (lines, decision) = s1c_decide(
             &missing,
             &gates(&expects, &[], 160 << 20, S1cPartsKind::Cli),
@@ -561,7 +564,7 @@ fn s1c_missing_figure_fails() {
         assert_eq!(decision, None, "{gated}: {lines:#?}");
         let mut twice = full.clone();
         twice.push(full.iter().find(|f| f.name == gated).unwrap().clone());
-        assert!(!s1c_complete(&twice, &toks, &expects), "{gated}");
+        assert!(!s1c_complete(&twice, &toks, &expects, false), "{gated}");
         let (_, decision) = s1c_decide(&twice, &gates(&expects, &[], 160 << 20, S1cPartsKind::Cli));
         assert_eq!(decision, None, "{gated}");
     }
@@ -571,10 +574,10 @@ fn s1c_missing_figure_fails() {
         .filter(|f| f.name != "s1c_peak_staged_bytes")
         .cloned()
         .collect();
-    assert!(!s1c_complete(&missing, &toks, &expects));
+    assert!(!s1c_complete(&missing, &toks, &expects, false));
     let mut valueless = full.clone();
     valueless[0].value = None;
-    assert!(!s1c_complete(&valueless, &toks, &expects));
+    assert!(!s1c_complete(&valueless, &toks, &expects, false));
 }
 
 /// The binary's --s1c run on its fixture tenant prints the stamps, one
@@ -657,7 +660,7 @@ fn s1c_fixture_run_prints_every_figure_once_and_exits_zero_on_stop() {
         rows: 4,
     }];
     let toks = vec!["error".to_string()];
-    for name in s1c_figure_names(&toks, &expects) {
+    for name in s1c_figure_names(&toks, &expects, false) {
         let prefix = format!("figure {name} ");
         let hits: Vec<&&str> = lines.iter().filter(|l| l.starts_with(&prefix)).collect();
         assert_eq!(hits.len(), 1, "{name}: {stdout}");
