@@ -84,7 +84,7 @@ use super::scatter_build::{
     ScatterBuildError, ScatterBuildPlan, ScatterBuildStats, WindowPlan, build_parts, plan_windows,
 };
 use super::scatter_spill::{
-    DEFAULT_GROUP_MEMORY_BYTES, SpillError, SpillParams, input_estimate, spill_inputs,
+    DEFAULT_GROUP_MEMORY_BYTES, SpillError, SpillParams, add_counters, input_estimate, spill_inputs,
 };
 use super::{
     LevelStop, MergeOutput, OutputSpec, RangeCut, RlogInputCatalog, ScratchCap, ScratchReservation,
@@ -95,7 +95,9 @@ use crate::bucket::Bucket;
 use crate::compact::DeadlineAbandonReason;
 use crate::config::CompactorConfig;
 use crate::error::{MaintainError, Result};
-use crate::rlog_scratch_extent::{ExtentError, ExtentReader, ScratchAllowance};
+use crate::rlog_scratch_extent::{
+    ExtentConfig, ExtentCounters, ExtentError, ExtentReader, ScratchAllowance,
+};
 use crate::scratch_root::ScratchRoot;
 use crate::unit_cpu::UnitCpu;
 
@@ -631,6 +633,17 @@ fn low_priority_unit(config: &CompactorConfig) -> bool {
         })
 }
 
+/// Whether a unit of `config` punches holes in the scratch it releases
+/// ([`ExtentConfig::punch_released`]), `low_priority` being whether it runs
+/// on the low-priority pool. It does except under the plain unit CPU budget,
+/// the arm of [`RoutePlan::new`] that takes [`UnitCpu::for_unit`], on any
+/// core count. The punches throttle the build, so the punch stays wherever
+/// no measured run shows ingest keeps its cores without it: with the budget
+/// off, with idle cores, and at low priority (issue #5385).
+fn punches_released_scratch(config: &CompactorConfig, low_priority: bool) -> bool {
+    low_priority || !config.rlog_unit_cpu_budget || config.rlog_unit_cpu_idle_cores
+}
+
 impl RoutePlan {
     /// The spill's workers and group memory from [`spill_sizing_capped`], the
     /// build's range workers, `E` and window budget from [`build_sizing`].
@@ -703,6 +716,7 @@ impl RoutePlan {
         } else {
             WorkerBound::Memory
         };
+        let punch_released = punches_released_scratch(config, low_priority.is_some());
         let cpu = match low_priority {
             Some(cpu) => cpu,
             None => match (config.rlog_unit_cpu_budget, config.rlog_unit_cpu_idle_cores) {
@@ -719,6 +733,10 @@ impl RoutePlan {
                 column_pair_cap: tuning
                     .column_pair_cap
                     .unwrap_or(RlogConfig::default().max_dynamic_columns),
+                extent: ExtentConfig {
+                    punch_released,
+                    ..ExtentConfig::default()
+                },
                 cpu: cpu.clone(),
                 ..SpillParams::for_unit(config)
             },
@@ -968,15 +986,17 @@ struct SpillRead {
 }
 
 /// What one route run inside its scratch unit ended with: the parts, the
-/// build's figures, the window plan they were checked against and the
-/// spill's read figures, or a refusal with the rows the spill had read when
-/// it was decided (`None` when the spill stopped partway).
+/// build's figures, the window plan they were checked against, the spill's
+/// read figures and the readers' counters summed after the build, or a
+/// refusal with the rows the spill had read when it was decided (`None` when
+/// the spill stopped partway).
 enum InUnit {
     Built(
         Box<MergeOutput>,
         Box<ScatterBuildStats>,
         WindowPlan,
         SpillRead,
+        ExtentCounters,
     ),
     Refused(ScatterRefusal, Option<u64>),
 }
@@ -1081,7 +1101,7 @@ pub(super) async fn scatter_merge(
     // two-level merge's admission.
     scratch.close().await;
     match ran? {
-        InUnit::Built(merged, stats, planned, spill_read) => {
+        InUnit::Built(merged, stats, planned, spill_read, extents) => {
             if let Some(ledger) = &config.request_ledger {
                 ledger.record_scatter_rows(unit_rows);
             }
@@ -1105,6 +1125,9 @@ pub(super) async fn scatter_merge(
                 peak_window_tracked_bytes = stats.peak_window_tracked_bytes,
                 scratch_need_bytes = need,
                 stored_bytes = stored,
+                scratch_punch = plan.spill.extent.punch_released,
+                scratch_punch_calls = extents.punch_calls,
+                scratch_punch_bytes = extents.punch_bytes,
                 spill_workers = plan.spill.decode_workers,
                 cpu_share_reason = config.unit_cpu.map_or("none", |c| c.reason.label()),
                 cpu_share_cores = config.unit_cpu.map(|c| c.cores),
@@ -1329,6 +1352,10 @@ async fn run_in_unit(
         unit.index_plan,
     )
     .await;
+    let mut extents = ExtentCounters::default();
+    for reader in readers.iter() {
+        add_counters(&mut extents, &reader.counters());
+    }
     drop_readers(readers).await;
     let built = built.map_err(build_error)?;
     Ok(InUnit::Built(
@@ -1343,6 +1370,7 @@ async fn run_in_unit(
         Box::new(built.stats),
         windows,
         spill_read,
+        extents,
     ))
 }
 
@@ -1775,6 +1803,72 @@ mod tests {
         crate::unit_cpu::PHYSICAL_CORES_OVERRIDE.with(|o| o.set(None));
         super::super::USABLE_CORES_OVERRIDE.with(|o| o.set(None));
         (plan.expect("fits"), seam.asked())
+    }
+
+    /// Issue #5385: which units punch holes in released scratch. The table
+    /// holds the decision and, for the same config, what [`RoutePlan::new`]
+    /// hands the spill's extent writers, on 8 usable cores with a
+    /// low-priority pool to be had: only a unit under the plain unit CPU
+    /// budget does without the punch, on its share or on every core.
+    #[test]
+    fn only_a_unit_under_the_plain_cpu_budget_does_not_punch_released_scratch() {
+        let gib = 1u64 << 30;
+        let (_process, _own_process) = crate::unit_cpu::ProcessCpu::scoped();
+        let pool = Pool::start_reporting(8, Priority::Nice19).expect("pool");
+        let share = Some(cpu_plan(3, 8, Reason::Share));
+        let widened = Some(cpu_plan(5, 8, Reason::DeadlineWidening));
+        let whole = Some(Plan::whole(8, Reason::IdleWidening));
+        // (what, budget, idle cores, low priority set, plan, the unit runs
+        // at low priority, punch)
+        let rows = [
+            ("budget off", false, false, false, share, false, true),
+            ("budget on", true, false, false, share, false, false),
+            (
+                "budget on, idle cores",
+                true,
+                true,
+                false,
+                share,
+                false,
+                true,
+            ),
+            ("low priority", false, false, true, share, true, true),
+            (
+                "idle cores, budget off",
+                false,
+                true,
+                false,
+                share,
+                false,
+                true,
+            ),
+            (
+                "budget on, deadline",
+                true,
+                false,
+                false,
+                widened,
+                false,
+                false,
+            ),
+            ("budget on, whole", true, false, false, whole, false, false),
+            ("budget on, low set", true, false, true, share, false, false),
+        ];
+        for (what, budget, idle, low, unit_cpu, runs_low, punch) in rows {
+            let c = CompactorConfig {
+                merge_cursor_budget_bytes: 1024 * gib,
+                merge_resident_ceiling_bytes: Some(1024 * gib),
+                rlog_unit_cpu_budget: budget,
+                rlog_unit_cpu_idle_cores: idle,
+                rlog_unit_cpu_low_priority: low,
+                unit_cpu,
+                ..config()
+            };
+            assert_eq!(punches_released_scratch(&c, runs_low), punch, "{what}");
+            let (plan, _) = plan_on(&c, 8, Some(4), Some(Arc::clone(&pool)));
+            assert_eq!(plan.cpu.is_low_priority(), runs_low, "{what}");
+            assert_eq!(plan.spill.extent.punch_released, punch, "{what}");
+        }
     }
 
     /// Issue #5350. On 8 usable cores of 4 physical, under a ceiling that
