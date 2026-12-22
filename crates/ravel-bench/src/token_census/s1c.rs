@@ -852,11 +852,11 @@ impl S1cGeometry {
     ///
     /// A server's run also carries its admission, under which the route
     /// refuses a unit it estimates to finish past the compaction lifetime. A
-    /// census run carries none, so that check does not run here, an output a
-    /// server would send to the two-level merge on it counts as a scatter
-    /// one, and the stamp reads `scatter_lifetime_check=not_run`. Admission's
-    /// own price of the unit is on its output line, as `grant_estimate_secs`
-    /// against `grant_limit_secs`.
+    /// census run carries none, so that check does not run here and the stamp
+    /// reads `scatter_lifetime_check=not_run`: a unit a server would refuse
+    /// for its lifetime, and merge in two levels, counts as a scatter output.
+    /// Admission's own price of the unit is on its output line, as
+    /// `grant_estimate_secs` against `grant_limit_secs`.
     pub fn with_scatter_route(mut self) -> Result<Self, String> {
         let Some(d) = self.parts.default_server() else {
             return Err(format!(
@@ -2665,7 +2665,9 @@ async fn run_output_with(
 /// The range workers the scatter route plans for an index-on run of `rows`
 /// rows at `geometry`: `ravel_maintain`'s own sizing of the route, on the
 /// run's ceiling and core share with the builder budget taken out. The range
-/// workers do not depend on the largest input, so none is given.
+/// workers do not depend on the largest input, so none is given. An index-off
+/// run given this count still divides the whole ceiling, so each of its
+/// workers' share is larger by its part of that budget.
 fn planned_range_workers(geometry: &S1cGeometry, rows: u64) -> Option<usize> {
     let config = geometry.config(
         true,
@@ -3869,11 +3871,11 @@ fn decided_figures(scatter_route: bool) -> (&'static str, &'static str) {
 /// NotBuilt ([`S1cCell::not_built`]) is EXPERIMENTAL at best. With the scatter
 /// route on the routes are what the cell measures, so `--expect-route any`
 /// prints no route row, the `ci_share` and `cpu` rows decide on the scatter
-/// outputs alone ([`decided_figures`]), and the cell is EXPERIMENTAL at best when no output
-/// took the route, when an output's index-on and index-off runs took
-/// different routes ([`S1cCell::mixed_route_pairs`]) or ran different range
-/// worker counts ([`S1cCell::mixed_worker_pairs`]), and, for S1, without the
-/// operator's `--expect-rows`.
+/// outputs alone ([`decided_figures`]), and the cell is EXPERIMENTAL at best
+/// when no output took the route, when an output's index-on and index-off
+/// runs took different routes ([`S1cCell::mixed_route_pairs`]) or ran
+/// different range worker counts ([`S1cCell::mixed_worker_pairs`]), and, for
+/// S1, without the operator's `--expect-rows`.
 pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Option<Decision>) {
     let mut lines = Vec::new();
     let mut decisions: Vec<Option<Decision>> = Vec::new();
