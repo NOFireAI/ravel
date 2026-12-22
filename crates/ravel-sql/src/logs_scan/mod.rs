@@ -152,7 +152,9 @@
 //!     belongs to that partition, and a revoked prefetch goes back to its
 //!     own work, never to the queue. The scan therefore ends on the
 //!     smallest objects instead of on the partition a static deal gave the
-//!     most bytes. A partition whose stream is dropped takes what it claimed
+//!     most bytes. When the fetcher has a projection break-even the prefetch
+//!     claims nothing until the drain's route is decided (see below). A
+//!     partition whose stream is dropped takes what it claimed
 //!     with it: no other partition reads those segments. DataFusion drops a
 //!     scan stream on cancellation or failure, and also on success when the
 //!     consumer needs no more rows (a limit the scan did not take as a fetch
@@ -170,7 +172,9 @@
 //!   The assignment changes which partition opens a segment, not how: every
 //!   relevant segment is still opened exactly once, through the read route
 //!   chosen for it below. With a cold read cache and no fetch memory refusal
-//!   the GET count of a full drain equals the static deal's; a warm cache's
+//!   the GET count of a full drain equals the static deal's, except on a full
+//!   drain that decides its route from its own sample (below), which may open
+//!   whole a segment the static deal opens ranged; a warm cache's
 //!   hits and a refusal's re-issued opens depend on the order segments are
 //!   opened in, which the queue changes.
 //!
@@ -185,7 +189,14 @@
 //!   longer implies every byte is needed. The arbiter is the fetch layer's
 //!   request-cost model ([`LogSegmentFetcher::ranged_projection_pays`]), so the
 //!   ranged path is taken only where the bytes it skips outweigh the round trips
-//!   it adds. Object size does not decide WHETHER a segment joins the fast
+//!   it adds. That estimate counts columns, not bytes, so a full drain whose
+//!   projection break-even comes from the store cost profile (the
+//!   `cost-based` policy, [`LogSegmentFetcher::projection_break_even_bytes`])
+//!   checks it against its first ranged opens, at most one per partition
+//!   ([`DrainRoute`], ADR-2414's coverage-verdict amendment): when more than
+//!   half of them turn out to read their object whole, every segment taken
+//!   after that is decided opens whole, with no probe.
+//!   Object size does not decide WHETHER a segment joins the fast
 //!   path (it orders a full drain's queue, nothing more): a segment at or
 //!   below the block-range threshold is read whole by both entries, on the same
 //!   `(0, object_size)` cache key, so it joins the assignment without changing
@@ -472,10 +483,10 @@ use ravel_query::key_index_route::{
     route, route_with_max_parts,
 };
 use ravel_query::{
-    BlockRangeStats, CarriedWholeObject, ColumnarBlockOutcome, KeyEquals, KeyIn, KeyIndexPruning,
-    LogFetchError, LogLeafRangeReader, LogQuery, LogSegmentFetcher, LogSegmentScan,
-    PhaseAccounting, ProbePhase, QueryPhase, RefetchPartition, RowBlockOutcome, log_key_in_set,
-    log_key_set,
+    BlockRangeStats, CarriedWholeObject, ColumnarBlockOutcome, CoverageVerdictSink, KeyEquals,
+    KeyIn, KeyIndexPruning, LogFetchError, LogLeafRangeReader, LogQuery, LogSegmentFetcher,
+    LogSegmentScan, PhaseAccounting, ProbePhase, QueryPhase, RefetchPartition, RowBlockOutcome,
+    log_key_in_set, log_key_set,
 };
 use ravel_types::TenantHash;
 use ravel_types::accounting::{AccountedOp, QueryAccounting};
@@ -498,6 +509,7 @@ use ravel_logseg::record::canonical_value_bytes;
 
 mod batch;
 mod count_index;
+mod drain_route;
 mod limit_hint;
 mod partition_topk;
 mod plan;
@@ -506,6 +518,7 @@ mod scan;
 mod threshold;
 
 use batch::*;
+use drain_route::{DrainDecision, DrainRoute, SampleOpen};
 pub(crate) use plan::ScanExecutions;
 use plan::*;
 pub(crate) use row_filter::RowFilters;
@@ -4195,6 +4208,8 @@ impl ExecutionPlan for LogsScanExec {
             topk: self.active_topk().cloned(),
             prefetch_pool: Arc::clone(&self.prefetch_pool),
             current_by_chunk: false,
+            sample_open: None,
+            read_ahead_held: false,
             retrying: false,
             retry_releases: 0,
             admission_deadline: None,
@@ -4302,7 +4317,8 @@ struct LogScanStream {
     /// shared queue (issue #5335), with no plan phase, each segment is opened
     /// through [`open_segment_fast`]
     /// (one whole-object GET, or the ranged path when the projection is narrow
-    /// enough to pay for it -- #862), and the segment's whole-segment prune
+    /// enough to pay for it -- #862 -- and the drain's sample has not decided
+    /// for whole objects, [`DrainRoute`]), and the segment's whole-segment prune
     /// totals are recorded per segment at exhaustion (each segment has one owner,
     /// so no double count) instead of by partition 0 during planning.
     fast_whole_segment: bool,
@@ -4318,7 +4334,8 @@ struct LogScanStream {
     /// column-chunk bytes of its segment, reserved against the fetcher's memory
     /// budget like any open's, so the bytes this partition holds for opened
     /// segments are bounded by this share times one segment's projected bytes,
-    /// and a statement's by its partition count times that.
+    /// and a statement's by its partition count times that. On a full drain
+    /// with a [`DrainRoute`] nothing is prefetched before its decision.
     ///
     /// `1`, no prefetch, everywhere else: on the striped route, and under a
     /// pushed `fetch`, which may stop the partition before segments it would
@@ -4342,6 +4359,13 @@ struct LogScanStream {
     /// Whether the current fast-path segment was opened ranged, the
     /// precondition for prefetching behind it.
     current_by_chunk: bool,
+    /// The current segment's place in the full drain's sample
+    /// ([`DrainRoute`]), held from its take until its open resolves.
+    sample_open: Option<SampleOpen>,
+    /// Whether a read-ahead claim behind the current segment was skipped
+    /// because the drain's route was undecided
+    /// ([`Self::resume_read_ahead`]).
+    read_ahead_held: bool,
     /// Whether the open in flight is [`Self::on_open_refused`]'s one retry of
     /// a refused open. Cleared when an open resolves and at the next segment.
     retrying: bool,

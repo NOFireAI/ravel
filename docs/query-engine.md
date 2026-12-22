@@ -939,7 +939,25 @@ over the object's column population), because the exact projected byte volume
 is not known until PAGE_DIR is read. It only decides whether reading the
 directory is worth it; the byte-exact call is still the 75% coverage crossover
 one layer down, which falls back to a single whole-object GET when the projected
-pages turn out to cover the object after all. `LogsScanExec` publishes
+pages turn out to cover the object after all.
+
+A count ratio misjudges a statement narrow by columns and wide by bytes, such
+as one reading `body`: every object routes ranged, pays its probe and is then
+read whole. So a full drain (no pushed fetch, no limit hint, no confirmed
+TopK) whose fetcher has a projection break-even decides its route once, from
+its own crossovers (ADR-2414's coverage-verdict amendment). Its sample is the
+first ranged-routed segments partitions take from the shared queue, at most one
+per partition. Each sample open reports its coverage crossover's decision when
+it is made, before any data read; an open that ends without one counts as
+ranged. When every sample open has reported or ended, the route is decided for
+the rest of the statement: if more than half were covered, every segment taken
+from then on is opened whole, with no probe; otherwise each keeps the route the
+estimate gives it. A segment taken past the sample before the decision opens
+ranged and does not wait. Without a projection break-even (`byte-minimal`,
+`latency-first`, `request-minimal`, an explicit `--logs-request-cost-bytes`)
+and on the static deal, every segment keeps the estimate's route.
+
+`LogsScanExec` publishes
 `fast_path_ranged_segments` and `fast_path_whole_object_segments` so
 `ravel-cli sql explain --analyze` shows the split without counting store
 requests. That command, built with the ravel-cli feature `sql-explain`, is
@@ -965,6 +983,15 @@ share = max(2, store_get_concurrency / sql_partition_count)
 opens held at once, counting the current segment. A pushed `fetch` turns the
 pipeline off (share 1), since the partition may stop before the segments it
 would have prefetched.
+
+A full drain that samples its route (above) issues none of these opens until
+the route is decided. A partition that would have issued one registers its
+waker, the decision wakes every registered partition, and the next poll issues
+them, whether the partition's current ranged open is still pending or its
+segment is already draining
+(`the_decision_wakes_a_partition_to_claim_read_ahead`). After a decision for
+whole-object opens none are issued, since only a ranged open is ever
+prefetched.
 
 The prefetched opens are the same opens the sequential walk builds, polled by
 the partition stream until they resolve and consumed in owned order, so the

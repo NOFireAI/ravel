@@ -57,8 +57,10 @@ impl PartitionCtx {
         }
     }
 
-    /// Whether the whole-segment fast path should open `seg` by column chunk
-    /// rather than with one whole-object GET (issue #862).
+    /// Whether the projection estimate routes `seg` by column chunk rather
+    /// than with one whole-object GET on the whole-segment fast path (issue
+    /// #862). A full drain can still open such a segment whole, on its own
+    /// sample's decision ([`LogScanStream::routes_ranged`]).
     ///
     /// The fast path's own conjuncts ([`LogsScanExec::whole_segment_fast_path`])
     /// prove every block of `seg` survives. That does not make the whole-object
@@ -86,7 +88,7 @@ impl PartitionCtx {
     }
 
     /// Record one whole-segment fast-path open on the route
-    /// [`open_by_column_chunk`](Self::open_by_column_chunk) just chose, on this
+    /// [`LogScanStream::routes_ranged`] just chose, on this
     /// query's accounting handle (ADR-0904 decision 5).
     ///
     /// The plan metrics carry the same split per partition
@@ -400,7 +402,7 @@ fn open_segment_whole(
 /// coalesced range per surviving `(row group, projected column)` instead of
 /// every byte of the object.
 ///
-/// Taken when [`PartitionCtx::open_by_column_chunk`] judges the skipped bytes
+/// Taken when [`LogScanStream::routes_ranged`] judges the skipped bytes
 /// worth the extra round trips. It passes the SAME [`ColumnSelection`] the
 /// decode uses, which is what ADR-0699 decision 5 requires of a version-4 fetch,
 /// and no block-index subset: the plan phase pruned no block of this segment,
@@ -410,15 +412,21 @@ fn open_segment_whole(
 /// out, in both entry points alike, and records the survivor list; a
 /// content list of only `Contains` and `BodyMatch` arms is evaluated per row
 /// by the reader in both alike.
+///
+/// `verdict` is where the open reports its coverage verdict, for a segment in
+/// its full drain's sample ([`DrainRoute`]).
 fn open_segment_ranged(
     ctx: Arc<PartitionCtx>,
     seg: SegmentRef,
+    verdict: Option<CoverageVerdictSink>,
     reads: QueryAccounting,
 ) -> OpenFuture {
     Box::pin(async move {
         refuse_unreadable_version(&seg)?;
-        let mut scan = ctx
-            .fetcher
+        let sampled = verdict.map(|sink| ctx.fetcher.clone().with_coverage_verdict_sink(sink));
+        let mut scan = sampled
+            .as_ref()
+            .unwrap_or(&ctx.fetcher)
             .scan_accounted_with_tenant_uncounted(
                 &seg,
                 ctx.tenant_hash,
@@ -436,16 +444,18 @@ fn open_segment_ranged(
     })
 }
 
-/// One segment's open on the whole-segment fast path, routed by
-/// [`PartitionCtx::open_by_column_chunk`].
+/// One segment's open on the whole-segment fast path, on the route
+/// [`LogScanStream::routes_ranged`] chose. `verdict` is
+/// [`open_segment_ranged`]'s; a whole-object open has none to report.
 fn open_segment_fast(
     ctx: Arc<PartitionCtx>,
     seg: SegmentRef,
     by_column_chunk: bool,
+    verdict: Option<CoverageVerdictSink>,
     reads: QueryAccounting,
 ) -> OpenFuture {
     if by_column_chunk {
-        open_segment_ranged(ctx, seg, reads)
+        open_segment_ranged(ctx, seg, verdict, reads)
     } else {
         open_segment_whole(ctx, seg, reads)
     }
@@ -1387,9 +1397,25 @@ impl LogScanStream {
     /// partition could start. A claimed segment then belongs to this
     /// partition exactly as an owned one does. A whole-object head stays in
     /// the queue for whichever partition takes it next.
+    ///
+    /// A full drain with a [`DrainRoute`] claims nothing until its route is
+    /// decided: the skipped partition's waker is registered with the route,
+    /// and [`Self::resume_read_ahead`] tops up after the decision wakes it.
+    /// Once the decision is whole objects there is no ranged head to claim.
     fn top_up_prefetch(&mut self, cx: &mut Context<'_>) -> DFResult<()> {
+        self.read_ahead_held = false;
         if !self.current_by_chunk || self.prefetch_pool.is_off() {
             return Ok(());
+        }
+        if let Some(route) = self.drain_route() {
+            match route.poll_decision(self.partition, cx) {
+                Some(DrainDecision::PerSegment) => {}
+                Some(DrainDecision::Whole) => return Ok(()),
+                None => {
+                    self.read_ahead_held = true;
+                    return Ok(());
+                }
+            }
         }
         loop {
             if let Some(next) = self.work.front()
@@ -1422,6 +1448,7 @@ impl LogScanStream {
                     Arc::clone(&self.ctx),
                     next.seg.clone(),
                     true,
+                    None,
                     self.unit_handle(UnitKind::Other),
                 );
                 slot.prefetched.push_back(Prefetch {
@@ -1434,6 +1461,41 @@ impl LogScanStream {
             self.mark_segment_at(ordinal, "seg_open_start_offset");
         }
         self.drive_prefetches(cx)
+    }
+
+    /// The full drain's shared route decision, on a drain that has one.
+    fn drain_route(&self) -> Option<&Arc<DrainRoute>> {
+        self.queue.as_ref().and_then(|queue| queue.route())
+    }
+
+    /// Whether the whole-segment fast path opens `seg`, taken now, ranged:
+    /// [`PartitionCtx::open_by_column_chunk`]'s answer, unless the full
+    /// drain's sample decided for whole objects ([`DrainRoute`]).
+    fn routes_ranged(&self, seg: &SegmentRef) -> bool {
+        self.ctx.open_by_column_chunk(seg)
+            && self
+                .drain_route()
+                .is_none_or(|route| route.decision() != Some(DrainDecision::Whole))
+    }
+
+    /// Tops up read-ahead behind a segment already being drained, when an
+    /// earlier top-up was skipped because the drain's route was undecided.
+    /// An open still pending is topped up by its own poll, after it.
+    fn resume_read_ahead(&mut self, cx: &mut Context<'_>) -> DFResult<()> {
+        let draining = matches!(
+            self.state,
+            LogScanState::Columnar(_)
+                | LogScanState::Rows(_)
+                | LogScanState::DecodingColumnar { .. }
+                | LogScanState::DecodingRows { .. }
+                | LogScanState::ReopenRows { .. }
+                | LogScanState::RowFallbackBlock { .. }
+        );
+        if self.read_ahead_held && draining {
+            self.top_up_prefetch(cx)
+        } else {
+            Ok(())
+        }
     }
 
     /// Poll every in-flight prefetched open in this partition's slot once,
@@ -1490,7 +1552,10 @@ impl LogScanStream {
     /// Publishes the full drain's shared queue (issue #5335) if this stream
     /// is a member of a fast-path round and has not yet asked for it. The
     /// round's first caller publishes [`full_drain_units`]; every other
-    /// member gets the same queue.
+    /// member gets the same queue. When the fetcher's projection break-even
+    /// came from the store cost profile the queue carries a [`DrainRoute`],
+    /// whose sample is the first ranged-routed segments of the queue, at most
+    /// one per partition.
     fn publish_drain_queue(&mut self) {
         if !self.fast_whole_segment || self.queue.is_some() {
             return;
@@ -1500,7 +1565,19 @@ impl LogScanStream {
         };
         let segments = &self.segments;
         let (ts_min, ts_max) = (self.ctx.query.ts_min_ns, self.ctx.query.ts_max_ns);
-        self.queue = Some(round.queue(|| full_drain_units(segments, ts_min, ts_max)));
+        self.queue = Some(round.queue_with(|| {
+            let units = full_drain_units(segments, ts_min, ts_max);
+            if self.ctx.fetcher.projection_break_even_bytes().is_none() {
+                return UnitQueue::new(units);
+            }
+            let sample = units
+                .iter()
+                .filter(|unit| self.ctx.open_by_column_chunk(&unit.seg))
+                .take(round.partitions())
+                .map(|unit| unit.ordinal);
+            let route = Arc::new(DrainRoute::new(sample, round.partitions()));
+            UnitQueue::with_route(units, route)
+        }));
     }
 
     /// Whether this partition has another fast-path segment to open: one in
@@ -1623,6 +1700,7 @@ impl LogScanStream {
                     Arc::clone(&self.ctx),
                     seg,
                     self.current_by_chunk,
+                    self.sample_open.as_ref().map(SampleOpen::sink),
                     self.unit_handle(self.unit_kind()),
                 ))
             }
@@ -1661,15 +1739,20 @@ impl LogScanStream {
     }
 
     /// The `attrs_raw` fallback's row-path reopen of `seg`, the current
-    /// segment: the same routing decision its first open took (#862) on the
-    /// fast path, and on the striped route the same block-index list, survivor
-    /// list, footer and directories, with the carried whole object `take()`n,
+    /// segment: the route its first open took (#862) on the fast path, and on
+    /// the striped route the same block-index list, survivor list, footer and
+    /// directories, with the carried whole object `take()`n,
     /// so it is consumed at most once by construction.
     fn row_reopen(&mut self, seg: SegmentRef) -> OpenFuture {
         let reads = self.unit_handle(self.unit_kind());
         if self.fast_whole_segment {
-            let by_chunk = self.ctx.open_by_column_chunk(&seg);
-            open_segment_fast(Arc::clone(&self.ctx), seg, by_chunk, reads)
+            open_segment_fast(
+                Arc::clone(&self.ctx),
+                seg,
+                self.current_by_chunk,
+                None,
+                reads,
+            )
         } else if self.current_unplanned {
             open_segment_whole(Arc::clone(&self.ctx), seg, reads)
         } else {
@@ -2053,6 +2136,7 @@ impl LogScanStream {
             .rows_consumed
             .add(rows_usize(std::mem::take(&mut self.unit_rows)).saturating_sub(counted));
         self.current_dirs = None;
+        self.sample_open = None;
         // The segment's scan, and with it the open's fetch reservations, is
         // dropped before the turn is given back.
         self.state = LogScanState::NextSegment;
@@ -2108,6 +2192,7 @@ impl LogScanStream {
     /// Abandon the stream on error, releasing everything the scan still holds.
     fn fail(&mut self, e: DataFusionError) -> Poll<Option<DFResult<RecordBatch>>> {
         self.state = LogScanState::Done;
+        self.sample_open = None;
         self.current_dirs = None;
         self.work.clear();
         self.queue = None;
@@ -2188,6 +2273,7 @@ impl LogScanStream {
         if let Err(e) = this
             .reclaim_handed_back()
             .and_then(|()| this.drive_prefetches(cx))
+            .and_then(|()| this.resume_read_ahead(cx))
         {
             return this.fail(e);
         }
@@ -2474,8 +2560,12 @@ impl LogScanStream {
                             // (#862); the striped path opens only this partition's
                             // subset, reusing the plan footer if any.
                             this.state = if this.fast_whole_segment {
-                                let by_chunk = this.ctx.open_by_column_chunk(&seg);
+                                let by_chunk = this.routes_ranged(&seg);
                                 this.current_by_chunk = by_chunk;
+                                this.sample_open = this
+                                    .drain_route()
+                                    .and_then(|route| route.sample_open(ordinal));
+                                let verdict = this.sample_open.as_ref().map(SampleOpen::sink);
                                 this.blocks.record_fast_path_route(by_chunk);
                                 this.ctx.record_open_shape(by_chunk);
                                 // The fast path's owning-partition recorder for
@@ -2488,6 +2578,7 @@ impl LogScanStream {
                                     Arc::clone(&this.ctx),
                                     seg,
                                     by_chunk,
+                                    verdict,
                                     reads,
                                 ))
                             } else if unplanned {
@@ -2537,6 +2628,7 @@ impl LogScanStream {
                 LogScanState::Opening(fut) => match fut.as_mut().poll(cx) {
                     Poll::Ready(Ok(Some(scan))) => {
                         this.retrying = false;
+                        this.sample_open = None;
                         if std::mem::take(&mut this.count_current_open) {
                             this.ctx.record_segment_opened();
                         }
@@ -3096,6 +3188,10 @@ mod unit_tallies_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
+mod coverage_verdict_tests;
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
