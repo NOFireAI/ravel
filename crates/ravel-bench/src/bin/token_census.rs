@@ -27,6 +27,9 @@
 //! count compared equal and every `--expect-rows` total equals its term's
 //! indexed plus unindexed rows, 1 otherwise or on any error.
 //!
+//! `--output SHARD/HOUR` narrows either run to the named outputs, and the
+//! stamp says so. `--store gcs --gcs-bucket NAME` reads the tenant from GCS.
+//!
 //! `--s1c` runs S1c (issue #5263, ADR-5255 decision 11) instead, over the same
 //! served outputs: `ravel_bench::token_census::s1c` describes it. It prints a
 //! stamp, an `s1c_stamp` line, an `s1c_output` line per output, its figures,
@@ -42,6 +45,7 @@ use clap::{CommandFactory, Parser, ValueEnum};
 use ravel_bench::token_census::count_index::{
     self, BoundedCiBuilder, BoundedRun, CiRule, ExpectRows, bounded_mismatches,
 };
+use ravel_bench::token_census::selection::{OutputSelection, parse_output};
 use ravel_bench::token_census::{
     self, Census, CensusBuilder, CensusConfig, CensusUnit, Figure, OutputKey, QueryAnswer,
     RowSetClass, complete, figure_line, figures, gate, query_tokens, s1c,
@@ -51,8 +55,9 @@ use ravel_bench::token_census_tenant::{
 };
 use ravel_catalog::SegmentRef;
 use ravel_logseg::RlogConfig;
+use ravel_object_store::gcs::{GcsConfig, GcsStore};
 use ravel_object_store::memory::MemoryStore;
-use ravel_object_store::s3::S3Store;
+use ravel_object_store::s3::{S3Config, S3Store};
 use ravel_object_store::{GetRange, ObjectStoreBackend};
 use ravel_types::{TenantHash, TenantId};
 use serde::Serialize;
@@ -61,6 +66,9 @@ use serde::Serialize;
 enum StoreKind {
     /// S3 from the `RAVEL_S3_*` environment.
     S3,
+    /// The GCS bucket --gcs-bucket names, with the environment's Application
+    /// Default Credentials.
+    Gcs,
 }
 
 #[derive(Parser, Debug)]
@@ -68,6 +76,9 @@ enum StoreKind {
 struct Args {
     #[arg(long, value_enum, default_value_t = StoreKind::S3)]
     store: StoreKind,
+    /// The bucket --store gcs reads; required with it and refused without it.
+    #[arg(long, required_if_eq("store", "gcs"))]
+    gcs_bucket: Option<String>,
     /// Run on the built-in fixture tenant in a memory store instead.
     #[arg(long)]
     fixture: bool,
@@ -83,6 +94,15 @@ struct Args {
     /// a value other than its current generation's count is refused.
     #[arg(long)]
     shard_count: Option<u32>,
+    /// A compaction output to run, by shard and ingest_hour_bucket number as
+    /// an s1c_output line prints them (repeatable): the census passes, or
+    /// --s1c, run the named outputs only, and the stamp's object, byte, row
+    /// and group figures count those alone. An output the tenant does not
+    /// serve and one named twice are refused. Without it, every served output
+    /// runs. Refused with --cell A, A2 or A3, whose registered totals are the
+    /// whole tenant's.
+    #[arg(long = "output", value_name = "SHARD/HOUR", value_parser = parse_output)]
+    outputs: Vec<OutputKey>,
     /// Index passes, each paired with a decode-only and a decode-and-tokenize
     /// pass and, with row sets on, an index-with-row-sets pass; CPU figures are
     /// the medians.
@@ -244,6 +264,14 @@ struct Stamp {
     /// bounded build (`/proc/self/clear_refs`); false when it could not be,
     /// and `ci_bounded_process_hwm_bytes` is the process's since start.
     ci_hwm_reset: bool,
+    /// `s3`, `gcs`, or `memory` for the fixture.
+    store: &'static str,
+    /// `all`, or the outputs --output named.
+    outputs_selected: OutputSelection,
+    /// Which outputs the object, byte, row and group figures above and
+    /// `rows` count.
+    counts_cover: &'static str,
+    rows: u64,
 }
 
 /// One output's bounded count index build.
@@ -280,32 +308,49 @@ struct Report<'a> {
 const CPU_CLOCK: &str = "CLOCK_PROCESS_CPUTIME_ID around each object's decode, tokenize, \
      index or index-with-row-sets work and each index encode, never around a GET";
 
+/// Exits with a usage error, as clap does for a conflict it finds itself.
+fn refuse(message: String) -> ! {
+    Args::command()
+        .error(ErrorKind::ArgumentConflict, message)
+        .exit()
+}
+
 /// The parsed flags. A cell that registers its expectations refuses the flags
-/// that would replace them; S1 registers none and takes them.
+/// that would replace them, and --output, which would hold a part of the
+/// tenant to the whole tenant's totals; S1 registers none and takes them.
 fn parse_args() -> Args {
     let args = Args::parse();
-    if let Some(p) = &args.cell
-        && p.cell != s1c::S1cCellName::S1
-    {
-        for (given, flag) in [
-            (!args.expect_rows.is_empty(), "--expect-rows <EXPECT_ROWS>"),
+    if let Some(p) = &args.cell {
+        let preset = p.cell != s1c::S1cCellName::S1;
+        let registers_totals = !p.expect_rows.is_empty() || !p.expect_indexed.is_empty();
+        for (refused, flag) in [
             (
-                !args.expect_indexed.is_empty(),
+                preset && !args.expect_rows.is_empty(),
+                "--expect-rows <EXPECT_ROWS>",
+            ),
+            (
+                preset && !args.expect_indexed.is_empty(),
                 "--expect-indexed <EXPECT_INDEXED>",
             ),
+            (
+                registers_totals && !args.outputs.is_empty(),
+                "--output <SHARD/HOUR>",
+            ),
         ] {
-            if given {
-                Args::command()
-                    .error(
-                        ErrorKind::ArgumentConflict,
-                        format!(
-                            "the argument '--cell {:?}' cannot be used with '{flag}'",
-                            p.cell
-                        ),
-                    )
-                    .exit();
+            if refused {
+                refuse(format!(
+                    "the argument '--cell {:?}' cannot be used with '{flag}'",
+                    p.cell
+                ));
             }
         }
+    }
+    if args.gcs_bucket.is_some() && !matches!(args.store, StoreKind::Gcs) {
+        refuse(
+            "the argument '--gcs-bucket <GCS_BUCKET>' cannot be used with '--store s3': it names \
+             the bucket of '--store gcs'"
+                .into(),
+        );
     }
     args
 }
@@ -348,11 +393,81 @@ fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
     v.map_or_else(|| "none".to_string(), |v| v.to_string())
 }
 
-async fn run(args: &Args) -> Result<bool, String> {
+/// The store a run reads, before it is built.
+enum StoreTarget {
+    S3(S3Config),
+    Gcs(GcsConfig),
+}
+
+fn store_target(args: &Args) -> Result<StoreTarget, String> {
+    Ok(match args.store {
+        StoreKind::S3 => StoreTarget::S3(ravel_bench::harness::s3_config_from_env()),
+        StoreKind::Gcs => StoreTarget::Gcs(GcsConfig::new(
+            args.gcs_bucket
+                .as_deref()
+                .ok_or("--store gcs requires --gcs-bucket")?,
+        )),
+    })
+}
+
+/// A tenant to census: its store, that store's stamp name, and the time the
+/// resolve runs at.
+struct Source {
+    store: Arc<dyn ObjectStoreBackend>,
+    store_name: &'static str,
+    tenant: TenantHash,
+    now_ns: i64,
+}
+
+fn open_store(target: StoreTarget) -> Result<(Arc<dyn ObjectStoreBackend>, &'static str), String> {
+    Ok(match target {
+        StoreTarget::S3(config) => (
+            Arc::new(S3Store::new(config).map_err(|e| format!("S3 store: {e}"))?),
+            "s3",
+        ),
+        StoreTarget::Gcs(config) => (
+            Arc::new(GcsStore::new(config).map_err(|e| format!("GCS store: {e}"))?),
+            "gcs",
+        ),
+    })
+}
+
+async fn open_source(args: &Args) -> Result<Source, String> {
+    if args.fixture {
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let tenant = TenantId::new("token-census-fixture").hash();
+        publish_fixture(Arc::clone(&store), tenant).await?;
+        return Ok(Source {
+            store,
+            store_name: "memory",
+            tenant,
+            now_ns: FIXTURE_NOW_NS,
+        });
+    }
+    let tenant = match (&args.tenant_hash, &args.tenant) {
+        (Some(h), _) => TenantHash::from_hex(h).map_err(|e| format!("--tenant-hash: {e}"))?,
+        (None, Some(t)) => TenantId::new(t).hash(),
+        (None, None) => return Err("name the tenant: --tenant-hash or --tenant".into()),
+    };
+    let (store, store_name) = open_store(store_target(args)?)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("clock: {e}"))?;
+    let now_ns = i64::try_from(now.as_nanos()).map_err(|_| "clock past i64 ns")?;
+    Ok(Source {
+        store,
+        store_name,
+        tenant,
+        now_ns,
+    })
+}
+
+/// The flag checks that need no store; returns the outputs --output selects.
+fn check_flags(args: &Args) -> Result<OutputSelection, String> {
     if args.repeat == 0 {
         return Err("--repeat must be at least 1".into());
     }
-    let sketch_width = count_index::sketch_width(args.ci_sketch_width)?;
+    count_index::sketch_width(args.ci_sketch_width)?;
     let mut expected_seen = std::collections::BTreeSet::new();
     for e in &args.expect_rows {
         if !expected_seen.insert(&e.token) {
@@ -374,32 +489,27 @@ async fn run(args: &Args) -> Result<bool, String> {
             ));
         }
     }
-    let (store, tenant, now_ns): (Arc<dyn ObjectStoreBackend>, TenantHash, i64) = if args.fixture {
-        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
-        let tenant = TenantId::new("token-census-fixture").hash();
-        publish_fixture(Arc::clone(&store), tenant).await?;
-        (store, tenant, FIXTURE_NOW_NS)
-    } else {
-        let tenant = match (&args.tenant_hash, &args.tenant) {
-            (Some(h), _) => TenantHash::from_hex(h).map_err(|e| format!("--tenant-hash: {e}"))?,
-            (None, Some(t)) => TenantId::new(t).hash(),
-            (None, None) => return Err("name the tenant: --tenant-hash or --tenant".into()),
-        };
-        let store: Arc<dyn ObjectStoreBackend> = match args.store {
-            StoreKind::S3 => Arc::new(
-                S3Store::new(ravel_bench::harness::s3_config_from_env())
-                    .map_err(|e| format!("S3 store: {e}"))?,
-            ),
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| format!("clock: {e}"))?;
-        let now_ns = i64::try_from(now.as_nanos()).map_err(|_| "clock past i64 ns")?;
-        (store, tenant, now_ns)
-    };
+    OutputSelection::new(&args.outputs).map_err(|e| e.to_string())
+}
 
-    let served: Served =
-        resolve_served(Arc::clone(&store), tenant, now_ns, args.shard_count).await?;
+async fn run(args: &Args) -> Result<bool, String> {
+    let selection = check_flags(args)?;
+    run_on(args, selection, open_source(args).await?).await
+}
+
+/// The run `args` asks for, over `selection`'s outputs of `source`.
+async fn run_on(args: &Args, selection: OutputSelection, source: Source) -> Result<bool, String> {
+    let Source {
+        store,
+        store_name,
+        tenant,
+        now_ns,
+    } = source;
+    let sketch_width = count_index::sketch_width(args.ci_sketch_width)?;
+    let served: Served = resolve_served(Arc::clone(&store), tenant, now_ns, args.shard_count)
+        .await?
+        .select(selection)
+        .map_err(|e| e.to_string())?;
     let live_bytes = served.live_bytes();
     let outputs = served.outputs();
     // On stderr before the passes, so a run killed mid-build still says what it
@@ -411,14 +521,15 @@ async fn run(args: &Args) -> Result<bool, String> {
         .unwrap_or((0, 0));
     eprintln!(
         "plan objects={} live_bytes={live_bytes} groups={} largest_group_bytes={} \
-         largest_group_objects={}",
+         largest_group_objects={} outputs_selected={}",
         served.segments.len(),
         outputs.len(),
         largest.0,
-        largest.1
+        largest.1,
+        served.selection
     );
     if args.s1c {
-        return run_s1c(args, store, tenant, &served, &outputs).await;
+        return run_s1c(args, store, store_name, tenant, &served, &outputs).await;
     }
 
     // Sides: decode only, decode and tokenize, base index, and, with row
@@ -534,13 +645,17 @@ async fn run(args: &Args) -> Result<bool, String> {
         cpu_clock: CPU_CLOCK,
         ci_sketch_width: sketch_width,
         ci_hwm_reset: hwm_reset,
+        store: store_name,
+        outputs_selected: served.selection.clone(),
+        counts_cover: served.selection.counts_cover(),
+        rows: census.rows,
     };
     println!(
         "stamp git={} arch={} nproc={} mem_total_kib={} tenant={} shard_count={} \
          shard_generations={} shard_source={} watermark_hour={} pending_erasure={} objects={} \
          objects_l0={} objects_l1={} live_bytes={} unit={} groups={} largest_group_rows={} \
          largest_group_objects={} peak_tracked_bytes_sum={} profile={} ci_sketch_width={} \
-         ci_hwm_reset={}",
+         ci_hwm_reset={} store={} outputs_selected={} counts_cover={} rows={}",
         stamp.git,
         stamp.arch,
         stamp.nproc,
@@ -563,6 +678,10 @@ async fn run(args: &Args) -> Result<bool, String> {
         stamp.profile,
         stamp.ci_sketch_width,
         stamp.ci_hwm_reset,
+        stamp.store,
+        stamp.outputs_selected,
+        stamp.counts_cover,
+        stamp.rows,
     );
 
     let figs = figures(
@@ -656,6 +775,9 @@ async fn run(args: &Args) -> Result<bool, String> {
 #[derive(Serialize)]
 struct S1cReport<'a> {
     stamp: &'a str,
+    store: &'a str,
+    outputs_selected: &'a OutputSelection,
+    counts_cover: &'a str,
     s1c_stamp: &'a str,
     cell: &'a s1c::S1cCell,
     tokens: &'a [String],
@@ -694,13 +816,14 @@ fn server_host(args: &Args) -> Result<s1c::ServerHost, String> {
     Ok(host)
 }
 
-/// S1c over the served outputs: one stamp line, the cell's S1c stamp, one
+/// S1c over `outputs`, the selected served ones: one stamp line, the cell's S1c stamp, one
 /// `s1c_output` line per output, one `figure` line per figure, the bands, a
 /// `ci_decide` line per gated row and the cell's `s1c_decide` line. True
 /// when every figure is present exactly once, whatever the decision.
 async fn run_s1c(
     args: &Args,
     store: Arc<dyn ObjectStoreBackend>,
+    store_name: &'static str,
     tenant: TenantHash,
     served: &Served,
     outputs: &[(OutputKey, Vec<&SegmentRef>)],
@@ -845,7 +968,7 @@ async fn run_s1c(
         "stamp git={git} arch={arch} nproc={nproc} mem_total_kib={mem_total_kib} tenant={} \
          shard_count={} shard_generations={} shard_source={} watermark_hour={} \
          pending_erasure={} objects={} objects_l0={} objects_l1={} live_bytes={} groups={} \
-         profile={}",
+         profile={} store={store_name} outputs_selected={} counts_cover={} rows={}",
         tenant.to_hex(),
         served.shard_count,
         served.shard_generations,
@@ -862,6 +985,9 @@ async fn run_s1c(
         } else {
             "release"
         },
+        served.selection,
+        served.selection.counts_cover(),
+        cell.outputs.iter().map(|o| o.rows).sum::<u64>(),
     );
     println!("{stamp}");
     if let Some(w) = geometry.w2_warning() {
@@ -910,6 +1036,9 @@ async fn run_s1c(
     let ok = s1c::s1c_complete(&figs, &tokens, &expect_rows, scatter_route);
     let report = S1cReport {
         stamp: &stamp,
+        store: store_name,
+        outputs_selected: &served.selection,
+        counts_cover: served.selection.counts_cover(),
         s1c_stamp: &s1c_stamp,
         cell: &cell,
         tokens: &tokens,

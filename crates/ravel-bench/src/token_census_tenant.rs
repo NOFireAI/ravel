@@ -8,6 +8,7 @@
 //! the CLI fold. Without it a resolve scans one implicit generation at a
 //! configured count and drops every shard past it.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -28,6 +29,7 @@ use ravel_types::{Signal, TenantHash, TimeRange};
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::token_census::selection::{OutputRefusal, OutputSelection};
 use crate::token_census::{OutputKey, fixture_objects, group_by_output, rlog_object};
 
 const NS_PER_HOUR: i64 = 3_600_000_000_000;
@@ -60,6 +62,8 @@ impl ShardSource {
 }
 
 /// The served objects of one logs resolve and the state it was taken in.
+/// [`Served::select`] narrows the objects, and with them every count taken
+/// from them; the shard, watermark and erasure fields stay the tenant's.
 pub struct Served {
     pub segments: Vec<SegmentRef>,
     /// The largest shard count of any generation the resolve scanned under.
@@ -75,6 +79,8 @@ pub struct Served {
     pub pending_erasure: usize,
     pub objects_l0: usize,
     pub objects_l1: usize,
+    /// The outputs `segments` holds.
+    pub selection: OutputSelection,
 }
 
 impl Served {
@@ -87,6 +93,36 @@ impl Served {
     pub fn outputs(&self) -> Vec<(OutputKey, Vec<&SegmentRef>)> {
         group_by_output(&self.segments, output_key)
     }
+
+    /// Only `selection`'s outputs, refused when one of them is not served.
+    pub fn select(mut self, selection: OutputSelection) -> Result<Served, OutputRefusal> {
+        if let OutputSelection::Only(keys) = &selection {
+            let served: BTreeSet<OutputKey> = self.segments.iter().map(output_key).collect();
+            let missing: Vec<OutputKey> = keys
+                .iter()
+                .filter(|k| !served.contains(k))
+                .copied()
+                .collect();
+            if !missing.is_empty() {
+                return Err(OutputRefusal::NotServed {
+                    missing,
+                    served: served.len(),
+                });
+            }
+            self.segments.retain(|s| keys.contains(&output_key(s)));
+            self.objects_l1 = count_l1(&self.segments);
+            self.objects_l0 = self.segments.len() - self.objects_l1;
+        }
+        self.selection = selection;
+        Ok(self)
+    }
+}
+
+fn count_l1(segments: &[SegmentRef]) -> usize {
+    segments
+        .iter()
+        .filter(|s| matches!(s.level, SegmentLevel::L1 { .. }))
+        .count()
 }
 
 /// The compaction output `seg` belongs to.
@@ -172,11 +208,7 @@ pub async fn resolve_served(
         .head_watermark_hour(&tenant, Signal::Logs)
         .await
         .map_err(|e| format!("HEAD: {e}"))?;
-    let objects_l1 = snapshot
-        .segments
-        .iter()
-        .filter(|s| matches!(s.level, SegmentLevel::L1 { .. }))
-        .count();
+    let objects_l1 = count_l1(&snapshot.segments);
     Ok(Served {
         shard_count: generations.iter().map(|g| g.shard_count).max().unwrap_or(0),
         shard_generations: generations.len(),
@@ -186,6 +218,7 @@ pub async fn resolve_served(
         objects_l0: snapshot.segments.len() - objects_l1,
         objects_l1,
         segments: snapshot.segments,
+        selection: OutputSelection::All,
     })
 }
 
