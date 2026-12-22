@@ -458,7 +458,12 @@ open, and when decision A2's read-ahead may start on one. The static deal
 (a fetch, a limit hint or a confirmed TopK) is unchanged. So are
 `ranged_projection_pays`, the break-even, the 0.75 coverage crossover and
 every query answer: only the route of later segments and the timing of
-read-ahead change.
+read-ahead change. It applies only where decision A3's break-even does:
+`cost-based` with the rate taken from the profile. `byte-minimal`,
+`latency-first`, `request-minimal` and a deployment with an explicit
+`--logs-request-cost-bytes` route and read ahead exactly as before, so A3's
+promises to them stand. `byte-minimal` exists to read ranged wherever bytes
+are saved, and this rule trades bytes for requests.
 
 **Why.** The three-request-cost amendment's known limit, a statement narrow by
 column count and wide by bytes, is the shape of the searchbench full scans.
@@ -513,6 +518,14 @@ its own ranged opens, shared by its partitions:
   partition's consumer to keep polling it: the take opens ranged, as today.
   After a decision for whole opens no read-ahead is claimed, since A2 claims
   only ranged heads; after the other decision A2 runs as today.
+- **Wake-up.** A partition that skips a read-ahead claim because the route
+  is undecided registers its waker with the statement, and the decision
+  wakes every registered partition. On the next poll after that wake, the
+  partition tops up read-ahead whether its current ranged open is still
+  pending or already draining. Today `top_up_prefetch` runs only when an
+  open resolves or is pending, so without this a partition whose open
+  resolved before the decision would decode that segment with no
+  read-ahead.
 
 So the decision, and the route of every segment taken after it, depends on
 the sample's coverage and the partition count, not on which probe finishes
@@ -562,10 +575,12 @@ the partition count, the same statement on the same tenant can route its
 later segments differently at 32 and at 64 partitions.
 
 The hold costs every full drain that does read ranged, the statements A2
-exists for. A partition's read-ahead starts after the decision instead of
-with its first open: after the slowest sample open's
-probe and directory reads, about one to two request latencies (70 ms each on
-the reference profile) when the sample's opens start together. The A3
+exists for. A partition's read-ahead starts at the wake after the decision
+instead of with its first open: after the slowest sample open's probe and
+directory reads, about one to two request latencies (70 ms each on the
+reference profile) when the sample's opens start together. Without the
+wake-up it would start only when the partition's own open next resolved,
+about three latencies, and that alone reaches the band below. The A3
 one-column statement (`SELECT COUNT(*) FROM logs WHERE "AdvEngineID" <> 0`)
 is such a drain, since a `NumNotEq` arm is route-neutral. It is bound by
 requests and measured 1.97 s cold in a probe and 2.05 s in the sweep, at the
@@ -582,7 +597,7 @@ built):
 | GETs per full scan without the cache | request-minimal count plus at most the partition count | above | predicted from the decision; counts in comment 7930678285 |
 | ranged opens per full scan | at most the partition count | above | predicted from the decision: the sample's opens, with no take past the sample before the decision |
 | the A3 one-column statement, route | ranged and whole open counts as today | any change | predicted: its sample's verdicts are ranged, so the route stays as today |
-| the A3 one-column statement, cold wall | at most 0.2 s above its 2.05 s sweep figure | above | predicted from the hold, one to two request latencies |
+| the A3 one-column statement, cold wall | at most 0.2 s above its 2.05 s sweep figure | above | predicted from the hold with the wake-up, one to two request latencies |
 
 **What this makes false elsewhere, fixed with the code change.** The
 `logs_scan` module doc says every relevant segment is opened "through the
@@ -613,6 +628,12 @@ and is unchanged.
   probes finishing first and then last: in both runs every segment taken
   after the decision opens whole.
 - A static-deal scan of the first fixture routes exactly as today.
+- A ranged full drain whose first open resolves before the decision claims
+  read-ahead on the wake after the decision, without waiting for its next
+  segment's open.
+- The first fixture under `byte-minimal`, and under `cost-based` with an
+  explicit `--logs-request-cost-bytes`, routes and reads ahead exactly as
+  today.
 
 The tests the three-request-cost amendment names are expected to stand. Decision
 A2's pins change: `a_partition_prefetches_its_next_segments_ranges` and
@@ -620,8 +641,12 @@ A2's pins change: `a_partition_prefetches_its_next_segments_ranges` and
 two alone on a full drain with the first segment's GETs held from its probe,
 so no decision is reached and, under this rule, no read-ahead is claimed.
 The code change rewrites them so that the route is decided before the held
-GET, and lists every other `logs_scan` test that holds a full drain's first
-GET and expects read-ahead, with how each changes. The sequential walk those
+GET, and lists every other `logs_scan` test that expects read-ahead on a
+full drain, with how each changes. Among them are
+`a_fallback_reopen_drains_the_prefetches_behind_it`, which holds the second
+segment and needs its open issued before the first finishes, and
+`a_prefetch_refused_by_the_memory_budget_reopens_sequentially`, which needs
+read-ahead to be refused exactly once. The sequential walk those
 pins compare against keeps the static deal and is unchanged. The
 server-level check follows `logs_fetch_policy_e2e`, which already asserts
 both open counters.
