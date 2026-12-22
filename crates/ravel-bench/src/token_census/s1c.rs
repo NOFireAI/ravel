@@ -38,7 +38,8 @@
 //! and the census number the same blocks. An abandoned or not-built output
 //! counts as not indexed in every coverage row, and its block count is the
 //! census's: an abandoned builder's `total_blocks` counts only the blocks it
-//! committed before it gave up.
+//! committed before it gave up. The coverage rows read each output's first
+//! index-on run; the abandoned and not-built rows read all of them.
 //!
 //! The build CPU is process CPU around each compaction, plus, for the index-on
 //! run, around encoding its `.cidx` object, minus the index-off run of the
@@ -46,7 +47,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use ravel_codec::count_index::{CountIndexBuilder, CountIndexOutput};
@@ -64,8 +65,7 @@ use ravel_logseg::{
     Predicate, RlogConfig, RlogReader, RlogWriter, read_section, stream_attr_pairs,
 };
 use ravel_maintain::compact::{
-    AdmissionDecision, UnitGrant, UnitPacing, decide_admission_under_plan, route_unit_estimate,
-    unit_estimate,
+    AdmissionDecision, UnitPacing, decide_admission_under_plan, unit_estimate,
 };
 use ravel_maintain::cpu_share::{
     CpuSharePolicy, DEFAULT_INGEST_IDLE, IngestActivity, UnitCpuPlan, plan_unit_cpu,
@@ -85,6 +85,9 @@ use ravel_types::declared_stats::{DeclaredColumnStat, DeclaredStatType, Declared
 use ravel_types::logstream::LogStreamId;
 use ravel_types::{Signal, TenantHash};
 use serde::Serialize;
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::filter::{FilterFn, LevelFilter};
+use tracing_subscriber::layer::{Context, SubscriberExt};
 use uuid::Uuid;
 
 use super::count_index::{
@@ -2040,6 +2043,21 @@ impl S1cResult {
             S1cResult::NotBuilt { reason } => format!("not_built({reason})"),
         }
     }
+
+    /// The outcome an index-on run reported.
+    fn of(result: &CountIndexResult) -> Self {
+        match result {
+            CountIndexResult::NotBuilt { reason } => S1cResult::NotBuilt {
+                reason: (*reason).to_string(),
+            },
+            CountIndexResult::Built(built) => match &built.abandoned {
+                Some(cause) => S1cResult::Abandoned {
+                    cause: format!("{cause:?}"),
+                },
+                None => S1cResult::Indexed,
+            },
+        }
+    }
 }
 
 /// One coverage token in one output.
@@ -2107,16 +2125,24 @@ pub struct S1cOutput {
     /// order; 0 for a run on another route.
     pub range_workers_on: Vec<u64>,
     pub range_workers_off: Vec<u64>,
-    /// The range worker count the index-off runs were given: the count
-    /// planned for the index-on runs. `None` when the first index-on run took
-    /// another route, or when `--level2-workers` pins every run.
+    /// The range worker count the index-off runs were given: the count the
+    /// first index-on run started. `None` when that run took another route,
+    /// or when `--level2-workers` pins every run.
     pub range_workers_off_pin: Option<usize>,
+    /// Each index-on and index-off run's scatter encode tasks per range
+    /// worker, in repeat order; 0 for a run on another route.
+    pub encode_tasks_on: Vec<u64>,
+    pub encode_tasks_off: Vec<u64>,
     /// Zero for a single-level merge and on the scatter route.
     pub level1_groups: u64,
     /// The level-2 workers, or the scatter route's range workers, the
     /// compactor ran, each with its own builder; 1 for a single-level merge.
     pub builders: u64,
+    /// The first index-on run's result, which the output's index figures are
+    /// read from.
     pub result: S1cResult,
+    /// Each later index-on run's result, in repeat order.
+    pub repeat_results: Vec<S1cResult>,
     /// The abandoned builder's `total_blocks`, kept for the report only.
     pub abandoned_total_blocks: Option<u64>,
     pub indexed_terms: u64,
@@ -2170,6 +2196,25 @@ impl S1cOutput {
         self.result == S1cResult::Indexed
     }
 
+    /// Every index-on run's result, in repeat order.
+    fn on_results(&self) -> impl Iterator<Item = &S1cResult> {
+        std::iter::once(&self.result).chain(&self.repeat_results)
+    }
+
+    /// The index-on runs that abandoned their index.
+    pub fn abandoned_runs(&self) -> u64 {
+        self.on_results()
+            .filter(|r| matches!(r, S1cResult::Abandoned { .. }))
+            .count() as u64
+    }
+
+    /// The index-on runs whose builder reported NotBuilt.
+    pub fn not_built_runs(&self) -> u64 {
+        self.on_results()
+            .filter(|r| matches!(r, S1cResult::NotBuilt { .. }))
+            .count() as u64
+    }
+
     /// Recomputes [`Self::mismatches`]: [`Self::index`] against the census,
     /// plus [`Self::repeat_mismatches`].
     pub fn recheck(&mut self) -> Result<(), String> {
@@ -2188,7 +2233,8 @@ impl S1cOutput {
              ts_fallback_rows={} out_of_hour_rows={} rows={} blocks={} parts={} \
              memory_closed_parts={} probe_closed_parts={} end_closed_parts={} probes_run={} \
              tracker_memory_target_flushes={} ranges={} route={} level1_groups={} \
-             builders={} result={} indexed_terms={} passing_terms={} share_bytes={} \
+             builders={} result={} abandoned_runs={} not_built_runs={} indexed_terms={} \
+             passing_terms={} share_bytes={} \
              evicted_terms={} room_refusals={} filter_refusals={} tracked_peak_bytes={} \
              merge_peak_bytes={} mismatches={} index_bytes={} peak_staged_bytes={} \
              staged_capped_parts={} restage_share_bytes={}{}{}",
@@ -2212,6 +2258,8 @@ impl S1cOutput {
             self.level1_groups,
             self.builders,
             self.result.label(),
+            self.abandoned_runs(),
+            self.not_built_runs(),
             self.indexed_terms,
             self.passing_terms,
             self.share_bytes,
@@ -2256,7 +2304,8 @@ impl S1cOutput {
         format!(
             " range_workers={} worker_budget_share_derived={} scatter_refused={} \
              off_route_runs={} index_on_range_workers={} index_off_range_workers={} \
-             index_off_range_workers_pin={} exactness_runs={} live_bytes={}",
+             index_off_range_workers_pin={} index_on_encode_tasks={} \
+             index_off_encode_tasks={} exactness_runs={} live_bytes={}",
             self.scatter
                 .as_ref()
                 .map_or_else(|| "none".to_string(), |s| s.range_workers.to_string()),
@@ -2271,6 +2320,8 @@ impl S1cOutput {
             counts(&self.range_workers_off),
             self.range_workers_off_pin
                 .map_or_else(|| "none".to_string(), |w| w.to_string()),
+            counts(&self.encode_tasks_on),
+            counts(&self.encode_tasks_off),
             self.exactness_runs,
             self.live_bytes,
         )
@@ -2360,6 +2411,49 @@ fn process_cpu_s() -> f64 {
     ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
 }
 
+/// The `encode_tasks` of each event the scatter route logs when it has built a
+/// unit. The route reports the count nowhere else: neither the ledger nor the
+/// tracker holds it.
+#[derive(Clone, Default)]
+struct EncodeTasksLog(Arc<Mutex<Vec<u64>>>);
+
+const ENCODE_TASKS_FIELD: &str = "encode_tasks";
+
+impl EncodeTasksLog {
+    /// A subscriber that records into this log and enables no other event.
+    fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + use<> {
+        let only = FilterFn::new(|m| m.fields().field(ENCODE_TASKS_FIELD).is_some())
+            .with_max_level_hint(LevelFilter::INFO);
+        tracing_subscriber::registry().with(only).with(self.clone())
+    }
+
+    fn take(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EncodeTasksLog {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        struct Tasks(Option<u64>);
+        impl tracing::field::Visit for Tasks {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == ENCODE_TASKS_FIELD {
+                    self.0 = Some(value);
+                }
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+        let mut tasks = Tasks(None);
+        event.record(&mut tasks);
+        if let Some(n) = tasks.0 {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(n);
+        }
+    }
+}
+
 struct Compacted {
     store: MemoryStore,
     /// The compaction's process CPU plus, index on, the index encode's.
@@ -2371,6 +2465,8 @@ struct Compacted {
     results: Vec<CountIndexResult>,
     tracker: MergeMemoryTracker,
     ledger: RequestLedger,
+    /// The scatter route's encode tasks per range worker, 0 on another route.
+    encode_tasks: u64,
 }
 
 impl Compacted {
@@ -2385,6 +2481,17 @@ impl Compacted {
         match self.route() {
             S1cRoute::Scatter => (self.tracker.level2_worker_peak_bytes().len() as u64).max(1),
             S1cRoute::Single | S1cRoute::TwoLevel => 0,
+        }
+    }
+
+    /// The one count-index result an index-on run reports.
+    fn result(&self) -> Result<&CountIndexResult, String> {
+        match self.results.as_slice() {
+            [result] => Ok(result),
+            other => Err(format!(
+                "{} count index results for one output, expected 1",
+                other.len()
+            )),
         }
     }
 }
@@ -2409,8 +2516,11 @@ async fn compact_once(
     let hour = seeded.output.ingest_hour_bucket;
     let clock = FixedClock::new((i64::from(hour) + 3) * NS_PER_HOUR);
     let bucket = Bucket::new(seeded.tenant, Signal::Logs, seeded.output.shard, hour);
+    let logged = EncodeTasksLog::default();
+    let subscriber = logged.subscriber();
     let t0 = process_cpu_s();
     let outcome = compact_bucket(&store, &clock, &config, &bucket)
+        .with_subscriber(subscriber)
         .await
         .map_err(|e| format!("compact shard {} hour {hour}: {e}", seeded.output.shard))?;
     let compaction_cpu_s = process_cpu_s() - t0;
@@ -2421,6 +2531,18 @@ async fn compact_once(
             seeded.output.shard
         ));
     }
+    let encode_tasks = match (S1cRoute::of_run(&ledger.report()), logged.take().as_slice()) {
+        (S1cRoute::Scatter, [n]) => *n,
+        (S1cRoute::Scatter, other) => {
+            return Err(format!(
+                "compact shard {} hour {hour}: the scatter route logged {} encode task counts, \
+                 expected 1",
+                seeded.output.shard,
+                other.len()
+            ));
+        }
+        (S1cRoute::Single | S1cRoute::TwoLevel, _) => 0,
+    };
     let results = report.take_outputs();
     // Production encodes the index object it publishes, so the index-on run
     // pays for the encode. What the encode is given (the record's binding and
@@ -2446,6 +2568,7 @@ async fn compact_once(
         results,
         tracker,
         ledger,
+        encode_tasks,
     })
 }
 
@@ -2563,12 +2686,15 @@ fn restage_part(key: &str, bytes: &[u8], share: u64) -> Result<(u64, bool), Stri
 /// One output's S1c: `repeat` pairs of compactions of `seeded`, index on and
 /// off, alternating which runs first. Every index-on run's index is compared
 /// with the census of the parts it published, and the mismatches are summed;
-/// the output's other figures are the first index-on run's. When that run
+/// every index-on run's result is kept ([`S1cOutput::repeat_results`]). The
+/// output's other index figures are the first index-on run's. When that run
 /// took the scatter route without a pinned `W2`, each index-off run is given
-/// the range worker count the route planned for it
-/// ([`planned_range_workers`]): left alone, the route sizes an index-off run
-/// without the builder budget taken out, on more workers where memory bounds
-/// them. `tokens` are the coverage tokens ([`s1c_tokens`]).
+/// the range worker count that run started: left alone, the route sizes an
+/// index-off run without the builder budget taken out, on more workers where
+/// memory bounds them. A pinned index-off run still divides the whole
+/// ceiling, so each of its workers' share is larger and its encode tasks can
+/// differ ([`S1cOutput::encode_tasks_off`]). `tokens` are the coverage tokens
+/// ([`s1c_tokens`]).
 pub async fn run_output(
     seeded: &SeededOutput,
     geometry: &S1cGeometry,
@@ -2600,6 +2726,8 @@ async fn run_output_with(
     let mut exactness_runs = 0u64;
     let mut range_workers_on = Vec::with_capacity(repeat);
     let mut range_workers_off = Vec::with_capacity(repeat);
+    let mut encode_tasks_on = Vec::with_capacity(repeat);
+    let mut encode_tasks_off = Vec::with_capacity(repeat);
     let mut off_pin: Option<usize> = None;
     let mut routes = Vec::with_capacity(2 * repeat);
     for pass in 0..repeat {
@@ -2622,9 +2750,11 @@ async fn run_output_with(
                 compaction_cpu_on_s.push(run.compaction_cpu_s);
                 encode_cpu_s.push(run.encode_cpu_s);
                 range_workers_on.push(run.range_workers());
+                encode_tasks_on.push(run.encode_tasks);
                 // Checked at once, so its store is dropped before the next
                 // compaction copies the inputs again.
                 if let Some(first) = analysed.as_mut() {
+                    first.repeat_results.push(S1cResult::of(run.result()?));
                     if let Some(n) = later_run_mismatches(&run, seeded, &first_parts, first).await?
                     {
                         first.repeat_mismatches += n;
@@ -2632,10 +2762,13 @@ async fn run_output_with(
                     }
                 } else {
                     (_, first_parts) = covered_objects(&run.store, seeded).await?;
-                    let out = analyse(run, seeded, geometry, tokens).await?;
-                    if out.route == S1cRoute::Scatter && geometry.level2_workers.is_none() {
-                        off_pin = planned_range_workers(geometry, seeded.rows);
+                    if run.route() == S1cRoute::Scatter && geometry.level2_workers.is_none() {
+                        off_pin = Some(
+                            usize::try_from(run.range_workers())
+                                .map_err(|_| "range workers past usize")?,
+                        );
                     }
+                    let out = analyse(run, seeded, geometry, tokens).await?;
                     exactness_runs += u64::from(out.index.is_some());
                     analysed = Some(out);
                 }
@@ -2645,6 +2778,7 @@ async fn run_output_with(
                 }
                 cpu_off_s.push(run.cpu_s);
                 range_workers_off.push(run.range_workers());
+                encode_tasks_off.push(run.encode_tasks);
             }
         }
     }
@@ -2657,30 +2791,11 @@ async fn run_output_with(
     out.range_workers_on = range_workers_on;
     out.range_workers_off = range_workers_off;
     out.range_workers_off_pin = off_pin;
+    out.encode_tasks_on = encode_tasks_on;
+    out.encode_tasks_off = encode_tasks_off;
     out.exactness_runs = exactness_runs;
     out.recheck()?;
     Ok(out)
-}
-
-/// The range workers the scatter route plans for an index-on run of `rows`
-/// rows at `geometry`: `ravel_maintain`'s own sizing of the route, on the
-/// run's ceiling and core share with the builder budget taken out. The range
-/// workers do not depend on the largest input, so none is given. An index-off
-/// run given this count still divides the whole ceiling, so each of its
-/// workers' share is larger by its part of that budget.
-fn planned_range_workers(geometry: &S1cGeometry, rows: u64) -> Option<usize> {
-    let config = geometry.config(
-        true,
-        &CountIndexReport::new(),
-        &MergeMemoryTracker::new(),
-        &RequestLedger::new(),
-    );
-    let grant = UnitGrant {
-        units: config.unit_concurrency,
-        ceiling: config.merge_resident_ceiling(),
-        core_share: S1cGeometry::run_core_share(&config),
-    };
-    route_unit_estimate(&config, 0, rows, &grant).map(|e| e.range_workers)
 }
 
 /// [`exactness_mismatches`] of an index-on run after the output's `first`,
@@ -2693,15 +2808,9 @@ async fn later_run_mismatches(
     first_parts: &[CoveredObject],
     first: &S1cOutput,
 ) -> Result<Option<u64>, String> {
-    let index = match run.results.as_slice() {
-        [CountIndexResult::Built(built)] if built.abandoned.is_none() => built,
-        [_] => return Ok(None),
-        other => {
-            return Err(format!(
-                "{} count index results for one output, expected 1",
-                other.len()
-            ));
-        }
+    let index = match run.result()? {
+        CountIndexResult::Built(built) if built.abandoned.is_none() => built,
+        _ => return Ok(None),
     };
     let (rec, parts) = covered_objects(&run.store, seeded).await?;
     if parts == first_parts {
@@ -2892,12 +3001,7 @@ async fn analyse(
     let part_blocks: Vec<u32> = census.objects.iter().map(|o| o.blocks).collect();
     let indexes: Vec<u32> = parts.iter().map(|p| p.part_index).collect();
 
-    let [result] = run.results.as_slice() else {
-        return Err(format!(
-            "{} count index results for one output, expected 1",
-            run.results.len()
-        ));
-    };
+    let result = run.result()?;
     let mut out = S1cOutput {
         output: seeded.output,
         source_objects: seeded.source_objects,
@@ -2927,9 +3031,12 @@ async fn analyse(
         range_workers_on: Vec::new(),
         range_workers_off: Vec::new(),
         range_workers_off_pin: None,
+        encode_tasks_on: Vec::new(),
+        encode_tasks_off: Vec::new(),
         level1_groups: report.level1_groups,
         builders,
-        result: S1cResult::Indexed,
+        result: S1cResult::of(result),
+        repeat_results: Vec::new(),
         abandoned_total_blocks: None,
         indexed_terms: 0,
         passing_terms: 0,
@@ -2957,11 +3064,7 @@ async fn analyse(
         census_passing: census.count_index.passing.clone(),
     };
     match result {
-        CountIndexResult::NotBuilt { reason } => {
-            out.result = S1cResult::NotBuilt {
-                reason: (*reason).to_string(),
-            };
-        }
+        CountIndexResult::NotBuilt { .. } => {}
         CountIndexResult::Built(built) => {
             let s = &built.stats;
             out.passing_terms = s.passing_terms;
@@ -2983,12 +3086,7 @@ async fn analyse(
                 )?;
             }
             match &built.abandoned {
-                Some(cause) => {
-                    out.result = S1cResult::Abandoned {
-                        cause: format!("{cause:?}"),
-                    };
-                    out.abandoned_total_blocks = Some(built.total_blocks);
-                }
+                Some(_) => out.abandoned_total_blocks = Some(built.total_blocks),
                 None => {
                     out.indexed_terms = built.terms.len() as u64;
                     out.index_bytes = run
@@ -3172,16 +3270,19 @@ impl S1cCell {
     }
 
     /// `shard/hour=reason` of every output whose builder reported
-    /// `CountIndexResult::NotBuilt`.
+    /// `CountIndexResult::NotBuilt` in any index-on run, with the first such
+    /// run's reason.
     pub fn not_built(&self) -> Vec<String> {
         self.outputs
             .iter()
-            .filter_map(|o| match &o.result {
-                S1cResult::NotBuilt { reason } => Some(format!(
-                    "{}/{}={reason}",
-                    o.output.shard, o.output.ingest_hour_bucket
-                )),
-                _ => None,
+            .filter_map(|o| {
+                o.on_results().find_map(|r| match r {
+                    S1cResult::NotBuilt { reason } => Some(format!(
+                        "{}/{}={reason}",
+                        o.output.shard, o.output.ingest_hour_bucket
+                    )),
+                    _ => None,
+                })
             })
             .collect()
     }
@@ -3291,7 +3392,7 @@ impl S1cCell {
                     if g.level2_workers.is_some() {
                         "level2_workers_flag"
                     } else {
-                        "index_on_plan"
+                        "index_on_run"
                     },
                 )
             } else {
@@ -3655,19 +3756,11 @@ pub fn s1c_figures(cell: &S1cCell, tokens: &[String], expect_rows: &[ExpectRows]
     );
     put(
         "s1c_abandoned_outputs".into(),
-        Some(
-            outs.iter()
-                .filter(|o| matches!(o.result, S1cResult::Abandoned { .. }))
-                .count() as f64,
-        ),
+        Some(outs.iter().filter(|o| o.abandoned_runs() > 0).count() as f64),
     );
     put(
         "s1c_not_built_outputs".into(),
-        Some(
-            outs.iter()
-                .filter(|o| matches!(o.result, S1cResult::NotBuilt { .. }))
-                .count() as f64,
-        ),
+        Some(outs.iter().filter(|o| o.not_built_runs() > 0).count() as f64),
     );
     // The census's blocks, never an abandoned builder's `total_blocks`.
     put(
@@ -3734,15 +3827,21 @@ pub fn s1c_band_lines(budget_bytes: u64, parts: S1cPartsKind, scatter_route: boo
             if scatter_route {
                 " and with every run of each output on that output's route and each pair on one \
                  range worker count (an output off either is out of the figure and counted in \
-                 s1c_cpu_excluded_outputs)"
+                 s1c_cpu_excluded_outputs); an index-off run holds no builder budget back, so \
+                 each of its workers' share of the ceiling is larger than its index-on run's, \
+                 and its encode tasks can differ (index_on_encode_tasks and \
+                 index_off_encode_tasks on each s1c_output line)"
             } else {
                 ""
             }
         ),
         "s1c_band s1c_abandoned_outputs GO 0 STOP any with --server-parts or \
-         --default-server-parts, else any is between"
+         --default-server-parts, else any is between; an output abandoned in any index-on run \
+         counts"
             .to_string(),
-        "s1c_band s1c_not_built_outputs GO 0, any is between, no STOP".to_string(),
+        "s1c_band s1c_not_built_outputs GO 0, any is between, no STOP; an output not built in \
+         any index-on run counts"
+            .to_string(),
         if scatter_route {
             "s1c_band route GO every output on --expect-route single, two-level or scatter, any \
              other is between, no STOP; --expect-route any (the default) is not gated and the \
@@ -3868,7 +3967,8 @@ fn decided_figures(scatter_route: bool) -> (&'static str, &'static str) {
 /// nor STOP. A cell without a pinned `W2`, without a checked route
 /// (`--expect-route any`), with an output whose input order is in doubt
 /// ([`S1cCell::order_offenders`]), or with an output whose builder reported
-/// NotBuilt ([`S1cCell::not_built`]) is EXPERIMENTAL at best. With the scatter
+/// NotBuilt in any index-on run ([`S1cCell::not_built`]) is EXPERIMENTAL at
+/// best. With the scatter
 /// route on the routes are what the cell measures, so `--expect-route any`
 /// prints no route row, the `ci_share` and `cpu` rows decide on the scatter
 /// outputs alone ([`decided_figures`]), and the cell is EXPERIMENTAL at best
@@ -4677,9 +4777,12 @@ mod tests {
             range_workers_on: Vec::new(),
             range_workers_off: Vec::new(),
             range_workers_off_pin: None,
+            encode_tasks_on: Vec::new(),
+            encode_tasks_off: Vec::new(),
             level1_groups: 0,
             builders: 1,
             result: S1cResult::Indexed,
+            repeat_results: Vec::new(),
             abandoned_total_blocks: None,
             indexed_terms: 0,
             passing_terms: 0,
