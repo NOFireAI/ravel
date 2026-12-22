@@ -472,8 +472,8 @@ in `sys/compat` and a compat policy is installed, as the maintenance loop
 installs one; with no policy the reason is `no_policy`. Otherwise its
 output is published without an index and reads `missing` here, so its
 rows are scanned.
-An output the scatter route writes has no index either (reason
-`scatter`). With the switch on, the builders'
+An output the scatter route writes builds and publishes its index the same
+way, its range workers sharing one builder budget. With the switch on, the builders'
 budget, 160 MiB per concurrent merge, is deducted from the merge memory
 budget before the part memory target is derived (ADR-5255 decision 7;
 [Count index switches](guides/operations/configuration.md#count-index-switches)).

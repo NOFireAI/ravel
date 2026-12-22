@@ -323,6 +323,9 @@ pub(super) struct ScatterBuild {
     /// The workers' merged count index, or why there is none; `None` when
     /// the caller's plan was [`IndexPlan::Off`].
     pub(super) count_index: Option<CountIndexResult>,
+    /// Each part the workers' builders committed with its checked block
+    /// count, as [`super::MergeOutput::count_index_parts`] holds them.
+    pub(super) count_index_parts: Vec<(u32, u64)>,
     /// Every reader range's release, in release order.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) scratch_releases: Vec<ScratchReleaseNote>,
@@ -2455,7 +2458,8 @@ pub(super) async fn build_parts(
     }
     scratch.check_drained()?;
     let published: Vec<u32> = parts.iter().map(|p| p.part.part_index).collect();
-    let (count_index, _) = count_index::finish_output(not_built, indexes, &published);
+    let (count_index, count_index_parts) =
+        count_index::finish_output(not_built, indexes, &published);
     tracing::info!(
         rows = stats.rows,
         batches = stats.batches,
@@ -2467,6 +2471,7 @@ pub(super) async fn build_parts(
         parts,
         stats,
         count_index,
+        count_index_parts,
         scratch_releases: scratch.take_notes(),
     })
 }

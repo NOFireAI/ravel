@@ -1437,7 +1437,8 @@ in memory. Per output (`token_census::s1c`):
     fewer cores than the grant's plan is refused.
   - Divergences. Without `--scatter-route` the scatter route stays off. A
     default server sends a unit that fails the geometry check to the route
-    first and reports `NOT_BUILT_SCATTER` for it, so the census measures a
+    first (and, with `--count-index-build`, builds that unit's index there),
+    so the census measures a
     merge that server would not run for such a unit; the stamp reads
     `scatter_route=off_divergent_from_server`. `--scatter-route` turns the
     route and its builders on (the scatter cell, below). Each output is

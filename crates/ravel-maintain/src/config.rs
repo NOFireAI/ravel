@@ -2453,8 +2453,9 @@ pub struct CompactorConfig {
     /// Whether RLOG compaction, the erasure rewrite and the force-2 re-encode
     /// of a logs output build a count index over its body tokens while they
     /// encode the parts (docs/adrs/5255-persistent-count-index.md decisions 1,
-    /// 7 and 8). The single-level merge and the two-level merge's level 2
-    /// build it; the erasure rewrite's single-level merge builds it over the
+    /// 7 and 8). The single-level merge, the two-level merge's level 2 and,
+    /// with [`Self::count_index_scatter_build`] on, the scatter route build
+    /// it; the erasure rewrite's single-level merge builds it over the
     /// rows it keeps, and the force-2 re-encode's over its re-encoded output.
     /// Each of these reports [`crate::CountIndexResult::NotBuilt`] instead: an
     /// output of any other signal (the query-audit shard), the scatter route
@@ -2480,11 +2481,9 @@ pub struct CompactorConfig {
     /// (docs/adrs/5255-persistent-count-index.md decision 7, writer-scope and
     /// S3-setup amendments). Read only when [`Self::count_index_build`] is on.
     ///
-    /// The result goes to [`Self::count_index_report`], in place of the
-    /// not-built reason `scatter` the route reports with this off, and nowhere
-    /// else: for an output the route writes, no index is PUT and the record
-    /// names none, as with this off. Publication of a scatter index waits for
-    /// the route's own census cell to read GO (#5340).
+    /// The result is reported and published as every other route's is
+    /// ([`Self::count_index_build`]). With this off the route starts no
+    /// builder and its output reports the not-built reason `scatter`.
     ///
     /// The range workers share one [`Self::count_index_builder_budget_bytes`]
     /// equally, and the route takes that budget out of the unit's resident
@@ -2493,8 +2492,13 @@ pub struct CompactorConfig {
     /// two-level merge as `worker_memory`, where it was not with this off. The
     /// two-level merge then builds and publishes its own index.
     ///
-    /// Default `false`. No flag or environment variable sets it in any
-    /// binary: it is for tests and the scatter census cell.
+    /// Default `false`. `ravel-server` sets it to the value of
+    /// [`Self::count_index_build`], so `--count-index-build` indexes the
+    /// outputs of every route, and `ravel-cli maintain` leaves both off. It is
+    /// a field of its own because it changes how the route sizes its range
+    /// workers: with it off the other routes are still indexed and the route
+    /// runs at its index-off sizing, which is what the route's tests compare
+    /// against.
     pub count_index_scatter_build: bool,
     /// The bytes one concurrent merge's count index may hold: the builders'
     /// tables, evicted-term filters and staged counts, the value-cache memo
