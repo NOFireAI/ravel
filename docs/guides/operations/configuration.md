@@ -1363,15 +1363,15 @@ many of its largest buckets at once.
 
 Startup refuses any of `--maintain-scratch-max-bytes`,
 `--maintain-level1-workers`, `--maintain-level2-workers` or
-`--maintain-run-block-records` set to `0`, and any of them, or
-`--maintain-rlog-scatter`, given with no directory to use (with
-`--no-maintain-scratch-dir`). A process that does not run the maintenance
+`--maintain-run-block-records` set to `0`, and any of them,
+`--maintain-rlog-scatter` or `--maintain-scatter-group-memory-bytes` given
+with no directory to use (with `--no-maintain-scratch-dir`). A process that does not run the maintenance
 loop (`--mode gateway`, `--mode query`, or `--mode all` with
 `--disable-maintenance`) has no scratch directory and the scatter route off,
 and refuses `--maintain-scratch-dir`, `--no-maintain-scratch-dir`,
-`--maintain-scratch-max-bytes`, `--maintain-rlog-scatter` and
-`--no-maintain-rlog-scatter` at startup, as it refuses
-`--maintain-key-file`.
+`--maintain-scratch-max-bytes`, `--maintain-rlog-scatter`,
+`--no-maintain-rlog-scatter` and `--maintain-scatter-group-memory-bytes` at
+startup, as it refuses `--maintain-key-file`.
 
 ## Withholding stamp sums
 
