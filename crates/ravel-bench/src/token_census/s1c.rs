@@ -848,6 +848,11 @@ impl S1cGeometry {
     /// the route's count-index builders on, which no binary's flag turns on.
     /// Refused on any other geometry: the route refuses a stored target below
     /// the memory target, and `ravel-cli maintain` keeps it off.
+    ///
+    /// A server's run also carries its admission, under which the route
+    /// refuses a unit it estimates to finish past the compaction lifetime. A
+    /// census run carries none, so that check does not run here; the output's
+    /// `grant_estimate_secs` and `grant_forced` show such a unit.
     pub fn with_scatter_route(mut self) -> Result<Self, String> {
         let Some(d) = self.parts.default_server() else {
             return Err(format!(
@@ -3397,15 +3402,27 @@ pub fn s1c_band_lines(budget_bytes: u64, parts: S1cPartsKind, scatter_route: boo
         format!("s1c_band s1c_tracked_peak_max GO <= {budget_bytes} STOP > {budget_bytes}"),
         format!(
             "s1c_band s1c_build_cpu_us_per_row GO <= {S1C_GO_CPU_US_PER_ROW} STOP > \
-             {S1C_STOP_CPU_US_PER_ROW}, decided only at --repeat >= {S1C_CPU_MIN_REPEAT}"
+             {S1C_STOP_CPU_US_PER_ROW}, decided only at --repeat >= {S1C_CPU_MIN_REPEAT}{}",
+            if scatter_route {
+                " and with every run of each output on that output's route"
+            } else {
+                ""
+            }
         ),
         "s1c_band s1c_abandoned_outputs GO 0 STOP any with --server-parts or \
          --default-server-parts, else any is between"
             .to_string(),
         "s1c_band s1c_not_built_outputs GO 0, any is between, no STOP".to_string(),
-        "s1c_band route GO every output on --expect-route single or two-level, any other is \
-         between, --expect-route any (the default) is between, no STOP"
-            .to_string(),
+        if scatter_route {
+            "s1c_band route GO every output on --expect-route single, two-level or scatter, any \
+             other is between, no STOP; --expect-route any (the default) is not gated and the \
+             outputs and rows are reported by route"
+                .to_string()
+        } else {
+            "s1c_band route GO every output on --expect-route single or two-level, any other is \
+             between, --expect-route any (the default) is between, no STOP"
+                .to_string()
+        },
         "s1c_band w2 GO with --level2-workers or on --default-server-parts (W2 derived on \
          the server grant), between otherwise (W2 derived on the census host), no STOP"
             .to_string(),
@@ -3413,7 +3430,12 @@ pub fn s1c_band_lines(budget_bytes: u64, parts: S1cPartsKind, scatter_route: boo
             "s1c_band order s1c_order_out_of_hour_rows s1c_order_fallback_rows GO each <= \
              {S1C_ORDER_MAX_PER_MILLE} per mille of every output's rows, above is between, no STOP"
         ),
-        "s1c_band cell GO with --cell, between without it, no STOP".to_string(),
+        if scatter_route {
+            "s1c_band cell GO with --cell S1 and --expect-rows, between otherwise, no STOP"
+                .to_string()
+        } else {
+            "s1c_band cell GO with --cell, between without it, no STOP".to_string()
+        },
         "s1c_band s1c_evicted_terms s1c_filter_refusals s1c_peak_staged_bytes reported, no band"
             .to_string(),
     ];
@@ -3433,13 +3455,7 @@ pub fn s1c_band_lines(budget_bytes: u64, parts: S1cPartsKind, scatter_route: boo
         );
         v.push(
             "s1c_band s1c_single_outputs s1c_two_level_outputs s1c_scatter_rows \
-             s1c_two_level_rows s1c_single_rows reported by route, no band; route is gated \
-             only with --expect-route single, two-level or scatter"
-                .to_string(),
-        );
-        v.push(
-            "s1c_band cpu is between when an output's index-on and index-off runs took \
-             different routes"
+             s1c_two_level_rows s1c_single_rows reported, no band"
                 .to_string(),
         );
     }
@@ -4247,6 +4263,14 @@ mod tests {
             assert_eq!(p.parts, parts, "{name}");
             assert!(p.expect_rows.is_empty() && p.expect_indexed.is_empty());
         }
+        for name in ["A", "A2", "A3", "C1", "C2", "C3", "D1", "D2", "D3"] {
+            assert!(!parse_cell(name).unwrap().scatter_route, "{name}");
+        }
+        let s1 = parse_cell("s1").unwrap();
+        assert_eq!(s1.cell, S1cCellName::S1);
+        assert_eq!(s1.parts, S1cPartsKind::DefaultServer);
+        assert!(s1.scatter_route);
+        assert!(s1.expect_rows.is_empty() && s1.expect_indexed.is_empty());
         assert!(parse_cell("B").is_err());
     }
 

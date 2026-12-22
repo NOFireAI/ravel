@@ -140,7 +140,11 @@ struct Args {
     /// has it, and the route's count-index builders, which no ravel-server
     /// flag turns on: a unit the compactor sends to the route is built by its
     /// range workers, and any other unit runs as without the flag.
-    #[arg(long, requires = "default_server_parts")]
+    #[arg(
+        long,
+        requires = "default_server_parts",
+        conflicts_with = "server_parts"
+    )]
     scatter_route: bool,
     /// With --default-server-parts, the server host's MemTotal in bytes; the
     /// census host's without it.
