@@ -1117,7 +1117,8 @@ cat >"$S3T/bin/aws" <<'FAKE'
 case " $* " in
   *" head-object "*" --key sys/tenancy "*)
     # FAKE_UNPINNED: a fresh bucket with no marker until a server has started.
-    if [ -n "${FAKE_UNPINNED:-}" ] && [ ! -e "$FAKE_DIR/tenancy-pinned" ]; then exit 254; fi ;;
+    if [ -n "${FAKE_HEAD_DENIED:-}" ]; then echo "An error occurred (403) when calling the HeadObject operation: Forbidden" >&2; exit 254; fi
+    if [ -n "${FAKE_UNPINNED:-}" ] && [ ! -e "$FAKE_DIR/tenancy-pinned" ]; then echo "An error occurred (404) when calling the HeadObject operation: Not Found" >&2; exit 254; fi ;;
   *" list-objects-v2 "*) cat "$FAKE_LISTING" ;;
 esac
 exit 0
@@ -1214,6 +1215,25 @@ printf '{"Contents":[{"Key":"t/abc/l/x"}]}\n' >"$S3T/listing-t.json"
 FAKE_UNPINNED=1 FAKE_LISTING="$S3T/listing-t.json" s3t_run install
 check "keyed: install refuses an unpinned bucket that holds tenant data, and starts no server" \
   eval '[ "$RC" = 1 ] && grep -q "has tenant data under t/ but no sys/tenancy marker" "$TMP/err" && [ ! -s "$S3T/server.argv" ]'
+# Catches: an emptiness check that reads a listing printing nothing as tenant
+# data (data-size documents that output for an empty prefix).
+"$S3T/adapter/stop" >/dev/null 2>&1 || true
+rm -f "$S3T/cli.argv" "$S3T/server.argv" "$S3T/tenancy-pinned"
+: >"$S3T/listing-blank.json"
+FAKE_UNPINNED=1 FAKE_LISTING="$S3T/listing-blank.json" s3t_run install
+check "keyed: install reads a listing that prints nothing as an empty bucket" eq "$RC" 0
+"$S3T/adapter/stop" >/dev/null 2>&1 || true
+# Catches: every head-object failure read as "marker absent".
+rm -f "$S3T/cli.argv" "$S3T/server.argv" "$S3T/tenancy-pinned"
+FAKE_HEAD_DENIED=1 s3t_run install
+check "keyed: install dies on a denied sys/tenancy HEAD, naming it, and starts no server" \
+  eval '[ "$RC" = 1 ] && grep -q "cannot read s3://.*/sys/tenancy: .*403" "$TMP/err" && [ ! -s "$S3T/server.argv" ]'
+# Catches: a key file checked only after the server is stopped and the state
+# directory cleared.
+printf 'keep\n' >"$S3T/state/window.json"
+RAVEL_SB_TENANT_HASH_KEY_FILE="$S3T/no-such-key" FAKE_UNPINNED=1 s3t_run install
+check "keyed: install refuses an unreadable key file before it clears the state directory" \
+  eval '[ "$RC" = 1 ] && grep -q "is not a readable file" "$TMP/err" && [ -s "$S3T/state/window.json" ]'
 rm -f "$S3T/cli.argv" "$S3T/tenancy-pinned"
 s3t_run compat-setup
 check "keyed: compat-setup exits 0" eq "$RC" 0

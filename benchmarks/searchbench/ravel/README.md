@@ -60,7 +60,10 @@ and `load`, the `aws` CLI. `install` checks all of them.
 
 - `install` checks the binaries, the tools and the settings, then measures the
   tenant's objects with `data-size` and refuses a tenant that already holds
-  any. It does this before it stops or clears anything. Then it stops a
+  any. On a fresh keyed bucket, which has no `sys/tenancy` marker yet, it
+  checks that nothing is stored under `t/` instead, and after qualifying
+  starts and stops the server once to pin the keyed tenancy (see the S3
+  section). It does this before it stops or clears anything. Then it stops a
   server this state directory runs, clears the state directory (it keeps
   `stamps.log`) and runs `ravel-cli store qualify`, because `ravel-server`
   refuses a bucket that is not qualified. It skips that step when the bucket
@@ -385,6 +388,7 @@ Every `query` and the load's own count send that window.
 | `server-<n>.log` | `start` | The server's own log for its n-th start |
 | `settings-<n>.txt` | `start` | The `resolved` lines of that log: every performance default and cache size the server settled on, and where each came from |
 | `qualify.out` | `install` | `ravel-cli store qualify` output, or the `head-object` answer for `sys/qualification` when the step was skipped |
+| `pin-tenancy.out` | `install` | On a fresh keyed bucket only: the output of the `start` that pins the keyed tenancy. That start's `server-<n>.log` and `settings-<n>.txt` are the first of the run, and `stamps.log` gets a `tenancy pinned keyed` line |
 | `load-*.out` | `load` | Each step's output |
 | `load.json` | `load` | Load start and end, footer rows, `rows_written`, the counted rows, the window, the CPU seconds of the processes `load` ran, and the seconds of each step |
 | `window.json` | `load`, `load-paced` | The query window |
