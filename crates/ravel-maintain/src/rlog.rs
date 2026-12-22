@@ -315,7 +315,9 @@ use crate::compact::CompactionInputSkipReason;
 use crate::config::{AdmissionMode, CompactorConfig, MergeCharges, MergeMemoryTracker};
 use crate::error::{MaintainError, MergeCursorBudgetSite, Result, TwoLevelCheck};
 use crate::read::InputRecord;
-use crate::request_ledger::{RequestLedger, RequestPhase, note_get, request_timer};
+use crate::request_ledger::{
+    CatalogDecodeTimer, RequestLedger, RequestPhase, note_get, request_timer,
+};
 use crate::scratch_root::{EstablishedRoot, ScratchRoot};
 use crate::unit_cpu::UnitCpu;
 use ravel_cpu_gate::ReadSite;
@@ -647,9 +649,10 @@ pub(crate) async fn load_catalog_from_object(
     .await
 }
 
-/// [`load_catalog_from_object`] noting its GETs under `ledger` rather than the
-/// config's: the two-level merge loads its runs' catalogs from scratch with
-/// `None`, since a scratch read is not a store request (ADR-3853 D6).
+/// [`load_catalog_from_object`] noting its GETs and its decode time under
+/// `ledger` rather than the config's: the two-level merge loads its runs'
+/// catalogs from scratch with `None`, since a scratch read is not a store
+/// request (ADR-3853 D6).
 async fn load_catalog_noted(
     store: &dyn ObjectStoreBackend,
     config: &CompactorConfig,
@@ -658,19 +661,19 @@ async fn load_catalog_noted(
     recover_indexed_fields: bool,
 ) -> Result<RlogInputCatalog> {
     let cfg = RlogConfig::default();
+    // Declared before everything the load decodes, so it drops last and its
+    // final stretch covers freeing the raw sections too.
+    let mut gets = CatalogGets::new(store, ledger);
 
     // Locate the footer and section directory from a suffix probe: one
     // ranged GET, growing to a second only if the probe missed the footer
     // (the RLOG analogue of the RSEG read path).
-    let timer = request_timer(ledger);
-    let probe = store
+    let probe = gets
         .get(
             &object_key,
             GetRange::Suffix(config.rlog_footer_probe_bytes),
         )
-        .await;
-    note_get(ledger, RequestPhase::CatalogRead, timer, &probe);
-    let probe = probe?;
+        .await?;
     let total = probe.total_size;
     let probe = CatalogProbe {
         start: total.saturating_sub(probe.data.len() as u64),
@@ -679,12 +682,9 @@ async fn load_catalog_noted(
     let ftr = match footer::open_from_suffix(&probe.bytes, total)? {
         SuffixOutcome::Ready(f) => f,
         SuffixOutcome::NeedRange { offset, len } => {
-            let timer = request_timer(ledger);
-            let tail = store
+            let tail = gets
                 .get(&object_key, GetRange::Range(offset, offset + len))
-                .await;
-            note_get(ledger, RequestPhase::CatalogRead, timer, &tail);
-            let tail = tail?;
+                .await?;
             match footer::open_from_suffix(&tail.data, total)? {
                 SuffixOutcome::Ready(f) => f,
                 SuffixOutcome::NeedRange { .. } => {
@@ -708,58 +708,25 @@ async fn load_catalog_noted(
     // BLOOM are never fetched here; the merge streams blocks by range one
     // stream at a time. FIELD_DIR is decoded (and validated) even though the
     // merge rebuilds it, so a corrupt input fails loud here.
-    let stream_dir_raw = fetch_section(
-        store,
-        &object_key,
-        &probe,
-        &ftr,
-        kind::STREAM_DIR,
-        &cfg,
-        ledger,
-    )
-    .await?;
-    let field_dir_raw = fetch_section(
-        store,
-        &object_key,
-        &probe,
-        &ftr,
-        kind::FIELD_DIR,
-        &cfg,
-        ledger,
-    )
-    .await?;
-    let skip_idx_raw = fetch_section(
-        store,
-        &object_key,
-        &probe,
-        &ftr,
-        kind::SKIP_IDX,
-        &cfg,
-        ledger,
-    )
-    .await?;
+    let stream_dir_raw =
+        fetch_section(&mut gets, &object_key, &probe, &ftr, kind::STREAM_DIR, &cfg).await?;
+    let field_dir_raw =
+        fetch_section(&mut gets, &object_key, &probe, &ftr, kind::FIELD_DIR, &cfg).await?;
+    let skip_idx_raw =
+        fetch_section(&mut gets, &object_key, &probe, &ftr, kind::SKIP_IDX, &cfg).await?;
 
     // Which fields this input had indexed. Recovered here, while the
     // object's footer and FIELD_DIR bytes are already at hand, and reduced
     // immediately to a name list: the POSTINGS bytes themselves are dropped
     // before this function returns and never take part in the merge.
     let indexed_fields = if recover_indexed_fields {
-        input_indexed_fields(
-            store,
-            &object_key,
-            &probe,
-            &ftr,
-            &field_dir_raw,
-            &cfg,
-            ledger,
-        )
-        .await?
+        input_indexed_fields(&mut gets, &object_key, &probe, &ftr, &field_dir_raw, &cfg).await?
     } else {
         Vec::new()
     };
     // Recovered on both routes: the erasure rewrite rebuilds KEY_IDX from the
     // surviving records, so its parts keep the inputs' field set.
-    let key_index_fields = input_key_index_fields(store, &object_key, &probe, &ftr, ledger).await?;
+    let key_index_fields = input_key_index_fields(&mut gets, &object_key, &probe, &ftr).await?;
 
     // PAGE_DIR is present exactly on a version-4 input (ADR-0699 decision 2),
     // and the bounded merge cannot admission-price a cursor over an input
@@ -773,16 +740,8 @@ async fn load_catalog_noted(
             format_version: OUTPUT_FORMAT_VERSION,
         });
     };
-    let page_dir_raw = fetch_section(
-        store,
-        &object_key,
-        &probe,
-        &ftr,
-        kind::PAGE_DIR,
-        &cfg,
-        ledger,
-    )
-    .await?;
+    let page_dir_raw =
+        fetch_section(&mut gets, &object_key, &probe, &ftr, kind::PAGE_DIR, &cfg).await?;
     // The per-block shape and string-payload figures the bounded merge reserves
     // a cursor's decode against (ADR-0979 decision 4). Decoded here, once, from
     // directory bytes already fetched: these are the same decodes the range
@@ -881,24 +840,52 @@ impl CatalogProbe {
     }
 }
 
+/// The store GETs of one catalog load, noted under
+/// [`RequestPhase::CatalogRead`], and the load's decode time: the stretches
+/// between them. A load that awaits nothing but [`Self::get`] spends every
+/// stretch synchronously on the task that polls it.
+struct CatalogGets<'a> {
+    store: &'a dyn ObjectStoreBackend,
+    ledger: Option<&'a RequestLedger>,
+    decode: CatalogDecodeTimer<'a>,
+}
+
+impl<'a> CatalogGets<'a> {
+    fn new(store: &'a dyn ObjectStoreBackend, ledger: Option<&'a RequestLedger>) -> Self {
+        Self {
+            store,
+            ledger,
+            decode: CatalogDecodeTimer::new(ledger),
+        }
+    }
+
+    /// One GET, with the decode timer stopped across its await.
+    async fn get(&mut self, object_key: &str, range: GetRange) -> Result<GetOutcome> {
+        self.decode.stop();
+        let timer = request_timer(self.ledger);
+        let got = self.store.get(object_key, range).await;
+        note_get(self.ledger, RequestPhase::CatalogRead, timer, &got);
+        self.decode.start();
+        Ok(got?)
+    }
+}
+
 /// The object's bytes `[start, end)` for a catalog load: sliced from `probe`
-/// when it holds the whole range, otherwise one ranged GET under
-/// [`RequestPhase::CatalogRead`].
+/// when it holds the whole range, otherwise one ranged GET through `gets`.
 async fn read_catalog_range(
-    store: &dyn ObjectStoreBackend,
+    gets: &mut CatalogGets<'_>,
     object_key: &str,
     probe: &CatalogProbe,
     start: u64,
     end: u64,
-    ledger: Option<&RequestLedger>,
 ) -> Result<Bytes> {
     if let Some(bytes) = probe.slice(start, end) {
         return Ok(bytes);
     }
-    let timer = request_timer(ledger);
-    let got = store.get(object_key, GetRange::Range(start, end)).await;
-    note_get(ledger, RequestPhase::CatalogRead, timer, &got);
-    Ok(got?.data)
+    Ok(gets
+        .get(object_key, GetRange::Range(start, end))
+        .await?
+        .data)
 }
 
 /// The fixed column ids whose cells decode to owned per-row byte buffers:
@@ -9566,28 +9553,20 @@ fn attr_value_stored_estimate(v: &AttrValue) -> u64 {
 /// next compaction even though no input indexed it, and a de-configured field
 /// stops being indexed even though its inputs still carry postings.
 async fn input_indexed_fields(
-    store: &dyn ObjectStoreBackend,
+    gets: &mut CatalogGets<'_>,
     object_key: &str,
     probe: &CatalogProbe,
     ftr: &footer::LogFooter,
     field_dir_raw: &[u8],
     cfg: &RlogConfig,
-    ledger: Option<&RequestLedger>,
 ) -> Result<Vec<String>> {
     // POSTINGS is optional (ADR-0049 decision 5): no section means the input
     // indexed nothing, so there is nothing to carry forward.
     let Some(desc) = ftr.section(kind::POSTINGS) else {
         return Ok(Vec::new());
     };
-    let stored = read_catalog_range(
-        store,
-        object_key,
-        probe,
-        desc.offset,
-        desc.offset + desc.len,
-        ledger,
-    )
-    .await?;
+    let stored =
+        read_catalog_range(gets, object_key, probe, desc.offset, desc.offset + desc.len).await?;
     let raw = decode_section(&stored, desc, cfg)?;
     let section = PostingsSection::parse(&raw)?;
     let field_dir = FieldDir::decode(field_dir_raw, MAX_FIELD_DIR_ENTRIES)?;
@@ -9624,18 +9603,17 @@ fn merged_indexed_fields(catalogs: &[RlogInputCatalog]) -> Vec<String> {
 /// never its buckets: sliced from `probe` when it holds that range, one ranged
 /// GET otherwise. Empty, with no request, when the object has no KEY_IDX.
 async fn input_key_index_fields(
-    store: &dyn ObjectStoreBackend,
+    gets: &mut CatalogGets<'_>,
     object_key: &str,
     probe: &CatalogProbe,
     ftr: &footer::LogFooter,
-    ledger: Option<&RequestLedger>,
 ) -> Result<Vec<(String, KeyType)>> {
     let Some(desc) = key_index::key_index_section(ftr) else {
         return Ok(Vec::new());
     };
     let start = desc.offset;
     let end = desc.offset.saturating_add(u64::from(desc.prefix_len));
-    let prefix = read_catalog_range(store, object_key, probe, start, end, ledger).await?;
+    let prefix = read_catalog_range(gets, object_key, probe, start, end).await?;
     let fields = key_index::key_index_fields(ftr, |range| {
         if range == (start..end) {
             Ok(prefix.clone())
@@ -9754,26 +9732,18 @@ fn key_index_field_cap(mut fields: Vec<(String, KeyType)>) -> Vec<(String, KeyTy
 /// stored bytes), sliced from `probe` when it holds the whole range and
 /// fetched by range otherwise, never the whole object.
 async fn fetch_section(
-    store: &dyn ObjectStoreBackend,
+    gets: &mut CatalogGets<'_>,
     object_key: &str,
     probe: &CatalogProbe,
     ftr: &footer::LogFooter,
     k: u32,
     cfg: &RlogConfig,
-    ledger: Option<&RequestLedger>,
 ) -> Result<Vec<u8>> {
     let desc = ftr.section(k).ok_or_else(|| {
         MaintainError::Invariant(format!("input .rlog object missing section kind {k}"))
     })?;
-    let stored = read_catalog_range(
-        store,
-        object_key,
-        probe,
-        desc.offset,
-        desc.offset + desc.len,
-        ledger,
-    )
-    .await?;
+    let stored =
+        read_catalog_range(gets, object_key, probe, desc.offset, desc.offset + desc.len).await?;
     Ok(decode_section(&stored, desc, cfg)?)
 }
 
@@ -16918,6 +16888,35 @@ mod tests {
         fn the_shared_footer_probe_stays_64_kib() {
             assert_eq!(DEFAULT_FOOTER_PROBE_BYTES, 65_536);
             assert_eq!(CompactorConfig::default().footer_probe_bytes, 65_536);
+        }
+
+        /// A load handed no ledger, as the two-level merge loads its runs from
+        /// scratch, leaves every figure of the ledger in its config at zero;
+        /// the same load through the config's ledger does not.
+        ///
+        /// Fails against a `load_catalog_noted` that builds its `CatalogGets`
+        /// from `config.request_ledger`.
+        #[tokio::test]
+        async fn a_load_noted_nowhere_adds_nothing_to_the_configs_ledger() {
+            let store = MemoryStore::new();
+            put(&store, &input(true)).await;
+            let (config, ledger) = ledgered(DEFAULT_RLOG_FOOTER_PROBE_BYTES);
+
+            load_catalog_noted(&store, &config, None, KEY.to_string(), true)
+                .await
+                .expect("load catalog");
+            assert_eq!(
+                ledger.latency_report(),
+                crate::request_ledger::RunLatencyReport::default()
+            );
+            assert_eq!(
+                ledger.report(),
+                crate::request_ledger::RunRequestReport::default()
+            );
+
+            load(&store, &config).await;
+            assert!(ledger.latency_report().catalog_decode_ns_sum > 0);
+            assert_eq!(ledger.report().catalog_read.requests, 1);
         }
 
         /// Every section the load reads (STREAM_DIR, FIELD_DIR, SKIP_IDX,
