@@ -4182,19 +4182,19 @@ mod tests {
         ]
     }
 
-    /// One worker over the main fixture in groups of two inputs, at least 20
-    /// of them, from memory: its stages run one after another inside the
+    /// One worker over the main fixture in 19 groups of two or three inputs,
+    /// read from memory: its stages run one after another inside the
     /// spill, so the three sums add to no more than the spill's wall time.
     /// They add to at least half of it, since what they leave out here is
     /// the input plans, creating the writer, freeing each group's rows and
     /// one thread hop per input and per group. A sum of one group's times
-    /// alone is about a twentieth of its stage.
+    /// alone is about a nineteenth of its stage.
     #[tokio::test]
     async fn one_workers_stage_sums_fill_the_spill_wall_time() {
         let f = build(main_spec()).await;
         let (spilled, unit) = spill(&f, &params(input_estimate(&f) * 2, 1)).await;
         assert_eq!(spilled.workers, 1);
-        assert!(spilled.groups >= 20, "{} groups", spilled.groups);
+        assert_eq!(spilled.groups, 19);
         let sums = stage_sums(&spilled);
         let wall = spilled.spill_wall_ns;
         let total: u64 = sums.iter().sum();
@@ -4214,9 +4214,12 @@ mod tests {
     /// inside the permit, which the stage sums are held against: decode and
     /// partition add to no more than its busy time, so neither counts a wait
     /// for a permit (at 1 permit the workers wait for most of the spill),
-    /// and the three add to at least 7 tenths of it, which no one worker's
-    /// share of 20 groups reaches. The three add to no more than four times
-    /// the wall time.
+    /// and the three add to at least 85 percent of it. Only freeing a
+    /// group's rows and the bookkeeping around a step are outside a stage,
+    /// about 1 percent here, and each stage is more than a fifth of the
+    /// steps' time, so one stage kept for its last worker or its last group
+    /// alone falls short. The three add to no more than four times the wall
+    /// time.
     #[tokio::test]
     async fn stage_sums_cover_every_worker_and_leave_out_the_permit_wait() {
         let f = build(main_spec()).await;
@@ -4228,7 +4231,7 @@ mod tests {
             );
             let (spilled, unit) = spill(&f, &on).await;
             assert_eq!(spilled.workers, 4);
-            assert!(spilled.groups >= 20, "{} groups", spilled.groups);
+            assert_eq!(spilled.groups, 19);
             let cpu = on.cpu.snapshot();
             let sums = stage_sums(&spilled);
             let total: u64 = sums.iter().sum();
@@ -4240,7 +4243,7 @@ mod tests {
                 sums[0] + sums[1] <= cpu.busy_ns,
                 "{sums:?} hold more than the steps' {cpu:?}"
             );
-            assert!(total >= cpu.busy_ns / 10 * 7, "{sums:?} of {cpu:?}");
+            assert!(total >= cpu.busy_ns / 100 * 85, "{sums:?} of {cpu:?}");
             drop(spilled);
             std::fs::remove_dir_all(&unit).expect("cleanup");
         }
@@ -5356,6 +5359,7 @@ mod tests {
         };
         let ns_row = |d: std::time::Duration| d.as_nanos() as f64 / ROWS as f64;
         let mut results: Vec<[f64; 5]> = Vec::new();
+        let mut stage_results: Vec<[f64; 3]> = Vec::new();
         for rep in 0..REPS {
             let load = loadavg();
             let unit = unit_dir();
@@ -5474,6 +5478,9 @@ mod tests {
             let whole_ns = ns_row(t.elapsed());
             assert_eq!(whole.rows, ROWS);
             assert_eq!(whole.counters.fragments_written, fragments);
+            let sums = stage_sums(&whole);
+            assert!(sums.iter().sum::<u64>() <= whole.spill_wall_ns, "{sums:?}");
+            let stages = sums.map(|ns| ns as f64 / ROWS as f64);
             let peak = whole.peak_tracked_bytes;
             assert!(
                 peak <= DEFAULT_GROUP_MEMORY_BYTES,
@@ -5493,7 +5500,8 @@ mod tests {
                 "probe rep={rep} load=[{load}] groups={} inputs_per_group={:.1} \
                  rows_per_fragment={:.0} read_decode_gather_ns_row={:.0} partition_ns_row={:.0} \
                  push_ns_row={:.0} partition_plus_push_ns_row={:.0} scratch_bytes_row={:.1} \
-                 spill_inputs_ns_row={:.0} peak_tracked_bytes={peak}",
+                 spill_inputs_ns_row={:.0} spill_stage_ns_row={stages:.0?} \
+                 peak_tracked_bytes={peak}",
                 groups.len(),
                 INPUTS as f64 / groups.len() as f64,
                 ROWS as f64 / fragments as f64,
@@ -5505,6 +5513,7 @@ mod tests {
                 row[4],
             );
             results.push(row);
+            stage_results.push(stages);
         }
         let median = |k: usize| {
             let mut v: Vec<f64> = results.iter().map(|r| r[k]).collect();

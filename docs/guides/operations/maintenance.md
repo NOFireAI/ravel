@@ -1426,10 +1426,15 @@ and no line was dropped (measured 2026-12-21 and 2026-12-22).
 Without the punch an extent file is still truncated behind its last
 unreleased range and deleted with it, but up to the unit's spill peak can
 stay on disk until its build ends. That fits in the scratch need admission
-reserved for the unit, which no release lowers. The punch stays on with the
-budget off, with idle cores and on the low-priority pool, where no run has
-shown that ingest keeps its cores without it. The `scatter route built the
-unit` line reports `scratch_punch` (`true` when the unit punches),
+reserved for the unit, which no release lowers. A unit admitted while that
+build runs can see less free space on the scratch volume than it would with
+the punch, because admission reads the free space from the filesystem
+(`statvfs`) and still subtracts the running unit's whole need, and when what
+is left is below the new unit's own need the route refuses it as
+`scratch_headroom` and falls back to the two-level merge. The punch stays on
+with the budget off, with idle cores and on the low-priority pool, where no
+run has shown that ingest keeps its cores without it. The `scatter route
+built the unit` line reports `scratch_punch` (`true` when the unit punches),
 `scratch_punch_calls` (the punches that succeeded, 0 off Linux) and
 `scratch_punch_bytes` (the bytes of the runs they covered).
 
@@ -1443,8 +1448,9 @@ compaction lifetime section below, which prices a build on its share's cores
 flag on, unit admission prices the one-unit grant of a unit that can take
 the route under the CPU share with the same budgeted model; every other
 grant keeps the two-level estimate, which does not allow for the longer
-build. One run measured `--maintain-unit-cpu-budget` beside ingest
-(2026-12-19): at 150,000 log lines/s on 8 vCPUs, the build took 1.27 times
+build. The earlier of two runs that measured `--maintain-unit-cpu-budget`
+beside ingest (2026-12-19; the later one is the 160,000 log lines/s run
+above) was at 150,000 log lines/s on 8 vCPUs: the build took 1.27 times
 as long per row as on a node without the flag, and compaction took 3,910
 and 3,967 s for an hour of data, so it fell behind. Under the budget alone
 the steps run at the priority they ran at before.
@@ -1711,19 +1717,23 @@ A spill worker that stops partway through a group drops the requests it had
 in flight, the next group's included, and releases the bytes it held ahead.
 
 The `scatter spill wrote the unit's rows to scratch` line reports what the
-read-ahead did:
+read-ahead did and how the workers' time divides between the stages:
 
 | Field | Meaning |
 |---|---|
 | `spill_wall_ns` | The spill's wall time. |
-| `fetch_wait_ns` | The time the workers waited for a GET while they had nothing to decode, summed over the workers, so it can reach `spill_wall_ns` times the worker count. Near that product the spill is waiting on the store; near zero it is bound by decode. |
+| `fetch_wait_ns` | The time the workers waited for a GET while they had nothing to decode, summed over the workers, so it can reach `spill_wall_ns` times the worker count. Near that product the spill is waiting on the store; near zero it is bound by the workers' own stages, which the next three fields time. |
+| `decode_ns_sum` | The time the workers spent decoding fetched inputs into rows. Like the next two fields it is wall time summed over the workers, so it can exceed `spill_wall_ns`, and it leaves out the wait for a fetch, for a CPU budget permit and for a thread. |
+| `partition_ns_sum` | The time they spent assigning each group's rows to streams and building each stream's batch, with the pushes in between left out. |
+| `push_ns_sum` | The time they spent handing those batches to the extent writers, compression and scratch writes included, and finishing the extents. A slow scratch volume shows here. |
 | `read_ahead_inputs_max` | The most inputs any one worker had fetched, or in flight, ahead of the input it was decoding or waiting for, the next group's first input included. 0 when no input was fetched ahead. |
 | `read_ahead_bytes_peak` | The most fetched bytes any one worker held for such inputs at once. Each input enters it at no more than its decode estimate. A group of two or more inputs has estimates that fit `group_memory_bytes`, and the next group's first input enters only while its bytes fit there beside them. |
 | `spill_carry_inputs` | The groups whose first input a worker requested ahead, while it still worked on the group before. `groups` less this figure is the groups that started with their first input not yet requested. |
 
 `inputs` over `groups` on the same line is the average group length. The
-`scatter route built the unit` line repeats the five figures as
-`spill_wall_ns`, `spill_fetch_wait_ns`, `read_ahead_inputs_max`,
+`scatter route built the unit` line repeats the eight figures as
+`spill_wall_ns`, `spill_fetch_wait_ns`, `spill_decode_ns_sum`,
+`spill_partition_ns_sum`, `spill_push_ns_sum`, `read_ahead_inputs_max`,
 `read_ahead_bytes_peak` and `spill_carry_inputs`. The route model's spill constant of the
 compaction lifetime section below was measured before the spill read ahead,
 so the route's `estimate_over_lifetime` check is expected to overestimate
@@ -1802,7 +1812,16 @@ storage, as two `INFO` lines written when the run ends. Both carry `bucket`
   the merge's counters.
 - `compaction store request latency by phase` has each phase's
   `<phase>_timed_requests`, `<phase>_latency_ns_sum` and
-  `<phase>_latency_ns_max`.
+  `<phase>_latency_ns_max`, and two figures for the load of the inputs'
+  catalogs. `catalog_load_wall_ns` is the wall time of that load, from just
+  before its first read to the last catalog admitted, or to the load that
+  failed it, and 0 for a run that loaded none. `catalog_decode_ns_sum` is the time the logs catalog loads
+  spent outside their store GETs (footer and section decodes, pricing and
+  building the catalog), summed over the inputs; it is 0 for metrics and
+  spans, whose loads have no decode timer. The loads decode on the one task
+  that drives them, so the two compare directly.
+  `catalog_read_latency_ns_sum` adds up GETs that were in flight together,
+  so it does not compare with `catalog_load_wall_ns`.
 
 | Phase | Requests it counts |
 |---|---|
