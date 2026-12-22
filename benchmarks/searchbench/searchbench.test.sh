@@ -1230,6 +1230,7 @@ check "keyed: install dies on a denied sys/tenancy HEAD, naming it, and starts n
   eval '[ "$RC" = 1 ] && grep -q "cannot read s3://.*/sys/tenancy: .*403" "$TMP/err" && [ ! -s "$S3T/server.argv" ]'
 # Catches: a key file checked only after the server is stopped and the state
 # directory cleared.
+rm -f "$S3T/tenancy-pinned"
 printf 'keep\n' >"$S3T/state/window.json"
 RAVEL_SB_TENANT_HASH_KEY_FILE="$S3T/no-such-key" FAKE_UNPINNED=1 s3t_run install
 check "keyed: install refuses an unreadable key file before it clears the state directory" \
