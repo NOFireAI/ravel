@@ -11,9 +11,9 @@ use ravel_bench::token_census::count_index::ExpectRows;
 use ravel_bench::token_census::s1c::{
     ExpectIndexed, ExpectRoute, S1cCell, S1cCellName, S1cError, S1cGates, S1cGeometry, S1cOutput,
     S1cOverrides, S1cParts, S1cPartsKind, S1cResult, S1cRoute, S1cSource, SEED_SPILL_ROWS,
-    SeededOutput, ServerHost, derive_default_server_parts, exactness_mismatches, part_closing_row,
-    run_output, s1c_complete, s1c_decide, s1c_figure_names, s1c_figures, seed_output,
-    worker_budget_shares,
+    SeededOutput, ServerHost, derive_default_server_parts, derived_worker_budget_shares,
+    exactness_mismatches, part_closing_row, run_output, s1c_complete, s1c_decide, s1c_figure_names,
+    s1c_figures, seed_output,
 };
 use ravel_bench::token_census::{Decision, Figure, OutputKey, figure};
 use ravel_codec::bloom::VALUE_MEMO_BYTES;
@@ -180,6 +180,7 @@ fn gates<'a>(
         not_built: Vec::new(),
         scatter_route: false,
         mixed_route_pairs: Vec::new(),
+        mixed_worker_pairs: Vec::new(),
     }
 }
 
@@ -1852,6 +1853,7 @@ fn decide_s1(cell: &S1cCell, expects: &[ExpectRows]) -> (Vec<String>, Option<Dec
             not_built: cell.not_built(),
             scatter_route: cell.geometry.scatter_route,
             mixed_route_pairs: cell.mixed_route_pairs(),
+            mixed_worker_pairs: cell.mixed_worker_pairs(),
         },
     )
 }
@@ -1904,7 +1906,7 @@ async fn a_scatter_output_is_exact_and_the_s1_cell_goes() {
 
     // The shares are one budget split over the workers, not one each.
     assert_eq!(field(&line, "range_workers"), SCATTER_WORKERS.to_string());
-    let shares: Vec<u64> = field(&line, "worker_budget_shares")
+    let shares: Vec<u64> = field(&line, "worker_budget_share_derived")
         .split(',')
         .map(|s| s.parse().expect("a share"))
         .collect();
@@ -2023,7 +2025,7 @@ async fn an_s1_cell_with_no_scatter_output_is_between() {
     let line = out.line();
     assert_eq!(field(&line, "route"), "single");
     assert_eq!(field(&line, "range_workers"), "none");
-    assert_eq!(field(&line, "worker_budget_shares"), "none");
+    assert_eq!(field(&line, "worker_budget_share_derived"), "none");
     let cell = S1cCell {
         geometry: g,
         live_bytes,
@@ -2078,11 +2080,11 @@ async fn a_pair_on_two_routes_does_not_decide_the_cpu_row() {
 /// refused.
 #[test]
 fn worker_budget_shares_split_one_budget() {
-    assert_eq!(worker_budget_shares(9, 3, 10).unwrap(), [3, 3, 3]);
-    let e = worker_budget_shares(30, 3, 10).unwrap_err();
+    assert_eq!(derived_worker_budget_shares(9, 3, 10).unwrap(), [3, 3, 3]);
+    let e = derived_worker_budget_shares(30, 3, 10).unwrap_err();
     assert!(e.contains("summed share of 30 bytes"), "{e}");
-    assert!(worker_budget_shares(10, 3, 10).is_err());
-    assert!(worker_budget_shares(10, 0, 10).is_err());
+    assert!(derived_worker_budget_shares(10, 3, 10).is_err());
+    assert!(derived_worker_budget_shares(10, 0, 10).is_err());
     let e = geometry("no-route", STORED_TARGET, 160 << 20)
         .with_scatter_route()
         .unwrap_err();

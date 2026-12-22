@@ -64,7 +64,8 @@ use ravel_logseg::{
     Predicate, RlogConfig, RlogReader, RlogWriter, read_section, stream_attr_pairs,
 };
 use ravel_maintain::compact::{
-    AdmissionDecision, UnitPacing, decide_admission_under_plan, unit_estimate,
+    AdmissionDecision, UnitGrant, UnitPacing, decide_admission_under_plan, route_unit_estimate,
+    unit_estimate,
 };
 use ravel_maintain::cpu_share::{
     CpuSharePolicy, DEFAULT_INGEST_IDLE, IngestActivity, UnitCpuPlan, plan_unit_cpu,
@@ -851,7 +852,9 @@ impl S1cGeometry {
     ///
     /// A server's run also carries its admission, under which the route
     /// refuses a unit it estimates to finish past the compaction lifetime. A
-    /// census run carries none, so that check does not run here. Admission's
+    /// census run carries none, so that check does not run here, an output a
+    /// server would send to the two-level merge on it counts as a scatter
+    /// one, and the stamp reads `scatter_lifetime_check=not_run`. Admission's
     /// own price of the unit is on its output line, as `grant_estimate_secs`
     /// against `grant_limit_secs`.
     pub fn with_scatter_route(mut self) -> Result<Self, String> {
@@ -1053,17 +1056,20 @@ impl S1cRoute {
 pub struct S1cScatter {
     /// The range workers the route started, each with its own builder.
     pub range_workers: u64,
-    /// Each range worker's share of the builder budget, in worker order
-    /// ([`worker_budget_shares`]); empty when the route started no builder.
-    pub worker_budget_shares: Vec<u64>,
+    /// Each range worker's share of the builder budget, derived from the
+    /// summed share, not read from each worker
+    /// ([`derived_worker_budget_shares`]); empty when the route started no
+    /// builder.
+    pub worker_budget_share_derived: Vec<u64>,
 }
 
-/// Each of `workers` builders' share of the budget, from `summed`, the share
-/// they report ran under summed over them (`CountIndexStats::share_bytes`):
-/// `ravel_maintain` starts them with equal shares. Refused when the sum does
-/// not divide equally or passes `budget_bytes`, which the range workers of
-/// one unit share (ADR-5255, S3-setup amendment).
-pub fn worker_budget_shares(
+/// Each of `workers` builders' share of the budget, derived: `summed`, the
+/// share they report running under summed over them
+/// (`CountIndexStats::share_bytes`), over `workers`. `ravel_maintain` starts
+/// them with equal shares. Refused when the sum does not divide equally or
+/// passes `budget_bytes`, which the range workers of one unit share
+/// (ADR-5255, S3-setup amendment).
+pub fn derived_worker_budget_shares(
     summed: u64,
     workers: u64,
     budget_bytes: u64,
@@ -2094,6 +2100,14 @@ pub struct S1cOutput {
     /// index, so an index-on run can be refused where its index-off pair is
     /// not, and their CPU difference is then not the builder's.
     pub off_route_runs: u64,
+    /// Each index-on and index-off run's scatter range workers, in repeat
+    /// order; 0 for a run on another route.
+    pub range_workers_on: Vec<u64>,
+    pub range_workers_off: Vec<u64>,
+    /// The range worker count the index-off runs were given: the count
+    /// planned for the index-on runs. `None` when the first index-on run took
+    /// another route, or when `--level2-workers` pins every run.
+    pub range_workers_off_pin: Option<usize>,
     /// Zero for a single-level merge and on the scatter route.
     pub level1_groups: u64,
     /// The level-2 workers, or the scatter route's range workers, the
@@ -2111,8 +2125,15 @@ pub struct S1cOutput {
     pub tracked_peak_bytes: u64,
     pub merge_peak_bytes: u64,
     /// Indexed terms whose counts differ from the census's, plus 1 when the
-    /// index's block count differs from the census's.
+    /// index's block count differs from the census's, summed over every
+    /// index-on run.
     pub mismatches: u64,
+    /// The part of [`Self::mismatches`] found in index-on runs after the
+    /// first.
+    pub repeat_mismatches: u64,
+    /// Index-on runs whose index was compared with the census: all of them
+    /// but those abandoned or not built.
+    pub exactness_runs: u64,
     /// The encoded `.cidx` bytes; 0 when not indexed.
     pub index_bytes: u64,
     /// The largest staging any published part takes, restaged from its rows.
@@ -2146,13 +2167,14 @@ impl S1cOutput {
         self.result == S1cResult::Indexed
     }
 
-    /// Recomputes [`Self::mismatches`] from [`Self::index`] against the
-    /// census.
+    /// Recomputes [`Self::mismatches`]: [`Self::index`] against the census,
+    /// plus [`Self::repeat_mismatches`].
     pub fn recheck(&mut self) -> Result<(), String> {
-        self.mismatches = match &self.index {
+        let first = match &self.index {
             Some(out) => exactness_mismatches(out, &self.census_passing, self.blocks)?,
             None => 0,
         };
+        self.mismatches = first + self.repeat_mismatches;
         Ok(())
     }
 
@@ -2208,8 +2230,9 @@ impl S1cOutput {
     }
 
     /// The scatter fields of [`Self::line`], with a leading space; empty with
-    /// the route off. `range_workers` and `worker_budget_shares` are `none`
-    /// on an output another route built.
+    /// the route off. `range_workers` and `worker_budget_share_derived` are
+    /// `none` on an output another route built; the per-run counts are in
+    /// repeat order, 0 for a run on another route.
     fn scatter_stamp(&self) -> String {
         if !self.scatter_route {
             return String::new();
@@ -2217,10 +2240,20 @@ impl S1cOutput {
         let shares: Vec<String> = self
             .scatter
             .iter()
-            .flat_map(|s| s.worker_budget_shares.iter().map(u64::to_string))
+            .flat_map(|s| s.worker_budget_share_derived.iter().map(u64::to_string))
             .collect();
+        let counts = |runs: &[u64]| {
+            let v: Vec<String> = runs.iter().map(u64::to_string).collect();
+            if v.is_empty() {
+                "none".to_string()
+            } else {
+                v.join(",")
+            }
+        };
         format!(
-            " range_workers={} worker_budget_shares={} scatter_refused={} off_route_runs={}",
+            " range_workers={} worker_budget_share_derived={} scatter_refused={} \
+             off_route_runs={} index_on_range_workers={} index_off_range_workers={} \
+             index_off_range_workers_pin={} exactness_runs={}",
             self.scatter
                 .as_ref()
                 .map_or_else(|| "none".to_string(), |s| s.range_workers.to_string()),
@@ -2231,7 +2264,22 @@ impl S1cOutput {
             },
             self.scatter_refused.as_deref().unwrap_or("none"),
             self.off_route_runs,
+            counts(&self.range_workers_on),
+            counts(&self.range_workers_off),
+            self.range_workers_off_pin
+                .map_or_else(|| "none".to_string(), |w| w.to_string()),
+            self.exactness_runs,
         )
+    }
+
+    /// Repeats whose index-on and index-off runs both took the scatter route
+    /// on different range worker counts.
+    pub fn range_worker_mismatches(&self) -> u64 {
+        self.range_workers_on
+            .iter()
+            .zip(&self.range_workers_off)
+            .filter(|(on, off)| **on > 0 && **off > 0 && on != off)
+            .count() as u64
     }
 
     /// `s1c_input_settings ...`: what the output's seeded inputs carried.
@@ -2315,16 +2363,39 @@ struct Compacted {
     ledger: RequestLedger,
 }
 
+impl Compacted {
+    fn route(&self) -> S1cRoute {
+        S1cRoute::of_run(&self.ledger.report())
+    }
+
+    /// The range workers the scatter route started, 0 on another route. The
+    /// route records no worker count on the ledger; the tracker keeps one
+    /// peak per range worker.
+    fn range_workers(&self) -> u64 {
+        match self.route() {
+            S1cRoute::Scatter => (self.tracker.level2_worker_peak_bytes().len() as u64).max(1),
+            S1cRoute::Single | S1cRoute::TwoLevel => 0,
+        }
+    }
+}
+
+/// One compaction of `seeded` at `geometry`, index on or off. `range_workers`
+/// sets `CompactorConfig::level2_workers`, the knob the scatter route takes
+/// its range worker count from, and nothing else.
 async fn compact_once(
     seeded: &SeededOutput,
     geometry: &S1cGeometry,
     build: bool,
+    range_workers: Option<usize>,
 ) -> Result<Compacted, String> {
     let store = copy_of(&seeded.store).await?;
     let report = CountIndexReport::new();
     let tracker = MergeMemoryTracker::new();
     let ledger = RequestLedger::new();
-    let config = geometry.config(build, &report, &tracker, &ledger);
+    let mut config = geometry.config(build, &report, &tracker, &ledger);
+    if range_workers.is_some() {
+        config.level2_workers = range_workers;
+    }
     let hour = seeded.output.ingest_hour_bucket;
     let clock = FixedClock::new((i64::from(hour) + 3) * NS_PER_HOUR);
     let bucket = Bucket::new(seeded.tenant, Signal::Logs, seeded.output.shard, hour);
@@ -2480,14 +2551,31 @@ fn restage_part(key: &str, bytes: &[u8], share: u64) -> Result<(u64, bool), Stri
 }
 
 /// One output's S1c: `repeat` pairs of compactions of `seeded`, index on and
-/// off, alternating which runs first; the first index-on run is the one
-/// compared with the census of the parts it published. `tokens` are the
-/// coverage tokens ([`s1c_tokens`]).
+/// off, alternating which runs first. Every index-on run's index is compared
+/// with the census of the parts it published, and the mismatches are summed;
+/// the output's other figures are the first index-on run's. When that run
+/// took the scatter route without a pinned `W2`, each index-off run is given
+/// the range worker count the route planned for it
+/// ([`planned_range_workers`]): left alone, the route sizes an index-off run
+/// without the builder budget taken out, on more workers where memory bounds
+/// them. `tokens` are the coverage tokens ([`s1c_tokens`]).
 pub async fn run_output(
     seeded: &SeededOutput,
     geometry: &S1cGeometry,
     tokens: &[String],
     repeat: usize,
+) -> Result<S1cOutput, String> {
+    run_output_with(seeded, geometry, tokens, repeat, |_, _| {}).await
+}
+
+/// [`run_output`], with `inspect` given each finished index-on run and its
+/// pass before anything reads it.
+async fn run_output_with(
+    seeded: &SeededOutput,
+    geometry: &S1cGeometry,
+    tokens: &[String],
+    repeat: usize,
+    mut inspect: impl FnMut(usize, &mut Compacted),
 ) -> Result<S1cOutput, String> {
     if repeat == 0 {
         return Err("--repeat must be at least 1".into());
@@ -2498,6 +2586,11 @@ pub async fn run_output(
     let mut compaction_cpu_on_s = Vec::with_capacity(repeat);
     let mut encode_cpu_s = Vec::with_capacity(repeat);
     let mut analysed: Option<S1cOutput> = None;
+    let mut first_parts: Vec<CoveredObject> = Vec::new();
+    let mut exactness_runs = 0u64;
+    let mut range_workers_on = Vec::with_capacity(repeat);
+    let mut range_workers_off = Vec::with_capacity(repeat);
+    let mut off_pin: Option<usize> = None;
     let mut routes = Vec::with_capacity(2 * repeat);
     for pass in 0..repeat {
         let order = if pass % 2 == 0 {
@@ -2506,22 +2599,42 @@ pub async fn run_output(
             [false, true]
         };
         for build in order {
-            let run = compact_once(seeded, geometry, build).await?;
-            routes.push(S1cRoute::of_run(&run.ledger.report()));
+            // The first pass runs index-on first, so the pin is known before
+            // any index-off run.
+            let pin = if build { None } else { off_pin };
+            let mut run = compact_once(seeded, geometry, build, pin).await?;
+            if build {
+                inspect(pass, &mut run);
+            }
+            routes.push(run.route());
             if build {
                 cpu_on_s.push(run.cpu_s);
                 compaction_cpu_on_s.push(run.compaction_cpu_s);
                 encode_cpu_s.push(run.encode_cpu_s);
-                // Analysed at once, so its store is dropped before the next
+                range_workers_on.push(run.range_workers());
+                // Checked at once, so its store is dropped before the next
                 // compaction copies the inputs again.
-                if analysed.is_none() {
-                    analysed = Some(analyse(run, seeded, geometry, tokens).await?);
+                if let Some(first) = analysed.as_mut() {
+                    if let Some(n) = later_run_mismatches(&run, seeded, &first_parts, first).await?
+                    {
+                        first.repeat_mismatches += n;
+                        exactness_runs += 1;
+                    }
+                } else {
+                    (_, first_parts) = covered_objects(&run.store, seeded).await?;
+                    let out = analyse(run, seeded, geometry, tokens).await?;
+                    if out.route == S1cRoute::Scatter && geometry.level2_workers.is_none() {
+                        off_pin = planned_range_workers(geometry, seeded.rows);
+                    }
+                    exactness_runs += u64::from(out.index.is_some());
+                    analysed = Some(out);
                 }
             } else {
                 if !run.results.is_empty() {
                     return Err("the index-off compaction reported a count index".into());
                 }
                 cpu_off_s.push(run.cpu_s);
+                range_workers_off.push(run.range_workers());
             }
         }
     }
@@ -2531,7 +2644,75 @@ pub async fn run_output(
     out.compaction_cpu_on_s = compaction_cpu_on_s;
     out.encode_cpu_s = encode_cpu_s;
     out.off_route_runs = routes.iter().filter(|r| **r != out.route).count() as u64;
+    out.range_workers_on = range_workers_on;
+    out.range_workers_off = range_workers_off;
+    out.range_workers_off_pin = off_pin;
+    out.exactness_runs = exactness_runs;
+    out.recheck()?;
     Ok(out)
+}
+
+/// The range workers the scatter route plans for an index-on run of `rows`
+/// rows at `geometry`: `ravel_maintain`'s own sizing of the route, on the
+/// run's ceiling and core share with the builder budget taken out. The range
+/// workers do not depend on the largest input, so none is given.
+fn planned_range_workers(geometry: &S1cGeometry, rows: u64) -> Option<usize> {
+    let config = geometry.config(
+        true,
+        &CountIndexReport::new(),
+        &MergeMemoryTracker::new(),
+        &RequestLedger::new(),
+    );
+    let grant = UnitGrant {
+        units: config.unit_concurrency,
+        ceiling: config.merge_resident_ceiling(),
+        core_share: S1cGeometry::run_core_share(&config),
+    };
+    route_unit_estimate(&config, 0, rows, &grant).map(|e| e.range_workers)
+}
+
+/// [`exactness_mismatches`] of an index-on run after the output's `first`,
+/// against the census of the parts it published: the first run's when those
+/// parts are the first run's `first_parts`, byte for byte, else a census of
+/// them. `None` when the run's index was abandoned or not built.
+async fn later_run_mismatches(
+    run: &Compacted,
+    seeded: &SeededOutput,
+    first_parts: &[CoveredObject],
+    first: &S1cOutput,
+) -> Result<Option<u64>, String> {
+    let index = match run.results.as_slice() {
+        [CountIndexResult::Built(built)] if built.abandoned.is_none() => built,
+        [_] => return Ok(None),
+        other => {
+            return Err(format!(
+                "{} count index results for one output, expected 1",
+                other.len()
+            ));
+        }
+    };
+    let (rec, parts) = covered_objects(&run.store, seeded).await?;
+    if parts == first_parts {
+        return exactness_mismatches(index, &first.census_passing, first.blocks).map(Some);
+    }
+    let mut builder = CensusBuilder::new(CensusConfig {
+        indexing: true,
+        count_index: true,
+        ..CensusConfig::default()
+    });
+    let mut in_order: Vec<_> = rec.parts.iter().collect();
+    in_order.sort_by_key(|p| p.part_index);
+    for p in in_order {
+        let key = keys::reconstruct_l1_part_key(&rec, p).map_err(|e| format!("part key: {e}"))?;
+        let got = run
+            .store
+            .get(&key, GetRange::Full)
+            .await
+            .map_err(|e| format!("get {key}: {e}"))?;
+        super::census_object(&mut builder, &key, &got.data, &RlogConfig::default())?;
+    }
+    let census = builder.finish()?;
+    exactness_mismatches(index, &census.count_index.passing, census.blocks).map(Some)
 }
 
 /// Runs of consecutive part indexes in `sorted`: each range numbers its parts
@@ -2661,10 +2842,8 @@ async fn analyse(
     let cfg = RlogConfig::default();
     let report = run.ledger.report();
     let route = S1cRoute::of_run(&report);
-    // The scatter route records no worker count on the ledger; the tracker
-    // keeps one peak per range worker it started.
     let builders = match route {
-        S1cRoute::Scatter => run.tracker.level2_worker_peak_bytes().len() as u64,
+        S1cRoute::Scatter => run.range_workers(),
         S1cRoute::Single | S1cRoute::TwoLevel => report.level2_workers,
     }
     .max(1);
@@ -2728,10 +2907,13 @@ async fn analyse(
         route,
         scatter: (route == S1cRoute::Scatter).then(|| S1cScatter {
             range_workers: builders,
-            worker_budget_shares: Vec::new(),
+            worker_budget_share_derived: Vec::new(),
         }),
         scatter_refused: report.fallback_reason.map(str::to_string),
         off_route_runs: 0,
+        range_workers_on: Vec::new(),
+        range_workers_off: Vec::new(),
+        range_workers_off_pin: None,
         level1_groups: report.level1_groups,
         builders,
         result: S1cResult::Indexed,
@@ -2745,6 +2927,8 @@ async fn analyse(
         tracked_peak_bytes: 0,
         merge_peak_bytes: 0,
         mismatches: 0,
+        repeat_mismatches: 0,
+        exactness_runs: 0,
         index_bytes: 0,
         peak_staged_bytes: peak_staged,
         staged_capped_parts: capped,
@@ -2779,7 +2963,7 @@ async fn analyse(
             if let Some(scatter) = out.scatter.as_mut()
                 && s.share_bytes > 0
             {
-                scatter.worker_budget_shares = worker_budget_shares(
+                scatter.worker_budget_share_derived = derived_worker_budget_shares(
                     s.share_bytes,
                     scatter.range_workers,
                     geometry.budget_bytes,
@@ -2957,6 +3141,23 @@ impl S1cCell {
             .collect()
     }
 
+    /// `shard/hour=repeats` of every output with
+    /// [`S1cOutput::range_worker_mismatches`].
+    pub fn mixed_worker_pairs(&self) -> Vec<String> {
+        self.outputs
+            .iter()
+            .filter(|o| o.range_worker_mismatches() > 0)
+            .map(|o| {
+                format!(
+                    "{}/{}={}",
+                    o.output.shard,
+                    o.output.ingest_hour_bucket,
+                    o.range_worker_mismatches()
+                )
+            })
+            .collect()
+    }
+
     /// `shard/hour=reason` of every output whose builder reported
     /// `CountIndexResult::NotBuilt`.
     pub fn not_built(&self) -> Vec<String> {
@@ -3071,8 +3272,14 @@ impl S1cCell {
                 )),
             if g.scatter_route {
                 format!(
-                    " count_index_scatter_build=on scatter_outputs={}",
-                    self.route_totals(S1cRoute::Scatter).0
+                    " count_index_scatter_build=on scatter_outputs={} \
+                     scatter_lifetime_check=not_run index_off_range_workers_source={}",
+                    self.route_totals(S1cRoute::Scatter).0,
+                    if g.level2_workers.is_some() {
+                        "level2_workers_flag"
+                    } else {
+                        "index_on_plan"
+                    },
                 )
             } else {
                 String::new()
@@ -3510,6 +3717,8 @@ pub struct S1cGates<'a> {
     pub scatter_route: bool,
     /// [`S1cCell::mixed_route_pairs`].
     pub mixed_route_pairs: Vec<String>,
+    /// [`S1cCell::mixed_worker_pairs`].
+    pub mixed_worker_pairs: Vec<String>,
 }
 
 /// One `ci_decide s1c.<row>` line per gated row, then the cell's decision:
@@ -3523,8 +3732,9 @@ pub struct S1cGates<'a> {
 /// route on the routes are what the cell measures, so `--expect-route any`
 /// prints no route row, and the cell is EXPERIMENTAL at best when no output
 /// took the route, when an output's index-on and index-off runs took
-/// different routes ([`S1cCell::mixed_route_pairs`]), and, for S1, without
-/// the operator's `--expect-rows`.
+/// different routes ([`S1cCell::mixed_route_pairs`]) or ran different range
+/// worker counts ([`S1cCell::mixed_worker_pairs`]), and, for S1, without the
+/// operator's `--expect-rows`.
 pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Option<Decision>) {
     let mut lines = Vec::new();
     let mut decisions: Vec<Option<Decision>> = Vec::new();
@@ -3609,15 +3819,27 @@ pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Opt
         &format!("GO <= {0}, STOP > {0}", gates.budget_bytes),
         &move |v| decide_band(v, budget, budget),
     );
-    let paired = gates.mixed_route_pairs.is_empty();
-    let decided = gates.repeat >= S1C_CPU_MIN_REPEAT && paired;
+    let mut unpaired = Vec::new();
+    if !gates.mixed_route_pairs.is_empty() {
+        unpaired.push(format!(
+            "runs off their output's route in {}",
+            gates.mixed_route_pairs.join(",")
+        ));
+    }
+    if !gates.mixed_worker_pairs.is_empty() {
+        unpaired.push(format!(
+            "index-on and index-off runs on different range worker counts in {}",
+            gates.mixed_worker_pairs.join(",")
+        ));
+    }
+    let decided = gates.repeat >= S1C_CPU_MIN_REPEAT && unpaired.is_empty();
     let cpu_bands = if decided {
         format!("GO <= {S1C_GO_CPU_US_PER_ROW}, STOP > {S1C_STOP_CPU_US_PER_ROW}")
-    } else if !paired {
+    } else if !unpaired.is_empty() {
         format!(
-            "reported, not decided: runs off their output's route in {}; GO <= \
-             {S1C_GO_CPU_US_PER_ROW}, STOP > {S1C_STOP_CPU_US_PER_ROW}",
-            gates.mixed_route_pairs.join(",")
+            "reported, not decided: {}; GO <= {S1C_GO_CPU_US_PER_ROW}, STOP > \
+             {S1C_STOP_CPU_US_PER_ROW}",
+            unpaired.join(", ")
         )
     } else {
         format!(
@@ -3972,6 +4194,7 @@ mod tests {
             not_built: Vec::new(),
             scatter_route: false,
             mixed_route_pairs: Vec::new(),
+            mixed_worker_pairs: Vec::new(),
         }
     }
 
@@ -4301,6 +4524,9 @@ mod tests {
             scatter: None,
             scatter_refused: None,
             off_route_runs: 0,
+            range_workers_on: Vec::new(),
+            range_workers_off: Vec::new(),
+            range_workers_off_pin: None,
             level1_groups: 0,
             builders: 1,
             result: S1cResult::Indexed,
@@ -4314,6 +4540,8 @@ mod tests {
             tracked_peak_bytes: 0,
             merge_peak_bytes: 0,
             mismatches: 0,
+            repeat_mismatches: 0,
+            exactness_runs: 0,
             index_bytes: 0,
             peak_staged_bytes: 0,
             staged_capped_parts: 0,

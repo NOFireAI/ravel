@@ -901,6 +901,7 @@ async fn run_s1c(
         not_built: cell.not_built(),
         scatter_route,
         mixed_route_pairs: cell.mixed_route_pairs(),
+        mixed_worker_pairs: cell.mixed_worker_pairs(),
     };
     let (decide_lines, decision) = s1c::s1c_decide(&figs, &gates);
     for line in &decide_lines {
