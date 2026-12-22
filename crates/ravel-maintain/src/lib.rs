@@ -180,7 +180,8 @@ pub use query_audit::{
 pub use ravel_fleet::worker_set::{WorkerSet, owner, owns, run_bounded, unit_key};
 pub use reachability::MarkerStats;
 pub use request_ledger::{
-    PhaseLatency, PhaseRequests, RequestLedger, RequestPhase, RunLatencyReport, RunRequestReport,
+    PhaseLatency, PhaseRequests, PrespillWalls, RequestLedger, RequestPhase, RunLatencyReport,
+    RunRequestReport,
 };
 pub use retention::{
     RetentionOutcome, SnapshotBlock, SnapshotReachability, maintain_bucket,

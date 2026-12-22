@@ -89,6 +89,17 @@
 //! overlap and the sum compares with the wall. Their GETs do overlap, so the
 //! `catalog_read` latency sum does not.
 //!
+//! # Pre-spill stretch
+//!
+//! [`RunLatencyReport::prespill`] splits the stretch from just before a run's
+//! planning LIST to the logs codec's `rlog merge read mode` line into
+//! consecutive intervals on the same clock. One reading ends an interval and
+//! starts the next, so the intervals, with
+//! [`RunLatencyReport::catalog_load_wall_ns`] as the catalog load's, add up to
+//! [`PrespillWalls::wall_ns`] exactly. A figure covers the intervals the run
+//! finished: a run that stopped early reports 0 for the ones it did not reach,
+//! and its `wall_ns` ends where its last finished interval does.
+//!
 //! # Run scope
 //!
 //! One ledger per concurrent run, like the memory tracker. The run's outermost
@@ -386,6 +397,9 @@ pub struct RunLatencyReport {
     /// up requests that were in flight together, so it is not comparable to
     /// [`Self::catalog_load_wall_ns`].
     pub catalog_read: PhaseLatency,
+    /// The wall time before the merge read its first block, by interval. See
+    /// the [module docs](self#pre-spill-stretch).
+    pub prespill: PrespillWalls,
     /// Wall time of the catalog fan-out of a compaction, format migration or
     /// force 2 re-encode, in nanoseconds: from just before its loads are
     /// first polled to the last catalog admitted, or to the load that failed
@@ -411,6 +425,111 @@ pub struct RunLatencyReport {
     pub floor_read: PhaseLatency,
     /// The count index's requests ([`RequestPhase::CountIndex`]).
     pub count_index: PhaseLatency,
+}
+
+/// The intervals of a run's [pre-spill stretch](self#pre-spill-stretch), in
+/// nanoseconds of wall time and in the order they run, with the catalog load
+/// ([`RunLatencyReport::catalog_load_wall_ns`]) between
+/// [`Self::input_set_checkpoint_wall_ns`] and
+/// [`Self::unwritable_check_wall_ns`].
+///
+/// A compaction unit logs its plan line and its `compaction merge started`
+/// line at the end of [`Self::admit_and_claim_wall_ns`], so the time between
+/// those lines and the read-mode line is the catalog load plus every interval
+/// from [`Self::validate_and_hash_wall_ns`] on.
+///
+/// "On the driving task" below marks an interval that awaits nothing: it is
+/// synchronous work on the task that drives the run. The intervals from
+/// [`Self::field_union_wall_ns`] on are the logs codec's and are 0 for
+/// metrics and spans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrespillWalls {
+    /// The planning LIST, every page of it. 0 for a rewrite driven directly
+    /// through [`crate::rewrite::rewrite_and_publish`], which lists nothing.
+    pub listing_wall_ns: u64,
+    /// From the listing to the first record read: the gates on the listing and
+    /// the choice of the planning commit keys, on the driving task. For a
+    /// rewrite driven directly, its compat and format-floor checks instead.
+    pub gates_wall_ns: u64,
+    /// The input commit-record reads, from the start of the first to the end
+    /// of the last, with the decode and key check each record gets on the
+    /// driving task as its read lands. A format migration reads the records
+    /// twice, before and after its claim, and both walls are here. A force 2
+    /// re-encode reads the bucket's compaction records instead.
+    pub record_reads_wall_ns: u64,
+    /// From the last record read to the start of the rewrite: ordering the
+    /// inputs, admission, the compat and format-floor reads and the claim.
+    pub admit_and_claim_wall_ns: u64,
+    /// The codec's check of the input records and the input set hash, on the
+    /// driving task.
+    pub validate_and_hash_wall_ns: u64,
+    /// The claim checkpoint before the first catalog read, which issues a
+    /// renewal when one is due, and building one unpolled catalog load per
+    /// input.
+    pub input_set_checkpoint_wall_ns: u64,
+    /// From the catalog load to the codec's merge: asking the codec about
+    /// every loaded catalog whether its writer would refuse it (for logs, a
+    /// decode of every input's every stream attribute blob) and collecting the
+    /// input identities. On the driving task. 0 for a force 2 re-encode, which
+    /// makes no such check.
+    pub unwritable_check_wall_ns: u64,
+    /// The unions of the inputs' indexed fields, declared columns and KEY_IDX
+    /// fields, one pass over the inputs each, on the driving task.
+    pub field_union_wall_ns: u64,
+    /// The union of the inputs' stream directories: one map lookup and blob
+    /// compare per stream per input, on the driving task.
+    pub stream_union_wall_ns: u64,
+    /// Resolving the declared columns each merged stream's attributes supply
+    /// (one blob decode per merged stream when a column is declared) and the
+    /// output's clustering, on the driving task.
+    pub declared_schema_wall_ns: u64,
+    /// The bloom scope, read from one input with at most one GET, and the
+    /// part writer's settings.
+    pub bloom_scope_wall_ns: u64,
+    /// The merge plan's pass over every input: each stream's candidate row
+    /// groups and each block's cost. On the driving task.
+    pub plan_row_groups_wall_ns: u64,
+    /// The merge plan's pass over every merged stream, which looks the stream
+    /// up in every input and prices its blocks, then the choice of read mode.
+    /// On the driving task.
+    pub plan_streams_wall_ns: u64,
+    /// The whole stretch, from its own start to the end of the last interval
+    /// the run finished. Read off the clock, not added up.
+    pub wall_ns: u64,
+}
+
+/// One interval of the pre-spill stretch, in the order they run. See
+/// [`PrespillWalls`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrespillStep {
+    Listing,
+    Gates,
+    RecordReads,
+    AdmitAndClaim,
+    ValidateAndHash,
+    InputSetCheckpoint,
+    /// Ended by [`note_catalog_load_wall`] and reported as
+    /// [`RunLatencyReport::catalog_load_wall_ns`].
+    CatalogLoad,
+    UnwritableCheck,
+    FieldUnion,
+    StreamUnion,
+    DeclaredSchema,
+    BloomScope,
+    PlanRowGroups,
+    PlanStreams,
+}
+
+impl PrespillStep {
+    const COUNT: usize = PrespillStep::PlanStreams as usize + 1;
+}
+
+/// The clock readings of an open pre-spill stretch.
+#[derive(Debug, Clone, Copy)]
+struct PrespillStretch {
+    started: tokio::time::Instant,
+    /// Where the last finished interval ended and the current one began.
+    last_cut: tokio::time::Instant,
 }
 
 impl RunLatencyReport {
@@ -443,7 +562,15 @@ struct PhaseCounters {
 #[derive(Debug, Default)]
 struct RequestLedgerInner {
     phases: [PhaseCounters; RequestPhase::ALL.len()],
-    catalog_load_wall_ns: AtomicU64,
+    /// Indexed by [`PrespillStep`]; the [`PrespillStep::CatalogLoad`] slot is
+    /// [`RunLatencyReport::catalog_load_wall_ns`].
+    step_wall_ns: [AtomicU64; PrespillStep::COUNT],
+    prespill_wall_ns: AtomicU64,
+    /// `None` outside a pre-spill stretch, where a step records nothing.
+    prespill_stretch: Mutex<Option<PrespillStretch>>,
+    /// The steps recorded since the ledger was last cleared, in order.
+    #[cfg(test)]
+    prespill_steps: Mutex<Vec<PrespillStep>>,
     catalog_decode_ns_sum: AtomicU64,
     part_put_retries: AtomicU64,
     merge_passes: AtomicU64,
@@ -600,11 +727,85 @@ impl RequestLedger {
     }
 
     /// Account the span `timer` has measured as wall time of a catalog
-    /// fan-out ([`RunLatencyReport::catalog_load_wall_ns`]).
+    /// fan-out ([`RunLatencyReport::catalog_load_wall_ns`]), which is also the
+    /// end of the pre-spill stretch's catalog load.
     fn record_catalog_load_wall(&self, timer: RequestTimer) {
+        let now = tokio::time::Instant::now();
+        let step = PrespillStep::CatalogLoad;
+        let elapsed_ns = timer.started.map_or(0, |started| ns_between(started, now));
+        self.inner.step_wall_ns[step as usize].fetch_add(elapsed_ns, Ordering::Relaxed);
+        self.cut_prespill(step, now);
+    }
+
+    /// Open a pre-spill stretch, replacing one still open.
+    fn start_prespill(&self) {
+        let now = tokio::time::Instant::now();
+        *self.prespill_stretch() = Some(PrespillStretch {
+            started: now,
+            last_cut: now,
+        });
+    }
+
+    /// End `step` at `now` and start the next one there, if a stretch is
+    /// open. The catalog load's length is not added here: its own timer adds
+    /// it, stretch or no stretch.
+    fn cut_prespill(&self, step: PrespillStep, now: tokio::time::Instant) {
+        let mut open = self.prespill_stretch();
+        let Some(stretch) = open.as_mut() else {
+            return;
+        };
+        let step_ns = ns_between(stretch.last_cut, now);
+        stretch.last_cut = now;
+        if step != PrespillStep::CatalogLoad {
+            self.inner.step_wall_ns[step as usize].fetch_add(step_ns, Ordering::Relaxed);
+        }
         self.inner
-            .catalog_load_wall_ns
-            .fetch_add(timer.elapsed_ns().unwrap_or(0), Ordering::Relaxed);
+            .prespill_wall_ns
+            .store(ns_between(stretch.started, now), Ordering::Relaxed);
+        #[cfg(test)]
+        self.inner
+            .prespill_steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(step);
+    }
+
+    fn prespill_stretch(&self) -> std::sync::MutexGuard<'_, Option<PrespillStretch>> {
+        self.inner
+            .prespill_stretch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The steps recorded since the ledger was last cleared, in order.
+    #[cfg(test)]
+    pub(crate) fn prespill_steps(&self) -> Vec<PrespillStep> {
+        self.inner
+            .prespill_steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn prespill_walls(&self) -> PrespillWalls {
+        let wall =
+            |step: PrespillStep| self.inner.step_wall_ns[step as usize].load(Ordering::Relaxed);
+        PrespillWalls {
+            listing_wall_ns: wall(PrespillStep::Listing),
+            gates_wall_ns: wall(PrespillStep::Gates),
+            record_reads_wall_ns: wall(PrespillStep::RecordReads),
+            admit_and_claim_wall_ns: wall(PrespillStep::AdmitAndClaim),
+            validate_and_hash_wall_ns: wall(PrespillStep::ValidateAndHash),
+            input_set_checkpoint_wall_ns: wall(PrespillStep::InputSetCheckpoint),
+            unwritable_check_wall_ns: wall(PrespillStep::UnwritableCheck),
+            field_union_wall_ns: wall(PrespillStep::FieldUnion),
+            stream_union_wall_ns: wall(PrespillStep::StreamUnion),
+            declared_schema_wall_ns: wall(PrespillStep::DeclaredSchema),
+            bloom_scope_wall_ns: wall(PrespillStep::BloomScope),
+            plan_row_groups_wall_ns: wall(PrespillStep::PlanRowGroups),
+            plan_streams_wall_ns: wall(PrespillStep::PlanStreams),
+            wall_ns: self.inner.prespill_wall_ns.load(Ordering::Relaxed),
+        }
     }
 
     /// Account one catalog load's decode time
@@ -631,7 +832,9 @@ impl RequestLedger {
             list: read(RequestPhase::List),
             record_read: read(RequestPhase::RecordRead),
             catalog_read: read(RequestPhase::CatalogRead),
-            catalog_load_wall_ns: self.inner.catalog_load_wall_ns.load(Ordering::Relaxed),
+            prespill: self.prespill_walls(),
+            catalog_load_wall_ns: self.inner.step_wall_ns[PrespillStep::CatalogLoad as usize]
+                .load(Ordering::Relaxed),
             catalog_decode_ns_sum: self.inner.catalog_decode_ns_sum.load(Ordering::Relaxed),
             block_read: read(RequestPhase::BlockRead),
             part_put: read(RequestPhase::PartPut),
@@ -688,7 +891,17 @@ impl RequestLedger {
             counters.latency_ns_sum.store(0, Ordering::Relaxed);
             counters.latency_ns_max.store(0, Ordering::Relaxed);
         }
-        self.inner.catalog_load_wall_ns.store(0, Ordering::Relaxed);
+        for wall in &self.inner.step_wall_ns {
+            wall.store(0, Ordering::Relaxed);
+        }
+        self.inner.prespill_wall_ns.store(0, Ordering::Relaxed);
+        *self.prespill_stretch() = None;
+        #[cfg(test)]
+        self.inner
+            .prespill_steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.inner.catalog_decode_ns_sum.store(0, Ordering::Relaxed);
         self.inner.part_put_retries.store(0, Ordering::Relaxed);
         self.inner.merge_passes.store(0, Ordering::Relaxed);
@@ -859,6 +1072,7 @@ impl RequestLedger {
     /// report after the run returns, including after an error); only the next
     /// [`Self::reset_for_run_unless_open`] is affected.
     pub fn end_run(&self) {
+        *self.prespill_stretch() = None;
         self.inner.run_open.store(false, Ordering::Relaxed);
     }
 
@@ -949,8 +1163,12 @@ impl RequestTimer {
     /// was started with no ledger installed.
     fn elapsed_ns(self) -> Option<u64> {
         self.started
-            .map(|started| u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX))
+            .map(|started| ns_between(started, tokio::time::Instant::now()))
     }
+}
+
+fn ns_between(from: tokio::time::Instant, to: tokio::time::Instant) -> u64 {
+    u64::try_from(to.duration_since(from).as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Times one catalog load's decode: the stretches between
@@ -1003,6 +1221,27 @@ pub(crate) fn note_catalog_load_wall(ledger: Option<&RequestLedger>, timer: Requ
     if let Some(l) = ledger {
         l.record_catalog_load_wall(timer);
     }
+}
+
+/// Open `ledger`'s pre-spill stretch if one is installed. The run's outermost
+/// driver calls this just before its planning LIST; steps recorded on a ledger
+/// with no open stretch record nothing.
+pub(crate) fn start_prespill(ledger: Option<&RequestLedger>) {
+    if let Some(l) = ledger {
+        l.start_prespill();
+    }
+}
+
+/// End `step` of `ledger`'s pre-spill stretch and start the next one, on one
+/// clock reading. The returned timer started at that reading, for a caller
+/// whose next step is timed under another figure too
+/// ([`note_catalog_load_wall`]).
+pub(crate) fn note_prespill(ledger: Option<&RequestLedger>, step: PrespillStep) -> RequestTimer {
+    let timer = request_timer(ledger);
+    if let (Some(l), Some(now)) = (ledger, timer.started) {
+        l.cut_prespill(step, now);
+    }
+    timer
 }
 
 /// Start timing a store request the caller is about to issue. Reads the clock

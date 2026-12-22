@@ -316,7 +316,8 @@ use crate::config::{AdmissionMode, CompactorConfig, MergeCharges, MergeMemoryTra
 use crate::error::{MaintainError, MergeCursorBudgetSite, Result, TwoLevelCheck};
 use crate::read::InputRecord;
 use crate::request_ledger::{
-    CatalogDecodeTimer, RequestLedger, RequestPhase, note_get, request_timer,
+    CatalogDecodeTimer, PrespillStep, RequestLedger, RequestPhase, note_get, note_prespill,
+    request_timer,
 };
 use crate::scratch_root::{EstablishedRoot, ScratchRoot};
 use crate::unit_cpu::UnitCpu;
@@ -1467,7 +1468,9 @@ async fn merge_catalogs_with_geometry(
     let zstd_level = crate::config::validate_rlog_zstd_level(config.rlog_zstd_level)?;
     crate::config::validate_rlog_run_block_target_records(config.rlog_run_block_target_records)?;
     crate::config::validate_rlog_level2_settings(config.level2_workers, config.rlog_range_records)?;
+    let ledger = config.request_ledger.as_ref();
     let key_index_fields = merged_key_index_fields(catalogs);
+    note_prespill(ledger, PrespillStep::FieldUnion);
     // Global stream_ref remap + cross-object stream-identity check. The
     // merged set is the sorted union of every input's STREAM_DIR; the dense
     // merged stream_ref is the ordinal in this set (the writer re-derives it
@@ -1493,6 +1496,8 @@ async fn merge_catalogs_with_geometry(
         }
     }
 
+    note_prespill(ledger, PrespillStep::StreamUnion);
+
     // No whole-object fetch: the per-input ranged readers are already in the
     // catalogs, and blocks are fetched by range one decode unit at a time -- a
     // block under version 3, a row group under version 4 (ADR-0699 decision
@@ -1512,6 +1517,7 @@ async fn merge_catalogs_with_geometry(
     // The output descriptor, generation, and bloom scope all come from one
     // input, the highest-generation one (ADR-2135 decisions 2 and 5).
     let clustering = OutputClustering::from_inputs(catalogs);
+    note_prespill(ledger, PrespillStep::DeclaredSchema);
     let bloom_scope = match clustering.source.and_then(|s| catalogs.get(s)) {
         Some(catalog) => read_bloom_scope(store, config, catalog).await?,
         None => BloomScope::All,
@@ -1555,7 +1561,9 @@ async fn merge_catalogs_with_geometry(
     // mode pushes the same record sequence into the sink.
     let stream_ids: Vec<LogStreamId> = merged.keys().copied().collect();
     let width_ns = clustering.merge_width_ns.max(1);
-    let plan = plan_merge(config, catalogs, &stream_ids, width_ns)?;
+    note_prespill(ledger, PrespillStep::BloomScope);
+    let plan = plan_merge(config, catalogs, &stream_ids, width_ns, ledger)?;
+    note_prespill(ledger, PrespillStep::PlanStreams);
     tracing::info!(
         signal = ?bucket.signal,
         shard = bucket.shard,
@@ -2242,14 +2250,14 @@ fn level2_pipeline_plan(
     for k in (1..=fit.builders).rev() {
         let reserved = (k as u64).saturating_mul(fit.part_target);
         let ceiling = fit.ceiling.saturating_sub(reserved);
-        let plan = plan_merge_with(config, runs, stream_ids, width_ns, ceiling, floor)?;
+        let plan = plan_merge_with(config, runs, stream_ids, width_ns, ceiling, floor, None)?;
         if plan.mode != MergeReadMode::Cursor {
             return Ok((plan, k.max(2)));
         }
     }
     let plan = match whole {
         Some(plan) => plan,
-        None => plan_merge_with(config, runs, stream_ids, width_ns, fit.ceiling, floor)?,
+        None => plan_merge_with(config, runs, stream_ids, width_ns, fit.ceiling, floor, None)?,
     };
     Ok((plan, 2))
 }
@@ -3861,6 +3869,7 @@ async fn level1_worker_groups(
             groups.width_ns,
             groups.ceiling,
             groups.run_target,
+            None,
         )?;
         #[cfg(test)]
         if let Some(probe) = &groups.probe {
@@ -4253,7 +4262,15 @@ fn level2_plans(
                 .map(|w| {
                     let streams =
                         level2_streams(ranges, &level2_assignment(ranges.len(), workers, w));
-                    plan_merge_with(config, runs, &stream_ids[streams], width_ns, passes, floor)
+                    plan_merge_with(
+                        config,
+                        runs,
+                        &stream_ids[streams],
+                        width_ns,
+                        passes,
+                        floor,
+                        None,
+                    )
                 })
                 .collect::<Result<Vec<MergePlan>>>()?;
             Some(plans)
@@ -4729,7 +4746,7 @@ async fn merge_in_unit(
     }
     let in_flight = largest_in_flight(lens, config.input_read_concurrency);
     let part_target = config.rlog_memory_target_bytes();
-    let plan = plan_merge(config, &runs, stream_ids, width_ns)?;
+    let plan = plan_merge(config, &runs, stream_ids, width_ns, None)?;
     let stream_estimate = plan.estimates.iter().copied().max().unwrap_or(0);
     crate::compact::note_stream_estimate(config, stream_estimate);
     let resident = (runs_count as u64)
@@ -5248,6 +5265,7 @@ fn plan_merge(
     catalogs: &[RlogInputCatalog],
     stream_ids: &[LogStreamId],
     width_ns: i64,
+    prespill: Option<&RequestLedger>,
 ) -> Result<MergePlan> {
     plan_merge_with(
         config,
@@ -5256,12 +5274,14 @@ fn plan_merge(
         width_ns,
         config.merge_resident_ceiling(),
         config.rlog_memory_target_bytes(),
+        prespill,
     )
 }
 
 /// [`plan_merge`] under an explicit `ceiling` and pass `floor`: a two-level
 /// merge plans each level-1 group under its share of the ceiling with the run
-/// target as the floor (ADR-3853 D1).
+/// target as the floor (ADR-3853 D1). `prespill` is the ledger whose pre-spill
+/// stretch the plan is part of, `None` for a two-level merge's own plans.
 fn plan_merge_with(
     config: &CompactorConfig,
     catalogs: &[RlogInputCatalog],
@@ -5269,6 +5289,7 @@ fn plan_merge_with(
     width_ns: i64,
     ceiling: u64,
     floor: u64,
+    prespill: Option<&RequestLedger>,
 ) -> Result<MergePlan> {
     let concurrency = config.input_read_concurrency.max(1);
     let streams = stream_ids.len();
@@ -5305,6 +5326,7 @@ fn plan_merge_with(
         .take(concurrency)
         .fold(0u64, |a, l| a.saturating_add(*l));
     let largest_group = lens.first().copied().unwrap_or(0);
+    note_prespill(prespill, PrespillStep::PlanRowGroups);
 
     let budget = config.merge_cursor_budget_bytes;
     let mut estimates = Vec::with_capacity(streams);
@@ -17505,7 +17527,7 @@ mod tests {
             let width = OutputClustering::from_inputs(&catalogs)
                 .merge_width_ns
                 .max(1);
-            let plan = plan_merge(config, &catalogs, &stream_ids, width).expect("plan");
+            let plan = plan_merge(config, &catalogs, &stream_ids, width, None).expect("plan");
             (plan, stream_ids)
         }
 

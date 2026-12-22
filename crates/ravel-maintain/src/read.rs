@@ -48,7 +48,10 @@ use ravel_types::{LabelSet, SeriesId, Signal};
 use crate::bucket::Bucket;
 use crate::config::CompactorConfig;
 use crate::error::{MaintainError, Result};
-use crate::request_ledger::{RequestLedger, RequestPhase, note_get, note_metadata, request_timer};
+use crate::request_ledger::{
+    PrespillStep, RequestLedger, RequestPhase, note_get, note_metadata, note_prespill,
+    request_timer,
+};
 use ravel_cpu_gate::ReadSite;
 
 /// Persistent section-kind numbers (docs/segment-format.md); not re-exported
@@ -322,10 +325,12 @@ pub async fn load_inputs_with_ledger(
         .iter()
         .map(|key| Box::pin(load_one_input(store, bucket, key, ledger)) as InputFuture<'_>)
         .collect();
-    let mut inputs: Vec<InputRecord> = stream_iter(futures)
+    let read: Result<Vec<InputRecord>> = stream_iter(futures)
         .buffer_unordered(concurrency.max(1))
         .try_collect()
-        .await?;
+        .await;
+    note_prespill(ledger, PrespillStep::RecordReads);
+    let mut inputs = read?;
     inputs.sort_by(|a, b| {
         (
             a.record.writer_id.as_str(),

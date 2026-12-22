@@ -106,7 +106,8 @@ use crate::read::{
     load_inputs_with_ledger,
 };
 use crate::request_ledger::{
-    RequestLedger, RequestPhase, note_catalog_load_wall, note_get, request_timer,
+    PrespillStep, RequestLedger, RequestPhase, note_catalog_load_wall, note_get, note_prespill,
+    request_timer, start_prespill,
 };
 use crate::rlog::RlogCodec;
 use crate::rspan_codec::SpanCodec;
@@ -156,6 +157,9 @@ pub async fn rewrite_and_publish<C: SegmentCodec>(
         .request_ledger
         .as_ref()
         .and_then(|l| l.reset_for_run_unless_open().then(|| l.run_scope_guard()));
+    if scope.is_some() {
+        start_prespill(config.request_ledger.as_ref());
+    }
     // ADR-4233 decision 3 fixes the part version and bounds the compaction
     // record's, then ADR-1746 decision 4 checks the part version against the
     // floor, both before the inputs are read and every PUT.
@@ -172,6 +176,7 @@ pub async fn rewrite_and_publish<C: SegmentCodec>(
             .map(|()| compat_run),
             Err(err) => Err(err),
         };
+    note_prespill(config.request_ledger.as_ref(), PrespillStep::Gates);
     let outcome = match checked {
         Ok(compat_run) => load_then_rewrite::<C>(
             store,
@@ -242,7 +247,8 @@ pub(crate) fn emit_request_report(config: &CompactorConfig, bucket: &Bucket, ok:
 /// The latency figures are
 /// [call-site durations](crate::request_ledger#request-latency), not the
 /// store's own latency. The latency line also carries the
-/// [catalog load](crate::request_ledger#catalog-load) figures.
+/// [catalog load](crate::request_ledger#catalog-load) figures and the
+/// [pre-spill](crate::request_ledger#pre-spill-stretch) intervals.
 pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bool) {
     let prefix = keys::commit_shard_hour_prefix(
         &bucket.tenant_hash,
@@ -310,6 +316,7 @@ pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bo
         );
     }
     let l = ledger.latency_report();
+    let p = l.prespill;
     tracing::info!(
         bucket = %prefix,
         signal = ?bucket.signal,
@@ -327,6 +334,20 @@ pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bo
         catalog_read_latency_ns_max = l.catalog_read.latency_ns_max,
         catalog_load_wall_ns = l.catalog_load_wall_ns,
         catalog_decode_ns_sum = l.catalog_decode_ns_sum,
+        prespill_listing_wall_ns = p.listing_wall_ns,
+        prespill_gates_wall_ns = p.gates_wall_ns,
+        prespill_record_reads_wall_ns = p.record_reads_wall_ns,
+        prespill_admit_and_claim_wall_ns = p.admit_and_claim_wall_ns,
+        prespill_validate_and_hash_wall_ns = p.validate_and_hash_wall_ns,
+        prespill_input_set_checkpoint_wall_ns = p.input_set_checkpoint_wall_ns,
+        prespill_unwritable_check_wall_ns = p.unwritable_check_wall_ns,
+        prespill_field_union_wall_ns = p.field_union_wall_ns,
+        prespill_stream_union_wall_ns = p.stream_union_wall_ns,
+        prespill_declared_schema_wall_ns = p.declared_schema_wall_ns,
+        prespill_bloom_scope_wall_ns = p.bloom_scope_wall_ns,
+        prespill_plan_row_groups_wall_ns = p.plan_row_groups_wall_ns,
+        prespill_plan_streams_wall_ns = p.plan_streams_wall_ns,
+        prespill_wall_ns = p.wall_ns,
         block_read_timed_requests = l.block_read.timed_requests,
         block_read_latency_ns_sum = l.block_read.latency_ns_sum,
         block_read_latency_ns_max = l.block_read.latency_ns_max,
@@ -621,6 +642,8 @@ async fn rewrite_and_publish_guarded<C: SegmentCodec>(
     if let Some(t) = config.merge_memory_tracker.as_ref() {
         t.reset_for_run();
     }
+    let ledger = config.request_ledger.as_ref();
+    note_prespill(ledger, PrespillStep::AdmitAndClaim);
     // The run's output version, fixed when its compat run began.
     let writable =
         crate::compat_policy::part_write_version(config.compat_run.as_ref(), bucket.signal)?;
@@ -629,6 +652,7 @@ async fn rewrite_and_publish_guarded<C: SegmentCodec>(
     }
     let mut inputs = inputs;
     let mut hash = input_set_hash(&inputs);
+    note_prespill(ledger, PrespillStep::ValidateAndHash);
 
     // Cancellation checkpoint 2 (ADR-1029 decision 3): the input set is
     // listed, read and hashed, and nothing has been fetched per input yet. The
@@ -653,8 +677,7 @@ async fn rewrite_and_publish_guarded<C: SegmentCodec>(
     }
     let mut catalogs: Vec<C::Catalog> = Vec::with_capacity(inputs.len());
     {
-        let ledger = config.request_ledger.as_ref();
-        let load_wall = request_timer(ledger);
+        let load_wall = note_prespill(ledger, PrespillStep::InputSetCheckpoint);
         let mut loads =
             std::pin::pin!(stream_iter(pending).buffered(config.input_read_concurrency.max(1)));
         let mut load_state = C::LoadState::default();
@@ -715,6 +738,7 @@ async fn rewrite_and_publish_guarded<C: SegmentCodec>(
         crate::publish::swap_one_identity(&mut identities);
         hash = ravel_commit::erasure::compute_compaction_input_set_hash(&identities);
     }
+    note_prespill(ledger, PrespillStep::UnwritableCheck);
 
     let BuiltOutput { parts, count_index } =
         C::build_parts(store, config, bucket, &inputs, catalogs, &hash).await?;
@@ -969,8 +993,11 @@ async fn migrate_bucket_format_scoped(
         return Ok(MigrateOutcome::NotSealed);
     }
 
-    let mut listing =
-        list_bucket_strict_with_ledger(store, bucket, config.request_ledger.as_ref()).await?;
+    let ledger = config.request_ledger.as_ref();
+    start_prespill(ledger);
+    let listed = list_bucket_strict_with_ledger(store, bucket, ledger).await;
+    note_prespill(ledger, PrespillStep::Listing);
+    let mut listing = listed?;
     if let Some(refused) = migrate_listing_gate(&listing) {
         return Ok(refused);
     }
@@ -996,12 +1023,13 @@ async fn migrate_bucket_format_scoped(
     // version without reading it). `load_inputs` verifies each record's key and
     // bucket, so the eligibility read rides on the same decode the rewrite
     // needs anyway.
+    note_prespill(ledger, PrespillStep::Gates);
     let inputs = load_inputs_with_ledger(
         store,
         bucket,
         &planning_keys,
         config.input_read_concurrency,
-        config.request_ledger.as_ref(),
+        ledger,
     )
     .await?;
     let needs_migration = inputs
@@ -1040,6 +1068,8 @@ async fn migrate_bucket_format_scoped(
         ..config.clone()
     };
 
+    // The rewrite reads the commit records again.
+    note_prespill(ledger, PrespillStep::AdmitAndClaim);
     let fenced = match dispatch_rewrite(
         bucket.signal,
         store,
@@ -1456,12 +1486,18 @@ async fn reencode_compaction_parts_scoped(
     let start_ns = clock.now_ns();
     let ledger = config.request_ledger.as_ref();
 
-    let listing = list_bucket_strict_with_ledger(store, bucket, ledger).await?;
+    start_prespill(ledger);
+    let listed = list_bucket_strict_with_ledger(store, bucket, ledger).await;
+    note_prespill(ledger, PrespillStep::Listing);
+    let listing = listed?;
     if let Some(refused) = reencode_listing_gate(&listing) {
         return Ok(refused);
     }
 
-    let records = read_compaction_records(store, &listing.compaction_record_keys, ledger).await?;
+    note_prespill(ledger, PrespillStep::Gates);
+    let read = read_compaction_records(store, &listing.compaction_record_keys, ledger).await;
+    note_prespill(ledger, PrespillStep::RecordReads);
+    let records = read?;
     let selection = select_authoritative_compaction_records(&records).map_err(|err| {
         MaintainError::Invariant(format!(
             "compaction records have an unresolvable supersession chain: {err}"
@@ -1672,18 +1708,21 @@ async fn reencode_and_publish(
     if let Some(t) = config.merge_memory_tracker.as_ref() {
         t.reset_for_run();
     }
+    let ledger = config.request_ledger.as_ref();
+    note_prespill(ledger, PrespillStep::AdmitAndClaim);
     let hash = ravel_commit::erasure::compute_superseding_compaction_input_set_hash(
         &predecessor.inputs,
         predecessor_key,
     );
+    note_prespill(ledger, PrespillStep::ValidateAndHash);
     crate::claim_guard::checkpoint(config, store, Checkpoint::InputSet).await?;
 
-    let ledger = config.request_ledger.as_ref();
     let part_keys = predecessor
         .parts
         .iter()
         .map(|p| keys::reconstruct_l1_part_key(predecessor, p))
         .collect::<std::result::Result<Vec<String>, _>>()?;
+    let load_wall = note_prespill(ledger, PrespillStep::InputSetCheckpoint);
     let (parts, count_index) = match bucket.signal {
         Signal::Metrics => (
             reencode_rseg_parts(store, config, bucket, predecessor, &part_keys, &hash).await?,
@@ -1707,7 +1746,6 @@ async fn reencode_and_publish(
                         ok => ok,
                     }
                 });
-            let load_wall = request_timer(ledger);
             let loaded: Result<Vec<_>> = stream_iter(pending)
                 .buffered(config.input_read_concurrency.max(1))
                 .try_collect()
@@ -1761,7 +1799,6 @@ async fn reencode_and_publish(
                         ok => ok,
                     }
                 });
-            let load_wall = request_timer(ledger);
             let loaded: Result<Vec<_>> = stream_iter(pending)
                 .buffered(config.input_read_concurrency.max(1))
                 .try_collect()

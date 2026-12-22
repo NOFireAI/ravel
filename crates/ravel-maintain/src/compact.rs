@@ -21,7 +21,10 @@ use crate::error::{MaintainError, Result};
 use crate::publish::{PublishOutcome, conserve_exact};
 use crate::read;
 use crate::read::list_bucket_with_ledger;
-use crate::request_ledger::{RequestLedger, RequestPhase, note_get, request_timer};
+use crate::request_ledger::{
+    PrespillStep, RequestLedger, RequestPhase, note_get, note_prespill, request_timer,
+    start_prespill,
+};
 use crate::rewrite::{FencedRewrite, UnwritableInputs};
 use crate::rlog::RlogCodec;
 use crate::rspan_codec::SpanCodec;
@@ -2460,7 +2463,10 @@ async fn compact_bucket_scoped(
         return Ok((ClaimedCompaction::Ran(deferred), None));
     }
 
-    let mut listing = list_bucket_with_ledger(store, bucket, Some(ledger)).await?;
+    start_prespill(Some(ledger));
+    let listed = list_bucket_with_ledger(store, bucket, Some(ledger)).await;
+    note_prespill(Some(ledger), PrespillStep::Listing);
+    let mut listing = listed?;
     if let Some(refused) = listing_gate(&listing) {
         return Ok((ClaimedCompaction::Ran(refused), None));
     }
@@ -2501,6 +2507,7 @@ async fn compact_bucket_scoped(
     // The input set, read once for the whole run. The claim is taken after
     // this read and before every read whose cost scales with the bucket
     // (catalogs, blocks) and every PUT.
+    note_prespill(Some(ledger), PrespillStep::Gates);
     let inputs = crate::read::load_inputs_with_ledger(
         store,
         bucket,
