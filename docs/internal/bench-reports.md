@@ -1317,15 +1317,17 @@ in memory. Per output (`token_census::s1c`):
   line per output prints what was copied.
 - `ravel_maintain::compact_bucket` compacts that bucket with
   `count_index_build` on, the default 160 MiB budget and the scatter route
-  off (it builds no index). `--level2-workers N` pins the level-2 worker
+  off, except under `--scatter-route` (the scatter cell, below). `--level2-workers N` pins the level-2 worker
   count W2 to the production value, and each two-level output's builders are
   that count (`s1c_pinned_level2_workers_reach_the_builders`). Without it, on
   the CLI and server-parts geometries, W2 is the compactor's derivation on
   the census host. A `s1c_warning` line then says so, and the stamp reads
   `w2_source=derived_on_census_host`. The CLI
-  geometry takes the RLOG memory target `ravel-cli maintain` derives from
-  host memory, net of the builder budget, with the stored target following
-  it. `--server-parts` caps parts at 5,500,000 stored bytes, so they close
+  geometry is a hypothetical writer-on CLI: the RLOG memory target
+  `ravel-cli maintain` derives from host memory, net of the builder budget,
+  with the stored target following it. The shipped `ravel-cli maintain` has
+  no count-index switch and deducts no builder budget, so its own target can
+  be higher than this geometry's. `--server-parts` caps parts at 5,500,000 stored bytes, so they close
   on the stored-target probe and its bytes are reused
   (`s1c::tests::the_server_parts_geometry_closes_on_the_probe_cap`).
   `--default-server-parts` derives the part targets and each output's
@@ -1370,11 +1372,12 @@ in memory. Per output (`token_census::s1c`):
     `default_server_runs_each_output_on_its_admission_grant`, and the
     stamp prints the model as `grant_estimate_model`. A census host with
     fewer cores than the grant's plan is refused.
-  - Divergences. The scatter route stays off, because it builds no index.
-    A default server sends a unit that fails the geometry check to the
-    route first and reports `NOT_BUILT_SCATTER` for it, so the census
-    measures a merge that server would not run for such a unit; the stamp
-    reads `scatter_route=off_divergent_from_server`. Each output is
+  - Divergences. Without `--scatter-route` the scatter route stays off. A
+    default server sends a unit that fails the geometry check to the route
+    first and reports `NOT_BUILT_SCATTER` for it, so the census measures a
+    merge that server would not run for such a unit; the stamp reads
+    `scatter_route=off_divergent_from_server`. `--scatter-route` turns the
+    route and its builders on (the scatter cell, below). Each output is
     compacted alone, so its grant is a lone unit's.
   - `--default-server-parts` cannot be given with `--server-parts`, and a
     `--server-host-*` flag is refused without it.
@@ -1433,7 +1436,8 @@ stamp's `part_closing` is `memory_target` when no published part closed on
 a probe, `probe` when none closed on the memory target, `mixed` when both
 occur, and `end_only` when every part ended its range or input
 (`s1c::tests::part_closing_names_the_targets_that_closed_parts`). The
-`s1c_output` line holds the output's `route` (`single` or `two-level`),
+`s1c_output` line holds the output's `route` (`single`, `two-level` or,
+under `--scatter-route`, `scatter`),
 `ranges`, the memory-, probe- and end-closed part counts, `probes_run`,
 `tracker_memory_target_flushes`, `ts_fallback_rows`, `out_of_hour_rows`
 and, on the default-server geometry, its grant. The figure lines, each printed exactly once
@@ -1476,7 +1480,46 @@ The gated rows (`s1c::s1c_decide`):
 | `route` | `--expect-route single` or `two-level`, every output on it | none; an output off it is between and listed, and `--expect-route any` (the default) is between |
 | `w2` | `--level2-workers` given, or `--default-server-parts` (W2 derived on each output's server grant) | none; otherwise W2 was derived on the census host and the row is between |
 | `order`: `s1c_order_out_of_hour_rows`, `s1c_order_fallback_rows` | each at most 0.1 % of every output's rows | none; an output above it is between and listed as `shard/hour=out_of_hour:fallback/rows` |
-| `cell` | `--cell` given | none; without `--cell` it is between |
+| `cell` | `--cell` given (for `--cell S1`, with `--expect-rows` too) | none; without `--cell` it is between |
+
+Every cell counts an output as abandoned, or not built, when any of its
+index-on runs abandoned or built no index, not only the first, and checks
+exactness on every index-on run. Each `s1c_output` line prints
+`abandoned_runs` and `not_built_runs`.
+
+**The scatter cell (`--default-server-parts --scatter-route`, `--cell S1`).**
+ADR-5255's writer-scope amendment wires publication of the scatter route's
+count index only after a census cell with the route on, over a tenant
+ingested in real order, reads GO on these rows. `--scatter-route` turns on
+the route and `count_index_scatter_build` on the default-server geometry:
+units that fail the geometry check take the route, whose range workers each
+build the index with an equal share of one builder budget, and the others
+run single-level as before. Divergence: the census runs without admission,
+so the route's lifetime check is not run, and an output a server would send
+two-level for its estimated lifetime is counted as scatter; the stamp reads
+`scatter_lifetime_check=not_run`, `scatter_route=on` and
+`count_index_scatter_build=on`, and adds `scatter_outputs`. Each scatter
+output's line adds `range_workers` and `encode_tasks` for every run,
+`worker_budget_share_derived` (the builders' summed share divided by the
+workers, assuming an equal split), `scatter_refused` and `off_route_runs`.
+
+Under `--cell S1` the bands above apply unchanged, with these differences:
+
+- The `ci_share` and `cpu` rows decide on the scatter outputs alone
+  (`s1c_scatter_ci_share`, `s1c_scatter_build_cpu_us_per_row`); the pooled
+  `s1c_ci_share` and `s1c_build_cpu_us_per_row` are reported. With no
+  scatter output both rows are between.
+- Each output's index-off runs are pinned to the range workers its first
+  index-on run started. The index-off run's workers then each get a larger
+  share of the ceiling, so its encode tasks can differ. A pair whose workers
+  still differ, or that took different routes, is left out of the CPU
+  figure and counted in `s1c_cpu_excluded_outputs`.
+- `s1c_scatter_outputs`: GO with at least one scatter output; 0 is between
+  (a cell where no output took the route measures nothing of the route).
+- S1 prints no route decision line: outputs are reported by route, not
+  gated on `--expect-route`.
+- S1 has no registered corpus: its totals come from `--expect-rows`, and
+  without them the `cell` row is between.
 
 The CPU row's 5-repeat floor is `s1c::tests::the_cpu_row_decides_only_at_five_repeats`,
 the route row's listing `s1c::tests::a_route_mismatch_is_between_and_listed`,
