@@ -870,6 +870,48 @@ async fn f1_scatter_reads_a_whole_group_ahead_and_publishes_the_two_level_bytes(
     assert_eq!(cpu_fields(&built), [0, 0, 0, 0], "{built}");
 }
 
+/// F1 spilled by 3 workers over a group per input: the spill's line carries
+/// each stage sum exactly once, none of them zero, adding to no more than 3
+/// times the spill's wall time, and the route's line repeats each.
+#[tokio::test]
+async fn f1_scatter_reports_each_spill_stage_once_on_the_spill_line() {
+    let fixture = f1();
+    let config = f1_config(&fixture).await;
+    let knobs = Knobs {
+        tuning: scatter::RouteTuning {
+            spill_workers: Some(3),
+            group_memory_bytes: Some(1),
+            ..scatter::RouteTuning::default()
+        },
+        need_percent: Some(400),
+        ..Knobs::default()
+    };
+    let name = "scatter-f1-stage-sums";
+    let pair = differential(name, &fixture, &config, knobs, Expect::Scatter).await;
+    let spill = pair
+        .candidate
+        .run
+        .line("scatter spill wrote the unit's rows");
+    let built = pair.candidate.run.line("scatter route built the unit");
+    assert_eq!(
+        ["groups", "workers"].map(|field| log_field(&spill, field)),
+        [fixture.len() as u64, 3],
+        "{spill}"
+    );
+    let stages = ["decode_ns_sum", "partition_ns_sum", "push_ns_sum"];
+    let sums = stages.map(|field| log_field_once(&spill, field));
+    assert!(sums.iter().all(|&ns| ns > 0), "{spill}");
+    assert!(
+        sums.iter().sum::<u64>() <= 3 * log_field(&spill, "spill_wall_ns"),
+        "{spill}"
+    );
+    assert_eq!(
+        stages.map(|field| log_field_once(&built, &format!("spill_{field}"))),
+        sums,
+        "{built}\n{spill}"
+    );
+}
+
 /// The route line's encode section fields, one per `EncodeSections` field.
 const ENCODE_SECTION_FIELDS: [&str; 9] = [
     "encode_sections_sort_group_ns",
