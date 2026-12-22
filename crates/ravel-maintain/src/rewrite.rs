@@ -105,7 +105,9 @@ use crate::read::{
     BucketListing, input_set_hash, list_bucket_strict_with_ledger, list_bucket_with_ledger,
     load_inputs_with_ledger,
 };
-use crate::request_ledger::{RequestLedger, RequestPhase, note_get, request_timer};
+use crate::request_ledger::{
+    RequestLedger, RequestPhase, note_catalog_load_wall, note_get, request_timer,
+};
 use crate::rlog::RlogCodec;
 use crate::rspan_codec::SpanCodec;
 
@@ -239,7 +241,8 @@ pub(crate) fn emit_request_report(config: &CompactorConfig, bucket: &Bucket, ok:
 ///
 /// The latency figures are
 /// [call-site durations](crate::request_ledger#request-latency), not the
-/// store's own latency.
+/// store's own latency. The latency line also carries the
+/// [catalog load](crate::request_ledger#catalog-load) figures.
 pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bool) {
     let prefix = keys::commit_shard_hour_prefix(
         &bucket.tenant_hash,
@@ -322,6 +325,8 @@ pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bo
         catalog_read_timed_requests = l.catalog_read.timed_requests,
         catalog_read_latency_ns_sum = l.catalog_read.latency_ns_sum,
         catalog_read_latency_ns_max = l.catalog_read.latency_ns_max,
+        catalog_load_wall_ns = l.catalog_load_wall_ns,
+        catalog_decode_ns_sum = l.catalog_decode_ns_sum,
         block_read_timed_requests = l.block_read.timed_requests,
         block_read_latency_ns_sum = l.block_read.latency_ns_sum,
         block_read_latency_ns_max = l.block_read.latency_ns_max,
@@ -648,13 +653,23 @@ async fn rewrite_and_publish_guarded<C: SegmentCodec>(
     }
     let mut catalogs: Vec<C::Catalog> = Vec::with_capacity(inputs.len());
     {
+        let ledger = config.request_ledger.as_ref();
+        let load_wall = request_timer(ledger);
         let mut loads =
             std::pin::pin!(stream_iter(pending).buffered(config.input_read_concurrency.max(1)));
         let mut load_state = C::LoadState::default();
-        while let Some(mut catalog) = loads.try_next().await? {
-            C::admit_catalog(config, &mut load_state, &mut catalog);
-            catalogs.push(catalog);
-        }
+        let loaded = loop {
+            match loads.try_next().await {
+                Ok(Some(mut catalog)) => {
+                    C::admit_catalog(config, &mut load_state, &mut catalog);
+                    catalogs.push(catalog);
+                }
+                Ok(None) => break Ok(()),
+                Err(err) => break Err(err),
+            }
+        };
+        note_catalog_load_wall(ledger, load_wall);
+        loaded?;
     }
     // Both arms below pair inputs with catalogs by zipping, which stops at the
     // shorter side and would pass an input it never checked.
@@ -1663,6 +1678,7 @@ async fn reencode_and_publish(
     );
     crate::claim_guard::checkpoint(config, store, Checkpoint::InputSet).await?;
 
+    let ledger = config.request_ledger.as_ref();
     let part_keys = predecessor
         .parts
         .iter()
@@ -1691,10 +1707,13 @@ async fn reencode_and_publish(
                         ok => ok,
                     }
                 });
-            let catalogs: Vec<_> = stream_iter(pending)
+            let load_wall = request_timer(ledger);
+            let loaded: Result<Vec<_>> = stream_iter(pending)
                 .buffered(config.input_read_concurrency.max(1))
                 .try_collect()
-                .await?;
+                .await;
+            note_catalog_load_wall(ledger, load_wall);
+            let catalogs = loaded?;
             let mut indexed_fields: Vec<String> = catalogs
                 .iter()
                 .flat_map(|c| c.indexed_fields.iter().cloned())
@@ -1742,10 +1761,13 @@ async fn reencode_and_publish(
                         ok => ok,
                     }
                 });
-            let catalogs: Vec<_> = stream_iter(pending)
+            let load_wall = request_timer(ledger);
+            let loaded: Result<Vec<_>> = stream_iter(pending)
                 .buffered(config.input_read_concurrency.max(1))
                 .try_collect()
-                .await?;
+                .await;
+            note_catalog_load_wall(ledger, load_wall);
+            let catalogs = loaded?;
             let parts = crate::rspan_codec::merge(
                 store,
                 config,
