@@ -58,7 +58,7 @@ fn defaults_are_both_arms_and_the_pre_registered_bands() {
     assert_eq!(DIRECT_ALLOC_SHARE_BAND, (0.015, 0.30));
     assert_eq!(SAMPLES_RATIO_BAND_49, (0.80, 1.05));
     assert_eq!(SAMPLES_RATIO_BAND_997, (0.10, 0.35));
-    assert_eq!(SAMPLES_RATIO_BAND_199, (0.80, 1.05));
+    assert_eq!(SAMPLES_RATIO_BAND_199, (0.55, 0.80));
 }
 
 #[test]
@@ -152,7 +152,7 @@ fn the_samples_ratio_band_follows_the_rate_unless_given() {
     let a = parse_args(argv(&["--sample-hz", "997"])).unwrap();
     assert_eq!(a.samples_ratio_band, (0.10, 0.35));
     let a = parse_args(argv(&["--sample-hz", "199"])).unwrap();
-    assert_eq!(a.samples_ratio_band, (0.80, 1.05));
+    assert_eq!(a.samples_ratio_band, (0.55, 0.80));
     let a = parse_args(argv(&[
         "--sample-hz",
         "500",
@@ -414,8 +414,9 @@ fn output(arm: Arm, f: ArmFigures) -> ArmOutput {
     }
 }
 
-/// A report inside every default band of both arms at 199 Hz, at samples
-/// over expected 0.85: at or above `MIN_READABLE_SAMPLES_RATIO`.
+/// A report at 199 Hz, inside every default band of both arms except the ratio
+/// band, at samples over expected 0.85: at or above
+/// `MIN_READABLE_SAMPLES_RATIO`. Read it with [`args_199_readable`].
 fn readable(share: f64) -> ArmFigures {
     ArmFigures {
         sample_hz: 199,
@@ -426,8 +427,20 @@ fn readable(share: f64) -> ArmFigures {
     }
 }
 
+/// 199 Hz with a ratio band that admits a readable arm, given on the command
+/// line: the default 199 Hz band ends at the readable floor.
+fn args_199_readable() -> Args {
+    parse_args(argv(&[
+        "--sample-hz",
+        "199",
+        "--samples-ratio-band",
+        "0.80,1.05",
+    ]))
+    .unwrap()
+}
+
 fn output_199(arm: Arm, f: ArmFigures) -> ArmOutput {
-    let args = parse_args(argv(&["--sample-hz", "199"])).unwrap();
+    let args = args_199_readable();
     ArmOutput {
         checks: arm_checks(arm, &f, &args.bands(arm), args.samples_ratio_band, &[], &[]),
         ..output(arm, f)
@@ -495,37 +508,132 @@ fn a_lossy_arm_that_passes_its_ratio_band_is_not_readable() {
     assert!(!text.contains("direct_share_below_row"), "{text}");
 }
 
-/// An arm at samples over expected 0.85 with every other check passing is
-/// readable: the direction is evaluated and its allocator µs per line printed.
+/// At 199 Hz with default bands an arm at samples over expected 0.70 passes
+/// every check and is not readable: no direction, no allocator µs per line.
 #[test]
-fn an_arm_at_ratio_0_85_with_every_check_passing_is_evaluated() {
+fn a_199_hz_arm_inside_every_default_band_is_not_evaluated() {
+    let args = parse_args(argv(&["--sample-hz", "199"])).unwrap();
     let build = verified_build();
-    let row = output_199(Arm::Row, readable(0.20));
-    let direct = output_199(Arm::Direct, readable(0.10));
-    assert!(
-        row.checks.iter().all(AllocCheck::passed),
-        "{:?}",
-        row.checks
-    );
-    assert!(
-        direct.checks.iter().all(AllocCheck::passed),
-        "{:?}",
-        direct.checks
-    );
-    assert!(row.readable(&build, false) && direct.readable(&build, false));
+    let mk = |arm: Arm, share: f64| {
+        let mut f = readable(share);
+        f.samples_ratio = 0.70;
+        f.expected_samples = f.samples as f64 / 0.70;
+        ArmOutput {
+            checks: arm_checks(arm, &f, &args.bands(arm), args.samples_ratio_band, &[], &[]),
+            ..output(arm, f)
+        }
+    };
+    let row = mk(Arm::Row, 0.20);
+    let direct = mk(Arm::Direct, 0.10);
+    for o in [&row, &direct] {
+        assert!(o.checks.iter().all(AllocCheck::passed), "{:?}", o.checks);
+        assert!(!o.readable(&build, false));
+    }
+    let reasons = vec![
+        "row_samples_ratio 0.700 below MIN_READABLE_SAMPLES_RATIO 0.80".to_string(),
+        "direct_samples_ratio 0.700 below MIN_READABLE_SAMPLES_RATIO 0.80".to_string(),
+    ];
     assert_eq!(
         direction(&build, &[row.clone(), direct.clone()], false),
-        Direction::Evaluated(true)
+        Direction::NotEvaluated(reasons)
     );
+    let v = report_json(&args, &host(), &build, &[row, direct]);
+    assert!(v.get("direct_share_below_row").is_none());
+    for (i, a) in ["row", "direct"].into_iter().enumerate() {
+        assert_eq!(v["arms"][i]["readable"], json!(false));
+        assert_eq!(v["arms"][i]["figures"]["alloc_us_per_line"], Value::Null);
+        assert_eq!(
+            report_check(&v, &format!("{a}_alloc_share_in_band"))["result"],
+            json!("not_evaluated")
+        );
+    }
+    assert_eq!(v["alloc_share_evaluated_arms"], json!([]));
+}
+
+/// At 199 Hz with default bands, samples over expected 0.64 (inside the
+/// measured range) passes the ratio check and is below the readable floor.
+#[test]
+fn a_199_hz_run_at_the_measured_ratio_passes_its_band_and_stays_unreadable() {
     let args = parse_args(argv(&["--sample-hz", "199"])).unwrap();
-    let v = report_json(&args, &host(), &build, &[row.clone(), direct.clone()]);
-    assert_eq!(v["direct_share_below_row"], json!(true));
-    assert_eq!(v["arms"][0]["readable"], json!(true));
-    assert_eq!(v["arms"][0]["figures"]["alloc_us_per_line"], json!(4.0));
-    // At exactly the floor the arm is readable.
+    assert!(!args.samples_ratio_band_given);
+    let build = verified_build();
+    let mk = |arm: Arm, share: f64| {
+        let mut f = readable(share);
+        f.samples_ratio = 0.64;
+        f.expected_samples = f.samples as f64 / 0.64;
+        ArmOutput {
+            checks: arm_checks(arm, &f, &args.bands(arm), args.samples_ratio_band, &[], &[]),
+            ..output(arm, f)
+        }
+    };
+    let arms = [mk(Arm::Row, 0.20), mk(Arm::Direct, 0.10)];
+    let v = report_json(&args, &host(), &build, &arms);
+    for (i, a) in ["row", "direct"].into_iter().enumerate() {
+        assert_eq!(
+            report_check(&v, &format!("{a}_samples_ratio_in_band"))["result"],
+            json!("pass")
+        );
+        assert_eq!(v["arms"][i]["readable"], json!(false));
+        assert_eq!(
+            report_check(&v, &format!("{a}_alloc_share_in_band"))["result"],
+            json!("not_evaluated")
+        );
+    }
+    assert_eq!(v["alloc_share_evaluated_arms"], json!([]));
+    // `main` exits 0 exactly when `ok` is true.
+    assert_eq!(v["ok"], json!(true), "{v}");
+}
+
+#[test]
+fn a_readable_199_hz_report_carries_each_arm_s_allocator_us_per_line() {
+    let args = args_199_readable();
+    let build = verified_build();
+    let arms = [
+        output_199(Arm::Row, readable(0.20)),
+        output_199(Arm::Direct, readable(0.10)),
+    ];
+    let v = report_json(&args, &host(), &build, &arms);
+    for (i, want) in [4.0, 2.0].into_iter().enumerate() {
+        assert_eq!(v["arms"][i]["readable"], json!(true));
+        assert_eq!(v["arms"][i]["figures"]["alloc_us_per_line"], json!(want));
+    }
+}
+
+#[test]
+fn an_arm_at_exactly_the_readable_floor_is_readable() {
+    let build = verified_build();
     let mut at_floor = readable(0.20);
     at_floor.samples_ratio = MIN_READABLE_SAMPLES_RATIO;
     assert!(output_199(Arm::Row, at_floor).readable(&build, false));
+}
+
+/// The default 199 Hz band and the readable floor share the edge 0.80.
+#[test]
+fn a_199_hz_arm_at_the_floor_passes_the_default_band_and_is_readable() {
+    let args = parse_args(argv(&["--sample-hz", "199"])).unwrap();
+    assert!(!args.samples_ratio_band_given);
+    let build = verified_build();
+    let mut f = readable(0.20);
+    f.samples_ratio = 0.80;
+    f.expected_samples = f.samples as f64 / 0.80;
+    let o = ArmOutput {
+        checks: arm_checks(
+            Arm::Row,
+            &f,
+            &args.bands(Arm::Row),
+            args.samples_ratio_band,
+            &[],
+            &[],
+        ),
+        ..output(Arm::Row, f)
+    };
+    let ratio = o
+        .checks
+        .iter()
+        .find(|c| c.name == "row_samples_ratio_in_band")
+        .unwrap();
+    assert_eq!(ratio.result, CheckResult::Pass, "{ratio:?}");
+    assert!(o.readable(&build, false));
 }
 
 #[test]
@@ -599,8 +707,8 @@ fn direction_is_evaluated_only_when_both_arms_are_readable() {
     harness.checks = arm_checks(
         Arm::Row,
         &readable(0.20),
-        &parse_args(argv(&["--sample-hz", "199"])).unwrap().row,
-        SAMPLES_RATIO_BAND_199,
+        &args_199_readable().row,
+        args_199_readable().samples_ratio_band,
         &["lines_stored_equals_sent"],
         &[],
     );
@@ -631,10 +739,10 @@ fn the_report_carries_every_new_figure_flag_and_check() {
     let build = verified_build();
     let mut row_f = passing(6_000, 0.20);
     row_f.sample_hz = 199;
-    row_f.samples_ratio = 0.9;
+    row_f.samples_ratio = 0.7;
     let mut direct_f = passing(6_000, 0.10);
     direct_f.sample_hz = 199;
-    direct_f.samples_ratio = 0.9;
+    direct_f.samples_ratio = 0.7;
     let arm = |a: Arm, f: ArmFigures| ArmOutput {
         arm: a,
         figures: Some(f),
@@ -648,25 +756,37 @@ fn the_report_carries_every_new_figure_flag_and_check() {
     assert_eq!(v["ok"], json!(true));
     assert_eq!(v["sample_hz"], json!(199));
     assert_eq!(v["flags"]["sample_hz"], json!(199));
-    assert_eq!(v["flags"]["samples_ratio_band"], json!([0.80, 1.05]));
+    assert_eq!(v["flags"]["samples_ratio_band"], json!([0.55, 0.80]));
     assert_eq!(v["flags"]["samples_ratio_band_given"], json!(false));
-    assert_eq!(v["direct_share_below_row"], json!(true));
-    assert!(v.get("direction_not_evaluated").is_none());
+    assert!(v.get("direct_share_below_row").is_none());
+    assert_eq!(
+        v["direction_not_evaluated"],
+        json!([
+            "row_samples_ratio 0.700 below MIN_READABLE_SAMPLES_RATIO 0.80",
+            "direct_samples_ratio 0.700 below MIN_READABLE_SAMPLES_RATIO 0.80"
+        ])
+    );
+    assert_eq!(v["alloc_share_evaluated_arms"], json!([]));
+    for name in ["row_alloc_share_in_band", "direct_alloc_share_in_band"] {
+        assert_eq!(report_check(&v, name)["result"], json!("not_evaluated"));
+    }
     let row = &v["arms"][0];
     assert_eq!(row["valid"], json!(true));
-    assert_eq!(row["bands"]["samples_ratio"], json!([0.80, 1.05]));
+    assert_eq!(row["readable"], json!(false));
+    assert_eq!(v["arms"][1]["readable"], json!(false));
+    assert_eq!(row["bands"]["samples_ratio"], json!([0.55, 0.80]));
     let figures = &row["figures"];
     for (key, want) in [
         ("sample_hz", json!(199)),
         ("samples", json!(6_000)),
         ("expected_samples", json!(30_000.0)),
-        ("samples_ratio", json!(0.9)),
+        ("samples_ratio", json!(0.7)),
         ("wall_s", json!(10.0)),
         ("samples_per_wall_s", json!(600.0)),
         ("unattributed_share", json!(0.0)),
         ("alloc_share", json!(0.20)),
         ("leaf_alloc_share", json!(0.05)),
-        ("alloc_us_per_line", json!(4.0)),
+        ("alloc_us_per_line", Value::Null),
     ] {
         assert_eq!(figures[key], want, "{key}");
     }
@@ -685,14 +805,14 @@ fn the_report_carries_every_new_figure_flag_and_check() {
         "sample_hz 199",
         "sample rate Hz",
         "199 x profiled process CPU s",
-        "samples / expected                0.900   band [0.8, 1.05]",
+        "samples / expected                0.700   band [0.55, 0.8]",
         "profiled wall s",
         "samples / wall s                  600.0",
         "allocator share, leaf",
-        "allocator us/line                 4.000",
+        "allocator us/line          not printed: row_samples_ratio 0.700 below",
         "row_samples_ratio_in_band",
         "direct_samples_ratio_in_band",
-        "direct_share_below_row true",
+        "direction (reported, not checked): not evaluated",
     ] {
         assert!(text.contains(needle), "{needle} missing from:\n{text}");
     }
@@ -709,13 +829,14 @@ fn the_report_carries_every_new_figure_flag_and_check() {
         v["direction_not_evaluated"],
         json!([
             "row_samples_ratio_in_band",
-            "row_samples_ratio 0.200 below MIN_READABLE_SAMPLES_RATIO 0.80"
+            "row_samples_ratio 0.200 below MIN_READABLE_SAMPLES_RATIO 0.80",
+            "direct_samples_ratio 0.700 below MIN_READABLE_SAMPLES_RATIO 0.80"
         ])
     );
     assert_eq!(v["arms"][0]["valid"], json!(false));
     assert_eq!(v["arms"][0]["readable"], json!(false));
     assert_eq!(v["arms"][0]["figures"]["alloc_us_per_line"], Value::Null);
-    assert_eq!(v["arms"][1]["figures"]["alloc_us_per_line"], json!(2.0));
+    assert_eq!(v["arms"][1]["figures"]["alloc_us_per_line"], Value::Null);
     let text = report_text(&args, &host(), &build, &arms);
     assert!(text.contains(
         "not evaluated: row_samples_ratio_in_band, row_samples_ratio 0.200 below \
@@ -844,7 +965,7 @@ fn a_readable_arm_s_share_band_is_evaluated() {
 /// direction are all withheld.
 #[test]
 fn a_refused_build_check_makes_a_readable_ratio_arm_unreadable() {
-    let args = parse_args(argv(&["--sample-hz", "199"])).unwrap();
+    let args = args_199_readable();
     let build = build_checks(true, &FramePointerCheck::Refused("1519".to_string()));
     let arms = [
         output_199(Arm::Row, readable(0.20)),
@@ -932,7 +1053,7 @@ fn an_unverifiable_frame_pointer_check_is_not_evaluated_and_blocks_reading() {
     assert!(arms.iter().all(ArmOutput::valid));
 
     // Flag off.
-    let off = parse_args(argv(&["--sample-hz", "199"])).unwrap();
+    let off = args_199_readable();
     assert!(!arms[0].readable(&build, false) && !arms[1].readable(&build, false));
     assert_eq!(
         arms[0].unreadable_reasons(&build, false),
@@ -986,12 +1107,8 @@ fn an_unverifiable_frame_pointer_check_is_not_evaluated_and_blocks_reading() {
     );
 
     // Flag on.
-    let on = parse_args(argv(&[
-        "--sample-hz",
-        "199",
-        "--allow-unverified-frame-pointers",
-    ]))
-    .unwrap();
+    let mut on = args_199_readable();
+    on.allow_unverified_frame_pointers = true;
     assert!(arms[0].readable(&build, true) && arms[1].readable(&build, true));
     let v = report_json(&on, &host(), &build, &arms);
     assert_eq!(v["frame_pointers_verified"], json!(false));

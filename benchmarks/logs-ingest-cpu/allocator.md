@@ -33,7 +33,7 @@ CARGO_BUILD_JOBS=4 cargo profile-build --bench logs_ingest_alloc \
 BIN=$(jq -r 'select(.executable != null and .target.name == "logs_ingest_alloc") | .executable' /path/to/build.json)
 "$BIN"                                  # both arms, 49 Hz, default bands
 "$BIN" --sample-hz 997                  # both arms, 997 Hz, bands for 997 Hz
-"$BIN" --sample-hz 199                  # both arms, 199 Hz, bands for 199 Hz
+"$BIN" --sample-hz 199                  # 199 Hz; ratio band 0.55 to 0.80, a measured loss band: arms under 0.80 are unreadable
 "$BIN" --arms direct --lines 500000     # one arm, samples band scaled
 ```
 
@@ -56,7 +56,7 @@ Flags:
 | `--alloc-share-band LO,HI` | 0.05 to 0.30 | Row arm allocator share band (inline-chain rule). |
 | `--direct-samples-band LO,HI` | 15,000 to 50,000 | Direct arm samples band, used as given. |
 | `--direct-alloc-share-band LO,HI` | 0.015 to 0.30 | Direct arm allocator share band (inline-chain rule). |
-| `--samples-ratio-band LO,HI` | 0.80 to 1.05 at 49 Hz, 0.10 to 0.35 at 997 Hz, 0.80 to 1.05 at 199 Hz | Samples over expected samples, both arms. At any other rate it has no default and must be given. |
+| `--samples-ratio-band LO,HI` | 0.80 to 1.05 at 49 Hz, 0.10 to 0.35 at 997 Hz, 0.55 to 0.80 at 199 Hz | Samples over expected samples, both arms. The 199 Hz band is a measured loss band (sources under "Pre-registered bands"): an arm under 0.80 is unreadable. At any other rate it has no default and must be given. |
 | `--allow-unverified-frame-pointers` | off | Lets an arm be read on a build whose `frame_pointers` check was not evaluated. Takes no value. A refused build stays unreadable. |
 
 Each arm builds its fixture, runs one unprofiled repetition, then one
@@ -84,7 +84,8 @@ check fails, and `ok` in the JSON is false then. Exit 0 means every evaluated
 check passed. At 997 Hz with its ratio band (0.10 to 0.35) that
 never includes the allocator share bands: an arm whose ratio check passes is
 below the 0.80 readable floor described below, and an arm whose ratio check
-fails makes the run exit 1.
+fails makes the run exit 1. At 199 Hz with its default ratio band (0.55 to
+0.80) the same holds for every ratio in the band below 0.80.
 
 The `frame_pointers` check is not evaluated, not passed, when
 `frame_pointer_build_check` cannot verify the executable (a host that is not
@@ -116,8 +117,9 @@ every validity check of the build and the arm passed, except that with
 evaluated does not block reading, and its samples over expected is at least
 `MIN_READABLE_SAMPLES_RATIO`, 0.80 (issue #5195, comment 7858149854),
 whatever ratio band was passed: at 997 Hz the ratio band is 0.10 to 0.35, so
-an arm can pass every validity check there and still not be readable. An
-arm's `<arm>_alloc_share_in_band` check is evaluated only when the arm is
+an arm can pass every validity check there and still not be readable, as it
+can at 199 Hz with the default 0.55 to 0.80 band at every ratio in the band
+below 0.80. An arm's `<arm>_alloc_share_in_band` check is evaluated only when the arm is
 readable; otherwise it is not evaluated and its detail names the same
 reasons the direction gives below. The JSON field
 `alloc_share_evaluated_arms` lists the arms whose share band was evaluated,
@@ -189,11 +191,11 @@ allocator µs per line.
 | Samples, 2,000,000 cluster lines, 49 Hz (the default) | direct | 737 to 2,457 (the 997 Hz band times 49/997) | issue #5337, comment 7909631427, scaled from issue #5195 comments 7728413577 and 7856754426 |
 | Samples over expected, 49 Hz (the default) | both | 0.80 to 1.05; measured 0.8785 to 0.9166 in eight arm runs on two hosts | issue #5337, comments 7909631427 (band), 7905858966 (T9) and 7885251208 (T2) |
 | Samples over expected, 997 Hz | both | 0.10 to 0.35 | issue #5195, comment 7858149854 |
-| Samples over expected, 199 Hz | both | 0.80 to 1.05 | issue #5195, comment 7858149854 |
+| Samples over expected, 199 Hz | both | 0.55 to 0.80, a measured loss band: an arm under 0.80 is unreadable; measured 0.6372 to 0.7094 | issue #5337, comment 7966960584 (band); benchmarks/profiling/lanes-stage0.md, runs sw-199-1 and sw-199-2 (row 0.6379 and 0.6372, direct 0.7094 and 0.7093); "Rerun, 2026-12-19" below (0.643 to 0.706); benchmarks/profiling/rerun-two-hosts-ravel-fleet-amd64-3.md, runs 2 and 4 (row 0.6466 and 0.6399, direct 0.7057 and 0.7014) |
 | Samples per wall second, 997 Hz, row against direct | both | within 15% of each other (reported, not a bench check) | issue #5195, comment 7858149854 |
 | Unattributed share | both | at most 0.02 | `MAX_UNATTRIBUTED_SHARE`, crates/ravel-bench/src/profiling.rs |
-| Allocator share, inline-chain rule | row | 0.05 to 0.30, read only at 49 Hz or 199 Hz and only if that run's ratio band held | issue #5195, comments 7728413577, 7856754426 and 7858149854 |
-| Allocator share, inline-chain rule | direct | 0.015 to 0.30 (floor lowered from 0.03: seven T9 direct readings were 0.0208 to 0.0385, and at 49 Hz an arm keeps about 1,200 samples, where a share of 0.025 has a binomial standard deviation of about 0.0045), read only at 49 Hz or 199 Hz and only if that run's ratio band held | issue #5195, comments 7728413577, 7856754426 and 7858149854; floor from issue #5337, comment 7909631427 |
+| Allocator share, inline-chain rule | row | 0.05 to 0.30, read only when the arm is readable (at 199 Hz with the default ratio band, an arm under 0.80 is not) | issue #5195, comments 7728413577, 7856754426 and 7858149854 |
+| Allocator share, inline-chain rule | direct | 0.015 to 0.30 (floor lowered from 0.03: seven T9 direct readings were 0.0208 to 0.0385, and at 49 Hz an arm keeps about 1,200 samples, where a share of 0.025 has a binomial standard deviation of about 0.0045), read only when the arm is readable (at 199 Hz with the default ratio band, an arm under 0.80 is not) | issue #5195, comments 7728413577, 7856754426 and 7858149854; floor from issue #5337, comment 7909631427 |
 | Direction: direct share below row share | both | reported, not checked, only when both arms are readable (see "readable" above) | issue #5195, comments 7728413577, 7856754426 and 7858149854 |
 
 The registered 199 Hz direct band starts at 2,990, the product 15,000 x
