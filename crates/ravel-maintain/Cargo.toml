@@ -33,6 +33,9 @@ ravel-fleet = { workspace = true }
 ravel-object-store = { workspace = true }
 ravel-segment = { workspace = true }
 ravel-logseg = { workspace = true }
+# The count-index builder compaction runs with `count_index_build` on
+# (ADR-5255 decision 7).
+ravel-codec = { workspace = true }
 ravel-rspan = { workspace = true }
 ravel-catalog = { workspace = true }
 ravel-commit = { workspace = true }
@@ -57,8 +60,15 @@ hex = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 async-trait = { workspace = true }
-# statvfs for the two-level merge's scratch headroom check (ADR-3853 D2).
-rustix = { workspace = true }
+# statvfs for the two-level merge's scratch headroom check (ADR-3853 D2);
+# the thread CPU clock, the clock tick rate and thread ids for the unit CPU
+# budget's on-CPU figures and measured idle tier (issue #5202).
+rustix = { workspace = true, features = ["param", "thread", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The maintenance CPU pool's threads set the idle scheduling policy
+# (SCHED_IDLE) on themselves (issue #5377).
+thread-priority = { workspace = true }
 
 [dev-dependencies]
 # The dev edge only adds `test-support`, so a test can store a key no

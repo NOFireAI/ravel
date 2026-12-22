@@ -145,9 +145,17 @@ a query can see the data. They are separate properties with separate rules.
 
 ### Acknowledgement
 
-There are two acknowledgement modes.
+There are two acknowledgement modes. A request picks one with the
+`x-ravel-ingest-mode` header. An OTLP or OTAP request that names none gets
+the server's `--default-ingest-mode`, which is `buffered` unless the operator
+sets it, so a crash can lose acknowledged rows on a default install.
+`--default-ingest-mode strict` (`RAVEL_DEFAULT_INGEST_MODE=strict`), or
+`x-ravel-ingest-mode: strict` on each request, is the setting for no
+acknowledged loss in a crash. Any other header value, an empty or unreadable
+one included, is strict, and so is a request with a non-empty
+`x-ravel-idempotency-key` and no mode header.
 
-Strict acknowledgement is the default. An export is acknowledged only after
+Strict acknowledgement waits for the store. An export is acknowledged only after
 every batch it contributed to has its L0 data object durably stored and its
 commit record created. The response carries a commit token set in the
 `x-ravel-commit-token` header, as a comma-separated list. The set has one
@@ -156,15 +164,21 @@ acknowledgement, no crash of any Ravel process can lose that data.
 Object-store durability is the floor: the data survives anything that the
 object store survives.
 
-Buffered acknowledgement is opt-in per request. The response comes after
-admission and enqueue to a shard actor, and it returns no commit token. It is
-never described as durable. A crash between the acknowledgement and the flush
-loses the buffered window, which the maximum flush delay bounds. A clean
-shutdown drains that window, so an orderly restart loses nothing. An abrupt
-process death does lose it.
+Buffered acknowledgement is the default for OTLP and OTAP. The response comes
+after admission and enqueue to a shard actor, and it returns no commit token.
+It is never described as durable. A crash between the acknowledgement and the
+flush loses the buffered window, at the default flush settings about 2 s plus
+the flush for a buffer with at least 256 KiB of estimated object bytes, and
+about 40 s plus the flush for a smaller one. With `--idle-flush-byte-floor`
+set, a buffer below that floor can wait up to 1 h before its flush opens. A
+clean shutdown drains that window, so an orderly restart that finishes
+within `--shutdown-timeout` (25 s by default) loses nothing; a shutdown that
+overruns it loses what is still buffered, and an abrupt process death loses
+it too. Acknowledged rows can also be lost without a crash, when a flush
+cannot complete within its time budget.
 
-Buffered mode is offered on OTLP ingest only. Remote Write is strict-only,
-and it ignores a buffered-mode header on a request.
+Buffered mode is offered on OTLP and OTAP ingest only. Remote Write is
+strict-only: it ignores a buffered-mode header and `--default-ingest-mode`.
 
 A strict write's flush opens under one of two flush policies, with the
 same acknowledgement either way. `aged` waits for the buffer's age threshold
@@ -173,7 +187,7 @@ or as soon as the tenant's in-flight flush on that shard completes: lower
 latency, more object-store PUTs. The `--strict-flush-policy` server flag
 sets the default, `aged`. On OTLP ingest the `x-ravel-ingest-mode` header
 values `strict-arrival` and `strict-aged` override it for one request, and
-`strict`, an absent header, or an unknown value use it. Remote Write always
+every other request that resolves to strict uses it. Remote Write always
 uses the flag.
 
 In both modes, admission failures such as limits, authentication, and quota
@@ -185,7 +199,11 @@ A batch becomes visible to queries when its commit record exists.
 Commit-record creation is atomic, so visibility is atomic per data object: a
 query sees all of a segment's rows or none of them. Visibility latency is the
 flush delay plus the data PUT plus the commit PUT. The flush delay is a
-budget that the operator configures, and is not a fixed constant.
+budget that the operator configures, and is not a fixed constant. A buffered
+write in a buffer under 256 KiB of estimated object bytes and with no strict
+waiter waits for the 40 s idle delay, so at the default flush settings a small
+write under the default mode can take about 40 s to become visible, and up to
+1 h below a non-zero `--idle-flush-byte-floor`.
 
 The two properties combine as follows:
 

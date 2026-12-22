@@ -21,6 +21,7 @@ and [the generated CLI flag reference](../../reference/ravel-cli-flags.md).
 | Choose the tenant hash scheme (permanent) | [Tenant hash scheme](#tenant-hash-scheme) |
 | Fix a tenant's shard count (permanent) | [Durable shard count](#durable-shard-count) |
 | Set retention and audit retention | [Retention and garbage-collection configuration](#retention-and-garbage-collection-configuration), [Age-based retention](#age-based-retention), [audit guide](../audit.md) |
+| Choose what an acknowledged write survives | [Acknowledgement mode](#acknowledgement-mode) |
 | Cap a tenant's ingest | [Admission limits](#admission-limits) |
 | Size memory, caches and spill | [Read cache tiers](#read-cache-tiers), [SQL spill](#sql-spill), [Compaction scratch](#compaction-scratch), [Process memory budget](#process-memory-budget) |
 | Tune log reads and query limits | [Logs fetch policy and store cost profile](#logs-fetch-policy-and-store-cost-profile), [Indexed fields and typed attribute columns](#indexed-fields-and-typed-attribute-columns), [Per-query budgets](#per-query-budgets) |
@@ -106,7 +107,7 @@ startup refuses an `http://` endpoint whose host is not loopback unless
 | `rustfs:9000`, or any endpoint written with no scheme | Refused at startup. `--s3-allow-http` does not accept it. |
 
 - A container or a pod reaches its object store over the network, never over
-  loopback. So a plaintext in-cluster RustFS or floci needs the flag, although
+  loopback. So a plaintext in-cluster RustFS needs the flag, although
   the traffic stays inside the cluster.
 - An endpoint that begins with neither `https://` nor `http://` is not a
   usable URL. The refusal quotes the endpoint as it was written and asks for
@@ -183,10 +184,11 @@ refused. It is counted in `ravel_store_get_unverified_total` (see
 
 - Objects written before upload checksums were on carry none. The counter
   moves on an upgraded bucket until retention or a rewrite replaces them.
-- An object larger than one request body (8 MiB by default) is read in
-  several responses, and none covers the whole object. So every whole read of
-  such an object is counted. Scrub, compaction and quarantine read large data
-  objects whole, and the counter keeps growing on an honest endpoint.
+- An object larger than the whole-read cap (`--s3-max-whole-read-bytes`,
+  64 MiB by default) is read in several responses, and none covers the whole
+  object. So every whole read of such an object is counted. Scrub,
+  compaction and quarantine read data objects whole, so on an honest endpoint
+  the counter keeps growing with each read of an object above the cap.
 - The endpoint returns no stored checksum. The counter does not separate this
   case from the large-object case. A count that grows while no scrub,
   compaction or quarantine pass is reading, on a bucket written with
@@ -806,6 +808,39 @@ default encryption:
 SSE-KMS does not cover bytes written to the local read cache. See
 [read cache tiers](#read-cache-tiers).
 
+## Acknowledgement mode
+
+`--default-ingest-mode buffered|strict` (`RAVEL_DEFAULT_INGEST_MODE`) sets the
+acknowledgement mode of an OTLP or OTAP request that sends no
+`x-ravel-ingest-mode` header and no non-empty `x-ravel-idempotency-key`.
+Change it with a restart. Clients override it per request with the header,
+in both directions.
+
+- `buffered`, the default, answers once a write is admitted to memory and
+  returns no commit token. A crash can lose acknowledged rows, at the
+  default flush settings about 2 s plus the flush for a buffer with at least
+  256 KiB of estimated object bytes, and about 40 s plus the flush for a
+  smaller one. With `--idle-flush-byte-floor` set, a buffer below that floor
+  can wait up to 1 h before its flush opens, so decide on `strict` before
+  setting the floor. Acknowledged rows can also
+  be lost without a crash, when a flush cannot complete within its time
+  budget (the [consistency model](../../consistency-model.md), buffered
+  mode). At the default flush settings a small write is not queryable for up
+  to about 40 s.
+- `strict` answers only once the data object and its commit record are in
+  object storage and returns a commit token. Choose it when no client may
+  lose an acknowledged write in a crash: audit trails, billing events, data
+  someone must be able to prove was kept. Its guarantee is the one the
+  [consistency model](../../consistency-model.md#acknowledgement-semantics)
+  states. It costs client throughput: a client's rate is bounded by its
+  requests in flight and the flush latency.
+
+A header value Ravel does not know, an empty or unreadable one included, is
+strict, as is the header sent more than once with values that are not all
+the same, and so is a request with an idempotency key and no mode header.
+Prometheus Remote Write ignores the flag and is always strict. The process
+logs the mode it runs with once at startup, at `info`.
+
 ## Admission limits
 
 `--limits-file` names a TOML file with a `[defaults]` table and zero or more
@@ -941,12 +976,16 @@ cache are three independent caches. Each flag bounds only its own cache.
 [Per-query budgets](#per-query-budgets) describes the process memory budget.
 
 - The fourth row is not a read cache. It is one byte budget over the
-  catalog's commit-record and compaction-record caches of every tenant,
-  carved from the budget like the three caches; see
+  catalog's commit-record and compaction-record caches of every tenant, and
+  it is not carved from the budget like the three caches: the record caches
+  charge the shared SQL and fetch memory budget for the bytes they hold, and
+  decline an entry it has no room for; see
   [the catalog record caches](../caching.md#the-catalog-record-caches).
-- Startup refuses to start, and does not clamp, if the four resolved hard
-  caps together reach or exceed the process memory budget. This never happens
-  in `--mode gateway`, which derives no budget.
+- Startup refuses to start, and does not clamp, if the three resolved hard
+  caps together reach or exceed the process memory budget, or if an explicit
+  `--catalog-record-cache-max-bytes` is above what they leave
+  (`memory_remainder_bytes`). This never happens in `--mode gateway`, which
+  derives no budget.
 - The ceilings are caps, not reservations. No cache pre-allocates, and each
   holds only the bytes that it admitted.
 - The sum of the cache ceilings and the SQL memory pools can exceed
@@ -1391,6 +1430,45 @@ What it does not change:
 A cluster run by the Kubernetes operator sets the flag with
 `spec.noDeclaredStatAggregates: true`, which renders it on the gateway and
 maintain pods ([Kubernetes guide](../kubernetes.md#withholding-stamp-sums)).
+
+## Count index switches
+
+The logs count index has one switch for its writer and one for its
+reader. Both are off by default.
+
+| Flag | Env | Default | What it does |
+|---|---|---|---|
+| `--count-index-build` | `RAVEL_COUNT_INDEX_BUILD` | off | The maintenance loop builds a count index while it compacts a logs bucket and publishes it with the output. This server flag is the only writer switch: `ravel-cli maintain` has none. |
+| `--count-index-reads` | `RAVEL_COUNT_INDEX_READS` | off | `SELECT count(*) FROM logs WHERE has_word(body, '<word>')` is answered from the index for the outputs it covers ([query engine](../../query-engine.md#the-sql-shortcut---count-index-reads)). |
+
+`RAVEL_COUNT_INDEX_BUILD` takes `true` or `false`; any other value, `1`
+included, is refused at startup.
+
+An index is published only when the `didx` family is activated in
+`sys/compat` ([Activating the count
+index](maintenance.md#activating-the-count-index-didx)). With
+`--count-index-build` on and `didx` not activated, each output publishes
+without its index and the compaction completes.
+
+The flag has effect only in a process that runs the maintenance loop
+(`--mode maintain`, or `--mode all` without `--disable-maintenance`),
+because that loop is where the compat policy a publication checks is
+installed. A compaction without an installed compat policy publishes no
+index and reports reason `no_policy`. An output the scatter route
+(`--maintain-rlog-scatter`, on by default in the maintenance loop) writes
+gets no index (reason `scatter`), and the memory deduction below still
+applies.
+
+`--count-index-build` takes memory from the part size. With it on, 160 MiB
+per concurrent merge (times `--maintain-unit-concurrency`, 640 MiB at the
+default 4) is deducted from the merge memory budget before the log part
+memory target is derived. Where the memory share binds (budget / 8 /
+merges), the target drops by 20 MiB at any concurrency. An explicit
+`--maintain-l1-part-memory-target-bytes` is not changed, and a derived
+target already at its 256 MiB floor stays there, so on such a host the
+builders' memory adds to the process's. The startup line `performance
+default resolved` carries `count_index_build` and
+`count_index_deduction_bytes`.
 
 ## Retention and garbage-collection configuration
 
@@ -2600,12 +2678,13 @@ not change the total of the tenant.
   is left, not a reserved quarter.
 - So the SQL memory of one tenant is still at most 50% of `MemTotal`.
 
-The three caches and the record-cache budget carve the memory budget
-(`MemTotal` less the overhead reserve: 2 GiB from 8 GiB of memory up, scaled
-down below it at the default ingest ceiling, as described below), not
-`MemTotal`. So the five ceilings (four carves and the SQL tenant ceiling)
-together come to about 82% of `MemTotal` on the reference host
-(26,328,149,523 of 32,212,254,720). They come to about 81% (26,027,501,812)
+The three caches carve the memory budget (`MemTotal` less the overhead
+reserve: 2 GiB from 8 GiB of memory up, scaled down below it at the default
+ingest ceiling, as described below), not `MemTotal`. The record-cache budget
+carves nothing: the record caches charge the shared remainder for what they
+hold. So the four ceilings (three carves and the SQL tenant ceiling)
+together come to about 80% of `MemTotal` on the reference host
+(25,726,854,102 of 32,212,254,720). They come to about 79% (25,426,206,391)
 on a loopback store, where the fetcher cache derives at 24%.
 
 ### Catalog resolve concurrency
@@ -2752,9 +2831,10 @@ further, and re-measure on a different budget or load.
 
 What the budget feeds:
 
-- The part of the budget that the four resolved hard carves do not claim
+- The part of the budget that the three resolved hard carves do not claim
   sizes a shared memory accountant. The per-tenant tracking of the SQL
-  executor reserves against that accountant. So a higher `--cache-max-bytes`
+  executor reserves against that accountant, and so do the catalog record
+  caches, for the bytes they hold. So a higher `--cache-max-bytes`
   on a memory-constrained host leaves less headroom for concurrent SQL
   queries, although separate flags configure the two.
 - A derived (not explicit-flag) `--sql-max-query-bytes` or
@@ -2765,24 +2845,27 @@ What the budget feeds:
 
 The 90% cap binds in these cases:
 
-- An S3 deployment whose effective memory is below about 12.6 GiB (about
-  11.7 GiB against a loopback endpoint, whose 24% fetch-cache share leaves a
+- An S3 deployment whose effective memory is below about 10.9 GiB (about
+  10.3 GiB against a loopback endpoint, whose 24% fetch-cache share leaves a
   slightly larger remainder), cgroup pods included.
 - A host with co-resident processes where available memory is well below
   total.
 
-The budget, its four carves, the SQL cap, and the remainder are computed
+The budget, its three carves, the SQL cap, and the remainder are computed
 once at startup from the host profile observed at that moment. Nothing about
 them changes while the process runs. A container whose cgroup limit or
 available memory changes later is not noticed until the next restart.
 
-Startup refuses when the four hard carves leave no strictly positive
-remainder, and the error names each figure. `--disable-cache` is exempt: a
+Startup refuses when the three hard carves leave no strictly positive
+remainder, and the error names each figure. It also refuses an explicit
+`--catalog-record-cache-max-bytes` above that remainder, naming the flag and
+the remainder; a derived record-cache budget is never refused, since the
+record caches decline what the remainder has no room for. `--disable-cache` is exempt: a
 process that builds none of the caches claims nothing against the budget, and
 the remainder is all of it.
 
 Every mode except gateway (`all`, `query`, `maintain`) needs a derived budget
-of at least 256 MiB after the overhead reserve, plus room for what its four
+of at least 256 MiB after the overhead reserve, plus room for what its three
 cache ceilings claim.
 
 ### Gateway mode memory
@@ -2822,8 +2905,8 @@ The current state is visible live at `/metrics`:
 
 | Metric | Meaning |
 |---|---|
-| `ravel_memory_budget_bytes` | The ceiling of the shared accountant. It is the `memory_remainder_bytes` of the startup log: the budget MINUS the four hard carves (three cache ceilings and the record-cache budget). It is not the pre-carve `memory_budget_bytes` figure logged beside it. `u64::MAX` means unlimited, which is what any host with unreadable memory reports regardless of the caps set on it. |
-| `ravel_memory_reserved_bytes` | The reserved total, split by a `component` label. `fetch` is the bytes held by fetch reservations on the PromQL and SQL paths, including distributed fragment slices and the startup cache warm pass, and by the catalog's snapshot-part and name-postings decodes, both while they are decoded and for as long as the catalog's decoded-output caches keep them (`ravel_catalog_decoded_cache_reserved_bytes` is that cached share). Where the budget is finite, those caches together hold at most 1% of it; a part or postings object larger than that is decoded for each query that needs it and not cached. `sql` is the rest of the reserved total: what the per-tenant accountants of the SQL executor hold. |
+| `ravel_memory_budget_bytes` | The ceiling of the shared accountant. It is the `memory_remainder_bytes` of the startup log: the budget MINUS the three hard carves (the three cache ceilings; the record caches charge this ceiling for what they hold instead of carving their own). It is not the pre-carve `memory_budget_bytes` figure logged beside it. `u64::MAX` means unlimited, which is what any host with unreadable memory reports regardless of the caps set on it. |
+| `ravel_memory_reserved_bytes` | The reserved total, split by a `component` label. `fetch` is the bytes held by fetch reservations on the PromQL and SQL paths, including distributed fragment slices and the startup cache warm pass, and by the catalog's snapshot-part and name-postings decodes, both while they are decoded and for as long as the catalog's decoded-output caches keep them (`ravel_catalog_decoded_cache_reserved_bytes` is that cached share). Where the budget is finite, those caches together hold at most 1% of it; a part or postings object larger than that is decoded for each query that needs it and not cached. `fetch` also holds the entries of the catalog's commit-record and compaction-record caches, which charge it for the bytes they hold up to `--catalog-record-cache-max-bytes`, above it only where the per-cache floors keep entries, and which no memory pressure evicts (`ravel_catalog_record_cache_held_bytes` is that share). `sql` is the rest of the reserved total: what the per-tenant accountants of the SQL executor hold. |
 | `ravel_memory_handoff_overlap_bytes` | The part of the `fetch` share whose bytes went through the read cache, hit or miss, whether or not the cache kept them. `0` when no read cache is configured. |
 
 `--cache-max-bytes` has a limited effect on how many times a logs statement
@@ -2847,7 +2930,7 @@ from:
 | `derived-loopback-cap` | The store is a loopback endpoint and neither the knob's own flag nor `--fetch-concurrency` was set, so a derived `max(8, 2 x cores)` above the cap is lowered to it. On `store_get_concurrency` the cap is 64; on `sql_partition_count` it is 32. |
 | `derived-available` | `memory_budget_bytes` only: no cgroup limit, derived from `MemAvailable`. |
 | `derived-cgroup` | `memory_budget_bytes` only: a cgroup memory limit is present, so the budget is that limit minus the reserve, ignoring `MemAvailable`. |
-| `budget-carve` | A fixed share of `memory_budget_bytes` and not of raw `MemTotal`. The three cache ceilings and the record-cache budget resolve to this on a host whose memory could be read or whose budget was set with `--memory-budget-bytes`. |
+| `budget-carve` | A fixed share of `memory_budget_bytes` and not of raw `MemTotal`. The three cache ceilings resolve to this on a host whose memory could be read or whose budget was set with `--memory-budget-bytes`; the record-cache budget, a share of the same budget that is charged rather than carved, resolves to `derived` there. |
 | `budget-carve-loopback` | The 24% share of the fetcher cache. It is resolved in place of `budget-carve` when the store is `s3` against a loopback endpoint and `--cache-max-bytes` is unset. |
 | `fallback` | No flag and no readable `MemTotal`, so the compiled-in constant is used. |
 
@@ -2863,11 +2946,11 @@ INFO performance default resolved setting="max_segments" value=1000000 source="d
 INFO performance default resolved setting="cache_max_bytes" value=7516192768 source="budget-carve"
 INFO performance default resolved setting="catalog_cache_max_bytes" value=1503238553 source="budget-carve"
 INFO performance default resolved setting="column_stats_cache_max_bytes" value=601295421 source="budget-carve"
-INFO performance default resolved setting="catalog_record_cache_max_bytes" value=601295421 source="budget-carve"
+INFO performance default resolved setting="catalog_record_cache_max_bytes" value=601295421 source="derived"
 INFO performance default resolved setting="memory_budget_bytes" value=30064771072 source="derived"
 INFO performance default resolved setting="memory_overhead_reserve_bytes" value=2147483648 source="derived"
-INFO performance default resolved setting="memory_hard_caps_bytes" value=10222022163 source="derived"
-INFO performance default resolved setting="memory_remainder_bytes" value=19842748909 source="derived"
+INFO performance default resolved setting="memory_hard_caps_bytes" value=9620726742 source="derived"
+INFO performance default resolved setting="memory_remainder_bytes" value=20444044330 source="derived"
 INFO performance default resolved setting="sql_max_query_bytes" value=16106127360 source="derived" clamped=false remainder_capped=false
 INFO performance default resolved setting="sql_tenant_max_bytes" value=16106127360 source="derived" raised=false remainder_capped=false
 INFO performance default resolved setting="gc_max_query_duration" value_ms=660000 source="derived"

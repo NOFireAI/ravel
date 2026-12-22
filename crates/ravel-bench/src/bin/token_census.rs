@@ -26,25 +26,38 @@
 //! the stop bound and `build_cpu_us_per_row` is noisy), every count index
 //! count compared equal and every `--expect-rows` total equals its term's
 //! indexed plus unindexed rows, 1 otherwise or on any error.
+//!
+//! `--output SHARD/HOUR` narrows either run to the named outputs, and the
+//! stamp says so. `--store gcs --gcs-bucket NAME` reads the tenant from GCS.
+//!
+//! `--s1c` runs S1c (issue #5263, ADR-5255 decision 11) instead, over the same
+//! served outputs: `ravel_bench::token_census::s1c` describes it. It prints a
+//! stamp, an `s1c_stamp` line, an `s1c_output` line per output, its figures,
+//! bands, a `ci_decide` line per gated row and an `s1c_decide` line. It is
+//! report-only: exit 0 whatever the decision, 1 on an error or a figure
+//! missing or printed twice.
 
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::{Parser, ValueEnum};
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser, ValueEnum};
 use ravel_bench::token_census::count_index::{
     self, BoundedCiBuilder, BoundedRun, CiRule, ExpectRows, bounded_mismatches,
 };
+use ravel_bench::token_census::selection::{OutputSelection, parse_output};
 use ravel_bench::token_census::{
     self, Census, CensusBuilder, CensusConfig, CensusUnit, Figure, OutputKey, QueryAnswer,
-    RowSetClass, complete, figure_line, figures, gate, query_tokens,
+    RowSetClass, complete, figure_line, figures, gate, query_tokens, s1c,
 };
 use ravel_bench::token_census_tenant::{
     FIXTURE_NOW_NS, Served, ShardSource, publish_fixture, resolve_served,
 };
 use ravel_catalog::SegmentRef;
 use ravel_logseg::RlogConfig;
+use ravel_object_store::gcs::{GcsConfig, GcsStore};
 use ravel_object_store::memory::MemoryStore;
-use ravel_object_store::s3::S3Store;
+use ravel_object_store::s3::{S3Config, S3Store};
 use ravel_object_store::{GetRange, ObjectStoreBackend};
 use ravel_types::{TenantHash, TenantId};
 use serde::Serialize;
@@ -53,6 +66,9 @@ use serde::Serialize;
 enum StoreKind {
     /// S3 from the `RAVEL_S3_*` environment.
     S3,
+    /// The GCS bucket --gcs-bucket names, with the environment's Application
+    /// Default Credentials.
+    Gcs,
 }
 
 #[derive(Parser, Debug)]
@@ -60,6 +76,9 @@ enum StoreKind {
 struct Args {
     #[arg(long, value_enum, default_value_t = StoreKind::S3)]
     store: StoreKind,
+    /// The bucket --store gcs reads; required with it and refused without it.
+    #[arg(long, required_if_eq("store", "gcs"))]
+    gcs_bucket: Option<String>,
     /// Run on the built-in fixture tenant in a memory store instead.
     #[arg(long)]
     fixture: bool,
@@ -75,6 +94,15 @@ struct Args {
     /// a value other than its current generation's count is refused.
     #[arg(long)]
     shard_count: Option<u32>,
+    /// A compaction output to run, by shard and ingest_hour_bucket number as
+    /// an s1c_output line prints them (repeatable): the census passes, or
+    /// --s1c, run the named outputs only, and the stamp's object, byte, row
+    /// and group figures count those alone. An output the tenant does not
+    /// serve and one named twice are refused. Without it, every served output
+    /// runs. Refused with --cell A, A2 or A3, whose registered totals are the
+    /// whole tenant's.
+    #[arg(long = "output", value_name = "SHARD/HOUR", value_parser = parse_output)]
+    outputs: Vec<OutputKey>,
     /// Index passes, each paired with a decode-only and a decode-and-tokenize
     /// pass and, with row sets on, an index-with-row-sets pass; CPU figures are
     /// the medians.
@@ -103,6 +131,103 @@ struct Args {
     /// the token must also be given as --term.
     #[arg(long = "expect-rows", value_parser = count_index::parse_expect_rows)]
     expect_rows: Vec<ExpectRows>,
+    /// Run S1c (ADR-5255 decision 11) instead of the census: each output's
+    /// rows re-compacted with the shipping count-index builder on, compared
+    /// with the census of the parts it published. --repeat is the number of
+    /// index-on and index-off compaction pairs the CPU figure is the median
+    /// of.
+    #[arg(long)]
+    s1c: bool,
+    /// With --s1c, TOKEN=N (repeatable): the outputs that must index TOKEN for
+    /// its coverage row to go; fewer is between.
+    #[arg(long = "expect-indexed", value_parser = s1c::parse_expect_indexed, requires = "s1c")]
+    expect_indexed: Vec<s1c::ExpectIndexed>,
+    /// With --s1c, the server-parts geometry: parts close on the
+    /// stored-target probe at 5,500,000 bytes, and any abandoned output is
+    /// STOP. Without it, the CLI geometry, where any abandonment is between.
+    #[arg(long, requires = "s1c")]
+    server_parts: bool,
+    /// With --s1c, the default-server geometry: the RLOG memory target
+    /// ravel-server derives at startup with default flags and the count-index
+    /// writer on, on the host the --server-host-* flags describe, with the
+    /// stored target equal to it; each output runs on the admission grant
+    /// that server gives a unit of its size while it ingests. The scatter
+    /// route stays off, unlike that server's, without --scatter-route. Any
+    /// abandoned output is STOP.
+    #[arg(long, requires = "s1c", conflicts_with = "server_parts")]
+    default_server_parts: bool,
+    /// With --default-server-parts, turn the scatter route on, as that server
+    /// has it, and the route's count-index builders, which no ravel-server
+    /// flag turns on: a unit the compactor sends to the route is built by its
+    /// range workers, and any other unit runs as without the flag.
+    #[arg(
+        long,
+        requires = "default_server_parts",
+        conflicts_with = "server_parts"
+    )]
+    scatter_route: bool,
+    /// With --default-server-parts, the server host's MemTotal in bytes; the
+    /// census host's without it.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    server_host_mem_total_bytes: Option<u64>,
+    /// With --default-server-parts, the server host's MemAvailable in bytes;
+    /// the census host's without it.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    server_host_mem_available_bytes: Option<u64>,
+    /// With --default-server-parts, the server process's resident set at
+    /// startup in bytes; the census process's without it.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    server_host_rss_bytes: Option<u64>,
+    /// With --default-server-parts, the server's cgroup memory limit in
+    /// bytes, or none for no finite limit; the census host's without it.
+    #[arg(long, value_parser = s1c::parse_cgroup_limit)]
+    server_host_cgroup_limit_bytes: Option<s1c::CgroupLimit>,
+    /// With --default-server-parts, the server host's usable cores, which
+    /// the CPU share, the admission grant and W1 and W2 derive from; the
+    /// census host's without it.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    server_host_cores: Option<u64>,
+    /// With --s1c, one of ADR-5255's cells (A, A2, A3, C1, C2, C3, D1, D2,
+    /// D3, S1): sets that cell's registered --expect-rows and --expect-indexed
+    /// (A, A2 and A3) and its part geometry (--server-parts for A2, C2 and D2,
+    /// --default-server-parts for A3, C3 and D3, --default-server-parts
+    /// --scatter-route for S1), which then cannot be given. S1, the scatter
+    /// builder's cell, runs over a tenant ingested in real order that is no
+    /// registered corpus: it takes the tenant's totals from --expect-rows and
+    /// cannot go without them. Without --cell no run decides GO.
+    #[arg(
+        long,
+        value_parser = s1c::parse_cell,
+        requires = "s1c",
+        conflicts_with_all = ["server_parts", "default_server_parts", "scatter_route"]
+    )]
+    cell: Option<s1c::S1cCellPreset>,
+    /// With --s1c, the level-2 worker count W2 every two-level output runs
+    /// with: the production value for the cell's geometry. Without it, W2 is
+    /// derived by the compactor: on --default-server-parts from each
+    /// output's server grant, otherwise on the census host's cores, and a
+    /// warning line says so.
+    #[arg(long, requires = "s1c", value_parser = clap::value_parser!(u64).range(1..))]
+    level2_workers: Option<u64>,
+    /// With --s1c, the route every output should take: single, two-level,
+    /// scatter (only with the scatter route on) or any. An output on another
+    /// route makes the cell between, never STOP, and is listed. With the
+    /// scatter route on, any reports the outputs and rows by route and gates
+    /// no route.
+    #[arg(long, requires = "s1c", value_parser = s1c::parse_expect_route)]
+    expect_route: Option<s1c::ExpectRoute>,
+    /// With --s1c, the rows of ingest-time order each seeded L0 input holds.
+    #[arg(
+        long,
+        requires = "s1c",
+        default_value_t = s1c::SEED_INPUT_ROWS as u64,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    input_rows: u64,
+    /// With --s1c, the directory the two-level merge writes its level-1 runs
+    /// and the scatter route its extents under (a per-process subdirectory is made in it).
+    #[arg(long, requires = "s1c")]
+    s1c_scratch_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -139,6 +264,14 @@ struct Stamp {
     /// bounded build (`/proc/self/clear_refs`); false when it could not be,
     /// and `ci_bounded_process_hwm_bytes` is the process's since start.
     ci_hwm_reset: bool,
+    /// `s3`, `gcs`, or `memory` for the fixture.
+    store: &'static str,
+    /// `all`, or the outputs --output named.
+    outputs_selected: OutputSelection,
+    /// Which outputs the object, byte, row and group figures above and
+    /// `rows` count.
+    counts_cover: &'static str,
+    rows: u64,
 }
 
 /// One output's bounded count index build.
@@ -175,12 +308,66 @@ struct Report<'a> {
 const CPU_CLOCK: &str = "CLOCK_PROCESS_CPUTIME_ID around each object's decode, tokenize, \
      index or index-with-row-sets work and each index encode, never around a GET";
 
-fn main() -> ExitCode {
+/// Exits with a usage error, as clap does for a conflict it finds itself.
+fn refuse(message: String) -> ! {
+    Args::command()
+        .error(ErrorKind::ArgumentConflict, message)
+        .exit()
+}
+
+/// The parsed flags. A cell that registers its expectations refuses the flags
+/// that would replace them, and --output, which would hold a part of the
+/// tenant to the whole tenant's totals; S1 registers none and takes them.
+fn parse_args() -> Args {
     let args = Args::parse();
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
+    if let Some(p) = &args.cell {
+        let preset = p.cell != s1c::S1cCellName::S1;
+        let registers_totals = !p.expect_rows.is_empty() || !p.expect_indexed.is_empty();
+        for (refused, flag) in [
+            (
+                preset && !args.expect_rows.is_empty(),
+                "--expect-rows <EXPECT_ROWS>",
+            ),
+            (
+                preset && !args.expect_indexed.is_empty(),
+                "--expect-indexed <EXPECT_INDEXED>",
+            ),
+            (
+                registers_totals && !args.outputs.is_empty(),
+                "--output <SHARD/HOUR>",
+            ),
+        ] {
+            if refused {
+                refuse(format!(
+                    "the argument '--cell {:?}' cannot be used with '{flag}'",
+                    p.cell
+                ));
+            }
+        }
+    }
+    if args.gcs_bucket.is_some() && !matches!(args.store, StoreKind::Gcs) {
+        refuse(
+            "the argument '--gcs-bucket <GCS_BUCKET>' cannot be used with '--store s3': it names \
+             the bucket of '--store gcs'"
+                .into(),
+        );
+    }
+    args
+}
+
+fn main() -> ExitCode {
+    let args = parse_args();
+    // S1c runs compaction, whose level-2 workers and encodes run as tasks.
+    let rt = if args.s1c {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    };
+    let rt = match rt {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("error: runtime: {e}");
@@ -206,11 +393,81 @@ fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
     v.map_or_else(|| "none".to_string(), |v| v.to_string())
 }
 
-async fn run(args: &Args) -> Result<bool, String> {
+/// The store a run reads, before it is built.
+enum StoreTarget {
+    S3(S3Config),
+    Gcs(GcsConfig),
+}
+
+fn store_target(args: &Args) -> Result<StoreTarget, String> {
+    Ok(match args.store {
+        StoreKind::S3 => StoreTarget::S3(ravel_bench::harness::s3_config_from_env()),
+        StoreKind::Gcs => StoreTarget::Gcs(GcsConfig::new(
+            args.gcs_bucket
+                .as_deref()
+                .ok_or("--store gcs requires --gcs-bucket")?,
+        )),
+    })
+}
+
+/// A tenant to census: its store, that store's stamp name, and the time the
+/// resolve runs at.
+struct Source {
+    store: Arc<dyn ObjectStoreBackend>,
+    store_name: &'static str,
+    tenant: TenantHash,
+    now_ns: i64,
+}
+
+fn open_store(target: StoreTarget) -> Result<(Arc<dyn ObjectStoreBackend>, &'static str), String> {
+    Ok(match target {
+        StoreTarget::S3(config) => (
+            Arc::new(S3Store::new(config).map_err(|e| format!("S3 store: {e}"))?),
+            "s3",
+        ),
+        StoreTarget::Gcs(config) => (
+            Arc::new(GcsStore::new(config).map_err(|e| format!("GCS store: {e}"))?),
+            "gcs",
+        ),
+    })
+}
+
+async fn open_source(args: &Args) -> Result<Source, String> {
+    if args.fixture {
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let tenant = TenantId::new("token-census-fixture").hash();
+        publish_fixture(Arc::clone(&store), tenant).await?;
+        return Ok(Source {
+            store,
+            store_name: "memory",
+            tenant,
+            now_ns: FIXTURE_NOW_NS,
+        });
+    }
+    let tenant = match (&args.tenant_hash, &args.tenant) {
+        (Some(h), _) => TenantHash::from_hex(h).map_err(|e| format!("--tenant-hash: {e}"))?,
+        (None, Some(t)) => TenantId::new(t).hash(),
+        (None, None) => return Err("name the tenant: --tenant-hash or --tenant".into()),
+    };
+    let (store, store_name) = open_store(store_target(args)?)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("clock: {e}"))?;
+    let now_ns = i64::try_from(now.as_nanos()).map_err(|_| "clock past i64 ns")?;
+    Ok(Source {
+        store,
+        store_name,
+        tenant,
+        now_ns,
+    })
+}
+
+/// The flag checks that need no store; returns the outputs --output selects.
+fn check_flags(args: &Args) -> Result<OutputSelection, String> {
     if args.repeat == 0 {
         return Err("--repeat must be at least 1".into());
     }
-    let sketch_width = count_index::sketch_width(args.ci_sketch_width)?;
+    count_index::sketch_width(args.ci_sketch_width)?;
     let mut expected_seen = std::collections::BTreeSet::new();
     for e in &args.expect_rows {
         if !expected_seen.insert(&e.token) {
@@ -232,32 +489,27 @@ async fn run(args: &Args) -> Result<bool, String> {
             ));
         }
     }
-    let (store, tenant, now_ns): (Arc<dyn ObjectStoreBackend>, TenantHash, i64) = if args.fixture {
-        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
-        let tenant = TenantId::new("token-census-fixture").hash();
-        publish_fixture(Arc::clone(&store), tenant).await?;
-        (store, tenant, FIXTURE_NOW_NS)
-    } else {
-        let tenant = match (&args.tenant_hash, &args.tenant) {
-            (Some(h), _) => TenantHash::from_hex(h).map_err(|e| format!("--tenant-hash: {e}"))?,
-            (None, Some(t)) => TenantId::new(t).hash(),
-            (None, None) => return Err("name the tenant: --tenant-hash or --tenant".into()),
-        };
-        let store: Arc<dyn ObjectStoreBackend> = match args.store {
-            StoreKind::S3 => Arc::new(
-                S3Store::new(ravel_bench::harness::s3_config_from_env())
-                    .map_err(|e| format!("S3 store: {e}"))?,
-            ),
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| format!("clock: {e}"))?;
-        let now_ns = i64::try_from(now.as_nanos()).map_err(|_| "clock past i64 ns")?;
-        (store, tenant, now_ns)
-    };
+    OutputSelection::new(&args.outputs).map_err(|e| e.to_string())
+}
 
-    let served: Served =
-        resolve_served(Arc::clone(&store), tenant, now_ns, args.shard_count).await?;
+async fn run(args: &Args) -> Result<bool, String> {
+    let selection = check_flags(args)?;
+    run_on(args, selection, open_source(args).await?).await
+}
+
+/// The run `args` asks for, over `selection`'s outputs of `source`.
+async fn run_on(args: &Args, selection: OutputSelection, source: Source) -> Result<bool, String> {
+    let Source {
+        store,
+        store_name,
+        tenant,
+        now_ns,
+    } = source;
+    let sketch_width = count_index::sketch_width(args.ci_sketch_width)?;
+    let served: Served = resolve_served(Arc::clone(&store), tenant, now_ns, args.shard_count)
+        .await?
+        .select(selection)
+        .map_err(|e| e.to_string())?;
     let live_bytes = served.live_bytes();
     let outputs = served.outputs();
     // On stderr before the passes, so a run killed mid-build still says what it
@@ -269,12 +521,16 @@ async fn run(args: &Args) -> Result<bool, String> {
         .unwrap_or((0, 0));
     eprintln!(
         "plan objects={} live_bytes={live_bytes} groups={} largest_group_bytes={} \
-         largest_group_objects={}",
+         largest_group_objects={} outputs_selected={}",
         served.segments.len(),
         outputs.len(),
         largest.0,
-        largest.1
+        largest.1,
+        served.selection
     );
+    if args.s1c {
+        return run_s1c(args, store, store_name, tenant, &served, &outputs).await;
+    }
 
     // Sides: decode only, decode and tokenize, base index, and, with row
     // sets on, the index with row sets.
@@ -389,13 +645,17 @@ async fn run(args: &Args) -> Result<bool, String> {
         cpu_clock: CPU_CLOCK,
         ci_sketch_width: sketch_width,
         ci_hwm_reset: hwm_reset,
+        store: store_name,
+        outputs_selected: served.selection.clone(),
+        counts_cover: served.selection.counts_cover(),
+        rows: census.rows,
     };
     println!(
         "stamp git={} arch={} nproc={} mem_total_kib={} tenant={} shard_count={} \
          shard_generations={} shard_source={} watermark_hour={} pending_erasure={} objects={} \
          objects_l0={} objects_l1={} live_bytes={} unit={} groups={} largest_group_rows={} \
          largest_group_objects={} peak_tracked_bytes_sum={} profile={} ci_sketch_width={} \
-         ci_hwm_reset={}",
+         ci_hwm_reset={} store={} outputs_selected={} counts_cover={} rows={}",
         stamp.git,
         stamp.arch,
         stamp.nproc,
@@ -418,6 +678,10 @@ async fn run(args: &Args) -> Result<bool, String> {
         stamp.profile,
         stamp.ci_sketch_width,
         stamp.ci_hwm_reset,
+        stamp.store,
+        stamp.outputs_selected,
+        stamp.counts_cover,
+        stamp.rows,
     );
 
     let figs = figures(
@@ -506,6 +770,291 @@ async fn run(args: &Args) -> Result<bool, String> {
         );
     }
     Ok(ok && refused.is_none() && ci_exact)
+}
+
+#[derive(Serialize)]
+struct S1cReport<'a> {
+    stamp: &'a str,
+    store: &'a str,
+    outputs_selected: &'a OutputSelection,
+    counts_cover: &'a str,
+    s1c_stamp: &'a str,
+    cell: &'a s1c::S1cCell,
+    tokens: &'a [String],
+    expect_rows: &'a [ExpectRows],
+    expect_indexed: &'a [s1c::ExpectIndexed],
+    figures: &'a [Figure],
+    complete: bool,
+    decision: Option<token_census::Decision>,
+    decide_lines: &'a [String],
+}
+
+/// The server host the --server-host-* flags describe, each field the census
+/// host's own reading where its flag is not given.
+fn server_host(args: &Args) -> Result<s1c::ServerHost, String> {
+    let mut host = s1c::ServerHost::census_host();
+    if let Some(c) = args.server_host_cores {
+        host.cores = usize::try_from(c).map_err(|_| "--server-host-cores past usize")?;
+        host.flags.push("cores");
+    }
+    if let Some(b) = args.server_host_mem_total_bytes {
+        host.mem_total_bytes = Some(b);
+        host.flags.push("mem_total");
+    }
+    if let Some(b) = args.server_host_mem_available_bytes {
+        host.mem_available_bytes = Some(b);
+        host.flags.push("mem_available");
+    }
+    if let Some(b) = args.server_host_rss_bytes {
+        host.own_rss_bytes = Some(b);
+        host.flags.push("rss");
+    }
+    if let Some(s1c::CgroupLimit(limit)) = args.server_host_cgroup_limit_bytes {
+        host.cgroup_limit_bytes = limit;
+        host.flags.push("cgroup_limit");
+    }
+    Ok(host)
+}
+
+/// S1c over `outputs`, the selected served ones: one stamp line, the cell's S1c stamp, one
+/// `s1c_output` line per output, one `figure` line per figure, the bands, a
+/// `ci_decide` line per gated row and the cell's `s1c_decide` line. True
+/// when every figure is present exactly once, whatever the decision.
+async fn run_s1c(
+    args: &Args,
+    store: Arc<dyn ObjectStoreBackend>,
+    store_name: &'static str,
+    tenant: TenantHash,
+    served: &Served,
+    outputs: &[(OutputKey, Vec<&SegmentRef>)],
+) -> Result<bool, String> {
+    let root = args
+        .s1c_scratch_dir
+        .clone()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("ravel-s1c-{}", std::process::id()));
+    // --cell conflicts with the flags it sets, so a cell's expectations are
+    // its preset's or none; S1 sets no expectation and takes the flags'.
+    let (expect_rows, expect_indexed, parts, scatter_route) = match &args.cell {
+        Some(p) if p.cell != s1c::S1cCellName::S1 => (
+            p.expect_rows.clone(),
+            p.expect_indexed.clone(),
+            p.parts,
+            p.scatter_route,
+        ),
+        Some(p) => (
+            args.expect_rows.clone(),
+            args.expect_indexed.clone(),
+            p.parts,
+            p.scatter_route,
+        ),
+        None => (
+            args.expect_rows.clone(),
+            args.expect_indexed.clone(),
+            if args.default_server_parts {
+                s1c::S1cPartsKind::DefaultServer
+            } else if args.server_parts {
+                s1c::S1cPartsKind::Server
+            } else {
+                s1c::S1cPartsKind::Cli
+            },
+            args.scatter_route,
+        ),
+    };
+    let host_flags: Vec<&str> = [
+        (
+            args.server_host_mem_total_bytes.is_some(),
+            "--server-host-mem-total-bytes",
+        ),
+        (
+            args.server_host_mem_available_bytes.is_some(),
+            "--server-host-mem-available-bytes",
+        ),
+        (
+            args.server_host_rss_bytes.is_some(),
+            "--server-host-rss-bytes",
+        ),
+        (
+            args.server_host_cgroup_limit_bytes.is_some(),
+            "--server-host-cgroup-limit-bytes",
+        ),
+        (args.server_host_cores.is_some(), "--server-host-cores"),
+    ]
+    .into_iter()
+    .filter_map(|(set, flag)| set.then_some(flag))
+    .collect();
+    if !host_flags.is_empty() && parts != s1c::S1cPartsKind::DefaultServer {
+        return Err(format!(
+            "{} applies only to --default-server-parts or a cell that sets it (A3, C3, D3, S1)",
+            host_flags.join(", ")
+        ));
+    }
+    let level2_workers = args
+        .level2_workers
+        .map(|w| usize::try_from(w).map_err(|_| "--level2-workers past usize"))
+        .transpose()?;
+    let mut geometry = match parts {
+        s1c::S1cPartsKind::DefaultServer => {
+            s1c::S1cGeometry::default_server(server_host(args)?, root.clone(), level2_workers)?
+        }
+        s1c::S1cPartsKind::Server | s1c::S1cPartsKind::Cli => s1c::S1cGeometry::production(
+            parts == s1c::S1cPartsKind::Server,
+            ravel_maintain::detect_host_memory_total_bytes(),
+            root.clone(),
+            level2_workers,
+        ),
+    };
+    if scatter_route {
+        geometry = geometry.with_scatter_route()?;
+    }
+    geometry.seed_input_rows =
+        usize::try_from(args.input_rows).map_err(|_| "--input-rows past usize")?;
+    let expect_route = args.expect_route.unwrap_or(s1c::ExpectRoute::Any);
+    if expect_route == s1c::ExpectRoute::Scatter && !scatter_route {
+        return Err(
+            "--expect-route scatter needs --scatter-route or --cell S1: with the \
+                    scatter route off no output takes it"
+                .into(),
+        );
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for e in &expect_indexed {
+        if !seen.insert(&e.token) {
+            return Err(format!(
+                "--expect-indexed names the token {:?} twice; name each token once",
+                e.token
+            ));
+        }
+    }
+    let tokens = s1c::s1c_tokens(&args.terms, &expect_rows, &expect_indexed);
+    let keyed: Vec<(OutputKey, Vec<s1c::S1cSource>)> = outputs
+        .iter()
+        .map(|(k, segs)| {
+            let sources = segs
+                .iter()
+                .map(|s| s1c::S1cSource {
+                    key: s.data_object_key.clone(),
+                    declared: s
+                        .declared_column_stats
+                        .as_slice()
+                        .iter()
+                        .map(|d| (d.name().to_string(), d.declared_type()))
+                        .collect(),
+                })
+                .collect();
+            (*k, sources)
+        })
+        .collect();
+    let cell = s1c::run_cell(
+        tenant,
+        &keyed,
+        served.live_bytes(),
+        &geometry,
+        &tokens,
+        args.repeat,
+        s1c::store_getter(store),
+    )
+    .await;
+    // The scratch root is a cache; a failed removal is reported, not fatal.
+    if let Err(e) = std::fs::remove_dir_all(&root)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("note: scratch {} not removed: {e}", root.display());
+    }
+    let cell = cell.map_err(|e| e.to_string())?;
+
+    let (git, arch, nproc, mem_total_kib) = token_census::host();
+    let stamp = format!(
+        "stamp git={git} arch={arch} nproc={nproc} mem_total_kib={mem_total_kib} tenant={} \
+         shard_count={} shard_generations={} shard_source={} watermark_hour={} \
+         pending_erasure={} objects={} objects_l0={} objects_l1={} live_bytes={} groups={} \
+         profile={} store={store_name} outputs_selected={} counts_cover={} rows={}",
+        tenant.to_hex(),
+        served.shard_count,
+        served.shard_generations,
+        served.shard_source.name(),
+        opt(served.watermark_hour),
+        served.pending_erasure,
+        served.segments.len(),
+        served.objects_l0,
+        served.objects_l1,
+        served.live_bytes(),
+        outputs.len(),
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+        served.selection,
+        served.selection.counts_cover(),
+        cell.outputs.iter().map(|o| o.rows).sum::<u64>(),
+    );
+    println!("{stamp}");
+    if let Some(w) = geometry.w2_warning() {
+        println!("{w}");
+    }
+    let s1c_stamp = format!(
+        "{} cell={}",
+        cell.stamp_line(args.repeat, expect_route),
+        args.cell
+            .as_ref()
+            .map_or_else(|| "none".to_string(), |p| format!("{:?}", p.cell))
+    );
+    println!("{s1c_stamp}");
+    for o in &cell.outputs {
+        println!("{}", o.line());
+        println!("{}", o.settings_line());
+    }
+    let figs = s1c::s1c_figures(&cell, &tokens, &expect_rows);
+    for f in &figs {
+        println!("{}", s1c::s1c_figure_line(&figs, f));
+    }
+    for line in s1c::s1c_band_lines(geometry.budget_bytes, parts, scatter_route) {
+        println!("{line}");
+    }
+    let gates = s1c::S1cGates {
+        expect_rows: &expect_rows,
+        expect_indexed: &expect_indexed,
+        budget_bytes: geometry.budget_bytes,
+        parts,
+        part_closings: cell.part_closings(),
+        repeat: args.repeat,
+        cell: args.cell.as_ref().map(|p| p.cell),
+        expect_route,
+        route_mismatches: cell.route_mismatches(expect_route),
+        level2_workers: geometry.level2_workers,
+        order_offenders: cell.order_offenders(),
+        not_built: cell.not_built(),
+        scatter_route,
+        mixed_route_pairs: cell.mixed_route_pairs(),
+        mixed_worker_pairs: cell.mixed_worker_pairs(),
+    };
+    let (decide_lines, decision) = s1c::s1c_decide(&figs, &gates);
+    for line in &decide_lines {
+        println!("{line}");
+    }
+    let ok = s1c::s1c_complete(&figs, &tokens, &expect_rows, scatter_route);
+    let report = S1cReport {
+        stamp: &stamp,
+        store: store_name,
+        outputs_selected: &served.selection,
+        counts_cover: served.selection.counts_cover(),
+        s1c_stamp: &s1c_stamp,
+        cell: &cell,
+        tokens: &tokens,
+        expect_rows: &expect_rows,
+        expect_indexed: &expect_indexed,
+        figures: &figs,
+        complete: ok,
+        decision,
+        decide_lines: &decide_lines,
+    };
+    let json = serde_json::to_string_pretty(&report).map_err(|e| format!("report: {e}"))?;
+    std::fs::write(&args.out, json).map_err(|e| format!("write {}: {e}", args.out.display()))?;
+    if !ok {
+        println!("incomplete: a figure is missing or repeated");
+    }
+    Ok(ok)
 }
 
 /// Resets the process's resident high-water mark to its current resident
@@ -694,6 +1243,118 @@ fn query_line(q: &QueryAnswer) -> String {
                 "query {term:?} is {} tokens {tokens:?}; not counted",
                 tokens.len()
             )
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use ravel_object_store::gcs::fake::FakeGcs;
+    use ravel_object_store::instrument::InstrumentedStore;
+
+    use super::*;
+
+    const BUCKET: &str = "token-census";
+    const TENANT: &str = "token-census-fixture";
+
+    fn writes(fake: &FakeGcs) -> Vec<String> {
+        fake.requests()
+            .iter()
+            .filter(|r| !matches!(r.method.as_str(), "GET" | "HEAD"))
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect()
+    }
+
+    /// A `--store gcs` run, the census and `--s1c`, over the fixture tenant in
+    /// a fake GCS bucket: the store is the one the flags build, pointed at the
+    /// fake's endpoint, and the run issues no PUT and no DELETE, by the store
+    /// calls and by the requests the endpoint received. With `--output` it
+    /// reads that output's data objects only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gcs_run_writes_nothing_to_the_store() {
+        let fake = FakeGcs::start(BUCKET).await.unwrap();
+        let tenant = TenantId::new(TENANT).hash();
+        let layout = publish_fixture(Arc::new(GcsStore::new(fake.config()).unwrap()), tenant)
+            .await
+            .unwrap();
+        // The endpoint records the writes a run would issue.
+        assert!(!writes(&fake).is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        for (mode, output) in [
+            (None, None),
+            (None, Some("1/1")),
+            (Some("--s1c"), None),
+            (Some("--s1c"), Some("1/1")),
+        ] {
+            let case = format!("{mode:?} {output:?}");
+            fake.clear_requests();
+            let report = dir.path().join("report.json");
+            let mut argv = vec![
+                "token_census",
+                "--store",
+                "gcs",
+                "--gcs-bucket",
+                BUCKET,
+                "--tenant",
+                TENANT,
+                "--repeat",
+                "1",
+                "--out",
+                report.to_str().unwrap(),
+            ];
+            argv.extend(mode);
+            argv.extend(output.iter().flat_map(|o| ["--output", *o]));
+            let args = Args::try_parse_from(argv).unwrap();
+
+            let StoreTarget::Gcs(mut config) = store_target(&args).unwrap() else {
+                panic!("--store gcs builds a GCS store");
+            };
+            assert_eq!(config.bucket, BUCKET);
+            assert_eq!(config.base_url, None);
+            let endpoint = fake.config();
+            config.base_url = endpoint.base_url;
+            config.allow_http = endpoint.allow_http;
+            config.skip_signature = endpoint.skip_signature;
+            let (store, store_name) = open_store(StoreTarget::Gcs(config)).unwrap();
+            let store = Arc::new(InstrumentedStore::new(store));
+            let metrics = store.metrics();
+
+            let selection = check_flags(&args).unwrap();
+            let source = Source {
+                store,
+                store_name,
+                tenant,
+                now_ns: FIXTURE_NOW_NS,
+            };
+            assert!(run_on(&args, selection, source).await.unwrap(), "{case}");
+
+            let calls = metrics.snapshot();
+            assert_eq!((calls.put.calls, calls.delete.calls), (0, 0), "{case}");
+            assert!(calls.get.calls > 0 && calls.list_calls() > 0, "{case}");
+            // Of the fixture's served objects, the last is output 1/1's.
+            let requests = fake.requests();
+            let read: Vec<bool> = layout
+                .served
+                .iter()
+                .map(|o| requests.iter().any(|r| r.is_object(BUCKET, &o.key)))
+                .collect();
+            let unnamed = output.is_none();
+            assert_eq!(read, [unnamed, unnamed, unnamed, true], "{case}");
+            assert_eq!(writes(&fake), Vec::<String>::new(), "{case}");
+
+            let json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+            let (named, stamp) = match mode {
+                None => (&json["stamp"], None),
+                Some(_) => (&json, json["stamp"].as_str()),
+            };
+            assert_eq!(named["store"], "gcs", "{case}");
+            assert_eq!(named["outputs_selected"], output.unwrap_or("all"), "{case}");
+            if let Some(stamp) = stamp {
+                assert!(stamp.contains(" store=gcs "), "{stamp}");
+            }
         }
     }
 }

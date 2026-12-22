@@ -545,8 +545,17 @@ pub enum SqlError {
     /// `classify_shared`, and by `slice_refusal` (crate::distributed) for a
     /// worker's fetch memory refusal, with class `BudgetExceeded` and the
     /// worker's message.
-    #[error("{message}")]
-    Shared { class: ErrorClass, message: String },
+    ///
+    /// `message` is the original's `client_message()` and the only part a
+    /// client may see. `detail` is the original's full `Display`, which can
+    /// name an object key or backend text: it is this variant's `Display`, for
+    /// the server log only.
+    #[error("{detail}")]
+    Shared {
+        class: ErrorClass,
+        message: String,
+        detail: String,
+    },
 }
 
 impl From<ParquetQueryError> for SqlError {
@@ -1936,6 +1945,7 @@ mod tests {
         let shared = SqlError::Shared {
             class: ErrorClass::Unavailable,
             message: MSG_CORRUPT.to_string(),
+            detail: LEAKY_KEY.to_string(),
         };
         assert_eq!(shared.class(), ErrorClass::Unavailable);
         assert_eq!(

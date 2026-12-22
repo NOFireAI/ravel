@@ -335,6 +335,9 @@ What changes:
   front of it. ADR-0109 decisions 5 and 7 stand as ADR-0109 wrote them, and
   ADR-0109 carries an amendment saying so. The width gate's result stands as
   a measurement; it gates nothing while decision 1 is parked.
+  ADR-5213 later amends ADR-0109 decisions 5 and 7, and decisions 1 to 4
+  of this ADR stay parked for row input; direct OTLP/HTTP log pieces are a
+  separate input (see the direct OTLP log decode amendment below).
 - **What would reopen decision 1.** A fold with no dense value slots: the
   intermediate inside `from_records` holds one 32-byte slot per record per
   distinct key, where the batch it returns holds a value only for the
@@ -347,6 +350,8 @@ What changes:
   the row builder's. That is a new decision and needs its own ADR or a
   further amendment here. The implementation branch of #2564 is kept as
   reference for it.
+  The sparse-shape gate also applies to direct OTLP/HTTP log pieces (see
+  the direct OTLP log decode amendment below).
 - **Decision 5 applies to both builders.** Each builder is to encode the stream
   directory through an encode-side entry point over borrowed entries, into a
   buffer sized for its content.
@@ -391,3 +396,128 @@ What changes:
   peak falls before the point where they are dropped, and those drops do
   not lower it on this corpus; where in the builder it now falls was not
   located. At 1 and 1,000 streams none of them is live at the peak.
+
+## Amendment (2026-12-15): the direct OTLP log decode amendment (ADR-5213, #5213)
+
+<!-- amendment-applies: sections="Amendment (2026-10-05): routing is parked; decisions 5 and 6 apply to both builders" pointer="direct OTLP log decode amendment" -->
+
+ADR-5213 (epic #5213) adds a direct path for clean OTLP/HTTP log requests.
+A walker reads the protobuf wire bytes once and appends each cell to one
+`ColumnarLogBatch` piece per shard. The shard buffers the pieces on its
+columnar path, and the flush pushes them to the columnar builder. That is a
+new input to the columnar builder. It is not the routing of row-shaped
+input that decisions 1 to 4 describe.
+
+- **Decisions 1 to 4 stay parked for row input.** Rows, including gRPC logs
+  and every OTLP/HTTP request that bails to prost, keep today's path: the
+  shard converts them to a `ColumnarLogBatch` with `try_from_rows` at flush
+  and pushes that batch (ADR-3492 D2; `flush_rows_batch` in
+  crates/ravel-ingest/src/log_shard.rs). Decisions 1 to 4 would change how
+  that conversion is built, and they stay parked.
+- **The sparse-shape gate also applies to direct pieces.** At the sparse
+  shapes in the table of the amendment of 2026-10-05 (20,000 rows at
+  K = 100, 1,000 and 10,000; 200,000 rows at K = 1,000), the peak of the
+  direct pieces is to be no higher than the row builder's. ADR-5213's task
+  T3 owns this gate for pieces (ADR-5213, Consequences). The baseline is
+  now today's row flush, not the row builder (see the row flush baseline
+  amendment below).
+- **The bound on a piece** is the one ADR-5213's Consequences state. A
+  request over the walker's distinct-column cap bails to the row path
+  (ADR-5213 decision 2).
+
+## Amendment (2026-12-15): the row flush baseline amendment (#5221)
+
+<!-- amendment-applies: sections="Amendment (2026-12-15): the direct OTLP log decode amendment (ADR-5213, #5213)" pointer="row flush baseline amendment" -->
+
+The direct OTLP log decode amendment names the row builder as the baseline
+of the sparse-shape gate for pieces. Production rows no longer go through
+the row builder. A row buffer's flush builds one batch with
+`ColumnarLogBatch::try_from_rows` and pushes it with `push_columnar`
+(`flush_rows_batch` in crates/ravel-ingest/src/log_shard.rs). That flush is
+the path pieces replace, so it is the baseline.
+
+The gate is measured like for like, through a one-shard
+`LogIngestRouter`. The row arm buffers the records with `write` and
+flushes. The pieces arm hands 1,024-row pieces, appended cell by cell with
+no distinct-column cap, to `submit_pieces` one at a time, and flushes.
+Each arm builds its input inside the measurement. Heap at its global
+maximum (`tests/mixed_shape_memory.rs` in ravel-ingest), measured
+2026-12-16 after `ColumnarCellAppender::finish` began shrinking each piece
+to its length (#5246). The pieces column of 2026-12-15, before the shrink,
+read 21.0, 33.1, 51.0 and 201.0 MB; the row flush is unchanged.
+
+| Shape | Row flush | Pieces | Gate |
+|---|---|---|---|
+| 20,000 rows, K = 100 | 26.5 MB | 20.1 MB | holds |
+| 20,000 rows, K = 1,000 | 29.4 MB | 30.6 MB | misses, 4.1% above |
+| 20,000 rows, K = 10,000 | 73.2 MB | 47.6 MB | holds |
+| 200,000 rows, K = 1,000 | 270.9 MB | 176.8 MB | holds |
+
+The test pins each figure within 10%. Where the gate holds it asserts the
+pieces peak is at or under the row flush's. At 20,000 rows and K = 1,000
+it asserts the miss, so it fails once the pieces come under, to be turned
+into the gate. The excess is not yet attributed by allocation site. Each
+of the 20 pieces draws 10,240 cells from the 1,000 keys, so each carries
+columns for most of them, where the row flush builds one batch. The
+200,000-row shape runs only with `RAVEL_SLOW_MEMORY_TESTS=1`.
+
+These figures hold for 1,024-row pieces with no column cap only. The
+2026-12-16 run is the re-run ADR-5213's task T4 (#5222) owed, at those
+1,024-row pieces and no column cap. The walker hands one piece per shard
+per request, not fixed 1,024-row pieces, and the distinct-column cap is
+T5's to pick. T5 re-runs the pieces arm at the cap it picks, and brings
+the K = 1,000 shape under the row flush or records why it cannot. T5 did
+not re-run it; the coalesced pieces amendment below records the re-run at
+the walker's piece size and cap, and the gate it now asserts at every
+shape that builds pieces.
+
+## Amendment (2026-12-17): the coalesced pieces amendment (#5285)
+
+<!-- amendment-applies: sections="Amendment (2026-12-15): the row flush baseline amendment (#5221)" pointer="coalesced pieces amendment" -->
+
+Issue #5285 re-ran the sparse-shape gate for pieces at the direct path's
+real piece size and column cap. The pieces arm of `tests/mixed_shape_memory.rs`
+in ravel-ingest now hands the router 500-row pieces, one per shard of a
+2,000-line request on 4 shards. Each is built under the walker's
+1,000-column cap (`max_columns`, the writer's `max_dynamic_columns`). A
+request whose piece would pass the cap takes the row path, as the walker's
+`column_cap` bail sends it, so the arm writes its rows with `write`.
+
+The gate has two baselines, each asserted with no tolerance. The first is
+the row flush in two writes, the baseline of #5221's row flush baseline
+amendment: at every shape where the arm builds a piece, the pieces peak at
+or under it. The second is the row flush of the same requests, each
+500-row request buffered with `write` and then the flush: the pieces peak
+at or under it at every shape. Neither baseline is always the lower: the
+two-write flush peaks 5,830 bytes under the same-requests flush at
+K = 1,000 (29,359,860 against 29,365,690) and 29,254 bytes under it at
+200,000 rows (270,943,132 against 270,972,386), and 18,322 bytes over it
+at K = 100 (26,493,844 against 26,475,522). The test
+also pins each figure within 10%. At K = 10,000 every request takes the
+row path and no piece is built, so the pieces arm is the row flush of the
+same requests, 73,205,672 bytes, 5,830 bytes above the same rows in two
+writes (73,199,842), and the shape pins only that routing.
+
+At 500-row pieces the K = 1,000 shape missed by more than at 1,024-row
+pieces: 35.2 MB against 29.4 MB. The shard buffer now merges runs of small
+pieces into one batch with the same rows in the same order (ADR-5213's
+coalesced pieces amendment gives the rule), and with that merge every
+shape that builds pieces holds against both baselines. Heap at its global
+maximum, release build, measured 2026-12-17 on this repository's fleet
+executor (x86_64, AMD EPYC 7R13). Pieces are 500 rows under a
+1,000-column cap. The test cases are
+`pieces_peak_is_at_most_the_row_flushs_at_20k_rows_100_keys`, `_1k_keys`,
+`_200k_rows_1k_keys`, and
+`no_pieces_at_20k_rows_10k_keys_every_request_takes_the_row_path`.
+
+| Shape | Row flush, two writes | Row flush, 500-row writes | Pieces, coalescing off | Pieces, coalescing on | Gate | Source |
+|---|---|---|---|---|---|---|
+| 20,000 rows, K = 100 | 26.5 MB | 26.5 MB | 20.7 MB | 19.7 MB | holds | `mixed_shape_memory`, `..._20k_rows_100_keys`, measured 2026-12-17, x86_64, AMD EPYC 7R13 |
+| 20,000 rows, K = 1,000 | 29.4 MB | 29.4 MB | 35.2 MB | 27.9 MB | holds | `mixed_shape_memory`, `..._20k_rows_1k_keys`, measured 2026-12-17, x86_64, AMD EPYC 7R13 |
+| 20,000 rows, K = 10,000 | 73.2 MB | 73.2 MB | 73.2 MB, 40 row writes | 73.2 MB, 40 row writes | no pieces: the column cap sends every request to the row path | `mixed_shape_memory`, `no_pieces_at_20k_rows_10k_keys_...`, measured 2026-12-17, x86_64, AMD EPYC 7R13 |
+| 200,000 rows, K = 1,000 | 270.9 MB | 271.0 MB | 223.4 MB | 143.5 MB | holds | `mixed_shape_memory`, `..._200k_rows_1k_keys`, measured 2026-12-17, x86_64, AMD EPYC 7R13 |
+
+The coalescing-off column is the first run at this piece size, before the
+merge existed; the test no longer has an arm without it. The 200,000-row
+shape runs only with `RAVEL_SLOW_MEMORY_TESTS=1`. The test that pinned the
+K = 1,000 miss as a band is removed.

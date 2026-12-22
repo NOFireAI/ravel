@@ -46,7 +46,7 @@
       "id": 1,
       "type": "timeseries",
       "title": "Acknowledged writes",
-      "description": "Requests Ravel answered, split by whether the write was durable. A rising err rate with a flat ok rate is the shape a store outage takes at the ingest surface.",
+      "description": "ok and err count strict-mode waiters only: writes acknowledged with a commit token after their flush, or answered with a write error. A buffered write, the default for OTLP and OTAP requests without x-ravel-ingest-mode, never counts on either, so this pair can sit at zero under steady buffered ingest. admitted (right axis) counts samples, records and spans admitted into shard buffers in either mode. A rising err rate with a flat ok rate is the shape a store outage takes for strict writes.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -61,7 +61,28 @@
         "defaults": {
           "unit": "reqps"
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "C"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "cps"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "custom.axisLabel",
+                "value": "admitted items/s"
+              }
+            ]
+          }
+        ]
       },
       "targets": [
         {
@@ -81,6 +102,15 @@
           },
           "legendFormat": "err {{signal}}",
           "expr": "sum by (signal) (rate(ravel_ingest_acks_err_total[$__rate_interval]))"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "admitted {{signal}}",
+          "expr": "sum by (signal) (rate(ravel_ingest_buffered_items_total[$__rate_interval]))"
         }
       ]
     },
@@ -374,7 +404,7 @@
       "id": 7,
       "type": "timeseries",
       "title": "Active series and write faults",
-      "description": "Cardinality under admission control, and the four ingest faults that are never routine. A nonzero partial-write or shard-death rate means data was acknowledged and then lost a writer.",
+      "description": "Cardinality under admission control, and the ingest faults that are never routine. A nonzero partial-write or shard-death rate means data was acknowledged and then lost a writer, and a nonzero abandoned-flush rate means a flush was dropped unwritten, losing any buffered rows it had acknowledged (the RavelIngestAcknowledgedRowsDropped alert).",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -393,7 +423,7 @@
           {
             "matcher": {
               "id": "byRegexp",
-              "options": "^(put retries|partial writes|shard deaths|shards condemned)$"
+              "options": "^(put retries|partial writes|shard deaths|shards condemned|abandoned flushes)$"
             },
             "properties": [
               {
@@ -466,6 +496,15 @@
           },
           "legendFormat": "clock-lag refused flushes",
           "expr": "sum(rate(ravel_ingest_clock_lag_refused_total[$__rate_interval]))"
+        },
+        {
+          "refId": "G",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "abandoned flushes",
+          "expr": "sum(rate(ravel_ingest_abandoned_retry_exhausted_total[$__rate_interval])) + sum(rate(ravel_ingest_abandoned_queue_deadline_total[$__rate_interval])) + sum(rate(ravel_ingest_abandoned_hour_bound_total[$__rate_interval])) + sum(rate(ravel_ingest_abandoned_stale_provisioning_total[$__rate_interval])) + sum(rate(ravel_ingest_abandoned_input_rejected_total[$__rate_interval]))"
         }
       ]
     },

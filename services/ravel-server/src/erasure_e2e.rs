@@ -60,6 +60,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use crate::Cli;
+use crate::invariant_test_support::{capturing, evaluations, scoped_mutant};
 use crate::maintain::{MaintenanceOwnershipMetrics, MaintenanceSafetyMetrics, run_tick_with_clock};
 use crate::query::{build_app_state, build_catalog};
 use crate::store::build_cache;
@@ -753,45 +754,6 @@ async fn metrics_erasure_reaches_query_cache_rewrite_and_physical_absence() {
     }
 }
 
-/// Selects mutant `name` on this thread until the returned guard drops;
-/// `None` outside the invariants build, where no mutant is compiled in (the
-/// `inv_sometimes!` body, and so the reference to `ravel_invariant::mutant`,
-/// is dropped without the feature).
-fn scoped_mutant(name: &'static str) -> Option<Box<dyn std::any::Any>> {
-    let guard: std::cell::RefCell<Option<Box<dyn std::any::Any>>> = Default::default();
-    let _ = name;
-    ravel_invariant::inv_sometimes!(
-        {
-            let scoped = ravel_invariant::mutant::scoped(name).expect("a registered mutant");
-            *guard.borrow_mut() = Some(Box::new(scoped) as Box<dyn std::any::Any>);
-            true
-        },
-        "ravel-server test: a mutant is scoped",
-        ""
-    );
-    guard.into_inner()
-}
-
-/// `(is_violation, details)` of every captured evaluation of `message`; empty
-/// outside the invariants build.
-fn captured_evaluations(message: &'static str) -> Vec<(bool, String)> {
-    let found = std::cell::RefCell::new(Vec::new());
-    let _ = message;
-    ravel_invariant::inv_sometimes!(
-        {
-            found.borrow_mut().extend(
-                ravel_invariant::capture::evaluations_of(message)
-                    .into_iter()
-                    .map(|e| (e.is_violation(), e.details)),
-            );
-            true
-        },
-        "ravel-server test: evaluations are read",
-        ""
-    );
-    found.into_inner()
-}
-
 /// Counts the PUTs and GETs a test cares about, by exact key, and forwards
 /// every call to the store it wraps.
 struct KeyCountingStore {
@@ -1007,29 +969,60 @@ async fn publish_subject_l0_on(
     )
 }
 
-/// A `RewriteRecord` at `(Metrics, shard 0, hour 0)` that supersedes only
-/// `superseded` and names `request_id` in its drops: the bucket state of
-/// `crate::maintain`'s `done_follows_the_catalog_resolver_not_the_one_hop_live_record`.
-/// The rewrite pass's one-hop resolver reads the request as applied, while the
-/// catalog resolver still serves the subject out of any other live L0.
-async fn forge_partial_rewrite(
+/// Forge a rewrite at `(Metrics, shard 0, hour 0)` that supersedes only
+/// `superseded` and names `request_id` in its drops. A real rewrite pass
+/// supersedes the whole live input set; this one leaves any other live L0
+/// serving the subject, so ravel-maintain's `resolve_live_record` picks it as
+/// the single live record and reports the request `AlreadyApplied`, while the
+/// catalog resolver still serves the subject.
+///
+/// Its one part is a real segment holding a bystander's sample at
+/// `event_ts_ns`, PUT before the record as a rewrite pass does: a pass over a
+/// live rewrite that names a pending request fails on an absent part (#5403).
+pub(crate) async fn forge_partial_rewrite(
     store: &dyn ObjectStoreBackend,
-    tenant: &TenantHash,
+    tenant_id: &TenantId,
     superseded: &ravel_proto::commit::v1::CompactionInputIdentity,
     request_id: Uuid,
+    event_ts_ns: i64,
 ) {
+    let tenant = tenant_id.hash();
+    let labels = metric_labels(SURVIVING_SUBJECT, "a");
+    let series_id = SeriesId::compute(tenant_id, METRIC_NAME, &labels).expect("series id");
+    let written = SegmentWriter::write(
+        vec![SeriesInput {
+            series_id,
+            labels,
+            samples: vec![Sample {
+                ts_ns: event_ts_ns,
+                value: SURVIVOR_VALUE,
+            }],
+        }],
+        SegmentIdentity {
+            tenant_hash: tenant.0,
+            shard: 0,
+            writer_id: superseded.writer_id.clone(),
+            writer_epoch: superseded.writer_epoch,
+            writer_seq: superseded.writer_seq,
+        },
+        IngestBounds {
+            min_ingest_ts_ns: 0,
+            max_ingest_ts_ns: 0,
+        },
+    )
+    .expect("write rewrite part");
     let part = ravel_proto::commit::v1::CompactionPart {
         part_index: 0,
-        first_series_id: vec![0u8; 16],
-        last_series_id: vec![0xffu8; 16],
-        content_hash: vec![0u8; 32],
-        object_size: 64,
-        sample_count: 1,
-        series_count: 1,
+        first_series_id: series_id.0.to_vec(),
+        last_series_id: series_id.0.to_vec(),
+        content_hash: written.summary.blake3.to_vec(),
+        object_size: written.bytes.len() as u64,
+        sample_count: written.summary.sample_count,
+        series_count: written.summary.series_count,
         run_count: 1,
-        min_event_ts_ns: SAMPLE_TS_NS,
-        max_event_ts_ns: SAMPLE_TS_NS,
-        segment_format_version: 3,
+        min_event_ts_ns: written.summary.min_event_ts_ns,
+        max_event_ts_ns: written.summary.max_event_ts_ns,
+        segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
         declared_column_stats: Vec::new(),
     };
     let inputs = vec![superseded.clone()];
@@ -1051,8 +1044,15 @@ async fn forge_partial_rewrite(
         }],
         created_unix_ns: 20,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     ravel_commit::erasure::validate_rewrite(&record).expect("forged rewrite is valid");
+    let part_key =
+        keys::reconstruct_rewrite_part_key(&record, &record.parts[0]).expect("rewrite part key");
+    store
+        .put(&part_key, written.bytes, PutOptions::default())
+        .await
+        .expect("put forged rewrite part");
     let key = keys::rewrite_record_key_for(&record).expect("rewrite record key");
     store
         .put(
@@ -1062,6 +1062,23 @@ async fn forge_partial_rewrite(
         )
         .await
         .expect("put forged rewrite");
+}
+
+/// Whether the rewrite record at `rewrite_key` names at least one part and
+/// every part it names is present.
+async fn rewrite_parts_present(store: &dyn ObjectStoreBackend, rewrite_key: &str) -> bool {
+    let got = store
+        .get(rewrite_key, GetRange::Full)
+        .await
+        .expect("get rewrite record");
+    let record = ravel_commit::erasure::decode_rewrite(&got.data).expect("decode rewrite record");
+    for part in &record.parts {
+        let key = keys::reconstruct_rewrite_part_key(&record, part).expect("rewrite part key");
+        if !object_exists(store, &key).await {
+            return false;
+        }
+    }
+    !record.parts.is_empty()
 }
 
 /// Delete the L0 input whose commit record is `commit_key`, record and data
@@ -1107,7 +1124,7 @@ async fn served_set_fixture(
     let tenant = tenant_id.hash();
     let (l0_one, _) = publish_subject_l0(store, tenant_id, 1).await;
     let (_, l0_two_commit) = publish_subject_l0(store, tenant_id, 2).await;
-    forge_partial_rewrite(store, &tenant, &l0_one, request_id).await;
+    forge_partial_rewrite(store, tenant_id, &l0_one, request_id, SAMPLE_TS_NS).await;
     let dreq_key = submit_erasure_request(
         store,
         &tenant,
@@ -1217,6 +1234,10 @@ async fn completion_waits_for_the_served_set() {
             .into_iter()
             .find(|key| key.contains("/rw."))
             .expect("the forged rewrite record");
+        assert!(
+            rewrite_parts_present(&store, &rewrite_key).await,
+            "the forged rewrite's parts are stored, so no pass below defers on an absent part"
+        );
         let rewrite_gets = store.gets_of(&rewrite_key);
 
         erasure_pass_at(&store, &mut harness, &tenant, sealed_ns).await;
@@ -1294,18 +1315,15 @@ async fn completion_waits_for_the_served_set() {
              the evidence's re-read"
         );
 
-        if ravel_invariant::EVALUATES {
-            let found: Vec<(bool, String)> = captured_evaluations(COMPLETION_NOT_SERVED)
-                .into_iter()
-                .filter(|(_, details)| details.contains(&request_id.to_string()))
-                .collect();
+        if capturing() {
+            let found = evaluations(COMPLETION_NOT_SERVED, &request_id.to_string());
             assert_eq!(
                 found.len(),
                 1,
                 "the one completion write is judged against the re-read served set: {found:?}"
             );
             assert!(
-                found.iter().all(|(violation, _)| !violation),
+                found.iter().all(|(held, _)| *held),
                 "CompletionImpliesNoPreRewriteExposure never evaluates false on the shipped \
                  gate: {found:?}"
             );
@@ -1326,12 +1344,12 @@ async fn completion_waits_for_the_served_set() {
         "the complete-ignores-served-set mutant writes .done while the second input still serves \
          the subject"
     );
-    let found: Vec<(bool, String)> = captured_evaluations(COMPLETION_NOT_SERVED)
-        .into_iter()
-        .filter(|(_, details)| details.contains(&request_id.to_string()))
-        .collect();
+    if !capturing() {
+        return;
+    }
+    let found = evaluations(COMPLETION_NOT_SERVED, &request_id.to_string());
     assert!(
-        found.iter().any(|(violation, _)| *violation),
+        found.iter().any(|(held, _)| !held),
         "CompletionImpliesNoPreRewriteExposure must evaluate false under the mutant: {found:?}"
     );
 }
@@ -1400,18 +1418,14 @@ async fn mutant_completion_over_the_unsealed_ack_hour_is_judged() {
         object_exists(&store, &done_key).await,
         "the mutant writes .done while the ack-open hour still serves the subject"
     );
-    let of_request = |message: &'static str| -> Vec<(bool, String)> {
-        captured_evaluations(message)
-            .into_iter()
-            .filter(|(_, details)| details.contains(&mutant_id.to_string()))
-            .collect()
-    };
+    if !capturing() {
+        return;
+    }
+    let of_request = |message| evaluations(message, &mutant_id.to_string());
     let open = of_request(COMPLETION_OPEN_BUCKETS_JUDGED);
     assert_eq!(
-        open.iter()
-            .map(|(violation, _)| *violation)
-            .collect::<Vec<_>>(),
-        vec![true],
+        open.iter().map(|(held, _)| *held).collect::<Vec<_>>(),
+        vec![false],
         "CompletionCoversEveryBucketOpenAtRequest judges the mutant's one .done write and \
          evaluates false: {open:?}"
     );
@@ -1419,11 +1433,8 @@ async fn mutant_completion_over_the_unsealed_ack_hour_is_judged() {
     // served-set evidence, so that property holds for the same write.
     let served = of_request(COMPLETION_NOT_SERVED);
     assert_eq!(
-        served
-            .iter()
-            .map(|(violation, _)| *violation)
-            .collect::<Vec<_>>(),
-        vec![false],
+        served.iter().map(|(held, _)| *held).collect::<Vec<_>>(),
+        vec![true],
         "CompletionImpliesNoPreRewriteExposure judges the same write and holds: {served:?}"
     );
 }
@@ -1498,14 +1509,16 @@ async fn mutant_completion_over_a_bucket_inside_the_skew_allowance_is_judged() {
         object_exists(&store, &done_key).await,
         "the mutant writes .done over the block"
     );
-    let open: Vec<bool> = captured_evaluations(COMPLETION_OPEN_BUCKETS_JUDGED)
+    if !capturing() {
+        return;
+    }
+    let open: Vec<bool> = evaluations(COMPLETION_OPEN_BUCKETS_JUDGED, &mutant_id.to_string())
         .into_iter()
-        .filter(|(_, details)| details.contains(&mutant_id.to_string()))
-        .map(|(violation, _)| violation)
+        .map(|(held, _)| held)
         .collect();
     assert_eq!(
         open,
-        vec![true],
+        vec![false],
         "CompletionCoversEveryBucketOpenAtRequest counts the bucket inside the skew allowance"
     );
 }

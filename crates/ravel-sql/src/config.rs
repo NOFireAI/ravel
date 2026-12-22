@@ -675,6 +675,15 @@ pub struct SqlConfig {
     /// value that fails [`AggregateReserveAhead::validate`] is replaced by the
     /// default, with a warning, when the pool is built.
     pub aggregate_reserve_ahead: AggregateReserveAhead,
+    /// Whether `SELECT count(*) FROM logs WHERE has_word(body, w)`, alone or
+    /// ANDed with a `ts` range, is answered from ADR-5255's count index
+    /// (decisions 9 and 10, [`crate::CountIndexAggregate`]). Default `false`:
+    /// the rule is not installed and no logs scan is handed the resolve's
+    /// parts for it, so every plan is the one it was without the switch
+    /// (`rollback_switches_restore_scan` in `tests/count_index_reads.rs`).
+    /// Set once at server startup (`--count-index-reads`), like every other
+    /// field here.
+    pub count_index_reads: bool,
 }
 
 impl Default for SqlConfig {
@@ -697,6 +706,7 @@ impl Default for SqlConfig {
             spill: None,
             segment_timing: false,
             aggregate_reserve_ahead: AggregateReserveAhead::DEFAULT,
+            count_index_reads: false,
         }
     }
 }

@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Load the pre-split slices $RAVEL_SB_SLICES/part_*.parquet (in name order)
+# into the tenant, one per wall-clock hour, for a server to compact
+# (start-maintain). Rows bucket by load time, so each slice starts only once
+# the hour the previous slice ended in is over: at the next hour boundary plus
+# RAVEL_SB_SLICE_MARGIN_SECS (default 120). No two slices share an ingest hour.
+#
+# Refuses a tenant that already holds objects (sb_refuse_nonempty_tenant), and
+# declares the columns as load does (typed-attr-column set --from-mapping
+# --key-index service.name --readers-rolled-out) before the first slice. It
+# runs no compaction and no fold. Fails when a slice's load ends in a later
+# hour than it started in (after recording that slice), and unless the
+# rows_written total equals the rows the slices' Parquet footers declare.
+# Needs RAVEL_SB_TENANT_HASH_KEY_FILE, as every S3 verb does.
+#
+# Writes into the state directory: load-paced-<step>.out per step, window.json
+# (start: the corpus's first day or the load's start if earlier; end: an hour
+# past the last slice's end) and load-paced.json (the footer rows, rows
+# written and each slice's start, end and wait in epoch seconds), plus one
+# stamps.log line per slice.
+set -uo pipefail
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "$(dirname "$0")/lib.sh"
+sb_require RAVEL_SB_CLI_BIN RAVEL_SB_TENANT RAVEL_SB_SHARDS RAVEL_SB_SLICES RAVEL_SB_TENANT_HASH_KEY_FILE
+sb_state
+sb_store_env
+[ -x "$RAVEL_SB_CLI_BIN" ] || sb_die "RAVEL_SB_CLI_BIN is not executable: $RAVEL_SB_CLI_BIN"
+margin="${RAVEL_SB_SLICE_MARGIN_SECS:-120}"
+if ! [[ "$margin" =~ ^[0-9]+$ ]] || [ "$margin" -ge 3600 ]; then
+  sb_die "RAVEL_SB_SLICE_MARGIN_SECS must be a whole number of seconds below 3600, got '$margin'"
+fi
+sb_tenancy_args
+
+sb_refuse_nonempty_tenant
+
+state="$RAVEL_SB_STATE_DIR"
+shopt -s nullglob
+slices=("$RAVEL_SB_SLICES"/part_*.parquet)
+shopt -u nullglob
+[ "${#slices[@]}" -gt 0 ] || sb_die "no part_*.parquet under $RAVEL_SB_SLICES"
+expected="$(python3 -I "$SB_HERE/parquet_rows.py" "${slices[@]}")" \
+  || sb_die "could not read the Parquet footers' row counts"
+[[ "$expected" =~ ^[0-9]+$ ]] || sb_die "footer row count is not a whole number: $expected"
+
+rm -f "$state/window.json" "$state/load-paced.json"
+load_start="$(sb_epoch)"
+printf '%s load-paced start slices=%s expected_rows=%s margin_s=%s\n' "$(sb_utc_now)" \
+  "${#slices[@]}" "$expected" "$margin" >>"$state/stamps.log"
+
+sb_cli typed-attr-column set "$RAVEL_SB_TENANT" --from-mapping "$SB_MAPPING" \
+  --key-index service.name --readers-rolled-out >"$state/load-paced-declare.out" 2>&1 \
+  || { tail -n 20 "$state/load-paced-declare.out" >&2
+       sb_die "typed-attr-column set --key-index service.name failed before the load; see $state/load-paced-declare.out"; }
+
+written=0
+prev_end=""
+records="$(mktemp)"
+trap 'rm -f "$records"' EXIT
+i=0
+for part in "${slices[@]}"; do
+  i=$((i + 1))
+  waited=0
+  if [ -n "$prev_end" ]; then
+    target=$(((prev_end / 3600 + 1) * 3600 + margin))
+    while :; do
+      now="$(sb_epoch)"
+      [ "$now" -lt "$target" ] || break
+      waited=$((waited + target - now))
+      sb_sleep $((target - now))
+    done
+  fi
+  start="$(sb_epoch)"
+  if [ -n "$prev_end" ] && [ $((start / 3600)) -le $((prev_end / 3600)) ]; then
+    sb_die "slice $i would start at $start, in the hour slice $((i - 1)) ended in ($prev_end)"
+  fi
+  out="$state/load-paced-ingest-$i.out"
+  sb_cli load --parquet "$part" --signal logs --tenant "$RAVEL_SB_TENANT" \
+    --mapping "$SB_MAPPING" --shards "$RAVEL_SB_SHARDS" >"$out" 2>&1 \
+    || { tail -n 20 "$out" >&2; sb_die "ravel-cli load failed on $part; see $out"; }
+  end="$(sb_epoch)"
+  n="$(grep -c '^[[:space:]]*rows_written[[:space:]]*:' "$out")"
+  [ "$n" = 1 ] || sb_die "$out carries rows_written $n times, not once"
+  rows="$(sed -n 's/^[[:space:]]*rows_written[[:space:]]*:[[:space:]]*//p' "$out")"
+  [[ "$rows" =~ ^[0-9]+$ ]] || sb_die "rows_written in $out is not a whole number: $rows"
+  written=$((written + rows))
+  printf '%s load-paced slice=%s file=%s start=%s end=%s start_hour=%s end_hour=%s waited_s=%s rows=%s\n' \
+    "$(sb_utc_now)" "$i" "$(basename "$part")" "$start" "$end" $((start / 3600)) $((end / 3600)) \
+    "$waited" "$rows" >>"$state/stamps.log"
+  jq -nc --arg f "$(basename "$part")" --argjson s "$start" --argjson e "$end" --argjson w "$waited" \
+    --argjson r "$rows" '{file: $f, start: $s, end: $e, waited_s: $w, rows: $r}' >>"$records" \
+    || sb_die "cannot record slice $i"
+  [ $((start / 3600)) = $((end / 3600)) ] \
+    || sb_die "slice $i ran from $start to $end, past the end of its ingest hour $((start / 3600)): its rows span two ingest hours; the bucket now holds rows and sys/compat, and a maintain server compacts every tenant it finds there, so rerun from compat-setup on a fresh, empty bucket"
+  prev_end="$end"
+done
+[ "$written" = "$expected" ] \
+  || sb_die "ravel-cli load wrote $written rows; the Parquet footers declare $expected"
+load_end="$(sb_epoch)"
+
+python3 -I -c '
+import json, sys
+corpus_start = 1758585600  # 2025-09-23T00:00:00Z
+start = min(corpus_start, int(sys.argv[1]))
+json.dump({"start": start, "end": int(sys.argv[2]) + 3600}, open(sys.argv[3], "w"))
+' "$load_start" "$load_end" "$state/window.json" || sb_die "cannot write $state/window.json"
+jq -s --argjson load_start "$load_start" --argjson load_end "$load_end" \
+  --argjson expected "$expected" --argjson written "$written" \
+  '{load_start: $load_start, load_end: $load_end, rows_expected: $expected,
+    rows_written: $written, slices: .}' "$records" >"$state/load-paced.json" \
+  || sb_die "cannot write $state/load-paced.json"
+printf '%s load-paced end rows_written=%s window=%s\n' "$(sb_utc_now)" "$written" \
+  "$(jq -c . "$state/window.json")" >>"$state/stamps.log"

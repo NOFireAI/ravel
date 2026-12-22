@@ -79,6 +79,16 @@
 //! span: the span is added once to the sum, every request it issued is counted
 //! as timed, and the maximum takes the whole span.
 //!
+//! # Catalog load
+//!
+//! Two more figures on the same clock split a run's catalog load into waiting
+//! and work: [`RunLatencyReport::catalog_load_wall_ns`], the wall time of the
+//! catalog fan-out, and [`RunLatencyReport::catalog_decode_ns_sum`], the time
+//! the RLOG loads spent between their GETs. The loads of one fan-out are
+//! polled by one task and decode on it, so their decode stretches do not
+//! overlap and the sum compares with the wall. Their GETs do overlap, so the
+//! `catalog_read` latency sum does not.
+//!
 //! # Run scope
 //!
 //! One ledger per concurrent run, like the memory tracker. The run's outermost
@@ -96,7 +106,8 @@
 //!
 //! The instrumented paths are the shared compaction pipeline: the bucket
 //! listing, input commit-record reads, per-input catalog reads, the merge's
-//! block reads, part PUTs, and the publish protocol. The erasure rewrite
+//! block reads, part PUTs, the publish protocol, and the count index's PUT
+//! and HEADs. The erasure rewrite
 //! (`crate::erasure_rewrite`) reuses several of those helpers, so a ledger
 //! installed while it runs collects the shared parts of its traffic and not its
 //! own listing or publish; install one per compaction run.
@@ -141,11 +152,16 @@ pub enum RequestPhase {
     /// a run builds anything (ADR-1746 decision 4), issued only when a
     /// [`crate::config::CompactorConfig::format_floor`] policy is installed.
     FloorRead,
+    /// The persistent count index (ADR-5255 decision 7): the index's
+    /// `CreateIfAbsent` PUT before the record, the HEAD and any re-PUT after
+    /// the record when that PUT answered that the key exists, and a losing
+    /// run's HEAD of the index the winner's record names.
+    CountIndex,
 }
 
 impl RequestPhase {
     /// Every phase, in report order.
-    pub const ALL: [RequestPhase; 8] = [
+    pub const ALL: [RequestPhase; 9] = [
         RequestPhase::List,
         RequestPhase::RecordRead,
         RequestPhase::CatalogRead,
@@ -154,6 +170,7 @@ impl RequestPhase {
         RequestPhase::Publish,
         RequestPhase::Coordinate,
         RequestPhase::FloorRead,
+        RequestPhase::CountIndex,
     ];
 
     /// Stable snake_case name, used as the tracing field prefix.
@@ -167,6 +184,7 @@ impl RequestPhase {
             RequestPhase::Publish => "publish",
             RequestPhase::Coordinate => "coordinate",
             RequestPhase::FloorRead => "floor_read",
+            RequestPhase::CountIndex => "count_index",
         }
     }
 
@@ -180,6 +198,7 @@ impl RequestPhase {
             RequestPhase::Publish => 5,
             RequestPhase::Coordinate => 6,
             RequestPhase::FloorRead => 7,
+            RequestPhase::CountIndex => 8,
         }
     }
 }
@@ -231,6 +250,8 @@ pub struct RunRequestReport {
     pub coordinate: PhaseRequests,
     /// The format-floor read ([`RequestPhase::FloorRead`]).
     pub floor_read: PhaseRequests,
+    /// The count index's requests ([`RequestPhase::CountIndex`]).
+    pub count_index: PhaseRequests,
     /// RLOG merge stream-range passes run (ADR-3819 D2). Not a request count.
     pub merge_passes: u64,
     /// RLOG raw row-group bytes the merge held resident for its whole run
@@ -306,6 +327,7 @@ impl RunRequestReport {
             RequestPhase::Publish => self.publish,
             RequestPhase::Coordinate => self.coordinate,
             RequestPhase::FloorRead => self.floor_read,
+            RequestPhase::CountIndex => self.count_index,
         }
     }
 
@@ -360,8 +382,23 @@ pub struct RunLatencyReport {
     pub list: PhaseLatency,
     /// Input commit-record reads ([`RequestPhase::RecordRead`]).
     pub record_read: PhaseLatency,
-    /// Per-input catalog reads ([`RequestPhase::CatalogRead`]).
+    /// Per-input catalog reads ([`RequestPhase::CatalogRead`]). Its sum adds
+    /// up requests that were in flight together, so it is not comparable to
+    /// [`Self::catalog_load_wall_ns`].
     pub catalog_read: PhaseLatency,
+    /// Wall time of the catalog fan-out of a compaction, format migration or
+    /// force 2 re-encode, in nanoseconds: from just before its loads are
+    /// first polled to the last catalog admitted, or to the load that failed
+    /// it. Zero for a run that reached no fan-out; the metrics re-encode has
+    /// none.
+    pub catalog_load_wall_ns: u64,
+    /// Time the RLOG catalog loads spent outside their store GETs, in
+    /// nanoseconds, summed over inputs: footer open, section decodes, cursor
+    /// pricing and catalog construction. The loads decode on the task that
+    /// drives the fan-out, so this is comparable to
+    /// [`Self::catalog_load_wall_ns`]. Zero for metrics and spans, whose
+    /// loads have no decode timer.
+    pub catalog_decode_ns_sum: u64,
     /// Merge page/block reads ([`RequestPhase::BlockRead`]).
     pub block_read: PhaseLatency,
     /// L1 part PUT attempts ([`RequestPhase::PartPut`]).
@@ -372,6 +409,8 @@ pub struct RunLatencyReport {
     pub coordinate: PhaseLatency,
     /// The format-floor read ([`RequestPhase::FloorRead`]).
     pub floor_read: PhaseLatency,
+    /// The count index's requests ([`RequestPhase::CountIndex`]).
+    pub count_index: PhaseLatency,
 }
 
 impl RunLatencyReport {
@@ -386,6 +425,7 @@ impl RunLatencyReport {
             RequestPhase::Publish => self.publish,
             RequestPhase::Coordinate => self.coordinate,
             RequestPhase::FloorRead => self.floor_read,
+            RequestPhase::CountIndex => self.count_index,
         }
     }
 }
@@ -403,6 +443,8 @@ struct PhaseCounters {
 #[derive(Debug, Default)]
 struct RequestLedgerInner {
     phases: [PhaseCounters; RequestPhase::ALL.len()],
+    catalog_load_wall_ns: AtomicU64,
+    catalog_decode_ns_sum: AtomicU64,
     part_put_retries: AtomicU64,
     merge_passes: AtomicU64,
     merge_resident_bytes: AtomicU64,
@@ -542,10 +584,9 @@ impl RequestLedger {
     /// A timer started with no ledger installed never read the clock and
     /// records nothing.
     pub(crate) fn record_latency(&self, phase: RequestPhase, requests: u64, timer: RequestTimer) {
-        let Some(started) = timer.started else {
+        let Some(elapsed_ns) = timer.elapsed_ns() else {
             return;
         };
-        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let counters = &self.inner.phases[phase.index()];
         counters
             .timed_requests
@@ -556,6 +597,22 @@ impl RequestLedger {
         counters
             .latency_ns_max
             .fetch_max(elapsed_ns, Ordering::Relaxed);
+    }
+
+    /// Account the span `timer` has measured as wall time of a catalog
+    /// fan-out ([`RunLatencyReport::catalog_load_wall_ns`]).
+    fn record_catalog_load_wall(&self, timer: RequestTimer) {
+        self.inner
+            .catalog_load_wall_ns
+            .fetch_add(timer.elapsed_ns().unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Account one catalog load's decode time
+    /// ([`RunLatencyReport::catalog_decode_ns_sum`]).
+    fn record_catalog_decode(&self, decode_ns: u64) {
+        self.inner
+            .catalog_decode_ns_sum
+            .fetch_add(decode_ns, Ordering::Relaxed);
     }
 
     /// The run's request latency by phase. See [`RunLatencyReport`] and the
@@ -574,11 +631,14 @@ impl RequestLedger {
             list: read(RequestPhase::List),
             record_read: read(RequestPhase::RecordRead),
             catalog_read: read(RequestPhase::CatalogRead),
+            catalog_load_wall_ns: self.inner.catalog_load_wall_ns.load(Ordering::Relaxed),
+            catalog_decode_ns_sum: self.inner.catalog_decode_ns_sum.load(Ordering::Relaxed),
             block_read: read(RequestPhase::BlockRead),
             part_put: read(RequestPhase::PartPut),
             publish: read(RequestPhase::Publish),
             coordinate: read(RequestPhase::Coordinate),
             floor_read: read(RequestPhase::FloorRead),
+            count_index: read(RequestPhase::CountIndex),
         }
     }
 
@@ -628,6 +688,8 @@ impl RequestLedger {
             counters.latency_ns_sum.store(0, Ordering::Relaxed);
             counters.latency_ns_max.store(0, Ordering::Relaxed);
         }
+        self.inner.catalog_load_wall_ns.store(0, Ordering::Relaxed);
+        self.inner.catalog_decode_ns_sum.store(0, Ordering::Relaxed);
         self.inner.part_put_retries.store(0, Ordering::Relaxed);
         self.inner.merge_passes.store(0, Ordering::Relaxed);
         self.inner.merge_resident_bytes.store(0, Ordering::Relaxed);
@@ -826,6 +888,7 @@ impl RequestLedger {
             publish: read(RequestPhase::Publish),
             coordinate: read(RequestPhase::Coordinate),
             floor_read: read(RequestPhase::FloorRead),
+            count_index: read(RequestPhase::CountIndex),
             merge_passes: self.inner.merge_passes.load(Ordering::Relaxed),
             merge_resident_bytes: self.inner.merge_resident_bytes.load(Ordering::Relaxed),
             level1_groups: self.inner.level1_groups.load(Ordering::Relaxed),
@@ -879,6 +942,67 @@ impl Drop for RunScopeGuard<'_> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RequestTimer {
     started: Option<tokio::time::Instant>,
+}
+
+impl RequestTimer {
+    /// Nanoseconds since [`request_timer`] started this timer, `None` when it
+    /// was started with no ledger installed.
+    fn elapsed_ns(self) -> Option<u64> {
+        self.started
+            .map(|started| u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX))
+    }
+}
+
+/// Times one catalog load's decode: the stretches between
+/// [`Self::start`] and [`Self::stop`], added up and recorded into the ledger
+/// once, when the timer drops. Dropping ends a running stretch, so a load that
+/// returns early, on an error included, records what it decoded. With no
+/// ledger it reads no clock and records nothing.
+#[derive(Debug)]
+pub(crate) struct CatalogDecodeTimer<'a> {
+    ledger: Option<&'a RequestLedger>,
+    running: Option<RequestTimer>,
+    decode_ns: u64,
+}
+
+impl<'a> CatalogDecodeTimer<'a> {
+    /// A stopped timer.
+    pub(crate) fn new(ledger: Option<&'a RequestLedger>) -> Self {
+        Self {
+            ledger,
+            running: None,
+            decode_ns: 0,
+        }
+    }
+
+    /// Begin a stretch.
+    pub(crate) fn start(&mut self) {
+        self.running = Some(request_timer(self.ledger));
+    }
+
+    /// End the running stretch, if there is one.
+    pub(crate) fn stop(&mut self) {
+        let stretch = self.running.take().and_then(RequestTimer::elapsed_ns);
+        self.decode_ns = self.decode_ns.saturating_add(stretch.unwrap_or(0));
+    }
+}
+
+impl Drop for CatalogDecodeTimer<'_> {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(l) = self.ledger {
+            l.record_catalog_decode(self.decode_ns);
+        }
+    }
+}
+
+/// Record the wall time of a catalog fan-out into `ledger` if one is
+/// installed. `timer` is the [`request_timer`] started just before the
+/// fan-out's loads were driven.
+pub(crate) fn note_catalog_load_wall(ledger: Option<&RequestLedger>, timer: RequestTimer) {
+    if let Some(l) = ledger {
+        l.record_catalog_load_wall(timer);
+    }
 }
 
 /// Start timing a store request the caller is about to issue. Reads the clock
@@ -1172,8 +1296,8 @@ mod tests {
     }
 
     /// Three GETs of 5, 20 and 7 ms under `catalog_read`, two PUTs of 11 and
-    /// 3 ms under `part_put`, one 9 ms listing page, and one 30 ms claim call
-    /// that issued three requests.
+    /// 3 ms under `part_put`, one 9 ms listing page, one 30 ms claim call
+    /// that issued three requests, and one [`record_catalog_load`].
     async fn record_timed_run(ledger: &RequestLedger) {
         for ms in [5, 20, 7] {
             timed_request(ledger, RequestPhase::CatalogRead, "get", ms).await;
@@ -1185,6 +1309,30 @@ mod tests {
         let timer = request_timer(Some(ledger));
         tokio::time::advance(std::time::Duration::from_millis(30)).await;
         note_coordinate(Some(ledger), 3, timer);
+        record_catalog_load(ledger).await;
+    }
+
+    /// A 40 ms catalog fan-out of two loads. The first decodes for 4 ms,
+    /// waits 21 ms with its timer stopped, then decodes for 6 ms up to its
+    /// return; the second decodes for 9 ms.
+    async fn record_catalog_load(ledger: &RequestLedger) {
+        let ms = |ms| tokio::time::advance(std::time::Duration::from_millis(ms));
+        let wall = request_timer(Some(ledger));
+        {
+            let mut decode = CatalogDecodeTimer::new(Some(ledger));
+            decode.start();
+            ms(4).await;
+            decode.stop();
+            ms(21).await;
+            decode.start();
+            ms(6).await;
+        }
+        {
+            let mut decode = CatalogDecodeTimer::new(Some(ledger));
+            decode.start();
+            ms(9).await;
+        }
+        note_catalog_load_wall(Some(ledger), wall);
     }
 
     fn latency(timed_requests: u64, sum_ms: u64, max_ms: u64) -> PhaseLatency {
@@ -1197,10 +1345,13 @@ mod tests {
 
     /// Each phase keeps its own count, sum and maximum of the timed
     /// durations, a phase that issued nothing stays at zero, and every timed
-    /// request is also a counted one.
+    /// request is also a counted one. The catalog load keeps its wall time and
+    /// the sum of both loads' decode stretches, the stopped 21 ms left out.
     ///
     /// Fails against a `request_timer` that never reads the clock
-    /// (`started: None`): every figure reads zero.
+    /// (`started: None`): every figure reads zero. Fails against a
+    /// `record_catalog_decode` that stores instead of adding: the decode sum
+    /// reads the second load's 9 ms.
     #[tokio::test(start_paused = true)]
     async fn latency_is_counted_summed_and_maxed_per_phase() {
         let ledger = RequestLedger::new();
@@ -1215,6 +1366,8 @@ mod tests {
                 catalog_read: latency(3, 32, 20),
                 part_put: latency(2, 14, 11),
                 coordinate: latency(3, 30, 30),
+                catalog_load_wall_ns: 40 * MS,
+                catalog_decode_ns_sum: 19 * MS,
                 ..RunLatencyReport::default()
             },
             "count, sum and max per phase"
@@ -1234,8 +1387,9 @@ mod tests {
     /// `reset_for_run`, and a `reset_for_run_unless_open` that opens the
     /// scope. One that finds the scope open clears nothing.
     ///
-    /// Fails against a `zero_counters` that leaves the three latency atomics
-    /// alone: the first run's figures are still there after the reset.
+    /// Fails against a `zero_counters` that leaves the three latency atomics,
+    /// or either catalog load atomic, alone: the first run's figures are still
+    /// there after the reset.
     #[tokio::test(start_paused = true)]
     async fn both_clear_paths_clear_the_latency() {
         let ledger = RequestLedger::new();
@@ -1243,6 +1397,10 @@ mod tests {
         record_timed_run(&ledger).await;
         let first = ledger.latency_report();
         assert_eq!(first.catalog_read, latency(3, 32, 20));
+        assert_eq!(
+            (first.catalog_load_wall_ns, first.catalog_decode_ns_sum),
+            (40 * MS, 19 * MS)
+        );
 
         ledger.reset_for_run();
         assert_eq!(

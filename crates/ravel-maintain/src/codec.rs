@@ -76,6 +76,23 @@ use crate::compact::CompactionInputSkipReason;
 use crate::config::CompactorConfig;
 use crate::error::Result;
 use crate::read::InputRecord;
+use crate::rlog::count_index::OutputCountIndex;
+
+/// What [`SegmentCodec::build_parts`] built for one output.
+#[derive(Debug)]
+pub struct BuiltOutput {
+    /// Every part built and PUT, in part-index order.
+    pub parts: Vec<BuiltPart>,
+    /// The output's count index (docs/adrs/5255-persistent-count-index.md
+    /// decision 7), abandoned or not, with each committed part's checked
+    /// block count: `Some` only for an RLOG output whose plan built one (a
+    /// compaction output, or a `migrate_bucket_format` output). `None` for
+    /// RSEG and RSPAN, for an output the scatter route wrote, for an output
+    /// that got no index for another not-built reason, and with
+    /// `count_index_build` off. The publish step encodes, PUTs and names it
+    /// when `didx` is active ([`crate::publish`]).
+    pub count_index: Option<OutputCountIndex>,
+}
 
 /// The format-specific half of the compactor, implemented once per signal.
 ///
@@ -115,6 +132,8 @@ pub trait SegmentCodec {
     /// `RlogRangeReader`; RSPAN's `RspanRangeReader`)
     /// to one part plus one series/stream/block-per-input -- see the trait doc
     /// above, [`crate::rlog::RlogCodec`], and [`crate::rspan_codec::SpanCodec`].
+    /// The parts come back with the output's count index, when one was
+    /// built ([`BuiltOutput::count_index`]).
     async fn build_parts(
         store: &dyn ObjectStoreBackend,
         config: &CompactorConfig,
@@ -122,7 +141,7 @@ pub trait SegmentCodec {
         inputs: &[InputRecord],
         catalogs: Vec<Self::Catalog>,
         input_set_hash: &[u8; 32],
-    ) -> Result<Vec<BuiltPart>>;
+    ) -> Result<BuiltOutput>;
 
     /// Called once per loaded catalog, in canonical input order, before the
     /// merge sees it. A codec may share metadata between inputs here; the
@@ -240,7 +259,7 @@ impl SegmentCodec for RsegCodec {
         inputs: &[InputRecord],
         catalogs: Vec<Self::Catalog>,
         input_set_hash: &[u8; 32],
-    ) -> Result<Vec<BuiltPart>> {
+    ) -> Result<BuiltOutput> {
         use std::collections::HashSet;
 
         // The version this run writes: the compat run's, else the build's.
@@ -260,7 +279,7 @@ impl SegmentCodec for RsegCodec {
             .filter(|(input, _)| input.record.segment_format_version < output_version)
             .map(|(_, catalog)| catalog.object_key.clone())
             .collect();
-        crate::build::build_parts(
+        let parts = crate::build::build_parts(
             store,
             config,
             bucket,
@@ -269,7 +288,11 @@ impl SegmentCodec for RsegCodec {
             &migrate_keys,
             input_set_hash,
         )
-        .await
+        .await?;
+        Ok(BuiltOutput {
+            parts,
+            count_index: None,
+        })
     }
 }
 

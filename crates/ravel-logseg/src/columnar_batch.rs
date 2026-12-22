@@ -109,6 +109,11 @@ impl Bitmap {
     pub fn heap_bytes(&self) -> usize {
         self.bits.capacity()
     }
+
+    /// Drops spare capacity.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.bits.shrink_to_fit();
+    }
 }
 
 /// Heap bytes a `Vec<T>`'s buffer holds: its capacity, not its length.
@@ -303,6 +308,12 @@ impl VarBytes {
     pub fn heap_bytes(&self) -> usize {
         vec_heap(&self.offsets) + self.data.capacity()
     }
+
+    /// Drops spare capacity.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.offsets.shrink_to_fit();
+        self.data.shrink_to_fit();
+    }
 }
 
 /// The present cells of a `Bytes` dynamic column.
@@ -472,6 +483,20 @@ impl DynCells {
         }
     }
 
+    /// Drops spare capacity.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        match self {
+            DynCells::Str(v) => v.shrink_to_fit(),
+            DynCells::Bytes(b) => {
+                b.values.shrink_to_fit();
+                b.nested.shrink_to_fit();
+            }
+            DynCells::I64(v) => v.shrink_to_fit(),
+            DynCells::F64(v) => v.shrink_to_fit(),
+            DynCells::Bool(v) => v.shrink_to_fit(),
+        }
+    }
+
     /// Appends `value`, refusing one whose resolved type is not this column's
     /// ([`LogSegError::MalformedColumnarBatch`]) or one that would take a
     /// `Str`/`Bytes` column past its byte limit ([`VarBytes::try_push`]). A
@@ -627,7 +652,11 @@ pub struct StrColumnDict {
 /// A batch of log records in column-major form. Row `i` is assembled by reading
 /// index `i` (or the `i`-th present slot, for optional columns) out of each
 /// buffer. All per-row buffers describe the same `num_rows` rows.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Equality compares every float by bit pattern, residual values included, so
+/// a batch holding a NaN equals itself (test
+/// `a_batch_holding_a_nan_residual_equals_itself`).
+#[derive(Clone, Debug)]
 pub struct ColumnarLogBatch {
     /// Row count. Every mandatory per-row buffer has this length; every
     /// optional column's validity bitmap has this length.
@@ -691,6 +720,56 @@ pub(crate) fn attr_field_type(value: &AttrValue) -> FieldType {
         AttrValue::F64(_) => FieldType::F64,
         AttrValue::Bool(_) => FieldType::Bool,
         AttrValue::Bytes(_) | AttrValue::List(_) | AttrValue::Map(_) => FieldType::Bytes,
+    }
+}
+
+impl PartialEq for ColumnarLogBatch {
+    fn eq(&self, other: &Self) -> bool {
+        let ColumnarLogBatch {
+            num_rows,
+            ts_ns,
+            observed_ts_ns,
+            severity_num,
+            flags,
+            severity_text,
+            body,
+            trace_id,
+            trace_id_validity,
+            span_id,
+            span_id_validity,
+            stream_refs,
+            stream_ids,
+            stream_attrs,
+            dyn_columns,
+            dyn_col_dicts,
+            residual_attrs,
+        } = self;
+        *num_rows == other.num_rows
+            && *ts_ns == other.ts_ns
+            && *observed_ts_ns == other.observed_ts_ns
+            && *severity_num == other.severity_num
+            && *flags == other.flags
+            && *severity_text == other.severity_text
+            && *body == other.body
+            && *trace_id == other.trace_id
+            && *trace_id_validity == other.trace_id_validity
+            && *span_id == other.span_id
+            && *span_id_validity == other.span_id_validity
+            && *stream_refs == other.stream_refs
+            && *stream_ids == other.stream_ids
+            && *stream_attrs == other.stream_attrs
+            && *dyn_columns == other.dyn_columns
+            && *dyn_col_dicts == other.dyn_col_dicts
+            && residual_attrs.len() == other.residual_attrs.len()
+            && residual_attrs
+                .iter()
+                .zip(&other.residual_attrs)
+                .all(|(a, b)| {
+                    a.len() == b.len()
+                        && a.iter()
+                            .zip(b)
+                            .all(|((ka, va), (kb, vb))| ka == kb && attr_bits_eq(va, vb))
+                })
     }
 }
 
@@ -775,6 +854,18 @@ impl ColumnarLogBatch {
     /// encoding it recomputes.
     pub fn validate(&self) -> Result<(), LogSegError> {
         self.check(true)
+    }
+
+    /// [`Self::validate`] without its content passes: every length, offset,
+    /// validity, stream-directory, column-uniqueness, nested-slot and
+    /// dictionary-id check, but not the UTF-8 of `Str` cells, nested cells'
+    /// canonical bytes, or dictionary entries against cell bytes. For a
+    /// producer whose cells are UTF-8 and canonical by construction, such as
+    /// [`crate::ColumnarCellAppender`]. Tests
+    /// `validate_structure_refuses_a_corrupted_offset` and
+    /// `validate_structure_leaves_str_utf8_to_validate`.
+    pub fn validate_structure(&self) -> Result<(), LogSegError> {
+        self.check(false)
     }
 
     /// [`Self::validate`], or with `content` false only its structural
@@ -1011,9 +1102,9 @@ impl ColumnarLogBatch {
     /// buffer it owns, nested ones included, each times its element size. The
     /// batch struct itself is not counted (it is inline wherever the batch
     /// lives). The bulk loader charges its memory budget this figure
-    /// (ADR-2614 decision 5); unlike the shard's `est_columnar_bytes`, which
-    /// models the row-major footprint the same records would have, it counts
-    /// what the typed columns actually allocate.
+    /// (ADR-2614 decision 5). The ingest shard's `est_columnar_bytes` counts
+    /// the batch's buffers by length rather than capacity, plus the batch
+    /// struct once; this figure counts spare capacity and no struct.
     pub fn heap_bytes(&self) -> usize {
         let dyn_columns: usize = self
             .dyn_columns
@@ -1055,6 +1146,36 @@ impl ColumnarLogBatch {
             + dicts
             + vec_heap(&self.residual_attrs)
             + residual
+    }
+
+    /// Drops the spare capacity of every buffer the batch owns that a
+    /// producer grows by pushing: the fixed and text columns, the stream
+    /// directory, each dynamic column's cells and validity, and each row's
+    /// residuals. Names, stream blobs and residual values are left as built.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.ts_ns.shrink_to_fit();
+        self.observed_ts_ns.shrink_to_fit();
+        self.severity_num.shrink_to_fit();
+        self.flags.shrink_to_fit();
+        self.severity_text.shrink_to_fit();
+        self.body.shrink_to_fit();
+        self.trace_id.shrink_to_fit();
+        self.trace_id_validity.shrink_to_fit();
+        self.span_id.shrink_to_fit();
+        self.span_id_validity.shrink_to_fit();
+        self.stream_refs.shrink_to_fit();
+        self.stream_ids.shrink_to_fit();
+        self.stream_attrs.shrink_to_fit();
+        self.dyn_columns.shrink_to_fit();
+        for c in &mut self.dyn_columns {
+            c.cells.shrink_to_fit();
+            c.validity.shrink_to_fit();
+        }
+        self.dyn_col_dicts.shrink_to_fit();
+        self.residual_attrs.shrink_to_fit();
+        for row in &mut self.residual_attrs {
+            row.shrink_to_fit();
+        }
     }
 
     /// Builds a batch from a sequence of records, column by column. This is the
@@ -3245,6 +3366,56 @@ mod tests {
                 &format!("dyn column \"k\" (index 0) {want}"),
             );
         }
+    }
+
+    #[test]
+    fn validate_structure_refuses_a_corrupted_offset() {
+        let mut batch = minimal_batch(2);
+        batch
+            .validate_structure()
+            .expect("the minimal batch passes");
+        batch.body = non_monotonic();
+        assert_malformed(
+            batch.validate_structure(),
+            "body offsets are malformed: offset 2 is 3 but offset 1 before it is 5",
+        );
+
+        let mut batch = minimal_batch(2);
+        let mut validity = Bitmap::new();
+        validity.push(true);
+        validity.push(true);
+        batch.dyn_columns.push(DynColumn {
+            name: "k".into(),
+            field_type: FieldType::Str,
+            cells: DynCells::Str(non_monotonic()),
+            validity,
+        });
+        assert_malformed(
+            batch.validate_structure(),
+            "dyn column \"k\" (index 0) offsets are malformed",
+        );
+    }
+
+    #[test]
+    fn validate_structure_leaves_str_utf8_to_validate() {
+        let mut batch = minimal_batch(1);
+        let mut cells = VarBytes::new();
+        cells.push(&[0xff, 0xfe]);
+        let mut validity = Bitmap::new();
+        validity.push(true);
+        batch.dyn_columns.push(DynColumn {
+            name: "k".into(),
+            field_type: FieldType::Str,
+            cells: DynCells::Str(cells),
+            validity,
+        });
+        batch
+            .validate_structure()
+            .expect("UTF-8 is a content check");
+        assert_malformed(
+            batch.validate(),
+            "dyn column \"k\" (index 0) cell 0 is not UTF-8",
+        );
     }
 
     #[test]

@@ -50,10 +50,12 @@ pub enum LogWriteError {
     /// Two records in one flush's batch carried the same `stream_id` but
     /// disagreed on `stream_attrs` (a stream-id hash collision, or an
     /// upstream bug computing `log_stream_id`/`stream_attrs_bytes`
-    /// inconsistently). Detected by `RlogWriter::finish()`
+    /// inconsistently). Detected by the flush's directory check
     /// (`LogSegError::InconsistentStreamAttrs`) and mapped to
-    /// this variant by the log shard actor's flush step, the same ADR-0005
-    /// precedent as [`crate::WriteError::SeriesIdCollision`]: rejected
+    /// this variant by the log shard actor's flush step, or by the checks a
+    /// shard buffer runs when a write of the other shape makes it convert its
+    /// row side (ADR-5213 decision 6), which refuse that write. The same
+    /// ADR-0005 precedent as [`crate::WriteError::SeriesIdCollision`]: rejected
     /// fail-loud rather than silently attributing one stream's records to
     /// another's identity. Not retryable: identical input reproduces the
     /// same collision.
@@ -65,17 +67,6 @@ pub enum LogWriteError {
     /// (ADR-0052 section 3). Retryable once the background refresher re-reads.
     #[error("provisioning view stale: refusing to route on a view older than the refresh interval")]
     StaleProvisioningView,
-    /// A tenant's shard buffer already holds one representation (row-major or
-    /// columnar) and this write carried the other (ADR-0109 decision 5: a
-    /// tenant's shard buffer is columnar or row-major, never both). The two
-    /// forms are never silently merged; the write is refused fail-loud. Not
-    /// retryable at the shard level: identical input reproduces the same
-    /// refusal until the buffer flushes. In practice this cannot arise on any
-    /// live path (the bulk loader builds its own router in its own process
-    /// while OTLP traffic goes through the server's), so the variant is a
-    /// guard against a future caller mixing the two, not a live failure mode.
-    #[error("mixed buffer representation: {0}")]
-    MixedBufferRepresentation(String),
     /// The process-wide ingest buffer byte budget is at its ceiling
     /// (`--max-ingest-buffer-bytes`, ADR-0069 decision 1): charging this
     /// request's estimated buffered bytes would exceed it, so it is shed before
@@ -158,9 +149,7 @@ impl LogWriteError {
             | LogWriteError::DeferralCapReached
             | LogWriteError::BelowFormatFloor(_) => true,
             LogWriteError::CompatRefused(refusal) => refusal.is_retryable(),
-            LogWriteError::SegmentBuild(_)
-            | LogWriteError::StreamIdCollision(_)
-            | LogWriteError::MixedBufferRepresentation(_) => false,
+            LogWriteError::SegmentBuild(_) | LogWriteError::StreamIdCollision(_) => false,
             LogWriteError::PartialWrite { inner, .. } => inner.is_retryable(),
         }
     }

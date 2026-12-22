@@ -348,6 +348,56 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
 
+    /// A storage fault rebuilt behind a DataFusion `Shared` boundary sends the
+    /// fixed message and logs the cause (issue #4174).
+    ///
+    /// FLIP: building the `Status` from `err.to_string()` in
+    /// [`status_from_sql`] fails the message assertion with the detail.
+    #[test]
+    fn a_shared_storage_error_logs_its_cause_and_sends_the_fixed_message() {
+        use std::sync::{Arc, Mutex, OnceLock};
+
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("not poisoned").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // A second live dispatcher stops tracing caching the callsite's
+        // interest from a test on another thread that has no subscriber.
+        static KEEP_TWO_DISPATCHERS: OnceLock<tracing::Dispatch> = OnceLock::new();
+        KEEP_TWO_DISPATCHERS
+            .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+
+        const DETAIL: &str = "object store error reading t/deadbeef/logs/l0/0/w.rseg: leader lost";
+        let err = SqlError::Shared {
+            class: ErrorClass::Unavailable,
+            message: crate::MSG_UNAVAILABLE.to_string(),
+            detail: DETAIL.to_string(),
+        };
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let status = tracing::subscriber::with_default(subscriber, || {
+            status_from_sql(&err, TenantHash([0u8; 16]))
+        });
+
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), crate::MSG_UNAVAILABLE);
+        assert!(status.details().is_empty() && status.metadata().is_empty());
+        let log =
+            String::from_utf8(lines.0.lock().expect("not poisoned").clone()).expect("utf-8 log");
+        assert_eq!(log.matches(DETAIL).count(), 1, "{log}");
+    }
+
     /// The gRPC status mapping is part of the client contract; pin every
     /// class, and pin that no unredacted detail reaches the message.
     #[test]

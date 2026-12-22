@@ -152,7 +152,9 @@ read whole by the scan whatever the plan says, so planning it is a
 whole-object read whose bytes are then dropped at the barrier. Rule: a
 segment at or under `plan_whole_object_bound()` is not planned (narrowed to
 scans that hold at least as many such segments as target partitions: see the
-partition-count amendment below). The scan
+partition-count amendment below; under a confirmed `ts` TopK with a read
+cache wired the count does not apply: see the threshold-route text below).
+The scan
 opens it once and prunes blocks from the directory it has in hand
 (`RlogReader::scan_pruned`, which the planned route already uses).
 Segments above the bound keep the planned route: a tail probe, block
@@ -651,7 +653,9 @@ as many of them, relevant to the query window, as it has target
 partitions. With fewer, every segment keeps the planned route. The count
 is taken once per scan over its whole segment list, so every partition
 routes a segment the same way (`skips_sub_bound_plans` in
-`crates/ravel-sql/src/logs_scan.rs`).
+`crates/ravel-sql/src/logs_scan.rs`). A scan on the threshold route of
+ADR-5173 leaves such a segment unplanned at every partition count: see the
+threshold-route text below.
 
 The reason is partition use. An unplanned segment is read whole by one
 partition, so with fewer such segments than partitions the unplanned route
@@ -756,3 +760,47 @@ kind of unit is tested on, the strict comparison, and the test at the take
 that keeps the scan phase from issuing a GET for an excluded unit. A read
 the plan phase made before the take is not affected. Decision 6 of this ADR
 is the measurement table it always was.
+
+## Amendment (2026-12-15): on the threshold route of ADR-5173 a segment at or under the bound is unplanned at every partition count
+
+<!-- amendment-applies: sections="2. A segment is read once: no plan phase for an object the scan reads whole anyway|Amendment (2026-10-11): sub-bound segments skip the plan only when they fill the partitions" pointer="threshold-route text" -->
+
+Refs: #5173.
+
+This is the threshold-route text's other paragraph, the one about decision
+2 and the partition-count amendment, applied with ADR-5173's task T2.
+
+On the threshold route of ADR-5173 (a confirmed `ts` TopK with a read cache
+wired) a segment at or under `plan_whole_object_bound()` is unplanned at
+every partition count, not only when such segments fill the partitions.
+Every partition of such a scan takes from one shared queue, so an unplanned
+segment leaves none idle, and planning it would read it whole before the
+TopK has a threshold that could skip it. It is one unit, read whole at most
+once, and skipped when the bound a take reads excludes its catalog span.
+Decision 2 and the bound are unchanged; off that route the partition-count
+rule stands as written, with its tests.
+
+Two limits on that paragraph, which is ADR-5173's text. The shared queue
+decides which partition takes a unit, not how many units there are: a scan
+whose queue holds fewer units than partitions leaves the other partitions
+without one, on this route as off it, and the one partition that takes such
+a segment decodes all of its surviving blocks. The route accepts that so that no plan
+read of the segment precedes the bound. And "read whole at most once" is
+about the scan's units: the row fetch of a late-materialized statement
+reads its winners' rows afterwards, in the fetch phase, and that read is
+not the unit's.
+
+The rule is `skips_sub_bound_plans` in
+`crates/ravel-sql/src/logs_scan/plan.rs`, which reads the route from the
+same test that selects the route's publication order (`threshold_route`).
+A keyed statement's KEY_IDX probe of such a segment above the block-range
+threshold runs as it does under the partition-count rule. The tests are in
+`crates/ravel-sql/tests/logs_topk_threshold_fetch.rs`, on a scan with
+twelve partitions over eight such segments:
+`small_objects_are_one_unplanned_unit_under_a_topk` (the plan reads none of
+them whole, and the store sees one whole-object GET for each the bound does
+not exclude and none for one it does),
+`a_keyed_plan_on_the_route_reads_no_blocks_byte`, and
+`without_a_topk_the_count_rule_stands` (a statement with no `ORDER BY`, a
+TopK on another column, an unconfirmed TopK and a `ts` TopK with no read
+cache each plan all eight).

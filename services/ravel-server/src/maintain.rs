@@ -6099,6 +6099,7 @@ pub(crate) fn test_membership() -> MaintainMembership {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::invariant_test_support::{capturing, evaluations, scoped_mutant};
     use ravel_commit::publish::RetryPolicy;
     use ravel_commit::record::NewCommitRecord;
     use ravel_commit::{keys, publish, record};
@@ -8650,67 +8651,6 @@ mod tests {
         }
     }
 
-    /// Forge a `RewriteRecord` at `(Metrics, shard 0, hour 0)` that supersedes
-    /// ONLY `superseded` (a single L0 identity) and names `request_id` in its
-    /// drops, with one non-empty output part overlapping the subject's event
-    /// time. This is a deliberately inconsistent bucket state -- a real rewrite
-    /// pass always supersedes the whole live input set -- constructed to expose
-    /// the F1 divergence: ravel-maintain's one-hop `resolve_live_record` picks
-    /// this record as the single live generation and reports the request
-    /// `AlreadyApplied`, while the catalog resolver excludes only the one named
-    /// L0 and keeps serving the subject out of any other live L0.
-    async fn forge_partial_rewrite(
-        store: &dyn ObjectStoreBackend,
-        tenant: &TenantHash,
-        superseded: &ravel_proto::commit::v1::CompactionInputIdentity,
-        request_id: Uuid,
-    ) {
-        let part = ravel_proto::commit::v1::CompactionPart {
-            part_index: 0,
-            first_series_id: vec![0u8; 16],
-            last_series_id: vec![0xffu8; 16],
-            content_hash: vec![0u8; 32],
-            object_size: 64,
-            sample_count: 1,
-            series_count: 1,
-            run_count: 1,
-            min_event_ts_ns: 1_000,
-            max_event_ts_ns: 1_000,
-            segment_format_version: 3,
-            declared_column_stats: Vec::new(),
-        };
-        let inputs = vec![superseded.clone()];
-        let applied = vec![request_id.to_string()];
-        let input_set_hash =
-            ravel_commit::erasure::compute_rewrite_input_set_hash(&inputs, None, &applied);
-        let record = ravel_proto::commit::v1::RewriteRecord {
-            format_version: 1,
-            tenant_hash: tenant.0.to_vec(),
-            signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
-            shard: 0,
-            ingest_hour_bucket: 0,
-            inputs,
-            input_set_hash: input_set_hash.to_vec(),
-            parts: vec![part],
-            drops: vec![ravel_proto::commit::v1::RewriteDrop {
-                request_id: request_id.to_string(),
-                dropped_count: 1,
-            }],
-            created_unix_ns: 20,
-            superseded_record_key: String::new(),
-        };
-        ravel_commit::erasure::validate_rewrite(&record).expect("forged rewrite is valid");
-        let key = keys::rewrite_record_key_for(&record).expect("rewrite record key");
-        store
-            .put(
-                &key,
-                ravel_commit::erasure::encode_rewrite(&record),
-                PutOptions::create_if_absent(),
-            )
-            .await
-            .expect("put forged rewrite");
-    }
-
     /// ADR-0064 §4 (2026-08-08 F1 correction): a `.done` is written ONLY when
     /// the CATALOG resolver -- the same `resolve_rewrite_supersession` a snapshot
     /// resolve runs -- agrees every in-scope bucket is erased, never when only
@@ -8745,7 +8685,8 @@ mod tests {
         let request_id = Uuid::from_u128(0xF10);
         // A rewrite that supersedes only l0_one and names the request. l0_two
         // stays live and keeps serving the subject.
-        forge_partial_rewrite(&store, &tenant, &l0_one, request_id).await;
+        crate::erasure_e2e::forge_partial_rewrite(&store, &tenant_id, &l0_one, request_id, 1_000)
+            .await;
 
         let dreq_key = submit_erasure_request(
             &store,
@@ -9099,7 +9040,8 @@ mod tests {
         let l0_one = publish_subject_l0(store, tenant_id, 1).await;
         let _l0_two = publish_subject_l0(store, tenant_id, 2).await;
         let request_id = Uuid::from_u128(0x1375);
-        forge_partial_rewrite(store, &tenant, &l0_one, request_id).await;
+        crate::erasure_e2e::forge_partial_rewrite(store, tenant_id, &l0_one, request_id, 1_000)
+            .await;
         submit_erasure_request(
             store,
             &tenant,
@@ -11850,6 +11792,7 @@ mod tests {
                 .collect(),
             created_unix_ns: TEST_ERASURE_NOW_NS,
             superseded_record_key: superseded.to_string(),
+            count_index: None,
         };
         let key = keys::rewrite_record_key_for(&record).expect("rewrite key");
         ravel_commit::erasure::decode_rewrite(&ravel_commit::erasure::encode_rewrite(&record))
@@ -15636,44 +15579,6 @@ mod tests {
 
     const REFRESH_FAILURE_SWEEPS_NOTHING: &str = "gc: a failed hold refresh sweeps nothing";
 
-    /// Selects mutant `name` on this thread until the returned guard drops;
-    /// `None` outside the invariants build, where no mutant is compiled in.
-    fn scoped_lifecycle_mutant(name: &'static str) -> Option<Box<dyn std::any::Any>> {
-        let guard: std::cell::RefCell<Option<Box<dyn std::any::Any>>> = Default::default();
-        let _ = name;
-        ravel_invariant::inv_sometimes!(
-            {
-                let scoped = ravel_invariant::mutant::scoped(name).expect("a registered mutant");
-                *guard.borrow_mut() = Some(Box::new(scoped) as Box<dyn std::any::Any>);
-                true
-            },
-            "ravel-server maintain test: a mutant is scoped",
-            ""
-        );
-        guard.into_inner()
-    }
-
-    /// `(condition, details)` of every captured evaluation of `message` whose
-    /// details mention `needle`; empty outside the invariants build.
-    fn captured(message: &'static str, needle: &str) -> Vec<(bool, String)> {
-        let found = std::cell::RefCell::new(Vec::new());
-        let _ = (message, needle);
-        ravel_invariant::inv_sometimes!(
-            {
-                found.borrow_mut().extend(
-                    ravel_invariant::capture::evaluations_of(message)
-                        .into_iter()
-                        .filter(|e| e.details.contains(needle))
-                        .map(|e| (e.condition, e.details)),
-                );
-                true
-            },
-            "ravel-server maintain test: evaluations are read",
-            ""
-        );
-        found.into_inner()
-    }
-
     /// What [`tick_with_deletable_work_under_a_failed_refresh`] observed.
     struct FailedRefreshTick {
         /// Superseded data objects deleted, summed over the three ticks.
@@ -15795,7 +15700,7 @@ mod tests {
             refresh_faults: store
                 .fault_count(Op::List, ravel_object_store::fault::FaultKind::Transient),
             refresh_failures: safety.legal_hold_refresh_failures(),
-            evaluations: captured(REFRESH_FAILURE_SWEEPS_NOTHING, &tenant.to_hex()),
+            evaluations: evaluations(REFRESH_FAILURE_SWEEPS_NOTHING, &tenant.to_hex()),
         }
     }
 
@@ -15818,7 +15723,7 @@ mod tests {
             observed.superseded_data_deleted, 0,
             "a failed hold refresh deletes nothing, though both inputs are deletable"
         );
-        if ravel_invariant::EVALUATES {
+        if capturing() {
             let on_failed_refresh = observed
                 .evaluations
                 .iter()
@@ -15861,7 +15766,7 @@ mod tests {
             observed.superseded_data_deleted, 1,
             "the failed batch keeps its input, the healthy one deletes its own"
         );
-        if ravel_invariant::EVALUATES {
+        if capturing() {
             assert!(
                 observed.evaluations.iter().all(|(held, _)| *held),
                 "RefreshFailureNeverSweeps holds per batch: {:?}",
@@ -15876,7 +15781,7 @@ mod tests {
     /// deletes the two inputs, and the property evaluates false.
     #[tokio::test]
     async fn refresh_failure_is_no_hold_mutant_makes_refresh_failure_never_sweeps_false() {
-        let Some(_mutant) = scoped_lifecycle_mutant("lifecycle/refresh-failure-is-no-hold") else {
+        let Some(_mutant) = scoped_mutant("lifecycle/refresh-failure-is-no-hold") else {
             return;
         };
         let observed = tick_with_deletable_work_under_a_failed_refresh("refresh-mutant").await;
@@ -15888,6 +15793,9 @@ mod tests {
             observed.superseded_data_deleted, 2,
             "the mutant sweeps both inputs under the failed refresh"
         );
+        if !capturing() {
+            return;
+        }
         assert!(
             observed.evaluations.iter().any(|(held, _)| !held),
             "RefreshFailureNeverSweeps must evaluate false under the mutant: {:?}",
@@ -15994,7 +15902,7 @@ mod tests {
             surviving,
             refresh_faults: store
                 .fault_count(Op::List, ravel_object_store::fault::FaultKind::Transient),
-            evaluations: captured(REFRESH_FAILURE_SWEEPS_NOTHING, &tenant.to_hex()),
+            evaluations: evaluations(REFRESH_FAILURE_SWEEPS_NOTHING, &tenant.to_hex()),
         }
     }
 
@@ -16013,7 +15921,7 @@ mod tests {
             observed.surviving, 3,
             "the commit record, data object and tombstone survive"
         );
-        if ravel_invariant::EVALUATES {
+        if capturing() {
             let on_failed_refresh = observed
                 .evaluations
                 .iter()
@@ -16038,7 +15946,7 @@ mod tests {
     /// the sweep's deletes, and the property evaluates false.
     #[tokio::test]
     async fn refresh_failure_is_no_hold_mutant_trips_on_a_retention_sweep() {
-        let Some(_mutant) = scoped_lifecycle_mutant("lifecycle/refresh-failure-is-no-hold") else {
+        let Some(_mutant) = scoped_mutant("lifecycle/refresh-failure-is-no-hold") else {
             return;
         };
         let observed = retention_tick_under_a_failed_refresh("retention-refresh-mutant").await;
@@ -16051,6 +15959,9 @@ mod tests {
             "the sweep deletes the commit record, the data object and the tombstone"
         );
         assert_eq!(observed.surviving, 0, "the bucket is gone");
+        if !capturing() {
+            return;
+        }
         assert!(
             observed.evaluations.iter().any(|(held, _)| !held),
             "RefreshFailureNeverSweeps must evaluate false under the mutant: {:?}",

@@ -145,6 +145,7 @@ fn version_1(
         parts: vec![part(seed, base, base + 10_000)],
         created_unix_ns: created_ns,
         superseded_record_key: String::new(),
+        count_index: None,
     }
 }
 
@@ -207,6 +208,7 @@ async fn put_raw_rewrite(
         }],
         created_unix_ns: created_ns,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let part_key = keys::reconstruct_rewrite_part_key(&record, &record.parts[0]).expect("part");
     store
@@ -698,6 +700,7 @@ async fn put_superseding_rewrite(
         }],
         created_unix_ns: created_ns,
         superseded_record_key: superseded.to_string(),
+        count_index: None,
     };
     let part_key = keys::reconstruct_rewrite_part_key(&record, &record.parts[0]).expect("part");
     store

@@ -116,6 +116,7 @@ async fn start_test_server() -> (Running, Arc<MemoryStore>) {
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -195,6 +196,7 @@ async fn ingest_one(base: &str, client: &reqwest::Client, metric: &str) -> Strin
     let body = request.encode_to_vec();
     let response = client
         .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(body)

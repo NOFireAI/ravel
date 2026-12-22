@@ -34,6 +34,8 @@ mod bucketed_final_aggregate;
 mod ceiling_breach;
 #[path = "compact_slices.rs"]
 mod compact_slices;
+#[path = "count_index_reads.rs"]
+mod count_index_reads;
 #[path = "deadline.rs"]
 mod deadline;
 #[path = "declared_str_function_results.rs"]
@@ -104,6 +106,8 @@ mod logs_differential;
 mod logs_empty_string_compare;
 #[path = "logs_fast_path_projection_routing.rs"]
 mod logs_fast_path_projection_routing;
+#[path = "logs_full_drain_queue.rs"]
+mod logs_full_drain_queue;
 #[path = "logs_has_word_plan_bytes.rs"]
 mod logs_has_word_plan_bytes;
 #[path = "logs_has_word_tree.rs"]
@@ -132,6 +136,8 @@ mod logs_refetch_accounting;
 mod logs_request_cost_knob_routing;
 #[path = "logs_scan_fetch_pushdown.rs"]
 mod logs_scan_fetch_pushdown;
+#[path = "logs_scan_live_accounting.rs"]
+mod logs_scan_live_accounting;
 #[path = "logs_selective_scan_amplification.rs"]
 mod logs_selective_scan_amplification;
 #[path = "logs_stamp_guards.rs"]

@@ -336,6 +336,12 @@ pub struct ExtentConfig {
     pub directory_memory_budget_bytes: usize,
     /// zstd level per frame, or `None` for lz4 block frames.
     pub zstd_level: Option<i32>,
+    /// Whether a release punches the range's frames out of an extent that
+    /// is still in use, on Linux. When false the release still deletes an
+    /// extent no unreleased range uses and truncates the tail of one in use
+    /// ([`ExtentReader::release_range`]), and the frames between stay on
+    /// disk until one of those.
+    pub punch_released: bool,
 }
 
 /// lz4 block frames. On the 57-field profile fixture at 4 GiB of group
@@ -352,6 +358,7 @@ impl Default for ExtentConfig {
             extent_target_bytes: 256 << 20,
             directory_memory_budget_bytes: 64 << 20,
             zstd_level: DEFAULT_ZSTD_LEVEL,
+            punch_released: true,
         }
     }
 }
@@ -538,6 +545,13 @@ pub struct ExtentCounters {
     /// release takes its range's bytes off at once, so a released range does
     /// not count toward a peak reached after its release.
     pub peak_live_bytes: u64,
+    /// Hole punches that succeeded, one per contiguous run of a released
+    /// range's frames in an extent still in use. 0 with
+    /// [`ExtentConfig::punch_released`] off, and off Linux.
+    pub punch_calls: u64,
+    /// Bytes of the runs those punches covered. The file system frees the
+    /// whole blocks inside a run, so it can free less.
+    pub punch_bytes: u64,
 }
 
 impl ExtentCounters {
@@ -1194,6 +1208,7 @@ impl ExtentWriter {
                 read: vec![false; n],
                 released: vec![false; n],
                 counters: self.counters,
+                punch_released: self.config.punch_released,
                 punch_failed: false,
             }),
             scratch: Mutex::new(Vec::new()),
@@ -1256,6 +1271,8 @@ struct ReaderState {
     /// The range's frames are released.
     released: Vec<bool>,
     counters: ExtentCounters,
+    /// The writer's [`ExtentConfig::punch_released`].
+    punch_released: bool,
     /// A hole punch failed, so the reader tries no more.
     punch_failed: bool,
 }
@@ -1514,14 +1531,19 @@ impl ExtentReader {
     /// File space, on every platform: an extent no unreleased range uses is
     /// deleted, and an extent still in use is truncated to the end of the
     /// last unreleased range's frames in it, so a released range at an
-    /// extent's tail gives its space back. On Linux the range's frames are
-    /// also punched out with `fallocate(FALLOC_FL_PUNCH_HOLE |
+    /// extent's tail gives its space back. On Linux, with
+    /// [`ExtentConfig::punch_released`] on (the default), the range's frames
+    /// are also punched out with `fallocate(FALLOC_FL_PUNCH_HOLE |
     /// FALLOC_FL_KEEP_SIZE)`, which frees the whole file-system blocks they
     /// cover. That is best effort: it covers the frames whose entries are in
     /// memory (all of them once [`Self::entries`] has listed the range), and
     /// a file system that refuses it keeps those blocks until the extent is
     /// truncated or deleted; after one refusal the reader stops trying.
-    /// Other platforms punch no holes. A failed delete or truncation is
+    /// [`ExtentCounters::punch_calls`] and [`ExtentCounters::punch_bytes`]
+    /// count the punches that succeeded. With the setting off, and on other
+    /// platforms, no hole is punched, and a released range's frames below
+    /// the last unreleased range's stay on disk until the extent is
+    /// truncated below them or deleted. A failed delete or truncation is
     /// logged and leaves the bytes to the removal of the writer's
     /// subdirectory.
     pub fn release_range(&self, range: usize) -> Result<()> {
@@ -1886,7 +1908,7 @@ impl ReaderState {
                 }
                 continue;
             }
-            if !self.punch_failed {
+            if self.punch_released && !self.punch_failed {
                 for (lo, hi) in runs_in(&entries, extent) {
                     if let Err(e) = punch_hole(&live.file.file, lo, hi - lo) {
                         tracing::debug!(
@@ -1897,6 +1919,8 @@ impl ReaderState {
                         self.punch_failed = true;
                         break;
                     }
+                    self.counters.punch_calls += 1;
+                    self.counters.punch_bytes += hi - lo;
                 }
             }
             let tail = tail.unwrap_or(0);
@@ -2955,6 +2979,7 @@ mod tests {
             extent_target_bytes: 1 << 30,
             directory_memory_budget_bytes: 1 << 30,
             zstd_level: zstd,
+            ..ExtentConfig::default()
         }
     }
 
@@ -4476,11 +4501,10 @@ mod tests {
         std::fs::remove_dir_all(&unit).expect("cleanup");
     }
 
-    #[test]
-    fn a_released_range_reads_as_an_error_and_gives_its_bytes_back() {
-        // Three ranges of about 512 KiB each, written range by range in one
-        // flush: [range 0][range 1][range 2] in one extent.
-        let ranges = vec![0..10, 10..20, 20..30];
+    /// Fragments of three ranges of about 512 KiB each, `0..10`, `10..20`
+    /// and `20..30`. Written range by range in one flush they lie as
+    /// [range 0][range 1][range 2] in one extent.
+    fn three_range_frags() -> Vec<Frag> {
         let mut frags = Vec::new();
         for range in 0..3u32 {
             for s in 0..4u32 {
@@ -4499,6 +4523,13 @@ mod tests {
                 }
             }
         }
+        frags
+    }
+
+    #[test]
+    fn a_released_range_reads_as_an_error_and_gives_its_bytes_back() {
+        let ranges = vec![0..10, 10..20, 20..30];
+        let frags = three_range_frags();
         let unit = unit_dir();
         let cfg = config(None, 1 << 30);
         let twin = build_reader(&unit, cfg, ranges.clone(), &frags);
@@ -4575,6 +4606,8 @@ mod tests {
                 blocks(),
                 bytes[1]
             );
+            // Range 1's frames are one run.
+            assert_eq!((c1.punch_calls, c1.punch_bytes), (1, bytes[1]));
         }
         assert_eq!(std::fs::metadata(&path).expect("extent").len(), end(2));
         // Releasing again changes nothing.
@@ -4599,6 +4632,122 @@ mod tests {
             Err(ExtentError::Range { range: 3, .. })
         ));
         drop((r, twin));
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// Allocated bytes of the file at `path`, after its delayed allocations
+    /// are written out.
+    fn allocated(path: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        let file = File::open(path).expect("extent");
+        file.sync_all().expect("sync");
+        file.metadata().expect("metadata").blocks() * 512
+    }
+
+    /// With [`ExtentConfig::punch_released`] off a release punches nothing:
+    /// the extent keeps its blocks and both punch counters stay 0. The other
+    /// two ways space comes back still run: the tail is truncated, and the
+    /// extent goes with its last range.
+    #[test]
+    fn with_the_punch_off_a_release_keeps_the_blocks_and_still_truncates_and_deletes() {
+        let ranges = vec![0..10, 10..20, 20..30];
+        let frags = three_range_frags();
+        let unit = unit_dir();
+        let twin = build_reader(&unit, config(None, 1 << 30), ranges.clone(), &frags);
+        let want: Vec<_> = (0..3).map(|i| twin.read_range(i).expect("twin")).collect();
+        let cfg = ExtentConfig {
+            punch_released: false,
+            ..config(None, 1 << 30)
+        };
+        let mut w = writer(&unit, ranges, cfg);
+        w.compressor = None;
+        for (s, pieces, src, b) in &frags {
+            w.push_pieces(*s, pieces, src, b).expect("push");
+        }
+        let path = extent_path(w.dir().expect("dir"), 0);
+        let r = w.finish().expect("finish");
+        assert_eq!(r.lock().extents.len(), 1);
+        let entries: Vec<Vec<ChunkEntry>> =
+            (0..3).map(|i| r.entries(i).expect("entries")).collect();
+        let bytes = |i: usize| entries[i].iter().map(|e| u64::from(e.len)).sum::<u64>();
+        let end = |i: usize| {
+            entries[i]
+                .iter()
+                .map(|e| e.offset + u64::from(e.len))
+                .max()
+                .expect("frames")
+        };
+        let len = || std::fs::metadata(&path).expect("extent").len();
+        let punches = || {
+            let c = r.counters();
+            (c.punch_calls, c.punch_bytes)
+        };
+        let before = allocated(&path);
+        assert!(before >= bytes(0) + bytes(1) + bytes(2), "{before}");
+
+        // The middle range: nothing freed, its neighbours intact.
+        r.release_range(1).expect("release");
+        if cfg!(target_os = "linux") {
+            assert_eq!(allocated(&path), before, "the middle range was punched");
+        }
+        assert_eq!(punches(), (0, 0));
+        assert_eq!(len(), end(2));
+        assert_eq!(r.counters().live_bytes, bytes(0) + bytes(2));
+        same(&r.read_entries(&entries[0]).expect("range 0"), &want[0]);
+        same(&r.read_entries(&entries[2]).expect("range 2"), &want[2]);
+
+        // The tail range: truncated to range 0's end, past the middle one.
+        r.release_range(2).expect("release");
+        assert_eq!(len(), end(0));
+        assert_eq!(punches(), (0, 0));
+        same(&r.read_entries(&entries[0]).expect("range 0"), &want[0]);
+
+        // The last range: the extent is deleted.
+        r.release_range(0).expect("release");
+        assert!(!path.exists());
+        assert_eq!(punches(), (0, 0));
+        assert_eq!(r.counters().live_bytes, 0);
+        drop((r, twin));
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// Two ranges whose frames alternate in one extent, a flush per
+    /// fragment: a release of range 0 punches each of its frames on its own,
+    /// and the counters hold those calls and their bytes. The release of
+    /// range 1, the extent's last, deletes it and punches nothing.
+    #[test]
+    fn the_punch_counters_hold_the_runs_a_release_punched() {
+        let mut frags = Vec::new();
+        for input in 0..5u32 {
+            for ordinal in [0u32, 10] {
+                let b = batch_of(&mixed_records(stream(ordinal), 8, 1_000));
+                let src = (0..8).map(|r| r + u64::from(input) * 100).collect();
+                frags.push((stream(ordinal), one(input, &b), src, b));
+            }
+        }
+        let unit = unit_dir();
+        let r = build_reader(&unit, config(None, 1), vec![0..10, 10..20], &frags);
+        assert_eq!(r.lock().extents.len(), 1);
+        let entries = r.entries(0).expect("entries");
+        assert_eq!(entries.len(), 5);
+        let bytes: u64 = entries.iter().map(|e| u64::from(e.len)).sum();
+        let c = r.counters();
+        assert_eq!((c.punch_calls, c.punch_bytes), (0, 0));
+
+        r.release_range(0).expect("release");
+        let c = r.counters();
+        if cfg!(target_os = "linux") {
+            assert_eq!((c.punch_calls, c.punch_bytes), (5, bytes));
+        } else {
+            assert_eq!((c.punch_calls, c.punch_bytes), (0, 0));
+        }
+        r.release_range(1).expect("release");
+        let last = r.counters();
+        assert_eq!(
+            (last.punch_calls, last.punch_bytes),
+            (c.punch_calls, c.punch_bytes)
+        );
+        drop(r);
         std::fs::remove_dir_all(&unit).expect("cleanup");
     }
 

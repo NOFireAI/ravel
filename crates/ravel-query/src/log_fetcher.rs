@@ -1931,6 +1931,13 @@ impl LogSegmentFetcher {
         self.cache.is_some()
     }
 
+    /// The store this fetcher reads from, uncached, for a reader of the same
+    /// bucket's other objects (the count-index reader's `.cidx` GETs).
+    #[must_use]
+    pub fn store(&self) -> &Arc<dyn ObjectStoreBackend> {
+        &self.store
+    }
+
     /// The object-size threshold above which a tenant-aware fetch reads only
     /// pruning-relevant blocks (ADR-0107,
     /// [`with_block_range_threshold`](Self::with_block_range_threshold)). Exposed
@@ -2440,6 +2447,111 @@ impl LogSegmentFetcher {
                 tenant_hash,
                 query,
                 columns,
+                ProbePhase::Scan,
+                accounting,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let key = &seg_ref.data_object_key;
+        let span = decode_span();
+        let (scan, block_job_bytes) = self
+            .open_scan_on_gate(
+                key,
+                &bytes,
+                query,
+                columns,
+                None,
+                false,
+                &[],
+                true,
+                accounting,
+                &span,
+            )
+            .await?;
+        Ok(Some(self.scan_handle(
+            key,
+            bytes,
+            scan,
+            block_job_bytes,
+            query,
+            span,
+            accounting,
+        )))
+    }
+
+    /// [`scan_accounted_with_tenant`](Self::scan_accounted_with_tenant), with
+    /// an above-threshold ranged read restricted to `blocks`, whole-object
+    /// block indices, ascending (the count-index shortcut's verify and edge
+    /// blocks, ADR-5255 decision 9). The open is the same pruned open over the
+    /// object, so the scan's survivor list, its
+    /// [`next_block_index`](LogSegmentScan::next_block_index) and
+    /// `stats().blocks_total` are the whole object's, whatever `blocks` holds.
+    /// Only `blocks`' pages are fetched, so the caller skips every other
+    /// survivor ([`skip_next_block`](LogSegmentScan::skip_next_block)):
+    /// decoding one addresses pages this never brought, a typed `Corrupt`
+    /// error. At or below the threshold, and when the coverage crossover
+    /// fires, the whole object is read.
+    pub async fn scan_accounted_with_tenant_blocks(
+        &self,
+        seg_ref: &SegmentRef,
+        tenant_hash: TenantHash,
+        query: &LogQuery,
+        columns: &ColumnSelection,
+        blocks: &[usize],
+        accounting: &QueryAccounting,
+    ) -> Result<Option<LogSegmentScan>, LogFetchError> {
+        let result = self
+            .scan_accounted_with_tenant_blocks_unsettled(
+                seg_ref,
+                tenant_hash,
+                query,
+                columns,
+                blocks,
+                accounting,
+            )
+            .await;
+        let result = self
+            .settle_version_refusal(seg_ref, ReadPhases::SCAN.metadata, accounting, result)
+            .await;
+        if let Ok(Some(_)) = &result {
+            accounting.add_segments_opened(1);
+        }
+        result
+    }
+
+    /// The body of
+    /// [`scan_accounted_with_tenant_blocks`](Self::scan_accounted_with_tenant_blocks),
+    /// before [`settle_version_refusal`](Self::settle_version_refusal).
+    async fn scan_accounted_with_tenant_blocks_unsettled(
+        &self,
+        seg_ref: &SegmentRef,
+        tenant_hash: TenantHash,
+        query: &LogQuery,
+        columns: &ColumnSelection,
+        blocks: &[usize],
+        accounting: &QueryAccounting,
+    ) -> Result<Option<LogSegmentScan>, LogFetchError> {
+        // `survivors: blocks` names no other owner, so the ranged read keeps
+        // only `blocks` as candidates and the crossover weighs only them.
+        let owned = OwnedBlocks {
+            blocks,
+            survivors: blocks,
+            dirs: None,
+        };
+        let Some((bytes, _blocks_read, _)) = self
+            .tenant_bytes_with_footer(
+                seg_ref,
+                tenant_hash,
+                query,
+                columns,
+                None,
+                None,
+                None,
+                Some(owned),
+                None,
+                None,
                 ProbePhase::Scan,
                 accounting,
             )
@@ -3516,6 +3628,66 @@ impl LogSegmentFetcher {
             .await
     }
 
+    /// SKIP_IDX of `seg_ref` alone, for a reader that wants the per-block
+    /// bounds and counts and no block: the count-index reader
+    /// (`crate::count_index_read`). Read at every object size, charged to the
+    /// plan phase on `accounting`.
+    ///
+    /// Above [`Self::block_range_threshold`] it is the ranged read of the
+    /// footer and SKIP_IDX ([`BlockRangeFetcher::fetch_skip_index`]). At or
+    /// below it, where that ranged read's precondition does not hold, it is
+    /// a whole-object read through the funnel the scan's own whole-object
+    /// read uses (`whole_object_bytes`), with SKIP_IDX decoded from
+    /// those bytes. Either way a refusal of an
+    /// out-of-window trailer version is settled against the content hash as
+    /// on every other open path ([`Self::settle_version_refusal`]), so a
+    /// genuine object of another version is
+    /// [`LogFetchError::UnsupportedVersion`], not corruption.
+    pub async fn fetch_skip_index_any_size(
+        &self,
+        seg_ref: &SegmentRef,
+        tenant_hash: TenantHash,
+        accounting: &QueryAccounting,
+    ) -> Result<SkipIndex, LogFetchError> {
+        let result = if seg_ref.object_size > self.block_range_threshold {
+            self.block_range
+                .fetch_skip_index(seg_ref, tenant_hash, accounting)
+                .await
+                .map(|(skip, _)| skip)
+        } else {
+            self.skip_index_of_whole(seg_ref, tenant_hash, accounting)
+                .await
+        };
+        self.settle_version_refusal(seg_ref, QueryPhase::Plan, accounting, result)
+            .await
+    }
+
+    /// The at-or-below-threshold arm of
+    /// [`fetch_skip_index_any_size`](Self::fetch_skip_index_any_size).
+    async fn skip_index_of_whole(
+        &self,
+        seg_ref: &SegmentRef,
+        tenant_hash: TenantHash,
+        accounting: &QueryAccounting,
+    ) -> Result<SkipIndex, LogFetchError> {
+        let key = seg_ref.data_object_key.as_str();
+        let bytes = self
+            .whole_object_bytes(seg_ref, tenant_hash, QueryPhase::Plan, accounting)
+            .await?;
+        let footer = footer::open_source(&bytes).map_err(|source| corrupt(key, source))?;
+        let desc = *footer
+            .section(kind::SKIP_IDX)
+            .ok_or_else(|| corrupt(key, LogSegError::Corrupted("missing SKIP_IDX".into())))?;
+        let stored = bytes
+            .read(desc.offset, desc.len)
+            .map_err(|source| corrupt(key, source))?;
+        let raw = self
+            .block_range
+            .decode_section_on_gate(key, &stored, &desc, accounting)
+            .await?;
+        SkipIndex::decode(&raw, MAX_BLOCKS).map_err(|source| corrupt(key, source))
+    }
+
     /// The body of the public method of the same name, before
     /// [`settle_version_refusal`](Self::settle_version_refusal).
     async fn plan_segment_block_stats_unsettled(
@@ -4102,7 +4274,9 @@ impl LogSegmentFetcher {
     /// [`tenant_bytes_with_footer`](Self::tenant_bytes_with_footer) and by the
     /// predicate-free full-window whole-segment path
     /// ([`scan_whole_accounted_with_tenant`](Self::scan_whole_accounted_with_tenant),
-    /// #693 part 3), which reads the whole object in one GET regardless of size.
+    /// #693 part 3), which reads the whole object in one GET regardless of size,
+    /// and by the at-or-below-threshold arm of
+    /// [`fetch_skip_index_any_size`](Self::fetch_skip_index_any_size).
     ///
     /// `phase` is the [`QueryPhase`] the GET's WIRE bytes are charged to
     /// (#913). This read exists to obtain block data, so its caller passes

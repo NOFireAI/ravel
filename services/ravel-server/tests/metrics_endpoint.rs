@@ -162,6 +162,7 @@ fn test_server_config(
             1024,
         ),
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
     }
 }
 
@@ -896,6 +897,7 @@ async fn publish_fat_bucket(
         }],
         created_unix_ns: start + 60_000_000_000,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let key =
         ravel_commit::keys::compaction_record_key_for(&compaction).expect("compaction record key");
@@ -1137,6 +1139,7 @@ async fn metrics_render_the_record_cache_counter_families() {
         "ravel_catalog_record_cache_hits_total",
         "ravel_catalog_record_cache_misses_total",
         "ravel_catalog_record_cache_evictions_total",
+        "ravel_catalog_record_cache_declined_total",
     ] {
         let header = format!("# TYPE {family} counter");
         assert_eq!(
@@ -1144,6 +1147,13 @@ async fn metrics_render_the_record_cache_counter_families() {
             1,
             "{header} exactly once"
         );
+    }
+    // The server's unlimited process budget never refuses an admission.
+    for cache in ["commit", "compaction"] {
+        let line = format!(
+            "ravel_catalog_record_cache_declined_total{{mode=\"query\",cache=\"{cache}\"}} 0"
+        );
+        assert_eq!(body.lines().filter(|l| *l == line).count(), 1, "{line}");
     }
     running.shutdown().await.expect("graceful shutdown");
 }
@@ -1986,6 +1996,7 @@ async fn start_admission_server(tenant_labels: bool) -> ravel_server::Running {
             ..LimitsConfig::default()
         },
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
     };
     ravel_server::start(
         config,
@@ -2006,6 +2017,7 @@ async fn drive_admission_activity(base: &str) {
         let request = export_request(s.series, admission_now_ns());
         client
             .post(format!("{base}/v1/metrics"))
+            .header("x-ravel-ingest-mode", "strict")
             .header("authorization", format!("Bearer {}", s.token))
             .header("content-type", "application/x-protobuf")
             .body(request.encode_to_vec())
@@ -2223,6 +2235,7 @@ async fn start_attribution_server() -> ravel_server::Running {
             ..LimitsConfig::default()
         },
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
     };
     ravel_server::start(
         config,
@@ -2236,7 +2249,7 @@ async fn start_attribution_server() -> ravel_server::Running {
 }
 
 /// Drives one clean-admit metrics export per attribution tenant. Strict mode
-/// (the default: no `x-ravel-ingest-mode` header) blocks the response until
+/// (the request sends `x-ravel-ingest-mode: strict`) blocks the response until
 /// the flush's commit-token ack, so a completed POST already guarantees
 /// `record_flush` -- and therefore this tenant's `TenantPutAttribution` entry
 /// -- has fired; no sleep or poll is needed to observe it on the next scrape.
@@ -2246,6 +2259,7 @@ async fn drive_attribution_activity(base: &str) {
         let request = export_request(2, admission_now_ns());
         let response = client
             .post(format!("{base}/v1/metrics"))
+            .header("x-ravel-ingest-mode", "strict")
             .header("authorization", format!("Bearer {token}"))
             .header("content-type", "application/x-protobuf")
             .body(request.encode_to_vec())
@@ -2441,6 +2455,7 @@ fn spawn_strict_export(
     tokio::spawn(async move {
         client
             .post(url)
+            .header("x-ravel-ingest-mode", "strict")
             .header("authorization", format!("Bearer {}", strict_flush::TOKEN))
             .header("content-type", "application/x-protobuf")
             .body(export_request(1, admission_now_ns()).encode_to_vec())

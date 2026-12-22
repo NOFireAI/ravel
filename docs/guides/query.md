@@ -194,7 +194,7 @@ Two routes Grafana's built-in Prometheus datasource probes on every datasource
 save. They take no parameters.
 
 ```json
-{"status": "success", "data": {"version": "0.37.0", "revision": "", "branch": "", "buildUser": "", "buildDate": "", "goVersion": ""}}
+{"status": "success", "data": {"version": "0.39.0", "revision": "", "branch": "", "buildUser": "", "buildDate": "", "goVersion": ""}}
 ```
 
 `version` is the version of Ravel, not of Prometheus. `revision` is the git
@@ -458,6 +458,8 @@ curl -G http://127.0.0.1:4318/api/v1/query \
 
 To guarantee that a query sees a write, pass the commit token from the
 `x-ravel-commit-token` header of the ingest response as `min_commit_token`.
+Only a strict write's response carries one; a buffered write, the OTLP and
+OTAP default, has no token to pass.
 Repeat the parameter if you have more than one token, for example from a
 request that flushed to multiple shards.
 

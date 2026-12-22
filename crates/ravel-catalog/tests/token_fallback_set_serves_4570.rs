@@ -244,6 +244,7 @@ async fn put_compaction(
         parts: vec![part(0xc1, rows)],
         created_unix_ns: hour_start(HOUR) + 2_000,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     put(
         store,
@@ -605,6 +606,7 @@ async fn metrics_present_token_replaced_by_a_completed_erasure_serves_the_rewrit
         }],
         created_unix_ns: hour_start(HOUR) + 5_000,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     put(
         store.as_ref(),

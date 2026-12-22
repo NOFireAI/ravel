@@ -4532,14 +4532,14 @@ dependencies = [
 
 [[package]]
 name = "ravel-affinity"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
 ]
 
 [[package]]
 name = "ravel-agents-client"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "axum",
  "ravel-agents-core",
@@ -4553,7 +4553,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-agents-core"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "base64 0.23.0",
  "blake3",
@@ -4570,7 +4570,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-agents-runtime"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -4588,7 +4588,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-agents-sim"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4611,7 +4611,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-agents-store"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "bytes",
  "crc32c",
@@ -4625,7 +4625,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-alerting"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -4642,14 +4642,14 @@ dependencies = [
 
 [[package]]
 name = "ravel-analytics"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "ravel-bench"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -4666,6 +4666,7 @@ dependencies = [
  "flate2",
  "futures",
  "lz4_flex",
+ "memchr",
  "object_store 0.13.2",
  "opentelemetry-proto",
  "parquet",
@@ -4719,7 +4720,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-cache"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -4732,7 +4733,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-catalog"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -4768,7 +4769,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-cli"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "antithesis-instrumentation",
  "anyhow",
@@ -4830,11 +4831,16 @@ dependencies = [
 
 [[package]]
 name = "ravel-codec"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "crc32c",
+ "hex",
  "proptest",
+ "prost",
+ "ravel-commit",
+ "ravel-proto",
+ "ravel-types",
  "rustix",
  "stats_alloc",
  "thiserror",
@@ -4844,7 +4850,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-commit"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -4869,7 +4875,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-cpu-gate"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "ravel-test-support",
  "thiserror",
@@ -4878,7 +4884,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-esql"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "proptest",
  "ravel-promql",
@@ -4888,7 +4894,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-failure-tests"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "bytes",
  "futures",
@@ -4912,7 +4918,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-fleet"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "futures",
@@ -4932,13 +4938,14 @@ dependencies = [
 
 [[package]]
 name = "ravel-ingest"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "async-trait",
  "blake3",
  "bytes",
  "crc32c",
  "datafusion",
+ "dhat",
  "futures",
  "hex",
  "proptest",
@@ -4967,7 +4974,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-ingest-router"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4994,7 +5001,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-invariant"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "antithesis_sdk",
  "serde_json",
@@ -5002,7 +5009,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-ipcrypt"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "hex",
@@ -5021,7 +5028,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-logseg"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -5047,7 +5054,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-maintain"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -5063,6 +5070,7 @@ dependencies = [
  "rand 0.10.2",
  "ravel-alerting",
  "ravel-catalog",
+ "ravel-codec",
  "ravel-commit",
  "ravel-cpu-gate",
  "ravel-fleet",
@@ -5079,6 +5087,7 @@ dependencies = [
  "stats_alloc",
  "tempfile",
  "thiserror",
+ "thread-priority",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -5088,7 +5097,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-mcp"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "base64 0.23.0",
  "blake3",
@@ -5109,7 +5118,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-memory"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "criterion",
  "tracing",
@@ -5117,12 +5126,13 @@ dependencies = [
 
 [[package]]
 name = "ravel-object-store"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.0",
  "bytes",
+ "crc-fast",
  "crc32c",
  "futures",
  "object_store 0.14.1",
@@ -5143,7 +5153,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-operator"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -5175,7 +5185,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-otap"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -5203,7 +5213,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-otlp"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "criterion",
@@ -5223,7 +5233,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-parquet"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5249,7 +5259,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-pqtable"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -5270,7 +5280,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-promql"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "promql-parser",
@@ -5284,7 +5294,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-promql-difftest"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "axum",
  "bytes",
@@ -5312,7 +5322,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-proto"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -5321,7 +5331,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-query"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -5372,7 +5382,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-remote-write"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "bytes",
  "hex",
@@ -5392,7 +5402,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-rspan"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "crc32c",
@@ -5407,7 +5417,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-segment"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -5428,7 +5438,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-server"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "antithesis-instrumentation",
  "anyhow",
@@ -5461,6 +5471,7 @@ dependencies = [
  "ravel-analytics",
  "ravel-cache",
  "ravel-catalog",
+ "ravel-codec",
  "ravel-commit",
  "ravel-cpu-gate",
  "ravel-esql",
@@ -5515,7 +5526,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-sim"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5536,7 +5547,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-sql"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "arrow-flight",
  "async-trait",
@@ -5589,7 +5600,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-tenant-resolve"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "axum",
  "base64 0.23.0",
@@ -5604,14 +5615,14 @@ dependencies = [
 
 [[package]]
 name = "ravel-test-support"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "parking_lot",
 ]
 
 [[package]]
 name = "ravel-tracing-export"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
@@ -5627,7 +5638,7 @@ dependencies = [
 
 [[package]]
 name = "ravel-types"
-version = "0.37.0"
+version = "0.39.0"
 dependencies = [
  "base64 0.23.0",
  "blake3",
@@ -6578,6 +6589,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bf63baf9f5039dadc247375c29eb13706706cfde997d0330d05aa63a77d8820"
 
 [[package]]
+name = "thread-priority"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d2e834949be5111506bb252643498af1514f600d9e1dceedaa42afae155b67f"
+dependencies = [
+ "bitflags 2.13.1",
+ "cfg-if",
+ "libc",
+ "log",
+ "rustversion",
+ "windows",
+]
+
+[[package]]
 name = "thread_local"
 version = "1.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7356,6 +7381,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
+name = "windows"
+version = "0.62.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580"
+dependencies = [
+ "windows-collections",
+ "windows-core",
+ "windows-future",
+ "windows-numerics",
+]
+
+[[package]]
+name = "windows-collections"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23b2d95af1a8a14a3c7367e1ed4fc9c20e0a26e79551b1454d72583c97cc6610"
+dependencies = [
+ "windows-core",
+]
+
+[[package]]
 name = "windows-core"
 version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7366,6 +7412,17 @@ dependencies = [
  "windows-link",
  "windows-result",
  "windows-strings",
+]
+
+[[package]]
+name = "windows-future"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
+dependencies = [
+ "windows-core",
+ "windows-link",
+ "windows-threading",
 ]
 
 [[package]]
@@ -7395,6 +7452,16 @@ name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-numerics"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
+dependencies = [
+ "windows-core",
+ "windows-link",
+]
 
 [[package]]
 name = "windows-registry"
@@ -7457,6 +7524,15 @@ dependencies = [
  "windows_x86_64_gnu",
  "windows_x86_64_gnullvm",
  "windows_x86_64_msvc",
+]
+
+[[package]]
+name = "windows-threading"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
+dependencies = [
+ "windows-link",
 ]
 
 [[package]]

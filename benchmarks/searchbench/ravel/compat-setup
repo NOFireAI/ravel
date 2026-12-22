@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Activate the count index (ADR-5255 decision 6) on an empty keyed store:
+# compat init, then compat activate for compaction-record 2 (only when init
+# left it at 1), compaction-record 3, rewrite-record 2 and didx 1, in that
+# order, each with --pre-baseline-processes-terminated and
+# --writer-roles-can-read-compat. Prints compat status at the end.
+#
+# Refuses, before it writes anything, an unkeyed configuration (compat init
+# refuses an unkeyed store) and a store whose sys/compat already exists. Fails
+# on the first step that fails, and when the final status does not show
+# compaction-record at 3, rewrite-record at 2 and didx at 1.
+#
+# Writes compat-setup-<step>.out per step into the state directory and one
+# stamps.log line per step.
+set -uo pipefail
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "$(dirname "$0")/lib.sh"
+sb_require RAVEL_SB_CLI_BIN RAVEL_SB_TENANT_HASH_KEY_FILE
+sb_state
+sb_store_env
+[ -x "$RAVEL_SB_CLI_BIN" ] || sb_die "RAVEL_SB_CLI_BIN is not executable: $RAVEL_SB_CLI_BIN"
+sb_tenancy_args
+state="$RAVEL_SB_STATE_DIR"
+
+# active FILE FAMILY: the family's active_write_version in a compat status
+# --json document, or "none".
+active() {
+  jq -r --arg f "$2" \
+    '[.families[]? | select(.family == $f) | .active_write_version] | if length == 1 then .[0] | tostring else "none" end' \
+    "$1"
+}
+
+# status_json NAME: compat status --json into compat-setup-NAME.json.
+status_json() {
+  local out="$state/compat-setup-$1.json"
+  sb_cli compat status --json >"$out" 2>"$out.err" \
+    || { tail -n 20 "$out.err" >&2; sb_die "compat status failed ($1); see $out.err"; }
+  jq -e . "$out" >/dev/null 2>&1 || sb_die "compat status ($1) printed no JSON document; see $out"
+  printf '%s' "$out"
+}
+
+# step NAME ARGS...: one ravel-cli call; its failure fails the verb.
+step() {
+  local name="$1" out="$state/compat-setup-$1.out"
+  shift
+  sb_cli "$@" >"$out" 2>&1 \
+    || { tail -n 20 "$out" >&2; sb_die "compat-setup step $name failed; see $out"; }
+  printf '%s compat-setup %s\n' "$(sb_utc_now)" "$name" >>"$state/stamps.log"
+}
+
+before="$(status_json before)" || exit 1
+[ "$(jq -r '.outcome // empty' "$before")" = absent ] \
+  || sb_die "sys/compat already exists in s3://$RAVEL_SB_BUCKET (outcome $(jq -c '.outcome' "$before")): compat-setup runs on an empty keyed store"
+
+step init compat init --json
+
+attest=(--pre-baseline-processes-terminated --writer-roles-can-read-compat)
+after_init="$(status_json after-init)" || exit 1
+cr="$(active "$after_init" compaction-record)"
+case "$cr" in
+  1) step activate-compaction-record-2 compat activate --family compaction-record --version 2 "${attest[@]}" ;;
+  2) printf '%s compat-setup compaction-record already at 2 after init\n' "$(sb_utc_now)" >>"$state/stamps.log" ;;
+  *) sb_die "after compat init compaction-record is active at $cr, not 1 or 2; see $after_init" ;;
+esac
+step activate-compaction-record-3 compat activate --family compaction-record --version 3 "${attest[@]}"
+step activate-rewrite-record-2 compat activate --family rewrite-record --version 2 "${attest[@]}"
+step activate-didx-1 compat activate --family didx --version 1 "${attest[@]}"
+
+final="$(status_json final)" || exit 1
+sb_cli compat status >"$state/compat-setup-final.txt" 2>&1 \
+  || { tail -n 20 "$state/compat-setup-final.txt" >&2; sb_die "compat status failed (final text)"; }
+cat "$state/compat-setup-final.txt"
+for want in compaction-record=3 rewrite-record=2 didx=1; do
+  got="$(active "$final" "${want%%=*}")"
+  [ "$got" = "${want#*=}" ] \
+    || sb_die "after compat-setup ${want%%=*} is active at $got, not ${want#*=}; see $final"
+done
+printf '%s compat-setup done compaction-record=3 rewrite-record=2 didx=1\n' "$(sb_utc_now)" >>"$state/stamps.log"

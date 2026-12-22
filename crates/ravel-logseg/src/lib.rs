@@ -15,6 +15,7 @@
 pub mod block;
 pub mod body_match;
 pub mod columnar;
+pub mod columnar_append;
 pub mod columnar_batch;
 pub mod columnar_rows;
 pub mod columns;
@@ -61,6 +62,7 @@ pub use columnar::{
     AttrColumn, BoolCursor, BytesCursor, ColumnarBlockView, F64BitsCursor, I64Cursor, I64Values,
     StrDictColumn,
 };
+pub use columnar_append::{CellAppendError, CellValue, ColumnarCellAppender, RecordFields};
 pub use columnar_batch::{
     Bitmap, BytesCells, ColumnarLogBatch, DynCells, DynColumn, StrColumnDict, VAR_BYTES_MAX,
     VarBytes,
@@ -88,7 +90,7 @@ pub use record::{
 pub use run_batch::{RunBatchError, RunColumn, RunLogBatch};
 pub use run_batch_builder::{RunAppendSource, RunBatchBuilder, SetCap};
 pub use source::{ByteSource, SparseObject};
-pub use writer::{BloomScope, ObjectIdentity, RlogConfig, RlogWriter};
+pub use writer::{BloomScope, BodyTokenSink, ObjectIdentity, RlogConfig, RlogWriter};
 
 // Re-exported for callers building records; these are the ravel-types identity
 // primitives that appear in the public [`LogRecord`] and [`Predicate`] surface.

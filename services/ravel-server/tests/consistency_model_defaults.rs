@@ -442,7 +442,7 @@ fn buffered_mode_loss_bound_in_the_ingest_guide_matches_the_consistency_model() 
 fn readme_does_not_claim_a_clean_shutdown_makes_buffered_loss_crash_only() {
     let readme = normalized_readme();
     assert!(
-        readme.contains("Buffered acknowledgement is opt-in per request."),
+        readme.contains("Buffered acknowledgement is the default for OTLP and OTAP."),
         "README.md is missing the buffered acknowledgement paragraph, so the \
          path is wrong or the section has been restructured"
     );
@@ -459,6 +459,218 @@ fn readme_does_not_claim_a_clean_shutdown_makes_buffered_loss_crash_only() {
         "README.md still says the buffered window is {README_STALE_BOUND_CLAUSE:?}. \
          The flush delay bounds when a flush is triggered, not when it completes."
     );
+}
+
+/// The crash window below a non-zero `--idle-flush-byte-floor` (ADR-1737):
+/// the 2 s and 40 s figures hold only at the default flush settings, and a
+/// buffer under the floor waits for the sub-floor hold, up to
+/// `max_flush_lifetime`, before its flush opens.
+const FLOOR_WINDOW_SENTENCE: &str = "With `--idle-flush-byte-floor` set, a buffer below that floor can \
+     wait up to 1 h before its flush opens";
+
+/// Every document that states the buffered default (ADR-5361) states, in
+/// the same document, the crash window under it at the default flush
+/// settings, the longer window a non-zero `--idle-flush-byte-floor` opens,
+/// and the flag value that removes it, and none still calls strict the
+/// default or buffered opt-in.
+#[test]
+fn documents_stating_the_buffered_default_name_the_window_and_the_strict_flag() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let documents = [
+        "README.md",
+        "docs/consistency-model.md",
+        "docs/concepts.md",
+        "docs/architecture.md",
+        "docs/ingest.md",
+        "docs/otap-ingest.md",
+        "docs/reference/http-api.md",
+        "docs/guides/ingest.md",
+        "docs/guides/getting-started.md",
+        "docs/guides/kubernetes.md",
+        "docs/guides/operations/configuration.md",
+    ];
+    for document in documents {
+        let text = normalized(&root.join(document));
+        for required in [
+            "--default-ingest-mode",
+            "at the default flush settings",
+            "about 2 s plus the flush for a buffer with at least 256 KiB of estimated object bytes",
+            "about 40 s plus the flush for a smaller one",
+            FLOOR_WINDOW_SENTENCE,
+        ] {
+            assert!(
+                text.contains(required),
+                "{document} states the default mode but not {required:?}"
+            );
+        }
+        for stale in [
+            "Strict acknowledgement is the default",
+            "Strict mode (default)",
+            "Buffered acknowledgement is opt-in",
+            "opt-in per request, named \"buffered\"",
+            "The default is strict.",
+        ] {
+            assert!(
+                !text.contains(stale),
+                "{document} still says {stale:?}, which ADR-5361 made false"
+            );
+        }
+    }
+}
+
+/// The `--default-ingest-mode` help, read through the generated flag
+/// reference, qualifies the 2 s and 40 s figures with the default flush
+/// settings and names the longer window under `--idle-flush-byte-floor`.
+#[test]
+fn default_ingest_mode_help_names_the_floor_window() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let text = normalized(&root.join("docs/reference/ravel-server-flags.md"));
+    let row = text
+        .split("| `--default-ingest-mode` |")
+        .nth(1)
+        .and_then(|rest| rest.split(" | `--").next())
+        .expect("the flag reference has a --default-ingest-mode row");
+    for required in [
+        "at the default flush settings",
+        "about 40 s plus the flush for a smaller one",
+        FLOOR_WINDOW_SENTENCE,
+    ] {
+        assert!(
+            row.contains(required),
+            "the --default-ingest-mode help does not state {required:?}"
+        );
+    }
+}
+
+/// Every document that states the buffered loss window also says, in the
+/// same document, that acknowledged rows are lost with no crash when a flush
+/// cannot complete within its time budget (docs/consistency-model.md,
+/// buffered mode), so the window does not read as the only way to lose them.
+/// The generated flag reference carries the `--default-ingest-mode` help, so
+/// the help is held to it too. No changelog fragment is listed: a release
+/// folds and deletes them.
+#[test]
+fn documents_stating_the_crash_window_name_the_loss_without_a_crash() {
+    const SENTENCE: &str = "Acknowledged rows can also be lost without a crash, when a flush cannot \
+         complete within its time budget";
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let documents: [(&str, &str, &str); 14] = [
+        (
+            "docs/consistency-model.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
+        ("docs/concepts.md", "about 40 s plus the flush", SENTENCE),
+        (
+            "docs/architecture.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
+        ("docs/ingest.md", "about 40 s plus the flush", SENTENCE),
+        ("docs/otap-ingest.md", "about 40 s plus the flush", SENTENCE),
+        (
+            "docs/reference/http-api.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
+        (
+            "docs/reference/ravel-server-flags.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
+        (
+            "docs/guides/getting-started.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
+        (
+            "docs/guides/operations/configuration.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
+        (
+            "docs/guides/kubernetes.md",
+            "about 40 s plus the flush",
+            SENTENCE,
+        ),
+        (
+            "README.md",
+            "about 40 s plus the flush",
+            "A flush that runs past its time budget is abandoned and loses its acknowledged rows \
+             without any crash.",
+        ),
+        (
+            "docs/guides/ingest.md",
+            "about 40 s plus the flush",
+            "Acked rows are dropped, with no crash, when the store calls of the flush cannot \
+             complete in time",
+        ),
+        (
+            "docs/guides/operations/troubleshooting.md",
+            "Until that flush a crash can lose the acknowledged rows",
+            "and so can a flush that cannot complete within its time budget.",
+        ),
+        (
+            "docs/consistency-model.md",
+            "A crash between ack and flush loses the buffered window.",
+            "Buffered rows are dropped with no crash in the cases below",
+        ),
+    ];
+    for (document, window, without_a_crash) in documents {
+        let text = normalized(&root.join(document));
+        assert!(
+            text.contains(window),
+            "{document} no longer states the window {window:?}, so this check reads the \
+             wrong place"
+        );
+        assert!(
+            text.contains(without_a_crash),
+            "{document} states the buffered crash window but not that a flush which cannot \
+             complete within its time budget loses acknowledged rows with no crash; \
+             expected {without_a_crash:?}"
+        );
+    }
+}
+
+/// The architecture page's opening states the write path's order and the
+/// commit token for strict writes only: a buffered write, the OTLP and OTAP
+/// default, is answered before the bucket and gets no token.
+#[test]
+fn architecture_opening_names_strict_for_the_write_order_and_the_token() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let text = normalized(&root.join("docs/architecture.md"));
+    const OPENING_END: &str = "## Which components exist";
+    assert!(
+        text.contains(OPENING_END),
+        "docs/architecture.md has no {OPENING_END:?} heading to end its opening at"
+    );
+    let opening = text
+        .split(OPENING_END)
+        .next()
+        .expect("split yields at least one part");
+    assert!(
+        opening.contains("every strictly acknowledged write survives"),
+        "docs/architecture.md's opening no longer limits survival to strict writes"
+    );
+    for required in [
+        "A strict write is acknowledged only after both, with a commit token",
+        "A buffered write, the OTLP and OTAP default, is acknowledged once admitted to \
+         memory, with no token.",
+    ] {
+        assert!(
+            opening.contains(required),
+            "docs/architecture.md's opening is missing {required:?}"
+        );
+    }
+    for stale in [
+        "and only then acknowledges the sender",
+        "The commit token in the response lets a later query read that exact write.",
+    ] {
+        assert!(
+            !opening.contains(stale),
+            "docs/architecture.md's opening still says {stale:?} without naming strict"
+        );
+    }
 }
 
 /// The claim the anchors rest on: the document really was read, and the

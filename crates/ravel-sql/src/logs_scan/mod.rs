@@ -41,7 +41,8 @@
 //!   alternate executions, counted in the executor's [`ScanExecutions`]
 //!   (ADR-0102's #3192 amendment, [`Alternation`]), so each execution reads
 //!   first what the previous one read last, while the cache still holds it.
-//!   The whole-segment fast path keeps its deal in either case.
+//!   The whole-segment fast path keeps its own assignment in either case
+//!   (a full drain's largest-first queue, or the static deal; see below).
 //! - **Un-cached: segment-granular.** Each segment is one unit, so every
 //!   segment is opened by exactly one partition. The partition count is
 //!   capped at the segment count.
@@ -71,7 +72,11 @@
 //! takes that unit opens it with one
 //! whole-object read and prunes blocks from the directory that read already
 //! holds. With fewer such segments, every segment takes the plan-then-stripe
-//! route described here. For a query with KEY_IDX equalities (ADR-2707) the
+//! route described here, except on the threshold route of ADR-5173 (a
+//! confirmed `ts` TopK with a read cache wired), where such a segment is
+//! unplanned at every partition count: its unit is tested on its catalog span
+//! when a partition takes it, and a plan would read it whole before the TopK
+//! has a bound. For a query with KEY_IDX equalities (ADR-2707) the
 //! plan pass probes the KEY_IDX of each such segment above the block-range
 //! threshold ([`LogSegmentFetcher::probe_segment_keyed`]), whatever the
 //! projection break-even: an absent key drops it with no block read, and any
@@ -122,9 +127,54 @@
 //!   When the query has no block-level predicate, no pending erasure, and its
 //!   window fully contains every relevant segment, and there are at least
 //!   `target_partitions` of them, the plan phase is skipped entirely
-//!   ([`LogsScanExec::whole_segment_fast_path`]): whole segments are assigned
-//!   round-robin (relevant segment `j` to partition `j % n`), with no plan phase and
-//!   no suffix probe from it. How each assigned segment is then READ is a
+//!   ([`LogsScanExec::whole_segment_fast_path`]), with no plan phase and no
+//!   suffix probe from it, and each relevant segment is one whole-segment unit
+//!   with exactly one owner. Which partition owns it depends on the scan
+//!   (ADR-0102's #5335 amendment):
+//!
+//!   - **A full drain: one shared queue, largest first.** A scan with no
+//!     pushed fetch, no limit hint and no confirmed TopK publishes every
+//!     relevant segment once ([`full_drain_units`]), by descending
+//!     `object_size`, ties by snapshot index, into its round's shared
+//!     [`UnitQueue`], at the first take ([`LogScanStream::publish_drain_queue`],
+//!     or right after the ADR-3326 verdict when the scan awaits one). Every
+//!     partition takes the next segment when it finishes its current one, and
+//!     its prefetch ([`fast_path_prefetch_share`]) claims ahead from the same
+//!     queue, the head only, only when it is a ranged open, and only while
+//!     the queue holds more segments than the round has partitions, tested
+//!     and taken under the queue's one lock. The last partitions-many
+//!     segments are left for partitions to take when they need their next
+//!     one, so every partition gets a first segment and a prefetch never
+//!     takes work an idle partition could start: with as many segments as
+//!     partitions nothing is prefetched, and each partition opens exactly
+//!     one when every partition asks for a first segment before any finishes
+//!     its own, as when they are polled in turn. A claimed segment
+//!     belongs to that partition, and a revoked prefetch goes back to its
+//!     own work, never to the queue. The scan therefore ends on the
+//!     smallest objects instead of on the partition a static deal gave the
+//!     most bytes. A partition whose stream is dropped takes what it claimed
+//!     with it: no other partition reads those segments. DataFusion drops a
+//!     scan stream on cancellation or failure, and also on success when the
+//!     consumer needs no more rows (a limit the scan did not take as a fetch
+//!     or hint, a join whose build side is empty), so a dropped partition's
+//!     unread segments never change a completed answer.
+//!   - **Every other fast-path scan: the static deal.** With a pushed fetch, a
+//!     limit hint or a confirmed TopK, relevant segment `j` in visit order
+//!     ([`topk_visit_order`]) goes to partition `j % n`
+//!     ([`owned_whole_segments`]), as before. A fetch stops a partition at its
+//!     first rows, so which rows it returns must not depend on how fast its
+//!     siblings take segments; a limit hint and a TopK read their segments in
+//!     an order chosen to stop or skip early, and a TopK must not open a
+//!     segment before the threshold that could skip it is read.
+//!
+//!   The assignment changes which partition opens a segment, not how: every
+//!   relevant segment is still opened exactly once, through the read route
+//!   chosen for it below. With a cold read cache and no fetch memory refusal
+//!   the GET count of a full drain equals the static deal's; a warm cache's
+//!   hits and a refusal's re-issued opens depend on the order segments are
+//!   opened in, which the queue changes.
+//!
+//!   How each assigned segment is then READ is a
 //!   separate, per-segment decision (#862, [`PartitionCtx::open_by_column_chunk`]):
 //!   a projection wide enough to want most of the object's bytes takes the one
 //!   whole-object GET ([`LogSegmentFetcher::scan_whole_accounted_with_tenant`]),
@@ -135,7 +185,8 @@
 //!   longer implies every byte is needed. The arbiter is the fetch layer's
 //!   request-cost model ([`LogSegmentFetcher::ranged_projection_pays`]), so the
 //!   ranged path is taken only where the bytes it skips outweigh the round trips
-//!   it adds. Object size does not enter into the ASSIGNMENT: a segment at or
+//!   it adds. Object size does not decide WHETHER a segment joins the fast
+//!   path (it orders a full drain's queue, nothing more): a segment at or
 //!   below the block-range threshold is read whole by both entries, on the same
 //!   `(0, object_size)` cache key, so it joins the assignment without changing
 //!   what is read (#739 -- as a query-wide conjunct the threshold let one small
@@ -145,7 +196,10 @@
 //!   open ([`LogSegmentFetcher::fetch_object_with_footer`]) so those opens skip
 //!   their own re-probe. Any other query shape runs the plan-then-stripe path
 //!   above unchanged, and publishes a `fast_path_rejected_*` counter naming the
-//!   conjunct that sent it there.
+//!   conjunct that sent it there. A scan under a confirmed `ts` TopK with a
+//!   read cache is one such shape when the plan pass plans one of its
+//!   segments and more of their catalog spans than `target_partitions` share
+//!   an instant (ADR-5173 decision 2, `fast_path_rejected_topk_threshold`).
 //!
 //! Above the threshold each partition's read already covers only the pruned
 //! candidate blocks rather than every byte of the segment, so bytes on the wire
@@ -387,7 +441,7 @@ use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
 use datafusion::physical_plan::metrics::{
-    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, Time,
+    Count, ExecutionPlanMetricsSet, Metric, MetricBuilder, MetricValue, MetricsSet, Time,
 };
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{
@@ -424,7 +478,7 @@ use ravel_query::{
     log_key_set,
 };
 use ravel_types::TenantHash;
-use ravel_types::accounting::QueryAccounting;
+use ravel_types::accounting::{AccountedOp, QueryAccounting};
 use ravel_types::declared_stats::{DeclaredStatType, DeclaredStatValue};
 use ravel_types::logstream::AttrValue;
 use tokio::sync::OnceCell;
@@ -443,6 +497,7 @@ use crate::scan_budget::ScanBudget;
 use ravel_logseg::record::canonical_value_bytes;
 
 mod batch;
+mod count_index;
 mod limit_hint;
 mod partition_topk;
 mod plan;
@@ -460,6 +515,7 @@ use threshold::*;
 
 #[doc(hidden)]
 pub use batch::values_memo_build;
+pub(crate) use count_index::{CountIndexAnswer, CountIndexShape, outcome_names};
 pub(crate) use limit_hint::LogsLimitHint;
 pub(crate) use partition_topk::LogsPartitionTopK;
 pub(crate) use threshold::ConfirmTopKThreshold;
@@ -483,6 +539,16 @@ pub use threshold::{TsBound, topk_filter_bound};
 /// derivation (ADR-3565 amendment 2); [`LogsScanExec::rows_consumed`] sums
 /// it.
 pub const METRIC_ROWS_CONSUMED: &str = "rows_consumed";
+
+/// The `LogsScanExec` counters behind the scan entry's byte split (ADR-5173
+/// decision 6), which the executor sums into
+/// [`crate::executor::ScanWireSplit`]. [`scan::UnitTallies`] says what each
+/// counts. They are not registered counters: `LogsScanExec::metrics` reads
+/// them from the tallies each time it is called.
+pub(crate) const METRIC_THRESHOLD_UNIT_WIRE_BYTES: &str = "threshold_unit_wire_bytes";
+pub(crate) const METRIC_THRESHOLD_UNIT_GET_REQUESTS: &str = "threshold_unit_get_requests";
+pub(crate) const METRIC_UNPLANNED_WIRE_BYTES: &str = "unplanned_wire_bytes";
+pub(crate) const METRIC_UNPLANNED_GET_REQUESTS: &str = "unplanned_get_requests";
 
 /// `rows` as a counter increment, saturating on a target where `usize` is
 /// narrower.
@@ -1624,6 +1690,10 @@ pub struct LogsScanExec {
     phase_accounting: PhaseAccounting,
     /// Block-level pruning counters, reported through `EXPLAIN ANALYZE`.
     metrics: ExecutionPlanMetricsSet,
+    /// The [`scan::UnitTallies`] of every partition executed so far, which
+    /// [`ExecutionPlan::metrics`] publishes beside [`Self::metrics`]. Shared
+    /// wherever that set is.
+    unit_tallies: Arc<std::sync::Mutex<Vec<scan::UnitTallies>>>,
     /// The one monotonic origin every partition's timeline offsets
     /// (`seg_*_offset`, `first_batch_elapsed`, `stream_elapsed`) are measured
     /// from, so events from different partitions can be ordered against each
@@ -1649,6 +1719,21 @@ pub struct LogsScanExec {
     /// shared with its siblings, so partition 0 of two scans in one statement
     /// are two partitions.
     refetch_scan: u64,
+    /// The whole resolved snapshot and the parts the same resolve returned,
+    /// for the count-index shortcut ([`crate::count_index`]); set by the
+    /// provider only when `SqlConfig::count_index_reads` is on.
+    count_index: Option<Arc<CountIndexSource>>,
+}
+
+/// What the count-index reader needs beyond a logs scan's own fields: the
+/// unpruned snapshot the provider resolved (validity runs on unpruned
+/// groups, ADR-5255 decision 9), the [`SnapshotParts`] the same resolve
+/// returned (a value rebuilt with `SnapshotParts::new` carries no references)
+/// and the store the `.cidx` objects are read from.
+pub(crate) struct CountIndexSource {
+    pub(crate) snapshot: Arc<ravel_catalog::Snapshot>,
+    pub(crate) parts: SnapshotParts,
+    pub(crate) store: Arc<dyn ravel_object_store::ObjectStoreBackend>,
 }
 
 /// The next [`LogsScanExec::refetch_scan`].
@@ -1735,9 +1820,18 @@ enum FastPathRejection {
     /// partial ts overlap), or its catalog span is ill-formed (`min > max`), so
     /// containment cannot be proved without reading the segment.
     SegmentNotContained,
-    /// Fewer relevant segments than partitions: whole-segment round-robin would
-    /// leave partitions empty, which is the striped path's job.
+    /// Fewer relevant segments than partitions: a whole-segment assignment
+    /// would leave partitions empty, which is the striped path's job.
     FewerSegmentsThanPartitions,
+    /// The scan is on the threshold route ([`threshold_route`]: a confirmed
+    /// `ts` TopK and a read cache), the plan pass plans at least one relevant
+    /// segment ([`LogSegmentFetcher::plans_segment`]), and more relevant
+    /// segments than partitions have catalog spans that share an instant
+    /// ([`overlap_depth`]), so the segment-span skip cannot separate them
+    /// (ADR-5173 decision 2). The planned route tests each unit on the `ts`
+    /// pair of its own blocks before its fetch. Tested last, so it names
+    /// only statements every other conjunct would have let through.
+    TopKThreshold,
 }
 
 impl FastPathRejection {
@@ -1752,6 +1846,7 @@ impl FastPathRejection {
             FastPathRejection::FewerSegmentsThanPartitions => {
                 "fast_path_rejected_fewer_segments_than_partitions"
             }
+            FastPathRejection::TopKThreshold => "fast_path_rejected_topk_threshold",
         }
     }
 }
@@ -2619,12 +2714,14 @@ impl LogsScanExec {
             properties: Arc::clone(&self.properties),
             phase_accounting: self.phase_accounting.clone(),
             metrics: self.metrics.clone(),
+            unit_tallies: Arc::clone(&self.unit_tallies),
             created_at: self.created_at,
             scan_executions: self.scan_executions.clone(),
             reversed: Arc::clone(&self.reversed),
             budget: self.budget.clone(),
             key_index_route: self.key_index_route.clone(),
             refetch_scan: self.refetch_scan,
+            count_index: self.count_index.clone(),
         }
     }
 
@@ -2806,11 +2903,13 @@ impl LogsScanExec {
             budget: ScanBudget::unlimited(&phase_accounting),
             phase_accounting,
             metrics: ExecutionPlanMetricsSet::new(),
+            unit_tallies: Arc::default(),
             created_at: Instant::now(),
             scan_executions: None,
             reversed: Arc::new(std::sync::OnceLock::new()),
             key_index_route: None,
             refetch_scan: NEXT_REFETCH_SCAN.fetch_add(1, Ordering::Relaxed),
+            count_index: None,
         })
     }
 
@@ -3237,11 +3336,31 @@ impl LogsScanExec {
     ///   survives -- the survivor count is the whole segment.
     ///
     /// and finally there are at least `target_partitions` relevant segments, so
-    /// whole-segment round-robin still fills every partition. Fewer segments than
+    /// a whole-segment assignment still fills every partition. Fewer segments than
     /// partitions is the striped path's job (deliverable 2 carries the plan
     /// footer there so its subset opens still skip re-probing); a partial
     /// overlap, a predicate, or a pending erasure falls to the unchanged
     /// plan-then-stripe path, byte for byte.
+    ///
+    /// # A `ts` TopK whose spans do not separate its segments (ADR-5173)
+    ///
+    /// A scan every conjunct above lets through is still refused, with
+    /// [`FastPathRejection::TopKThreshold`], when all three of these hold
+    /// (ADR-5173 decision 2):
+    ///
+    /// - it is on the threshold route ([`threshold_route`], the test the plan
+    ///   pass reads);
+    /// - the plan pass plans at least one relevant segment
+    ///   ([`LogSegmentFetcher::plans_segment`]);
+    /// - its overlap depth ([`Self::overlap_depth`]) is greater than
+    ///   `target_partitions`.
+    ///
+    /// The fast path skips a segment only on its catalog span, and at most the
+    /// overlap depth of spans contain any one bound. Past `target_partitions`
+    /// the planned route, which tests each unit on the `ts` pair of its own
+    /// blocks before its fetch, is the one that can separate them. With no
+    /// planned segment every unit of that route is a whole segment tested on
+    /// the same catalog span, so the scan keeps the fast path.
     ///
     /// # The block-range threshold is not a conjunct (issue #739)
     ///
@@ -3286,6 +3405,7 @@ impl LogsScanExec {
             return Err(FastPathRejection::BlockPredicate);
         }
         let mut relevant = 0usize;
+        let mut planned = false;
         for seg in self.segments.iter() {
             if !LogSegmentFetcher::ts_range_relevant(seg, self.ts_min, self.ts_max) {
                 continue;
@@ -3297,11 +3417,27 @@ impl LogsScanExec {
             if !contained {
                 return Err(FastPathRejection::SegmentNotContained);
             }
+            planned = planned || self.fetcher.plans_segment(seg);
         }
         if relevant < self.target_partitions {
             return Err(FastPathRejection::FewerSegmentsThanPartitions);
         }
+        if planned
+            && threshold_route(self.stripe_blocks, self.topk_direction()).is_some()
+            && self.overlap_depth() > self.target_partitions
+        {
+            return Err(FastPathRejection::TopKThreshold);
+        }
         Ok(relevant)
+    }
+
+    /// The overlap depth `D` of ADR-5173 decision 2 over the segments
+    /// relevant to this scan's window ([`overlap_depth`]). It is not counted
+    /// over the whole segment list: the fast path deals only relevant
+    /// segments to its partitions ([`owned_whole_segments`]), so the span of
+    /// one outside the window is not among those a bound has to separate.
+    fn overlap_depth(&self) -> usize {
+        overlap_depth(&self.segments, self.ts_min, self.ts_max)
     }
 
     /// Indices into the resolved full schema this scan emits, in output order
@@ -3611,6 +3747,11 @@ impl DisplayAs for LogsScanExec {
         if let Some(direction) = self.topk_direction() {
             write!(f, ", topk_threshold=ts {direction}")?;
         }
+        // On the threshold route, the depth the fast path's refusal compares
+        // with `partitions` (ADR-5173 decision 6).
+        if threshold_route(self.stripe_blocks, self.topk_direction()).is_some() {
+            write!(f, ", overlap_depth={}", self.overlap_depth())?;
+        }
         if let Some(hint) = self.limit_hint {
             write!(f, ", limit_hint={hint}")?;
         }
@@ -3649,8 +3790,20 @@ impl ExecutionPlan for LogsScanExec {
         Ok(self)
     }
 
+    /// The registered counters, and the four split figures of ADR-5173
+    /// decision 6 read from each executed partition's
+    /// [`scan::UnitTallies`] as they stand at this call.
     fn metrics(&self) -> Option<MetricsSet> {
-        Some(self.metrics.clone_inner())
+        let mut set = self.metrics.clone_inner();
+        for tallies in self
+            .unit_tallies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            tallies.publish(&mut set);
+        }
+        Some(set)
     }
 
     /// The row count DataFusion's `LimitPushdown` optimizer rule has pushed
@@ -3882,25 +4035,46 @@ impl ExecutionPlan for LogsScanExec {
         // #693 part 3 deliverable 1, amended by #739: a predicate-free query
         // whose window fully contains every relevant segment, with at least
         // `target_partitions` of them, skips the plan phase entirely, whatever
-        // those segments' sizes are. Each partition computes its whole-segment
-        // round-robin share with no I/O and opens each owned segment with one
-        // whole-object GET (no plan probe, no scan-side probe). Any other shape
-        // falls to the plan-then-stripe path below, byte for byte, and records
-        // which conjunct sent it there.
+        // those segments' sizes are. Each partition takes whole segments with
+        // no I/O, from the full drain's shared queue or its static share, and
+        // opens each with one whole-object GET or by column chunk (no plan
+        // probe, no scan-side probe). Any other shape,
+        // and a `ts` TopK the catalog spans do not separate (ADR-5173 decision
+        // 2), falls to the plan-then-stripe path below, byte for byte, and
+        // records which conjunct sent it there.
         let blocks = BlockMetrics::new(&self.metrics, partition, self.has_key_equals());
+        let unit_tallies = scan::UnitTallies::new(self.phase_accounting.scan(), partition);
+        self.unit_tallies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(unit_tallies.clone());
         let (work, round, alternation, fast_whole_segment, state) =
             match self.whole_segment_fast_path(&ctx.query) {
                 Ok(relevant) => {
-                    let n = self.target_partitions.max(1).min(relevant.max(1));
-                    let order = topk_visit_order(&self.segments, self.topk_direction());
-                    let work = owned_whole_segments(
-                        &self.segments,
-                        &order,
-                        self.ts_min,
-                        self.ts_max,
-                        partition,
-                        n,
-                    );
+                    // Issue #5335: a full drain (no fetch, no limit hint, no
+                    // confirmed TopK) joins the round's shared queue, which
+                    // its first taker publishes largest object first
+                    // ([`full_drain_units`]). The other shapes keep the
+                    // static deal: they need a fixed per-partition order, or
+                    // must not open a segment early.
+                    let full_drain = self.fetch.is_none()
+                        && self.limit_hint.is_none()
+                        && self.active_topk().is_none();
+                    let (work, round) = if full_drain {
+                        (VecDeque::new(), Some(self.units.join(partition)))
+                    } else {
+                        let n = self.target_partitions.max(1).min(relevant.max(1));
+                        let order = topk_visit_order(&self.segments, self.topk_direction());
+                        let work = owned_whole_segments(
+                            &self.segments,
+                            &order,
+                            self.ts_min,
+                            self.ts_max,
+                            partition,
+                            n,
+                        );
+                        (work, None)
+                    };
                     // No partition owns a segment outside the ts range, so
                     // partition 0 counts its rows consumed up front.
                     if partition == 0 {
@@ -3929,7 +4103,7 @@ impl ExecutionPlan for LogsScanExec {
                         Some(verdict) => LogScanState::Planning(verdict),
                         None => LogScanState::NextSegment,
                     };
-                    (work, None, None, true, state)
+                    (work, round, None, true, state)
                 }
                 Err(reason) => {
                     BlockMetrics::record_fast_path_rejection(&self.metrics, partition, reason);
@@ -4049,6 +4223,7 @@ impl ExecutionPlan for LogsScanExec {
             unit_rows: 0,
             unit_rows_base: 0,
             threshold_unit_undecoded: false,
+            unit_tallies,
             count_current_open: false,
             plan_counts: None,
             state,
@@ -4122,8 +4297,10 @@ struct LogScanStream {
     /// ignores it when the plan carries [`global_order`].
     stripe_blocks: bool,
     /// The predicate-free full-window whole-segment fast path (#693 part 3,
-    /// deliverable 1). When set, `work` was filled by [`owned_whole_segments`]
-    /// with no plan phase, each segment is opened through [`open_segment_fast`]
+    /// deliverable 1). When set, the units come from [`owned_whole_segments`]
+    /// in `work`, or on a full drain from [`full_drain_units`] in the round's
+    /// shared queue (issue #5335), with no plan phase, each segment is opened
+    /// through [`open_segment_fast`]
     /// (one whole-object GET, or the ranged path when the projection is narrow
     /// enough to pay for it -- #862), and the segment's whole-segment prune
     /// totals are recorded per segment at exhaustion (each segment has one owner,
@@ -4179,18 +4356,22 @@ struct LogScanStream {
     /// Every segment in the snapshot, snapshot order, shared with the exec.
     /// Publication indexes this by segment position.
     segments: Arc<Vec<SegmentRef>>,
-    /// The whole-segment fast path's owned segments ([`owned_whole_segments`]).
-    /// Drained front to back before [`Self::queue`] is asked.
+    /// The whole-segment fast path's owned segments ([`owned_whole_segments`]),
+    /// and on a full drain the segments a revocation handed back. Drained
+    /// front to back before [`Self::queue`] is asked.
     work: VecDeque<OwnedSeg>,
-    /// The planned route's membership of its execution round; `None` on the
-    /// fast path and once the stream is finished.
+    /// This execution's membership of its round, on the planned route and on
+    /// the fast path's full drain (issue #5335); `None` on every other
+    /// fast-path scan and once the stream is finished.
     round: Option<RoundTicket>,
     /// The planned route's publication direction (issue #3192); `None` on the
     /// fast path and wherever [`Alternation::for_scan`] leaves the order as
     /// it was.
     alternation: Option<Alternation>,
     /// The round's shared unit queue, set once [`LogScanState::Planning`]
-    /// resolves; this partition takes its next unit from it.
+    /// resolves, or on the fast path's full drain at the first take
+    /// ([`LogScanStream::publish_drain_queue`]); this partition takes its
+    /// next unit from it.
     queue: Option<Arc<UnitQueue>>,
     reservation: MemoryReservation,
     /// Reservation bytes currently covering `pending`.
@@ -4300,6 +4481,9 @@ struct LogScanStream {
     /// decoded yet: the first decode counts it in
     /// [`BlockMetrics::threshold_units_decoded`] and clears this.
     threshold_unit_undecoded: bool,
+    /// This partition's tallies of what its unit opens read, by kind
+    /// (ADR-5173 decision 6): the handles its opens are called with.
+    unit_tallies: scan::UnitTallies,
     /// The current segment's open still owes this query its one
     /// `segments_opened` record ([`PartitionCtx::record_segment_opened`]):
     /// set when the segment is taken unless the plan pass already recorded

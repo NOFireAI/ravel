@@ -39,6 +39,7 @@ fn server_config(mtls: bool) -> ServerConfig {
     ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: None,
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -411,6 +412,7 @@ mod with_esql {
             let response = self
                 .client
                 .post(format!("{}/v1/logs", self.base()))
+                .header("x-ravel-ingest-mode", "strict")
                 .header("authorization", format!("Bearer {TOKEN}"))
                 .header("content-type", "application/x-protobuf")
                 .body(export_request(self.base_ns).encode_to_vec())

@@ -174,6 +174,9 @@ row-major write for the same tenant rather than merging the two
 representations. OTLP ingest is untouched: it arrives row-shaped over the
 wire, so converting it to columnar per request would add a pivot rather
 than remove one.
+A buffer of one shape now converts a write of the other instead of refusing
+it, and OTLP/HTTP logs can arrive as columnar pieces (see the direct OTLP
+log decode amendment below).
 
 ADR-2467 proposed pivoting a row-major buffer to columnar inside the writer
 at flush, and then parked it, so this decision stands as written; see the
@@ -185,6 +188,8 @@ The loader builds its own `LogIngestRouter` in its own process
 so a mixed buffer cannot arise today; a bulk load running alongside OTLP
 ingest is two independent writers under one commit protocol, exactly as it
 is now.
+With the direct OTLP/HTTP logs path on, a mixed buffer can arise behind the
+server's router (see the direct OTLP log decode amendment below).
 
 ### 6. Every per-row obligation gets a stated columnar equivalent
 
@@ -206,7 +211,7 @@ to this table, per constant set; see the run-space input amendment below.
 | `attrs_raw` overflow | Static per `(name, type)` from the mapping, but the per-row canonical bytes must preserve the row path's attribute order and duplicate-key folding exactly |
 | POSTINGS and NumStat merged view (ADR-0049, ADR-0095) | Built from the same single resolution, per column rather than per row; the two projections still come from one merged view, never two derivations |
 | `InconsistentStreamAttrs` | By construction: the batch carries one blob per distinct stream id |
-| Byte budget (`est_record_bytes`, ADR-0069) | Computed column-wise and required to equal the row path's number exactly for the same records, so the shared ceiling means the same thing on both paths |
+| Byte budget (`est_record_bytes`, ADR-0069) | Computed column-wise and required to equal the row path's number exactly for the same records, so the shared ceiling means the same thing on both paths (retired by the columnar charge amendment below: a batch is charged the bytes it holds) |
 | Block chunking (`chunk_blocks` / `row_estimate`) | Computed column-wise and required to equal the row path's number exactly, so the two paths cut blocks at the same rows |
 | `WriteStats` reporting (ADR-0100 decision 1) | Populated identically by the columnar writer path. The loader's dynamic-column overflow and near-cap warnings read these counters through the router metrics snapshot, so a columnar path that left them at zero would silently turn the warning off |
 
@@ -245,6 +250,9 @@ corpus it can actually reach:
 A third leg, at the writer level, holds the run-form input of the RLOG
 compaction route to the columnar entry point; see the run-space input
 amendment below.
+A fourth leg holds the direct OTLP/HTTP logs walker's pieces to
+`try_from_rows` of the normalized prost request; see the direct OTLP log
+decode amendment below.
 
 Decoded equality is a fallback only if a specific chunking input turns out
 not to be reproducible column-wise, and that would be recorded here as an
@@ -398,7 +406,9 @@ operator-facing precision for no measurable saving.
   serial term.
 - Bulk load stops being a thin caller of the ingest router and becomes a
   second producer of RLOG objects. The shard-buffer split in decision 5
-  keeps that from reaching OTLP.
+  keeps that from reaching OTLP. (See the direct OTLP log decode amendment
+  below: a server buffer may now hold both shapes, and what keeps bulk load
+  away from OTLP is the loader's own router in its own process.)
 - No frozen format changes: the RLOG layout, the protobuf schemas, series
   and stream identity, commit tokens, and the object key layout are all
   untouched, so no format version bump is required.
@@ -446,7 +456,9 @@ memory in proportion to records times distinct names, 668 MB against the row
 builder's 58 MB at 20,000 records and 1,000 names.
 
 So decision 5 stands in full: the columnar path is bulk-load only, and OTLP
-ingest is row-shaped from the wire to the row builder. Decision 7 stands in
+ingest is row-shaped from the wire to the row builder.
+(The direct OTLP log decode amendment below changes decision 5 for
+OTLP/HTTP logs and mixed buffers, and adds a leg to decision 7.) Decision 7 stands in
 full: the row builder and the columnar builder are both production paths,
 and both differential tests compare them as they always have. The row
 builder is not behind a cargo feature. ADR-2467 records what would have to
@@ -468,6 +480,8 @@ tasks.
 Decision 5 is untouched. Ingest, bulk load and OTLP alike, does not build
 run batches, and a tenant's shard buffer stays columnar or row-major as
 decision 5 says.
+(Decision 5's refusal of the other shape is replaced by a conversion in the
+direct OTLP log decode amendment below; no run batch is built there either.)
 
 ### Decision 6: the run-form column
 
@@ -486,7 +500,7 @@ touches anywhere in the object stays per row.
 | Value gather | Deleted; columns are contiguous | First version: a run fills its constant into the value vector and the existing stagers run. A run-aware stager must join equal runs left adjacent by absent rows |
 | Token bloom | Once per distinct value per block on a dictionary column | Once per (set, block) for a constant cell; staging is a set, so the bits are the same |
 | POSTINGS and NumStat merged view | One resolution, per column | The same resolution, stamped once per (set, stream, block) |
-| Byte budget (`est_record_bytes`, ADR-0069) | Column-wise, equal to the row path | Not reached: a run batch does not pass through the ingest router |
+| Byte budget (`est_record_bytes`, ADR-0069) | Column-wise, equal to the row path (now the bytes the batch holds, see the columnar charge amendment below) | Not reached: a run batch does not pass through the ingest router |
 | Block chunking | Column-wise per-row estimate, equal to the row path | The same per-row estimate: a set adds its byte sum to every row of its run |
 | `WriteStats` reporting | Populated by the columnar writer | Populated by the same build function |
 
@@ -505,5 +519,98 @@ build function, so it holds the run tier to the cell tier, not one object
 builder to another. The first leg still holds the columnar builder to the
 row builder, and ADR-3853's scatter differential holds the compaction route
 to the two-level merge.
+
+## Amendment (2026-12-15): the direct OTLP log decode amendment (ADR-5213, #5213)
+
+<!-- amendment-applies: sections="5. A tenant's shard buffer is columnar or row-major, never both|7. Byte-identical output is the acceptance anchor, at two levels|Amendment (2026-10-05): ADR-2467's routing is parked; decisions 5 and 7 stand as written|Amendment (2026-12-10): the run-space input amendment, a run-form input for the RLOG compaction route (ADR-3853)|Consequences" pointer="direct OTLP log decode amendment" -->
+
+ADR-5213 (epic #5213) adds a direct path for clean OTLP/HTTP log requests.
+A walker reads the protobuf wire bytes once and builds one
+`ColumnarLogBatch` piece per shard, which the shard buffers on its columnar
+path. gRPC logs and every request that bails to prost still arrive as rows.
+So with the direct path on, one tenant buffer in the server can receive
+both shapes. This amends decisions 5 and 7. Bulk load is unchanged: the
+loader still builds its own router in its own process.
+
+### Decision 5: a write of the other shape is converted
+
+Decision 5's refusal (`MixedBufferRepresentation`) is replaced. A buffer
+that holds one shape and receives the other converts the row side into a
+columnar batch, in both directions, as `merge_hand_back` does
+(ADR-5213 decision 6):
+
+- **Rows into a columnar buffer.** The incoming records are converted and
+  appended as a batch.
+- **Pieces into a row buffer.** The buffered rows are converted to a batch,
+  and the pieces follow it.
+
+The reason is a buffered write. It has no waiter to answer, and the router
+has already returned success, so a refusal would lose its lines with no
+error (ADR-5213, Context, "The mixed-shape refusal"). A buffered write of
+the other shape is stored, not dropped.
+
+**Stream-attribute conflicts.** `check_stream_attrs` compares only a row
+set's records with each other, and on main it runs only at a row buffer's
+flush; the conversions `merge_hand_back` uses do not call it, and
+`try_from_rows` keeps the first blob per stream id. So the conversion runs
+`check_stream_attrs` over the row side before converting it. That check
+cannot see a conflict with the side already buffered, so the conversion
+also adds a cross-side check
+before the merge: the incoming side's stream blobs against the buffered
+side's, for the same stream ids. A conflict refuses that write with
+`StreamIdCollision`. A buffered write's refused lines are counted by reason
+and the refusal is logged, so the loss is visible. The writer's directory
+merge at flush stays as the backstop. A stream id is a hash of its blob, so
+a conflict needs a hash collision; the check makes sure one is refused and
+counted, not merged.
+
+A tenant that mixes the shapes pays a row-to-batch conversion on the shard
+actor thread (ADR-5213, Consequences). A piece's column headers and
+validity bitmaps are not in the buffered charge, which still equals the row
+path's estimate as decision 6 requires; the walker's distinct-column cap
+bounds them (same section). The columnar charge amendment below puts them
+in the charge, which no longer equals the row path's estimate.
+
+### Decision 7: the fourth differential leg
+
+Decision 7's legs stay as they are. A fourth, in `ravel-otlp`, compares the
+walker's pieces with `try_from_rows` of the normalized prost request for
+the same bytes, per shard, over contiguous input and over input split into
+chunks as a gzip body is (ADR-5213 task T4). It holds the walker to the row
+path's batch build, not one object builder to another. Object bytes are
+compared end to end, with the direct path on and off, by ADR-5213's task T5
+test.
+
+## Amendment (2026-12-19): the columnar charge amendment (ADR-5200, #5347)
+
+<!-- amendment-applies: sections="6. Every per-row obligation gets a stated columnar equivalent|Amendment (2026-12-10): the run-space input amendment, a run-form input for the RLOG compaction route (ADR-3853)|Amendment (2026-12-15): the direct OTLP log decode amendment (ADR-5213, #5213)" pointer="columnar charge amendment" -->
+
+ADR-5200 decision 1 changes what a columnar log batch is charged against
+the ADR-0069 ceiling. Decision 6 required that charge, `est_columnar_bytes`,
+to equal the row path's `est_record_bytes` for the same records. That
+figure charged a `(String, AttrValue)` pair header and the column name for
+every attribute cell and the stream attribute blob for every row. A row
+buffer holds those; a batch holds none of them per cell or per row.
+`est_columnar_bytes` now charges the bytes the batch's buffers hold: the
+length of each buffer times its element width, with each column's name and
+each distinct stream blob counted once per batch, plus the
+`ColumnarLogBatch` struct once per batch. Its doc comment
+(crates/ravel-ingest/src/log_shard.rs) and docs/ingest.md state every term.
+A row buffer is still charged `est_record_bytes`, and rows a columnar
+buffer converts keep that charge.
+
+What stands: the object-bytes estimate the size trigger reads,
+`est_columnar_object_bytes`, still equals the row path's for the same
+records, and block chunking does not read the memory charge, so both paths
+still cut objects and blocks at the same rows and decision 7's
+byte-identical output is untouched. Tests in
+crates/ravel-ingest/src/log_shard.rs: the proptest
+`columnar_charge_is_what_the_buffers_hold` replaces
+`columnar_byte_estimate_equals_row_estimate` and keeps its object-estimate
+equality; `a_columnar_batch_is_charged_the_bytes_its_buffers_hold` pins the
+charge of one batch as a number; and
+`the_columnar_charge_leaves_default_config_objects_unchanged` pins the
+objects a fixed input writes at the default config, with rows and with
+pieces.
 
 Refs: #586, #519, #541, #560, #570, #584, #585, #660

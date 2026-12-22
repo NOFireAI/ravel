@@ -2607,6 +2607,7 @@ const PRUNING_KEYS: &[&str] = &[
     "blocksSkippedBeforeFetch",
     "thresholdUnitsFetched",
     "thresholdUnitsDecoded",
+    "unplannedSegmentsOpened",
     "blocksPredicateDropped",
     "rowsPredicateEvaluated",
     "containsCellsTested",
@@ -3739,10 +3740,13 @@ async fn stats_signals_is_rendered_in_the_json_response() {
         let fields = total.as_object().expect("a phase entry");
         // The phase name and fifteen figures, the two re-fetch figures, the
         // HEAD count and `s3GetHttpRequests` among them; the plan entry also
-        // carries the six PlanWireSplit figures, and the probe entry the six
-        // ProbeWireSplit figures.
+        // carries the six PlanWireSplit figures, the probe entry the six
+        // ProbeWireSplit figures, and the scan entry the four figures of its
+        // unit and unplanned split.
         let expected = if total["phase"] == "plan" || total["phase"] == "probe" {
             22
+        } else if total["phase"] == "scan" {
+            20
         } else {
             16
         };

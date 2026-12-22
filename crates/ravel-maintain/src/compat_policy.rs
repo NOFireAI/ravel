@@ -30,7 +30,7 @@ use futures::lock::Mutex as AsyncMutex;
 use prost::Message;
 use ravel_catalog::compat::{
     CompatClock, CompatRefusal, CompatView, FAMILY_COMMIT_RECORD, FAMILY_COMPACTION_RECORD,
-    FAMILY_REWRITE_RECORD, FAMILY_RLOG, FAMILY_RSEG, FAMILY_RSPAN,
+    FAMILY_DIDX, FAMILY_REWRITE_RECORD, FAMILY_RLOG, FAMILY_RSEG, FAMILY_RSPAN,
 };
 use ravel_catalog::{CompatFenceOutcome, provisioning_key, raise_compat_fence};
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError};
@@ -82,13 +82,24 @@ impl FamilyVersions {
             }
             FAMILY_COMPACTION_RECORD => Some(FamilyVersions {
                 writable: (record_version(ravel_commit::record::COMPACTION_FORMAT_VERSION)
-                    ..=record_version(ravel_commit::record::COMPACTION_SUPERSEDING_FORMAT_VERSION))
+                    ..=record_version(ravel_commit::record::COMPACTION_COUNT_INDEX_FORMAT_VERSION))
                     .collect(),
                 baseline: record_version(ravel_commit::record::COMPACTION_FORMAT_VERSION),
             }),
-            FAMILY_REWRITE_RECORD => Some(FamilyVersions::single(record_version(
-                ravel_commit::erasure::FORMAT_VERSION,
-            ))),
+            FAMILY_REWRITE_RECORD => Some(FamilyVersions {
+                writable: (record_version(ravel_commit::erasure::FORMAT_VERSION)
+                    ..=record_version(ravel_commit::erasure::REWRITE_COUNT_INDEX_FORMAT_VERSION))
+                    .collect(),
+                baseline: record_version(ravel_commit::erasure::FORMAT_VERSION),
+            }),
+            // Baseline 0, "write no index": a publisher passes 0 with the
+            // container versions, and an answer of 0 or a refusal builds none.
+            FAMILY_DIDX => Some(FamilyVersions {
+                writable: std::iter::once(0)
+                    .chain(ravel_catalog::compat::DIDX_CONTAINER_VERSIONS)
+                    .collect(),
+                baseline: 0,
+            }),
             FAMILY_COMMIT_RECORD => Some(FamilyVersions::single(record_version(
                 ravel_commit::record::FORMAT_VERSION,
             ))),
@@ -112,13 +123,14 @@ fn record_version(version: u32) -> u16 {
 }
 
 /// The maintenance families a policy knows by default.
-const MAINTAIN_FAMILIES: [&str; 6] = [
+const MAINTAIN_FAMILIES: [&str; 7] = [
     FAMILY_RSEG,
     FAMILY_RLOG,
     FAMILY_RSPAN,
     FAMILY_COMPACTION_RECORD,
     FAMILY_REWRITE_RECORD,
     FAMILY_COMMIT_RECORD,
+    FAMILY_DIDX,
 ];
 
 /// The data family a signal's parts belong to; `None` for a signal no part
@@ -225,8 +237,9 @@ impl MaintainCompatPolicy {
     /// version bounds what the run emits rather than naming it, because the
     /// run writes the version its content needs, at or below the active one.
     /// A ceiling whose active version is not writable refuses the run like a
-    /// written family; a ceiling owes no fence, since nothing above its
-    /// baseline is written under it.
+    /// written family. A ceiling owes no fence, also when the run's content
+    /// takes a record above the family's baseline: a compaction record that
+    /// names a count index is version 3 (docs/compatibility.md).
     pub(crate) fn begin_with_ceilings(
         &self,
         run: &'static str,
@@ -322,6 +335,7 @@ impl MaintainCompatPolicy {
                 ceilings: ceiling_versions,
                 bucket,
                 bucket_compat_epoch: record.map_or(0, |r| r.compat_epoch),
+                bucket_record: record.cloned(),
                 fence,
             }),
         })
@@ -354,9 +368,9 @@ pub enum CompatRunRefusal {
     /// A migrate target that is not the family's active write version.
     #[error("target version {target} is not the family's active write version {active}")]
     TargetNotActive { target: u32, active: u16 },
-    /// A force-2 re-encode while `compaction-record` is not active at 2.
+    /// A force-2 re-encode while `compaction-record` is not active at 2 or 3.
     #[error(
-        "compaction record version 2 needs family compaction-record active at 2; active is {active}"
+        "a force 2 re-encode writes compaction record version 2 and needs family compaction-record active at 2 or 3; active is {active}"
     )]
     CompactionRecordNotActive { active: u16 },
     /// Raising the bucket's provisioning-record fence failed; nothing above
@@ -459,6 +473,10 @@ struct RunInner {
     /// The bucket's provisioning-record `compat_epoch` when the run began; 0
     /// for a run with no provisioning record.
     bucket_compat_epoch: u64,
+    /// The bucket's provisioning record as the run read it, for the families
+    /// a publisher asks about later without failing the run
+    /// ([`CompatRun::optional_version`]).
+    bucket_record: Option<sysproto::ProvisioningRecord>,
     fence: Option<PendingFence>,
 }
 
@@ -502,6 +520,25 @@ impl CompatRun {
             .iter()
             .find(|(f, _)| *f == family)
             .map(|(_, v)| *v)
+    }
+
+    /// The version `family` answers now for this run's bucket through the
+    /// view's write policy, for a family the run did not start with because
+    /// its refusal must not fail the run: the count index's `didx` (ADR-5255
+    /// writer-scope amendment). A refusal is returned, not counted or logged.
+    pub(crate) fn optional_version(&self, family: &str) -> std::result::Result<u16, CompatRefusal> {
+        let policy = &self.inner.policy;
+        let (writable, baseline) = policy
+            .families
+            .get(family)
+            .map_or((&[][..], 0), |v| (v.writable.as_slice(), v.baseline));
+        policy.view.write_policy(
+            policy.now_unix_ns(),
+            family,
+            writable,
+            baseline,
+            self.inner.bucket_record.as_ref(),
+        )
     }
 
     /// Whether this run checked `family`, as a written family or a ceiling.
@@ -726,7 +763,7 @@ pub(crate) async fn begin_bucket_run_with_ceilings(
 /// publishes a compaction record, the shape compaction, migrate and
 /// `rewrite_and_publish` use: `compaction-record` is a ceiling, since the
 /// record is written at the version its content needs (version 1 for these
-/// runs), never above the active one.
+/// runs, or 3 when it names a count index), never above the active one.
 pub(crate) async fn begin_compaction_run(
     store: &dyn ObjectStoreBackend,
     config: &CompactorConfig,
@@ -1002,7 +1039,11 @@ mod tests {
         );
         let compaction = FamilyVersions::for_family(FAMILY_COMPACTION_RECORD).expect("record");
         assert_eq!(compaction.baseline, 1);
-        assert_eq!(compaction.writable, vec![1, 2]);
+        assert_eq!(compaction.writable, vec![1, 2, 3]);
+        let rewrite = FamilyVersions::for_family(FAMILY_REWRITE_RECORD).expect("rewrite");
+        assert_eq!((rewrite.writable, rewrite.baseline), (vec![1, 2], 1));
+        let didx = FamilyVersions::for_family(FAMILY_DIDX).expect("didx");
+        assert_eq!((didx.writable, didx.baseline), (vec![0, 1], 0));
         for family in MAINTAIN_FAMILIES {
             let versions = FamilyVersions::for_family(family).expect("known family");
             assert!(versions.writable.contains(&versions.baseline), "{family}");
@@ -1162,6 +1203,7 @@ mod tests {
                 ceilings: run.inner.ceilings.clone(),
                 bucket: run.inner.bucket,
                 bucket_compat_epoch,
+                bucket_record: run.inner.bucket_record.clone(),
                 fence: fence_epoch.map(|compat_epoch| PendingFence {
                     tenant_hash,
                     signal,

@@ -503,15 +503,16 @@ async fn compute_fast_path_verdict(
                 return Ok::<(usize, u64, bool), SqlError>((idx, bytes, false));
             }
             let plan = ctx.phase_accounting.plan();
-            let reads = QueryAccounting::new();
-            reads.set_access_intent(plan.access_intent());
+            // A child of the plan entry's handle: the read charges the plan
+            // entry as it happens, and the child keeps this read's own
+            // figures for the wire split below.
+            let reads = plan.child();
             let read = ctx
                 .plan_fetcher()
                 .block_range_fetcher()
                 .fetch_plan_directories(seg, ctx.tenant_hash, &reads)
                 .await;
             let charged = reads.snapshot();
-            plan.merge_snapshot(&charged);
             let (footer, dirs, fetch) = read.map_err(SqlError::from)?;
             ctx.phase_accounting
                 .add_plan_wire(&fetch.plan_wire_split(&charged));
@@ -598,20 +599,45 @@ type PlanSegmentResult = Option<(
     Option<CarriedWholeObject>,
 )>;
 
+/// The direction of the scan's confirmed `ts` TopK when the scan is on the
+/// threshold route of ADR-5173: `topk` is that direction
+/// ([`LogsScanExec::topk_direction`]) and a read cache is wired
+/// (`stripe_blocks`). `None` off the route. It is the one test of the route
+/// in the plan: [`PlanCounts::assemble`] publishes in [`global_order`]
+/// exactly when it is `Some`, and [`skips_sub_bound_plans`] reads the same
+/// answer. [`LogsScanExec::whole_segment_fast_path`] reads it too, so the
+/// refusal that sends a scan to the plan and the plan agree on the route.
+pub(super) fn threshold_route(
+    stripe_blocks: bool,
+    topk: Option<TopKDirection>,
+) -> Option<TopKDirection> {
+    topk.filter(|_| stripe_blocks)
+}
+
 /// Whether this scan opens its segments at or under
 /// [`LogSegmentFetcher::plan_whole_object_bound`] unplanned (ADR-2677
-/// decision 2): true when the scan holds at least `target_partitions` of them
-/// that are relevant to the query window ([`may_skip_plan`]). A keyed query
+/// decision 2). `sub_bound` is the count of them that are relevant to the
+/// query window ([`may_skip_plan`]). A keyed query
 /// counts the ones above the block-range threshold too: the plan pass probes
 /// their KEY_IDX instead of planning them, and leaves unplanned every one the
 /// probe does not drop. Counted over the whole segment list
 /// once, inside the shared plan pass, so every partition routes every segment
 /// the same way.
 ///
-/// An unplanned segment has one owner, so with fewer such segments than
-/// partitions the unplanned route would leave partitions idle that the planned
-/// route stripes blocks over when a read cache is wired (ADR-0102). Those
-/// scans keep planning every segment.
+/// Off the threshold route (`threshold_route` false) the answer is yes when
+/// `sub_bound` is at least `target_partitions`. An unplanned segment has one
+/// owner, so with fewer such segments than partitions the unplanned route
+/// would leave partitions idle that the planned route stripes blocks over
+/// when a read cache is wired (ADR-0102). Those scans keep planning every
+/// segment.
+///
+/// On the threshold route ([`threshold_route`]) the answer is yes whenever the
+/// scan holds one such segment, whatever `target_partitions` is (ADR-5173
+/// decision 1): a plan of such a segment would read it whole before the TopK
+/// has a bound that could exclude its catalog span. The unit still has one
+/// owner, so a queue of fewer units than partitions leaves the other
+/// partitions without one. With no such segment there is nothing to leave
+/// unplanned and the answer is no, as off the route.
 ///
 /// A segment the tier-2 router pruned is never opened, and one it answered
 /// with a block set above the whole-object bound is planned, so neither
@@ -621,6 +647,7 @@ fn skips_sub_bound_plans(
     segments: &[SegmentRef],
     routes: &[Option<SegmentRoute>],
     target_partitions: usize,
+    threshold_route: bool,
 ) -> bool {
     let sub_bound = segments
         .iter()
@@ -635,7 +662,12 @@ fn skips_sub_bound_plans(
                 )
         })
         .count();
-    sub_bound >= target_partitions.max(1)
+    let needed = if threshold_route {
+        1
+    } else {
+        target_partitions.max(1)
+    };
+    sub_bound >= needed
 }
 
 /// Whether the tier-2 router's answer for `seg` takes it off the unplanned
@@ -871,7 +903,13 @@ async fn compute_plan_counts(
     let mut unplanned = vec![false; segments.len()];
     let mut probed = vec![false; segments.len()];
     let mut key_index = KeyIndexPruning::default();
-    let skip_sub_bound = skips_sub_bound_plans(ctx, segments, routes, plan_concurrency);
+    let skip_sub_bound = skips_sub_bound_plans(
+        ctx,
+        segments,
+        routes,
+        plan_concurrency,
+        threshold_route(stripe_blocks, topk).is_some(),
+    );
     for (idx, seg) in segments.iter().enumerate() {
         // Refuse an unreadable version BEFORE the plan probe, not after. This
         // is a second entry point into the fetch layer alongside the three
@@ -902,7 +940,8 @@ async fn compute_plan_counts(
         // ADR-2677 decision 2: at or under the bound the plan would read the
         // object whole only to count its survivors, so the scan reads it once
         // instead, when the scan has enough such segments to fill its
-        // partitions (see `skips_sub_bound_plans`).
+        // partitions, or is on the threshold route (see
+        // `skips_sub_bound_plans`).
         // ADR-2707 decision 5: a keyed one above the block-range threshold is
         // probed here instead, and left unplanned unless a key is absent.
         let probe_only = blocks.is_none() && skip_sub_bound && may_skip_plan(ctx, seg);
@@ -927,13 +966,14 @@ async fn compute_plan_counts(
             let read = if probe_only {
                 // The probe reads the footer and nothing else on the plan
                 // handle, so every plan byte it moves is a tail-section byte.
-                let probe = QueryAccounting::new();
-                probe.set_access_intent(plan.access_intent());
+                // It charges a child of that handle: the plan entry holds
+                // each read as it happens, and the child this probe's own
+                // figures for the wire split.
+                let probe = plan.child();
                 let read = fetcher
                     .probe_segment_keyed(seg, ctx.tenant_hash, plan_query, &probe, key_index)
                     .await;
                 let probed = probe.snapshot();
-                plan.merge_snapshot(&probed);
                 ctx.phase_accounting
                     .add_plan_wire(&BlockRangeStats::default().plan_wire_split(&probed));
                 read.map(PlanPassRead::Probed)
@@ -1157,7 +1197,7 @@ impl PlanCounts {
         stripe_blocks: bool,
         topk: Option<TopKDirection>,
     ) -> Self {
-        let global = topk.filter(|_| stripe_blocks).map(|direction| {
+        let global = threshold_route(stripe_blocks, topk).map(|direction| {
             (
                 direction,
                 global_order(&segs, &unplanned, segments, direction),
@@ -1397,6 +1437,29 @@ impl UnitQueue {
     /// taken.
     pub(super) fn take_next(&self) -> Option<OwnedSeg> {
         self.lock().pop_front()
+    }
+
+    /// The next unit in publication order when the queue holds more than
+    /// `more_than` units and `wanted` accepts the head, tested and taken under
+    /// one lock, so no other partition can take a unit or shrink the queue
+    /// between the test and the take. A refused unit stays at the head for
+    /// the next taker.
+    pub(super) fn take_next_if(
+        &self,
+        more_than: usize,
+        wanted: impl FnOnce(&OwnedSeg) -> bool,
+    ) -> Option<OwnedSeg> {
+        let mut units = self.lock();
+        if units.len() > more_than && units.front().is_some_and(wanted) {
+            units.pop_front()
+        } else {
+            None
+        }
+    }
+
+    /// Whether every unit has been taken.
+    pub(super) fn is_empty(&self) -> bool {
+        self.lock().is_empty()
     }
 
     /// Drops every unit nobody took, releasing their carries.
@@ -1802,6 +1865,11 @@ fn row_groups(indices: &[usize], page_dir: &PageDir) -> Vec<Vec<usize>> {
 /// so every block survives and the block-index list is unused here.
 ///
 /// Segments are numbered in `order` (see [`visit_order`]).
+///
+/// Only a fast-path scan with a pushed fetch, a limit hint or a confirmed
+/// TopK is dealt this way, since each needs a fixed per-partition order or
+/// must not open a segment early; a full-drain scan takes
+/// [`full_drain_units`] from a shared queue instead (issue #5335).
 pub(super) fn owned_whole_segments(
     segments: &[SegmentRef],
     order: &[usize],
@@ -1820,23 +1888,62 @@ pub(super) fn owned_whole_segments(
             continue;
         }
         if ordinal % n == partition {
-            work.push_back(OwnedSeg {
-                seg: seg.clone(),
-                ordinal: seg_idx,
-                rows: seg.sample_count,
-                pair: Some(catalog_span(seg)),
-                indices: Vec::new(),
-                survivors: None,
-                footer: None,
-                whole_object: None,
-                dirs: None,
-                unplanned: false,
-                footer_counted: false,
-            });
+            work.push_back(whole_segment_unit(seg, seg_idx));
         }
         ordinal += 1;
     }
     work
+}
+
+/// The full-drain fast path's units (issue #5335): every ts-relevant segment
+/// once, as one whole-segment unit, largest `object_size` first, ties by
+/// snapshot index ascending. Published once per round into the shared
+/// [`UnitQueue`], from which every partition takes the next unit when it
+/// finishes its current one, so the scan ends on the smallest objects rather
+/// than on the partition a static deal gave the most bytes.
+///
+/// Only a fast-path scan with no pushed fetch, no limit hint and no
+/// confirmed TopK publishes these; every other fast-path scan keeps the
+/// static deal of [`owned_whole_segments`].
+pub(super) fn full_drain_units(
+    segments: &[SegmentRef],
+    ts_min: i64,
+    ts_max: i64,
+) -> VecDeque<OwnedSeg> {
+    let mut relevant: Vec<usize> = segments
+        .iter()
+        .enumerate()
+        .filter(|(_, seg)| LogSegmentFetcher::ts_range_relevant(seg, ts_min, ts_max))
+        .map(|(idx, _)| idx)
+        .collect();
+    relevant.sort_by_key(|&idx| {
+        (
+            std::cmp::Reverse(segments.get(idx).map_or(0, |seg| seg.object_size)),
+            idx,
+        )
+    });
+    relevant
+        .into_iter()
+        .filter_map(|idx| segments.get(idx).map(|seg| whole_segment_unit(seg, idx)))
+        .collect()
+}
+
+/// The fast path's unit for the whole of `seg`, at snapshot index `seg_idx`:
+/// no plan phase ran, so nothing is carried and every block survives.
+fn whole_segment_unit(seg: &SegmentRef, seg_idx: usize) -> OwnedSeg {
+    OwnedSeg {
+        seg: seg.clone(),
+        ordinal: seg_idx,
+        rows: seg.sample_count,
+        pair: Some(catalog_span(seg)),
+        indices: Vec::new(),
+        survivors: None,
+        footer: None,
+        whole_object: None,
+        dirs: None,
+        unplanned: false,
+        footer_counted: false,
+    }
 }
 
 /// The order a scan deals its segments to partitions in, as snapshot indices.
@@ -4554,6 +4661,138 @@ mod carried_directory_reservation_tests {
         );
     }
 
+    /// ADR-5173 decision 1: two sub-bound segments at a plan concurrency of 3,
+    /// fewer than partitions. On the threshold route (a confirmed `ts` TopK in
+    /// either direction and a read cache) both are left unplanned and the
+    /// plan pass issues no GET. With no TopK, or with a TopK and no read
+    /// cache, the partition-count rule stands and both are planned. A scan on
+    /// the route with no sub-bound segment plans every segment, and its
+    /// serve-if-fits verdict is the one it has off the route.
+    ///
+    /// FLIP: keying the rule on `stripe_blocks` alone leaves both unplanned
+    /// with no TopK; keying it on `topk` alone leaves both unplanned with no
+    /// read cache; answering yes at a count of 0 withholds the last scan.
+    #[tokio::test]
+    async fn sub_bound_segments_are_unplanned_at_every_count_on_the_threshold_route() {
+        use ravel_logseg::decoded_cache::DecodedColumnCache;
+
+        let store = Arc::new(MemoryStore::new());
+        let mut segments = Vec::new();
+        for seq in [31u64, 32] {
+            let obj = object(seq, 1);
+            let key = format!("t/route{seq}.rlog");
+            store
+                .put(&key, bytes::Bytes::from(obj.clone()), PutOptions::default())
+                .await
+                .expect("put");
+            segments.push(seg_ref(&key, &obj, 1, seq));
+        }
+        let cache = Arc::new(DecodedColumnCache::new(1 << 30, None));
+        let ctx = |fetcher: LogSegmentFetcher| PartitionCtx {
+            fetcher: fetcher.with_decoded_cache(Arc::clone(&cache)),
+            tenant_hash: TENANT,
+            query: LogQuery::new(0, 100).with_content(Predicate::Contains {
+                key: "k".into(),
+                needle: "row".into(),
+                negated: false,
+            }),
+            columns: ColumnSelection::all(),
+            projected_fraction: 1.0,
+            phase_accounting: PhaseAccounting::new(),
+            budget: ScanBudget::unlimited(&PhaseAccounting::new()),
+            serve_deferred: Default::default(),
+            key_index_route: None,
+        };
+        let sub_bound = || ctx(LogSegmentFetcher::new(store.clone()));
+        assert!(
+            segments
+                .iter()
+                .all(|seg| !sub_bound().fetcher.plans_segment(seg)),
+            "both segments are sub-bound"
+        );
+        let plan_gets = |ctx: &PartitionCtx| {
+            ctx.phase_accounting
+                .snapshot()
+                .phase(ravel_query::QueryPhase::Plan)
+                .s3_requests(ravel_types::accounting::AccountedOp::Get)
+        };
+
+        for direction in [TopKDirection::Ascending, TopKDirection::Descending] {
+            let on_route = sub_bound();
+            let counts = compute_plan_counts(
+                &on_route,
+                &RoutesCell::new(),
+                &segments,
+                3,
+                true,
+                Some(direction),
+            )
+            .await
+            .expect("plan counts");
+            assert!(
+                counts.is_unplanned(0) && counts.is_unplanned(1),
+                "{direction:?}: unplanned on the route"
+            );
+            assert!(counts.segs[0].is_none() && counts.segs[1].is_none());
+            assert_eq!((counts.full_reads, plan_gets(&on_route)), (0, 0));
+            let units = counts.publish(&segments, &[0, 1], true, 3);
+            assert_eq!(units.len(), 2, "{direction:?}: one unit per segment");
+            for unit in &units {
+                assert!(unit.unplanned);
+                assert_eq!(unit.pair, Some(catalog_span(&unit.seg)));
+            }
+            assert!(!counts.serves_deferred(), "an unplanned scan is withheld");
+        }
+
+        // Off the route, by either condition, the count rule stands: 2 < 3.
+        for (stripe_blocks, topk) in [
+            (true, None),
+            (false, Some(TopKDirection::Descending)),
+            (false, Some(TopKDirection::Ascending)),
+            (false, None),
+        ] {
+            let off_route = sub_bound();
+            let counts = compute_plan_counts(
+                &off_route,
+                &RoutesCell::new(),
+                &segments,
+                3,
+                stripe_blocks,
+                topk,
+            )
+            .await
+            .expect("plan counts");
+            let case = format!("stripe_blocks {stripe_blocks}, topk {topk:?}");
+            assert!(
+                !counts.is_unplanned(0) && !counts.is_unplanned(1),
+                "{case}: planned off the route"
+            );
+            assert_eq!(counts.full_reads, 2, "{case}: each read whole in the plan");
+            assert!(counts.serves_deferred(), "{case}");
+        }
+
+        // On the route with no sub-bound segment the answer is no.
+        let above = ctx(LogSegmentFetcher::new(store.clone())
+            .with_block_range_threshold(1)
+            .with_projection_break_even_bytes(Some(1)));
+        assert!(segments.iter().all(|seg| above.fetcher.plans_segment(seg)));
+        let counts = compute_plan_counts(
+            &above,
+            &RoutesCell::new(),
+            &segments,
+            3,
+            true,
+            Some(TopKDirection::Descending),
+        )
+        .await
+        .expect("plan counts");
+        assert!(!counts.is_unplanned(0) && !counts.is_unplanned(1));
+        assert!(
+            counts.serves_deferred(),
+            "a scan that plans every segment is served"
+        );
+    }
+
     /// A [`RoutesCell`] already holding `routes` and no figures, so the plan
     /// pass reads them without routing.
     fn routed(routes: Vec<Option<SegmentRoute>>) -> RoutesCell {
@@ -5801,5 +6040,161 @@ mod give_way_tests {
         assert!(kept.is_empty() && sections[0].is_none());
         assert_eq!((carried_bytes, budget.reserved()), (0, 0));
         assert!(closed);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod full_drain_units_tests {
+    //! Issue #5335: [`full_drain_units`] publishes every ts-relevant segment
+    //! once, largest `object_size` first, ties by snapshot index, and the
+    //! shared [`UnitQueue`] hands them out in that order.
+
+    use super::*;
+    use proptest::prelude::*;
+    use ravel_catalog::SegmentLevel;
+    use uuid::Uuid;
+
+    fn seg(i: usize, object_size: u64, min: i64, max: i64) -> SegmentRef {
+        SegmentRef {
+            data_object_key: format!("t/drain{i}.rlog"),
+            object_size,
+            min_event_ts_ns: min,
+            max_event_ts_ns: max,
+            ingest_hour_bucket: 0,
+            sample_count: 1,
+            series_count: 0,
+            shard: 0,
+            content_hash: [i as u8; 32],
+            writer_id: Uuid::from_u128(1),
+            writer_epoch: 1,
+            writer_seq: i as u64 + 1,
+            created_unix_ns: 0,
+            level: SegmentLevel::L0,
+            segment_format_version: 0,
+            declared_column_stats: Default::default(),
+        }
+    }
+
+    fn ordinals(units: &VecDeque<OwnedSeg>) -> Vec<usize> {
+        units.iter().map(|unit| unit.ordinal).collect()
+    }
+
+    /// The queue hands units out in publication order: descending size, the
+    /// two equal sizes in snapshot order, the irrelevant segment never.
+    ///
+    /// Fails against publishing in snapshot order (`[0, 1, 2, 3, 4]`) and
+    /// against breaking ties by descending index (4 before 1).
+    #[test]
+    fn units_leave_the_queue_largest_first_ties_by_snapshot_index() {
+        let segments = vec![
+            seg(0, 10, 0, 9),
+            seg(1, 40, 10, 19),
+            seg(2, 70, 1_000, 1_009),
+            seg(3, 20, 20, 29),
+            seg(4, 40, 30, 39),
+            seg(5, 5, 40, 49),
+        ];
+        let queue = UnitQueue::new(full_drain_units(&segments, 0, 100));
+        let mut taken = Vec::new();
+        while let Some(unit) = queue.take_next() {
+            assert!(unit.whole_object.is_none() && unit.footer.is_none());
+            assert_eq!(
+                unit.pair,
+                Some((unit.seg.min_event_ts_ns, unit.seg.max_event_ts_ns))
+            );
+            taken.push(unit.ordinal);
+        }
+        assert_eq!(taken, [1, 4, 3, 0, 5], "segment 2 is outside the window");
+        assert!(queue.is_empty());
+    }
+
+    /// `take_next_if` takes the head only when the test accepts it, and a
+    /// refused head stays for the next taker.
+    #[test]
+    fn take_next_if_leaves_a_refused_head_in_place() {
+        let segments = vec![seg(0, 30, 0, 1), seg(1, 20, 2, 3)];
+        let queue = UnitQueue::new(full_drain_units(&segments, 0, 10));
+        assert!(queue.take_next_if(0, |unit| unit.ordinal == 1).is_none());
+        assert!(!queue.is_empty());
+        let head = queue
+            .take_next_if(0, |unit| unit.ordinal == 0)
+            .expect("the head");
+        assert_eq!(head.ordinal, 0);
+        assert_eq!(queue.take_next().map(|unit| unit.ordinal), Some(1));
+        assert!(queue.take_next_if(0, |_| true).is_none());
+        assert!(queue.is_empty());
+    }
+
+    /// `take_next_if(k, ..)` takes the head only while the queue holds
+    /// strictly more than `k` units: at `k + 1` units it takes, at exactly
+    /// `k` it refuses, and the refused head stays.
+    ///
+    /// Fails against no length test (the take at 2 of 2 succeeds) and against
+    /// `>=` (the same take succeeds).
+    #[test]
+    fn take_next_if_takes_only_while_the_queue_holds_more_than_k() {
+        let segments = vec![seg(0, 30, 0, 1), seg(1, 20, 2, 3), seg(2, 10, 4, 5)];
+        let queue = UnitQueue::new(full_drain_units(&segments, 0, 10));
+        let head = queue
+            .take_next_if(2, |_| true)
+            .expect("3 units, more than 2");
+        assert_eq!(head.ordinal, 0);
+        assert!(
+            queue.take_next_if(2, |_| true).is_none(),
+            "2 units are not more than 2"
+        );
+        assert_eq!(
+            queue.take_next_if(1, |_| true).map(|unit| unit.ordinal),
+            Some(1),
+            "2 units are more than 1"
+        );
+        assert!(queue.take_next_if(1, |_| true).is_none());
+        assert_eq!(queue.take_next().map(|unit| unit.ordinal), Some(2));
+    }
+
+    proptest! {
+        /// Every relevant segment is published exactly once, in descending
+        /// size with ties by snapshot index, and none outside the window,
+        /// whatever the sizes; and every partition count's static deal
+        /// covers the same segments, so the two assignments own the same
+        /// set of segments.
+        #[test]
+        fn every_relevant_segment_once_in_descending_size(
+            spec in prop::collection::vec((0u64..8, 0i64..40, 0i64..8), 0..40),
+            window in (0i64..40, 0i64..48),
+            n in 1usize..6,
+        ) {
+            let segments: Vec<SegmentRef> = spec
+                .iter()
+                .enumerate()
+                .map(|(i, &(size, min, len))| seg(i, size, min, min + len))
+                .collect();
+            let (ts_min, ts_max) = (window.0, window.0 + window.1);
+            let units = full_drain_units(&segments, ts_min, ts_max);
+            let published = ordinals(&units);
+            let relevant: Vec<usize> = (0..segments.len())
+                .filter(|&i| LogSegmentFetcher::ts_range_relevant(&segments[i], ts_min, ts_max))
+                .collect();
+            let mut sorted = published.clone();
+            sorted.sort_unstable();
+            prop_assert_eq!(&sorted, &relevant, "exactly the relevant segments, once");
+            for pair in published.windows(2) {
+                let (a, b) = (&segments[pair[0]], &segments[pair[1]]);
+                prop_assert!(
+                    a.object_size > b.object_size
+                        || (a.object_size == b.object_size && pair[0] < pair[1]),
+                    "{:?} before {:?}", pair[0], pair[1]
+                );
+            }
+            let order: Vec<usize> = (0..segments.len()).collect();
+            let mut dealt: Vec<usize> = (0..n)
+                .flat_map(|p| {
+                    ordinals(&owned_whole_segments(&segments, &order, ts_min, ts_max, p, n))
+                })
+                .collect();
+            dealt.sort_unstable();
+            prop_assert_eq!(dealt, relevant, "the static deal owns the same set");
+        }
     }
 }

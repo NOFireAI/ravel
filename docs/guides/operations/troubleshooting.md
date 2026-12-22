@@ -306,6 +306,73 @@ A query that pins a commit token reads that commit key directly and not
 through the snapshot, so it still returns the data. Use that difference to
 tell this case apart from data that was never written.
 
+### A write returns no commit token, or is not visible for up to 40 s
+
+**Symptom.** An OTLP or OTAP export returns 2xx with no
+`x-ravel-commit-token` header, and a query right after it does not see the
+data. The data appears later, at the default flush settings up to about 40 s
+after the write (up to 1 h with `--idle-flush-byte-floor` set).
+
+**Cause.** The request named no acknowledgement mode, so it got the server's
+`--default-ingest-mode`, which is `buffered` unless an operator set it. A
+buffered acknowledgement carries no token, and a buffer under 256 KiB of
+estimated object bytes flushes 40 s after its oldest row
+(`--max-flush-delay-idle`). Until that flush a crash can lose the
+acknowledged rows, and so can a flush that cannot complete within its time
+budget.
+
+**Confirm.** The startup log line `default ingest mode is buffered` on the
+process that took the write, and the absence of an `x-ravel-ingest-mode`
+header on the request.
+
+**Action.** Send `x-ravel-ingest-mode: strict` on a request that needs its
+token or an immediate read-back. Run the server with
+`--default-ingest-mode strict` (`RAVEL_DEFAULT_INGEST_MODE=strict`) when no
+client may lose an acknowledged write in a crash.
+
+### Acknowledged rows dropped without a crash
+
+**Symptom.** The `RavelIngestAcknowledgedRowsDropped` alert fires, or a
+buffered write that was acknowledged never becomes queryable although no
+process crashed. No client saw an error for those rows.
+
+**Cause.** A flush was dropped unwritten after its buffered rows were
+acknowledged. The alert watches the five `ravel_ingest_abandoned_*_total`
+counters, and each names a cause: `retry_exhausted` (the data or commit PUT did not land within
+its retries or `max_flush_lifetime`), `queue_deadline` (its lifetime ran out
+queued for a permit or the write gate), `hour_bound` (its permit came after
+its ingest hour's bound), `stale_provisioning` (its provisioning view stayed
+untrusted) or `input_rejected` (its rows could not be built into an object).
+
+Four rarer cases drop acknowledged rows and move none of those counters, so
+the alert does not fire for them. When rows are missing and all five read
+zero, check these before you rule out a loss:
+
+| Case | Where it shows |
+|---|---|
+| The write gate lost the flush's encode job (a server fault) | `ravel_ingest_flush_gate_faults_total`, and an ERROR log line |
+| A shutdown drain could not flush every tenant | `ravel_ingest_flush_all_residue_tenants_total`, and an ERROR log line from the exiting process |
+| The bucket's format floor rose above what this build writes | `ravel_format_floor_refused_total`, which also counts writes refused before they were acknowledged |
+| The `sys/compat` activation policy refused the flush | `ravel_compat_publish_refused_total`, by `reason` |
+
+The [consistency model](../../consistency-model.md), buffered mode, lists
+every case.
+
+**Confirm.** `increase(ravel_ingest_abandoned_<cause>_total[10m]) > 0` on
+the process, by signal, or an increase of a counter in the table.
+
+**Action.**
+
+1. Fix the cause the counter names: a slow or failing store for
+   `retry_exhausted`, a stalled shard for `queue_deadline` and
+   `hour_bound`, failing provisioning reads for `stale_provisioning`, a
+   broken host clock or a writer defect for `input_rejected`.
+2. The dropped rows are not recoverable from Ravel. Have the sender
+   re-send the window if it can.
+3. For writes that must not be lost this way, run the server with
+   `--default-ingest-mode strict` or send `x-ravel-ingest-mode: strict`: a
+   strict write in a dropped flush is answered with an error instead.
+
 ### Sealed commits missing from the snapshot
 
 **Symptom.** A query over a recent window returns fewer series or rows than
@@ -1661,7 +1728,9 @@ Coverage is not complete, so a zero reading is not proof of isolation:
 buffered-mode rows that were already acknowledged to the client.
 
 **Cause.** The clock of the node stepped back past the monotonic flush-open
-floor on every retry pass of the drain. Each pass refused to open a flush and
+floor on every retry pass of the drain. Buffered mode is the default for an
+OTLP or OTAP request without an `x-ravel-ingest-mode` header, so any such
+client is exposed. Each pass refused to open a flush and
 re-inserted the tenant's buffer. Those rows were acked at enqueue in buffered
 mode and are gone when the process exits (see
 [Consistency model](../../consistency-model.md)).

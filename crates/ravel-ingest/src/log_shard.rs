@@ -28,13 +28,16 @@
 //! narrow: the buffer holds [`NormalizedLogRecord`]s instead of points, the
 //! flush builds an RLOG object with [`RlogWriter`] instead of an RSEG segment,
 //! and identity is a `stream_id` rather than a `series_id`. One difference is
-//! worth restating: this buffer performs no stream-identity collision check
-//! of its own. Unlike [`crate::shard::TenantBuf::merge`]'s ADR-0005 series-id
-//! check, the equivalent fail-loud check for logs already lives in
-//! [`RlogWriter::finish`] (`LogSegError::InconsistentStreamAttrs`), which compares every buffered record's `stream_attrs` for a shared
-//! `stream_id`. Duplicating it here would only be dead code with a second
-//! chance to drift, so the flush step maps that one `finish()` error variant
-//! to [`LogWriteError::StreamIdCollision`] instead.
+//! worth restating: a merge of one shape into a buffer of the same shape runs
+//! no stream-identity collision check. Unlike
+//! [`crate::shard::TenantBuf::merge`]'s ADR-0005 series-id check, the
+//! fail-loud check for logs runs at flush (`check_stream_attrs` over a row
+//! buffer, the writer's directory merge over columnar batches), which the
+//! flush step maps to [`LogWriteError::StreamIdCollision`]. A merge of the
+//! other shape converts the buffer's row side into batches (ADR-5213 decision
+//! 6), and only that merge checks at merge time: the row side against itself,
+//! as the flush would, and against the columnar side's blobs, refusing the
+//! incoming write on a conflict (`convert_row_side`).
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -48,8 +51,10 @@ use ravel_commit::rng::RngSource;
 #[cfg(test)]
 use ravel_logseg::LogRecord;
 use ravel_logseg::footer::{SortDescriptor, WriteVersion};
+use ravel_logseg::record::canonical_value_bytes;
 use ravel_logseg::{
-    ColumnarLogBatch, DynCells, LogRowRef, LogSegError, ObjectIdentity, RlogConfig, RlogWriter,
+    ColumnarLogBatch, DynCells, DynColumn, FieldType, LogRowRef, LogSegError, ObjectIdentity,
+    RlogConfig, RlogWriter, StrColumnDict, VAR_BYTES_MAX, VarBytes,
 };
 use ravel_object_store::ObjectStoreBackend;
 use ravel_otlp::logs_normalize::NormalizedLogRecord;
@@ -58,6 +63,7 @@ use ravel_types::logstream::{AttrValue, LogStreamId};
 use ravel_types::{CommitToken, Signal, TenantHash, TenantId, shard_for_log};
 
 use crate::indexed_fields::IndexedFieldsOverlay;
+use crate::log_coalesce::PieceTail;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::Duration;
@@ -87,12 +93,15 @@ use crate::generation::{
 use crate::log_declared_stats::{DeclaredStatAccum, declared_type_tag};
 use crate::log_error::LogWriteError;
 use crate::log_latency::{FlushPhase, StrictAckPhase, elapsed_ns};
-use crate::log_metrics::LogIngestMetrics;
+use crate::log_metrics::{LinesRefusedReason, LogIngestMetrics};
 use crate::log_router::partition_columnar;
 use crate::metrics::FlushTrigger;
 use crate::shard::{InPlaceCause, InPlaceWarnings};
 #[cfg(feature = "stage-timing")]
-use crate::stage_timing::{EncodeSplit, EncodeTimer, LogStage, LogStageTimings};
+use crate::stage_timing::{
+    EncodeCpuSplit, EncodeJobCpu, EncodeSplit, EncodeTimer, LogCpuStage, LogStage, LogStageTimings,
+    PollCpu,
+};
 use crate::storage_layout::{WriterLayout, writer_layout};
 use crate::write_gate::{GATE_DEADLINE_MESSAGE, WriteGateSlot};
 use ravel_cpu_gate::WriteSite;
@@ -151,9 +160,9 @@ pub(crate) enum LogShardMsg {
     /// The columnar counterpart of [`LogShardMsg::Write`] (ADR-0109 decision
     /// 5): one already-partitioned [`ColumnarLogBatch`] for this shard,
     /// buffered column-major and pushed to the writer with
-    /// [`RlogWriter::push_columnar`] at flush. A tenant buffer that already
-    /// holds row-major records refuses this and vice versa; the two shapes are
-    /// never merged.
+    /// [`RlogWriter::push_columnar`] at flush. A tenant buffer that holds
+    /// row-major records converts them into batches ahead of this one, and a
+    /// columnar buffer converts a row write it receives (ADR-5213 decision 6).
     WriteColumnar {
         tenant: TenantId,
         /// Boxed to keep the enum small: a [`ColumnarLogBatch`] is far larger
@@ -234,43 +243,108 @@ pub(crate) fn est_record_bytes(rec: &NormalizedLogRecord) -> usize {
     rec.body.len() + rec.severity_text.len() + rec.stream_attrs.len() + attr_bytes + 32
 }
 
-/// The [`est_record_bytes`] byte estimate computed column-wise over a
-/// [`ColumnarLogBatch`] (ADR-0109 decision 6). This must equal the sum of
-/// [`est_record_bytes`] over the records the batch was built from, exactly, so
-/// the one process-wide ADR-0069 ceiling means the same thing on both the row
-/// and columnar paths.
+/// The bytes a [`ColumnarLogBatch`] holds, charged against the process-wide
+/// ingest byte budget (ADR-0069) and added to a columnar shard buffer's
+/// `est_bytes` (ADR-5200 decision 1). Every term is the length, not the
+/// capacity, of a buffer the batch owns, times its element width, so the
+/// figure depends only on the batch's content:
 ///
-/// Term by term against [`est_record_bytes`]: `body` and `severity_text` are
-/// each the concatenated value bytes across all rows (a `VarBytes` holds one
-/// value per row); `stream_attrs` is summed per row through each row's stream
-/// reference (the batch dedups the blob per distinct stream, so it is
-/// re-expanded here to match the row path's per-record charge); every dynamic
-/// column cell and every `residual_attrs` entry is one attribute occurrence,
-/// each charging its `(String, AttrValue)` pair header, its key bytes, and its
-/// [`attr_value_len`] exactly as the row path charges the same occurrence; and
-/// the fixed 32 (two timestamps, severity_num, flags, optional trace/span ids)
-/// is charged per row.
+/// - the [`ColumnarLogBatch`] struct itself, once per batch: a buffer holds
+///   its batches in a `Vec`, one struct each, and small pieces stay separate
+///   until their run reaches the coalesce marks ([`crate::log_coalesce`]);
+/// - the fixed per-row columns: `ts_ns` and `observed_ts_ns` at 8 bytes,
+///   `severity_num` at 1, `flags` at 4 and `stream_refs` at 4, per entry;
+/// - `body` and `severity_text`: their value bytes plus 4 per offset (one per
+///   row and the leading one);
+/// - `trace_id` and `span_id`: their packed bytes plus their validity bitmaps;
+/// - the stream directory: one `LogStreamId` and one `Vec<u8>` header per
+///   distinct stream, plus each distinct `stream_attrs` blob's bytes once;
+/// - per dynamic column: its [`DynColumn`] struct, its name's bytes once, its
+///   validity bitmap, and its cells ([`cells_held_bytes`]);
+/// - `dyn_col_dicts`: one `Option<StrColumnDict>` per entry, and for a present
+///   dictionary one `Vec<u8>` header plus the bytes of each distinct value
+///   and 4 per id;
+/// - `residual_attrs`: one `Vec` header per row, and per entry the
+///   `(String, AttrValue)` pair it holds, its key bytes and its
+///   [`attr_value_len`].
+///
+/// The row path's [`est_record_bytes`] is a different figure on purpose: a
+/// row buffer holds a `(String, AttrValue)` pair per attribute and the
+/// stream blob per record, a columnar batch holds neither per cell. Rows a
+/// columnar buffer converts ([`convert_row_side`]) keep the
+/// [`est_record_bytes`] charge they were admitted with, which is also what
+/// the buffer's `est_bytes` adds for them.
 pub(crate) fn est_columnar_bytes(batch: &ColumnarLogBatch) -> usize {
-    let body = batch.body.data().len();
-    let severity_text = batch.severity_text.data().len();
-    let stream_attrs: usize = batch
-        .stream_refs
+    let fixed = size_of::<ColumnarLogBatch>()
+        + batch.ts_ns.len() * size_of::<i64>()
+        + batch.observed_ts_ns.len() * size_of::<i64>()
+        + batch.severity_num.len() * size_of::<u8>()
+        + batch.flags.len() * size_of::<u32>()
+        + batch.stream_refs.len() * size_of::<u32>();
+    let text = var_bytes_held(&batch.body) + var_bytes_held(&batch.severity_text);
+    let ids = batch.trace_id.len()
+        + batch.trace_id_validity.bytes().len()
+        + batch.span_id.len()
+        + batch.span_id_validity.bytes().len();
+    let streams = batch.stream_ids.len() * size_of::<LogStreamId>()
+        + batch.stream_attrs.len() * size_of::<Vec<u8>>()
+        + batch.stream_attrs.iter().map(Vec::len).sum::<usize>();
+    let columns: usize = batch
+        .dyn_columns
         .iter()
-        .map(|&r| batch.stream_attrs[r as usize].len())
+        .map(|col| {
+            size_of::<DynColumn>()
+                + col.name.len()
+                + col.validity.bytes().len()
+                + cells_held_bytes(&col.cells)
+        })
         .sum();
+    let dicts: usize = batch.dyn_col_dicts.len() * size_of::<Option<StrColumnDict>>()
+        + batch
+            .dyn_col_dicts
+            .iter()
+            .flatten()
+            .map(|d| {
+                d.distinct.len() * size_of::<Vec<u8>>()
+                    + d.distinct.iter().map(Vec::len).sum::<usize>()
+                    + d.ids.len() * size_of::<u32>()
+            })
+            .sum::<usize>();
+    let residual: usize = batch.residual_attrs.len() * size_of::<Vec<(String, AttrValue)>>()
+        + batch
+            .residual_attrs
+            .iter()
+            .flatten()
+            .map(|(k, v)| size_of::<(String, AttrValue)>() + k.len() + attr_value_len(v))
+            .sum::<usize>();
+    fixed + text + ids + streams + columns + dicts + residual
+}
 
-    let mut attr_bytes = 0usize;
-    for col in &batch.dyn_columns {
-        attr_bytes += col.cells.len() * (size_of::<(String, AttrValue)>() + col.name.len())
-            + cells_value_len(&col.cells, attr_value_len);
-    }
-    for row in &batch.residual_attrs {
-        for (k, v) in row {
-            attr_bytes += size_of::<(String, AttrValue)>() + k.len() + attr_value_len(v);
+/// The bytes a [`VarBytes`] holds: its value bytes plus 4 per `u32` offset.
+fn var_bytes_held(values: &VarBytes) -> usize {
+    values.data().len() + std::mem::size_of_val(values.offsets())
+}
+
+/// The bytes one dynamic column's cells hold, by length: a `Str` column's
+/// [`var_bytes_held`]; a `Bytes` column's [`var_bytes_held`] of its resolved
+/// values, plus for every `List` or `Map` cell its `(u32, AttrValue)` entry
+/// and the [`attr_value_len`] of the original value it keeps beside the
+/// canonical bytes; 8 per `I64` or `F64` cell and 1 per `Bool` cell.
+fn cells_held_bytes(cells: &DynCells) -> usize {
+    match cells {
+        DynCells::Str(v) => var_bytes_held(v),
+        DynCells::Bytes(b) => {
+            var_bytes_held(&b.values)
+                + b.nested.len() * size_of::<(u32, AttrValue)>()
+                + b.nested
+                    .iter()
+                    .map(|(_, v)| attr_value_len(v))
+                    .sum::<usize>()
         }
+        DynCells::I64(v) => v.len() * size_of::<i64>(),
+        DynCells::F64(v) => v.len() * size_of::<f64>(),
+        DynCells::Bool(v) => v.len() * size_of::<bool>(),
     }
-
-    body + severity_text + stream_attrs + attr_bytes + 32 * batch.num_rows
 }
 
 /// The sum of `value_len` over a typed column's cells, read off the typed
@@ -373,9 +447,8 @@ pub(crate) fn est_record_object_bytes(rec: &NormalizedLogRecord) -> usize {
 }
 
 /// [`est_record_object_bytes`] computed column-wise over a
-/// [`ColumnarLogBatch`] (ADR-0109 decision 6), term for term as
-/// [`est_columnar_bytes`] mirrors [`est_record_bytes`]: the two representations
-/// must give the same size trigger the same number for the same records, or a
+/// [`ColumnarLogBatch`] (ADR-0109 decision 6), term for term: the two
+/// representations must give the same size trigger the same number for the same records, or a
 /// tenant's object size would depend on which wire path admitted it.
 pub(crate) fn est_columnar_object_bytes(batch: &ColumnarLogBatch) -> usize {
     let body = batch.body.data().len();
@@ -452,12 +525,181 @@ fn to_logseg_record(rec: NormalizedLogRecord) -> LogRecord {
     }
 }
 
-/// Row-major records as the one columnar batch
-/// `ColumnarLogBatch::try_from_rows` builds from them, or its refusal of a
-/// value that would take a column past its byte limit.
-fn rows_to_batch(records: Vec<NormalizedLogRecord>) -> Result<ColumnarLogBatch, LogWriteError> {
-    ColumnarLogBatch::try_from_rows(&records)
-        .map_err(|e| LogWriteError::SegmentBuild(e.to_string()))
+/// The most value bytes one batch of a row-side conversion holds: body,
+/// severity text and every `Str`, `Bytes` and nested attribute cell, summed.
+/// A column's `VarBytes` offsets are `u32`, so a batch under this bound cannot
+/// take any of its columns past them. A newtype so a test can lower it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ValueByteLimit(usize);
+
+impl Default for ValueByteLimit {
+    fn default() -> Self {
+        ValueByteLimit(VAR_BYTES_MAX)
+    }
+}
+
+/// The column type an attribute value takes in a batch, as a tag.
+fn attr_column_tag(value: &AttrValue) -> u8 {
+    let ty = match value {
+        AttrValue::Str(_) => FieldType::Str,
+        AttrValue::I64(_) => FieldType::I64,
+        AttrValue::F64(_) => FieldType::F64,
+        AttrValue::Bool(_) => FieldType::Bool,
+        AttrValue::Bytes(_) | AttrValue::List(_) | AttrValue::Map(_) => FieldType::Bytes,
+    };
+    ty.to_u8()
+}
+
+/// The bytes `rec` adds to the `VarBytes` columns of a batch built from it:
+/// its body and severity text, each `Str` and `Bytes` attribute value, and
+/// each nested value's canonical encoding. A within-record duplicate counts
+/// too, though it lands in `residual_attrs`, so this is an upper bound.
+fn record_value_bytes(rec: &NormalizedLogRecord) -> usize {
+    rec.attrs
+        .iter()
+        .map(|(_, v)| match v {
+            AttrValue::Str(s) => s.len(),
+            AttrValue::Bytes(b) => b.len(),
+            AttrValue::I64(_) | AttrValue::F64(_) | AttrValue::Bool(_) => 0,
+            AttrValue::List(_) | AttrValue::Map(_) => canonical_value_bytes(v).len(),
+        })
+        .fold(
+            rec.body.len().saturating_add(rec.severity_text.len()),
+            usize::saturating_add,
+        )
+}
+
+/// Where a row-side conversion cuts `records` into batches, in order. A batch
+/// ends before the record that would take its value bytes past `limit`, and
+/// after the record at which its validity bitmaps, one bit per row for each
+/// distinct `(name, type)` column, first outweigh the [`est_record_bytes`] of
+/// its rows. The second cut bounds the rows-times-columns term ADR-2467 names
+/// at sparse attribute shapes. It fires only once a batch's distinct columns
+/// pass eight times its rows' mean estimate in bytes, so rows drawn from fewer
+/// names convert as the one batch the row flush builds (test
+/// `a_sparse_conversion_cuts_where_bitmaps_outweigh_rows`). A record whose own
+/// value bytes pass `limit` refuses the whole conversion with
+/// [`LogWriteError::SegmentBuild`] before any batch is built.
+fn conversion_chunks(
+    records: &[NormalizedLogRecord],
+    limit: ValueByteLimit,
+) -> Result<Vec<std::ops::Range<usize>>, LogWriteError> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut value_bytes = 0usize;
+    let mut est_bytes = 0usize;
+    let mut columns: HashSet<(&str, u8)> = HashSet::new();
+    for (i, rec) in records.iter().enumerate() {
+        let bytes = record_value_bytes(rec);
+        if bytes > limit.0 {
+            return Err(LogWriteError::SegmentBuild(format!(
+                "record {i} holds {bytes} value bytes, past the {} bytes one columnar batch's \
+                 u32 offsets address",
+                limit.0
+            )));
+        }
+        if i > start && value_bytes.saturating_add(bytes) > limit.0 {
+            chunks.push(start..i);
+            start = i;
+            value_bytes = 0;
+            est_bytes = 0;
+            columns.clear();
+        }
+        value_bytes += bytes;
+        est_bytes = est_bytes.saturating_add(est_record_bytes(rec));
+        for (name, value) in &rec.attrs {
+            columns.insert((name.as_str(), attr_column_tag(value)));
+        }
+        let rows = i + 1 - start;
+        if columns.len().saturating_mul(rows) / 8 > est_bytes {
+            chunks.push(start..i + 1);
+            start = i + 1;
+            value_bytes = 0;
+            est_bytes = 0;
+            columns.clear();
+        }
+    }
+    if start < records.len() {
+        chunks.push(start..records.len());
+    }
+    Ok(chunks)
+}
+
+/// `records`, in their order, as the batches [`conversion_chunks`] cuts, each
+/// built by `ColumnarLogBatch::try_from_rows` over its records by reference.
+/// All or nothing: a refusal builds no batch the caller keeps, and `records`
+/// is never modified.
+fn rows_to_batches(
+    records: &[NormalizedLogRecord],
+    limit: ValueByteLimit,
+) -> Result<Vec<ColumnarLogBatch>, LogWriteError> {
+    conversion_chunks(records, limit)?
+        .into_iter()
+        .map(|chunk| {
+            ColumnarLogBatch::try_from_rows(&records[chunk])
+                .map_err(|e| LogWriteError::SegmentBuild(e.to_string()))
+        })
+        .collect()
+}
+
+/// Why a write could not merge into its tenant buffer, with the error a
+/// waiter is answered with.
+#[derive(Debug)]
+struct MergeRefusal {
+    reason: LinesRefusedReason,
+    error: LogWriteError,
+}
+
+/// Fails if a stream id has one `stream_attrs` blob in `rows` and another in
+/// `batches`, naming the first such stream in `batches` order.
+fn check_across_shapes(
+    rows: &HashMap<LogStreamId, &Arc<[u8]>>,
+    batches: &[ColumnarLogBatch],
+) -> Result<(), String> {
+    for batch in batches {
+        for (id, blob) in batch.stream_ids.iter().zip(&batch.stream_attrs) {
+            if let Some(row_blob) = rows.get(id)
+                && row_blob[..] != blob[..]
+            {
+                return Err(format!(
+                    "stream {} carries two different stream_attrs blobs across the row and \
+                     columnar sides of one shard buffer ({} and {} bytes)",
+                    id.to_hex(),
+                    row_blob.len(),
+                    blob.len(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The row side of a buffer whose two shapes meet, as columnar batches
+/// (ADR-5213 decision 6 and its row-side check clarification). First the row
+/// flush's own directory check over `rows` ([`check_stream_attrs`]), then the
+/// blobs of `rows` against those of `batches`, the columnar side, for the same
+/// stream ids, then the conversion ([`rows_to_batches`]). Nothing is modified
+/// on a refusal.
+fn convert_row_side(
+    rows: &[NormalizedLogRecord],
+    batches: &[ColumnarLogBatch],
+    limit: ValueByteLimit,
+) -> Result<Vec<ColumnarLogBatch>, MergeRefusal> {
+    let blobs = first_stream_blobs(rows).map_err(|e| MergeRefusal {
+        reason: LinesRefusedReason::StreamCollisionWithinRows,
+        error: match e {
+            LogSegError::InconsistentStreamAttrs(msg) => LogWriteError::StreamIdCollision(msg),
+            other => LogWriteError::SegmentBuild(other.to_string()),
+        },
+    })?;
+    check_across_shapes(&blobs, batches).map_err(|msg| MergeRefusal {
+        reason: LinesRefusedReason::StreamCollisionAcrossShapes,
+        error: LogWriteError::StreamIdCollision(msg),
+    })?;
+    rows_to_batches(rows, limit).map_err(|error| MergeRefusal {
+        reason: LinesRefusedReason::ConversionLimit,
+        error,
+    })
 }
 
 /// A row buffer's flush input as one columnar batch (ADR-3492 decision 2).
@@ -466,6 +708,7 @@ fn rows_to_batch(records: Vec<NormalizedLogRecord>) -> Result<ColumnarLogBatch, 
 /// id, so the row writer's directory check runs first, over the records in
 /// arrival order, and its refusal is reported where the row writer reports
 /// it, from `finish`. `order` decides only the order of the batch's rows.
+#[cfg_attr(all(feature = "stage-timing", not(test)), allow(dead_code))]
 fn flush_rows_batch(
     records: Vec<NormalizedLogRecord>,
     order: FlushRowOrder,
@@ -476,6 +719,39 @@ fn flush_rows_batch(
         FlushRowOrder::Writer => ColumnarLogBatch::try_from_rows(&in_writer_order(&records)),
     }
     .map_err(RlogEncodeError::Push)
+}
+
+/// [`flush_rows_batch`] with its thread CPU split into `RowSort` (the
+/// writer-order sort) and `Pivot` (the rest, the drop of the records
+/// included). The flush calls this one under the feature.
+#[cfg(feature = "stage-timing")]
+fn flush_rows_batch_cpu(
+    records: Vec<NormalizedLogRecord>,
+    order: FlushRowOrder,
+    cpu: &EncodeJobCpu,
+) -> Result<ColumnarLogBatch, RlogEncodeError> {
+    cpu.pivot(|| {
+        #[cfg(test)]
+        cpu.on_stage(LogCpuStage::Pivot);
+        let batch = check_stream_attrs(&records)
+            .map_err(RlogEncodeError::Finish)
+            .and_then(|()| {
+                match order {
+                    FlushRowOrder::Arrival => ColumnarLogBatch::try_from_rows(&records),
+                    FlushRowOrder::Writer => {
+                        let ordered = cpu.row_sort(|| {
+                            #[cfg(test)]
+                            cpu.on_stage(LogCpuStage::RowSort);
+                            in_writer_order(&records)
+                        });
+                        ColumnarLogBatch::try_from_rows(&ordered)
+                    }
+                }
+                .map_err(RlogEncodeError::Push)
+            });
+        drop(records);
+        batch
+    })
 }
 
 /// The order a row flush hands its records to the writer in (#3853).
@@ -561,6 +837,13 @@ fn in_writer_order(records: &[NormalizedLogRecord]) -> Vec<RecordRef<'_>> {
 /// record, in push order, whose `stream_attrs` differ from the first blob seen
 /// for its stream id refuses the whole object.
 fn check_stream_attrs(records: &[NormalizedLogRecord]) -> Result<(), LogSegError> {
+    first_stream_blobs(records).map(drop)
+}
+
+/// [`check_stream_attrs`], returning the first blob seen for each stream id.
+fn first_stream_blobs(
+    records: &[NormalizedLogRecord],
+) -> Result<HashMap<LogStreamId, &Arc<[u8]>>, LogSegError> {
     let mut streams: HashMap<LogStreamId, &Arc<[u8]>> = HashMap::new();
     for r in records {
         let first = *streams.entry(r.stream_id).or_insert(&r.stream_attrs);
@@ -573,7 +856,7 @@ fn check_stream_attrs(records: &[NormalizedLogRecord]) -> Result<(), LogSegError
             )));
         }
     }
-    Ok(())
+    Ok(streams)
 }
 
 /// The inverse of [`to_logseg_record`].
@@ -594,22 +877,12 @@ fn from_logseg_record(rec: LogRecord) -> NormalizedLogRecord {
     }
 }
 
-/// [`rows_to_batch`] over a buffer's own records, built from them by
-/// reference. The buffer is emptied only once the build succeeds; a refusal
-/// leaves it exactly as it was.
-fn take_rows_as_batch(
-    records: &mut Vec<NormalizedLogRecord>,
-    build: impl FnOnce(&[NormalizedLogRecord]) -> Result<ColumnarLogBatch, LogSegError>,
-) -> Result<ColumnarLogBatch, LogWriteError> {
-    let batch = build(records).map_err(|e| LogWriteError::SegmentBuild(e.to_string()))?;
-    records.clear();
-    Ok(batch)
-}
-
-/// A tenant's buffered payload: one representation at a time (ADR-0109 decision
-/// 5). `Empty` is the pre-first-write state that accepts either shape; once a
-/// write lands, the buffer is `Rows` or `Columnar` until it flushes, and the
-/// other shape is refused.
+/// A tenant's buffered payload: one representation at a time. `Empty` is the
+/// pre-first-write state that accepts either shape; once a write lands, the
+/// buffer is `Rows` or `Columnar`. A `Rows` buffer that receives columnar
+/// batches converts its rows and becomes `Columnar`, and a `Columnar` one
+/// converts the rows it receives (ADR-5213 decision 6, amending ADR-0109
+/// decision 5).
 #[derive(Default)]
 enum BufContent {
     #[default]
@@ -663,6 +936,11 @@ struct LogTenantBuf {
     mismatch_held_since_ns: Option<i64>,
     /// See [`crate::shard`]'s `TenantBuf::arrival_pending`.
     arrival_pending: bool,
+    /// Bounds each batch a row-side conversion builds.
+    value_byte_limit: ValueByteLimit,
+    /// The run of small columnar batches at the end of `content`, merged into
+    /// one once it passes a mark (issue #5285).
+    piece_tail: PieceTail,
 }
 
 impl LogTenantBuf {
@@ -685,7 +963,7 @@ impl LogTenantBuf {
         payload: FlushPayload,
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
-    ) -> Result<(), LogWriteError> {
+    ) -> Result<(), MergeRefusal> {
         self.merge_hand_back(payload)?;
         self.charges.extend(charges);
         arrival.fold_into(
@@ -709,16 +987,16 @@ impl LogTenantBuf {
     }
 
     /// Appends row-major `records` to this buffer and returns the estimated
-    /// byte cost added (per [`est_record_bytes`]). Refuses fail-loud if the
-    /// buffer already holds columnar batches (ADR-0109 decision 5); no state is
-    /// mutated on that refusal. Unlike the metrics buffer this never fails on
-    /// stream identity: that collision check is deferred to
-    /// [`RlogWriter::finish`] at flush time.
+    /// byte cost added (per [`est_record_bytes`]). Into a buffer of columnar
+    /// batches the records are converted first ([`convert_row_side`]), which
+    /// can refuse them; no state is mutated on a refusal. Into an empty or row
+    /// buffer this never fails: the stream-identity check of rows against rows
+    /// is the flush's ([`check_stream_attrs`]).
     fn merge_rows(
         &mut self,
         records: ShardRecords,
         arrival_ns: i64,
-    ) -> Result<usize, LogWriteError> {
+    ) -> Result<usize, MergeRefusal> {
         let bytes_added = self.merge_rows_unstamped(records)?;
         self.note_arrival(arrival_ns);
         Ok(bytes_added)
@@ -726,17 +1004,19 @@ impl LogTenantBuf {
 
     /// [`Self::merge_rows`] without the arrival stamp, for handed-back records
     /// whose arrival bookkeeping travels with them ([`HandBackArrival`]).
-    fn merge_rows_unstamped(&mut self, records: ShardRecords) -> Result<usize, LogWriteError> {
+    fn merge_rows_unstamped(&mut self, records: ShardRecords) -> Result<usize, MergeRefusal> {
         let ShardRecords {
             records,
             est_bytes: bytes_added,
         } = records;
         let object_bytes_added: usize = records.iter().map(est_record_object_bytes).sum();
+        let limit = self.value_byte_limit;
         match &mut self.content {
-            BufContent::Columnar(_) => {
-                return Err(LogWriteError::MixedBufferRepresentation(
-                    "row-major write into a tenant buffer already holding columnar batches".into(),
-                ));
+            BufContent::Columnar(batches) => {
+                let converted = convert_row_side(&records, batches, limit)?;
+                drop(records);
+                batches.extend(converted);
+                self.piece_tail.restart(batches.len());
             }
             BufContent::Empty => self.content = BufContent::Rows(records),
             BufContent::Rows(existing) => existing.extend(records),
@@ -747,68 +1027,120 @@ impl LogTenantBuf {
     }
 
     /// Appends one columnar `batch` to this buffer and returns the estimated
-    /// byte cost added (per [`est_columnar_bytes`], equal to the row path's
-    /// number for the same records). Refuses fail-loud if the buffer already
-    /// holds row-major records (ADR-0109 decision 5); no state is mutated on
-    /// that refusal. The caller passes only non-empty batches.
+    /// byte cost added (per [`est_columnar_bytes`], the bytes the batch
+    /// holds). A buffer of rows converts them first
+    /// ([`convert_row_side`]) and `batch` follows them, or the conversion
+    /// refuses `batch`; no state is mutated on a refusal. The caller passes
+    /// only non-empty batches.
     fn merge_columnar(
         &mut self,
         batch: ColumnarLogBatch,
         arrival_ns: i64,
-    ) -> Result<usize, LogWriteError> {
-        let bytes_added = self.merge_columnar_unstamped(batch)?;
+        metrics: &LogIngestMetrics,
+    ) -> Result<usize, MergeRefusal> {
+        let bytes_added = self.merge_columnar_unstamped(batch, Some(metrics))?;
         self.note_arrival(arrival_ns);
         Ok(bytes_added)
     }
 
     /// [`Self::merge_columnar`] without the arrival stamp, for handed-back
-    /// batches.
+    /// batches. `batch` joins the run of small batches at the buffer's end,
+    /// which is merged into one batch once it passes a mark ([`PieceTail`]);
+    /// the estimates stay the sums over the batches as pushed. `metrics`, when
+    /// given, counts the merges made and refused: a submitted batch passes it,
+    /// a handed-back one none, and [`Self::merge_hand_back`] keeps handed-back
+    /// batches in a run of their own.
     fn merge_columnar_unstamped(
         &mut self,
         batch: ColumnarLogBatch,
-    ) -> Result<usize, LogWriteError> {
+        metrics: Option<&LogIngestMetrics>,
+    ) -> Result<usize, MergeRefusal> {
         let bytes_added = est_columnar_bytes(&batch);
         let object_bytes_added = est_columnar_object_bytes(&batch);
         match &mut self.content {
-            BufContent::Rows(_) => {
-                return Err(LogWriteError::MixedBufferRepresentation(
-                    "columnar write into a tenant buffer already holding row-major records".into(),
-                ));
+            BufContent::Empty => {
+                self.content = BufContent::Columnar(vec![batch]);
+                self.piece_tail.restart(0);
             }
-            BufContent::Empty => self.content = BufContent::Columnar(vec![batch]),
             BufContent::Columnar(existing) => existing.push(batch),
+            BufContent::Rows(records) => {
+                let mut converted =
+                    convert_row_side(records, std::slice::from_ref(&batch), self.value_byte_limit)?;
+                self.piece_tail.restart(converted.len());
+                converted.push(batch);
+                self.content = BufContent::Columnar(converted);
+            }
+        }
+        if let BufContent::Columnar(batches) = &mut self.content {
+            self.piece_tail.pushed(batches, bytes_added, metrics);
         }
         self.est_bytes += bytes_added;
         self.flush_est_bytes += object_bytes_added;
         Ok(bytes_added)
     }
 
+    /// Turns a `Rows` buffer into a `Columnar` one ahead of `incoming`, the
+    /// batches about to join it, through [`convert_row_side`]. The rows stay
+    /// in place until every batch is built, so a refusal leaves the buffer as
+    /// it was. Any other buffer is left alone.
+    fn convert_buffered_rows(&mut self, incoming: &[ColumnarLogBatch]) -> Result<(), MergeRefusal> {
+        if let BufContent::Rows(records) = &self.content {
+            let converted = convert_row_side(records, incoming, self.value_byte_limit)?;
+            self.piece_tail.restart(converted.len());
+            self.content = BufContent::Columnar(converted);
+        }
+        Ok(())
+    }
+
     /// Merges handed-back records (ADR-1642 scan-set amendment) whatever
-    /// representation this buffer holds. Rows and columnar batches never share
-    /// a buffer (ADR-0109 decision 5), and handed-back records have no writer
-    /// left to refuse, so a clash converts the row-major side into one
-    /// columnar batch, which writes the same object and carries the same
-    /// byte estimate.
-    fn merge_hand_back(&mut self, payload: FlushPayload) -> Result<(), LogWriteError> {
+    /// representation this buffer holds, as a write of their shape merges:
+    /// rows into a columnar buffer are converted, and batches into a row
+    /// buffer convert its rows, checked against every handed-back batch. A
+    /// refusal from that conversion leaves the buffer as it was; a refusal
+    /// from a later batch leaves the batches merged before it in the buffer,
+    /// in a closed run that no later piece joins. Handed-back batches form
+    /// their own run, shared with no submitted piece before or after them:
+    /// they merge among themselves, uncounted, so every counted run holds
+    /// only submitted pieces.
+    fn merge_hand_back(&mut self, payload: FlushPayload) -> Result<(), MergeRefusal> {
         match payload {
             FlushPayload::Rows(records) => {
-                if matches!(self.content, BufContent::Columnar(_)) {
-                    self.merge_columnar_unstamped(rows_to_batch(records)?)?;
-                } else {
-                    self.merge_rows_unstamped(records.into())?;
-                }
+                self.merge_rows_unstamped(records.into())?;
             }
             FlushPayload::Columnar(batches) => {
-                if let BufContent::Rows(records) = &mut self.content {
-                    let batch = take_rows_as_batch(records, ColumnarLogBatch::try_from_rows)?;
-                    self.content = BufContent::Columnar(vec![batch]);
-                }
-                for batch in batches {
-                    self.merge_columnar_unstamped(batch)?;
-                }
+                self.convert_buffered_rows(&batches)?;
+                self.merge_hand_back_batches(batches, |buf, batch| {
+                    buf.merge_columnar_unstamped(batch, None)
+                })?;
             }
         }
         Ok(())
+    }
+
+    /// Appends `batches` through `merge_one` in a piece run of their own:
+    /// the tail is restarted before the first batch and again after the loop,
+    /// whether it ended with every batch merged or with a refusal, which is
+    /// returned once the run is closed.
+    fn merge_hand_back_batches(
+        &mut self,
+        batches: Vec<ColumnarLogBatch>,
+        mut merge_one: impl FnMut(&mut Self, ColumnarLogBatch) -> Result<usize, MergeRefusal>,
+    ) -> Result<(), MergeRefusal> {
+        self.restart_piece_tail();
+        let merged = batches
+            .into_iter()
+            .try_for_each(|batch| merge_one(self, batch).map(drop));
+        self.restart_piece_tail();
+        merged
+    }
+
+    /// Starts an empty piece run after every batch the buffer holds.
+    fn restart_piece_tail(&mut self) {
+        let len = match &self.content {
+            BufContent::Columnar(batches) => batches.len(),
+            BufContent::Empty | BufContent::Rows(_) => 0,
+        };
+        self.piece_tail.restart(len);
     }
 
     /// Total buffered record (row) count across whichever representation the
@@ -860,6 +1192,9 @@ struct LogFlushCtx {
     /// Sees every batch the encode pushes into the writer, before the push.
     #[cfg(test)]
     pushed_batch_hook: std::sync::OnceLock<PushedBatchHook>,
+    /// Set to leave every shard buffer's pieces uncoalesced.
+    #[cfg(test)]
+    coalesce_disabled: std::sync::OnceLock<()>,
 }
 
 #[cfg(test)]
@@ -880,6 +1215,8 @@ struct EncodedLogFlush {
     declared_stats: Option<DeclaredStatAccum>,
     #[cfg(feature = "stage-timing")]
     encode_split: EncodeSplit,
+    #[cfg(feature = "stage-timing")]
+    encode_cpu: EncodeCpuSplit,
 }
 
 /// Which writer step refused the payload: only `finish` reports a stream-id
@@ -930,6 +1267,14 @@ pub(crate) enum FlushPayload {
 }
 
 impl FlushPayload {
+    /// The rows the payload holds.
+    fn row_count(&self) -> u64 {
+        match self {
+            FlushPayload::Rows(records) => records.len() as u64,
+            FlushPayload::Columnar(batches) => batches.iter().map(|b| b.num_rows as u64).sum(),
+        }
+    }
+
     /// Distinct stream count, event-time bounds, and total row count over the
     /// payload, the commit-record fields [`RlogWriter`] does not surface after
     /// `finish()`. Computed identically to the row path's single pass whichever
@@ -1123,6 +1468,8 @@ impl LogFlushCtx {
                 // push, inside this window; its intervals are timed as
                 // `DeclaredStatFold` and cut out of `Encode`.
                 #[cfg(feature = "stage-timing")]
+                let encode_cpu = EncodeJobCpu::start(Arc::clone(&encode_timings));
+                #[cfg(feature = "stage-timing")]
                 let mut encode_timer = EncodeTimer::start(encode_timings);
                 let mut writer = RlogWriter::new(rlog_config, identity)
                     .with_write_version(write_version)
@@ -1137,25 +1484,50 @@ impl LogFlushCtx {
                     }
                     if let Some(fold) = declared_stats.as_mut() {
                         #[cfg(feature = "stage-timing")]
-                        encode_timer.fold(|| fold.observe_batch(&batch));
+                        encode_timer.fold(|| {
+                            encode_cpu.fold(|| {
+                                #[cfg(test)]
+                                encode_cpu.on_stage(LogCpuStage::DeclaredStatFold);
+                                fold.observe_batch(&batch)
+                            })
+                        });
                         #[cfg(not(feature = "stage-timing"))]
                         fold.observe_batch(&batch);
                     }
                     writer.push_columnar(batch)
                 };
                 let push_result = match payload {
+                    #[cfg(not(feature = "stage-timing"))]
                     FlushPayload::Rows(records) => flush_rows_batch(records, row_order)
                         .and_then(|batch| push(batch).map_err(RlogEncodeError::Push)),
+                    #[cfg(feature = "stage-timing")]
+                    FlushPayload::Rows(records) => {
+                        flush_rows_batch_cpu(records, row_order, &encode_cpu)
+                            .and_then(|batch| push(batch).map_err(RlogEncodeError::Push))
+                    }
                     FlushPayload::Columnar(batches) => batches
                         .into_iter()
                         .try_for_each(push)
                         .map_err(RlogEncodeError::Push),
                 };
+                #[cfg(not(feature = "stage-timing"))]
                 let finish_result = push_result.and_then(|()| {
                     match pages {
                         Some(pages) => writer.finish_with_stats_on(pages),
                         None => writer.finish_with_stats(),
                     }
+                    .map_err(RlogEncodeError::Finish)
+                });
+                #[cfg(feature = "stage-timing")]
+                let finish_result = push_result.and_then(|()| {
+                    match pages {
+                        Some(pages) => writer.finish_with_encode_stats_on(pages),
+                        None => writer.finish_with_encode_stats(),
+                    }
+                    .map(|(bytes, stats, encode)| {
+                        encode_cpu.writer(encode);
+                        (bytes, stats)
+                    })
                     .map_err(RlogEncodeError::Finish)
                 });
                 // `Encode` closes here, immediately after `finish_with_stats`
@@ -1166,9 +1538,18 @@ impl LogFlushCtx {
                 // precisely.
                 #[cfg(feature = "stage-timing")]
                 let encode_split = encode_timer.finish();
+                // Fields evaluate in order, so `encode_cpu` closes the job's
+                // CPU window after the content hash.
                 EncodedLogFlush {
                     encoded: finish_result.map(|(bytes, stats)| EncodedRlog {
+                        #[cfg(not(feature = "stage-timing"))]
                         content_hash: *blake3::hash(&bytes).as_bytes(),
+                        #[cfg(feature = "stage-timing")]
+                        content_hash: encode_cpu.content_hash(|| {
+                            #[cfg(test)]
+                            encode_cpu.on_stage(LogCpuStage::ContentHash);
+                            *blake3::hash(&bytes).as_bytes()
+                        }),
                         bytes,
                         stats,
                     }),
@@ -1176,6 +1557,8 @@ impl LogFlushCtx {
                     declared_stats,
                     #[cfg(feature = "stage-timing")]
                     encode_split,
+                    #[cfg(feature = "stage-timing")]
+                    encode_cpu: encode_cpu.finish(),
                 }
             });
         let encode_outcome = self.bound_to_deadline(deadline_ns, encode).await;
@@ -1213,6 +1596,8 @@ impl LogFlushCtx {
         let declared_stats = encoded.declared_stats;
         #[cfg(feature = "stage-timing")]
         let encode_split = encoded.encode_split;
+        #[cfg(feature = "stage-timing")]
+        let encode_cpu = encoded.encode_cpu;
         let (bytes, content_hash) = match encoded.encoded {
             Ok(EncodedRlog {
                 bytes,
@@ -1255,6 +1640,8 @@ impl LogFlushCtx {
         );
         #[cfg(feature = "stage-timing")]
         self.stage_timings.record_encode(encode_split);
+        #[cfg(feature = "stage-timing")]
+        self.stage_timings.record_encode_cpu(encode_cpu);
 
         let data = Bytes::from(bytes);
 
@@ -1292,9 +1679,11 @@ impl LogFlushCtx {
         }
 
         let data_put_start_ns = self.clock.now_ns();
-        let data_put = self
-            .put_data_object_with_retry(&data_key, data.clone(), deadline_ns, &grant)
-            .await;
+        let data_put =
+            self.put_data_object_with_retry(&data_key, data.clone(), deadline_ns, &grant);
+        #[cfg(feature = "stage-timing")]
+        let data_put = PollCpu::new(Arc::clone(&self.stage_timings), LogCpuStage::Put, data_put);
+        let data_put = data_put.await;
         self.metrics.record_flush_phase(
             FlushPhase::DataPut,
             elapsed_ns(data_put_start_ns, self.clock.now_ns()),
@@ -1319,6 +1708,8 @@ impl LogFlushCtx {
         }
 
         let commit_build_start_ns = self.clock.now_ns();
+        #[cfg(feature = "stage-timing")]
+        let commit_build_cpu = self.stage_timings.cpu_now();
         #[cfg(test)]
         self.on_phase(FlushPhase::CommitBuild);
         let built = record::build(NewCommitRecord {
@@ -1363,6 +1754,13 @@ impl LogFlushCtx {
             }
             record
         });
+        #[cfg(feature = "stage-timing")]
+        self.stage_timings.record_cpu(
+            LogCpuStage::CommitBuild,
+            self.stage_timings
+                .cpu_now()
+                .saturating_sub(commit_build_cpu),
+        );
         self.metrics.record_flush_phase(
             FlushPhase::CommitBuild,
             elapsed_ns(commit_build_start_ns, self.clock.now_ns()),
@@ -1377,7 +1775,14 @@ impl LogFlushCtx {
         };
 
         let publish_start_ns = self.clock.now_ns();
-        let published = self.publish_with_retry(&record, deadline_ns, &grant).await;
+        let published = self.publish_with_retry(&record, deadline_ns, &grant);
+        #[cfg(feature = "stage-timing")]
+        let published = PollCpu::new(
+            Arc::clone(&self.stage_timings),
+            LogCpuStage::CommitPublish,
+            published,
+        );
+        let published = published.await;
         self.metrics.record_flush_phase(
             FlushPhase::CommitPublish,
             elapsed_ns(publish_start_ns, self.clock.now_ns()),
@@ -1810,6 +2215,8 @@ impl LogShardActor {
             row_order_override: std::sync::OnceLock::new(),
             #[cfg(test)]
             pushed_batch_hook: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            coalesce_disabled: std::sync::OnceLock::new(),
         });
         LogShardActor {
             shard,
@@ -1986,22 +2393,28 @@ impl LogShardActor {
         let buf = self.tenants.entry(tenant.clone()).or_default();
         #[cfg(feature = "stage-timing")]
         let merge_start = std::time::Instant::now();
+        #[cfg(feature = "stage-timing")]
+        let merge_cpu = merge_timings.cpu_now();
+        #[cfg(all(test, feature = "stage-timing"))]
+        merge_timings.on_cpu_stage(LogCpuStage::Merge);
         let bytes_added = match buf.merge_rows(records, arrival_ns) {
             Ok(bytes_added) => bytes_added,
-            Err(err) => {
-                // A row write into a columnar buffer: refuse fail-loud. Nothing
-                // was buffered, so drop the charge to refund its bytes (ADR-0069)
-                // and answer the waiter with the typed error rather than a panic
-                // or a silent merge (ADR-0109 decision 5).
+            Err(refusal) => {
+                // A row write into a columnar buffer that its conversion
+                // refused. Nothing was buffered, so dropping the charge refunds
+                // its bytes (ADR-0069).
                 drop(charge);
-                if let Some(ack) = ack {
-                    let _ = ack.send(Err(err));
-                }
+                self.refuse_merge(&tenant, ack, refusal, records_len);
                 return;
             }
         };
         #[cfg(feature = "stage-timing")]
         merge_timings.record(LogStage::Merge, merge_start.elapsed());
+        #[cfg(feature = "stage-timing")]
+        merge_timings.record_cpu(
+            LogCpuStage::Merge,
+            merge_timings.cpu_now().saturating_sub(merge_cpu),
+        );
         // The records are now buffered: hold their budget charge with the buffer
         // until it flushes (ADR-0069).
         if let Some(charge) = charge {
@@ -2074,17 +2487,58 @@ impl LogShardActor {
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
     ) -> bool {
+        let lines = payload.row_count();
         let buf = self.tenants.entry(tenant.clone()).or_default();
-        if let Err(err) = buf.absorb(payload, charges, arrival) {
+        #[cfg(test)]
+        {
+            buf.piece_tail.disabled = self.ctx.coalesce_disabled.get().is_some();
+        }
+        if let Err(refusal) = buf.absorb(payload, charges, arrival) {
+            self.metrics
+                .record_lines_refused_without_waiter(refusal.reason, lines);
             tracing::error!(
                 shard = self.shard,
-                error = %err,
+                tenant_hash = %tenant.hash().to_hex(),
+                lines,
+                reason = refusal.reason.as_str(),
+                error = %refusal.error,
                 "ravel-ingest: handed-back log records could not merge into this shard's \
                  buffer; dropping them"
             );
             return false;
         }
         true
+    }
+
+    /// Answers a write its tenant buffer refused at merge: the waiter with the
+    /// typed error, or, for a write with none (buffered mode, where the router
+    /// already returned success), a count of its `lines` under the refusal's
+    /// reason and one WARN line, so the loss is visible.
+    fn refuse_merge(
+        &self,
+        tenant: &TenantId,
+        ack: Option<LogAck>,
+        refusal: MergeRefusal,
+        lines: u64,
+    ) {
+        match ack {
+            Some(ack) => {
+                let _ = ack.send(Err(refusal.error));
+            }
+            None => {
+                self.metrics
+                    .record_lines_refused_without_waiter(refusal.reason, lines);
+                tracing::warn!(
+                    shard = self.shard,
+                    tenant_hash = %tenant.hash().to_hex(),
+                    lines,
+                    reason = refusal.reason.as_str(),
+                    error = %refusal.error,
+                    "ravel-ingest: refused a buffered log write its shard buffer could not \
+                     merge; its lines are not stored"
+                );
+            }
+        }
     }
 
     /// Hands `buf`'s records to the shards of the `count`-shard set that
@@ -2173,11 +2627,15 @@ impl LogShardActor {
                 for batch in batches {
                     // This refusal cannot happen: every buffered batch is a write
                     // the router's `validate()` accepted, or a partition of one,
-                    // and a partition of a valid batch validates. `validate()`
-                    // checks a strict superset of what `partition_columnar`
-                    // refuses on (column lengths, stream refs, cell counts). A
-                    // refusal is a bug, dropped loudly as a hand-back that
-                    // cannot merge is below.
+                    // a piece `submit_pieces` accepted (its `check_pieces` runs
+                    // the full `validate()` too), a conversion `try_from_rows`
+                    // built, or a merge of such batches (`merge_batches`, whose
+                    // output is the batch `append` builds from them and so
+                    // validates), and a partition of a valid batch validates.
+                    // `validate()` covers a strict superset of what
+                    // `partition_columnar` refuses on (column lengths, stream
+                    // refs, cell counts). A refusal is a bug, dropped loudly as
+                    // a hand-back that cannot merge is below.
                     let parts = match partition_columnar(batch, count) {
                         Ok(parts) => parts,
                         Err(err) => {
@@ -2235,10 +2693,17 @@ impl LogShardActor {
                 mismatch_held_since_ns,
                 ..LogTenantBuf::default()
             });
-            if let Err(err) = rest.absorb(payload, charges, arrival) {
+            // Every payload here is cut from one buffer, so all share its
+            // shape and merge with no conversion: this refusal cannot fire.
+            let lines = payload.row_count();
+            if let Err(refusal) = rest.absorb(payload, charges, arrival) {
+                self.metrics
+                    .record_lines_refused_without_waiter(refusal.reason, lines);
                 tracing::error!(
                     shard = self.shard,
-                    error = %err,
+                    lines,
+                    reason = refusal.reason.as_str(),
+                    error = %refusal.error,
                     "ravel-ingest: returned hand-back log records could not merge; dropping them"
                 );
             }
@@ -2337,16 +2802,20 @@ impl LogShardActor {
 
     /// The columnar counterpart of [`Self::handle_write`] (ADR-0109 decision 5):
     /// buffers one already-partitioned [`ColumnarLogBatch`] for `tenant`,
-    /// refusing fail-loud if the buffer already holds row-major records. The
-    /// flush-trigger accounting (`flush_est_bytes >= target_bytes`, or
-    /// `est_bytes` past the memory backstop), the charge and waiter handling,
-    /// and the size-flush path are identical to the row path.
+    /// converting the buffer's rows first if it holds any
+    /// ([`LogTenantBuf::merge_columnar`]). The flush-trigger accounting
+    /// (`flush_est_bytes >= target_bytes`, or `est_bytes` past the memory
+    /// backstop), the charge and waiter handling, a refusal's answer
+    /// ([`Self::refuse_merge`]), and the size-flush path are identical to the
+    /// row path.
     ///
-    /// Every sender must call [`ColumnarLogBatch::validate`] on the batch (or
-    /// on the parent it was partitioned from) first: [`est_columnar_bytes`]
-    /// runs on arrival and indexes `stream_attrs` by `stream_refs` unchecked.
-    /// [`crate::LogIngestRouter`] is the only production sender and validates
-    /// before it partitions.
+    /// Every sender must check the batch first, with
+    /// [`ColumnarLogBatch::validate`] (or on the parent it was partitioned
+    /// from) or [`ColumnarLogBatch::validate_structure`]:
+    /// [`est_columnar_object_bytes`] runs on arrival and indexes `stream_attrs` by `stream_refs` unchecked.
+    /// [`crate::LogIngestRouter`] is the only production sender: its columnar
+    /// path validates before it partitions, and its pieces path checks the
+    /// structure of each piece.
     async fn handle_write_columnar(
         &mut self,
         tenant: TenantId,
@@ -2368,23 +2837,33 @@ impl LogShardActor {
         #[cfg(feature = "stage-timing")]
         let merge_timings = Arc::clone(&self.ctx.stage_timings);
         let buf = self.tenants.entry(tenant.clone()).or_default();
+        #[cfg(test)]
+        {
+            buf.piece_tail.disabled = self.ctx.coalesce_disabled.get().is_some();
+        }
         #[cfg(feature = "stage-timing")]
         let merge_start = std::time::Instant::now();
-        let bytes_added = match buf.merge_columnar(batch, arrival_ns) {
+        #[cfg(feature = "stage-timing")]
+        let merge_cpu = merge_timings.cpu_now();
+        #[cfg(all(test, feature = "stage-timing"))]
+        merge_timings.on_cpu_stage(LogCpuStage::Merge);
+        let bytes_added = match buf.merge_columnar(batch, arrival_ns, &self.metrics) {
             Ok(bytes_added) => bytes_added,
-            Err(err) => {
-                // A columnar write into a row-major buffer: refuse fail-loud,
-                // exactly as the row path refuses the reverse. Drop the charge
-                // (refund) and answer the waiter with the typed error.
+            Err(refusal) => {
+                // A columnar write into a row buffer whose conversion refused
+                // it, as the row path refuses the reverse.
                 drop(charge);
-                if let Some(ack) = ack {
-                    let _ = ack.send(Err(err));
-                }
+                self.refuse_merge(&tenant, ack, refusal, records_len);
                 return;
             }
         };
         #[cfg(feature = "stage-timing")]
         merge_timings.record(LogStage::Merge, merge_start.elapsed());
+        #[cfg(feature = "stage-timing")]
+        merge_timings.record_cpu(
+            LogCpuStage::Merge,
+            merge_timings.cpu_now().saturating_sub(merge_cpu),
+        );
         if let Some(charge) = charge {
             buf.charges.push(charge);
         }
@@ -3345,7 +3824,9 @@ impl LogShardActor {
                 elapsed_ns(registered_ns, spawn_ns),
             );
         }
-        self.flushes.spawn(async move {
+        #[cfg(feature = "stage-timing")]
+        let flush_timings = Arc::clone(&self.ctx.stage_timings);
+        let flush_task = async move {
             let _guard = guard;
             let flush = async {
                 let slot = slot;
@@ -3466,7 +3947,10 @@ impl LogShardActor {
             };
             flush.await;
             metrics.record_flush_phase(FlushPhase::Total, elapsed_ns(spawn_ns, clock.now_ns()));
-        });
+        };
+        #[cfg(feature = "stage-timing")]
+        let flush_task = PollCpu::new(flush_timings, LogCpuStage::FlushTask, flush_task);
+        self.flushes.spawn(flush_task);
         self.record_queued_flushes();
     }
 }
@@ -3489,7 +3973,7 @@ mod tests {
 
     use ravel_commit::rng::RngSource;
     use ravel_commit::{keys, record};
-    use ravel_logseg::{PageChoice, Predicate, RlogReader, stream_attrs_bytes};
+    use ravel_logseg::{BytesCells, PageChoice, Predicate, RlogReader, stream_attrs_bytes};
     use ravel_object_store::fault::{
         FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault, Sequence,
     };
@@ -3504,6 +3988,7 @@ mod tests {
     use crate::budget::{IngestByteBudget, IngestByteBudgetLimit};
     use crate::generation::ScriptedRead;
     use crate::log_metrics::FlushTriggerMix;
+    use crate::router::WriteMode;
 
     const BASE_NS: i64 = 1_700_000_000_000_000_000;
 
@@ -5823,35 +6308,245 @@ mod tests {
     }
 
     proptest! {
-        /// ADR-0109 decision 6: the columnar byte estimate must equal the row
-        /// path's `est_record_bytes` sum for the same records exactly, so the
-        /// one ADR-0069 ceiling means the same thing on both paths. Over
-        /// generated records, including attribute-heavy and nested ones.
+        /// ADR-5200 decision 1: the columnar charge is the bytes the batch's
+        /// buffers hold ([`held_by_buffers`]), over generated records,
+        /// including attribute-heavy and nested ones. ADR-0109 decision 6
+        /// still holds for the size trigger's object-bytes estimate: it
+        /// equals the row path's sum for the same records exactly, so a
+        /// tenant's object size does not depend on which wire path admitted
+        /// its records.
         #[test]
-        fn columnar_byte_estimate_equals_row_estimate(
+        fn columnar_charge_is_what_the_buffers_hold(
             records in proptest::collection::vec(record_strategy(), 0..12)
         ) {
-            let row_total: usize = records.iter().map(est_record_bytes).sum();
             let object_total: usize = records.iter().map(est_record_object_bytes).sum();
             let logrecords: Vec<LogRecord> =
                 records.iter().map(|r| to_logseg_record(r.clone())).collect();
             let batch = ColumnarLogBatch::from_records(&logrecords);
-            prop_assert_eq!(est_columnar_bytes(&batch), row_total);
-            // The same equality for the size trigger's object-bytes estimate:
-            // a tenant's object size must not depend on which wire path
-            // admitted its records.
+            prop_assert_eq!(est_columnar_bytes(&batch), held_by_buffers(&batch));
             prop_assert_eq!(est_columnar_object_bytes(&batch), object_total);
         }
     }
 
-    /// The same equality on a deliberately attribute-heavy record: 200 distinct
+    /// The bytes `batch` holds, read buffer by buffer off its fields: each
+    /// buffer's length times its element width. The oracle for
+    /// [`est_columnar_bytes`] (ADR-5200 decision 1). Every struct it walks is
+    /// destructured without a rest pattern, so a field added to one of them
+    /// does not compile here until this oracle, and the formula it checks,
+    /// account for it.
+    fn held_by_buffers(batch: &ColumnarLogBatch) -> usize {
+        // `VarBytes` and `Bitmap` keep their fields private; their accessors
+        // expose every buffer they own (`VarBytes::limit` is a bound, not a
+        // buffer, and `Bitmap`'s length is a count, not a buffer).
+        fn var(v: &VarBytes) -> usize {
+            v.data().len() + 4 * v.offsets().len()
+        }
+        let ColumnarLogBatch {
+            // A count; the struct size below covers it.
+            num_rows: _,
+            ts_ns,
+            observed_ts_ns,
+            severity_num,
+            flags,
+            severity_text,
+            body,
+            trace_id,
+            trace_id_validity,
+            span_id,
+            span_id_validity,
+            stream_refs,
+            stream_ids,
+            stream_attrs,
+            dyn_columns,
+            dyn_col_dicts,
+            residual_attrs,
+        } = batch;
+        let mut held = size_of::<ColumnarLogBatch>()
+            + 8 * ts_ns.len()
+            + 8 * observed_ts_ns.len()
+            + severity_num.len()
+            + 4 * flags.len()
+            + 4 * stream_refs.len()
+            + var(body)
+            + var(severity_text)
+            + trace_id.len()
+            + trace_id_validity.bytes().len()
+            + span_id.len()
+            + span_id_validity.bytes().len();
+        for (id, blob) in stream_ids.iter().zip(stream_attrs) {
+            held += size_of_val(id) + size_of::<Vec<u8>>() + blob.len();
+        }
+        for col in dyn_columns {
+            let DynColumn {
+                name,
+                // An enum tag inside the struct, no buffer of its own.
+                field_type: _,
+                cells,
+                validity,
+            } = col;
+            held += size_of::<DynColumn>() + name.len() + validity.bytes().len();
+            held += match cells {
+                DynCells::Str(v) => var(v),
+                DynCells::Bytes(BytesCells { values, nested }) => {
+                    var(values)
+                        + nested
+                            .iter()
+                            .map(|(_, v)| size_of::<(u32, AttrValue)>() + attr_value_len(v))
+                            .sum::<usize>()
+                }
+                DynCells::I64(v) => 8 * v.len(),
+                DynCells::F64(v) => 8 * v.len(),
+                DynCells::Bool(v) => v.len(),
+            };
+        }
+        for dict in dyn_col_dicts {
+            held += size_of::<Option<StrColumnDict>>();
+            if let Some(StrColumnDict { distinct, ids }) = dict {
+                held += distinct
+                    .iter()
+                    .map(|v| size_of::<Vec<u8>>() + v.len())
+                    .sum::<usize>()
+                    + 4 * ids.len();
+            }
+        }
+        for row in residual_attrs {
+            held += size_of::<Vec<(String, AttrValue)>>();
+            for (k, v) in row {
+                held += size_of::<(String, AttrValue)>() + k.len() + attr_value_len(v);
+            }
+        }
+        held
+    }
+
+    /// Three records over two streams whose attributes give a batch one
+    /// column of each cell type (string, bytes, i64, f64, bool, and a list
+    /// and a map, which resolve to bytes cells keeping their originals), with
+    /// most columns holding more than one cell, and one residual attribute.
+    fn every_cell_type_batch() -> ColumnarLogBatch {
+        let mut a0 = norm_record(&[("service.name", "api")], "scope", 1_000, "hello");
+        a0.trace_id = Some([1; 16]);
+        a0.span_id = Some([2; 8]);
+        a0.attrs = vec![
+            ("s".into(), AttrValue::Str("abc".into())),
+            ("b".into(), AttrValue::Bytes(vec![1, 2, 3])),
+            ("i".into(), AttrValue::I64(7)),
+            ("f".into(), AttrValue::F64(1.5)),
+            ("t".into(), AttrValue::Bool(true)),
+            (
+                "l".into(),
+                AttrValue::List(vec![AttrValue::I64(1), AttrValue::Str("x".into())]),
+            ),
+            (
+                "m".into(),
+                AttrValue::Map(vec![("k".into(), AttrValue::Str("v".into()))]),
+            ),
+            ("s".into(), AttrValue::Str("dup".into())),
+        ];
+        let mut b1 = norm_record(&[("service.name", "web")], "scope", 2_000, "world!");
+        b1.severity_text = "WARN".into();
+        b1.attrs = vec![
+            ("s".into(), AttrValue::Str("de".into())),
+            ("i".into(), AttrValue::I64(8)),
+            ("f".into(), AttrValue::F64(-0.0)),
+            ("t".into(), AttrValue::Bool(false)),
+        ];
+        let mut a2 = norm_record(&[("service.name", "api")], "scope", 3_000, "");
+        a2.severity_text = String::new();
+        a2.attrs = vec![
+            ("s".into(), AttrValue::Str("f".into())),
+            ("b".into(), AttrValue::Bytes(Vec::new())),
+            ("i".into(), AttrValue::I64(9)),
+        ];
+        ColumnarLogBatch::try_from_rows(&[a0, b1, a2]).expect("the records convert")
+    }
+
+    /// ADR-5200 decision 1: a batch with every cell type, two streams and a
+    /// residual attribute is charged exactly its struct plus the bytes its
+    /// buffers hold, counted here term by term from the batch's own buffers, and that sum
+    /// is pinned as a number. The old charge (a `(String, AttrValue)` header
+    /// and the name per cell), a value-bytes-only charge (no offsets or
+    /// slots) and a name-per-cell charge each give another number.
+    #[test]
+    fn a_columnar_batch_is_charged_the_bytes_its_buffers_hold() {
+        let batch = every_cell_type_batch();
+        assert_eq!(batch.num_rows, 3);
+        assert_eq!(batch.stream_ids.len(), 2, "two streams");
+        assert_eq!(batch.dyn_columns.len(), 7, "one column per name and type");
+        assert_eq!(
+            batch
+                .residual_attrs
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
+            vec![1, 0, 0],
+            "the second (s, Str) of row 0 is a residual"
+        );
+        let column = |name: &str| {
+            batch
+                .dyn_columns
+                .iter()
+                .find(|c| c.name == name)
+                .expect("the column")
+        };
+        assert_eq!(column("s").cells.len(), 3);
+        assert_eq!(column("i").cells.len(), 3);
+        let DynCells::Bytes(lists) = &column("l").cells else {
+            panic!("a list resolves to a bytes cell");
+        };
+        let DynCells::Bytes(maps) = &column("m").cells else {
+            panic!("a map resolves to a bytes cell");
+        };
+        let blobs: usize = batch.stream_attrs.iter().map(Vec::len).sum();
+        let attr = size_of::<AttrValue>();
+        let pair = size_of::<(String, AttrValue)>();
+        let nested_slot = size_of::<(u32, AttrValue)>();
+        let directory = size_of::<DynColumn>();
+        let batch_struct = size_of::<ColumnarLogBatch>();
+
+        // Three rows: timestamps 8 + 8, severity_num 1, flags 4, stream_ref 4.
+        let fixed = 3 * (8 + 8 + 1 + 4 + 4);
+        // body "hello" "world!" "" and severity "INFO" "WARN" "", each with
+        // four u32 offsets.
+        let text = (5 + 6) + 4 * 4 + (4 + 4) + 4 * 4;
+        // One trace id and one span id present, one bitmap byte each.
+        let ids = 16 + 1 + 8 + 1;
+        // Two distinct streams: an id, a blob header and the blob once each.
+        let streams = 2 * (16 + size_of::<Vec<u8>>()) + blobs;
+        // Each column: its struct, its name once, one bitmap byte, its cells.
+        let columns = 7 * (directory + 1 + 1)
+            + (3 + 2 + 1) + 4 * 4 // s: "abc" "de" "f"
+            + 3 + 4 * 3 // b: [1, 2, 3] and []
+            + 3 * 8 // i
+            + 2 * 8 // f
+            + 2 // t
+            + lists.values.data().len() + 4 * 2 + nested_slot + (2 * attr + 8 + 1) // l
+            + maps.values.data().len() + 4 * 2 + nested_slot + (pair + 1 + 1); // m
+        // A Vec header per row, and the one residual ("s", "dup") as the pair
+        // it is.
+        let residual = 3 * size_of::<Vec<(String, AttrValue)>>() + (pair + 1 + 3);
+        let held = batch_struct + fixed + text + ids + streams + columns + residual;
+
+        assert_eq!(est_columnar_bytes(&batch), held);
+        assert_eq!(held_by_buffers(&batch), held);
+        // The widths and lengths behind the pinned total, on a 64-bit target.
+        assert_eq!(
+            (attr, pair, nested_slot, directory, batch_struct),
+            (32, 56, 40, 144, 472)
+        );
+        assert_eq!(
+            (blobs, lists.values.data().len(), maps.values.data().len()),
+            (54, 9, 9)
+        );
+        assert_eq!(est_columnar_bytes(&batch), 2_236);
+    }
+
+    /// The same rule on a deliberately attribute-heavy record: 200 distinct
     /// names each observed with two types (so 400 dynamic columns), a within-
     /// record duplicate `(name, type)` that folds into `residual_attrs`, and a
-    /// nested `Map`/`List` value. A drift in any per-attribute term (the pair
-    /// header, the key bytes, or `attr_value_len`) between the two paths breaks
-    /// it.
+    /// nested `Map`/`List` value. The size trigger's object estimate still
+    /// equals the row path's for the same record.
     #[test]
-    fn columnar_byte_estimate_equals_row_estimate_attribute_heavy() {
+    fn columnar_charge_is_what_the_buffers_hold_attribute_heavy() {
         let mut attrs: Vec<(String, AttrValue)> = Vec::new();
         for i in 0..200u32 {
             attrs.push((format!("k{i}"), AttrValue::Str(format!("value-{i}"))));
@@ -5884,105 +6579,1703 @@ mod tests {
             flags: 0,
             attrs,
         };
-        let row_total = est_record_bytes(&rec);
         let object_total = est_record_object_bytes(&rec);
         let batch = ColumnarLogBatch::from_records(&[to_logseg_record(rec)]);
-        assert_eq!(est_columnar_bytes(&batch), row_total);
+        assert_eq!(batch.dyn_columns.len(), 401);
+        assert_eq!(est_columnar_bytes(&batch), held_by_buffers(&batch));
         assert_eq!(est_columnar_object_bytes(&batch), object_total);
     }
 
-    /// ADR-0109 decision 5: a tenant's shard buffer is columnar or row-major,
-    /// never both. A columnar write into a row-major buffer is refused with a
-    /// typed error, and a row-major write into a columnar buffer likewise --
-    /// never a panic and never a silent merge. `no_size_flush` keeps the first
-    /// write buffered so the second meets a populated buffer of the other shape.
+    /// Sends `tenant` one write of `shape` carrying `records`, rows as rows and
+    /// columns as one batch built from them, with `ack` as its waiter.
+    async fn send_shaped(
+        h: &Harness,
+        tenant: &TenantId,
+        shape: Shape,
+        records: Vec<NormalizedLogRecord>,
+        ack: Option<LogAck>,
+    ) {
+        let msg = match shape {
+            Shape::Rows => LogShardMsg::Write {
+                arrival: false,
+                tenant: tenant.clone(),
+                records: records.into(),
+                ack,
+                charge: None,
+            },
+            Shape::Columns => LogShardMsg::WriteColumnar {
+                arrival: false,
+                tenant: tenant.clone(),
+                batch: Box::new(ColumnarLogBatch::from_records(
+                    &records
+                        .into_iter()
+                        .map(to_logseg_record)
+                        .collect::<Vec<_>>(),
+                )),
+                ack,
+                charge: None,
+            },
+        };
+        h.tx.send(msg).await.expect("send write");
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Shape {
+        Rows,
+        Columns,
+    }
+
+    /// A seeded harness whose flush records the bodies of each batch it
+    /// pushes into the writer, one entry per batch, in push order.
+    fn batch_recording_harness(
+        config: IngestConfig,
+        store: Arc<dyn ObjectStoreBackend>,
+    ) -> (Harness, Arc<std::sync::Mutex<Vec<Vec<String>>>>) {
+        let pushed: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::default();
+        let seen = Arc::clone(&pushed);
+        let h = Harness::spawn_seeded(config, store, move |ctx| {
+            let _ = ctx
+                .pushed_batch_hook
+                .set(Arc::new(move |batch: &ColumnarLogBatch| {
+                    seen.lock().expect("hook lock").push(
+                        (0..batch.num_rows)
+                            .map(|row| String::from_utf8_lossy(batch.body.get(row)).into_owned())
+                            .collect(),
+                    );
+                }));
+        });
+        (h, pushed)
+    }
+
+    /// `bodies` as records of one stream at one timestamp: ties the writer's
+    /// stable (stream, timestamp) sort keeps in the order the flush pushes.
+    fn tied_records(bodies: &[&str]) -> Vec<NormalizedLogRecord> {
+        bodies
+            .iter()
+            .map(|body| norm_record(&[("service.name", "api")], "scope", 1_000, body))
+            .collect()
+    }
+
+    /// ADR-5213 decision 6, amending ADR-0109 decision 5: a strict write of
+    /// either shape into a buffer of the other is converted, not refused. Both
+    /// waiters are answered with the one flush's token, and its object holds
+    /// both writes' records. `no_size_flush` keeps the first write buffered,
+    /// so the second meets a populated buffer of the other shape. Replaces
+    /// `mixed_representation_write_is_refused_in_both_directions`, which
+    /// pinned the refusal this decision removes.
+    ///
+    /// Every record shares one stream and one timestamp, so the writer's sort
+    /// cannot reorder them, and the order is pinned twice: the flush pushes
+    /// the first write's batch before the second's in both directions (the
+    /// converted rows before the piece, the piece before the converted rows),
+    /// and the object stores the first write's records first.
     #[tokio::test]
-    async fn mixed_representation_write_is_refused_in_both_directions() {
-        // Direction 1: a row-major buffer refuses a columnar write.
-        {
+    async fn a_strict_mixed_write_is_converted_in_both_directions() {
+        for (first, second) in [(Shape::Rows, Shape::Columns), (Shape::Columns, Shape::Rows)] {
+            let (h, pushed) = batch_recording_harness(
+                no_size_flush(Duration::from_secs(3600)),
+                Arc::new(MemoryStore::new()),
+            );
+            let tenant = TenantId::new("acme");
+            let (a1, r1) = oneshot::channel();
+            let first_records = tied_records(&["first-0", "first-1"]);
+            send_shaped(&h, &tenant, first, first_records, Some(a1)).await;
+            let (a2, r2) = oneshot::channel();
+            let second_records = tied_records(&["second-0", "second-1"]);
+            send_shaped(&h, &tenant, second, second_records, Some(a2)).await;
+            let (done, flushed) = oneshot::channel();
+            h.tx.send(LogShardMsg::FlushNow { done })
+                .await
+                .expect("send flush");
+            flushed.await.expect("flush done");
+            let t1 = r1.await.expect("ack sent").expect("first write commits");
+            let t2 = r2.await.expect("ack sent").expect("second write commits");
+            assert_eq!(t1, t2, "{first:?} then {second:?}: one flush");
+            assert_eq!(
+                *pushed.lock().expect("hook lock"),
+                vec![
+                    vec!["first-0".to_string(), "first-1".to_string()],
+                    vec!["second-0".to_string(), "second-1".to_string()],
+                ],
+                "{first:?} then {second:?}: the batches in write order"
+            );
+            let (_, scanned) = read_back(h.store.as_ref(), &tenant.hash(), &t1).await;
+            let bodies: Vec<&str> = scanned.iter().map(|r| r.body.as_str()).collect();
+            assert_eq!(
+                bodies,
+                ["first-0", "first-1", "second-0", "second-1"],
+                "{first:?} then {second:?}"
+            );
+            assert_eq!(h.metrics.snapshot().lines_refused_without_waiter.total(), 0);
+            h.shutdown().await;
+        }
+    }
+
+    /// A strict write refused at conversion has a waiter, so it is answered
+    /// with the typed error and is not counted in
+    /// `lines_refused_without_waiter`, in both directions. The buffered side
+    /// is untouched: the flush stores the first write alone.
+    #[tokio::test]
+    async fn a_strict_write_refused_at_conversion_is_answered_and_not_counted() {
+        for (first, second) in [(Shape::Rows, Shape::Columns), (Shape::Columns, Shape::Rows)] {
             let h = Harness::spawn(no_size_flush(Duration::from_secs(3600)));
             let tenant = TenantId::new("acme");
-            let row = norm_record(&[("service.name", "api")], "scope", 1_000, "row");
-            let (a1, _r1) = oneshot::channel();
-            h.tx.send(LogShardMsg::Write {
-                arrival: false,
-                tenant: tenant.clone(),
-                records: vec![row].into(),
-                ack: Some(a1),
-                charge: None,
-            })
-            .await
-            .expect("send buffered row write");
-
-            let batch = ColumnarLogBatch::from_records(&[to_logseg_record(norm_record(
-                &[("service.name", "api")],
-                "scope",
-                2_000,
-                "col",
-            ))]);
+            let seed = tied_records(&["seed"]);
+            let (a1, r1) = oneshot::channel();
+            send_shaped(&h, &tenant, first, seed.clone(), Some(a1)).await;
             let (a2, r2) = oneshot::channel();
-            h.tx.send(LogShardMsg::WriteColumnar {
-                arrival: false,
-                tenant: tenant.clone(),
-                batch: Box::new(batch),
-                ack: Some(a2),
-                charge: None,
-            })
-            .await
-            .expect("send columnar write");
-            let err = r2
-                .await
-                .expect("ack sender not dropped")
-                .expect_err("a columnar write into a row-major buffer is refused");
+            send_shaped(
+                &h,
+                &tenant,
+                second,
+                vec![colliding_with(&seed, 2_000)],
+                Some(a2),
+            )
+            .await;
+            let refused = r2.await.expect("ack sent");
             assert!(
-                matches!(err, LogWriteError::MixedBufferRepresentation(_)),
-                "expected the typed mixed-representation error, got {err:?}"
+                matches!(refused, Err(LogWriteError::StreamIdCollision(_))),
+                "{first:?} then {second:?}: got {refused:?}"
+            );
+            let (done, flushed) = oneshot::channel();
+            h.tx.send(LogShardMsg::FlushNow { done })
+                .await
+                .expect("send flush");
+            flushed.await.expect("flush done");
+            let token = r1.await.expect("ack sent").expect("the seed commits");
+            let (_, scanned) = read_back(h.store.as_ref(), &tenant.hash(), &token).await;
+            let bodies: Vec<&str> = scanned.iter().map(|r| r.body.as_str()).collect();
+            assert_eq!(bodies, ["seed"], "{first:?} then {second:?}");
+            assert_eq!(
+                h.metrics.snapshot().lines_refused_without_waiter,
+                crate::LinesRefusedSnapshot::default(),
+                "{first:?} then {second:?}"
             );
             h.shutdown().await;
         }
+    }
 
-        // Direction 2: a columnar buffer refuses a row-major write.
-        {
-            let h = Harness::spawn(no_size_flush(Duration::from_secs(3600)));
-            let tenant = TenantId::new("acme");
-            let batch = ColumnarLogBatch::from_records(&[to_logseg_record(norm_record(
-                &[("service.name", "api")],
-                "scope",
-                1_000,
-                "col",
-            ))]);
-            let (a1, _r1) = oneshot::channel();
-            h.tx.send(LogShardMsg::WriteColumnar {
-                arrival: false,
-                tenant: tenant.clone(),
-                batch: Box::new(batch),
-                ack: Some(a1),
-                charge: None,
-            })
-            .await
-            .expect("send buffered columnar write");
-
-            let row = norm_record(&[("service.name", "api")], "scope", 2_000, "row");
-            let (a2, r2) = oneshot::channel();
-            h.tx.send(LogShardMsg::Write {
-                arrival: false,
-                tenant: tenant.clone(),
-                records: vec![row].into(),
-                ack: Some(a2),
-                charge: None,
-            })
-            .await
-            .expect("send row write");
-            let err = r2
-                .await
-                .expect("ack sender not dropped")
-                .expect_err("a row-major write into a columnar buffer is refused");
-            assert!(
-                matches!(err, LogWriteError::MixedBufferRepresentation(_)),
-                "expected the typed mixed-representation error, got {err:?}"
-            );
-            h.shutdown().await;
+    /// The conversion's output, compared byte for byte: 999 rows whose 10
+    /// attribute keys are all new, so the bitmap cut of `conversion_chunks`
+    /// splits them into more than one batch (656 and 343 rows), then a one-row columnar write that
+    /// converts them. Every row shares one stream and one timestamp, so the
+    /// writer's sort keeps the pushed order. The flush pushes the converted
+    /// chunks, in order, then the one-row batch, and the stored object and
+    /// commit record are byte for byte the ones the same 1,000 records store
+    /// as rows, which the row flush pushes as one batch.
+    #[tokio::test]
+    async fn a_multi_batch_conversion_stores_the_all_rows_bytes() {
+        let bodies: Vec<String> = (0..1_000).map(|i| format!("row {i:04}")).collect();
+        let mut records = tied_records(&bodies.iter().map(String::as_str).collect::<Vec<_>>());
+        for (row, rec) in records.iter_mut().enumerate() {
+            rec.attrs = (0..10)
+                .map(|j| {
+                    (
+                        format!("attr.{:05}", row * 10 + j),
+                        AttrValue::Str(format!("value-{row}")),
+                    )
+                })
+                .collect();
         }
+        let last = records.pop().expect("a record");
+        let chunks =
+            conversion_chunks(&records, ValueByteLimit::default()).expect("every record fits");
+        assert_eq!(chunks, vec![0..656, 656..999], "the bitmap cut fires");
+
+        let run = |shape: Shape| {
+            let records = records.clone();
+            let last = last.clone();
+            async move {
+                let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+                let (h, pushed) = batch_recording_harness(
+                    no_size_flush(Duration::from_secs(3600)),
+                    Arc::clone(&store),
+                );
+                let tenant = TenantId::new("acme");
+                let (a1, r1) = oneshot::channel();
+                send_shaped(&h, &tenant, Shape::Rows, records, Some(a1)).await;
+                let (a2, r2) = oneshot::channel();
+                send_shaped(&h, &tenant, shape, vec![last], Some(a2)).await;
+                let (done, flushed) = oneshot::channel();
+                h.tx.send(LogShardMsg::FlushNow { done })
+                    .await
+                    .expect("send flush");
+                flushed.await.expect("flush done");
+                r1.await.expect("ack sent").expect("the rows commit");
+                r2.await.expect("ack sent").expect("the last row commits");
+                h.shutdown().await;
+                let pushed = pushed.lock().expect("hook lock").clone();
+                (
+                    crate::log_router::collect_objects(store.as_ref()).await,
+                    pushed,
+                )
+            }
+        };
+        let (want, row_batches) = run(Shape::Rows).await;
+        let (got, converted_batches) = run(Shape::Columns).await;
+
+        assert_eq!(want.len(), 2, "one data object and one commit record");
+        crate::log_router::assert_same_objects(&want, &got);
+        assert_eq!(row_batches.len(), 1, "the row flush pushes one batch");
+        assert_eq!(row_batches.concat(), bodies);
+        let sizes: Vec<usize> = converted_batches.iter().map(Vec::len).collect();
+        let mut want_sizes: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
+        want_sizes.push(1);
+        assert_eq!(sizes, want_sizes, "the converted chunks, then the one row");
+        assert_eq!(converted_batches.concat(), bodies, "every row, in order");
+    }
+
+    /// Twelve writes of 400 rows. Every row has one timestamp, so within each
+    /// of the two streams the rows are ties the writer's stable sort keeps in
+    /// push order. Each row carries two string attributes drawn from 200
+    /// keys, so each write holds most of them as columns; even writes add an
+    /// integer column, absent from the odd ones, and every third row a trace
+    /// and span id.
+    fn coalesce_writes() -> Vec<Vec<NormalizedLogRecord>> {
+        (0..12u8)
+            .map(|w| {
+                (0..400i64)
+                    .map(|r| {
+                        let svc = if r % 2 == 0 { "api" } else { "web" };
+                        let mut rec = norm_record(
+                            &[("service.name", svc)],
+                            "scope",
+                            1_000,
+                            &format!("w{w:02}-r{r:03}"),
+                        );
+                        rec.attrs = (0..2)
+                            .map(|j| {
+                                let k = (r * 7 + i64::from(w) * 13 + j * 101) % 200;
+                                (format!("k{k:03}"), AttrValue::Str(format!("v{}", r % 9)))
+                            })
+                            .collect();
+                        if w % 2 == 0 {
+                            rec.attrs.push(("n".into(), AttrValue::I64(r)));
+                        }
+                        if r % 3 == 0 {
+                            rec.trace_id = Some([w; 16]);
+                            rec.span_id = Some([r as u8; 8]);
+                        }
+                        rec
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A seeded harness whose flush records the bodies of each batch it
+    /// pushes, one entry per batch, with the shard buffer's coalescing on or
+    /// off.
+    fn coalesce_harness(
+        store: Arc<dyn ObjectStoreBackend>,
+        coalesce: bool,
+    ) -> (Harness, Arc<std::sync::Mutex<Vec<Vec<String>>>>) {
+        let pushed: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::default();
+        let seen = Arc::clone(&pushed);
+        let h = Harness::spawn_seeded(
+            no_size_flush(Duration::from_secs(3600)),
+            store,
+            move |ctx| {
+                if !coalesce {
+                    let _ = ctx.coalesce_disabled.set(());
+                }
+                let _ = ctx
+                    .pushed_batch_hook
+                    .set(Arc::new(move |batch: &ColumnarLogBatch| {
+                        seen.lock().expect("hook lock").push(
+                            (0..batch.num_rows)
+                                .map(|row| {
+                                    String::from_utf8_lossy(batch.body.get(row)).into_owned()
+                                })
+                                .collect(),
+                        );
+                    }));
+            },
+        );
+        (h, pushed)
+    }
+
+    /// `records` as one strict columnar write, as `submit_pieces` hands a
+    /// piece to its shard, charged `charge` when given.
+    async fn send_piece(
+        h: &Harness,
+        tenant: &TenantId,
+        records: &[NormalizedLogRecord],
+        charge: Option<Arc<IngestByteCharge>>,
+    ) -> oneshot::Receiver<Result<CommitToken, LogWriteError>> {
+        let (ack, rx) = oneshot::channel();
+        h.tx.send(LogShardMsg::WriteColumnar {
+            arrival: false,
+            tenant: tenant.clone(),
+            batch: Box::new(ColumnarLogBatch::try_from_rows(records).expect("a piece")),
+            ack: Some(ack),
+            charge,
+        })
+        .await
+        .expect("send piece");
+        rx
+    }
+
+    async fn flush_now(h: &Harness) {
+        let (done, flushed) = oneshot::channel();
+        h.tx.send(LogShardMsg::FlushNow { done })
+            .await
+            .expect("send flush");
+        flushed.await.expect("flush done");
+    }
+
+    /// Issue #5285: the twelve writes as pieces, with the buffer's coalescing
+    /// on and off. On, the first eleven (4,400 rows, past the 4,096-row mark)
+    /// reach the writer as one batch and the twelfth alone; off, as twelve.
+    /// The stored data object and commit record are byte for byte the same,
+    /// and every row reaches the writer in write order.
+    #[tokio::test]
+    async fn coalesced_pieces_store_the_uncoalesced_bytes() {
+        let writes = coalesce_writes();
+        let run = |coalesce: bool| {
+            let writes = writes.clone();
+            async move {
+                let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+                let (h, pushed) = coalesce_harness(Arc::clone(&store), coalesce);
+                let tenant = TenantId::new("acme");
+                let mut acks = Vec::new();
+                for records in &writes {
+                    acks.push(send_piece(&h, &tenant, records, None).await);
+                }
+                flush_now(&h).await;
+                for rx in acks {
+                    rx.await.expect("ack sent").expect("the piece commits");
+                }
+                h.shutdown().await;
+                let pushed = pushed.lock().expect("hook lock").clone();
+                (
+                    crate::log_router::collect_objects(store.as_ref()).await,
+                    pushed,
+                )
+            }
+        };
+        let (want, uncoalesced) = run(false).await;
+        let (got, coalesced) = run(true).await;
+
+        assert_eq!(want.len(), 2, "one data object and one commit record");
+        crate::log_router::assert_same_objects(&want, &got);
+        let sizes = |pushed: &[Vec<String>]| pushed.iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(sizes(&uncoalesced), vec![400; 12]);
+        assert_eq!(sizes(&coalesced), vec![4_400, 400]);
+        let in_write_order: Vec<String> = writes.concat().into_iter().map(|r| r.body).collect();
+        assert_eq!(uncoalesced.concat(), in_write_order);
+        assert_eq!(coalesced.concat(), in_write_order);
+    }
+
+    /// ADR-5200 decision 1 leaves the objects alone: 10,000 records over four
+    /// streams, sent at the default config as forty 250-row pieces (charged
+    /// what they hold) and as forty row writes (charged `est_record_bytes`,
+    /// the figure the columnar charge equalled before), flush at the size
+    /// trigger at the same rows and store the same bytes. The data objects'
+    /// lengths and digests are pinned.
+    #[tokio::test]
+    async fn the_columnar_charge_leaves_default_config_objects_unchanged() {
+        let records: Vec<NormalizedLogRecord> = (0..10_000i64)
+            .map(|i| {
+                let svc = ["api", "web", "db", "q"][(i % 4) as usize];
+                let mut rec = norm_record(
+                    &[("service.name", svc)],
+                    "scope",
+                    1_000 + i,
+                    &format!("{i:08} ").repeat(222),
+                );
+                rec.attrs = vec![
+                    ("k".into(), AttrValue::Str(format!("v{}", i % 7))),
+                    ("n".into(), AttrValue::I64(i)),
+                    ("ok".into(), AttrValue::Bool(i % 3 == 0)),
+                ];
+                rec
+            })
+            .collect();
+        let run = |shape: Shape| {
+            let records = records.clone();
+            async move {
+                let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+                let h = Harness::spawn_seeded(IngestConfig::default(), Arc::clone(&store), |_| {});
+                let tenant = TenantId::new("acme");
+                for chunk in records.chunks(250) {
+                    send_shaped(&h, &tenant, shape, chunk.to_vec(), None).await;
+                }
+                flush_now(&h).await;
+                let mix = h.shard0_mix();
+                h.shutdown().await;
+                (
+                    crate::log_router::collect_objects(store.as_ref()).await,
+                    mix,
+                )
+            }
+        };
+        let (want, row_mix) = run(Shape::Rows).await;
+        let (got, columnar_mix) = run(Shape::Columns).await;
+        crate::log_router::assert_same_objects(&want, &got);
+        assert_eq!(row_mix, columnar_mix);
+        let data: Vec<(usize, String)> = got
+            .iter()
+            .filter(|(key, _)| !key.contains("/c/"))
+            .map(|(_, bytes)| (bytes.len(), blake3::hash(bytes).to_hex().to_string()))
+            .collect();
+        assert_eq!(columnar_mix.size, 2, "two size flushes");
+        assert_eq!(columnar_mix.final_drain, 1, "and the remainder");
+        let data: Vec<(usize, &str)> = data.iter().map(|(n, h)| (*n, h.as_str())).collect();
+        assert_eq!(
+            data,
+            vec![
+                (
+                    16_374,
+                    "1ab041808bf29cae7f012c7168b48c76306e6544563743c6bcc2f4b20b3c62d5"
+                ),
+                (
+                    16_435,
+                    "96615baae864294f4f391adea9657e9e2e76ea7e609c81e63ceb259f25d6ad9b"
+                ),
+                (
+                    6_338,
+                    "a2f4149681e3155070fc879ef7fc73aa9f31198f0bb875eb699e0b3eebf3b7a7"
+                ),
+            ]
+        );
+    }
+
+    /// Issue #5285: coalescing changes no write's answer. Twelve strict
+    /// pieces, the first eleven merged into one batch, then a row write whose
+    /// stream blob conflicts with the merged batch's: that write is refused
+    /// with `StreamIdCollision`, and every piece's waiter is answered once,
+    /// with the one flush's token. The conflicting stream is held by one row
+    /// of the fourth piece only, so only the merged batch can refuse it.
+    #[tokio::test]
+    async fn a_coalesced_buffer_answers_every_writes_waiter() {
+        let mut writes = coalesce_writes();
+        let solo = norm_record(&[("service.name", "solo")], "scope", 1_000, "solo");
+        writes[3][7].stream_id = solo.stream_id;
+        writes[3][7].stream_attrs = Arc::clone(&solo.stream_attrs);
+        let holders: Vec<usize> = (0..writes.len())
+            .filter(|&w| writes[w].iter().any(|r| r.stream_id == solo.stream_id))
+            .collect();
+        assert_eq!(holders, vec![3], "only the fourth piece holds the stream");
+        let (h, pushed) = coalesce_harness(Arc::new(MemoryStore::new()), true);
+        let tenant = TenantId::new("acme");
+        let mut acks = Vec::new();
+        for records in &writes {
+            acks.push(send_piece(&h, &tenant, records, None).await);
+        }
+        let (refused_ack, refused_rx) = oneshot::channel();
+        send_shaped(
+            &h,
+            &tenant,
+            Shape::Rows,
+            vec![colliding_with(std::slice::from_ref(&solo), 1_000)],
+            Some(refused_ack),
+        )
+        .await;
+        // Buffered, the write would be answered only by a flush, which comes
+        // after this wait.
+        let refused = tokio::time::timeout(Duration::from_secs(10), refused_rx)
+            .await
+            .expect("the colliding write is answered before any flush")
+            .expect("ack sent");
+        assert!(
+            matches!(refused, Err(LogWriteError::StreamIdCollision(_))),
+            "got {refused:?}"
+        );
+        flush_now(&h).await;
+        let mut tokens = Vec::new();
+        for (w, rx) in acks.into_iter().enumerate() {
+            let answer = rx
+                .await
+                .unwrap_or_else(|_| panic!("write {w}'s waiter dropped"));
+            tokens.push(answer.unwrap_or_else(|e| panic!("write {w} refused: {e:?}")));
+        }
+        assert!(tokens.iter().all(|t| *t == tokens[0]), "one flush");
+        let sizes: Vec<usize> = pushed
+            .lock()
+            .expect("hook lock")
+            .iter()
+            .map(Vec::len)
+            .collect();
+        assert_eq!(sizes, vec![4_400, 400], "the first eleven pieces merged");
+        let snapshot = h.metrics.snapshot();
+        assert_eq!(snapshot.acks_ok, 12);
+        assert_eq!(snapshot.lines_refused_without_waiter.total(), 0);
+        h.shutdown().await;
+    }
+
+    /// Issue #5285 and ADR-5200 decision 1: each piece's charge is its
+    /// `est_columnar_bytes`, the bytes its buffers hold. Coalescing the first
+    /// eleven pieces holds every charge, adds none, and the flush refunds
+    /// each once: in flight is the sentinel plus the twelve charges while
+    /// buffered, and the sentinel alone after the flush. The buffered-bytes
+    /// counter adds up to the pieces' charges.
+    #[tokio::test]
+    async fn coalesced_pieces_hold_and_refund_their_charge() {
+        const SENTINEL: u64 = 4_242;
+        let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Unlimited);
+        let _sentinel = budget.try_charge(SENTINEL).expect("sentinel charge");
+        let writes = coalesce_writes();
+        let (h, pushed) = coalesce_harness(Arc::new(MemoryStore::new()), true);
+        let tenant = TenantId::new("acme");
+        let mut acks = Vec::new();
+        let mut charged = 0usize;
+        for records in &writes {
+            let piece = ColumnarLogBatch::try_from_rows(records).expect("piece");
+            let est = est_columnar_bytes(&piece);
+            assert_eq!(est, held_by_buffers(&piece));
+            charged += est;
+            let charge = Arc::new(budget.try_charge(est as u64).expect("charge"));
+            acks.push(send_piece(&h, &tenant, records, Some(charge)).await);
+        }
+        for _ in 0..1_000 {
+            if h.metrics.snapshot().buffered_records_total == 4_800 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let snapshot = h.metrics.snapshot();
+        assert_eq!(snapshot.buffered_records_total, 4_800);
+        assert_eq!(snapshot.buffered_bytes_total, charged as u64);
+        assert_eq!(budget.in_flight_bytes(), SENTINEL + charged as u64);
+        flush_now(&h).await;
+        for rx in acks {
+            rx.await.expect("ack sent").expect("the piece commits");
+        }
+        h.shutdown().await;
+        let sizes: Vec<usize> = pushed
+            .lock()
+            .expect("hook lock")
+            .iter()
+            .map(Vec::len)
+            .collect();
+        assert_eq!(sizes, vec![4_400, 400], "the first eleven pieces merged");
+        assert_eq!(
+            budget.in_flight_bytes(),
+            SENTINEL,
+            "every charge refunded once"
+        );
+        assert_eq!(budget.peak_bytes(), SENTINEL + charged as u64);
+    }
+
+    /// Nine 500-row pieces of one stream whose rows carry `attrs(piece, row)`.
+    fn nine_pieces(
+        attrs: impl Fn(usize, i64) -> Vec<(String, AttrValue)>,
+    ) -> Vec<Vec<NormalizedLogRecord>> {
+        (0..9)
+            .map(|p| {
+                (0..500i64)
+                    .map(|r| {
+                        let mut rec = norm_record(&[("service.name", "api")], "scope", 1_000, "x");
+                        rec.attrs = attrs(p, r);
+                        rec
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Issue #5304: the shard buffer counts each merge, the pieces it folds,
+    /// and each run past a mark a rule refuses, by rule. Tenant `merged`
+    /// sends the twelve coalescing writes: the first eleven merge, and the
+    /// twelfth never reaches a mark. Tenant `dense` sends nine pieces of one
+    /// dense column, refused for copy cost at the ninth; tenant `disjoint`
+    /// nine pieces with disjoint columns, refused for directory bytes at the
+    /// ninth. No other push is a refusal.
+    #[tokio::test]
+    async fn the_shard_buffer_counts_merges_made_and_refused() {
+        use crate::log_metrics::{PieceMergeRefusal, PieceMergesSnapshot};
+        let dense = nine_pieces(|_, r| vec![("k".into(), AttrValue::Str(format!("v{r}")))]);
+        let disjoint = nine_pieces(|p, r| {
+            (0..2)
+                .map(|k| (format!("p{p}.{}", (r * 2 + k) % 1_000), AttrValue::I64(1)))
+                .collect()
+        });
+        let (h, pushed) = coalesce_harness(Arc::new(MemoryStore::new()), true);
+        let mut acks = Vec::new();
+        for (tenant, writes) in [
+            ("merged", coalesce_writes()),
+            ("dense", dense),
+            ("disjoint", disjoint),
+        ] {
+            let tenant = TenantId::new(tenant);
+            for records in &writes {
+                acks.push(send_piece(&h, &tenant, records, None).await);
+            }
+        }
+        flush_now(&h).await;
+        for rx in acks {
+            rx.await.expect("ack sent").expect("the piece commits");
+        }
+        let mut sizes: Vec<usize> = pushed
+            .lock()
+            .expect("hook lock")
+            .iter()
+            .map(Vec::len)
+            .collect();
+        sizes.sort_unstable();
+        let mut want = vec![500; 18];
+        want.extend([400, 4_400]);
+        want.sort_unstable();
+        assert_eq!(sizes, want, "only the first eleven writes merged");
+        let merges = h.metrics.snapshot().piece_merges;
+        assert_eq!(
+            merges,
+            PieceMergesSnapshot {
+                merges: 1,
+                inputs: 11,
+                refused_dictionary: 0,
+                refused_two_blobs: 0,
+                refused_directory_bytes: 1,
+                refused_copy_cost: 1,
+            }
+        );
+        let refused: Vec<u64> = PieceMergeRefusal::ALL
+            .iter()
+            .map(|&r| merges.refused(r))
+            .collect();
+        assert_eq!(refused, vec![0, 0, 1, 1]);
+        h.shutdown().await;
+    }
+
+    /// Issue #5304: pieces handed back between shards were counted when first
+    /// submitted, so a hand-back adds nothing to the merge counters, while it
+    /// still merges exactly as a submit does. Tenant `dense` submits the nine
+    /// dense pieces (one refusal, copy cost) and tenant `merged` the first
+    /// eleven coalescing writes (one merge of eleven pieces). The same twenty
+    /// batches are then handed back to tenant `back` in one payload, as a
+    /// buffer holding a refused run and the pieces of a merged batch: the
+    /// snapshot is the same before and after, and the flush still pushes the
+    /// handed-back eleven as one 4,400-row batch and the nine dense pieces
+    /// alone.
+    #[tokio::test]
+    async fn a_hand_back_does_not_count_merges_again() {
+        use crate::log_metrics::PieceMergesSnapshot;
+        let dense = nine_pieces(|_, r| vec![("k".into(), AttrValue::Str(format!("v{r}")))]);
+        let mut merged = coalesce_writes();
+        merged.truncate(11);
+        let (h, pushed) = coalesce_harness(Arc::new(MemoryStore::new()), true);
+        let mut acks = Vec::new();
+        for (tenant, writes) in [("dense", &dense), ("merged", &merged)] {
+            let tenant = TenantId::new(tenant);
+            for records in writes {
+                acks.push(send_piece(&h, &tenant, records, None).await);
+            }
+        }
+        let submitted = PieceMergesSnapshot {
+            merges: 1,
+            inputs: 11,
+            refused_dictionary: 0,
+            refused_two_blobs: 0,
+            refused_directory_bytes: 0,
+            refused_copy_cost: 1,
+        };
+        flush_now(&h).await;
+        for rx in acks {
+            rx.await.expect("ack sent").expect("the piece commits");
+        }
+        assert_eq!(h.metrics.snapshot().piece_merges, submitted);
+
+        let handed: Vec<ColumnarLogBatch> = dense
+            .iter()
+            .chain(&merged)
+            .map(|records| ColumnarLogBatch::try_from_rows(records).expect("a piece"))
+            .collect();
+        h.tx.send(LogShardMsg::HandBack {
+            tenant: TenantId::new("back"),
+            payload: FlushPayload::Columnar(handed),
+            charges: Vec::new(),
+            arrival: HandBackArrival {
+                oldest_arrival_ns: Some(BASE_NS),
+                min_ingest_ts_ns: Some(BASE_NS),
+                max_ingest_ts_ns: Some(BASE_NS),
+            },
+        })
+        .await
+        .expect("send hand-back");
+        flush_now(&h).await;
+        assert_eq!(
+            h.metrics.snapshot().piece_merges,
+            submitted,
+            "the hand-back counts no merge and no refusal"
+        );
+        let mut sizes: Vec<usize> = pushed
+            .lock()
+            .expect("hook lock")
+            .iter()
+            .map(Vec::len)
+            .collect();
+        sizes.sort_unstable();
+        let mut want = vec![500; 18];
+        want.extend([4_400, 4_400]);
+        want.sort_unstable();
+        assert_eq!(
+            sizes, want,
+            "the handed-back run merges as the submitted one"
+        );
+        h.shutdown().await;
+    }
+
+    /// Hands `writes` back to `tenant` as one columnar payload, in order with
+    /// the writes already sent.
+    async fn hand_back_pieces(h: &Harness, tenant: &TenantId, writes: &[Vec<NormalizedLogRecord>]) {
+        let handed: Vec<ColumnarLogBatch> = writes
+            .iter()
+            .map(|records| ColumnarLogBatch::try_from_rows(records).expect("a piece"))
+            .collect();
+        h.tx.send(LogShardMsg::HandBack {
+            tenant: tenant.clone(),
+            payload: FlushPayload::Columnar(handed),
+            charges: Vec::new(),
+            arrival: HandBackArrival {
+                oldest_arrival_ns: Some(BASE_NS),
+                min_ingest_ts_ns: Some(BASE_NS),
+                max_ingest_ts_ns: Some(BASE_NS),
+            },
+        })
+        .await
+        .expect("send hand-back");
+    }
+
+    /// Issue #5304: a hand-back landing on a tail run of submitted pieces
+    /// starts its own run, and the next submitted piece starts another, so no
+    /// counted merge takes a handed-back piece as an input. The tenant submits
+    /// five coalescing writes (2,000 rows), receives five more handed back
+    /// (2,000 rows, still under both marks), then submits the eleventh: had
+    /// the three shared one run, the eleventh would cross the 4,096-row mark
+    /// and count one merge of eleven inputs, five of them handed back.
+    /// Instead no merge is made or counted and every piece reaches the writer
+    /// alone.
+    #[tokio::test]
+    async fn a_hand_back_onto_a_submitted_run_starts_its_own_run() {
+        use crate::log_metrics::PieceMergesSnapshot;
+        let writes = coalesce_writes();
+        let (h, pushed) = coalesce_harness(Arc::new(MemoryStore::new()), true);
+        let tenant = TenantId::new("mixed");
+        let mut acks = Vec::new();
+        for records in &writes[..5] {
+            acks.push(send_piece(&h, &tenant, records, None).await);
+        }
+        hand_back_pieces(&h, &tenant, &writes[5..10]).await;
+        acks.push(send_piece(&h, &tenant, &writes[10], None).await);
+        flush_now(&h).await;
+        for rx in acks {
+            rx.await.expect("ack sent").expect("the piece commits");
+        }
+        assert_eq!(
+            h.metrics.snapshot().piece_merges,
+            PieceMergesSnapshot::default(),
+            "no run of submitted pieces reached a mark"
+        );
+        let sizes: Vec<usize> = pushed
+            .lock()
+            .expect("hook lock")
+            .iter()
+            .map(Vec::len)
+            .collect();
+        assert_eq!(sizes, vec![400; 11], "every piece reaches the writer alone");
+        h.shutdown().await;
+    }
+
+    /// Issue #5304: a hand-back whose pieces would carry a run of submitted
+    /// pieces past a mark merges among themselves instead, uncounted. The
+    /// tenant submits five coalescing writes (2,000 rows), then receives the
+    /// first eleven handed back (4,400 rows): the five submitted pieces stay
+    /// as they are and the eleven handed-back ones merge into one 4,400-row
+    /// batch, with no merge or refusal counted.
+    #[tokio::test]
+    async fn a_hand_back_past_a_mark_merges_only_its_own_pieces() {
+        use crate::log_metrics::PieceMergesSnapshot;
+        let writes = coalesce_writes();
+        let (h, pushed) = coalesce_harness(Arc::new(MemoryStore::new()), true);
+        let tenant = TenantId::new("mixed");
+        let mut acks = Vec::new();
+        for records in &writes[..5] {
+            acks.push(send_piece(&h, &tenant, records, None).await);
+        }
+        hand_back_pieces(&h, &tenant, &writes[..11]).await;
+        flush_now(&h).await;
+        for rx in acks {
+            rx.await.expect("ack sent").expect("the piece commits");
+        }
+        assert_eq!(
+            h.metrics.snapshot().piece_merges,
+            PieceMergesSnapshot::default(),
+            "a merge of handed-back pieces is not counted"
+        );
+        let sizes: Vec<usize> = pushed
+            .lock()
+            .expect("hook lock")
+            .iter()
+            .map(Vec::len)
+            .collect();
+        assert_eq!(
+            sizes,
+            vec![400, 400, 400, 400, 400, 4_400],
+            "the submitted pieces stay alone and the handed-back ones merge"
+        );
+        h.shutdown().await;
+    }
+
+    /// The row count of each batch in a columnar buffer.
+    fn buffered_rows(buf: &LogTenantBuf) -> Vec<usize> {
+        let BufContent::Columnar(batches) = &buf.content else {
+            panic!("the buffer holds columnar batches");
+        };
+        batches.iter().map(|b| b.num_rows).collect()
+    }
+
+    /// Issue #5310, after a buffer holds `handed`, ten handed-back pieces of
+    /// 400 rows: the next submitted piece (the first of `submitted`, the
+    /// eleven coalescing pieces) joins no run with them and counts nothing,
+    /// and the ten after it merge among themselves, one merge of eleven
+    /// inputs.
+    fn assert_hand_back_run_closed(
+        buf: &mut LogTenantBuf,
+        metrics: &LogIngestMetrics,
+        handed: &[ColumnarLogBatch],
+        submitted: Vec<ColumnarLogBatch>,
+    ) {
+        use crate::log_metrics::PieceMergesSnapshot;
+        assert_eq!(
+            buffered_rows(buf),
+            vec![400; 10],
+            "ten handed-back pieces, 4,000 rows, no merge among them"
+        );
+        assert_eq!(
+            buf.est_bytes,
+            handed.iter().map(est_columnar_bytes).sum::<usize>(),
+            "the estimate is the sum over the ten handed-back pieces"
+        );
+        let mut submitted = submitted.into_iter();
+        let first = submitted.next().expect("eleven pieces");
+        buf.merge_columnar(first, BASE_NS, metrics)
+            .expect("a piece into a columnar buffer");
+        assert_eq!(
+            metrics.snapshot().piece_merges,
+            PieceMergesSnapshot::default(),
+            "nothing counted on the next submitted piece"
+        );
+        assert_eq!(
+            buffered_rows(buf),
+            vec![400; 11],
+            "the submitted piece stays alone"
+        );
+        for piece in submitted {
+            buf.merge_columnar(piece, BASE_NS, metrics)
+                .expect("a piece into a columnar buffer");
+        }
+        assert_eq!(
+            metrics.snapshot().piece_merges,
+            PieceMergesSnapshot {
+                merges: 1,
+                inputs: 11,
+                ..PieceMergesSnapshot::default()
+            },
+            "one merge of the eleven submitted pieces"
+        );
+        let mut want = vec![400; 10];
+        want.push(4_400);
+        assert_eq!(
+            buffered_rows(buf),
+            want,
+            "the handed-back pieces stay alone and the submitted ones merge"
+        );
+    }
+
+    fn coalesce_pieces(n: usize) -> Vec<ColumnarLogBatch> {
+        coalesce_writes()
+            .iter()
+            .take(n)
+            .map(|records| ColumnarLogBatch::try_from_rows(records).expect("a piece"))
+            .collect()
+    }
+
+    /// Issue #5310: a hand-back whose eleventh batch is refused keeps the ten
+    /// merged before it in a closed run. The refusal is injected through the
+    /// per-batch step, which no shipped input refuses after the conversion.
+    #[test]
+    fn a_hand_back_that_fails_partway_closes_its_run() {
+        let metrics = LogIngestMetrics::default();
+        let mut buf = LogTenantBuf::default();
+        let handed = coalesce_pieces(11);
+        let mut calls = 0usize;
+        let refusal = buf
+            .merge_hand_back_batches(handed.clone(), |buf, batch| {
+                calls += 1;
+                if calls == 11 {
+                    return Err(MergeRefusal {
+                        reason: LinesRefusedReason::StreamCollisionAcrossShapes,
+                        error: LogWriteError::StreamIdCollision("injected".into()),
+                    });
+                }
+                buf.merge_columnar_unstamped(batch, None)
+            })
+            .expect_err("the eleventh batch is refused");
+        assert_eq!(
+            refusal.reason,
+            LinesRefusedReason::StreamCollisionAcrossShapes
+        );
+        assert_eq!(calls, 11);
+        let merged = handed[..10].to_vec();
+        assert_hand_back_run_closed(&mut buf, &metrics, &merged, handed);
+    }
+
+    /// Issue #5310: a hand-back whose every batch merges closes its run too.
+    #[test]
+    fn a_hand_back_that_succeeds_closes_its_run() {
+        let metrics = LogIngestMetrics::default();
+        let mut buf = LogTenantBuf::default();
+        let pieces = coalesce_pieces(11);
+        buf.merge_hand_back(FlushPayload::Columnar(pieces[..10].to_vec()))
+            .expect("the handed-back pieces merge");
+        let merged = pieces[..10].to_vec();
+        assert_hand_back_run_closed(&mut buf, &metrics, &merged, pieces);
+    }
+
+    /// Issue #5285 probe: thread CPU per line of the shard buffer's merge of
+    /// 500-row pieces plus the flush's encode (writer push and finish), with
+    /// coalescing off and on, for 20,000 rows of ADR-2467's sparse shape at
+    /// 1,000 keys and 20,000 rows of the benchmark's ingest shape. Interleaved,
+    /// 7 reps, medians; thread CPU from /proc/thread-self/schedstat. Fails if
+    /// coalescing's merge plus encode is above the uncoalesced figure plus 2%.
+    /// Run with `--ignored --nocapture` on an optimised build.
+    #[test]
+    #[ignore = "timing probe for issue #5285"]
+    fn coalesced_pieces_encode_cpu_probe() {
+        const ROWS: usize = 20_000;
+        const PIECE_ROWS: usize = 500;
+        const REPS: usize = 7;
+
+        let thread_cpu_ns = || -> u64 {
+            std::fs::read_to_string("/proc/thread-self/schedstat")
+                .expect("schedstat")
+                .split_whitespace()
+                .next()
+                .and_then(|ns| ns.parse().ok())
+                .expect("on-CPU nanoseconds")
+        };
+        let sparse = |keys: usize| -> Vec<NormalizedLogRecord> {
+            (0..ROWS)
+                .map(|row| {
+                    let svc = format!("svc-{}", row % 100);
+                    let mut r = norm_record(
+                        &[("service.name", svc.as_str())],
+                        "scope",
+                        BASE_NS + row as i64,
+                        &format!("log line {row}"),
+                    );
+                    let mut j = 0u64;
+                    while r.attrs.len() < 10 {
+                        let x = (row as u64)
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(j * 1_442_695_040_888_963_407);
+                        let k = ((x >> 17) as usize + j as usize * (keys / 10)) % keys;
+                        j += 1;
+                        let name = format!("attr.{k:05}");
+                        if r.attrs.iter().all(|(n, _)| *n != name) {
+                            r.attrs
+                                .push((name, AttrValue::Str(format!("value-{}", row % 997))));
+                        }
+                    }
+                    r
+                })
+                .collect()
+        };
+        let sparse_1k = sparse(1_000);
+        let sparse_100 = sparse(100);
+        let mut blobs: HashMap<LogStreamId, Arc<[u8]>> = HashMap::new();
+        let ingest: Vec<NormalizedLogRecord> = bench_corpus::ingest_shape::ingest_records(ROWS)
+            .into_iter()
+            .map(|rec| {
+                let mut norm = from_logseg_record(rec);
+                norm.stream_attrs = Arc::clone(
+                    blobs
+                        .entry(norm.stream_id)
+                        .or_insert_with(|| Arc::clone(&norm.stream_attrs)),
+                );
+                norm
+            })
+            .collect();
+
+        let run = |pieces: Vec<ColumnarLogBatch>, coalesce: bool| -> (u64, u64, usize, Vec<u8>) {
+            let start = thread_cpu_ns();
+            let mut buf = LogTenantBuf::default();
+            buf.piece_tail.disabled = !coalesce;
+            for piece in pieces {
+                buf.merge_columnar_unstamped(piece, Some(&LogIngestMetrics::default()))
+                    .expect("merge");
+            }
+            let merged = thread_cpu_ns();
+            let BufContent::Columnar(batches) = std::mem::take(&mut buf.content) else {
+                panic!("the buffer holds batches");
+            };
+            let pushed = batches.len();
+            let mut writer = RlogWriter::new(
+                flush_rlog_config(&IngestConfig::default()),
+                flush_identity(),
+            );
+            for batch in batches {
+                writer.push_columnar(batch).expect("push");
+            }
+            let bytes = writer.finish().expect("finish");
+            let encoded = thread_cpu_ns();
+            (merged - start, encoded - merged, pushed, bytes)
+        };
+        let per_line = |ns: u64| ns as f64 / 1e3 / ROWS as f64;
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        for (shape, records) in [
+            ("sparse K=1000", &sparse_1k),
+            ("sparse K=100", &sparse_100),
+            ("ingest shape", &ingest),
+        ] {
+            let pieces: Vec<ColumnarLogBatch> = records
+                .chunks(PIECE_ROWS)
+                .map(|c| ColumnarLogBatch::try_from_rows(c).expect("a piece"))
+                .collect();
+            let instances: usize = pieces.iter().map(|p| p.dyn_columns.len()).sum();
+            let cells: usize = pieces
+                .iter()
+                .flat_map(|p| &p.dyn_columns)
+                .map(|c| c.cells.len())
+                .sum();
+            println!(
+                "{shape}: {} pieces, {instances} column instances, {:.0} cells per instance",
+                pieces.len(),
+                cells as f64 / instances as f64
+            );
+            let mut totals: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+            let mut encodes: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+            let mut objects: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+            for rep in 0..REPS {
+                for (arm, coalesce) in [(0, false), (1, true)] {
+                    let (merge_ns, encode_ns, pushed, bytes) = run(pieces.clone(), coalesce);
+                    println!(
+                        "{shape} rep {rep} coalesce {coalesce:<5}: merge {:.3} encode {:.3} \
+                         total {:.3} us/line, {pushed} batches pushed",
+                        per_line(merge_ns),
+                        per_line(encode_ns),
+                        per_line(merge_ns + encode_ns),
+                    );
+                    totals[arm].push(per_line(merge_ns + encode_ns));
+                    encodes[arm].push(per_line(encode_ns));
+                    objects[arm] = bytes;
+                }
+            }
+            assert!(objects[0] == objects[1], "{shape}: the same object");
+            let [off, on] = totals.map(median);
+            let [off_encode, on_encode] = encodes.map(median);
+            println!(
+                "{shape} median us/line: uncoalesced {off:.3} (encode {off_encode:.3}), \
+                 coalesced {on:.3} (encode {on_encode:.3}), {:+.1}%",
+                (on / off - 1.0) * 100.0
+            );
+            assert!(
+                on <= off * 1.02,
+                "{shape}: coalesced merge plus encode {on:.3} us/line above {off:.3} plus 2%"
+            );
+        }
+    }
+
+    /// ADR-5200 decision 1 probe: the rows a columnar log flush holds when its
+    /// `est_bytes`, the write gate's `input_bytes`, is just under the gate's
+    /// default inline floor, and the wall time of that flush's encode (writer
+    /// push and finish, on one thread, as an inline job runs it). Records
+    /// follow the logs_ingest_cpu bench's cluster shape (125 hosts by 40
+    /// apps, 22 to 32 record attributes per line, a 100 to 200 byte body),
+    /// buffered as 500-row pieces. "Before" charges each row its
+    /// `est_record_bytes`, which the previous `est_columnar_bytes` equalled
+    /// exactly; "after" charges each piece its `est_columnar_bytes`. Fails if
+    /// the after encode's median is above 25 ms. Run with `--ignored
+    /// --nocapture` on an optimised build.
+    #[test]
+    #[ignore = "timing probe for ADR-5200 decision 1"]
+    fn columnar_flush_under_the_inline_floor_encode_probe() {
+        const FLOOR: usize = ravel_cpu_gate::DEFAULT_WRITE_INLINE_FLOOR_BYTES as usize;
+        const PIECE_ROWS: usize = 500;
+        const ROWS: usize = 40_000;
+        const REPS: usize = 7;
+        const CONSTANTS: [&str; 48] = [
+            "namespace",
+            "team",
+            "env",
+            "tier",
+            "component",
+            "app_version",
+            "runtime",
+            "cpu_request",
+            "memory_request",
+            "cpu_limit",
+            "memory_limit",
+            "cluster",
+            "region",
+            "owner",
+            "cost_center",
+            "product",
+            "release_channel",
+            "deploy_strategy",
+            "language",
+            "framework",
+            "build_id",
+            "git_branch",
+            "base_image",
+            "log_format",
+            "service_mesh",
+            "ingress_class",
+            "storage_class",
+            "queue_name",
+            "db_engine",
+            "cache_backend",
+            "feature_set",
+            "oncall_rotation",
+            "slo_tier",
+            "compliance",
+            "data_class",
+            "partner",
+            "locale",
+            "timezone",
+            "scheduler",
+            "autoscaler",
+            "network_policy",
+            "secret_backend",
+            "config_source",
+            "tracing_backend",
+            "metrics_backend",
+            "alert_channel",
+            "rollout_group",
+            "replicas",
+        ];
+        const ENUMS: [(&str, &[&str]); 6] = [
+            ("http_method", &["GET", "POST", "PUT", "DELETE", "PATCH"]),
+            ("status_class", &["2xx", "3xx", "4xx", "5xx"]),
+            ("cache_result", &["hit", "miss", "stale"]),
+            ("outcome", &["success", "failure", "retry", "timeout"]),
+            ("protocol", &["http1", "http2", "grpc"]),
+            ("auth_method", &["token", "mtls", "anonymous"]),
+        ];
+        const HIGH: [&str; 6] = [
+            "request_id",
+            "trace_id",
+            "path",
+            "user_id",
+            "duration_ms",
+            "response_bytes",
+        ];
+        let mut state = 0x5200_u64;
+        let mut below = |n: u64| -> u64 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) % n
+        };
+        let short = |below: &mut dyn FnMut(u64) -> u64| -> String {
+            (0..2 + below(15))
+                .map(|_| b"abcdefghijklmnopqrstuvwxyz0123456789"[below(36) as usize] as char)
+                .collect()
+        };
+        let hosts: Vec<(String, Vec<(String, AttrValue)>)> = (0..125)
+            .map(|h| {
+                let fields = ["zone", "instance_type", "os_image"]
+                    .iter()
+                    .map(|k| ((*k).to_string(), AttrValue::Str(short(&mut below))))
+                    .collect();
+                (format!("node{h:03}"), fields)
+            })
+            .collect();
+        type Fields = Vec<(String, AttrValue)>;
+        let apps: Vec<(String, Fields, Vec<usize>, Vec<usize>)> = (0..40)
+            .map(|a| {
+                let n = 22 + below(11) as usize;
+                let k = (n + 5) / 10;
+                let mut idx: Vec<usize> = (0..CONSTANTS.len()).collect();
+                for i in 0..n - 2 * k {
+                    idx.swap(i, i + below((CONSTANTS.len() - i) as u64) as usize);
+                }
+                let constants = idx[..n - 2 * k]
+                    .iter()
+                    .map(|&f| {
+                        let v = if CONSTANTS[f] == "replicas" {
+                            AttrValue::I64(1 + below(12) as i64)
+                        } else {
+                            AttrValue::Str(short(&mut below))
+                        };
+                        (CONSTANTS[f].to_string(), v)
+                    })
+                    .collect();
+                let enums = (0..k).map(|i| (a + i) % ENUMS.len()).collect();
+                let high = (0..k).map(|i| (a * 7 + i) % HIGH.len()).collect();
+                (format!("app{a:02}"), constants, enums, high)
+            })
+            .collect();
+        let records: Vec<NormalizedLogRecord> = (0..ROWS)
+            .map(|row| {
+                let slot = below(125 * 40) as usize;
+                let (host, host_fields) = &hosts[slot / 40];
+                let (app, constants, enums, high) = &apps[slot % 40];
+                let body_len = 100 + below(101) as usize;
+                let mut body = String::with_capacity(body_len);
+                while body.len() < body_len {
+                    if !body.is_empty() {
+                        body.push(' ');
+                    }
+                    body.push_str(&short(&mut below));
+                }
+                body.truncate(body_len);
+                let mut r = norm_record(
+                    &[("host.name", host.as_str()), ("service.name", app.as_str())],
+                    "",
+                    BASE_NS + row as i64,
+                    &body,
+                );
+                r.attrs = host_fields.iter().chain(constants).cloned().collect();
+                for &e in enums {
+                    let (key, values) = ENUMS[e];
+                    let v = values[below(values.len() as u64) as usize];
+                    r.attrs.push((key.into(), AttrValue::Str(v.into())));
+                }
+                for &h in high {
+                    let v = match HIGH[h] {
+                        "request_id" | "trace_id" => AttrValue::Str(format!(
+                            "{:016x}{:016x}",
+                            below(u64::MAX),
+                            below(u64::MAX)
+                        )),
+                        "path" => AttrValue::Str(format!(
+                            "/api/v{}/{}/{}",
+                            1 + below(3),
+                            short(&mut below),
+                            below(100_000)
+                        )),
+                        "user_id" => AttrValue::Str(format!("user-{:06}", below(1_000_000))),
+                        "duration_ms" => AttrValue::I64(below(30_000) as i64),
+                        _ => AttrValue::I64(below(2_000_000) as i64),
+                    };
+                    r.attrs.push((HIGH[h].into(), v));
+                }
+                r
+            })
+            .collect();
+
+        // The most rows whose charge stays under the floor, pieces cut every
+        // PIECE_ROWS rows and the last one partial.
+        let pieces_of = |rows: usize| -> Vec<ColumnarLogBatch> {
+            records[..rows]
+                .chunks(PIECE_ROWS)
+                .map(|c| ColumnarLogBatch::try_from_rows(c).expect("a piece"))
+                .collect()
+        };
+        let after_charge =
+            |rows: usize| -> usize { pieces_of(rows).iter().map(est_columnar_bytes).sum() };
+        let before_charge =
+            |rows: usize| -> usize { records[..rows].iter().map(est_record_bytes).sum() };
+        let under_floor = |charge: &dyn Fn(usize) -> usize| -> usize {
+            let (mut lo, mut hi) = (0, ROWS);
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if charge(mid) < FLOOR {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            lo
+        };
+        let encode_ms = |rows: usize| -> f64 {
+            let mut times: Vec<f64> = (0..REPS)
+                .map(|_| {
+                    let mut buf = LogTenantBuf::default();
+                    for piece in pieces_of(rows) {
+                        buf.merge_columnar_unstamped(piece, Some(&LogIngestMetrics::default()))
+                            .expect("merge");
+                    }
+                    let BufContent::Columnar(batches) = std::mem::take(&mut buf.content) else {
+                        panic!("the buffer holds batches");
+                    };
+                    let start = std::time::Instant::now();
+                    let mut writer = RlogWriter::new(
+                        flush_rlog_config(&IngestConfig::default()),
+                        flush_identity(),
+                    );
+                    for batch in batches {
+                        writer.push_columnar(batch).expect("push");
+                    }
+                    writer.finish().expect("finish");
+                    start.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            times[REPS / 2]
+        };
+        let mut figures = Vec::new();
+        for (arm, charge) in [
+            ("before", &before_charge as &dyn Fn(usize) -> usize),
+            ("after", &after_charge),
+        ] {
+            let rows = under_floor(charge);
+            assert!(rows < ROWS, "{arm}: {ROWS} rows stay under the floor");
+            assert!(charge(rows) < FLOOR && charge(rows + 1) >= FLOOR);
+            let ms = encode_ms(rows);
+            println!(
+                "{arm}: {rows} rows charged {} bytes (floor {FLOOR}), encode median {ms:.2} ms",
+                charge(rows)
+            );
+            figures.push((rows, ms));
+        }
+        let (after_rows, after_ms) = figures[1];
+        println!(
+            "rows ratio after/before {:.2}",
+            after_rows as f64 / figures[0].0 as f64
+        );
+        assert!(
+            after_ms <= 25.0,
+            "{after_rows} rows encode in {after_ms:.2} ms"
+        );
+    }
+
+    /// A seeded four-shard router over `store` on a clock pinned at
+    /// `BASE_NS`, so two of them publish the same bytes for the same writes.
+    fn seeded_router(store: &Arc<dyn ObjectStoreBackend>) -> crate::LogIngestRouter {
+        use crate::log_router::{FixedClock, buffer_all, overlay};
+        crate::LogIngestRouter::with_rng(
+            buffer_all(),
+            Arc::clone(store),
+            Arc::new(FixedClock(BASE_NS)),
+            overlay(),
+            Arc::new(ravel_commit::rng::SeededRng::new(0x5213)),
+            Arc::new(crate::PendingAckBudget::new(0)),
+        )
+    }
+
+    /// One buffered write through `router`: rows as rows, pieces split by the
+    /// shard count the route view peeks (the config's four before any write
+    /// resolved the view) and appended cell by cell.
+    async fn write_shaped(
+        router: &crate::LogIngestRouter,
+        tenant: &TenantId,
+        shape: Shape,
+        records: &[NormalizedLogRecord],
+    ) {
+        match shape {
+            Shape::Rows => router
+                .write(
+                    tenant.clone(),
+                    records.to_vec(),
+                    WriteMode::Buffered,
+                    Duration::from_secs(5),
+                )
+                .await
+                .map(drop)
+                .expect("a buffered row write is accepted"),
+            Shape::Columns => {
+                let count = router.peek_shard_count(tenant.hash()).unwrap_or(4);
+                router
+                    .submit_pieces(
+                        tenant.clone(),
+                        count,
+                        crate::log_router::appended_pieces(records, count),
+                        WriteMode::Buffered,
+                        Duration::from_secs(5),
+                        None,
+                    )
+                    .await
+                    .map(drop)
+                    .expect("buffered pieces are accepted");
+            }
+        }
+    }
+
+    /// Every record stored in `store`, through each commit record's object,
+    /// sorted by timestamp.
+    async fn stored_records(store: &dyn ObjectStoreBackend) -> Vec<LogRecord> {
+        let objects: HashMap<String, Vec<u8>> = crate::log_router::collect_objects(store)
+            .await
+            .into_iter()
+            .collect();
+        let mut out = Vec::new();
+        for (key, bytes) in &objects {
+            if !key.contains("/c/") {
+                continue;
+            }
+            let commit = record::decode(bytes).expect("decode commit record");
+            let data = &objects[&commit.object_key];
+            let reader = RlogReader::new(data, &RlogConfig::default()).expect("open rlog");
+            let (scanned, _) = reader
+                .scan(&Predicate::And(Vec::new()))
+                .expect("unfiltered scan");
+            out.extend(scanned);
+        }
+        out.sort_by_key(|r| r.ts_ns);
+        out
+    }
+
+    /// The shards of a four-shard set that `records` route to.
+    fn shards_of(records: &[NormalizedLogRecord]) -> HashSet<u32> {
+        records
+            .iter()
+            .map(|r| shard_for_log(&r.stream_id, 4))
+            .collect()
+    }
+
+    /// ADR-5213 decision 6: buffered writes of both shapes into one tenant's
+    /// buffers, driven through the router: rows, then pieces (pieces into a
+    /// row buffer convert its rows), then rows again (rows into the columnar
+    /// buffer that left are converted). Every line is stored, nothing is
+    /// counted refused, and every object and commit record is byte for byte
+    /// what the same three writes store when all are rows. One shard takes
+    /// rows from all three writes, so both directions convert there, and each
+    /// write also carries a record tied with that shard's first record of
+    /// `a`: same stream, same timestamp. The writer's stable (stream,
+    /// timestamp) sort leaves those ties in the order the flush pushes them,
+    /// so the stored order `tie a`, `tie b`, `tie c` pins that the converted
+    /// rows of `a` precede the pieces of `b` and the pieces precede the
+    /// converted rows of `c`.
+    #[tokio::test]
+    async fn a_mixed_buffered_write_is_converted_and_stored() {
+        let tenant = TenantId::new("acme");
+        let records = crate::log_router::diverse_records();
+        let (a, rest) = records.split_at(16);
+        let (b, c) = rest.split_at(16);
+        let both = &(&shards_of(a) & &shards_of(b)) & &shards_of(c);
+        assert!(!both.is_empty(), "one shard takes rows from every write");
+        let anchor = a
+            .iter()
+            .find(|r| both.contains(&shard_for_log(&r.stream_id, 4)))
+            .expect("a record of `a` on that shard");
+        let tie = |body: &str| {
+            let mut rec = anchor.clone();
+            rec.body = body.to_string();
+            rec
+        };
+        let (mut a, mut b, mut c) = (a.to_vec(), b.to_vec(), c.to_vec());
+        a.push(tie("tie a"));
+        b.push(tie("tie b"));
+        c.push(tie("tie c"));
+
+        let all_rows: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let router = seeded_router(&all_rows);
+        for part in [&a, &b, &c] {
+            write_shaped(&router, &tenant, Shape::Rows, part).await;
+        }
+        router.flush_all().await;
+        router.shutdown().await;
+
+        let mixed: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let router = seeded_router(&mixed);
+        write_shaped(&router, &tenant, Shape::Rows, &a).await;
+        write_shaped(&router, &tenant, Shape::Columns, &b).await;
+        write_shaped(&router, &tenant, Shape::Rows, &c).await;
+        router.flush_all().await;
+        let refused = router.metrics_snapshot().lines_refused_without_waiter;
+        router.shutdown().await;
+
+        assert_eq!(refused, crate::LinesRefusedSnapshot::default());
+        let want = crate::log_router::collect_objects(all_rows.as_ref()).await;
+        let got = crate::log_router::collect_objects(mixed.as_ref()).await;
+        let stored: Vec<(i64, String)> = stored_records(mixed.as_ref())
+            .await
+            .into_iter()
+            .map(|r| (r.ts_ns, r.body))
+            .collect();
+        let mut sent: Vec<(i64, String)> = [a, b, c]
+            .concat()
+            .into_iter()
+            .map(|r| (r.ts_ns, r.body))
+            .collect();
+        sent.sort_by_key(|(ts, _)| *ts);
+        assert_eq!(stored, sent, "every line is stored");
+        let ties: Vec<&str> = stored
+            .iter()
+            .filter(|(_, body)| body.starts_with("tie "))
+            .map(|(_, body)| body.as_str())
+            .collect();
+        assert_eq!(ties, ["tie a", "tie b", "tie c"]);
+        crate::log_router::assert_same_objects(&want, &got);
+    }
+
+    /// `records` with the first one's stream id carried under another
+    /// `stream_attrs` blob, for a conflict with those records.
+    fn colliding_with(records: &[NormalizedLogRecord], ts_ns: i64) -> NormalizedLogRecord {
+        let mut collider = records[0].clone();
+        collider.stream_attrs = b"another blob".to_vec().into();
+        collider.ts_ns = ts_ns;
+        collider.body = "collider".to_string();
+        collider
+    }
+
+    /// ADR-5213 decision 6: a buffered write whose stream blob differs from
+    /// the other shape's already buffered for the same stream id is refused,
+    /// in both directions. With no waiter to answer, its lines are counted
+    /// under `stream_collision_across_shapes` on the router's metrics
+    /// surface, by exactly the refused write's line count, and the buffered
+    /// side is untouched: the flush stores exactly the first write's records,
+    /// the bytes a run without the refused write stores.
+    #[tokio::test]
+    async fn a_buffered_cross_shape_stream_conflict_is_refused_and_counted() {
+        let tenant = TenantId::new("acme");
+        let records = crate::log_router::diverse_records();
+        let (seed, later) = records.split_at(16);
+        // The collider and every later record on its shard: one shard's
+        // write, so the refusal is the whole write's.
+        let shard = shard_for_log(&seed[0].stream_id, 4);
+        let mut refused = vec![colliding_with(seed, 5_000)];
+        refused.extend(
+            later
+                .iter()
+                .filter(|r| shard_for_log(&r.stream_id, 4) == shard)
+                .cloned(),
+        );
+        assert!(refused.len() > 2, "{}", refused.len());
+        assert_eq!(shards_of(&refused), HashSet::from([shard]));
+        for (first, second) in [(Shape::Rows, Shape::Columns), (Shape::Columns, Shape::Rows)] {
+            let alone: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+            let router = seeded_router(&alone);
+            write_shaped(&router, &tenant, first, seed).await;
+            router.flush_all().await;
+            router.shutdown().await;
+
+            let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+            let router = seeded_router(&store);
+            write_shaped(&router, &tenant, first, seed).await;
+            write_shaped(&router, &tenant, second, &refused).await;
+            router.flush_all().await;
+            let after = router.metrics_snapshot().lines_refused_without_waiter;
+            router.shutdown().await;
+
+            assert_eq!(
+                after.get(LinesRefusedReason::StreamCollisionAcrossShapes),
+                refused.len() as u64,
+                "{first:?} then {second:?}"
+            );
+            assert_eq!(
+                after.total(),
+                refused.len() as u64,
+                "{first:?} then {second:?}"
+            );
+            crate::log_router::assert_same_objects(
+                &crate::log_router::collect_objects(alone.as_ref()).await,
+                &crate::log_router::collect_objects(store.as_ref()).await,
+            );
+        }
+    }
+
+    /// ADR-5213's row-side check clarification: a buffered write whose
+    /// conversion meets two blobs for one stream id within the rows is
+    /// refused, in both directions, and counted under
+    /// `stream_collision_within_rows`. Rows into a columnar buffer: the
+    /// incoming rows carry the conflict, so they are refused and the pieces
+    /// buffered before them are stored alone. Pieces into a row buffer: the
+    /// buffered rows carry it, so the pieces are refused, and the rows stay
+    /// buffered, where their own flush refuses them as before this change.
+    #[tokio::test]
+    async fn a_buffered_within_rows_stream_conflict_is_refused_and_counted() {
+        let tenant = TenantId::new("acme");
+        let records = crate::log_router::diverse_records();
+        let shard = shard_for_log(&records[0].stream_id, 4);
+        let on_shard: Vec<NormalizedLogRecord> = records
+            .iter()
+            .filter(|r| shard_for_log(&r.stream_id, 4) == shard)
+            .cloned()
+            .collect();
+        assert!(on_shard.len() >= 4, "{}", on_shard.len());
+        let (pieces, rows) = on_shard.split_at(on_shard.len() / 2);
+        let mut conflicted = rows.to_vec();
+        conflicted.push(colliding_with(rows, 6_000));
+
+        // Rows into a columnar buffer.
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let router = seeded_router(&store);
+        write_shaped(&router, &tenant, Shape::Columns, pieces).await;
+        write_shaped(&router, &tenant, Shape::Rows, &conflicted).await;
+        router.flush_all().await;
+        let counted = router.metrics_snapshot().lines_refused_without_waiter;
+        router.shutdown().await;
+        assert_eq!(
+            counted.get(LinesRefusedReason::StreamCollisionWithinRows),
+            conflicted.len() as u64
+        );
+        assert_eq!(counted.total(), conflicted.len() as u64);
+        let stored: Vec<i64> = stored_records(store.as_ref())
+            .await
+            .iter()
+            .map(|r| r.ts_ns)
+            .collect();
+        let want: Vec<i64> = pieces.iter().map(|r| r.ts_ns).collect();
+        assert_eq!(stored, want, "the pieces alone are stored");
+
+        // Pieces into a row buffer.
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let router = seeded_router(&store);
+        write_shaped(&router, &tenant, Shape::Rows, &conflicted).await;
+        write_shaped(&router, &tenant, Shape::Columns, pieces).await;
+        router.flush_all().await;
+        let flushed = router.metrics_snapshot();
+        router.shutdown().await;
+        let counted = flushed.lines_refused_without_waiter;
+        assert_eq!(
+            counted.get(LinesRefusedReason::StreamCollisionWithinRows),
+            pieces.len() as u64
+        );
+        assert_eq!(
+            counted.total(),
+            pieces.len() as u64,
+            "the rows' own flush refusal is a flush failure, not counted here"
+        );
+        assert_eq!(
+            flushed.stream_id_collisions, 1,
+            "the row flush refuses the rows"
+        );
+        assert!(stored_records(store.as_ref()).await.is_empty());
+    }
+
+    /// A handed-back batch whose stream blob conflicts with the receiving
+    /// buffer's rows cannot merge: there is no waiter (the sending shard
+    /// answered them), so its lines are counted under the refusal's reason,
+    /// and the receiving buffer's rows are stored as they were.
+    #[tokio::test]
+    async fn a_refused_hand_back_is_counted() {
+        let h = Harness::spawn(no_size_flush(Duration::from_secs(3600)));
+        let tenant = TenantId::new("acme");
+        let rows = shared_stream_records();
+        let (a1, r1) = oneshot::channel();
+        send_shaped(&h, &tenant, Shape::Rows, rows.clone(), Some(a1)).await;
+        let handed = ColumnarLogBatch::try_from_rows(&[
+            colliding_with(&rows, 5_000),
+            norm_record(&[("service.name", "svc-c")], "scope", 5_100, "c1"),
+        ])
+        .expect("two rows convert");
+        h.tx.send(LogShardMsg::HandBack {
+            tenant: tenant.clone(),
+            payload: FlushPayload::Columnar(vec![handed]),
+            charges: Vec::new(),
+            arrival: HandBackArrival {
+                oldest_arrival_ns: Some(BASE_NS),
+                min_ingest_ts_ns: Some(BASE_NS),
+                max_ingest_ts_ns: Some(BASE_NS),
+            },
+        })
+        .await
+        .expect("send hand-back");
+        let (done, flushed) = oneshot::channel();
+        h.tx.send(LogShardMsg::FlushNow { done })
+            .await
+            .expect("send flush");
+        flushed.await.expect("flush done");
+        let token = r1.await.expect("ack sent").expect("the rows commit");
+        let counted = h.metrics.snapshot().lines_refused_without_waiter;
+        assert_eq!(
+            counted.get(LinesRefusedReason::StreamCollisionAcrossShapes),
+            2
+        );
+        assert_eq!(counted.total(), 2);
+        let (_, scanned) = read_back(h.store.as_ref(), &tenant.hash(), &token).await;
+        let mut bodies: Vec<&str> = scanned.iter().map(|r| r.body.as_str()).collect();
+        bodies.sort_unstable();
+        assert_eq!(bodies, ["a1", "a2", "b1", "b2"]);
+        h.shutdown().await;
     }
 
     /// A columnar buffer round-trips through the flush to a readable RLOG object
@@ -7537,22 +9830,24 @@ mod tests {
     /// After columnar writes, each shard buffer's registered `est_bytes`, the
     /// figure charged against the ADR-0069 ceiling, equals
     /// `est_columnar_bytes` of the batches it holds, and those batches carry
-    /// no dictionaries, which that estimate does not count. Across shards the
-    /// registered bytes are the writes' own charge.
+    /// no dictionaries. Across shards the registered bytes are the sum of
+    /// `est_columnar_bytes` over the shard parts, the charge the router takes
+    /// for a columnar write (ADR-5200 decision 1).
     #[test]
     fn a_columnar_buffer_registers_the_estimate_of_what_it_holds() {
         use crate::log_router::{
             assert_no_child_dictionaries, assert_parent_dictionaries, dictionary_writes,
         };
         let writes = dictionary_writes();
-        let charged: usize = writes.iter().map(est_columnar_bytes).sum();
+        let mut charged = 0usize;
         let mut bufs: HashMap<u32, LogTenantBuf> = HashMap::new();
         for write in writes {
             assert_parent_dictionaries(&write, &["svc", "raw", "blob"], "blob");
             for (shard, part) in partition_columnar(write, 4).expect("a valid batch partitions") {
+                charged += est_columnar_bytes(&part);
                 bufs.entry(shard)
                     .or_default()
-                    .merge_columnar(part, BASE_NS)
+                    .merge_columnar(part, BASE_NS, &LogIngestMetrics::default())
                     .expect("a columnar write into a columnar buffer");
             }
         }
@@ -7576,6 +9871,88 @@ mod tests {
         );
     }
 
+    /// ADR-5200 decision 1: a buffer of 1,000 one-row pieces, a run below
+    /// both coalesce marks, holds 1,000 `ColumnarLogBatch` structs, and is
+    /// charged each of them on top of the row's payload. The struct is most
+    /// of a one-row piece's charge.
+    #[test]
+    fn one_row_pieces_are_charged_their_batch_struct() {
+        use crate::log_coalesce::{COALESCE_MARK_BYTES, COALESCE_MARK_ROWS};
+        const PIECES: usize = 1_000;
+        let mut buf = LogTenantBuf::default();
+        for i in 0..PIECES {
+            let rec = norm_record(
+                &[("service.name", "api")],
+                "scope",
+                1_000 + i as i64,
+                "hello",
+            );
+            let piece = ColumnarLogBatch::try_from_rows(&[rec]).expect("the record converts");
+            buf.merge_columnar(piece, BASE_NS, &LogIngestMetrics::default())
+                .expect("a columnar write into a columnar buffer");
+        }
+        let BufContent::Columnar(batches) = &buf.content else {
+            panic!("the buffer holds columnar batches");
+        };
+        assert_eq!(batches.len(), PIECES, "no piece merged");
+        assert!(batches.iter().map(|b| b.num_rows).sum::<usize>() < COALESCE_MARK_ROWS);
+
+        let batch_struct = size_of::<ColumnarLogBatch>();
+        // Timestamps 8 + 8, severity_num 1, flags 4, stream_ref 4.
+        let fixed = 8 + 8 + 1 + 4 + 4;
+        // "hello" and "INFO", each with two u32 offsets.
+        let text = 5 + 2 * 4 + 4 + 2 * 4;
+        // No trace or span id: one bitmap byte each.
+        let ids = 2;
+        // One stream: its id, its blob header and its 27-byte blob.
+        let streams = 16 + size_of::<Vec<u8>>() + 27;
+        // The row's empty residual list.
+        let residual = size_of::<Vec<(String, AttrValue)>>();
+        let payload = fixed + text + ids + streams + residual;
+        assert_eq!((batch_struct, payload), (472, 143));
+        assert_eq!(buf.est_bytes, PIECES * (batch_struct + payload));
+        assert_eq!(buf.est_bytes, 615_000);
+        assert!(buf.est_bytes < COALESCE_MARK_BYTES);
+    }
+
+    /// ADR-5200 decision 1: rows written into a columnar buffer are converted
+    /// into batches, and the buffer's `est_bytes` grows by their row figure,
+    /// `est_record_bytes` summed, the charge the router admitted them with,
+    /// not by the `est_columnar_bytes` of the batches they became.
+    #[test]
+    fn a_row_write_into_a_columnar_buffer_adds_its_row_charge() {
+        let records = coalesce_writes().swap_remove(0);
+        let (head, tail) = records.split_at(200);
+        let mut buf = LogTenantBuf::default();
+        let piece = ColumnarLogBatch::try_from_rows(head).expect("the records convert");
+        let piece_bytes = est_columnar_bytes(&piece);
+        buf.merge_columnar(piece, BASE_NS, &LogIngestMetrics::default())
+            .expect("a piece into an empty buffer");
+        assert_eq!(buf.est_bytes, piece_bytes);
+
+        let row_bytes: usize = tail.iter().map(est_record_bytes).sum();
+        let converted = rows_to_batches(tail, ValueByteLimit::default()).expect("convert");
+        let converted_bytes: usize = converted.iter().map(est_columnar_bytes).sum();
+        // The two figures differ, so the assertions below tell them apart.
+        // Here the converted batches hold more than the row figure: 200 rows
+        // drawing two keys each from 200 keys make a column per key.
+        assert_eq!(converted.len(), 1);
+        assert_eq!((row_bytes, converted_bytes), (52_000, 55_642));
+        let added = buf
+            .merge_rows_unstamped(tail.to_vec().into())
+            .expect("rows into a columnar buffer");
+        let BufContent::Columnar(batches) = &buf.content else {
+            panic!("the buffer stays columnar");
+        };
+        assert_eq!(
+            batches.len(),
+            1 + converted.len(),
+            "the rows were converted"
+        );
+        assert_eq!(added, row_bytes);
+        assert_eq!(buf.est_bytes, piece_bytes + row_bytes);
+    }
+
     /// A columnar hand-back into a buffer holding rows converts those rows
     /// into one batch ahead of the handed-back ones, with the registered
     /// estimate unchanged by the conversion.
@@ -7587,18 +9964,20 @@ mod tests {
         buf.merge_rows_unstamped(rows.clone().into())
             .expect("rows into an empty buffer");
         let before = buf.est_bytes;
-        let handed_batch = rows_to_batch(handed).expect("the records convert");
+        let handed_batch = ColumnarLogBatch::try_from_rows(&handed).expect("the records convert");
         let handed_bytes = est_columnar_bytes(&handed_batch);
         buf.merge_hand_back(FlushPayload::Columnar(vec![handed_batch.clone()]))
-            .expect("a hand-back has no writer left to refuse");
+            .expect("the handed-back batch agrees with the rows");
 
         let BufContent::Columnar(batches) = &buf.content else {
             panic!("the buffer now holds columnar batches");
         };
+        let converted = rows_to_batches(&rows, ValueByteLimit::default()).expect("convert");
+        assert_eq!(converted.len(), 1, "six dense rows convert as one batch");
         assert_eq!(
             batches,
             &vec![
-                rows_to_batch(rows).expect("the records convert"),
+                ColumnarLogBatch::try_from_rows(&rows).expect("the records convert"),
                 handed_batch
             ]
         );
@@ -7626,10 +10005,15 @@ mod tests {
     fn a_hand_back_conversion_takes_the_rows_on_success() {
         let original = shared_stream_records();
         let expected = ColumnarLogBatch::try_from_rows(&original).expect("the records convert");
-        let mut records = original.clone();
-        let batch = take_rows_as_batch(&mut records, ColumnarLogBatch::try_from_rows)
-            .expect("the records convert");
-        assert!(records.is_empty(), "the buffer is emptied: {records:?}");
+        let mut buf = LogTenantBuf::default();
+        buf.merge_rows_unstamped(original.clone().into())
+            .expect("rows into an empty buffer");
+        buf.convert_buffered_rows(&[]).expect("the records convert");
+        let BufContent::Columnar(mut batches) = std::mem::take(&mut buf.content) else {
+            panic!("the rows are gone from the buffer");
+        };
+        assert_eq!(batches.len(), 1);
+        let batch = batches.remove(0);
         assert_eq!(batch, expected);
         assert_eq!(batch.num_rows, 4);
         assert_eq!(batch.stream_ids.len(), 2);
@@ -7648,17 +10032,23 @@ mod tests {
     }
 
     /// A refused conversion leaves the buffer exactly as it was: the same
-    /// records in the same order, each `stream_attrs` the same allocation with
-    /// the same reference count. The build runs over the buffer itself, not a
-    /// copy, and no record is converted to an owned `LogRecord` on the way.
+    /// records in the same order and the same allocation, each `stream_attrs`
+    /// the same allocation with the same reference count. Refused here by a
+    /// handed-back batch whose blob for stream `a` differs from the rows'.
     #[test]
     fn a_refused_hand_back_conversion_leaves_the_row_buffer_untouched() {
-        let mut records = shared_stream_records();
+        let records = shared_stream_records();
         let expected = records.clone();
         let attrs: Vec<Arc<[u8]>> = records
             .iter()
             .map(|r| Arc::clone(&r.stream_attrs))
             .collect();
+        let mut buf = LogTenantBuf::default();
+        buf.merge_rows_unstamped(records.into())
+            .expect("rows into an empty buffer");
+        let BufContent::Rows(records) = &buf.content else {
+            panic!("the buffer holds rows");
+        };
         let counts: Vec<usize> = records
             .iter()
             .map(|r| Arc::strong_count(&r.stream_attrs))
@@ -7666,27 +10056,33 @@ mod tests {
         // a, a2, the clone in `expected` and the one in `attrs` per stream.
         assert_eq!(counts, vec![6, 6, 6, 6]);
         let buffer = records.as_ptr();
+        let est_bytes = buf.est_bytes;
 
-        let err = take_rows_as_batch(&mut records, |rows| {
-            assert_eq!(rows.len(), 4, "the build sees every record");
-            assert!(
-                std::ptr::eq(rows.as_ptr(), buffer),
-                "the build reads the buffer itself"
-            );
-            let during: Vec<usize> = rows
-                .iter()
-                .map(|r| Arc::strong_count(&r.stream_attrs))
-                .collect();
-            assert_eq!(during, counts, "no stream_attrs is cloned or dropped");
-            Err(LogSegError::LimitExceeded("refused for the test".into()))
-        })
-        .expect_err("the build refuses");
+        let mut collider = expected[0].clone();
+        collider.stream_attrs = b"another blob".to_vec().into();
+        collider.ts_ns = 1_400;
+        let handed = ColumnarLogBatch::try_from_rows(&[collider]).expect("one row converts");
+        let refusal = buf
+            .merge_hand_back(FlushPayload::Columnar(vec![handed]))
+            .expect_err("stream a's blobs disagree across the two shapes");
+        assert_eq!(
+            refusal.reason,
+            LinesRefusedReason::StreamCollisionAcrossShapes
+        );
         assert!(
-            matches!(&err, LogWriteError::SegmentBuild(msg) if msg.contains("refused for the test")),
-            "got {err:?}"
+            matches!(&refusal.error, LogWriteError::StreamIdCollision(msg) if msg.contains("row and columnar sides")),
+            "got {refusal:?}"
         );
 
-        assert_eq!(records, expected);
+        let BufContent::Rows(records) = &buf.content else {
+            panic!("the buffer still holds rows");
+        };
+        assert!(
+            std::ptr::eq(records.as_ptr(), buffer),
+            "the same allocation"
+        );
+        assert_eq!(buf.est_bytes, est_bytes);
+        assert_eq!(records, &expected);
         for (i, (rec, original)) in records.iter().zip(&attrs).enumerate() {
             assert!(
                 Arc::ptr_eq(&rec.stream_attrs, original),
@@ -7700,39 +10096,187 @@ mod tests {
         assert_eq!(after, counts);
     }
 
-    /// A columnar hand-back into a row buffer whose records include a stream
-    /// id carried with two different `stream_attrs` blobs builds the batch the
-    /// owned-record build built: the first blob seen for the stream wins, with
-    /// no refusal, and records sharing a blob still share its directory entry.
+    /// ADR-5213's row-side check clarification: a columnar hand-back into a
+    /// row buffer whose records carry one stream id with two different
+    /// `stream_attrs` blobs is refused with `StreamIdCollision`, as the row
+    /// flush refuses those rows, rather than converted with the first blob
+    /// winning. The buffer keeps its rows. Replaces
+    /// `a_columnar_hand_back_over_colliding_rows_matches_the_owned_record_build`,
+    /// which pinned the silent first-blob merge.
     #[test]
-    fn a_columnar_hand_back_over_colliding_rows_matches_the_owned_record_build() {
+    fn a_columnar_hand_back_over_colliding_rows_is_refused() {
         let mut rows = shared_stream_records();
         let mut collider = rows[0].clone();
         collider.stream_attrs = b"another blob".to_vec().into();
         collider.ts_ns = 1_400;
         rows.push(collider);
-        let owned: Vec<LogRecord> = rows.iter().cloned().map(to_logseg_record).collect();
-        let expected = ColumnarLogBatch::try_from_records(&owned).expect("the records convert");
-        assert_eq!(expected.stream_ids.len(), 2);
-        assert!(!expected.stream_attrs.contains(&b"another blob".to_vec()));
+        let expected = rows.clone();
 
         let mut buf = LogTenantBuf::default();
         buf.merge_rows_unstamped(rows.into())
             .expect("rows into an empty buffer");
-        buf.merge_hand_back(FlushPayload::Columnar(Vec::new()))
-            .expect("a hand-back has no writer left to refuse");
-        let BufContent::Columnar(batches) = &buf.content else {
-            panic!("the buffer now holds columnar batches");
+        let refusal = buf
+            .merge_hand_back(FlushPayload::Columnar(Vec::new()))
+            .expect_err("the rows disagree on stream a's blob");
+        assert_eq!(
+            refusal.reason,
+            LinesRefusedReason::StreamCollisionWithinRows
+        );
+        assert!(
+            matches!(&refusal.error, LogWriteError::StreamIdCollision(msg) if msg.contains("two different stream_attrs blobs")),
+            "got {refusal:?}"
+        );
+        let BufContent::Rows(records) = &buf.content else {
+            panic!("the buffer keeps its rows");
         };
-        assert_eq!(batches, &vec![expected]);
+        assert_eq!(records, &expected);
     }
 
-    /// Advances the test clock by a fixed amount inside every GET or PUT whose
-    /// key contains a given substring, so a store-bound flush phase takes an
-    /// exact injected-clock duration.
+    /// The conversion's chunks: each batch ends before the record that would
+    /// take its value bytes (body, severity text and `Str` cells) past the
+    /// limit, so no batch's `u32` offsets can wrap. With a 30-byte limit and
+    /// 14 value bytes a record (a 10-byte body and `INFO`), the cut falls
+    /// after every second record, and the batches hold every record in order.
+    #[test]
+    fn a_conversion_cuts_its_batches_before_the_value_byte_limit() {
+        let record = |i: i64| {
+            norm_record(
+                &[("service.name", "api")],
+                "scope",
+                1_000 + i,
+                &format!("body-{i:05}"),
+            )
+        };
+        let records: Vec<NormalizedLogRecord> = (0..5).map(record).collect();
+        assert_eq!(record_value_bytes(&records[0]), 14);
+        let limit = ValueByteLimit(30);
+        assert_eq!(
+            conversion_chunks(&records, limit).expect("every record fits"),
+            vec![0..2, 2..4, 4..5]
+        );
+        let batches = rows_to_batches(&records, limit).expect("convert");
+        assert_eq!(batches.len(), 3);
+        for batch in &batches {
+            assert!(batch.body.data().len() + batch.severity_text.data().len() <= limit.0);
+        }
+        let bodies: Vec<&[u8]> = batches
+            .iter()
+            .flat_map(|b| (0..b.num_rows).map(move |i| b.body.get(i)))
+            .collect();
+        let want: Vec<&[u8]> = records.iter().map(|r| r.body.as_bytes()).collect();
+        assert_eq!(bodies, want, "every record, in order");
+        // At the boundary: two records' 28 bytes fit a 28-byte limit.
+        let two: Vec<NormalizedLogRecord> = (0..2).map(record).collect();
+        assert_eq!(
+            conversion_chunks(&two, ValueByteLimit(28)).expect("fits"),
+            vec![0..2]
+        );
+        assert_eq!(
+            conversion_chunks(&two, ValueByteLimit(27)).expect("fits"),
+            vec![0..1, 1..2]
+        );
+    }
+
+    /// A record whose own value bytes pass the limit cannot be placed in any
+    /// batch: the conversion refuses with a typed `SegmentBuild` before it
+    /// builds one, and a buffer meeting it is left as it was, with the
+    /// refusal's reason `ConversionLimit`.
+    #[test]
+    fn a_record_past_the_value_byte_limit_refuses_the_conversion() {
+        let rows = vec![norm_record(
+            &[("service.name", "api")],
+            "scope",
+            1_000,
+            "0123456789",
+        )];
+        let err = conversion_chunks(&rows, ValueByteLimit(13)).expect_err("14 bytes, limit 13");
+        assert!(
+            matches!(&err, LogWriteError::SegmentBuild(msg) if msg.contains("record 0 holds 14 value bytes, past the 13 bytes")),
+            "got {err:?}"
+        );
+
+        let mut buf = LogTenantBuf {
+            value_byte_limit: ValueByteLimit(13),
+            ..LogTenantBuf::default()
+        };
+        buf.merge_rows(rows.clone().into(), BASE_NS)
+            .expect("rows into an empty buffer");
+        let piece = ColumnarLogBatch::from_records(&[to_logseg_record(norm_record(
+            &[("service.name", "api")],
+            "scope",
+            2_000,
+            "x",
+        ))]);
+        let refusal = buf
+            .merge_columnar(piece, BASE_NS, &LogIngestMetrics::default())
+            .expect_err("the buffered row cannot convert");
+        assert_eq!(refusal.reason, LinesRefusedReason::ConversionLimit);
+        assert!(matches!(refusal.error, LogWriteError::SegmentBuild(_)));
+        let BufContent::Rows(records) = &buf.content else {
+            panic!("the buffer keeps its rows");
+        };
+        assert_eq!(records, &rows);
+    }
+
+    /// The conversion's second cut, for ADR-2467's rows-times-keys term: a
+    /// batch ends at the first row where its validity bitmaps, one bit per
+    /// row for each distinct column, outweigh the `est_record_bytes` of its
+    /// rows. Over 2,000 rows of 10 attributes from 100 keys it never cuts and
+    /// the conversion is the one batch the row flush builds. Over rows whose
+    /// 10 keys are all new, each chunk ends exactly at that first row: the
+    /// rule holds at its last row and fails one row earlier.
+    #[test]
+    fn a_sparse_conversion_cuts_where_bitmaps_outweigh_rows() {
+        let shaped = |key: &dyn Fn(usize, usize) -> usize| -> Vec<NormalizedLogRecord> {
+            (0..2_000usize)
+                .map(|row| {
+                    let mut rec = norm_record(
+                        &[("service.name", &format!("svc-{:02}", row % 100))],
+                        "scope",
+                        BASE_NS + row as i64,
+                        &format!("line {row:05}"),
+                    );
+                    rec.attrs = (0..10)
+                        .map(|j| {
+                            (
+                                format!("attr.{:05}", key(row, j)),
+                                AttrValue::Str(format!("value-{:03}", row % 997)),
+                            )
+                        })
+                        .collect();
+                    rec
+                })
+                .collect()
+        };
+        let dense = shaped(&|row, j| (row * 7 + j * 10) % 100);
+        assert_eq!(
+            conversion_chunks(&dense, ValueByteLimit::default()).expect("fits"),
+            vec![0..2_000]
+        );
+
+        let sparse = shaped(&|row, j| row * 10 + j);
+        let chunks = conversion_chunks(&sparse, ValueByteLimit::default()).expect("fits");
+        let outweighs = |rows: &[NormalizedLogRecord]| {
+            let est: usize = rows.iter().map(est_record_bytes).sum();
+            rows.len() * 10 * rows.len() / 8 > est
+        };
+        assert!(chunks.len() > 1, "{chunks:?}");
+        assert_eq!(chunks.last().map(|c| c.end), Some(2_000));
+        let mut start = 0;
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert_eq!(chunk.start, start);
+            assert!(outweighs(&sparse[chunk.clone()]), "{chunk:?}");
+            assert!(!outweighs(&sparse[chunk.start..chunk.end - 1]), "{chunk:?}");
+            start = chunk.end;
+        }
+    }
+
+    /// Calls `advance` with a fixed amount inside every GET or PUT whose key
+    /// contains a given substring, so a store-bound flush phase takes an exact
+    /// duration on the clock `advance` moves.
     struct AdvancingStore {
         inner: MemoryStore,
-        clock: Arc<TestClock>,
+        advance: Arc<dyn Fn(i64) + Send + Sync>,
         get_advances: Vec<(&'static str, i64)>,
         put_advances: Vec<(&'static str, i64)>,
     }
@@ -7741,7 +10285,7 @@ mod tests {
         fn advance_for(&self, rules: &[(&'static str, i64)], key: &str) {
             for (pattern, delta_ns) in rules {
                 if key.contains(pattern) {
-                    self.clock.advance_ns(*delta_ns);
+                    (self.advance)(*delta_ns);
                 }
             }
         }
@@ -7839,9 +10383,10 @@ mod tests {
         const COMMIT_PUBLISH: i64 = 11_000_000;
 
         let clock = TestClock::new(BASE_NS);
+        let store_clock = Arc::clone(&clock);
         let store: Arc<dyn ObjectStoreBackend> = Arc::new(AdvancingStore {
             inner: MemoryStore::new(),
-            clock: Arc::clone(&clock),
+            advance: Arc::new(move |ns| store_clock.advance_ns(ns)),
             get_advances: vec![("/config", RESOLVE)],
             put_advances: vec![("/l/l0/", DATA_PUT), ("/l/c/", COMMIT_PUBLISH)],
         });
@@ -8169,6 +10714,51 @@ mod tests {
             prop_assert!(stamps.column("n").is_some(), "n is stamped");
             prop_assert!(stamps.column("flag").is_some(), "flag is stamped");
         }
+
+        /// ADR-5213, T3: the declared-column statistics a flush folds over
+        /// the pieces it pushes, appended cell by cell and cut anywhere, equal
+        /// the fold over the one batch the row flush builds from the same
+        /// records: min, max, null count, sum and zero count of the I64
+        /// column `n` and the BOOL column `flag`, each of which a row can
+        /// omit, repeat, or carry under another type.
+        #[test]
+        fn declared_stats_folded_over_pieces_equal_the_row_batchs(
+            rows in proptest::collection::vec(order_row_strategy(), 1..48),
+            cuts in proptest::collection::vec(any::<proptest::sample::Index>(), 0..4),
+        ) {
+            use ravel_types::declared_stats::{
+                TYPED_ATTR_COLUMN_TYPE_BOOL, TYPED_ATTR_COLUMN_TYPE_I64,
+            };
+            let records = order_records(rows);
+            let declared = vec![
+                ("n".to_string(), TYPED_ATTR_COLUMN_TYPE_I64),
+                ("flag".to_string(), TYPED_ATTR_COLUMN_TYPE_BOOL),
+            ];
+            let n = records.len() as u64;
+            let mut bounds: Vec<usize> = cuts.iter().map(|c| c.index(records.len())).collect();
+            bounds.extend([0, records.len()]);
+            bounds.sort_unstable();
+            bounds.dedup();
+            let pieces: Vec<ColumnarLogBatch> = bounds
+                .windows(2)
+                .flat_map(|w| crate::log_router::appended_pieces(&records[w[0]..w[1]], 1))
+                .map(|(_, piece)| piece)
+                .collect();
+            prop_assert_eq!(pieces.len(), bounds.len() - 1);
+
+            let mut over_pieces = DeclaredStatAccum::for_declared(&declared).expect("declared");
+            for piece in &pieces {
+                over_pieces.observe_batch(piece);
+            }
+            let Ok(batch) = flush_rows_batch(records, FlushRowOrder::Writer) else {
+                panic!("the records build a batch");
+            };
+            let mut over_rows = DeclaredStatAccum::for_declared(&declared).expect("declared");
+            over_rows.observe_batch(&batch);
+            let want = over_rows.build_stamps(&declared, n, true);
+            prop_assert_eq!(want.len(), 2);
+            prop_assert_eq!(over_pieces.build_stamps(&declared, n, true), want);
+        }
     }
 
     /// #3853: under a clustering key the flush leaves its rows in arrival
@@ -8201,6 +10791,361 @@ mod tests {
         assert_eq!(clustered.pushed_bodies, arrival_bodies(&records));
         let forced = flush_in_order(records, true, Some(FlushRowOrder::Arrival)).await;
         assert!(clustered.object == forced.object, "the objects differ");
+    }
+
+    /// The thread-CPU stages (ADR-0104, thread-CPU stages amendment), read
+    /// from the real flush path with a test CPU clock that only the test's
+    /// hooks advance.
+    #[cfg(feature = "stage-timing")]
+    mod cpu_stages {
+        use std::cell::Cell;
+        use std::sync::Mutex;
+        use std::thread::ThreadId;
+
+        use super::*;
+
+        const ENCODE_NS: u64 = 1_000_000;
+        const COMMIT_BUILD_NS: u64 = 7;
+        const MERGE_NS: u64 = 11;
+        const ROW_SORT_NS: u64 = 13;
+        const PIVOT_NS: u64 = 17;
+        const FOLD_NS: u64 = 19;
+        const CONTENT_HASH_NS: u64 = 23;
+        const PUT_NS: u64 = 29;
+        const PUBLISH_NS: u64 = 31;
+        /// One row flush's encode job with no declared column: the pushed
+        /// batch, the row sort, the rest of the pivot and the content hash.
+        const JOB_NS: u64 = ENCODE_NS + ROW_SORT_NS + PIVOT_NS + CONTENT_HASH_NS;
+
+        thread_local! {
+            /// The fake CPU clock of this thread: what the hooks on this
+            /// thread have advanced it by.
+            static CPU: Cell<u64> = const { Cell::new(0) };
+        }
+
+        fn advance(ns: u64) {
+            CPU.with(|c| c.set(c.get() + ns));
+        }
+
+        /// The thread each hooked flush phase ran on, in hook order.
+        type PhaseThreads = Arc<Mutex<Vec<(FlushPhase, ThreadId)>>>;
+
+        struct CpuHarness {
+            h: Harness,
+            timings: Arc<LogStageTimings>,
+            threads: PhaseThreads,
+        }
+
+        impl CpuHarness {
+            fn threads_of(&self, phase: FlushPhase) -> Vec<ThreadId> {
+                self.threads
+                    .lock()
+                    .expect("thread log lock")
+                    .iter()
+                    .filter(|(p, _)| *p == phase)
+                    .map(|(_, t)| *t)
+                    .collect()
+            }
+        }
+
+        /// A harness whose CPU clock is the calling thread's [`CPU`]. Inside
+        /// the encode job `pushed_batch_hook` advances it by [`ENCODE_NS`];
+        /// the CPU stage hook advances it inside the merge, row sort, pivot,
+        /// declared-statistics fold and content hash windows by that stage's
+        /// constant; the commit-build phase hook advances it by
+        /// [`COMMIT_BUILD_NS`]. The encode and commit-build phase hooks log
+        /// their thread. `gate` is attached when given.
+        fn cpu_harness(
+            config: IngestConfig,
+            store: Arc<dyn ObjectStoreBackend>,
+            gate: Option<Arc<ravel_cpu_gate::WriteGate>>,
+        ) -> CpuHarness {
+            let timings = Arc::new(std::sync::OnceLock::<Arc<LogStageTimings>>::new());
+            let seen = Arc::clone(&timings);
+            let threads: PhaseThreads = Arc::default();
+            let log = Arc::clone(&threads);
+            let h = Harness::spawn_seeded(config, store, move |ctx| {
+                ctx.stage_timings
+                    .set_test_cpu_clock(Arc::new(|| CPU.with(Cell::get)));
+                ctx.stage_timings.set_test_cpu_hook(Arc::new(|stage| {
+                    advance(match stage {
+                        LogCpuStage::Merge => MERGE_NS,
+                        LogCpuStage::RowSort => ROW_SORT_NS,
+                        LogCpuStage::Pivot => PIVOT_NS,
+                        LogCpuStage::DeclaredStatFold => FOLD_NS,
+                        LogCpuStage::ContentHash => CONTENT_HASH_NS,
+                        _ => 0,
+                    });
+                }));
+                let _ = seen.set(Arc::clone(&ctx.stage_timings));
+                let _ = ctx
+                    .pushed_batch_hook
+                    .set(Arc::new(|_: &ColumnarLogBatch| advance(ENCODE_NS)));
+                let _ = ctx.phase_hook.set(Arc::new(move |phase| {
+                    if matches!(phase, FlushPhase::Encode | FlushPhase::CommitBuild) {
+                        log.lock()
+                            .expect("thread log lock")
+                            .push((phase, std::thread::current().id()));
+                    }
+                    if phase == FlushPhase::CommitBuild {
+                        advance(COMMIT_BUILD_NS);
+                    }
+                }));
+                if let Some(gate) = gate {
+                    ctx.write_gate.set(gate);
+                }
+            });
+            let timings = Arc::clone(timings.get().expect("configure ran"));
+            CpuHarness {
+                h,
+                timings,
+                threads,
+            }
+        }
+
+        /// A store that advances the calling thread's [`CPU`] by [`PUT_NS`]
+        /// inside the data object PUT and by [`PUBLISH_NS`] inside the commit
+        /// record PUT.
+        fn cpu_advancing_store() -> Arc<dyn ObjectStoreBackend> {
+            Arc::new(AdvancingStore {
+                inner: MemoryStore::new(),
+                advance: Arc::new(|ns| advance(u64::try_from(ns).expect("non-negative"))),
+                get_advances: Vec::new(),
+                put_advances: vec![
+                    ("/l/l0/", i64::try_from(PUT_NS).expect("fits")),
+                    ("/l/c/", i64::try_from(PUBLISH_NS).expect("fits")),
+                ],
+            })
+        }
+
+        /// Sends one strict single-record write for `tenant` and returns its
+        /// ack.
+        async fn strict_write_one_for(
+            h: &Harness,
+            tenant: TenantId,
+        ) -> Result<CommitToken, LogWriteError> {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            h.tx.send(LogShardMsg::Write {
+                arrival: false,
+                tenant,
+                records: vec![norm_record(&[("service.name", "api")], "scope", 1_000, "x")].into(),
+                ack: Some(ack_tx),
+                charge: None,
+            })
+            .await
+            .expect("send write");
+            ack_rx.await.expect("ack sender not dropped")
+        }
+
+        fn totals(snap: &crate::stage_timing::LogCpuSnapshot, stage: LogCpuStage) -> (u64, u64) {
+            let t = snap
+                .get(stage)
+                .unwrap_or_else(|| panic!("{} recorded no sample", stage.name()));
+            (t.samples, t.total_ns)
+        }
+
+        /// With no write gate the encode job runs inside the flush task's
+        /// poll, on the flush task's thread. Every stage the fake clock moves
+        /// in records exactly its own distinct figure: `buffer_merge` 11 ns,
+        /// `encode_row_sort` 13 ns, `encode_pivot` 17 ns (the pivot window
+        /// less the row sort inside it), `declared_stats_fold` 19 ns,
+        /// `content_hash` 23 ns, `put` 29 ns, `commit_build` 7 ns and
+        /// `commit_publish` 31 ns. The job's CPU is recorded as `encode_job`
+        /// and carved out of that poll, so `flush_task` holds 7 + 29 + 31 ns
+        /// and not the 1,000,072 ns of the job besides.
+        #[tokio::test]
+        async fn cpu_stages_carve_the_inline_encode_out_of_the_flush_task() {
+            let store = cpu_advancing_store();
+            // Declares `n` and `flag`, so the flush folds declared statistics,
+            // and no clustering key, so the rows are sorted into writer order.
+            put_order_layout(store.as_ref(), false).await;
+            let c = cpu_harness(flush_on_first(), store, None);
+            strict_write_one_for(&c.h, order_tenant())
+                .await
+                .expect("strict write commits");
+            let encode_threads = c.threads_of(FlushPhase::Encode);
+            let flush_threads = c.threads_of(FlushPhase::CommitBuild);
+            c.h.shutdown().await;
+
+            assert_eq!(
+                encode_threads, flush_threads,
+                "the ungated encode job runs on the flush task's thread"
+            );
+            assert_eq!(encode_threads.len(), 1);
+            let snap = c.timings.cpu_snapshot();
+            assert_eq!(totals(&snap, LogCpuStage::EncodeJob), (1, JOB_NS + FOLD_NS));
+            assert_eq!(
+                totals(&snap, LogCpuStage::FlushTask).1,
+                COMMIT_BUILD_NS + PUT_NS + PUBLISH_NS,
+                "the inline encode is carved out of the flush task's poll"
+            );
+            assert_eq!(
+                totals(&snap, LogCpuStage::CommitBuild),
+                (1, COMMIT_BUILD_NS)
+            );
+            let (put_samples, put_ns) = totals(&snap, LogCpuStage::Put);
+            assert_eq!(put_ns, PUT_NS);
+            assert!(
+                (1..=2).contains(&put_samples),
+                "one PUT attempt polls once, or twice if it parks: {put_samples}"
+            );
+            let (publish_samples, publish_ns) = totals(&snap, LogCpuStage::CommitPublish);
+            assert_eq!(publish_ns, PUBLISH_NS);
+            assert!(
+                (1..=3).contains(&publish_samples),
+                "one publish attempt and its evidence read: {publish_samples}"
+            );
+            // The harness spawns its actor without the router's wrapper.
+            assert_eq!(snap.get(LogCpuStage::ShardActor), None);
+            assert_eq!(totals(&snap, LogCpuStage::Merge), (1, MERGE_NS));
+            assert_eq!(totals(&snap, LogCpuStage::RowSort), (1, ROW_SORT_NS));
+            assert_eq!(totals(&snap, LogCpuStage::Pivot), (1, PIVOT_NS));
+            assert_eq!(totals(&snap, LogCpuStage::DeclaredStatFold), (1, FOLD_NS));
+            assert_eq!(
+                totals(&snap, LogCpuStage::ContentHash),
+                (1, CONTENT_HASH_NS)
+            );
+            assert_eq!(snap.get(LogCpuStage::PageTasks), None);
+            for stage in [
+                LogCpuStage::EncSortGroup,
+                LogCpuStage::EncColumnBuild,
+                LogCpuStage::EncPageEncode,
+                LogCpuStage::EncGroupLayout,
+                LogCpuStage::EncSectionZstd,
+                LogCpuStage::EncBloom,
+                LogCpuStage::EncPostings,
+                LogCpuStage::EncSkipKeyIdx,
+                LogCpuStage::EncFraming,
+            ] {
+                assert_eq!(
+                    snap.get(stage).map(|t| t.samples),
+                    Some(1),
+                    "{} records one sample per flush",
+                    stage.name()
+                );
+            }
+        }
+
+        /// With a write gate above its floor the encode job runs on the
+        /// blocking pool, on a thread other than the flush task's:
+        /// `encode_job` records the job once per flush, and the flush task's
+        /// figure is not reduced by it, because the carve lands on the thread
+        /// that ran the job. One permit leaves no page task a permit, so
+        /// `page_tasks` records nothing.
+        #[tokio::test]
+        async fn a_gated_encode_job_is_its_own_sample_and_leaves_the_flush_task_alone() {
+            let gate = Arc::new(ravel_cpu_gate::WriteGate::new(
+                ravel_cpu_gate::CpuGateConfig {
+                    inline_floor_bytes: 0,
+                    ..ravel_cpu_gate::CpuGateConfig::with_permits(1)
+                },
+                Arc::new(ravel_cpu_gate::InstantClock::new()),
+            ));
+            let c = cpu_harness(
+                flush_on_first(),
+                Arc::new(MemoryStore::new()),
+                Some(Arc::clone(&gate)),
+            );
+            strict_write_one(&c.h).await.expect("first flush commits");
+            strict_write_one(&c.h).await.expect("second flush commits");
+            let encode_threads = c.threads_of(FlushPhase::Encode);
+            let flush_threads = c.threads_of(FlushPhase::CommitBuild);
+            c.h.shutdown().await;
+
+            assert_eq!(encode_threads.len(), 2);
+            assert_eq!(flush_threads.len(), 2);
+            for job in &encode_threads {
+                assert!(
+                    !flush_threads.contains(job),
+                    "the gated encode job ran on a flush task's thread: {encode_threads:?} \
+                     {flush_threads:?}"
+                );
+            }
+            let snap = c.timings.cpu_snapshot();
+            assert_eq!(totals(&snap, LogCpuStage::EncodeJob), (2, 2 * JOB_NS));
+            assert_eq!(
+                totals(&snap, LogCpuStage::FlushTask).1,
+                2 * COMMIT_BUILD_NS,
+                "an encode on another thread is not carved out of the flush task"
+            );
+            assert_eq!(snap.get(LogCpuStage::PageTasks), None);
+        }
+
+        /// A data PUT that fails until its retries run out still records the
+        /// flush task's and the PUT's polls, and no commit is built or
+        /// published.
+        #[tokio::test]
+        async fn an_exhausted_data_put_records_put_and_no_commit_publish() {
+            let max_attempts = 3;
+            let plan = FaultPlan::empty().with_rule(
+                Rule::new(Op::Put, ScriptedFault::Transient("data down".into()))
+                    .with_key_contains("/l0/"),
+            );
+            let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+            let c = cpu_harness(exhaustion_config(max_attempts), fault.clone(), None);
+            let err = strict_write_one(&c.h)
+                .await
+                .expect_err("a data PUT that always fails abandons the flush");
+            assert!(matches!(err, LogWriteError::Abandoned(_)));
+            c.h.shutdown().await;
+            assert_eq!(
+                fault.fault_count(Op::Put, FaultKind::Transient),
+                u64::from(max_attempts) + 1
+            );
+
+            let snap = c.timings.cpu_snapshot();
+            assert_eq!(totals(&snap, LogCpuStage::EncodeJob), (1, JOB_NS));
+            assert_eq!(totals(&snap, LogCpuStage::FlushTask).1, 0);
+            let (put_samples, put_ns) = totals(&snap, LogCpuStage::Put);
+            assert_eq!(put_ns, 0);
+            // Each attempt parks at most at its PUT and its backoff sleep.
+            let attempts = u64::from(max_attempts) + 1;
+            assert!(
+                (1..=2 * attempts).contains(&put_samples),
+                "PUT polls {put_samples} outside 1..={}",
+                2 * attempts
+            );
+            assert_eq!(snap.get(LogCpuStage::CommitBuild), None);
+            assert_eq!(snap.get(LogCpuStage::CommitPublish), None);
+        }
+
+        /// A stream-id collision refuses the object at `finish`: like
+        /// `encode`, no `encode_job` sample and none of its nested stages.
+        /// The refused job's CPU is still carved out of the flush task.
+        #[tokio::test]
+        async fn a_stream_id_collision_records_no_encode_job() {
+            let c = cpu_harness(flush_on_first(), Arc::new(MemoryStore::new()), None);
+            let good = norm_record(&[("service.name", "api")], "scope", 1_000, "x");
+            let mut collider = good.clone();
+            collider.stream_attrs = b"deliberately-different-attrs".as_slice().into();
+            let (ack_tx, ack_rx) = oneshot::channel();
+            c.h.tx
+                .send(LogShardMsg::Write {
+                    arrival: false,
+                    tenant: TenantId::new("acme"),
+                    records: vec![good, collider].into(),
+                    ack: Some(ack_tx),
+                    charge: None,
+                })
+                .await
+                .expect("send write");
+            let err = ack_rx
+                .await
+                .expect("ack sender not dropped")
+                .expect_err("a stream-id collision fails the flush");
+            assert!(matches!(err, LogWriteError::StreamIdCollision(_)));
+            assert_eq!(c.h.metrics.snapshot().stream_id_collisions, 1);
+            c.h.shutdown().await;
+
+            let snap = c.timings.cpu_snapshot();
+            assert_eq!(
+                snap.stages().collect::<Vec<_>>(),
+                vec![LogCpuStage::FlushTask, LogCpuStage::Merge],
+                "a refused encode records none of its stages"
+            );
+            assert_eq!(totals(&snap, LogCpuStage::FlushTask).1, 0);
+            assert_eq!(totals(&snap, LogCpuStage::Merge), (1, MERGE_NS));
+        }
     }
 }
 

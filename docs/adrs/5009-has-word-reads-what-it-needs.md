@@ -103,6 +103,9 @@ of it again.** A count needs body plus BLOOM, 6.2 GB. Q01 reads 24.0 GB.
      over ASCII, non-ASCII and invalid-UTF-8 inputs pins it to today's
      implementation.
    - The pushed filter and the UDF keep calling the one shared function.
+   - The 2026-12-15 word pre-check amendment below lets the reader reject an
+     all-ASCII value without tokenizing it when the value lacks the query
+     tokens' bytes; the matcher still decides every other value.
 3. **An OR of `has_word` on one column is pushed down.** A disjunction whose
    arms are all `has_word(col, lit)` on the same column becomes one
    `Predicate::AnyHasWord { column, words }`.
@@ -282,3 +285,62 @@ plan, which also carries its tail bytes into the scan. A test that used an
 attribute equality alone as its whole-object plan vehicle moves to another
 shape: ravel-server's `cache_admit_tail` tests use a partial `ts` window.
 docs/query-engine.md lists the shapes that plan from the tail.
+
+## Amendment (2026-12-15): a byte pre-check rejects ASCII values before the tokenizer
+
+<!-- amendment-applies: sections="Decision" pointer="2026-12-15 word pre-check amendment" -->
+
+Issue #5198. Decision 2 tokenizes every value a `has_word` arm evaluates. On
+the tenant, 42.02 percent of a hot Q01's samples sat in the tokenizer under
+the phrase matcher, and 75.6 percent of the evaluated bodies did not hold the
+word's bytes (388,354,845 rows evaluated, 94,902,425 holding the bytes; #5198,
+result comment of 2026-12-15). This amendment puts a page-level byte
+pre-check in front of the matcher for a `HasWord` or `AnyHasWord` arm on a
+string column. Decision 2's matcher, and its results, are unchanged.
+
+1. **What is searched.** For a `HasWord` phrase, its distinct query tokens,
+   longest first, at most three, each required. For an `AnyHasWord` list of
+   at most eight words, none without tokens, the longest token of each word,
+   one of them required. The needles are the tokenizer's output for the
+   query, so a word past the 64-byte token cap is searched as the token the
+   tokenizer cut from it, not as written. A `HasWordTree` arm, a query with
+   no tokens, and a longer list get no pre-check. Each needle is searched
+   over the whole page in one ASCII-lowercased copy of the page's value
+   buffer, shared by the needles, and a hit counts for a row only when it
+   lies wholly inside the row's cell.
+2. **What may be rejected.** A row is rejected unread only when its cell is
+   not a hit and every byte of the cell is below 0x80. For a phrase a cell
+   is a hit only when it holds every needle, so a cell holding some of them
+   but not all is rejected too. For an `AnyHasWord` list only each word's
+   longest token is a needle, so a cell holding none of those is rejected
+   even when it holds another token of a word. For such a cell the
+   tokenizer emits the ASCII-lowercased bytes of each alphanumeric run cut
+   at 64 bytes, so any token it emits occurs in the cell ASCII
+   case-insensitively. A cell with a higher byte goes to the matcher whether
+   it has a hit or not, because Unicode case folding lets it hold a token
+   without its ASCII bytes (U+212A KELVIN SIGN folds to `k`, U+0130 to `i`).
+   A hit never accepts a row: the matcher decides it.
+3. **When it runs.** On a plain page, when the selected rows times 10
+   (`WORD_PAGE_DENSITY`) are at least the page's rows; on a dictionary page,
+   when they are at least its entries, once per dictionary for the blocks
+   sharing it, the verdict kept in the arm's per-entry memo. A sparser
+   selection on a plain page runs the matcher on each selected present
+   cell. On a dictionary, once a dense block has stored the dictionary's
+   word pass in the scan's memo, a later block sharing the dictionary
+   rejects through the stored pass whatever its density, which is sound
+   because the pass is the same one. Before any dense block has stored it,
+   a sparse block runs the matcher once per selected entry.
+
+Consequences: no persistent format, no answer and no `ScanStats` field
+changes. The ravel-sql `has_word` UDF and the overflow (`attrs_raw`) arm keep
+calling the matcher on every value. Measured 2026-12-15 on a fleet executor
+(x86_64, 16 vCPU), release build, with
+`cargo bench -p ravel-logseg --bench word_kernel -- word_kernel/`: in the
+`word_kernel` group, the one-token case at absent share 0.80 on a plain page
+with a dense selection (8,192 rows) took 1,032.4 µs as `reference` (the
+same kernel with the pre-check off) and 329.6 µs as `kernel`, from one run
+of each, back to back. The 10 versus 12 crossover above is from the
+`word_kernel_density` group of the same bench. On the kept 1B searchbench
+tenant, against the parent commit, server CPU fell by 30 to 37 percent on
+Q01, Q05 and Q57 with identical answers (issue 5198, result comment of
+2026-12-15).

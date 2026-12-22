@@ -39,7 +39,7 @@ use ravel_types::TenantId;
 const TOKEN: &str = "testtoken";
 // quay.io mirror of prom/prometheus:v3.0.0, digest-pinned: Docker Hub's
 // anonymous pull allowance is per-IP and shared across every project on a
-// runner (see ci.yml's RustFS/floci steps), so an unauthenticated pull there
+// runner (see ci.yml's RustFS step), so an unauthenticated pull there
 // fails unpredictably on a shared nightly runner; quay.io does not share that
 // allowance. The pin checker at
 // deploy/metricsbench/tests/every_comparator_pins_an_image_digest.sh only
@@ -61,6 +61,7 @@ async fn start_test_server() -> ravel_server::Running {
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),

@@ -12,6 +12,7 @@ use ravel_logseg::block::NumStat;
 use ravel_logseg::field_dir::FieldDir;
 use ravel_logseg::footer::{self, COMP_NONE, COMP_ZSTD, SortBucketWidth, SortKeyType, kind};
 use ravel_logseg::key_index;
+use ravel_logseg::page_dir::PageDir;
 use ravel_logseg::record::FieldType;
 use ravel_logseg::rlog_bloom::RlogBloomSection;
 use ravel_logseg::skip_index::SkipIndex;
@@ -1901,6 +1902,73 @@ enum EraseCommand {
         #[arg(long)]
         request_id: Option<String>,
     },
+    /// Report what the catalog HEAD and the served set establish today for
+    /// one erasure request, reading object storage only (ADR-5060 decision
+    /// 5.4). Three checks, each with its own verdict: the request (its
+    /// `.dreq` and `.done`); the served set (no served
+    /// object is one the request's rewrites superseded, and every served
+    /// object is a rewrite output that applied the request, ingested after
+    /// the request, or outside its event window); and HEAD (no snapshot entry
+    /// names an object the request's rewrites superseded). Anything with no
+    /// evidence either way is unknown, with the reason; it is never reported
+    /// verified.
+    ///
+    /// A rewrite applied the request when its record's drops name the request
+    /// id; the record holds no matchers. An object was ingested after the
+    /// request when its writer-pinned ingest hour opened after the
+    /// acknowledgement plus the compactor's default clock-skew allowance.
+    ///
+    /// The request's rewrites are found only in the buckets the completion
+    /// names. A completion an older server wrote may name none; then the HEAD
+    /// check, and the served-set check when it serves any object, carry an
+    /// unknown finding and the run is never verified. A named bucket that
+    /// could not be listed, whose listed rewrite records could not be read,
+    /// do not decode or include none that applied the request, or whose gone
+    /// records cannot be placed at the old end of the applying rewrites'
+    /// chains, leaves what was superseded
+    /// there unknown: the HEAD check carries an unknown finding for it
+    /// whether HEAD exists or not, and the served-set check one when it
+    /// serves an object there. A HEAD entry or served object in such a
+    /// bucket, or in a bucket the completion does not name, is cleared only
+    /// when its hour opened after the request or its event range lies outside
+    /// the request's window. A record the superseded-input sweep deleted at
+    /// the old end of an applying rewrite's chain, the normal state after the
+    /// protection horizon, still verifies: that bucket gets no finding of its
+    /// own, and a HEAD entry or served object there also clears when its
+    /// chain reaches a rewrite that applied the request. A read that fails
+    /// other than not-found is not taken for such a deletion. The report
+    /// gives the number of buckets the completion names.
+    ///
+    /// Verified means the served set and HEAD agree with the completion. It
+    /// does not mean the bucket is clean: superseded inputs stay until the
+    /// superseded-input sweep deletes them (longer under a legal hold), and
+    /// noncurrent object versions remain. Backups and copied or restored
+    /// buckets are outside it, and HEAD's postings and other index or
+    /// statistics objects are not checked.
+    ///
+    /// Exit codes: 0 verified; 3 unknown (no check failed, at least one has
+    /// no evidence); 4 failed (an object the completion's rewrites
+    /// superseded is still served or named by HEAD); 5 pending (a `.dreq`
+    /// and no `.done`; the other checks do not run); 6 could-not-read (a
+    /// store read failed and no check failed); 2 for an argument error; 1 for
+    /// any other error before a check runs, such as an invalid request id.
+    Verify {
+        #[arg(long)]
+        tenant: String,
+        #[arg(long, value_enum)]
+        signal: SignalArg,
+        #[arg(long)]
+        request_id: String,
+        /// The tenant's shard count for the served-set resolve. Defaults to
+        /// the provisioning record's current ceiling; when both are present
+        /// they must agree. A count below a shard HEAD or the completion
+        /// names makes the served-set check unknown.
+        #[arg(long)]
+        shards: Option<u32>,
+        /// Print the report as one JSON document with the same fields.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2262,6 +2330,49 @@ enum InspectCommand {
         #[arg(long)]
         entries: bool,
     },
+    /// Read a count-index object (`.cidx`, ADR-5255) through the ranged
+    /// reader path: one tail read, then the range the parse asks for. Prints
+    /// the container version, kind and grammar version, the binding header,
+    /// the OBJECTS list, META, the term count and every ranged read issued.
+    /// For a store key, the key is rebuilt from the header's tenant,
+    /// signal, shard, hour and input_set_hash and compared with the key
+    /// given, segment by segment; with `--verify` the blake3 segment too,
+    /// against the blake3 of the bytes read. A mismatch exits 3 naming the
+    /// segment. A local file has no key: its binding is not checked against
+    /// one, and the report says so. Exit codes: 0 done; 1 an I/O, store or
+    /// other error; 2 a usage error; 3 corrupt (a crc32c or grammar check
+    /// failed, or the header's binding differs from the key; typed reason
+    /// printed); 4 incompatible (a container version, kind, grammar version,
+    /// binding kind, column, token class or tokenizer this build does not
+    /// read); 5 the whole object's blake3 differs from `--expect-blake3`.
+    /// With `--json`, a failure with no report prints `{"error",
+    /// "exit_code"}` instead.
+    Cidx {
+        /// Local file path or object store key.
+        key: String,
+        /// Fold this word with the tokenizer, as `has_word` folds its
+        /// argument (lowercased, cut to 64 bytes), look the folded term up,
+        /// and print its df, rows_total and per-block row counts, or "no
+        /// entry for" the folded term. A word that folds to no token or to
+        /// more than one is a usage error.
+        #[arg(long, value_name = "WORD")]
+        term: Option<String>,
+        /// Print the N terms with the highest df, ties by term bytes, with
+        /// df and rows_total. Reads the whole DICT section.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        top: Option<u64>,
+        /// Read the rest of the object, report every section crc32c and run
+        /// every whole-object check (each DICT block and payload).
+        #[arg(long)]
+        verify: bool,
+        /// With `--verify`, the whole object's expected blake3 (64 hex
+        /// digits), as a reference carries it.
+        #[arg(long, value_name = "HEX", requires = "verify", value_parser = ravel_cli::cidx::parse_blake3)]
+        expect_blake3: Option<[u8; 32]>,
+        /// Print the report as one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2403,6 +2514,7 @@ impl ScratchArgs {
             run_block_records: self.run_block_records,
             range_records: self.range_records,
             merge_resident_ceiling_bytes: None,
+            merge_cursor_budget_bytes: None,
             geometry_floor_decoded_rows: None,
             declared_stat_aggregates: maintain::DeclaredStatAggregates::default(),
         };
@@ -2454,8 +2566,8 @@ enum CompatCommand {
     /// `sys/compat` keeps writing the baseline version to unprovisioned paths
     /// and to buckets it first touches after the activation.
     Activate {
-        /// The family to activate: rseg, rlog, rspan, a catalog family, or a
-        /// record family.
+        /// The family to activate: rseg, rlog, rspan, a catalog family, a
+        /// record family, or didx.
         #[arg(long)]
         family: String,
         /// The version to activate, exactly one above the current active one.
@@ -2763,10 +2875,12 @@ enum MaintainCommand {
         /// byte-for-byte (report line order included). Refused at 0.
         ///
         /// MEMORY: each bucket's merge carries its OWN tracker (ADR-0979), and
-        /// each is given a per-bucket SHARE of the merge cursor budget so the
-        /// whole N-bucket run still fits one box. ADR-0979's default merge cursor
+        /// by default each is given a per-bucket SHARE of the merge cursor
+        /// budget so the whole N-bucket run still fits one box; with
+        /// --merge-cursor-budget-bytes each bucket gets that value instead and
+        /// N buckets may hold N times it. ADR-0979's default merge cursor
         /// budget is DEFAULT_MERGE_CURSOR_BUDGET_BYTES = 20 GiB, sized against a
-        /// single 30 GB reference box; when you have not configured a budget,
+        /// single 30 GB reference box; without --merge-cursor-budget-bytes,
         /// compact-tenant sets each bucket's budget to 20 GiB / N (integer
         /// division, floor). So each concurrent bucket may hold up to ~20 GiB / N
         /// of cursor budget plus its in-progress writer split target
@@ -2789,6 +2903,19 @@ enum MaintainCommand {
         /// total in-flight reads can reach N times --input-read-concurrency.
         #[arg(long, value_name = "N", default_value_t = 1)]
         bucket_concurrency: usize,
+        /// The merge cursor budget of EACH bucket, in bytes. It is never
+        /// divided by --bucket-concurrency, and it is also the bucket's RLOG
+        /// resident ceiling, so N concurrent buckets may hold N times it. The
+        /// log part target derivation deducts N times it from the host's
+        /// memory, so a large value makes log parts smaller. Unset, each
+        /// bucket gets the 20 GiB default divided by N (7158278826 bytes at
+        /// N=3; on one measured run, five of eight buckets of a one billion
+        /// row tenant needed more). Refused at 0, and, when the host memory
+        /// can be read, when N times it exceeds the host's memory less the
+        /// overhead reserve. The report's merge_cursor_budget_bytes line
+        /// prints the value each bucket runs with.
+        #[arg(long, value_name = "BYTES")]
+        merge_cursor_budget_bytes: Option<u64>,
         /// The zstd level an RLOG compaction writes its L1 segments at. Higher
         /// levels store smaller segments for more compaction CPU; reads decode
         /// any level the same way. Refused outside 1..=22. Default 3 (the
@@ -3692,6 +3819,21 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
     if let Some(scratch) = command_scratch(&cli.command) {
         scratch.options()?;
     }
+    if let Command::Maintain {
+        command:
+            MaintainCommand::CompactTenant {
+                merge_cursor_budget_bytes,
+                bucket_concurrency,
+                ..
+            },
+    } = &cli.command
+    {
+        maintain::check_merge_cursor_budget(
+            *merge_cursor_budget_bytes,
+            *bucket_concurrency,
+            ravel_maintain::detect_host_memory_total_bytes(),
+        )?;
+    }
     if matches!(
         cli.command,
         Command::Store {
@@ -3980,6 +4122,57 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             }
             catalog::inspect_kidx(&leaves, entries)
         }
+        Command::Inspect {
+            command:
+                InspectCommand::Cidx {
+                    key,
+                    term,
+                    top,
+                    verify,
+                    expect_blake3,
+                    json,
+                },
+        } => {
+            let source = ravel_cli::cidx::CidxSource::resolve(&cli.store, &key)?;
+            let opts = ravel_cli::cidx::CidxInspectOptions {
+                term,
+                top: top.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+                verify,
+                expect_blake3,
+            };
+            match ravel_cli::cidx::inspect_cidx(&source, &opts).await {
+                Ok(report) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else {
+                        print!("{}", ravel_cli::cidx::render_text(&report));
+                    }
+                    let code = ravel_cli::cidx::exit_code_for(&report);
+                    if code != 0 {
+                        if let Some(err) = report.verify.as_ref().and_then(|v| v.error.as_ref()) {
+                            eprintln!("error: {err}");
+                        } else {
+                            eprintln!("error: blake3 differs from --expect-blake3");
+                        }
+                        std::process::exit(code);
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "error": err.to_string(),
+                                "exit_code": err.exit_code(),
+                            })
+                        );
+                    }
+                    std::process::exit(err.exit_code());
+                }
+            }
+        }
         Command::Catalog {
             command:
                 CatalogCommand::Inspect {
@@ -4078,6 +4271,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     max_l1_part_bytes,
                     input_read_concurrency,
                     bucket_concurrency,
+                    merge_cursor_budget_bytes,
                     compaction_zstd_level,
                     emit_declared_stat_aggregates,
                     scratch,
@@ -4089,6 +4283,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 declared_stat_aggregates: maintain::DeclaredStatAggregates::from_emit(
                     emit_declared_stat_aggregates,
                 ),
+                merge_cursor_budget_bytes,
                 ..scratch.options()?
             };
             maintain::compact_tenant(
@@ -4597,6 +4792,33 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             };
             ravel_cli::erase::status(store::build_store(&cli.store)?, &tenant, signal, request_id)
                 .await
+        }
+        Command::Erase {
+            command:
+                EraseCommand::Verify {
+                    tenant,
+                    signal,
+                    request_id,
+                    shards,
+                    json,
+                },
+        } => {
+            let request_id = uuid::Uuid::parse_str(&request_id)
+                .map_err(|_| anyhow::anyhow!("--request-id {request_id:?} is not a valid UUID"))?;
+            let report = ravel_cli::erase::verify(
+                store::build_store(&cli.store)?,
+                &tenant,
+                signal,
+                request_id,
+                shards,
+                now_ns()?,
+            )
+            .await;
+            ravel_cli::erase::write_verify_report(&mut std::io::stdout().lock(), &report, json)?;
+            if report.exit_code != ravel_cli::erase::VERIFY_EXIT_VERIFIED {
+                std::process::exit(report.exit_code);
+            }
+            Ok(())
         }
         Command::Agents { command } => run_agents(command, &cli.store, &cli.tenancy).await,
         Command::Idem {
@@ -5516,7 +5738,8 @@ fn rlog_stat_value(ty: FieldType, bits: u64) -> String {
 /// and summary, the sort descriptor and clustering generation (ADR-2135), the
 /// section table, the level-0 skip index (one line per block plus its numeric
 /// column stats), the stream directory, the field directory, the columns
-/// BLOOM covers, and, when the object carries one, the crc-verified KEY_IDX
+/// BLOOM covers, the PAGE_DIR row groups and per-group extents (#3275), and,
+/// when the object carries one, the crc-verified KEY_IDX
 /// summary. Every decode is the reader's own path, so a corrupt SKIP_IDX or a
 /// section crc mismatch surfaces as a typed error with a non-zero exit, never a
 /// panic. BLOOM also goes through `read_section`, so its whole-section crc is
@@ -5661,6 +5884,53 @@ fn rlog_inspect(bytes: &[u8]) -> anyhow::Result<()> {
         let (name, column_kind) = rlog_footprint::column_name(column_id, &field_dir);
         println!("  column_id={column_id} name={name} kind={column_kind}");
     }
+
+    // Page directory: row-group count, per-group extents and chunk counts (#3275).
+    let page_raw = read_section(bytes, section(kind::PAGE_DIR)?, &cfg)
+        .map_err(|err| anyhow::anyhow!("failed to read page directory section: {err}"))?;
+    let page_dir = PageDir::decode(&page_raw)
+        .map_err(|err| anyhow::anyhow!("failed to decode page directory: {err}"))?;
+    let blocks_desc = section(kind::BLOCKS)?;
+    page_dir
+        .validate_extents(blocks_desc.len)
+        .map_err(|err| anyhow::anyhow!("failed to validate page directory: {err}"))?;
+    let page_dir_blocks = page_dir.block_count();
+    if page_dir_blocks != skip.l0.len() as u64 {
+        anyhow::bail!(
+            "page directory covers {page_dir_blocks} blocks but skip index has {}",
+            skip.l0.len()
+        );
+    }
+    if page_dir_blocks != footer.block_count {
+        anyhow::bail!(
+            "page directory covers {page_dir_blocks} blocks but footer counts {}",
+            footer.block_count
+        );
+    }
+    page_dir
+        .validate_dict_columns(&field_dir)
+        .map_err(|err| anyhow::anyhow!("failed to validate page directory: {err}"))?;
+    let max_group_blocks = page_dir
+        .groups
+        .iter()
+        .map(|g| g.block_count)
+        .max()
+        .unwrap_or(0);
+    println!("page_dir ({} row_group(s)):", page_dir.groups.len());
+    for (i, group) in page_dir.groups.iter().enumerate() {
+        println!(
+            "  row_group[{i}] first_block={} block_count={} chunks={}",
+            group.first_block,
+            group.block_count,
+            group.chunks.len(),
+        );
+    }
+    println!(
+        "  row_groups {}, blocks {}, group_target_blocks implied >= {}",
+        page_dir.groups.len(),
+        page_dir_blocks,
+        max_group_blocks,
+    );
 
     // KEY_IDX is optional: an object written without declared key-index fields
     // has no section and prints no summary.
@@ -8815,6 +9085,57 @@ mod tests {
         );
     }
 
+    /// `--merge-cursor-budget-bytes` parses on `compact-tenant` into its field
+    /// and is refused on `compact-bucket`, which runs one bucket and has no
+    /// per-bucket split to override.
+    ///
+    /// Shown failing: with the field's `#[arg(long, ...)]` changed to
+    /// `#[arg(skip)]`, the `compact-tenant` parse is refused.
+    #[test]
+    fn merge_cursor_budget_flag_is_compact_tenant_only() {
+        let cli = Cli::try_parse_from([
+            "ravel",
+            "maintain",
+            "compact-tenant",
+            "--tenant",
+            "acme",
+            "--signal",
+            "logs",
+            "--merge-cursor-budget-bytes",
+            "8700000000",
+        ])
+        .expect("compact-tenant takes --merge-cursor-budget-bytes");
+        let Command::Maintain {
+            command:
+                super::MaintainCommand::CompactTenant {
+                    merge_cursor_budget_bytes,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("expected the maintain compact-tenant subcommand");
+        };
+        assert_eq!(merge_cursor_budget_bytes, Some(8_700_000_000));
+
+        let err = Cli::try_parse_from([
+            "ravel",
+            "maintain",
+            "compact-bucket",
+            "--tenant",
+            "acme",
+            "--signal",
+            "logs",
+            "--shard",
+            "0",
+            "--hour",
+            "100",
+            "--merge-cursor-budget-bytes",
+            "8700000000",
+        ])
+        .expect_err("compact-bucket has no --merge-cursor-budget-bytes");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument, "{err}");
+    }
+
     /// Without `--l1-part-memory-target-bytes` the memory split target is
     /// derived from the host memory less the overhead reserve (2 GiB from
     /// 8 GiB of memory up, the band the 32 GiB host below is in) and the
@@ -8992,6 +9313,67 @@ mod tests {
                 "the stderr note is printed for the fallback only"
             );
         }
+    }
+
+    /// `--count-index-build` is a ravel-server flag only: `maintain
+    /// compact-bucket` and `compact-tenant` refuse it as an unknown argument,
+    /// since the CLI installs no compat policy and its compactions would
+    /// publish every record without an index (reason `no_policy`). The same
+    /// argument vectors parse without the flag, so the refusal is the flag's.
+    #[test]
+    fn count_index_build_flag_is_refused_on_both_compact_commands() {
+        let bucket = [
+            "ravel",
+            "maintain",
+            "compact-bucket",
+            "--tenant",
+            "acme",
+            "--signal",
+            "logs",
+            "--shard",
+            "0",
+            "--hour",
+            "100",
+        ];
+        let tenant = [
+            "ravel",
+            "maintain",
+            "compact-tenant",
+            "--tenant",
+            "acme",
+            "--signal",
+            "logs",
+        ];
+        for base in [&bucket[..], &tenant[..]] {
+            Cli::try_parse_from(base).expect("parses without the flag");
+            let mut argv = base.to_vec();
+            argv.push("--count-index-build");
+            let err = Cli::try_parse_from(argv).expect_err("--count-index-build is refused");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{base:?}: {err}"
+            );
+        }
+    }
+
+    /// The CLI's compactor config leaves the count-index writer off.
+    #[test]
+    fn cli_compactor_config_keeps_count_index_build_off() {
+        let (config, _) = maintain::build_compactor_config(
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(32 * GIB),
+            1,
+            DEFAULT_LEASE,
+            &maintain::ScratchOptions::default(),
+        )
+        .expect("builds");
+        assert!(!config.count_index_build);
     }
 
     /// `--no-claim` on `compact-bucket`, and its absence, reach the
@@ -9977,6 +10359,68 @@ mod tenant_kms_dispatch_tests {
     const MIGRATE: [&str; 8] = [
         "maintain", "migrate", "--tenant", TENANT, "--signal", "logs", "--shards", "1",
     ];
+
+    fn assert_no_store_request(fake: &FakeS3) {
+        assert_eq!(fake.puts(), Vec::new(), "no PUT");
+        assert_eq!(fake.gets(), Vec::<String>::new(), "no GET");
+        assert_eq!(fake.heads(), Vec::<String>::new(), "no HEAD");
+        assert_eq!(fake.lists().len(), 0, "no LIST");
+        assert_eq!(fake.deletes(), Vec::<String>::new(), "no DELETE");
+        assert_eq!(
+            fake.control_plane(),
+            Vec::<String>::new(),
+            "no control plane"
+        );
+    }
+
+    /// A refused `--merge-cursor-budget-bytes` makes no store request, not
+    /// even the tenancy read or, with `--tenant-kms-config`, the key-epoch
+    /// bootstrap that run before the compactor config is built.
+    ///
+    /// Non-vacuity: delete the `check_merge_cursor_budget` call in
+    /// `run_logged` and the first case reaches the key-epoch bootstrap, whose
+    /// refusal replaces the budget error, so the message assertion fails.
+    #[tokio::test]
+    async fn refused_merge_cursor_budget_makes_no_store_request() {
+        let (endpoint, fake) = spawn(Echo::Stored, &[]).await;
+        let file = kms_file();
+        let mut cases = vec![(
+            "0",
+            "--merge-cursor-budget-bytes must be greater than 0".to_string(),
+        )];
+        let host_known = ravel_maintain::detect_host_memory_total_bytes().is_some();
+        if host_known {
+            cases.push((
+                "18446744073709551615",
+                "--merge-cursor-budget-bytes 18446744073709551615 at 1 concurrent buckets needs"
+                    .to_string(),
+            ));
+        }
+        for (value, expected) in cases {
+            let mut command = COMPACT_TENANT.to_vec();
+            command.extend(["--merge-cursor-budget-bytes", value]);
+            let (result, _log) = run_command_logged(&endpoint, &file, &command).await;
+            let err = result.expect_err("the budget is refused");
+            assert!(
+                err.to_string().starts_with(&expected),
+                "value {value}: {err}"
+            );
+            assert_no_store_request(&fake);
+        }
+        if !host_known {
+            // No readable host memory: the host check is skipped, so the
+            // oversized value passes it and the run reaches a later refusal.
+            let mut command = COMPACT_TENANT.to_vec();
+            command.extend(["--merge-cursor-budget-bytes", "18446744073709551615"]);
+            let (result, _log) = run_command_logged(&endpoint, &file, &command).await;
+            let err = result.expect_err("a later refusal");
+            assert!(
+                !err.to_string()
+                    .starts_with("--merge-cursor-budget-bytes 18446744073709551615"),
+                "{err}"
+            );
+        }
+    }
 
     /// Non-vacuity: pass `true` for `dry_run` at the compact-bucket call site
     /// in `run_logged` and the routed-write assertion fails: every L1 part

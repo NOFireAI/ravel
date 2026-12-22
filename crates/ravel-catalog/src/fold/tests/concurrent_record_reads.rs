@@ -361,6 +361,7 @@ async fn classify_bucket_contributes_in_listing_order_when_gets_complete_in_reve
             &mut counters,
             &mut layout_drift_count,
             &mut coverage,
+            &mut crate::fold::CountIndexRefs::default(),
         )
         .await
         .expect("classify");
@@ -542,6 +543,7 @@ async fn commit_record_gets_counts_compaction_and_rewrite_records() {
             &mut counters,
             &mut layout_drift_count,
             &mut coverage,
+            &mut crate::fold::CountIndexRefs::default(),
         )
         .await
         .expect("classify");
@@ -847,6 +849,7 @@ async fn a_failing_compaction_record_read_is_counted() {
             &mut counters,
             &mut layout_drift_count,
             &mut coverage,
+            &mut crate::fold::CountIndexRefs::default(),
         )
         .await
         .expect_err("an unreadable compaction record fails the bucket");

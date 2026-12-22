@@ -13,6 +13,10 @@
 //! normalizer builds roughly the projected bytes, and the shed path builds
 //! almost nothing.
 //!
+//! For logs it also runs the `--logs-direct-decode` path (ADR-5213), whose
+//! walk builds the pieces before the projection charge: the shed there comes
+//! after the walk and builds nothing label-sized past it.
+//!
 //! The same test also pins that the projection itself stays allocation-light
 //! when a tenant's IPCrypt rules match the attributes it charges (ADR-2993
 //! decision 3): matching a rule must not copy a key per attribute or the
@@ -46,9 +50,16 @@ use ravel_ipcrypt::policy::parse_policy_file;
 use ravel_ipcrypt::rules::TenantRules;
 use ravel_object_store::ObjectStoreBackend;
 use ravel_object_store::memory::MemoryStore;
+use ravel_otlp::logs_direct::RequestBytes;
 use ravel_otlp::{IngestLimits, LogIngestLimits, SpanIngestLimits};
 use ravel_server::ingest::{IngestRequestError, IngestState, handle_export};
-use ravel_server::logs_ingest::{LogIngestRequestError, LogIngestState, handle_export_logs};
+use ravel_server::ingest_admission::PendingAckHandle;
+use ravel_server::ingest_concurrency::IngestPermitHandle;
+use ravel_server::logs_direct::{Walk, walk_request};
+use ravel_server::logs_ingest::{
+    DirectWrite, LogIngestRequestError, LogIngestState, handle_export_logs,
+    handle_export_logs_walked,
+};
 use ravel_server::normalize_reject_metrics::NormalizeRejectMetrics;
 use ravel_server::traces_ingest::{SpanIngestRequestError, SpanIngestState, handle_export_traces};
 use ravel_types::{Signal, TenantHash, TenantId};
@@ -444,6 +455,76 @@ async fn a_shed_projection_allocates_nothing_near_the_label_bytes() {
     ));
     assert_eq!(budget.shed_total(), 1);
     assert_separated("logs", projected, normalized, shed);
+
+    // Logs, direct path (ADR-5213): the walk builds the pieces first, then
+    // the projection charge is taken on the walker's total, before stream
+    // admission and the router. Pinned here: the walker's projected total is
+    // the row path's; what the walk leaves held (the pieces, whose records
+    // share one stream blob they hold once) is under a sixteenth of what the
+    // projection charges, though the walk allocates and frees more than the
+    // projection on the way, rebuilding the stream preimage per resource;
+    // and a shed on that charge answers the row path's refusal, admits no
+    // stream, leaves nothing charged and allocates under a sixteenth of the
+    // projection, so nothing label-sized is built after the walk.
+    let budget = short_budget(projected);
+    let state = logs_state(Arc::clone(&budget));
+    let wire = prost::Message::encode_to_vec(&wide_stream_log_request());
+    let region = Region::new(&INSTRUMENTED_SYSTEM);
+    let walk = walk_request(
+        &state,
+        &tenant,
+        RequestBytes::Contiguous(&wire),
+        INGEST_TS_NS,
+    );
+    let change = region.change();
+    let walked_bytes = change.bytes_allocated;
+    let held_bytes = change
+        .bytes_allocated
+        .saturating_sub(change.bytes_deallocated);
+    let Walk::Walked(walked) = walk else {
+        panic!("the walk takes a clean request");
+    };
+    assert_eq!(walked.walked().projected.get(), projected);
+    assert_eq!(walked.walked().records, UNITS);
+    let wire = bytes::Bytes::from(wire);
+    let region = Region::new(&INSTRUMENTED_SYSTEM);
+    let outcome = handle_export_logs_walked(
+        &state,
+        tenant.clone(),
+        WriteMode::Buffered,
+        *walked,
+        wire,
+        INGEST_TS_NS,
+        None,
+        &IngestPermitHandle::default(),
+        &PendingAckHandle::default(),
+    )
+    .await;
+    let shed = region.change().bytes_allocated;
+    assert!(matches!(
+        outcome,
+        DirectWrite::Done(Err(LogIngestRequestError::Write(
+            LogWriteError::BufferBudgetExceeded
+        )))
+    ));
+    assert_eq!(budget.shed_total(), 1);
+    assert_eq!(budget.in_flight_bytes(), 0);
+    assert!(
+        state.admission.usage_snapshot().is_empty(),
+        "a shed on the projection charge admits no stream"
+    );
+    println!(
+        "direct: walk allocated {walked_bytes} bytes and held {held_bytes}, shed {shed} \
+         bytes, projected {projected}"
+    );
+    assert!(
+        held_bytes < projected / 16,
+        "the walked request holds {held_bytes} bytes against a {projected}-byte projection"
+    );
+    assert!(
+        shed < projected / 16,
+        "the direct shed path allocated {shed} bytes against a {projected}-byte projection"
+    );
 
     // Traces.
     let limits = SpanIngestLimits::default();

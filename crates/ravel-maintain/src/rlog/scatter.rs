@@ -60,6 +60,17 @@
 //! unit, which gives the reservation back, before it returns, logs one line
 //! and counts the unit's rows as fallback rows on the request ledger.
 //! Errors other than refusals propagate unchanged.
+//!
+//! # The count index
+//!
+//! With [`CompactorConfig::count_index_scatter_build`] and
+//! [`CompactorConfig::count_index_build`] both on, the build of a logs output
+//! also builds its count index ([`ScatterUnit::index_plan`],
+//! docs/adrs/5255-persistent-count-index.md decision 7), under one builder
+//! budget its range workers share and [`build_sizing`] takes out of the
+//! unit's ceiling. The result is for the installed report alone
+//! ([`MergeOutput::report_only_index`]): the output is published without an
+//! index, for the reason the switch's doc gives.
 
 use std::ops::Range;
 use std::path::Path;
@@ -68,11 +79,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ravel_logseg::{LogStreamId, RlogConfig};
 use ravel_object_store::{ObjectStoreBackend, StoreError};
 
+use super::count_index::IndexPlan;
 use super::scatter_build::{
     ScatterBuildError, ScatterBuildPlan, ScatterBuildStats, WindowPlan, build_parts, plan_windows,
 };
 use super::scatter_spill::{
-    DEFAULT_GROUP_MEMORY_BYTES, SpillError, SpillParams, input_estimate, spill_inputs,
+    DEFAULT_GROUP_MEMORY_BYTES, SpillError, SpillParams, add_counters, input_estimate, spill_inputs,
 };
 use super::{
     LevelStop, MergeOutput, OutputSpec, RangeCut, RlogInputCatalog, ScratchCap, ScratchReservation,
@@ -83,7 +95,9 @@ use crate::bucket::Bucket;
 use crate::compact::DeadlineAbandonReason;
 use crate::config::CompactorConfig;
 use crate::error::{MaintainError, Result};
-use crate::rlog_scratch_extent::{ExtentError, ExtentReader, ScratchAllowance};
+use crate::rlog_scratch_extent::{
+    ExtentConfig, ExtentCounters, ExtentError, ExtentReader, ScratchAllowance,
+};
 use crate::scratch_root::ScratchRoot;
 use crate::unit_cpu::UnitCpu;
 
@@ -139,7 +153,7 @@ pub(super) enum ScatterRefusal {
     },
     /// `workers` workers of the `stage` stage need more than the unit's
     /// resident ceiling, and no fewer may run ([`build_sizing`],
-    /// [`spill_sizing`]).
+    /// [`spill_sizing_capped`]).
     #[error("{workers} {stage} workers need {need} bytes, over the unit's ceiling of {ceiling}")]
     WorkerMemory {
         stage: &'static str,
@@ -184,7 +198,7 @@ impl ScatterRefusal {
 /// What [`scatter_merge`] did with a unit.
 pub(super) enum ScatterOutcome {
     /// The route published the unit.
-    Built(MergeOutput),
+    Built(Box<MergeOutput>),
     /// The route declined the unit and released its scratch; the two-level
     /// merge builds it. [`fall_back`] has logged the refusal and put its
     /// label on the request ledger.
@@ -203,6 +217,9 @@ pub(super) struct ScatterUnit<'a> {
     pub(super) catalogs: &'a Arc<[RlogInputCatalog]>,
     pub(super) stream_ids: &'a [LogStreamId],
     pub(super) range_cut: RangeCut,
+    /// [`IndexPlan::Build`] builds the output's count index beside its parts,
+    /// for the report alone.
+    pub(super) index_plan: IndexPlan,
 }
 
 /// Settings a test pins in place of the route's derived ones.
@@ -243,12 +260,18 @@ fn route_tuning() -> RouteTuning {
 enum WorkerBound {
     /// The unit's core share.
     Cores,
-    /// The unit's resident ceiling `U`: the core share did not fit it.
+    /// The unit's resident ceiling `U`: the derived cap did not fit it. The
+    /// cap is the core share, or for a unit on the low-priority pool the
+    /// physical cores plus one, so a count bound by memory can be above the
+    /// share.
     Memory,
     /// A [`CompactorConfig`] knob, or under test a [`RouteTuning`] pin.
     Configured,
     /// The route's fixed default, [`DEFAULT_GROUP_MEMORY_BYTES`].
     Default,
+    /// The spill's cap for a unit on the low-priority pool, the physical
+    /// cores plus one, above the core share ([`spill_sizing_capped`]).
+    PhysicalCores,
 }
 
 impl WorkerBound {
@@ -258,6 +281,7 @@ impl WorkerBound {
             WorkerBound::Memory => "memory",
             WorkerBound::Configured => "configured",
             WorkerBound::Default => "default",
+            WorkerBound::PhysicalCores => "physical_cores",
         }
     }
 }
@@ -336,8 +360,17 @@ fn sizing_at(
 /// largest count up to `share` whose share fits that, so it falls with
 /// memory, down to 1. A configured count is not lowered. When the count does
 /// not fit, the route refuses with [`ScatterRefusal::WorkerMemory`].
+///
+/// `index_budget` is what the unit's count-index builders may hold together,
+/// 0 when the route builds none ([`scatter_index_budget`]). It is taken out
+/// of `U` once, before `U` is divided, so `S = (U - index_budget) / W` and
+/// the workers' shares plus the builders' stay within `U` at any `W`. Each
+/// worker's builder then gets `index_budget / W` of it when the build starts
+/// ([`super::count_index::start`]), beside its `S` and not out of it. A
+/// refusal's need counts the budget too.
 fn build_sizing(
     ceiling: u64,
+    index_budget: u64,
     part_target: u64,
     share: usize,
     configured: Option<usize>,
@@ -347,9 +380,11 @@ fn build_sizing(
         stage: "build",
         workers,
         need: range_worker_need(part_target, encode_tasks.unwrap_or(2))
-            .saturating_mul(workers as u64),
+            .saturating_mul(workers as u64)
+            .saturating_add(index_budget),
         ceiling,
     };
+    let ceiling = ceiling.saturating_sub(index_budget);
     if let Some(workers) = configured {
         let workers = workers.max(1);
         return sizing_at(ceiling, part_target, share, workers, encode_tasks)
@@ -374,6 +409,21 @@ fn build_sizing(
         .ok_or_else(|| refuse(1))
 }
 
+/// The bytes a route run under `config` keeps for its count-index builders:
+/// one [`CompactorConfig::count_index_builder_budget_bytes`] with both
+/// [`CompactorConfig::count_index_build`] and
+/// [`CompactorConfig::count_index_scatter_build`] on, else 0. It reads the
+/// configuration alone, so the route's plan and admission's prediction of it
+/// ([`predicted_route_workers`]) agree; a unit that then starts no builder,
+/// one of another signal say, runs with that much less.
+fn scatter_index_budget(config: &CompactorConfig) -> u64 {
+    if config.count_index_build && config.count_index_scatter_build {
+        config.count_index_builder_budget_bytes
+    } else {
+        0
+    }
+}
+
 /// The spill knobs [`CompactorConfig`] sets: unlike a [`RouteTuning`] pin,
 /// a configured worker count is checked against the unit's memory.
 #[derive(Debug, Clone, Copy, Default)]
@@ -384,21 +434,41 @@ struct SpillConfigured {
     group_memory_bytes: Option<u64>,
 }
 
+/// [`spill_sizing_capped`] with the derived count capped at `share`, as for
+/// every unit not on the low-priority pool.
+#[cfg(test)]
+fn spill_sizing(
+    ceiling: u64,
+    share: usize,
+    largest_input: u64,
+    configured: SpillConfigured,
+    tuning: &RouteTuning,
+) -> std::result::Result<(usize, u64, WorkerBound), ScatterRefusal> {
+    spill_sizing_capped(ceiling, share, share, largest_input, configured, tuning)
+}
+
 /// The spill's decode workers and group memory under `ceiling` on `share`
-/// cores, with `largest_input` the largest input's group price
-/// ([`input_estimate`]), the configured knobs and the pins of `tuning`.
+/// cores, a derived count capped at `cap`, with `largest_input` the largest
+/// input's group price ([`input_estimate`]), the configured knobs and the
+/// pins of `tuning`.
 ///
 /// A group holds inputs up to its group memory `G`, or one input over it,
 /// so a worker holds up to `max(G, largest_input)`. `G` is the configured
 /// group memory, or else `min(256 MiB, U / W)`. `W` is the configured count
-/// as given, even above `share`, or else the largest count up to `share`
-/// whose workers hold that within `U`, down to 1. A configured count whose
+/// as given, even above `share`, or else the largest count up to
+/// `max(cap, share)` whose workers hold that within `U`, down to 1. The cap
+/// is the share for every unit but one on the low-priority pool, whose cap
+/// [`RoutePlan::new`] raises to the physical cores plus one. A derived count
+/// at the cap is bound by [`WorkerBound::Cores`] when the cap is the share
+/// and by [`WorkerBound::PhysicalCores`] when it is above it, and one below
+/// the cap by [`WorkerBound::Memory`]. A configured count whose
 /// workers do not fit `U` together, or one worker that does not, refuses
 /// with [`ScatterRefusal::WorkerMemory`]. A [`RouteTuning`] pin wins over
 /// the configuration, and a pinned count is not checked.
-fn spill_sizing(
+fn spill_sizing_capped(
     ceiling: u64,
     share: usize,
+    cap: usize,
     largest_input: u64,
     configured: SpillConfigured,
     tuning: &RouteTuning,
@@ -431,11 +501,84 @@ fn spill_sizing(
         };
     }
     let share = share.max(1);
-    match (1..=share).rev().find(|w| need(*w) <= ceiling) {
-        Some(w) if w == share => Ok((w, group(w), WorkerBound::Cores)),
+    let cap = cap.max(share);
+    match (1..=cap).rev().find(|w| need(*w) <= ceiling) {
+        Some(w) if w == cap && cap > share => Ok((w, group(w), WorkerBound::PhysicalCores)),
+        Some(w) if w == cap => Ok((w, group(w), WorkerBound::Cores)),
         Some(w) => Ok((w, group(w), WorkerBound::Memory)),
         None => Err(refuse(1)),
     }
+}
+
+/// The spill sizing ([`spill_sizing_capped`], its derived count capped at
+/// `spill_cap`) and the build sizing ([`build_sizing`]) of a route run under
+/// `ceiling` on `share` cores, with `largest_input` the largest input's
+/// group price and the configured knobs of `config`. The spill is sized
+/// first, so a unit both stages refuse reports the spill's refusal. The
+/// count-index budget is taken out of the build's ceiling only: the builders
+/// start with the build, after the spill has ended.
+/// [`RoutePlan::new`] and [`predicted_route_workers`] both size through it;
+/// only the first passes a cap above the share.
+fn route_sizing(
+    config: &CompactorConfig,
+    tuning: &RouteTuning,
+    ceiling: u64,
+    share: usize,
+    spill_cap: usize,
+    largest_input: u64,
+) -> std::result::Result<((usize, u64, WorkerBound), BuildSizing), ScatterRefusal> {
+    let spill_configured = SpillConfigured {
+        workers: config.rlog_scatter_spill_workers,
+        group_memory_bytes: config.rlog_scatter_group_memory_bytes,
+    };
+    let spill = spill_sizing_capped(
+        ceiling,
+        share,
+        spill_cap,
+        largest_input,
+        spill_configured,
+        tuning,
+    )?;
+    let build = build_sizing(
+        ceiling,
+        scatter_index_budget(config),
+        config.rlog_memory_target_bytes(),
+        share,
+        config.level2_workers,
+        config.rlog_scatter_encode_tasks,
+    )?;
+    Ok((spill, build))
+}
+
+/// The spill workers and range workers the route would run a unit with
+/// under a resident `ceiling` and a core `share` the caller gives, sized as
+/// [`RoutePlan::new`] sizes them for a unit not on the low-priority pool,
+/// with the route's tuning ([`route_tuning`]): the spill's derived count is
+/// capped at `share` whatever
+/// [`CompactorConfig::rlog_unit_cpu_low_priority`] says, so a unit on the
+/// pool can run more spill workers than this gives. `None` when either
+/// stage's sizing refuses with [`ScatterRefusal::WorkerMemory`].
+///
+/// `largest_input` stands in for what the route sizes the spill on, the
+/// largest input's decoded group price ([`input_estimate`]). A smaller
+/// figure gives at least as many spill workers; the range workers do not
+/// read it.
+pub(super) fn predicted_route_workers(
+    config: &CompactorConfig,
+    ceiling: u64,
+    share: usize,
+    largest_input: u64,
+) -> Option<(usize, usize)> {
+    let ((spill_workers, _, _), build) = route_sizing(
+        config,
+        &route_tuning(),
+        ceiling,
+        share,
+        share,
+        largest_input,
+    )
+    .ok()?;
+    Some((spill_workers, build.range_workers))
 }
 
 /// How one route run is sized, from the unit's core share and resident
@@ -461,13 +604,48 @@ struct RoutePlan {
     /// The unit's CPU budget of `share` permits under
     /// [`CompactorConfig::rlog_unit_cpu_budget`], else none, with an idle
     /// tier under [`CompactorConfig::rlog_unit_cpu_idle_cores`], bounded
-    /// over every budgeted unit of the process at the usable cores. The
-    /// spill and the build take their permits from this one budget.
+    /// over every budgeted unit of the process at the usable cores and at
+    /// the idle CPU the process measures (issue #5202). For a unit of
+    /// [`low_priority_unit`] under
+    /// [`CompactorConfig::rlog_unit_cpu_low_priority`] with the budget off, a
+    /// low-priority budget of the usable cores' permits on the process's
+    /// low-priority pool ([`UnitCpu::low_priority`]), or none when the
+    /// process has no such pool. The spill and the build take their permits
+    /// from this one budget.
     cpu: UnitCpu,
 }
 
+/// Whether `config` runs its unit on the low-priority pool, when the
+/// process has one: the setting on, the unit CPU budget off, and a plan
+/// that holds the unit on the CPU share, limited with reason `Share` or
+/// `ShareRoute`. Not a whole-machine plan, no plan, nor a deadline-widened
+/// one on any core count.
+fn low_priority_unit(config: &CompactorConfig) -> bool {
+    config.rlog_unit_cpu_low_priority
+        && !config.rlog_unit_cpu_budget
+        && config.unit_cpu.is_some_and(|plan| {
+            plan.limited()
+                && matches!(
+                    plan.reason,
+                    crate::cpu_share::CpuShareReason::Share
+                        | crate::cpu_share::CpuShareReason::ShareRoute
+                )
+        })
+}
+
+/// Whether a unit of `config` punches holes in the scratch it releases
+/// ([`ExtentConfig::punch_released`]), `low_priority` being whether it runs
+/// on the low-priority pool. It does except under the plain unit CPU budget,
+/// the arm of [`RoutePlan::new`] that takes [`UnitCpu::for_unit`], on any
+/// core count. The punches throttle the build, so the punch stays wherever
+/// no measured run shows ingest keeps its cores without it: with the budget
+/// off, with idle cores, and at low priority (issue #5385).
+fn punches_released_scratch(config: &CompactorConfig, low_priority: bool) -> bool {
+    low_priority || !config.rlog_unit_cpu_budget || config.rlog_unit_cpu_idle_cores
+}
+
 impl RoutePlan {
-    /// The spill's workers and group memory from [`spill_sizing`], the
+    /// The spill's workers and group memory from [`spill_sizing_capped`], the
     /// build's range workers, `E` and window budget from [`build_sizing`].
     /// The column pair cap is the published writer's dynamic column cap.
     ///
@@ -490,6 +668,16 @@ impl RoutePlan {
     /// Each refusal is [`ScatterRefusal::WorkerMemory`], as is one worker of
     /// either stage that does not fit `U`. A configured value is logged with
     /// its bound as `configured`.
+    ///
+    /// The unit's CPU mode is decided before the spill is sized. A unit of
+    /// [`low_priority_unit`] asks for a low-priority budget
+    /// ([`UnitCpu::low_priority`] on the usable cores). When it gets one, the
+    /// spill's derived count is capped at `max(share, P + 1)`, `P` being the
+    /// physical cores of the process's affinity mask capped by the usable
+    /// cores ([`crate::unit_cpu::physical_cores`]), or at the share when
+    /// those cannot be read. Every other unit, and one whose process has no
+    /// low-priority pool, is sized at the share and takes the budget the
+    /// unit CPU budget settings give it, or none.
     fn new(
         config: &CompactorConfig,
         tuning: &RouteTuning,
@@ -498,15 +686,21 @@ impl RoutePlan {
         let usable = usable_cores();
         let share = config.unit_core_share(usable);
         let ceiling = config.merge_resident_ceiling();
-        let spill_configured = SpillConfigured {
-            workers: config.rlog_scatter_spill_workers,
-            group_memory_bytes: config.rlog_scatter_group_memory_bytes,
+        let low_priority = if low_priority_unit(config) {
+            Some(UnitCpu::low_priority(usable)).filter(UnitCpu::is_low_priority)
+        } else {
+            None
         };
-        let (spill_workers, group_memory_bytes, spill_bound) =
-            spill_sizing(ceiling, share, largest_input, spill_configured, tuning)?;
+        let spill_cap = match low_priority {
+            Some(_) => crate::unit_cpu::physical_cores(usable)
+                .map_or(share, |physical| share.max(physical.saturating_add(1))),
+            None => share,
+        };
+        let ((spill_workers, group_memory_bytes, spill_bound), build) =
+            route_sizing(config, tuning, ceiling, share, spill_cap, largest_input)?;
         let group_bound = if tuning
             .group_memory_bytes
-            .or(spill_configured.group_memory_bytes)
+            .or(config.rlog_scatter_group_memory_bytes)
             .is_some()
         {
             WorkerBound::Configured
@@ -515,13 +709,6 @@ impl RoutePlan {
         } else {
             WorkerBound::Memory
         };
-        let build = build_sizing(
-            ceiling,
-            config.rlog_memory_target_bytes(),
-            share,
-            config.level2_workers,
-            config.rlog_scatter_encode_tasks,
-        )?;
         let encode_bound = if config.rlog_scatter_encode_tasks.is_some() {
             WorkerBound::Configured
         } else if build.encode_tasks == share.max(1) {
@@ -529,10 +716,14 @@ impl RoutePlan {
         } else {
             WorkerBound::Memory
         };
-        let cpu = match (config.rlog_unit_cpu_budget, config.rlog_unit_cpu_idle_cores) {
-            (true, true) => UnitCpu::for_unit_with_idle(share, usable),
-            (true, false) => UnitCpu::for_unit(share),
-            (false, _) => UnitCpu::off(),
+        let punch_released = punches_released_scratch(config, low_priority.is_some());
+        let cpu = match low_priority {
+            Some(cpu) => cpu,
+            None => match (config.rlog_unit_cpu_budget, config.rlog_unit_cpu_idle_cores) {
+                (true, true) => UnitCpu::for_unit_with_idle(share, usable),
+                (true, false) => UnitCpu::for_unit(share),
+                (false, _) => UnitCpu::off(),
+            },
         };
         Ok(RoutePlan {
             share,
@@ -542,6 +733,10 @@ impl RoutePlan {
                 column_pair_cap: tuning
                     .column_pair_cap
                     .unwrap_or(RlogConfig::default().max_dynamic_columns),
+                extent: ExtentConfig {
+                    punch_released,
+                    ..ExtentConfig::default()
+                },
                 cpu: cpu.clone(),
                 ..SpillParams::for_unit(config)
             },
@@ -791,11 +986,18 @@ struct SpillRead {
 }
 
 /// What one route run inside its scratch unit ended with: the parts, the
-/// build's figures, the window plan they were checked against and the
-/// spill's read figures, or a refusal with the rows the spill had read when
-/// it was decided (`None` when the spill stopped partway).
+/// build's figures, the window plan they were checked against, the spill's
+/// read figures and the readers' counters summed after the build, or a
+/// refusal with the rows the spill had read when it was decided (`None` when
+/// the spill stopped partway).
 enum InUnit {
-    Built(MergeOutput, Box<ScatterBuildStats>, WindowPlan, SpillRead),
+    Built(
+        Box<MergeOutput>,
+        Box<ScatterBuildStats>,
+        WindowPlan,
+        SpillRead,
+        ExtentCounters,
+    ),
     Refused(ScatterRefusal, Option<u64>),
 }
 
@@ -899,12 +1101,13 @@ pub(super) async fn scatter_merge(
     // two-level merge's admission.
     scratch.close().await;
     match ran? {
-        InUnit::Built(merged, stats, planned, spill_read) => {
+        InUnit::Built(merged, stats, planned, spill_read, extents) => {
             if let Some(ledger) = &config.request_ledger {
                 ledger.record_scatter_rows(unit_rows);
             }
             let cpu = plan.cpu.snapshot();
             let cpu_idle = plan.cpu.idle_snapshot();
+            let cpu_oncpu = plan.cpu.oncpu_snapshot();
             tracing::info!(
                 signal = ?unit.bucket.signal,
                 shard = unit.bucket.shard,
@@ -922,6 +1125,9 @@ pub(super) async fn scatter_merge(
                 peak_window_tracked_bytes = stats.peak_window_tracked_bytes,
                 scratch_need_bytes = need,
                 stored_bytes = stored,
+                scratch_punch = plan.spill.extent.punch_released,
+                scratch_punch_calls = extents.punch_calls,
+                scratch_punch_bytes = extents.punch_bytes,
                 spill_workers = plan.spill.decode_workers,
                 cpu_share_reason = config.unit_cpu.map_or("none", |c| c.reason.label()),
                 cpu_share_cores = config.unit_cpu.map(|c| c.cores),
@@ -962,9 +1168,13 @@ pub(super) async fn scatter_merge(
                 cpu_peak_running = cpu.peak_running,
                 cpu_wait_ns = cpu.wait_ns,
                 cpu_busy_ns = cpu.busy_ns,
+                cpu_busy_oncpu_ns = cpu_oncpu.busy_ns,
                 cpu_idle_cores = cpu_idle.cores,
                 cpu_idle_peak_running = cpu_idle.peak_running,
                 cpu_idle_busy_ns = cpu_idle.busy_ns,
+                cpu_idle_busy_oncpu_ns = cpu_oncpu.idle_busy_ns,
+                cpu_low_priority = plan.cpu.is_low_priority(),
+                cpu_sched_policy = plan.cpu.sched_policy(),
                 "scatter route built the unit"
             );
             Ok(ScatterOutcome::Built(merged))
@@ -1139,19 +1349,28 @@ async fn run_in_unit(
         &spilled.stream_rows,
         &build_plan,
         output,
+        unit.index_plan,
     )
     .await;
+    let mut extents = ExtentCounters::default();
+    for reader in readers.iter() {
+        add_counters(&mut extents, &reader.counters());
+    }
     drop_readers(readers).await;
     let built = built.map_err(build_error)?;
     Ok(InUnit::Built(
-        MergeOutput {
+        Box::new(MergeOutput {
             parts: built.parts,
             input_record_count: unit_rows,
             output_record_count: built.stats.rows,
-        },
+            count_index: None,
+            count_index_parts: Vec::new(),
+            report_only_index: built.count_index,
+        }),
         Box::new(built.stats),
         windows,
         spill_read,
+        extents,
     ))
 }
 
@@ -1165,6 +1384,71 @@ mod tests {
             scratch_dir: Some(std::path::PathBuf::from("/scratch")),
             ..CompactorConfig::default()
         }
+    }
+
+    /// With a count-index budget `B` the build is sized as it is under
+    /// `U - B` without one: a derived worker count falls to fit it, and a
+    /// refusal names the need with `B` in it against the whole ceiling. The
+    /// budget is taken once whatever the worker count, only with both
+    /// switches on, and admission's prediction takes it too.
+    #[test]
+    fn the_count_index_budget_comes_out_of_the_build_ceiling_once() {
+        let gib = 1u64 << 30;
+        let budget = 2 * gib;
+        for (ceiling, configured) in [
+            (16 * gib, None),
+            (64 * gib, None),
+            (16 * gib, Some(4)),
+            (64 * gib, Some(4)),
+        ] {
+            let with = build_sizing(ceiling, budget, MEASURED_PART, 16, configured, None);
+            let less = build_sizing(ceiling - budget, 0, MEASURED_PART, 16, configured, None);
+            assert_eq!(with, less, "{ceiling} {configured:?}");
+            let sized = with.expect("fits");
+            assert!(
+                sized.worker_share_bytes * sized.range_workers as u64 + budget <= ceiling,
+                "{sized:?}"
+            );
+        }
+        let workers = |ceiling, budget| {
+            build_sizing(ceiling, budget, MEASURED_PART, 16, None, None)
+                .expect("fits")
+                .range_workers
+        };
+        assert_eq!((workers(16 * gib, 0), workers(16 * gib, budget)), (5, 4));
+
+        let need = range_worker_need(MEASURED_PART, 2);
+        for (ceiling, budget) in [(need + 99, 100), (50, 100)] {
+            assert_eq!(
+                build_sizing(ceiling, budget, MEASURED_PART, 16, None, None),
+                Err(ScatterRefusal::WorkerMemory {
+                    stage: "build",
+                    workers: 1,
+                    need: need + budget,
+                    ceiling,
+                })
+            );
+        }
+        assert!(build_sizing(need + 100, 100, MEASURED_PART, 16, None, None).is_ok());
+
+        let at = |build, scatter_build| CompactorConfig {
+            count_index_build: build,
+            count_index_scatter_build: scatter_build,
+            count_index_builder_budget_bytes: budget,
+            rlog_l1_part_memory_target_bytes: Some(MEASURED_PART),
+            level2_workers: None,
+            ..config()
+        };
+        for (build, scatter_build, want) in [
+            (true, true, 4),
+            (true, false, 5),
+            (false, true, 5),
+            (false, false, 5),
+        ] {
+            let got = predicted_route_workers(&at(build, scatter_build), 16 * gib, 16, 0);
+            assert_eq!(got.map(|w| w.1), Some(want), "{build} {scatter_build}");
+        }
+        assert!(!CompactorConfig::default().count_index_scatter_build);
     }
 
     /// The part target of the measured shard-hour run (ADR-3853, #4982
@@ -1277,7 +1561,7 @@ mod tests {
             ),
         ];
         for (cores, ceiling, configured, encode, (w, e, budget, share, bound)) in table {
-            let got = build_sizing(ceiling, MEASURED_PART, cores, configured, encode);
+            let got = build_sizing(ceiling, 0, MEASURED_PART, cores, configured, encode);
             assert_eq!(
                 got,
                 Ok(BuildSizing {
@@ -1295,7 +1579,7 @@ mod tests {
             assert!(share * w as u64 <= ceiling);
         }
         assert_eq!(
-            build_sizing(need - 1, MEASURED_PART, 16, None, None),
+            build_sizing(need - 1, 0, MEASURED_PART, 16, None, None),
             Err(ScatterRefusal::WorkerMemory {
                 stage: "build",
                 workers: 1,
@@ -1304,7 +1588,7 @@ mod tests {
             })
         );
         assert_eq!(
-            build_sizing(4 * gib, MEASURED_PART, 16, Some(2), None),
+            build_sizing(4 * gib, 0, MEASURED_PART, 16, Some(2), None),
             Err(ScatterRefusal::WorkerMemory {
                 stage: "build",
                 workers: 2,
@@ -1315,7 +1599,7 @@ mod tests {
         // A configured E that no single range worker's share holds refuses, as
         // does one a configured range worker count's shares do not.
         assert_eq!(
-            build_sizing(4 * gib, MEASURED_PART, 16, None, Some(5)),
+            build_sizing(4 * gib, 0, MEASURED_PART, 16, None, Some(5)),
             Err(ScatterRefusal::WorkerMemory {
                 stage: "build",
                 workers: 1,
@@ -1324,7 +1608,7 @@ mod tests {
             })
         );
         assert_eq!(
-            build_sizing(64 * gib, MEASURED_PART, 16, Some(16), Some(5)),
+            build_sizing(64 * gib, 0, MEASURED_PART, 16, Some(16), Some(5)),
             Err(ScatterRefusal::WorkerMemory {
                 stage: "build",
                 workers: 16,
@@ -1486,6 +1770,515 @@ mod tests {
         assert_eq!(counts(&at(1, None)), (8, 8, 8, 8, 8));
         let whole = UnitCpuPlan::whole(8, CpuShareReason::MaintainMode);
         assert_eq!(counts(&at(1, Some(whole))), (8, 8, 8, 8, 8));
+    }
+
+    type Pool = crate::unit_cpu::MaintainCpuPool;
+    type Priority = crate::unit_cpu::PoolPriority;
+    type Plan = crate::cpu_share::UnitCpuPlan;
+    type Reason = crate::cpu_share::CpuShareReason;
+
+    /// A plan of `cores` of `usable` cores for `reason`.
+    fn cpu_plan(cores: usize, usable: usize, reason: Reason) -> Plan {
+        Plan {
+            usable_cores: usable,
+            cores,
+            reason,
+        }
+    }
+
+    /// [`RoutePlan::new`] for `c` with no tuning and a largest input of 0,
+    /// on `usable` usable cores of which `physical` are physical cores
+    /// (`None` for a topology that cannot be read), with the low-priority
+    /// seam giving `pool`; and how often the seam was asked.
+    fn plan_on(
+        c: &CompactorConfig,
+        usable: usize,
+        physical: Option<usize>,
+        pool: Option<Arc<Pool>>,
+    ) -> (RoutePlan, u64) {
+        let (seam, _scope) = Pool::scoped_low_priority(pool);
+        super::super::USABLE_CORES_OVERRIDE.with(|o| o.set(Some(usable)));
+        crate::unit_cpu::PHYSICAL_CORES_OVERRIDE.with(|o| o.set(Some(physical)));
+        let plan = RoutePlan::new(c, &RouteTuning::default(), 0);
+        crate::unit_cpu::PHYSICAL_CORES_OVERRIDE.with(|o| o.set(None));
+        super::super::USABLE_CORES_OVERRIDE.with(|o| o.set(None));
+        (plan.expect("fits"), seam.asked())
+    }
+
+    /// Issue #5385: which units punch holes in released scratch. The table
+    /// holds the decision and, for the same config, what [`RoutePlan::new`]
+    /// hands the spill's extent writers, on 8 usable cores with a
+    /// low-priority pool to be had: only a unit under the plain unit CPU
+    /// budget does without the punch, on its share or on every core.
+    #[test]
+    fn only_a_unit_under_the_plain_cpu_budget_does_not_punch_released_scratch() {
+        let gib = 1u64 << 30;
+        let (_process, _own_process) = crate::unit_cpu::ProcessCpu::scoped();
+        let pool = Pool::start_reporting(8, Priority::Nice19).expect("pool");
+        let share = Some(cpu_plan(3, 8, Reason::Share));
+        let widened = Some(cpu_plan(5, 8, Reason::DeadlineWidening));
+        let whole = Some(Plan::whole(8, Reason::IdleWidening));
+        // (what, budget, idle cores, low priority set, plan, the unit runs
+        // at low priority, punch)
+        let rows = [
+            ("budget off", false, false, false, share, false, true),
+            ("budget on", true, false, false, share, false, false),
+            (
+                "budget on, idle cores",
+                true,
+                true,
+                false,
+                share,
+                false,
+                true,
+            ),
+            ("low priority", false, false, true, share, true, true),
+            (
+                "idle cores, budget off",
+                false,
+                true,
+                false,
+                share,
+                false,
+                true,
+            ),
+            (
+                "budget on, deadline",
+                true,
+                false,
+                false,
+                widened,
+                false,
+                false,
+            ),
+            ("budget on, whole", true, false, false, whole, false, false),
+            ("budget on, low set", true, false, true, share, false, false),
+        ];
+        for (what, budget, idle, low, unit_cpu, runs_low, punch) in rows {
+            let c = CompactorConfig {
+                merge_cursor_budget_bytes: 1024 * gib,
+                merge_resident_ceiling_bytes: Some(1024 * gib),
+                rlog_unit_cpu_budget: budget,
+                rlog_unit_cpu_idle_cores: idle,
+                rlog_unit_cpu_low_priority: low,
+                unit_cpu,
+                ..config()
+            };
+            assert_eq!(punches_released_scratch(&c, runs_low), punch, "{what}");
+            let (plan, _) = plan_on(&c, 8, Some(4), Some(Arc::clone(&pool)));
+            assert_eq!(plan.cpu.is_low_priority(), runs_low, "{what}");
+            assert_eq!(plan.spill.extent.punch_released, punch, "{what}");
+        }
+    }
+
+    /// Issue #5350. On 8 usable cores of 4 physical, under a ceiling that
+    /// holds every count here, with the seam giving a pool of 8 stated nice
+    /// 19: the setting moves a unit planned `share` or `share_route` on
+    /// fewer than the usable cores to a low-priority budget of 8 permits
+    /// with no share permits, 5 spill workers and the share's range
+    /// workers, also at `k = 2`. A deadline-widened plan on 5 or 8 cores, a
+    /// whole-machine plan, a share of 8 of 8 and no plan run as with the
+    /// setting off. With the unit CPU budget on the unit gets the budget of
+    /// its share. With the setting off the seam is not asked. With the seam
+    /// giving no pool, or a pool whose threads read back no low priority,
+    /// the unit has no budget and 3 spill workers.
+    #[test]
+    fn the_low_priority_pool_takes_only_share_and_share_route_units_with_a_low_priority_pool() {
+        let gib = 1u64 << 30;
+        let (_process, _own_process) = crate::unit_cpu::ProcessCpu::scoped();
+        let nice19 = Pool::start_reporting(8, Priority::Nice19).expect("pool");
+        let unchanged = Pool::start_reporting(8, Priority::Unchanged).expect("pool");
+        let at = |low: bool, budget: bool, units: usize, plan: Option<Plan>| CompactorConfig {
+            merge_cursor_budget_bytes: 1024 * gib,
+            merge_resident_ceiling_bytes: Some(1024 * gib),
+            rlog_unit_cpu_low_priority: low,
+            rlog_unit_cpu_budget: budget,
+            unit_concurrency: units,
+            unit_cpu: plan,
+            ..config()
+        };
+        let share3 = Some(cpu_plan(3, 8, Reason::Share));
+        // (what, config, pool, low priority, permits, share cores, spill
+        // workers, range workers)
+        type Row = (
+            &'static str,
+            CompactorConfig,
+            Option<Arc<Pool>>,
+            (bool, usize, usize, usize, usize),
+        );
+        let on = Some(Arc::clone(&nice19));
+        let rows: Vec<Row> = vec![
+            (
+                "share 3 of 8",
+                at(true, false, 1, share3),
+                on.clone(),
+                (true, 8, 0, 5, 3),
+            ),
+            (
+                "share_route 3 of 8",
+                at(true, false, 1, Some(cpu_plan(3, 8, Reason::ShareRoute))),
+                on.clone(),
+                (true, 8, 0, 5, 3),
+            ),
+            (
+                "share 2 of 8 at k = 2",
+                at(true, false, 2, Some(cpu_plan(2, 8, Reason::Share))),
+                on.clone(),
+                (true, 8, 0, 5, 1),
+            ),
+            (
+                "deadline_widening 5 of 8",
+                at(
+                    true,
+                    false,
+                    1,
+                    Some(cpu_plan(5, 8, Reason::DeadlineWidening)),
+                ),
+                on.clone(),
+                (false, 0, 0, 5, 5),
+            ),
+            (
+                "deadline_widening 8 of 8",
+                at(
+                    true,
+                    false,
+                    1,
+                    Some(cpu_plan(8, 8, Reason::DeadlineWidening)),
+                ),
+                on.clone(),
+                (false, 0, 0, 8, 8),
+            ),
+            (
+                "idle_widening on 8",
+                at(true, false, 1, Some(Plan::whole(8, Reason::IdleWidening))),
+                on.clone(),
+                (false, 0, 0, 8, 8),
+            ),
+            (
+                "maintain_mode on 8",
+                at(true, false, 1, Some(Plan::whole(8, Reason::MaintainMode))),
+                on.clone(),
+                (false, 0, 0, 8, 8),
+            ),
+            (
+                "share 8 of 8",
+                at(true, false, 1, Some(cpu_plan(8, 8, Reason::Share))),
+                on.clone(),
+                (false, 0, 0, 8, 8),
+            ),
+            (
+                "no plan",
+                at(true, false, 1, None),
+                on.clone(),
+                (false, 0, 0, 8, 8),
+            ),
+            (
+                "the unit CPU budget on, share 3 of 8",
+                at(true, true, 1, share3),
+                on.clone(),
+                (false, 0, 3, 3, 3),
+            ),
+            (
+                "the setting off, share 3 of 8",
+                at(false, false, 1, share3),
+                on.clone(),
+                (false, 0, 0, 3, 3),
+            ),
+            (
+                "share 3 of 8, no pool",
+                at(true, false, 1, share3),
+                None,
+                (false, 0, 0, 3, 3),
+            ),
+            (
+                "share 3 of 8, a pool stated unchanged",
+                at(true, false, 1, share3),
+                Some(Arc::clone(&unchanged)),
+                (false, 0, 0, 3, 3),
+            ),
+        ];
+        for (what, c, pool, want) in rows {
+            let (plan, asked) = plan_on(&c, 8, Some(4), pool);
+            let got = (
+                plan.cpu.is_low_priority(),
+                plan.cpu.idle_snapshot().cores,
+                plan.cpu.snapshot().cores,
+                plan.spill.decode_workers,
+                plan.range_workers,
+            );
+            assert_eq!(got, want, "{what}");
+            assert_eq!(
+                plan.cpu.sched_policy(),
+                if want.0 { "nice19" } else { "none" },
+                "{what}"
+            );
+            if what == "the setting off, share 3 of 8" {
+                assert_eq!(asked, 0, "{what}: the seam was asked");
+            }
+            if what.ends_with("no pool") || what.ends_with("stated unchanged") {
+                assert_eq!(asked, 1, "{what}");
+                assert!(plan.cpu.budget().is_none(), "{what}: a budget");
+            }
+        }
+    }
+
+    /// Issue #5350. A unit on the low-priority pool derives its spill
+    /// workers up to `max(share, P + 1)` that fit the ceiling: 5 with bound
+    /// `physical_cores` on a share of 3 of 8 usable cores of 4 physical
+    /// ones, and 5 on a share of 2 of 4 usable cores of 4 physical. With the
+    /// physical cores unreadable it stops at the share of 3, bound `cores`,
+    /// and on a share of 7 at the share too, bound `cores`. A configured
+    /// count of 2 or 9 runs as given. The range workers and encode tasks are
+    /// those of the same config with the setting off. Under a ceiling the
+    /// cap does not fit the count falls to what fits, bound `memory`. The
+    /// price does not follow: [`predicted_route_workers`] at a share of 3
+    /// gives 3 spill workers, and the route model prices 5 spill workers on
+    /// a share of 3 bit for bit as 3.
+    #[test]
+    fn a_low_priority_unit_derives_five_spill_workers_on_eight_vcpus_of_four_cores() {
+        let gib = 1u64 << 30;
+        let nice19 = Pool::start_reporting(8, Priority::Nice19).expect("pool");
+        let at = |low: bool, cores: usize, usable: usize, workers: Option<usize>| CompactorConfig {
+            merge_cursor_budget_bytes: 1024 * gib,
+            merge_resident_ceiling_bytes: Some(1024 * gib),
+            rlog_unit_cpu_low_priority: low,
+            rlog_scatter_spill_workers: workers,
+            unit_cpu: Some(cpu_plan(cores, usable, Reason::Share)),
+            ..config()
+        };
+        // (what, share cores, usable cores, physical cores, configured
+        // spill workers, spill workers, bound)
+        type Row = (
+            &'static str,
+            usize,
+            usize,
+            Option<usize>,
+            Option<usize>,
+            usize,
+            &'static str,
+        );
+        let rows: [Row; 6] = [
+            (
+                "share 3 of 8 on 4",
+                3,
+                8,
+                Some(4),
+                None,
+                5,
+                "physical_cores",
+            ),
+            ("share 3 of 8, unreadable", 3, 8, None, None, 3, "cores"),
+            ("share 7 of 8 on 4", 7, 8, Some(4), None, 7, "cores"),
+            (
+                "share 2 of 4 on 4",
+                2,
+                4,
+                Some(4),
+                None,
+                5,
+                "physical_cores",
+            ),
+            ("configured 2", 3, 8, Some(4), Some(2), 2, "configured"),
+            ("configured 9", 3, 8, Some(4), Some(9), 9, "configured"),
+        ];
+        for (what, cores, usable, physical, configured, workers, bound) in rows {
+            let (plan, _) = plan_on(
+                &at(true, cores, usable, configured),
+                usable,
+                physical,
+                Some(Arc::clone(&nice19)),
+            );
+            assert!(plan.cpu.is_low_priority(), "{what}");
+            assert_eq!(
+                (plan.spill.decode_workers, plan.spill_bound.label()),
+                (workers, bound),
+                "{what}"
+            );
+            let (off, _) = plan_on(
+                &at(false, cores, usable, configured),
+                usable,
+                physical,
+                Some(Arc::clone(&nice19)),
+            );
+            assert_eq!(
+                (plan.range_workers, plan.encode_tasks),
+                (off.range_workers, off.encode_tasks),
+                "{what}: the range workers and encode tasks follow the share"
+            );
+        }
+
+        let free = RouteTuning::default();
+        let none = SpillConfigured::default();
+        let group = DEFAULT_GROUP_MEMORY_BYTES;
+        assert_eq!(
+            spill_sizing_capped(4 * gib, 3, 5, gib, none, &free),
+            Ok((4, group, WorkerBound::Memory))
+        );
+        assert_eq!(
+            spill_sizing_capped(4 * gib, 3, 5, 2 * gib, none, &free),
+            Ok((2, group, WorkerBound::Memory))
+        );
+        assert_eq!(
+            spill_sizing(4 * gib, 3, 2 * gib, none, &free),
+            Ok((2, group, WorkerBound::Memory))
+        );
+
+        let (seam, _scope) = Pool::scoped_low_priority(Some(Arc::clone(&nice19)));
+        crate::unit_cpu::PHYSICAL_CORES_OVERRIDE.with(|o| o.set(Some(Some(4))));
+        let predicted = predicted_route_workers(&at(true, 3, 8, None), 1024 * gib, 3, 0);
+        crate::unit_cpu::PHYSICAL_CORES_OVERRIDE.with(|o| o.set(None));
+        assert_eq!(predicted, Some((3, 3)));
+        assert_eq!(seam.asked(), 0);
+
+        let five = crate::compact::estimate_route_secs(137_262_256, 5, 3, 3);
+        let three = crate::compact::estimate_route_secs(137_262_256, 3, 3, 3);
+        assert_eq!(five.to_bits(), three.to_bits(), "{five} and {three}");
+        assert!((five - 947.11).abs() < 0.01, "{five}");
+    }
+
+    /// [`predicted_route_workers`] at a config's own ceiling and core share
+    /// gives the spill and range workers [`RoutePlan::new`] sizes, and
+    /// `None` exactly when the plan refuses, on 8 usable cores. Each row also
+    /// states the expected counts. A third of the ceiling and a share of 1
+    /// given in place of the config's own give 1 and 1.
+    #[test]
+    fn predicted_route_workers_match_the_route_plan() {
+        use crate::cpu_share::{CpuShareReason, UnitCpuPlan};
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let two_of_eight = UnitCpuPlan {
+            usable_cores: 8,
+            cores: 2,
+            reason: CpuShareReason::Share,
+        };
+        let at = |ceiling: u64| CompactorConfig {
+            merge_cursor_budget_bytes: ceiling,
+            merge_resident_ceiling_bytes: Some(ceiling),
+            ..config()
+        };
+        type Row = (&'static str, CompactorConfig, u64, Option<(usize, usize)>);
+        let table: [Row; 13] = [
+            (
+                "share plan, k = 1",
+                CompactorConfig {
+                    unit_cpu: Some(two_of_eight),
+                    ..at(1024 * gib)
+                },
+                0,
+                Some((2, 2)),
+            ),
+            (
+                "share plan, k = 2",
+                CompactorConfig {
+                    unit_cpu: Some(two_of_eight),
+                    unit_concurrency: 2,
+                    ..at(1024 * gib)
+                },
+                0,
+                Some((1, 1)),
+            ),
+            ("no plan", at(1024 * gib), 0, Some((8, 8))),
+            (
+                "spill workers configured above the share",
+                CompactorConfig {
+                    rlog_scatter_spill_workers: Some(32),
+                    ..at(1024 * gib)
+                },
+                0,
+                Some((32, 8)),
+            ),
+            (
+                "group memory configured",
+                CompactorConfig {
+                    rlog_scatter_group_memory_bytes: Some(256 * gib),
+                    ..at(1024 * gib)
+                },
+                0,
+                Some((4, 8)),
+            ),
+            (
+                "encode tasks configured",
+                CompactorConfig {
+                    rlog_scatter_encode_tasks: Some(5),
+                    ..at(8 * gib)
+                },
+                0,
+                Some((8, 4)),
+            ),
+            (
+                "encode tasks derived at the same ceiling",
+                at(8 * gib),
+                0,
+                Some((8, 8)),
+            ),
+            (
+                "range workers configured",
+                CompactorConfig {
+                    level2_workers: Some(3),
+                    ..at(1024 * gib)
+                },
+                0,
+                Some((8, 3)),
+            ),
+            (
+                "largest input holds the spill",
+                at(16 * gib),
+                4 * gib,
+                Some((4, 8)),
+            ),
+            (
+                "ceiling holds the range workers",
+                at(4 * gib),
+                0,
+                Some((8, 5)),
+            ),
+            (
+                "one spill worker does not fit",
+                at(4 * gib),
+                4 * gib + 1,
+                None,
+            ),
+            (
+                "configured spill workers do not fit",
+                CompactorConfig {
+                    rlog_scatter_spill_workers: Some(32),
+                    ..at(4 * gib)
+                },
+                200 * mib,
+                None,
+            ),
+            ("one range worker does not fit", at(512 * mib), 0, None),
+        ];
+        for (name, config, largest_input, want) in table {
+            super::super::USABLE_CORES_OVERRIDE.with(|o| o.set(Some(8)));
+            let plan = RoutePlan::new(&config, &RouteTuning::default(), largest_input);
+            super::super::USABLE_CORES_OVERRIDE.with(|o| o.set(None));
+            let planned = plan.ok().map(|p| (p.spill.decode_workers, p.range_workers));
+            let predicted = predicted_route_workers(
+                &config,
+                config.merge_resident_ceiling(),
+                config.unit_core_share(8),
+                largest_input,
+            );
+            assert_eq!(planned, want, "{name}: the route plan");
+            assert_eq!(predicted, want, "{name}: the prediction");
+        }
+
+        let whole = at(1024 * gib);
+        assert_eq!(
+            predicted_route_workers(&whole, whole.merge_resident_ceiling(), 8, 0),
+            Some((8, 8))
+        );
+        assert_eq!(
+            predicted_route_workers(&whole, whole.merge_resident_ceiling() / 3, 1, 0),
+            Some((1, 1)),
+            "the given ceiling and share, not the config's own"
+        );
+        assert_eq!(
+            predicted_route_workers(&whole, 4 * gib, 8, 0),
+            Some((8, 5)),
+            "the given ceiling holds the range workers, not the config's own"
+        );
     }
 
     /// The plan logs each configured knob's bound as `configured`, and a

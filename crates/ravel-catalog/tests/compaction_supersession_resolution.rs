@@ -145,6 +145,7 @@ fn version_1(inputs: &[&CommitRecord], hash_byte: u8, seed: u8) -> CompactionRec
         parts: vec![part(seed)],
         created_unix_ns: hour_start() + 1_000,
         superseded_record_key: String::new(),
+        count_index: None,
     }
 }
 
@@ -194,6 +195,7 @@ async fn put_rewrite(
         }],
         created_unix_ns: hour_start() + 5_000,
         superseded_record_key: superseded_key.to_string(),
+        count_index: None,
     };
     let key = keys::rewrite_record_key_for(&record).expect("rewrite key");
     store

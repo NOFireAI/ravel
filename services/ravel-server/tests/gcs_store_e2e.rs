@@ -160,6 +160,7 @@ async fn ingest(client: &reqwest::Client, base: &str, base_ts_ns: i64) {
     };
     let response = client
         .post(format!("{base}/v1/logs"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(request.encode_to_vec())
@@ -322,6 +323,7 @@ fn server_config(tokens: HashMap<String, TenantId>) -> ServerConfig {
     ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: None,
         audit_text: Default::default(),
         query_budgets: QueryBudgets::default(),

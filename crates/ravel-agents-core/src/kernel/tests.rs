@@ -69,8 +69,13 @@ fn takeover_cmd(head: &Head, owner: &str) -> Command {
         incarnation: head.incarnation,
         owner_id: owner.to_string(),
         observed_epoch: head.epoch,
+        observed_turn: observed_turn(head),
         lease_hint_unix_ns: 0,
     })
+}
+
+fn observed_turn(head: &Head) -> ObservedTurn {
+    ObservedTurn::Exactly(head.active_turn.as_ref().map(|t| t.turn_id))
 }
 
 fn begin_cmd(head: &Head) -> Command {
@@ -291,6 +296,42 @@ fn a_commit_after_takeover_is_ownership_lost() {
     assert_eq!(
         sim.refuse(&Command::CompleteTurn(stale)),
         ErrorKind::OwnershipLost
+    );
+}
+
+/// Neither the beginning nor the end of a turn moves the epoch, so only the
+/// observed turn refuses a takeover decided before it.
+#[test]
+fn a_takeover_decided_on_another_active_turn_is_ownership_lost() {
+    let mut sim = Sim::new();
+    sim.run(&create_cmd());
+    sim.run(&takeover_cmd(sim.head(), "w1"));
+    sim.run(&enqueue_cmd(sim.head(), "r1", b"p"));
+    let saw_no_turn = takeover_cmd(sim.head(), "w2");
+    sim.run(&begin_cmd(sim.head()));
+    let saw_the_turn = takeover_cmd(sim.head(), "w2");
+    let epoch = sim.head().epoch;
+
+    assert_eq!(sim.refuse(&saw_no_turn), ErrorKind::OwnershipLost);
+    let mut any = saw_no_turn.clone();
+    if let Command::Takeover(c) = &mut any {
+        c.observed_turn = ObservedTurn::Any;
+    }
+    for command in [&saw_the_turn, &any] {
+        let applied = sim
+            .kernel
+            .apply(Some(sim.head()), command, sim.now, &DerivedIds)
+            .expect("the takeover applies");
+        assert!(matches!(applied.reply(), Reply::Owned { .. }));
+    }
+
+    sim.run(&Command::CompleteTurn(complete_cmd(sim.head(), b"s")));
+    assert_eq!(sim.head().epoch, epoch);
+    assert_eq!(sim.refuse(&saw_the_turn), ErrorKind::OwnershipLost);
+    assert!(
+        saw_no_turn
+            .preconditions()
+            .contains(&crate::command::Precondition::ObservedTurnMatches)
     );
 }
 
@@ -1358,6 +1399,7 @@ fn stale_command(head: &Head, which: u8, stale_epoch: bool) -> Command {
             incarnation: owner.incarnation,
             owner_id: "w-stale".to_string(),
             observed_epoch: owner.epoch,
+            observed_turn: observed_turn(head),
             lease_hint_unix_ns: 0,
         }),
         1 => Command::BeginTurn(BeginTurn {
@@ -1964,6 +2006,7 @@ fn the_precondition_table_names_the_string_cap_for_every_command_with_caller_str
             incarnation: head.incarnation,
             owner_id: "w2".to_string(),
             observed_epoch: head.epoch,
+            observed_turn: observed_turn(&head),
             lease_hint_unix_ns: 0,
         }),
         Command::CompleteTurn(complete_cmd(&head, b"s")),
@@ -2209,6 +2252,7 @@ fn widest_takeover(head: &Head, owner_len: usize) -> Command {
         incarnation: head.incarnation,
         owner_id: "o".repeat(owner_len),
         observed_epoch: head.epoch,
+        observed_turn: observed_turn(head),
         lease_hint_unix_ns: i64::MIN,
     })
 }

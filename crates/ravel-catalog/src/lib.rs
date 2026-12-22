@@ -12,6 +12,7 @@ mod column_stats_build;
 mod column_stats_resolve;
 pub mod compat;
 mod config;
+mod count_index_groups;
 mod covering_postings;
 mod declared_stats;
 mod error;
@@ -79,6 +80,7 @@ pub use config::{
     RECORD_CACHES_PER_TENANT, RecordCacheBudget, derive_cache_capacity_per_tenant,
     derive_cache_capacity_per_tenant_within, derive_record_cache_process_max_bytes,
 };
+pub use count_index_groups::{CountIndexClaim, CountIndexGroup};
 pub use covering_postings::{LoadPostingsError, LoadedCoveringPostings, load_covering_postings};
 pub use declared_stats::{
     DeclaredColumnStats, fold_stamped_entries_total, fold_stamped_records_total,
@@ -138,8 +140,8 @@ pub use snapshot_format::{
     NamePostings, NewerPartVersion, PartLimits, PostingsLimits, SnapshotFormatError, VERSION,
     column_stats_segments_concat, decode_column_stats, decode_column_stats_filtered,
     decode_column_stats_header, decode_head, decode_part, decode_postings, encode_column_stats_v3,
-    encode_head, encode_part, encode_postings, head_format_version_for,
-    head_format_version_is_newer, validate_min_max_presence,
+    encode_head, encode_part, encode_part_with_count_indexes, encode_postings,
+    head_format_version_for, head_format_version_is_newer, validate_min_max_presence,
 };
 pub use snapshot_format::{
     DEFAULT_MAX_KEY_INDEX_LEAF_BODY_BYTES, EncodedKeyIndexLeaf, KEY_INDEX_LEAF_FORMAT_VERSION,

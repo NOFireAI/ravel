@@ -172,6 +172,25 @@ EOF
 expect "docker.io/library/rust mismatch is a finding" 1 "${d}" \
   "docker.io/library/rust:1.97.1-trixie has version 1.97.1"
 
+d="$(new_repo mirror-mismatch)"
+put "${d}" Dockerfile <<'EOF'
+FROM mirror.gcr.io/library/rust:1.97.1-trixie AS build
+ARG FETCH_IMAGE=mirror.gcr.io/library/rust:1.96.0-bookworm
+EOF
+expect "mirror.gcr.io/library/rust mismatch in FROM and ARG is a finding" 1 "${d}" \
+  "Dockerfile:1: mirror.gcr.io/library/rust:1.97.1-trixie has version 1.97.1" \
+  "Dockerfile:2: mirror.gcr.io/library/rust:1.96.0-bookworm has version 1.96.0" \
+  "2 rust image line(s) checked" "2 finding(s)"
+
+d="$(new_repo mirror-match)"
+put "${d}" Dockerfile <<'EOF'
+FROM mirror.gcr.io/library/rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS builder
+ARG FETCH_IMAGE=mirror.gcr.io/library/rust:1.100.0-bookworm
+FROM mirror.gcr.io/rustlang/rust:nightly AS other
+EOF
+expect "mirror.gcr.io/library/rust lines are checked, other mirrored images are not" 0 "${d}" \
+  "2 rust image line(s) checked in 1 Dockerfile(s), 0 exempt, 0 finding(s)"
+
 # shellcheck disable=SC2016 # the ${RUST_VERSION} tag is meant literally
 for tag in "rust:latest" "rust:1" "rust:slim" "rust" "rust@sha256:00ff" 'rust:${RUST_VERSION}'; do
   d="$(new_repo "unpinned-${#tag}-${tag//[^a-z0-9]/}")"

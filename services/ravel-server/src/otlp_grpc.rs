@@ -28,14 +28,30 @@ impl GrpcMetricsService {
     }
 }
 
+/// The request's ASCII metadata as the [`HeaderMap`] the resolvers read.
+///
+/// `x-ravel-ingest-mode` and `x-ravel-idempotency-key` reach it as an HTTP
+/// request's headers do: every value, in arrival order, with its bytes kept
+/// whether or not they are text. So a non-text mode is a value the mode
+/// resolver does not know (strict), a non-text key is a key (strict, and
+/// marked), and repeated values reach the resolver's duplicate rule. Any
+/// other entry keeps its last text value and is dropped if it is not text.
 pub(crate) fn metadata_to_headers(metadata: &MetadataMap) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for entry in metadata.iter() {
         if let KeyAndValueRef::Ascii(key, value) = entry {
-            let Ok(value_str) = value.to_str() else {
+            let Ok(name) = HeaderName::from_bytes(key.as_str().as_bytes()) else {
                 continue;
             };
-            let Ok(name) = HeaderName::from_bytes(key.as_str().as_bytes()) else {
+            if name == crate::otlp_http::INGEST_MODE_HEADER
+                || name == crate::otlp_http::IDEMPOTENCY_KEY_HEADER
+            {
+                if let Ok(header_value) = HeaderValue::from_bytes(value.as_bytes()) {
+                    headers.append(name, header_value);
+                }
+                continue;
+            }
+            let Ok(value_str) = value.to_str() else {
                 continue;
             };
             let Ok(header_value) = HeaderValue::from_str(value_str) else {
@@ -69,7 +85,11 @@ impl MetricsService for GrpcMetricsService {
             &request,
             &headers,
         )?;
-        let mode = resolve_write_mode(&headers, self.state.strict_flush_policy);
+        let mode = resolve_write_mode(
+            &headers,
+            self.state.default_ingest_mode,
+            self.state.strict_flush_policy,
+        );
         // The pending strict-ack permit, the same way: normally the layer's,
         // taken on the head; on the direct-call path taken here, before
         // anything normalizes or submits the message (issue #2805).
@@ -167,6 +187,200 @@ mod tests {
     use crate::otlp_http::tests::{state_with_limits, value_kind_mismatch_request};
     use crate::wire_byte_count::WireByteCounter;
 
+    /// A mode value that is not text reaches the resolver as a value it
+    /// does not know, so it resolves strict under a buffered default, as the
+    /// same bytes do on HTTP. Dropping it would make the request buffered.
+    #[test]
+    fn a_non_text_mode_value_survives_and_resolves_strict() {
+        use crate::config::{DefaultIngestMode, StrictFlushPolicy};
+        use ravel_ingest::WriteMode;
+
+        let mut raw = HeaderMap::new();
+        raw.insert(
+            crate::otlp_http::INGEST_MODE_HEADER,
+            HeaderValue::from_bytes(b"str\xffict").expect("obs-text is a valid header value"),
+        );
+        raw.insert(
+            "x-other",
+            HeaderValue::from_bytes(b"\xff").expect("obs-text"),
+        );
+        let headers = metadata_to_headers(&MetadataMap::from_headers(raw));
+        assert_eq!(
+            headers
+                .get(crate::otlp_http::INGEST_MODE_HEADER)
+                .map(|v| v.as_bytes()),
+            Some(&b"str\xffict"[..])
+        );
+        assert!(headers.get("x-other").is_none());
+        assert_eq!(
+            resolve_write_mode(
+                &headers,
+                DefaultIngestMode::Buffered,
+                StrictFlushPolicy::Aged
+            ),
+            WriteMode::Strict
+        );
+    }
+
+    /// An idempotency key that is not text keeps its exact bytes, as the
+    /// HTTP key reader sees them, so a keyed request with no mode is strict
+    /// under a buffered default on gRPC too.
+    #[test]
+    fn a_non_text_idempotency_key_survives_with_its_bytes() {
+        use crate::config::{DefaultIngestMode, StrictFlushPolicy};
+        use ravel_ingest::WriteMode;
+
+        let mut raw = HeaderMap::new();
+        raw.insert(
+            crate::otlp_http::IDEMPOTENCY_KEY_HEADER,
+            HeaderValue::from_bytes(b"k\xffey").expect("obs-text is a valid header value"),
+        );
+        let headers = metadata_to_headers(&MetadataMap::from_headers(raw));
+        assert_eq!(
+            crate::otlp_http::idempotency_key_from_headers(&headers),
+            Some(b"k\xffey".to_vec())
+        );
+        assert_eq!(
+            resolve_write_mode(
+                &headers,
+                DefaultIngestMode::Buffered,
+                StrictFlushPolicy::Aged
+            ),
+            WriteMode::Strict
+        );
+    }
+
+    /// Repeated mode and key entries reach the resolver as every value in
+    /// arrival order, as an HTTP request's headers do; any other repeated
+    /// entry keeps its last value.
+    #[test]
+    fn repeated_mode_and_key_entries_keep_every_value_in_order() {
+        let mut raw = HeaderMap::new();
+        for (name, value) in [
+            (crate::otlp_http::INGEST_MODE_HEADER, &b"strict"[..]),
+            (crate::otlp_http::IDEMPOTENCY_KEY_HEADER, b"first"),
+            ("x-other", b"one"),
+            (crate::otlp_http::INGEST_MODE_HEADER, b"buffered"),
+            (crate::otlp_http::IDEMPOTENCY_KEY_HEADER, b"second"),
+            ("x-other", b"two"),
+        ] {
+            raw.append(name, HeaderValue::from_bytes(value).expect("valid value"));
+        }
+        let headers = metadata_to_headers(&MetadataMap::from_headers(raw));
+        let all = |name: &str| {
+            headers
+                .get_all(name)
+                .iter()
+                .map(|value| value.as_bytes().to_vec())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            all(crate::otlp_http::INGEST_MODE_HEADER),
+            [b"strict".to_vec(), b"buffered".to_vec()]
+        );
+        assert_eq!(
+            all(crate::otlp_http::IDEMPOTENCY_KEY_HEADER),
+            [b"first".to_vec(), b"second".to_vec()]
+        );
+        assert_eq!(all("x-other"), [b"two".to_vec()]);
+    }
+
+    /// One direct export of `signal` with `metadata`, under `state`: whether
+    /// the answer carried a commit token, or the status it was refused with.
+    async fn direct_export(
+        state: &Arc<GatewayState>,
+        signal: Signal,
+        metadata: HeaderMap,
+    ) -> Result<bool, Status> {
+        use crate::otlp_grpc_logs::GrpcLogsService;
+        use crate::otlp_grpc_traces::GrpcTraceService;
+        use crate::otlp_http::tests::{
+            TENANT, compressible_request, minimal_log_request, minimal_trace_request,
+        };
+        use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::LogsService;
+        use opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::TraceService;
+
+        fn prepare<T>(message: T, metadata: HeaderMap) -> Request<T> {
+            let mut request = Request::new(message);
+            *request.metadata_mut() = MetadataMap::from_headers(metadata);
+            request
+                .extensions_mut()
+                .insert(ravel_types::TenantId::new(TENANT));
+            request
+                .extensions_mut()
+                .insert(WireByteCounter::for_test_with_message(false, 64));
+            request
+        }
+        let metadata = match signal {
+            Signal::Metrics => GrpcMetricsService::new(state.clone())
+                .export(prepare(compressible_request(1), metadata))
+                .await?
+                .metadata()
+                .clone(),
+            Signal::Logs => GrpcLogsService::new(state.clone())
+                .export(prepare(minimal_log_request(), metadata))
+                .await?
+                .metadata()
+                .clone(),
+            _ => GrpcTraceService::new(state.clone())
+                .export(prepare(minimal_trace_request(), metadata))
+                .await?
+                .metadata()
+                .clone(),
+        };
+        Ok(metadata.contains_key(COMMIT_TOKEN_HEADER))
+    }
+
+    /// The handler's side of the gRPC agreement, on every OTLP export: with
+    /// no pending-ack limit, a case the rule makes strict is answered with a
+    /// commit token and any other without one; with the only pending-ack
+    /// permit held, a strict case is refused for the permit before it
+    /// writes, and any other is answered. The layer's side is
+    /// `ingest_admission`'s `grpc_layer_takes_the_pending_ack_permit_exactly_for_strict_requests`.
+    #[tokio::test]
+    async fn grpc_handler_mode_follows_the_resolution_rule_for_every_case() {
+        use crate::config::DefaultIngestMode;
+        use crate::ingest_mode::agreement_cases::{CASES, apply, expected_strict};
+        use crate::otlp_http::tests::mode_case_state;
+        use ravel_ingest::PendingAckBudget;
+
+        let refusal = crate::ingest_admission::pending_ack_shed_status();
+        for default in [DefaultIngestMode::Buffered, DefaultIngestMode::Strict] {
+            for signal in [Signal::Metrics, Signal::Logs, Signal::Spans] {
+                for case in CASES {
+                    let strict = expected_strict(case, default);
+                    let label = format!("{signal:?}, default {default:?}, case {case:?}");
+                    let mut metadata = HeaderMap::new();
+                    apply(case, &mut metadata);
+
+                    let open = mode_case_state(default, Arc::new(PendingAckBudget::new(0)));
+                    let token = direct_export(&open, signal, metadata.clone())
+                        .await
+                        .unwrap_or_else(|status| panic!("{label}: {status:?}"));
+                    assert_eq!(token, strict, "{label}: a token exactly when strict");
+
+                    let budget = Arc::new(PendingAckBudget::new(1));
+                    let _held = budget.try_acquire().expect("the only pending-ack permit");
+                    let full = mode_case_state(default, budget);
+                    match direct_export(&full, signal, metadata).await {
+                        Err(status) => {
+                            assert!(strict, "{label}: refused {status:?}");
+                            assert_eq!(
+                                (status.code(), status.message()),
+                                (refusal.code(), refusal.message()),
+                                "{label}"
+                            );
+                        }
+                        Ok(token) => {
+                            assert!(!strict, "{label}: a strict case took no permit");
+                            assert!(!token, "{label}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// A permanent, non-retryable write rejection
     /// (`WriteError::SeriesValueKindMismatch`) must stay outside the OTLP-spec
     /// retryable gRPC code set (CANCELLED, DEADLINE_EXCEEDED, ABORTED,
@@ -192,6 +406,10 @@ mod tests {
         request
             .extensions_mut()
             .insert(WireByteCounter::for_test_with_message(false, 64));
+        request.metadata_mut().insert(
+            crate::otlp_http::INGEST_MODE_HEADER,
+            tonic::metadata::MetadataValue::from_static("strict"),
+        );
 
         let result = service.export(request).await;
 
@@ -316,6 +534,7 @@ mod tests {
                     otap: false,
                 },
                 pending_ack.clone(),
+                state.default_ingest_mode,
                 state.strict_flush_policy,
             ))
             .add_service(LogsServiceServer::new(GrpcLogsService::new(state.clone())));

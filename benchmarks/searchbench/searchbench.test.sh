@@ -11,9 +11,13 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ADAPTER="$HERE/ravel"
+# SB_TEST_ADAPTER_DIR points the cases at another copy of the adapter, to show
+# a case failing against a broken one.
+ADAPTER="${SB_TEST_ADAPTER_DIR:-$HERE/ravel}"
 QUERIES="$ADAPTER/queries.sql"
 TMP="$(mktemp -d)"
+# SB_TEST_COMPARE_ALL does the same for kit/compare-all.
+COMPARE_ALL="${SB_TEST_COMPARE_ALL:-$HERE/kit/compare-all}"
 STUB_PID=""
 cleanup() {
   [ -z "$STUB_PID" ] || kill "$STUB_PID" 2>/dev/null
@@ -255,8 +259,84 @@ run_query "$q01"
 check "query count: a phase whose s3GetHttpRequests is null writes no such key" \
   eq "$(last_stats | jq -c '[has("s3GetHttpRequests"), .s3GetRequests]')" '[false,3]'
 
+# ADR-5173 decision 6: the threshold route's counters and byte figures. Every
+# value below differs from every other, so a key holding its neighbour's
+# figure fails. Catches: the statement's summed s3GetWireBytes (700) or the
+# plan entry's (70) written as the scan entry's (530); the plan entry's
+# tail-section bytes (20) written as its whole-object bytes (43).
+TOPK_STATS='"stats":{"phases":[{"phase":"resolve","s3GetRequests":2,"s3GetHttpRequests":2,"s3GetWireBytes":100,"s3ListRequests":1},{"phase":"plan","s3GetRequests":4,"s3GetHttpRequests":9,"s3GetWireBytes":70,"s3ListRequests":0,"tailSectionWireBytes":20,"wholeObjectWireBytes":43},{"phase":"scan","s3GetRequests":3,"s3GetHttpRequests":7,"s3GetWireBytes":530,"s3ListRequests":0,"thresholdUnitWireBytes":310,"thresholdUnitGetRequests":11,"unplannedWireBytes":170,"unplannedGetRequests":5}],"pruning":{"blocksSkippedByThreshold":13,"segmentsSkippedByThreshold":2,"blocksSkippedBeforeFetch":59,"thresholdUnitsFetched":61,"thresholdUnitsDecoded":47,"unplannedSegmentsOpened":89}}'
+TOPK_KEYS='[.segmentsSkippedByThreshold, .blocksSkippedByThreshold, .blocksSkippedBeforeFetch, .thresholdUnitsFetched, .thresholdUnitsDecoded, .unplannedSegmentsOpened, .scanS3GetWireBytes, .thresholdUnitWireBytes, .thresholdUnitGetRequests, .unplannedWireBytes, .unplannedGetRequests, .planWholeObjectWireBytes]'
+TOPK_HAS='[has("segmentsSkippedByThreshold"), has("blocksSkippedByThreshold"), has("blocksSkippedBeforeFetch"), has("thresholdUnitsFetched"), has("thresholdUnitsDecoded"), has("unplannedSegmentsOpened"), has("scanS3GetWireBytes"), has("thresholdUnitWireBytes"), has("thresholdUnitGetRequests"), has("unplannedWireBytes"), has("unplannedGetRequests"), has("planWholeObjectWireBytes")]'
+respond 200 '{"status":"success","data":{"columns":[{"name":"ts","type":"Timestamp"},{"name":"body","type":"Utf8"}],"rows":[[3,"c"],[2,"b"]]},'"$TOPK_STATS"'}'
+run_query "$(stmt Q70)"
+check "query recent: stats line carries the threshold counters, the scan entry's bytes and split, and the plan's whole-object bytes" \
+  eq "$(last_stats | jq -c "$TOPK_KEYS")" '[2,13,59,61,47,89,530,310,11,170,5,43]'
+check "query recent: the statement's summed wire bytes stay beside the scan entry's" \
+  eq "$(last_stats | jq -c '[.s3GetWireBytes, .scanS3GetWireBytes]')" '[700,530]'
+
+# Catches: 0 written for a figure the response does not carry, which reads as
+# a statement that skipped no unit, fetched none and opened no object. The
+# response has a scan entry and a plan entry and nothing else of the twelve.
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"plan","s3GetRequests":1,"s3GetWireBytes":5},{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}]}}'
+run_query "$q01"
+check "query count: a response with no threshold figure writes the scan entry's bytes and none of the other keys, not 0" \
+  eq "$(last_stats | jq -c "[$TOPK_HAS, .scanS3GetWireBytes]")" '[[false,false,false,false,false,false,true,false,false,false,false,false],9]'
+# Catches: a key written for a figure that is present and not a number, and a
+# scan-entry figure read from the phases when the response has no scan entry.
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"plan","s3GetRequests":1,"s3GetWireBytes":5,"wholeObjectWireBytes":null}],"pruning":{"thresholdUnitsFetched":null,"thresholdUnitsDecoded":7,"blocksSkippedBeforeFetch":"3"}}}'
+run_query "$q01"
+check "query count: a null or string figure and a missing scan entry write no key; the one numeric counter is written" \
+  eq "$(last_stats | jq -c "[$TOPK_HAS, .thresholdUnitsDecoded]")" '[[false,false,false,false,true,false,false,false,false,false,false,false],7]'
+
+# ADR-5255 decision 11: S3's body-page figure is stats.pruning.blocksScanned.
+# Catches: a copy that drops it, and one that writes 0 when it is absent (which
+# would read as a fully covered count).
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}],"pruning":{"blocksScanned":17}}}'
+run_query "$q01"
+check "query count: stats line carries pruning.blocksScanned" \
+  eq "$(last_stats | jq -c '.blocksScanned')" 17
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}],"pruning":{"blocksScanned":0}}}'
+run_query "$q01"
+check "query count: a blocksScanned of 0 is written as 0" \
+  eq "$(last_stats | jq -c '.blocksScanned')" 0
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}]}}'
+run_query "$q01"
+check "query count: no pruning object writes no blocksScanned key" \
+  eq "$(last_stats | jq -c 'has("blocksScanned")')" false
+
+# ADR-5255 decision 9: the count index's own figures. Catches: a copy that
+# drops or renames a field, or keeps only some of them.
+COUNT_INDEX='{"outputs":{"covered":3,"erasure_pending":1,"no_index":0},"coveredRows":41,"rowsTotalOutputs":2,"reads":{"probe":{"getRequests":5,"wireBytes":6007},"plan":{"getRequests":8,"wireBytes":909}},"verifyBlocksDecoded":10,"edgeBlocksDecoded":11,"voidedOutputs":0,"scanSegments":12}'
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"countIndex":'"$COUNT_INDEX"',"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}]}}'
+run_query "$q01"
+check "query count: stats line carries stats.countIndex verbatim beside the other fields" \
+  eq "$(last_stats | jq -c '[.countIndex, .s3GetRequests]')" "[$COUNT_INDEX,2]"
+# Catches: a copy that writes zeros, or null, when the server returned no
+# countIndex: that reads as an index that was asked and covered nothing.
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},'"$PHASES"'}'
+run_query "$q01"
+check "query count: a response with no stats.countIndex writes no such key" \
+  eq "$(last_stats | jq -c '[has("countIndex"), .s3GetRequests]')" '[false,10]'
+
+# The rows of every answered call, for kit/compare-rows. Catches: the count
+# recorded and the rows dropped, a line keyed by another call than the stats
+# line's, and cells rewritten the way stdout escapes them (a tab, a null).
+rows_before="$(wc -l <"$STATE/rows.jsonl" | tr -d ' ')"
+respond 200 '{"status":"success","data":{"columns":[{"name":"ts","type":"Timestamp"},{"name":"body","type":"Utf8"}],"rows":[[3,"c\tx"],[2,null],[1,"a"]]},'"$PHASES"'}'
+run_query "$(stmt Q68)"
+check "query recent: appends one rows line" \
+  eq "$(($(wc -l <"$STATE/rows.jsonl") - rows_before))" 1
+check "query recent: the rows line carries the tag, the columns and the cells as the response had them" \
+  eq "$(tail -n 1 "$STATE/rows.jsonl" | jq -c '[.tag, .columns, .rows]')" '["Q68",["ts","body"],[[3,"c\tx"],[2,null],[1,"a"]]]'
+check "query recent: the rows line and the stats line carry the same call counter" \
+  eq "$(tail -n 1 "$STATE/rows.jsonl" | jq -c .call)" "$(last_stats | jq -c .call)"
+check "query: one rows line per answered call so far" \
+  eq "$(wc -l <"$STATE/rows.jsonl" | tr -d ' ')" "$(jq -c 'select(.ok)' "$STATE/stats.jsonl" | wc -l | tr -d ' ')"
+
+rows_before="$(wc -l <"$STATE/rows.jsonl" | tr -d ' ')"
 respond 400 '{"status":"error","errorType":"bad_data","error":"unknown column nosuch"}'
 run_query "$q01"
+check "query 4xx: appends no rows line" eq "$(wc -l <"$STATE/rows.jsonl" | tr -d ' ')" "$rows_before"
 check "query 4xx: exits non-zero" test "$RC" -ne 0
 check "query 4xx: stderr carries the server's message" grep -q 'unknown column nosuch' "$TMP/err"
 check "query 4xx: prints no SEARCHBENCH_ROWS" eq "$(rows_tag)" ""
@@ -317,11 +397,11 @@ want_sha="$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.arg
 check "start: a relative RAVEL_SB_SERVER_BIN starts" eq "$RC" 0
 check "start: stamps the launched binary's sha256" grep -q "sha256=$want_sha " "$STATE/stamps.log"
 "$ADAPTER/stop"
-# ADR-5087 decision 2: the read cache holds tail sections only. tail_cache_argv
-# FILE passes when the argv in FILE (one argument per line) sets each cache
-# flag once: --cache-admit tail, a positive --cache-max-bytes (the server
-# refuses tail with a zero cache) and --decoded-cache-max-bytes 0, with no
-# --disable-cache.
+# ADR-5087 decision 2: a driver run's read cache holds tail sections only, which
+# start sets when no cache mode is given. tail_cache_argv FILE passes when the
+# argv in FILE (one argument per line) sets each cache flag once: --cache-admit
+# tail, a positive --cache-max-bytes (the server refuses tail with a zero cache)
+# and --decoded-cache-max-bytes 0, with no --disable-cache.
 tail_cache_argv() {
   awk '
     prev == "--cache-max-bytes" { cmb = $0; ncmb++ }
@@ -340,8 +420,14 @@ printf -- '--cache-max-bytes\n0\n--cache-admit\ntail\n--decoded-cache-max-bytes\
 check "start cache flags: the check refuses tail with --cache-max-bytes 0" eval '! tail_cache_argv "$TMP/argv-zero"'
 printf -- '--cache-max-bytes\n1073741824\n--cache-admit\nall\n--decoded-cache-max-bytes\n0\n' >"$TMP/argv-all"
 check "start cache flags: the check refuses --cache-admit all" eval '! tail_cache_argv "$TMP/argv-all"'
+printf -- '--cache-max-bytes\n1\n--cache-admit\ntail\n--decoded-cache-max-bytes\n0\n' >"$TMP/argv-once"
+check "start cache flags: the check accepts the tail flags once" tail_cache_argv "$TMP/argv-once"
+cat "$TMP/argv-once" "$TMP/argv-once" >"$TMP/argv-twice"
+check "start cache flags: the check refuses the tail flags twice" eval '! tail_cache_argv "$TMP/argv-twice"'
 printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"%s"\nexec sleep 30\n' "$TMP/argv-start" >"$TMP/srvbin/argv-server"
 chmod +x "$TMP/srvbin/argv-server"
+TAIL_FLAGS="--cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0"
+unset RAVEL_SB_CACHE_MODE RAVEL_SB_COUNT_INDEX_READS
 RC=0
 RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
   RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
@@ -350,9 +436,13 @@ RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=
 # launched fake server has written its argv: wait for the file, bounded.
 for _ in $(seq 1 50); do [ -s "$TMP/argv-start" ] && break; sleep 0.1; done
 check "start: launches the server with the argv recorded" eval '[ "$RC" = 0 ] && [ -s "$TMP/argv-start" ]'
-check "start: passes --cache-admit tail, a non-zero --cache-max-bytes and --decoded-cache-max-bytes 0" \
+check "start: with no cache mode the tail-only flags are each set once in the argv" \
   tail_cache_argv "$TMP/argv-start"
-check "start: stamps --cache-admit tail in the flag list" grep -q 'cache-admit\\ tail' "$STATE/stamps.log"
+check "start: with no cache mode stamps the tail-only flags as its own, and no extra flags" \
+  eq "$(grep ' start n=' "$STATE/stamps.log" | tail -n 1 | sed 's/\\ / /g; s/.* 127\.0\.0\.1:[0-9]* //')" \
+  "$TAIL_FLAGS --mode query cache_mode=tail count_index_reads=false extra=''"
+check "README: gives the tail mode's flags as start passes them" \
+  eval 'grep "^| .RAVEL_SB_CACHE_MODE. |" "$ADAPTER/README.md" | grep -qF -- "\`tail\` (the default): \`$TAIL_FLAGS\`"'
 "$ADAPTER/stop"
 # An executable it cannot read passes start's -x check and fails only the hash.
 # Root reads any file, so the case needs an unprivileged user (CI's runner).
@@ -370,6 +460,269 @@ else
   printf 'skip start hash refusal: running as root, which reads any file\n'
 fi
 
+# --- start: query mode only ---------------------------------------------------
+# mode_argv FILE passes when the argv in FILE (one argument per line) holds
+# the word --mode exactly once and the next word is query, or holds --mode=query
+# once and no other mode word.
+mode_argv() {
+  awk '
+    prev == "--mode" { nval++; val = $0 }
+    $0 == "--mode" { nmode++ }
+    $0 ~ /^--mode=/ { neq++; eqval = $0 }
+    { prev = $0 }
+    END {
+      ok = (nmode == 1 && neq == 0 && nval == 1 && val == "query") \
+        || (nmode == 0 && neq == 1 && eqval == "--mode=query")
+      exit !ok
+    }' "$1"
+}
+printf -- '--store\ns3\n' >"$TMP/argv-nomode"
+printf -- '--mode\nall\n' >"$TMP/argv-modeall"
+printf -- '--mode\nquery\n--mode\nquery\n' >"$TMP/argv-modetwice"
+printf -- '--mode\nquery\n' >"$TMP/argv-modeq"
+check "mode_argv: the check refuses an argv with no --mode" eval '! mode_argv "$TMP/argv-nomode"'
+check "mode_argv: the check refuses --mode all" eval '! mode_argv "$TMP/argv-modeall"'
+check "mode_argv: the check refuses --mode twice" eval '! mode_argv "$TMP/argv-modetwice"'
+check "mode_argv: the check accepts --mode query once" mode_argv "$TMP/argv-modeq"
+
+# start_extra EXTRA: ./start with RAVEL_SB_SERVER_EXTRA_FLAGS=EXTRA and the
+# argv-server fake; exit code in RC, stderr in $TMP/err. A started server's
+# argv is waited for, bounded.
+start_extra() {
+  rm -f "$TMP/argv-start"
+  RC=0
+  RAVEL_SB_SERVER_EXTRA_FLAGS="$1" RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t \
+    RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 \
+    RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+  if [ "$RC" = 0 ]; then
+    for _ in $(seq 1 50); do [ -s "$TMP/argv-start" ] && break; sleep 0.1; done
+  fi
+}
+# last_stamp: the last " start " line of stamps.log.
+last_stamp() { grep ' start n=' "$STATE/stamps.log" | tail -n 1; }
+n_starts() { grep -c ' start n=' "$STATE/stamps.log" 2>/dev/null || true; }
+"$ADAPTER/stop"
+
+start_extra ""
+check "start: with no extra flags passes --mode query exactly once" \
+  eval '[ "$RC" = 0 ] && [ "$(grep -cx -- --mode "$TMP/argv-start")" = 1 ] && mode_argv "$TMP/argv-start" \
+    && last_stamp | grep -q " mode=query " && grep -q -- "--mode query" "$TMP/err"'
+check "start: the stamp puts mode=query between sha256= and flags=, and extra= last" \
+  eval 'last_stamp | grep -qE " sha256=[0-9a-f]+ mode=query flags=.+ extra=[^ ]*\$"'
+"$ADAPTER/stop"
+
+start_extra "--mode query --store-get-concurrency 8"
+check "start: --mode query in the extra flags is not added twice" \
+  eval '[ "$RC" = 0 ] && [ "$(grep -cx -- --mode "$TMP/argv-start")" = 1 ] && mode_argv "$TMP/argv-start"'
+check "start: the stamp's extra= field still reads the flags as given" \
+  eval '[ "$(last_stamp | sed "s/.* extra=//; s/\\\\ / /g")" = "--mode query --store-get-concurrency 8" ]'
+"$ADAPTER/stop"
+
+start_extra "--mode=query"
+check "start: --mode=query in the extra flags starts with no second mode word" \
+  eval '[ "$RC" = 0 ] && [ "$(grep -c -- "^--mode" "$TMP/argv-start")" = 1 ] && mode_argv "$TMP/argv-start"'
+"$ADAPTER/stop"
+
+for refused in "--mode all" "--mode=all" "--mode maintain" "--base x --mode" "--disable-maintenance" \
+  "--disable-maintenance=true" "--mode query --mode all"; do
+  count_before="$(cat "$STATE/server.count")"
+  starts_before="$(n_starts)"
+  rm -f "$STATE/server.pid"
+  start_extra "$refused"
+  check "start: refuses extra flags '$refused'" \
+    eval '[ "$RC" = 1 ] && grep -q RAVEL_SB_SERVER_EXTRA_FLAGS "$TMP/err" && [ ! -e "$STATE/server.pid" ] \
+      && [ ! -e "$TMP/argv-start" ] && [ "$(cat "$STATE/server.count")" = "$count_before" ] \
+      && [ "$(n_starts)" = "$starts_before" ]'
+done
+
+# Refusals in a fresh state directory: the shared one holds a token and a
+# count from earlier starts, so a refusal that wrote them first would pass
+# there. A refused start leaves the directory empty. ENVSET is one NAME=VALUE
+# for the server's environment, or "-" for none.
+unset RAVEL_AUDIT_MODE
+fresh_n=0
+start_fresh() {
+  local extra="$1" envset="$2"
+  fresh_n=$((fresh_n + 1))
+  FRESH="$TMP/fresh-$fresh_n"
+  rm -f "$TMP/argv-start"
+  RC=0
+  if [ "$envset" = - ]; then envset="RAVEL_SB_UNRELATED=1"; fi
+  env "$envset" RAVEL_SB_STATE_DIR="$FRESH" RAVEL_SB_SERVER_EXTRA_FLAGS="$extra" \
+    RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+    RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k \
+    RAVEL_SB_S3_SECRET_KEY=s "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+  if [ "$RC" = 0 ]; then
+    for _ in $(seq 1 50); do [ -s "$TMP/argv-start" ] && break; sleep 0.1; done
+  fi
+}
+# refused_fresh WHAT: exit 1, WHAT named on stderr, nothing launched, and the
+# state directory holds no file at all (no token, tenant-tokens, server.count,
+# server.pid, stamps.log or log).
+refused_fresh() {
+  [ "$RC" = 1 ] && grep -q -- "$1" "$TMP/err" && [ ! -e "$TMP/argv-start" ] \
+    && [ -z "$(ls -A "$FRESH")" ]
+}
+refuse_case() {
+  local label="$1" extra="$2" envset="$3" named="$4"
+  start_fresh "$extra" "$envset"
+  check "start: refuses $label in a fresh state directory, names $named, writes no file" refused_fresh "$named"
+}
+refuse_case "--audit-mode required" "--audit-mode required" - "--audit-mode"
+refuse_case "--audit-mode=best-effort" "--audit-mode=best-effort" - "--audit-mode"
+refuse_case "--audit-mode=off" "--audit-mode=off" - "--audit-mode"
+refuse_case "a trailing --audit-mode" "--store-get-concurrency 8 --audit-mode" - "--audit-mode"
+refuse_case "--alert-rules-file /x" "--alert-rules-file /x" - "--alert-rules-file"
+refuse_case "--alert-rules-file=/x" "--alert-rules-file=/x" - "--alert-rules-file"
+refuse_case "--mode all" "--mode all" - "RAVEL_SB_SERVER_EXTRA_FLAGS"
+refuse_case "--disable-maintenance" "--disable-maintenance" - "RAVEL_SB_SERVER_EXTRA_FLAGS"
+refuse_case "RAVEL_AUDIT_MODE=required" "" RAVEL_AUDIT_MODE=required "RAVEL_AUDIT_MODE"
+refuse_case "RAVEL_AUDIT_MODE=best-effort" "" RAVEL_AUDIT_MODE=best-effort "RAVEL_AUDIT_MODE"
+refuse_case "RAVEL_AUDIT_MODE=on" "--store-get-concurrency 8" RAVEL_AUDIT_MODE=on "RAVEL_AUDIT_MODE"
+refuse_case "a newline in the extra flags" "$(printf -- '--mode query\n--store-get-concurrency 8')" - "newline"
+refuse_case "a newline that hides a second mode" "$(printf -- '--mode query\n--mode all')" - "newline"
+for ok_env in "RAVEL_AUDIT_MODE=off" "RAVEL_AUDIT_MODE=" "-"; do
+  start_fresh "--store-get-concurrency 8" "$ok_env"
+  check "start: accepts the audit environment [$ok_env] and launches in query mode" \
+    eval '[ "$RC" = 0 ] && mode_argv "$TMP/argv-start" && [ -s "$FRESH/token" ] && [ -s "$FRESH/server.count" ]'
+  RAVEL_SB_STATE_DIR="$FRESH" "$ADAPTER/stop"
+done
+
+# --- start: cache mode and count-index reads ----------------------------------
+# flag_words FILE: the cache and count-index words of the argv in FILE, each
+# with the word after it when that is not another flag, on one line.
+flag_words() {
+  awk '
+    /^--/ { on = ($0 ~ /^--(cache-|decoded-cache-|disable-cache|count-index-)/) }
+    on { printf "%s%s", sep, $0; sep = " " }' "$1"
+}
+COLD_FLAGS="--cache-max-bytes 0 --decoded-cache-max-bytes 0"
+# mode_case LABEL CACHE_MODE READS WANT_FLAGS WANT_STAMP: the argv's cache and
+# count-index words, and the resolved flags in the start record.
+mode_case() {
+  RAVEL_SB_CACHE_MODE="$2" RAVEL_SB_COUNT_INDEX_READS="$3" start_fresh "" -
+  check "start: $1 starts" eq "$RC" 0
+  check "start: $1 passes exactly [$4]" eq "$(flag_words "$TMP/argv-start")" "$4"
+  stamped="$(grep ' start n=1 ' "$FRESH/stamps.log" | sed 's/\\ / /g')"
+  check "start: $1 stamps the same flags" \
+    grep -qE -- " flags=.* 127\.0\.0\.1:[0-9]+ ${4:+$4 }--mode query $5 extra=" <<<"$stamped"
+  RAVEL_SB_STATE_DIR="$FRESH" "$ADAPTER/stop"
+}
+# Catches: a default that is warm, whose hot tries the kit's judge would count
+# as leaks (ADR-5087 decision 2).
+mode_case "with neither variable set" "" "" "$TAIL_FLAGS" "cache_mode=tail count_index_reads=false"
+mode_case "tail with reads false" tail false "$TAIL_FLAGS" "cache_mode=tail count_index_reads=false"
+mode_case "tail with reads true" tail true "$TAIL_FLAGS --count-index-reads" "cache_mode=tail count_index_reads=true"
+# Catches: a warm mode that still passes any cache flag of the adapter's.
+mode_case "warm with reads false" warm false "" "cache_mode=warm count_index_reads=false"
+mode_case "warm with reads true" warm true "--count-index-reads" "cache_mode=warm count_index_reads=true"
+mode_case "cold with reads false" cold false "$COLD_FLAGS" "cache_mode=cold count_index_reads=false"
+mode_case "cold with reads true" cold true "$COLD_FLAGS --count-index-reads" "cache_mode=cold count_index_reads=true"
+refuse_case "a cache mode that is not tail, warm or cold" "" RAVEL_SB_CACHE_MODE=hot "RAVEL_SB_CACHE_MODE"
+refuse_case "a reads value that is neither true nor false" "" RAVEL_SB_COUNT_INDEX_READS=on "RAVEL_SB_COUNT_INDEX_READS"
+# Catches: reads turned on behind a start record that says they are off.
+refuse_case "--count-index-reads in the extra flags" "--count-index-reads" - "RAVEL_SB_COUNT_INDEX_READS"
+refuse_case "an inherited RAVEL_COUNT_INDEX_READS" "" RAVEL_COUNT_INDEX_READS=true "RAVEL_COUNT_INDEX_READS"
+# Catches: the cache flags passed to the server twice, and extra flags that change the caches behind a start record that names the mode.
+for m in "" warm cold; do
+  for w in "$TAIL_FLAGS" "--cache-max-bytes=5" "--store-get-concurrency 8 --cache-admit all" "--cache-admit=all" \
+    "--decoded-cache-max-bytes 5" "--decoded-cache-max-bytes=5" "--disable-cache"; do
+    refuse_case "the extra flags '$w' with cache mode '${m:-unset}'" "$w" "RAVEL_SB_CACHE_MODE=$m" \
+      "RAVEL_SB_SERVER_EXTRA_FLAGS carries .*use RAVEL_SB_CACHE_MODE"
+  done
+done
+
+# running_case HAVE WANT: with a server running in mode HAVE, start in mode WANT
+# ("" for none given; that is tail) is left alone when the modes are the same and
+# refused, naming the recorded mode, when they differ. The server stays up and
+# nothing is launched or stamped either way.
+running_case() {
+  local have="${1:-tail}" want="${2:-tail}"
+  stamps_before="$(wc -l <"$STATE/stamps.log")"
+  pid_before="$(cat "$STATE/server.pid")"
+  RAVEL_SB_CACHE_MODE="$2" start_extra ""
+  untouched='[ "$(wc -l <"$STATE/stamps.log")" = "$stamps_before" ] && [ "$(cat "$STATE/server.pid")" = "$pid_before" ] && kill -0 "$pid_before"'
+  if [ "$have" = "$want" ]; then
+    check "start: a running $have server is left alone when '$2' is asked for" eval "[ \"\$RC\" = 0 ] && $untouched"
+  else
+    check "start: a running $have server is refused when '$2' is asked for" \
+      eval "[ \"\$RC\" = 1 ] && grep -q 'started with cache_mode=$have .*not cache_mode=$want .*run ./stop first' \"\$TMP/err\" && $untouched"
+  fi
+}
+for have in "" warm cold; do
+  RAVEL_SB_CACHE_MODE="$have" start_extra ""
+  check "start: starts in mode '$have' for the running-server cases" eq "$RC" 0
+  for want in "" tail warm cold; do running_case "$have" "$want"; done
+  "$ADAPTER/stop"
+done
+
+RAVEL_SB_CACHE_MODE=warm start_extra ""
+RAVEL_SB_CACHE_MODE=warm RAVEL_SB_COUNT_INDEX_READS=true start_extra ""
+check "start: a running reads-off server is refused when reads are asked for" \
+  eval '[ "$RC" = 1 ] && grep -q "count_index_reads=false.*run ./stop first" "$TMP/err"'
+# Catches: a running server from an adapter whose warm mode set the caches,
+# left alone as if it ran at the server's defaults.
+cp "$STATE/stamps.log" "$TMP/stamps.keep"
+sed "s/ flags=/ flags=--cache-max-bytes\\\\ 1073741824\\\\ /" "$TMP/stamps.keep" >"$STATE/stamps.log"
+RAVEL_SB_CACHE_MODE=warm start_extra ""
+check "start: a running warm server whose record shows adapter cache flags is refused" \
+  eval '[ "$RC" = 1 ] && grep -q "cache flags of the adapter.*run ./stop first" "$TMP/err"'
+# Catches: a record with no cache_mode= field read as warm.
+sed 's/ cache_mode=[a-z]* count_index_reads=[a-z]*//' "$TMP/stamps.keep" >"$STATE/stamps.log"
+running_case tail ""
+running_case tail warm
+cp "$TMP/stamps.keep" "$STATE/stamps.log"
+"$ADAPTER/stop"
+
+# The kit reads a start's extra= field back with kit/lanes.sh lines 145 to 150
+# (stamp from stamps.log, then the sed that undoes printf %q's escaped spaces);
+# the same parsing is applied to the stamp the real start writes.
+lanes_extra="--mode query --tag k=v --note a=b"
+start_fresh "$lanes_extra" -
+check "start: writes a stamp for flags that hold spaces and equals signs" eval '[ "$RC" = 0 ]'
+n="$(cat "$FRESH/server.count")"
+stamp="$(grep " start n=$n " "$FRESH/stamps.log" 2>/dev/null | tail -n 1)" || stamp=""
+recorded="$(printf '%s' "${stamp#* extra=}" | sed 's/\\ / /g')"
+check "start: the extra= field round-trips through the kit's stamp parsing" eq "$recorded" "$lanes_extra"
+case " $recorded " in
+  *" --mode query "*) ok "start: the kit's --mode query test accepts the real stamp" ;;
+  *) bad "start: the kit's --mode query test accepts the real stamp" "recorded [$recorded]" ;;
+esac
+RAVEL_SB_STATE_DIR="$FRESH" "$ADAPTER/stop"
+
+# A running server whose start record shows no query mode is refused.
+start_extra ""
+check "start: starts for the already-running cases" eval '[ "$RC" = 0 ]'
+n="$(cat "$STATE/server.count")"
+starts_before="$(n_starts)"
+stamps_before="$(wc -l <"$STATE/stamps.log")"
+RC=0
+RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+  RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
+  "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "start: a running server with a mode=query record is left alone and writes no stamp" \
+  eval '[ "$RC" = 0 ] && [ "$(wc -l <"$STATE/stamps.log")" = "$stamps_before" ]'
+cp "$STATE/stamps.log" "$TMP/stamps.keep"
+sed -i.bak "/ start n=$n /s/ mode=query / /; /\\ start n=$n /s/ extra=.*/ extra=''/" "$STATE/stamps.log" && rm -f "$STATE/stamps.log.bak"
+pid_before="$(cat "$STATE/server.pid")"
+RC=0
+RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+  RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
+  "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "start: a running server not in query mode is refused, names ./stop, stays alive" \
+  eval '[ "$RC" = 1 ] && grep -q "\./stop" "$TMP/err" && grep -q "pid $pid_before" "$TMP/err" \
+    && kill -0 "$pid_before" 2>/dev/null'
+rm -f "$STATE/server.count"
+RC=0
+RAVEL_SB_SERVER_BIN="$TMP/srvbin/argv-server" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=1 RAVEL_SB_BUCKET=b \
+  RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
+  "$ADAPTER/start" >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "start: a running server with no server.count is refused" \
+  eval '[ "$RC" = 1 ] && grep -q "\./stop" "$TMP/err"'
+printf '%s\n' "$n" >"$STATE/server.count"
+cp "$TMP/stamps.keep" "$STATE/stamps.log"
+"$ADAPTER/stop"
+
 # load checks what its last steps need before it ingests anything.
 mkdir -p "$TMP/loaddata"
 cp "$HERE/testdata/upstream-tags.txt" "$TMP/loaddata/part_000.parquet"
@@ -381,6 +734,60 @@ RC=0
   RAVEL_SB_S3_SECRET_KEY=s SEARCHBENCH_DATA_DIR="$TMP/loaddata" "$ADAPTER/load") >"$TMP/out" 2>"$TMP/err" || RC=$?
 check "load: refuses an unset RAVEL_SB_SERVER_BIN before calling ravel-cli" \
   eval '[ "$RC" = 1 ] && grep -q RAVEL_SB_SERVER_BIN "$TMP/err" && [ ! -e "$TMP/loadcli.calls" ]'
+
+# load and install refuse a tenant that holds objects, before they stop, start
+# or call ravel-cli. A copy of the adapter carries stub data-size, stop, start
+# and parquet_rows.py that log their calls; ravel-cli is a stub that logs and
+# fails.
+RF="$TMP/refuse"
+mkdir -p "$RF/adapter" "$RF/bin"
+cp "$ADAPTER"/* "$RF/adapter/"
+printf '#!/bin/sh\necho "$0" >>"%s/calls"\nexit 0\n' "$RF" >"$RF/adapter/stop"
+printf '#!/bin/sh\necho "$0" >>"%s/calls"\nexit 0\n' "$RF" >"$RF/adapter/start"
+printf 'print(1)\n' >"$RF/adapter/parquet_rows.py"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/cli.calls"\nexit 1\n' "$RF" >"$RF/cli"
+printf '#!/bin/sh\nexit 0\n' >"$RF/bin/aws"
+printf '#!/bin/sh\nexit 0\n' >"$RF/bin/curl"
+printf '#!/bin/sh\nexit 0\n' >"$RF/bin/jq"
+chmod +x "$RF"/adapter/stop "$RF"/adapter/start "$RF/cli" "$RF"/bin/*
+# refuse_run VERB MODE: MODE is a size to print, or "fail" for a data-size that exits 1.
+refuse_run() {
+  rm -f "$RF/calls" "$RF/cli.calls"
+  rm -rf "$RF/state"
+  mkdir -p "$RF/state"
+  printf 'tok\n' >"$RF/state/token"
+  if [ "$2" = fail ]; then
+    printf '#!/bin/sh\necho boom >&2\nexit 1\n' >"$RF/adapter/data-size"
+  else
+    printf '#!/bin/sh\necho %s\n' "$2" >"$RF/adapter/data-size"
+  fi
+  chmod +x "$RF/adapter/data-size"
+  RC=0
+  (PATH="$RF/bin:$PATH" RAVEL_SB_CLI_BIN="$RF/cli" RAVEL_SB_SERVER_BIN="$RF/cli" RAVEL_SB_TENANT=t \
+    RAVEL_SB_SHARDS=1 RAVEL_SB_HTTP_PORT=1 RAVEL_SB_BUCKET=b RAVEL_SB_REGION=r \
+    RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s \
+    RAVEL_SB_STATE_DIR="$RF/state" SEARCHBENCH_DATA_DIR="$TMP/loaddata" "$RF/adapter/$1") \
+    >"$TMP/out" 2>"$TMP/err" || RC=$?
+}
+refused_before_work() {
+  [ "$RC" = 1 ] && [ ! -e "$RF/cli.calls" ] && [ ! -e "$RF/calls" ]
+}
+refuse_run load 12345
+check "load: a tenant holding 12345 bytes is refused with install's message" \
+  eval 'grep -qxF "ravel adapter: tenant t already holds 12345 bytes in s3://b; load into a fresh RAVEL_SB_TENANT" "$TMP/err"'
+check "load: a non-empty tenant exits 1 with no ravel-cli call and no stop or start" refused_before_work
+refuse_run load fail
+check "load: a data-size that fails is a refusal, not an empty tenant" \
+  eval 'grep -q "cannot measure the tenant" "$TMP/err"'
+check "load: a failing data-size exits 1 with no ravel-cli call and no stop or start" refused_before_work
+refuse_run load 0
+check "load: a tenant of 0 bytes proceeds to the declaration step" \
+  eval '[ "$(grep -c -- "^--store s3 --tenant-hash-unkeyed typed-attr-column set t " "$RF/cli.calls")" = 1 ] && [ "$(wc -l <"$RF/cli.calls" | tr -d " ")" = 1 ]'
+check "load: a tenant of 0 bytes draws no refusal" eval '! grep -q "already holds" "$TMP/err"'
+refuse_run install 12345
+check "install: a tenant holding 12345 bytes is refused with the same message" \
+  eval 'grep -qxF "ravel adapter: tenant t already holds 12345 bytes in s3://b; load into a fresh RAVEL_SB_TENANT" "$TMP/err"'
+check "install: a non-empty tenant exits 1 before stop, start or ravel-cli" refused_before_work
 
 check "parquet_rows.py: a file with no Parquet trailer is an error, not a count" eval '
   ! python3 -I "$ADAPTER/parquet_rows.py" "$QUERIES" >"$TMP/out" 2>"$TMP/err" \
@@ -490,6 +897,145 @@ report "$CMP/report-2" 3 0
 FAKE_SLEEP=2 RAVEL_SB_SEAL_WAIT=1 run_compact
 check "compaction: a pass longer than RAVEL_SB_SEAL_WAIT does not use up the wait" eq "$RC" 0
 
+# The flags: neither variable set means neither flag, byte for byte.
+reset_compact
+report "$CMP/report-1" 5 0
+run_compact
+check "compaction: with neither variable set the argv names neither flag" \
+  eq "$(cat "$CMP/argv")" \
+  "--store s3 --tenant-hash-unkeyed maintain compact-tenant --tenant t --signal logs --shards 4 --max-flush-lifetime 0s --late-commit-fence off"
+
+reset_compact
+report "$CMP/report-1" 5 1
+report "$CMP/report-2" 3 0
+for f in "$CMP/report-1" "$CMP/report-2"; do
+  printf 'bucket_concurrency: 3\nmerge_cursor_budget_bytes: 8700000000 (flag, per bucket)\n' >>"$f"
+done
+RAVEL_SB_COMPACT_BUCKET_CONCURRENCY=3 RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES=8700000000 run_compact
+check "compaction: the concurrency and budget variables become flags" \
+  eval '[ "$RC" = 0 ] && [ "$(cat "$CMP/calls")" = 2 ] && [ "$(wc -l <"$CMP/argv" | tr -d " ")" = 2 ] \
+    && [ "$(grep -c -- " --bucket-concurrency 3 --merge-cursor-budget-bytes 8700000000\$" "$CMP/argv")" = 2 ]'
+
+# creq_run BUCKET_LINE BUDGET_LINE [VAR=VALUE...]: one pass whose report ends
+# with the given lines (empty: omitted), the request in the variables.
+creq_run() {
+  local b="$1" m="$2"
+  shift 2
+  reset_compact
+  report "$CMP/report-1" 5 0
+  [ -z "$b" ] || printf '%s\n' "$b" >>"$CMP/report-1"
+  [ -z "$m" ] || printf '%s\n' "$m" >>"$CMP/report-1"
+  env "$@" bash -c '
+    cd "$1" && export RAVEL_SB_CLI_BIN="$1/ravel-cli" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=4 RAVEL_SB_SEAL_POLL=0 FAKE_DIR="$1"
+    . "$2/lib.sh"; sb_compact_until_sealed "$1"' _ "$CMP" "$ADAPTER" >"$TMP/out" 2>"$TMP/err" && RC=0 || RC=$?
+}
+creq_run "bucket_concurrency: 1" "" RAVEL_SB_COMPACT_BUCKET_CONCURRENCY=3
+check "compaction: a pass that printed another bucket_concurrency fails the load" eq "$RC" 1
+check "compaction: the message names the printed and the requested concurrency" \
+  grep -q 'bucket_concurrency: 1, requested 3' "$TMP/err"
+creq_run "" "merge_cursor_budget_bytes: 100 (flag, per bucket)" RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES=8700000000
+check "compaction: a pass that printed another budget fails the load" eq "$RC" 1
+check "compaction: the message names the printed and the requested budget" \
+  grep -q 'merge_cursor_budget_bytes: 100 (flag, per bucket), requested 8700000000' "$TMP/err"
+creq_run "" "" RAVEL_SB_COMPACT_BUCKET_CONCURRENCY=3
+check "compaction: a pass with no bucket_concurrency line fails the load" eq "$RC" 1
+check "compaction: says the line is missing" grep -q 'carries bucket_concurrency 0 times' "$TMP/err"
+creq_run "" "" RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES=5
+check "compaction: a pass with no merge_cursor_budget_bytes line fails the load" eq "$RC" 1
+for bad in abc 0 00 -1 1.5 "3 4"; do
+  creq_run "bucket_concurrency: 3" "" "RAVEL_SB_COMPACT_BUCKET_CONCURRENCY=$bad"
+  check "compaction: a concurrency of '$bad' is refused before any pass" \
+    eval '[ "$RC" = 1 ] && [ ! -e "$CMP/calls" ] && grep -q RAVEL_SB_COMPACT_BUCKET_CONCURRENCY "$TMP/err"'
+done
+creq_run "" "" RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES=big
+check "compaction: a non-numeric budget is refused before any pass" \
+  eval '[ "$RC" = 1 ] && [ ! -e "$CMP/calls" ] && grep -q RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES "$TMP/err"'
+
+# The default poll: a stub sleep first on PATH records its argument.
+mkdir -p "$CMP/bin"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/sleeps"\n' "$CMP" >"$CMP/bin/sleep"
+chmod +x "$CMP/bin/sleep"
+reset_compact
+rm -f "$CMP/sleeps"
+report "$CMP/report-1" 5 1
+report "$CMP/report-2" 3 0
+RC=0
+(
+  export PATH="$CMP/bin:$PATH" RAVEL_SB_CLI_BIN="$CMP/ravel-cli" RAVEL_SB_TENANT=t RAVEL_SB_SHARDS=4 FAKE_DIR="$CMP"
+  unset RAVEL_SB_SEAL_POLL
+  . "$ADAPTER/lib.sh"
+  sb_compact_until_sealed "$CMP"
+) >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "compaction: the seal poll defaults to 60 s" \
+  eval '[ "$RC" = 0 ] && [ "$(cat "$CMP/sleeps")" = 60 ]'
+
+# --- sb_load_json -------------------------------------------------------------
+# The load.json document, from fixed values: compared byte for byte, so key
+# order, indentation and number formatting are pinned.
+printf '{"start": 1758585600, "end": 1796744503}\n' >"$TMP/lj-window.json"
+cat >"$TMP/lj-want.json" <<'WANT'
+{
+  "load_start": 1758585000,
+  "load_end": 1758589000.5,
+  "files": 3,
+  "rows_expected": 300,
+  "rows_written": 301,
+  "rows_counted": 302,
+  "window": {
+    "start": 1758585600,
+    "end": 1796744503
+  },
+  "load_process_cpu_seconds": 12.345,
+  "compaction": {
+    "passes": 2,
+    "buckets_compacted": 4,
+    "buckets_below_min": 1,
+    "bucket_concurrency": 3,
+    "cursor_budget_bytes": 8700000000
+  },
+  "phases": {
+    "ingest": 10.5,
+    "compact": 20.25,
+    "seal_wait": 30,
+    "fold": 40.125,
+    "declare": 1.5,
+    "declared_visible": 2.5,
+    "verify": 3.5
+  }
+}
+WANT
+lj_call() {
+  (
+    # shellcheck source=ravel/lib.sh disable=SC1091
+    . "$ADAPTER/lib.sh"
+    # Read by sb_load_json.
+    # shellcheck disable=SC2034
+    load_start=1758585000 load_end=1758589000.5 files=3 expected=300 written=301 counted=302
+    # shellcheck disable=SC2034
+    cpu=12.345 ingest_s=10.5 fold_s=40.125 declare_s=1.5 visible_s=2.5 verify_s=3.5
+    # shellcheck disable=SC2034
+    SB_COMPACT_S=20.25 SB_SEAL_WAIT_S=30 SB_COMPACT_PASSES=2 SB_COMPACTED=4 SB_BELOW_MIN=1
+    # shellcheck disable=SC2034
+    SB_COMPACT_BUCKET_CONCURRENCY="${LJ_CONC-3}" SB_COMPACT_CURSOR_BUDGET_BYTES="${LJ_BUDGET-8700000000}"
+    [ -z "${1:-}" ] || unset "$1"
+    sb_load_json "$TMP/lj-window.json"
+  )
+}
+lj_call >"$TMP/lj-got.json" 2>"$TMP/lj-err"
+check "sb_load_json: prints the exact load.json document" \
+  cmp "$TMP/lj-got.json" "$TMP/lj-want.json"
+check "sb_load_json: an integer stays an integer and a fractional stays fractional" \
+  eval '[ "$(jq -c "[.files, .load_end, .phases.seal_wait, .compaction.passes]" "$TMP/lj-got.json")" = "[3,1758589000.5,30,2]" ]'
+for v in load_start load_end files expected written counted cpu ingest_s fold_s declare_s visible_s verify_s \
+  SB_COMPACT_S SB_SEAL_WAIT_S SB_COMPACT_PASSES SB_COMPACTED SB_BELOW_MIN \
+  SB_COMPACT_BUCKET_CONCURRENCY SB_COMPACT_CURSOR_BUDGET_BYTES; do
+  check "sb_load_json: fails with $v unset" eval '! lj_call "$v" >"$TMP/lj-out" 2>/dev/null'
+done
+
+LJ_CONC= LJ_BUDGET= lj_call >"$TMP/lj-null.json" 2>"$TMP/lj-err"
+check "sb_load_json: compaction.bucket_concurrency and cursor_budget_bytes are null when not requested" \
+  eval '[ "$(jq -c "[.compaction.bucket_concurrency, .compaction.cursor_budget_bytes]" "$TMP/lj-null.json")" = "[null,null]" ]'
+
 # --- load-cpu-usage -----------------------------------------------------------
 # Reads /proc/<pid>/stat, so it runs where /proc exists (CI's Linux runners).
 if [ -r /proc/self/stat ]; then
@@ -510,6 +1056,813 @@ if [ -r /proc/self/stat ]; then
 else
   printf 'skip load-cpu-usage: no /proc on this host\n'
 fi
+
+# --- S3: keyed mode, compat-setup, load-paced, start-maintain, stamps --------
+# A copy of the adapter with a parquet_rows.py that prints FAKE_FOOTER_ROWS,
+# a fake ravel-cli that logs every argv line and keeps a fake sys/compat, a
+# fake aws and a fake ravel-server that logs its argv and, in maintain or all
+# mode, prints maintain-log.txt as its log.
+unset RAVEL_SB_SERVER_EXTRA_FLAGS RAVEL_SB_TEST_CLOCK
+S3T="$TMP/s3t"
+mkdir -p "$S3T/adapter" "$S3T/bin" "$S3T/slices"
+cp "$ADAPTER"/* "$S3T/adapter/"
+printf 'import os\nprint(os.environ.get("FAKE_FOOTER_ROWS", "30"))\n' >"$S3T/adapter/parquet_rows.py"
+cat >"$S3T/ravel-cli" <<'FAKE'
+#!/usr/bin/env bash
+d="$FAKE_DIR"
+printf '%s\n' "$*" >>"$d/cli.argv"
+args=" $* "
+case "$args" in *"${FAKE_FAIL_MATCH:-%none%}"*) echo "refused: fake" >&2; exit 5 ;; esac
+compat_json() {
+  if [ ! -s "$d/compat-state" ]; then printf '{"outcome":"absent"}\n'; return; fi
+  read -r cr rr dx <"$d/compat-state"
+  fam='{"family":"rlog","active_write_version":1}'
+  fam="$fam,{\"family\":\"compaction-record\",\"active_write_version\":$cr}"
+  fam="$fam,{\"family\":\"rewrite-record\",\"active_write_version\":$rr}"
+  [ "$dx" = 0 ] || fam="$fam,{\"family\":\"didx\",\"active_write_version\":$dx}"
+  printf '{"outcome":"status","families":[%s]}\n' "$fam"
+}
+case "$args" in
+  *" tenancy resolve "*) printf 't/abc123/\n' ;;
+  *" compat status --json "*) compat_json ;;
+  *" compat status "*) compat_json | jq -r '.families[]? | "  \(.family): active_write_version=\(.active_write_version)"' ;;
+  *" compat init "*) printf '%s 0 0\n' "${FAKE_INIT_CR:-1}" >"$d/compat-state" ;;
+  *" compat activate "*)
+    read -r cr rr dx <"$d/compat-state"
+    fam="$(printf '%s\n' "$args" | sed -n 's/.* --family \([^ ]*\) .*/\1/p')"
+    ver="$(printf '%s\n' "$args" | sed -n 's/.* --version \([^ ]*\) .*/\1/p')"
+    case "$fam" in
+      compaction-record) cr="$ver" ;;
+      rewrite-record) rr="$ver" ;;
+      didx) [ "${FAKE_COMPAT_DROP:-}" = didx ] || dx="$ver" ;;
+    esac
+    printf '%s %s %s\n' "$cr" "$rr" "$dx" >"$d/compat-state" ;;
+  *" load "*)
+    if [ -n "${RAVEL_SB_TEST_CLOCK:-}" ]; then
+      printf '%s\n' "$(cat "$RAVEL_SB_TEST_CLOCK")" >>"$d/load-clock"
+      printf '%s\n' "$(($(cat "$RAVEL_SB_TEST_CLOCK") + ${FAKE_LOAD_SECS:-0}))" >"$RAVEL_SB_TEST_CLOCK"
+    fi
+    printf 'rows_written: %s\n' "${FAKE_ROWS:-10}" ;;
+  *" maintain compact-tenant "*)
+    for k in compacted already rewrite_present not_sealed below_min tombstoned claim_skipped \
+      claim_cancelled held_out_of_window geometry_unsupported held_reader_bound failed; do
+      [ "$k" = compacted ] && { echo 'compacted: 1'; continue; }
+      echo "$k: 0"
+    done ;;
+  *" maintain backlog "*)
+    [ -z "${FAKE_RM_LOG:-}" ] || rm -f "$RAVEL_SB_STATE_DIR"/server-*.log
+    n=$(($(cat "$d/backlog-calls" 2>/dev/null || echo 0) + 1))
+    printf '%s\n' "$n" >"$d/backlog-calls"
+    if [ -f "$d/backlog-$n.json" ]; then cat "$d/backlog-$n.json"; else cat "$d/backlog-last.json"; fi ;;
+  *" rlog footprint "*) cat "$d/footprint.json" ;;
+  *" catalog inspect "*) cat "$d/head.json" ;;
+esac
+exit 0
+FAKE
+cat >"$S3T/ravel-server" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_DIR/server.argv"
+: >"$FAKE_DIR/tenancy-pinned"
+case " $* " in
+  *" --mode maintain "* | *" --mode all "*) cat "$FAKE_DIR/maintain-log.txt" ;;
+esac
+exec sleep 30
+FAKE
+cat >"$S3T/bin/aws" <<'FAKE'
+#!/usr/bin/env bash
+case " $* " in
+  *" head-object "*" --key sys/tenancy "*)
+    # FAKE_UNPINNED: a fresh bucket with no marker until a server has started.
+    if [ -n "${FAKE_HEAD_DENIED:-}" ]; then echo "An error occurred (403) when calling the HeadObject operation: Forbidden" >&2; exit 254; fi
+    if [ -n "${FAKE_UNPINNED:-}" ] && [ ! -e "$FAKE_DIR/tenancy-pinned" ]; then echo "An error occurred (404) when calling the HeadObject operation: Not Found" >&2; exit 254; fi ;;
+  *" list-objects-v2 "*) cat "$FAKE_LISTING" ;;
+esac
+exit 0
+FAKE
+chmod +x "$S3T/ravel-cli" "$S3T/ravel-server" "$S3T/bin/aws" "$S3T"/adapter/*
+printf 'k3y\n' >"$S3T/key"
+printf '{}\n' >"$S3T/empty-listing.json"
+printf 'PAR1' >"$S3T/slices/part_000.parquet"
+printf 'PAR1' >"$S3T/slices/part_001.parquet"
+printf 'PAR1' >"$S3T/slices/part_002.parquet"
+RESOLVED_LINE='2026-12-21T00:00:00.000000Z  INFO ravel_server::config: performance default resolved setting="rlog_l1_part_memory_target_bytes" value=268435456 source="derived" count_index_build=true count_index_deduction_bytes=671088640'
+PUBLISHED_LINE=' INFO ravel_maintain::publish: count index published; the compaction record names it signal=Logs key=t/abc123/l/cidx/0/491000/a.b.cidx size=1 reput=false'
+# bucket_json SHARD SEALED WINNING ELIGIBLE [UNSEALED] [STRANDED] [LATE]: one
+# bucket of a maintain backlog report.
+bucket_json() {
+  printf '{"shard":%s,"hour":491000,"sealed":%s,"winning_compaction_records":%s,"eligible_outstanding_rows":%s,"unsealed_rows":%s,"stranded_rows":%s,"late_rows":%s,"tombstoned":false}' \
+    "$1" "$2" "$3" "$4" "${5:-0}" "${6:-0}" "${7:-0}"
+}
+printf '{"head_key":"k","head":{"watermark_hour":491002}}\n' >"$S3T/head.json"
+
+# s3t_reset: a fresh state directory and fake store. The backlog shows one
+# bucket compacted and one not yet, then both (two winning records); the
+# footprint resolves two L1 objects under the real key layout; the maintain
+# log publishes a count index for each of the two outputs.
+s3t_reset() {
+  rm -rf "$S3T/state"
+  rm -f "$S3T"/cli.argv "$S3T"/server.argv "$S3T"/compat-state "$S3T"/backlog-calls "$S3T"/load-clock \
+    "$S3T"/backlog-*.json
+  mkdir -p "$S3T/state"
+  printf '%s\n' "$RESOLVED_LINE" "$PUBLISHED_LINE" "$PUBLISHED_LINE" >"$S3T/maintain-log.txt"
+  printf '{"buckets":[%s,%s]}\n' "$(bucket_json 0 true 1 0)" "$(bucket_json 1 true 0 10)" >"$S3T/backlog-1.json"
+  printf '{"buckets":[%s,%s]}\n' "$(bucket_json 0 true 1 0)" "$(bucket_json 1 true 1 0)" >"$S3T/backlog-last.json"
+  printf '{"total":{"object_count":2,"total_bytes":4567},"objects":[%s,%s]}\n' \
+    '{"key":"t/abc123/l/l1/0/491000/a.0000.b.rseg","level":1}' \
+    '{"key":"t/abc123/l/l1/1/491000/c.0000.d.rseg","level":1}' >"$S3T/footprint.json"
+}
+# s3t_run VERB [ARGS...]: the verb from the adapter copy with the fake
+# binaries; extra NAME=VALUE settings come from the environment of the call.
+# Exit code in RC, stdout in $TMP/out, stderr in $TMP/err.
+s3t_run() {
+  local verb="$1"
+  shift
+  RC=0
+  # shellcheck disable=SC2031 # PATH is read here, not set: refuse_run's subshell set its own
+  env PATH="$S3T/bin:$PATH" FAKE_DIR="$S3T" FAKE_LISTING="${FAKE_LISTING:-$S3T/empty-listing.json}" \
+    RAVEL_SB_CLI_BIN="$S3T/ravel-cli" RAVEL_SB_SERVER_BIN="$S3T/ravel-server" RAVEL_SB_TENANT=t \
+    RAVEL_SB_SHARDS=2 RAVEL_SB_BUCKET=b RAVEL_SB_REGION=r RAVEL_SB_S3_ENDPOINT=http://127.0.0.1:1 \
+    RAVEL_SB_S3_ACCESS_KEY=k RAVEL_SB_S3_SECRET_KEY=s RAVEL_SB_STATE_DIR="$S3T/state" \
+    RAVEL_SB_SLICES="$S3T/slices" SEARCHBENCH_DATA_DIR="$S3T/slices" RAVEL_SB_SEAL_POLL="${RAVEL_SB_SEAL_POLL:-0}" \
+    "$S3T/adapter/$verb" "$@" >"$TMP/out" 2>"$TMP/err" || RC=$?
+}
+s3t_stop() { RAVEL_SB_STATE_DIR="$S3T/state" "$S3T/adapter/stop" >/dev/null 2>&1; }
+# all_keyed FILE: FILE has lines, each carries --tenant-hash-key-file KEY
+# and none --tenant-hash-unkeyed.
+all_keyed() {
+  [ -s "$1" ] || { echo "     no invocation recorded in $1"; return 1; }
+  if grep -q -- '--tenant-hash-unkeyed' "$1" || grep -vqF -- "--tenant-hash-key-file $S3T/key" "$1"; then
+    echo "     an invocation without --tenant-hash-key-file $S3T/key:"; grep -vF -- "--tenant-hash-key-file $S3T/key" "$1" | head -n 3
+    return 1
+  fi
+}
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[30]]}}'
+
+# Keyed mode: every ravel-cli and ravel-server invocation of every verb.
+# Catches: a verb (data-size, the fold, start) that still hard-codes
+# --tenant-hash-unkeyed. Each verb's own invocations are checked apart, so a
+# verb that made none, or one that missed the flag, fails by name.
+s3t_reset
+export RAVEL_SB_TENANT_HASH_KEY_FILE="$S3T/key"
+s3t_run data-size
+check "keyed: data-size exits 0" eq "$RC" 0
+check "keyed: every data-size ravel-cli call carries --tenant-hash-key-file" all_keyed "$S3T/cli.argv"
+rm -f "$S3T/cli.argv"
+s3t_run install
+check "keyed: install exits 0" eq "$RC" 0
+check "keyed: every install ravel-cli call carries --tenant-hash-key-file" all_keyed "$S3T/cli.argv"
+rm -f "$S3T/cli.argv"
+# A fresh keyed bucket has no sys/tenancy, and ravel-cli refuses a key there:
+# install pins the tenancy with one server start after qualify. Catches: an
+# install that measures the tenant through ravel-cli (refused on a real
+# store), one that never starts the server, and one that pins a bucket that
+# already holds tenant data.
+rm -f "$S3T/server.argv" "$S3T/tenancy-pinned"
+FAKE_UNPINNED=1 s3t_run install
+check "keyed: install on an unpinned empty bucket exits 0" eq "$RC" 0
+check "keyed: install on an unpinned bucket starts the server once to pin the tenancy" \
+  eq "$(grep -c -- '--mode query' "$S3T/server.argv")" 1
+check "keyed: install on an unpinned bucket never asks ravel-cli to resolve the tenant" \
+  eval '! grep -q "tenancy resolve" "$S3T/cli.argv"'
+check "keyed: install stamps the pinned tenancy" grep -q ' tenancy pinned keyed$' "$S3T/state/stamps.log"
+"$S3T/adapter/stop" >/dev/null 2>&1 || true
+rm -f "$S3T/cli.argv" "$S3T/server.argv" "$S3T/tenancy-pinned"
+printf '{"Contents":[{"Key":"t/abc/l/x"}]}\n' >"$S3T/listing-t.json"
+FAKE_UNPINNED=1 FAKE_LISTING="$S3T/listing-t.json" s3t_run install
+check "keyed: install refuses an unpinned bucket that holds tenant data, and starts no server" \
+  eval '[ "$RC" = 1 ] && grep -q "has tenant data under t/ but no sys/tenancy marker" "$TMP/err" && [ ! -s "$S3T/server.argv" ]'
+# Catches: an emptiness check that reads a listing printing nothing as tenant
+# data (data-size documents that output for an empty prefix).
+"$S3T/adapter/stop" >/dev/null 2>&1 || true
+rm -f "$S3T/cli.argv" "$S3T/server.argv" "$S3T/tenancy-pinned"
+: >"$S3T/listing-blank.json"
+FAKE_UNPINNED=1 FAKE_LISTING="$S3T/listing-blank.json" s3t_run install
+check "keyed: install reads a listing that prints nothing as an empty bucket" eq "$RC" 0
+"$S3T/adapter/stop" >/dev/null 2>&1 || true
+# Catches: every head-object failure read as "marker absent".
+rm -f "$S3T/cli.argv" "$S3T/server.argv" "$S3T/tenancy-pinned"
+FAKE_HEAD_DENIED=1 s3t_run install
+check "keyed: install dies on a denied sys/tenancy HEAD, naming it, and starts no server" \
+  eval '[ "$RC" = 1 ] && grep -q "cannot read s3://.*/sys/tenancy: .*403" "$TMP/err" && [ ! -s "$S3T/server.argv" ]'
+# Catches: a key file checked only after the server is stopped and the state
+# directory cleared.
+rm -f "$S3T/tenancy-pinned"
+printf 'keep\n' >"$S3T/state/window.json"
+RAVEL_SB_TENANT_HASH_KEY_FILE="$S3T/no-such-key" FAKE_UNPINNED=1 s3t_run install
+check "keyed: install refuses an unreadable key file before it clears the state directory" \
+  eval '[ "$RC" = 1 ] && grep -q "is not a readable file" "$TMP/err" && [ -s "$S3T/state/window.json" ]'
+rm -f "$S3T/cli.argv" "$S3T/tenancy-pinned"
+s3t_run compat-setup
+check "keyed: compat-setup exits 0" eq "$RC" 0
+check "keyed: every compat-setup ravel-cli call carries --tenant-hash-key-file" all_keyed "$S3T/cli.argv"
+rm -f "$S3T/cli.argv"
+printf '%s\n' 1767225600 >"$S3T/clock"
+RAVEL_SB_TEST_CLOCK="$S3T/clock" FAKE_ROWS=10 s3t_run load-paced
+check "keyed: load-paced exits 0" eq "$RC" 0
+check "keyed: every load-paced ravel-cli call carries --tenant-hash-key-file" all_keyed "$S3T/cli.argv"
+rm -f "$S3T/cli.argv"
+s3t_run start-maintain
+check "keyed: start-maintain exits 0" eq "$RC" 0
+check "keyed: every start-maintain ravel-cli call (backlog, fold) carries --tenant-hash-key-file" all_keyed "$S3T/cli.argv"
+check "keyed: start-maintain ran the fold" grep -q -- 'catalog fold --tenant t --shards 2 --signal logs --writers-stopped' "$S3T/cli.argv"
+check "keyed: both servers start-maintain launched (maintain, then query) carry --tenant-hash-key-file" \
+  eval '[ "$(wc -l <"$S3T/server.argv" | tr -d " ")" = 2 ] && all_keyed "$S3T/server.argv"'
+s3t_stop
+rm -f "$S3T/cli.argv" "$S3T/server.argv"
+FAKE_LISTING="$S3T/empty-listing.json" s3t_run stamps after
+check "keyed: stamps exits 0" eq "$RC" 0
+check "keyed: every stamps ravel-cli call carries --tenant-hash-key-file" all_keyed "$S3T/cli.argv"
+check "stamps: compat_status lists every family at its version after compat-setup" \
+  grep -qx 'compat_status=rlog:1,compaction-record:3,rewrite-record:2,didx:1' "$TMP/out"
+# load runs the compaction loop, the fold, stop and start.
+rm -rf "$S3T/state"; mkdir -p "$S3T/state"; printf 'tok' >"$S3T/state/token"
+rm -f "$S3T/cli.argv" "$S3T/server.argv"
+FAKE_ROWS=10 s3t_run load
+check "keyed: load exits 0" eq "$RC" 0
+check "keyed: every load ravel-cli call (declare, load, compact, fold) carries --tenant-hash-key-file" \
+  eval 'all_keyed "$S3T/cli.argv" && grep -q "maintain compact-tenant" "$S3T/cli.argv" && grep -q "catalog fold" "$S3T/cli.argv"'
+check "keyed: the server load restarts (start) carries --tenant-hash-key-file" all_keyed "$S3T/server.argv"
+s3t_stop
+# A relative key file reaches the server, which runs from the state
+# directory, as an absolute path.
+rm -f "$S3T/server.argv"
+RC=0
+(cd "$S3T" && RAVEL_SB_TENANT_HASH_KEY_FILE=key s3t_run start && exit "$RC") || RC=$?
+check "keyed: start with a relative key file passes it as an absolute path" \
+  eval '[ "$RC" = 0 ] && all_keyed "$S3T/server.argv"'
+s3t_stop
+RAVEL_SB_TENANT_HASH_KEY_FILE="$S3T/nosuch" s3t_run data-size
+check "keyed: an unreadable key file is refused, naming it" \
+  eval '[ "$RC" = 1 ] && grep -q "RAVEL_SB_TENANT_HASH_KEY_FILE is not a readable file" "$TMP/err"'
+unset RAVEL_SB_TENANT_HASH_KEY_FILE
+rm -f "$S3T/cli.argv"
+s3t_run data-size
+check "unkeyed: without the key file data-size passes --tenant-hash-unkeyed" \
+  eq "$(cat "$S3T/cli.argv")" "--store s3 --tenant-hash-unkeyed tenancy resolve t"
+export RAVEL_SB_TENANT_HASH_KEY_FILE="$S3T/key"
+
+# compat-setup: init, then the activations in ADR-5255 decision 6's order.
+compat_calls() { grep -o 'compat .*' "$S3T/cli.argv" | sed 's/ --pre-baseline-processes-terminated --writer-roles-can-read-compat/ +attest/'; }
+s3t_reset
+s3t_run compat-setup
+check "compat-setup: exits 0 and prints compat status" \
+  eval '[ "$RC" = 0 ] && grep -qx "  didx: active_write_version=1" "$TMP/out"'
+check "compat-setup: status, init, then compaction-record 2 and 3, rewrite-record 2 and didx 1, each attested, then status" \
+  eq "$(compat_calls | paste -sd'|' -)" \
+  "compat status --json|compat init --json|compat status --json|compat activate --family compaction-record --version 2 +attest|compat activate --family compaction-record --version 3 +attest|compat activate --family rewrite-record --version 2 +attest|compat activate --family didx --version 1 +attest|compat status --json|compat status"
+s3t_reset
+FAKE_INIT_CR=2 s3t_run compat-setup
+check "compat-setup: compaction-record left at 2 by init gets no second activation to 2" \
+  eval '[ "$RC" = 0 ] && ! grep -q "compaction-record --version 2" "$S3T/cli.argv" && grep -q "compaction-record --version 3" "$S3T/cli.argv"'
+# Catches: a setup that trusts the activation exit codes alone.
+s3t_reset
+FAKE_COMPAT_DROP=didx s3t_run compat-setup
+check "compat-setup: a final status missing didx fails, naming it" \
+  eval '[ "$RC" = 1 ] && grep -q "didx is active at none, not 1" "$TMP/err"'
+s3t_reset
+FAKE_FAIL_MATCH='--family rewrite-record' s3t_run compat-setup
+check "compat-setup: a failing activation stops the sequence there and fails, naming the step" \
+  eval '[ "$RC" = 1 ] && grep -q "step activate-rewrite-record-2 failed" "$TMP/err" && ! grep -q -- "--family didx" "$S3T/cli.argv"'
+s3t_reset
+printf '1 0 0\n' >"$S3T/compat-state"
+s3t_run compat-setup
+check "compat-setup: a store whose sys/compat exists is refused before init" \
+  eval '[ "$RC" = 1 ] && grep -q "already exists" "$TMP/err" && ! grep -q "compat init" "$S3T/cli.argv"'
+s3t_reset
+RC=0
+(unset RAVEL_SB_TENANT_HASH_KEY_FILE; s3t_run compat-setup; exit "$RC") || RC=$?
+check "compat-setup: refuses without RAVEL_SB_TENANT_HASH_KEY_FILE and calls nothing" \
+  eval '[ "$RC" = 1 ] && grep -q RAVEL_SB_TENANT_HASH_KEY_FILE "$TMP/err" && [ ! -e "$S3T/cli.argv" ]'
+
+# load-paced: one slice per wall-clock hour, on the test clock. The first
+# slice starts at 50 minutes into hour H and takes 100 s; each later slice
+# starts at the next hour boundary plus the 120 s margin.
+H=491000
+s3t_reset
+printf '%s\n' $((H * 3600 + 3000)) >"$S3T/clock"
+RAVEL_SB_TEST_CLOCK="$S3T/clock" FAKE_LOAD_SECS=100 FAKE_ROWS=10 s3t_run load-paced
+check "load-paced: exits 0" eq "$RC" 0
+# Catches: slices loaded back to back, or a wait to the boundary with no
+# margin (starts at ...3600 rather than ...3720).
+check "load-paced: slices start at H:50:00, H+1:02:00 and H+2:02:00 by the test clock" \
+  eq "$(paste -sd' ' "$S3T/load-clock")" "$((H * 3600 + 3000)) $(((H + 1) * 3600 + 120)) $(((H + 2) * 3600 + 120))"
+check "load-paced: each slice's ingest hour follows the previous one's" \
+  eq "$(jq -c '[.slices[] | (.start / 3600 | floor)]' "$S3T/state/load-paced.json" 2>/dev/null)" "[$H,$((H + 1)),$((H + 2))]"
+check "load-paced: runs no compaction and no fold" \
+  eval '! grep -qE "maintain compact|catalog fold" "$S3T/cli.argv"'
+check "load-paced: declares the columns with the key index before the first load" \
+  eq "$(grep -oE '(typed-attr-column set t --from-mapping [^ ]+ --key-index service.name --readers-rolled-out|load --parquet)' "$S3T/cli.argv" | sed 's/ --from-mapping [^ ]*//' | paste -sd'|' -)" \
+  "typed-attr-column set t --key-index service.name --readers-rolled-out|load --parquet|load --parquet|load --parquet"
+check "load-paced: load-paced.json records 30 rows written and the window ends an hour past the last slice" \
+  eval '[ "$(jq -c "[.rows_written, .rows_expected]" "$S3T/state/load-paced.json")" = "[30,30]" ] \
+    && [ "$(jq -c .end "$S3T/state/window.json")" = "$(((H + 2) * 3600 + 220 + 3600))" ]'
+s3t_reset
+printf '%s\n' $((H * 3600 + 3000)) >"$S3T/clock"
+RAVEL_SB_TEST_CLOCK="$S3T/clock" FAKE_LOAD_SECS=100 FAKE_ROWS=10 FAKE_FOOTER_ROWS=31 s3t_run load-paced
+check "load-paced: a rows_written total short of the footers fails" \
+  eval '[ "$RC" = 1 ] && grep -q "wrote 30 rows; the Parquet footers declare 31" "$TMP/err"'
+s3t_reset
+printf '{"Contents":[{"Key":"t/abc123/config","Size":99}]}\n' >"$S3T/nonempty-listing.json"
+FAKE_LISTING="$S3T/nonempty-listing.json" s3t_run load-paced
+check "load-paced: a non-empty tenant is refused before any write" \
+  eval '[ "$RC" = 1 ] && grep -q "already holds 99 bytes" "$TMP/err" && [ "$(grep -vc "tenancy resolve" "$S3T/cli.argv")" = 0 ]'
+# Catches: a load-paced that only records a slice whose load runs past its
+# hour. The first slice starts at H:50:00 and takes 700 s, ending at
+# H+1:01:40.
+s3t_reset
+printf '%s\n' $((H * 3600 + 3000)) >"$S3T/clock"
+RAVEL_SB_TEST_CLOCK="$S3T/clock" FAKE_LOAD_SECS=700 FAKE_ROWS=10 s3t_run load-paced
+check "load-paced: a slice whose load ends in the next hour fails after recording it, and loads no further slice" \
+  eval '[ "$RC" = 1 ] && grep -q "slice 1 ran from $((H * 3600 + 3000)) to $(((H + 1) * 3600 + 100)), past the end of its ingest hour $H" "$TMP/err" \
+    && grep -q "load-paced slice=1 .* start_hour=$H end_hour=$((H + 1)) " "$S3T/state/stamps.log" \
+    && [ "$(grep -c "load --parquet" "$S3T/cli.argv")" = 1 ]'
+check "load-paced: the hour-crossing failure tells the operator to rerun on a fresh, empty bucket" \
+  grep -qF "rerun from compat-setup on a fresh, empty bucket" "$TMP/err"
+s3t_reset
+printf '%s\n' $((H * 3600)) >"$S3T/clock"
+RC=0
+(unset RAVEL_SB_TENANT_HASH_KEY_FILE; RAVEL_SB_TEST_CLOCK="$S3T/clock" s3t_run load-paced; exit "$RC") || RC=$?
+check "load-paced: refuses without RAVEL_SB_TENANT_HASH_KEY_FILE and calls nothing" \
+  eval '[ "$RC" = 1 ] && grep -q "RAVEL_SB_TENANT_HASH_KEY_FILE is not set" "$TMP/err" && [ ! -e "$S3T/cli.argv" ]'
+
+# start-maintain: the server compacts, the adapter waits, folds, counts.
+# s3t_sm_prep [LOG_LINE]: s3t_reset plus load-paced's state files, with
+# LOG_LINE appended to the maintain log. s3t_sm_run: start-maintain on the
+# test clock. s3t_start_maintain [LOG_LINE]: both.
+s3t_sm_prep() {
+  s3t_reset
+  printf '{"rows_written":30}\n' >"$S3T/state/load-paced.json"
+  printf '{"start":1758585600,"end":1796744503}\n' >"$S3T/state/window.json"
+  printf 'tok' >"$S3T/state/token"
+  [ -z "${1:-}" ] || printf '%s\n' "$1" >>"$S3T/maintain-log.txt"
+  printf '%s\n' 1767225600 >"$S3T/clock"
+}
+s3t_sm_run() { RAVEL_SB_TEST_CLOCK="$S3T/clock" s3t_run start-maintain; }
+s3t_start_maintain() {
+  s3t_sm_prep "${1:-}"
+  s3t_sm_run
+}
+s3t_start_maintain
+check "start-maintain: exits 0 once every bucket is sealed and compacted" eq "$RC" 0
+check "start-maintain: prints the server's rlog_l1_part_memory_target_bytes resolved line" \
+  grep -qxF "$RESOLVED_LINE" "$TMP/out"
+check "start-maintain: launches the server in --mode maintain with --count-index-build" \
+  eval 'head -n 1 "$S3T/server.argv" | grep -q -- "--count-index-build.*--mode maintain"'
+# Catches: a maintain server started without --maintain-key-file, which a
+# real ravel-server --mode maintain refuses at startup (ADR-3130).
+check "start-maintain: passes a --maintain-key-file holding one 64-hex-character key" \
+  eval 'k="$(head -n 1 "$S3T/server.argv" | sed -n "s/.*--maintain-key-file \([^ ]*\).*/\1/p")"; [ -n "$k" ] && grep -qxE "[0-9a-f]{64}" "$k"'
+check "start-maintain: the count check's query server gets no --maintain-key-file" \
+  eval '! grep -- "--mode query" "$S3T/server.argv" | grep -q -- "--maintain-key-file"'
+check "start-maintain: polls the backlog until the second report shows every bucket done" \
+  eq "$(grep -c 'maintain backlog --tenant t --signal logs --json' "$S3T/cli.argv")" 2
+check "start-maintain: folds with --writers-stopped after the last poll" \
+  eq "$(grep -oE 'maintain backlog|catalog fold .*--writers-stopped' "$S3T/cli.argv" | tail -n 1)" "catalog fold --tenant t --shards 2 --signal logs --writers-stopped"
+check "start-maintain: stamps.log records outputs_total and the published and scatter counts it was checked against" \
+  grep -q ' maintain compacted buckets=2 polls=2 outputs_total=2 outputs_index_published=2 outputs_route_scatter=0$' "$S3T/state/stamps.log"
+check "start-maintain: checks the footprint for live L0 after the fold" \
+  eq "$(grep -oE 'catalog fold|rlog footprint' "$S3T/cli.argv" | paste -sd'|' -)" "catalog fold|rlog footprint"
+s3t_stop
+# Catches: --maintain-key-file passed through the extra flags, which the count
+# check's query server would refuse hours into a run.
+s3t_sm_prep
+RAVEL_SB_SERVER_EXTRA_FLAGS="--maintain-key-file $S3T/key" s3t_sm_run
+check "start-maintain: refuses --maintain-key-file in the extra flags before starting a server" \
+  eval '[ "$RC" = 1 ] && grep -q "set RAVEL_SB_MAINTAIN_KEY_FILE instead" "$TMP/err" && [ ! -s "$S3T/server.argv" ]'
+s3t_stop
+# Catches: RAVEL_SB_MAINTAIN_KEY_FILE ignored, or passed to the query server.
+s3t_sm_prep
+printf '%064d\n' 7 >"$S3T/mkey"
+RAVEL_SB_MAINTAIN_KEY_FILE="$S3T/mkey" s3t_sm_run
+check "start-maintain: RAVEL_SB_MAINTAIN_KEY_FILE reaches the maintain server and not the query server" \
+  eval '[ "$RC" = 0 ] && head -n 1 "$S3T/server.argv" | grep -q -- "--maintain-key-file $S3T/mkey" && ! grep -- "--mode query" "$S3T/server.argv" | grep -q -- "--maintain-key-file"'
+s3t_stop
+# Catches: a done check that ignores outputs without a log line. Two winning
+# records, one published count index, no scatter line: one output built no
+# index (share_too_small or tokenizer) and logged nothing.
+s3t_sm_prep
+printf '%s\n' "$RESOLVED_LINE" "$PUBLISHED_LINE" >"$S3T/maintain-log.txt"
+s3t_sm_run
+check "start-maintain: published plus scatter below outputs_total fails before the fold" \
+  eval '[ "$RC" = 1 ] && grep -q "of 2 compaction outputs (winning records in .*), 1 published a count index and 0 took the scatter route" "$TMP/err" \
+    && ! grep -q "catalog fold" "$S3T/cli.argv"'
+s3t_stop
+s3t_sm_prep
+printf '%s\n' "$RESOLVED_LINE" "$PUBLISHED_LINE" \
+  ' INFO ravel_maintain::rlog::scatter: scatter route built the unit signal=Logs shard=1' >"$S3T/maintain-log.txt"
+s3t_sm_run
+check "start-maintain: one published plus one scatter output of two passes" eq "$RC" 0
+check "start-maintain: with RAVEL_SB_MIN_INDEXED_OUTPUTS unset, prints the published and scatter split" \
+  grep -qF "RAVEL_SB_MIN_INDEXED_OUTPUTS is unset, so only 1 published index is required: 1 of 2 outputs published an index and 1 took the scatter route" "$TMP/err"
+s3t_stop
+# Catches: a done check that passes when every output took the scatter route,
+# so no count index exists and every query scans.
+s3t_sm_prep
+printf '%s\n' "$RESOLVED_LINE" \
+  ' INFO ravel_maintain::rlog::scatter: scatter route built the unit signal=Logs shard=0' \
+  ' INFO ravel_maintain::rlog::scatter: scatter route built the unit signal=Logs shard=1' >"$S3T/maintain-log.txt"
+s3t_sm_run
+check "start-maintain: an all-scatter run with no published index fails before the fold" \
+  eval '[ "$RC" = 1 ] && grep -q "only 0 of 2 compaction outputs published a count index (2 took the scatter route)" "$TMP/err" \
+    && ! grep -q "catalog fold" "$S3T/cli.argv"'
+s3t_stop
+s3t_sm_prep
+printf '%s\n' "$RESOLVED_LINE" "$PUBLISHED_LINE" \
+  ' INFO ravel_maintain::rlog::scatter: scatter route built the unit signal=Logs shard=1' >"$S3T/maintain-log.txt"
+RAVEL_SB_MIN_INDEXED_OUTPUTS=2 s3t_sm_run
+check "start-maintain: fewer published indexes than RAVEL_SB_MIN_INDEXED_OUTPUTS fails" \
+  eval '[ "$RC" = 1 ] && grep -q "requires at least 2" "$TMP/err"'
+s3t_stop
+# Catches: a done check that ignores late_rows. Both buckets are otherwise
+# done on the first poll.
+s3t_sm_prep
+printf '{"buckets":[%s,%s]}\n' "$(bucket_json 0 true 1 0)" "$(bucket_json 1 true 1 0 0 0 7)" >"$S3T/backlog-1.json"
+s3t_sm_run
+check "start-maintain: late_rows above 0 fails at that poll and folds nothing" \
+  eval '[ "$RC" = 1 ] && grep -q "maintain backlog reports 7 late row(s) (poll 1)" "$TMP/err" \
+    && [ "$(cat "$S3T/backlog-calls")" = 1 ] && ! grep -q "catalog fold" "$S3T/cli.argv" && [ ! -e "$S3T/state/server.pid" ]'
+s3t_stop
+s3t_sm_prep
+printf '{"total":{"object_count":3,"total_bytes":4567},"objects":[%s,%s,%s]}\n' \
+  '{"key":"t/abc123/l/l0/0/w.1.1.aa.rlog","level":0}' \
+  '{"key":"t/abc123/l/l1/0/491000/a.0000.b.rseg","level":1}' \
+  '{"key":"t/abc123/l/l1/1/491000/c.0000.d.rseg","level":1}' >"$S3T/footprint.json"
+s3t_sm_run
+check "start-maintain: a live L0 object after the fold fails before the count" \
+  eval '[ "$RC" = 1 ] && grep -q "after the fold the catalog still resolves 1 L0 object(s)" "$TMP/err" \
+    && grep -q "catalog fold" "$S3T/cli.argv" && ! grep -q "maintain count" "$S3T/state/stamps.log"'
+s3t_stop
+# Catches: a grep error on the log (exit 2) read as a clean log. The fake
+# ravel-cli removes the server log on each backlog poll.
+s3t_sm_prep
+FAKE_RM_LOG=1 s3t_sm_run
+check "start-maintain: a server log that cannot be read fails, stops the server and folds nothing" \
+  eval '[ "$RC" = 1 ] && grep -q "cannot read the server log" "$TMP/err" \
+    && [ ! -e "$S3T/state/server.pid" ] && ! grep -q "catalog fold" "$S3T/cli.argv"'
+s3t_stop
+# Catches: zero buckets polled for the whole wait. The wait is 600 s of test
+# clock at a 60 s poll, so a poller makes 11 calls; the check makes 1.
+s3t_sm_prep
+printf '{"buckets":[]}\n' >"$S3T/backlog-1.json"
+RAVEL_SB_SEAL_POLL=60 RAVEL_SB_MAINTAIN_WAIT=600 s3t_sm_run
+check "start-maintain: a backlog with no bucket fails on the first poll" \
+  eval '[ "$RC" = 1 ] && grep -q "maintain backlog reports no bucket for tenant t (poll 1)" "$TMP/err" \
+    && [ "$(cat "$S3T/backlog-calls")" = 1 ] && [ ! -e "$S3T/state/server.pid" ]'
+s3t_stop
+# A bucket that is never done keeps start-maintain polling until the wait
+# runs out on the test clock: polls at 0, 60, ..., 600 s, the 11th fails.
+for undone in 'unsealed:1 false 0 0 10 0' 'no winning record:1 true 0 10 0 0' 'stranded rows:1 true 1 0 0 5'; do
+  name="${undone%%:*}"
+  read -r -a b <<<"${undone#*:}"
+  s3t_sm_prep
+  printf '{"buckets":[%s,%s]}\n' "$(bucket_json 0 true 1 0)" "$(bucket_json "${b[@]}")" >"$S3T/backlog-last.json"
+  rm -f "$S3T/backlog-1.json"
+  RAVEL_SB_SEAL_POLL=60 RAVEL_SB_MAINTAIN_WAIT=600 s3t_sm_run
+  check "start-maintain: a bucket with $name keeps it polling for the whole wait, then fails" \
+    eval '[ "$RC" = 1 ] && grep -q "buckets not all sealed and compacted after 600s (1 of 2)" "$TMP/err" \
+      && [ "$(cat "$S3T/backlog-calls")" = 11 ] && [ "$(cat "$S3T/clock")" = $((1767225600 + 600)) ] \
+      && ! grep -q "catalog fold" "$S3T/cli.argv"'
+  s3t_stop
+done
+# Catches: a start-maintain that ignores the server log. Each line is one
+# the server writes (ravel-maintain publish.rs, rlog.rs, compact.rs).
+for failure in \
+  ' WARN ravel_maintain::publish: count index not published; the compaction record is published without it signal=Logs shard=0 ingest_hour_bucket=491000 reason=didx_inactive' \
+  ' WARN ravel_maintain::rlog: count index abandoned for this compaction output, erasure rewrite output or force-2 re-encode output; the output is published without it reason=block_geometry' \
+  ' WARN ravel_maintain::publish: count index named by the compaction record and not confirmed present signal=Logs shard=0 ingest_hour_bucket=491000 key=t/abc123/l/cidx/0/491000/a.b.cidx size=10 reason=head_failed' \
+  ' WARN ravel_maintain::publish: compaction run exceeded max_compaction_lifetime; abandoning without publish' \
+  ' WARN ravel_maintain::compact: compaction admitted a unit whose estimate passes the admission limit even with the whole merge budget, because no other unit is running; the after-plan and deadline checks abandon it if it cannot publish inside max_compaction_lifetime'; do
+  s3t_start_maintain "$failure"
+  check "start-maintain: fails on [${failure:0:60}...], stops the server and folds nothing" \
+    eval '[ "$RC" = 1 ] && grep -q "count-index or compaction failure line" "$TMP/err" \
+      && [ ! -e "$S3T/state/server.pid" ] && ! grep -q "catalog fold" "$S3T/cli.argv"'
+  s3t_stop
+done
+s3t_reset
+printf '%s\n' "${RESOLVED_LINE/count_index_build=true/count_index_build=false}" >"$S3T/maintain-log.txt"
+printf '{"rows_written":30}\n' >"$S3T/state/load-paced.json"
+printf '{"start":1,"end":2}\n' >"$S3T/state/window.json"
+s3t_run start-maintain
+check "start-maintain: a server whose resolved line shows count_index_build=false fails" \
+  eval '[ "$RC" = 1 ] && grep -q "count_index_build=true" "$TMP/err"'
+s3t_stop
+s3t_reset
+printf '{"rows_written":30}\n' >"$S3T/state/load-paced.json"
+printf '{"start":1,"end":2}\n' >"$S3T/state/window.json"
+RAVEL_SB_SERVER_EXTRA_FLAGS='--mode query' s3t_run start-maintain
+check "start-maintain: refuses --mode query in the extra flags and launches nothing" \
+  eval '[ "$RC" = 1 ] && grep -q "only --mode maintain or --mode all" "$TMP/err" && [ ! -e "$S3T/server.argv" ]'
+RAVEL_SB_SERVER_EXTRA_FLAGS='--mode all --disable-maintenance' s3t_run start-maintain
+check "start-maintain: refuses --disable-maintenance in the extra flags and launches nothing" \
+  eval '[ "$RC" = 1 ] && grep -q "disable-maintenance" "$TMP/err" && [ ! -e "$S3T/server.argv" ]'
+# Catches: a count check that is skipped or compares against the footers'
+# rows rather than the rows load-paced wrote.
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[29]]}}'
+s3t_start_maintain
+check "start-maintain: a count that differs from the rows load-paced wrote fails" \
+  eval '[ "$RC" = 1 ] && grep -q "answers 29; load-paced wrote 30" "$TMP/err"'
+s3t_stop
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[30]]}}'
+
+# stamps: each key exactly once, values from the store and the server log.
+# The fixture uses the real key layout (docs/catalog-and-mvcc.md): the logs
+# signal's segment is l, and the metrics cidx and del keys must not count.
+# Catches: a stamps grep on a logs/ segment, which counts 0 here.
+s3t_reset
+cat >"$S3T/stamps-listing.json" <<'EOF'
+{"Contents":[{"Key":"t/abc123/l/l0/0/w.1.1.aa.rlog","Size":1},
+ {"Key":"t/abc123/l/cidx/0/491000/a.b.cidx","Size":1},
+ {"Key":"t/abc123/l/cidx/1/491000/c.d.cidx","Size":1},
+ {"Key":"t/abc123/l/del/r1.dreq","Size":1},
+ {"Key":"t/abc123/l/del/r1.done","Size":1},
+ {"Key":"t/abc123/l/del/r2.dreq","Size":1},
+ {"Key":"t/abc123/m/cidx/0/491000/e.f.cidx","Size":1},
+ {"Key":"t/abc123/m/del/r3.dreq","Size":1}]}
+EOF
+printf '{"total":{"object_count":3,"total_bytes":4567},"objects":[%s,%s,%s]}\n' \
+  '{"key":"t/abc123/l/l0/0/w.1.1.aa.rlog","level":0}' \
+  '{"key":"t/abc123/l/l1/0/491000/a.0000.b.rseg","level":1}' \
+  '{"key":"t/abc123/l/l1/1/491000/c.0000.d.rseg","level":1}' >"$S3T/footprint.json"
+rm -f "$S3T/backlog-1.json"
+printf '{"buckets":[%s,%s]}\n' "$(bucket_json 0 true 1 0)" "$(bucket_json 1 true 2 0)" >"$S3T/backlog-last.json"
+STAMP_KEYS="stamp_phase objects l0_objects live_objects live_bytes cidx_objects pending_erasure fold_watermark outputs_total server_log outputs_route_scatter outputs_index_published outputs_index_not_published outputs_index_abandoned outputs_not_published_by_reason outputs_not_built_by_reason compat_status test_clock"
+once_each() {
+  local k n
+  for k in $STAMP_KEYS; do
+    n="$(grep -c "^$k=" "$TMP/out")"
+    [ "$n" = 1 ] || { echo "     $k appears $n times"; return 1; }
+  done
+  [ "$(wc -l <"$TMP/out" | tr -d ' ')" = "$(wc -w <<<"$STAMP_KEYS" | tr -d ' ')" ] || { echo "     extra lines"; return 1; }
+}
+FAKE_LISTING="$S3T/stamps-listing.json" s3t_run stamps before
+check "stamps before: exits 0" eq "$RC" 0
+check "stamps before: prints each key exactly once" once_each
+check "stamps before: with no maintain server log every output count is 0" \
+  eq "$(grep -E '^(server_log|outputs_[a-z]+_)' "$TMP/out" | paste -sd' ' -)" \
+  "server_log=none outputs_route_scatter=0 outputs_index_published=0 outputs_index_not_published=0 outputs_index_abandoned=0 outputs_not_published_by_reason=none outputs_not_built_by_reason=none"
+mkdir -p "$S3T/state"
+printf '7\n' >"$S3T/state/maintain.count"
+{
+  printf '%s\n' "$RESOLVED_LINE"
+  printf ' INFO ravel_maintain::rlog::scatter: scatter route built the unit signal=Logs shard=1\n'
+  printf ' INFO ravel_maintain::publish: count index published; the compaction record names it key=a size=1 reput=false\n'
+  printf ' INFO ravel_maintain::publish: count index published; the compaction record names it key=b size=1 reput=false\n'
+  printf ' WARN ravel_maintain::publish: count index not published; the compaction record is published without it signal=Logs shard=0 reason=record_ceiling\n'
+} >"$S3T/state/server-7.log"
+FAKE_LISTING="$S3T/stamps-listing.json" s3t_run stamps after
+check "stamps after: prints each key exactly once" once_each
+check "stamps after: store figures" \
+  eq "$(grep -E '^(stamp_phase|objects|l0_objects|live_objects|live_bytes|cidx_objects|pending_erasure|fold_watermark|outputs_total)=' "$TMP/out" | paste -sd' ' -)" \
+  "stamp_phase=after objects=8 l0_objects=1 live_objects=3 live_bytes=4567 cidx_objects=2 pending_erasure=1 fold_watermark=491002 outputs_total=3"
+check "stamps after: outputs by route and reason from the server log" \
+  eq "$(grep -E '^outputs_[a-z]+_' "$TMP/out" | paste -sd' ' -)" \
+  "outputs_route_scatter=1 outputs_index_published=2 outputs_index_not_published=1 outputs_index_abandoned=0 outputs_not_published_by_reason=record_ceiling:1 outputs_not_built_by_reason=scatter:1"
+check "stamps after: compat_status=absent on a store with no sys/compat" \
+  grep -qx 'compat_status=absent' "$TMP/out"
+check "stamps: appends one stamps line per call to stamps.log" \
+  eq "$(grep -c ' stamps stamp_phase=' "$S3T/state/stamps.log")" 2
+check "stamps: stamps.log carries test_clock=unset and outputs_total when no test clock is set" \
+  eval '[ "$(grep -c " stamps stamp_phase=.* outputs_total=3 .* test_clock=unset$" "$S3T/state/stamps.log")" = 2 ]'
+printf '%s\n' 1767225600 >"$S3T/clock"
+RAVEL_SB_TEST_CLOCK="$S3T/clock" FAKE_LISTING="$S3T/stamps-listing.json" s3t_run stamps after
+check "stamps: test_clock=set under RAVEL_SB_TEST_CLOCK, printed and in stamps.log" \
+  eval '[ "$RC" = 0 ] && grep -qx "test_clock=set" "$TMP/out" && tail -n 1 "$S3T/state/stamps.log" | grep -q " test_clock=set$"'
+# Before the first load the footprint lists no object, so the segment is the
+# server's Signal::Logs key prefix, l.
+printf '{"total":{"object_count":0,"total_bytes":0},"objects":[]}\n' >"$S3T/footprint.json"
+FAKE_LISTING="$S3T/stamps-listing.json" s3t_run stamps before
+check "stamps: with no footprint object the logs segment is l and counts the same objects" \
+  eval '[ "$RC" = 0 ] && grep -qx "cidx_objects=2" "$TMP/out" && grep -qx "pending_erasure=1" "$TMP/out"'
+printf '{"total":{"object_count":1,"total_bytes":1},"objects":[{"key":"t/other/l/l1/0/1/a.0000.b.rseg","level":1}]}\n' >"$S3T/footprint.json"
+FAKE_LISTING="$S3T/stamps-listing.json" s3t_run stamps after
+check "stamps: a footprint object key outside the tenant's prefix fails" \
+  eval '[ "$RC" = 1 ] && grep -q "cannot read the object keys" "$TMP/err"'
+printf '{"total":{"object_count":2,"total_bytes":2},"objects":[%s,%s]}\n' \
+  '{"key":"t/abc123/l/l1/0/1/a.0000.b.rseg","level":1}' '{"key":"t/abc123/logs/l1/0/1/c.0000.d.rseg","level":1}' >"$S3T/footprint.json"
+FAKE_LISTING="$S3T/stamps-listing.json" s3t_run stamps after
+check "stamps: footprint object keys that disagree on the signal segment fail" \
+  eval '[ "$RC" = 1 ] && grep -q "carry 2 signal segments: l logs" "$TMP/err"'
+RC=0
+(unset RAVEL_SB_TENANT_HASH_KEY_FILE; s3t_run stamps after; exit "$RC") || RC=$?
+check "stamps: refuses without RAVEL_SB_TENANT_HASH_KEY_FILE" \
+  eval '[ "$RC" = 1 ] && grep -q "RAVEL_SB_TENANT_HASH_KEY_FILE is not set" "$TMP/err"'
+unset RAVEL_SB_TENANT_HASH_KEY_FILE
+
+# --- rounds: cold and warm tries ----------------------------------------------
+# The adapter copy with three statements (Q13 is UNSUPPORTED) and fakes of sync
+# and sudo that log each call to events. The sudo line records how many servers
+# start had launched by then and whether the state directory's server was alive.
+awk '/^-- (Q01|Q13|Q68) / { print; getline; print }' "$QUERIES" >"$S3T/adapter/queries.sql"
+cat >"$S3T/bin/sync" <<'FAKE'
+#!/usr/bin/env bash
+echo sync >>"$FAKE_DIR/events"
+FAKE
+cat >"$S3T/bin/sudo" <<'FAKE'
+#!/usr/bin/env bash
+alive=no
+[ ! -s "$RAVEL_SB_STATE_DIR/server.pid" ] || ! kill -0 "$(cat "$RAVEL_SB_STATE_DIR/server.pid")" || alive=yes
+printf 'drop starts=%s alive=%s argv=%s\n' \
+  "$(grep -c ' start n=' "$RAVEL_SB_STATE_DIR/stamps.log")" "$alive" "$*" >>"$FAKE_DIR/events"
+exit "${FAKE_SUDO_RC:-0}"
+FAKE
+chmod +x "$S3T/bin/sync" "$S3T/bin/sudo"
+# rounds_prep: a fresh loaded state directory and no recorded request.
+rounds_prep() {
+  s3t_reset
+  rm -f "$S3T/events"
+  printf '{"start": 1758585600, "end": 1796744503}\n' >"$S3T/state/window.json"
+  requests_before="$(requests)"
+}
+# sent: the statements the stub received since rounds_prep, one tag (or
+# SELECT1, start's check) per request, in order.
+sent() {
+  local i
+  for i in $(seq $((requests_before + 1)) "$(requests)"); do
+    jq -r '.query | if . == "SELECT 1" then "SELECT1" else ltrimstr("/* ")[0:3] end' "$STUB/request-$i.json"
+  done | paste -sd' ' -
+}
+tries() { grep ' try ' "$1" | sed -E "s/.* try $2.*/$3/" | paste -sd' ' -; }
+
+RD="$TMP/rounds"
+rm -rf "$RD"
+mkdir -p "$RD"
+answer() { # COUNT: the stub's answer to every statement, with countIndex figures
+  respond 200 '{"status":"success","data":{"columns":[{"name":"n","type":"Int64"}],"rows":[['"$1"']]},"stats":{"countIndex":'"$COUNT_INDEX"',"phases":[]}}'
+}
+answer 42
+rounds_prep
+RAVEL_SB_ROUNDS=2 RAVEL_SB_COUNT_INDEX_READS=true s3t_run rounds "$RD/on"
+check "rounds: two rounds of three statements exit 0" eq "$RC" 0
+# Catches: a restart once per round (drops at starts=0 and starts=6 only), a
+# drop before the stop (alive=yes), and a drop after the start (starts=1).
+check "rounds: every cold try syncs, then drops the page cache, with the old server stopped and the cold one not started" \
+  eq "$(cat "$S3T/events" 2>/dev/null)" "$(for n in 0 2 4 6 8 10; do
+    printf 'sync\ndrop starts=%s alive=no argv=-n sh -c echo 3 >/proc/sys/vm/drop_caches\n' "$n"
+  done)"
+check "rounds: the restart counter goes up by one before every cold try and equals the cold tries" \
+  eq "$(tries "$RD/on/stamps.log" '.* cache_mode=cold .* restarts=([0-9]+) ' '\1' | tr ' ' '\n' | grep -xE '[0-9]+' | paste -sd' ' -)" "1 2 3 4 5 6"
+check "rounds: the end stamp's restarts equal the 6 cold tries" \
+  grep -q ' rounds end rounds=2 statements=3 restarts=6 failed=0 primes_failed=0$' "$S3T/state/stamps.log"
+check "rounds: starts a cold server, then a warm one, for every statement" \
+  eq "$(grep ' start n=' "$S3T/state/stamps.log" | sed -E 's/.* cache_mode=([a-z]+) count_index_reads=([a-z]+) .*/\1:\2/' | paste -sd' ' -)" \
+  "$(for _ in 1 2 3 4 5 6; do printf 'cold:true warm:true '; done | sed 's/ $//')"
+# SELECT1 is start's check, so it marks a new server process. Catches: no
+# priming run, and one on another server than the recorded try's.
+check "rounds: each statement runs cold, then a restart, the priming run and the warm try on one server; the refused one sends nothing" \
+  eq "$(sent)" "$(for _ in 1 2; do printf 'SELECT1 Q01 SELECT1 Q01 Q01 SELECT1 SELECT1 SELECT1 Q68 SELECT1 Q68 Q68 '; done | sed 's/ $//')"
+check "rounds: each try's stamp carries the round, statement, cache mode, reads flag, drop and outcome" \
+  eq "$(tries "$RD/on/stamps.log" 'round=([0-9]+) tag=(Q[0-9]+) cache_mode=([a-z]+) count_index_reads=([a-z]+) restarts=([0-9]+) drop_caches=([a-z-]+) .* outcome=([a-z]+)' '\1\/\2\/\3\/\4\/\5\/\6\/\7')" \
+  "1/Q01/cold/true/1/on/answered 1/Q01/warm/true/1/-/answered 1/Q13/cold/true/2/on/refused 1/Q13/warm/true/2/-/refused 1/Q68/cold/true/3/on/answered 1/Q68/warm/true/3/-/answered 2/Q01/cold/true/4/on/answered 2/Q01/warm/true/4/-/answered 2/Q13/cold/true/5/on/refused 2/Q13/warm/true/5/-/refused 2/Q68/cold/true/6/on/answered 2/Q68/warm/true/6/-/answered"
+check "rounds: stamps primed=1 on every warm try and primed=- on every cold one" \
+  eq "$(tries "$RD/on/stamps.log" '.* cache_mode=([a-z]+) .* primed=([^ ]+) ' '\1:\2' | tr ' ' '\n' | grep -E '^(cold|warm):' | paste -sd' ' -)" \
+  "$(for _ in 1 2 3 4 5 6; do printf 'cold:- warm:1 '; done | sed 's/ $//')"
+check "rounds: writes cold/ and warm/ with three files per round, and stamps.log" \
+  eq "$(cd "$RD/on" 2>/dev/null && find . -type f | sort | paste -sd' ' -)" \
+  "./cold/round-1.results.log ./cold/round-1.rows.jsonl ./cold/round-1.stats.jsonl ./cold/round-2.results.log ./cold/round-2.rows.jsonl ./cold/round-2.stats.jsonl ./stamps.log ./warm/round-1.results.log ./warm/round-1.rows.jsonl ./warm/round-1.stats.jsonl ./warm/round-2.results.log ./warm/round-2.rows.jsonl ./warm/round-2.stats.jsonl"
+check "rounds: a round's stats lines are its own statements', with stats.countIndex" \
+  eq "$(jq -c '[.tag, .call, .countIndex.coveredRows]' "$RD/on/warm/round-2.stats.jsonl" 2>/dev/null | paste -sd' ' -)" '["Q01",6,41] ["Q68",8,41]'
+check "rounds: leaves no server running" eval '[ ! -e "$S3T/state/server.pid" ]'
+s3t_stop
+
+rounds_prep
+RAVEL_SB_ROUNDS=2 RAVEL_SB_COUNT_INDEX_READS=false s3t_run rounds "$RD/off"
+check "rounds: the reads-off reference stamps count_index_reads=false on every try" \
+  eq "$RC $(grep -c ' try .* count_index_reads=false ' "$RD/off/stamps.log" 2>/dev/null)" "0 12"
+# run_ca A B: compare-all; exit code in RC, output in $TMP/out.
+run_ca() {
+  RC=0
+  python3 -I "$COMPARE_ALL" "$1" "$2" >"$TMP/out" 2>&1 || RC=$?
+}
+for mode in cold warm; do
+  run_ca "$RD/off/$mode" "$RD/on/$mode"
+  check "rounds: compare-all reads the $mode output of a reads-off and a reads-on run" \
+    eq "$RC $(cat "$TMP/out")" "0 compare-all: 3 statement(s) compared, 3 identical, 0 tied, 0 open, 0 different"
+done
+# Catches: rows files compare-all accepts but that do not hold the answers.
+answer 43
+rounds_prep
+RAVEL_SB_ROUNDS=2 RAVEL_SB_DROP_CACHES=off s3t_run rounds "$RD/other"
+run_ca "$RD/off/cold" "$RD/other/cold"
+check "rounds: compare-all names both answered statements when the second run answered otherwise" \
+  eval '[ "$RC" = 1 ] && grep -q "^DIFF Q1:" "$TMP/out" && grep -q "^DIFF Q68:" "$TMP/out" && ! grep -q "Q13" "$TMP/out"'
+check "rounds: RAVEL_SB_DROP_CACHES=off drops nothing and stamps every cold try drop_caches=off" \
+  eval '[ ! -e "$S3T/events" ] && [ "$(grep -c " try .* cache_mode=cold .* drop_caches=off " "$RD/other/stamps.log")" = 6 ]'
+
+# Catches: a drop whose failure is ignored, which measures a warm page cache
+# as cold.
+answer 42
+rounds_prep
+FAKE_SUDO_RC=7 RAVEL_SB_ROUNDS=2 s3t_run rounds "$RD/nodrop"
+check "rounds: a failed page-cache drop fails the run before any server starts or statement runs" \
+  eval '[ "$RC" = 1 ] && grep -q "dropping the OS page cache failed (exit 7)" "$TMP/err" \
+    && ! grep -q " start n=" "$S3T/state/stamps.log" && [ "$(requests)" = "$requests_before" ] \
+    && grep -q " rounds failed drop_caches=failed exit=7 " "$S3T/state/stamps.log"'
+
+# A curl that numbers the statements it sends (start's SELECT 1 apart) and
+# writes the number over the answer's 42; the FAKE_CURL_FAIL-th fails as a
+# timeout does, before it is sent.
+cat >"$S3T/bin/curl" <<FAKE
+#!/usr/bin/env bash
+real="$(command -v curl)"
+FAKE
+cat >>"$S3T/bin/curl" <<'FAKE'
+[ -n "${FAKE_CURL_FAIL:-}" ] || exec "$real" "$@"
+out="" data="" prev=""
+for a in "$@"; do
+  case "$prev" in -o) out="$a" ;; --data-binary) data="${a#@}" ;; esac
+  prev="$a"
+done
+[ "$(jq -r .query "$data")" != "SELECT 1" ] || exec "$real" "$@"
+echo x >>"$FAKE_DIR/curl-calls"
+n="$(wc -l <"$FAKE_DIR/curl-calls" | tr -d ' ')"
+[ "$n" != "$FAKE_CURL_FAIL" ] || { printf '000 0.1'; exit 28; }
+"$real" "$@" || exit
+sed "s/\[\[42\]\]/[[$n]]/" "$out" >"$out.new" && mv "$out.new" "$out"
+FAKE
+chmod +x "$S3T/bin/curl"
+# numbers DIR MODE: the numbers of the statements recorded in round 1, from the
+# rows file and then from the results log.
+numbers() {
+  { jq -r '.rows[0][0]' "$1/$2/round-1.rows.jsonl"; grep -xE '[0-9]+' "$1/$2/round-1.results.log"; } 2>/dev/null | paste -sd' ' -
+}
+# Statements 1 to 3 are Q01's cold try, priming run and warm try, 4 to 6 Q68's.
+# Catches: the priming run recorded beside the try, or in place of it.
+rounds_prep
+rm -f "$S3T/curl-calls"
+FAKE_CURL_FAIL=none RAVEL_SB_ROUNDS=1 s3t_run rounds "$RD/numbered"
+check "rounds: the results, rows and stats files hold the recorded tries only, not the priming runs" \
+  eq "$RC $(numbers "$RD/numbered" cold) / $(numbers "$RD/numbered" warm) / $(wc -l <"$RD/numbered/warm/round-1.stats.jsonl")" "0 1 4 1 4 / 3 6 3 6 / 2"
+check "rounds: the state directory's stats, rows and call counter hold the 4 recorded tries only" \
+  eq "$(wc -l <"$S3T/state/stats.jsonl") $(wc -l <"$S3T/state/rows.jsonl") $(cat "$S3T/state/query.calls")" "4 4 4"
+# Catches: a priming run whose exit status is dropped, and one whose failure
+# ends the run or skips the recorded try.
+rounds_prep
+rm -f "$S3T/curl-calls"
+FAKE_CURL_FAIL=2 RAVEL_SB_ROUNDS=1 s3t_run rounds "$RD/primefail"
+check "rounds: a failed priming run is logged, every try still runs, and the run exits 1" \
+  eval '[ "$RC" = 1 ] && grep -q "round 1 warm Q01: priming run: timeout: " "$TMP/err" \
+    && grep -q "0 of 6 tries failed or timed out, and 1 of 3 priming runs" "$TMP/err" \
+    && grep -qE " prime failed round=1 tag=Q01 server_n=2 outcome=timeout\$" "$RD/primefail/stamps.log" \
+    && grep -q " rounds end .* failed=0 primes_failed=1\$" "$RD/primefail/stamps.log" \
+    && [ "$(numbers "$RD/primefail" warm)" = "3 6 3 6" ]'
+check "rounds: the warm try after a failed priming run is stamped primed=0, the others primed=1" \
+  eq "$(grep ' try .* cache_mode=warm ' "$RD/primefail/stamps.log" | sed -E 's/.* tag=(Q[0-9]+) .* primed=([^ ]+) .*/\1:\2/' | paste -sd' ' -)" "Q01:0 Q13:1 Q68:1"
+
+# Catches: a failed statement that ends the run, or that a run exits 0 on.
+# start's SELECT 1 needs an answer, so the failure is one query rejects: a
+# count statement whose cell is no number.
+respond 200 '{"status":"success","data":{"columns":[{"name":"n","type":"Utf8"}],"rows":[["x"]]}}'
+rounds_prep
+RAVEL_SB_ROUNDS=1 s3t_run rounds "$RD/fail"
+check "rounds: a statement that fails is logged as rows: err, the others still run, and the run exits 1" \
+  eval '[ "$RC" = 1 ] && grep -q "2 of 6 tries failed" "$TMP/err" \
+    && grep -qx "===== Q1 (rows: err) =====" "$RD/fail/cold/round-1.results.log" \
+    && grep -qx "===== Q68 (rows: 1) =====" "$RD/fail/warm/round-1.results.log"'
+
+# Catches: extra flags that change the caches of a run stamped cold and warm.
+for w in "--cache-max-bytes 5" "--cache-admit=tail" "--decoded-cache-max-bytes 5" "--disable-cache" "--store-get-concurrency 8 --cache-dir /x"; do
+  rounds_prep
+  RAVEL_SB_SERVER_EXTRA_FLAGS="$w" s3t_run rounds "$RD/extra"
+  check "rounds: refuses the extra flags '$w' before anything runs" \
+    eval '[ "$RC" = 1 ] && grep -q "RAVEL_SB_SERVER_EXTRA_FLAGS carries .*cache" "$TMP/err" && [ ! -e "$RD/extra" ] && [ ! -e "$S3T/state/stamps.log" ]'
+done
+
+rounds_prep
+s3t_run rounds "$RD/on"
+check "rounds: refuses an output directory that holds files" \
+  eval '[ "$RC" = 1 ] && grep -q "not an empty directory" "$TMP/err" && [ ! -e "$S3T/events" ]'
+RAVEL_SB_ROUNDS=0 s3t_run rounds "$RD/zero"
+check "rounds: refuses RAVEL_SB_ROUNDS=0" eval '[ "$RC" = 1 ] && grep -q "RAVEL_SB_ROUNDS must be" "$TMP/err"'
+answer 42
+awk '/^-- Q01 / { print; getline; print }' "$QUERIES" >"$S3T/adapter/queries.sql"
+rounds_prep
+s3t_run rounds "$RD/default"
+check "rounds: RAVEL_SB_ROUNDS defaults to 5 rounds" \
+  eval '[ "$RC" = 0 ] && [ "$(find "$RD/default" -name "round-*.results.log" | wc -l | tr -d " ")" = 10 ]'
+# Catches: a timeout logged as any other failure; ADR-5255 counts timeouts.
+printf '0.6' >"$STUB/delay"
+rounds_prep
+RAVEL_SB_CURL_MAX_TIME=0.2 RAVEL_SB_ROUNDS=1 s3t_run rounds "$RD/timeout"
+rm -f "$STUB/delay"
+check "rounds: a statement past curl's --max-time is logged as rows: timeout and fails the run" \
+  eval '[ "$RC" = 1 ] && grep -qx "===== Q1 (rows: timeout) =====" "$RD/timeout/cold/round-1.results.log" \
+    && [ "$(grep -c " try .* outcome=timeout$" "$RD/timeout/stamps.log")" = 2 ]'
+s3t_stop
+
+# compare-all: rows for a statement the log refuses. Catches: the message that
+# says the log does not name the tag, when it does.
+CAF="$TMP/ca-refused"
+mkdir -p "$CAF"
+printf '===== Q13 (rows: err) =====\nUNSUPPORTED: fixture\n----- result -----\n\n' >"$CAF/round-1.results.log"
+printf '{"tag":"Q13","call":1,"columns":["n"],"rows":[[1]]}\n' >"$CAF/round-1.rows.jsonl"
+run_ca "$CAF" "$CAF"
+check "compare-all: rows for a refused statement exit 2 and say the log records it as refused" \
+  eval '[ "$RC" = 2 ] && grep -q "holds an answer for Q13, which round-1.results.log records as refused" "$TMP/out" \
+    && ! grep -q "does not name" "$TMP/out"'
+printf '{"tag":"Q99","call":1,"columns":["n"],"rows":[[1]]}\n' >"$CAF/round-1.rows.jsonl"
+run_ca "$CAF" "$CAF"
+check "compare-all: rows for a tag the log lacks still say it does not name it" \
+  eval '[ "$RC" = 2 ] && grep -q "holds an answer for Q99, which round-1.results.log does not name" "$TMP/out"'
 
 # --- check-hits ---------------------------------------------------------------
 

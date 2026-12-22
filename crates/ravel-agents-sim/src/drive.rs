@@ -177,6 +177,18 @@
 //! refusal (`schedules::errors::corrupt_dependency_is_store_unavailable`).
 //! A crashed call that wrote nothing changed nothing and is dropped.
 //!
+//! The reference has no worker identity, so on its own it would commit the
+//! completion of a worker whose turn another worker has taken over. The
+//! machine that supplies inferred replies therefore never sees a completion
+//! from an actor other than the one whose poll last began or resumed a
+//! turn, when that completion was refused `OwnershipLost` without a write
+//! or never answered. The refused one leaves the turn running for its
+//! holder, whose own crashed commit is then inferred `Committed`
+//! (`tests::a_crashed_commit_after_a_fenced_one_infers_committed`, reached by
+//! `schedules::workers::a_new_owner_killed_after_its_commit_cas_past_a_fenced_stale_commit`).
+//! The unanswered one applied a write after ownership moved, and is unmappable
+//! (`tests::a_crashed_commit_applied_after_ownership_moved_is_unmappable`).
+//!
 //! An inferred reply that is an error means the reference refuses a call
 //! whose write applied, so that call is listed in [`Run::unmappable`]
 //! (`tests::a_crashed_write_the_reference_refuses_outside_the_exemption_is_unmappable`,
@@ -706,6 +718,8 @@ impl Recorder {
         let mut history = History::default();
         let mut inferred = Vec::new();
         let mut applied = Vec::new();
+        // The actor whose poll last began or resumed a turn.
+        let mut holder: Option<String> = None;
         for item in items {
             let mut start_only = false;
             let event = match (&item.observed, &item.event, &item.applied) {
@@ -723,7 +737,19 @@ impl Recorder {
                 }
                 _ => item.event,
             };
-            let expected = shadow.apply(&event);
+            let refused_unwritten = item.applied.is_none()
+                && item.observed == Some(Reply::Error(ErrorKind::OwnershipLost));
+            let fenced = matches!(event, Event::TurnCompleted { .. })
+                && holder.as_ref() != Some(&item.actor)
+                && (refused_unwritten || item.observed.is_none());
+            let expected = if fenced {
+                Reply::Error(ErrorKind::OwnershipLost)
+            } else {
+                shadow.apply(&event)
+            };
+            if matches!(event, Event::TurnStarted { .. }) {
+                holder = Some(item.actor.clone());
+            }
             let reply = match item.observed {
                 Some(reply) => reply,
                 None => {
@@ -2041,6 +2067,80 @@ mod tests {
             )]
         );
         assert_eq!(run.inferred, vec![("w2".to_string(), commit)]);
+    }
+
+    /// `w2` begins op 1 and `w1` takes it over, then `refused`'s completion
+    /// answers `OwnershipLost` with no write and `dead`'s applies a write
+    /// and never answers.
+    fn refused_then_crashed(refused: &str, dead: &str) -> (Run, Event) {
+        let rec = Recorder::default();
+        let mut reference = machine().expect("machine");
+        let operation = accepted(&rec, &mut reference);
+        let commit = Event::TurnCompleted {
+            operation,
+            output: b"out".to_vec(),
+        };
+        let lost = Reply::Error(ErrorKind::OwnershipLost);
+        for (seq, actor, event, reply) in [
+            (
+                3,
+                "w2",
+                Event::TurnStarted { operation },
+                Reply::TurnStarted,
+            ),
+            (
+                4,
+                "w1",
+                Event::TurnStarted { operation },
+                Reply::TurnStarted,
+            ),
+            (5, refused, commit.clone(), lost),
+        ] {
+            let (index, cell) = rec.begin(actor, "call", Some(event));
+            lock(&cell).read = Some(seq);
+            rec.finish(index, None, Observed::Modelled(reply));
+        }
+        let (_, cell) = rec.begin(dead, "commit", Some(commit.clone()));
+        lock(&cell).write = Some((6, Bytes::from_static(b"root")));
+        (rec.build().expect("build"), commit)
+    }
+
+    #[test]
+    fn a_crashed_commit_after_a_fenced_one_infers_committed() {
+        let (run, commit) = refused_then_crashed("w2", "w1");
+        assert_eq!(run.unmappable, Vec::<String>::new());
+        assert_eq!(run.inferred, vec![("w1".to_string(), commit)]);
+        assert_eq!(
+            run.history.calls().last().expect("a call").observed,
+            Reply::Committed {
+                status: OperationStatus::Completed,
+                state_version: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn a_crashed_commit_applied_after_ownership_moved_is_unmappable() {
+        let (run, commit) = refused_then_crashed("w2", "w2");
+        assert_eq!(
+            run.unmappable,
+            vec![format!(
+                "w2: applied a write the reference refuses OwnershipLost: {commit:?}"
+            )]
+        );
+    }
+
+    /// Only a completion from another actor than the holder is fenced: the
+    /// holder's own refusal is not excused.
+    #[test]
+    fn a_crashed_commit_after_the_holders_own_was_refused_is_unmappable() {
+        let (run, commit) = refused_then_crashed("w1", "w1");
+        assert_eq!(
+            run.unmappable,
+            vec![format!(
+                "w1: applied a write the reference refuses OwnershipLost: {commit:?}"
+            )]
+        );
     }
 
     #[test]

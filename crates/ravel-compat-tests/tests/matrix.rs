@@ -179,7 +179,7 @@
 //!   - crates/ravel-compat-tests/tests/erasure_during_migrate.rs::an_erasure_and_a_pinned_query_during_migrate_complete_at_n_plus_1
 //!   - crates/ravel-maintain/tests/retention_version_window.rs::an_out_of_window_object_holds_the_bucket
 //!   - crates/ravel-maintain/tests/erasure_compaction_fence.rs::an_erasure_rewrite_that_publishes_mid_migration_cancels_the_migration
-//!   - crates/ravel-maintain/tests/compat_write_policy.rs::erasure_refuses_an_unwritable_active_version_and_leaves_the_request_pending
+//!   - crates/ravel-maintain/tests/compat_write_policy.rs::rewrite_record_writer_refuses_unknown_active_version
 //! - rollback "F certified, B+2 installed, roll back to B+1" [pinned]
 //!   - crates/ravel-compat-tests/tests/rollback_after_certificate.rs::b_plus_1_after_a_rollback_from_b_plus_2_reads_and_writes_n_plus_1
 

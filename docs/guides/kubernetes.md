@@ -25,6 +25,42 @@ Deployments delete no durable data.
 The one delete that the gateway makes removes the admission snapshots of dead
 ingest processes.
 
+**Gateways acknowledge buffered by default.** With
+`spec.gateway.defaultIngestMode` unset, the operator renders no
+`--default-ingest-mode` flag and the gateway pods run with the server's
+default, `buffered`: an OTLP or OTAP request without an `x-ravel-ingest-mode`
+header is answered once admitted to memory. That default costs durability. A
+gateway crash or eviction can lose acknowledged rows, at the default flush
+settings about 2 s plus the flush for a buffer with at least 256 KiB of
+estimated object bytes and about 40 s plus the flush for a smaller one. With
+`--idle-flush-byte-floor` set, a buffer below that floor can wait up to 1 h
+before its flush opens. Acknowledged rows can also be lost without a
+crash, when a flush cannot complete within its time budget
+(docs/consistency-model.md lists the cases). A clean pod shutdown drains the
+buffers within `--shutdown-timeout` (25 s by default); one that overruns it
+loses what is still buffered.
+
+`strict` is the setting for zero acknowledged loss in a crash: a request is
+answered once its data and commit record are in object storage. To make it the
+default for every request that names no mode, set it on the cluster:
+
+```yaml
+spec:
+  gateway:
+    defaultIngestMode: strict   # or buffered
+```
+
+The operator then renders `--default-ingest-mode strict` on the gateway
+Deployment, the one tier it runs that serves OTLP and OTAP ingest, and the
+changed pod template rolls the gateway pods. The query and maintain
+Deployments, the ingest router and the qualification Job do not get the flag.
+The schema admits only `buffered` and `strict`. The operator does not check the
+image's version: set the field only with a `ravel-server` image that has
+`--default-ingest-mode`, because an older image refuses the unknown flag and
+the gateway pods restart-loop. A client can still choose per request with the
+`x-ravel-ingest-mode` header, in either direction. Prometheus Remote Write is
+always strict.
+
 A cluster with `maintain.enabled: false` never compacts and never expires
 data. The same applies to a cluster scaled to zero maintain replicas. Its L0
 segments accumulate unmerged and nothing is reclaimed, whatever the retention
@@ -86,13 +122,13 @@ leaves the cluster running so you can look at it.
 | `RAVEL_SERVER_IMAGE` | `ravel-server:kind-dev` | Server image tag. |
 | `RAVEL_OPERATOR_IMAGE` | `ravel-operator:kind-dev` | Operator image tag. |
 | `RAVEL_SKIP_IMAGE_BUILD` | `0` | `1` skips `docker build` and uses the two tags as-is; they must already exist in the local docker daemon. This is how CI reuses the binaries `scripts/build-prebuilt-binaries.sh` builds. |
-| `RAVEL_FAKE_S3_BACKEND` | `floci` | `floci` or `rustfs`. |
+| `RAVEL_FAKE_S3_BACKEND` | `rustfs` | `rustfs` is the only accepted value; any other value is refused before the cluster is touched. |
 | `RAVEL_TENANT_NAME` | `demo-tenant` | Tenant to provision. |
 | `RAVEL_TENANT_TOKEN` | `demo-token` | Its bearer token. |
 
 ### The fake S3 backend
 
-`deploy/k8s/floci.yaml` and `deploy/k8s/rustfs.yaml` are the same shape: a
+The fake S3 backend is RustFS. `deploy/k8s/rustfs.yaml` holds a
 single-replica Deployment, a Service, and a bucket-create Job. The operator
 starts every `ravel-server` pod with `--require-bucket-protection`, so the
 Job creates a protected bucket:
@@ -111,19 +147,14 @@ so the Job runs again on a reused cluster. A backend pod can still hold a
 bucket from an older manifest, created without Object Lock. That bucket fails
 the read-back. Delete the pod to start from an empty store.
 
-floci is the default. The `floci_contract` test in the object-store crate
-gates it. In CI, that test runs the full object-store contract suite plus the
-mandatory capability and multipart probes against a real floci.
+The `rustfs_contract` test in the object-store crate gates the backend. The
+object-store-contract CI job runs it, the full object-store contract suite
+plus the multipart proofs, against a real RustFS on every change to the
+object-store area.
 
-RustFS is the named fallback. If a floci release stops satisfying that
-contract, set `RAVEL_FAKE_S3_BACKEND=rustfs` to switch the whole environment
-to RustFS. The object-store-contract CI job runs the full contract suite
-against RustFS on every change. Ravel maintains both manifests.
-
-Use neither backend for anything but development. There is no persistent
-volume, so the bucket lives in the pod's ephemeral filesystem and is gone when
-the pod restarts. floci also accepts any credentials without verifying
-request signatures.
+Use this backend for development only. There is no persistent volume, so the
+bucket lives in the pod's ephemeral filesystem and is gone when the pod
+restarts.
 
 ### Secrets
 
@@ -349,6 +380,7 @@ and an Azure one in
 | `spec.gateway.fold` | object | none | Retired, and refused rather than ignored: the scheduled fold runs on the maintain Deployment, and a `ravel-server` in `--mode gateway` refuses both fold flags at startup. Setting this block degrades the cluster with reason `GatewayFoldUnsupported` and renders nothing; move it to `spec.maintain.fold`. |
 | `spec.gateway.maxInflightFlushes` | integer | `8` | `--max-inflight-flushes`. Per-shard cap on concurrent flushes. This is the cross-tenant flush isolation control, not only a throughput knob: one tenant holds at most its per-tenant share of these permits, so a co-resident tenant's flush takes a free one while that tenant's prefix is stalled. At `1` there is no free permit and one stalled flush blocks every co-resident tenant on that shard; the server logs a warning. Gateway-only (ingest runs in no other tier). Omit to keep the server default of `8`; `0` is rejected at admission. |
 | `spec.gateway.maxInflightFlushesPerTenant` | integer | none | `--max-inflight-flushes-per-tenant`. How many of a shard's flush permits one tenant may hold; a trigger past it is deferred, not shed. Omit to keep the server default of `max(1, maxInflightFlushes - 1)`. `0` is rejected at admission, and so is a value above `maxInflightFlushes` (or above 8, the server default, when `maxInflightFlushes` is unset). Gateway-only. |
+| `spec.gateway.defaultIngestMode` | `buffered` or `strict` | none | `--default-ingest-mode`. The acknowledgement an OTLP or OTAP request without an `x-ravel-ingest-mode` header gets. `strict` answers once the data is in object storage, so a crash loses no acknowledged rows; `buffered` answers once rows are in memory, so a crash can lose acknowledged rows. Omit to render no flag and keep the server default, `buffered`; any other value is rejected at admission. Gateway-only. Needs a `ravel-server` image that has the flag; an older one restart-loops. |
 | `spec.gateway.ingestAffinity` | object | none | Layer-7 ingest affinity. Omit and nothing is rendered. Present, it pins tenant identity to a stable subset of gateway replicas, cutting flush PUTs by `replicas / subsetSize`, via one of two backends. Full reference, backend comparison, and sizing guidance in [ingest-affinity.md](ingest-affinity.md). |
 | `spec.gateway.ingestAffinity.enabled` | boolean | `true` | `false` deletes the rendered objects and returns to the affinity-absent render. |
 | `spec.gateway.ingestAffinity.backend` | string | `ingressNginx` | `ingressNginx` (deprecated, renders Ingress objects) or `ravelNative` (renders the `ravel-ingest-router` service). Omitting it keeps an existing CR's backend. |
@@ -1090,7 +1122,7 @@ The operator refuses a spec whose rendered pods cannot start in the same way,
 before it creates anything. A plaintext `http://` `spec.storage.s3.endpoint`
 whose host is not loopback, with `spec.storage.s3.allowHttp` unset, reports
 `Degraded=True` with reason `PlaintextS3Endpoint` and a message naming the
-field to set. A cluster that pointed at an in-cluster RustFS or floci by
+field to set. A cluster that pointed at an in-cluster RustFS by
 Service name before the endpoint rule changed is in this state after an
 upgrade. Set `allowHttp: true` to accept plaintext, or move the endpoint to
 `https://`.

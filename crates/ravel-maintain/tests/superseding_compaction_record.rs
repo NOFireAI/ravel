@@ -125,6 +125,7 @@ fn version_1(
         parts: vec![part],
         created_unix_ns: hour_ns(),
         superseded_record_key: String::new(),
+        count_index: None,
     }
 }
 
@@ -227,6 +228,7 @@ async fn put_rewrite_created_at(
         }],
         created_unix_ns: created_ns,
         superseded_record_key: superseded_key.to_string(),
+        count_index: None,
     };
     let part_key = keys::reconstruct_rewrite_part_key(&record, &record.parts[0]).expect("part");
     store
@@ -858,6 +860,7 @@ async fn put_raw_rewrite(
         }],
         created_unix_ns: created_ns,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     store
         .put(

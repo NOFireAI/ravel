@@ -59,7 +59,8 @@
 //! [`reencode_compaction_parts`] is ADR-0066's force 2 (the 2026-09-28
 //! amendment): a bucket whose one compaction record has parts below the
 //! current segment format version gets those parts re-encoded at the current
-//! version and a version 2 compaction record that supersedes the old one. It
+//! version and a compaction record that supersedes the old one, at version 2,
+//! or version 3 when it names a count index. It
 //! sits behind [`CompactorConfig::reencode_writer_enabled`], off by default.
 //! Its caller is the `migrate` walk ([`crate::migrate::migrate_family`]), and
 //! `ravel-cli maintain migrate --reencode-compaction-parts` turns the switch on
@@ -67,6 +68,11 @@
 //! Its logs merge numbers parts 0, 1, 2, ... without compaction's record
 //! ranges: it re-encodes one record's parts at a new version and makes no
 //! claim that its parts match the ones a compaction of the same inputs writes.
+//! With [`CompactorConfig::count_index_build`] on, that merge builds the count
+//! index of its re-encoded output, and the superseding record names it at
+//! version 3 when `didx` is active and `compaction-record` is active at 3
+//! (ADR-5255 decisions 6 and 8); otherwise the record is version 2. Its
+//! eligibility and its `UpToDate` termination do not depend on an index.
 
 use std::collections::BTreeMap;
 
@@ -88,7 +94,7 @@ use crate::bucket::Bucket;
 use crate::build::{BuiltPart, PartPut, PartPutRetry, put_part_with_ledger};
 use crate::claim_guard::{BucketClaim, Checkpoint, ClaimSkipReason, claim_bucket};
 use crate::clock::Clock;
-use crate::codec::{RsegCodec, SegmentCodec};
+use crate::codec::{BuiltOutput, RsegCodec, SegmentCodec};
 use crate::config::CompactorConfig;
 use crate::error::{MaintainError, Result};
 use crate::publish::{
@@ -99,7 +105,9 @@ use crate::read::{
     BucketListing, input_set_hash, list_bucket_strict_with_ledger, list_bucket_with_ledger,
     load_inputs_with_ledger,
 };
-use crate::request_ledger::{RequestLedger, RequestPhase, note_get, request_timer};
+use crate::request_ledger::{
+    RequestLedger, RequestPhase, note_catalog_load_wall, note_get, request_timer,
+};
 use crate::rlog::RlogCodec;
 use crate::rspan_codec::SpanCodec;
 
@@ -233,7 +241,8 @@ pub(crate) fn emit_request_report(config: &CompactorConfig, bucket: &Bucket, ok:
 ///
 /// The latency figures are
 /// [call-site durations](crate::request_ledger#request-latency), not the
-/// store's own latency.
+/// store's own latency. The latency line also carries the
+/// [catalog load](crate::request_ledger#catalog-load) figures.
 pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bool) {
     let prefix = keys::commit_shard_hour_prefix(
         &bucket.tenant_hash,
@@ -271,6 +280,8 @@ pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bo
             coordinate_requests = r.coordinate.requests,
             floor_read_requests = r.floor_read.requests,
             floor_read_wire_bytes_received = r.floor_read.wire_bytes_received,
+            count_index_requests = r.count_index.requests,
+            count_index_wire_bytes_sent = r.count_index.wire_bytes_sent,
             total_requests = r.total_requests(),
             total_wire_bytes_received = r.total_wire_bytes_received(),
             total_wire_bytes_sent = r.total_wire_bytes_sent(),
@@ -314,6 +325,8 @@ pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bo
         catalog_read_timed_requests = l.catalog_read.timed_requests,
         catalog_read_latency_ns_sum = l.catalog_read.latency_ns_sum,
         catalog_read_latency_ns_max = l.catalog_read.latency_ns_max,
+        catalog_load_wall_ns = l.catalog_load_wall_ns,
+        catalog_decode_ns_sum = l.catalog_decode_ns_sum,
         block_read_timed_requests = l.block_read.timed_requests,
         block_read_latency_ns_sum = l.block_read.latency_ns_sum,
         block_read_latency_ns_max = l.block_read.latency_ns_max,
@@ -331,6 +344,9 @@ pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bo
         floor_read_timed_requests = l.floor_read.timed_requests,
         floor_read_latency_ns_sum = l.floor_read.latency_ns_sum,
         floor_read_latency_ns_max = l.floor_read.latency_ns_max,
+        count_index_timed_requests = l.count_index.timed_requests,
+        count_index_latency_ns_sum = l.count_index.latency_ns_sum,
+        count_index_latency_ns_max = l.count_index.latency_ns_max,
         "compaction store request latency by phase (call-site durations, nanoseconds)"
     );
 }
@@ -637,13 +653,23 @@ async fn rewrite_and_publish_guarded<C: SegmentCodec>(
     }
     let mut catalogs: Vec<C::Catalog> = Vec::with_capacity(inputs.len());
     {
+        let ledger = config.request_ledger.as_ref();
+        let load_wall = request_timer(ledger);
         let mut loads =
             std::pin::pin!(stream_iter(pending).buffered(config.input_read_concurrency.max(1)));
         let mut load_state = C::LoadState::default();
-        while let Some(mut catalog) = loads.try_next().await? {
-            C::admit_catalog(config, &mut load_state, &mut catalog);
-            catalogs.push(catalog);
-        }
+        let loaded = loop {
+            match loads.try_next().await {
+                Ok(Some(mut catalog)) => {
+                    C::admit_catalog(config, &mut load_state, &mut catalog);
+                    catalogs.push(catalog);
+                }
+                Ok(None) => break Ok(()),
+                Err(err) => break Err(err),
+            }
+        };
+        note_catalog_load_wall(ledger, load_wall);
+        loaded?;
     }
     // Both arms below pair inputs with catalogs by zipping, which stops at the
     // shorter side and would pass an input it never checked.
@@ -690,7 +716,8 @@ async fn rewrite_and_publish_guarded<C: SegmentCodec>(
         hash = ravel_commit::erasure::compute_compaction_input_set_hash(&identities);
     }
 
-    let parts = C::build_parts(store, config, bucket, &inputs, catalogs, &hash).await?;
+    let BuiltOutput { parts, count_index } =
+        C::build_parts(store, config, bucket, &inputs, catalogs, &hash).await?;
 
     // Cancellation checkpoint 5 (ADR-1029 decision 3): the last quiescent
     // point before the record PUT. A claim lost here stops the run with every
@@ -722,10 +749,12 @@ async fn rewrite_and_publish_guarded<C: SegmentCodec>(
         identities,
         &hash,
         &parts,
+        count_index.as_ref(),
         start_ns,
         conservation,
     )
     .await?;
+    drop(count_index);
 
     // Issue #977: surface the compaction's peak memory split by phase. Every
     // term is populated by now (catalog load before build_parts, cursor/writer/
@@ -1224,7 +1253,7 @@ pub enum ReencodeOutcome {
     /// [`migrate_bucket_format`]'s.
     NoCompactionRecord,
     /// An overlap component holds more than one compaction record once the
-    /// records a version 2 record supersedes are set aside (ADR-0066 force 2
+    /// records a superseding record names are set aside (ADR-0066 force 2
     /// amendment, item 4): a new record's hash could lose the tie-break to the
     /// old loser.
     ContestedOverlap { largest_component: usize },
@@ -1235,12 +1264,13 @@ pub enum ReencodeOutcome {
     /// segment format version.
     UpToDate,
     /// The parts of the record at `superseded_record_key` were re-encoded into
-    /// `parts` current-version parts, and the version 2 record naming it
-    /// resolved as `publish` says. `publish` carries the result: with
+    /// `parts` current-version parts, and the superseding record naming it,
+    /// version 2 or version 3 when it names a count index, resolved as
+    /// `publish` says. `publish` carries the result: with
     /// [`PublishOutcome::Abandoned`] the run passed its
     /// `max_compaction_lifetime_ns` deadline before the record PUT, published
     /// nothing, and the predecessor is still the record served. Only
-    /// `Published` and `Converged` leave a version 2 record in the bucket.
+    /// `Published` and `Converged` leave a superseding record in the bucket.
     Reencoded {
         superseded_record_key: String,
         parts: usize,
@@ -1272,14 +1302,14 @@ pub(crate) fn current_part_version(signal: Signal) -> Result<u32> {
 }
 
 /// ADR-0066 force 2: re-encode the parts of `bucket`'s one compaction record at
-/// the current segment format version and publish a version 2 compaction
-/// record superseding it.
+/// the current segment format version and publish a compaction record
+/// superseding it, at version 2, or version 3 when it names a count index.
 ///
 /// It runs only when [`CompactorConfig::reencode_writer_enabled`] is on, and
 /// only when the force 2 amendment says it applies: no tombstone, no rewrite
 /// record in the bucket (ADR-1331), exactly one compaction record once the
 /// shared selector ([`select_authoritative_compaction_records`]) has set aside
-/// the records a version 2 record supersedes (item 4), and at least one of that
+/// the records a superseding record names (item 4), and at least one of that
 /// record's parts below the current version. Every other case returns the
 /// [`ReencodeOutcome`] that names it, having written nothing. A part recorded
 /// above the current version is [`MaintainError::NewerThanWritable`] naming the
@@ -1345,9 +1375,10 @@ pub(crate) async fn reencode_compaction_parts_toward(
 }
 
 /// Start a force 2 re-encode's compat run (ADR-4233 decision 3) over the
-/// bucket's part family and `compaction-record`. The run writes a version 2
-/// compaction record, so it is refused unless `compaction-record` is active at
-/// 2. An outer run that took `compaction-record` as a ceiling answers with its
+/// bucket's part family and `compaction-record`. The run writes a compaction
+/// record at version 2, or version 3 when it names a count index, so it is
+/// refused unless `compaction-record` is active at 2 or 3 (ADR-5255 decision
+/// 6). An outer run that took `compaction-record` as a ceiling answers with its
 /// ceiling. The view must be fresh, and a `target_version` other than the part
 /// family's active write version is refused. With no policy installed nothing
 /// is checked, as before.
@@ -1393,8 +1424,9 @@ async fn reencode_compat_run(
                 ));
             }
         }
-        let superseding = ravel_commit::record::COMPACTION_SUPERSEDING_FORMAT_VERSION;
-        if u32::from(active) != superseding {
+        let accepted = ravel_commit::record::COMPACTION_SUPERSEDING_FORMAT_VERSION
+            ..=ravel_commit::record::COMPACTION_COUNT_INDEX_FORMAT_VERSION;
+        if !accepted.contains(&u32::from(active)) {
             return Err(run.refuse_with(
                 record_family,
                 crate::compat_policy::CompatRunRefusal::CompactionRecordNotActive { active },
@@ -1616,10 +1648,16 @@ async fn read_compaction_records(
     Ok(records)
 }
 
-/// Re-encode `predecessor`'s parts and publish the version 2 record over them,
-/// fenced by the claim checkpoints in `config` and by the pre-publish re-list
-/// against `planned`. May unwind with [`MaintainError::ClaimLost`] from any
-/// checkpoint.
+/// Re-encode `predecessor`'s parts and publish the superseding record over
+/// them, fenced by the claim checkpoints in `config` and by the pre-publish
+/// re-list against `planned`. May unwind with [`MaintainError::ClaimLost`]
+/// from any checkpoint.
+///
+/// A logs re-encode builds the count index of its re-encoded output when
+/// `count_index_build` is on (ADR-5255 decision 8), and the record names it
+/// in field 12 at version 3 only when the publish step's `didx` and
+/// `compaction-record` gate allows it; otherwise the record is version 2.
+/// Metrics and spans outputs build none.
 #[allow(clippy::too_many_arguments)]
 async fn reencode_and_publish(
     store: &dyn ObjectStoreBackend,
@@ -1640,15 +1678,17 @@ async fn reencode_and_publish(
     );
     crate::claim_guard::checkpoint(config, store, Checkpoint::InputSet).await?;
 
+    let ledger = config.request_ledger.as_ref();
     let part_keys = predecessor
         .parts
         .iter()
         .map(|p| keys::reconstruct_l1_part_key(predecessor, p))
         .collect::<std::result::Result<Vec<String>, _>>()?;
-    let parts = match bucket.signal {
-        Signal::Metrics => {
-            reencode_rseg_parts(store, config, bucket, predecessor, &part_keys, &hash).await?
-        }
+    let (parts, count_index) = match bucket.signal {
+        Signal::Metrics => (
+            reencode_rseg_parts(store, config, bucket, predecessor, &part_keys, &hash).await?,
+            None,
+        ),
         Signal::Logs => {
             let pending = predecessor
                 .parts
@@ -1667,17 +1707,20 @@ async fn reencode_and_publish(
                         ok => ok,
                     }
                 });
-            let catalogs: Vec<_> = stream_iter(pending)
+            let load_wall = request_timer(ledger);
+            let loaded: Result<Vec<_>> = stream_iter(pending)
                 .buffered(config.input_read_concurrency.max(1))
                 .try_collect()
-                .await?;
+                .await;
+            note_catalog_load_wall(ledger, load_wall);
+            let catalogs = loaded?;
             let mut indexed_fields: Vec<String> = catalogs
                 .iter()
                 .flat_map(|c| c.indexed_fields.iter().cloned())
                 .collect();
             indexed_fields.sort();
             indexed_fields.dedup();
-            crate::rlog::merge_catalogs(
+            let merged = crate::rlog::merge_catalogs(
                 store,
                 config,
                 bucket,
@@ -1688,10 +1731,17 @@ async fn reencode_and_publish(
                 config.dry_run,
                 false,
                 crate::rlog::RangeCut::Off,
+                crate::rlog::CountIndexChoice::Plan,
                 &mut |_| Ok(true),
             )
-            .await?
-            .parts
+            .await?;
+            let count_index = crate::rlog::output_count_index(
+                config,
+                bucket,
+                merged.count_index,
+                merged.count_index_parts,
+            );
+            (merged.parts, count_index)
         }
         Signal::Spans => {
             let pending = predecessor
@@ -1711,11 +1761,14 @@ async fn reencode_and_publish(
                         ok => ok,
                     }
                 });
-            let catalogs: Vec<_> = stream_iter(pending)
+            let load_wall = request_timer(ledger);
+            let loaded: Result<Vec<_>> = stream_iter(pending)
                 .buffered(config.input_read_concurrency.max(1))
                 .try_collect()
-                .await?;
-            crate::rspan_codec::merge(
+                .await;
+            note_catalog_load_wall(ledger, load_wall);
+            let catalogs = loaded?;
+            let parts = crate::rspan_codec::merge(
                 store,
                 config,
                 bucket,
@@ -1725,7 +1778,8 @@ async fn reencode_and_publish(
                 &mut |_| Ok(true),
             )
             .await?
-            .parts
+            .parts;
+            (parts, None)
         }
         other => {
             return Err(MaintainError::Invariant(format!(
@@ -1750,6 +1804,7 @@ async fn reencode_and_publish(
         predecessor,
         &hash,
         &parts,
+        count_index.as_ref(),
         start_ns,
         conserve_exact(),
     )
@@ -2740,6 +2795,7 @@ mod tests {
                 .collect(),
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         for p in &record.parts {
             let part_key =

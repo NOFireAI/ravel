@@ -17,13 +17,13 @@ Under the Prometheus Operator, wrap the same `groups:` list in a
 `PrometheusRule` custom resource. This directory ships no scrape
 configuration: point your own Prometheus at the Ravel processes you run.
 
-The file holds 38 alerts in 9 groups. Each carries the threshold its source
+The file holds 39 alerts in 10 groups. Each carries the threshold its source
 document states, and the duration that document states where it states one:
 
 - [The observability guide](../docs/guides/observability.md) explains the
   groups it states durations for.
 - [The troubleshooting guide](../docs/guides/operations/troubleshooting.md)
-  symptom table states the rest. 18 of the 38 carry no `for:` because the row
+  symptom table states the rest. 19 of the 39 carry no `for:` because the row
   they come from states no duration; each of those says so in an
   `as_documented` annotation.
 
@@ -38,7 +38,7 @@ carries a single `ds` data-source variable and no hardcoded data-source uid.
 
 It graphs Ravel's own `ravel_` families: 37 panels in 6 rows, named Ingest,
 Query, Catalog fold, Maintenance, Object store and probe, and Alerting.
-Between them the panels reference 120 distinct `ravel_` metric names.
+Between them the panels reference 126 distinct `ravel_` metric names.
 
 Keep it outside `grafana/dashboards/`. `deploy/docker-compose/ravel.yml`
 mounts that whole directory into the quickstart's Grafana, and
@@ -58,8 +58,8 @@ any Ravel family.
 `services/ravel-server/tests/shipped_rules_name_emitted_metrics.rs` checks
 both files against a `/metrics` body rendered by a running server:
 
-- It parses the rule file into its 9 groups and 38 rules and asserts that
-  each of the 44 distinct `ravel_` metric names their expressions and
+- It parses the rule file into its 10 groups and 39 rules and asserts that
+  each of the 49 distinct `ravel_` metric names their expressions and
   annotations reference appears on a `# TYPE` line. It also checks each
   `for:` duration against Prometheus's duration grammar and parses every
   `expr` with Ravel's own PromQL parser.
@@ -68,9 +68,9 @@ both files against a `/metrics` body rendered by a running server:
   that each of the 16 rules they hold carries the same expression, `for:`
   duration and severity as the rule of that name here.
 - It extracts the metric names from every dashboard target's PromQL and
-  asserts each one appears on a `# TYPE` line, and that every one of the 44
+  asserts each one appears on a `# TYPE` line, and that every one of the 49
   names the rules alert on is graphed by some panel. The 6 rows, 37 panels,
-  117 targets and 120 names are pinned as literals.
+  119 targets and 126 names are pinned as literals.
 
 The dashboard check covers metric names only. It does not validate the
 PromQL around them, the label matchers inside a selector, the panel layout,

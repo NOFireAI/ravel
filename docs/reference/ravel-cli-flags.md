@@ -209,6 +209,19 @@ Verify per-part key-index leaves (`.kidx`, ADR-2707 decision 4): decode every bu
 | `--entries` |  |  | Also print every entry: its bucket, key8, entry ordinal and block list; for a posting leaf, its bucket, key8 and values |
 | `<KEYS>` |  |  | Local file paths or object store keys |
 
+### inspect cidx
+
+Read a count-index object (`.cidx`, ADR-5255) through the ranged reader path: one tail read, then the range the parse asks for. Prints the container version, kind and grammar version, the binding header, the OBJECTS list, META, the term count and every ranged read issued. For a store key, the key is rebuilt from the header's tenant, signal, shard, hour and input_set_hash and compared with the key given, segment by segment; with `--verify` the blake3 segment too, against the blake3 of the bytes read. A mismatch exits 3 naming the segment. A local file has no key: its binding is not checked against one, and the report says so. Exit codes: 0 done; 1 an I/O, store or other error; 2 a usage error; 3 corrupt (a crc32c or grammar check failed, or the header's binding differs from the key; typed reason printed); 4 incompatible (a container version, kind, grammar version, binding kind, column, token class or tokenizer this build does not read); 5 the whole object's blake3 differs from `--expect-blake3`. With `--json`, a failure with no report prints `{"error", "exit_code"}` instead
+
+| Flag | Environment variable | Default | Help |
+| --- | --- | --- | --- |
+| `--expect-blake3` |  |  | With `--verify`, the whole object's expected blake3 (64 hex digits), as a reference carries it |
+| `--json` |  |  | Print the report as one JSON object |
+| `--term` |  |  | Fold this word with the tokenizer, as `has_word` folds its argument (lowercased, cut to 64 bytes), look the folded term up, and print its df, rows_total and per-block row counts, or "no entry for" the folded term. A word that folds to no token or to more than one is a usage error |
+| `--top` |  |  | Print the N terms with the highest df, ties by term bytes, with df and rows_total. Reads the whole DICT section |
+| `--verify` |  |  | Read the rest of the object, report every section crc32c and run every whole-object check (each DICT block and payload) |
+| `<KEY>` |  |  | Local file path or object store key |
+
 ## maintain
 
 Run and inspect maintenance: compaction, sweep, retention, version audit
@@ -258,6 +271,7 @@ Compact every sealed bucket of a whole tenant signal: walk each shard's ingest h
 | `--level2-workers` |  |  | The level-2 worker count of a two-level RLOG merge (ADR-3853 D5): how many of one bucket's level-2 ranges merge at once, each under its share of the unit's memory ceiling. Omitted, it is derived jointly with the level-1 count from the same core share. Never more workers run than the bucket has ranges, and a count whose level-2 read side does not fit the ceiling is refused. Zero, or a value without --scratch-dir, is refused before any store call |
 | `--max-flush-lifetime` |  |  | Override the compactor's `max_flush_lifetime` (humantime duration, e.g. `30m`, `0s`; the same grammar and unit as ravel-server's `--gc-max-flush-lifetime`). A bucket seals only at its hour's end plus this plus the clock-skew allowance, so lowering it seals buckets sooner. UNSAFE below the ingest path's real flush lifetime: a bucket a writer is still flushing into can then be sealed and compacted, and that writer's later-published object is missed by the compaction. The default is the safe 1h; use this only for a tenant known quiescent, such as one whose bulk load has finished. A value other than 1h needs `--late-commit-fence off` |
 | `--max-l1-part-bytes` |  |  | Bound the encoded/on-object bytes a log or metrics merge writes before it closes an L1 segment (the stored-size target). A log segment closes on whichever of this and the log memory target is reached first; a metrics segment closes on this, and also before a series would take it over the flagged provenance samples or runs the reader decodes in one part, and never reads the memory target; span merges do not read this. Refused at 0. Setting it sets the log and metrics caps together. Unset, the metrics cap is 256 MiB and the log cap follows the derived log memory target; an explicit --l1-part-memory-target-bytes above 256 MiB leaves the log cap at 256 MiB, so the log merge then runs exact-encode probes and can close a part on stored size |
+| `--merge-cursor-budget-bytes` |  |  | The merge cursor budget of EACH bucket, in bytes. It is never divided by --bucket-concurrency, and it is also the bucket's RLOG resident ceiling, so N concurrent buckets may hold N times it. The log part target derivation deducts N times it from the host's memory, so a large value makes log parts smaller. Unset, each bucket gets the 20 GiB default divided by N (7158278826 bytes at N=3; on one measured run, five of eight buckets of a one billion row tenant needed more). Refused at 0, and, when the host memory can be read, when N times it exceeds the host's memory less the overhead reserve. The report's merge_cursor_budget_bytes line prints the value each bucket runs with |
 | `--no-claim` |  |  | Take no compaction claims, for repair work when a claim is in the way. Safe between two compactions, because each compaction record's create-if-absent still decides which output is published, though a merge may duplicate one another maintainer is running. Against an erasure rewrite of the same bucket only the pre-publish re-list then fences each publish, which leaves a short window between the re-list and the record PUT |
 | `--no-declared-stat-aggregates` |  |  | Withhold the declared-column stamp's sum and zero count (fields 6 to 8, ADR-4628 decision 8) from the logs compaction parts this run writes. The min, max and null count are still written. On an unfolded catalog, SUM, AVG and a `<> 0` count where 0 lies inside a part's min and max then scan those parts; on a folded one the `.cstat` statistics can still answer them. A setting of this run, not persisted: a later compaction of the same rows by a process that does not withhold writes the fields again, so every process that writes stamps must set it. Fields already written stay, and a record under an Object Lock keeps them until its retain-until (ADR-4628 question 6b). A logs run's report has a `declared_stat_aggregates:` line saying which it wrote; a metrics or spans run writes no stamp and warns on stderr that it ignores the flag |
 | `--range-records` |  |  | Part-split setting for tests and benchmarks: the record quantum the published RLOG parts are cut into ranges at (ADR-3853 D5), 2,500,000 by default. It changes where parts are cut and which part indexes they take, on the single-level and two-level routes alike. Zero is refused before any store call |
@@ -387,7 +401,7 @@ Activate a family's next write version (ADR-4233 decision 3), CASing the active 
 | `--activated-by` |  | `operator` | The operator identity recorded in `activated_by` |
 | `--alert-rule-tenant` |  |  | A tenant hash named by the alert rules file whose lease is parked on an rlog activation even before it holds an alert key. Repeatable |
 | `--clock-skew-allowance` |  | `1m` | The deployment's clock skew allowance. A humantime duration |
-| `--family` |  |  | The family to activate: rseg, rlog, rspan, a catalog family, or a record family |
+| `--family` |  |  | The family to activate: rseg, rlog, rspan, a catalog family, a record family, or didx |
 | `--json` |  |  | Emit the report as JSON |
 | `--pre-baseline-processes-terminated` |  |  | Attest that every pre-baseline (v0.33.x) process is terminated (ADR-4233 decision 4). Required; recorded in `activated_by` |
 | `--version` |  |  | The version to activate, exactly one above the current active one |
@@ -514,6 +528,18 @@ Report an erasure request's state: pending (a `.dreq`, no `.done`), completed (a
 | Flag | Environment variable | Default | Help |
 | --- | --- | --- | --- |
 | `--request-id` |  |  |  |
+| `--signal` |  |  |  |
+| `--tenant` |  |  |  |
+
+### erase verify
+
+Report what the catalog HEAD and the served set establish today for one erasure request, reading object storage only (ADR-5060 decision 5.4). Three checks, each with its own verdict: the request (its `.dreq` and `.done`); the served set (no served object is one the request's rewrites superseded, and every served object is a rewrite output that applied the request, ingested after the request, or outside its event window); and HEAD (no snapshot entry names an object the request's rewrites superseded). Anything with no evidence either way is unknown, with the reason; it is never reported verified
+
+| Flag | Environment variable | Default | Help |
+| --- | --- | --- | --- |
+| `--json` |  |  | Print the report as one JSON document with the same fields |
+| `--request-id` |  |  |  |
+| `--shards` |  |  | The tenant's shard count for the served-set resolve. Defaults to the provisioning record's current ceiling; when both are present they must agree. A count below a shard HEAD or the completion names makes the served-set check unknown |
 | `--signal` |  |  |  |
 | `--tenant` |  |  |  |
 

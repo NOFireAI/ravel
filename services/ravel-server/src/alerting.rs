@@ -3315,6 +3315,21 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// A SQL rule's storage fault rebuilt behind a DataFusion `Shared` boundary
+    /// serves its fixed message as `lastError`, never its detail (issue #4174).
+    ///
+    /// FLIP: `sql.to_string()` in [`rule_last_error`] fails with the detail.
+    #[cfg(feature = "sql")]
+    #[test]
+    fn a_shared_sql_error_serves_only_its_client_message() {
+        let err = ravel_sql::SqlError::Shared {
+            class: ravel_sql::ErrorClass::Unavailable,
+            message: ravel_sql::MSG_UNAVAILABLE.to_string(),
+            detail: "object store error reading t/deadbeef/logs/l0/0/w.rseg".to_string(),
+        };
+        assert_eq!(rule_last_error(err.into()), ravel_sql::MSG_UNAVAILABLE);
+    }
+
     /// deploy/iam/query.json's QueryRead/QueryWrite `t/*/a/alert-lease` depend
     /// on this key; `alert_lease_key` and
     /// `query_template_covers_every_alert_evaluator_call` in

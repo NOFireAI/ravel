@@ -10,9 +10,9 @@
 #      prebuilt tags are supplied (see RAVEL_SKIP_IMAGE_BUILD below)
 #   3. `kind load docker-image` both, so the cluster needs no registry and the
 #      operator's IfNotPresent pull policy resolves locally
-#   4. deploy the fake S3 backend selected by RAVEL_FAKE_S3_BACKEND and wait
-#      for it to serve S3, then create a bucket that passes the operator's
-#      bucket-protection startup gate
+#   4. deploy the RustFS fake S3 backend and wait for it to serve S3, then
+#      create a bucket that passes the operator's bucket-protection startup
+#      gate
 #   5. install the CRD, RBAC, and operator Deployment from deploy/k8s/operator/
 #   6. apply a RavelCluster pointed at that backend and those image tags
 #   7. wait for the operator to report `Available`, which by construction means
@@ -33,7 +33,9 @@
 #                             binaries with scripts/build-prebuilt-binaries.sh
 #                             (the builder image, with the runner's warm cargo
 #                             cache mounted) and assembles the images itself.
-#   RAVEL_FAKE_S3_BACKEND     floci (default) or rustfs (ADR-0034 decision 8)
+#   RAVEL_FAKE_S3_BACKEND     rustfs, the default and only accepted value
+#                             (ADR-0034, 2026-12-16 amendment); any other
+#                             value is refused rather than ignored
 #   RAVEL_TENANT_NAME         tenant to provision (default demo-tenant)
 #   RAVEL_TENANT_TOKEN        its bearer token (default demo-token)
 set -euo pipefail
@@ -50,12 +52,14 @@ CLUSTER_NAME="${RAVEL_KIND_CLUSTER:-ravel-dev}"
 # (MIN_KUBERNETES_MINOR_VERSION = 30, issue #1714), not at it: never pin
 # this below 1.30, or the apiserver drops the rendered preStop SleepAction
 # (the pod runs without it) and the operator raises
-# KubernetesVersionUnsupported on the cluster.
-NODE_IMAGE="${RAVEL_KIND_NODE_IMAGE:-kindest/node:v1.32.2@sha256:142f543559cc55d64e1ab9341df08e5ced84bd2e893736da8f51320f26f5950b}"
+# KubernetesVersionUnsupported on the cluster. Pulled through mirror.gcr.io,
+# Google's cache of Docker Hub, at the same digest: CI runners share IP
+# addresses that Docker Hub throttles and refuses.
+NODE_IMAGE="${RAVEL_KIND_NODE_IMAGE:-mirror.gcr.io/kindest/node:v1.32.2@sha256:142f543559cc55d64e1ab9341df08e5ced84bd2e893736da8f51320f26f5950b}"
 SERVER_IMAGE="${RAVEL_SERVER_IMAGE:-ravel-server:kind-dev}"
 OPERATOR_IMAGE="${RAVEL_OPERATOR_IMAGE:-ravel-operator:kind-dev}"
 SKIP_IMAGE_BUILD="${RAVEL_SKIP_IMAGE_BUILD:-0}"
-BACKEND="${RAVEL_FAKE_S3_BACKEND:-floci}"
+BACKEND="${RAVEL_FAKE_S3_BACKEND:-rustfs}"
 
 NAMESPACE="ravel-system"
 CLUSTER_CR="dev"
@@ -191,21 +195,6 @@ diagnostics() {
 }
 
 case "$BACKEND" in
-  floci)
-    BACKEND_MANIFEST="deploy/k8s/floci.yaml"
-    BACKEND_DEPLOYMENT="floci"
-    BACKEND_JOB="floci-create-bucket"
-    S3_ENDPOINT="http://floci.${NAMESPACE}.svc:4566"
-    # floci accepts any credentials and verifies no signatures; these match
-    # what the floci_contract test uses.
-    S3_ACCESS_KEY="test"
-    S3_SECRET_KEY="test"
-    # Nothing in this repository has shown floci accepting or storing an
-    # upload checksum, so the lane runs without one rather than on an
-    # untested default. RustFS below keeps the default: its contract lane
-    # proves a CRC64-NVME PUT is stored and verified on read.
-    UPLOAD_INTEGRITY="off"
-    ;;
   rustfs)
     BACKEND_MANIFEST="deploy/k8s/rustfs.yaml"
     BACKEND_DEPLOYMENT="rustfs"
@@ -218,7 +207,7 @@ case "$BACKEND" in
     UPLOAD_INTEGRITY="crc64nvme"
     ;;
   *)
-    die "RAVEL_FAKE_S3_BACKEND must be floci or rustfs, got '${BACKEND}'"
+    die "RAVEL_FAKE_S3_BACKEND must be rustfs, the only fake S3 backend (issue #5287), got '${BACKEND}'"
     ;;
 esac
 
@@ -364,7 +353,7 @@ spec:
       bucket: ${BUCKET}
       region: us-east-1
       endpoint: ${S3_ENDPOINT}
-      # Both backends speak plaintext http:// on a Service name, which no pod
+      # RustFS speaks plaintext http:// on a Service name, which no pod
       # reaches over loopback; without this the server refuses to start.
       allowHttp: true
       # Quoted: YAML reads a bare off as the boolean false.

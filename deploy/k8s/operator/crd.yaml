@@ -137,6 +137,15 @@
                         ],
                         "type": "object"
                       },
+                      "defaultIngestMode": {
+                        "description": "The acknowledgement an OTLP or OTAP request gets when it names no mode\n(`--default-ingest-mode`, ADR-5361). `buffered` answers once rows are\nadmitted to memory, so a crash can lose acknowledged rows. `strict`\nanswers once the data and its commit record are in object storage, and is\nthe setting for zero acknowledged loss in a crash. A request's\n`x-ravel-ingest-mode` header still decides for that request, and Remote\nWrite is strict either way. Rendered on the gateway tier only, the one\ntier that serves OTLP and OTAP ingest. Omit to render no flag and keep\n`ravel-server`'s own default, `buffered`. The operator does not check\nthe image's version: set this only with a `ravel-server` image that has\n`--default-ingest-mode`, since an older image refuses the unknown flag\nand its gateway pods restart-loop.",
+                        "enum": [
+                          "buffered",
+                          "strict"
+                        ],
+                        "nullable": true,
+                        "type": "string"
+                      },
                       "exposure": {
                         "description": "Gateway API exposure (ADR-0080 decision 2), independent of\n[`GatewaySpec::ingest_affinity`]. Omit to keep today's behavior exactly:\nno `HTTPRoute`/`GRPCRoute` is rendered and exposure for a plain\ndeployment stays entirely user-managed outside Ravel.\n\nUnlike `ingest_affinity`, this renders standard\n`gateway.networking.k8s.io` routes onto a user-provided `Gateway`; it can\nbe set with affinity disabled (plain routing, no tenant pinning) or\ncombined with `backend: ravelNative`. It cannot be combined with an\nenabled `ingestAffinity` on `backend: ingressNginx`: the Gateway API path\nand the annotation-driven Ingress path are two independent routes to the\nsame Service, so traffic on the Gateway API route would bypass the nginx\nsubset annotations entirely. That combination is rejected at admission by\na CEL rule attached to the `gateway` object (see [`ravel_cluster_crd`]).",
                         "nullable": true,
@@ -962,7 +971,7 @@
                         "properties": {
                           "allowHttp": {
                             "default": false,
-                            "description": "Accept a plaintext `http://` `endpoint` whose host is not loopback\n(`--s3-allow-http`). A pod never reaches its object store over\nloopback, so an in-cluster RustFS or floci addressed by Service name\nneeds this. Without it the operator refuses to render the cluster at\nall: the `RavelCluster` gets a `Degraded` condition with reason\n`PlaintextS3Endpoint` naming this field, and no Deployment, Service, or\nqualification Job is created, rather than moving telemetry and S3\ncredentials across the cluster network in the clear. The same rule\ngoverns the operator's own S3 client (the one that reconciles\n`sys/auth` and applies `shardOverrides`), the rendered server\ncontainers, and the `ravel-cli store qualify` Job, all from one\ndecision. Setting it re-runs store qualification, because it changes\nwhether that check can reach the store. Leave false (the default) for\nany `https://` endpoint and for real AWS S3: there it is inert, since\nan `https://` endpoint never permits a downgrade.",
+                            "description": "Accept a plaintext `http://` `endpoint` whose host is not loopback\n(`--s3-allow-http`). A pod never reaches its object store over\nloopback, so an in-cluster RustFS addressed by Service name\nneeds this. Without it the operator refuses to render the cluster at\nall: the `RavelCluster` gets a `Degraded` condition with reason\n`PlaintextS3Endpoint` naming this field, and no Deployment, Service, or\nqualification Job is created, rather than moving telemetry and S3\ncredentials across the cluster network in the clear. The same rule\ngoverns the operator's own S3 client (the one that reconciles\n`sys/auth` and applies `shardOverrides`), the rendered server\ncontainers, and the `ravel-cli store qualify` Job, all from one\ndecision. Setting it re-runs store qualification, because it changes\nwhether that check can reach the store. Leave false (the default) for\nany `https://` endpoint and for real AWS S3: there it is inert, since\nan `https://` endpoint never permits a downgrade.",
                             "type": "boolean"
                           },
                           "auth": {
@@ -993,7 +1002,7 @@
                             "type": "object"
                           },
                           "endpoint": {
-                            "description": "Custom endpoint (`--s3-endpoint`) for S3-compatible backends such as\nRustFS or floci. Omit for real AWS S3.",
+                            "description": "Custom endpoint (`--s3-endpoint`) for S3-compatible backends such as\nRustFS. Omit for real AWS S3.",
                             "nullable": true,
                             "type": "string"
                           },

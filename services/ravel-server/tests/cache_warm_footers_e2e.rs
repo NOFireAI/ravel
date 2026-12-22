@@ -454,6 +454,7 @@ async fn ingest_at(
         let before = data_keys(&memory).await;
         let response = client
             .post(format!("{base}/v1/logs"))
+            .header("x-ravel-ingest-mode", "strict")
             .header("authorization", format!("Bearer {TOKEN}"))
             .header("content-type", "application/x-protobuf")
             .body(export(i as u64 + 1, base_ts_ns + i as i64 * 1_000_000).encode_to_vec())
@@ -1198,6 +1199,7 @@ fn server_config(
     ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: None,
         audit_text: Default::default(),
         query_budgets: ravel_server::QueryBudgets {

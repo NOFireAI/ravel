@@ -1923,6 +1923,13 @@ pub fn desired_gateway_deployment(
         args.push("--max-inflight-flushes-per-tenant".to_string());
         args.push(share.to_string());
     }
+    // Only `--mode gateway` binds the OTLP and OTAP listeners, so the default
+    // acknowledgement goes here alone. Unset renders nothing, so the server's
+    // own default applies and the argv stays as before the field existed.
+    if let Some(mode) = spec.gateway.default_ingest_mode {
+        args.push("--default-ingest-mode".to_string());
+        args.push(mode.flag_value().to_string());
+    }
     // `--mode gateway` flushes logs commit records and accepts the flag.
     if spec.no_declared_stat_aggregates {
         args.push("--no-declared-stat-aggregates".to_string());
@@ -4954,10 +4961,10 @@ pub fn desired_objects(
 mod tests {
     use super::*;
     use crate::crd::{
-        AffinityBackend, AffinityKeySpec, DEFAULT_AFFINITY_SUBSET_SIZE, DistributedQuerySpec,
-        FoldSpec, GatewayApiExposureSpec, GatewayExposureSpec, GatewayReference, GatewaySpec,
-        GcSpec, IngestAffinitySpec, LocalSecretRef, MaintainSpec, ProbesSpec, QuerySpec,
-        RetentionSpec, S3Spec, StorageSpec,
+        AffinityBackend, AffinityKeySpec, DEFAULT_AFFINITY_SUBSET_SIZE, DefaultIngestMode,
+        DistributedQuerySpec, FoldSpec, GatewayApiExposureSpec, GatewayExposureSpec,
+        GatewayReference, GatewaySpec, GcSpec, IngestAffinitySpec, LocalSecretRef, MaintainSpec,
+        ProbesSpec, QuerySpec, RetentionSpec, S3Spec, StorageSpec,
     };
     use std::collections::BTreeMap;
 
@@ -5000,6 +5007,7 @@ mod tests {
                 exposure: None,
                 max_inflight_flushes: None,
                 max_inflight_flushes_per_tenant: None,
+                default_ingest_mode: None,
                 autoscaling: None,
             },
             query: QuerySpec {
@@ -6299,7 +6307,7 @@ mod tests {
     }
 
     /// Issue #1707: `ravel-server` refuses a plaintext `http://` endpoint
-    /// whose host is not loopback, and a pod's in-cluster RustFS or floci
+    /// whose host is not loopback, and a pod's in-cluster RustFS
     /// Service is never loopback. `spec.storage.s3.allowHttp` is what renders
     /// the flag that accepts it, and it must render nothing at its `false`
     /// default so an https:// or real-AWS cluster is untouched.
@@ -12910,5 +12918,187 @@ mod tests {
                 .and_then(|a| a.get(QUALIFY_SPEC_HASH_ANNOTATION).cloned()),
             Some(base)
         );
+    }
+
+    /// The spec the `gateway.defaultIngestMode` tests render: the base spec
+    /// with a `ravelNative` ingest router, so the router Deployment is in the
+    /// set of workloads checked as well.
+    fn ingest_mode_spec(mode: Option<DefaultIngestMode>) -> RavelClusterSpec {
+        let mut spec = ravel_native_spec(3, AffinityKeySource::AuthorizationHeader);
+        spec.gateway.default_ingest_mode = mode;
+        spec
+    }
+
+    /// Every workload the operator renders for `spec`, by component, as its
+    /// pod template: the gateway, query, maintain and ingest-router
+    /// Deployments and the qualify Job.
+    fn workload_pod_templates(spec: &RavelClusterSpec) -> Vec<(&'static str, PodTemplateSpec)> {
+        let objects = desired_objects(spec, "prod", "ns", &ctx()).expect("renders");
+        let template = |d: &Deployment| {
+            d.spec
+                .as_ref()
+                .map(|s| s.template.clone())
+                .expect("template")
+        };
+        let job = desired_qualify_job(spec, "prod", Some("rv-1"), None);
+        vec![
+            ("gateway", template(&objects.gateway_deployment)),
+            ("query", template(&objects.query_deployment)),
+            (
+                "maintain",
+                template(objects.maintain.deployment().expect("maintain renders")),
+            ),
+            (
+                "router",
+                template(
+                    objects
+                        .router_deployment
+                        .as_ref()
+                        .expect("ravelNative renders a router"),
+                ),
+            ),
+            (
+                "qualify",
+                job.spec.map(|s| s.template).expect("job template"),
+            ),
+        ]
+    }
+
+    fn pod_template_args(template: &PodTemplateSpec) -> Vec<String> {
+        template.spec.as_ref().expect("pod spec").containers[0]
+            .args
+            .clone()
+            .unwrap_or_default()
+    }
+
+    /// Issue #5365: with `gateway.defaultIngestMode` unset, no workload
+    /// carries `--default-ingest-mode`, so `ravel-server` applies its own
+    /// default, and every pod template hashes to what the operator rendered
+    /// before the field existed (taken at 4be5d3b), so an operator upgrade
+    /// rolls nothing.
+    ///
+    /// FLIP: rendering the flag whatever the field holds (for example
+    /// `buffered` when unset) changes the gateway hash and fails this test.
+    #[test]
+    fn unset_default_ingest_mode_renders_no_flag_and_leaves_pod_templates_as_before() {
+        let spec = ingest_mode_spec(None);
+        let pinned = [
+            (
+                "gateway",
+                "de92ceb25f5d5641c5d3abfb96bd6d8eb0e9fecdc3a9e8135c1633efc76da83e",
+            ),
+            (
+                "query",
+                "477395414247275a68ca3df0ae3a52498e19dddc04b4c0ffb79ecb0c6c1f3f50",
+            ),
+            (
+                "maintain",
+                "d70a09b57f47e10b4a25770d810e53614d4b1f310dfe239e258976d0f2ac77fe",
+            ),
+            (
+                "router",
+                "fb61c1b8eed0fffc681645baa355524d6efec437f018859c3085086efaa9b2fd",
+            ),
+            (
+                "qualify",
+                "1629704f0fc91f514880c47dddf6270d245f272dc99908fc16d258ab1826b1ff",
+            ),
+        ];
+        let rendered = workload_pod_templates(&spec);
+        for ((component, template), (pinned_component, pinned_hash)) in rendered.iter().zip(pinned)
+        {
+            assert_eq!(*component, pinned_component);
+            let json = serde_json::to_string(template).expect("serializes");
+            assert!(
+                !json.contains("default-ingest-mode") && !json.contains("DEFAULT_INGEST_MODE"),
+                "{component} must not select a default ingest mode when the field is unset"
+            );
+            assert_eq!(
+                blake3::hash(json.as_bytes()).to_hex().to_string(),
+                pinned_hash,
+                "{component} pod template changed"
+            );
+        }
+    }
+
+    /// Issue #5365: `strict` and `buffered` each render the flag once, with
+    /// that value, on the gateway (the one tier the operator runs that binds
+    /// the OTLP and OTAP listeners), and on no other workload. Removing the
+    /// flag pair gives back the unset gateway render exactly.
+    ///
+    /// FLIP: rendering the flag from `common_store_args`, or on the query or
+    /// maintain tier, puts it on a non-ingest workload and fails this test.
+    #[test]
+    fn default_ingest_mode_renders_exactly_the_flag_on_the_gateway_only() {
+        let unset = workload_pod_templates(&ingest_mode_spec(None));
+        for (mode, value) in [
+            (DefaultIngestMode::Strict, "strict"),
+            (DefaultIngestMode::Buffered, "buffered"),
+        ] {
+            let rendered = workload_pod_templates(&ingest_mode_spec(Some(mode)));
+            for ((component, template), (_, unset_template)) in rendered.iter().zip(&unset) {
+                let args = pod_template_args(template);
+                let count = args
+                    .iter()
+                    .filter(|a| a.contains("default-ingest-mode"))
+                    .count();
+                if *component == "gateway" {
+                    assert_eq!(count, 1, "{value}: {args:?}");
+                    assert_eq!(
+                        arg_value(&args, "--default-ingest-mode").as_deref(),
+                        Some(value),
+                        "{args:?}"
+                    );
+                    let mut stripped = template.clone();
+                    let container = &mut stripped.spec.as_mut().expect("pod spec").containers[0];
+                    let stripped_args = container.args.as_mut().expect("args");
+                    let at = stripped_args
+                        .iter()
+                        .position(|a| a == "--default-ingest-mode")
+                        .expect("the flag");
+                    stripped_args.drain(at..at + 2);
+                    assert_eq!(
+                        &stripped, unset_template,
+                        "{value}: only the flag pair differs"
+                    );
+                } else {
+                    let json = serde_json::to_string(template).expect("serializes");
+                    assert!(
+                        !json.contains("default-ingest-mode")
+                            && !json.contains("DEFAULT_INGEST_MODE"),
+                        "{component} serves no OTLP or OTAP ingest and must not carry the mode ({value})"
+                    );
+                    assert_eq!(template, unset_template, "{component} untouched by {value}");
+                }
+            }
+        }
+    }
+
+    /// Issue #5365: each value of the field gives the gateway a different pod
+    /// template, so an edit rolls the gateway Deployment, and leaves every
+    /// other workload's template as it was.
+    ///
+    /// FLIP: dropping the field on the way to the argv (the field parses but
+    /// nothing reads it) leaves all three gateway templates equal and fails
+    /// this test.
+    #[test]
+    fn changing_default_ingest_mode_rolls_the_gateway_only() {
+        let renders = [
+            None,
+            Some(DefaultIngestMode::Buffered),
+            Some(DefaultIngestMode::Strict),
+        ]
+        .map(|mode| workload_pod_templates(&ingest_mode_spec(mode)));
+        for (i, a) in renders.iter().enumerate() {
+            for b in renders.iter().skip(i + 1) {
+                for ((component, ta), (_, tb)) in a.iter().zip(b) {
+                    if *component == "gateway" {
+                        assert_ne!(ta, tb, "the gateway must roll on a mode edit");
+                    } else {
+                        assert_eq!(ta, tb, "{component} must not roll on a mode edit");
+                    }
+                }
+            }
+        }
     }
 }

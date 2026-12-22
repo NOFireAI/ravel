@@ -461,9 +461,17 @@ pub(crate) fn grant_deadline_ns(
 
 /// The size trigger, shared by the metrics, log, and span shard actors:
 /// `flush_est_bytes` is the object-bytes estimate for the flush this buffer
-/// would write and gates `target_bytes`; `est_bytes` is the conservative
-/// buffered-memory figure the ADR-0069 ceiling charges and gates only the
-/// memory backstop, whose bound comes from `ceiling`. Keeping both here keeps
+/// would write and gates `target_bytes`; `est_bytes` is the buffered-memory
+/// figure the ADR-0069 ceiling charges and gates only the memory backstop,
+/// whose bound comes from `ceiling`. Per signal that figure is: for metrics,
+/// 16 bytes per sample, each new series' labels with their `Label` headers,
+/// and each exemplar's struct and attribute bytes; for spans,
+/// `est_span_bytes` (span_shard.rs), with a pair
+/// header per attribute; for a log row buffer, `est_record_bytes`, with a
+/// pair header per attribute; for a columnar log buffer,
+/// `est_columnar_bytes`, the lengths of the buffers its batches own plus one
+/// `ColumnarLogBatch` struct per batch, and `est_record_bytes` for rows it
+/// converted. Keeping both here keeps
 /// one rule in one place rather than three copies that drift (issue #1305).
 ///
 /// The backstop can only pre-empt the target when a buffer holds more memory

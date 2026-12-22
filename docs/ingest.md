@@ -538,9 +538,20 @@ write, so it, not the WARN, is the signal to alert on.
 
 A hand-back a target accepted is written unless the target's actor panics
 before writing it, which loses its buffer as any shard death does, or the rows
-cannot merge into the target's buffer (a metrics series id already buffered
-under another label set, or log records in the other buffer layout, row-major
-against columnar), which drops them with an ERROR. Each shard actor closes its
+cannot merge into the target's buffer, which drops them with an ERROR. For
+metrics that is a series id already buffered under another label set. Log
+records in the other buffer layout (row-major against columnar) are converted
+and merged (ADR-5213 decision 6), and are refused only on a stream conflict
+(two `stream_attrs` blobs for one stream id within the row side or across the
+two layouts) or when the row side cannot be converted (a record past one
+batch's `u32` value offsets, or any `try_from_rows` failure; `rows_to_batches`
+in crates/ravel-ingest/src/log_shard.rs). The refused lines are counted by
+reason in the log metrics snapshot's `lines_refused_without_waiter`
+(`stream_collision_within_rows`, `stream_collision_across_shapes`,
+`conversion_limit`; test `a_refused_hand_back_is_counted`) and logged at
+ERROR (`absorb_records` in the same file). `/metrics` renders that field as
+`ravel_ingest_lines_refused_without_waiter_total{signal="logs",reason}`
+(test `lines_refused_without_waiter_render_on_metrics`). Each shard actor closes its
 mailbox when it takes `Shutdown`, before its teardown flush, and absorbs every
 hand-back still queued, so its teardown flush writes those rows; a send after
 the close fails as closed, which for a generation-mismatch hand-back makes the
@@ -637,7 +648,30 @@ Single task per shard. No locks on the hot path; all state actor-local:
   (two `String` headers, 48 bytes) plus its name and value bytes. Leaving the
   header term out understates a ten-label series by roughly 480 bytes against
   the 200 it counts, so the process-wide memory budget below would fire late
-  on exactly the label-heavy workloads it exists to bound.
+  on exactly the label-heavy workloads it exists to bound. A log buffer holds
+  rows or columnar batches, and each is charged what it holds (ADR-5200
+  decision 1). A row write is charged `est_record_bytes`: the body, severity
+  text and stream attribute blob, a `(String, AttrValue)` pair header plus key
+  and value bytes per attribute, and 32 fixed bytes. A columnar batch, the
+  shape the default OTLP/HTTP path buffers, is charged `est_columnar_bytes`:
+  the length of every buffer the batch owns times its element width, plus
+  the `ColumnarLogBatch` struct itself once per batch (472 bytes on a 64-bit
+  target), since a buffer holds one struct per batch and small pieces stay
+  separate batches until their run reaches a coalesce mark. That is
+  21 bytes per row for the fixed columns (two timestamps, severity number,
+  flags) and 4 for the stream reference; the value bytes of body, severity
+  text and every dynamic column, with 4 bytes per `u32` offset; the packed
+  trace and span ids and their presence bitmaps; one stream id, one blob
+  header and the blob's bytes per distinct stream; per dynamic column its
+  struct, its name once and its presence bitmap, 8 bytes per `I64` or `F64`
+  cell and 1 per `Bool` cell, and for a `List` or `Map` cell the original
+  value it keeps beside its canonical bytes; any column dictionary's
+  entries, distinct values and ids; and, per row, the header of its
+  residual attribute list, with each residual attribute at its pair header
+  plus key and value bytes. No pair header or column name is charged per
+  cell, because a batch holds neither per cell. Rows written into a columnar
+  buffer are converted to batches and keep the `est_record_bytes` charge
+  they were admitted with.
 - `flush_est_bytes`: running estimate of what the OBJECT will hold, the figure
   the size trigger reads. Same points, different model: label and attribute
   text once per series, no struct headers, 16 bytes per scalar sample, and a
@@ -1275,7 +1309,15 @@ exactly five places:
   writes the object byte for byte as pushing the rows one at a time would.
   The encode runs on the ADR-1702 write gate, sized by the flush's input
   bytes. Below the gate's inline floor (1 MiB by default on the server) it is one inline
-  job, sealing every column page serially. At or above the floor it is one
+  job, sealing every column page serially. The input bytes are the buffer's
+  `est_bytes`, the byte-budget charge above, on all three signals. Since a
+  columnar log batch is charged what it holds (ADR-5200 decision 1), a
+  columnar log flush under the default floor holds about 1,435 rows of
+  records modeled on the logs_ingest_cpu bench's cluster shape against about
+  409 before, and its
+  inline encode took 14.85 ms against 5.31 ms (median of 7, one thread,
+  release build, test `columnar_flush_under_the_inline_floor_encode_probe`
+  on an x86_64 16-vCPU fleet executor). At or above the floor it is one
   permitted job that splits each block's column pages into page jobs
   (ADR-3492 decision 7). The page jobs go into a shared queue, and the
   flush's job takes them from it and seals them under its own permit until
@@ -1438,6 +1480,123 @@ folds `Signal::Logs` alongside metrics, so `catalog/l/HEAD` and its snapshot
 parts are produced the same way they are for metrics, and a catalog-based
 read over log objects works from them. Ingest durability never depended on
 it either way (a commit token resolves to its commit record directly).
+
+### Direct decode of OTLP/HTTP logs (`--logs-direct-decode`, ADR-5213)
+
+`--logs-direct-decode` (on by default since ADR-5213's default-on
+amendment; `--logs-direct-decode=false` turns it off) makes
+`POST /v1/logs` skip the protobuf message tree and the normalized rows. Its handler walks the request
+bytes once with `ravel_otlp::logs_direct::walk_logs` into one
+`ColumnarLogBatch` piece per shard, and the router takes the pieces through
+`LogIngestRouter::submit_pieces`. gRPC logs and every other signal keep the
+row path. The code is `services/ravel-server/src/logs_direct.rs`,
+`export_logs` in `otlp_http.rs` and `handle_export_logs_walked` in
+`logs_ingest.rs`. With the flag on, a request goes through these steps in
+order:
+
+1. Layer 2 admits and decodes the body as on the row path
+   (`admit_and_decode_body`): an identity body stays one slice, and a gzip
+   body is inflated into chunks under the per-chunk inflate charge. One
+   `now_ns()` reading (otlp_http.rs:368) serves the walk, the write and both
+   fallbacks.
+2. The tenant's IPCrypt rule set is looked up first. A set that is not
+   empty, or that cannot be resolved, bails before any byte is walked
+   (`walk_request`). Otherwise the walk runs over the slice or over the
+   inflate chunks (otlp_http.rs:371). The pieces are split for the shard
+   count the router's cached route view gives (`peek_shard_count`), or for
+   its configured `--shards` when no fresh view is cached. Each piece is
+   built under a cap of 1000 distinct dynamic columns, the writer's
+   `max_dynamic_columns` (`RlogConfig::default()`, which `flush_rlog_config`
+   keeps; pinned by `counters_count_per_reason`).
+3. The inflate chunks and their charge are released (otlp_http.rs:378-379)
+   before the projection charge is taken.
+4. The prelude the row path runs: the clock floor, the idempotency key, the
+   recovery manifest, the provisioning record and the marker lookup
+   (logs_ingest.rs:844).
+5. `charge_projected_labels` on the walker's projected total, with the row
+   path's total and limit (logs_ingest.rs:854). A shed answers 429, as on
+   the row path.
+6. Stream admission, once, over `Walked::candidate_streams()`
+   (logs_ingest.rs:858). The rows of every stream the active-stream cap
+   turned away are removed from the pieces (`retain_admitted`,
+   logs_ingest.rs:884) and counted as partial success.
+7. The projection charge is released (logs_ingest.rs:896).
+8. `submit_pieces` with the request's pending-ack permit
+   (logs_ingest.rs:899). The router validates every piece in full and
+   charges `est_columnar_bytes` summed over the pieces, the bytes they hold
+   (ADR-5200 decision 1), which is what each shard buffer adds to its
+   `est_bytes` for its piece.
+
+A request the walk does not take runs the row path on the same bytes, the
+inflate chunks still held. The walk does not take a malformed body (the
+400 is still prost's text), any record normalization would reject or
+convert, an array or key-value attribute value, a non-string body, a tenant
+with IPCrypt rules, or a piece over the column cap. `BailReason` in
+crates/ravel-otlp/src/logs_direct.rs lists every case. Two more cases hand
+a walked request to the row path:
+
+- `submit_pieces` returns the pieces and the permit because the tenant's
+  route view gives another shard count than the one they were split for
+  (`shard_count_mismatch`). The gzip body is inflated again, under a fresh
+  charge released after decode, and the rows are written with the
+  admission result step 6 already decided, so no stream is admitted twice.
+- Removing a cap-rejected stream's rows from a piece fails
+  (`piece_filter`). The kept rows are a subset of a piece the walker built,
+  so no request is known to reach this case.
+
+Each fallback counts once on
+`ravel_ingest_logs_direct_decode_fallbacks_total{reason}`, whose labels are
+the walker's `BailReason::as_str` values plus `shard_count_mismatch` and
+`piece_filter`. A request whose pieces `submit_pieces` took counts on
+`ravel_ingest_logs_direct_decode_requests_total`. The `/metrics` handler
+renders both families whether the flag is on or off
+(`render_logs_direct_decode_families` in metrics.rs), every reason
+included; test `direct_decode_fallbacks_render_per_reason_on_metrics` pins
+the per-reason values.
+
+With the flag on and off, the same requests get the same status, commit
+token and response body, store the same object keys and bytes, and leave
+the byte budget's `in_flight_bytes`, `peak_bytes` and `shed_total` and the
+tenant's admission usage the same. This is pinned for these requests: clean
+identity and gzip requests, a request the walk bails on, malformed identity
+and gzip bodies, and a request the stream cap admits in part, each in
+buffered and strict-arrival mode
+(`logs_direct_decode_on_and_off_agree_end_to_end`), and a gzip request
+whose shard count moved before submit
+(`a_shard_count_moved_before_submit_falls_back_to_the_same_objects`).
+
+A buffer that holds rows and receives pieces, or the reverse, converts its
+row side (ADR-5213 decision 6; see the hand-back paragraph above). Lines such a merge
+refuses with no waiting request to answer render on `/metrics` as
+`ravel_ingest_lines_refused_without_waiter_total{signal="logs",reason}`
+with the reasons `stream_collision_within_rows`,
+`stream_collision_across_shapes` and `conversion_limit` (test
+`lines_refused_without_waiter_render_on_metrics`).
+
+A columnar shard buffer merges the small pieces at its end (ADR-5213's
+coalesced pieces amendment; the code is ravel-ingest's `log_coalesce.rs`
+and `log_shard.rs`). A small batch is one under 4,096 rows and under 4 MiB
+of buffered estimate, the bytes its buffers hold (`COALESCE_MARK_ROWS` and `COALESCE_MARK_BYTES`,
+log_coalesce.rs:35 and :40). The buffer tracks the run of small batches at its end (`PieceTail`),
+and when a pushed batch takes a run of two or more batches to either mark,
+`merge_batches` replaces the run with one batch holding the same rows in
+the same order (log_coalesce.rs:84-113). The merge is skipped, and the run
+left as it is, when an input carries column dictionaries
+(log_coalesce.rs:194), when the run names one stream with two blobs
+(log_coalesce.rs:211), when the merged batch would hold more column
+directory and validity bitmap bytes than its inputs (log_coalesce.rs:272),
+or when it would copy more than 64 rows and cells per column instance it
+removes (`COALESCE_COPY_PER_COLUMN`, log_coalesce.rs:47 and :276). A row
+write to a columnar buffer starts a new run after the batches it converts
+to (log_shard.rs:955), as does a conversion of
+buffered rows (log_shard.rs:997 and :1017); a flush moves the buffer out,
+and the next write starts a new one. The merge sees only the buffer's
+batches (`PieceTail::pushed` takes the batch list, log_shard.rs:1003), so
+no merge touches the buffer's other fields (log_shard.rs:844-856): its
+waiters and byte charges stay one entry per write, and its oldest-arrival
+clock stays the reading of the earliest write it holds. Every waiter is
+answered by the flush that stores its rows, and every charge is refunded
+when that flush completes or fails.
 
 ## Span pipeline
 
@@ -1751,7 +1910,7 @@ the two figures answer different questions (how much memory is held, versus
 how large an object a flush would write) and neither substitutes for the
 other. The charge here stays deliberately conservative: undercharging a
 memory ceiling is the unsafe direction. The log and span routers charge the same gauge with
-`est_record_bytes`/`est_span_bytes`, and those apply the identical per-attribute
+`est_record_bytes`/`est_span_bytes` for row writes, and those apply the identical per-attribute
 rule: each attribute costs its pair struct header (`(String, AttrValue)` for a
 log attribute, `(String, String)` for a span attribute, the latter byte-for-byte
 the same as a `Label`) plus its key/value bytes. Counting only the string bytes
@@ -1822,7 +1981,11 @@ The gateway holds that charge through protobuf decode and releases it once decod
 has consumed and freed the chunks -- prost copies them into owned structs -- before
 the router takes its own buffered charge, so a single request's inflate charge and
 buffered charge never coexist (the gauge counts concurrent inflate buffers, not one
-request's bytes twice). The identity (uncompressed) path allocates
+request's bytes twice). With `--logs-direct-decode` on, a logs request's
+charge is held through the direct walk instead, which reads the same chunks,
+and released once the pieces exist, before the projection charge ("Direct
+decode of OTLP/HTTP logs" above); a request the walk bails on keeps it
+through protobuf decode as before. The identity (uncompressed) path allocates
 no transient inflate buffer
 and takes no gateway charge; its decoded body is bounded by the 16 MiB body
 limit and `--max-inflight-ingest-requests` (term 2 below).
@@ -2122,12 +2285,23 @@ documented gap with a named follow-up, not an unsafe eviction.
 
 ## Modes
 
-`mode=strict` (default): ack after step 3 for every flush the request's
+`mode=strict`: ack after step 3 for every flush the request's
 points landed in (a request spanning shards awaits all of them; the receipt
 carries max token per shard).
-`mode=buffered`: ack at enqueue. Selected per request with the header
-`x-ravel-ingest-mode: buffered`, honored for any tenant; Remote Write
-ignores the header and stays strict.
+`mode=buffered`: ack at enqueue, no commit token. A crash can lose the
+acknowledged rows until their flush, at the default flush settings about 2 s
+plus the flush for a buffer with at least 256 KiB of estimated object bytes,
+and about 40 s plus the flush for a smaller one. With
+`--idle-flush-byte-floor` set, a buffer below that floor can wait up to 1 h
+before its flush opens. Acknowledged rows can also be lost without a crash,
+when a flush cannot complete within its time budget (the abandonment cases in
+docs/consistency-model.md, buffered mode).
+
+`resolve_write_mode` (services/ravel-server/src/ingest_mode.rs) is the one
+place an OTLP or OTAP request's mode is decided (ADR-5361). The handlers and
+both admission layers call it, so the pending strict-ack permit taken at the
+request head and the handler's write agree. Honored for any tenant; Remote
+Write ignores the header and `--default-ingest-mode` and stays strict.
 
 Strict mode has two flush policies (ADR-2793). Both ack on the same
 contract; they differ only in when the flush a strict write waits on opens.
@@ -2143,16 +2317,22 @@ contract; they differ only in when the flush a strict write waits on opens.
   `ravel_ingest_flushes_by_arrival_total`.
 
 `--strict-flush-policy aged|arrival` (default `aged`) sets the process
-default. On OTLP HTTP and OTLP gRPC the `x-ravel-ingest-mode` header (HTTP
-header or gRPC metadata) selects per request; on OTAP it is read once from
-the stream-open metadata and applies to every batch on that stream:
+default policy, and `--default-ingest-mode buffered|strict` (default
+`buffered`, `RAVEL_DEFAULT_INGEST_MODE`) the mode of a request that names
+none. On OTLP HTTP and OTLP gRPC the `x-ravel-ingest-mode` header (HTTP
+header or gRPC metadata) selects per request; on OTAP it and the
+idempotency key are read once from the stream-open metadata and apply to
+every batch on that stream:
 
 | header value | mode |
 |---|---|
 | `buffered` | buffered |
 | `strict-arrival` | strict, `arrival` policy |
 | `strict-aged` | strict, `aged` policy |
-| `strict`, absent, or any other value | strict, process default policy |
+| `strict`, or any other value, including one that is not valid text | strict, process default policy |
+| absent, with a non-empty `x-ravel-idempotency-key` | strict, process default policy |
+| absent, no key, `--default-ingest-mode buffered` (the default) | buffered |
+| absent, no key, `--default-ingest-mode strict` | strict, process default policy |
 
 Prometheus Remote Write reads no header and always uses the process
 default.
@@ -2213,6 +2393,7 @@ waiting for their ack.
 | max_flush_delay | 2 s (`--max-flush-delay`) |
 | max_flush_delay_idle | 40 s (`--max-flush-delay-idle`) |
 | strict flush policy (process default, all strict surfaces) | `aged` (`--strict-flush-policy`, `RAVEL_STRICT_FLUSH_POLICY`; `arrival` opens a strict write's flush on arrival) |
+| default ingest mode (OTLP and OTAP request with no mode header and no idempotency key) | `buffered` (`--default-ingest-mode`, `RAVEL_DEFAULT_INGEST_MODE`; `strict` for no acknowledged loss in a crash; Remote Write ignores it) |
 | min_flush_bytes (object bytes, not buffered memory) | 256 KiB (`--min-flush-bytes`) |
 | idle_flush_byte_floor (object bytes, all three pipelines) | 0 = disabled (`--idle-flush-byte-floor`, must be below `min_flush_bytes`; a non-zero floor makes a buffer under it wait `max_flush_lifetime` less one effective flush tick and widens the buffered-mode loss window to match) |
 | put retry budget | 4 retries (5 attempts), 100ms..2s jittered backoff |

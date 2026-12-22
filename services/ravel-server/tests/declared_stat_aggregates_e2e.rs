@@ -259,6 +259,7 @@ fn server_config(emit_declared_stat_aggregates: bool) -> ServerConfig {
     ServerConfig {
         emit_declared_stat_aggregates,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: None,
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -376,6 +377,7 @@ async fn ingested_world(cli: &Cli) -> World {
     for first in (0..ROWS).step_by(BATCH_ROWS) {
         let response = client
             .post(format!("{base}/v1/logs"))
+            .header("x-ravel-ingest-mode", "strict")
             .header("authorization", format!("Bearer {TOKEN}"))
             .header("content-type", "application/x-protobuf")
             .body(export_request(first..first + BATCH_ROWS, base_ts_ns).encode_to_vec())

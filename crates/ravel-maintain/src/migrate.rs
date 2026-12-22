@@ -4223,6 +4223,7 @@ mod tests {
                 .collect(),
             created_unix_ns: created,
             superseded_record_key: supersedes.to_string(),
+            count_index: None,
         };
         let hash16: String = input_set_hash[..8]
             .iter()
@@ -4319,6 +4320,7 @@ mod tests {
             }],
             created_unix_ns: created,
             superseded_record_key: supersedes.to_string(),
+            count_index: None,
         };
         let hash16: String = input_set_hash[..8]
             .iter()

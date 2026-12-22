@@ -1277,8 +1277,372 @@ so its run decides STOP on any machine (`token_census_cli`).
 ```sh
 RAVEL_S3_BUCKET=... token_census --tenant-hash <hex> \
     --decide --term error --out tenant.json
+token_census --store gcs --gcs-bucket <bucket> --tenant-hash <hex> \
+    --output 0/494801 --term error --out one-output.json
 token_census --fixture --decide    # the built-in fixture tenant
 ```
+
+### Selecting outputs and the store (issue #5340)
+
+`--output SHARD/HOUR` runs the named compaction output only, and is
+repeatable. `HOUR` is the `ingest_hour_bucket` number, so the pair is the
+`shard=` and `hour=` of an `s1c_output` line. It applies to the census passes
+and to `--s1c`. The tenant is resolved in full as without the flag; the
+outputs not named are then dropped, and their data objects are not read
+(`a_gcs_run_writes_nothing_to_the_store`, in the binary's own tests). The
+named outputs run by shard, then hour, in whatever order they were given
+(`token_census_cli::output_runs_the_named_outputs_only`,
+`token_census_s1c::s1c_output_runs_the_named_output_only`). Without the flag
+every served output runs.
+
+Refused, with a non-zero exit and nothing on stdout:
+
+- an output the tenant does not serve, by name, also when others named with
+  it are served; no output runs
+  (`token_census_cli::an_unserved_a_repeated_and_a_malformed_output_are_refused`);
+- an output named twice, and a value that is not two numbers (same test);
+- `--output` with `--cell A`, `A2` or `A3`, whose registered totals are the
+  whole tenant's (`token_census_s1c::cells_with_registered_totals_refuse_output`).
+  The other cells register no totals and take it (C1 and S1 in the same
+  test).
+
+`--expect-rows` and `--expect-indexed` are held against the selected outputs,
+so a whole tenant's total reads unequal on a part of it unless every row of
+the token lies in the selected outputs. With `--output`, a `decide` line and a
+C or D cell's `ci_decide` lines decide on the selected outputs only; the
+stamp's `counts_cover` says which.
+
+The stamp line of both runs ends with four fields, and the JSON report carries
+`store`, `outputs_selected` and `counts_cover` too (in `stamp` for the census,
+at the top level for `--s1c`):
+
+| field | value |
+|---|---|
+| `store` | `s3` or `gcs`; `memory` for `--fixture`, which reads its own in-memory store (`--store gcs` still needs `--gcs-bucket` there) |
+| `outputs_selected` | `all`, or the selected outputs as `SHARD/HOUR,SHARD/HOUR` |
+| `counts_cover` | `all_served_outputs` without `--output`, `selected_outputs_only` with it |
+| `rows` | the rows of the outputs run |
+
+Under `counts_cover=selected_outputs_only` the stamp's `objects`,
+`objects_l0`, `objects_l1`, `live_bytes`, `groups` and `rows`, and the census
+stamp's `largest_group_*` and `peak_tracked_bytes_sum`, count the selected
+outputs and are not the tenant's totals. `shard_count`, `shard_generations`,
+`shard_source`, `watermark_hour` and `pending_erasure` are the tenant's either
+way
+(`token_census_tenant::a_selection_narrows_the_counts_and_refuses_an_unserved_output`).
+
+`--store gcs --gcs-bucket NAME` reads the tenant from a GCS bucket through
+`GcsStore` at `GcsConfig::new`'s defaults, with Application Default
+Credentials: the key file `GOOGLE_APPLICATION_CREDENTIALS` names, else what
+the environment supplies. `--gcs-bucket` is required with `--store gcs` and
+refused with `--store s3`, the default
+(`token_census_cli::the_gcs_bucket_goes_with_the_gcs_store_only`). A run over
+GCS issues no PUT and no DELETE to the bucket, checked on a fake GCS endpoint
+for the census and `--s1c`, with and without `--output`
+(`a_gcs_run_writes_nothing_to_the_store`).
+
+### S1c: the shipping count-index builder (issue #5263, ADR-5255 decision 11)
+
+`--s1c` runs S1c instead of the census passes, over the same served outputs,
+or over the ones `--output SHARD/HOUR` names ("Selecting outputs and the
+store" above, with `--store gcs`).
+Report-only: the tenant's store is only read, and the builder's output stays
+in memory. Per output (`token_census::s1c`):
+
+- The output's L0 inputs are re-created by time, as ingest flushes cut them.
+  The output's served objects are read twice. The first pass keys every row
+  by its observed timestamp (ingest sets it to the receive time when the
+  client sends none), or by its event timestamp where the observed one is
+  zero. The keyed order is then cut into inputs of `--input-rows` rows,
+  65,536 by default. The second pass routes each row to its input, so each
+  input spans every stream active in its window. On a fixture of 32 streams
+  interleaved in time and served as two stream-sorted parts, every input
+  holds all 32 streams and the compactor takes the two-level route
+  (`s1c_time_cut_inputs_reach_the_two_level_route`). When an object leaves
+  more than 2,097,152 decoded rows held, the seeder encodes its largest open
+  inputs aside, and the inputs it writes are byte-identical to an unspilled
+  seed's (`s1c_spilled_inputs_are_the_unspilled_inputs`). A row whose key
+  falls outside the output's ingest hour, as when a loader set the observed
+  time to a historical event time, and a row keyed by its event timestamp
+  are each counted. Inputs cut over such rows are cut by event time, not
+  ingest order, so the order row below questions the run
+  (`out_of_hour_rows_make_order_experimental`).
+- The inputs are written with what compaction learns from its inputs, read
+  from the served objects: the POSTINGS field names, the KEY_IDX fields, the
+  declared columns their records carry (stamped on each input's commit
+  record), the sort descriptor and clustering generation, and the bloom
+  scope. Objects of one output that disagree on the sort descriptor, the
+  clustering generation, a KEY_IDX field's type or a declared column's type
+  cannot be reproduced by one set of inputs, and the run is refused with
+  the setting named. So is a section that cannot be read, or an input the
+  writer refuses (`s1c_seeded_inputs_carry_the_served_settings`,
+  `s1c_refuses_a_setting_it_cannot_reproduce`). One `s1c_input_settings`
+  line per output prints what was copied.
+- `ravel_maintain::compact_bucket` compacts that bucket with
+  `count_index_build` on, the default 160 MiB budget and the scatter route
+  off, except under `--scatter-route` (the scatter cell, below). `--level2-workers N` pins the level-2 worker
+  count W2 to the production value, and each two-level output's builders are
+  that count (`s1c_pinned_level2_workers_reach_the_builders`). Without it, on
+  the CLI and server-parts geometries, W2 is the compactor's derivation on
+  the census host. A `s1c_warning` line then says so, and the stamp reads
+  `w2_source=derived_on_census_host`. The CLI
+  geometry is a hypothetical writer-on CLI: the RLOG memory target
+  `ravel-cli maintain` derives from host memory, net of the builder budget,
+  with the stored target following it. The shipped `ravel-cli maintain` has
+  no count-index switch and deducts no builder budget, so its own target can
+  be higher than this geometry's. `--server-parts` caps parts at 5,500,000 stored bytes, so they close
+  on the stored-target probe and its bytes are reused
+  (`s1c::tests::the_server_parts_geometry_closes_on_the_probe_cap`).
+  `--default-server-parts` derives the part targets and each output's
+  admission grant as a ravel-server started with default flags and the
+  count-index writer on does (`s1c::derive_default_server_parts`,
+  `s1c::server_grant`):
+  - Host. `--server-host-cores`, `--server-host-mem-total-bytes`,
+    `--server-host-mem-available-bytes`, `--server-host-rss-bytes` and
+    `--server-host-cgroup-limit-bytes` (a byte count or `none`) fill the
+    server's `HostProfile`; each one not given is the census host's own
+    reading (`HostProfile::detect`). The server's `resolve_performance`
+    derives its memory budget from them. With the figures an n2d-standard-8
+    server logged at startup, the budget is 30,266,130,432 bytes
+    (`derived-available`) and the writer-off part target 274,727,936 bytes,
+    the memory share of a merge budget of 8,791,293,952 bytes over 4
+    merges, as logged (`calibration_host_derives_the_logged_targets`). A
+    model that ignores `MemAvailable` derives 313,623,424 bytes there.
+  - Builder budget. ADR-5255 decision 7 deducts the builder budget times
+    the unit concurrency (4 x 160 MiB) from that merge budget before the
+    target is derived: `deduct_count_index_budget`, then
+    `ResolvedL1PartMemoryTarget::resolve` and `apply_to`. On the
+    calibration host the writer-on target is the 256 MiB floor, and the
+    cell runs at it, with the stored target equal to it. The stamp prints
+    both targets.
+  - Admission. Each output is priced as ravel-server's admission prices a
+    unit planned while the server ingests: `decide_admission_under_plan`
+    over the server's configuration, its CPU share plan on
+    `--server-host-cores` (3 of 8 on the calibration host), its scatter
+    route availability and `unit_estimate` over the inputs' commit
+    records, called with the route flag `decide_admission_under_plan`
+    passes it, with no other unit running. The run takes that grant's unit
+    concurrency and resident ceiling and is planned on its cores, so the
+    compactor derives W1 and W2 on the grant
+    (`w2_source=derived_from_server_grant`) unless `--level2-workers` pins
+    W2. On the calibration host admission computes, for a 117,000,000-row
+    unit, `share`, a core share of 3 and a unit concurrency of 1, its
+    `k = 1` grant priced by the scatter route model at 807.3 s and not
+    forced, where it computed `share_route` before the route price; no
+    server has logged that unit on this rule. A 3,000-row unit still gets
+    `share`, 1 and 3, priced by the two-level model, as that server logged
+    for first-hour units. Both are pinned by
+    `default_server_runs_each_output_on_its_admission_grant`, and the
+    stamp prints the model as `grant_estimate_model`. A census host with
+    fewer cores than the grant's plan is refused.
+  - Divergences. Without `--scatter-route` the scatter route stays off. A
+    default server sends a unit that fails the geometry check to the route
+    first and reports `NOT_BUILT_SCATTER` for it, so the census measures a
+    merge that server would not run for such a unit; the stamp reads
+    `scatter_route=off_divergent_from_server`. `--scatter-route` turns the
+    route and its builders on (the scatter cell, below). Each output is
+    compacted alone, so its grant is a lone unit's.
+  - `--default-server-parts` cannot be given with `--server-parts`, and a
+    `--server-host-*` flag is refused without it.
+- Every S1c compaction runs with `min_compaction_inputs` 1, below the
+  production default of 2 (`DEFAULT_MIN_COMPACTION_INPUTS`), and the stamp
+  says `min_compaction_inputs=1`
+  (`s1c_time_cut_inputs_reach_the_two_level_route`). An output of one served
+  object under `--input-rows` rows seeds one input, and at 2 the compactor
+  would skip its bucket and measure nothing. The setting only decides whether
+  a bucket compacts, so an output seeded into two or more inputs compacts as
+  production would. A one-input output is one production leaves uncompacted
+  and so unindexed.
+- The parts that compaction published are read back in part order and
+  censused without a bound. Every indexed term's block count, `rows_total`
+  and per-block counts are compared with that census
+  (`s1c::exactness_mismatches`, `s1c_flags_a_mismatch`).
+- An abandoned or not-built output counts as not indexed in every coverage
+  row: its rows are scanned rows and its blocks the census's, never the
+  abandoned builder's `total_blocks`
+  (`s1c_counts_an_abandoned_output_as_not_indexed`).
+- `--repeat` pairs of compactions, index on and index off, are timed with
+  process CPU. The index-on arm also times encoding the output's `.cidx`
+  object, as production will encode it (`s1c_cpu_includes_the_index_encode`).
+  The CPU figure is the median of the per-pair differences, per row
+  (`s1c::tests::build_cpu_subtracts_the_index_off_compaction`).
+
+It prints the stamp, at most one `s1c_warning` line, an `s1c_stamp` line,
+then per output one `s1c_output` line and one `s1c_input_settings` line, the
+figures, the bands, one `ci_decide s1c.<row>` line per gated row and one
+`s1c_decide` line. Each `s1c_output` line is printed once, on stdout; stderr
+carries one `s1c_progress` line per output. The `s1c_stamp` line holds the
+geometry, budget, memory and stored targets, `level2_workers` and
+`w2_source`, the level-2 workers each output ran, the outputs on each route,
+`--expect-route`, the seeding (`seed_input_cut=time`, `--input-rows`), any
+compactor override (`config_overrides=none` on a census run), the cell, and
+how parts closed. `unit_concurrency` is 1 on the CLI and server-parts
+geometries and the outputs' granted unit concurrency on the default-server
+one, whose stamp also carries the host it was given (`server_host_*`, with
+`server_host_flags` naming the fields set by flag), the server's memory
+budget and its source, its merge memory budget, the writer-off and
+writer-on targets with their bounds and the deduction between them, its
+steady CPU plan, `scatter_route=off_divergent_from_server`, and each grant
+field (`grant_reason`, `grant_plan_cores`, `grant_usable_cores`,
+`grant_unit_concurrency`, `grant_ceiling_bytes`, `grant_core_share`,
+`grant_forced`), each the outputs' distinct values in output order
+(`default_server_parts_flag_stamps_the_server_derivation`). Each published
+part's close is read back from the part (`s1c::part_close`): the memory
+target when its records' `estimate_record` sum reaches it, else the
+stored-target probe when its bytes reach the stored target, else the end of
+its range or input. The run is refused when those counts disagree with the
+merge tracker's: the probe count must equal the tracker's, and the memory
+count equal it on a single-level output and not exceed it on a two-level
+one, whose tracker also counts level-1 scratch runs closing at their run
+target (`s1c::tests::part_close_reads_the_target_from_the_part`). The
+stamp's `part_closing` is `memory_target` when no published part closed on
+a probe, `probe` when none closed on the memory target, `mixed` when both
+occur, and `end_only` when every part ended its range or input
+(`s1c::tests::part_closing_names_the_targets_that_closed_parts`). The
+`s1c_output` line holds the output's `route` (`single`, `two-level` or,
+under `--scatter-route`, `scatter`),
+`ranges`, the memory-, probe- and end-closed part counts, `probes_run`,
+`tracker_memory_target_flushes`, `ts_fallback_rows`, `out_of_hour_rows`
+and, on the default-server geometry, its grant. The figure lines, each printed exactly once
+(`s1c_fixture_run_prints_every_figure_once_and_exits_zero_on_stop`):
+`s1c_outputs`, `s1c_outputs_indexed`, `s1c_two_level_outputs`, `s1c_rows`,
+`s1c_blocks`,
+`s1c_live_bytes`, `s1c_index_bytes`, `s1c_exactness_mismatches`,
+`s1c_order_out_of_hour_rows`, `s1c_order_fallback_rows` (each summed over
+outputs), `s1c_expect_rows.<token>` per `--expect-rows`, then per coverage token
+`s1c_<token>_outputs_indexed`, `s1c_<token>_rows_indexed` and
+`s1c_<token>_rows_scanned`, then `s1c_ci_share`, `s1c_tracked_peak_max`,
+`s1c_merge_peak_max`, `s1c_build_cpu_us_per_row`, `s1c_evicted_terms`,
+`s1c_room_refusals`, `s1c_filter_refusals`, `s1c_abandoned_outputs`,
+`s1c_not_built_outputs`, `s1c_unindexed_blocks` and `s1c_peak_staged_bytes`.
+The coverage tokens are the single-token `--term` values, then any token an
+`--expect-rows` or `--expect-indexed` names that no `--term` did.
+`s1c_index_bytes` is each indexed output's builder output encoded as its
+`.cidx` object. `s1c_peak_staged_bytes` is the largest staging any published
+part takes, restaged from its rows; parts whose restaging the share refused
+are counted in the `s1c_output` line's `staged_capped_parts`. Each part is
+restaged at the share its builder had: the budget over the output's level-2
+workers W2 for a two-level output, the whole budget for a single-level one,
+raised to the builder's minimum. The `s1c_output` line prints it as
+`restage_share_bytes`
+(`s1c_two_level_parts_restage_at_the_worker_share`).
+
+The gated rows (`s1c::s1c_decide`):
+
+| Row | GO | STOP |
+|---|---|---|
+| `s1c_exactness_mismatches` | 0 | any |
+| `s1c_expect_rows.<token>` | equal to `--expect-rows` | any difference |
+| `s1c_<token>_outputs_indexed`, per `--expect-indexed` | at least N; fewer is between | none |
+| `s1c_ci_share` | at most 2.0 % | above 4.0 % |
+| `s1c_tracked_peak_max` | at most the budget | above it |
+| `s1c_build_cpu_us_per_row` | at most 2.5, at `--repeat` 5 or more | above 4, at `--repeat` 5 or more; below 5 repeats, or a negative value, is between |
+| `s1c_abandoned_outputs` | 0 | any with `--server-parts` or `--default-server-parts`; otherwise any is between |
+| `part_closing`, with `--default-server-parts` only: per output, the published parts closed on the memory target, on a probe and at the end of a range or input | no published part of any output closed on a probe | any probe-closed published part, or no output; the line lists each output as `shard/hour=parts:P,memory:M,probe:Q,end:E,probes:R,ranges:N`, with probes run and ranges reported, not gated |
+| `not_built`: `s1c_not_built_outputs` | 0 | none; any output whose builder reported NotBuilt is between and listed as `shard/hour=reason` |
+| `route` | `--expect-route single`, `two-level` or `scatter`, every output on it | none; an output off it is between and listed, and `--expect-route any` (the default) is between, except under `--cell S1`, where it prints no route line |
+| `w2` | `--level2-workers` given, or `--default-server-parts` (W2 derived on each output's server grant) | none; otherwise W2 was derived on the census host and the row is between |
+| `order`: `s1c_order_out_of_hour_rows`, `s1c_order_fallback_rows` | each at most 0.1 % of every output's rows | none; an output above it is between and listed as `shard/hour=out_of_hour:fallback/rows` |
+| `cell` | `--cell` given (for `--cell S1`, with `--expect-rows` too) | none; without `--cell` it is between |
+
+Every cell counts an output as abandoned, or not built, when any of its
+index-on runs abandoned or built no index, not only the first, and checks
+exactness on every index-on run. Each `s1c_output` line prints
+`abandoned_runs` and `not_built_runs`.
+
+**The scatter cell (`--default-server-parts --scatter-route`, `--cell S1`).**
+ADR-5255's writer-scope amendment wires publication of the scatter route's
+count index only after a census cell with the route on, over a tenant
+ingested in real order, reads GO on these rows. `--scatter-route` turns on
+the route and `count_index_scatter_build` on the default-server geometry:
+units that fail the geometry check take the route, whose range workers each
+build the index with an equal share of one builder budget, and the others
+run single-level as before. Divergence: the census runs without admission,
+so the route's lifetime check is not run, and an output a server would send
+two-level for its estimated lifetime is counted as scatter; the stamp reads
+`scatter_lifetime_check=not_run`, `scatter_route=on` and
+`count_index_scatter_build=on`, and adds `scatter_outputs`. Each scatter
+output's line adds `range_workers` and `encode_tasks` for every run,
+`worker_budget_share_derived` (the builders' summed share divided by the
+workers, assuming an equal split), `scatter_refused` and `off_route_runs`.
+
+Under `--cell S1` the bands above apply unchanged, with these differences:
+
+- The `ci_share` and `cpu` rows decide on the scatter outputs alone
+  (`s1c_scatter_ci_share`, `s1c_scatter_build_cpu_us_per_row`); the pooled
+  `s1c_ci_share` and `s1c_build_cpu_us_per_row` are reported. With no
+  scatter output both rows are between.
+- Each output's index-off runs are pinned to the range workers its first
+  index-on run started. The index-off run's workers then each get a larger
+  share of the ceiling, so its encode tasks can differ. A pair whose workers
+  still differ, or that took different routes, is left out of the CPU
+  figure and counted in `s1c_cpu_excluded_outputs`.
+- `s1c_scatter_outputs`: GO with at least one scatter output; 0 is between
+  (a cell where no output took the route measures nothing of the route).
+- Under the default `--expect-route any`, S1 prints no route decision
+  line: outputs are reported by route, not gated. Given `single`,
+  `two-level` or `scatter`, the route row gates as in the other cells, so
+  one output on another route makes the cell between.
+- S1 has no registered corpus: its totals come from `--expect-rows`, and
+  without them the `cell` row is between. With `--output` those are the
+  selected outputs' totals, and the decision covers those outputs only.
+
+The CPU row's 5-repeat floor is `s1c::tests::the_cpu_row_decides_only_at_five_repeats`,
+the route row's listing `s1c::tests::a_route_mismatch_is_between_and_listed`,
+an unchecked route `s1c::tests::route_any_cannot_go`, the not_built row
+`s1c::tests::all_not_built_cannot_go`, the w2 row
+`s1c::tests::no_pinned_w2_cannot_go`, the order band
+`s1c::tests::order_band_is_one_per_mille_of_each_output`, the part-closing
+row `s1c::tests::part_closing_row_stops_only_on_a_probe_closed_part` (on
+real outputs: `two_level_published_parts_close_on_the_memory_target`, a
+two-level output whose tracker counts more memory-target closes than it
+published parts, and `single_level_output_of_several_ranges_through_the_band`,
+a single-level output cut into several ranges, GO, and the same output
+closing parts on probes, STOP), and the cell row
+`s1c::tests::no_cell_cannot_go`. So a cell decides GO only with `--cell`,
+`--level2-workers` or `--default-server-parts`, `--expect-route single` or
+`two-level` (for S1, `--expect-route any` or the route the outputs took),
+and no output reported NotBuilt. The order
+row questions the measurement, not the index, so it never stops a cell. The
+`--fixture` tenant's hour-1 outputs hold rows whose observed times lie
+outside hour 1, so its order row is between.
+
+`--cell A|A2|A3|C1|C2|C3|D1|D2|D3` sets what ADR-5255 registers for that
+cell. A, A2 and A3 get `--expect-rows error=93638388` and `payment=2066686`.
+A gets `--expect-indexed error=5`, and A2 and A3 `error=8`. A2, C2 and D2 get
+`--server-parts`, and A3, C3 and D3, the same tenants and expectations as
+A2, C2 and D2, get `--default-server-parts` (ADR-5255, default-server cells
+amendment); the `--server-host-*` flags may be given with them. The ADR
+registers no token totals for C1, C2, C3, D1, D2 or D3, so their rows are
+exactness and the bands above. `--cell` cannot be given with
+`--expect-rows`, `--expect-indexed`, `--server-parts` or
+`--default-server-parts`, and `--cell A`, `A2` and `A3` cannot be given with
+`--output`, since their totals are the whole tenant's
+(`s1c_cell_presets_the_rows_and_refuses_overrides`,
+`cell_a3_runs_at_the_default_server_geometry`,
+`s1c::tests::cell_presets_carry_the_adr_rows`).
+
+The cell is GO when every gated row is GO, STOP when any is STOP, and
+EXPERIMENTAL otherwise. The exit code is 0 whatever the decision, and 1 on an
+error or a figure missing or printed twice (`s1c_missing_figure_fails`). The
+JSON report holds the stamps, every output's row, the figures and the
+decision lines.
+
+```sh
+RAVEL_S3_BUCKET=... token_census --tenant-hash <hex> --s1c --repeat 5 \
+    --cell A --level2-workers <W2> --expect-route two-level \
+    --term error --out s1c-a.json
+token_census --store gcs --gcs-bucket <bucket> --tenant-hash <hex> --s1c \
+    --repeat 5 --cell S1 --output 0/494801 --expect-rows error=<N> \
+    --out s1c-s1.json
+token_census --fixture --s1c --term error --expect-rows error=4
+```
+
+`<N>` is the token's row total over the named outputs.
+
+`<W2>` is the level-2 worker count production compaction runs for that
+cell's geometry, read from its request ledger's `level2_workers`; the census
+host's derivation is not it.
 
 ## Selective investigations (benchmarks/investigations)
 

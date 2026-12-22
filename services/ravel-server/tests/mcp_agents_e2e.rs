@@ -87,6 +87,7 @@ async fn start_server(
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: QueryBudgets {
@@ -531,6 +532,36 @@ async fn tools_list_with_agents_adds_six_tools_inside_the_budget() {
 
     client.cancel().await.expect("client stops");
     running.shutdown().await.expect("clean shutdown");
+}
+
+/// `ravel_capabilities` enables exactly the tools the same server lists in
+/// `tools/list`: the agents tools with `--agents`, and no trace of them
+/// without it.
+#[tokio::test]
+async fn ravel_capabilities_enables_the_agents_tools_only_with_agents() {
+    for (agents, count) in [(true, 15), (false, 9)] {
+        let running = start_memory(agents).await;
+        let client = mcp(&running, CLIENT).await;
+
+        let listed: Vec<String> = client
+            .list_all_tools()
+            .await
+            .expect("tools/list answers")
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        assert_eq!(listed.len(), count, "agents: {agents}");
+
+        let (is_error, envelope) = call(&client, "ravel_capabilities", json!({})).await;
+        assert!(!is_error, "{envelope}");
+        let tools = &envelope["data"]["rows"][1];
+        assert_eq!(tools[0], json!("tools"));
+        assert_eq!(tools[1]["enabled"], json!(listed), "agents: {agents}");
+        assert_eq!(tools[1]["catalogued"], json!([]), "agents: {agents}");
+
+        client.cancel().await.expect("client stops");
+        running.shutdown().await.expect("clean shutdown");
+    }
 }
 
 /// Three events, read two per page: the first page is an `ok_page` whose

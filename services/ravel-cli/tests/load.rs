@@ -1218,10 +1218,12 @@ async fn a_budget_that_never_binds_lays_out_the_unbudgeted_objects() {
     let estimate = probes[1].metrics.buffered_bytes_total / batches;
     // The buffered-bytes counter is fed the same per-batch figure as the
     // memory backstop and the queued-flush cap, so it can only match across
-    // the two loads below if both count a batch at its estimate.
+    // the two loads below if both count a batch at its estimate. The estimate
+    // counts the lengths of the buffers whose capacities the heap figure
+    // counts (ADR-5200 decision 1), so the two differ by the capacity slack.
     assert!(
-        estimate.abs_diff(heap) > heap / 10,
-        "estimate {estimate} too close to heap {heap} to tell them apart"
+        estimate < heap,
+        "estimate {estimate} not below heap {heap}: they cannot be told apart"
     );
     // Several batches per object, and fewer than `--pipeline-depth`'s 4
     // unacknowledged writes' worth, so every object closes on the size

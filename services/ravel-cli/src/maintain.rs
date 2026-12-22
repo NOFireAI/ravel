@@ -331,6 +331,57 @@ pub enum CompactorKnobError {
     ZeroRunBlockRecords,
     #[error("--range-records must be greater than 0: a range must hold at least one record")]
     ZeroRangeRecords,
+    #[error(
+        "--merge-cursor-budget-bytes must be greater than 0: every bounded RLOG merge would fail \
+         closed at its first cursor"
+    )]
+    ZeroMergeCursorBudget,
+    #[error(
+        "--merge-cursor-budget-bytes {per_bucket_bytes} at {buckets} concurrent buckets needs \
+         {total} bytes of merge cursor budget, more than the host's {host_budget_bytes} bytes of \
+         memory less the overhead reserve: lower the budget or --bucket-concurrency",
+        total = merge_cursor_budget_product(*.per_bucket_bytes, *.buckets)
+    )]
+    MergeCursorBudgetOverHost {
+        per_bucket_bytes: u64,
+        buckets: usize,
+        host_budget_bytes: u64,
+    },
+}
+
+/// What `buckets` concurrent buckets at `per_bucket_bytes` each may hold
+/// together (saturating).
+fn merge_cursor_budget_product(per_bucket_bytes: u64, buckets: usize) -> u64 {
+    per_bucket_bytes.saturating_mul(buckets as u64)
+}
+
+/// Refuse an explicit `--merge-cursor-budget-bytes` that is zero, or that
+/// `concurrent_merges` times exceeds the host's memory budget when
+/// `host_memory_total_bytes` is known. Pure: `main` calls it before any store
+/// request, and [`build_compactor_config`] again.
+pub fn check_merge_cursor_budget(
+    merge_cursor_budget_bytes: Option<u64>,
+    concurrent_merges: usize,
+    host_memory_total_bytes: Option<u64>,
+) -> Result<(), CompactorKnobError> {
+    let Some(per_bucket_bytes) = merge_cursor_budget_bytes else {
+        return Ok(());
+    };
+    if per_bucket_bytes == 0 {
+        return Err(CompactorKnobError::ZeroMergeCursorBudget);
+    }
+    let buckets = concurrent_merges.max(1);
+    if let Some(total) = host_memory_total_bytes {
+        let host_budget_bytes = ravel_maintain::host_memory_budget_bytes(total);
+        if merge_cursor_budget_product(per_bucket_bytes, buckets) > host_budget_bytes {
+            return Err(CompactorKnobError::MergeCursorBudgetOverHost {
+                per_bucket_bytes,
+                buckets,
+                host_budget_bytes,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The two-level RLOG merge's local settings (ADR-3853 D2 and D4) one
@@ -364,6 +415,12 @@ pub struct ScratchOptions {
     /// ceiling ([`per_bucket_config`]). No flag sets it; a test does, to route
     /// a small bucket through the two-level merge.
     pub merge_resident_ceiling_bytes: Option<u64>,
+    /// `compact-tenant`'s `--merge-cursor-budget-bytes`: each bucket's
+    /// [`CompactorConfig::merge_cursor_budget_bytes`] and resident ceiling,
+    /// never divided by the bucket concurrency ([`per_bucket_config_for`]).
+    /// [`build_compactor_config`] refuses zero, and a value whose bucket
+    /// concurrency multiple exceeds the host budget.
+    pub merge_cursor_budget_bytes: Option<u64>,
     /// Test seam: replaces [`CompactorConfig::geometry_floor_decoded_rows`]
     /// (default [`ravel_maintain::rlog::MIN_GEOMETRY_PREDICTED_DECODED_ROWS`])
     /// when set. No flag sets it; a test sets `Some(0)` so a small bucket
@@ -467,10 +524,12 @@ fn two_level_figures(config: &CompactorConfig) -> Option<String> {
 /// [`ravel_maintain::MEMORY_OVERHEAD_RESERVE_BYTES`] from 8 GiB of memory up,
 /// scaled down below it as that function states) less the
 /// merge cursor budget the same invocation runs with
-/// ([`merge_cursor_budget_total_bytes`]: the default 20 GiB for any
-/// `concurrent_merges`, because [`per_bucket_config`] splits it between them),
-/// floored at zero before the division by `concurrent_merges`; the claim lease
-/// caps the result at what the lease supports
+/// ([`merge_cursor_budget_total_bytes_for`]: the default 20 GiB for any
+/// `concurrent_merges`, because [`per_bucket_config_for`] splits it between
+/// them, or `concurrent_merges` times an explicit
+/// [`ScratchOptions::merge_cursor_budget_bytes`], which each bucket holds
+/// undivided), floored at zero before the division by `concurrent_merges`.
+/// The claim lease caps the result at what the lease supports
 /// ([`ravel_maintain::derive_l1_part_memory_target`]). A 32 GiB host at one
 /// merge divides `32 - 2 - 20 = 10 GiB` and derives 1.25 GiB. An unknown host
 /// memory falls back to 256 MiB. The RSPAN merge keeps 256 MiB unless the
@@ -480,6 +539,14 @@ fn two_level_figures(config: &CompactorConfig) -> Option<String> {
 /// cap together; without it the RLOG cap follows the derived target.
 /// The resolution is returned beside the config so the caller can report where
 /// the value came from.
+///
+/// An explicit [`ScratchOptions::merge_cursor_budget_bytes`] replaces
+/// [`CompactorConfig::merge_cursor_budget_bytes`]. It is refused at zero with
+/// [`CompactorKnobError::ZeroMergeCursorBudget`], and, when the host memory is
+/// known, with [`CompactorKnobError::MergeCursorBudgetOverHost`] when
+/// `concurrent_merges` times it exceeds
+/// [`ravel_maintain::host_memory_budget_bytes`]. Neither refusal touches a
+/// store.
 ///
 /// `scratch` is validated by [`ScratchOptions::validate`] before anything else
 /// and placed in the config. With a scratch directory a fresh [`RequestLedger`]
@@ -516,6 +583,10 @@ pub fn build_compactor_config(
         // No `ravel-cli maintain` flag turns the scatter route on, and its
         // cost report splits a two-level merge's levels.
         rlog_scatter_route: false,
+        // No `ravel-cli maintain` flag turns the count-index writer on: this
+        // config installs no compat policy, so every record would publish
+        // without its index (ADR-5255, reason `no_policy`).
+        count_index_build: false,
         ..CompactorConfig::default()
     };
     if let Some(ns) = max_flush_lifetime_ns {
@@ -533,10 +604,22 @@ pub fn build_compactor_config(
     if l1_part_memory_target_bytes == Some(0) {
         return Err(CompactorKnobError::ZeroL1PartMemoryTarget);
     }
+    check_merge_cursor_budget(
+        scratch.merge_cursor_budget_bytes,
+        concurrent_merges,
+        host_memory_total_bytes,
+    )?;
+    if let Some(per_bucket_bytes) = scratch.merge_cursor_budget_bytes {
+        config.merge_cursor_budget_bytes = per_bucket_bytes;
+    }
     let memory_budget = host_memory_total_bytes.map(|total| {
         ravel_maintain::merge_memory_budget_bytes(
             ravel_maintain::host_memory_budget_bytes(total),
-            merge_cursor_budget_total_bytes(&config, concurrent_merges),
+            merge_cursor_budget_total_bytes_for(
+                &config,
+                concurrent_merges,
+                scratch.merge_cursor_budget_bytes.is_some(),
+            ),
         )
     });
     let memory_target = ResolvedL1PartMemoryTarget::resolve(
@@ -573,6 +656,23 @@ pub fn l1_part_memory_target_fallback_note(
             memory_target.bytes
         )
     })
+}
+
+/// The `compact-tenant` report line naming the merge cursor budget each bucket
+/// runs with ([`per_bucket_merge_cursor_budget_bytes`]) and where it came
+/// from: `(flag, per bucket)` for `--merge-cursor-budget-bytes`, otherwise
+/// `(default B / N)` with `base`'s budget and the bucket concurrency.
+fn merge_cursor_budget_line(base: &CompactorConfig, concurrency: usize, explicit: bool) -> String {
+    let per_bucket = per_bucket_merge_cursor_budget_bytes(base, concurrency, explicit);
+    if explicit {
+        format!("merge_cursor_budget_bytes: {per_bucket} (flag, per bucket)")
+    } else {
+        format!(
+            "merge_cursor_budget_bytes: {per_bucket} (default {} / {})",
+            base.merge_cursor_budget_bytes,
+            concurrency.max(1)
+        )
+    }
 }
 
 /// The claim lease the part-split derivation caps against:
@@ -1138,7 +1238,7 @@ pub struct CompactTenantReport {
 /// (never silently prefer one); flag only trusts the flag (a tenant written
 /// before provisioning records existed); record only uses the ceiling; neither
 /// refuses, naming the tenant.
-async fn resolve_shard_count(
+pub(crate) async fn resolve_shard_count(
     store: &dyn ObjectStoreBackend,
     tenant_hash: &TenantHash,
     tenant: &str,
@@ -1263,20 +1363,30 @@ async fn shard_hours(
 /// Because ADR-0979 sized the default 20 GiB
 /// ([`ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES`]) merge cursor
 /// budget against one 30 GB reference box, running N buckets each at the whole
-/// budget would need N times that box; so when the operator has not configured a
-/// budget, each bucket's `merge_cursor_budget_bytes` is set to that default
-/// divided by N (floor; N=1 is unchanged at the full 20 GiB), keeping the whole
-/// N-bucket envelope inside one box. A bucket whose merge no longer fits its
-/// budget/N fails closed with the typed
+/// budget would need N times that box; so without
+/// [`ScratchOptions::merge_cursor_budget_bytes`] (`--merge-cursor-budget-bytes`)
+/// each bucket's `merge_cursor_budget_bytes` is set to that default divided by
+/// N (floor; N=1 is unchanged at the full 20 GiB), keeping the whole N-bucket
+/// envelope inside one box. With the flag each bucket runs at the flag's value,
+/// undivided, so N buckets may hold N times it; [`build_compactor_config`]
+/// refuses a value whose N-fold exceeds the host budget. A bucket whose merge
+/// no longer fits its budget fails closed with the typed
 /// [`ravel_maintain::error::MaintainError::MergeCursorBudgetExceeded`] naming the
 /// figure, which is the deliberate, visible outcome, not an out-of-memory kill.
-/// See [`per_bucket_config`]. Per-bucket report lines are emitted in
+/// See [`per_bucket_config_for`]. Per-bucket report lines are emitted in
 /// DETERMINISTIC walk order: each bucket's line is flushed as soon as every
 /// bucket before it in walk order (shard then hour) has also completed
 /// (contiguous-prefix streaming), so a long run prints partial progress as it
 /// goes rather than nothing until the end, lines are never interleaved by
 /// completion order, and N=1 output is byte-for-byte today's line-per-bucket-as-
-/// it-finishes behaviour. The stored objects are identical across any N.
+/// it-finishes behaviour. The stored objects are identical across two values of
+/// N only while both resolve the same RLOG part target and the same per-bucket
+/// cursor budget: N is an input to both, through the
+/// [`ResolvedL1PartMemoryTarget::resolve`] call and the cursor deduction in
+/// [`build_compactor_config`], and through
+/// [`per_bucket_merge_cursor_budget_bytes`]. The report's
+/// `rlog_l1_part_memory_target_bytes` and `merge_cursor_budget_bytes` lines
+/// print both values.
 /// `bucket_concurrency` of 0 is refused with a typed
 /// [`CompactTenantError::ZeroBucketConcurrency`].
 ///
@@ -1485,6 +1595,15 @@ pub async fn compact_tenant_to(
         "input_read_concurrency: {}",
         config.input_read_concurrency
     )?;
+    writeln!(
+        out,
+        "{}",
+        merge_cursor_budget_line(
+            &config,
+            bucket_concurrency,
+            scratch.merge_cursor_budget_bytes.is_some()
+        )
+    )?;
     writeln!(out, "dry_run: {dry_run}")?;
     writeln!(out, "{claims_line}")?;
     if let Some(line) = declared_stat_aggregates_line(&config, signal) {
@@ -1537,6 +1656,7 @@ pub async fn compact_tenant_to(
         sig,
         &work,
         bucket_concurrency,
+        scratch.merge_cursor_budget_bytes.is_some(),
         |shard, hour, outcome, part_put_retries| {
             emit_bucket_outcome(
                 out,
@@ -1622,54 +1742,103 @@ fn bucket_walk_exit(
 /// validated `base`. Each bucket gets a FRESH [`MergeMemoryTracker`] (the
 /// tracker is `Arc`-shared on `clone`, and ADR-0979's per-bucket memory
 /// accounting requires one tracker per concurrent run: two runs sharing one
-/// combine their figures) and, per ADR-0979's whole-box sizing, a per-bucket
-/// share of the merge cursor budget, applied ONLY while `base` carries the
-/// default 20 GiB
-/// ([`ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES`]): the
-/// default was sized against the whole 30 GB reference box, so at N buckets
-/// each holds up to 20 GiB / N (integer floor) and the N-bucket envelope
-/// stays inside the box. A budget the operator configured away from the
-/// default is an explicit whole-box decision and is passed through per
-/// bucket undivided; dividing it would also make
-/// `MergeCursorBudgetExceeded`'s raise-to-`required_bytes` remediation wrong
-/// at N > 1. N=1 is the full budget either way. A `concurrency` of zero is
-/// clamped to one (callers refuse it upstream with a typed error). The
-/// bucket's RLOG resident ceiling (ADR-3819 D1) is that per-bucket budget,
-/// with no second division: the budget already is this bucket's share. Its
-/// [`CompactorConfig::unit_concurrency`] is `concurrency` (clamped to one), so
-/// a two-level merge's level-1 workers take the usable cores over the buckets
-/// running at once (ADR-3853 core share amendment). Every bucket gets a fresh
-/// [`RequestLedger`], for the same reason as the tracker and whether or not
-/// `base` carries one: the walk reads the bucket's part PUT retries from it for
-/// the bucket line and the summary, and with a ledger installed
-/// `ravel_maintain` also logs each bucket's per-phase request line. Every other
-/// config field is `base`, copied verbatim.
-pub fn per_bucket_config(base: &CompactorConfig, concurrency: usize) -> CompactorConfig {
+/// combine their figures) and the merge cursor budget
+/// [`per_bucket_merge_cursor_budget_bytes`] gives it. With `explicit` false
+/// that is, per ADR-0979's whole-box sizing, a per-bucket share of the
+/// default 20 GiB ([`ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES`]):
+/// the default was sized against the whole 30 GB reference box, so at N
+/// buckets each holds up to 20 GiB / N (integer floor) and the N-bucket
+/// envelope stays inside the box. With `explicit` true (`compact-tenant
+/// --merge-cursor-budget-bytes`) `base`'s budget is passed through per bucket
+/// undivided, whatever its value, the default included; dividing it would
+/// also make `MergeCursorBudgetExceeded`'s raise-to-`required_bytes`
+/// remediation wrong at N > 1. N=1 is the full budget either way. A
+/// `concurrency` of zero is clamped to one (callers refuse it upstream with a
+/// typed error). The bucket's RLOG resident ceiling (ADR-3819 D1) is that
+/// per-bucket budget, with no second division: the budget already is this
+/// bucket's share. Its [`CompactorConfig::unit_concurrency`] is `concurrency`
+/// (clamped to one), so a two-level merge's level-1 workers take the usable
+/// cores over the buckets running at once (ADR-3853 core share amendment).
+/// Every bucket gets a fresh [`RequestLedger`], for the same reason as the
+/// tracker and whether or not `base` carries one: the walk reads the bucket's
+/// part PUT retries from it for the bucket line and the summary, and with a
+/// ledger installed `ravel_maintain` also logs each bucket's per-phase request
+/// line. Every other config field is `base`, copied verbatim.
+pub fn per_bucket_config_for(
+    base: &CompactorConfig,
+    concurrency: usize,
+    explicit: bool,
+) -> CompactorConfig {
     let mut config = base.clone();
     config.merge_memory_tracker = Some(MergeMemoryTracker::new());
     config.request_ledger = Some(RequestLedger::new());
-    if base.merge_cursor_budget_bytes == ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES {
-        config.merge_cursor_budget_bytes =
-            base.merge_cursor_budget_bytes / (concurrency.max(1) as u64);
-    }
+    config.merge_cursor_budget_bytes =
+        per_bucket_merge_cursor_budget_bytes(base, concurrency, explicit);
     config.merge_resident_ceiling_bytes = Some(config.merge_cursor_budget_bytes);
     config.unit_concurrency = concurrency.max(1);
     config
 }
 
-/// The merge cursor budget all `concurrency` buckets of one invocation may hold
-/// together, the quantity [`build_compactor_config`] deducts from the memory it
-/// derives the part-split target from. [`per_bucket_config`] splits the default
-/// budget between the buckets, so their sum is the default (not `concurrency`
-/// times it); a budget the operator configured away from the default is passed
-/// to each bucket undivided, so their sum is `concurrency` times it.
-pub fn merge_cursor_budget_total_bytes(base: &CompactorConfig, concurrency: usize) -> u64 {
-    if base.merge_cursor_budget_bytes == ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES {
+/// [`per_bucket_config_for`] with `explicit` inferred: a `base` budget equal
+/// to [`ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES`] is taken
+/// as unconfigured and divided, any other as configured and passed through.
+/// `compact-tenant` passes whether its flag was given instead, so a flag
+/// equal to the default is not divided. Kept for the legacy-inference tests;
+/// new callers must use [`per_bucket_config_for`].
+pub fn per_bucket_config(base: &CompactorConfig, concurrency: usize) -> CompactorConfig {
+    per_bucket_config_for(
+        base,
+        concurrency,
+        base.merge_cursor_budget_bytes != ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES,
+    )
+}
+
+/// The merge cursor budget each of `concurrency` buckets runs with:
+/// `base`'s budget undivided when `explicit`, otherwise that budget divided by
+/// `concurrency` (clamped to one, integer floor).
+pub fn per_bucket_merge_cursor_budget_bytes(
+    base: &CompactorConfig,
+    concurrency: usize,
+    explicit: bool,
+) -> u64 {
+    if explicit {
         base.merge_cursor_budget_bytes
     } else {
+        base.merge_cursor_budget_bytes / (concurrency.max(1) as u64)
+    }
+}
+
+/// The merge cursor budget all `concurrency` buckets of one invocation may hold
+/// together, the quantity [`build_compactor_config`] deducts from the memory it
+/// derives the part-split target from. Without `explicit`,
+/// [`per_bucket_config_for`] splits `base`'s budget between the buckets, so
+/// their sum is that budget (not `concurrency` times it); with it, each bucket
+/// holds the budget undivided, so their sum is `concurrency` times it
+/// (saturating).
+pub fn merge_cursor_budget_total_bytes_for(
+    base: &CompactorConfig,
+    concurrency: usize,
+    explicit: bool,
+) -> u64 {
+    if explicit {
         base.merge_cursor_budget_bytes
             .saturating_mul(concurrency.max(1) as u64)
+    } else {
+        base.merge_cursor_budget_bytes
     }
+}
+
+/// [`merge_cursor_budget_total_bytes_for`] with `explicit` inferred the way
+/// [`per_bucket_config`] infers it: from a `base` budget that differs from
+/// [`ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES`]. Kept for the
+/// legacy-inference tests; new callers must use
+/// [`merge_cursor_budget_total_bytes_for`].
+pub fn merge_cursor_budget_total_bytes(base: &CompactorConfig, concurrency: usize) -> u64 {
+    merge_cursor_budget_total_bytes_for(
+        base,
+        concurrency,
+        base.merge_cursor_budget_bytes != ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES,
+    )
 }
 
 /// Fold one bucket's outcome into `report` and emit its report line to `out`.
@@ -1970,6 +2139,7 @@ async fn run_bucket_walk<F>(
     signal: Signal,
     work: &[(u32, u32)],
     concurrency: usize,
+    explicit_merge_cursor_budget: bool,
     mut on_ready: F,
 ) -> anyhow::Result<()>
 where
@@ -1990,7 +2160,7 @@ where
         |set: &mut JoinSet<BucketTask>, idx: usize| -> (tokio::task::Id, Option<RequestLedger>) {
             let (shard, hour) = work[idx];
             let store = Arc::clone(store);
-            let config = per_bucket_config(base, concurrency);
+            let config = per_bucket_config_for(base, concurrency, explicit_merge_cursor_budget);
             let ledger = config.request_ledger.clone();
             // The bucket logs to the walk's dispatcher, which carries the
             // compact-tenant cost meter.
@@ -3612,6 +3782,113 @@ async fn check_object(store: &dyn ObjectStoreBackend, key: &str) -> anyhow::Resu
     }
 }
 
+/// The outcome of re-hashing one count index a live record names.
+enum IndexCheck {
+    /// Its bytes hash to the record's `blake3`, their length is the record's
+    /// `size`, and the key's blake3 component is the bytes' hash prefix.
+    Verified,
+    /// Present, but one of the three comparisons above fails.
+    Mismatch(String),
+    /// Not found. A record's index can be absent without corruption (ADR-5255,
+    /// writer-scope amendment), and the reader then scans the output.
+    Absent,
+}
+
+/// `verify-custody`'s count-index figures (ADR-5255 decision 8).
+#[derive(Default)]
+struct IndexCustody {
+    /// Named by a live record, present, and matching its reference.
+    verified: usize,
+    /// Present but not matching its reference: content-hash anomalies, folded
+    /// into the command's content-hash count.
+    mismatches: usize,
+    /// Named by a live record and not found: coverage only.
+    absent: usize,
+    /// Listed under `cidx/`, parsed as a count-index key, and named by no
+    /// live record.
+    unreferenced: usize,
+    /// Listed under `cidx/` but not a count-index key: the sweep logs such a
+    /// key and never deletes it.
+    unparseable: usize,
+}
+
+impl IndexCustody {
+    /// Check the index `index_key` that the live record at `record_key` names,
+    /// print a line for a mismatch or an absence, and return whether the
+    /// index is present (so the caller applies the key-epoch check to it).
+    async fn check_named(
+        &mut self,
+        out: &mut dyn Write,
+        store: &dyn ObjectStoreBackend,
+        record_key: &str,
+        index_key: &str,
+        index: &ravel_proto::commit::v1::CountIndexRef,
+    ) -> anyhow::Result<bool> {
+        match check_count_index(store, index_key, index).await? {
+            IndexCheck::Verified => {
+                self.verified += 1;
+                Ok(true)
+            }
+            IndexCheck::Mismatch(detail) => {
+                self.mismatches += 1;
+                writeln!(
+                    out,
+                    "  CONTENT MISMATCH (cidx) {index_key}: {detail}, named by {record_key}  \
+                     <-- ANOMALY"
+                )?;
+                Ok(true)
+            }
+            IndexCheck::Absent => {
+                self.absent += 1;
+                writeln!(
+                    out,
+                    "  INDEX ABSENT (cidx) {index_key}: named by {record_key}; the reader reads \
+                     it as missing and scans (coverage only, not an anomaly)"
+                )?;
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// GET the count index at `key` and compare its bytes against the record's
+/// field 12 and against the blake3 component its key embeds.
+async fn check_count_index(
+    store: &dyn ObjectStoreBackend,
+    key: &str,
+    index: &ravel_proto::commit::v1::CountIndexRef,
+) -> anyhow::Result<IndexCheck> {
+    let got = match store.get(key, GetRange::Full).await {
+        Ok(got) => got,
+        Err(StoreError::NotFound) => return Ok(IndexCheck::Absent),
+        Err(err) => return Err(anyhow::anyhow!("failed to fetch {key}: {err}")),
+    };
+    let filename = key.rsplit('/').next().unwrap_or(key);
+    let key_blake3_16 = filename
+        .strip_suffix(ravel_codec::didx::CIDX_KEY_SUFFIX)
+        .and_then(|stem| stem.strip_suffix('.'))
+        .and_then(|stem| stem.rsplit('.').next())
+        .filter(|s| s.len() == 16)
+        .ok_or_else(|| anyhow::anyhow!("count index key {key} has no blake3 component"))?;
+    let actual = blake3::hash(got.data.as_ref());
+    let actual_len = got.data.len() as u64;
+    let actual_16 = hex::encode(&actual.as_bytes()[..8]);
+    if actual.as_bytes().as_slice() == index.blake3.as_slice()
+        && actual_len == index.size
+        && actual_16 == key_blake3_16
+    {
+        Ok(IndexCheck::Verified)
+    } else {
+        Ok(IndexCheck::Mismatch(format!(
+            "record blake3={} size={}, key blake3_16={key_blake3_16}, content blake3={} size={}",
+            hex::encode(&index.blake3),
+            index.size,
+            actual.to_hex(),
+            actual_len,
+        )))
+    }
+}
+
 /// Check one live object's write time against the tenant's recorded key-epoch
 /// history (ADR-0062 decision 1b). When `epochs` is `None` the tenant has no
 /// `t/<hash>/enc` record, so every object was written under the deployment
@@ -3632,30 +3909,49 @@ async fn check_object(store: &dyn ObjectStoreBackend, key: &str) -> anyhow::Resu
 /// the default for months before opting into a per-tenant key -- reads as a
 /// false-positive anomaly here, since it predates the (wrongly late) epoch 0.
 fn check_object_epoch(
+    out: &mut dyn Write,
     epochs: Option<&[ravel_catalog::KeyEpoch]>,
     write_ns: i64,
     level: &str,
     object_key: &str,
-    located: &mut usize,
-    inconsistencies: &mut usize,
+    tally: &mut EpochTally,
     anomalies: &mut usize,
-) {
+) -> std::io::Result<()> {
     let Some(epochs) = epochs else {
-        return;
+        return Ok(());
     };
     match ravel_catalog::epoch_for_write(epochs, write_ns) {
-        Some(_) => *located += 1,
+        Some(_) if level == CIDX_LEVEL => tally.indexes_located += 1,
+        Some(_) => tally.located += 1,
         None => {
-            *inconsistencies += 1;
+            tally.inconsistencies += 1;
             *anomalies += 1;
             let first = epochs.first().map(|e| e.activated_ns).unwrap_or(0);
-            println!(
+            writeln!(
+                out,
                 "  EPOCH INCONSISTENCY ({level}) {object_key}: write time {write_ns} ns predates \
                  the tenant's first recorded key epoch (activated_ns {first})  <-- ANOMALY"
-            );
+            )?;
         }
     }
+    Ok(())
 }
+
+/// [`check_object_epoch`]'s counts.
+#[derive(Default)]
+struct EpochTally {
+    /// Live data objects whose write time locates in a recorded epoch.
+    located: usize,
+    /// Present count indexes a live record names whose write time locates in
+    /// a recorded epoch.
+    indexes_located: usize,
+    /// Live data objects and present count indexes whose write time predates
+    /// every recorded epoch: ANOMALY.
+    inconsistencies: usize,
+}
+
+/// The `level` [`check_object_epoch`] is given for a count index.
+const CIDX_LEVEL: &str = "cidx";
 
 /// Printed by `verify-custody` for a tenant with a recorded key epoch: what
 /// ravel-cli writes under the tenant's prefix without routing it through the
@@ -3685,7 +3981,11 @@ const UNROUTED_WRITES_NOTE: &str = "control records: the provisioning records, l
 ///
 /// - **content-hash mismatch** (ANOMALY): an object that exists but whose
 ///   bytes no longer hash to the `hash16` its key embeds. Post-write
-///   corruption; the write-time CRC cannot catch it.
+///   corruption; the write-time CRC cannot catch it. For a count index a
+///   live compaction or rewrite record names in its field 12 (ADR-5255
+///   decision 8), a present index whose bytes' blake3 or length differ from
+///   the reference's `blake3` and `size`, or whose hash prefix differs from
+///   the blake3 component of its `cidx/` key.
 /// - **missing-and-unexpected** (ANOMALY): a live data object (referenced by a
 ///   surviving commit or compaction record) that is absent from the store.
 ///   A surviving record must have its object.
@@ -3697,11 +3997,29 @@ const UNROUTED_WRITES_NOTE: &str = "control records: the provisioning records, l
 ///   default key, so there is no contradiction to check. Requires the epoch-0
 ///   bootstrap discipline documented on [`check_object_epoch`] -- otherwise
 ///   this reports a false positive for every pre-existing object once a
-///   tenant's first per-tenant key is configured.
+///   tenant's first per-tenant key is configured. A present count index is
+///   checked too, with its record's `created_unix_ns` as its write time, as
+///   for the record's parts, and the summary counts located indexes apart
+///   from located data objects.
 /// - **missing-but-expected** (NOT an anomaly): a compaction record's recorded
 ///   input identity that no longer resolves to a present object. The sweeper
 ///   legitimately reclaims superseded inputs once past their protection
 ///   horizon, so this is steady-state behavior, reported as a count only.
+/// - **named-but-absent count index** (NOT an anomaly): a count index a live
+///   record names that the store does not hold. The writer's re-check after
+///   the record is not atomic with the unreferenced-index sweep (ADR-5255,
+///   writer-scope amendment), and the reader reads such an index as missing
+///   and scans the output, so the loss is coverage, never an answer. Counted
+///   and printed per index.
+/// - **unreferenced count index** (NOT an anomaly): a count-index key under a
+///   walked logs shard's `cidx/` prefix that no live record names, such as a
+///   builder that lost a race or crashed before its record. The
+///   unreferenced-index sweep reclaims it; reported as a count only. Count
+///   indexes are built for logs only, so no other signal's `cidx/` prefix is
+///   listed.
+/// - **key under `cidx/` that is not a count-index key** (NOT an anomaly):
+///   printed and counted on its own, never as unreferenced, because the sweep
+///   logs such a key and never deletes it.
 /// - **recoverable-prior-version** (ANOMALY, versioning-aware mode only): on a
 ///   versioned bucket, a Ravel delete leaves a recoverable prior version that
 ///   the content-addressed walk above cannot see (ADR-0064 §7, S4-12). Its own
@@ -3721,8 +4039,28 @@ pub async fn verify_custody(
     shards: u32,
     versioning_aware: bool,
 ) -> anyhow::Result<()> {
+    verify_custody_to(
+        &mut std::io::stdout(),
+        store,
+        selection,
+        tenant,
+        shards,
+        versioning_aware,
+    )
+    .await
+}
+
+/// [`verify_custody`] writing its report to `out`.
+pub async fn verify_custody_to(
+    out: &mut dyn Write,
+    store: Arc<dyn ObjectStoreBackend>,
+    selection: StoreSelection,
+    tenant: &str,
+    shards: u32,
+    versioning_aware: bool,
+) -> anyhow::Result<()> {
     let tenant_hash = TenantId::new(tenant).hash();
-    selection.print_header();
+    writeln!(out, "{}", selection.header())?;
     require_tenant_data_present(
         selection,
         store.as_ref(),
@@ -3747,17 +4085,19 @@ pub async fn verify_custody(
         })?;
     match &key_epochs {
         Some(epochs) => {
-            println!(
+            writeln!(
+                out,
                 "key-epoch history: {} epoch(s) recorded; checking every live object's write \
                  time against it",
                 epochs.len()
-            );
-            println!("{UNROUTED_WRITES_NOTE}");
+            )?;
+            writeln!(out, "{UNROUTED_WRITES_NOTE}")?;
         }
-        None => println!(
+        None => writeln!(
+            out,
             "key-epoch history: none recorded; every object is under the deployment default key \
              (no epoch check)"
-        ),
+        )?,
     }
 
     // Aggregate counters for the closing summary.
@@ -3766,12 +4106,12 @@ pub async fn verify_custody(
     let mut missing_live_objects = 0usize; // surviving record, object gone: ANOMALY
     let mut inputs_verified = 0usize; // compaction input resolved and hash matches
     let mut inputs_swept = 0usize; // compaction input no longer present: expected
-    let mut epoch_objects_located = 0usize; // live object located in a recorded epoch
-    let mut epoch_inconsistencies = 0usize; // live object outside every recorded epoch: ANOMALY
+    let mut epochs = EpochTally::default();
+    let mut indexes = IndexCustody::default();
     let mut recoverable_prior_versions = 0usize; // noncurrent version under a swept key: ANOMALY
 
     for signal in [Signal::Metrics, Signal::Logs] {
-        println!("== signal {:?} ==", signal);
+        writeln!(out, "== signal {:?} ==", signal)?;
         // Generation-aware scan range (ADR-0052 section 4), not the static
         // `--shards`: custody must be verified across every shard any
         // generation ever wrote, so a reshard-increase's new shards are not
@@ -3809,6 +4149,9 @@ pub async fn verify_custody(
             let metas = list_all(store.as_ref(), &prefix)
                 .await
                 .map_err(|err| anyhow::anyhow!("failed to list {prefix}: {err}"))?;
+            // Count-index keys the shard's live records name (ADR-5255
+            // decision 8); the `cidx/` listing below counts the rest.
+            let mut named_indexes: HashSet<String> = HashSet::new();
             for meta in metas {
                 match keys::partition_bucket_entry(&meta.key) {
                     Ok(keys::BucketEntry::CommitRecord(_)) => {
@@ -3829,19 +4172,21 @@ pub async fn verify_custody(
                             ObjectCheck::Mismatch { expected, actual } => {
                                 content_mismatches += 1;
                                 anomalies += 1;
-                                println!(
+                                writeln!(
+                                    out,
                                     "  CONTENT MISMATCH (l0) {data_key}: key hash16={expected} \
                                      content hash16={actual}  <-- ANOMALY"
-                                );
+                                )?;
                             }
                             ObjectCheck::Missing => {
                                 missing_live_objects += 1;
                                 anomalies += 1;
-                                println!(
+                                writeln!(
+                                    out,
                                     "  MISSING LIVE OBJECT (l0) {data_key}: referenced by \
                                      surviving commit record {}  <-- ANOMALY",
                                     meta.key
-                                );
+                                )?;
                             }
                         }
                         // Key-epoch consistency: the commit record's
@@ -3855,14 +4200,14 @@ pub async fn verify_custody(
                         // activation but committed just after is attributed
                         // to the later epoch), never produce a false anomaly.
                         check_object_epoch(
+                            out,
                             key_epochs.as_deref(),
                             record.created_unix_ns,
                             "l0",
                             &data_key,
-                            &mut epoch_objects_located,
-                            &mut epoch_inconsistencies,
+                            &mut epochs,
                             &mut anomalies,
-                        );
+                        )?;
                     }
                     Ok(keys::BucketEntry::CompactionRecord(_)) => {
                         let got = store.get(&meta.key, GetRange::Full).await.map_err(|err| {
@@ -3885,19 +4230,21 @@ pub async fn verify_custody(
                                 ObjectCheck::Mismatch { expected, actual } => {
                                     content_mismatches += 1;
                                     anomalies += 1;
-                                    println!(
+                                    writeln!(
+                                        out,
                                         "  CONTENT MISMATCH (l1) {part_key}: key hash16={expected} \
                                          content hash16={actual}  <-- ANOMALY"
-                                    );
+                                    )?;
                                 }
                                 ObjectCheck::Missing => {
                                     missing_live_objects += 1;
                                     anomalies += 1;
-                                    println!(
+                                    writeln!(
+                                        out,
                                         "  MISSING LIVE OBJECT (l1) {part_key}: referenced by \
                                          surviving compaction record {}  <-- ANOMALY",
                                         meta.key
-                                    );
+                                    )?;
                                 }
                             }
                             // Key-epoch consistency: an L1 part's write time
@@ -3907,14 +4254,46 @@ pub async fn verify_custody(
                             // above), shared by every part the record
                             // produced.
                             check_object_epoch(
+                                out,
                                 key_epochs.as_deref(),
                                 record.created_unix_ns,
                                 "l1",
                                 &part_key,
-                                &mut epoch_objects_located,
-                                &mut epoch_inconsistencies,
+                                &mut epochs,
                                 &mut anomalies,
-                            );
+                            )?;
+                        }
+
+                        // The count index the record names, if any. The
+                        // record's created_unix_ns stands in for its write
+                        // time, as for the parts.
+                        if let Some(index) = &record.count_index {
+                            let index_key = ravel_maintain::record_count_index_key(
+                                &record.tenant_hash,
+                                record.signal,
+                                record.shard,
+                                record.ingest_hour_bucket,
+                                &record.input_set_hash,
+                                index,
+                            )
+                            .map_err(|err| {
+                                anyhow::anyhow!("compaction record {}: {err}", meta.key)
+                            })?;
+                            if indexes
+                                .check_named(out, store.as_ref(), &meta.key, &index_key, index)
+                                .await?
+                            {
+                                check_object_epoch(
+                                    out,
+                                    key_epochs.as_deref(),
+                                    record.created_unix_ns,
+                                    CIDX_LEVEL,
+                                    &index_key,
+                                    &mut epochs,
+                                    &mut anomalies,
+                                )?;
+                            }
+                            named_indexes.insert(index_key);
                         }
 
                         // Recorded inputs: resolve each identity to the L0 key
@@ -3942,10 +4321,11 @@ pub async fn verify_custody(
                                 ObjectCheck::Mismatch { expected, actual } => {
                                     content_mismatches += 1;
                                     anomalies += 1;
-                                    println!(
+                                    writeln!(
+                                        out,
                                         "  CONTENT MISMATCH (input) {input_key}: key \
                                          hash16={expected} content hash16={actual}  <-- ANOMALY"
-                                    );
+                                    )?;
                                 }
                                 // Listed a moment ago but gone on GET: a
                                 // concurrent sweep raced us. Expected, not an
@@ -3980,30 +4360,58 @@ pub async fn verify_custody(
                                 ObjectCheck::Mismatch { expected, actual } => {
                                     content_mismatches += 1;
                                     anomalies += 1;
-                                    println!(
+                                    writeln!(
+                                        out,
                                         "  CONTENT MISMATCH (l1 rewrite) {part_key}: key \
                                          hash16={expected} content hash16={actual}  <-- ANOMALY"
-                                    );
+                                    )?;
                                 }
                                 ObjectCheck::Missing => {
                                     missing_live_objects += 1;
                                     anomalies += 1;
-                                    println!(
+                                    writeln!(
+                                        out,
                                         "  MISSING LIVE OBJECT (l1 rewrite) {part_key}: referenced \
                                          by surviving rewrite record {}  <-- ANOMALY",
                                         meta.key
-                                    );
+                                    )?;
                                 }
                             }
                             check_object_epoch(
+                                out,
                                 key_epochs.as_deref(),
                                 record.created_unix_ns,
                                 "l1",
                                 &part_key,
-                                &mut epoch_objects_located,
-                                &mut epoch_inconsistencies,
+                                &mut epochs,
                                 &mut anomalies,
-                            );
+                            )?;
+                        }
+                        if let Some(index) = &record.count_index {
+                            let index_key = ravel_maintain::record_count_index_key(
+                                &record.tenant_hash,
+                                record.signal,
+                                record.shard,
+                                record.ingest_hour_bucket,
+                                &record.input_set_hash,
+                                index,
+                            )
+                            .map_err(|err| anyhow::anyhow!("rewrite record {}: {err}", meta.key))?;
+                            if indexes
+                                .check_named(out, store.as_ref(), &meta.key, &index_key, index)
+                                .await?
+                            {
+                                check_object_epoch(
+                                    out,
+                                    key_epochs.as_deref(),
+                                    record.created_unix_ns,
+                                    CIDX_LEVEL,
+                                    &index_key,
+                                    &mut epochs,
+                                    &mut anomalies,
+                                )?;
+                            }
+                            named_indexes.insert(index_key);
                         }
                     }
                     Ok(keys::BucketEntry::Tombstone(_)) => {}
@@ -4012,8 +4420,36 @@ pub async fn verify_custody(
                     }
                 }
             }
+
+            // Every count-index key under the shard's `cidx/` prefix that no
+            // live record above names: unreferenced, which the
+            // unreferenced-index sweep reclaims. Count indexes are built for
+            // logs only, so no other signal's prefix is listed.
+            if !ravel_maintain::signal_carries_count_indexes(signal) {
+                continue;
+            }
+            let cidx_prefix = ravel_maintain::cidx_shard_prefix(&tenant_hash, signal, shard)
+                .map_err(|err| anyhow::anyhow!("failed to build cidx/ prefix: {err}"))?;
+            let cidx_objects = list_all(store.as_ref(), &cidx_prefix)
+                .await
+                .map_err(|err| anyhow::anyhow!("failed to list {cidx_prefix}: {err}"))?;
+            for meta in &cidx_objects {
+                if ravel_maintain::parse_cidx_hour(&cidx_prefix, &meta.key).is_none() {
+                    indexes.unparseable += 1;
+                    writeln!(
+                        out,
+                        "  NOT A COUNT INDEX KEY (cidx) {}: listed under {cidx_prefix}; the \
+                         sweep never deletes it (not an anomaly)",
+                        meta.key
+                    )?;
+                } else if !named_indexes.contains(&meta.key) {
+                    indexes.unreferenced += 1;
+                }
+            }
         }
     }
+    content_mismatches += indexes.mismatches;
+    anomalies += indexes.mismatches;
 
     // Versioning-aware pass (ADR-0064 §7, S4-12): on a versioned bucket, list
     // noncurrent versions under the tenant's keys and report each as the
@@ -4023,40 +4459,94 @@ pub async fn verify_custody(
     // prior versions it holds.
     if versioning_aware {
         let tenant_prefix = format!("t/{}/", tenant_hash.to_hex());
-        println!("== versioning-aware: noncurrent versions under {tenant_prefix} ==");
+        writeln!(
+            out,
+            "== versioning-aware: noncurrent versions under {tenant_prefix} =="
+        )?;
         let report = check_noncurrent_versions(store.as_ref(), &tenant_prefix).await?;
         if report.supported {
             recoverable_prior_versions = report.recoverable_versions;
             anomalies += recoverable_prior_versions;
         } else {
-            println!(
+            writeln!(
+                out,
                 "  backend cannot enumerate noncurrent versions through the ObjectStoreBackend \
                  contract (object_store 0.14 has no versioned listing); reporting an honest gap, \
                  not an anomaly. On a versioned bucket, confirm noncurrent-version expiration is \
                  configured (ADR-0064 §7) out of band"
-            );
+            )?;
         }
     }
 
-    println!("verify-custody summary:");
-    println!("  live data objects verified (content hash matches key): {data_objects_verified}");
-    println!("  compaction inputs resolved and verified: {inputs_verified}");
-    println!(
+    let EpochTally {
+        located: epoch_objects_located,
+        indexes_located: epoch_indexes_located,
+        inconsistencies: epoch_inconsistencies,
+    } = epochs;
+    writeln!(out, "verify-custody summary:")?;
+    writeln!(
+        out,
+        "  live data objects verified (content hash matches key): {data_objects_verified}"
+    )?;
+    writeln!(
+        out,
+        "  compaction inputs resolved and verified: {inputs_verified}"
+    )?;
+    writeln!(
+        out,
         "  compaction inputs no longer present (expected; legitimately swept): {inputs_swept}"
-    );
-    println!("  content-hash mismatches (ANOMALY): {content_mismatches}");
-    println!("  live objects missing from store (ANOMALY): {missing_live_objects}");
+    )?;
+    writeln!(
+        out,
+        "  count indexes named by live records and verified (blake3 and size match the record): \
+         {}",
+        indexes.verified
+    )?;
+    writeln!(
+        out,
+        "  count indexes named by live records but absent (coverage only; the reader scans): {}",
+        indexes.absent
+    )?;
+    writeln!(
+        out,
+        "  count indexes no live record names (unreferenced; the sweep reclaims them): {}",
+        indexes.unreferenced
+    )?;
+    writeln!(
+        out,
+        "  keys under cidx/ that are not count index keys (the sweep never deletes them): {}",
+        indexes.unparseable
+    )?;
+    writeln!(
+        out,
+        "  content-hash mismatches (ANOMALY): {content_mismatches}"
+    )?;
+    writeln!(
+        out,
+        "  live objects missing from store (ANOMALY): {missing_live_objects}"
+    )?;
     if key_epochs.is_some() {
-        println!("  live objects located in a recorded key epoch: {epoch_objects_located}");
-        println!("  key-epoch inconsistencies (ANOMALY): {epoch_inconsistencies}");
+        writeln!(
+            out,
+            "  live data objects located in a recorded key epoch: {epoch_objects_located}"
+        )?;
+        writeln!(
+            out,
+            "  count indexes located in a recorded key epoch: {epoch_indexes_located}"
+        )?;
+        writeln!(
+            out,
+            "  key-epoch inconsistencies (ANOMALY): {epoch_inconsistencies}"
+        )?;
     }
     if versioning_aware {
-        println!(
+        writeln!(
+            out,
             "  recoverable prior versions (ANOMALY, recoverable-prior-version): \
              {recoverable_prior_versions}"
-        );
+        )?;
     }
-    println!("  total anomalies: {anomalies}");
+    writeln!(out, "  total anomalies: {anomalies}")?;
 
     if anomalies > 0 {
         anyhow::bail!(
@@ -4070,7 +4560,10 @@ pub async fn verify_custody(
              bucket that a prior-version restore could resurrect, ADR-0064 §7)"
         );
     }
-    println!("verify-custody: content-addressed chain intact for every live object");
+    writeln!(
+        out,
+        "verify-custody: content-addressed chain intact for every live object"
+    )?;
     Ok(())
 }
 
@@ -4131,7 +4624,7 @@ pub async fn check_noncurrent_versions<S: NoncurrentVersionSource + ?Sized>(
 /// identity and every part's summary and level/part_index/version.
 pub fn decode_compaction_record(bytes: &[u8]) -> anyhow::Result<()> {
     let record = ravel_commit::record::decode_compaction(bytes)
-        .map_err(|err| anyhow::anyhow!("failed to decode compaction record: {err}"))?;
+        .map_err(|err| anyhow::Error::new(err).context("failed to decode compaction record"))?;
     for line in compaction_record_lines(&record) {
         println!("{line}");
     }
@@ -5583,6 +6076,7 @@ mod tests {
             }],
             created_unix_ns,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let hash16: String = input_set_hash[..8]
             .iter()
@@ -5897,6 +6391,475 @@ mod tests {
             .expect("no epoch record means no epoch check; the object passes clean");
     }
 
+    /// Which record names the count index in the fixtures below.
+    #[derive(Clone, Copy, Debug)]
+    enum IndexOwner {
+        Compaction,
+        Rewrite,
+    }
+
+    /// PUT a logs record of `owner`'s kind in shard 0, hour 100, created at
+    /// `created_unix_ns`, with no parts, naming in its field 12 a count index
+    /// over `index_bytes`. `set_byte` decides its `input_set_hash` (the
+    /// compaction record's fill byte, the rewrite record's one input's
+    /// sequence number), so records with distinct bytes have distinct keys.
+    /// The index itself is not written. Returns the record's key and the
+    /// index's key.
+    async fn put_record_naming_index(
+        store: &MemoryStore,
+        tenant_hash: &TenantHash,
+        owner: IndexOwner,
+        set_byte: u8,
+        created_unix_ns: i64,
+        index_bytes: &[u8],
+    ) -> (String, String) {
+        use prost::Message;
+        use ravel_object_store::PutOptions;
+        use ravel_proto::commit::v1::{
+            CompactionInputIdentity, CompactionRecord, CountIndexRef, RewriteDrop, RewriteRecord,
+        };
+
+        let hour = 100;
+        let rewrite_inputs = vec![CompactionInputIdentity {
+            writer_id: Uuid::from_u128(1).to_string(),
+            writer_epoch: 1,
+            writer_seq: u64::from(set_byte),
+        }];
+        let rewrite_drops = vec![RewriteDrop {
+            request_id: Uuid::from_u128(2).to_string(),
+            dropped_count: 1,
+        }];
+        let input_set_hash = match owner {
+            IndexOwner::Compaction => vec![set_byte; 32],
+            IndexOwner::Rewrite => ravel_commit::erasure::compute_rewrite_input_set_hash(
+                &rewrite_inputs,
+                None,
+                &[rewrite_drops[0].request_id.clone()],
+            )
+            .to_vec(),
+        };
+        let index = CountIndexRef {
+            kind: 1,
+            container_version: 1,
+            blake3: blake3::hash(index_bytes).as_bytes().to_vec(),
+            size: index_bytes.len() as u64,
+        };
+        let signal = ravel_commit::signal::to_proto(Signal::Logs) as i32;
+        let index_key = ravel_maintain::record_count_index_key(
+            &tenant_hash.0,
+            signal,
+            0,
+            hour,
+            &input_set_hash,
+            &index,
+        )
+        .expect("index key");
+        let hash16 = hex::encode(&input_set_hash[..8]);
+        let (key, bytes) = match owner {
+            IndexOwner::Compaction => {
+                let record = CompactionRecord {
+                    format_version: ravel_commit::record::COMPACTION_COUNT_INDEX_FORMAT_VERSION,
+                    tenant_hash: tenant_hash.0.to_vec(),
+                    signal,
+                    shard: 0,
+                    ingest_hour_bucket: hour,
+                    level: 1,
+                    inputs: Vec::new(),
+                    input_set_hash,
+                    parts: Vec::new(),
+                    created_unix_ns,
+                    superseded_record_key: String::new(),
+                    count_index: Some(index),
+                };
+                let key = keys::compaction_record_key(tenant_hash, Signal::Logs, 0, hour, &hash16)
+                    .expect("compaction record key");
+                (key, record.encode_to_vec())
+            }
+            IndexOwner::Rewrite => {
+                let record = RewriteRecord {
+                    format_version: ravel_commit::erasure::REWRITE_COUNT_INDEX_FORMAT_VERSION,
+                    tenant_hash: tenant_hash.0.to_vec(),
+                    signal,
+                    shard: 0,
+                    ingest_hour_bucket: hour,
+                    inputs: rewrite_inputs,
+                    input_set_hash,
+                    parts: Vec::new(),
+                    drops: rewrite_drops,
+                    created_unix_ns,
+                    superseded_record_key: String::new(),
+                    count_index: Some(index),
+                };
+                let key = keys::rewrite_record_key(tenant_hash, Signal::Logs, 0, hour, &hash16)
+                    .expect("rewrite record key");
+                (key, record.encode_to_vec())
+            }
+        };
+        store
+            .put(&key, bytes.into(), PutOptions::create_if_absent())
+            .await
+            .expect("put record");
+        (key, index_key)
+    }
+
+    async fn put_index(store: &MemoryStore, key: &str, bytes: &[u8]) {
+        store
+            .put(
+                key,
+                bytes::Bytes::copy_from_slice(bytes),
+                ravel_object_store::PutOptions::create_if_absent(),
+            )
+            .await
+            .expect("put index");
+    }
+
+    /// Run verify-custody over one shard, returning its result and report.
+    async fn custody_report(
+        store: &Arc<MemoryStore>,
+        tenant: &str,
+    ) -> (anyhow::Result<()>, String) {
+        let mut out = Vec::new();
+        let result = verify_custody_to(&mut out, store.clone(), MEMORY, tenant, 1, false).await;
+        (result, String::from_utf8(out).expect("utf-8 report"))
+    }
+
+    const INDEX_BYTES: &[u8] = b"count index fixture bytes";
+
+    /// ADR-5255 decision 8: a count index a live record names gets the
+    /// key-epoch check its record's parts get. Written at hour 100 under an
+    /// epoch 0 activated at hour 200, it is a key-epoch anomaly and the
+    /// command fails; under an epoch 0 activated at hour 50 it is located and
+    /// the command passes. The records carry no parts, so the index is the
+    /// only object the epoch check can count. Both record kinds name one.
+    #[tokio::test]
+    async fn verify_custody_checks_cidx_epoch() {
+        for owner in [IndexOwner::Compaction, IndexOwner::Rewrite] {
+            for (epoch_hour, inconsistent) in [(200, true), (50, false)] {
+                let store = Arc::new(MemoryStore::new());
+                let tenant = "cli-custody-cidx-epoch";
+                let tenant_hash = TenantId::new(tenant).hash();
+                let (_, index_key) = put_record_naming_index(
+                    &store,
+                    &tenant_hash,
+                    owner,
+                    0x11,
+                    100 * NS_PER_HOUR,
+                    INDEX_BYTES,
+                )
+                .await;
+                put_index(&store, &index_key, INDEX_BYTES).await;
+                ravel_catalog::record_key_epoch(
+                    store.as_ref(),
+                    &tenant_hash,
+                    ARN,
+                    epoch_hour * NS_PER_HOUR,
+                    0,
+                )
+                .await
+                .expect("record epoch 0");
+
+                let (result, out) = custody_report(&store, tenant).await;
+                let flagged = format!("  EPOCH INCONSISTENCY (cidx) {index_key}: write time");
+                let verified = "  count indexes named by live records and verified (blake3 and \
+                                size match the record): 1\n";
+                assert!(out.contains(verified), "{owner:?}: {out}");
+                if inconsistent {
+                    let msg = result
+                        .expect_err("an index predating the first epoch")
+                        .to_string();
+                    assert!(
+                        msg.contains("1 key-epoch inconsistency"),
+                        "{owner:?}: {msg}"
+                    );
+                    assert!(msg.contains("0 content-hash mismatch"), "{owner:?}: {msg}");
+                    assert!(out.contains(&flagged), "{owner:?}: {out}");
+                    assert!(
+                        out.contains("  key-epoch inconsistencies (ANOMALY): 1\n"),
+                        "{owner:?}: {out}"
+                    );
+                    assert!(out.contains("  total anomalies: 1\n"), "{owner:?}: {out}");
+                } else {
+                    result.unwrap_or_else(|err| panic!("{owner:?}: {err}\n{out}"));
+                    assert!(!out.contains(&flagged), "{owner:?}: {out}");
+                    assert!(
+                        out.contains("  live data objects located in a recorded key epoch: 0\n"),
+                        "{owner:?}: {out}"
+                    );
+                    assert!(
+                        out.contains("  count indexes located in a recorded key epoch: 1\n"),
+                        "{owner:?}: {out}"
+                    );
+                    assert!(
+                        out.contains("  key-epoch inconsistencies (ANOMALY): 0\n"),
+                        "{owner:?}: {out}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An index whose bytes no longer hash to its record's field 12 `blake3`
+    /// is a content-hash anomaly, the class a data object's mismatch is
+    /// counted in, and the command fails. The stored bytes have the
+    /// reference's length, so only the hash differs.
+    #[tokio::test]
+    async fn verify_custody_flags_cidx_content_mismatch() {
+        for owner in [IndexOwner::Compaction, IndexOwner::Rewrite] {
+            let store = Arc::new(MemoryStore::new());
+            let tenant = "cli-custody-cidx-mismatch";
+            let tenant_hash = TenantId::new(tenant).hash();
+            let (_, index_key) = put_record_naming_index(
+                &store,
+                &tenant_hash,
+                owner,
+                0x22,
+                100 * NS_PER_HOUR,
+                INDEX_BYTES,
+            )
+            .await;
+            let mut corrupt = INDEX_BYTES.to_vec();
+            corrupt[0] ^= 0xff;
+            put_index(&store, &index_key, &corrupt).await;
+
+            let (result, out) = custody_report(&store, tenant).await;
+            let msg = result
+                .expect_err("an index that no longer matches its record")
+                .to_string();
+            assert!(msg.contains("1 content-hash mismatch"), "{owner:?}: {msg}");
+            assert!(
+                msg.contains("0 key-epoch inconsistency"),
+                "{owner:?}: {msg}"
+            );
+            assert!(
+                out.contains(&format!("  CONTENT MISMATCH (cidx) {index_key}: ")),
+                "{owner:?}: {out}"
+            );
+            assert!(
+                out.contains("  content-hash mismatches (ANOMALY): 1\n"),
+                "{owner:?}: {out}"
+            );
+            assert!(
+                out.contains(
+                    "  count indexes named by live records and verified (blake3 and size match \
+                     the record): 0\n"
+                ),
+                "{owner:?}: {out}"
+            );
+            assert!(out.contains("  total anomalies: 1\n"), "{owner:?}: {out}");
+        }
+    }
+
+    /// A live record naming an absent index, and an index object no live
+    /// record names, are both counted and neither is an anomaly (ADR-5255,
+    /// writer-scope amendment): the command exits zero and prints 1 and 1. A
+    /// third record's present index is verified and is not counted as
+    /// unreferenced, though the same `cidx/` listing returns it.
+    #[tokio::test]
+    async fn verify_custody_counts_absent_and_unreferenced_indexes() {
+        let store = Arc::new(MemoryStore::new());
+        let tenant = "cli-custody-cidx-counts";
+        let tenant_hash = TenantId::new(tenant).hash();
+        let created = 100 * NS_PER_HOUR;
+        let (absent_record, absent_key) = put_record_naming_index(
+            &store,
+            &tenant_hash,
+            IndexOwner::Compaction,
+            0x33,
+            created,
+            INDEX_BYTES,
+        )
+        .await;
+        let (_, present_key) = put_record_naming_index(
+            &store,
+            &tenant_hash,
+            IndexOwner::Rewrite,
+            0x44,
+            created,
+            INDEX_BYTES,
+        )
+        .await;
+        put_index(&store, &present_key, INDEX_BYTES).await;
+        let orphan_key = ravel_maintain::record_count_index_key(
+            &tenant_hash.0,
+            ravel_commit::signal::to_proto(Signal::Logs) as i32,
+            0,
+            100,
+            &[0x55; 32],
+            &ravel_proto::commit::v1::CountIndexRef {
+                kind: 1,
+                container_version: 1,
+                blake3: blake3::hash(INDEX_BYTES).as_bytes().to_vec(),
+                size: INDEX_BYTES.len() as u64,
+            },
+        )
+        .expect("orphan key");
+        put_index(&store, &orphan_key, INDEX_BYTES).await;
+
+        let (result, out) = custody_report(&store, tenant).await;
+        result.unwrap_or_else(|err| {
+            panic!("absent and unreferenced indexes are no anomaly: {err}\n{out}")
+        });
+        assert!(
+            out.contains(&format!(
+                "  INDEX ABSENT (cidx) {absent_key}: named by {absent_record}; "
+            )),
+            "{out}"
+        );
+        for line in [
+            "  count indexes named by live records and verified (blake3 and size match the \
+             record): 1\n",
+            "  count indexes named by live records but absent (coverage only; the reader \
+             scans): 1\n",
+            "  count indexes no live record names (unreferenced; the sweep reclaims them): 1\n",
+            "  content-hash mismatches (ANOMALY): 0\n",
+            "  total anomalies: 0\n",
+        ] {
+            assert!(out.contains(line), "missing {line:?} in:\n{out}");
+        }
+    }
+
+    /// The walk fetches a record's index at the key written out here by hand,
+    /// the key `ravel_maintain::record_count_index_key` pins to the same
+    /// literal for the writer and the sweeps, so the walk and the writer
+    /// cannot drift apart together.
+    #[tokio::test]
+    async fn verify_custody_fetches_the_literal_index_key() {
+        let store = Arc::new(MemoryStore::new());
+        let tenant = "cli-custody-cidx-literal";
+        let tenant_hash = TenantId::new(tenant).hash();
+        let (record_key, _) = put_record_naming_index(
+            &store,
+            &tenant_hash,
+            IndexOwner::Compaction,
+            0x66,
+            100 * NS_PER_HOUR,
+            INDEX_BYTES,
+        )
+        .await;
+
+        let (result, out) = custody_report(&store, tenant).await;
+        result.unwrap_or_else(|err| panic!("an absent index is no anomaly: {err}\n{out}"));
+        let literal = "t/50ecda0d82da19f1b9b2bf946b327e02/l/cidx/0000/19700105T04/\
+                       6666666666666666.bca9f47ce7586d66.cidx";
+        assert!(
+            out.contains(&format!(
+                "  INDEX ABSENT (cidx) {literal}: named by {record_key}; "
+            )),
+            "{out}"
+        );
+    }
+
+    /// Run verify-custody over one shard of any store.
+    async fn custody_report_of(
+        store: Arc<dyn ObjectStoreBackend>,
+        tenant: &str,
+    ) -> (anyhow::Result<()>, String) {
+        let mut out = Vec::new();
+        let result = verify_custody_to(&mut out, store, MEMORY, tenant, 1, false).await;
+        (result, String::from_utf8(out).expect("utf-8 report"))
+    }
+
+    /// Count indexes are built for logs only, so the walk LISTs the logs
+    /// shard's `cidx/` prefix once and the metrics shard's not at all.
+    #[tokio::test]
+    async fn verify_custody_lists_cidx_for_logs_shards_only() {
+        use ravel_object_store::fault::{FaultPlan, FaultStore, Op, Sequence};
+
+        let mem = MemoryStore::new();
+        let tenant = "cli-custody-cidx-metrics";
+        let tenant_hash = TenantId::new(tenant).hash();
+        provision_one_shard(&mem, &tenant_hash).await;
+        publish_commit_created_at(&mem, &tenant_hash, 0, rseg_newest(), 100 * NS_PER_HOUR).await;
+        let (_, index_key) = put_record_naming_index(
+            &mem,
+            &tenant_hash,
+            IndexOwner::Compaction,
+            0x77,
+            100 * NS_PER_HOUR,
+            INDEX_BYTES,
+        )
+        .await;
+        put_index(&mem, &index_key, INDEX_BYTES).await;
+        let tenant_prefix =
+            |signal: Signal| format!("t/{}/{}/", tenant_hash.to_hex(), signal.key_prefix());
+        let metrics = tenant_prefix(Signal::Metrics);
+        let logs = tenant_prefix(Signal::Logs);
+        let counting = |prefix: String| {
+            Sequence::new(Op::List)
+                .with_key_contains(prefix)
+                .then_passthrough()
+                .then_passthrough()
+                .then_passthrough()
+        };
+        let plan = FaultPlan::empty()
+            .with_sequence(counting(format!("{metrics}cidx/")))
+            .with_sequence(counting(format!("{logs}cidx/")))
+            .with_sequence(counting(format!("{metrics}l0/")));
+        let store = Arc::new(FaultStore::new(mem, plan));
+
+        let (result, out) = custody_report_of(store.clone(), tenant).await;
+        result.unwrap_or_else(|err| panic!("{err}\n{out}"));
+        assert_eq!(store.sequence_progress(0), 0, "metrics cidx/ LISTs");
+        assert_eq!(store.sequence_progress(1), 1, "logs cidx/ LISTs");
+        assert_eq!(store.sequence_progress(2), 1, "the metrics shard is walked");
+        assert!(
+            out.contains(
+                "  count indexes named by live records and verified (blake3 and size match the \
+                 record): 1\n"
+            ),
+            "{out}"
+        );
+    }
+
+    /// A key under `cidx/` that does not parse as a count-index key is
+    /// printed and counted on its own line, not as unreferenced: the sweep
+    /// never deletes it, so counting it as something the sweep reclaims would
+    /// misreport. Neither is an anomaly.
+    #[tokio::test]
+    async fn verify_custody_counts_unparseable_cidx_keys_apart() {
+        let store = Arc::new(MemoryStore::new());
+        let tenant = "cli-custody-cidx-unparseable";
+        let tenant_hash = TenantId::new(tenant).hash();
+        let (_, index_key) = put_record_naming_index(
+            &store,
+            &tenant_hash,
+            IndexOwner::Compaction,
+            0x88,
+            100 * NS_PER_HOUR,
+            INDEX_BYTES,
+        )
+        .await;
+        put_index(&store, &index_key, INDEX_BYTES).await;
+        let prefix = format!(
+            "t/{}/{}/cidx/0000/",
+            tenant_hash.to_hex(),
+            Signal::Logs.key_prefix()
+        );
+        let strays = [
+            format!("{prefix}19700105T04/notes.txt"),
+            format!("{prefix}not-an-hour/0123456789abcdef.0123456789abcdef.cidx"),
+        ];
+        for stray in &strays {
+            put_index(&store, stray, b"stray").await;
+        }
+
+        let (result, out) = custody_report(&store, tenant).await;
+        result.unwrap_or_else(|err| panic!("a stray key is no anomaly: {err}\n{out}"));
+        for stray in &strays {
+            assert!(
+                out.contains(&format!("  NOT A COUNT INDEX KEY (cidx) {stray}: ")),
+                "{out}"
+            );
+        }
+        for line in [
+            "  count indexes no live record names (unreferenced; the sweep reclaims them): 0\n",
+            "  keys under cidx/ that are not count index keys (the sweep never deletes them): 2\n",
+            "  total anomalies: 0\n",
+        ] {
+            assert!(out.contains(line), "missing {line:?} in:\n{out}");
+        }
+    }
+
     /// The versioning-aware recoverable-prior-version anomaly (ADR-0064 §7,
     /// S4-12) fires only on a versioned bucket that actually holds a noncurrent
     /// version. A noncurrent version exists only on a versioned bucket, so a
@@ -5971,11 +6934,14 @@ mod tests {
     /// future `format_version` (ADR-0066 decision 2), rather than printing it as
     /// a version-1 record. Routing the bytes back through the raw prost
     /// `Message::decode` (the pre-fix path) makes this test fail: the record
-    /// decodes silently and the call returns `Ok`.
+    /// decodes silently and the call returns `Ok`. The version is one above
+    /// the highest this build reads, so the record carries no field it could
+    /// be refused for instead.
     #[test]
     fn inspect_refuses_a_future_version_compaction_record() {
+        let future = record::COMPACTION_COUNT_INDEX_FORMAT_VERSION + 1;
         let record = ravel_proto::commit::v1::CompactionRecord {
-            format_version: 3,
+            format_version: future,
             tenant_hash: vec![0u8; 16],
             signal: ravel_commit::signal::to_proto(Signal::Metrics) as i32,
             shard: 0,
@@ -5985,14 +6951,20 @@ mod tests {
         };
         let bytes = record::encode_compaction(&record);
         let err = decode_compaction_record(bytes.as_ref())
-            .expect_err("a version-3 compaction record must be refused, not printed as v1");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("compaction record")
-                && msg.contains("format_version")
-                && msg.contains('3'),
-            "the error names the record kind, the gate, and the version seen: {msg}"
-        );
+            .expect_err("a future-version compaction record must be refused, not printed as v1");
+        match err.downcast_ref::<record::RecordError>() {
+            Some(
+                inner @ record::RecordError::UnsupportedRecordFormatVersion {
+                    kind: record::RecordKind::Compaction,
+                    actual,
+                    ..
+                },
+            ) => {
+                assert_eq!(*actual, future);
+                assert!(inner.is_newer_format_version(), "{inner:?}");
+            }
+            other => panic!("expected the newer-format version refusal, got {other:?} ({err:#})"),
+        }
     }
 
     /// `maintain inspect` names the record a version 2 compaction record

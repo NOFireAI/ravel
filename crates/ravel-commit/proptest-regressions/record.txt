@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 640fbd12fe6a4dcb64ca667554b131d64ab28687b4ea84a1162f5901a43ebc5e # shrinks to record = CompactionRecord { format_version: 3, tenant_hash: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], signal: Metrics, shard: 0, ingest_hour_bucket: 0, level: 1, inputs: [], input_set_hash: [10, 140, 50, 160, 102, 112, 98, 114, 137, 156, 246, 46, 171, 201, 56, 90, 24, 118, 100, 99, 134, 111, 250, 124, 221, 134, 11, 249, 6, 8, 149, 203], parts: [], created_unix_ns: 0, superseded_record_key: "t/00000000000000000000000000000000/m/c/0000/19700101T00/l1.0000000000000000.cmt", count_index: Some(CountIndexRef { kind: 0, container_version: 0, blake3: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], size: 0 }) }

@@ -12,6 +12,7 @@ t/<tenant_hash>/m/l1/<shard>/<ingest_hour>/<input_set_hash16>.<part:04>.<hash16>
 t/<tenant_hash>/m/c/<shard>/<ingest_hour>/l1.<input_set_hash16>.cmt       compaction record
 t/<tenant_hash>/m/c/<shard>/<ingest_hour>/rw.<input_set_hash16>.cmt       rewrite record (selective erasure; ADR-0064)
 t/<tenant_hash>/m/c/<shard>/<ingest_hour>/retire.tmb                      retention tombstone
+t/<tenant_hash>/<signal>/cidx/<shard>/<ingest_hour>/<input_set_hash16>.<blake3_16>.cidx   derived count index (immutable, logs only; ADR-5255; written only with `count_index_build` on, see "Derived-index objects")
 t/<tenant_hash>/m/maint/<shard>/cursor                                    advisory scan cursor
 t/<tenant_hash>/<signal>/maint/migrate/<family>/cursor                  advisory migrate cursor (one per tenant, signal and format family; CAS-mutable)
 t/<tenant_hash>/<signal>/maint/unn/<shard>/<ingest_hour>/retire.unn     retention unnamed-since marker (CreateIfAbsent, immutable; ADR-1133)
@@ -648,11 +649,15 @@ and the CAS read/write helpers.
 - Marker body byte layout and checksum coverage: see "Idempotency marker
   body layout" below.
 - `input_set_hash16`: first 16 hex chars of the compaction record's
-  `input_set_hash`. For a version 1 record that is the blake3 digest over its
-  sorted `inputs` list (canonical encoding, sorted by
-  `(writer_id, writer_epoch, writer_seq)`); for a version 2 record it is the
-  superseding-record hash described under "Version 2 compaction record"
-  below. `hash16` on an L1 segment is the
+  `input_set_hash`. For a record with an empty `superseded_record_key` (any
+  version 1 record, and a version 3 record that supersedes nothing) that is
+  the blake3 digest over its sorted `inputs` list (canonical encoding, sorted
+  by `(writer_id, writer_epoch, writer_seq)`); for a record that sets it
+  (version 2, or version 3) it is the superseding-record hash described under
+  "Superseding compaction record" below. The choice is by content, never by
+  `format_version`, and `count_index` is in neither preimage (ADR-5255
+  decision 5), so an index-on and an index-off record of the same inputs
+  share one key. `hash16` on an L1 segment is the
   part object's own blake3, same convention as an L0 data key. `part` is
   zero-padded 4 digits.
 - Compaction records, rewrite records, and the retention tombstone live in
@@ -688,41 +693,92 @@ and the CAS read/write helpers.
   retains erased-and-rewritten data past `R` with no path to deletion, and a
   sweep blind to it can never see the bucket empty.
 - Format-version gate on read (ADR-0066 decision 2). A compaction record
-  carries a `format_version` in {1, 2} and a retention tombstone one of 1, and
-  every production reader decodes them through
+  carries a `format_version` in {1, 2, 3} and a retention tombstone one of 1,
+  and every production reader decodes them through
   `ravel_commit::record::decode_compaction` and `decode_tombstone`, which
   validate that version against the supported set and return a typed
   `RecordError::UnsupportedRecordFormatVersion` naming the record kind and the
-  version seen. A record a future writer stamps at a version this build does
-  not know is refused, never read as a known version: supersession is the
-  load-bearing consumer, so a misread compaction record would let the sweeper
-  delete a live L0 input or the resolver skip one. The raw `prost` decode,
-  which skips this gate, is confined to test helpers.
-- Version 2 compaction record (ADR-0066, "force 2 for compaction parts, a
-  superseding compaction record" amendment). A `format_version = 2`
-  `CompactionRecord` re-encodes an existing compaction record: it copies that
-  record's `inputs` verbatim and names it in `superseded_record_key`, and it
-  supersedes the record it names. Its `input_set_hash` is
+  version seen. A rewrite record carries one in {1, 2}, checked by
+  `ravel_commit::erasure::decode_rewrite`
+  (`ErasureError::UnsupportedRewriteFormatVersion`). A record a future writer
+  stamps at a version this build does not know is refused by those decoders,
+  never read as a known version: supersession is the load-bearing consumer,
+  so a misread compaction record would let the sweeper delete a live L0 input
+  or the resolver skip one. For compaction records and tombstones the raw
+  `prost` decode, which skips this gate, is confined to test helpers and to
+  `compat init`'s census, which reads only the version from it and then
+  decodes through the gated decoder. Four
+  production paths still decode a rewrite record with the raw `prost` decode
+  and so skip its version check: the late-write census
+  (`ravel_maintain::late_writes`), `compat certify`
+  (`ravel_maintain::compat_certify`), and two reads in `migrate`
+  (`ravel_maintain::migrate`, its re-audit reader and its migrate walk).
+- Superseding compaction record (ADR-0066, "force 2 for compaction parts, a
+  superseding compaction record" amendment): a `CompactionRecord` with a
+  non-empty `superseded_record_key`, at `format_version` 2, or 3 when it also
+  carries `count_index`. It re-encodes an existing compaction record: it
+  copies that record's `inputs` verbatim and names it in
+  `superseded_record_key`, and it supersedes the record it names. Its
+  `input_set_hash` is
   `ravel_commit::erasure::compute_superseding_compaction_input_set_hash` over
   `(inputs, superseded_record_key)`, a domain distinct from the version 1 and
   rewrite hashes, so its key keeps the `l1.<input_set_hash16>.cmt` shape and
   differs from its predecessor's. Decoding refuses a version 2 record whose
-  `superseded_record_key` is empty, is not a compaction record key (a rewrite
-  record key included), is not the canonical rendering of the key it parses
-  to (lowercase hex in the tenant and `hash16` fields, exactly as
-  `keys::compaction_record_key` renders it), names a different tenant,
-  signal, shard or hour bucket, or whose `input_set_hash` is not that hash,
-  and refuses a version 1 record that sets the field. The seal-divergence
-  check (`catalog verify`, scrub) recomputes each compaction record's hash for
-  its own version: the version 1 hash over `inputs` for a version 1 record,
-  the version 2 hash over `(inputs, superseded_record_key)` for a version 2
-  record. Resolution honours its supersession (step 3 of "Snapshot
-  resolution" below), and refuses a bucket where a version 2 record's inputs
+  `superseded_record_key` is empty, refuses a superseding record whose key is
+  not a compaction record key (a rewrite record key included), is not the
+  canonical rendering of the key it parses to (lowercase hex in the tenant
+  and `hash16` fields, exactly as `keys::compaction_record_key` renders it),
+  names a different tenant, signal, shard or hour bucket, or whose
+  `input_set_hash` is not that hash, and refuses a version 1 record that sets
+  the field. The seal-divergence check (`catalog verify`, scrub) recomputes
+  each compaction record's hash from its content
+  (`ravel_commit::record::expected_compaction_input_set_hash`): the plain hash
+  over `inputs` when `superseded_record_key` is empty, the superseding hash
+  over `(inputs, superseded_record_key)` when it is set, whatever the version.
+  Resolution honours its supersession (step 3 of "Snapshot
+  resolution" below), and refuses a bucket where a superseding record's inputs
   differ from those of the present record it names. The superseded-input
   sweep reclaims the record it names, with that record's parts, once the
-  version 2 record's protection horizon has passed (docs/deletion-and-gc.md,
+  superseding record's protection horizon has passed (docs/deletion-and-gc.md,
   the superseded-input row). No writer produces a version 2 record yet, so
   that reclamation has nothing to act on until the writer ships.
+- Version 3 compaction record and version 2 rewrite record (ADR-5255 decision
+  5). `CompactionRecord` field 12 and `RewriteRecord` field 12,
+  `count_index`, are a `CountIndexRef` (kind, container version, blake3, size)
+  naming the derived count index (`.cidx`) over the record's output parts. A
+  record's version is stamped from its content
+  (`ravel_commit::record::compaction_format_version_for`,
+  `ravel_commit::erasure::rewrite_format_version_for`): a compaction record is
+  version 3 exactly when it sets `count_index`, superseding or not, else 2
+  when it sets `superseded_record_key`, else 1; a rewrite record is version 2
+  exactly when it sets `count_index`, else 1. Decoding refuses a version 3
+  compaction record or a version 2 rewrite record without the field
+  (`RecordError::MissingCountIndex`, `ErasureError::MissingCountIndex`), and a
+  lower version that sets it (`RecordError::CountIndexBelowVersionThree`,
+  `ErasureError::CountIndexOnVersionOne`). A set field must name a kind above
+  0, a container version above 0, a 32-byte blake3 and a size above 0, or
+  decoding refuses the record (`RecordError::InvalidCountIndex`,
+  `ErasureError::InvalidCountIndex`). Kind 1 is the count index; decoding
+  keeps any other non-zero kind unchanged rather than refusing the record,
+  because ADR-5255 decision 3 has a reader that does not know a kind treat
+  the index as incompatible and scan; no reader consumes the field yet. The
+  field is outside every `input_set_hash` preimage for both record types, so
+  it changes neither key.
+  The version rises with the field rather than the field being additive
+  because an older build that ignored it would supersede, retire or erase the
+  record without deleting its index. A build from before this field refuses a
+  version 3 compaction record through `decode_compaction`, and a version 2
+  rewrite record through `decode_rewrite`, though not on the four raw-decode
+  paths named above. A build with this change reads both versions but does
+  not yet delete a count-index object when its record is superseded, retired
+  or erased: ADR-5255 decision 8 adds that. A compaction record is version
+  3 exactly when its run published a count index, which needs
+  `CompactorConfig::count_index_build` on and `didx` active at 1 under a
+  `compaction-record` ceiling of 3 or more (compaction and `maintain
+  migrate`, `crates/ravel-maintain/src/publish.rs`). No server or CLI
+  command turns the build on yet, so the records those binaries write are
+  version 1 or 2 (compaction). No writer sets the rewrite record's
+  `count_index` yet: every rewrite record this build writes is version 1.
 - Selective-erasure request and completion records (ADR-0064 decision 1) live
   under a separate `t/<tenant_hash>/<signal>/del/` prefix, not in `c/`, so the
   bucket-resolution LIST never sees them; the resolver LISTs `del/` once per
@@ -2927,6 +2983,38 @@ so a superseded L0 record is excluded from the ground truth rather than reported
 missing. Level-1 entries are counted but not diffed, since they have no L0
 commit record to match.
 
+A part header also carries `count_indexes` (`SnapshotPartHeader` field 9,
+ADR-5255 decision 5): one `CountIndexCatalogRef` (shard, ingest hour,
+`input_set_hash`, kind, container version, blake3, size) per live compaction
+or rewrite record whose level-1 entries the part holds and whose record
+carries `count_index` (field 12). The fold copies it from the live record of
+each bucket it classifies, keeps the copy a previous part's header holds for a
+record it does not re-read this fold, and writes the references of the
+records the part's own level-1 entries come from, in entry order
+(`crates/ravel-catalog/src/fold/count_index_refs.rs`). When a re-encode drops
+a record's entries (the record is superseded, or its hour is dropped), its
+reference goes with them. A part carried forward by reference keeps its
+header, references included, and so does a part whose retired hour is hidden
+through the HEAD ref's `retired_hours` rather than a re-encode. The list is
+strictly sorted by `(ingest_hour, shard, input_set_hash)`, one reference per
+record, each with a 32-byte `input_set_hash` and `blake3`, a kind, container
+version and size above 0 (any non-zero kind, as for the record field), and
+each naming a
+record a level-1 entry of the same part comes from; `decode_part` refuses a
+part that breaks any of these with a typed `SnapshotFormatError`, and the
+encoder refuses to write one. The field is additive, with no `.csnap`
+envelope, `SnapshotPartHeader.format_version` or HEAD version bump: a part an
+older fold wrote, or rebuilt without the field, decodes with an empty list,
+which ADR-5255 decision 9's reader (not yet built) is to report as a missing
+index, and ADR-5255 decision 8 keys deletion of an index on the records, not
+on the catalog. An empty list encodes byte for byte what the pre-field
+writer wrote (a checked-in part written by the pre-field encoder,
+`crates/ravel-catalog/tests/fixtures/pre_count_index_part_v1.csnap`, pins
+it), so no existing part changes its content address. A record carries field 12
+only when its run had `count_index_build` on, which no server or CLI command
+of this build sets, so on a store this build's servers and CLI wrote every
+part's list is empty.
+
 Config discipline: `max_flush_lifetime` and `clock_skew_allowance` may only
 be raised for writers after every folder's seal computation uses the raised
 values (deployment ordering: folders before writers). Lowering them is
@@ -3428,7 +3516,8 @@ kept at least until a fold re-lists those hours.
      previous attempt landed; ack path continues). Different: fatal
      split-brain; crash loudly. With identity pinned, this cannot fire on a
      benign retry.
-4. Ack all requests in the flush with the commit token.
+4. Ack every strict request waiting on the flush with the commit token. A
+   buffered request in the flush was answered at enqueue, with no token.
 
 Crash between 2 and 3 leaves an orphan data object: invisible, GC-eligible
 only after `grace + max_flush_lifetime` with a re-verify before delete
@@ -3515,9 +3604,10 @@ tenant_hash, shard, writer_id, epoch, seq against the commit record.
 Token (opaque to clients): base64url of
 `v2:<shard>:<writer_id>:<epoch>:<seq>:<ingest_hour_bucket>`.
 
-A token fully determines its commit-record key. Ingest acks return one
-token per shard the request's points flushed through; the HTTP/gRPC surface
-carries them as a comma-separated list in `x-ravel-commit-token`.
+A token fully determines its commit-record key. A strict ingest ack returns
+one token per shard the request's points flushed through; the HTTP/gRPC
+surface carries them as a comma-separated list in `x-ravel-commit-token`. A
+buffered ack returns none.
 
 ## Snapshot resolution by listing
 
@@ -3662,18 +3752,19 @@ carries them as a comma-separated list in `x-ravel-commit-token`.
      reached (a bounded, cycle-checked walk; an over-deep or cyclic chain is
      a typed error, never a hang). Every record a rewrite supersedes as a
      whole is added to `superseded_records`.
-   - A **version 2 compaction record** names, in `superseded_record_key`, the
+   - A **superseding compaction record** (version 2, or version 3 when it also
+     carries `count_index`) names, in `superseded_record_key`, the
      compaction record it re-encodes and supersedes (ADR-0066 force 2
-     amendment). Every compaction record a present version 2 record names is
+     amendment). Every compaction record a present superseding record names is
      excluded before the overlap components below are formed: its parts are
      not included and its inputs do not join `excluded` on its account (the
-     version 2 record names the same inputs). Decoding sees one record and
-     cannot check that equality, so resolution does: a version 2 record
+     superseding record names the same inputs). Decoding sees one record and
+     cannot check that equality, so resolution does: a superseding record
      whose deduplicated input set differs from that of the present record it
      names is a typed error naming both keys, never an exclusion, since
      excluding the predecessor would stop covering an input only it names.
      The check runs before erasure dominance as well as in the overlap
-     selection, so a dominated version 2 record cannot bypass it. Resolve,
+     selection, so a dominated superseding record cannot bypass it. Resolve,
      the token fallback, the index fold, the erasure completion gate and
      `migrate` fail with it; scrub logs it and scrubs every record of that
      hour, and the sweep treats none of the bucket's inputs as superseded.
@@ -3681,10 +3772,10 @@ carries them as a comma-separated list in `x-ravel-commit-token`.
      supersedes C2 supersedes C1 leaves only C3), with the same bounded,
      cycle-checked walk the rewrite chase uses: a cycle or a chain longer
      than the bound is a typed error, never a guess about which record is
-     live. A version 2 record naming a key that is not present excludes
-     nothing. The rewrite chase treats a version 2 record as a link, not an
+     live. A superseding record naming a key that is not present excludes
+     nothing. The rewrite chase treats a superseding record as a link, not an
      end: a rewrite that names one also supersedes the record it names.
-   - **Erasure dominance.** A version 2 record whose predecessor a live
+   - **Erasure dominance.** A superseding record whose predecessor a live
      rewrite record supersedes (directly or through its chain, whether or not
      the predecessor is still present), or whose predecessor is itself
      dominated, is excluded as a whole: its parts re-encode the pre-erasure
@@ -3694,7 +3785,7 @@ carries them as a comma-separated list in `x-ravel-commit-token`.
      resolution, the token fallback (step 5), the index fold, scrub, the
      erasure completion gate and `migrate`. The erasure rewrite pass picks
      the bucket's live record by the same rules: the one record no rewrite
-     chain, no present version 2 record and no dominance excludes. A cycle
+     chain, no present superseding record and no dominance excludes. A cycle
      or an over-deep chain fails the pass with an invariant error carrying
      the catalog's error as text, not with an error type of its own.
      A version 1 compaction record (empty `superseded_record_key`) that no
@@ -3705,11 +3796,11 @@ carries them as a comma-separated list in `x-ravel-commit-token`.
      a compaction that ran over the pre-erasure L0 inputs after the rewrite
      claimed them (a lost or late advisory claim, ADR-1029), so its parts
      may hold an erased subject; the rewrite wins exactly as it does over a
-     dominated version 2 record, and a version 2 record whose predecessor
+     dominated superseding record, and a superseding record whose predecessor
      is a dominated version 1 record is dominated too. A compaction record of
      either version that no rewrite's chain names, that is not dominated, and
      that shares an input with a live rewrite is an overlap conflict and is
-     left to the selection below; a version 2 re-encode carries its
+     left to the selection below; a superseding re-encode carries its
      predecessor's inputs, so it stays a conflict after its version 1
      predecessor is reclaimed. The erasure-request sweep keeps the `.dreq` of
      every request such a rewrite applied while the conflict stands
@@ -3723,21 +3814,21 @@ carries them as a comma-separated list in `x-ravel-commit-token`.
      counted again by each later resolution; the superseded-input sweep's
      evaluation of the rule does not count.
    - **Reclaiming superseded records.** The superseded-input sweep reclaims a
-     record a present version 2 record supersedes, with its parts, as one
-     chain group entered from the version 2 record at the head of the chain
+     record a present superseding record supersedes, with its parts, as one
+     chain group entered from the superseding record at the head of the chain
      and followed to its end (C3 over C2 over C1 reclaims C2 and C1), once
      that record's protection horizon has passed, only when no reachable
      HEAD names any part in the group, and never under a legal hold; parts
      go first and records after, the oldest record first. The group holds
-     no raw L0 input: those are the version 2 record's own inputs, decided
-     by the authoritative-input rule below. A dominated version 2 record
+     no raw L0 input: those are the superseding record's own inputs, decided
+     by the authoritative-input rule below. A dominated superseding record
      joins the chain group of the rewrite whose chain reaches the record it
      names and is deleted with its parts under that group's horizon,
      reachability and hold rules, ahead of the chain's own records and
      newest first. When the record it names is already gone, it joins the
      group of the rewrite whose chain ends at that same absent key, even
      when nothing else of that chain is left; a dominated record no group
-     takes is logged and counted, never skipped silently. A version 2
+     takes is logged and counted, never skipped silently. A superseding
      record naming a key that is not present reclaims nothing. A dominated
      version 1 record joins the group of the rewrite that covers it (the
      rewrite's chain group, or the group over a raw-L0 rewrite's own
@@ -3746,16 +3837,16 @@ carries them as a comma-separated list in `x-ravel-commit-token`.
      dominance is read through the chain's inputs, and the group's horizon
      runs from the newest record it holds, the dominated ones included.
      The sweep treats an input as superseded only where an authoritative
-     record names it both with and without version 2 supersession applied:
+     record names it both with and without that supersession applied:
      while a predecessor is present, excluding it can hand its overlap
      component to another record, and the two views then disagree. It
      treats none of a bucket's inputs as superseded, and reclaims nothing on
-     account of the bucket's version 2 records, when that bucket's
+     account of the bucket's superseding records, when that bucket's
      supersession does not resolve (a cycle, an over-deep chain, or a
-     version 2 record whose inputs differ from its predecessor's): in such
-     a bucket a rewrite's chain group that reaches a version 2 record
+     superseding record whose inputs differ from its predecessor's): in such
+     a bucket a rewrite's chain group that reaches a superseding record
      reclaims nothing at all, since the group is one unit and what the
-     version 2 record supersedes is not known.
+     superseding record supersedes is not known.
    - Include each compaction record's parts and each rewrite record's output
      parts as segment refs, filtered by per-part event bounds, UNLESS that
      record's key is in `superseded_records`. A superseded record's parts are
@@ -3772,10 +3863,10 @@ carries them as a comma-separated list in `x-ravel-commit-token`.
    either (correct under overlap harmlessness; ADR-0018); overlapping input
    sets resolve to one authoritative record per overlap group, whose parts
    are included and whose inputs are excluded, with every input only a losing
-   record names served as a raw L0. The groups are formed after the version
-   2 and dominance exclusions above, so a predecessor and the version 2
-   record that re-encodes it are one record, not a conflict. Either way,
-   alarm loudly.
+   record names served as a raw L0. The groups are formed after the
+   supersession and dominance exclusions above, so a predecessor and the
+   superseding record that re-encodes it are one record, not a conflict.
+   Either way, alarm loudly.
 4. Filter the remaining L0 commit records: [min_event_ts, max_event_ts]
    overlaps the query range.
 5. For each `min_token`: reconstruct its commit key and GET it directly
@@ -4096,6 +4187,72 @@ pinning are unchanged:
    records (ADR-0010 §7); dedup by data key across the snapshot/listing/
    token sources, sort by the dedup total order ("Cross-segment duplicate
    samples" below), return the pinned `Snapshot`.
+
+Count-index references in the resolved snapshot (ADR-5255 decision 9 steps
+1 and 2). A logs resolve through an entry point that returns the parts
+(`Catalog::resolve_pruned_with_parts` and its `_timed` and
+`_and_generations` siblings) also returns, on `SnapshotParts`, the
+`count_indexes` of the part headers it decoded in step 1, for the hours step 3
+served from the parts, which are the hours it collected. A resolve of any other
+signal collects nothing and charges nothing for it, since count indexes serve
+logs only (decision 1; `non_logs_resolve_collects_and_charges_nothing` runs a
+metrics and a spans resolve over a part header that carries a reference). The
+references are read from the parts already decoded, so a logs resolve issues
+the same GETs, LISTs and HEADs as a resolve of the same store that returns no
+parts (`resolve_carries_count_index_refs`). The carriage is charged to the
+catalog's memory budget with the part handles, at the size of every buffer it
+holds (`heap_bytes_is_the_exact_allocation`), and clones of the
+`SnapshotParts` share it (`resolve_carries_count_index_refs`). An hour the part's HEAD ref lists in `retired_hours`
+is not collected: its references are dropped with its entries
+(`retired_hour_refs_are_dropped`).
+
+`SnapshotParts::count_index_groups` groups the level-1 segments the snapshot
+serves by (shard, ingest hour), borrowing the carriage's hashes and
+references. Each group carries `folded_hashes`, the content hashes of every
+level-1 entry the parts serve for it, taken before the event-time window and
+the name filter prune (`group_hashes_are_unpruned`,
+`name_filter_does_not_narrow_the_carriage`; logs parts carry no name postings,
+so today the filter prunes no logs entry), and `other_hashes`, the level-1
+segments the snapshot holds for it from a listing or a token. A token whose
+swept input a compaction published after the fold names joins the folded
+group of its hour that way, under the folded claim, so the reader finds the
+index `stale` (`token_resolved_l1_joins_the_folded_group`). A rewrite's output
+parts are grouped and claimed like a compaction's
+(`rewrite_outputs_are_grouped_and_claimed`). The loser of two overlapping
+compaction records leaves the group with its reference
+(`overlap_loser_leaves_parts_and_ref`). A window over several parts collects
+each part's references and groups (`window_spanning_several_parts`).
+
+Each group's claim is one of four. For a collected hour: the one reference for
+that (shard, ingest hour) (`Single`), `Missing` when there is none, or
+`Overlapping` when two different references name it, from one part header or
+from two parts. Equal references from two parts are one
+(`two_different_refs_overlap`, `equal_refs_from_two_parts_are_one`,
+`two_refs_in_one_header_overlap_through_resolve`). For any other hour the
+claim is `NotCollected`, so a reader never reports `missing` for a group whose
+references it did not check: an hour above the watermark or a window with no
+usable HEAD or part, which the resolve listed (`listed_hours_are_not_collected`,
+`unfolded_store_is_not_collected`),
+a retired hour, any group of a non-logs resolve, and every group of a
+`SnapshotParts` built with `SnapshotParts::new`
+(`uncollected_hours_are_not_collected_not_missing`). A caller that reads
+claims uses the `SnapshotParts` the resolve returned, never one rebuilt with
+`SnapshotParts::new` over the same handles. A listed hour's level-1 parts are
+pruned by event time before they reach the snapshot, so its hashes can be
+incomplete; that is safe because its claim is always `NotCollected`, and
+decision 9 step 5 scans an unfolded object as uncovered.
+
+A reference is matched to its group by (shard, ingest hour) alone, so one
+whose `input_set_hash` names no served entry still comes back with the group's
+hashes (`ref_for_unserved_record_still_claims_its_group`). Level-0 segments,
+the late L0 of a compacted hour included, are in no group
+(`late_l0_is_in_no_group`, `groups_key_on_shard_and_hour`).
+`CountIndexGroup::served_set_equals_objects` compares a group's hashes with an
+index's OBJECTS as sets, ignoring order and repeats: decision 4 (a)'s `stale`
+test (`served_set_equals_objects_is_a_set_comparison`). HEAD validation keeps
+part hour ranges disjoint, so today every group sits in one part and the
+two-part case does not arise from a resolve. No reader consumes the claims
+yet; ADR-5255's index reader is the first.
 
 `SegmentRef.declared_column_stats` is filled on every catalog route
 (ADR-0873 decision 4): from the commit record for a listed or token-resolved
@@ -4421,6 +4578,178 @@ timed-out create PUT, which `object_store` does not retry; about 200 s when the
 adapter retries a 5xx or 429 itself; see docs/object-store-contract.md), plus
 500 ms of waits, with the claim's lease kept by the checkpoint between
 attempts. A retried `Timeout` re-sends the whole part.
+
+## Derived-index objects (ADR-5255)
+
+Normative layout of the derived-index container (`didx`) and its first kind,
+the count index (ADR-5255 decisions 3 and 4). The codec is
+`ravel_codec::didx`. Compaction and `maintain migrate` write it for an RLOG
+output when `CompactorConfig::count_index_build` is on and `didx` is active
+at 1 (`crates/ravel-maintain/src/publish.rs`, ADR-5255 decision 12 step 4);
+no server or CLI command turns the build on yet. ADR-5255 decision 1 builds
+the count index for the logs signal only; alerts and audit RLOG objects get
+none. The codec itself does not check the signal.
+
+### Key
+
+```
+t/<tenant_hash>/<signal>/cidx/<shard>/<ingest_hour>/<input_set_hash16>.<blake3_16>.cidx
+```
+
+`<shard>` (four digits) and `<ingest_hour>` (`YYYYMMDDTHH`, UTC) are written
+as in the key of an L1 segment. `<input_set_hash16>` is the first 8 bytes of the
+publishing record's `input_set_hash`, and `<blake3_16>` the first 8 bytes of
+the object's blake3, both lowercase hex. The key is derivable from a
+`CountIndexRef` and its record, so no reference carries a key string
+(`ravel_codec::didx::cidx_key`, pinned against `l1_part_key` by
+`cidx_key_components_match_l1_part_key`). The object is immutable.
+
+### Layout
+
+Integers are little-endian. The object is, in order:
+
+```
+DICT | PAYLOAD | OBJECTS | SPARSE | META | prefix (24 B) | header | directory | trailer (16 B)
+
+prefix:    magic "RDX1" | container_version u8 | kind u8 | reserved u16 (0)
+           | header_len u32 | dir_len u32 | header_crc32c u32 | dir_crc32c u32
+header:    protobuf DerivedIndexHeader (proto/ravel/catalog.proto)
+directory: one 21-byte entry per section, in object order:
+           kind u8 | offset u64 | len u64 | crc32c u32
+trailer:   prefix_offset u64 | trailer_crc32c u32 | "RDXT"
+```
+
+- Container version 1 (`CONTAINER_VERSIONS`), kind 1 is the count index
+  (`COUNT_INDEX_KIND`). For kind 1 the directory holds exactly five entries,
+  DICT (2), PAYLOAD (4), OBJECTS (1), SPARSE (3), META (5), whose ranges tile
+  `[0, prefix_offset)` in that order with no gap, and
+  `prefix_offset + 24 + header_len + dir_len + 16` is the object size.
+- Checksums, all crc32c: `trailer_crc32c` covers `prefix_offset`;
+  `header_crc32c` covers the prefix's first 16 bytes (magic through
+  `dir_len`) and the header; `dir_crc32c` covers the directory. A directory
+  entry's crc covers its whole section. For OBJECTS, SPARSE and META a tail
+  read checks it; for DICT and PAYLOAD only a whole-object read checks it
+  (`ParsedTail::verify_whole`), because a ranged reader checks each DICT
+  block's and each payload's own crc instead.
+- `DerivedIndexHeader` holds the binding of ADR-5255 decision 4: tenant hash
+  (16 bytes), signal (the `CommitRecord` enum domain), shard, ingest hour,
+  the publishing record's `input_set_hash` (32 bytes), `binding_kind`
+  (`DATA_OBJECTS`), `column_id` (`body`), `token_class` (`WORD`),
+  `tokenizer_rules` and `tokenizer_tables` (`TOKENIZER_ID`, 16 bytes), and
+  `objects_digest`, the blake3 of the OBJECTS section's bytes.
+- OBJECTS: an object count u32 (at least one, at most `MAX_OBJECTS`, ten
+  thousand, since an L1 segment key numbers its part in four digits), then
+  per object its content hash (32 bytes) and its block count u32, in output
+  order. A block's ordinal is its position across the objects in this
+  order. No content hash appears twice, and the block counts sum to META's
+  `total_blocks`.
+- DICT: the terms in strictly ascending byte order, in blocks of 128 (the
+  last block holds the rest). A block is one zstd frame followed by the
+  frame's crc32c (u32). Decompressed, at most 16 KiB: an entry count
+  (varint, 1 to 128), then per entry the shared prefix length with the
+  previous term of the block (varint, 0 for the block's first), the suffix
+  length (varint), the suffix, `df` (varint, at least 1), `rows_total`
+  (varint, at least `df`), the payload form (u8), the payload offset from
+  PAYLOAD's start (varint), the payload length (varint, at least 1) and the
+  payload's crc32c (u32). A term is 1 to 64 bytes. Payloads follow term
+  order and tile PAYLOAD.
+- SPARSE: the DICT block count u32 (`ceil(term_count / 128)`), then per block
+  its first term's length (u8), the first term, and the block's offset from
+  DICT's start (u64; the first is 0, then strictly ascending). A block ends
+  where the next begins, the last at DICT's end.
+- PAYLOAD: one payload per term. Form 0, bitset: a bitset over every block
+  (`ceil(total_blocks / 8)` bytes, block `b` at bit `b % 8` of byte `b / 8`,
+  bits past the last block zero), then each held block's row count minus
+  one, packed in runs. Form 1, dense: every block's row count, zero where the
+  term is absent, packed in runs. A run is up to 128 values: one byte giving
+  the bit width (0 to 64) of its largest value, then the values at that
+  width, least significant bit first, padded with zero bits to a byte. The
+  encoder writes the smaller form and the bitset form on a tie
+  (`payload_form_is_smaller_of_dense_and_bitset`). A payload decodes to
+  exactly `df` blocks whose rows sum to `rows_total`, using all its bytes.
+- META, grammar version 1 (`COUNT_INDEX_GRAMMAR_VERSION`): grammar version
+  u16 (first, so it is read before anything else in META), the rule's
+  divisor u64 and cap u64 (CI(1/16, 4,096) as written by this build), the
+  builder's budget in bytes u64, `total_blocks` u64, `term_count` u64 (at
+  most the cap), the builder id's length u8 (at most 64) and the builder id
+  (UTF-8).
+
+### Reading
+
+A reader reads the object's last 64 KiB (`TAIL_READ_BYTES`), or the whole
+object when it is smaller, and passes it to `parse_tail` with the object's
+size and the binding it expects from the reference and the snapshot. The
+tail parse checks, in order: the trailer, the prefix's magic and
+`header_len`, `header_crc32c`, the container version and kind; then
+container version 1's reserved bytes, `dir_len` and `dir_crc32c`, and the
+one META entry, found by its kind, with its crc and grammar version; then
+the header's binding kind, column, token class and tokenizer identifier
+(`tokenizer_tables` of any length but 16 is an unknown identifier), the
+header's binding against the expected one, kind 1's directory shape, the
+rest of META, OBJECTS (crc, then `objects_digest`) and SPARSE. When OBJECTS
+starts before the bytes given, it returns `NeedMore` with the exact range
+from OBJECTS' start to the start of those bytes, only after every check
+before it has passed, so an index bound elsewhere or under another tokenizer
+costs no second read (`a_wrongly_bound_or_incompatible_index_costs_no_second_read`);
+the reader fetches it and calls again with both joined. A `NeedMore` range
+is at most `MAX_NEED_MORE_BYTES`, 362,451 bytes: the largest OBJECTS (4 +
+36 × `MAX_OBJECTS`), SPARSE (4 + 32 × 73) and META (43 + 64) the encoder
+writes together, which an object of `MAX_OBJECTS` objects, 4,096 terms of 64 bytes
+and a 64-byte builder id reaches exactly. A larger range is `Corrupt`
+(`need_more_is_capped_at_the_largest_tail_sections`). The encoder refuses an
+output with no blocks, which a reader would call `Corrupt`
+(`encode_refuses_an_output_with_no_blocks`). At 4,096 terms of 64 bytes and
+a 64-byte builder id, the bytes from OBJECTS' start to the object's end measured 63,920 at 1,700
+objects, so the 64 KiB tail holds them up to 1,744 objects (derived: 2,720
+bytes besides the 36 per object), and 1,800 objects take the second read
+(`tail_read_holds_sections_up_to_1700_objects`). The reader then fetches the
+one DICT block `ParsedTail::dict_block_for` names (`lookup_term`), and the
+one payload the entry names (`decode_payload`), each checked against its own
+crc.
+
+Every byte a reader interprets, other than the two magics it compares with
+constants, is under a crc it checks on the range it fetched. Any crc
+mismatch, grammar break, binding difference or `objects_digest` mismatch is
+`DidxError::Corrupt`, naming the section. In an object whose crcs pass, a
+container version, kind, META grammar version, binding kind, column, token
+class or tokenizer identifier this build does not know is
+`DidxError::Incompatible`, not `Corrupt`, for any object that keeps the
+framing of "What later versions keep" below; a reader treats the index as
+`incompatible` and scans (ADR-5255 decision 4 (b)). Decision 4 (a), the set
+comparison against the snapshot's served objects, is the reader's and is
+not part of the codec.
+
+### What later versions keep
+
+A version 1 reader tells an unknown container version or kind from a
+corrupt object using only the framing below, so every later container
+version keeps it:
+
+- the 16-byte trailer at the object's end: `prefix_offset` u64,
+  `trailer_crc32c` u32 over `prefix_offset`, then `RDXT`;
+- at `prefix_offset`, a 24-byte prefix whose bytes 0..4 are `RDX1`, byte 4
+  the container version, byte 5 the kind, bytes 8..12 `header_len` u32 and
+  bytes 16..20 `header_crc32c` u32, covering prefix bytes 0..16 and the
+  header;
+- the header right after the prefix, ending at or before the trailer;
+- the prefix, header and anything after them before the trailer span at
+  most `MAX_NEED_MORE_BYTES`, so a prefix outside the bytes given costs one
+  bounded read.
+
+Prefix bytes 6..8, 12..16 and 20..24, the directory and the sections belong
+to the container version: a version 1 reader checks the reserved bytes,
+`dir_len` and `dir_crc32c` only after it knows the version is 1. Within
+container version 1, kind 1 finds its grammar version from rules every later
+grammar version of kind 1 keeps: the directory, in 21-byte entries, holds
+exactly one entry of kind 5 (META), whose range lies before the prefix and
+starts at most `MAX_NEED_MORE_BYTES` before it, and whose first two bytes are
+the grammar version u16 under the entry's crc. The number, order and kinds
+of the other entries belong to the grammar version, as does everything in
+META after the version. `unknown_container_kind_or_grammar_is_incompatible`
+reads as `Incompatible` a container version 2 that writes its own prefix
+bytes 6..8, 12..16 and 20..24 and bytes between the directory and the
+trailer, a kind 2 with a smaller directory and header, and grammar version 2
+objects with a sixth section, a reordered directory or META first.
 
 ## Online resharding (ADR-0052)
 

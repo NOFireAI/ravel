@@ -4,11 +4,29 @@
 //! bytes. On `AlreadyExists` a racing or prior run won; the loser verifies the
 //! winner's parts and converges. Two records with different `input_set_hash`
 //! in one sealed bucket is an invariant breach that alarms and stops.
+//!
+//! An output whose count index was built (ADR-5255 decision 7) has it
+//! encoded, within the builder budget, and PUT `CreateIfAbsent` before the
+//! record, which then names it in field 12 and is version 3. The `didx`
+//! answer and the `compaction-record` ceiling gate only that: an output
+//! they leave without an index publishes as it would with the build off, and
+//! the run goes on (the ADR's writer-scope amendment). The erasure rewrite
+//! of a logs output publishes its index through the same staging, finish and
+//! winner-check steps, gated on the `rewrite-record` ceiling allowing
+//! version 2 ([`IndexCarrier`]).
 
 use prost::Message;
+use ravel_catalog::compat::{FAMILY_COMPACTION_RECORD, FAMILY_DIDX, FAMILY_REWRITE_RECORD};
+use ravel_codec::count_index::AbandonCause;
+use ravel_codec::didx::{
+    CONTAINER_VERSION_1, COUNT_INDEX_KIND, CountIndexBinding, CountIndexMeta, CoveredObject,
+    DICT_BLOCK_TERMS, DictEntry, ENCODE_TABLE_BYTES, MAX_OBJECTS, encode_count_index,
+    encode_scratch_bytes, encode_working_bytes, encoded_count_index_len,
+};
+use ravel_codec::tokenizer::TOKEN_MAX_BYTES;
 use ravel_commit::keys;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, StoreError, UploadChecksum};
-use ravel_proto::commit::v1::{CompactionInputIdentity, CompactionRecord};
+use ravel_proto::commit::v1::{CompactionInputIdentity, CompactionRecord, CountIndexRef};
 
 use crate::bucket::Bucket;
 use crate::build::BuiltPart;
@@ -18,6 +36,12 @@ use crate::error::{MaintainError, Result};
 use crate::read::InputRecord;
 use crate::request_ledger::{
     RequestLedger, RequestPhase, note_get, note_metadata, note_put, request_timer,
+};
+use crate::rlog::count_index::{
+    CountIndexPublication, NOT_CONFIRMED_HEAD_FAILED, NOT_CONFIRMED_REPUT_FAILED,
+    NOT_PUBLISHED_DEADLINE, NOT_PUBLISHED_DIDX_INACTIVE, NOT_PUBLISHED_DIDX_REFUSED,
+    NOT_PUBLISHED_ENCODE_FAILED, NOT_PUBLISHED_NO_POLICY, NOT_PUBLISHED_OBJECTS_MISMATCH,
+    NOT_PUBLISHED_PUT_FAILED, NOT_PUBLISHED_RECORD_CEILING, OutputCountIndex,
 };
 
 /// What publishing did.
@@ -139,6 +163,7 @@ pub async fn publish_record_with_conservation(
         input_identities(inputs),
         input_set_hash,
         parts,
+        None,
         start_ns,
         conservation,
     )
@@ -149,7 +174,8 @@ pub async fn publish_record_with_conservation(
 /// given: `identities` is what the record names, one per entry of `inputs`,
 /// whose sample counts the parts must conserve. An `identities` whose length
 /// differs from `inputs`' is refused with [`MaintainError::Invariant`] before
-/// the conservation gate, and nothing is written.
+/// the conservation gate, and nothing is written. `count_index` is the
+/// output's built index, published as [`publish_compaction_record`] says.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish_identities_with_conservation(
     store: &dyn ObjectStoreBackend,
@@ -160,6 +186,7 @@ pub(crate) async fn publish_identities_with_conservation(
     identities: Vec<CompactionInputIdentity>,
     input_set_hash: &[u8; 32],
     parts: &[BuiltPart],
+    count_index: Option<&OutputCountIndex>,
     start_ns: i64,
     conservation: impl ConservationPredicate,
 ) -> Result<PublishOutcome> {
@@ -182,15 +209,17 @@ pub(crate) async fn publish_identities_with_conservation(
         1,
         input_set_hash,
         parts,
+        count_index,
         start_ns,
         conservation,
     )
     .await
 }
 
-/// Publish a version 2 compaction record (ADR-0066, the force 2 amendment)
-/// that supersedes `predecessor`, the record at `predecessor_key`, with
-/// `parts` as its re-encoded part set.
+/// Publish a compaction record (ADR-0066, the force 2 amendment) that
+/// supersedes `predecessor`, the record at `predecessor_key`, with `parts` as
+/// its re-encoded part set: version 2, or version 3 when it names a count
+/// index.
 ///
 /// The record's inputs are copied verbatim from the predecessor, its
 /// `superseded_record_key` names it, and its `input_set_hash` is the version 2
@@ -200,7 +229,9 @@ pub(crate) async fn publish_identities_with_conservation(
 /// is the predecessor's, the level the re-encoded parts' footers carry.
 /// Everything else is [`publish_record_with_conservation`]'s protocol unchanged: the
 /// abandonment deadline, the `CreateIfAbsent` record PUT under the canonical
-/// key for the stored hash, and the convergence on an equal winner.
+/// key for the stored hash, and the convergence on an equal winner. A
+/// `count_index` is published as [`publish_compaction_record`] says, and
+/// then makes the record version 3.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish_superseding_record(
     store: &dyn ObjectStoreBackend,
@@ -211,6 +242,7 @@ pub(crate) async fn publish_superseding_record(
     predecessor: &CompactionRecord,
     input_set_hash: &[u8; 32],
     parts: &[BuiltPart],
+    count_index: Option<&OutputCountIndex>,
     start_ns: i64,
     conservation: impl ConservationPredicate,
 ) -> Result<PublishOutcome> {
@@ -237,19 +269,42 @@ pub(crate) async fn publish_superseding_record(
         predecessor.level,
         input_set_hash,
         parts,
+        count_index,
         start_ns,
         conservation,
     )
     .await
 }
 
-/// The publish protocol both record versions share. `input_sample_counts` is
-/// what the record's parts must conserve; `superseded_record_key` is `Some`
-/// for a version 2 record and `None` for version 1. `level` is the record's
-/// level: 1 for a compaction of L0 inputs, the predecessor's for a version 2
-/// record. Every compaction record today is at level 1, which is also what
-/// the logs and spans codecs stamp in their part footers and what the query
-/// path's L1 identity check accepts.
+/// The publish protocol every compaction record version shares.
+/// `input_sample_counts` is what the record's parts must conserve;
+/// `superseded_record_key` is `Some` for a superseding record (version 2, or
+/// 3 with an index) and `None` for a compaction of L0 inputs (version 1, or 3
+/// with an index). `level` is the record's level: 1 for a compaction of L0
+/// inputs, the predecessor's for a superseding record. Every compaction
+/// record today is at level 1, which is also what the logs and spans codecs
+/// stamp in their part footers and what the query path's L1 identity check
+/// accepts.
+///
+/// `count_index` is the output's built index. Past the conservation gate,
+/// and outside a dry run, [`stage_count_index`] encodes and PUTs it when
+/// `didx` is active and the run allows `compaction-record` 3, and the record
+/// names it in field 12. Compaction's run allows it through its
+/// `compaction-record` ceiling; the force-2 re-encode's run checks
+/// `compaction-record` as a written family, so it allows 3 only when that
+/// family's active version is 3 ([`count_index_gate`]). When `count_index` is `Some`, the
+/// `max_compaction_lifetime` deadline is checked again after the staging,
+/// whether it PUT the index or not, so a run past it publishes no record and
+/// leaves any index it PUT to the unreferenced sweep. A dry run stages
+/// nothing but keeps this recheck, so it reports the `Abandoned` a real run
+/// would. The record's
+/// `created_unix_ns` is the clock reading of the last deadline check before
+/// the record PUT. Once the record is
+/// this run's, an index whose PUT answered that the key exists is
+/// HEAD-checked and PUT again if absent, also when a part fails its check;
+/// once it is another run's, the index the winner names is HEAD-checked
+/// ([`check_winner_index`]). No outcome of the index fails the run beyond the
+/// compat check every PUT makes.
 #[allow(clippy::too_many_arguments)]
 async fn publish_compaction_record(
     store: &dyn ObjectStoreBackend,
@@ -262,18 +317,12 @@ async fn publish_compaction_record(
     level: u32,
     input_set_hash: &[u8; 32],
     parts: &[BuiltPart],
+    count_index: Option<&OutputCountIndex>,
     start_ns: i64,
     conservation: impl ConservationPredicate,
 ) -> Result<PublishOutcome> {
-    // Abandonment mirror of the writer interlock: past the deadline, a run
-    // must never publish, so the sweeper's unreferenced-part rule stays safe.
     let now = clock.now_ns();
-    if now.saturating_sub(start_ns) > config.max_compaction_lifetime_ns {
-        tracing::warn!(
-            elapsed_ns = now.saturating_sub(start_ns),
-            "compaction run exceeded max_compaction_lifetime; abandoning without publish"
-        );
-        crate::compact::note_share_route_abandoned(config);
+    if past_deadline(config, now, start_ns) {
         return Ok(PublishOutcome::Abandoned);
     }
 
@@ -303,12 +352,8 @@ async fn publish_compaction_record(
     }
 
     let signal = ravel_commit::signal::to_proto(bucket.signal) as i32;
-    let format_version = match superseded_record_key {
-        Some(_) => ravel_commit::record::COMPACTION_SUPERSEDING_FORMAT_VERSION,
-        None => 1,
-    };
-    let record = CompactionRecord {
-        format_version,
+    let mut record = CompactionRecord {
+        format_version: 0,
         tenant_hash: bucket.tenant_hash.0.to_vec(),
         signal,
         shard: bucket.shard,
@@ -319,7 +364,51 @@ async fn publish_compaction_record(
         parts: parts.iter().map(|p| p.part.clone()).collect(),
         created_unix_ns: now,
         superseded_record_key: superseded_record_key.unwrap_or_default().to_string(),
+        count_index: None,
     };
+    // The index is PUT before the record and only for a record that is PUT:
+    // a dry run assembles the record without it.
+    let staged_index = if config.dry_run {
+        None
+    } else {
+        stage_count_index(
+            store,
+            config,
+            bucket,
+            IndexCarrier::Compaction,
+            input_set_hash,
+            parts,
+            count_index,
+        )
+        .await?
+    };
+    // The index's sizing, encode and PUT, with the PUT's retries, run after
+    // the check above whatever their outcome, so a run that had an index
+    // checks the deadline again before the record PUT. The record's
+    // `created_unix_ns` is the reading of the last check it passed. An index
+    // already PUT is left to the unreferenced sweep; one that was not already
+    // has its reason on the report.
+    if count_index.is_some() {
+        let now = clock.now_ns();
+        if past_deadline(config, now, start_ns) {
+            if staged_index.is_some() {
+                note_publication(
+                    config,
+                    bucket,
+                    IndexCarrier::Compaction,
+                    CountIndexPublication::NotPublished {
+                        reason: NOT_PUBLISHED_DEADLINE,
+                    },
+                );
+            }
+            return Ok(PublishOutcome::Abandoned);
+        }
+        record.created_unix_ns = now;
+    }
+    if let Some(staged) = &staged_index {
+        record.count_index = Some(staged.reference.clone());
+    }
+    ravel_commit::record::stamp_compaction_format_version(&mut record);
 
     let record_key = keys::compaction_record_key_for(&record)?;
     let payload = bytes::Bytes::from(record.encode_to_vec());
@@ -335,10 +424,10 @@ async fn publish_compaction_record(
 
     // Dry-run: the record and its key are assembled identically, but the
     // publishing PUT is skipped and the outcome reported is Published; the
-    // convergence/repair path is never dry-run reachable. A version 1 record
-    // reaches here only for a bucket with no compaction record
-    // (compact_bucket returns AlreadyCompacted otherwise). A version 2 record
-    // reaches here for a bucket that holds its predecessor, but only when the
+    // convergence/repair path is never dry-run reachable. A record over L0
+    // inputs reaches here only for a bucket with no compaction record
+    // (compact_bucket returns AlreadyCompacted otherwise). A superseding
+    // record reaches here for a bucket that holds its predecessor, but only when the
     // planning listing held no record superseding that predecessor (the
     // selector would have excluded the predecessor and the run planned from
     // the superseding record instead), so no record existed at this key when
@@ -370,7 +459,14 @@ async fn publish_compaction_record(
             // parts now that the record is durable; a missing one fails loud with
             // a re-runnable typed error rather than leaving the record pointing
             // at a part the bounded compactor can no longer repair.
-            verify_already_existed_parts(store, parts, ledger).await?;
+            let verified = verify_already_existed_parts(store, parts, ledger).await;
+            // The record names the index whether or not every part verified,
+            // so the index is checked on both paths.
+            if let Some(staged) = staged_index {
+                finish_published_index(store, config, bucket, IndexCarrier::Compaction, staged)
+                    .await;
+            }
+            verified?;
             tracing::info!(key = %record_key, parts = parts.len(), "compaction record published");
             Ok(PublishOutcome::Published)
         }
@@ -383,10 +479,558 @@ async fn publish_compaction_record(
                 parts,
                 ledger,
                 config,
+                bucket,
+                staged_index.map(|s| s.key),
             )
             .await
         }
         Err(e) => Err(MaintainError::Store(e)),
+    }
+}
+
+/// Abandonment mirror of the writer interlock: past the
+/// `max_compaction_lifetime` deadline at `now`, a run must never publish, so
+/// the sweeper's unreferenced-part rule stays safe. Logs and counts the
+/// abandonment when it is past.
+fn past_deadline(config: &CompactorConfig, now: i64, start_ns: i64) -> bool {
+    if now.saturating_sub(start_ns) <= config.max_compaction_lifetime_ns {
+        return false;
+    }
+    tracing::warn!(
+        elapsed_ns = now.saturating_sub(start_ns),
+        "compaction run exceeded max_compaction_lifetime; abandoning without publish"
+    );
+    crate::compact::note_lifetime_abandon(config);
+    true
+}
+
+/// What the META of an index this build writes names it by.
+const COUNT_INDEX_BUILDER_ID: &str = concat!("ravel-maintain ", env!("CARGO_PKG_VERSION"));
+
+/// A count index PUT before its record, held until the record's PUT
+/// resolves.
+pub(crate) struct StagedIndex {
+    /// Field 12 of the record that names it.
+    pub(crate) reference: CountIndexRef,
+    pub(crate) key: String,
+    bytes: bytes::Bytes,
+    /// The PUT answered that the key exists.
+    already_existed: bool,
+}
+
+/// The record that names an output's count index in field 12: its
+/// `sys/compat` family, and the version a record carrying the field is
+/// stamped at, which that family's ceiling must allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexCarrier {
+    /// A `CompactionRecord`, version 3 with field 12.
+    Compaction,
+    /// An erasure rewrite's `RewriteRecord`, version 2 with field 12.
+    Rewrite,
+}
+
+impl IndexCarrier {
+    fn family(self) -> &'static str {
+        match self {
+            IndexCarrier::Compaction => FAMILY_COMPACTION_RECORD,
+            IndexCarrier::Rewrite => FAMILY_REWRITE_RECORD,
+        }
+    }
+
+    fn version(self) -> u32 {
+        match self {
+            IndexCarrier::Compaction => ravel_commit::record::COMPACTION_COUNT_INDEX_FORMAT_VERSION,
+            IndexCarrier::Rewrite => ravel_commit::erasure::REWRITE_COUNT_INDEX_FORMAT_VERSION,
+        }
+    }
+
+    /// The record's name in log lines.
+    fn record(self) -> &'static str {
+        match self {
+            IndexCarrier::Compaction => "compaction record",
+            IndexCarrier::Rewrite => "rewrite record",
+        }
+    }
+
+    /// The index the record encoded as `bytes` names, or `None` when it names
+    /// none or does not decode.
+    fn named_index(self, bytes: &[u8]) -> Option<crate::count_index_gc::IndexTarget> {
+        match self {
+            IndexCarrier::Compaction => ravel_commit::record::decode_compaction(bytes)
+                .ok()
+                .and_then(|w| crate::count_index_gc::compaction_index(&w).ok().flatten()),
+            IndexCarrier::Rewrite => ravel_proto::commit::v1::RewriteRecord::decode(bytes)
+                .ok()
+                .and_then(|w| crate::count_index_gc::rewrite_index(&w).ok().flatten()),
+        }
+    }
+}
+
+/// Leaves `publication` of `bucket`'s output on the installed report, with
+/// its log line naming the `carrier` record.
+pub(crate) fn note_publication(
+    config: &CompactorConfig,
+    bucket: &Bucket,
+    carrier: IndexCarrier,
+    publication: CountIndexPublication,
+) {
+    let record = carrier.record();
+    match &publication {
+        CountIndexPublication::Published { key, size, reput } => tracing::info!(
+            signal = ?bucket.signal,
+            shard = bucket.shard,
+            ingest_hour_bucket = bucket.ingest_hour_bucket,
+            key = %key,
+            size,
+            reput,
+            "count index published; the {record} names it"
+        ),
+        CountIndexPublication::NotConfirmed { key, size, reason } => tracing::warn!(
+            signal = ?bucket.signal,
+            shard = bucket.shard,
+            ingest_hour_bucket = bucket.ingest_hour_bucket,
+            key = %key,
+            size,
+            reason = %reason,
+            "count index named by the {record} and not confirmed present"
+        ),
+        CountIndexPublication::LostRace { own_key, winner } => tracing::info!(
+            signal = ?bucket.signal,
+            shard = bucket.shard,
+            ingest_hour_bucket = bucket.ingest_hour_bucket,
+            own_key = ?own_key,
+            winner_key = ?winner.as_ref().map(|w| &w.0),
+            winner_present = ?winner.as_ref().map(|w| w.1),
+            "count index not named: another run's {record} won"
+        ),
+        CountIndexPublication::NotPublished { reason } => tracing::warn!(
+            signal = ?bucket.signal,
+            shard = bucket.shard,
+            ingest_hour_bucket = bucket.ingest_hour_bucket,
+            reason = %reason,
+            "count index not published; the {record} is published without it"
+        ),
+    }
+    if let Some(report) = &config.count_index_report {
+        report.note_publication(publication);
+    }
+}
+
+/// The `didx` container version this run's records may name an index at:
+/// the version `didx` answers for the bucket, when the ceiling the run
+/// started with for `family`, the family of the record that names the index,
+/// allows `version`, the version that record is then stamped at. Otherwise
+/// the reason the output publishes without one. No answer fails the run.
+/// A run that checked `family` as a written family rather than a ceiling, as
+/// the force-2 re-encode checks `compaction-record`, is bounded by that
+/// family's active version the same way.
+fn count_index_gate(
+    config: &CompactorConfig,
+    family: &'static str,
+    version: u32,
+) -> std::result::Result<u8, &'static str> {
+    if config.compat_policy.is_none() {
+        return Err(NOT_PUBLISHED_NO_POLICY);
+    }
+    // A policy without a run started no ceiling, so allows no higher version.
+    let Some(run) = config.compat_run.as_ref() else {
+        return Err(NOT_PUBLISHED_RECORD_CEILING);
+    };
+    match run.optional_version(FAMILY_DIDX) {
+        Err(refusal) => {
+            tracing::warn!(
+                family = FAMILY_DIDX,
+                refusal = %refusal,
+                "count index: the didx write policy refused"
+            );
+            Err(NOT_PUBLISHED_DIDX_REFUSED)
+        }
+        Ok(0) => Err(NOT_PUBLISHED_DIDX_INACTIVE),
+        // This build encodes container version 1 only.
+        Ok(v) if v != u16::from(CONTAINER_VERSION_1) => Err(NOT_PUBLISHED_DIDX_REFUSED),
+        Ok(_) => match run.ceiling(family).or_else(|| run.version(family)) {
+            Some(c) if u32::from(c) >= version => Ok(CONTAINER_VERSION_1),
+            _ => Err(NOT_PUBLISHED_RECORD_CEILING),
+        },
+    }
+}
+
+/// The OBJECTS list of `parts`: each part's content hash with the block
+/// count its commit checked, in part order. `None` when `part_blocks` does
+/// not list exactly `parts`' indexes in the same order, or a figure does not
+/// fit, so no index is written with wrong ordinals.
+fn covered_objects(parts: &[BuiltPart], part_blocks: &[(u32, u64)]) -> Option<Vec<CoveredObject>> {
+    if parts.len() != part_blocks.len() {
+        return None;
+    }
+    parts
+        .iter()
+        .zip(part_blocks)
+        .map(|(part, &(index, blocks))| {
+            if part.part.part_index != index {
+                return None;
+            }
+            Some(CoveredObject {
+                content_hash: part.part.content_hash.as_slice().try_into().ok()?,
+                block_count: u32::try_from(blocks).ok()?,
+            })
+        })
+        .collect()
+}
+
+/// The most raw bytes one DICT block encodes to before compression: a
+/// two-byte entry count and, for each of [`DICT_BLOCK_TERMS`] entries, two
+/// one-byte prefix lengths, a term suffix of at most [`TOKEN_MAX_BYTES`], four
+/// varints of at most 10 bytes, the form byte and the payload CRC.
+const MAX_DICT_BLOCK_RAW_BYTES: u64 =
+    (2 + DICT_BLOCK_TERMS * (2 + TOKEN_MAX_BYTES + 4 * 10 + 1 + 4)) as u64;
+
+/// What the zstd context compressing one DICT block is charged: the most a
+/// level 3 context built for an input of [`MAX_DICT_BLOCK_RAW_BYTES`] holds,
+/// rounded up (`dict_zstd_context_fits_its_charge` measures it). The encode
+/// compresses the same blocks through the thread's same level 3 context.
+pub(crate) const DICT_ZSTD_CONTEXT_BYTES: u64 = 1 << 20;
+
+/// The most bytes [`encoded_count_index_len`] holds at once beside its
+/// arguments over `total_blocks` blocks, charged before it runs: one term's
+/// [`encode_scratch_bytes`]; one DICT block of [`DICT_BLOCK_TERMS`] entries
+/// with their terms; the block's raw bytes and its frame, each under twice
+/// [`MAX_DICT_BLOCK_RAW_BYTES`] with growth slack; the duplicate-object check
+/// over at most [`MAX_OBJECTS`] hashes; the header it sizes, under
+/// [`SIZING_HEADER_BYTES`]; and [`DICT_ZSTD_CONTEXT_BYTES`]. Its tables fit
+/// in [`ENCODE_TABLE_BYTES`] (the assertion below), so it is at most the
+/// encode's charge, [`encode_working_bytes`] plus [`DICT_ZSTD_CONTEXT_BYTES`],
+/// and its check abandons no index the encode's check would admit.
+fn sizing_working_bytes(total_blocks: u64) -> u64 {
+    encode_scratch_bytes(total_blocks)
+        .saturating_add(SIZING_TABLE_BYTES)
+        .saturating_add(DICT_ZSTD_CONTEXT_BYTES)
+}
+
+/// The table part of [`sizing_working_bytes`].
+const SIZING_TABLE_BYTES: u64 = (DICT_BLOCK_TERMS
+    * (std::mem::size_of::<DictEntry>() + TOKEN_MAX_BYTES)
+    + 2 * MAX_OBJECTS * (32 + 8)) as u64
+    + 4 * MAX_DICT_BLOCK_RAW_BYTES
+    + SIZING_HEADER_BYTES;
+
+/// The heap a count index header holds: two 32-byte hashes, the objects
+/// digest, the 16-byte tokenizer tables and the column name, rounded up.
+const SIZING_HEADER_BYTES: u64 = 1024;
+
+const _: () = assert!(SIZING_TABLE_BYTES <= ENCODE_TABLE_BYTES);
+
+/// Encodes `count_index` and PUTs it `CreateIfAbsent` at its `cidx/` key,
+/// returning what the record names it by, or `None`, with the reason
+/// reported, when the output publishes without it: an index abandoned by the
+/// build, the [`count_index_gate`], parts that do not pair with the
+/// committed block counts, a sizing pass whose [`sizing_working_bytes`] or an
+/// encode whose [`encode_working_bytes`] and [`DICT_ZSTD_CONTEXT_BYTES`]
+/// would pass the builder budget left beside the output (abandoned,
+/// [`AbandonCause::EncodeBudget`]), an encoder refusal, or a PUT error other
+/// than `AlreadyExists`. Only the compat check before the PUT fails the run.
+/// `carrier` is the record that will name the index.
+pub(crate) async fn stage_count_index(
+    store: &dyn ObjectStoreBackend,
+    config: &CompactorConfig,
+    bucket: &Bucket,
+    carrier: IndexCarrier,
+    input_set_hash: &[u8; 32],
+    parts: &[BuiltPart],
+    count_index: Option<&OutputCountIndex>,
+) -> Result<Option<StagedIndex>> {
+    let Some(index) = count_index else {
+        return Ok(None);
+    };
+    let skip = |reason: &'static str| {
+        note_publication(
+            config,
+            bucket,
+            carrier,
+            CountIndexPublication::NotPublished { reason },
+        );
+        Ok(None)
+    };
+    let output = &index.output;
+    if let Some(cause) = output.abandoned {
+        return skip(cause.reason());
+    }
+    let container_version = match count_index_gate(config, carrier.family(), carrier.version()) {
+        Ok(v) => v,
+        Err(reason) => return skip(reason),
+    };
+    let Some(objects) = covered_objects(parts, &index.part_blocks) else {
+        return skip(NOT_PUBLISHED_OBJECTS_MISMATCH);
+    };
+    let binding = CountIndexBinding {
+        tenant_hash: bucket.tenant_hash.0,
+        signal: ravel_commit::signal::to_proto(bucket.signal) as u32,
+        shard: bucket.shard,
+        ingest_hour: bucket.ingest_hour_bucket,
+        input_set_hash: *input_set_hash,
+    };
+    let meta = CountIndexMeta {
+        builder_budget_bytes: output.stats.share_bytes,
+        builder_id: COUNT_INDEX_BUILDER_ID.to_string(),
+    };
+    // Decision 7, "Memory budget": the sizing pass and the encoder are
+    // charged to the builder budget, beside the finished output and its
+    // OBJECTS list, each before it runs.
+    let held = output
+        .heap_bytes()
+        .saturating_add((objects.len() * std::mem::size_of::<CoveredObject>()) as u64);
+    let budget = config.count_index_builder_budget_bytes;
+    #[cfg(test)]
+    let budget = config
+        .count_index_report
+        .as_ref()
+        .and_then(crate::CountIndexReport::encode_budget_override)
+        .unwrap_or(budget);
+    let left = budget.saturating_sub(held);
+    let sizing = sizing_working_bytes(output.total_blocks);
+    #[cfg(test)]
+    if let Some(report) = &config.count_index_report {
+        report.note_sizing_charge(held, sizing);
+    }
+    if sizing > left {
+        tracing::warn!(
+            sizing_bytes = sizing,
+            held_bytes = held,
+            left_bytes = left,
+            "count index abandoned: sizing its encode would pass the builder budget"
+        );
+        return skip(AbandonCause::EncodeBudget.reason());
+    }
+    let sized = encoded_count_index_len(&binding, &objects, output, &meta);
+    #[cfg(test)]
+    if let Some(report) = &config.count_index_report {
+        report.note_sizing_pass();
+    }
+    let len = match sized {
+        Ok(len) => len,
+        Err(err) => {
+            tracing::warn!(error = %err, "count index: the encoder refused the output");
+            return skip(NOT_PUBLISHED_ENCODE_FAILED);
+        }
+    };
+    let needed =
+        encode_working_bytes(len, output.total_blocks).saturating_add(DICT_ZSTD_CONTEXT_BYTES);
+    #[cfg(test)]
+    if let Some(report) = &config.count_index_report {
+        report.note_encode_charge(held, needed);
+    }
+    if needed > left {
+        tracing::warn!(
+            encoded_bytes = len,
+            needed_bytes = needed,
+            held_bytes = held,
+            left_bytes = left,
+            "count index abandoned: its encode would pass the builder budget"
+        );
+        return skip(AbandonCause::EncodeBudget.reason());
+    }
+    let encoded = match encode_count_index(&binding, &objects, output, &meta) {
+        Ok(encoded) => encoded,
+        Err(err) => {
+            tracing::warn!(error = %err, "count index: the encoder refused the output");
+            return skip(NOT_PUBLISHED_ENCODE_FAILED);
+        }
+    };
+    let reference = CountIndexRef {
+        kind: u32::from(COUNT_INDEX_KIND),
+        container_version: u32::from(container_version),
+        blake3: encoded.blake3.to_vec(),
+        size: encoded.bytes.len() as u64,
+    };
+    let key = match crate::count_index_gc::output_index_key(bucket, input_set_hash, &reference) {
+        Ok(key) => key,
+        Err(err) => {
+            tracing::warn!(error = %err, "count index: no key for the output");
+            return skip(NOT_PUBLISHED_ENCODE_FAILED);
+        }
+    };
+    let bytes = bytes::Bytes::from(encoded.bytes);
+    match put_index(store, config, &key, &bytes).await? {
+        Ok(already_existed) => Ok(Some(StagedIndex {
+            reference,
+            key,
+            bytes,
+            already_existed,
+        })),
+        Err(err) => {
+            tracing::warn!(key = %key, error = %err, "count index PUT failed");
+            skip(NOT_PUBLISHED_PUT_FAILED)
+        }
+    }
+}
+
+/// One `CreateIfAbsent` PUT of an index, after the run's compat check, under
+/// [`RequestPhase::CountIndex`]: the outer error is that check's refusal; the
+/// inner result is whether the store answered that the key exists, or its
+/// other error.
+async fn put_index(
+    store: &dyn ObjectStoreBackend,
+    config: &CompactorConfig,
+    key: &str,
+    bytes: &bytes::Bytes,
+) -> Result<std::result::Result<bool, StoreError>> {
+    crate::compat_policy::before_put(config.compat_run.as_ref(), store).await?;
+    let ledger = config.request_ledger.as_ref();
+    let checksum = UploadChecksum::Crc32c(crc32c::crc32c(bytes));
+    let timer = request_timer(ledger);
+    let put = store
+        .put(
+            key,
+            bytes.clone(),
+            PutOptions::create_if_absent().with_checksum(checksum),
+        )
+        .await;
+    note_put(ledger, RequestPhase::CountIndex, timer, bytes.len() as u64);
+    Ok(match put {
+        Ok(_) => Ok(false),
+        Err(StoreError::AlreadyExists) => Ok(true),
+        Err(err) => Err(err),
+    })
+}
+
+/// After this run's record named `staged`: an index whose PUT answered that
+/// the key exists may be an abandoned run's object the unreferenced sweep
+/// was deleting, so it is HEAD-checked and PUT again if absent. It is
+/// reported [`CountIndexPublication::Published`] only when the object was
+/// found or written, with `reput` set only when the re-PUT wrote it, and
+/// [`CountIndexPublication::NotConfirmed`] when the HEAD or the re-PUT
+/// failed. Nothing here fails the run: a record whose index is absent reads
+/// `missing` and scans.
+pub(crate) async fn finish_published_index(
+    store: &dyn ObjectStoreBackend,
+    config: &CompactorConfig,
+    bucket: &Bucket,
+    carrier: IndexCarrier,
+    staged: StagedIndex,
+) {
+    let confirmed = if staged.already_existed {
+        confirm_existing_index(store, config, &staged).await
+    } else {
+        Ok(false)
+    };
+    let StagedIndex { key, reference, .. } = staged;
+    let publication = match confirmed {
+        Ok(reput) => CountIndexPublication::Published {
+            key,
+            size: reference.size,
+            reput,
+        },
+        Err(reason) => CountIndexPublication::NotConfirmed {
+            key,
+            size: reference.size,
+            reason,
+        },
+    };
+    note_publication(config, bucket, carrier, publication);
+}
+
+/// The HEAD, and the re-PUT when it answers not-found, of an index whose PUT
+/// answered that the key exists, under [`RequestPhase::CountIndex`]. `Ok`
+/// with whether a re-PUT wrote the object, or the `NOT_CONFIRMED_*` reason.
+async fn confirm_existing_index(
+    store: &dyn ObjectStoreBackend,
+    config: &CompactorConfig,
+    staged: &StagedIndex,
+) -> std::result::Result<bool, &'static str> {
+    let ledger = config.request_ledger.as_ref();
+    let timer = request_timer(ledger);
+    let head = store.head(&staged.key).await;
+    note_metadata(ledger, RequestPhase::CountIndex, timer);
+    match head {
+        Ok(_) => Ok(false),
+        Err(StoreError::NotFound) => {
+            match put_index(store, config, &staged.key, &staged.bytes).await {
+                Ok(Ok(already_existed)) => Ok(!already_existed),
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        key = %staged.key,
+                        error = %err,
+                        "count index absent after its record and its re-PUT failed"
+                    );
+                    Err(NOT_CONFIRMED_REPUT_FAILED)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        key = %staged.key,
+                        error = %err,
+                        "count index absent after its record and its re-PUT was refused"
+                    );
+                    Err(NOT_CONFIRMED_REPUT_FAILED)
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                key = %staged.key,
+                error = %err,
+                "count index HEAD after its record failed"
+            );
+            Err(NOT_CONFIRMED_HEAD_FAILED)
+        }
+    }
+}
+
+/// A losing publish's check of the index the winner's record `winner` names
+/// (ADR-5255 decision 7, "Crash and competition"): a HEAD, and a log line
+/// when it is absent. It is not compared with this run's index, and this
+/// run's own index, at `own_key` when it PUT one, is left to the
+/// unreferenced sweep when the winner names another key. Reported when this
+/// run PUT an index; nothing here fails the run. `winner` is the encoded
+/// record of the `carrier` family.
+pub(crate) async fn check_winner_index(
+    store: &dyn ObjectStoreBackend,
+    config: &CompactorConfig,
+    bucket: &Bucket,
+    carrier: IndexCarrier,
+    winner: &[u8],
+    own_key: Option<String>,
+) {
+    let named = carrier.named_index(winner);
+    let winner_index = match named {
+        Some(target) => {
+            let ledger = config.request_ledger.as_ref();
+            let timer = request_timer(ledger);
+            let head = store.head(&target.key).await;
+            note_metadata(ledger, RequestPhase::CountIndex, timer);
+            let present = match head {
+                Ok(_) => true,
+                Err(StoreError::NotFound) => {
+                    tracing::warn!(
+                        key = %target.key,
+                        "the count index the winning {} names is absent; \
+                         that output reads missing and scans",
+                        carrier.record()
+                    );
+                    false
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        key = %target.key,
+                        error = %err,
+                        "HEAD of the winning record's count index failed"
+                    );
+                    false
+                }
+            };
+            Some((target.key, present))
+        }
+        None => None,
+    };
+    if own_key.is_some() {
+        note_publication(
+            config,
+            bucket,
+            carrier,
+            CountIndexPublication::LostRace {
+                own_key,
+                winner: winner_index,
+            },
+        );
     }
 }
 
@@ -519,6 +1163,10 @@ fn checked_sample_sum(counts: impl Iterator<Item = u64>) -> Result<u64> {
 /// the record would reference an absent object. Different `input_set_hash`:
 /// a sealed bucket cannot legitimately hold two input sets, so alarm and stop
 /// without deleting anything.
+///
+/// Once converged, the index the winner names is HEAD-checked
+/// ([`check_winner_index`]); `own_index` is the key of the index this run
+/// PUT, if any.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_already_exists(
     store: &dyn ObjectStoreBackend,
@@ -528,6 +1176,8 @@ async fn resolve_already_exists(
     our_parts: &[BuiltPart],
     ledger: Option<&RequestLedger>,
     config: &CompactorConfig,
+    bucket: &Bucket,
+    own_index: Option<String>,
 ) -> Result<PublishOutcome> {
     let timer = request_timer(ledger);
     let existing = store.get(record_key, GetRange::Full).await;
@@ -580,6 +1230,17 @@ async fn resolve_already_exists(
             ("our_input_set_hash", hex::encode(our_hash)),
         ])
     );
+    if outcome.is_ok() {
+        check_winner_index(
+            store,
+            config,
+            bucket,
+            IndexCarrier::Compaction,
+            &existing.data,
+            own_index,
+        )
+        .await;
+    }
     outcome
 }
 
@@ -889,6 +1550,323 @@ pub(crate) mod tests {
         }
     }
 
+    /// A clock that answers `readings` in order, then the last one again.
+    struct ReadingsClock {
+        readings: Vec<i64>,
+        next: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ReadingsClock {
+        fn new(readings: &[i64]) -> Self {
+            ReadingsClock {
+                readings: readings.to_vec(),
+                next: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn reads(&self) -> usize {
+            self.next.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Clock for ReadingsClock {
+        fn now_ns(&self) -> i64 {
+            let i = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.readings[i.min(self.readings.len() - 1)]
+        }
+    }
+
+    /// An index whose build abandoned it: the staging publishes nothing for
+    /// it and PUTs nothing.
+    fn abandoned_index() -> OutputCountIndex {
+        OutputCountIndex {
+            output: crate::rlog::count_index::abandoned_output(AbandonCause::StagingOverflow, 1),
+            part_blocks: vec![(0, 1)],
+        }
+    }
+
+    /// One logs input of 5 records, one part carrying them, and its hash.
+    fn one_input() -> (Bucket, Vec<InputRecord>, Vec<BuiltPart>) {
+        let bucket = bucket(Signal::Logs);
+        let inputs = vec![input(1, 5, &bucket)];
+        (bucket, inputs, vec![part(0, 5)])
+    }
+
+    /// Publishes [`one_input`] as a version 1 record under `clock`, with
+    /// `count_index`, from a run that started at 0.
+    async fn publish_plain(
+        store: &MemoryStore,
+        clock: &dyn Clock,
+        count_index: Option<&OutputCountIndex>,
+    ) -> Result<PublishOutcome> {
+        publish_plain_with(store, &CompactorConfig::default(), clock, count_index).await
+    }
+
+    /// [`publish_plain`] into any store under `config`.
+    async fn publish_plain_with(
+        store: &dyn ObjectStoreBackend,
+        config: &CompactorConfig,
+        clock: &dyn Clock,
+        count_index: Option<&OutputCountIndex>,
+    ) -> Result<PublishOutcome> {
+        let (bucket, inputs, parts) = one_input();
+        publish_identities_with_conservation(
+            store,
+            config,
+            clock,
+            &bucket,
+            &inputs,
+            input_identities(&inputs),
+            &[7u8; 32],
+            &parts,
+            count_index,
+            0,
+            conserve_exact(),
+        )
+        .await
+    }
+
+    /// Publishes a record superseding a record over [`one_input`], under
+    /// `clock`, with `count_index`, from a run that started at 0: version 2,
+    /// or version 3 when the gate lets `count_index` through.
+    async fn publish_superseding(
+        store: &MemoryStore,
+        clock: &dyn Clock,
+        count_index: Option<&OutputCountIndex>,
+    ) -> Result<PublishOutcome> {
+        publish_superseding_with(store, &CompactorConfig::default(), clock, count_index).await
+    }
+
+    /// [`publish_superseding`] into any store under `config`.
+    async fn publish_superseding_with(
+        store: &dyn ObjectStoreBackend,
+        config: &CompactorConfig,
+        clock: &dyn Clock,
+        count_index: Option<&OutputCountIndex>,
+    ) -> Result<PublishOutcome> {
+        let (bucket, inputs, parts) = one_input();
+        let predecessor = CompactionRecord {
+            format_version: 1,
+            tenant_hash: bucket.tenant_hash.0.to_vec(),
+            signal: ravel_commit::signal::to_proto(bucket.signal) as i32,
+            shard: bucket.shard,
+            ingest_hour_bucket: bucket.ingest_hour_bucket,
+            level: 1,
+            inputs: input_identities(&inputs),
+            input_set_hash: vec![7u8; 32],
+            parts: parts.iter().map(|p| p.part.clone()).collect(),
+            ..CompactionRecord::default()
+        };
+        let predecessor_key = keys::compaction_record_key_for(&predecessor).expect("key");
+        let hash = ravel_commit::erasure::compute_superseding_compaction_input_set_hash(
+            &predecessor.inputs,
+            &predecessor_key,
+        );
+        publish_superseding_record(
+            store,
+            config,
+            clock,
+            &bucket,
+            &predecessor_key,
+            &predecessor,
+            &hash,
+            &parts,
+            count_index,
+            0,
+            conserve_exact(),
+        )
+        .await
+    }
+
+    /// The one compaction record `store` holds.
+    async fn only_record(store: &MemoryStore) -> CompactionRecord {
+        let listed = list_all(store, "").await.expect("list");
+        let [meta] = listed.as_slice() else {
+            panic!("one record: {listed:?}");
+        };
+        let got = store.get(&meta.key, GetRange::Full).await.expect("record");
+        CompactionRecord::decode(got.data.as_ref()).expect("decode")
+    }
+
+    /// The deadline is checked again before the record PUT whenever the run
+    /// had an index, also when the staging PUT none (here the build
+    /// abandoned it), for a version 1 record and for a superseding one. The
+    /// clock is inside the deadline at the first check and past it at the
+    /// second: neither record kind publishes.
+    ///
+    /// Rules out the recheck left inside the branch of a staged index (both
+    /// publish) and a recheck on the version 1 path only (the superseding one
+    /// publishes).
+    #[tokio::test]
+    async fn deadline_rechecked_after_an_index_that_was_not_put() {
+        let past = CompactorConfig::default().max_compaction_lifetime_ns + 1;
+        let index = abandoned_index();
+
+        let store = MemoryStore::new();
+        let clock = ReadingsClock::new(&[1, past]);
+        let outcome = publish_plain(&store, &clock, Some(&index)).await;
+        assert_eq!(outcome.expect("publish"), PublishOutcome::Abandoned);
+        assert_eq!(clock.reads(), 2);
+        assert!(list_all(&store, "").await.expect("list").is_empty());
+
+        let store = MemoryStore::new();
+        let clock = ReadingsClock::new(&[1, past]);
+        let outcome = publish_superseding(&store, &clock, Some(&index)).await;
+        assert_eq!(outcome.expect("publish"), PublishOutcome::Abandoned);
+        assert_eq!(clock.reads(), 2);
+        assert!(list_all(&store, "").await.expect("list").is_empty());
+    }
+
+    /// A dry run keeps the deadline recheck after the index step: it predicts
+    /// what a real run would do, and a real run whose clock passes the
+    /// deadline between the index step and the record step publishes
+    /// nothing. So a dry run under that clock reports `Abandoned`, on both
+    /// record kinds, and a dry run inside the deadline reports `Published`.
+    /// Neither issues a PUT of any kind: every PUT fails and is counted.
+    ///
+    /// Rules out a dry run that skips the recheck: it reports `Published`
+    /// under the clock that passes the deadline.
+    #[tokio::test]
+    async fn dry_run_keeps_the_deadline_recheck_and_writes_nothing() {
+        use ravel_object_store::fault::{
+            FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault,
+        };
+
+        let config = CompactorConfig {
+            dry_run: true,
+            ..CompactorConfig::default()
+        };
+        let past = config.max_compaction_lifetime_ns + 1;
+        let index = abandoned_index();
+        let no_put = || {
+            FaultStore::new(
+                MemoryStore::new(),
+                FaultPlan::empty().with_rule(Rule::new(
+                    Op::Put,
+                    ScriptedFault::Permanent("a dry run must not PUT".into()),
+                )),
+            )
+        };
+        for (readings, expected) in [
+            ([1, past], PublishOutcome::Abandoned),
+            ([1, 2], PublishOutcome::Published),
+        ] {
+            for superseding in [false, true] {
+                let store = no_put();
+                let clock = ReadingsClock::new(&readings);
+                let outcome = if superseding {
+                    publish_superseding_with(&store, &config, &clock, Some(&index)).await
+                } else {
+                    publish_plain_with(&store, &config, &clock, Some(&index)).await
+                };
+                let what = format!("superseding={superseding} readings={readings:?}");
+                assert_eq!(outcome.expect("dry run"), expected, "{what}");
+                assert_eq!(clock.reads(), 2, "{what}");
+                assert_eq!(
+                    store.fault_count(Op::Put, FaultKind::Permanent),
+                    0,
+                    "{what}"
+                );
+                assert!(
+                    list_all(store.inner(), "").await.expect("list").is_empty(),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// `created_unix_ns` is the reading of the last deadline check before
+    /// the record PUT: the second one for a run that had an index, the only
+    /// one for a run without, on both record kinds.
+    ///
+    /// Rules out stamping the first check's reading on the index path (10,
+    /// not 20) and a clock read after the check (30).
+    #[tokio::test]
+    async fn created_unix_ns_is_the_last_deadline_check_reading() {
+        let index = abandoned_index();
+        for with_index in [false, true] {
+            let expected = if with_index { 20 } else { 10 };
+            let count_index = with_index.then_some(&index);
+
+            let store = MemoryStore::new();
+            let clock = ReadingsClock::new(&[10, 20, 30]);
+            let outcome = publish_plain(&store, &clock, count_index).await;
+            assert_eq!(outcome.expect("publish"), PublishOutcome::Published);
+            assert_eq!(only_record(&store).await.created_unix_ns, expected);
+
+            let store = MemoryStore::new();
+            let clock = ReadingsClock::new(&[10, 20, 30]);
+            let outcome = publish_superseding(&store, &clock, count_index).await;
+            assert_eq!(outcome.expect("publish"), PublishOutcome::Published);
+            let record = only_record(&store).await;
+            assert_eq!(record.created_unix_ns, expected);
+            assert!(!record.superseded_record_key.is_empty());
+        }
+    }
+
+    /// The zstd context one DICT block's compression builds, at the DICT
+    /// level (3) for the largest raw block, fits [`DICT_ZSTD_CONTEXT_BYTES`];
+    /// so does its frame, under twice the raw bytes. Measured on a thread
+    /// that holds no context, as the sizing pass's first block finds one.
+    #[test]
+    fn dict_zstd_context_fits_its_charge() {
+        let (built, held_bytes, frame) = std::thread::spawn(|| {
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            let raw: Vec<u8> = (0..MAX_DICT_BLOCK_RAW_BYTES)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            let frame = ravel_codec::zstd_frame::compress(&raw, 3).expect("compress");
+            let stats = ravel_codec::zstd_frame::compress_context_stats();
+            (stats.built, stats.held_bytes as u64, frame.len() as u64)
+        })
+        .join()
+        .expect("thread");
+        assert_eq!(built, 1);
+        assert!(held_bytes > 0);
+        assert!(
+            held_bytes <= DICT_ZSTD_CONTEXT_BYTES,
+            "a DICT block's context holds {held_bytes} B"
+        );
+        assert!(frame < 2 * MAX_DICT_BLOCK_RAW_BYTES, "{frame}");
+        eprintln!("DICT block zstd context: {held_bytes} B of {DICT_ZSTD_CONTEXT_BYTES} B");
+    }
+
+    /// The OBJECTS list pairs each part's content hash with the committed
+    /// block count of the same part index, in part order, and is refused
+    /// when the counts list other parts, another order or another length.
+    #[test]
+    fn covered_objects_pair_by_part_index() {
+        let parts: Vec<BuiltPart> = (0..3)
+            .map(|i| {
+                let mut p = part(i, 1);
+                p.part.content_hash = vec![i as u8; 32];
+                p
+            })
+            .collect();
+        let objects = covered_objects(&parts, &[(0, 4), (1, 5), (2, 6)]).expect("pairs");
+        assert_eq!(
+            objects
+                .iter()
+                .map(|o| (o.content_hash[0], o.block_count))
+                .collect::<Vec<_>>(),
+            vec![(0, 4), (1, 5), (2, 6)]
+        );
+        for wrong in [
+            &[(0, 4), (1, 5)][..],
+            &[(0, 4), (2, 6), (1, 5)],
+            &[(1, 4), (2, 5), (3, 6)],
+            &[(0, 4), (1, 5), (2, 6), (3, 7)],
+            &[(0, 4), (1, u64::from(u32::MAX) + 1), (2, 6)],
+        ] {
+            assert!(covered_objects(&parts, wrong).is_none(), "{wrong:?}");
+        }
+    }
+
     /// A record whose identities do not pair one-to-one with the inputs whose
     /// sample counts the gate sums is refused with the typed error, before the
     /// conservation gate (the counts here conserve) and before any PUT, in both
@@ -911,6 +1889,7 @@ pub(crate) mod tests {
                 identities,
                 &[7u8; 32],
                 &parts,
+                None,
                 1,
                 conserve_exact(),
             )

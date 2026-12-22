@@ -280,6 +280,10 @@ message AdoptedVersion { string family = 1; uint32 version = 2; uint64 count = 3
   read the new version fail closed whether or not it ever heartbeated
   (narrowed for pre-baseline processes by the prerequisite amendment below).
 
+(A family added after the baseline starts at version 0, "write nothing",
+and `compat activate` inserts its entry; see the ADR-5255 family
+amendment below.)
+
 ### 4. Fencing: what stops a process that cannot read an activated version
 
 Three mechanisms, by process class. For baseline-or-later processes the
@@ -454,6 +458,9 @@ oldest release that can still read the store after the change.
   the existing supersession rules. A retried or ambiguous PUT converges on
   the same key. Competing maintainers race on the record key; one wins.
 
+(The force-2 re-encode runs with `compaction-record` active at 2 or 3; see
+the ADR-5255 family amendment below.)
+
 ### 7. Retiring a reader requires a certificate that stays checkable
 
 `ravel-cli compat certify --family F --version N+1` produces the only
@@ -615,6 +622,9 @@ For a class A family:
 - CAS-mutable class C records keep ADR-0066's R1 rule (readers one release
   ahead). Moving their opt-in tokens (`StorageLayoutWrite::ReadersRolledOut`)
   onto `sys/compat` activation is a follow-up, not part of this epic.
+
+(`rewrite-record` moves from a single-version family to a content-versioned
+ceiling; see the ADR-5255 family amendment below.)
 
 ### 9. Evidence: an executable compatibility matrix and a frozen corpus
 
@@ -1211,3 +1221,57 @@ true in `maintain`, and in `all` unless `--disable-maintenance` is set.
    startup gate still only logs the 7-day warning.
 
 The pass, its budget, the watermark and the certificate are unchanged.
+
+## Amendment (2026-12-16, ADR-5255): adding a family, and two record regimes
+
+<!-- amendment-applies: sections="3. Activation is a durable, monotone record, not a binary install|6. Migration under activation|8. Commit tokens, identities and metadata families" pointer="ADR-5255 family amendment" -->
+
+ADR-5255 (Accepted 2026-12-16) adds the `didx` family for its derived-index
+container. No family has been added to `KNOWN_FAMILIES` since the list was
+created, and `activate_family` refuses a family the record lacks
+(`crates/ravel-catalog/src/compat.rs:612-620`). This amendment adds the
+path, and two regime changes ADR-5255 needs.
+
+- **A new family starts at version 0 (decision 3).** Version 0 means "write
+  nothing". A publisher calls `write_policy` for such a family with
+  baseline 0 and writable set {0, 1}. An answer of 0, or a refusal, means
+  it writes nothing of that family. Version 0 is never stored in a record
+  entry.
+- **`compat activate` inserts the entry (decision 3).** For a family the
+  build knows, whose baseline is 0, `compat activate <family> 1` inserts
+  the entry when the record has none. `compat init` writes no entry for a
+  baseline-0 family, so init's "record differs" check is unchanged for
+  existing stores. An older build keeps the unknown entry when it rewrites
+  the record for another family, because `check_monotone` refuses a removal.
+- **A cross-family precondition.** `compat activate didx 1` refuses unless
+  `compaction-record` is active at 3 or more and `rewrite-record` at 2 or
+  more. `compat activate rewrite-record 2` refuses unless
+  `compaction-record` is active at 3 or more, so that binary rollback stays
+  ordinary until `compaction-record` 3 (ADR-5255, amendment of 2026-12-17).
+- **`didx` regime.** A ceiling with no certificate and no rebuild. A writer
+  emits the active container version or nothing. A release that drops a
+  container version leaves those indexes `incompatible`, so their outputs
+  scan until retention or a rewrite replaces them. The fold cannot rebuild
+  one from commit records.
+- **`rewrite-record` changes regime (decision 8).** It moves from
+  "Immutable record, single version" to a content-versioned ceiling, as
+  `compaction-record` is. A rewrite writes version 1 unless it carries a
+  count index, and version 2 only when it carries one and `rewrite-record`
+  is active at 2. Its version-1 reader is not retired.
+- **`compaction-record` version 3 (decision 8).** It is written exactly
+  when the record carries a count index. The hash domain, the supersession
+  rule and the record key follow whether `superseded_record_key` is set,
+  not the version number.
+- **Force-2 under activation (decision 6).** The force-2 re-encode accepts
+  `compaction-record` active at 2 or 3, where it required exactly 2
+  (`crates/ravel-maintain/src/rewrite.rs:1396-1401`). It emits version 2,
+  or 3 when it builds an index. Its eligibility does not change.
+- **Rollback.** Once `compaction-record` is active at 3, a build older than
+  the release that introduces these changes cannot write the active
+  version. Rollback below that release is then not supported; the
+  operator turns ADR-5255's two switches off and rolls forward.
+
+docs/compatibility.md and the operator guide are updated by the tasks that
+implement these changes.
+
+Refs: #5255

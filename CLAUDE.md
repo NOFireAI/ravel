@@ -193,7 +193,10 @@ whenever one of those six is in scope, matching CI's two `invariants` legs
 (one per feature set, on separate runners). An
 `invariants-services` lane runs the capture and mutants clippy and tests for
 ravel-server and ravel-cli whenever either is in scope, matching CI's
-`invariants-services` job. Both depend on each of the six and on
+`invariants-services` job. The lane also runs the server library tests with
+Antithesis and mutants enabled and capture off (merge tier and CI only).
+The Linux job checks the server's test targets with all its own features
+selected in isolation. Both services depend on each of the six and on
 ravel-query, so a run scoped to any of those runs it too, into the same
 `target/`.
 gates.sh also runs a `-p ravel-cli --features sql-explain` clippy and test
@@ -345,8 +348,11 @@ exit code or an escape hatch, and before you change the script.
   cleans the result branch, runs the gates and guards, and opens a pull
   request without auto-merge, then requests the fleet review. Wait for the
   `claude-fleet[bot]` review and fix or answer every finding not marked
-  `nit`. A review whose findings are all nits is clean. After 3 review
-  rounds on one pull request, stop and hand it to a person.
+  `nit`. A review whose findings are all nits is clean. Push fixes as new
+  commits, then ask for the next round with `bin/agent-cli pr-review
+  <pr> --scope delta`, which looks for new findings only in the change
+  since the last review.
+  After 3 review rounds on one pull request, stop and hand it to a person.
   `FLEET_MERGE_SKIP_GATES=1` needs a gates-pass receipt for the same tree,
   younger than 24 h.
 - `scripts/pr-review-status.sh <pr-number>`: merge state, CI rollup and

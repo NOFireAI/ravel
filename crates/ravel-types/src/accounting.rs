@@ -205,6 +205,60 @@ struct Inner {
     peak_intermediate_bytes: AtomicU64,
     /// [`AccessIntent::code`] of the query's intent; zero is `Interactive`.
     access_intent: AtomicU8,
+    /// The handle [`QueryAccounting::child`] made this one from. `None` for
+    /// a handle made any other way.
+    parent: Option<QueryAccounting>,
+}
+
+impl Inner {
+    /// Raises the peak to `bytes` when that is larger: a maximum, never a
+    /// sum.
+    fn observe_intermediate_bytes(&self, bytes: u64) {
+        let mut current = self.peak_intermediate_bytes.load(Ordering::Relaxed);
+        loop {
+            if bytes <= current {
+                return;
+            }
+            match self.peak_intermediate_bytes.compare_exchange_weak(
+                current,
+                bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// Adds every counter of `other`, saturating, and folds its peak in as a
+    /// maximum. The intent is left alone.
+    fn merge_snapshot(&self, other: &QueryAccountingSnapshot) {
+        for op in AccountedOp::ALL {
+            saturating_fetch_add(&self.ops[op.index()].requests, other.s3_requests(op));
+            saturating_fetch_add(&self.ops[op.index()].bytes, other.s3_bytes(op));
+        }
+        saturating_fetch_add(&self.s3_get_extra_requests, other.s3_get_extra_requests);
+        saturating_fetch_add(&self.cache_hits, other.cache_hits);
+        saturating_fetch_add(&self.cache_misses, other.cache_misses);
+        saturating_fetch_add(&self.cache_bytes, other.cache_bytes);
+        saturating_fetch_add(&self.late_served_bytes, other.late_served_bytes);
+        saturating_fetch_add(
+            &self.commit_record_cache_hits,
+            other.commit_record_cache_hits,
+        );
+        saturating_fetch_add(&self.decompressed_bytes, other.decompressed_bytes);
+        saturating_fetch_add(&self.segments_opened, other.segments_opened);
+        saturating_fetch_add(&self.segments_pruned, other.segments_pruned);
+        saturating_fetch_add(&self.series_matched, other.series_matched);
+        saturating_fetch_add(&self.bytes_reused, other.bytes_reused);
+        saturating_fetch_add(&self.page_bytes_fetched, other.page_bytes_fetched);
+        saturating_fetch_add(&self.page_bytes_decoded, other.page_bytes_decoded);
+        saturating_fetch_add(&self.logs_whole_object_opens, other.logs_whole_object_opens);
+        saturating_fetch_add(&self.logs_ranged_opens, other.logs_ranged_opens);
+        saturating_fetch_add(&self.data_objects_touched, other.data_objects_touched);
+        self.observe_intermediate_bytes(other.peak_intermediate_bytes);
+    }
 }
 
 /// Cheap-to-clone, `Send + Sync` handle over one query's cost counters.
@@ -214,6 +268,15 @@ struct Inner {
 ///
 /// See the [module docs](self) for why this is passed explicitly rather
 /// than held in a task-local.
+///
+/// # Forwarding children
+///
+/// [`Self::child`] makes a handle with counters of its own that also
+/// charges the handle it was made from. It is how one part of a query's
+/// reads is tallied apart (the opens of one kind of unit, one probe) while
+/// the query's own handle still holds every read the moment it is charged.
+/// A handle that is nobody's child behaves exactly as it did before
+/// children existed.
 #[derive(Debug, Clone, Default)]
 pub struct QueryAccounting(Arc<Inner>);
 
@@ -221,6 +284,53 @@ impl QueryAccounting {
     /// New handle with every counter at zero, for one query.
     pub fn new() -> Self {
         QueryAccounting::default()
+    }
+
+    /// A new handle with every counter at zero that forwards to this one.
+    ///
+    /// Every recorder called on the child (or on a clone of it) applies the
+    /// same operation to the child's own counters and then to this handle's,
+    /// inside that one call, and on to this handle's parent when it is a
+    /// child itself. Nothing is deferred: this handle holds a charge when
+    /// the recorder returns, whether or not the child is ever read, and
+    /// dropping the child changes no counter. The two updates are not one
+    /// atomic step, so a snapshot taken on another thread between them can
+    /// show the child one charge ahead of its parent.
+    ///
+    /// Each handle combines a charge by its own rule, so the parent ends as
+    /// if the charge had been made on it directly: counters add (wrapping or
+    /// saturating exactly as the recorder does on any handle),
+    /// [`Self::observe_intermediate_bytes`] raises the parent's peak to the
+    /// observed value when that is larger, and [`Self::merge_snapshot`] on a
+    /// child merges the snapshot into the parent too.
+    ///
+    /// The child starts with this handle's [`AccessIntent`].
+    /// [`Self::set_access_intent`] is not a charge and is not forwarded in
+    /// either direction: it sets the handle it is called on and its clones.
+    ///
+    /// The child keeps this handle's counters alive for as long as the child
+    /// or a clone of it lives.
+    #[must_use]
+    pub fn child(&self) -> QueryAccounting {
+        QueryAccounting(Arc::new(Inner {
+            access_intent: AtomicU8::new(self.access_intent().code()),
+            parent: Some(self.clone()),
+            ..Inner::default()
+        }))
+    }
+
+    /// Applies `charge` to this handle's counters and to those of every
+    /// handle it forwards to ([`Self::child`]), nearest first. Every recorder
+    /// goes through here, so none can charge a child without its parent.
+    fn charge(&self, charge: impl Fn(&Inner)) {
+        let mut inner: &Inner = &self.0;
+        loop {
+            charge(inner);
+            match &inner.parent {
+                Some(parent) => inner = &parent.0,
+                None => return,
+            }
+        }
     }
 
     /// The intent every cache read and admission on this query's behalf is
@@ -266,16 +376,16 @@ impl QueryAccounting {
     /// throttled query can spend several times its ceiling at the provider
     /// while passing the check.
     pub fn record_s3_request(&self, op: AccountedOp) {
-        self.0.ops[op.index()]
-            .requests
-            .fetch_add(1, Ordering::Relaxed);
+        self.charge(|c| {
+            c.ops[op.index()].requests.fetch_add(1, Ordering::Relaxed);
+        });
     }
 
     /// Add bytes transferred by a completed store request of kind `op`.
     pub fn add_s3_bytes(&self, op: AccountedOp, bytes: u64) {
-        self.0.ops[op.index()]
-            .bytes
-            .fetch_add(bytes, Ordering::Relaxed);
+        self.charge(|c| {
+            c.ops[op.index()].bytes.fetch_add(bytes, Ordering::Relaxed);
+        });
     }
 
     /// Add HTTP requests a store GET call issued beyond its first (ADR-5171
@@ -287,22 +397,28 @@ impl QueryAccounting {
     /// [`QueryAccountingSnapshot::total_s3_requests`]. Saturating at
     /// `u64::MAX`.
     pub fn add_s3_get_extra_requests(&self, extra: u64) {
-        saturating_fetch_add(&self.0.s3_get_extra_requests, extra);
+        self.charge(|c| saturating_fetch_add(&c.s3_get_extra_requests, extra));
     }
 
     /// Record one in-process cache hit.
     pub fn record_cache_hit(&self) {
-        self.0.cache_hits.fetch_add(1, Ordering::Relaxed);
+        self.charge(|c| {
+            c.cache_hits.fetch_add(1, Ordering::Relaxed);
+        });
     }
 
     /// Record one in-process cache miss.
     pub fn record_cache_miss(&self) {
-        self.0.cache_misses.fetch_add(1, Ordering::Relaxed);
+        self.charge(|c| {
+            c.cache_misses.fetch_add(1, Ordering::Relaxed);
+        });
     }
 
     /// Add bytes served from an in-process cache.
     pub fn add_cache_bytes(&self, bytes: u64) {
-        self.0.cache_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.charge(|c| {
+            c.cache_bytes.fetch_add(bytes, Ordering::Relaxed);
+        });
     }
 
     /// Add bytes a read cache handed this query from another caller's
@@ -310,7 +426,9 @@ impl QueryAccounting {
     /// and no resident entry served them. See
     /// [`QueryAccountingSnapshot::late_served_bytes`].
     pub fn add_late_served_bytes(&self, bytes: u64) {
-        self.0.late_served_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.charge(|c| {
+            c.late_served_bytes.fetch_add(bytes, Ordering::Relaxed);
+        });
     }
 
     /// Record one commit record whose decoded bytes were served from the
@@ -335,38 +453,46 @@ impl QueryAccounting {
     /// than the inference `(cache_hits - (cache_misses - 1)) / 2` over the pooled
     /// counters, which reads one too high whenever a snapshot HEAD exists.
     pub fn record_commit_record_cache_hit(&self) {
-        self.0
-            .commit_record_cache_hits
-            .fetch_add(1, Ordering::Relaxed);
+        self.charge(|c| {
+            c.commit_record_cache_hits.fetch_add(1, Ordering::Relaxed);
+        });
     }
 
     /// Add bytes produced by decompressing a fetched object.
     pub fn add_decompressed_bytes(&self, bytes: u64) {
-        self.0
-            .decompressed_bytes
-            .fetch_add(bytes, Ordering::Relaxed);
+        self.charge(|c| {
+            c.decompressed_bytes.fetch_add(bytes, Ordering::Relaxed);
+        });
     }
 
     /// Add to the count of segments opened for this query.
     pub fn add_segments_opened(&self, count: u64) {
-        self.0.segments_opened.fetch_add(count, Ordering::Relaxed);
+        self.charge(|c| {
+            c.segments_opened.fetch_add(count, Ordering::Relaxed);
+        });
     }
 
     /// Add to the count of segments pruned (skipped without opening) for
     /// this query.
     pub fn add_segments_pruned(&self, count: u64) {
-        self.0.segments_pruned.fetch_add(count, Ordering::Relaxed);
+        self.charge(|c| {
+            c.segments_pruned.fetch_add(count, Ordering::Relaxed);
+        });
     }
 
     /// Add to the count of series matched for this query.
     pub fn add_series_matched(&self, count: u64) {
-        self.0.series_matched.fetch_add(count, Ordering::Relaxed);
+        self.charge(|c| {
+            c.series_matched.fetch_add(count, Ordering::Relaxed);
+        });
     }
 
     /// Add bytes served from an in-request buffer (e.g. a fetcher's own
     /// already-fetched region) without a second store call.
     pub fn add_bytes_reused(&self, bytes: u64) {
-        self.0.bytes_reused.fetch_add(bytes, Ordering::Relaxed);
+        self.charge(|c| {
+            c.bytes_reused.fetch_add(bytes, Ordering::Relaxed);
+        });
     }
 
     /// Add stored bytes of pages present in the RLOG blocks a logs scan
@@ -379,18 +505,18 @@ impl QueryAccounting {
     /// On a version-4 object (ADR-0699 decision 5) the unselected pages counted
     /// here were never fetched at all; see the field's own documentation.
     pub fn add_page_bytes_fetched(&self, bytes: u64) {
-        self.0
-            .page_bytes_fetched
-            .fetch_add(bytes, Ordering::Relaxed);
+        self.charge(|c| {
+            c.page_bytes_fetched.fetch_add(bytes, Ordering::Relaxed);
+        });
     }
 
     /// Add stored bytes of the pages a logs scan actually decoded after column
     /// filtering (the "decoded" side of ADR-0107 decision 4). NOT wire bytes;
     /// see [`Self::add_s3_bytes`] for wire bytes.
     pub fn add_page_bytes_decoded(&self, bytes: u64) {
-        self.0
-            .page_bytes_decoded
-            .fetch_add(bytes, Ordering::Relaxed);
+        self.charge(|c| {
+            c.page_bytes_decoded.fetch_add(bytes, Ordering::Relaxed);
+        });
     }
 
     /// Add to the count of logs-scan segment opens that took the whole-object
@@ -399,16 +525,19 @@ impl QueryAccounting {
     /// [`Self::add_logs_ranged_opens`], the two are the exact evidence of which
     /// read route the request-cost knob selected.
     pub fn add_logs_whole_object_opens(&self, count: u64) {
-        self.0
-            .logs_whole_object_opens
-            .fetch_add(count, Ordering::Relaxed);
+        self.charge(|c| {
+            c.logs_whole_object_opens
+                .fetch_add(count, Ordering::Relaxed);
+        });
     }
 
     /// Add to the count of logs-scan segment opens that took the ranged
     /// (column-chunk) read shape instead of one whole-object GET. See
     /// [`Self::add_logs_whole_object_opens`].
     pub fn add_logs_ranged_opens(&self, count: u64) {
-        self.0.logs_ranged_opens.fetch_add(count, Ordering::Relaxed);
+        self.charge(|c| {
+            c.logs_ranged_opens.fetch_add(count, Ordering::Relaxed);
+        });
     }
 
     /// Add to the count of distinct data objects this query fetched blocks
@@ -424,9 +553,9 @@ impl QueryAccounting {
     /// [`QueryAccountingSnapshot::data_objects_touched`] for exactly what
     /// counts.
     pub fn add_data_objects_touched(&self, count: u64) {
-        self.0
-            .data_objects_touched
-            .fetch_add(count, Ordering::Relaxed);
+        self.charge(|c| {
+            c.data_objects_touched.fetch_add(count, Ordering::Relaxed);
+        });
     }
 
     /// Update the peak intermediate byte high-water mark. This is a
@@ -435,21 +564,7 @@ impl QueryAccounting {
     /// seen across the whole query. Named `observe_*` rather than `add_*`
     /// or `record_*` so a caller cannot mistake it for an accumulator.
     pub fn observe_intermediate_bytes(&self, bytes: u64) {
-        let mut current = self.0.peak_intermediate_bytes.load(Ordering::Relaxed);
-        loop {
-            if bytes <= current {
-                return;
-            }
-            match self.0.peak_intermediate_bytes.compare_exchange_weak(
-                current,
-                bytes,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return,
-                Err(observed) => current = observed,
-            }
-        }
+        self.charge(|c| c.observe_intermediate_bytes(bytes));
     }
 
     /// Folds a cost snapshot reported by another process into this handle
@@ -468,33 +583,7 @@ impl QueryAccounting {
     /// The snapshot's `access_intent` is not merged: the live handle's intent
     /// is the query's own decision, and a worker's report does not change it.
     pub fn merge_snapshot(&self, other: &QueryAccountingSnapshot) {
-        for op in AccountedOp::ALL {
-            saturating_fetch_add(&self.0.ops[op.index()].requests, other.s3_requests(op));
-            saturating_fetch_add(&self.0.ops[op.index()].bytes, other.s3_bytes(op));
-        }
-        saturating_fetch_add(&self.0.s3_get_extra_requests, other.s3_get_extra_requests);
-        saturating_fetch_add(&self.0.cache_hits, other.cache_hits);
-        saturating_fetch_add(&self.0.cache_misses, other.cache_misses);
-        saturating_fetch_add(&self.0.cache_bytes, other.cache_bytes);
-        saturating_fetch_add(&self.0.late_served_bytes, other.late_served_bytes);
-        saturating_fetch_add(
-            &self.0.commit_record_cache_hits,
-            other.commit_record_cache_hits,
-        );
-        saturating_fetch_add(&self.0.decompressed_bytes, other.decompressed_bytes);
-        saturating_fetch_add(&self.0.segments_opened, other.segments_opened);
-        saturating_fetch_add(&self.0.segments_pruned, other.segments_pruned);
-        saturating_fetch_add(&self.0.series_matched, other.series_matched);
-        saturating_fetch_add(&self.0.bytes_reused, other.bytes_reused);
-        saturating_fetch_add(&self.0.page_bytes_fetched, other.page_bytes_fetched);
-        saturating_fetch_add(&self.0.page_bytes_decoded, other.page_bytes_decoded);
-        saturating_fetch_add(
-            &self.0.logs_whole_object_opens,
-            other.logs_whole_object_opens,
-        );
-        saturating_fetch_add(&self.0.logs_ranged_opens, other.logs_ranged_opens);
-        saturating_fetch_add(&self.0.data_objects_touched, other.data_objects_touched);
-        self.observe_intermediate_bytes(other.peak_intermediate_bytes);
+        self.charge(|c| c.merge_snapshot(other));
     }
 
     /// Point-in-time copy of every counter. Not atomic across fields:
@@ -1601,5 +1690,262 @@ mod tests {
             ..QueryAccountingSnapshot::default()
         });
         assert_eq!(acc.access_intent(), AccessIntent::Interactive);
+    }
+
+    /// Calls every recorder of `handle` once, each with a figure of its own
+    /// multiplied by `scale`: [`everything`] is what a handle then holds.
+    fn record_everything(handle: &QueryAccounting, scale: u64) {
+        for (i, op) in AccountedOp::ALL.into_iter().enumerate() {
+            for _ in 0..(i as u64 + 1) * scale {
+                handle.record_s3_request(op);
+            }
+            handle.add_s3_bytes(op, (i as u64 + 2) * 100 * scale);
+        }
+        handle.add_s3_get_extra_requests(3 * scale);
+        for _ in 0..5 * scale {
+            handle.record_cache_hit();
+        }
+        for _ in 0..7 * scale {
+            handle.record_cache_miss();
+        }
+        handle.add_cache_bytes(11 * scale);
+        handle.add_late_served_bytes(13 * scale);
+        for _ in 0..17 * scale {
+            handle.record_commit_record_cache_hit();
+        }
+        handle.add_decompressed_bytes(19 * scale);
+        handle.add_segments_opened(23 * scale);
+        handle.add_segments_pruned(29 * scale);
+        handle.add_series_matched(31 * scale);
+        handle.add_bytes_reused(37 * scale);
+        handle.add_page_bytes_fetched(41 * scale);
+        handle.add_page_bytes_decoded(43 * scale);
+        handle.add_logs_whole_object_opens(47 * scale);
+        handle.add_logs_ranged_opens(53 * scale);
+        handle.add_data_objects_touched(59 * scale);
+        handle.observe_intermediate_bytes(61 * scale);
+    }
+
+    /// What `counters` units of [`record_everything`]'s scale leave in a
+    /// handle whose largest single call had scale `peak`. Every field is
+    /// named, so a counter added to the snapshot does not compile here until
+    /// it is given a figure and a recorder above.
+    fn everything(counters: u64, peak: u64) -> QueryAccountingSnapshot {
+        QueryAccountingSnapshot {
+            s3_requests: [counters, 2 * counters, 3 * counters],
+            s3_bytes: [200 * counters, 300 * counters, 400 * counters],
+            s3_get_extra_requests: 3 * counters,
+            cache_hits: 5 * counters,
+            cache_misses: 7 * counters,
+            cache_bytes: 11 * counters,
+            late_served_bytes: 13 * counters,
+            commit_record_cache_hits: 17 * counters,
+            decompressed_bytes: 19 * counters,
+            segments_opened: 23 * counters,
+            segments_pruned: 29 * counters,
+            series_matched: 31 * counters,
+            bytes_reused: 37 * counters,
+            page_bytes_fetched: 41 * counters,
+            page_bytes_decoded: 43 * counters,
+            logs_whole_object_opens: 47 * counters,
+            logs_ranged_opens: 53 * counters,
+            data_objects_touched: 59 * counters,
+            peak_intermediate_bytes: 61 * peak,
+            access_intent: AccessIntent::Interactive,
+        }
+    }
+
+    /// Every recorder called on a child charges the child and, by the time
+    /// the call returns, the handle it was made from, with the child still
+    /// alive and unread. The parent ends holding what it would hold had
+    /// every charge been made on it directly.
+    ///
+    /// Fails against a child that charges only itself (the parent stays at
+    /// `everything(1, 1)`) and against one whose charges reach the parent
+    /// only when the child is dropped (the same, since the child is alive
+    /// at the assertion).
+    #[test]
+    fn every_recorder_on_a_child_charges_the_parent_in_the_same_call() {
+        let parent = QueryAccounting::new();
+        record_everything(&parent, 1);
+        let child = parent.child();
+        assert_eq!(child.snapshot(), everything(0, 0), "a child starts at zero");
+        assert_eq!(
+            parent.snapshot(),
+            everything(1, 1),
+            "making one charges none"
+        );
+
+        record_everything(&child, 2);
+        assert_eq!(child.snapshot(), everything(2, 2), "the child's own tally");
+        assert_eq!(
+            parent.snapshot(),
+            everything(3, 2),
+            "the parent holds its own charges and the child's, the peak as a maximum"
+        );
+        // A clone of the child is the same child.
+        record_everything(&child.clone(), 4);
+        assert_eq!(child.snapshot(), everything(6, 4));
+        assert_eq!(parent.snapshot(), everything(7, 4));
+
+        // Forwarding goes one way: a charge on the parent is not the child's.
+        record_everything(&parent, 1);
+        assert_eq!(child.snapshot(), everything(6, 4));
+        assert_eq!(parent.snapshot(), everything(8, 4));
+    }
+
+    /// A child dropped without ever being read leaves the parent holding
+    /// its charges once: the drop itself changes no counter.
+    ///
+    /// Fails against a child whose charges reach the parent only when it is
+    /// dropped (the parent is at zero before the drop) and against one that
+    /// charges at both points (the parent doubles at the drop).
+    #[test]
+    fn a_child_dropped_before_it_is_read_has_already_charged_the_parent_once() {
+        let parent = QueryAccounting::new();
+        let child = parent.child();
+        let clone = child.clone();
+        record_everything(&child, 3);
+        record_everything(&clone, 2);
+        let before = parent.snapshot();
+        assert_eq!(before, everything(5, 3), "charged while both are alive");
+        drop(child);
+        assert_eq!(parent.snapshot(), before, "dropping one clone");
+        drop(clone);
+        assert_eq!(parent.snapshot(), before, "dropping the last clone");
+    }
+
+    /// Two threads charge two children of one parent at once, 10,000 rounds
+    /// each. Every charge lands once on its own child and once on the
+    /// parent, and after each of its calls a thread finds the parent
+    /// already holding at least what that thread's child holds.
+    ///
+    /// Fails against a child that charges only itself and against one whose
+    /// charges reach the parent only at its drop: both leave the parent
+    /// behind the child at the first in-thread check.
+    #[test]
+    fn two_threads_charging_two_children_land_every_charge_on_the_parent_as_made() {
+        const ROUNDS: u64 = 10_000;
+        let parent = QueryAccounting::new();
+        let children = [parent.child(), parent.child()];
+        let start = std::sync::Barrier::new(2);
+        thread::scope(|scope| {
+            for (child, bytes) in children.iter().zip([3u64, 5]) {
+                let (parent, start) = (&parent, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for round in 1..=ROUNDS {
+                        child.record_s3_request(AccountedOp::Get);
+                        child.add_s3_bytes(AccountedOp::Get, bytes);
+                        child.add_s3_get_extra_requests(1);
+                        child.observe_intermediate_bytes(round * bytes);
+                        let seen = parent.snapshot();
+                        assert!(
+                            seen.s3_requests(AccountedOp::Get) >= round
+                                && seen.s3_bytes(AccountedOp::Get) >= round * bytes
+                                && seen.s3_get_extra_requests >= round
+                                && seen.peak_intermediate_bytes >= round * bytes,
+                            "round {round}: the parent is behind its child: {seen:?}"
+                        );
+                    }
+                });
+            }
+        });
+
+        let figures = |handle: &QueryAccounting| {
+            let s = handle.snapshot();
+            (
+                s.s3_requests(AccountedOp::Get),
+                s.s3_bytes(AccountedOp::Get),
+                s.s3_get_extra_requests,
+                s.peak_intermediate_bytes,
+            )
+        };
+        assert_eq!(figures(&children[0]), (10_000, 30_000, 10_000, 30_000));
+        assert_eq!(figures(&children[1]), (10_000, 50_000, 10_000, 50_000));
+        assert_eq!(figures(&parent), (20_000, 80_000, 20_000, 50_000));
+        let [first, second] = children;
+        drop(first);
+        drop(second);
+        assert_eq!(figures(&parent), (20_000, 80_000, 20_000, 50_000));
+    }
+
+    /// A peak observed on a child raises the parent's peak only when it is
+    /// the larger, as an observation made on the parent would.
+    #[test]
+    fn a_peak_observed_on_a_child_is_a_maximum_on_the_parent() {
+        let parent = QueryAccounting::new();
+        parent.observe_intermediate_bytes(500);
+        let child = parent.child();
+        child.observe_intermediate_bytes(300);
+        assert_eq!(child.snapshot().peak_intermediate_bytes, 300);
+        assert_eq!(parent.snapshot().peak_intermediate_bytes, 500);
+        child.observe_intermediate_bytes(700);
+        child.observe_intermediate_bytes(600);
+        assert_eq!(child.snapshot().peak_intermediate_bytes, 700);
+        assert_eq!(parent.snapshot().peak_intermediate_bytes, 700);
+    }
+
+    /// `merge_snapshot` on a child merges into the parent too, and each
+    /// handle saturates on its own total.
+    #[test]
+    fn merge_snapshot_on_a_child_reaches_the_parent_and_saturates_per_handle() {
+        let parent = QueryAccounting::new();
+        parent.add_s3_get_extra_requests(u64::MAX - 5);
+        let child = parent.child();
+        let mut report = everything(1, 1);
+        report.s3_get_extra_requests = 4;
+        child.merge_snapshot(&report);
+        assert_eq!(child.snapshot(), report);
+        let mut expected = report;
+        expected.s3_get_extra_requests = u64::MAX - 1;
+        assert_eq!(parent.snapshot(), expected);
+
+        child.merge_snapshot(&report);
+        assert_eq!(child.snapshot().s3_get_extra_requests, 8);
+        assert_eq!(
+            parent.snapshot().s3_get_extra_requests,
+            u64::MAX,
+            "the parent saturates where the child has not"
+        );
+        child.add_s3_get_extra_requests(10);
+        assert_eq!(child.snapshot().s3_get_extra_requests, 18);
+        assert_eq!(parent.snapshot().s3_get_extra_requests, u64::MAX);
+    }
+
+    /// A child of a child charges every handle above it.
+    #[test]
+    fn a_grandchild_charges_every_ancestor() {
+        let root = QueryAccounting::new();
+        let child = root.child();
+        let grandchild = child.child();
+        record_everything(&grandchild, 2);
+        record_everything(&child, 1);
+        assert_eq!(grandchild.snapshot(), everything(2, 2));
+        assert_eq!(child.snapshot(), everything(3, 2));
+        assert_eq!(root.snapshot(), everything(3, 2));
+        drop(child);
+        record_everything(&grandchild, 1);
+        assert_eq!(
+            root.snapshot(),
+            everything(4, 2),
+            "a grandchild keeps forwarding after the handle between is dropped"
+        );
+    }
+
+    /// A child starts with its parent's intent, and setting the intent on
+    /// either afterwards leaves the other alone.
+    #[test]
+    fn a_child_starts_with_the_parents_intent_and_neither_sets_the_others() {
+        let parent = QueryAccounting::new();
+        parent.set_access_intent(AccessIntent::BulkScan);
+        let child = parent.child();
+        assert_eq!(child.access_intent(), AccessIntent::BulkScan);
+        assert_eq!(child.snapshot().access_intent, AccessIntent::BulkScan);
+
+        child.set_access_intent(AccessIntent::Maintenance);
+        assert_eq!(parent.access_intent(), AccessIntent::BulkScan);
+        parent.set_access_intent(AccessIntent::Interactive);
+        assert_eq!(child.access_intent(), AccessIntent::Maintenance);
     }
 }

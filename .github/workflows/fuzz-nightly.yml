@@ -1,16 +1,18 @@
 name: fuzz-nightly
 
-# Coverage-guided cargo-fuzz lane for RSEG and RSPAN (issue #1312, nightly half).
+# Coverage-guided cargo-fuzz lane for RSEG, RSPAN and the `.cidx` derived index
+# (issue #1312, nightly half; ADR-5255 for `.cidx`).
 #
 # ci.yml's `fuzz` job runs stable-toolchain proptest mutation targets and
 # deliberately stays off cargo-fuzz/libfuzzer, which need a nightly toolchain's
 # sanitizer/coverage instrumentation flags (see the comment on that job). That
 # decision stands: this workflow does not touch it and does not run on push or
-# pull_request. It gives the six `cargo fuzz` targets under
-# crates/ravel-segment/fuzz/ and crates/ravel-rspan/fuzz/ a home instead, since
-# neither of those directories' targets ever executed before this lane existed.
+# pull_request. It gives the seven `cargo fuzz` targets under
+# crates/ravel-segment/fuzz/, crates/ravel-rspan/fuzz/ and
+# crates/ravel-codec/fuzz/ a home instead, since the first two directories'
+# targets never executed before this lane existed.
 #
-# Both fuzz crates carry an empty `[workspace]` table so cargo-fuzz's
+# Every fuzz crate carries an empty `[workspace]` table so cargo-fuzz's
 # nightly-only instrumentation flags never leak into the main workspace build;
 # the trade-off is that `cargo check --workspace` at the repo root silently
 # skips them, so a parent-crate signature change breaks a fuzz target with
@@ -46,8 +48,8 @@ jobs:
   fuzz:
     runs-on: ubuntu-latest
     # Every step below executes third-party code with the job's token in the
-    # environment: a local composite action, `cargo install cargo-fuzz`, two
-    # `cargo check` runs and six libFuzzer targets, all of which run
+    # environment: a local composite action, `cargo install cargo-fuzz`, three
+    # `cargo check` runs and seven libFuzzer targets, all of which run
     # dependency build scripts, against adversarial input. So this job gets
     # `contents: read` and nothing else. Filing the tracking issue needs
     # `issues: write`, and that permission lives on the `report` job instead,
@@ -64,8 +66,8 @@ jobs:
     # passed.
     outputs:
       failed_targets: ${{ steps.fuzz_targets.outputs.failed_targets }}
-    # Six targets budgeted at -max_total_time=60s each (6 minutes of actual
-    # fuzzing) plus cold nightly sanitizer-instrumented builds for two
+    # Seven targets budgeted at -max_total_time=60s each (7 minutes of actual
+    # fuzzing) plus cold nightly sanitizer-instrumented builds for three
     # separate detached workspaces; 55 minutes leaves headroom under the hour
     # without letting a hung target run indefinitely.
     timeout-minutes: 55
@@ -80,15 +82,17 @@ jobs:
       - uses: ./.github/actions/free-disk-space
 
       # Stable toolchain first (the repo's rust-toolchain.toml pin, picked up
-      # from the checkout root): proves the two detached fuzz workspaces still
-      # compile against current parent-crate signatures before spending any
-      # time on nightly sanitizer builds. This is deliverable 3: a signature
-      # change in ravel-segment or ravel-rspan fails here instead of only
-      # showing up the day someone happens to build a fuzz target by hand.
+      # from the checkout root): proves the three detached fuzz workspaces
+      # still compile against current parent-crate signatures before spending
+      # any time on nightly sanitizer builds. This is deliverable 3: a
+      # signature change in ravel-segment, ravel-rspan or ravel-codec fails
+      # here instead of only showing up the day someone happens to build a
+      # fuzz target by hand.
       - name: Check fuzz workspaces compile
         run: |
           cargo check --manifest-path crates/ravel-segment/fuzz/Cargo.toml
           cargo check --manifest-path crates/ravel-rspan/fuzz/Cargo.toml
+          cargo check --manifest-path crates/ravel-codec/fuzz/Cargo.toml
 
       # cargo-fuzz needs a nightly toolchain for libFuzzer's sanitizer/coverage
       # instrumentation flags; the repo's own rust-toolchain.toml pin stays
@@ -105,17 +109,19 @@ jobs:
           workspaces: |
             crates/ravel-segment/fuzz -> target
             crates/ravel-rspan/fuzz -> target
+            crates/ravel-codec/fuzz -> target
 
-      # All six targets run in one step so a crash in one does not skip the
-      # rest: six separate steps would each carry the default success()
-      # condition, so the first red target would leave the other five
+      # All seven targets run in one step so a crash in one does not skip the
+      # rest: seven separate steps would each carry the default success()
+      # condition, so the first red target would leave the other six
       # unfuzzed that night. Each target's exit code is captured on the same
       # line (never read from $? after an if/fi, which reports the if), no
       # command is piped or chained past its status, and the step fails at
       # the end naming every target that broke so the log does not have to be
       # opened to learn which. The five ravel-segment targets share one
-      # detached fuzz workspace; decode_rspan has its own. Each run reuses the
-      # checked-in seed corpus under fuzz/corpus/<target>/.
+      # detached fuzz workspace; decode_rspan and decode_cidx each have their
+      # own. Each run reuses the checked-in seed corpus under
+      # fuzz/corpus/<target>/.
       #
       # -timeout=25 bounds a SINGLE input, which -max_total_time does not:
       # without it libFuzzer's per-input default is 1200s, so one hanging
@@ -129,7 +135,7 @@ jobs:
       # timeout at or above 60 could never fire before the target finished,
       # making it decorative)
       # and orders of magnitude above the sub-millisecond steady-state and
-      # cold first-execution decode times these RSEG/RSPAN decoders show
+      # cold first-execution decode times these RSEG/RSPAN/.cidx decoders show
       # locally, so a legitimately slow input on a loaded shared runner does
       # not trip it and file a false decode-bug issue. rss_limit_mb is left
       # at libFuzzer's 2048MB default on purpose: unlike the per-input
@@ -160,12 +166,13 @@ jobs:
           run_target crates/ravel-segment/fuzz decode_catalog_v5
           run_target crates/ravel-segment/fuzz sparse_probe
           run_target crates/ravel-rspan/fuzz decode_rspan
+          run_target crates/ravel-codec/fuzz decode_cidx
           if [ -n "$failed" ]; then
             echo "failed_targets=${failed# }" >> "$GITHUB_OUTPUT"
             echo "Fuzz targets failed:$failed"
             exit 1
           fi
-          echo "All six fuzz targets passed."
+          echo "All seven fuzz targets passed."
 
   # Failure routing, deliberately a separate job: this is the only place that
   # needs `issues: write`, and it is the only job that runs no third-party
@@ -250,13 +257,15 @@ jobs:
           $what
           - Targets in this lane: parse_footer, decode_catalog_v4,
             decode_catalog_matching_v4, decode_catalog_v5, sparse_probe
-            (crates/ravel-segment/fuzz), decode_rspan (crates/ravel-rspan/fuzz)
+            (crates/ravel-segment/fuzz), decode_rspan (crates/ravel-rspan/fuzz),
+            decode_cidx (crates/ravel-codec/fuzz)
 
-          This lane runs the six cargo-fuzz targets that decode RSEG and RSPAN
-          against untrusted bytes; every rejection must be a typed error, never a
-          panic. A failure here means either a target found a real decode bug, or
-          the "Check fuzz workspaces compile" step caught a parent-crate signature
-          change the two detached fuzz workspaces did not follow.
+          This lane runs the seven cargo-fuzz targets that decode RSEG, RSPAN
+          and .cidx against untrusted bytes; every rejection must be a typed
+          error, never a panic. A failure here means either a target found a real
+          decode bug, or the "Check fuzz workspaces compile" step caught a
+          parent-crate signature change the three detached fuzz workspaces did
+          not follow.
 
           See the run's log for the crashing input and the stack trace.
           EOF

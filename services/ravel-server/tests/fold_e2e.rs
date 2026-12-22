@@ -343,6 +343,7 @@ async fn background_fold_writes_logs_head_independently_of_metrics() {
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -508,6 +509,7 @@ async fn background_fold_writes_head_for_a_sealed_hour() {
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -599,6 +601,7 @@ async fn background_fold_writes_head_for_a_sealed_hour() {
     let request = export_request("cpu_usage", "demo", 42.5, sealed_ts_ns);
     let response = client
         .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(request.encode_to_vec())
@@ -771,6 +774,7 @@ async fn seed_compaction(
         parts: vec![part],
         created_unix_ns,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let key = keys::compaction_record_key_for(&record).expect("compaction key");
     for store in stores {

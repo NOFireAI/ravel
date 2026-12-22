@@ -154,8 +154,8 @@ that the store can check the body against:
 
 - An object written with `--s3-upload-integrity off` (or before upload
   checksums were on) or with `sha256`.
-- An object larger than one request body (8 MiB by default), which is read in
-  several responses.
+- An object larger than the whole-read cap (`--s3-max-whole-read-bytes`,
+  64 MiB by default), which is read in several responses.
 - An endpoint that does not return stored checksums.
 - Every full-object read of a process started with
   `--s3-request-stored-checksum=false`.
@@ -174,10 +174,22 @@ other backend, the three control-plane counters read 0.
 ### Ingest pipelines (`ravel_ingest_*`)
 
 Labels: `mode` and `signal`. The `signal` label carries `metrics`, `logs`, or
-`spans`. `ravel_ingest_rerouted_flushes_total` also carries `reason`, and
+`spans`. `ravel_ingest_rerouted_flushes_total`,
+`ravel_ingest_lines_refused_without_waiter_total` and
+`ravel_ingest_log_piece_merges_refused_total` also carry `reason`, and
 `ravel_ingest_flush_phase_seconds` and `ravel_ingest_strict_ack_seconds` also
 carry `phase`; select one phase before summing either, since their `total` and
-`request` phases already contain the others.
+`request` phases already contain the others. The two
+`ravel_ingest_logs_direct_decode_*` families carry no `signal`: they count
+OTLP/HTTP log requests process-wide, by `mode`, and the fallbacks family by
+`reason` too.
+
+No metric reports the acknowledgement mode a request without an
+`x-ravel-ingest-mode` header gets. An ingest process logs it once at startup,
+at `info`, as `default ingest mode is buffered` (with the crash-loss warning
+and the `--default-ingest-mode strict` value that prevents it) or
+`default ingest mode is strict`. A buffered write never counts on
+`ravel_ingest_acks_ok_total`, which counts strict waiters only.
 
 | Metric | Meaning |
 |---|---|
@@ -189,6 +201,7 @@ carry `phase`; select one phase before summing either, since their `total` and
 | `ravel_ingest_flushes_manual_total` | Flushes opened by an explicit, shutdown, or drop-path drain. |
 | `ravel_ingest_put_retries_total` | Retried PUT attempts on the data-object or commit-record path. |
 | `ravel_ingest_abandoned_retry_exhausted_total` | Flushes abandoned by retry-budget or lifetime exhaustion. |
+| `ravel_ingest_abandoned_queue_deadline_total` | Flushes abandoned before any store call because their lifetime ran out while they were queued for a permit or waiting on the write gate. Their already-acknowledged buffered rows are dropped; see [the acknowledged-loss alert](#the-acknowledged-loss-alert). |
 | `ravel_ingest_abandoned_hour_bound_total` | Flushes abandoned at permit grant, before any store call, because the grant came after their pinned ingest hour's end plus `max_flush_lifetime`. The flush is not moved to a later hour, so a buffered flush queued behind a long stall drops its already-acknowledged rows here instead of publishing into an hour the catalog has sealed. Any increase means a shard's permits were held past an hour's bound, normally by a stall on the tenant's own prefix. |
 | `ravel_ingest_abandoned_input_rejected_total` | Flushes abandoned because the input could not build a durable object. |
 | `ravel_ingest_buffered_bytes_total` | Bytes admitted into shard buffers at enqueue time. |
@@ -196,6 +209,12 @@ carry `phase`; select one phase before summing either, since their `total` and
 | `ravel_ingest_acks_ok_total` | Strict-mode waiters acked with a commit token. |
 | `ravel_ingest_acks_err_total` | Strict-mode waiters acked with a write error. |
 | `ravel_ingest_collisions_total` | Batches rejected for a series or stream identity collision. |
+| `ravel_ingest_lines_refused_without_waiter_total` | Log lines a shard buffer refused at merge with no waiting request to answer (a buffered-mode write, or records another shard handed back), by `reason`: `stream_collision_within_rows`, `stream_collision_across_shapes` or `conversion_limit`. Those lines are dropped. A strict write refused the same way is answered with the error and not counted here. |
+| `ravel_ingest_log_piece_merges_total` | Merges a log shard buffer made of a run of small columnar pieces once the run reached a mark, 4,096 rows or 4 MiB of buffered estimate. Stays at 0 while no run reaches a mark or a rule refuses every run that does. Only runs of submitted pieces are counted: pieces handed back between shards form runs of their own, which merge but are not counted. |
+| `ravel_ingest_log_piece_merge_inputs_total` | Columnar pieces folded into those merges. Divided by `ravel_ingest_log_piece_merges_total`, it is pieces per merge. |
+| `ravel_ingest_log_piece_merges_refused_total` | Runs of small columnar pieces that reached a mark and were left unmerged, by `reason`: `dictionary` (a piece carries column dictionaries), `two_blobs` (two pieces give one stream id different attribute blobs), `directory_bytes` (the merged batch would hold more column directory and bitmap bytes than the pieces, as with pieces of disjoint columns) or `copy_cost` (the merge would copy more than 64 rows and cells per column instance it removes, as with pieces of few dense columns). Every reason renders, from 0. A run that never reaches a mark is not counted, nor a run refused only for malformed input. Only runs of submitted pieces are counted: pieces handed back between shards form runs of their own, which merge but are not counted. |
+| `ravel_ingest_logs_direct_decode_requests_total` | OTLP/HTTP log requests `--logs-direct-decode` wrote as columnar pieces, counted when the router accepted the pieces, before the write is acknowledged. Stays at 0 under `--logs-direct-decode=false`. |
+| `ravel_ingest_logs_direct_decode_fallbacks_total` | OTLP/HTTP log requests `--logs-direct-decode` handed to the row path, by `reason`: the walker's bail reason, `shard_count_mismatch` (the tenant's shard count moved between the walk and the submit) or `piece_filter` (the active-stream cap filter could not rebuild a piece). Every reason renders, from 0. Stays at 0 under `--logs-direct-decode=false`. |
 | `ravel_ingest_shard_deaths_total` | Shard-actor deaths observed by the router. What a death means differs by signal (the `signal` label). On `signal="metrics"` the router respawns, so the counter counts every death including each respawned incarnation and can exceed the shard count. A low steady rate there is transient respawn recovery, because the respawn budget decays to zero after a shard runs a whole `max_flush_lifetime` without dying, so deaths spread that far apart never accumulate into a condemnation, and a sustained climb on one shard is a poison-pill input. On `signal="logs"` and `signal="spans"` the routers never respawn, so a death is already a condemnation: it is counted once per shard per live generation, never more, and the matching `ravel_ingest_shards_condemned_total` sample moves on the same death. Any increase on those two signals is permanent shard loss, not recovery. |
 | `ravel_ingest_shards_condemned_total` | Shards condemned and no longer accepting writes, counted at most once per shard per live generation and bounded by the live generation count times the shard count, not the shard count: under resharding each generation condemns a shard index independently. The threshold differs by signal (the `signal` label): the metrics pipeline condemns a shard only after it exhausts its respawn budget within one decay window, while the logs and spans pipelines never respawn and so condemn on the first shard-actor death. Any nonzero value means the process reports `/readyz` 503, which sheds traffic but does not replace the process. It stays condemned until someone rolls it. Alert on `> 0`. |
 | `ravel_ingest_partial_writes_total` | Multi-shard strict writes the router observed committing on some shards and then failing on a sibling. The client received an error that is retryable when and only when the sibling's failure was, and the durable tokens reach it only where the transport can carry them (the OTLP, remote-write, and OTAP gateways log the durable count instead). A rising figure means retries can be re-ingesting data that already committed (see the consistency model's partial multi-shard commit section). |
@@ -233,6 +252,8 @@ absent, not zero:
 | Family | Series it carries | Reason |
 |---|---|---|
 | `ravel_ingest_collisions_total` | No `signal="spans"` series. | Spans derive no identity that can collide. |
+| `ravel_ingest_lines_refused_without_waiter_total` | Only `signal="logs"`, every reason from zero. | Only the log router counts these refusals. |
+| The three `ravel_ingest_log_piece_merge*` families | Only `signal="logs"`, every refusal reason from zero. | Only log shard buffers merge columnar pieces. |
 | `ravel_ingest_idempotency_lookup_failures_total` | Only `signal="logs"` and `signal="spans"`. | Metrics requests take no idempotency key. |
 | `ravel_ingest_idempotency_newer_marker_refusals_total` | Only `signal="logs"` and `signal="spans"`. | Metrics requests take no idempotency key. |
 | The two exemplar families | Only `signal="metrics"`. | Exemplars ride on metric points. |
@@ -297,6 +318,52 @@ The other two clock-lag counters do not page:
   moves on a process that is already exiting, so an alert on it fires after
   the process that could act on it is gone. Read it after a rollout, beside
   the history of the refusal counter.
+
+#### The acknowledged-loss alert
+
+A buffered write is acknowledged when it is admitted to memory, so a flush
+that is dropped unwritten loses rows the client was already told were
+accepted, and no client sees an error for them. A strict waiter in the same
+flush gets an error and can retry; a buffered row cannot. Each of the five
+`ravel_ingest_abandoned_*_total` counters counts such a dropped flush:
+`retry_exhausted` (its store calls did not land), `queue_deadline` (its
+lifetime ran out waiting for a permit or the write gate), `hour_bound` (its
+permit came after its ingest hour's bound), `stale_provisioning` (its
+provisioning view stayed untrusted) and `input_rejected` (its rows could not
+be built into an object). Any increase pages: the rows are gone, and no
+client reports it. The alert does not cover every way to lose acknowledged
+rows without a crash. Four rarer cases move other counters, and the
+troubleshooting guide names them.
+
+The rule ships as the `ravel-ingest-loss` group. It fires on the first
+increase, with no `for:`.
+
+```yaml
+groups:
+  - name: ravel-ingest-loss
+    rules:
+      - alert: RavelIngestAcknowledgedRowsDropped
+        expr: |
+          sum by (signal) (increase(ravel_ingest_abandoned_retry_exhausted_total[10m])) > 0
+          or sum by (signal) (increase(ravel_ingest_abandoned_queue_deadline_total[10m])) > 0
+          or sum by (signal) (increase(ravel_ingest_abandoned_hour_bound_total[10m])) > 0
+          or sum by (signal) (increase(ravel_ingest_abandoned_stale_provisioning_total[10m])) > 0
+          or sum by (signal) (increase(ravel_ingest_abandoned_input_rejected_total[10m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: >-
+            Ravel dropped a {{ $labels.signal }} flush unwritten, losing any
+            buffered rows it had already acknowledged
+```
+
+The counters count flushes, not rows, and a flush that held only strict
+waiters loses nothing acknowledged: those waiters were answered with an
+error. On a server under `--default-ingest-mode strict` whose clients never
+send `x-ravel-ingest-mode: buffered`, an increase means writes were refused,
+not lost. The
+[troubleshooting guide](operations/troubleshooting.md#acknowledged-rows-dropped-without-a-crash)
+has the procedure.
 
 #### Per-tenant PUT attribution (`ravel_ingest_attribution_puts_total`)
 
@@ -402,6 +469,34 @@ POSTINGS index drops almost nothing and the scans read most blocks. Either
 the queries use predicates that the index cannot serve, or the index does not
 discriminate for this workload.
 
+### Count-index reads (`ravel_logs_count_index_outputs_total`)
+
+Labels: `mode`, `signal="logs"` and `reason`. With `--count-index-reads`
+on, each `has_word` count the shortcut answers adds one per output of the
+statement (one (shard, ingest hour) group of compacted objects with a
+served object the statement's `ts` window does not exclude) under the
+reason that output took. An output whose served objects all lie outside
+the window is not read and adds nothing.
+
+| Metric | Labels | HELP text |
+|---|---|---|
+| `ravel_logs_count_index_outputs_total` | `mode`, `signal`, `reason` (`missing`, `corrupt`, `stale`, `overlapping`, `incompatible`, `unindexed`, `erasure_pending`, `covered`, `not_collected`, `reservation_refused`) | Count-index outputs of has_word counts, by outcome: covered answered from the index, erasure_pending verified against bodies, any other reason fell back to the scan. |
+
+A `covered` output reads no body page when none of its objects straddles
+the statement's `ts` window. A straddling object's SKIP_IDX is read, as a
+whole-object GET when the object is at or below the block-range threshold,
+and its edge blocks are read and decoded. `erasure_pending` outputs read
+every block inside the window whose count for the word is non-zero, and
+drop the rows the pending erasures erase over the merged resource, scope
+and record view. Every other reason is a fallback to the scan for that
+output. A rising `stale` or `missing` share means the indexes lag
+compaction; `reservation_refused` means the statement's memory pool
+refused a `.cidx` read. One statement's figures come back in the
+response's `stats.countIndex` ([query engine
+reference](../query-engine.md)). The test
+`q01_zero_body_pages_through_sql_handler` asserts the counter on `/metrics`
+and the stats on the response.
+
 ### Catalog integrity (`ravel_catalog_*`)
 
 Labels: `mode`.
@@ -424,6 +519,7 @@ Labels: `mode`.
 | `ravel_catalog_record_cache_hits_total{cache}` | Counter, one sample per record cache, labelled as above. Lookups the cache answered, summed across every tenant. |
 | `ravel_catalog_record_cache_misses_total{cache}` | Counter, one sample per record cache, labelled as above. Lookups the cache could not answer, summed across every tenant. On the resolve path each commit-record miss is followed by one GET of the record. This is the counter that shows an unfolded tail past the record-cache budget: once warm, a query misses only the commits published since the previous query, so misses per query that stay above that (and climb as the tail grows) mean the caches do not hold the tail and every query re-reads the rest. Raise `--catalog-record-cache-max-bytes`, or `--catalog-record-cache-max-bytes-per-tenant` where it is set (see the [caching guide](caching.md)). |
 | `ravel_catalog_record_cache_evictions_total{cache,reason}` | Counter, one sample per record cache and reason. Entries the cache evicted, summed across every tenant: `reason="tenant_ceiling"` to hold one tenant inside its per-tenant bound, `reason="process_budget"` to hold every tenant inside the process-wide `--catalog-record-cache-max-bytes`. Tombstone invalidation and the idle-tenant sweep drop entries without counting here. |
+| `ravel_catalog_record_cache_declined_total{cache}` | Counter, one sample per record cache, labelled as above. Admissions declined because the shared memory budget (`ravel_memory_budget_bytes`) had no room for the bytes the entry would hold, summed across every tenant: the resolve used the record uncached and failed nothing. A commit entry's derivation declined the same way counts too. A rising count means the shared budget is full when the caches admit, so the misses that follow are re-read from the store. |
 | `ravel_catalog_decode_reserve_retries_total` | Catalog decode reservations retried after the decoded-output caches dropped entries to make room. Moves only when the process memory budget refuses a catalog decode reservation that dropping cached entries could admit. It reads 0 where that budget is unlimited (`gateway` mode, or a host whose memory size is unknown and no `--memory-budget-bytes` is set), and a refusal the host-memory gate makes never moves it. |
 | `ravel_catalog_decoded_cache_memory_evictions_total` | Decoded snapshot-part and name-postings cache entries the catalog dropped for a reservation the process memory budget refused, one per entry dropped. Two paths move it: the budget's pressure evictor, for a refusal from any consumer (a SQL scan, a fetcher, a live reader or a catalog decode) by the ledger limit or the host-memory gate, and the catalog's own retry of a decode the ledger limit refused, the retry `ravel_catalog_decode_reserve_retries_total` counts. The pressure evictor drops only entries no query holds and does not count a held entry it skips. It reads 0 where that budget is unlimited (`gateway` mode, or a host whose memory size is unknown and no `--memory-budget-bytes` is set) unless the decoded column-block cache is on there and the host-memory gate refuses a reservation while unheld entries are cached. |
 | `ravel_catalog_decoded_cache_byte_bound_evictions_total` | Decoded snapshot-part and name-postings cache entries the catalog dropped, least recently used first across every tenant, to keep the two caches together within their byte bound: 1% of the process memory budget. Not counted in `ravel_catalog_decoded_cache_memory_evictions_total`. Reads 0 where that budget is unlimited (`gateway` mode, or a host whose memory size is unknown and no `--memory-budget-bytes` is set), since no bound is set there. |
@@ -1015,8 +1111,8 @@ family renders only in a process started with `--tenant-hash-key-file`: an
 unkeyed process cannot authenticate the record, installs no write policy, and
 omits the whole family. `family` is one of `rseg`, `rlog`, `rspan`,
 `catalog-head`, `csnap`, `npost`, `cstat`, `kidx`, `commit-record`,
-`compaction-record`, `rewrite-record`, `retention-tombstone`, or `other` for a
-family only a newer release knows.
+`compaction-record`, `rewrite-record`, `retention-tombstone`, `didx`, or
+`other` for a family only a newer release knows.
 
 | Metric | Meaning |
 |---|---|

@@ -74,7 +74,9 @@ to, and measuring *how long* a stage took.
 Not the injected `Clock`. A `stage-timing` cargo feature on
 `crates/ravel-ingest`, off by default, compiles in an instrumentation seam
 that reads `Instant::now()` at stage boundaries and accumulates per-stage
-nanoseconds into a handle the bench harness owns.
+nanoseconds into a handle the bench harness owns. On the logs pipeline the
+seam also reads the calling thread's CPU clock; see the thread-CPU stages
+amendment below.
 
 Three properties make this acceptable rather than a hole in the invariant:
 
@@ -474,3 +476,86 @@ flowchart LR
 the `encode` window, but the window's figure excludes it; `bloom` is drawn
 there because the figure includes it. Summing all six stages double-counts
 `bloom` and nothing else.
+
+## Amendment (2026-12-15, issue #5195): thread-CPU stages on the logs pipeline
+
+<!-- amendment-applies: sections="1. Stage timing uses a separate, feature-gated monotonic seam" pointer="thread-CPU stages amendment" -->
+
+The `stage-timing` seam also reads the calling thread's CPU clock
+(`ravel_logseg::stage_cpu::thread_cpu_ns`, `ClockId::ThreadCPUTime`) on the
+logs pipeline, and accumulates the readings per `LogCpuStage` in the same
+`LogStageTimings` handle. `LogStageTimings::cpu_snapshot` returns one entry
+per CPU stage that recorded a sample. The wall-time `LogStage` table,
+`snapshot`, and the definition of every figure decision 2 and the
+declared-statistics fold amendment define are unchanged. Their values are
+not: each CPU clock read is a system call on Linux, and some of them sit
+inside existing wall-time windows. The read that opens each buffer merge's
+CPU window is inside `merge`, both reads around each declared-statistics
+fold are inside `declared_stat_fold`, and the reads around the row pivot
+and the row sort are inside `encode`. A wall-time baseline taken with the
+feature on includes those reads. Decision 1's `Instant` seam stands for the
+wall-time stages; the CPU clock is a second reading beside it, behind the
+same feature. The metrics pipeline (`shard.rs`,
+`router.rs`) gets no CPU stage in this change.
+
+**The task stages.** Four CPU stages divide the CPU the logs pipeline's
+spawned work spends by task. No nanosecond is counted under two of them,
+but they do not cover all of it (see "CPU in no stage" below):
+
+| Stage | What it reads |
+|---|---|
+| `shard_actor` | every poll of the shard actor the router spawns, one sample per poll |
+| `flush_task` | every poll of a spawned flush task, one sample per poll, minus the CPU of an encode job that ran inside that poll |
+| `encode_job` | the flush's encode job from the top of its closure to after the content hash, on whichever thread ran it, one sample per flush whose encode completed |
+| `page_tasks` | page encode jobs a gated flush handed to threads other than its encode job's (`EncodeStats::page_jobs_off_thread` and `page_jobs_off_thread_cpu_ns`), one sample per job |
+
+A poll is timed by a wrapper (`PollCpu`) that reads the clock before and
+after each poll of its future and records the difference, so a task that
+never completes still reports. With no write gate, or below the gate's
+inline floor, the encode job runs inside the flush task's poll; the job
+then subtracts its own CPU from that poll through a thread-local counter
+(`carve`), so it is counted under `encode_job` and not again under
+`flush_task`. On the write gate the job runs on a blocking-pool thread,
+whose CPU no flush-task poll reads.
+
+**CPU in no stage.** The task stages leave out:
+
+- A refused encode (a stream-id collision, a rejected batch). It records no
+  `encode_job` sample, like `encode`, and with no gate its CPU is still
+  carved out of the flush task's poll.
+- A gated encode job whose result the flush task never records: one that is
+  refused, one still running when the flush's deadline abandons it, or one
+  whose gate call faults. Its CPU is on a blocking-pool thread that no
+  poll reads.
+- On the write gate, the blocking-pool thread's CPU outside the encode
+  job's two clock reads: the gate's own code around the job.
+- The page tasks' own code around each page job. `page_tasks` holds only
+  the CPU each job measured inside its run (`PageEncodeJob::run`), not the
+  task's permit wait, handoff or return.
+
+**The nested stages.** Every other CPU stage is counted inside one task
+stage as well, and is a breakdown of it, never a term in a sum with it:
+
+| Stage | Nested in | What it reads |
+|---|---|---|
+| `buffer_merge` | `shard_actor` | `merge_rows` or `merge_columnar` in the actor's write handlers |
+| `encode_row_sort` | `encode_job` | the writer-order sort of a row payload |
+| `encode_pivot` | `encode_job` | a row payload's stream-attribute check, its conversion to one columnar batch and the drop of the records, excluding `encode_row_sort` |
+| `declared_stats_fold` | `encode_job` | each declared-statistics fold, one sample per batch folded |
+| `content_hash` | `encode_job` | the blake3 content hash |
+| `enc_sort_group`, `enc_column_build`, `enc_page_encode`, `enc_group_layout`, `enc_section_zstd`, `enc_bloom`, `enc_postings`, `enc_skip_key_idx`, `enc_framing` | `encode_job` | the writer thread's CPU by section (`EncodeStats::sections_cpu`), one sample per flush each; a page job the encode job ran itself is inside `enc_page_encode` |
+| `put` | `flush_task` | every poll of the data object PUT retry future |
+| `commit_build` | `flush_task` | the commit record build |
+| `commit_publish` | `flush_task` | every poll of the commit publish retry future |
+
+Within `encode_job` the nested stages do not overlap one another; the
+job's remainder (writer construction, the push of each batch) is in none
+of them. Sample counts of the per-poll stages count polls, not flushes.
+
+**No decision reads them.** Decision 1's boundary holds for the CPU
+figures exactly as for the wall-time ones: no control flow, flush trigger,
+flush identity or backpressure choice reads a CPU stage, and only the bench
+reporter reads `cpu_snapshot`. Unit tests may replace the CPU clock
+(`LogStageTimings::set_test_cpu_clock`) and install a hook called inside
+the nested stage windows (`LogStageTimings::set_test_cpu_hook`), both
+compiled only under `cfg(test)`.

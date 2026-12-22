@@ -23,6 +23,7 @@ mod generation;
 mod idempotency;
 mod indexed_fields;
 mod lifecycle;
+mod log_coalesce;
 mod log_declared_stats;
 mod log_error;
 mod log_latency;
@@ -85,9 +86,13 @@ pub use lifecycle::{
 };
 pub use log_error::LogWriteError;
 pub use log_latency::{FlushPhase, LatencyHistogramSnapshot, LogLatencySnapshot, StrictAckPhase};
-pub use log_metrics::{FlushTriggerMix, LogIngestMetrics, LogIngestMetricsSnapshot};
+pub use log_metrics::{
+    FlushTriggerMix, LinesRefusedReason, LinesRefusedSnapshot, LogIngestMetrics,
+    LogIngestMetricsSnapshot, PieceMergeRefusal, PieceMergesSnapshot,
+};
 pub use log_router::{
     LogIndexedFields, LogIngestRouter, LogSubmitted, LogWriteReceipt, NoIndexedFields,
+    PiecesReturned, SubmitPiecesError,
 };
 pub use log_shard::{est_columnar_log_batch_object_bytes, est_log_records_object_bytes};
 pub use metrics::{FlushTrigger, IngestMetrics, IngestMetricsSnapshot, ShardSkewStats};
@@ -110,8 +115,8 @@ pub use span_router::{SpanIngestRouter, SpanSubmitted, SpanWriteReceipt, shard_f
 pub use span_shard::est_spans_object_bytes;
 #[cfg(feature = "stage-timing")]
 pub use stage_timing::{
-    LogStage, LogStageSnapshot, LogStageTimings, MetricStage, MetricStageSnapshot,
-    MetricStageTimings, StageTotals,
+    LogCpuSnapshot, LogCpuStage, LogStage, LogStageSnapshot, LogStageTimings, MetricStage,
+    MetricStageSnapshot, MetricStageTimings, StageTotals,
 };
 pub use value::{IngestExemplar, IngestPoint, IngestValue, est_points_object_bytes};
 #[cfg(feature = "flush-input-bytes")]

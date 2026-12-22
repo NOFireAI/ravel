@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Refuses a tenant that already holds objects (sb_refuse_nonempty_tenant).
 # Load $SEARCHBENCH_DATA_DIR/part_*.parquet into the tenant, synchronously and
 # in order: typed-attr-column set --from-mapping --key-index service.name
 # --readers-rolled-out, ravel-cli load per file, maintain compact-tenant
@@ -23,6 +24,12 @@ sb_state
 sb_store_env
 [ -x "$RAVEL_SB_CLI_BIN" ] || sb_die "RAVEL_SB_CLI_BIN is not executable: $RAVEL_SB_CLI_BIN"
 [ -x "$RAVEL_SB_SERVER_BIN" ] || sb_die "RAVEL_SB_SERVER_BIN is not executable: $RAVEL_SB_SERVER_BIN"
+
+# Before the token check, the footers, the server restart and every ravel-cli
+# call that writes (data-size itself runs the read-only `tenancy resolve`): a
+# refused run writes and restarts nothing.
+sb_refuse_nonempty_tenant
+
 state="$RAVEL_SB_STATE_DIR"
 [ -s "$state/token" ] || sb_die "no $state/token: start the server (./start) before ./load"
 
@@ -143,22 +150,8 @@ verify_s="$(since "$t")"
 times >"$body"
 cpu="$(sed -n 2p "$body" | awk '{ t = 0; for (i = 1; i <= 2; i++) { split($i, a, /m|s/); t += a[1] * 60 + a[2] } printf "%.3f", t }')"
 
-jq -n --arg start "$load_start" --arg end "$load_end" --argjson files "${#parts[@]}" \
-  --argjson expected "$expected" --argjson written "$written" --argjson counted "$counted" \
-  --arg cpu "$cpu" --arg ingest "$ingest_s" --arg compact "$SB_COMPACT_S" --arg fold "$fold_s" \
-  --arg sealwait "$SB_SEAL_WAIT_S" --argjson passes "$SB_COMPACT_PASSES" \
-  --argjson compacted "$SB_COMPACTED" --argjson belowmin "$SB_BELOW_MIN" \
-  --arg declare "$declare_s" --arg visible "$visible_s" --arg verify "$verify_s" \
-  --slurpfile w "$window" \
-  '{load_start: ($start | tonumber), load_end: ($end | tonumber), files: $files,
-    rows_expected: $expected, rows_written: $written, rows_counted: $counted,
-    window: $w[0], load_process_cpu_seconds: ($cpu | tonumber),
-    compaction: {passes: $passes, buckets_compacted: $compacted, buckets_below_min: $belowmin},
-    phases: {ingest: ($ingest | tonumber), compact: ($compact | tonumber),
-             seal_wait: ($sealwait | tonumber),
-             fold: ($fold | tonumber), declare: ($declare | tonumber),
-             declared_visible: ($visible | tonumber), verify: ($verify | tonumber)}}' \
-  >"$state/load.json" || sb_die "cannot write $state/load.json"
+files="${#parts[@]}"
+sb_load_json "$window" >"$state/load.json" || sb_die "cannot write $state/load.json"
 if [ -n "${SEARCHBENCH_LOAD_PHASES_FILE:-}" ]; then
   jq -c .phases "$state/load.json" >"$SEARCHBENCH_LOAD_PHASES_FILE" || true
 fi

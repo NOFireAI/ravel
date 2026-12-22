@@ -39,6 +39,13 @@
 //! part-index order. A reader
 //! range's scratch is released once every stream in it is built.
 //!
+//! When the caller asks for a count index ([`build_parts`]'s `index_plan`),
+//! each range worker runs one [`CountIndexWorker`] over the parts it writes,
+//! as a two-level merge's level-2 workers do: an encode stages the body
+//! tokens the writer hands it, [`PartLanding`] commits them once their
+//! blocks match the bytes the part is PUT with, and the workers' builders
+//! merge once every part has landed.
+//!
 //! [`super::scatter::scatter_merge`] runs this stage when
 //! `CompactorConfig::rlog_scatter_route` is on, after [`plan_windows`] has
 //! replayed its windows and found no carry over the budget. The route sets
@@ -56,7 +63,9 @@
 //! step
 //! ([`WindowWork::emit`]: order, append and cut), a part's encode and a
 //! part's read-back in `finalize_part`. The window step then runs on the
-//! blocking pool; with no budget it runs on the range worker's own task.
+//! blocking pool, or under a low-priority budget, or an idle permit, on the
+//! maintenance CPU pool, where an encode and a read-back run too, without
+//! the read gate; with no budget it runs on the range worker's own task.
 //! Either way it is the same step, and it stops at the first batch whose
 //! cut closes a part, so the closed parts are queued behind the worker's
 //! encoding parts before the rows after them are cut.
@@ -75,12 +84,15 @@ use ravel_logseg::{
 use ravel_object_store::ObjectStoreBackend;
 use tracing::instrument::WithSubscriber;
 
+use super::count_index::{
+    self, CountIndexResult, CountIndexWorker, IndexPlan, StagingSlot, WorkerDone,
+};
 use super::scatter_emit::{DeclaredRuns, ScatterError, ScatterIneligible, run_row_estimates};
 use super::{
     DeclaredSchema, DeclaredStatAccum, LevelStop, OutputSpec, PartBuilder, PartLanding,
     PartWriterSettings, PendingEncode, PendingPart, RangeCutter, RangeWindows, RenewalSpacing,
     StoreProxy, TwoLevelTarget, lease_renewal_spacing, level2_assignment, level2_ranges,
-    level2_streams, part_keys, serve_store_calls,
+    level2_streams, note_published_encode, part_keys, serve_store_calls,
 };
 use crate::bucket::Bucket;
 use crate::build::BuiltPart;
@@ -184,9 +196,11 @@ pub(super) struct ScatterBuildPlan {
     /// ([`ScatterOrderConfig::max_open_heads`]).
     pub(super) max_open_heads: usize,
     /// The unit's CPU budget, or none. With one, each range worker's scratch
-    /// reads and window steps run on the blocking pool under one of its
-    /// permits ([`cpu_step`]), and a part encode takes a permit before it
-    /// asks the read gate and holds it until the encode is over. With none,
+    /// reads and window steps run under one of its permits ([`cpu_step`]):
+    /// on the blocking pool under a share permit, on the maintenance CPU
+    /// pool under an idle or low-priority one. A part encode holds a permit
+    /// until the encode is over, and asks the read gate only under a share
+    /// permit ([`UnitCpu::run_gated`]). With none,
     /// the reads run on the blocking pool, the window step on the range
     /// worker's own task and the encode through the read gate alone.
     pub(super) cpu: UnitCpu,
@@ -245,7 +259,9 @@ pub(super) struct ScatterBuildStats {
     pub(super) encode_ns: u64,
     /// Each part's encode split by section and the staging counts of its
     /// block blooms, summed over the parts that encoded. Every part's
-    /// sections lie inside its share of [`Self::encode_ns`].
+    /// sections lie inside its share of [`Self::encode_ns`]. A part encoded
+    /// into a count-index staging adds nothing here: the writer's token-sink
+    /// encode returns no split.
     pub(super) encode: EncodeStats,
 }
 
@@ -304,6 +320,9 @@ pub(super) struct ScratchReleaseNote {
 pub(super) struct ScatterBuild {
     pub(super) parts: Vec<BuiltPart>,
     pub(super) stats: ScatterBuildStats,
+    /// The workers' merged count index, or why there is none; `None` when
+    /// the caller's plan was [`IndexPlan::Off`].
+    pub(super) count_index: Option<CountIndexResult>,
     /// Every reader range's release, in release order.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) scratch_releases: Vec<ScratchReleaseNote>,
@@ -430,9 +449,10 @@ fn cpu_error(e: UnitCpuError) -> ScatterBuildError {
 }
 
 /// Run the CPU-bound step `job` of a range worker. With a unit CPU budget it
-/// waits for a permit and runs on tokio's blocking pool under it, logging to
-/// the caller's tracing dispatcher, and a panic in it resumes here. With
-/// none it runs where `unbudgeted` says.
+/// waits for a permit and runs under it, logging to the caller's tracing
+/// dispatcher: on tokio's blocking pool under a share permit, on the
+/// maintenance CPU pool under an idle or a low-priority one. A panic in it
+/// resumes here. With none it runs where `unbudgeted` says.
 async fn cpu_step<R, F>(
     cpu: &UnitCpu,
     unbudgeted: Unbudgeted,
@@ -1391,6 +1411,8 @@ struct Landing<'a> {
     encode_ns: Arc<AtomicU64>,
     encode_totals: Arc<std::sync::Mutex<EncodeStats>>,
     cpu: &'a UnitCpu,
+    /// This range worker's count-index builder, when the build has one.
+    count_index: Option<CountIndexWorker>,
     #[cfg(test)]
     hold: Option<Arc<EncodeHold>>,
     /// Whether this worker has yet to spawn its first encode, and that
@@ -1413,7 +1435,9 @@ impl Landing<'_> {
             }
             t.add_writer_in_flight(part.estimate);
         }
-        let task = self.spawn_encode(part.writer, part.part_index, part.estimate);
+        let staging = self.count_index.as_ref().and_then(CountIndexWorker::stage);
+        note_published_encode(self.config, self.count_index.as_ref());
+        let task = self.spawn_encode(part.writer, part.part_index, part.estimate, staging.clone());
         self.pending.push_back(PendingPart {
             encoded: PendingEncode::Task(task),
             part_index: part.part_index,
@@ -1421,6 +1445,7 @@ impl Landing<'_> {
             last_stream_id: part.last_stream_id,
             declared_accum: part.declared_accum,
             charged: part.estimate,
+            staging,
         });
         #[cfg(test)]
         if let Some(entered) = self.first_entered.take() {
@@ -1435,7 +1460,8 @@ impl Landing<'_> {
     }
 
     /// Encode `writer` on its own task, through the read gate, sized by the
-    /// part's memory estimate. Under a unit CPU budget the task takes a
+    /// part's memory estimate, staging its body tokens into `staging` when
+    /// there is one. Under a unit CPU budget the task takes a
     /// permit before it asks the gate and gives it back once the gate has
     /// returned, so no more of the unit's encodes are at the gate than the
     /// budget has share permits. An encode that gets a permit of the
@@ -1446,6 +1472,7 @@ impl Landing<'_> {
         writer: RlogWriter,
         part_index: u32,
         size: u64,
+        staging: Option<StagingSlot>,
     ) -> tokio::task::JoinHandle<Result<(Vec<u8>, WriteStats), MaintainError>> {
         let gate = self.config.read_gate.clone();
         let input_set_hash = *self.input_set_hash;
@@ -1488,9 +1515,22 @@ impl Landing<'_> {
                         inside
                     });
                     let started = std::time::Instant::now();
-                    let encoded = writer
-                        .finish_compacted_with_encode_stats(1, input_set_hash.to_vec(), part_index)
-                        .map_err(MaintainError::from);
+                    let encoded = match staging {
+                        Some(slot) => PartBuilder::finish_part(
+                            writer,
+                            &input_set_hash,
+                            part_index,
+                            Some(slot),
+                        )
+                        .map(|(bytes, stats)| (bytes, stats, EncodeStats::default())),
+                        None => writer
+                            .finish_compacted_with_encode_stats(
+                                1,
+                                input_set_hash.to_vec(),
+                                part_index,
+                            )
+                            .map_err(MaintainError::from),
+                    };
                     encode_ns.fetch_add(elapsed_ns(started), Ordering::Relaxed);
                     encoded.map(|(bytes, stats, encode)| {
                         encode_totals
@@ -1535,17 +1575,21 @@ impl Landing<'_> {
             tracker: self.tracker,
             stop: Some(self.stop),
             cpu: Some(self.cpu),
+            count_index: self.count_index.as_ref(),
         };
         let built = landing.land(part).await?;
         self.parts.push(built);
         Ok(())
     }
 
-    async fn finish(mut self) -> Result<Vec<BuiltPart>, ScatterBuildError> {
+    /// Land every part still encoding, then end the count-index builder,
+    /// whose stagings are all committed by then.
+    async fn finish(mut self) -> Result<(Vec<BuiltPart>, Option<WorkerDone>), ScatterBuildError> {
         while !self.pending.is_empty() {
             self.land_oldest().await?;
         }
-        Ok(std::mem::take(&mut self.parts))
+        let index = self.count_index.take().map(CountIndexWorker::finish);
+        Ok((std::mem::take(&mut self.parts), index))
     }
 }
 
@@ -1877,13 +1921,15 @@ impl Emitter<'_> {
 /// `config`, the worker's share of the build's. The cutter is seeded at the
 /// first assigned range, so the parts are numbered as level 2's range worker
 /// numbers them. The stop token is checked before each range and each window,
-/// and by `finalize_part` before each part PUT.
+/// and by `finalize_part` before each part PUT. `count_index` is the worker's
+/// count-index builder, when the build has one.
 async fn build_worker_ranges(
     work: &BuildWork<'_>,
     assigned: Range<usize>,
     config: &CompactorConfig,
     output: OutputSpec,
-) -> Result<(Vec<BuiltPart>, ScatterBuildStats), ScatterBuildError> {
+    count_index: Option<CountIndexWorker>,
+) -> Result<WorkerOutput, ScatterBuildError> {
     let plan = work.plan;
     let w = plan.width_ns;
     let streams = level2_streams(work.ranges, &assigned);
@@ -1940,6 +1986,7 @@ async fn build_worker_ranges(
             encode_ns: Arc::new(AtomicU64::new(0)),
             encode_totals: Arc::default(),
             cpu: &plan.cpu,
+            count_index,
             #[cfg(test)]
             hold: plan.encode_hold.clone(),
             #[cfg(test)]
@@ -2012,12 +2059,12 @@ async fn build_worker_ranges(
     drop(work);
     let encode_ns = Arc::clone(&landing.encode_ns);
     let encode_totals = Arc::clone(&landing.encode_totals);
-    let parts = landing.finish().await?;
+    let (parts, index) = landing.finish().await?;
     stats.encode_ns = encode_ns.load(Ordering::Relaxed);
     stats.encode = *encode_totals
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Ok((parts, stats))
+    Ok((parts, stats, index))
 }
 
 /// Build stream `ordinal` from its entries `pending`, sorted as
@@ -2133,9 +2180,11 @@ struct BuildShared {
     scratch: Arc<ScratchLive>,
 }
 
-type WorkerOutput = (Vec<BuiltPart>, ScatterBuildStats);
+/// A range worker's parts, what it did, and its ended count-index builder.
+type WorkerOutput = (Vec<BuiltPart>, ScatterBuildStats, Option<WorkerDone>);
 
-/// One range worker task: `worker` of `workers`. An error stops every worker
+/// One range worker task: `worker` of `workers`, building into `count_index`
+/// when given. An error stops every worker
 /// through the shared token and yields `None`.
 async fn build_worker(
     shared: Arc<BuildShared>,
@@ -2143,6 +2192,7 @@ async fn build_worker(
     workers: usize,
     config: CompactorConfig,
     output: OutputSpec,
+    count_index: Option<CountIndexWorker>,
 ) -> Option<WorkerOutput> {
     let work = BuildWork {
         store: &shared.store,
@@ -2160,7 +2210,7 @@ async fn build_worker(
         scratch: &shared.scratch,
     };
     let assigned = level2_assignment(shared.ranges.len(), workers, worker);
-    match build_worker_ranges(&work, assigned, &config, output).await {
+    match build_worker_ranges(&work, assigned, &config, output, count_index).await {
         Ok(done) => Some(done),
         Err(e) => {
             shared.stop.fail(e);
@@ -2204,6 +2254,12 @@ impl Drop for BuildTasks {
 /// the order the two-level merge emits them, under `plan`. Returns the parts
 /// in part-index order.
 ///
+/// Under [`IndexPlan::Build`] the range workers started, however many of the
+/// plan's the ranges leave, share one
+/// [`CompactorConfig::count_index_builder_budget_bytes`] equally. The merged
+/// index, or the reason there is none, comes back in
+/// [`ScatterBuild::count_index`]; no failure of it fails the build.
+///
 /// Refused before any read: a stored-size target below the memory split
 /// target ([`ScatterIneligible::StoredTargetBelowMemory`]), a width that is
 /// not positive, more streams than `u32` ordinals, a reader range past the
@@ -2219,6 +2275,7 @@ pub(super) async fn build_parts(
     stream_records: &[u64],
     plan: &ScatterBuildPlan,
     output: OutputSpec,
+    index_plan: IndexPlan,
 ) -> Result<ScatterBuild, ScatterBuildError> {
     let config = target.config;
     let memory_target = config.rlog_memory_target_bytes();
@@ -2269,6 +2326,13 @@ pub(super) async fn build_parts(
             ..config.clone()
         })
         .collect();
+    let (index_workers, not_built) = count_index::start(
+        index_plan,
+        config.count_index_builder_budget_bytes,
+        workers,
+        config.count_index_report.as_ref(),
+    );
+    let mut index_workers = index_workers.into_iter();
     let stop = Arc::new(BuildStop::new());
     let done: Vec<WorkerOutput> = if workers == 1 {
         let work = BuildWork {
@@ -2289,7 +2353,14 @@ pub(super) async fn build_parts(
         let Some(worker_config) = configs.first() else {
             return Err(invariant("scatter build planned no worker".to_string()));
         };
-        let done = build_worker_ranges(&work, 0..ranges.len(), worker_config, output).await;
+        let done = build_worker_ranges(
+            &work,
+            0..ranges.len(),
+            worker_config,
+            output,
+            index_workers.next(),
+        )
+        .await;
         if let Some(t) = tracker {
             t.absorb_level2_workers(&trackers);
         }
@@ -2324,8 +2395,15 @@ pub(super) async fn build_parts(
                         writer: Arc::clone(&output.writer),
                     };
                     tokio::spawn(
-                        build_worker(Arc::clone(&shared), worker, workers, worker_config, output)
-                            .with_current_subscriber(),
+                        build_worker(
+                            Arc::clone(&shared),
+                            worker,
+                            workers,
+                            worker_config,
+                            output,
+                            index_workers.next(),
+                        )
+                        .with_current_subscriber(),
                     )
                 })
                 .collect(),
@@ -2346,9 +2424,11 @@ pub(super) async fn build_parts(
     };
     let mut stats = ScatterBuildStats::default();
     let mut parts: Vec<BuiltPart> = Vec::new();
-    for (worker_parts, worker_stats) in done {
+    let mut indexes: Vec<WorkerDone> = Vec::new();
+    for (worker_parts, worker_stats, index) in done {
         stats.absorb(&worker_stats);
         parts.extend(worker_parts);
+        indexes.extend(index);
     }
     // A range worker's tracker takes decoded charges from its windows alone.
     if tracker.is_some() {
@@ -2374,6 +2454,8 @@ pub(super) async fn build_parts(
         )));
     }
     scratch.check_drained()?;
+    let published: Vec<u32> = parts.iter().map(|p| p.part.part_index).collect();
+    let (count_index, _) = count_index::finish_output(not_built, indexes, &published);
     tracing::info!(
         rows = stats.rows,
         batches = stats.batches,
@@ -2384,6 +2466,7 @@ pub(super) async fn build_parts(
     Ok(ScatterBuild {
         parts,
         stats,
+        count_index,
         scratch_releases: scratch.take_notes(),
     })
 }
@@ -2785,6 +2868,7 @@ mod tests {
             extent_target_bytes: 64 << 10,
             directory_memory_budget_bytes: 512,
             zstd_level: Some(1),
+            ..ExtentConfig::default()
         }
     }
 
@@ -2993,6 +3077,7 @@ mod tests {
                     .expect("cutter"),
             ),
             stop: None,
+            count_index: None,
         };
         for stream in merge_order(fx, w) {
             for r in stream {
@@ -3022,7 +3107,15 @@ mod tests {
             retain_bytes: true,
             scratch_dir: unit,
         };
-        build_parts(&target, readers, &fx.stream_records(), plan, output(fx)).await
+        build_parts(
+            &target,
+            readers,
+            &fx.stream_records(),
+            plan,
+            output(fx),
+            IndexPlan::Off,
+        )
+        .await
     }
 
     /// The parts agree in count, order, key, bytes and published metadata.
@@ -4091,6 +4184,220 @@ mod tests {
             "{steps} encodes and read-backs: {off_gate} off the gate on 2 + 3 permits, 0 on the \
              share alone; gate jobs at once {} and {}",
             seen.sampled_peak, seen_off.sampled_peak
+        );
+    }
+
+    /// [`cpu_setup`] for a low-priority budget of `permits` permits on its
+    /// own pool of `permits` threads, which the budget takes as it is.
+    fn cpu_setup_low_priority(permits: usize, probe: StepProbe) -> CpuSetup {
+        let pool = MaintainCpuPool::start(permits).expect("pool");
+        assert_eq!(pool.threads(), permits);
+        cpu_setup_under(UnitCpu::low_priority_on(permits, pool), probe)
+    }
+
+    /// [`cpu_setup_under`] on a gate whose inline floor is `floor` bytes.
+    fn cpu_setup_floored(cpu: UnitCpu, probe: StepProbe, floor: u64) -> CpuSetup {
+        let gate = Arc::new(ReadGate::new(
+            CpuGateConfig {
+                inline_floor_bytes: floor,
+                ..CpuGateConfig::with_permits(16)
+            },
+            Arc::new(InstantClock::new()),
+        ));
+        let sampled = Arc::clone(&gate);
+        let probe = Arc::new(probe.sampling(move || sampled.running()));
+        CpuSetup {
+            cpu: cpu.with_probe(Arc::clone(&probe)),
+            probe,
+            gate,
+        }
+    }
+
+    /// Wait for every permit of `setup`'s low-priority budget to be back:
+    /// all free and none held.
+    async fn low_priority_permits_back(setup: &CpuSetup) {
+        let budget = setup.cpu.budget().expect("a budget");
+        assert!(budget.is_low_priority());
+        let permits = budget.idle_snapshot().cores;
+        for _ in 0..6000 {
+            if budget.free_permits() == permits && budget.idle_running() == 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!(
+            "{} of {permits} permits free, {} held",
+            budget.free_permits(),
+            budget.idle_running()
+        );
+    }
+
+    /// [`a_window_step_stopped_by_a_part_close_resumes_where_it_stopped`]'s
+    /// unit: one stream of 20,000 rows in a single window beside two small
+    /// ones, cut in parts of about a ninth of the unit.
+    fn one_big_stream_fixture() -> CpuFixture {
+        let fx = fixture(&Spec {
+            seed: 71,
+            streams: 3,
+            max_rows: 64,
+            big: Some((1, 20_000)),
+            single: None,
+            max_inputs: INPUTS,
+            interleave: 4,
+            max_frag: 4096,
+            spread: 12,
+            readers: 3,
+            reader_range: 5,
+        });
+        CpuFixture {
+            quantum: fx.total(),
+            memory_target: fx.estimate() / 9,
+            window_budget: fx.estimate().saturating_mul(64),
+            fx,
+        }
+    }
+
+    /// Issue #5350. On the one-thread runtime, a build under a low-priority
+    /// budget of 3 permits on a pool of 3 runs every step it counts on the
+    /// pool's threads: the entry listing, a read per window, the window
+    /// steps, more of them than windows, and an encode and a read-back per
+    /// part, and none on the range worker's thread. With no budget the
+    /// window steps run on the range worker's thread and none on the pool;
+    /// under the unit CPU budget none runs on either, which shows the probe
+    /// tells the pool from the blocking pool. All three publish the row
+    /// path's parts.
+    #[tokio::test]
+    async fn every_step_of_a_low_priority_build_runs_on_the_maintenance_pool() {
+        let f = one_big_stream_fixture();
+        let reference = row_path(&f.fx, 1, &config(f.memory_target, f.quantum, false)).await;
+        assert!(reference.len() >= 6, "{} parts", reference.len());
+        let mut entered = Vec::new();
+        for leg in ["low priority", "no budget", "budget 3"] {
+            let setup = match leg {
+                "low priority" => cpu_setup_low_priority(3, StepProbe::counting()),
+                "no budget" => cpu_setup(None, StepProbe::counting()),
+                _ => cpu_setup(Some(3), StepProbe::counting()),
+            };
+            let built = cpu_build(&f, &setup, 1, MAX_OPEN_HEADS)
+                .await
+                .unwrap_or_else(|e| panic!("{leg}: {e}"));
+            assert_same(&reference, &built.parts, leg);
+            let stats = &built.stats;
+            assert_eq!((stats.streams, stats.windows), (3, 3), "{leg}");
+            let seen = setup.probe.report();
+            let steps = seen.entered;
+            let window_steps = steps - 1 - stats.windows - 2 * built.parts.len() as u64;
+            assert!(
+                window_steps > stats.windows,
+                "{leg}: {window_steps} window steps over {} windows",
+                stats.windows
+            );
+            let (pool_steps, home_steps) = match leg {
+                "low priority" => (steps, 0),
+                "no budget" => (0, window_steps),
+                _ => (0, 0),
+            };
+            assert_eq!(
+                (seen.pool_steps, seen.home_steps),
+                (pool_steps, home_steps),
+                "{leg}: steps on the pool and on the range worker's thread, of {steps} steps \
+                 and {window_steps} window steps"
+            );
+            println!(
+                "{leg}: {steps} steps, {window_steps} window steps, {} on the pool, {} on the \
+                 range worker's thread",
+                seen.pool_steps, seen.home_steps
+            );
+            entered.push(steps);
+            if leg == "low priority" {
+                low_priority_permits_back(&setup).await;
+            } else {
+                permits_back(&setup).await;
+            }
+        }
+        assert!(entered.iter().all(|e| *e == entered[0]), "{entered:?}");
+    }
+
+    /// Issue #5350. Five range workers under a low-priority budget of 8
+    /// permits on a pool of 8: the read gate runs none of the unit's
+    /// encodes and read-backs, as jobs or inline, its running count read as
+    /// each step enters stays 0, and each of the two per part ran off the
+    /// gate. With no budget each is a gate job. On a gate whose inline floor
+    /// is above every part the low-priority build still asks the gate for
+    /// nothing, while with no budget each runs inline, which is what makes
+    /// jobs 0 and inline runs 0 mean off the gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_low_priority_build_asks_the_read_gate_for_nothing() {
+        let f = five_worker_fixture();
+        for floor in [0, u64::MAX] {
+            let low = if floor == 0 {
+                cpu_setup_low_priority(8, StepProbe::counting())
+            } else {
+                let pool = MaintainCpuPool::start(8).expect("pool");
+                cpu_setup_floored(
+                    UnitCpu::low_priority_on(8, pool),
+                    StepProbe::counting(),
+                    floor,
+                )
+            };
+            let built = cpu_build(&f, &low, 5, MAX_OPEN_HEADS)
+                .await
+                .expect("low-priority build");
+            let steps = 2 * built.parts.len() as u64;
+            assert!(steps >= 20, "{steps} encodes and read-backs");
+            assert_eq!(gate_compaction(&low), (0, 0, 0), "floor {floor}");
+            let seen = low.probe.report();
+            assert_eq!(seen.sampled_peak, 0, "floor {floor}: {seen:?}");
+            let off_gate = low.cpu.budget().expect("budget").off_gate();
+            assert_eq!(off_gate, steps, "floor {floor}");
+            low_priority_permits_back(&low).await;
+
+            let off = if floor == 0 {
+                cpu_setup(None, StepProbe::counting())
+            } else {
+                cpu_setup_floored(UnitCpu::off(), StepProbe::counting(), floor)
+            };
+            let unbudgeted = cpu_build(&f, &off, 5, MAX_OPEN_HEADS)
+                .await
+                .expect("build with no budget");
+            assert_eq!(unbudgeted.parts.len(), built.parts.len());
+            let want = if floor == 0 {
+                (steps, 0, 0)
+            } else {
+                (0, steps, 0)
+            };
+            assert_eq!(gate_compaction(&off), want, "floor {floor}, no budget");
+            println!("floor {floor}: {steps} encodes and read-backs, {off_gate} off the gate");
+        }
+    }
+
+    /// Issue #5350. Five range workers of three encode tasks under a
+    /// low-priority budget of 4 permits on a pool of 4, each worker's first
+    /// encode held inside its body: the four hold every permit, the next
+    /// step waits, and the probe sees 4 at once and never 5. The idle
+    /// figures carry the 4 permits and their peak, the share figures are 0,
+    /// every permit comes back, and the parts are the row path's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_low_priority_build_runs_as_many_steps_as_it_has_permits_and_builds_the_same_parts() {
+        let f = five_worker_fixture();
+        let reference = row_path(&f.fx, 1, &config(f.memory_target, f.quantum, false)).await;
+        let on = cpu_setup_low_priority(4, StepProbe::holding(4));
+        let built = cpu_build(&f, &on, 5, MAX_OPEN_HEADS)
+            .await
+            .expect("low-priority build");
+        let seen = on.probe.report();
+        assert!(!seen.timed_out, "the held encodes were not released");
+        assert_eq!(seen.peak, 4, "steps at once on 4 permits: {seen:?}");
+        let (cpu, idle) = (on.cpu.snapshot(), on.cpu.idle_snapshot());
+        assert_eq!((idle.cores, idle.peak_running), (4, 4), "{idle:?}");
+        assert_eq!((cpu.cores, cpu.peak_running), (0, 0), "{cpu:?}");
+        assert!(idle.busy_ns > 0, "{idle:?}");
+        low_priority_permits_back(&on).await;
+        assert_same(&reference, &built.parts, "low priority, 4 permits");
+        println!(
+            "low priority: {} steps at once on 4 permits, {} parts",
+            seen.peak,
+            built.parts.len()
         );
     }
 

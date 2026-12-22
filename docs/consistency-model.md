@@ -30,7 +30,30 @@ through it, and keeping them apart is how to read it:
 
 ## Acknowledgement semantics
 
-Strict mode (default):
+An OTLP or OTAP request chooses its mode with the `x-ravel-ingest-mode`
+header (ADR-2793, amended by ADR-5361): `buffered`, `strict`,
+`strict-arrival` or `strict-aged`. Any other header value, including an
+empty one and one that is not valid text, is strict, and so is the header
+sent more than once with values that are not all the same; repeats of one
+value read as that value. A request with no mode header and a non-empty
+`x-ravel-idempotency-key`, text or not, is strict. Any other request
+without the header gets the server's `--default-ingest-mode`
+(`RAVEL_DEFAULT_INGEST_MODE`), which is `buffered` unless an operator sets
+it. Under that default a crash can lose acknowledged rows, at the default flush
+settings about 2 s plus the flush for a buffer with at least 256 KiB of
+estimated object bytes, and about 40 s plus the flush for a smaller one. With
+`--idle-flush-byte-floor` set, a buffer below that floor can wait up to 1 h
+before its flush opens (buffered mode below has the exact window).
+Acknowledged rows can also be lost without a crash, when a flush cannot
+complete within its time budget (buffered mode below lists the cases).
+`--default-ingest-mode strict`, or the header `x-ravel-ingest-mode: strict`
+on each request, is the setting for no acknowledged loss in a crash, with the
+guarantee strict mode states below. Prometheus Remote Write reads no mode
+header, ignores the flag, and is always strict. OTAP reads the header and the
+key once, at stream open, for the whole stream.
+
+Strict mode (`--default-ingest-mode strict`, or per request with the
+`strict`, `strict-arrival` or `strict-aged` header; always on Remote Write):
 - An OTLP export is acknowledged only after every batch it contributed to has
   (a) its L0 data object durably stored and (b) its commit record created.
 - The response carries a commit token set (header `x-ravel-commit-token`,
@@ -57,9 +80,12 @@ Strict mode (default):
   whose capped shard fails after a sibling committed answers the partial
   multi-shard commit error instead, which takes 503.
 
-Buffered mode (opt-in per request, named "buffered"):
+Buffered mode (the default `--default-ingest-mode` for an OTLP or OTAP
+request without a mode header or an idempotency key, and per request with the
+`buffered` header):
 - Acknowledged after admission and enqueue to a shard actor. A crash between
-  ack and flush loses the buffered window. Max flush delay bounds when the
+  ack and flush loses the buffered window. The response carries no commit
+  token. Max flush delay bounds when the
   flush is triggered, not when it completes: the flush task then waits for a
   `max_inflight_flushes` permit on its shard (ADR-1642) and runs its PUTs, so
   a shard whose permits are held by a stalled flush widens the window until
@@ -269,6 +295,27 @@ Buffered mode (opt-in per request, named "buffered"):
   "Catalog snapshot staleness" below). What it does change is when the floor
   gets its say, since a lag refusal returns before the floor is read, which is
   why case two states the enforced and the bypass passes separately.
+- A buffered log write can also be refused after the router returned
+  success, at merge into its shard buffer, when that buffer holds the other
+  layout (row-major against columnar) and the row side has to be converted
+  (ADR-5213 decision 6). The conversion refuses the write only on a stream
+  conflict, `StreamIdCollision` (two `stream_attrs` blobs for one stream id
+  within the row side, or across the two layouts), or when the row side
+  cannot be converted, `SegmentBuild` (a record past one batch's `u32` value
+  offsets, or any `try_from_rows` failure; `convert_row_side` in
+  crates/ravel-ingest/src/log_shard.rs). The buffer keeps what it held and
+  the write's lines are not stored. The loss is visible, never silent: the
+  lines are counted by reason in the log metrics snapshot's
+  `lines_refused_without_waiter` (`stream_collision_within_rows`,
+  `stream_collision_across_shapes`, `conversion_limit`; tests
+  `a_buffered_cross_shape_stream_conflict_is_refused_and_counted` and
+  `a_buffered_within_rows_stream_conflict_is_refused_and_counted`) and the
+  refusal is logged at WARN (`refuse_merge` in the same file). A strict
+  write refused the same way is answered with the error and not counted
+  there (`a_strict_write_refused_at_conversion_is_answered_and_not_counted`).
+  `/metrics` renders the field as
+  `ravel_ingest_lines_refused_without_waiter_total{signal="logs",reason}`
+  (test `lines_refused_without_waiter_render_on_metrics`).
 - Strict mode does not share the buffered loss exposure, because a strict
   write is acked only after its flush commits and an abandoned flush returns a
   retryable error instead. A strict write co-resident with stalled prefixes
@@ -298,6 +345,11 @@ partial-success message with rejected point counts and reasons.
 - Visibility latency = flush delay + flush-permit wait + data PUT + commit
   PUT. The flush delay is a configurable operator budget
   (`--max-flush-delay`), default 2 s in strict mode (ADR-0076 decision 4);
+  a buffered write with no strict waiter in its buffer waits for
+  `--max-flush-delay-idle` (40 s by default) while the buffer holds less
+  than `--min-flush-bytes` (256 KiB) of estimated object bytes, so a small
+  write under the default `buffered` mode can take about 40 s to become
+  visible;
   the p99 visibility target under target load tracks that budget, not a fixed
   sub-second constant. Under the `arrival` strict flush policy
   (`--strict-flush-policy arrival`, or `x-ravel-ingest-mode: strict-arrival`
@@ -317,6 +369,8 @@ partial-success message with rejected point counts and reasons.
 
 ## Read-your-write
 
+- Commit tokens come only from a strict write. A buffered write, the
+  default for an OTLP or OTAP request without a mode header, returns none.
 - A caller holding commit tokens sees the referenced commits by passing
   `min_commit_token` (repeatable) to query APIs. Each token fully
   determines its commit-record key; the catalog GETs those keys directly
@@ -424,6 +478,12 @@ Log and span ingest accept an optional, opaque `x-ravel-idempotency-key`
 (HTTP header or gRPC metadata, `≤128` bytes; a longer key is rejected with
 HTTP 400 / gRPC `InvalidArgument`, never truncated). The OTLP protobuf
 schemas are untouched: the key travels only as transport metadata.
+
+A keyed request that sends no `x-ravel-ingest-mode` header is strict under
+any `--default-ingest-mode` (ADR-5361 decision 3), because only a strict
+write records the marker below; a keyed request that names `buffered` is
+buffered and writes no marker. Metrics and OTAP requests take the same rule,
+though neither writes a marker.
 
 **Ordering guarantee.** For a keyed request the gateway writes the
 idempotency marker *after* the data is durably committed and *before* the
@@ -763,10 +823,14 @@ onward routes with the new count. Guarantees:
   closes before the rows arrive, leaves them with the shard that held them,
   which retries. A hand-back a target accepted is written unless the target's
   actor panics before writing it, which loses its buffer as any shard death
-  does, or the rows cannot merge into the target's buffer (a metrics series
-  id already buffered under another label set, or log records in the other
-  buffer layout, row-major against columnar), which drops them with an
-  ERROR. A shard closes its mailbox before its shutdown flush and absorbs
+  does, or the rows cannot merge into the target's buffer, which drops them
+  with an ERROR: a metrics series id already buffered under another label
+  set, or, for log records in the other buffer layout (row-major against
+  columnar), which are otherwise converted and merged (ADR-5213 decision 6),
+  a stream conflict or a row side that cannot be converted. Those log lines
+  are counted by reason in `lines_refused_without_waiter`, rendered on
+  `/metrics` as `ravel_ingest_lines_refused_without_waiter_total`, as a
+  refused buffered write's are (see Buffered mode above). A shard closes its mailbox before its shutdown flush and absorbs
   every hand-back still queued into the buffers that flush writes.
   Nor does a late flush write under an hour its routing generation does not
   own (ADR-1642 generation-mismatch amendment): when one generation owns the pinned hour alone and routes

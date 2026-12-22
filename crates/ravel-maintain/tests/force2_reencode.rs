@@ -668,6 +668,7 @@ async fn seed_rich_metrics(store: &dyn ObjectStoreBackend) -> (String, Compactio
         parts,
         created_unix_ns: sealed_now_ns() - 1_000,
         superseded_record_key: String::new(),
+        count_index: None,
     };
     let key = keys::compaction_record_key_for(&rec).expect("record key");
     store
@@ -1102,6 +1103,7 @@ async fn a_bucket_with_a_rewrite_record_is_refused_and_writes_nothing() {
         }],
         created_unix_ns: pred.created_unix_ns + 1_000,
         superseded_record_key: pred_key.clone(),
+        count_index: None,
     };
     store
         .inner()
@@ -1562,5 +1564,42 @@ async fn a_logs_part_with_an_unreadable_postings_section_is_refused_as_out_of_wi
             assert_eq!(content_hash, hash);
         }
         other => panic!("expected InputOutOfWindow, got {other:?}"),
+    }
+}
+
+/// A logs or spans re-encode reports the wall of its own catalog fan-out, so
+/// the line it shares with compaction does not carry a decode sum beside a
+/// zero wall. The logs decode sum fits in it; spans loads have no decode timer.
+///
+/// Removing either `note_catalog_load_wall` call from `reencode_and_publish`
+/// fails that signal's wall assertion.
+#[tokio::test]
+async fn a_logs_or_spans_reencode_reports_its_catalog_load_wall() {
+    for signal in [Signal::Logs, Signal::Spans] {
+        let store = MemoryStore::new();
+        let b = seed_compacted(&store, signal).await;
+        stamp_parts_below_target(&store, &b).await;
+        let ledger = RequestLedger::new();
+        let config = CompactorConfig {
+            request_ledger: Some(ledger.clone()),
+            ..reencode_cfg()
+        };
+        let clock = FixedClock::new(sealed_now_ns() + 1_000);
+        let outcome = reencode_compaction_parts(&store, &clock, &config, &b)
+            .await
+            .expect("re-encode");
+        assert!(
+            matches!(outcome, ReencodeOutcome::Reencoded { .. }),
+            "{signal:?}: {outcome:?}"
+        );
+
+        let latency = ledger.latency_report();
+        assert!(latency.catalog_load_wall_ns > 0, "{signal:?}");
+        assert_eq!(
+            latency.catalog_decode_ns_sum > 0,
+            signal == Signal::Logs,
+            "{signal:?}"
+        );
+        assert!(latency.catalog_decode_ns_sum <= latency.catalog_load_wall_ns);
     }
 }

@@ -565,6 +565,59 @@ pub async fn seed_rlog_two_inputs(store: &dyn ObjectStoreBackend) -> Bucket {
     logs_bucket()
 }
 
+/// Seed `inputs` L0 `.rlog` inputs of one shape into ingest hour `hour`, each
+/// one record on each of the same 200 streams, so every catalog load decodes
+/// the same directories. Returns the bucket.
+pub async fn seed_rlog_like_inputs(
+    store: &dyn ObjectStoreBackend,
+    hour: u32,
+    inputs: u64,
+) -> Bucket {
+    for i in 0..inputs {
+        let records: Vec<_> = (0..200u32)
+            .map(|s| log_record(s, 1_000 + i as i64, "line"))
+            .collect();
+        seed_rlog_input_at_hour(
+            store,
+            Uuid::from_u128(1 + u128::from(i)),
+            10,
+            i + 1,
+            hour,
+            &records,
+            false,
+            u32::from(ravel_logseg::footer::VERSION),
+        )
+        .await;
+    }
+    Bucket::new(tenant_hash(), Signal::Logs, SHARD, hour)
+}
+
+/// A per-input floor for the decode time of a [`seed_rlog_like_inputs`]
+/// bucket's catalog loads, in nanoseconds: half the fastest of five timed
+/// loads of each input, taken from outside the load with no ledger installed.
+/// On a `MemoryStore` a load is decode plus copying its byte ranges out of
+/// memory, the inputs share one shape, and half leaves room for that copying.
+pub async fn rlog_catalog_decode_floor_ns(store: &dyn ObjectStoreBackend, bucket: &Bucket) -> u64 {
+    use ravel_maintain::{CompactorConfig, RlogCodec, SegmentCodec, read};
+    let config = CompactorConfig::default();
+    let listing = read::list_bucket(store, bucket).await.expect("list");
+    let inputs = read::load_inputs(store, bucket, &listing.commit_keys, 1)
+        .await
+        .expect("inputs");
+    let mut fastest = u64::MAX;
+    for _ in 0..5 {
+        for input in &inputs {
+            let started = std::time::Instant::now();
+            let catalog = RlogCodec::load_input_catalog(store, &config, input)
+                .await
+                .expect("load catalog");
+            fastest = fastest.min(started.elapsed().as_nanos() as u64);
+            drop(catalog);
+        }
+    }
+    (fastest / 2).max(1)
+}
+
 // --- RSPAN (spans) fixtures ------------------------------------------------
 //
 // The sweeper is signal-generic, so its crash-matrix suite runs once over an

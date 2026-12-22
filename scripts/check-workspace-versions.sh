@@ -15,8 +15,12 @@
 # `[workspace.package] version`. It reads Cargo.toml text only; no cargo build,
 # no toolchain.
 #
-# Exit 0 when every path-dependency version matches, 1 on drift (each mismatch
-# named as file:line), 2 when the workspace version cannot be read at all.
+# It also reads every tracked Cargo.lock: a path package there named like a
+# workspace crate must carry the workspace version too.
+#
+# Exit 0 when every path-dependency and lockfile version matches, 1 on drift
+# (each mismatch named as file:line), 2 when the workspace version cannot be
+# read at all.
 #
 # Portability: must run on bash 3.2 (macOS system bash) as well as bash 5, so
 # no `mapfile` and no associative arrays (issue #193). The line-by-line parsing
@@ -145,9 +149,77 @@ done <<EOF
 $manifests
 EOF
 
+# Workspace crate names: every tracked manifest whose [package] table takes
+# `version.workspace = true`. A tracked Cargo.lock outside the workspace (a
+# fuzz crate, an Antithesis driver) records those crates as path packages at
+# the version they had when it was last resolved, so a release that bumps the
+# workspace without refreshing it leaves that lockfile behind.
+workspace_crates=$(
+  while IFS= read -r manifest; do
+    [[ -n $manifest ]] || continue
+    awk '
+      /^\[/ { in_pkg = ($0 == "[package]"); next }
+      in_pkg && /^[[:space:]]*name[[:space:]]*=/ {
+        n = $0; sub(/^[^"]*"/, "", n); sub(/".*$/, "", n); name = n
+      }
+      in_pkg && /^[[:space:]]*version\.workspace[[:space:]]*=[[:space:]]*true/ { ws = 1 }
+      END { if (ws && name != "") print name }
+    ' "$repo_root/$manifest"
+  done <<EOF
+$manifests
+EOF
+)
+[[ -n $workspace_crates ]] ||
+  fail_setup "no manifest in $repo_root takes version.workspace = true"
+# One line: BSD awk refuses a newline in a -v value.
+workspace_crates=${workspace_crates//$'\n'/ }
+
+lockfiles=$(git -C "$repo_root" ls-files '*Cargo.lock' 'Cargo.lock')
+
+# Scan one lockfile, printing "<file>:<line>: ..." for each path package (a
+# [[package]] with no `source`) named like a workspace crate whose version
+# differs from the workspace version. Exit status: 1 if any drift was printed.
+scan_lockfile() {
+  awk -v ws="$ws_version" -v file="$1" -v crates="$workspace_crates" '
+    BEGIN {
+      n = split(crates, list, " ")
+      for (i = 1; i <= n; i++) if (list[i] != "") member[list[i]] = 1
+    }
+    function flush() {
+      if (name != "" && !has_source && (name in member) && ver != ws) {
+        printf "%s:%d: lockfile path package %s version \"%s\" != workspace version \"%s\"\n", \
+          file, ver_line, name, ver, ws
+        bad = 1
+      }
+      name = ""; ver = ""; ver_line = 0; has_source = 0
+    }
+    /^\[\[package\]\]/ { flush(); in_pkg = 1; next }
+    /^\[/ { flush(); in_pkg = 0; next }
+    in_pkg && /^name = "/ { name = $0; sub(/^name = "/, "", name); sub(/".*$/, "", name); next }
+    in_pkg && /^version = "/ {
+      ver = $0; sub(/^version = "/, "", ver); sub(/".*$/, "", ver); ver_line = FNR; next
+    }
+    in_pkg && /^source = / { has_source = 1; next }
+    END { flush(); exit bad }
+  ' "$1"
+}
+
+lock_drift=0
+while IFS= read -r lockfile; do
+  [[ -n $lockfile ]] || continue
+  scan_lockfile "$repo_root/$lockfile" || lock_drift=1
+done <<EOF
+$lockfiles
+EOF
+
 if ((drift)); then
   echo "check-workspace-versions: path dependency versions drifted from [workspace.package] version \"$ws_version\"; update the versions listed above (ADR-0086 decision 8)" >&2
+fi
+if ((lock_drift)); then
+  echo "check-workspace-versions: a tracked Cargo.lock records a workspace crate at a version other than [workspace.package] version \"$ws_version\"; refresh each lockfile listed above (cargo update -p <crate> in its directory)" >&2
+fi
+if ((drift || lock_drift)); then
   exit 1
 fi
 
-echo "check-workspace-versions: all path dependency versions match [workspace.package] version \"$ws_version\""
+echo "check-workspace-versions: all path dependency and lockfile versions match [workspace.package] version \"$ws_version\""

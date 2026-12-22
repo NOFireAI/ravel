@@ -267,6 +267,8 @@ check_eq "gates -p ravel-server: invariants-services lane clippy" "1" \
   "$(count "${out}" "${invariants_services_clippy}")"
 check_eq "gates -p ravel-server: invariants-services lane tests" "1" \
   "$(count "${out}" "${invariants_services_test}")"
+check_eq "gates -p ravel-server: exercise mutants without capture" "1" \
+  "$(count "${out}" '==> cargo nextest run --locked -p ravel-server --lib --features ravel-invariant/antithesis,ravel-invariant/antithesis-mutants')"
 check_eq "gates -p ravel-server: no invariants lane" "0" "$(count "${out}" "${invariants_clippy}")"
 check_eq "gates -p ravel-server: no antithesis-alone clippy" "0" \
   "$(count "${out}" "${invariants_antithesis_clippy}")"
@@ -432,7 +434,7 @@ check_eq "gates --dry-run: invariants-services lane clippy" "1" "$(count "${out}
 check_eq "gates --dry-run: invariants-services lane tests" "1" "$(count "${out}" "${invariants_services_test}")"
 check_eq "gates --dry-run: feature lane clippy runs" "14" \
   "$(count_matching "${out}" '^==> cargo clippy --locked .*--features ')"
-check_eq "gates --dry-run: feature lane nextest runs" "16" \
+check_eq "gates --dry-run: feature lane nextest runs" "17" \
   "$(count_matching "${out}" '^==> cargo nextest run --locked .*--features ')"
 
 # RAVEL_GATES_SKIP_SDK=1: the SDK step becomes one skip line, and nothing else
@@ -588,6 +590,7 @@ cat >"${tmp}/query_merge.want" <<'EOF'
 ==> cargo nextest run --locked -p ravel-logseg -p ravel-ingest --features stage-timing
 ==> cargo clippy --locked -p ravel-server -p ravel-cli --features ravel-invariant/capture,ravel-invariant/antithesis-mutants --all-targets -- -D warnings
 ==> cargo nextest run --locked -p ravel-server -p ravel-cli --features ravel-invariant/capture,ravel-invariant/antithesis-mutants
+==> cargo nextest run --locked -p ravel-server --lib --features ravel-invariant/antithesis,ravel-invariant/antithesis-mutants
 ==> cargo clippy --locked -p ravel-cli --features sql-explain --all-targets -- -D warnings
 ==> cargo nextest run --locked -p ravel-cli --features sql-explain
 EOF

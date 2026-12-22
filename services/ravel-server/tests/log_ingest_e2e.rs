@@ -33,7 +33,7 @@ use ravel_types::logstream::AttrValue;
 #[path = "support/strict_flush.rs"]
 mod strict_flush;
 
-use ravel_server::config::StrictFlushPolicy;
+use ravel_server::config::{DefaultIngestMode, StrictFlushPolicy};
 use ravel_server::ingest_concurrency::IngestConcurrencyLimit;
 use strict_flush::{PolicyServer, Signal, process_sample, release_until};
 
@@ -95,6 +95,7 @@ async fn start_test_server() -> (ravel_server::Running, Arc<MemoryStore>) {
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -210,6 +211,23 @@ fn assert_is_the_exported_record(record: &ravel_logseg::LogRecord, body: &str, t
     assert_eq!(route.1, AttrValue::Str("/checkout".to_string()));
 }
 
+/// The value of the one sample in a `/metrics` body whose series is exactly
+/// `series`; `None` when no line carries it. Panics on a second line.
+fn sample_value(body: &str, series: &str) -> Option<u64> {
+    let mut values = body.lines().filter_map(|line| {
+        line.strip_prefix(series)
+            .and_then(|rest| rest.strip_prefix(' '))
+            .map(|value| value.trim().parse::<u64>().expect("an integer sample"))
+    });
+    let value = values.next();
+    assert!(values.next().is_none(), "{series} rendered more than once");
+    value
+}
+
+/// A server started with no `--logs-direct-decode` (ADR-5213 amendment,
+/// issue #5226) writes an OTLP/HTTP log request on the direct path: the
+/// durable record is the exported one, and `/metrics` counts the request
+/// on `ravel_ingest_logs_direct_decode_requests_total` with no fallback.
 #[tokio::test]
 async fn http_export_round_trips_to_a_durable_rlog_object() {
     let (running, store) = start_test_server().await;
@@ -220,6 +238,7 @@ async fn http_export_round_trips_to_a_durable_rlog_object() {
     let request = export_request("checkout completed", ts_ns);
     let response = client
         .post(format!("{base}/v1/logs"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         .body(request.encode_to_vec())
@@ -250,6 +269,31 @@ async fn http_export_round_trips_to_a_durable_rlog_object() {
     assert_eq!(records.len(), 1, "expected exactly one durable log record");
     assert_is_the_exported_record(&records[0], "checkout completed", ts_ns);
 
+    let scraped = client
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .expect("scrape completes")
+        .text()
+        .await
+        .expect("scrape body");
+    assert_eq!(
+        sample_value(
+            &scraped,
+            "ravel_ingest_logs_direct_decode_requests_total{mode=\"all\"}"
+        ),
+        Some(1),
+        "the default server takes the direct path"
+    );
+    let fallbacks: Vec<&str> = scraped
+        .lines()
+        .filter(|line| line.starts_with("ravel_ingest_logs_direct_decode_fallbacks_total{"))
+        .collect();
+    assert!(!fallbacks.is_empty(), "the fallback family is rendered");
+    for line in fallbacks {
+        assert!(line.ends_with(" 0"), "no fallback expected: {line}");
+    }
+
     running.shutdown().await.expect("graceful shutdown");
 }
 
@@ -268,6 +312,10 @@ async fn grpc_export_round_trips_to_a_durable_rlog_object() {
     request.metadata_mut().insert(
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("ascii metadata"),
+    );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
     );
 
     let response = client.export(request).await.expect("gRPC export succeeds");
@@ -314,6 +362,7 @@ async fn missing_credentials_yield_401() {
 
     let response = client
         .post(format!("{base}/v1/logs"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("content-type", "application/x-protobuf")
         .body(export_request("unauthorized", now_ns()).encode_to_vec())
         .send()
@@ -332,6 +381,7 @@ async fn malformed_protobuf_yields_400() {
 
     let response = client
         .post(format!("{base}/v1/logs"))
+        .header("x-ravel-ingest-mode", "strict")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
         // Field 1 tagged as a varint and then truncated: not a decodable
@@ -458,6 +508,7 @@ async fn resource_attribute_depth_is_checked_at_admission_not_at_flush() {
     let send = |request: ExportLogsServiceRequest| {
         client
             .post(format!("{base}/v1/logs"))
+            .header("x-ravel-ingest-mode", "strict")
             .header("authorization", format!("Bearer {TOKEN}"))
             .header("content-type", "application/x-protobuf")
             .body(request.encode_to_vec())
@@ -574,13 +625,17 @@ async fn strict_arrival_header_acks_without_the_age_tick() {
     server.shutdown().await;
 }
 
-/// `strict`, an absent header and an unknown value mean "strict under the
-/// process default": each flushes on arrival under `--strict-flush-policy
-/// arrival`, and none opens a flush before the age threshold under the
-/// default `aged` policy.
+/// `strict`, an absent header under `--default-ingest-mode strict` and an
+/// unknown value mean "strict under the process default": each flushes on
+/// arrival under `--strict-flush-policy arrival`, and none opens a flush
+/// before the age threshold under the default `aged` policy.
 #[tokio::test]
 async fn strict_header_follows_the_process_default() {
-    let server = strict_flush::start(StrictFlushPolicy::Arrival, Signal::Logs).await;
+    let strict_default = |config: &mut ravel_server::ServerConfig| {
+        config.default_ingest_mode = DefaultIngestMode::Strict
+    };
+    let server =
+        strict_flush::start_with(StrictFlushPolicy::Arrival, Signal::Logs, strict_default).await;
     for (flushes, mode) in [(1, Some("strict")), (2, None), (3, Some("not-a-mode"))] {
         let export = spawn_export(&server, mode, "process default log line");
         server.wait_for_data_put().await;
@@ -597,7 +652,8 @@ async fn strict_header_follows_the_process_default() {
     assert_eq!(server.flushes_by_age().await, 0);
     server.shutdown().await;
 
-    let server = strict_flush::start(StrictFlushPolicy::Aged, Signal::Logs).await;
+    let server =
+        strict_flush::start_with(StrictFlushPolicy::Aged, Signal::Logs, strict_default).await;
     let strict = spawn_export(&server, Some("strict"), "aged log line");
     let absent = spawn_export(&server, None, "aged log line");
     let unknown = spawn_export(&server, Some("not-a-mode"), "aged log line");
@@ -819,6 +875,10 @@ async fn grpc_pending_strict_ack_limit_refuses_resource_exhausted() {
     request.metadata_mut().insert(
         "authorization",
         format!("Bearer {TOKEN}").parse().expect("ascii metadata"),
+    );
+    request.metadata_mut().insert(
+        "x-ravel-ingest-mode",
+        tonic::metadata::MetadataValue::from_static("strict"),
     );
     let status = client
         .export(request)

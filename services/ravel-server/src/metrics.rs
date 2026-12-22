@@ -555,6 +555,24 @@ pub enum Label {
     /// diagnostic record's status. Shares the `outcome` key with
     /// `AlertOutcome`.
     PromqlOutcome(PromqlOutcome),
+    /// Why a `--logs-direct-decode` request fell back to the row path
+    /// (ADR-5213): a walker bail reason, `shard_count_mismatch` or
+    /// `piece_filter`. A closed set owned by [`crate::logs_direct`], whose
+    /// bail labels `ravel_otlp` spells. Shares the `reason` key.
+    LogsDirectFallbackReason(crate::logs_direct::FallbackReason),
+    /// Why a shard refused buffered lines it could not hand to a waiting
+    /// request (`ravel_ingest::LinesRefusedReason`). A closed enum owned by
+    /// `ravel_ingest`, which also owns the spelling. Shares the `reason` key.
+    LinesRefusedReason(ravel_ingest::LinesRefusedReason),
+    /// The rule that refused a merge of small columnar pieces in a log shard
+    /// buffer (`ravel_ingest::PieceMergeRefusal`). A closed enum owned by
+    /// `ravel_ingest`, which also owns the spelling. Shares the `reason` key.
+    PieceMergeRefusal(ravel_ingest::PieceMergeRefusal),
+    /// How a `has_word` count's count-index read settled one output
+    /// (ADR-5255 decision 12): `covered`, `erasure_pending`, or the reason
+    /// it fell back to the scan. A closed enum owned by `ravel_query`, which
+    /// also owns the spelling. Shares the `reason` key.
+    CountIndexOutcome(ravel_query::count_index_read::CountIndexOutcome),
 }
 
 /// The closed `phase` set of `ravel_agents_sweep_list_pages_total`.
@@ -862,6 +880,10 @@ impl Label {
             Label::CompatRefusalReason(_) => "reason",
             Label::PromqlStage(_) => "stage",
             Label::PromqlOutcome(_) => "outcome",
+            Label::LogsDirectFallbackReason(_) => "reason",
+            Label::LinesRefusedReason(_) => "reason",
+            Label::PieceMergeRefusal(_) => "reason",
+            Label::CountIndexOutcome(_) => "reason",
         }
     }
 
@@ -942,6 +964,10 @@ impl Label {
             Label::CompatRefusalReason(reason) => reason.name().to_string(),
             Label::PromqlStage(stage) => stage.name().to_string(),
             Label::PromqlOutcome(outcome) => outcome.name().to_string(),
+            Label::LogsDirectFallbackReason(reason) => reason.as_str().to_string(),
+            Label::LinesRefusedReason(reason) => reason.as_str().to_string(),
+            Label::PieceMergeRefusal(reason) => reason.as_str().to_string(),
+            Label::CountIndexOutcome(outcome) => outcome.name().to_string(),
         }
     }
 
@@ -1533,6 +1559,14 @@ pub struct IngestPipelineSnapshot {
     /// `Some` only for logs, the one pipeline that records them; metrics and
     /// spans render no sample of either family.
     pub log_latency: Option<LogLatencySnapshot>,
+    /// Lines a shard buffer refused at merge with no waiter to answer, by
+    /// reason (ADR-5213 decision 6). `Some` only for logs, the one pipeline
+    /// whose buffers merge rows and columnar pieces.
+    pub lines_refused_without_waiter: Option<ravel_ingest::LinesRefusedSnapshot>,
+    /// Merges of small columnar pieces a shard buffer made and refused
+    /// (issue #5304). `Some` only for logs, the one pipeline whose buffers
+    /// merge pieces.
+    pub piece_merges: Option<ravel_ingest::PieceMergesSnapshot>,
 }
 
 /// Exemplar admission counters, mirroring
@@ -1655,6 +1689,8 @@ impl IngestPipelineSnapshot {
             flushes_by_arrival: snapshot.flushes_by_arrival,
             arrival_coalesced: snapshot.arrival_coalesced,
             log_latency: None,
+            lines_refused_without_waiter: None,
+            piece_merges: None,
         }
     }
 
@@ -1717,6 +1753,8 @@ impl IngestPipelineSnapshot {
             flushes_by_arrival: snapshot.flushes_by_arrival,
             arrival_coalesced: snapshot.arrival_coalesced,
             log_latency: Some(snapshot.latency),
+            lines_refused_without_waiter: Some(snapshot.lines_refused_without_waiter),
+            piece_merges: Some(snapshot.piece_merges),
         }
     }
 
@@ -1770,6 +1808,89 @@ impl IngestPipelineSnapshot {
             flushes_by_arrival: snapshot.flushes_by_arrival,
             arrival_coalesced: snapshot.arrival_coalesced,
             log_latency: None,
+            lines_refused_without_waiter: None,
+            piece_merges: None,
+        }
+    }
+}
+
+/// `ravel_ingest_log_piece_merges_total`,
+/// `ravel_ingest_log_piece_merge_inputs_total` and
+/// `ravel_ingest_log_piece_merges_refused_total` (issue #5304), one sample per
+/// pipeline that merges pieces, the last one per
+/// [`ravel_ingest::PieceMergeRefusal`], zeros included.
+fn render_log_piece_merge_families(
+    out: &mut String,
+    mode: Mode,
+    pipelines: &[IngestPipelineSnapshot],
+) {
+    let with_merges: Vec<_> = pipelines
+        .iter()
+        .filter_map(|pipeline| pipeline.piece_merges.map(|m| (pipeline.signal, m)))
+        .collect();
+    if with_merges.is_empty() {
+        return;
+    }
+    const MERGES: &str = "ravel_ingest_log_piece_merges_total";
+    write_header(
+        out,
+        MERGES,
+        "Merges a log shard buffer made of a run of small columnar pieces that reached a \
+         coalesce mark, by signal. Only runs of submitted pieces are counted: pieces handed back \
+         between shards form runs of their own, which merge but are not counted.",
+        "counter",
+    );
+    for (signal, merges) in &with_merges {
+        write_sample(
+            out,
+            MERGES,
+            &[Label::Mode(mode), Label::Signal(*signal)],
+            merges.merges,
+        );
+    }
+    const INPUTS: &str = "ravel_ingest_log_piece_merge_inputs_total";
+    write_header(
+        out,
+        INPUTS,
+        "Columnar pieces folded into the merges ravel_ingest_log_piece_merges_total counts, by \
+         signal; the ratio of the two is pieces per merge.",
+        "counter",
+    );
+    for (signal, merges) in &with_merges {
+        write_sample(
+            out,
+            INPUTS,
+            &[Label::Mode(mode), Label::Signal(*signal)],
+            merges.inputs,
+        );
+    }
+    const REFUSED: &str = "ravel_ingest_log_piece_merges_refused_total";
+    write_header(
+        out,
+        REFUSED,
+        "Runs of small columnar pieces that reached a coalesce mark and were left unmerged, by \
+         signal and the rule that refused the merge: dictionary (a piece carries column \
+         dictionaries), two_blobs (two pieces give one stream id different attribute blobs), \
+         directory_bytes (the merged batch would hold more column directory and bitmap bytes \
+         than the pieces) or copy_cost (the merge would copy more rows and cells per removed \
+         column instance than the copy budget). A run that never reaches a mark is not counted, \
+         nor a run refused only for malformed input. Only runs of submitted pieces are counted: \
+         pieces handed back between shards form runs of their own, which merge but are not \
+         counted.",
+        "counter",
+    );
+    for (signal, merges) in &with_merges {
+        for reason in ravel_ingest::PieceMergeRefusal::ALL {
+            write_sample(
+                out,
+                REFUSED,
+                &[
+                    Label::Mode(mode),
+                    Label::Signal(*signal),
+                    Label::PieceMergeRefusal(reason),
+                ],
+                merges.refused(reason),
+            );
         }
     }
 }
@@ -2095,6 +2216,44 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
             );
         }
     }
+
+    let with_lines_refused: Vec<_> = pipelines
+        .iter()
+        .filter_map(|pipeline| {
+            pipeline
+                .lines_refused_without_waiter
+                .map(|refused| (pipeline.signal, refused))
+        })
+        .collect();
+    if !with_lines_refused.is_empty() {
+        const NAME: &str = "ravel_ingest_lines_refused_without_waiter_total";
+        write_header(
+            out,
+            NAME,
+            "Log lines a shard buffer refused at merge with no waiting request to answer (a \
+             buffered-mode write, or records another shard handed back), by signal and reason: \
+             stream_collision_within_rows, stream_collision_across_shapes or conversion_limit \
+             (ADR-5213 decision 6). Those lines are dropped. A strict write refused the same \
+             way is answered with the error and not counted here.",
+            "counter",
+        );
+        for (signal, refused) in with_lines_refused {
+            for reason in ravel_ingest::LinesRefusedReason::ALL {
+                write_sample(
+                    out,
+                    NAME,
+                    &[
+                        Label::Mode(mode),
+                        Label::Signal(signal),
+                        Label::LinesRefusedReason(reason),
+                    ],
+                    refused.get(reason),
+                );
+            }
+        }
+    }
+
+    render_log_piece_merge_families(out, mode, pipelines);
 
     write_header(
         out,
@@ -3180,6 +3339,14 @@ pub struct CatalogCountersSnapshot {
     /// The L1 compaction-record cache's hits, misses and evictions, counters
     /// ([`ravel_catalog::Catalog::compaction_record_cache_counters`]).
     pub compaction_record_cache_counters: ravel_catalog::RecordCacheCounters,
+    /// Admissions to the commit-record cache the shared memory budget
+    /// declined, a counter
+    /// ([`ravel_catalog::Catalog::commit_record_cache_declined`]).
+    pub commit_record_cache_declined: u64,
+    /// Admissions to the L1 compaction-record cache the shared memory budget
+    /// declined, a counter
+    /// ([`ravel_catalog::Catalog::compaction_record_cache_declined`]).
+    pub compaction_record_cache_declined: u64,
     /// Decompressed body bytes of the column-statistics objects the catalog
     /// decoded ([`ravel_catalog::Catalog::column_stats_decoded_bytes`]).
     pub column_stats_decoded_bytes: u64,
@@ -3234,6 +3401,8 @@ impl Default for CatalogCountersSnapshot {
             compaction_record_cache: ravel_catalog::RecordCacheTotals::default(),
             commit_record_cache_counters: ravel_catalog::RecordCacheCounters::default(),
             compaction_record_cache_counters: ravel_catalog::RecordCacheCounters::default(),
+            commit_record_cache_declined: 0,
+            compaction_record_cache_declined: 0,
             column_stats_decoded_bytes: 0,
             decoded_part_cache_reserved_bytes: 0,
             decoded_postings_cache_reserved_bytes: 0,
@@ -3269,6 +3438,8 @@ impl CatalogCountersSnapshot {
             compaction_record_cache: catalog.compaction_record_cache_totals(),
             commit_record_cache_counters: catalog.commit_record_cache_counters(),
             compaction_record_cache_counters: catalog.compaction_record_cache_counters(),
+            commit_record_cache_declined: catalog.commit_record_cache_declined(),
+            compaction_record_cache_declined: catalog.compaction_record_cache_declined(),
             column_stats_decoded_bytes: catalog.column_stats_decoded_bytes(),
             decoded_part_cache_reserved_bytes: catalog.decoded_part_cache_reserved_bytes(),
             decoded_postings_cache_reserved_bytes: catalog.decoded_postings_cache_reserved_bytes(),
@@ -3526,6 +3697,29 @@ fn render_catalog_family(out: &mut String, mode: Mode, snapshot: &CatalogCounter
                 value,
             );
         }
+    }
+    write_header(
+        out,
+        "ravel_catalog_record_cache_declined_total",
+        "Admissions the commit-record (cache=\"commit\") or L1 compaction-record (cache=\"compaction\") cache declined because the shared memory budget (ravel_memory_budget_bytes) refused the bytes they would hold: the resolve used the record uncached and failed nothing. A commit entry's derivation declined this way counts too.",
+        "counter",
+    );
+    for (kind, declined) in [
+        (
+            RecordCacheKind::Commit,
+            snapshot.commit_record_cache_declined,
+        ),
+        (
+            RecordCacheKind::Compaction,
+            snapshot.compaction_record_cache_declined,
+        ),
+    ] {
+        write_sample(
+            out,
+            "ravel_catalog_record_cache_declined_total",
+            &[Label::Mode(mode), Label::RecordCache(kind)],
+            declined,
+        );
     }
 
     write_header(
@@ -4011,6 +4205,50 @@ fn render_ipcrypt_values_family(
     }
 }
 
+/// `ravel_ingest_logs_direct_decode_requests_total` and
+/// `ravel_ingest_logs_direct_decode_fallbacks_total` (ADR-5213), the second
+/// one sample per [`crate::logs_direct::FallbackReason`], zeros included.
+/// Rendered under `--logs-direct-decode=false` too, where both stay at zero. No `tenant_hash`:
+/// the counters are process-wide.
+fn render_logs_direct_decode_families(
+    out: &mut String,
+    mode: Mode,
+    direct: &crate::logs_direct::LogsDirectDecode,
+) {
+    const REQUESTS: &str = "ravel_ingest_logs_direct_decode_requests_total";
+    write_header(
+        out,
+        REQUESTS,
+        "OTLP/HTTP log requests --logs-direct-decode wrote as columnar pieces: counted when \
+         the router accepted the pieces, before the write is acknowledged.",
+        "counter",
+    );
+    write_sample(
+        out,
+        REQUESTS,
+        &[Label::Mode(mode)],
+        direct.direct_requests(),
+    );
+    const FALLBACKS: &str = "ravel_ingest_logs_direct_decode_fallbacks_total";
+    write_header(
+        out,
+        FALLBACKS,
+        "OTLP/HTTP log requests --logs-direct-decode handed to the row path, by reason: the \
+         walker's bail reason, shard_count_mismatch (the tenant's shard count moved between \
+         the walk and the submit) or piece_filter (the active-stream cap filter could not \
+         rebuild a piece).",
+        "counter",
+    );
+    for reason in crate::logs_direct::FallbackReason::all() {
+        write_sample(
+            out,
+            FALLBACKS,
+            &[Label::Mode(mode), Label::LogsDirectFallbackReason(reason)],
+            direct.fallbacks(reason),
+        );
+    }
+}
+
 /// HTTP/1 shed refusals answered with the request body unread (issue #2926),
 /// one sample per reason, zeros included. Read from the same process-wide
 /// controller as `render_ingest_concurrency_family` above.
@@ -4198,7 +4436,7 @@ fn render_memory_budget_family(out: &mut String, mode: Mode, budget: MemoryBudge
     write_header(
         out,
         "ravel_memory_budget_bytes",
-        "Ceiling of the ADR-1170 shared SQL/fetch memory budget: the startup log's memory_remainder_bytes, which is memory_budget_bytes minus memory_hard_caps_bytes (the three resolved cache ceilings and the record-cache budget), NOT the pre-carve memory_budget_bytes that log line names; u64::MAX means unlimited.",
+        "Ceiling of the ADR-1170 shared SQL/fetch memory budget: the startup log's memory_remainder_bytes, which is memory_budget_bytes minus memory_hard_caps_bytes (the three resolved cache ceilings; the record caches charge this budget for what they hold instead of carving their own), NOT the pre-carve memory_budget_bytes that log line names; u64::MAX means unlimited.",
         "gauge",
     );
     write_sample(
@@ -4745,6 +4983,36 @@ fn render_key_index_route_family(out: &mut String, mode: Mode, totals: &KeyIndex
             "ravel_query_key_index_leaf_gets_total",
             &[Label::Mode(mode), Label::Signal(*signal)],
             *gets,
+        );
+    }
+}
+
+/// The count-index family (ADR-5255 decision 12): outputs of `has_word`
+/// counts answered with `--count-index-reads` on, cumulative, one sample per
+/// outcome with zeros included. `covered` outputs were counted from the
+/// index and `erasure_pending` ones verified against bodies; every other
+/// `reason` names why that output fell back to the scan.
+fn render_count_index_family(
+    out: &mut String,
+    mode: Mode,
+    outputs: &[(ravel_query::count_index_read::CountIndexOutcome, u64)],
+) {
+    write_header(
+        out,
+        "ravel_logs_count_index_outputs_total",
+        "Count-index outputs of has_word counts, by outcome: covered answered from the index, erasure_pending verified against bodies, any other reason fell back to the scan.",
+        "counter",
+    );
+    for (outcome, n) in outputs {
+        write_sample(
+            out,
+            "ravel_logs_count_index_outputs_total",
+            &[
+                Label::Mode(mode),
+                Label::Signal(Signal::Logs),
+                Label::CountIndexOutcome(*outcome),
+            ],
+            *n,
         );
     }
 }
@@ -6854,16 +7122,18 @@ fn render_maintain_safety_family(
         out,
         "ravel_maintain_compaction_deadline_widened_total",
         "RLOG compaction units planned past --maintain-cpu-share for their deadline, summed over \
-         every signal since process start (issue #3853). A unit whose wall-time estimate fits \
-         the admission limit at no grant on the share's cores runs alone, with the whole merge \
-         budget, on the least core count above the share at which it fits, or on every usable \
-         core when it fits at none and cannot take the scatter route. Its plan line logs \
+         every signal since process start (issue #3853). Counted are units planned \
+         deadline_widening: units whose wall-time estimate fits the admission limit at no grant \
+         on the share's cores and that cannot take the scatter route. Each runs alone, with the \
+         whole merge budget, on the least core count above the share at which it fits, or on \
+         every usable core when it fits at none. Its plan line logs \
          cpu_share_reason=\"deadline_widening\" with the cores chosen and the share's cores, and \
-         each admitted attempt is counted. A unit that fits at no core count and can take the \
-         scatter route stays on the share's cores (cpu_share_reason=\"share_route\") and is not \
-         counted; an attempt of its bucket planned deadline_widening after a route refusal or a \
-         lifetime abandon of that run is counted. It does not move in --mode maintain or for a \
-         unit planned while ingest is idle.",
+         each admitted attempt is counted. A unit that can take the scatter route stays on the \
+         share's cores (cpu_share_reason=\"share\" or \"share_route\") whether or not a count \
+         above the share would fit, and is not counted; an attempt of its bucket planned \
+         deadline_widening after a route refusal, or after a lifetime abandon of an attempt \
+         planned share_route or priced by the route model, is counted. It does not move \
+         in --mode maintain or for a unit planned while ingest is idle.",
         "counter",
     );
     write_sample(
@@ -11003,6 +11273,7 @@ pub fn render(
         render_audit_family(&mut out, mode, metrics);
     }
     render_query_postings_family(&mut out, mode, crate::query_postings_metrics::snapshot());
+    render_count_index_family(&mut out, mode, &crate::count_index_metrics::snapshot());
     render_key_index_route_family(&mut out, mode, &KeyIndexRouteTotals::read());
     render_typed_attr_columns_family(&mut out, mode, crate::typed_attr_metrics::stale_fallbacks());
     if let Some(counters) = metadata_cache {
@@ -11793,6 +12064,11 @@ async fn metrics_handler(State(state): State<MetricsState>) -> impl IntoResponse
         state.mode,
         &state.normalize_reject_metrics.ipcrypt_snapshot(),
     );
+    render_logs_direct_decode_families(
+        &mut body,
+        state.mode,
+        state.normalize_reject_metrics.logs_direct(),
+    );
     render_head_refusal_undrained_family(
         &mut body,
         state.mode,
@@ -11849,13 +12125,40 @@ pub(crate) mod scrape_test_support {
         let catalog = Arc::new(
             Catalog::new(Arc::new(MemoryStore::new()), CatalogConfig::default()).expect("catalog"),
         );
-        scrape(Mode::Gateway, catalog, Some(logs), Some(spans)).await
+        scrape(
+            Mode::Gateway,
+            catalog,
+            Some(logs),
+            Some(spans),
+            Arc::new(crate::normalize_reject_metrics::NormalizeRejectMetrics::new()),
+        )
+        .await
+    }
+
+    /// [`scrape_gateway`] reading `normalize`, the process-wide counters a
+    /// test's ingest handlers recorded into, instead of fresh ones.
+    pub(crate) async fn scrape_gateway_with(
+        logs: Arc<LogIngestRouter>,
+        spans: Arc<SpanIngestRouter>,
+        normalize: Arc<crate::normalize_reject_metrics::NormalizeRejectMetrics>,
+    ) -> String {
+        let catalog = Arc::new(
+            Catalog::new(Arc::new(MemoryStore::new()), CatalogConfig::default()).expect("catalog"),
+        );
+        scrape(Mode::Gateway, catalog, Some(logs), Some(spans), normalize).await
     }
 
     /// The `/metrics` body of a `mode` process over `catalog`, with no ingest
     /// pipeline and every other source left absent.
     pub(crate) async fn scrape_catalog(mode: Mode, catalog: Arc<Catalog>) -> String {
-        scrape(mode, catalog, None, None).await
+        scrape(
+            mode,
+            catalog,
+            None,
+            None,
+            Arc::new(crate::normalize_reject_metrics::NormalizeRejectMetrics::new()),
+        )
+        .await
     }
 
     async fn scrape(
@@ -11863,6 +12166,7 @@ pub(crate) mod scrape_test_support {
         catalog: Arc<Catalog>,
         logs: Option<Arc<LogIngestRouter>>,
         spans: Option<Arc<SpanIngestRouter>>,
+        normalize_reject_metrics: Arc<crate::normalize_reject_metrics::NormalizeRejectMetrics>,
     ) -> String {
         let state = MetricsState {
             mode,
@@ -11904,9 +12208,7 @@ pub(crate) mod scrape_test_support {
             agents: None,
             durable_auth: None,
             ingest_byte_metrics: Arc::new(crate::ingest_byte_metrics::IngestByteMetrics::new()),
-            normalize_reject_metrics: Arc::new(
-                crate::normalize_reject_metrics::NormalizeRejectMetrics::new(),
-            ),
+            normalize_reject_metrics,
             metadata_cache: None,
             cache: None,
             cache_max_bytes: 0,
@@ -12407,6 +12709,10 @@ mod tests {
             Label::CompatRefusalReason(crate::compat::CompatRefusalReason::ViewStale),
             Label::PromqlStage(PromqlStage::Fetch),
             Label::PromqlOutcome(PromqlOutcome::Timeout),
+            Label::LogsDirectFallbackReason(crate::logs_direct::FallbackReason::ShardCountMismatch),
+            Label::LinesRefusedReason(ravel_ingest::LinesRefusedReason::ALL[0]),
+            Label::PieceMergeRefusal(ravel_ingest::PieceMergeRefusal::ALL[0]),
+            Label::CountIndexOutcome(ravel_query::count_index_read::CountIndexOutcome::Covered),
         ];
         let keys: Vec<&'static str> = one_of_each
             .iter()
@@ -12488,6 +12794,10 @@ mod tests {
                 Label::CompatRefusalReason(_) => "reason",
                 Label::PromqlStage(_) => "stage",
                 Label::PromqlOutcome(_) => "outcome",
+                Label::LogsDirectFallbackReason(_) => "reason",
+                Label::LinesRefusedReason(_) => "reason",
+                Label::PieceMergeRefusal(_) => "reason",
+                Label::CountIndexOutcome(_) => "reason",
             })
             .collect();
         assert_eq!(
@@ -12612,6 +12922,15 @@ mod tests {
                 "stage",
                 // PromqlOutcome reuses the `outcome` key.
                 "outcome",
+                // LogsDirectFallbackReason (ADR-5213) reuses the `reason` key.
+                "reason",
+                // LinesRefusedReason (issue #5223) reuses the `reason` key.
+                "reason",
+                // PieceMergeRefusal (issue #5304) reuses the `reason` key.
+                "reason",
+                // CountIndexOutcome (ADR-5255 decision 12) reuses the `reason`
+                // key.
+                "reason",
             ],
             "ADR-0044 section 4's allowlist plus ADR-0051 section 6's `reason` (also reused by \
              ADR-0059 section 2's scrub seal-divergence family), ADR-1692 decision 2's `shard` \
@@ -12626,8 +12945,8 @@ mod tests {
         );
         assert_eq!(
             one_of_each.len(),
-            57,
-            "exactly 57 label variants every build has, 28 distinct keys (sql adds DdlKind, \
+            61,
+            "exactly 61 label variants every build has, 28 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(
@@ -13080,6 +13399,134 @@ mod tests {
             assert!(
                 line.contains("signal=\"logs\""),
                 "postings is a log-only family: {line}"
+            );
+        }
+    }
+
+    /// Issue #5304: the three log piece merge families render from the log
+    /// snapshot with their HELP and TYPE lines, `{mode, signal}` on the two
+    /// merge counters and `reason` besides on the refusals, all four reasons
+    /// rendered, zeros included. Metrics and spans merge no pieces and render
+    /// no sample.
+    #[test]
+    fn log_piece_merge_families_render_from_the_log_snapshot() {
+        let ingest = vec![
+            IngestPipelineSnapshot::from_log_metrics(LogIngestMetricsSnapshot {
+                piece_merges: ravel_ingest::PieceMergesSnapshot {
+                    merges: 3,
+                    inputs: 27,
+                    refused_dictionary: 0,
+                    refused_two_blobs: 0,
+                    refused_directory_bytes: 2,
+                    refused_copy_cost: 5,
+                },
+                ..Default::default()
+            }),
+            IngestPipelineSnapshot::from_metrics(IngestMetricsSnapshot::default()),
+            IngestPipelineSnapshot::from_span_metrics(SpanIngestMetricsSnapshot::default()),
+        ];
+        let body = render(
+            Mode::Gateway,
+            &populated_store_snapshot(),
+            &ingest,
+            &CatalogCountersSnapshot::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &AdmissionCountersSnapshot::default(),
+            &[],
+            0,
+            IngestBufferBudgetSnapshot::default(),
+            PendingStrictAckSnapshot::default(),
+            None,
+            None,
+            &[],
+            None,
+            crate::mem_stats::AllocatorStats::Other { name: "test" },
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            MemoryBudgetSnapshot::default(),
+            true,
+        );
+
+        let family = |name: &str| -> Vec<&str> {
+            body.lines()
+                .filter(|l| {
+                    l.starts_with(&format!("{name}{{"))
+                        || l.starts_with(&format!("# HELP {name} "))
+                        || l.starts_with(&format!("# TYPE {name} "))
+                })
+                .collect()
+        };
+        let help = |name: &str| -> String {
+            family(name)
+                .iter()
+                .find(|l| l.starts_with("# HELP "))
+                .map(|l| (*l).to_string())
+                .expect("a HELP line")
+        };
+        assert_eq!(
+            family("ravel_ingest_log_piece_merges_total"),
+            vec![
+                help("ravel_ingest_log_piece_merges_total").as_str(),
+                "# TYPE ravel_ingest_log_piece_merges_total counter",
+                "ravel_ingest_log_piece_merges_total{mode=\"gateway\",signal=\"logs\"} 3",
+            ]
+        );
+        assert_eq!(
+            family("ravel_ingest_log_piece_merge_inputs_total"),
+            vec![
+                help("ravel_ingest_log_piece_merge_inputs_total").as_str(),
+                "# TYPE ravel_ingest_log_piece_merge_inputs_total counter",
+                "ravel_ingest_log_piece_merge_inputs_total{mode=\"gateway\",signal=\"logs\"} 27",
+            ]
+        );
+        assert_eq!(
+            family("ravel_ingest_log_piece_merges_refused_total"),
+            vec![
+                help("ravel_ingest_log_piece_merges_refused_total").as_str(),
+                "# TYPE ravel_ingest_log_piece_merges_refused_total counter",
+                "ravel_ingest_log_piece_merges_refused_total{mode=\"gateway\",signal=\"logs\",reason=\"dictionary\"} 0",
+                "ravel_ingest_log_piece_merges_refused_total{mode=\"gateway\",signal=\"logs\",reason=\"two_blobs\"} 0",
+                "ravel_ingest_log_piece_merges_refused_total{mode=\"gateway\",signal=\"logs\",reason=\"directory_bytes\"} 2",
+                "ravel_ingest_log_piece_merges_refused_total{mode=\"gateway\",signal=\"logs\",reason=\"copy_cost\"} 5",
+            ]
+        );
+        for name in [
+            "ravel_ingest_log_piece_merges_total",
+            "ravel_ingest_log_piece_merge_inputs_total",
+            "ravel_ingest_log_piece_merges_refused_total",
+        ] {
+            assert_eq!(
+                family(name).len() - 2,
+                body.matches(&format!("\n{name}{{")).count()
+            );
+        }
+        assert!(
+            help("ravel_ingest_log_piece_merges_refused_total")
+                .contains("A run that never reaches a mark is not counted"),
+        );
+        for name in [
+            "ravel_ingest_log_piece_merges_total",
+            "ravel_ingest_log_piece_merges_refused_total",
+        ] {
+            assert!(
+                help(name).contains(
+                    "Only runs of submitted pieces are counted: pieces handed back between \
+                     shards form runs of their own, which merge but are not counted."
+                ),
+                "{name}"
             );
         }
     }
@@ -16092,6 +16539,7 @@ mod tests {
             }],
             created_unix_ns: start + DECODED_CACHE_NS_PER_HOUR - 1,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let key = ravel_commit::keys::compaction_record_key_for(&compaction)
             .expect("compaction record key");
@@ -16458,6 +16906,68 @@ mod tests {
                     "exactly one `{header}` line"
                 );
             }
+        }
+    }
+
+    /// ADR-3513, record-cache charge amendment: the declined counter renders
+    /// from the live catalog, one sample per cache. The catalog's memory
+    /// budget has no room left, so each of tenant A's 3 commit records is
+    /// declined; no compaction record is resolved, so that cache reads 0.
+    ///
+    /// RED: leave the `ravel_catalog_record_cache_declined_total` family out
+    /// of `render_catalog_family` and no sample renders; read the commit
+    /// counter for both caches and the compaction sample reads 3.
+    #[tokio::test]
+    async fn record_cache_declined_counter_renders_from_the_live_catalog() {
+        let a = ravel_types::TenantHash([0x74; 16]);
+        let last = DECODED_CACHE_SEALED_HOUR;
+        let store = std::sync::Arc::new(ravel_object_store::memory::MemoryStore::new());
+        let budget = std::sync::Arc::new(ravel_memory::MemoryBudget::new(1_000));
+        let _holder = budget.reserve(1_000).expect("fills the budget");
+        let catalog = ravel_catalog::Catalog::new(
+            std::sync::Arc::clone(&store) as _,
+            ravel_catalog::CatalogConfig {
+                shard_count: 1,
+                max_ingest_lag_ns: 0,
+                ..ravel_catalog::CatalogConfig::default()
+            },
+        )
+        .expect("catalog")
+        .with_memory_budget(std::sync::Arc::clone(&budget));
+        publish_record_cache_bucket(&store, a, last, 3, 0).await;
+        let resolved = catalog
+            .resolve(
+                &a,
+                Signal::Metrics,
+                record_cache_hour_range(last),
+                &[],
+                decoded_cache_now_ns(),
+            )
+            .await
+            .expect("a declined admission fails nothing");
+        assert_eq!(resolved.segments.len(), 3);
+
+        let lines = rendered_catalog_lines(&catalog);
+        let family = "ravel_catalog_record_cache_declined_total";
+        assert_eq!(
+            samples_of(&lines, family),
+            vec![
+                format!("{family}{{mode=\"query\",cache=\"commit\"}} 3"),
+                format!("{family}{{mode=\"query\",cache=\"compaction\"}} 0"),
+            ]
+        );
+        for header in [
+            format!("# TYPE {family} counter"),
+            format!("# HELP {family} "),
+        ] {
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with(header.as_str()))
+                    .count(),
+                1,
+                "exactly one `{header}` line"
+            );
         }
     }
 
@@ -17676,10 +18186,19 @@ mod tests {
             "# HELP ravel_maintain_compaction_deadline_widened_total RLOG compaction units planned \
              past --maintain-cpu-share for their deadline"
         ));
+        // Issue #5325: only a unit that cannot take the scatter route is
+        // widened and counted.
         assert!(body.contains(
-            "stays on the share's cores (cpu_share_reason=\"share_route\") and is not counted; \
-             an attempt of its bucket planned deadline_widening after a route refusal or a \
-             lifetime abandon of that run is counted."
+            "Counted are units planned deadline_widening: units whose wall-time estimate fits \
+             the admission limit at no grant on the share's cores and that cannot take the \
+             scatter route."
+        ));
+        assert!(body.contains(
+            "A unit that can take the scatter route stays on the share's cores \
+             (cpu_share_reason=\"share\" or \"share_route\") whether or not a count above the \
+             share would fit, and is not counted; an attempt of its bucket planned \
+             deadline_widening after a route refusal, or after a lifetime abandon of an attempt \
+             planned share_route or priced by the route model, is counted."
         ));
         assert!(body.contains("# TYPE ravel_maintain_compaction_deadline_widened_total counter\n"));
         assert!(

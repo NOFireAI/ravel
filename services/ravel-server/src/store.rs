@@ -547,6 +547,9 @@ pub async fn build_store(cli: &Cli, cache_max_bytes: u64) -> anyhow::Result<Buil
             // `ravel_store_calls_total` come from one snapshot (issue #928). Built
             // before the store so the connector and the decorator share it.
             let metrics = Arc::new(StoreMetrics::default());
+            // Refused here as well as in `Cli::validate`, so no path builds a
+            // store from a cap outside its bounds.
+            cli.resolve_s3_max_whole_read_bytes()?;
             let http = cli.s3_http_config();
             // Shared rather than owned by the chain so the bucket-protection gate
             // can reach the concrete store; `Arc<S3Store>` forwards every backend
@@ -1812,6 +1815,8 @@ mod tests {
         /// pin `attempts` to the exact number of billed requests on the wire
         /// rather than to `> 0` (issue #928).
         put_count: std::sync::atomic::AtomicUsize,
+        /// Count of GET requests the endpoint received.
+        get_count: std::sync::atomic::AtomicUsize,
         /// Every `x-amz-checksum-*` header of the most recent PUT, sorted by
         /// name, so a test can see which checksum the built store attached.
         put_checksum_headers: std::sync::Mutex<Vec<(String, String)>>,
@@ -1883,6 +1888,9 @@ mod tests {
             AxumPath((_bucket, key)): AxumPath<(String, String)>,
             headers: HeaderMap,
         ) -> Response {
+            state
+                .get_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let found = state
                 .objects
                 .lock()
@@ -2136,6 +2144,91 @@ mod tests {
             vec!["x-amz-checksum-crc64nvme"],
             "--s3-request-stored-checksum=false sends no checksum-mode header"
         );
+    }
+
+    /// `ravel-server --store s3` against `endpoint` with `extra` appended.
+    fn static_key_s3_cli(endpoint: &str, extra: &[&str]) -> Cli {
+        use clap::Parser;
+
+        let mut argv = vec![
+            "ravel-server",
+            "--store",
+            "s3",
+            "--s3-bucket",
+            "ravel-test",
+            "--s3-endpoint",
+            endpoint,
+            "--s3-access-key",
+            "test",
+            "--s3-secret-key",
+            "test",
+        ];
+        argv.extend_from_slice(extra);
+        Cli::try_parse_from(argv).expect("flags parse")
+    }
+
+    /// How many GETs the mock S3 receives for one whole-object read of a
+    /// `size`-byte object through the store `build_store` builds with `extra`.
+    async fn whole_read_gets_for(extra: &[&str], size: usize) -> usize {
+        let (s3_endpoint, mock) = spawn_mock_s3().await;
+        let cli = static_key_s3_cli(&s3_endpoint, extra);
+        let built = build_store(&cli, crate::config::DEFAULT_CACHE_MAX_BYTES)
+            .await
+            .expect("static-key S3 config must build without network access");
+        let object = Bytes::from(vec![7u8; size]);
+        // Seeded into the mock itself: its PUT route takes bodies up to
+        // 2 MiB, under the object this test needs.
+        mock.objects
+            .lock()
+            .expect("objects lock")
+            .insert("t/whole".to_string(), object.clone());
+        let tally = ravel_object_store::RequestTally::new();
+        let got = tally
+            .scope(built.foreground.get("t/whole", GetRange::Full))
+            .await
+            .expect("get through the built store");
+        assert_eq!(got.data, object);
+        let gets = mock.get_count.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            tally.requests(),
+            gets as u64,
+            "the read's request tally is the GETs the endpoint received"
+        );
+        gets
+    }
+
+    /// `--s3-max-whole-read-bytes` reaches the store `build_store` builds, not
+    /// only the parsed `Cli`: a 2.5 MiB object is one GET at the default 64 MiB
+    /// cap and three at a 1 MiB cap. A `build_store` that ignored
+    /// `Cli::s3_http_config`'s cap would read it in one GET both times.
+    #[tokio::test]
+    async fn s3_max_whole_read_bytes_reaches_the_store_through_build_store() {
+        let size = 2 * 1024 * 1024 + 512 * 1024;
+        assert_eq!(whole_read_gets_for(&[], size).await, 1);
+        assert_eq!(
+            whole_read_gets_for(&["--s3-max-whole-read-bytes", "1048576"], size).await,
+            3
+        );
+    }
+
+    /// `build_store` refuses a cap outside its bounds itself, with the error
+    /// `Cli::validate` gives, so a caller that skipped `validate` builds no
+    /// store from one.
+    #[tokio::test]
+    async fn build_store_refuses_a_whole_read_cap_out_of_bounds() {
+        for value in ["0", "1048575", "67200001"] {
+            let cli =
+                static_key_s3_cli("http://127.0.0.1:9", &["--s3-max-whole-read-bytes", value]);
+            let err = build_store(&cli, crate::config::DEFAULT_CACHE_MAX_BYTES)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("a cap of {value} must not build a store"));
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("--s3-max-whole-read-bytes") && message.contains(value),
+                "the refusal names the flag and the value, got: {message}"
+            );
+        }
     }
 
     /// The checksum headers of one routed tenant write under

@@ -182,6 +182,7 @@ async fn start_server(
     let config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
+        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
         audit_pipeline: Default::default(),
         audit_text: Default::default(),
         query_budgets: Default::default(),
@@ -355,6 +356,27 @@ fn reserved_gauge(scrape: &str, component: &str) -> u64 {
     values[0]
 }
 
+/// What the catalog's two record caches hold, summed from their
+/// `ravel_catalog_record_cache_held_bytes` gauges. Each entry keeps its charge
+/// reserved on the process budget while it is cached (ADR-3513, record-cache
+/// charge amendment), so it is part of `component="fetch"` between queries.
+fn record_cache_held(scrape: &str) -> u64 {
+    ["commit", "compaction"]
+        .iter()
+        .map(|cache| {
+            let prefix =
+                format!("ravel_catalog_record_cache_held_bytes{{mode=\"all\",cache=\"{cache}\"}} ");
+            let values: Vec<u64> = scrape
+                .lines()
+                .filter_map(|line| line.strip_prefix(&prefix))
+                .map(|v| v.parse().expect("gauge value is an integer"))
+                .collect();
+            assert_eq!(values.len(), 1, "cache={cache} exactly once:\n{scrape}");
+            values[0]
+        })
+        .sum()
+}
+
 /// A fresh store holding the one large segment. Each server gets its own:
 /// servers sharing a store discover each other through the query-worker
 /// registry in it, and a slice would then run on whichever process ranks first
@@ -400,7 +422,11 @@ async fn distributed_promql_fetches_reserve_against_the_process_budget() {
         after.contains("ravel_distrib_slices_local_total{mode=\"all\"} 1\n"),
         "the refused slice ran on the coordinator's no-hop fragment path:\n{after}"
     );
-    assert_eq!(reserved_gauge(&after, "fetch"), 0);
+    assert_eq!(
+        reserved_gauge(&after, "fetch"),
+        record_cache_held(&after),
+        "only the record caches' entries stay reserved"
+    );
     assert_eq!(reserved_gauge(&after, "sql"), 0);
 
     // The worker surface: a 1-byte budget refuses the first reservation with
@@ -463,7 +489,7 @@ async fn distributed_promql_fetches_reserve_against_the_process_budget() {
             () = gate.wait_until_held(1) => {
                 let (id, _, _) = gate.held_details()[0];
                 let held = scrape(unlimited.http_addr).await;
-                let fetch = reserved_gauge(&held, "fetch");
+                let fetch = reserved_gauge(&held, "fetch").saturating_sub(record_cache_held(&held));
                 if fetch > 0 {
                     if held_fetch.is_empty() {
                         assert_eq!(
@@ -493,7 +519,7 @@ async fn distributed_promql_fetches_reserve_against_the_process_budget() {
          reservation exactly; every nonzero reading seen: {held_fetch:?}"
     );
     let done = scrape(unlimited.http_addr).await;
-    assert_eq!(reserved_gauge(&done, "fetch"), 0);
+    assert_eq!(reserved_gauge(&done, "fetch"), record_cache_held(&done));
     assert_eq!(reserved_gauge(&done, "sql"), 0);
 
     unlimited

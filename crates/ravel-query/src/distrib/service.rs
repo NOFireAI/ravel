@@ -2265,6 +2265,7 @@ mod reconstruct_tests {
             parts: vec![part(0, [0x11; 32]), part(2, PART_HASH)],
             created_unix_ns: 1_700_000_900_000_000_000,
             superseded_record_key: String::new(),
+            count_index: None,
         }
     }
 
@@ -2308,6 +2309,7 @@ mod reconstruct_tests {
             }],
             created_unix_ns: 1_700_000_950_000_000_000,
             superseded_record_key: String::new(),
+            count_index: None,
         }
     }
 

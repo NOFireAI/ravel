@@ -54,6 +54,17 @@ sb_store_env() {
   fi
 }
 
+# sb_refuse_nonempty_tenant: refuses, through sb_die, a tenant that holds
+# objects, and one whose size data-size cannot measure. A second load into a
+# tenant that holds a corpus counts every row twice. Call it after sb_store_env
+# and before anything is stopped, cleared, read or written.
+sb_refuse_nonempty_tenant() {
+  local size
+  size="$("$SB_HERE/data-size")" || sb_die "cannot measure the tenant's objects before the load"
+  [ "$size" = 0 ] \
+    || sb_die "tenant $RAVEL_SB_TENANT already holds $size bytes in s3://$RAVEL_SB_BUCKET; load into a fresh RAVEL_SB_TENANT"
+}
+
 # sb_aws ARGS...: the AWS CLI against the configured store, in a subshell so
 # the AWS_* variables stay out of the caller. Call sb_store_env first.
 sb_aws() {
@@ -68,9 +79,137 @@ sb_aws() {
   )
 }
 
+# sb_tenancy_args: sets SB_TENANCY_ARGS, the tenant-hash flags every ravel-cli
+# and ravel-server invocation carries. With RAVEL_SB_TENANT_HASH_KEY_FILE it is
+# --tenant-hash-key-file with that file as an absolute path (start runs the
+# server from the state directory); without it, --tenant-hash-unkeyed.
+sb_tenancy_args() {
+  local f="${RAVEL_SB_TENANT_HASH_KEY_FILE:-}"
+  if [ -z "$f" ]; then
+    SB_TENANCY_ARGS=(--tenant-hash-unkeyed)
+    return 0
+  fi
+  [ -r "$f" ] || sb_die "RAVEL_SB_TENANT_HASH_KEY_FILE is not a readable file: $f"
+  [[ "$f" == /* ]] || f="$PWD/$f"
+  SB_TENANCY_ARGS=(--tenant-hash-key-file "$f")
+}
+
+# sb_cache_mode: sets SB_CACHE_MODE from RAVEL_SB_CACHE_MODE: tail (the
+# default), warm or cold.
+sb_cache_mode() {
+  SB_CACHE_MODE="${RAVEL_SB_CACHE_MODE:-tail}"
+  case "$SB_CACHE_MODE" in
+    tail | warm | cold) ;;
+    *) sb_die "RAVEL_SB_CACHE_MODE must be tail, warm or cold, got '$SB_CACHE_MODE'" ;;
+  esac
+}
+
+# sb_count_index_reads: sets SB_COUNT_INDEX_READS from
+# RAVEL_SB_COUNT_INDEX_READS, true or false (the default).
+sb_count_index_reads() {
+  SB_COUNT_INDEX_READS="${RAVEL_SB_COUNT_INDEX_READS:-false}"
+  case "$SB_COUNT_INDEX_READS" in
+    true | false) ;;
+    *) sb_die "RAVEL_SB_COUNT_INDEX_READS must be true or false, got '$SB_COUNT_INDEX_READS'" ;;
+  esac
+}
+
 # sb_cli ARGS...: ravel-cli against the configured store.
 sb_cli() {
-  "$RAVEL_SB_CLI_BIN" --store s3 --tenant-hash-unkeyed "$@"
+  sb_tenancy_args
+  "$RAVEL_SB_CLI_BIN" --store s3 "${SB_TENANCY_ARGS[@]}" "$@"
+}
+
+# sb_epoch: the wall clock in whole epoch seconds. sb_sleep SECONDS: wait.
+# RAVEL_SB_TEST_CLOCK names a file holding epoch seconds, a test hook: sb_epoch
+# reads it and sb_sleep adds to it instead of sleeping.
+sb_epoch() {
+  if [ -n "${RAVEL_SB_TEST_CLOCK:-}" ]; then
+    cat "$RAVEL_SB_TEST_CLOCK"
+  else
+    date +%s
+  fi
+}
+sb_sleep() {
+  if [ -n "${RAVEL_SB_TEST_CLOCK:-}" ]; then
+    printf '%s\n' "$(($(cat "$RAVEL_SB_TEST_CLOCK") + $1))" >"$RAVEL_SB_TEST_CLOCK"
+  else
+    sleep "$1"
+  fi
+}
+
+# sb_tenant_listing OUT: list-objects-v2 (every page) of the tenant's prefix
+# into OUT, and the prefix on stdout. Call sb_store_env first.
+sb_tenant_listing() {
+  local prefix
+  prefix="$(sb_cli tenancy resolve "$RAVEL_SB_TENANT")" || sb_die "ravel-cli tenancy resolve failed"
+  [[ "$prefix" =~ ^t/[0-9a-zA-Z_-]+/$ ]] || sb_die "tenancy resolve printed no t/<hash>/ prefix: $prefix"
+  sb_aws s3api list-objects-v2 --bucket "$RAVEL_SB_BUCKET" --prefix "$prefix" \
+    --output json >"$1" || sb_die "listing s3://$RAVEL_SB_BUCKET/$prefix failed"
+  printf '%s' "$prefix"
+}
+
+# sb_logs_key_segment FOOTPRINT PREFIX: the logs signal's segment of the
+# tenant's object keys (PREFIX<segment>/...), read from the keys of the data
+# objects in FOOTPRINT (`rlog footprint --json`), which the server's key
+# builders wrote. With no object listed (before the first load) it is `l`,
+# Signal::Logs.key_prefix() in crates/ravel-types/src/lib.rs. Fails when a key
+# lies outside PREFIX or the keys disagree.
+sb_logs_key_segment() {
+  local segs n
+  segs="$(jq -r --arg p "$2" '[.objects[]? | .key
+      | if type == "string" and startswith($p) then ltrimstr($p) | split("/")[0]
+        else error("footprint object key \(.) is not under \($p)") end]
+    | unique | .[]' "$1")" || sb_die "cannot read the object keys of $1"
+  n="$(printf '%s' "$segs" | grep -c .)"
+  case "$n" in
+    0) printf 'l' ;;
+    1)
+      [[ "$segs" =~ ^[0-9A-Za-z_-]+$ ]] || sb_die "the footprint's object keys carry the signal segment '$segs'"
+      printf '%s' "$segs"
+      ;;
+    *) sb_die "the footprint's object keys carry $n signal segments: $(printf '%s' "$segs" | paste -sd' ' -)" ;;
+  esac
+}
+
+# sb_backlog_outputs_total BACKLOG: the compaction outputs a `maintain backlog
+# --json` report counts, the sum of every bucket's winning_compaction_records
+# (each winning compaction record names one output). Fails when a bucket
+# carries no such number.
+sb_backlog_outputs_total() {
+  jq -r '[.buckets[] | .winning_compaction_records]
+    | if all(type == "number") then add // 0
+      else error("a bucket carries no winning_compaction_records") end' "$1"
+}
+
+# sb_server_log_failures LOG: prints every line of LOG (ANSI colour removed)
+# that fails a server-compacted load: a count index not published, abandoned,
+# or named by its record and not confirmed present (ADR-5255 decision 7,
+# ravel-maintain publish.rs and rlog.rs), a run abandoned past
+# max_compaction_lifetime (publish.rs, erasure_rewrite.rs), or a unit admitted
+# by a forced grant (compact.rs). Exit 0 when it printed any, 1 when LOG has
+# none, 2 when LOG cannot be read.
+SB_SERVER_FAILURE_PATTERNS=(
+  'count index not published'
+  'count index abandoned'
+  'and not confirmed present'
+  'abandoning without publish'
+  'compaction admitted a unit whose estimate passes the admission limit'
+)
+sb_server_log_failures() {
+  local p args=()
+  [ -r "$1" ] || { printf 'ravel adapter: cannot read server log %s\n' "$1" >&2; return 2; }
+  for p in "${SB_SERVER_FAILURE_PATTERNS[@]}"; do args+=(-e "$p"); done
+  sed 's/\x1b\[[0-9;]*m//g' "$1" | grep -F "${args[@]}"
+}
+
+# sb_maintain_log: the log of the last start-maintain server, or nothing.
+sb_maintain_log() {
+  local n
+  n="$(cat "$RAVEL_SB_STATE_DIR/maintain.count" 2>/dev/null)" || return 0
+  [[ "$n" =~ ^[0-9]+$ ]] && [ -f "$RAVEL_SB_STATE_DIR/server-$n.log" ] \
+    && printf '%s' "$RAVEL_SB_STATE_DIR/server-$n.log"
+  return 0
 }
 
 # sb_compact_until_sealed STATE_DIR: maintain compact-tenant, repeated until no
@@ -83,10 +222,17 @@ sb_cli() {
 # failed, refused or held, or a publish it abandoned,
 # is fatal, as is a final pass that compacted nothing. Sets SB_COMPACT_S (time
 # in passes), SB_SEAL_WAIT_S (time waiting between them), SB_COMPACT_PASSES,
-# SB_COMPACTED (buckets compacted over all passes) and SB_BELOW_MIN.
+# SB_COMPACTED (buckets compacted over all passes) and SB_BELOW_MIN, and
+# SB_COMPACT_BUCKET_CONCURRENCY and SB_COMPACT_CURSOR_BUDGET_BYTES (the values
+# requested, empty when not). RAVEL_SB_COMPACT_BUCKET_CONCURRENCY and
+# RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES, when non-empty, must be whole numbers
+# above 0; they become --bucket-concurrency and --merge-cursor-budget-bytes,
+# and a pass whose report does not echo the value fails the load.
 # RAVEL_SB_SEAL_WAIT bounds the time spent waiting between passes (default
 # 5400 s), not the passes themselves, which take as long as the merge does; and
-# RAVEL_SB_SEAL_POLL the wait between passes (default 60 s).
+# RAVEL_SB_SEAL_POLL the wait between passes (default 60 s). Each pass is a
+# full compact-tenant walk whose wall time counts in the compact phase, so a
+# short default would charge polling to that published figure.
 sb_compact_counter() {
   local n
   n="$(grep -c "^$1: " "$2")"
@@ -102,6 +248,15 @@ sb_compact_until_sealed() {
     mkdir -p "$RAVEL_SB_SCRATCH_DIR" || sb_die "cannot create RAVEL_SB_SCRATCH_DIR $RAVEL_SB_SCRATCH_DIR"
     args+=(--scratch-dir "$RAVEL_SB_SCRATCH_DIR")
   fi
+  SB_COMPACT_BUCKET_CONCURRENCY="${RAVEL_SB_COMPACT_BUCKET_CONCURRENCY:-}"
+  SB_COMPACT_CURSOR_BUDGET_BYTES="${RAVEL_SB_COMPACT_CURSOR_BUDGET_BYTES:-}"
+  for k in SB_COMPACT_BUCKET_CONCURRENCY SB_COMPACT_CURSOR_BUDGET_BYTES; do
+    v="${!k}"
+    [ -z "$v" ] || { [[ "$v" =~ ^[0-9]+$ ]] && [[ ! "$v" =~ ^0+$ ]]; } \
+      || sb_die "RAVEL_SB_${k#SB_} must be a whole number above 0, got '$v'"
+  done
+  [ -z "$SB_COMPACT_BUCKET_CONCURRENCY" ] || args+=(--bucket-concurrency "$SB_COMPACT_BUCKET_CONCURRENCY")
+  [ -z "$SB_COMPACT_CURSOR_BUDGET_BYTES" ] || args+=(--merge-cursor-budget-bytes "$SB_COMPACT_CURSOR_BUDGET_BYTES")
   SB_COMPACT_S=0 SB_SEAL_WAIT_S=0 SB_COMPACT_PASSES=0 SB_COMPACTED=0 SB_BELOW_MIN=0
   while :; do
     SB_COMPACT_PASSES=$((SB_COMPACT_PASSES + 1))
@@ -115,6 +270,16 @@ sb_compact_until_sealed() {
       v="$(sb_compact_counter "$k" "$out")" || exit 1
       [ "$v" = 0 ] || sb_die "compaction pass $SB_COMPACT_PASSES reports $k: $v; see $out"
     done
+    if [ -n "$SB_COMPACT_BUCKET_CONCURRENCY" ]; then
+      v="$(sb_compact_counter bucket_concurrency "$out")" || exit 1
+      [ "$v" = "$SB_COMPACT_BUCKET_CONCURRENCY" ] \
+        || sb_die "compaction pass $SB_COMPACT_PASSES printed bucket_concurrency: $v, requested $SB_COMPACT_BUCKET_CONCURRENCY; see $out"
+    fi
+    if [ -n "$SB_COMPACT_CURSOR_BUDGET_BYTES" ]; then
+      v="$(sb_compact_counter merge_cursor_budget_bytes "$out")" || exit 1
+      [ "${v%% *}" = "$SB_COMPACT_CURSOR_BUDGET_BYTES" ] \
+        || sb_die "compaction pass $SB_COMPACT_PASSES printed merge_cursor_budget_bytes: $v, requested $SB_COMPACT_CURSOR_BUDGET_BYTES; see $out"
+    fi
     if grep -q '^publish: Abandoned' "$out"; then
       sb_die "compaction pass $SB_COMPACT_PASSES abandoned a bucket's publish; see $out"
     fi
@@ -187,4 +352,33 @@ sb_server_pid() {
 
 sb_utc_now() {
   date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+# sb_load_json WINDOW_FILE: print the load.json document on stdout. It reads
+# these shell variables: load_start, load_end (epoch seconds), files, expected,
+# written, counted (whole numbers), cpu, ingest_s, fold_s, declare_s,
+# visible_s, verify_s (seconds), and SB_COMPACT_S, SB_SEAL_WAIT_S,
+# SB_COMPACT_PASSES, SB_COMPACTED, SB_BELOW_MIN, SB_COMPACT_BUCKET_CONCURRENCY
+# and SB_COMPACT_CURSOR_BUDGET_BYTES (set by sb_compact_until_sealed; the last
+# two empty when not requested, null in the document). An unset or non-numeric one fails the jq program.
+# No jq variable is named after a jq keyword: jq 1.6 does not compile one.
+sb_load_json() {
+  jq -n --arg load_start "$load_start" --arg load_end "$load_end" --argjson files "$files" \
+    --argjson expected "$expected" --argjson written "$written" --argjson counted "$counted" \
+    --arg cpu "$cpu" --arg ingest "$ingest_s" --arg compact "$SB_COMPACT_S" --arg fold "$fold_s" \
+    --arg sealwait "$SB_SEAL_WAIT_S" --argjson passes "$SB_COMPACT_PASSES" \
+    --argjson compacted "$SB_COMPACTED" --argjson belowmin "$SB_BELOW_MIN" \
+    --arg bconc "$SB_COMPACT_BUCKET_CONCURRENCY" --arg cbudget "$SB_COMPACT_CURSOR_BUDGET_BYTES" \
+    --arg declare "$declare_s" --arg visible "$visible_s" --arg verify "$verify_s" \
+    --slurpfile w "$1" \
+    '{load_start: ($load_start | tonumber), load_end: ($load_end | tonumber), files: $files,
+      rows_expected: $expected, rows_written: $written, rows_counted: $counted,
+      window: $w[0], load_process_cpu_seconds: ($cpu | tonumber),
+      compaction: {passes: $passes, buckets_compacted: $compacted, buckets_below_min: $belowmin,
+                   bucket_concurrency: (if $bconc == "" then null else ($bconc | tonumber) end),
+                   cursor_budget_bytes: (if $cbudget == "" then null else ($cbudget | tonumber) end)},
+      phases: {ingest: ($ingest | tonumber), compact: ($compact | tonumber),
+               seal_wait: ($sealwait | tonumber),
+               fold: ($fold | tonumber), declare: ($declare | tonumber),
+               declared_visible: ($visible | tonumber), verify: ($verify | tonumber)}}'
 }

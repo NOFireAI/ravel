@@ -17,7 +17,10 @@
 # timing.
 #
 # Every call that reaches the server appends one JSON line to
-# $RAVEL_SB_STATE_DIR/stats.jsonl (see README.md for its fields).
+# $RAVEL_SB_STATE_DIR/stats.jsonl (see README.md for its fields). Every call
+# the server answers also appends one JSON line to
+# $RAVEL_SB_STATE_DIR/rows.jsonl: its tag, its call counter, the column names
+# and the rows as the response carried them.
 set -uo pipefail
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -81,7 +84,33 @@ stats_line() {
       # not 0: a 0 would read as a statement that sent no request.
       + ([$s.phases[]?] as $p
          | if ($p | length) > 0 and ($p | all((.s3GetHttpRequests | type) == "number"))
-           then {s3GetHttpRequests: ([$p[].s3GetHttpRequests] | add)} else {} end)' "$body")" \
+           then {s3GetHttpRequests: ([$p[].s3GetHttpRequests] | add)} else {} end)
+      # The figures of the threshold route (ADR-5173 decision 6) follow the
+      # same rule, each on its own: a key is written only when the response
+      # carries the figure as a number. The counters come from stats.pruning
+      # (blocksScanned is the body blocks the scan decoded, which a count the
+      # count index fully covers leaves at 0, ADR-5255 decision 11);
+      # the scan entry gives its own GET wire bytes and the split of them by
+      # kind of open, the plan entry its whole-object bytes.
+      + (($s.pruning // {}) as $pr
+         | [("segmentsSkippedByThreshold", "blocksSkippedByThreshold", "blocksSkippedBeforeFetch",
+             "thresholdUnitsFetched", "thresholdUnitsDecoded", "unplannedSegmentsOpened",
+             "blocksScanned")
+            | select(($pr | type) == "object" and ($pr[.] | type) == "number") | {(.): $pr[.]}]
+         | add // {})
+      + ([{phase: "scan", from: "s3GetWireBytes", to: "scanS3GetWireBytes"},
+          {phase: "scan", from: "thresholdUnitWireBytes", to: "thresholdUnitWireBytes"},
+          {phase: "scan", from: "thresholdUnitGetRequests", to: "thresholdUnitGetRequests"},
+          {phase: "scan", from: "unplannedWireBytes", to: "unplannedWireBytes"},
+          {phase: "scan", from: "unplannedGetRequests", to: "unplannedGetRequests"},
+          {phase: "plan", from: "wholeObjectWireBytes", to: "planWholeObjectWireBytes"}]
+         | map(. as $k | [$s.phases[]? | select(.phase == $k.phase)] as $p
+               | if ($p | length) > 0 and ($p | all((.[$k.from] | type) == "number"))
+                 then {($k.to): ([$p[][$k.from]] | add)} else {} end)
+         | add)
+      # The figures of the count index (ADR-5255 decision 9), as the server
+      # wrote them. No key when the statement planned no index read.
+      + (if ($s.countIndex | type) == "object" then {countIndex: $s.countIndex} else {} end)' "$body")" \
       || stats='{}'
   fi
   jq -nc --arg tag "$tag" --arg task "$task" --argjson call "$call" --arg elapsed "$elapsed" \
@@ -120,6 +149,12 @@ if ! [[ "$hits" =~ ^[0-9]+$ ]]; then
   stats_line false "$rows" ""
   sb_die "cannot read hits for task '${task:-untagged}' from the response: $(head -c 400 "$body")"
 fi
+# The rows themselves, one line per answered call, keyed by the call counter
+# the stats line carries: kit/compare-rows reads them.
+jq -c --arg tag "$tag" --argjson call "$call" \
+  '{tag: (if $tag == "" then null else $tag end), call: $call,
+    columns: [.data.columns[]?.name], rows: .data.rows}' "$body" >>"$RAVEL_SB_STATE_DIR/rows.jsonl" \
+  || { stats_line false "$rows" "$hits"; sb_die "cannot record the rows in $RAVEL_SB_STATE_DIR/rows.jsonl"; }
 stats_line true "$rows" "$hits"
 
 jq -r '.data.rows[] | map(if . == null then "NULL" elif type == "string" then

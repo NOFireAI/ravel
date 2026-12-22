@@ -2140,6 +2140,7 @@ mod tests {
             }],
             created_unix_ns: 0,
             superseded_record_key: String::new(),
+            count_index: None,
         }
     }
 
@@ -2546,6 +2547,7 @@ mod tests {
             drops: vec![],
             created_unix_ns: 0,
             superseded_record_key: String::new(),
+            count_index: None,
         };
         let expected = rewrite_record_key(
             &th,

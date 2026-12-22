@@ -410,6 +410,13 @@ impl OtlpSink {
         let tenant = tonic::metadata::MetadataValue::try_from(self.tenant.as_str())
             .map_err(|e| SinkError(format!("tenant is not a header value: {e}")))?;
         request.metadata_mut().insert(TENANT_HEADER, tenant);
+        // The projector advances past a batch on its acknowledgement, so the
+        // gateway must not answer before the batch is durable, whatever its
+        // `--default-ingest-mode`: the same mode `InProcessSink` writes in.
+        request.metadata_mut().insert(
+            crate::otlp_http::INGEST_MODE_HEADER,
+            tonic::metadata::MetadataValue::from_static("strict-arrival"),
+        );
         request.set_timeout(DELIVERY_DEADLINE);
         Ok(request)
     }
@@ -658,5 +665,27 @@ mod tests {
             panic!("a record ahead of the skew bound must fail the batch");
         };
         assert!(error.contains("future skew"), "{error}");
+    }
+
+    /// The projector advances past a batch on its acknowledgement, so the
+    /// endpoint sink names the durable mode itself: without it, a gateway
+    /// at its buffered default would answer from memory.
+    #[test]
+    fn the_endpoint_sink_asks_the_gateway_for_a_durable_acknowledgement() {
+        let sink = OtlpSink::new(
+            TenantId::new("acme"),
+            "http://127.0.0.1:1".to_string(),
+            Arc::new(ravel_agents_store::SystemClock),
+        );
+        let Ok(request) = sink.request(()) else {
+            panic!("a plain tenant must build a request");
+        };
+        let modes: Vec<_> = request
+            .metadata()
+            .get_all(crate::otlp_http::INGEST_MODE_HEADER)
+            .iter()
+            .map(|value| value.to_str().expect("a text mode"))
+            .collect();
+        assert_eq!(modes, ["strict-arrival"]);
     }
 }

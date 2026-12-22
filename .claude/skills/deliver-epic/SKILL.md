@@ -286,6 +286,15 @@ Work in a dedicated worktree of main (`git worktree add`), per CLAUDE.md.
    merge by hand. `FLEET_MERGE_AUTO=1` restores the old behaviour for the
    rare case that genuinely does not need the wait.
 
+   Push review fixes as new commits on the PR head, never an amend,
+   rebase or merge of `main`, and ask for the next round with
+   `bin/agent-cli pr-review <pr> --scope delta`. That round looks for new
+   findings only in the change since the last completed review and still
+   re-classifies the earlier findings; a rewritten history or a large fix
+   makes the bot read the whole diff anyway. Use `--scope full` when the
+   fix changes a contract that untouched code relies on. The
+   merge-fleet-result skill, "Asking for the next round", has the rules.
+
    Before merging each PR, confirm CI is green on the head you reviewed:
 
    ```sh

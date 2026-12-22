@@ -129,7 +129,8 @@ sql_count() {
 ingest() {
   http=$(curl -sS -o "$TMP/ingest.resp" -D "$TMP/ingest.hdr" -w '%{http_code}' -X POST \
     "$URL/v1/$1" -H "authorization: Bearer $MCP_EVAL_TOKEN" \
-    -H 'content-type: application/x-protobuf' --data-binary "@$2") \
+    -H 'content-type: application/x-protobuf' -H 'x-ravel-ingest-mode: strict' \
+    --data-binary "@$2") \
     || die 69 "the OTLP $1 export to $URL did not complete"
   [ "$http" = "200" ] || die 1 "OTLP $1 export returned HTTP $http"
   tokens=$(tr -d '\r' <"$TMP/ingest.hdr" | sed -n 's/^[Xx]-[Rr]avel-[Cc]ommit-[Tt]oken: *//p' | paste -sd, -)

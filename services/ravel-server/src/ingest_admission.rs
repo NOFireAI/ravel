@@ -679,8 +679,8 @@ fn grpc_head_headers(headers: &HeaderMap) -> HeaderMap {
 /// request over it is shed even when its credentials are also bad.
 ///
 /// After the tenant, a unary export the handler will write strictly (by
-/// `resolve_write_mode` over its metadata under the layer's strict flush
-/// policy) takes its pending strict-ack permit from the routers' shared
+/// `resolve_write_mode` over its metadata under the layer's default ingest
+/// mode and strict flush policy, the handlers' own) takes its pending strict-ack permit from the routers' shared
 /// budget (issue #2805). Over the bound it is refused with the pending-ack
 /// `RESOURCE_EXHAUSTED` once its in-flight permit is released, before tonic
 /// reads its message. The permit reaches the handler in a [`PendingAckHeld`]
@@ -702,6 +702,7 @@ pub struct GrpcIngestAdmissionLayer {
     resolver: Arc<dyn TenantResolver>,
     services: GrpcIngestServices,
     pending_ack: Arc<PendingAckBudget>,
+    default_ingest_mode: crate::config::DefaultIngestMode,
     strict_flush_policy: crate::config::StrictFlushPolicy,
 }
 
@@ -717,13 +718,14 @@ pub struct GrpcIngestServices {
 
 impl GrpcIngestAdmissionLayer {
     /// `pending_ack` is the budget the routers behind the listener hold, and
-    /// `strict_flush_policy` the default their handlers resolve a write's
-    /// mode under.
+    /// `default_ingest_mode` and `strict_flush_policy` the defaults their
+    /// handlers resolve a write's mode under.
     pub fn new(
         controller: Arc<IngestConcurrencyController>,
         resolver: Arc<dyn TenantResolver>,
         services: GrpcIngestServices,
         pending_ack: Arc<PendingAckBudget>,
+        default_ingest_mode: crate::config::DefaultIngestMode,
         strict_flush_policy: crate::config::StrictFlushPolicy,
     ) -> Self {
         GrpcIngestAdmissionLayer {
@@ -731,6 +733,7 @@ impl GrpcIngestAdmissionLayer {
             resolver,
             services,
             pending_ack,
+            default_ingest_mode,
             strict_flush_policy,
         }
     }
@@ -746,6 +749,7 @@ impl<S> Layer<S> for GrpcIngestAdmissionLayer {
             resolver: self.resolver.clone(),
             services: self.services,
             pending_ack: self.pending_ack.clone(),
+            default_ingest_mode: self.default_ingest_mode,
             strict_flush_policy: self.strict_flush_policy,
         }
     }
@@ -758,6 +762,7 @@ pub struct GrpcIngestAdmissionService<S> {
     resolver: Arc<dyn TenantResolver>,
     services: GrpcIngestServices,
     pending_ack: Arc<PendingAckBudget>,
+    default_ingest_mode: crate::config::DefaultIngestMode,
     strict_flush_policy: crate::config::StrictFlushPolicy,
 }
 
@@ -851,8 +856,11 @@ where
         let Some(permit) = permit else {
             return Box::pin(self.inner.call(http::Request::from_parts(parts, body)));
         };
-        let strict = crate::ingest_mode::resolve_write_mode(&headers, self.strict_flush_policy)
-            != ravel_ingest::WriteMode::Buffered;
+        let strict = crate::ingest_mode::resolve_write_mode(
+            &headers,
+            self.default_ingest_mode,
+            self.strict_flush_policy,
+        ) != ravel_ingest::WriteMode::Buffered;
         let pending_ack = if strict {
             match self.pending_ack.try_acquire() {
                 Some(pending_ack) => PendingAckHandle::new(pending_ack),
@@ -1090,6 +1098,7 @@ mod tests {
             resolver(),
             ALL_INGEST_SERVICES,
             Arc::new(PendingAckBudget::new(0)),
+            crate::config::DefaultIngestMode::default(),
             crate::config::StrictFlushPolicy::default(),
         )
     }
@@ -1193,6 +1202,60 @@ mod tests {
         builder
             .body(TonicBody::new(PoisonBody { polls }))
             .expect("request builds")
+    }
+
+    /// The gRPC layer resolves a request's mode the way the handlers do,
+    /// from the same metadata: with the only pending-ack permit held, the
+    /// layer refuses exactly the requests ADR-5361 makes strict (a key with
+    /// no mode, text or not, and a repeated mode with mixed values included)
+    /// and passes the rest to the service behind it, on every OTLP export.
+    #[tokio::test]
+    async fn grpc_layer_takes_the_pending_ack_permit_exactly_for_strict_requests() {
+        use crate::config::{DefaultIngestMode, StrictFlushPolicy};
+        use crate::ingest_mode::agreement_cases::{CASES, apply, expected_strict};
+
+        let refusal = pending_ack_shed_status();
+        for default in [DefaultIngestMode::Buffered, DefaultIngestMode::Strict] {
+            for (path, case) in OTLP_EXPORT_PATHS
+                .iter()
+                .flat_map(|path| CASES.iter().map(move |case| (*path, *case)))
+            {
+                let controller =
+                    IngestConcurrencyController::shared(IngestConcurrencyLimit::Unlimited);
+                let budget = Arc::new(PendingAckBudget::new(1));
+                let _held = budget.try_acquire().expect("the only pending-ack permit");
+                let inner = CountingInner::default();
+                let mut service = GrpcIngestAdmissionLayer::new(
+                    controller,
+                    resolver(),
+                    ALL_INGEST_SERVICES,
+                    budget,
+                    default,
+                    StrictFlushPolicy::Aged,
+                )
+                .layer(inner.clone());
+                let mut request =
+                    poisoned_request(path, Arc::new(AtomicUsize::new(0)), Some(TOKEN));
+                apply(case, request.headers_mut());
+                let response = service.call(request).await.expect("infallible inner");
+                let strict = expected_strict(case, default);
+                let case = format!("{path}, default {default:?}, case {case:?}");
+                if strict {
+                    assert_eq!(
+                        grpc_status_of(&response),
+                        (refusal.code(), refusal.message().to_string()),
+                        "{case}: refused for the pending-ack permit"
+                    );
+                    assert_eq!(inner.calls.load(Ordering::SeqCst), 0, "{case}");
+                } else {
+                    assert!(
+                        Status::from_header_map(response.headers()).is_none(),
+                        "{case}: passed through"
+                    );
+                    assert_eq!(inner.calls.load(Ordering::SeqCst), 1, "{case}");
+                }
+            }
+        }
     }
 
     const OTLP_EXPORT_PATHS: [&str; 3] = [
@@ -1458,6 +1521,7 @@ mod tests {
                 otap: false,
             },
             Arc::new(PendingAckBudget::new(0)),
+            crate::config::DefaultIngestMode::default(),
             crate::config::StrictFlushPolicy::default(),
         )
         .layer(inner.clone());
@@ -1547,8 +1611,11 @@ mod tests {
         }
 
         fn strict_write(&self, headers: &HeaderMap) -> bool {
-            crate::ingest_mode::resolve_write_mode(headers, crate::config::StrictFlushPolicy::Aged)
-                != ravel_ingest::WriteMode::Buffered
+            crate::ingest_mode::resolve_write_mode(
+                headers,
+                crate::config::DefaultIngestMode::default(),
+                crate::config::StrictFlushPolicy::Aged,
+            ) != ravel_ingest::WriteMode::Buffered
         }
     }
 
@@ -1585,6 +1652,7 @@ mod tests {
             .method(http::Method::POST)
             .uri("/v1/metrics")
             .header("authorization", format!("Bearer {TOKEN}"))
+            .header(crate::otlp_http::INGEST_MODE_HEADER, "strict")
             .body(body)
             .expect("request builds")
     }

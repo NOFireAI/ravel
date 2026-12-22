@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 28408fff8b3461e9b0cf0c922f45858b8000cb917c01fd4aa24bdb65c56e4c19 # shrinks to case = Case { rows: [LogRecord { stream_id: LogStreamId([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), stream_attrs: [1, 12, 115, 101, 114, 118, 105, 99, 101, 46, 110, 97, 109, 101, 1, 4, 115, 118, 99, 48, 0, 0, 0], ts_ns: 0, observed_ts_ns: 1, severity_num: 0, severity_text: "", body: "", trace_id: None, span_id: None, flags: 0, attrs: [("ab", List([])), ("ab", List([F64(NaN)]))] }], drives: [Drive { restart: false, phantom: false }] }

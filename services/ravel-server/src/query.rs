@@ -425,7 +425,8 @@ pub fn build_catalog_for_server(
                 .per_tenant_ceiling
                 .then_some(sizing.cache_capacity_per_tenant),
             "catalog record caches sized: one process-wide budget over both caches of every \
-             tenant, carved from the process memory budget; past tenant_floors_held actively \
+             tenant, charged to the shared memory budget for the bytes the caches hold, not \
+             carved from it; past tenant_floors_held actively \
              queried tenants the floors win and the caches hold up to \
              floor_bytes_per_tenant per tenant, above the budget"
         ),
@@ -1958,6 +1959,10 @@ fn build_sql_state_inner(
         // metric registrations.
         segment_timing: SqlConfig::default().segment_timing,
         aggregate_reserve_ahead: SqlConfig::default().aggregate_reserve_ahead,
+        // ADR-5255 decision 12: off here; `--count-index-reads` turns it on
+        // through `SqlExecutor::set_count_index_reads` once this state is
+        // built.
+        count_index_reads: false,
     }
     .with_spill_resolved(
         spill.off,
@@ -2577,6 +2582,7 @@ mod catalog_cache_tests {
             drain_settle_interval: Duration::ZERO,
             max_ingest_lag: crate::DEFAULT_MAX_INGEST_LAG,
             strict_flush_policy: crate::config::StrictFlushPolicy::Aged,
+            default_ingest_mode: crate::config::DefaultIngestMode::Buffered,
         }
     }
 

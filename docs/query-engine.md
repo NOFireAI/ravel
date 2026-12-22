@@ -252,6 +252,257 @@ partially credited. A distributed coordinator (ADR-0071) also reports
 every filter `Inexact`, since its fan-out pushes no filter to the workers
 and needs each one back as a residual.
 
+## Logs `has_word` counts from the count index (ADR-5255)
+
+`ravel_query::count_index_read::plan_count_index_read` is the reader of
+ADR-5255's persistent count index (decisions 4, 9 and 10). The SQL
+shortcut below is its one caller. It takes the logs
+`Snapshot` and the `SnapshotParts` the same resolve returned, one query
+token (`QueryToken::from_word` accepts a word only when `tokens(w)` yields
+exactly one token, so the empty word and phrases are refused), and a
+`TsWindow` whose two bounds keep the statement's open or closed form.
+
+The window is a contract with the caller: it must be exactly the event-time
+row filter the scan of the same statement applies, with the same open and
+closed ends. That is the statement's `ts` bounds, intersected
+(`TsWindow::intersect`, which keeps the tighter bound at each end and the
+open one on a tie) with the request's own window when that window filters
+rows. The reader counts whole the blocks and objects this window contains,
+while the scan and verify lists are read under the scan's own filter, so a
+different window can give a count that matches neither filter
+(`window_must_be_the_scans_row_filter`: given no window where the scan
+filters `(13 s, 150 s]`, the plan answers 15 against the scan's 8; given
+`[16 s, 150 s]` where the scan filters `(16 s, 150 s]`, 6 against 5). The
+reader never sees the scan's filter, so it cannot check the contract.
+
+One output is one (shard, ingest hour) group of served level-1 entries,
+from `SnapshotParts::count_index_groups`. An output is part of the
+statement only when the snapshot serves one of its level-1 segments whose
+event-time bounds the window does not exclude (`TsWindow::disjoint_span`;
+a segment whose `min_ts` is greater than its `max_ts` is never excluded).
+The resolve collects whole ingest hours, so it names outputs whose served
+segments all lie outside the window, or that it pruned to none. Such an
+output is never read: no `.cidx` GET, no SKIP_IDX GET and no reservation.
+It adds nothing to the count, the scan list or the verify list, and it has
+no `OutputReport` and no reason count, because it is not part of the
+statement. A segment of the same shard and hour that is not one of its
+level-1 segments, such as a late L0, still reaches the scan list unless
+the window excludes it (`outputs_outside_the_window_are_not_read`: of six
+indexed outputs, the one inside the window costs the plan's only two GETs;
+`inverted_bounds_keep_the_output`). For an output of the statement with a single
+reference the reader GETs the `.cidx` tail (the last 64 KiB, or the whole
+object when smaller), one more range only when `parse_tail` answers
+`NeedMore`, the DICT block that can hold the token, and the term's payload
+only when per-block counts are needed. Every range is checked by
+`ravel_codec::didx`. Then it decides the output once:
+
+| Outcome | When | Path |
+|---|---|---|
+| `missing` | no reference, or the object is absent | scan |
+| `corrupt` | a crc, the grammar, the binding (tenant, signal, shard, hour, `input_set_hash`), the OBJECTS digest, the object size, a GET that fails other than as absent, the snapshot's level-1 `input_set_hash` of a served part differing from the header's, or a SKIP_IDX block count the reader read disagreeing with OBJECTS | scan |
+| `stale` | OBJECTS is not the group's unpruned served set (`served_set_equals_objects`) | scan |
+| `overlapping` | two different references claim the group; nothing is read | scan |
+| `incompatible` | container version, kind, grammar, binding kind, column, token class or `TOKENIZER_ID` not read by this build, or the process-start tokenizer digest check failed | scan |
+| `unindexed` | the token is not in the vocabulary | scan |
+| `erasure_pending` | a listed `.dreq` satisfies `ravel_maintain::erasure_rewrite::bucket_may_overlap` on the output's event-time bounds over its served segments (a windowless request overlaps every output) | verify the blocks with a non-zero count |
+| `covered` | none of the above | counts from the index |
+| `not_collected` | the resolve did not collect references for the hour | scan |
+| `reservation_refused` | the caller's memory budget refused a reservation for one of the reads below | scan |
+
+A covered output whose listed objects are all served and wholly inside the
+window answers with the DICT entry's `rows_total`: two GETs, no payload.
+Otherwise each object wholly inside sums its ordinal range of the payload,
+and an object wholly outside adds nothing. An object straddling an edge
+reads its SKIP_IDX level 0 whatever its size
+(`LogSegmentFetcher::fetch_skip_index_any_size`, which settles a
+trailer-version refusal against the content hash as every other open path
+does): blocks wholly inside are counted, blocks wholly outside add
+nothing, and edge blocks go to the scan list. The fetcher's block-range
+threshold decides only how SKIP_IDX is read, never whether: above it, a
+ranged read of the footer and SKIP_IDX; at or below it, a whole-object
+read (one GET under the default thresholds), with SKIP_IDX decoded from
+those bytes. Both charge the plan phase. A span whose
+stored `min_ts` is greater than its `max_ts`, a block's or a segment's, has
+no usable bounds: it is neither inside nor outside any window, so such a
+block is an edge block and such a segment straddles. A listed object the
+resolve pruned from the snapshot adds nothing, as the scan of that
+snapshot would not read it. A level-1 segment a group holds outside its
+folded set (a listed or token-resolved part) is scanned whole and not
+counted even when OBJECTS lists it, unless its bounds lie wholly outside
+the window, when it adds nothing. Under `erasure_pending`, a straddling
+object whose SKIP_IDX the reader read puts on the verify list only the
+blocks whose bounds are not wholly outside the window.
+
+Ordinals follow OBJECTS' order and block counts. The reader compares every
+SKIP_IDX it reads with OBJECTS before either path uses that object's
+ordinals, so a block count that differs from OBJECTS makes the output
+`corrupt` on the verify path as on the counted one. For an object it
+does not read SKIP_IDX of, a verify item carries `listed_blocks`, the
+count OBJECTS states, and `output`, its output's index. The caller opens
+that object to read the blocks and must compare its real SKIP_IDX block
+count with `listed_blocks`: on a difference the index is corrupt, and the
+caller reads none of that output's verify items and scans every segment of
+`outputs[output].segments` not already on the scan list, whole, instead.
+Both checks compare an object's own count. They do not see a miscount on
+an object nobody opens (one wholly outside the window, or one counted
+inside it), which shifts the ordinals of the objects after it.
+
+The returned `CountIndexPlan` holds `covered_rows`, the `scan` list (whole
+segments, and edge blocks by SKIP_IDX index, each segment at most once),
+the `verify` list (blocks by SKIP_IDX index, never a segment also on
+`scan`), one `OutputReport` per output (outcome, the output's served
+level-1 segments, covered rows, whether `rows_total` answered, and its
+`.cidx` and SKIP_IDX GETs and bytes) and the outputs per reason. Late L0
+segments, level-1 segments of no group, and every segment of an output
+that is not covered or verified are on the scan list unless wholly outside
+the window. The answer is `covered_rows` plus the scan list and the verify
+list each read with the statement's `has_word` and window and the
+snapshot's pending erasure predicates, applied as the scan applies them:
+the fetcher's per-record pre-filter, then the authoritative exclusion over
+the merged resource, scope and record view (ADR-0064 decision 2). The
+per-record filter alone keeps a row whose erasure subject is named only in
+a resource or scope attribute.
+
+The `.cidx` reads charge the `probe` phase and the SKIP_IDX reads the
+`plan` phase of the caller's `PhaseAccounting`. A failed `.cidx` read
+decides its output; a failed SKIP_IDX read of a data object fails the call,
+as the scan of that object would. With a `read_check` on the request
+(`CountIndexRequest::read_check`), the reader runs it after every `.cidx`
+and SKIP_IDX read completes. Its first refusal fails the call with
+`CountIndexReadError::Refused`: no read starts after it, and the reads
+already in flight, at most one for each of the `READ_CONCURRENCY` (16)
+outputs being read, are cancelled when the call returns and drops them; a
+cancelled GET may already have reached the store
+(`read_check_stops_the_plan`).
+
+With a `budget` on the request (`CountIndexRequest::budget`, a
+`LeafDecodeBudget`), every `.cidx` read reserves its bytes before its GET
+and holds them while the output is decided: the tail read (64 KiB, or the
+object size when smaller), a `NeedMore` range (at most the codec's
+`MAX_NEED_MORE_BYTES`) plus the tail it is joined to, the DICT block's
+range, and the payload, whose length is first checked against
+`payload_cap(total_blocks)` (`corrupt` above it) and reserved with 16 bytes
+per decoded (ordinal, count) pair on top. A refusal makes that output
+`reservation_refused`, and it is scanned.
+
+### The SQL shortcut (`--count-index-reads`)
+
+With `SqlConfig::count_index_reads` on (ravel-server's
+`--count-index-reads`, `RAVEL_COUNT_INDEX_READS`, off by default), the
+physical optimizer rule `count_index_aggregate` replaces `SELECT count(*)
+FROM logs WHERE has_word(body, '<word>')`, alone or ANDed with `ts`
+bounds, with a `CountIndexExec` over the logs scan. The rule fires only
+when the final aggregate reaches a raw ungrouped `count(*)` and the scan
+through partition shuffles alone, and the scan applies exactly one content
+arm, `has_word` on `body` with a one-token word, and no prune arm, key arm,
+row filter, fetch, TopK threshold, row refs or per-key column. Any other
+filter, aggregate or clause, an empty word, a phrase, or a resolve that
+returned no parts plans today's scan. With the switch off no rule is
+installed and every plan is today's.
+
+At run time the node calls the reader with the snapshot and the
+`SnapshotParts` the statement's own resolve returned (never a value rebuilt
+with `SnapshotParts::new`, which carries no index and answers
+`not_collected`) and the window built from the scan's own inclusive
+`[ts_min, ts_max]`, into which the provider pushed every statement `ts`
+bound and, with `row_window`, the request window's row filter; an open
+bound `ts < x` reaches the scan as `x - 1`. The window is therefore the
+scan's row filter by construction. Before the reader runs, a snapshot
+segment whose catalog span overlaps that window and whose recorded
+`segment_format_version` this build cannot read fails the statement with
+the scan's `UnsupportedVersion` error, whether or not the index could
+count it, so the statement fails with no `.cidx` read
+(`unreadable_version_in_a_covered_output_fails_like_the_scan`); one whose
+span lies outside the window is not refused, as the scan does not refuse
+it (`unreadable_version_outside_the_window_is_not_refused`). The node then reads the scan list with
+the scan itself, restricted to those segments, and the edge and verify
+blocks with the scan's fetch, opening each object with only those blocks
+(`LogSegmentFetcher::scan_accounted_with_tenant_blocks`): above the
+block-range threshold the ranged read fetches only their pages
+(`edge_read_fetches_only_edge_blocks`); at or below it the object is read
+whole, as every open of it is. Every block read drops the rows the pending
+erasure predicates erase over the merged view, as the scan does
+(`resource_and_scope_erasures_apply_to_verify_reads`,
+`edge_blocks_apply_the_merged_view`). Each verify item's open compares the
+object's real SKIP_IDX block count, which the block subset does not
+change, with `listed_blocks`; on a difference that output's verified rows
+are dropped and every one of its segments is scanned whole
+(`verify_subset_open_keeps_the_real_block_count`). The answer is
+`covered_rows` plus those three reads.
+
+The `.cidx` reads reserve through the statement's DataFusion memory pool,
+so a refusal there makes the output `reservation_refused` and it is scanned
+(`reservation_refusal_falls_back_to_the_scan`). A refusal while a verify
+or edge block's decoded rows are reserved in the same pool does not fall
+back: it fails the statement attempt with the pool's error
+(`verify_block_reservation_refusal_fails_the_statement`). The statement's `max_s3_requests` and
+`max_bytes_scanned` are checked after every completed read, the reader's
+`.cidx` and SKIP_IDX reads included, and the first refusal fails the
+statement with the scan's typed error; no read starts after it, and the
+reads already in flight, at most 16 `.cidx` or SKIP_IDX reads, or one
+verify or edge read per scan partition, are cancelled when the run returns
+the error and drops them (`request_limit_stops_index_reads`,
+`request_limit_stops_verify_reads`, `request_limit_stops_edge_reads`).
+`EXPLAIN` shows the node as `CountIndexExec: has_word(body, "<word>"),
+token="<token>", ts_window=[<lower>, <upper>]` over the `LogsScanExec`.
+
+The shortcut runs on statements the executor resolves itself, such as
+`POST /api/v1/sql`. A Flight SQL `DoGet` plans from its ticket's pinned
+snapshots, which carry no resolve parts, so it plans today's scan with the
+switch on too (`flight_sql_count_with_the_switch_on_plans_the_scan`).
+
+A statement that ran the node reports `stats.countIndex` on `POST
+/api/v1/sql`: `outputs` (every reason, zeros included), `coveredRows`,
+`rowsTotalOutputs`, `reads.probe` and `reads.plan` (`getRequests` and
+`wireBytes` of the `.cidx` and SKIP_IDX GETs), `verifyBlocksDecoded`,
+`edgeBlocksDecoded`, `voidedOutputs` and `scanSegments`. The server folds
+the outputs into `ravel_logs_count_index_outputs_total{reason}`.
+`crates/ravel-sql/tests/count_index_reads.rs` runs the shortcut through the
+executor against the same statement with the switch off, and
+`services/ravel-server/tests/count_index_reads_e2e.rs`
+(`q01_zero_body_pages_through_sql_handler`) asserts the stats and the
+metric on the HTTP response and on `/metrics`.
+
+The indexes this reader reads are written by compaction when its writer
+switch is on. ravel-server's `--count-index-build`
+(`RAVEL_COUNT_INDEX_BUILD`, off by default) is the only such switch, and
+it acts in the server's maintenance loop; `ravel-cli maintain` has none.
+A compaction publishes an index only when the `didx` family is activated
+in `sys/compat` and a compat policy is installed, as the maintenance loop
+installs one; with no policy the reason is `no_policy`. Otherwise its
+output is published without an index and reads `missing` here, so its
+rows are scanned.
+An output the scatter route writes has no index either (reason
+`scatter`). With the switch on, the builders'
+budget, 160 MiB per concurrent merge, is deducted from the merge memory
+budget before the part memory target is derived (ADR-5255 decision 7;
+[Count index switches](guides/operations/configuration.md#count-index-switches)).
+`services/ravel-server/tests/count_index_build_e2e.rs` runs the switch
+through the server's maintenance loop with `didx` active and not.
+
+The tests in `crates/ravel-query/tests/count_index_read.rs` build real RLOG
+parts and `.cidx` objects in a `MemoryStore`, fold them with the catalog
+and plan over the real resolve. They pin every row of decision 10's table
+with its GETs and bytes, one fixture per outcome, the straddling and edge
+block cases, the three `.dreq` placements, the stale index after a reaped
+`.dreq`, the `NeedMore` read, a SKIP_IDX block count that differs from
+OBJECTS on both the straddling and the wholly-inside verify path (the
+straddling ones at the default threshold and at 0), an OBJECTS order that
+differs from the snapshot's, a skip entry with `min_ts > max_ts`, a
+snapshot `input_set_hash` that differs from the header's, the SKIP_IDX
+GETs and bytes of a straddling object read whole and read ranged, the
+version-refusal SKIP_IDX case, a GET failure at each read step, the
+tokenizer check failing at process start, and a token-resolved part. A
+property test over several groups, every outcome, pruned resolves, ties at
+block and window edges and pending erasure checks each output's reason
+against its fixture and the plan's answer against an oracle computed from
+the rows the test wrote, with the window check written out in the test.
+Its groups include OBJECTS block counts that move one block between two
+adjacent objects: when either of them straddles the window the output must
+be `corrupt`, and otherwise the answer must equal the oracle, except where
+one of the pair is counted wholly inside and the other is not counted,
+the unopened shape the paragraph above describes.
+
 ## Logs aggregates from exact per-object column statistics
 
 Further aggregate shapes are answered entirely from ADR-0850's exact
@@ -565,8 +816,12 @@ ZERO suffix probes. When the query carries no block-level
 predicate and no pending erasure, its window fully contains every relevant
 segment, and there are at least `target_partitions` of them, `LogsScanExec`
 skips its plan phase entirely: no block can be pruned,
-so it assigns whole segments round-robin (one owner per segment) and reads each
-in a single `GetRange::Full`. That removes both probe classes the plan-then-stripe
+so it assigns whole segments (one owner per segment) and reads each
+in a single `GetRange::Full`. A scan with no pushed fetch, no limit hint and
+no confirmed TopK takes its segments from one shared queue, largest object
+first, each partition taking the next when it finishes one; any other scan on
+this path deals relevant segment `j` to partition `j % n` (ADR-0102, full
+drain amendment). That removes both probe classes the plan-then-stripe
 path pays above the block-range threshold (the plan-phase footer probe and the
 per-open scan-side re-probe), which on the 8424-object ClickBench tenant
 were a combined ~24,700 probes on top of the 8,424 whole-object reads for one
@@ -578,6 +833,43 @@ read there is carried to the per-partition subset opens so they skip re-probing
 segment at or below the block-range threshold is read whole by the whole-segment
 entry and by the striped path alike, on the same `(0, object_size)` cache key,
 so it joins the assignment rather than vetoing it (ADR-0102 amendment).
+
+One more test sends a statement that meets every condition above to the
+plan-then-stripe path (ADR-5173 decision 2). On the fast path a segment is
+opened with no plan, so a `ts` TopK's bound can skip it only on its catalog
+span; on the planned route the plan reads a planned segment's tail, and the
+bound is then tested against each run of its row groups before any GET for
+the run (the "Ordered block skip" section below).
+The scan records `fast_path_rejected_topk_threshold` and runs the planned
+route when all three of these hold:
+
+1. the scan has a confirmed `ts` TopK and a read cache;
+2. at least one relevant segment is one the plan phase plans
+   (`LogSegmentFetcher::plans_segment`: its object is above
+   `plan_whole_object_bound()`);
+3. the scan's overlap depth is greater than `target_partitions`. The
+   overlap depth is the largest number of relevant segments whose catalog
+   spans, both ends included, hold one `ts` value in common. A segment
+   outside the statement's `ts` window is not counted, and neither is one
+   whose span is inverted.
+
+The test runs after the four conditions above, so a statement one of them
+sends to the planned route reports that condition's counter and not this
+one. A TopK statement keeps the fast path, its visit order and its
+segment-span skip when its overlap depth is at most `target_partitions`,
+when no relevant segment is planned (under the `request-minimal` fetch
+policy none is), and without a read cache. A scan with a confirmed `ts`
+TopK and a read cache shows its depth as `overlap_depth=N`, after
+`topk_threshold=ts ASC` or `topk_threshold=ts DESC`, in a `ravel-cli sql
+explain` plan, on either route.
+
+A statement moved this way gets the planned route's serve-if-fits verdict
+(ADR-3326) in place of the fast path's. The fast path's verdict covers
+every relevant segment. The planned route's covers the segments the plan
+phase plans, and it is not to serve the decoded set when the scan holds a
+relevant segment the plan leaves unplanned, as for any planned scan with
+such a segment. For a statement moved this way the plan leaves every
+relevant segment at or under `plan_whole_object_bound()` unplanned.
 
 ### Which read shape each assigned segment takes
 
@@ -894,8 +1186,10 @@ partition:
   (`uncached_topk_and_fetch_publications_are_identical_across_executions`;
   through `SqlExecutor`,
   `a_pushed_fetch_and_a_confirmed_topk_do_not_alternate`).
-  The predicate-free whole-segment fast path publishes no units and keeps
-  its `j % n` deal. Rows without an `ORDER BY` can come back in a different
+  The predicate-free whole-segment fast path publishes no alternating
+  units: it keeps its `j % n` deal under a fetch, a limit hint or a
+  confirmed TopK, and a full drain takes its segments from a largest-first
+  queue that is never reversed and counts nothing. Rows without an `ORDER BY` can come back in a different
   order from one execution to the next, and so can the rows of a statement
   whose answer depends on which rows the scan yields first, each set a
   valid answer: a `LIMIT` the scan does not take as a pushed fetch (one
@@ -1183,11 +1477,13 @@ them and they are not counted in `plan_full_reads`, `PlanCounts::units`
 publishes each as one unit, the one partition that takes it opens it with one whole-object GET
 and prunes blocks from the directory it already holds
 (`RlogReader::scan_pruned`), taking the survivor list for row refs from that
-open. `LogsScanExec` publishes `segments_unplanned` with the count. The TopK
+open. `LogsScanExec` publishes `segments_unplanned` with the count, which
+`/api/v1/sql` renders as `stats.pruning.unplannedSegmentsOpened`. The TopK
 threshold skip applies to such a segment before the open, so a skipped one is
 not read. With a read cache wired, these segments are not striped across
 partitions. When the scan holds fewer such segments than target partitions,
-every segment keeps the planned route described above: an unplanned segment
+every segment keeps the planned route described above, unless the scan is on
+the threshold route of ADR-5173 (the next paragraph): an unplanned segment
 has one owner, so routing them unplanned would leave partitions idle that the
 planned route stripes blocks over when a read cache is wired. The plan carry
 budget below is then at least the number of such segments, so in a scan made
@@ -1201,6 +1497,44 @@ equalities (the KEY_IDX probe below) such a segment above the block-range
 threshold is not planned either: the plan pass probes its KEY_IDX
 (`probe_segment_keyed`), drops it when a key is absent, and otherwise leaves
 it to the one whole-object read.
+
+On the threshold route of ADR-5173, a scan that feeds a confirmed `ts` TopK
+with a read cache wired, the count does not apply: when the scan holds one
+such segment or more, none of them is planned, whatever the partition count
+(ADR-5173 decision 1, `skips_sub_bound_plans` in
+`crates/ravel-sql/src/logs_scan/plan.rs`). A plan of such a segment would
+read it whole, or drop it on an absent key, before the TopK has a bound that
+could exclude it. Every partition takes its units from one shared queue, so
+the unit goes to the next partition that asks. The cost is the one the count
+rule avoids off the route: the one partition that takes the unit decodes all
+of the segment's surviving blocks, and a scan whose queue holds fewer units than
+partitions leaves the other partitions without one. Such a segment is one unit, tested on its catalog span when
+a partition takes it: the scan reads it with one whole-object GET when the
+bound does not exclude the span (none on a warm read-cache hit, more on a
+retry that reopens it), and issues no GET for it when the bound does.
+An inverted span is not excluded. For a keyed statement the KEY_IDX probe of
+the paragraph above still runs first on such a segment above the block-range
+threshold. In `crates/ravel-sql/tests/logs_topk_threshold_fetch.rs`,
+`small_objects_are_one_unplanned_unit_under_a_topk` pins the plan's
+`plan_full_reads` and `wholeObjectWireBytes` at 0, and one whole-object GET
+for each such segment the bound does not exclude and none for one it does,
+on a scan with twelve partitions and eight such segments, and
+`a_keyed_plan_on_the_route_reads_no_blocks_byte` pins that the plan pass of a
+`has_word` statement and of a keyed one reads no BLOCKS byte beyond a suffix
+probe there. Off the route the count stands: a statement with no `ORDER BY`, a
+TopK on another column, a TopK the scan does not confirm, and a `ts` TopK with
+no read cache plan those eight segments at twelve partitions
+(`without_a_topk_the_count_rule_stands`). On the route, a scan with one or more
+such segments is not served from the decoded cache by the serve-if-fits rule
+below, whether or not a segment ends up unplanned (a KEY_IDX probe can drop
+them all), and its large planned segments are not served either. A column a
+Contains arm defers is then neither looked up in the decoded cache nor
+offered to it, so a later statement finds none of those columns there either;
+rows are unchanged (`crates/ravel-logseg/src/reader.rs`, the `serve_deferred`
+test in the columnar exit)
+(`sub_bound_segments_are_unplanned_at_every_count_on_the_threshold_route` in
+`plan.rs`).
+
 `plan_segment` itself still
 reads an object under the bound whole for a direct caller
 (`the_planned_route_reads_an_object_under_the_break_even_whole`). Above the
@@ -2350,24 +2684,30 @@ explicit `--catalog-cache-max-bytes` bounds the catalog byte cache, each on
 either path; neither flag reaches the other cache. The column-statistics
 cache is the third hard carve: 2% of the budget
 (`--column-stats-cache-max-bytes` overrides it), and a flat 64 MiB when
-memory cannot be read. The catalog's process-wide record-cache budget is the
-fourth: 2% of the budget, never below 90,000,000 bytes, and 10% of a budget
-below 900,000,000 bytes (`--catalog-record-cache-max-bytes` overrides it), and none when memory
-cannot be read (ADR-3513). Whatever remains after the four carves
-(`memory_budget_bytes` minus the sum of the four resolved hard carves)
+memory cannot be read. The catalog's process-wide record-cache budget is not
+a carve: 2% of the budget, never below 90,000,000 bytes, and 10% of a budget
+below 900,000,000 bytes (`--catalog-record-cache-max-bytes` overrides it), and
+none when memory cannot be read; the record caches reserve the bytes they hold
+on the shared accountant below, up to that budget, and decline an entry that
+does not fit (ADR-3513, the record-cache charge amendment). Whatever remains
+after the three carves (`memory_budget_bytes` minus the sum of the three
+resolved hard carves)
 sizes a single shared `ravel_memory::MemoryBudget`
 accountant, one instance per process, that the SQL executor's per-tenant
 memory accountants and the PromQL engine's RSEG and RLOG fetchers all reserve
 against. Startup **refuses** to start, rather
-than silently clamping, when the four resolved hard carves together leave no
+than silently clamping, when the three resolved hard carves together leave no
 strictly positive remainder of `memory_budget_bytes` -- caps at or above the
 budget, not only strictly above it (see ADR-1170's 2026-09-07 amendment): a
 remainder of exactly `0` is exactly as unusable as a negative one, since it
 builds the same refuse-everything `MemoryBudget::new(0)`. A typed
 `MemoryBudgetExceeded` error names every figure so the fix is in the error
-message: lower `--cache-max-bytes`, `--catalog-cache-max-bytes`,
-`--column-stats-cache-max-bytes` or `--catalog-record-cache-max-bytes`, or
-raise the host's available memory. A `0`-byte `memory_budget_bytes` reaching this
+message: lower `--cache-max-bytes`, `--catalog-cache-max-bytes` or
+`--column-stats-cache-max-bytes`, or raise the host's available memory. A
+separate refusal, `RecordCacheBudgetAboveRemainder`, stops an explicit
+`--catalog-record-cache-max-bytes` above that remainder, since the record
+caches could never charge it in full; it names the flag and the remainder.
+A `0`-byte `memory_budget_bytes` reaching this
 check at all is only possible through an explicit `--memory-budget-bytes 0`
 today: a *derived* budget that small already refuses earlier, at startup,
 with the separate `MemoryBudgetBelowMinimum` error below the 256 MiB minimum
@@ -2426,17 +2766,18 @@ too, defined below).
 `ravel_memory_budget_bytes` is the ceiling of the shared accountant, which is
 the POST-carve remainder: the startup log's `memory_remainder_bytes`, not the
 `memory_budget_bytes` it is named after. Both figures appear in that log, and
-on the 30 GiB reference host they differ by the four hard carves,
-10,222,022,163 bytes (about 10.2 GB, the log's `memory_hard_caps_bytes`), so
+on the 30 GiB reference host they differ by the three hard carves,
+9,620,726,742 bytes (about 9.6 GB, the log's `memory_hard_caps_bytes`), so
 a dashboard comparing the gauge against the pre-carve line will find bytes it
 cannot account for.
 The gauge reads `u64::MAX` (unlimited) on the fallback path, which is any host
 where memory could not be read, whatever `--cache-max-bytes` was set to: that
 clamp keys off the budget's source alone, so an explicit cap on an unmeasured
 host still renders unlimited here while the real ceiling behind it is
-`u64::MAX` minus the hard carves: the three cache caps, plus
-`--catalog-record-cache-max-bytes` when it is set, since that budget has no
-default when memory could not be read. It also reads `u64::MAX` on every
+`u64::MAX` minus the three cache caps; the record caches charge the
+accountant for what they hold, up to `--catalog-record-cache-max-bytes`
+when it is set (that budget has no default when memory could not be read).
+It also reads `u64::MAX` on every
 `--mode gateway` process, which derives no budget, so a panel that takes the
 maximum across pods filters on `mode!="gateway"`.
 
@@ -4813,6 +5154,74 @@ not in the `probe` entry's own. `cache_admit_tail_splits_probe_tail_sections_out
 against the probe GETs the store saw and the hot figures at 0 under
 `--cache-admit tail`.
 
+The `scan` entry of `stats.phases` and of each table's `phases` carries four
+more fields, the logs scans' GETs split by the kind of open that issued them
+(`ravel_sql::ScanWireSplit`, ADR-5173 decision 6). They are accounting only:
+nothing about what is fetched changes, and the entry's other figures are
+charged as they were before the four existed, a GET's request when the open
+issues it and its bytes when the response arrives, whichever kind of open
+issued it. The PromQL rendering does not carry them.
+
+- `thresholdUnitWireBytes` and `thresholdUnitGetRequests`: the scan-phase
+  GETs of the opens of planned units under a confirmed `ts` TopK, the units
+  `stats.pruning.thresholdUnitsFetched` counts. A unit's row-path reopen is
+  an open of that unit and is counted here.
+- `unplannedWireBytes` and `unplannedGetRequests`: the scan-phase GETs of
+  the opens of unplanned units, the units
+  `stats.pruning.unplannedSegmentsOpened` counts, under a TopK or not. A
+  reopen is counted here as well.
+
+Each byte figure is wire bytes as those GETs transferred them: the bytes a
+coalesced range read between two wanted extents are in it, and bytes served
+from a cache are not. Each GET figure counts store GET calls. Both pairs
+count a GET, a retried one included, as the entry's `s3GetWireBytes` and
+`s3GetRequests` count it, because an open of either kind charges a child of
+the entry's accounting handle (`QueryAccounting::child`), one child per kind
+per partition: each charge made on a child is applied to the child's
+counters and to the entry's in the same call. A pair is its children's GET
+bytes and GET calls. The entry therefore holds an open's reads while the
+open is still in flight, and so does the statement total, which is what a
+scan checks `max_bytes_scanned` and `max_store_requests` against and what
+`LiveAccounting::snapshot` returns to a caller whose statement failed.
+Both pairs are inside those two figures, not added to them. The entry's GET
+bytes in neither pair, `s3GetWireBytes - thresholdUnitWireBytes -
+unplannedWireBytes`, are those of its other reads, among them the opens of a
+whole-segment fast-path scan, the opens of planned units in a scan with no
+confirmed TopK, and the scan-phase reads of the other signal tables. A unit
+that is skipped under the threshold is not opened and adds to neither pair.
+The `logs` table's entry in `stats.signals` carries the statement's four
+figures and every other table's entry reports 0. `LogsScanExec` publishes
+them per partition as `threshold_unit_wire_bytes`,
+`threshold_unit_get_requests`, `unplanned_wire_bytes` and
+`unplanned_get_requests`, read from the children each time the plan's
+metrics are asked for.
+
+`logs_topk_threshold_fetch::the_scan_entry_splits_unit_and_unplanned_bytes`
+pins both pairs against the GETs a recording store saw, on a real
+`SqlExecutor` with one partition: a `ts` TopK in each direction, each
+opening four planned units and two unplanned objects, where the pairs sum to
+the entry's GET bytes; a fast-path statement, where both pairs are 0; and a
+planned statement with no TopK, where the eight unplanned opens are in their
+pair and the planned opens are in neither. It pins the entry's
+`s3GetRequests` per statement, and its `s3GetWireBytes` at the bytes the
+store returned for those GETs.
+
+`logs_scan_live_accounting` pins when the entry is charged, on a real
+`SqlExecutor` at two partitions on a current-thread runtime, with one
+partition's open held at one of its GETs while the other partition ends the
+statement. `a_failed_statement_total_holds_the_reads_of_a_ranged_open_in_flight`
+holds a fast-path ranged open between two GETs, and
+`a_failed_statement_total_holds_the_get_of_an_unplanned_open_in_flight` an
+unplanned open at its one GET; each fails a GET of the other partition and
+asserts that the statement total read as the statement returns equals the
+GET calls and response bytes the store saw. Before either failure, an
+unfaulted run of the unplanned statement pins `unplannedGetRequests` and
+`unplannedWireBytes` at the two partitions' GETs.
+`the_bytes_budget_counts_the_arrived_reads_of_an_open_in_flight` sets
+`max_bytes_scanned` one byte under what has arrived when the first open
+returns and asserts the refusal at that return, its `scanned` figure
+counting the held open's first response.
+
 **Re-fetched bytes.** On `/api/v1/sql`, every entry of
 `stats.phases` and of each table's `phases` carries two more fields, and
 `stats` carries a `refetch` object. They count the RLOG bytes a statement
@@ -5111,6 +5520,11 @@ and block-level reported independently:
   block. The difference is the units opened that decoded nothing, which
   happens when the threshold tightens between a unit's take and its first
   decode and then excludes every block the unit owns.
+- `unplannedSegmentsOpened`: unplanned logs segments a scan opened, the
+  scan's `segments_unplanned` counter. An unplanned segment the TopK
+  threshold skipped was not opened and is not counted. The `scan` entry's
+  `unplannedWireBytes` and `unplannedGetRequests` are the GETs of these
+  opens.
 - `blocksPredicateDropped`: scanned blocks whose rows the exact content
   predicate kept without evaluating any: every arm was a `ts` window or stream
   set the block's skip-index bounds proved true for all of its rows, or there
@@ -7022,7 +7436,16 @@ never drop a true result):
   has_word(body, 'b')) OR has_word(body, 'c')`, or `NOT has_word(body, 'a')`)
   as one `HasWordTree` arm (ADR-5086 decision 3). The reader tokenizes each
   row's value once and evaluates the whole tree from that pass; up to 32
-  distinct leaf words it allocates nothing per row. A block is pruned only
+  distinct leaf words it allocates nothing per row. For a `HasWord` arm whose
+  word holds a token, and an `AnyHasWord` arm of up to eight words that all
+  hold one, a page with at least one selected row in ten (for a dictionary
+  page, one per ten entries) is first searched once, ignoring ASCII case, for
+  the bytes of the tokens it checks: at most three per phrase, and the
+  longest token of each `AnyHasWord` word. An all-ASCII value that lacks a
+  needle the match needs is rejected without being tokenized, and the
+  tokenizer decides every other row, so the rows returned do not change. A
+  query with no tokens and a `HasWordTree` arm get no such pre-check
+  (ADR-5009, 2026-12-15 amendment). A block is pruned only
   when its bloom proves the tree false: a leaf is possibly true when every
   token of its word passes the bloom, a `NOT` subtree and a word with no
   tokens are unknown (the bloom can prove a token absent, never present, so
@@ -7906,7 +8329,9 @@ The scan keeps only the first such filter, so when another operator's
 filter reaches it ahead
 of the TopK's, nothing is confirmed and nothing is skipped. A confirmed scan
 shows `topk_threshold=ts ASC` or `topk_threshold=ts DESC` in a `ravel-cli
-sql explain` plan. The scan only reads `t` off the confirmed filter's
+sql explain` plan, followed with a read cache by `overlap_depth=N`, the
+figure the fast path's refusal reads (see "Predicate-free full-window logs
+scan: request count" above). The scan only reads `t` off the confirmed filter's
 current expression and uses it twice:
 
 - Without a read cache wired, segments are visited in ascending
@@ -7993,7 +8418,8 @@ reopens.
 counters. What a skipped segment still costs depends on the path. On the
 whole-segment fast path it is never fetched, and its blocks are not in
 `blocksTotal`. On the planned path (a block predicate, a `ts` bound that
-cuts a segment, a pending erasure, or fewer segments than partitions) the
+cuts a segment, a pending erasure, fewer segments than partitions, or the
+overlap-depth refusal of ADR-5173 decision 2) the
 plan phase runs before any threshold exists: it reads the footer and
 directories of every segment, and partition 0 records every planned
 segment's blocks in `blocksTotal`. A skipped segment there still costs its

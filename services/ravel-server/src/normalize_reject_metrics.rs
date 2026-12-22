@@ -32,6 +32,12 @@
 //! rejection, and every ingest surface already holds this one `Arc`. Its
 //! labels carry no tenant (the ADR fixes them as `signal`, `variant`,
 //! `outcome`), so its cardinality is bounded by those enums alone.
+//!
+//! The OTLP/HTTP logs direct-decode switch and its counters (ADR-5213,
+//! [`crate::logs_direct::LogsDirectDecode`]) ride here for the same reason:
+//! the logs handler and the `/metrics` renderer already share this `Arc`, and
+//! the process sets the switch where it builds it
+//! ([`NormalizeRejectMetrics::with_logs_direct_decode`]).
 
 use std::collections::HashMap;
 
@@ -41,6 +47,8 @@ use ravel_ipcrypt::render::RenderOutcome;
 use ravel_ipcrypt::tally::IpcryptTally;
 use ravel_otlp::NormalizeRejectCounts;
 use ravel_types::{Signal, TenantHash, TenantId};
+
+use crate::logs_direct::{DirectDecode, LogsDirectDecode};
 
 const IPCRYPT_VARIANTS: [Variant; 2] = [Variant::Deterministic, Variant::Prefix];
 const IPCRYPT_OUTCOMES: [RenderOutcome; 2] = [RenderOutcome::Encrypted, RenderOutcome::Unparsed];
@@ -52,6 +60,7 @@ const IPCRYPT_OUTCOMES: [RenderOutcome; 2] = [RenderOutcome::Encrypted, RenderOu
 pub struct NormalizeRejectMetrics {
     rows: Mutex<HashMap<(TenantHash, Signal), Counts>>,
     ipcrypt: Mutex<HashMap<(Signal, Variant, RenderOutcome), u64>>,
+    logs_direct: LogsDirectDecode,
 }
 
 /// One `(signal, variant, outcome)` row of `ravel_ingest_ipcrypt_values_total`.
@@ -112,8 +121,23 @@ pub struct TenantNormalizeRejects {
 }
 
 impl NormalizeRejectMetrics {
+    /// Direct decode on (`--logs-direct-decode` unset).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// [`Self::new`] with the OTLP/HTTP logs direct-decode switch set to
+    /// `switch`.
+    pub fn with_logs_direct_decode(switch: DirectDecode) -> Self {
+        NormalizeRejectMetrics {
+            logs_direct: LogsDirectDecode::new(switch),
+            ..Self::default()
+        }
+    }
+
+    /// The direct-decode switch and its counters.
+    pub fn logs_direct(&self) -> &LogsDirectDecode {
+        &self.logs_direct
     }
 
     /// Adds one request's normalize-layer rejections to `(tenant, signal)`.

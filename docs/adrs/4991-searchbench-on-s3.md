@@ -353,6 +353,10 @@ gets a 1B band of [0, 24], which is Q76 to Q83 over 3 rounds, so an
 exclusion that grows past those 8 statements fails the run. A LIMIT or an
 ORDER BY inside a string literal does not count.
 
+A LIMIT with an ORDER BY still stays in the check, but one kind of it is
+compared without its scan-phase bytes (see the threshold-scan leak-check
+text below).
+
 ## Amendment (2026-12-14): the tail-cache amendment states decision 3 by content
 
 <!-- amendment-applies: sections="Decision" pointer="tail-cache amendment" -->
@@ -410,3 +414,65 @@ for it: ADR-5171 decision 5 leaves the band to a pre-registration on the
 tracking issue before the next 1B run. `cold_s3_gets_common` and its band stay
 as they are, in store calls, and the request figures of earlier runs stay as
 recorded.
+
+## Amendment (2026-12-15): every adapter server runs in --mode query
+
+<!-- amendment-applies: none reason="the Decision named no server mode, so this adds a method decision and retires no wording" -->
+
+Until this change a server started by `ravel/start` with no `--mode` in
+`RAVEL_SB_SERVER_EXTRA_FLAGS` ran in mode all, with the maintenance loop and the
+scheduled fold: the driver's runs, the restart inside `load` and a hand start.
+`kit/lanes.sh` already added `--mode query`, and the measurement sessions on
+issue 5194 ran in query mode. From this change every start passes `--mode query`
+and refuses any other mode in `RAVEL_SB_SERVER_EXTRA_FLAGS`. It also refuses
+`--disable-maintenance`, `--audit-mode` (an audit writes audit objects and
+commit records under the tenant), `--alert-rules-file` (the alert evaluator
+writes), a `RAVEL_AUDIT_MODE` other than `off`, and a newline in the extra
+flags. A server already running is left alone only when its start record shows
+query mode.
+
+With those refusals, a server the adapter starts runs no maintenance loop, no
+scheduled fold, no audit writer and no alert evaluator. The admin fold route
+(`POST /api/v1/admin/fold`) stays mounted in query mode and takes the server's
+token; the adapter never calls it.
+
+Mode all with `--disable-maintenance` was rejected because that process still
+runs the scheduled fold, which can write to the tenant.
+
+The only comparison of the two modes is two runs a day apart, not one session.
+On the kept one billion row tenant, with the same binary (4a7fb7c74) and the
+same instance type, Q01 took 6.04 s cold on 2026-12-14 with the server in mode
+all (the run published that day), and 6.13 s (cold median of three tries) on
+2026-12-15 with the server in query mode (issue 5194, the one-variable check).
+The two figures differ by 1.5 percent. That is one statement over two days;
+there is no hot figure for mode all.
+
+Published full runs through 2026-12-14 ran in mode all, and their figures stay
+as recorded.
+
+## Amendment (2026-12-16): the threshold-scan leak-check text, a TopK that skips units is compared without its scan bytes
+
+<!-- amendment-applies: sections="Amendment (2026-12-09): the leak check leaves out a LIMIT with no ORDER BY" pointer="threshold-scan leak-check text" -->
+
+ADR-5173, "Changes to other ADRs", applied by its task T5 (issue #5173). No
+band this ADR sets is widened.
+
+The LIMIT leak-check text says a LIMIT with an ORDER BY returns the
+same rows on every try and stays in the check. It does stay in the
+check. Under ADR-5173 a `ts`-ordered TopK that skipped units before
+their fetch has its scan-phase wire bytes, and only those, left out of
+the comparison (ADR-5087 decision 4, threshold-scan text), and is
+counted in `leak_scan_exempt`, 1B band [0, 24]. The `leak_unchecked`
+band stays [0, 24], Q76 to Q83 over 3 rounds, and the
+`hot_cache_leaks` band stays [0, 0].
+
+The stats log gains what that comparison and ADR-5173 decision 6 read, each
+key written only when the response carries it: `scanS3GetWireBytes`,
+`segmentsSkippedByThreshold`, `blocksSkippedByThreshold`,
+`blocksSkippedBeforeFetch`, `thresholdUnitsFetched`, `thresholdUnitsDecoded`,
+`unplannedSegmentsOpened`, `thresholdUnitWireBytes`,
+`thresholdUnitGetRequests`, `unplannedWireBytes`, `unplannedGetRequests` and
+`planWholeObjectWireBytes`. The adapter also appends each answered
+statement's returned rows to `rows.jsonl`, and the box keeps each round's
+slice in `out/`, so `kit/compare-rows` can compare two runs' answers under
+ADR-5173 decision 3.

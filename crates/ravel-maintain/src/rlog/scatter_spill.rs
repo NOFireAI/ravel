@@ -79,7 +79,8 @@
 //! the two-level merge runs its scratch filesystem work. Under
 //! [`SpillParams::cpu`] with a budget (ADR-3853, unit CPU budget amendment)
 //! an input's decode and a group's push each hold one of the unit's permits
-//! while they run, on the same pool; opening, finishing and dropping an
+//! while they run, on the same pool under a share permit and on the
+//! maintenance CPU pool under an idle or low-priority one; opening, finishing and dropping an
 //! extent take none. A carried input (below) is fetched under no permit and
 //! decoded as its group's first input, under one.
 //!
@@ -188,8 +189,9 @@ pub(super) struct SpillParams {
     /// stream batch the partition builds.
     pub(super) runs: RunGatherConfig,
     /// The unit's CPU budget, or none. With one, each input's decode and
-    /// each group's push wait for one of its permits before they run on the
-    /// blocking pool ([`cpu_step`]).
+    /// each group's push wait for one of its permits and run under it
+    /// ([`cpu_step`]): on the blocking pool under a share permit, on the
+    /// maintenance CPU pool under an idle or low-priority one.
     pub(super) cpu: UnitCpu,
 }
 
@@ -1122,9 +1124,11 @@ where
     Ok(scratch_blocking(move || Ok(job())).await?)
 }
 
-/// Run the CPU-bound step `job` of a spill worker on the blocking pool. With
-/// a unit CPU budget it waits for a permit first and runs under it; with
-/// none it runs as [`blocking`] runs it. Either way a panic in `job` is the
+/// Run the CPU-bound step `job` of a spill worker. With a unit CPU budget it
+/// waits for a permit first and runs under it, on the blocking pool under a
+/// share permit and on the maintenance CPU pool under an idle or a
+/// low-priority one; with none it runs on the blocking pool as [`blocking`]
+/// runs it. Either way a panic in `job` is the
 /// invariant error [`scratch_blocking`] reports. `first_held` marks the
 /// steps a test's probe may hold.
 async fn cpu_step<R, F>(cpu: UnitCpu, first_held: bool, job: F) -> Result<R, SpillError>
@@ -1391,7 +1395,7 @@ async fn spill_planned(
 }
 
 /// `into += from`, field by field.
-fn add_counters(into: &mut ExtentCounters, from: &ExtentCounters) {
+pub(super) fn add_counters(into: &mut ExtentCounters, from: &ExtentCounters) {
     into.fragments_written += from.fragments_written;
     into.pieces_written += from.pieces_written;
     into.rows_written += from.rows_written;
@@ -1406,6 +1410,8 @@ fn add_counters(into: &mut ExtentCounters, from: &ExtentCounters) {
     into.bytes_read += from.bytes_read;
     into.live_bytes += from.live_bytes;
     into.peak_live_bytes += from.peak_live_bytes;
+    into.punch_calls += from.punch_calls;
+    into.punch_bytes += from.punch_bytes;
 }
 
 /// One worker: its groups, then its writer finished into a reader. On an
@@ -1525,7 +1531,7 @@ async fn worker_groups<'f>(
     }
 }
 
-/// One input's decode on the blocking pool: the worker's state handed back,
+/// One input's decode off the worker's task: the worker's state handed back,
 /// with the input's gathered blocks.
 type Decoded = (WorkerState, Result<Vec<GatheredBlock>, SpillError>);
 
@@ -1543,8 +1549,8 @@ enum GroupEvent {
 }
 
 /// Fetch and decode the inputs of `window`'s group, in canonical order, and
-/// return their gathered blocks in that order. While one input decodes on
-/// the blocking pool the worker keeps the GETs of the group's next inputs
+/// return their gathered blocks in that order. While one input decodes off
+/// the worker's task the worker keeps the GETs of the group's next inputs
 /// in flight through the [`ReadWindow`], and once those are all issued it
 /// claims the next group and fetches its first input into `carry`.
 ///
@@ -3353,6 +3359,68 @@ mod tests {
         println!(
             "spill steps at once: {} under a budget of 2, {} with none",
             seen.peak, seen_off.peak
+        );
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// Issue #5350. Four spill workers under a low-priority budget of 2
+    /// permits on a pool of 2: every step the budget counts, one decode per
+    /// input and one push per group (41 and 19, so 60 steps), enters on a
+    /// pool thread, at most 2 at once, and the spill's rows are those of the same spill with no
+    /// budget, none of whose steps runs on a pool thread.
+    #[tokio::test]
+    async fn every_spill_step_of_a_low_priority_unit_runs_on_the_maintenance_pool() {
+        let f = build(main_spec()).await;
+        let share = input_estimate(&f) * 2;
+        let streams = f.stream_ids.len();
+
+        let pool = crate::unit_cpu::MaintainCpuPool::start(2).expect("pool");
+        let probe = Arc::new(StepProbe::counting());
+        let on = SpillParams {
+            cpu: UnitCpu::low_priority_on(2, pool).with_probe(Arc::clone(&probe)),
+            ..params(share, 4)
+        };
+        let (spilled, unit) = spill(&f, &on).await;
+        assert_eq!(spilled.workers, 4);
+        assert_eq!(
+            (f.catalogs.len(), spilled.groups),
+            (41, 19),
+            "inputs and groups"
+        );
+        let steps = (f.catalogs.len() + spilled.groups) as u64;
+        let seen = probe.report();
+        assert_eq!(
+            (seen.entered, seen.pool_steps),
+            (steps, steps),
+            "{} decodes and {} pushes: {seen:?}",
+            f.catalogs.len(),
+            spilled.groups
+        );
+        assert!(seen.peak <= 2, "steps at once on 2 permits: {seen:?}");
+        let budget = on.cpu.budget().expect("budget");
+        assert_eq!(budget.granted(), steps);
+        assert_eq!((budget.free_permits(), budget.idle_running()), (2, 0));
+        let on_rows = per_stream(&read_back(&spilled), streams);
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+
+        let (off, off_probe) = budgeted(params(share, 4), None, StepProbe::counting());
+        let (spilled, unit) = spill(&f, &off).await;
+        let seen_off = off_probe.report();
+        assert_eq!(
+            (seen_off.entered, seen_off.pool_steps),
+            (steps, 0),
+            "{seen_off:?}"
+        );
+        let off_rows = per_stream(&read_back(&spilled), streams);
+        assert_rows(&on_rows, &off_rows, "low priority");
+        assert_rows(&off_rows, &f.expected, "no budget");
+        println!(
+            "low priority: {steps} spill steps ({} decodes, {} pushes) on the pool, {} at once",
+            f.catalogs.len(),
+            spilled.groups,
+            seen.peak
         );
         drop(spilled);
         std::fs::remove_dir_all(&unit).expect("cleanup");

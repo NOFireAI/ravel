@@ -1518,6 +1518,7 @@ drive_one_export() {
     -X POST "http://${http_addr}/v1/metrics" \
     -H "Authorization: Bearer ${CHAOS_TENANT_TOKEN}" \
     -H "Content-Type: application/x-protobuf" \
+    -H "x-ravel-ingest-mode: strict" \
     --data-binary "@${fixture_path}" || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     rm -f "$header_file"

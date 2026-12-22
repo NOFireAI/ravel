@@ -59,7 +59,9 @@ use crate::flight_ticket::SlicePushdown;
 use crate::logs_pushdown::{
     LogsPushdown, extract_logs_keyed, filter_has_row_filter, filter_is_exact,
 };
-use crate::logs_scan::{LogsKeyIndexRoute, LogsScanExec, RowFilters, ScanExecutions};
+use crate::logs_scan::{
+    CountIndexSource, LogsKeyIndexRoute, LogsScanExec, RowFilters, ScanExecutions,
+};
 use crate::logs_schema::{logs_schema, logs_schema_with_declared};
 use crate::logs_stats_prune::prune_segments_by_stats;
 use crate::scan_budget::ScanBudget;
@@ -133,6 +135,11 @@ pub struct LogsTableProvider {
     /// for a snapshot resolved without its parts, which leaves every segment
     /// to its object's KEY_IDX.
     key_index_route: Option<LogsKeyIndexRoute>,
+    /// The snapshot and the resolve's own parts every scan carries for the
+    /// count-index shortcut (ADR-5255 decision 9), installed with
+    /// [`Self::with_count_index_reads`]. `None`, the default, leaves every
+    /// scan without them, so the shortcut never plans.
+    count_index: Option<Arc<CountIndexSource>>,
 }
 
 impl LogsTableProvider {
@@ -167,7 +174,28 @@ impl LogsTableProvider {
             scan_executions: None,
             scan_budget,
             key_index_route: None,
+            count_index: None,
         }
+    }
+
+    /// Hand every scan this provider builds the parts `parts`, which must be
+    /// the value the resolve that produced this provider's snapshot returned
+    /// (one rebuilt with `SnapshotParts::new` carries no count-index
+    /// references), and the store the `.cidx` objects are read from, so an
+    /// eligible `has_word` count can be answered from the count index
+    /// (`crate::count_index`).
+    #[must_use]
+    pub(crate) fn with_count_index_reads(
+        mut self,
+        parts: SnapshotParts,
+        store: Arc<dyn ravel_object_store::ObjectStoreBackend>,
+    ) -> Self {
+        self.count_index = Some(Arc::new(CountIndexSource {
+            snapshot: Arc::clone(&self.snapshot),
+            parts,
+            store,
+        }));
+        self
     }
 
     /// Route declared-key lookups through the parts' key-index leaves once
@@ -442,7 +470,8 @@ impl LogsTableProvider {
             .with_key_in(pushdown.key_in.clone().map(Arc::new))
             .with_scan_executions(self.scan_executions.clone())
             .with_scan_budget(self.scan_budget.clone())
-            .with_key_index_route(self.scan_key_index_route(&segments, pushdown));
+            .with_key_index_route(self.scan_key_index_route(&segments, pushdown))
+            .with_count_index(self.count_index.clone());
         Ok(Arc::new(scan))
     }
 
@@ -5088,17 +5117,18 @@ mod tests {
     }
 
     /// The fixture's three objects are 872, 900 and 898 bytes, each read in
-    /// one whole-object GET. Under a 1000-byte budget the scan reads `seg-0`
-    /// (872), delivers its four rows, reads `seg-1` (1772 in total) and
-    /// refuses at that figure before decoding it or fetching `seg-2`. With
-    /// the budget equal to 1772 the second read is still inside it, and the
-    /// third (2670) trips.
+    /// one whole-object GET. The scan is a full drain, so it reads them
+    /// largest first (issue #5335): `seg-1`, `seg-2`, `seg-0`. Under a
+    /// 1000-byte budget the scan reads `seg-1` (900), delivers its four rows,
+    /// reads `seg-2` (1798 in total) and refuses at that figure before
+    /// decoding it or fetching `seg-0`. With the budget equal to 1798 the
+    /// second read is still inside it, and the third (2670) trips.
     ///
     /// FLIP: removing `ctx.budget.check()?` from `open_segment_whole`
     /// (logs_scan/scan.rs) returns all 12 rows with no error. Checking once
     /// per segment after its rows are delivered (at `LogScanState::NextSegment`)
     /// instead refuses with 8 rows delivered. Comparing with `>=` instead of
-    /// `>` refuses the 1772-byte budget at 1772.
+    /// `>` refuses the 1798-byte budget at 1798.
     #[tokio::test]
     async fn lowered_byte_budget_fails_typed_on_logs_scan() {
         let free = run_budgeted(&ravel_query::EngineConfig::default(), (0, 0)).await;
@@ -5109,27 +5139,27 @@ mod tests {
 
         let run = run_budgeted(&bytes_budget(1000), (0, 0)).await;
         let Some(SqlError::TooManyBytesScanned {
-            scanned: 1772,
+            scanned: 1798,
             max: 1000,
         }) = run.error
         else {
             panic!(
-                "expected TooManyBytesScanned at 1772 of 1000, got {:?}",
+                "expected TooManyBytesScanned at 1798 of 1000, got {:?}",
                 run.error
             );
         };
-        assert_eq!(run.rows, 4, "only seg-0 is decoded");
-        assert_eq!(run.gets(), [1, 1, 0], "seg-2 is never fetched");
-        assert_eq!(run.total(), (1772, 2));
+        assert_eq!(run.rows, 4, "only seg-1 is decoded");
+        assert_eq!(run.gets(), [0, 1, 1], "seg-0 is never fetched");
+        assert_eq!(run.total(), (1798, 2));
 
-        let edge = run_budgeted(&bytes_budget(1772), (0, 0)).await;
+        let edge = run_budgeted(&bytes_budget(1798), (0, 0)).await;
         let Some(SqlError::TooManyBytesScanned {
             scanned: 2670,
-            max: 1772,
+            max: 1798,
         }) = edge.error
         else {
             panic!(
-                "expected TooManyBytesScanned at 2670 of 1772, got {:?}",
+                "expected TooManyBytesScanned at 2670 of 1798, got {:?}",
                 edge.error
             );
         };
@@ -5137,8 +5167,9 @@ mod tests {
         assert_eq!(edge.gets(), [1, 1, 1]);
     }
 
-    /// One GET per object: a one-request budget admits `seg-0` and refuses
-    /// at the second GET, before `seg-1` is decoded or `seg-2` fetched.
+    /// One GET per object, largest first: a one-request budget admits
+    /// `seg-1` and refuses at the second GET, before `seg-2` is decoded or
+    /// `seg-0` fetched.
     ///
     /// FLIP: removing `ctx.budget.check()?` from `open_segment_whole` returns
     /// all 12 rows with no error.
@@ -5158,8 +5189,8 @@ mod tests {
             );
         };
         assert_eq!(run.rows, 4);
-        assert_eq!(run.gets(), [1, 1, 0]);
-        assert_eq!(run.total(), (1772, 2));
+        assert_eq!(run.gets(), [0, 1, 1]);
+        assert_eq!(run.total(), (1798, 2));
 
         let fits = run_budgeted(&requests_budget(3), (0, 0)).await;
         assert!(fits.error.is_none(), "{:?}", fits.error);
@@ -5168,8 +5199,9 @@ mod tests {
 
     /// The check reads the statement total. 1500 bytes and one request
     /// already charged to the spans lane fit a 3000-byte budget, and so do
-    /// the logs scan's 2670 alone, but their sum passes it once `seg-1` is
-    /// read: 1500 + 1772 = 3272.
+    /// the logs scan's 2670 alone, but their sum passes it once `seg-2`, the
+    /// second object the largest-first drain reads, is read: 1500 + 1798 =
+    /// 3298.
     ///
     /// FLIP: building the budget over the logs lane alone
     /// (`StatementAccounting::One(lane.clone())` in
@@ -5182,17 +5214,17 @@ mod tests {
 
         let run = run_budgeted(&bytes_budget(3000), (1500, 1)).await;
         let Some(SqlError::TooManyBytesScanned {
-            scanned: 3272,
+            scanned: 3298,
             max: 3000,
         }) = run.error
         else {
             panic!(
-                "expected TooManyBytesScanned at 3272 of 3000, got {:?}",
+                "expected TooManyBytesScanned at 3298 of 3000, got {:?}",
                 run.error
             );
         };
         assert_eq!(run.rows, 4);
-        assert_eq!(run.gets(), [1, 1, 0]);
+        assert_eq!(run.gets(), [0, 1, 1]);
     }
 
     /// An in-process worker: runs the unbudgeted logs worker fragment over the

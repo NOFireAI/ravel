@@ -395,6 +395,39 @@ groups:
             this process.
           runbook: docs/guides/observability.md#the-writer-clock-lag-alert
 
+  - name: ravel-ingest-loss
+    # Each of the five abandoned-flush counters counts a flush dropped
+    # unwritten. A buffered row is acknowledged at enqueue, so its loss reaches
+    # no client as an error. These counters are the only signal for every
+    # reason; a stale-provisioning drop is also logged at ERROR. A flush with
+    # only strict waiters answers them with an error and loses nothing
+    # acknowledged, so an increase is an upper bound on loss.
+    rules:
+      - alert: RavelIngestAcknowledgedRowsDropped
+        expr: |
+          sum by (signal) (increase(ravel_ingest_abandoned_retry_exhausted_total[10m])) > 0
+          or sum by (signal) (increase(ravel_ingest_abandoned_queue_deadline_total[10m])) > 0
+          or sum by (signal) (increase(ravel_ingest_abandoned_hour_bound_total[10m])) > 0
+          or sum by (signal) (increase(ravel_ingest_abandoned_stale_provisioning_total[10m])) > 0
+          or sum by (signal) (increase(ravel_ingest_abandoned_input_rejected_total[10m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: >-
+            Ravel dropped a {{ $labels.signal }} flush unwritten, losing any
+            buffered rows it had already acknowledged
+          description: >-
+            A flush was abandoned: its store calls did not land, its lifetime
+            ran out in the permit queue or on the write gate, its permit came
+            past its ingest hour's bound, its provisioning view stayed
+            untrusted, or its rows could not be built into an object. Buffered
+            rows in it were acknowledged and are lost. Read which of the five
+            counters moved, then follow the runbook.
+          as_documented: >-
+            The guide says any increase pages, since the rows are already
+            gone, so no for: is set.
+          runbook: docs/guides/operations/troubleshooting.md#acknowledged-rows-dropped-without-a-crash
+
   # --- Transcribed from docs/guides/operations/troubleshooting.md ---
   #
   # Each rule below carries the threshold the symptom-table row states. A row

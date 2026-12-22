@@ -11,9 +11,10 @@ acknowledged write survives.
   called segments. A small commit record publishes each one. The catalog
   folds commit records into snapshots that queries read.
 - **Writes go to the bucket first.** An ingest shard buffers points for a
-  short flush delay, writes the segment, writes the commit record, and only
-  then acknowledges the sender. The commit token in the response lets a later
-  query read that exact write.
+  short flush delay, writes the segment, then writes the commit record. A
+  strict write is acknowledged only after both, with a commit token that lets
+  a later query read that exact write. A buffered write, the OTLP and OTAP
+  default, is acknowledged once admitted to memory, with no token.
 - **Reads resolve a snapshot.** A query takes a catalog snapshot, prunes the
   segments it cannot need, and fetches the rest through a read cache. PromQL
   and SQL run on the same snapshot model.
@@ -412,7 +413,15 @@ Ingest writes two objects per flush:
 Strict acknowledgement answers the client only after both PUTs are durable.
 It returns one commit token per shard that the request's points flushed
 through. Buffered acknowledgement answers after admission and enqueue. It
-returns no token, and it carries a bounded loss window on an abrupt crash.
+returns no token, and it carries a bounded loss window on an abrupt crash, at
+the default flush settings about 2 s plus the flush for a buffer with at least
+256 KiB of estimated object bytes, and about 40 s plus the flush for a smaller
+one. With `--idle-flush-byte-floor` set, a buffer below that floor can wait up to 1 h before its flush opens. Acknowledged
+rows can also be lost without a crash, when a flush cannot complete within
+its time budget. An OTLP or OTAP request that names no mode gets `--default-ingest-mode`, buffered
+unless the operator sets it; `--default-ingest-mode strict`, or the header
+`x-ravel-ingest-mode: strict`, is the setting for no acknowledged loss in a
+crash. Remote Write is always strict.
 [docs/consistency-model.md](consistency-model.md) is normative for both, and
 [docs/ingest.md](ingest.md) holds the pipeline's internals.
 

@@ -9,8 +9,9 @@
 //! [`StoreError::Corrupted`] before it reaches a caller.
 //!
 //! Two digests are recomputable here: CRC-64/NVME (the algorithm ADR-1696
-//! decision 1 makes the write-side default) and CRC-32C (`crc32c`, already a
-//! dependency of this crate). SHA-256 is not: no SHA-2 implementation is a
+//! decision 1 makes the write-side default; `crc-fast`, the crate
+//! `object_store` computes the upload digest with) and CRC-32C (`crc32c`,
+//! already a dependency of this crate). SHA-256 is not: no SHA-2 implementation is a
 //! workspace dependency, so a `x-amz-checksum-sha256` response is reported as
 //! [`ObservedChecksum::Unsupported`] and the read is counted unverified rather
 //! than being claimed as verified. A *composite* multipart digest (S3 suffixes
@@ -38,42 +39,14 @@ pub(crate) const CHECKSUM_MODE_ENABLED: &str = "ENABLED";
 /// digest, so it is excluded by name below.
 const CHECKSUM_HEADER_PREFIX: &str = "x-amz-checksum-";
 
-/// Reflected CRC-64/NVME polynomial: the bit reverse of the catalogue's
-/// `0xad93d23594c93659`. Init and final xor are both `!0`, refin/refout true,
-/// which the `check` vector in this module's tests pins.
-const CRC64_NVME_POLY: u64 = 0x9a6c_9329_ac4b_c9b5;
-
-/// Byte-at-a-time table for [`crc64_nvme`], built at compile time. A bitwise
-/// loop costs eight shifts per byte, which a whole-object verification pays on
-/// every full-object GET; the table makes it one lookup per byte.
-const CRC64_NVME_TABLE: [u64; 256] = {
-    let mut table = [0u64; 256];
-    let mut index = 0usize;
-    while index < 256 {
-        let mut crc = index as u64;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ CRC64_NVME_POLY
-            } else {
-                crc >> 1
-            };
-            bit += 1;
-        }
-        table[index] = crc;
-        index += 1;
-    }
-    table
-};
-
 /// CRC-64/NVME over `data`, the algorithm behind `x-amz-checksum-crc64nvme`.
+///
+/// [`StoredChecksum::verify`] digests the entire body of a full-object read
+/// with this, so it is `crc-fast`'s implementation rather than a table loop.
+/// The tests below pin it to the catalogue `check` vector and to a
+/// byte-at-a-time oracle.
 pub(crate) fn crc64_nvme(data: &[u8]) -> u64 {
-    let mut crc = !0u64;
-    for &byte in data {
-        let index = ((crc ^ u64::from(byte)) & 0xff) as usize;
-        crc = (crc >> 8) ^ CRC64_NVME_TABLE[index];
-    }
-    !crc
+    crc_fast::checksum(crc_fast::CrcAlgorithm::Crc64Nvme, data)
 }
 
 /// A stored checksum this adapter can recompute over a response body.
@@ -182,14 +155,154 @@ where
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
+    /// Reflected CRC-64/NVME polynomial: the bit reverse of the catalogue's
+    /// `0xad93d23594c93659`. Init and final xor are both `!0`, refin/refout
+    /// true.
+    const CRC64_NVME_POLY: u64 = 0x9a6c_9329_ac4b_c9b5;
+
+    /// Byte-at-a-time table for [`crc64_nvme_table_oracle`], built at compile
+    /// time from the bitwise definition.
+    const CRC64_NVME_TABLE: [u64; 256] = {
+        let mut table = [0u64; 256];
+        let mut index = 0usize;
+        while index < 256 {
+            let mut crc = index as u64;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ CRC64_NVME_POLY
+                } else {
+                    crc >> 1
+                };
+                bit += 1;
+            }
+            table[index] = crc;
+            index += 1;
+        }
+        table
+    };
+
+    /// CRC-64/NVME one table lookup per byte: the oracle [`crc64_nvme`] is
+    /// compared against. It shares no code with `crc-fast`.
+    fn crc64_nvme_table_oracle(data: &[u8]) -> u64 {
+        let mut crc = !0u64;
+        for &byte in data {
+            let index = ((crc ^ u64::from(byte)) & 0xff) as usize;
+            crc = (crc >> 8) ^ CRC64_NVME_TABLE[index];
+        }
+        !crc
+    }
+
+    /// Deterministic filler from a fixed-seed xorshift, so the bytes do not
+    /// repeat with a short period.
+    fn patterned_bytes(len: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[0]
+            })
+            .collect()
+    }
+
+    /// Lengths on and either side of 16, 32, 64, 128 and 256 bytes: block
+    /// sizes at which a vectorised CRC can change code path.
+    const BOUNDARY_LENGTHS: [usize; 15] = [
+        15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257,
+    ];
+
     /// The catalogue `check` value for CRC-64/NVME: the digest of the ASCII
-    /// string `123456789`. Pinning it is what makes the table generated above a
+    /// string `123456789`. Pinning it is what makes [`crc64_nvme`] a
     /// CRC-64/NVME rather than "some 64-bit CRC".
     #[test]
     fn crc64_nvme_matches_the_catalogue_check_vector() {
         assert_eq!(crc64_nvme(b"123456789"), 0xae8b_1486_0a79_9888);
+    }
+
+    /// The oracle is pinned to the same catalogue vector on its own, so the
+    /// equality tests below compare against CRC-64/NVME and not against a
+    /// table that merely agrees with itself.
+    #[test]
+    fn the_table_oracle_matches_the_catalogue_check_vector() {
+        assert_eq!(crc64_nvme_table_oracle(b"123456789"), 0xae8b_1486_0a79_9888);
+        assert_eq!(crc64_nvme_table_oracle(b""), 0);
+    }
+
+    #[test]
+    fn crc64_nvme_equals_the_table_oracle_at_block_boundary_lengths() {
+        let buffer = patterned_bytes(257);
+        for len in BOUNDARY_LENGTHS {
+            let data = &buffer[..len];
+            assert_eq!(
+                crc64_nvme(data),
+                crc64_nvme_table_oracle(data),
+                "length {len}"
+            );
+        }
+    }
+
+    /// Every length from 0 to 300 bytes, which covers each boundary above and
+    /// every remainder between them.
+    #[test]
+    fn crc64_nvme_equals_the_table_oracle_at_every_length_to_300() {
+        let buffer = patterned_bytes(300);
+        for len in 0..=buffer.len() {
+            let data = &buffer[..len];
+            assert_eq!(
+                crc64_nvme(data),
+                crc64_nvme_table_oracle(data),
+                "length {len}"
+            );
+        }
+    }
+
+    /// A body does not start on a 16-byte boundary in general: each offset
+    /// from 1 to 15 into a larger buffer, at each boundary length.
+    #[test]
+    fn crc64_nvme_equals_the_table_oracle_on_unaligned_subslices() {
+        let buffer = patterned_bytes(15 + 257);
+        for offset in 1..=15usize {
+            for len in BOUNDARY_LENGTHS {
+                let data = &buffer[offset..offset + len];
+                assert_eq!(
+                    crc64_nvme(data),
+                    crc64_nvme_table_oracle(data),
+                    "offset {offset}, length {len}"
+                );
+            }
+        }
+    }
+
+    proptest! {
+        // The default shrink budget runs out on a vector of tens of thousands
+        // of bytes while it is still that long, and the caught case is then
+        // printed and written to the seed file whole.
+        #![proptest_config(ProptestConfig {
+            max_shrink_iters: 500_000,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn crc64_nvme_equals_the_table_oracle_for_random_bytes(
+            data in proptest::collection::vec(any::<u8>(), 0..=70_000),
+        ) {
+            prop_assert_eq!(crc64_nvme(&data), crc64_nvme_table_oracle(&data));
+        }
+
+        #[test]
+        fn crc64_nvme_equals_the_table_oracle_on_random_unaligned_subslices(
+            data in proptest::collection::vec(any::<u8>(), 15..=70_000),
+            offset in 1usize..=15,
+        ) {
+            let data = &data[offset..];
+            prop_assert_eq!(crc64_nvme(data), crc64_nvme_table_oracle(data));
+        }
     }
 
     /// Empty input is the all-ones init xored with the all-ones final xor.

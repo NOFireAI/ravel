@@ -2036,6 +2036,7 @@ fn rewrite_record_for(
         }],
         created_unix_ns,
         superseded_record_key: String::new(),
+        count_index: None,
     }
 }
 

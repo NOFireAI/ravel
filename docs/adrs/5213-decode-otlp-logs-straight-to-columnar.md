@@ -4,7 +4,9 @@ Status: Accepted (2026-12-15). Epic #5213, under #3853. The number is the
 epic issue number. This ADR changes no persistent format and no object byte.
 It changes how the server turns an OTLP/HTTP log request into shard buffer
 content. It amends ADR-3492, ADR-2708 decision 2, ADR-0069, ADR-0109
-decisions 5 and 7, and ADR-2467. Code references are to main at `455bf2a76`.
+decisions 5 and 7, and ADR-2467. Code references are to main at `455bf2a76`,
+except the services/ravel-server ones in "Today's path" and decisions 2 and
+5, which the server wiring amendment re-points to the code after #5223.
 
 Stage 0 was pre-registered on #5213 (comments 7732045184 and 7732742407)
 and reported in comment 7734732453.
@@ -30,10 +32,11 @@ So the node stores 126,000 to 129,500 lines/s (140,000 less the shed).
 ### Today's path
 
 Prost decodes an OTLP/HTTP log request into a message tree
-(services/ravel-server/src/otlp_http.rs:357). The handler walks the tree for
-the label projection and normalizes it into one row per record
-(services/ravel-server/src/logs_ingest.rs:455-465). The router groups the
-rows by shard. The flush rebuilds them into a columnar batch
+(services/ravel-server/src/otlp_http.rs:434, in `decode_logs_request`). The
+handler walks the tree for the label projection and normalizes it into one
+row per record (services/ravel-server/src/logs_ingest.rs:575-578, in
+`write_rows`). Both server citations are re-pointed by the server wiring
+amendment. The router groups the rows by shard. The flush rebuilds them into a columnar batch
 (`flush_rows_batch`, crates/ravel-ingest/src/log_shard.rs:469-479). Each
 string is copied at decode and again in the rebuild.
 
@@ -159,7 +162,8 @@ flowchart TB
    400s and 429s come from code both paths share. The walker bails on:
    - malformed or truncated wire, a wire-type mismatch, a repeated singular
      field, invalid UTF-8 in a `string` field (so prost's 400 text stays the
-     answer, otlp_http.rs:357-364);
+     answer, otlp_http.rs:433-443, `decode_logs_request`, re-pointed by the
+     server wiring amendment);
    - anything normalization rejects or converts: a limit (the projected
      label total included), future skew, a missing value, a structured body;
    - array or kvlist values, a non-string body;
@@ -184,13 +188,16 @@ flowchart TB
    path it is taken once the pieces exist. The gzip inflate charge is held
    through the walk, as through prost decode today, and released before the
    projection charge is taken, in today's order. So the budget a request
-   holds is the same with the flag on and off. A fallback after a
+   holds is the same with the flag on and off (up to the router's charge,
+   which differs since the columnar charge amendment below). A fallback after a
    shard-count mismatch, which is rare, inflates the body again.
 
    Stream admission runs once per request, after the walk. Rows of a stream
    the active-stream cap rejects are filtered out of the pieces and counted
-   as partial success, as rows are today (logs_ingest.rs:494-502). Admission
-   produces that partial success on both paths.
+   as partial success, as rows are today (logs_ingest.rs:549-553, the cap in
+   `admit_streams`, and 606-608, the filter in `write_rows`; re-pointed by
+   the server wiring amendment). Admission produces that partial success on
+   both paths.
 6. **Mixed shapes convert.** A buffer that holds one shape and receives the
    other converts the row side into a columnar batch, in both directions,
    as `merge_hand_back` (log_shard.rs:792-812) does today:
@@ -203,7 +210,8 @@ flowchart TB
 
    **Stream-attribute conflicts.** `check_stream_attrs`
    (log_shard.rs:563-577) compares only the incoming records, so it cannot
-   see a conflict against the side already buffered. The conversion adds a
+   see a conflict against the side already buffered. (See the row-side
+   check clarification below.) The conversion adds a
    check of the incoming side's stream blobs against the buffered side's,
    for the same stream ids, before the merge. A conflict refuses that write
    with `StreamIdCollision`.
@@ -224,7 +232,8 @@ flowchart TB
    `--logs-direct-decode`), selects the direct path. It is off
    by default when T5 lands. T8 turns it on by default once T6's paired
    bench meets the registered saving and the T7 cluster run has measured
-   the path, flag off against flag on, on one image.
+   the path, flag off against flag on, on one image. T8 has done so: see
+   the default-on amendment below.
 9. **Expected effect.** On the bench host the saving is 2.67 µs/line for
    identity bodies, which the cluster benchmark sends, and 3.63 for gzip:
    17.7% and 20.9% of the decode-to-object stage (comment 7734732453).
@@ -307,11 +316,13 @@ flowchart TB
   walk, before that charge. The replacing bound: a request's pieces hold at
   most its wire bytes, plus 4 bytes per cell, plus the per-column overhead
   the distinct-column cap bounds. An over-limit request bails, and the prost
-  path refuses it as today.
+  path refuses it as today. That bound leaves terms out; the server wiring
+  amendment below states it in full.
 - **Uncharged piece overhead.** A piece's column headers and validity
   bitmaps are not in the buffered charge, which equals the row path's
   estimate by contract (ADR-0109 decision 6). The distinct-column cap bounds
-  them. ADR-2467's sparse-shape gate applies to pieces.
+  them. The columnar charge amendment below puts them in the charge. ADR-2467's sparse-shape gate applies to pieces, measured against
+  today's row flush (see the sparse-shape baseline amendment below).
 - **UTF-8.** The walker's check is the one check of body and severity text,
   as prost's is today. The writer's content check of `Str` cells stays.
   Stage 0 measured it at 0.24 µs/line, below the pre-registered threshold of
@@ -347,7 +358,7 @@ Settled in review:
 | ADR-0069 | The 2026-09-07 amendment's Decision, lines 173-176. | The inflate charge is held through protobuf decode or the direct walk, whichever consumes the chunks, and released before the projection and router charges. A direct-path fallback after a shard-count mismatch inflates again. Lines 165-169 and 180-187 stand. |
 | ADR-0109 | Decision 5, lines 169-187, restated at lines 448-449 and 468-470. | A buffer that holds one shape and receives the other converts its row side instead of refusing the write, and OTLP/HTTP logs can arrive as columnar pieces. All three places get the pointer. |
 | ADR-0109 | Decision 7, lines 213-251. | A fourth differential leg: walker pieces against `try_from_rows` of the normalized prost request, per shard, over contiguous and chunked input. |
-| ADR-2467 | The 2026-10-05 amendment: "Decisions 1 to 4 are parked" and "What would reopen decision 1", lines 333-349. | Decisions 1 to 4 stay parked for row input. The sparse-shape gate also applies to direct pieces: at the sparse shapes in that ADR's table, their peak is no higher than the row builder's. |
+| ADR-2467 | The 2026-10-05 amendment: "Decisions 1 to 4 are parked" and "What would reopen decision 1", lines 333-349. | Decisions 1 to 4 stay parked for row input. The sparse-shape gate also applies to direct pieces: at the sparse shapes in that ADR's table, their peak is no higher than the row builder's. The baseline is now the row flush (sparse-shape baseline amendment below). |
 | docs/ingest.md | Lines 1273-1274, 1800-1802 and 1821-1825. | Each gains the direct path: pieces reach the writer with no row buffer, the walker reads the chunk list, and the inflate charge is held through the walk. T5 lands this with the code. |
 
 T1 lands each ADR change as a dated section in its own file, with a marker
@@ -377,3 +388,312 @@ High-risk tasks ride alone in their wave. T5's test is the reachability
 test: it drives the HTTP router with identity, gzip and bailing requests,
 buffered and strict, flag off and on, and compares status, body, object
 keys, object bytes and budget counters.
+
+## Amendment (2026-12-15): the row-side check clarification (#5219)
+
+<!-- amendment-applies: sections="Decision" pointer="row-side check clarification" -->
+
+Decision 6 says what the conversion adds, but not that it keeps today's
+row-side check. On main, `check_stream_attrs` runs only when a row buffer
+is flushed (log_shard.rs:473). The conversions `merge_hand_back` uses do
+not call it, and `try_from_rows` keeps the first blob per stream id. So a
+conversion that skipped it would merge a conflict within the rows without
+an error.
+
+The conversion therefore runs `check_stream_attrs` over the row side
+before converting it, as the row flush does today. It then runs the
+cross-side check decision 6 names. Either conflict refuses the write with
+`StreamIdCollision`, and a buffered write's refused lines are counted and
+logged. ADR-0109's direct OTLP log decode amendment says the same. T3
+(#5221) implements both checks.
+
+## Amendment (2026-12-15): the sparse-shape baseline amendment (#5221)
+
+<!-- amendment-applies: sections="Consequences|Other ADRs this changes" pointer="sparse-shape baseline amendment" -->
+
+ADR-2467's sparse-shape gate for pieces is measured against today's row
+flush, not the row builder: production rows reach the writer as one
+`try_from_rows` batch pushed with `push_columnar`, and that is the path
+pieces replace. ADR-2467's row flush baseline amendment of the same date
+records the change and the figures. Both arms go through a one-shard
+`LogIngestRouter`: the rows buffered with `write` and flushed, against
+1,024-row pieces with no distinct-column cap, each handed to
+`submit_pieces`, then flushed (ravel-ingest `tests/mixed_shape_memory.rs`).
+
+Measured 2026-12-16, after `ColumnarCellAppender::finish` began shrinking
+each piece to its length (#5246), the gate holds at 20,000 rows with
+K = 100 (20.1 MB against 26.5 MB) and K = 10,000 (47.6 MB against
+73.2 MB), and at 200,000 rows with K = 1,000 (176.8 MB against 270.9 MB).
+It misses at 20,000 rows with K = 1,000 (30.6 MB against 29.4 MB, 4.1%
+above), which the test pins as a band. Before the shrink the pieces read
+21.0, 33.1, 51.0 and 201.0 MB.
+
+That run is T4's (#5222) re-run, at 1,024-row pieces and no column cap.
+The walker hands one piece per shard per request, and the distinct-column
+cap is T5's to pick. T5 re-runs the pieces arm at the cap it picks, and
+brings the K = 1,000 shape under the row flush or records why it cannot.
+The coalesced pieces amendment below records that re-run, at the walker's
+500-row pieces and 1,000-column cap, and the shard buffer merge that
+brings every shape that builds pieces under the row flush (at K = 10,000
+the cap sends every request to the row path).
+
+## Amendment (2026-12-16): the server wiring amendment (#5223)
+
+<!-- amendment-applies: sections="Today's path|Decision|Consequences" pointer="server wiring amendment" -->
+
+T5 wires the walker into `POST /v1/logs` behind `--logs-direct-decode`, off
+by default (the default-on amendment below turns it on). docs/ingest.md, "Direct decode of OTLP/HTTP logs", gives the
+steps and the fallbacks. This amendment records what the wiring settled.
+The change moved the server code that "Today's path" and decisions 2 and 5
+cite, so those citations now give its lines after this change. Every other
+code reference here is still to `455bf2a76`.
+
+**Order of effects.** Decision 5's order holds. A gzip body's inflate charge
+is held through the walk and released before the projection charge is taken
+(`export_logs` in services/ravel-server/src/otlp_http.rs). Then come the
+projection charge on the walker's total, stream admission once over
+`Walked::candidate_streams()`, the release of the projection charge, and
+`submit_pieces` with the request's pending-ack permit
+(`handle_export_logs_walked` in logs_ingest.rs). The prelude the row path
+runs before its projection charge comes first on the direct path too, before
+the projection charge: the clock floor, the idempotency key, the recovery
+manifest, the provisioning record and the marker lookup. On a shard-count
+mismatch the row path reuses that admission result rather than admitting the
+streams again. A gzip body is inflated again for it. Test
+`a_shard_count_moved_before_submit_falls_back_to_the_same_objects` pins both
+points. It fails when the inflate charge is held past the projection charge
+(`peak_bytes`) and when the fallback admits again (the admission usage
+counts each stream twice).
+
+**The wire body.** A walked request keeps its wire body (an identity body,
+or a gzip body's compressed bytes) only while a fallback may decode it
+again. `handle_export_logs_walked` drops it once `submit_pieces` takes the
+pieces, before the request releases its in-flight permit and waits for its
+strict ack. A request written as pieces therefore holds no body while it
+waits on its ack, so term 2 of docs/ingest.md's memory bound (in-flight
+decode overhead, bounded by `--max-inflight-ingest-requests` times the
+per-request body) still ends at enqueue with the flag on. Test
+`a_request_body_is_freed_before_the_strict_ack_wait` pins this for an
+identity and a gzip body. It fails when the body is held into the ack wait.
+A fallback gets the body back with the permit and the admission result, and
+decodes it before its row write, as the row path does.
+
+**The column cap.** The walker builds each piece under `max_columns` =
+1000, the writer's `max_dynamic_columns` (`RlogConfig::default()`, which
+`flush_rlog_config` in crates/ravel-ingest/src/log_shard.rs keeps; pinned by
+test `counters_count_per_reason` in services/ravel-server/src/logs_direct.rs).
+The walk bails only on a piece of more than `max_columns` distinct columns
+(crates/ravel-otlp/src/logs_direct.rs, `BailReason::ColumnCap`). At
+K = 1,000 the cap does not engage, so the pieces arm at this cap is the arm
+the sparse-shape baseline amendment above measured, and its 4.1% miss at
+20,000 rows stands. This change makes no change to the piece layout that
+could close it. At K = 10,000 the walk bails and the request takes the row
+path. (The coalesced pieces amendment below re-measures at the walker's
+500-row pieces, where the miss was larger, and closes it in the shard
+buffer.)
+
+**The memory bound, in full.** The bound under "Memory before the
+projection charge" leaves out terms. Measured by logical size (the lengths
+of their buffers), a request's pieces hold:
+
+- at most the request's wire bytes, for the strings and ids they copy from
+  the wire;
+- fixed cells per record: `ROW_BYTES` per record (the two timestamps, the
+  severity number, flags, the `severity_text` and `body` offsets, the stream
+  reference, the record's residual list header, and its two id validity
+  bits rounded up to two bytes);
+- 4 bytes per dynamic-column cell, and `RESIDUAL_CELL_BYTES` per residual
+  cell, a `(name, type)` repeated within one record;
+- per piece 8 bytes, and per column `size_of::<DynColumn>()` plus 4 bytes
+  plus one validity byte per 8 rows of its piece, the overhead the column
+  cap bounds;
+- per stream 40 bytes plus its preimage. Every preimage is charged to the
+  projection, so the projection limit bounds the preimages, and a request
+  past that limit bails.
+
+Test `pieces_hold_at_most_the_documented_bound` in ravel-otlp pins this from
+one record to thousands. During the walk the walker also holds one preimage
+per `ScopeLogs`, each charged to the projection, and a scratch buffer as long
+as the longest message that straddles a chunk boundary. Until
+`ColumnarCellAppender::finish`, the piece buffers carry `Vec` growth slack
+past their lengths, so their capacity is not bounded by the list above; a
+small piece's capacity can be several times its length. `finish` shrinks
+each piece's buffers to their lengths
+(crates/ravel-logseg/src/columnar_append.rs, `batch.shrink_to_fit()`,
+#5246), so the pieces that reach the projection charge carry no growth
+slack.
+
+The bound replaces ADR-2708 decision 2 for the direct path.
+`label_charge_allocations` (services/ravel-server/tests) covers the direct
+path with a request of 2,000 records that share one stream blob. It pins
+two things below a sixteenth of the 6,328,000-byte projection: what the walk
+leaves held, and what a shed on the projection charge allocates. That shed
+also admits no stream. One run measured 181,680 bytes held and a 100-byte
+shed. The same walk allocated and freed 7,178,821 bytes along the way,
+rebuilding the stream preimage per resource.
+
+**Counters.** Each fallback counts on
+`ravel_ingest_logs_direct_decode_fallbacks_total{reason}`. The `reason`
+labels are the walker's `BailReason` labels plus `shard_count_mismatch` and
+`piece_filter`. `piece_filter` counts a piece that cannot be rebuilt after
+the active-stream cap removes rows from it. The rows kept are a subset of a
+piece the walker built, so no request is known to reach this reason. A
+request written as pieces counts on
+`ravel_ingest_logs_direct_decode_requests_total`. Decision 6's refused lines
+render as `ravel_ingest_lines_refused_without_waiter_total{signal,reason}`.
+
+## Amendment (2026-12-17): the coalesced pieces amendment (#5285)
+
+<!-- amendment-applies: sections="Amendment (2026-12-15): the sparse-shape baseline amendment (#5221)|Amendment (2026-12-16): the server wiring amendment (#5223)" pointer="coalesced pieces amendment" -->
+
+Issue #5285 re-ran ADR-2467's sparse-shape gate at the pieces the walker
+hands the router: 500-row pieces, one per shard of a 2,000-line request on
+4 shards, under the 1,000-column cap. A request whose piece would pass the
+cap takes the row path, as the `column_cap` bail sends it. At that size
+the K = 1,000 shape peaked at 35.2 MB against the row flush's 29.4 MB, a
+larger miss than at 1,024-row pieces: twice as many pieces each carry
+most of the 1,000 column directories and validity bitmaps. The shard
+buffer now merges small pieces, and every shape that builds pieces holds;
+at K = 10,000 the cap sends every request to the row path. ADR-2467's
+coalesced pieces amendment has the figures and the two baselines, the row
+flush in two writes and the row flush of the same requests.
+
+**The merge.** A columnar shard buffer tracks the run of small batches at
+its end, a small batch being one under 4,096 rows and under 4 MiB of
+buffered estimate (`COALESCE_MARK_ROWS` and `COALESCE_MARK_BYTES` in
+crates/ravel-ingest/src/log_coalesce.rs). When a pushed batch takes a run
+of two or more batches to either mark, `merge_batches` replaces the run
+with one batch: its rows in buffer order, streams and dynamic columns in
+order of first appearance, and a column absent from an input null over that
+input's rows, which is the batch `ColumnarLogBatch::append` builds. Every
+buffer of the merged batch is sized from its inputs first and allocated
+once at that size, and the inputs are dropped when it replaces them, so
+the merge holds both copies of one run only, and a run is under twice
+either mark. A row write to a columnar buffer, a conversion and a flush
+start a new run. The merge is not made, and the run is left as it is,
+when the merged batch would hold more column directory and validity
+bitmap bytes than its inputs (pieces with disjoint columns), or would copy
+more than 64 rows and cells per column instance it removes
+(`COALESCE_COPY_PER_COLUMN`; pieces of few dense columns, where the copy
+costs more CPU than the encode saves). It is not made either when an input
+carries column dictionaries or the run names one stream with two blobs.
+
+**What does not change.** The buffered estimate and the charges a buffer
+holds are those of the writes it took, so the charge stays the row path's
+estimate for the same rows (ADR-0109 decision 6; since the columnar charge
+amendment below, each piece's own charge, the bytes it holds). Every write's waiter is
+answered once, from the flush that stores its rows. The stored object is
+byte-equal to the uncoalesced buffer's. Tests in
+crates/ravel-ingest/src/log_shard.rs pin each over 12 pieces of 400 rows
+that the buffer merges into one batch of 4,400 rows and one of 400:
+`coalesced_pieces_store_the_uncoalesced_bytes` (the objects),
+`a_coalesced_buffer_answers_every_writes_waiter` (12 waiters and a refused
+row write), and `coalesced_pieces_hold_and_refund_the_row_paths_charge`
+(renamed `coalesced_pieces_hold_and_refund_their_charge` by the columnar
+charge amendment below; the byte budget's `in_flight_bytes` and `peak_bytes`, and the
+`buffered_bytes_total` metric). `merged_batches_equal_the_appended_batches`
+(proptest, crates/ravel-ingest/src/log_coalesce.rs) checks the merged batch
+against `ColumnarLogBatch::append` for runs of 2 to 5 generated batches,
+and `a_run_a_skip_rule_refuses_is_not_merged` checks that a run a skip rule
+applies to (a dictionary, one stream with two blobs, or either size rule)
+is left unmerged.
+
+**CPU.** The ignored probe `coalesced_pieces_encode_cpu_probe` in
+crates/ravel-ingest/src/log_shard.rs times a buffer's pushes plus the
+writer's encode of what it holds, with and without the merge, over
+20,000 rows in 500-row pieces (thread CPU, 7 interleaved reps, medians).
+Measured 2026-12-17 on x86_64, AMD EPYC 7R13, release build:
+
+| Shape | Uncoalesced | Coalesced | Batches pushed | Source |
+|---|---|---|---|---|
+| sparse, K = 1,000 | 14.499 µs/line | 12.949 µs/line | 40, 8 | `coalesced_pieces_encode_cpu_probe`, measured 2026-12-17, x86_64, AMD EPYC 7R13 |
+| sparse, K = 100 | 6.849 µs/line | 6.600 µs/line | 40, 8 | `coalesced_pieces_encode_cpu_probe`, measured 2026-12-17, x86_64, AMD EPYC 7R13 |
+| bench_corpus ingest shape | 9.749 µs/line | 9.600 µs/line | 40, 40 | `coalesced_pieces_encode_cpu_probe`, measured 2026-12-17, x86_64, AMD EPYC 7R13 |
+
+The probe asserts the coalesced figure at or under the uncoalesced one
+plus 2%, and the objects equal. The ingest shape's pieces are not merged
+under the 64-cell rule, so its two arms do the same work and their
+difference is noise.
+
+## Amendment (2026-12-17): the default-on amendment (#5226)
+
+<!-- amendment-applies: sections="Decision" pointer="default-on amendment" -->
+
+T8 turns `--logs-direct-decode` on by default. A server started without
+the flag now writes `POST /v1/logs` on the direct path, and so does every
+`ravel_server::start` variant that takes no switch.
+`--logs-direct-decode=false` is the way back to the row path, and the bare
+flag still means on. Decision 8 set the gate: T6's paired bench meeting the
+registered saving and T7 measuring the path, flag off against flag on, on
+one image. Both are done. T8's task row asks for lower ingest vCPU per
+line, equal objects, and drops no higher than flag off. T7 measured the
+first and the third. Equal objects comes from T6's paired bench (PR 5301),
+not from the cluster run, which checked stored rows against accepted lines
+instead.
+
+**Evidence.** T7 ran at 140k lines/s on one n2d-standard-8 with compaction
+running:
+
+| Figure | Flag off | Flag on | Source |
+|---|---|---|---|
+| Lines dropped per hour | 8.8% to 10.6% in every compaction hour | 0 in every hour | T7 readout, issue 5225 |
+| Wall time of the four compaction units of a full ingest hour | 4,095 s, at 8.13 µs/row | 3,179 s and 3,197 s, at 6.31 and 6.34 µs/row | T7 readout, issue 5225 |
+| Server CPU before compaction | 3.91 vCPU | 2.76 vCPU (29.4% less) | T7 readout, issue 5225 |
+| Process CPU saving per line, cluster identity shape | n/a | 25.4% | T6, PR 5301 |
+
+Stored rows equalled accepted lines exactly on every arm, with 0
+direct-path fallbacks over 1,287,309 requests and 0 record-cache declines
+(T7 readout, issue 5225). Objects were byte-equal with the flag on and off
+(T6, PR 5301). The sparse-shape memory gate holds since the coalesced
+pieces amendment above (#5285).
+
+Two T7 figures missed their pre-registered bands (T7 readout, issue
+5225). Server CPU before compaction fell by 1.15 vCPU against a band of
+0.35 to 0.90. That band was set in absolute µs/line from the bench host;
+as a share of the flag-off arm the saving matches T6. Peak server RSS was
+6.42 GiB with the flag on and 5.99 GiB with it off, against a 6 GiB band.
+The band's 4.8 GiB baseline had no source, and the previous cluster run
+peaked at 5.44 to 6.52 GiB on the same series. The flag-on arm's RSS was
+still rising when its five-hour hold ended, so the run does not show
+where it levels off.
+
+**Tests.** `ravel_server::config::tests::logs_direct_decode_is_on_by_default`
+is T8's acceptance test. `bare_logs_direct_decode_flag_is_on` and
+`logs_direct_decode_false_turns_it_off` pin the two explicit forms.
+`http_export_round_trips_to_a_durable_rlog_object`
+(services/ravel-server/tests/log_ingest_e2e.rs) starts a server with no
+switch and counts its request on
+`ravel_ingest_logs_direct_decode_requests_total`, with every fallback
+reason at 0. `logs_direct_decode_on_and_off_agree_end_to_end` still runs
+both arms.
+
+## Amendment (2026-12-19): the columnar charge amendment (ADR-5200, #5347)
+
+<!-- amendment-applies: sections="Decision|Consequences|Amendment (2026-12-17): the coalesced pieces amendment (#5285)" pointer="columnar charge amendment" -->
+
+ADR-5200 decision 1 charges a columnar piece the bytes its buffers hold,
+`est_columnar_bytes` (crates/ravel-ingest/src/log_shard.rs, which states
+every term), in place of the row path's `est_record_bytes` for the same
+records that ADR-0109 decision 6 required. This amends three places here:
+
+- **Decision 5.** The projection and inflate charges are still the same
+  with the flag on and off. The router's charge is not: a direct write is
+  charged the bytes its pieces hold, a row write `est_record_bytes`.
+- **Consequences, uncharged piece overhead.** A piece's column headers and
+  validity bitmaps are now in its charge.
+- **The coalesced pieces amendment.** A buffer's estimate and charges are
+  still those of the writes it took, each piece's own charge. A merged
+  batch holds no more than its pieces did, by exactly the per-batch terms
+  the merge keeps once (`per_batch_bytes` in
+  crates/ravel-ingest/src/log_coalesce.rs's tests). The test
+  `coalesced_pieces_hold_and_refund_the_row_paths_charge` is renamed
+  `coalesced_pieces_hold_and_refund_their_charge` and pins the pieces'
+  charges.
+
+The router charges a pieces write the sum of `est_columnar_bytes` over its
+pieces and a columnar write it partitions itself the same sum over the
+shard parts, each the figure the shard buffer adds to its `est_bytes`
+(test `a_columnar_write_charges_what_its_shard_buffers_register` in
+crates/ravel-ingest/src/log_router.rs). The stored objects do not change:
+the size trigger reads the object estimate, which still equals the row
+path's.

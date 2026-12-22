@@ -1251,11 +1251,45 @@ pub fn host_memory_budget_bytes(host_memory_total_bytes: u64) -> u64 {
 /// `8 / 8 / 4 = 256 MiB` at `--maintain-unit-concurrency` 4. A process that runs
 /// several merges at once passes the cursor memory its merges hold TOGETHER:
 /// `ravel-cli maintain compact-tenant` splits the default budget across
-/// `--bucket-concurrency` buckets (`per_bucket_config`) and passes the sum, the
-/// whole budget. `ravel-server` passes the per-merge budget once, which
+/// `--bucket-concurrency` buckets and passes the sum, the whole budget; with
+/// `--merge-cursor-budget-bytes` it passes `--bucket-concurrency` times the flag
+/// (`merge_cursor_budget_total_bytes_for`, via `per_bucket_config_for`).
+/// `ravel-server` passes the per-merge budget once, which
 /// undercounts its `--maintain-unit-concurrency` concurrent merges.
 pub fn merge_memory_budget_bytes(process_budget_bytes: u64, merge_cursor_budget_bytes: u64) -> u64 {
     process_budget_bytes.saturating_sub(merge_cursor_budget_bytes)
+}
+
+/// The default [`CompactorConfig::count_index_builder_budget_bytes`]: 160 MiB
+/// per concurrent merge (docs/adrs/5255-persistent-count-index.md decision 7,
+/// "Memory budget"). Predicted, not measured.
+pub const DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES: u64 = 160 * 1024 * 1024;
+
+/// `memory_budget_bytes` (the [`merge_memory_budget_bytes`] figure) less the
+/// count-index builder budget of every concurrent merge, floored at zero, when
+/// `count_index_build` is on; unchanged when it is off. ADR-5255 decision 7
+/// ("Memory budget") deducts the builder budget before the part memory target
+/// is derived. `ravel-server`'s `resolve_l1_part_memory_target` calls this
+/// with `--count-index-build` and `--maintain-unit-concurrency` before
+/// [`derive_l1_part_memory_target`] divides the budget. `ravel-cli maintain`
+/// has no count-index switch and does not call it.
+///
+/// At the defaults, `ravel-server` on a 30 GiB host at
+/// `--maintain-unit-concurrency` 4 has 8 GiB, less `4 * 160 MiB = 640 MiB`, so
+/// 7,918,845,952 bytes; `/ 8 / 4` is 247,463,936 bytes (236 MiB), under the
+/// 256 MiB floor, so the target stays 256 MiB and the builders' 640 MiB add
+/// to the process. `concurrent_merges` below 1 is treated as 1.
+pub fn deduct_count_index_budget(
+    memory_budget_bytes: u64,
+    count_index_build: bool,
+    count_index_builder_budget_bytes: u64,
+    concurrent_merges: usize,
+) -> u64 {
+    if !count_index_build {
+        return memory_budget_bytes;
+    }
+    let merges = u64::try_from(concurrent_merges.max(1)).unwrap_or(u64::MAX);
+    memory_budget_bytes.saturating_sub(count_index_builder_budget_bytes.saturating_mul(merges))
 }
 
 /// The largest part the claim lease supports without tripping
@@ -2416,6 +2450,73 @@ pub struct CompactorConfig {
     /// ravel-server turns it off with `--no-maintain-rlog-scatter`;
     /// `ravel-cli maintain` keeps it off.
     pub rlog_scatter_route: bool,
+    /// Whether RLOG compaction, the erasure rewrite and the force-2 re-encode
+    /// of a logs output build a count index over its body tokens while they
+    /// encode the parts (docs/adrs/5255-persistent-count-index.md decisions 1,
+    /// 7 and 8). The single-level merge and the two-level merge's level 2
+    /// build it; the erasure rewrite's single-level merge builds it over the
+    /// rows it keeps, and the force-2 re-encode's over its re-encoded output.
+    /// Each of these reports [`crate::CountIndexResult::NotBuilt`] instead: an
+    /// output of any other signal (the query-audit shard), the scatter route
+    /// with [`Self::count_index_scatter_build`] off, and a per-worker share of
+    /// [`Self::count_index_builder_budget_bytes`] too small to start a
+    /// builder. No failure of the index fails the run.
+    /// The result is left in [`Self::count_index_report`], and the publish
+    /// step encodes and PUTs a finished index and names it in the record only
+    /// when `didx` is active and the run allows the version a record naming
+    /// it needs: `compaction-record` 3 for compaction and the force-2
+    /// re-encode, `rewrite-record` 2 for the erasure rewrite
+    /// ([`crate::publish`]). Compaction and the erasure rewrite are bounded
+    /// by their run's ceiling for that family; the force-2 re-encode checks
+    /// `compaction-record` as a written family, so it is bounded by that
+    /// family's active version. With it off no builder, sink or staging exists.
+    /// Default `false`. `ravel-server --count-index-build` sets it for the
+    /// maintenance loop. `ravel-cli maintain` keeps it off, and the
+    /// `ravel-bench` S1c census sets it and installs no compat policy.
+    pub count_index_build: bool,
+    /// Whether the scatter route ([`Self::rlog_scatter_route`]) also builds
+    /// the count index of a logs output, one builder per range worker, merged
+    /// as the two-level merge's level-2 builders are
+    /// (docs/adrs/5255-persistent-count-index.md decision 7, writer-scope and
+    /// S3-setup amendments). Read only when [`Self::count_index_build`] is on.
+    ///
+    /// The result goes to [`Self::count_index_report`], in place of the
+    /// not-built reason `scatter` the route reports with this off, and nowhere
+    /// else: for an output the route writes, no index is PUT and the record
+    /// names none, as with this off. Publication of a scatter index waits for
+    /// the route's own census cell to read GO (#5340).
+    ///
+    /// The range workers share one [`Self::count_index_builder_budget_bytes`]
+    /// equally, and the route takes that budget out of the unit's resident
+    /// ceiling ([`Self::merge_resident_ceiling`]) before it sizes its range
+    /// workers, so a unit can run fewer of them, or be refused to the
+    /// two-level merge as `worker_memory`, where it was not with this off. The
+    /// two-level merge then builds and publishes its own index.
+    ///
+    /// Default `false`. No flag or environment variable sets it in any
+    /// binary: it is for tests and the scatter census cell.
+    pub count_index_scatter_build: bool,
+    /// The bytes one concurrent merge's count index may hold: the builders'
+    /// tables, evicted-term filters and staged counts, the value-cache memo
+    /// of each encode in flight, each staging's row token buffers, and the
+    /// merge scratch that ends the output. Each is reserved from a builder's
+    /// share before it is allocated. A share that cannot hold its part of the
+    /// merge scratch starts no builder and the output reports
+    /// [`crate::CountIndexResult::NotBuilt`]; any later reservation that does
+    /// not fit abandons the index. A two-level merge's level-2 workers each
+    /// get an equal share, as do the scatter route's range workers under
+    /// [`Self::count_index_scatter_build`].
+    /// Default [`DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES`], 160 MiB. ADR-5255
+    /// takes it out of the merge memory budget before the part memory target
+    /// is derived; [`deduct_count_index_budget`] computes that figure, and
+    /// `ravel-server` calls it where it derives the part target. No flag sets
+    /// this budget. Read only when [`Self::count_index_build`] is on.
+    pub count_index_builder_budget_bytes: u64,
+    /// Where compaction, the erasure rewrite and the force-2 re-encode record
+    /// each output's count-index result, its publication and the `count_index_abandoned`
+    /// count, for tests and the census. `None` in every binary. Default
+    /// `None`.
+    pub count_index_report: Option<crate::CountIndexReport>,
     /// Scratch the scatter route reserves before it spills, as a percentage of
     /// its inputs' stored bytes. Default
     /// [`DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT`], 300; the two-level
@@ -2433,7 +2534,9 @@ pub struct CompactorConfig {
     pub rlog_scatter_group_memory_bytes: Option<u64>,
     /// The scatter route's spill decode workers. `None` runs one per core of
     /// the unit's core share, fewer when that many do not fit the resident
-    /// ceiling. A set value runs that many as given, even above the core
+    /// ceiling; for a unit on the low-priority pool
+    /// ([`Self::rlog_unit_cpu_low_priority`]) the count it fits is up to the
+    /// physical cores plus one where that is above the share. A set value runs that many as given, even above the core
     /// share, since the spill waits on object-store fetches more than on
     /// cores; the unit refuses the route with `worker_memory` when they do
     /// not fit the ceiling together. A measurement knob (issue #4976); no
@@ -2455,27 +2558,54 @@ pub struct CompactorConfig {
     /// than on the range worker's own task. When set, the route's lifetime
     /// check also prices the unit with
     /// [`crate::compact::estimate_budgeted_route_secs`] in place of
-    /// [`crate::compact::estimate_route_secs`]. Default `false`, which runs
-    /// every step where it ran before the budget existed; ravel-server sets
-    /// it from `--maintain-unit-cpu-budget`.
+    /// [`crate::compact::estimate_route_secs`]. When set and
+    /// [`Self::rlog_unit_cpu_idle_cores`] is not, the unit also punches no
+    /// holes in the scratch it releases (issue #5385). Default `false`, which
+    /// runs every step where it ran before the budget existed unless
+    /// [`Self::rlog_unit_cpu_low_priority`] moves a unit's steps to the
+    /// maintenance CPU pool; ravel-server sets it from
+    /// `--maintain-unit-cpu-budget`.
     pub rlog_unit_cpu_budget: bool,
     /// Whether a unit under [`Self::rlog_unit_cpu_budget`] may also run its
     /// steps on the cores above its share (issue #3853). When set, the
     /// budget has a second, idle tier, which the process bounds and not the
     /// unit: a step that finds no share permit of its unit free may take an
     /// idle permit while the permits held under every budgeted unit of the
-    /// process, of either tier, are fewer than the usable cores. It then
-    /// runs on the process's maintenance CPU pool, whose threads run at
-    /// nice 19 on Linux and at their starting priority elsewhere; a part
-    /// encode or read-back that does so runs without the read gate. The
-    /// most idle permits one unit can hold is the usable cores less its
-    /// share, a bound it shares with the units beside it. Share permits are
-    /// handed out as with this off, whatever the process's count is.
-    /// Nothing reserves the idle cores:
-    /// the route's lifetime estimate prices a unit on its share alone.
+    /// process, of either tier, are fewer than the usable cores, and the
+    /// process's measured CPU, sized on the physical cores it owns, shows at
+    /// least one idle core more than the idle permits held, after a core is
+    /// taken off for each share permit handed out since the measured window
+    /// began (issue #5202). Off Linux the CPU is not measured and no idle
+    /// permit is handed out, so no step runs on the idle tier there. On
+    /// Linux an idle step runs on the process's maintenance CPU pool, whose
+    /// threads run under the idle scheduling policy and nice 19, or at
+    /// nice 19 alone where the kernel refuses the policy; a part encode or
+    /// read-back that does so runs without the read gate. The most idle permits one unit can hold is the
+    /// usable cores less its share, a bound it shares with the units beside
+    /// it. Share permits are handed out as with this off, whatever the
+    /// process's count is. Nothing reserves the idle cores: the route's
+    /// lifetime estimate prices a unit on its share alone.
     /// Without [`Self::rlog_unit_cpu_budget`] it changes nothing. Default
     /// `false`; ravel-server sets it from `--maintain-unit-cpu-idle-cores`.
     pub rlog_unit_cpu_idle_cores: bool,
+    /// Whether a scatter route unit held on the CPU share runs its CPU-bound
+    /// steps on the maintenance CPU pool's low-priority threads (issue
+    /// #5350). It acts on a unit the route takes whose [`Self::unit_cpu`]
+    /// plan is limited, on fewer cores than are usable, with reason
+    /// `Share` or `ShareRoute`, and only while [`Self::rlog_unit_cpu_budget`]
+    /// is off; with the budget on it changes nothing. Such a unit has one
+    /// permit per usable core, its own, and every step the budget would
+    /// count (the spill's input decodes and group pushes, and the build's
+    /// entry listings, scratch reads, window steps, part encodes and part
+    /// read-backs) holds one and runs on the process's maintenance CPU pool,
+    /// a part encode or read-back without the read gate. Its spill derives
+    /// up to `max(share, P + 1)` workers that fit the resident ceiling, `P`
+    /// being the physical cores of the process's affinity mask capped by
+    /// the usable cores, or up to the share when those cannot be read. The
+    /// unit runs as with this off when the pool's threads read back neither
+    /// nice 19 nor the idle policy, and off Linux. Default `false`;
+    /// ravel-server sets it from `--maintain-unit-cpu-low-priority`.
+    pub rlog_unit_cpu_low_priority: bool,
     /// The number of merge units that run at once and share the usable cores
     /// (ADR-3853 D4, core share amendment): a unit's core share is the usable
     /// cores divided by it, at least 1. ravel-server sets it to
@@ -2757,14 +2887,15 @@ pub struct CompactorConfig {
     /// by hand claims nothing, because the acquisition happens in the driver.
     /// Default `None`, which makes every checkpoint a single `Option` check.
     pub claim_guard: Option<crate::claim_guard::ClaimGuard>,
-    /// Whether this process may write a version 2 (superseding) compaction
-    /// record: ADR-0066's force 2 re-encode of a below-target compaction part
+    /// Whether this process may write a superseding compaction record
+    /// (version 2, or version 3 when it names a count index): ADR-0066's
+    /// force 2 re-encode of a below-target compaction part
     /// set ([`crate::rewrite::reencode_compaction_parts`]). Default `false`.
     /// The force 2 amendment's rollout rule (item 8) applies: a build that
     /// cannot read version 2 records fails every resolve over a bucket holding
     /// one, and the record is immutable, so this is turned on only once every
     /// node and the release before the running one read version 2. Turning it
-    /// off stops new version 2 records and leaves existing ones in place.
+    /// off stops new superseding records and leaves existing ones in place.
     pub reencode_writer_enabled: bool,
     /// The `sys/compat` write policy (ADR-4233 decisions 3, 4 and 7). When
     /// set, compaction, migrate, the force 2 re-encode and the erasure rewrite
@@ -2826,12 +2957,17 @@ impl Default for CompactorConfig {
             rlog_run_block_target_records: crate::rlog::RUN_BLOCK_TARGET_RECORDS,
             rlog_run_token_blooms: true,
             rlog_scatter_route: true,
+            count_index_build: false,
+            count_index_scatter_build: false,
+            count_index_builder_budget_bytes: DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES,
+            count_index_report: None,
             rlog_scatter_scratch_need_percent: DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT,
             rlog_scatter_group_memory_bytes: None,
             rlog_scatter_spill_workers: None,
             rlog_scatter_encode_tasks: None,
             rlog_unit_cpu_budget: false,
             rlog_unit_cpu_idle_cores: false,
+            rlog_unit_cpu_low_priority: false,
             unit_concurrency: 1,
             level1_workers: None,
             level2_workers: None,
@@ -2998,8 +3134,8 @@ impl CompactorConfig {
         self.grace_ns.saturating_add(self.max_flush_lifetime_ns)
     }
 
-    /// The unreferenced-part age gate: an `l1/` object referenced by no
-    /// compaction record in its bucket is a deletion candidate only once its
+    /// The unreferenced-part age gate: an `l1/` part or `cidx/` count index
+    /// referenced by no record in its bucket is a deletion candidate only once its
     /// `last_modified` age exceeds this (`grace + max_compaction_lifetime`). The `max_compaction_lifetime` term mirrors the abandonment
     /// deadline: a compactor past that deadline never
     /// publishes, so it can never re-reference a part this old.
@@ -3192,6 +3328,13 @@ mod tests {
     #[test]
     fn the_unit_cpu_idle_cores_are_off_by_default() {
         assert!(!CompactorConfig::default().rlog_unit_cpu_idle_cores);
+    }
+
+    /// Issue #5350: no unit runs on the low-priority pool unless it is asked
+    /// for.
+    #[test]
+    fn the_unit_cpu_low_priority_setting_is_off_by_default() {
+        assert!(!CompactorConfig::default().rlog_unit_cpu_low_priority);
     }
 
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -3442,6 +3585,50 @@ mod tests {
         let (bytes, bound) = derive_l1_part_memory_target(0, 1, DEFAULT_CLAIM_LEASE_DURATION);
         assert_eq!(bytes, 256 * MIB);
         assert_eq!(bound, L1PartMemoryTargetBound::Floor);
+    }
+
+    /// The count-index builder budget comes out of the merge budget, once per
+    /// concurrent merge, before the derivation divides it, and only with the
+    /// build on. At the server defaults the target sits at its floor either
+    /// way, so the builders add to the process there; on the CLI's 32 GiB
+    /// host the deduction lowers the target. Dropping the multiplication by
+    /// the merge count fails the 8 GiB row (8,422,162,432, not 7,918,845,952);
+    /// deducting with the build off fails the off rows.
+    #[test]
+    fn the_count_index_budget_is_deducted_before_the_target_is_derived() {
+        assert_eq!(DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES, 160 * MIB);
+        let config = CompactorConfig::default();
+        assert!(!config.count_index_build);
+        assert_eq!(
+            config.count_index_builder_budget_bytes,
+            DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES
+        );
+        let budget = DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES;
+        assert_eq!(
+            deduct_count_index_budget(8 * GIB, false, budget, 4),
+            8 * GIB
+        );
+        let on = deduct_count_index_budget(8 * GIB, true, budget, 4);
+        assert_eq!(on, 7_918_845_952);
+        let (bytes, bound) = derive_l1_part_memory_target(on, 4, DEFAULT_CLAIM_LEASE_DURATION);
+        assert_eq!(on / 8 / 4, 247_463_936);
+        assert_eq!((bytes, bound), (256 * MIB, L1PartMemoryTargetBound::Floor));
+
+        assert_eq!(
+            deduct_count_index_budget(10 * GIB, false, budget, 1),
+            10 * GIB
+        );
+        let on = deduct_count_index_budget(10 * GIB, true, budget, 1);
+        assert_eq!(on, 10 * GIB - 160 * MIB);
+        let (bytes, bound) = derive_l1_part_memory_target(on, 1, DEFAULT_CLAIM_LEASE_DURATION);
+        assert_eq!(bytes, (10 * GIB - 160 * MIB) / 8);
+        assert_eq!(bound, L1PartMemoryTargetBound::MemoryShare);
+
+        assert_eq!(
+            deduct_count_index_budget(GIB, true, budget, 0),
+            GIB - 160 * MIB
+        );
+        assert_eq!(deduct_count_index_budget(100 * MIB, true, budget, 1), 0);
     }
 
     /// Issue #2607: the reserve is `max(min(2 GiB, host / 4), floor)`. A

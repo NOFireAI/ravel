@@ -46,17 +46,32 @@ that listener's resolver (see [Agents routes](#agents-routes)).
 
 Served in `all` and `gateway` modes.
 
-- Every ingest route is strict-acknowledgement by default: a 2xx means that
-  the data object and its commit record are durably stored.
-- On a strict acknowledgement, the OTLP responses carry an
+- The OTLP routes take the acknowledgement mode from the
+  `x-ravel-ingest-mode` header: `buffered`, `strict`, `strict-arrival` or
+  `strict-aged`. Any other value is strict, and so is the header sent more
+  than once with values that are not all the same. With no header, a request
+  that carries a non-empty `x-ravel-idempotency-key` is strict, and any other
+  request gets the server's `--default-ingest-mode`
+  (`RAVEL_DEFAULT_INGEST_MODE`), `buffered` unless the operator sets it.
+- A buffered 2xx means the request was admitted to memory. It carries no
+  commit token, and a crash can lose its rows until their flush, at the
+  default flush settings about 2 s plus the flush for a buffer with at least
+  256 KiB of estimated object bytes, and about 40 s plus the flush for a
+  smaller one. With `--idle-flush-byte-floor` set, a buffer below that floor
+  can wait up to 1 h before its flush opens. Acknowledged rows
+  can also be lost without a crash, when a flush cannot complete within its
+  time budget ([consistency model](../consistency-model.md), buffered mode).
+  Run the server with
+  `--default-ingest-mode strict`, or send `x-ravel-ingest-mode: strict`, for
+  no acknowledged loss in a crash.
+- A strict 2xx means that the data object and its commit record are durably
+  stored. On a strict acknowledgement, the OTLP responses carry an
   `x-ravel-commit-token` header: a comma-separated token per shard that the
   request flushed through. A later query replays the tokens as
   `min_commit_token` for read-your-write.
-- Buffered acknowledgement is opt-in per request, with the
-  `x-ravel-ingest-mode: buffered` header, on the OTLP routes only.
 - The same header picks a strict write's flush policy on the OTLP routes:
   `strict-arrival` opens the flush on arrival, `strict-aged` waits for the
-  age threshold or the size trigger. `strict`, an absent header, and any other value use the
+  age threshold or the size trigger. Every other strict request uses the
   server's `--strict-flush-policy` (default `aged`). Both policies
   acknowledge on the same terms.
 - The request body limit is 16 MiB on the wire and 64 MiB after
@@ -64,8 +79,8 @@ Served in `all` and `gateway` modes.
 - OTLP HTTP accepts an absent, identity, or single `gzip` (`x-gzip`)
   `Content-Encoding`. A chained or unknown encoding is 415.
 - Remote Write requires Snappy compression. It is strict-acknowledgement
-  only, ignores a buffered-mode header, and always uses the
-  `--strict-flush-policy` flush policy.
+  only, ignores a buffered-mode header and `--default-ingest-mode`, and
+  always uses the `--strict-flush-policy` flush policy.
 
 | Method | Path | Request | Response | Status codes | Credential | Modes | Feature |
 | --- | --- | --- | --- | --- | --- | --- | --- |

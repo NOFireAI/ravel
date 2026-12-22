@@ -57,8 +57,14 @@
 //! ([`CensusConfig::count_index`]): per unit, the per-block counts of its
 //! frequent terms, encoded from the base pass's postings in a phase of
 //! [`CensusBuilder::finish_timed`] timed apart, with no base layer changed.
+//!
+//! S1c ([`s1c`], issue #5263) re-runs each output's rows through RLOG
+//! compaction with the shipping count-index builder on, and compares what it
+//! built with this census over the parts that compaction published.
 
 pub mod count_index;
+pub mod s1c;
+pub mod selection;
 
 use std::collections::{BTreeMap, HashMap};
 

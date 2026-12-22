@@ -48,6 +48,7 @@ pub mod compat_certify;
 pub mod compat_init;
 pub mod compat_policy;
 pub mod config;
+pub(crate) mod count_index_gc;
 pub mod cpu_share;
 pub mod discover;
 pub mod erasure_rewrite;
@@ -92,7 +93,7 @@ pub use audit_retention::{AuditRetentionOutcome, sweep_audit_retention};
 pub use bucket::Bucket;
 pub use claim_guard::{Acquire, Checkpoint, ClaimGuard, ClaimSkip, ClaimSkipReason, Verdict};
 pub use clock::{Clock, FixedClock};
-pub use codec::{RsegCodec, SegmentCodec};
+pub use codec::{BuiltOutput, RsegCodec, SegmentCodec};
 pub use compact::{
     COMPACTION_INPUT_SKIP_SIGNALS, ClaimAcquisition, ClaimedCompaction, CompactionInputSkipReason,
     CompactionOutcome, CompactionRefusedReason, buckets_held_out_of_window_total,
@@ -114,14 +115,18 @@ pub use compat_policy::{
 };
 pub use config::{
     AdmissionMode, AuditMode, AuditPipelineConfig, ClaimParticipant, CompactorConfig, Coordination,
-    L1PartMemoryTargetBound, L1PartMemoryTargetSource, LATE_COMMIT_SETTLE_NS, LateCommitFence,
-    MEMORY_OVERHEAD_RESERVE_BYTES, MergeLiveBytes, MergeMemoryTracker, MergePhasePeaks,
-    RLOG_RUN_MEMORY_TARGET_BYTES, ResolvedL1PartMemoryTarget, RetentionConfig,
-    RetentionConfigError, RetentionPolicy, RlogLevel2SettingError, RlogRunBlockTargetError,
-    RlogZstdLevelError, claim_lease_max_part_bytes, derive_l1_part_memory_target,
-    derive_l1_part_memory_target_bytes, detect_host_memory_total_bytes, host_memory_budget_bytes,
-    merge_memory_budget_bytes, validate_rlog_level2_settings,
-    validate_rlog_run_block_target_records, validate_rlog_zstd_level,
+    DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES, L1PartMemoryTargetBound, L1PartMemoryTargetSource,
+    LATE_COMMIT_SETTLE_NS, LateCommitFence, MEMORY_OVERHEAD_RESERVE_BYTES, MergeLiveBytes,
+    MergeMemoryTracker, MergePhasePeaks, RLOG_RUN_MEMORY_TARGET_BYTES, ResolvedL1PartMemoryTarget,
+    RetentionConfig, RetentionConfigError, RetentionPolicy, RlogLevel2SettingError,
+    RlogRunBlockTargetError, RlogZstdLevelError, claim_lease_max_part_bytes,
+    deduct_count_index_budget, derive_l1_part_memory_target, derive_l1_part_memory_target_bytes,
+    detect_host_memory_total_bytes, host_memory_budget_bytes, merge_memory_budget_bytes,
+    validate_rlog_level2_settings, validate_rlog_run_block_target_records,
+    validate_rlog_zstd_level,
+};
+pub use count_index_gc::{
+    cidx_shard_prefix, parse_cidx_hour, record_count_index_key, signal_carries_count_indexes,
 };
 pub use discover::discover_tenants;
 pub use erasure_rewrite::{
@@ -183,6 +188,16 @@ pub use retention::{
 };
 pub use rewrite::{MigrateOutcome, RewriteOutcome, migrate_bucket_format, rewrite_and_publish};
 pub use rlog::RlogCodec;
+pub use rlog::count_index::{
+    CountIndexPublication, CountIndexReport, CountIndexResult, NOT_BUILT_SCATTER,
+    NOT_BUILT_SHARE_TOO_SMALL, NOT_BUILT_SIGNAL, NOT_BUILT_TOKENIZER, NOT_CONFIRMED_HEAD_FAILED,
+    NOT_CONFIRMED_REPUT_FAILED, NOT_PUBLISHED_DEADLINE, NOT_PUBLISHED_DIDX_INACTIVE,
+    NOT_PUBLISHED_DIDX_REFUSED, NOT_PUBLISHED_ENCODE_FAILED, NOT_PUBLISHED_NO_POLICY,
+    NOT_PUBLISHED_OBJECTS_MISMATCH, NOT_PUBLISHED_PUT_FAILED, NOT_PUBLISHED_RECORD_CEILING,
+    OutputCountIndex,
+};
+#[doc(hidden)]
+pub use rlog::count_index::{ReadBackOutcome, count_index_read_back_blocks};
 pub use rspan_codec::SpanCodec;
 pub use scan::{
     DEFAULT_MEMO_SNAPSHOT_STALENESS_NS, MAX_MEMO_SNAPSHOT_BYTES, MAX_MEMO_SNAPSHOT_ENTRIES,

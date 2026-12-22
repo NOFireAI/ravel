@@ -3626,26 +3626,18 @@ async fn delete_marker_replication_needs_a_replication_expectation() {
 
 // --- Dev launcher bucket configuration ---
 
-/// How a launcher sends its bucket configuration: S3's own XML over curl, or
-/// the AWS CLI's JSON and shorthand arguments.
-#[derive(Debug, Clone, Copy)]
-enum LauncherForm {
-    Xml,
-    AwsCli,
-}
-
 /// Every dev launcher, CI helper and DR rehearsal library that creates a bucket
 /// a `--require-bucket-protection` server can meet, relative to the repository
-/// root. The first is the reference the others' rule sets are compared with.
-/// scripts/dr/lib.sh's `DR_BUCKET_LIFECYCLE='...'` is the one `LIFECYCLE='`
-/// assignment in that file.
-const LAUNCHERS: [(&str, LauncherForm); 6] = [
-    ("deploy/k8s/floci.yaml", LauncherForm::Xml),
-    ("deploy/k8s/rustfs.yaml", LauncherForm::AwsCli),
-    ("deploy/docker-compose/ravel.yml", LauncherForm::AwsCli),
-    ("deploy/docker-compose/rustfs.yml", LauncherForm::AwsCli),
-    ("scripts/ci-create-bucket.sh", LauncherForm::AwsCli),
-    ("scripts/dr/lib.sh", LauncherForm::AwsCli),
+/// root. Each sends its bucket configuration as the AWS CLI's JSON and
+/// shorthand arguments. The first is the reference the others' rule sets are
+/// compared with. scripts/dr/lib.sh's `DR_BUCKET_LIFECYCLE='...'` is the one
+/// `LIFECYCLE='` assignment in that file.
+const LAUNCHERS: [&str; 5] = [
+    "deploy/k8s/rustfs.yaml",
+    "deploy/docker-compose/ravel.yml",
+    "deploy/docker-compose/rustfs.yml",
+    "scripts/ci-create-bucket.sh",
+    "scripts/dr/lib.sh",
 ];
 
 /// The conditions `ravel-server`'s startup check evaluates in-process.
@@ -3723,44 +3715,24 @@ fn aws_cli_lifecycle_xml(json: &str) -> String {
 
 /// The versioning and lifecycle configuration `path` sends, and whether it
 /// creates the bucket with Object Lock enabled.
-fn launcher_bucket_config(
-    path: &str,
-    form: LauncherForm,
-) -> (VersioningConfig, LifecycleConfig, bool) {
+fn launcher_bucket_config(path: &str) -> (VersioningConfig, LifecycleConfig, bool) {
     let text = launcher_text(path);
     let lifecycle = launcher_assignment(path, &text, "LIFECYCLE");
-    let (versioning, lifecycle_xml, lock_flag) = match form {
-        LauncherForm::Xml => (
-            parse_versioning(launcher_assignment(path, &text, "VERSIONING").as_bytes())
-                .expect("versioning XML parses"),
-            lifecycle.to_string(),
-            "-H 'x-amz-bucket-object-lock-enabled: true'",
-        ),
-        LauncherForm::AwsCli => {
-            assert!(
-                text.contains("put-bucket-versioning")
-                    && text.contains("--versioning-configuration Status=Enabled"),
-                "{path}: versioning is not enabled"
-            );
-            (
-                VersioningConfig {
-                    status: Some("Enabled".to_string()),
-                    unrecognized: Vec::new(),
-                },
-                aws_cli_lifecycle_xml(lifecycle),
-                "create-bucket --bucket",
-            )
-        }
+    assert!(
+        text.contains("put-bucket-versioning")
+            && text.contains("--versioning-configuration Status=Enabled"),
+        "{path}: versioning is not enabled"
+    );
+    let versioning = VersioningConfig {
+        status: Some("Enabled".to_string()),
+        unrecognized: Vec::new(),
     };
-    let locked = match form {
-        LauncherForm::Xml => text.contains(lock_flag),
-        LauncherForm::AwsCli => text
-            .lines()
-            .skip_while(|line| !line.contains(lock_flag))
-            .take(2)
-            .any(|line| line.contains("--object-lock-enabled-for-bucket")),
-    };
-    let lifecycle = parse_lifecycle(lifecycle_xml.as_bytes())
+    let locked = text
+        .lines()
+        .skip_while(|line| !line.contains("create-bucket --bucket"))
+        .take(2)
+        .any(|line| line.contains("--object-lock-enabled-for-bucket"));
+    let lifecycle = parse_lifecycle(aws_cli_lifecycle_xml(lifecycle).as_bytes())
         .unwrap_or_else(|err| panic!("{path}: lifecycle document does not parse: {err:?}"));
     (versioning, lifecycle, locked)
 }
@@ -3768,19 +3740,19 @@ fn launcher_bucket_config(
 /// Every dev launcher creates a bucket the server's startup check passes on
 /// all seven in-process conditions, with no expected `E_v`, and all of them
 /// send the same rule set. Each launcher's own lifecycle document goes through
-/// the lifecycle parser; the AWS CLI's JSON is first turned into the XML the
+/// the lifecycle parser, after the AWS CLI's JSON is turned into the XML the
 /// CLI sends. Flipped line: dropping the `AbortIncompleteMultipartUpload`
-/// member from deploy/k8s/floci.yaml's `LIFECYCLE` fails `abort-multipart`.
+/// member from deploy/k8s/rustfs.yaml's `LIFECYCLE` fails `abort-multipart`.
 #[test]
 fn launcher_lifecycle_documents_pass_every_in_process_condition() {
-    let (_, reference, _) = launcher_bucket_config(LAUNCHERS[0].0, LAUNCHERS[0].1);
-    for (path, form) in LAUNCHERS {
-        let (versioning, lifecycle, locked) = launcher_bucket_config(path, form);
+    let (_, reference, _) = launcher_bucket_config(LAUNCHERS[0]);
+    for path in LAUNCHERS {
+        let (versioning, lifecycle, locked) = launcher_bucket_config(path);
         assert!(locked, "{path}: the bucket is not created with Object Lock");
         assert_eq!(
             lifecycle.rules, reference.rules,
             "{path}: the rule set differs from {}",
-            LAUNCHERS[0].0
+            LAUNCHERS[0]
         );
         let (report, _) = assemble_report(
             &FetchOutcome::Present(versioning),

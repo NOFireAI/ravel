@@ -6,6 +6,933 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-20
+
+**Upgrade: an OTLP or OTAP write that names no acknowledgement mode is now
+acknowledged before it is durable (#5361, ADR-5361).** This affects every
+client that sends neither an `x-ravel-ingest-mode` header nor an
+`x-ravel-idempotency-key`, which includes an OpenTelemetry Collector or SDK
+at its defaults. Such a write was strict. It is now buffered: answered from
+memory, with no commit token.
+
+- **What can be lost.** At the default flush settings a crash loses about 2 s
+  of acknowledged rows, plus the flush, or about 40 s for a buffer under
+  256 KiB of estimated object bytes. With `--idle-flush-byte-floor` set, it is
+  up to 1 h. A shutdown that overruns `--shutdown-timeout` (25 s) loses what
+  is still buffered. A flush that cannot complete loses its rows with no
+  crash at all.
+- **To keep the old guarantee on a server you run yourself,** set the
+  environment variable `RAVEL_DEFAULT_INGEST_MODE=strict` before you upgrade;
+  0.38.1 ignores it. Pass the flag `--default-ingest-mode strict` only to a
+  0.39.0 server: 0.38.1 refuses a flag it does not know and does not start.
+- **On a cluster the operator manages,** apply the 0.39.0 CRD and operator
+  first, then set `spec.gateway.defaultIngestMode: strict` in the same change
+  as the new server image. A cluster that only moves its image becomes
+  buffered, and nothing warns about it.
+- **A client can choose for itself** with `x-ravel-ingest-mode: strict`. One
+  that reads `x-ravel-commit-token` from the response, to query with
+  `min_commit_token`, has to: a buffered response carries no token. The
+  shipped `deploy/otel/collector-config.yaml` sends no mode and shows how to
+  add the header.
+- **If you set `--idle-flush-byte-floor`,** choose strict or buffered before
+  you upgrade. Below the floor a buffered row can wait up to 1 h before its
+  flush. A strict write never did.
+- **Rows can take longer to appear.** A buffer under 256 KiB flushes after
+  about 40 s, where a strict write took about 2 s.
+- **Your monitoring changes meaning.** `ravel_ingest_acks_ok_total` and
+  `ravel_ingest_acks_err_total` count strict writes only, so they lose the
+  OTLP and OTAP writes that name no mode. No client is told when a buffered
+  flush is dropped. Load `deploy/prometheus/ravel.rules.yaml` again: it has a
+  new group with the `RavelIngestAcknowledgedRowsDropped` alert.
+- **To see which default a server runs,** read its startup log, which names it
+  once at `info`.
+- Prometheus Remote Write is always strict, as before.
+
+See the entries for #5361, #5365 and #5370.
+
+**Upgrade: a whole S3 object up to 64 MiB is read in one request, where it
+was split at 8 MiB (ADR-5259).** On a link slower than about 38 Mbps per
+connection such a read may not finish inside the request timeout in one piece.
+Set `--s3-max-whole-read-bytes 8388608` (`RAVEL_S3_MAX_WHOLE_READ_BYTES`) on
+`ravel-server` there. Objects between 8 and 64 MiB are then split again, and a
+split read is not checked against the stored checksum. `ravel-cli`, the
+operator and the servers a `RavelCluster` renders keep 64 MiB.
+
+**Upgrade: OTLP/HTTP logs are decoded straight to columns by default (#5226),
+and a columnar log buffer is charged the bytes it holds (#5347).** Before the
+second change, the server's peak memory was measured at 6.42 GiB with direct
+decode against 5.99 GiB without, and was still rising when the run ended. The
+lower charge lets the same `--max-ingest-buffer-bytes` hold more log data.
+Check the headroom of a node near its memory limit.
+`--logs-direct-decode=false` restores the row path; it has no environment
+variable and no `RavelCluster` field. `ravel_ingest_buffered_bytes_total`
+reads lower for the same logs, so a dashboard or alert built on it moves.
+
+**Upgrade: do not activate the new record versions while you may still roll
+back.** Nothing in this release writes a count index, and no default turns one
+on. `ravel-cli compat activate --family compaction-record --version 3`, or
+`--family rewrite-record --version 2`, cannot be undone, and after it a
+0.38.1 process refuses its own compactions and erasure rewrites. Without an
+activation, 0.38.1 and 0.39.0 can share a bucket in either direction, and a
+rollback is safe.
+
+**Known issue: compaction admission's price for a scatter route unit is
+measured on a 3-core share only (#5328).** The default share is 0.375 of the
+CPUs the server may use, rounded up, so it is 3 on a node of 6 to 8 vCPUs. On
+nodes of 8 vCPUs, units on that share took 0.91 to 0.97 of the price (#5326).
+Units on 4 cores took 1.20 to 1.24 times it and one on 8 cores 2.11 times it.
+On a node with more than 8 vCPUs the default share is larger, was not
+measured, and the price probably runs low. A unit that overruns its
+lifetime is abandoned before it publishes and its inputs stay, so no data is
+lost. Its next attempt is priced by the two-level model and may run on more
+cores, still through the scatter route. The process keeps this in memory only.
+
+**Known issue, unchanged from 0.38.0: `--no-declared-stat-aggregates` does not
+change `.cstat` (#4716).** The flag withholds only the sum and the zero count
+from logs commit records and from the parts that compaction, migrate and
+force 2 write. For each declared `I64` and `BOOL` column, the `.cstat` object
+a fold writes holds the min, the max and, up to 10,000 distinct values a
+segment, each value with its count. For an `I64` column it also holds the sum.
+No setting withholds them. The flag is not persisted, so every ingest and
+maintain process must set it.
+
+**Known issue, unchanged from 0.38.0: a commit record that lands after its hour
+sealed is never compacted (#4561).** It is kept, and a read with
+`min_commit_token` returns it. The 0.38.0 note said such a record is still
+served. That is only partly true: if it lands after the fold sealed its hour,
+a query answered from the catalog snapshot does not return it until a
+compaction, erasure or retention record in that hour is folded, or HEAD is
+rebuilt. An erasure request whose window overlaps it does not complete while
+the record is stored, and a format floor stays down.
+`ravel_maintain_late_commit_records_total`,
+`ravel_maintain_all_inputs_late_buckets_total` and
+`ravel_maintain_erasure_requests_past_deadline` count these cases.
+
+**Known issue, unchanged from 0.38.0: on Azure the store stamp moves on a
+metadata update (#5077).** Ravel reads a blob's `Last-Modified` as its store
+stamp, for the late-commit fence, GC ages and late-write checks. Ravel does not
+change blob metadata itself, but a Set Blob Metadata or Set Blob Properties
+call from another tool moves that time. A sealed commit record changed this way
+is then late, and every compaction plan leaves it out.
+
+**Known issue, also in 0.38.0: `histogram_quantile` and `histogram_fraction`
+over an exponential histogram stored at scale 31 or above return wrong bounds
+(#5143).** OTLP and Remote Write accept any scale above -53, and the engine
+computes a positive scale's bucket bound with a 32-bit shift. At scale 31 the
+bounds come out in inverted order, and from scale 32 a release build returns
+`2^idx`. Neither is reported as an error.
+
+**Not covered: this release had no Antithesis run.** The weekly run of
+2026-12-15 failed to launch (#5183). The scheduled deterministic
+simulation, fuzzing, TLA+, Kubernetes and disaster-recovery lanes passed on
+`main` on 2026-12-20, before buffered became the default there.
+
+### Added
+
+- **`ravel-cli rlog inspect` prints `PAGE_DIR` row groups (#3275).** The
+  command now decodes and validates `PAGE_DIR`, printing the row-group count,
+  each group's `first_block`, `block_count`, and column chunk count, and a
+  summary line (`row_groups N, blocks B, group_target_blocks implied >= max
+  block_count`). It refuses a `PAGE_DIR` whose block count differs from
+  `SKIP_IDX`'s or the footer's, and a dictionary page in a chunk whose column
+  is not a string column.
+- **`ravel-cli erase verify` reports what HEAD and the served set establish
+  for one erasure request.** It reads object storage only and gives a verdict
+  for the request records, the served set and the catalog HEAD: a served or
+  HEAD-named object that the request's rewrites superseded fails it, by key,
+  and anything it has no evidence for is unknown with the reason, never
+  verified. A window bound of zero is no limit on that side, as in the
+  rewrite; an object whose stored event bounds are 0/0 is never cleared as
+  outside the window; a shard count, given with `--shards` or taken from the
+  tenant's record, that is too small for a shard HEAD or the completion names
+  makes the served set unknown; and a failed read while collecting the
+  superseded set is could-not-read with or without a HEAD. A completion that
+  names no bucket, as one an older server wrote may, never verifies: the HEAD
+  check, and the served-set check when it serves any object, carry an unknown
+  finding because what the request's rewrites superseded cannot be enumerated,
+  and the report gives the completion's bucket count. A named bucket whose
+  listed rewrite records are gone, do not decode or include none that applied
+  the request, or whose gone records cannot be placed at the old end of the
+  applying rewrites' chains, reads unknown in the HEAD check whether HEAD
+  exists or not, and in the served-set check when it serves an object there;
+  in such a bucket, or one the completion does not name, a HEAD entry or
+  served object clears only when its ingest hour opened after the request,
+  clock skew allowed for, or its events fall outside the window. A record that
+  could not be fetched is could-not-read there, not unknown. A record the
+  superseded-input sweep deleted at the old end of an applying rewrite's
+  chain, the normal state after the protection horizon, still verifies: there
+  an entry also clears when its chain reaches a rewrite that applied the
+  request, and any other in-scope entry reads unknown. Exit codes: 0 verified,
+  3 unknown, 4 failed, 5 pending, 6 could-not-read, 2 for an argument error
+  and 1 for any other error before a check runs. A failed served-set or HEAD
+  check outranks a request record that could not be read, so that run exits 4,
+  not 6. A request record that names another tenant, signal or request id than
+  its key reads unknown. `--json` prints the same fields. Verified means the
+  served set and HEAD agree with the completion, not that the bucket is clean:
+  superseded inputs stay until the superseded-input sweep deletes them (longer
+  under a legal hold), noncurrent versions remain, and backups, copied or
+  restored buckets and HEAD's index and statistics objects are not checked
+  (ADR-5060 decision 5.4, issue #5069).
+- **Bench only: `token_census` measures a count index of frequent body tokens,
+  and `count_index_probe` times a cold read of it.** Both are in
+  `ravel-bench`, which no image ships. Per compaction output the census
+  encodes `CI(D, 4096)`, the per-block row counts of the terms in more than
+  1/D of the output's blocks (D of 16, 64 and 256), and reports its share of
+  live bytes, a one-dictionary-per-object variant, the terms the cap leaves
+  out, and per `--term` the rows from the index plus the rows from the full
+  census where the term is not indexed. A two-pass bounded builder (a
+  count-min sketch, then exact counts for the terms it cannot rule out) builds
+  `CI(16, 4096)` per output; its CPU per row, tracked peak and process
+  high-water are reported, and every count it emits is checked against the
+  full census. `count_index_probe` writes each output's index to a scratch
+  bucket that must differ from the data bucket, reads what a count of one term
+  needs and reports GETs, bytes and wall time. The tools change no stored
+  byte, and the layout they measure is not a stored format (issue #5165).
+- **`ravel-cli maintain compact-tenant --merge-cursor-budget-bytes` sets each
+  bucket's merge cursor budget.** The value is per bucket and is never divided
+  by `--bucket-concurrency`; it is also the bucket's resident ceiling, so with
+  `--bucket-concurrency N`, N buckets at once may hold N times it, and the log
+  part target derivation deducts N times it. It is refused at 0 and, when the
+  host memory can be read, when N times it exceeds the host's memory less the
+  overhead reserve. Without it each bucket keeps the 20 GiB default divided by
+  N. The report prints a `merge_cursor_budget_bytes:` line naming the value
+  each bucket runs with and where it came from (issue #5187).
+- **Internal: `ColumnarCellAppender` builds a columnar log piece from cells.**
+  A caller starts a stream, then appends each record's attribute cells and
+  fixed fields; `finish` returns the `ColumnarLogBatch` that
+  `ColumnarLogBatch::try_from_rows` builds over the same rows in append order,
+  without building a row per record. It refuses, with a typed error, a piece
+  that would hold more distinct attribute columns than the cap it was built
+  with. `ColumnarLogBatch::validate_structure` runs `validate`'s structural
+  checks without its UTF-8, canonical-bytes and dictionary passes. The
+  direct-decode walker builds its pieces with the appender, so `POST /v1/logs`
+  uses it by default (#5223, #5226).
+- **Internal: `ravel_otlp::logs_direct::walk_logs` walks an OTLP/HTTP log
+  request straight into columnar pieces.** It reads an
+  `ExportLogsServiceRequest`'s protobuf bytes once, as one slice or as the
+  chunks a gzip body inflates into, and returns one `ColumnarLogBatch` per
+  shard, the request's projected label bytes, its record count and each
+  scope's stream for stream admission. Each piece equals
+  `ColumnarLogBatch::try_from_rows` over that shard's rows from today's prost
+  and normalize path, stably sorted by stream id, as a batch and as the
+  encoded object (tests
+  `walked_pieces_equal_try_from_rows_of_normalized_prost` and
+  `non_canonical_encodings_walk_as_prost_decodes_them`, ADR-5213). A request
+  the walker does not take (malformed wire, a repeated singular field, invalid
+  UTF-8, anything normalize rejects or converts, array or kvlist values,
+  IPCrypt rules, a piece over its column cap) returns a typed `BailReason`
+  instead, so the caller can run today's path (test
+  `each_bail_reason_has_a_trigger`). `POST /v1/logs` calls the walker by
+  default (#5223, #5226).
+- **`--logs-direct-decode` writes OTLP/HTTP log requests as columnar pieces,
+  on by default (ADR-5213, #5226).** With the flag on, `POST /v1/logs` walks
+  the request bytes once (an identity body as one slice, a gzip body as its
+  inflate chunks) into one piece per shard and submits them through
+  `LogIngestRouter::submit_pieces`, under the row path's projection charge and
+  stream admission. A request the walk does not take, or whose tenant's shard
+  count moved before submit, is written on the row path from the same bytes.
+  For clean, bailing, malformed and stream-capped requests in buffered,
+  strict-aged and strict-arrival mode, the flag on and off give the same
+  status, commit token, response body, stored object keys and bytes,
+  byte-budget in-flight bytes and sheds, and admission usage, and the byte
+  budget's peak with the flag on is at most its peak with it off (test
+  `logs_direct_decode_on_and_off_agree_end_to_end`).
+  `--logs-direct-decode=false` writes every request on the row path.
+  `/metrics` adds `ravel_ingest_logs_direct_decode_requests_total`,
+  `ravel_ingest_logs_direct_decode_fallbacks_total{reason}`, and
+  `ravel_ingest_lines_refused_without_waiter_total{mode,signal,reason}`, the
+  lines a shard buffer dropped at merge with no request waiting to be told
+  (issue #5223).
+- **Internal: RLOG compaction can build a body-token count index in memory,
+  behind `CompactorConfig::count_index_build`, which no server or CLI turns
+  on.** With it on, compaction of a logs output stages each published L1
+  segment's per-block body-token counts once, for the bytes that are PUT. A
+  segment closed by its own encode stages them during that encode, from the
+  tokenization the token bloom already does, counted before the value-cache
+  dedup. A stored-target probe encodes with no staging; when its bytes close
+  the segment they are PUT without a second encode and its counts are read
+  back from them, block by block, so a probe that leaves the segment open
+  stages nothing. The read-back counts each row as the writer's sink does, a
+  body that is not UTF-8 included (no token), and a read-back that cannot
+  decode the segment abandons the index with two warnings while the segment is
+  still published. `CountIndexReport::count_index_stagings` counts the
+  stagings and `count_index_published_encodes` the published encodes. Each
+  level-2 worker builds with an equal share of
+  `count_index_builder_budget_bytes` (default 160 MiB). The share is charged
+  with the builder's table, filter and staged counts, the value-cache memo of
+  each encode in flight, the staging row buffers, an upper bound on the one
+  block a read-back decodes, reserved before that block is decoded, and the
+  merge scratch, but not with the directories a read-back decodes. An index
+  that overflows its share, or whose parts commit out of order, is abandoned
+  and `CountIndexReport::count_index_abandoned` counts it. An output of
+  another signal (the query-audit shard), the scatter route, and a share too
+  small to start a builder report `CountIndexResult::NotBuilt` with a reason.
+  In every case the compaction completes. The index is held in memory only: no
+  index object is written and no record field is set, and neither
+  `ravel-server` nor `ravel-cli` turns the option on; the `token_census` bench
+  in ravel-bench does, to measure it (ADR-5255 decisions 1 and 7, issue
+  #5262). With the option off, compaction publishes the same bytes as before.
+  The erasure rewrite and the force-2 re-encode (`maintain migrate
+  --reencode-compaction-parts`) build no index, though ADR-5255 decision 7
+  lists them. `deduct_count_index_budget` takes the builders' budget out of
+  the merge memory budget the part memory target is derived from; only the
+  `token_census` bench calls it.
+- **Bench only: `token_census --s1c` measures the count-index builder of
+  `ravel-maintain`.** Per compaction output it rebuilds L0 inputs from the
+  output's rows, cut by ingest time so each spans the window's streams as an
+  ingest flush does and written with the settings the served objects carry (a
+  cell whose settings cannot be reproduced is refused). It re-compacts them
+  against an in-memory store through `ravel-maintain` with `count_index_build`
+  on and compares every indexed term's counts with an unbounded census of the
+  parts that compaction published. It reports exactness, coverage per term (an
+  abandoned output counts as not indexed), index share, tracked peak, build
+  CPU over the same compaction without the index (index encode included) and
+  abandonment against ADR-5255's S1c bands, and evictions, filter refusals and
+  peak staged bytes with no band. `--cell` presets a cell's registered
+  expectations, and `--level2-workers` pins the production level-2 worker
+  count. A cell decides GO only with every row GO, with `--level2-workers` or
+  `--default-server-parts` given, with `--expect-route single` or `two-level`,
+  with the CPU row at `--repeat` 5 or more, and with no more than 0.1 % of an
+  output's rows ordered outside its ingest hour or by event time. Report-only:
+  it reads the tenant and writes nothing to it (issue #5263).
+- **The `.cidx` derived count index has a codec and a normative layout.**
+  `ravel_codec::didx` encodes a compaction output's count index into the
+  derived-index container of ADR-5255 (container version 1, kind 1,
+  count-index grammar version 1) and decodes it from the ranges a reader
+  fetches: a 64 KiB tail read, one dictionary block and one payload, each
+  checked against its own crc32c. A later container version, kind or grammar
+  version whose crcs pass reads as incompatible rather than corrupt when it
+  keeps the framing the layout's "What later versions keep" names, and a tail
+  read asks for at most 362,451 more bytes. The key is
+  `t/<tenant_hash>/<signal>/cidx/...`, and docs/catalog-and-mvcc.md
+  "Derived-index objects" states the layout. ADR-5255 builds the count index
+  for logs only; alerts and audit carry none. No server or CLI path writes one
+  in this release, so no stored byte changes; the query reader is behind
+  `ravel-server`'s `--count-index-reads`, off by default, and with no writer
+  it finds none (issue #5264).
+- **`ravel-cli inspect cidx` inspects a `.cidx` count-index object.** It reads
+  the object by range as a query reader does (a 64 KiB tail read, then the
+  range the parse asks for) from a store key or a local file, and prints the
+  container version, kind and grammar version, the binding header, the OBJECTS
+  list, META, the term count and every read it issued; a later read fetches
+  only bytes no earlier read returned. For a store key it rebuilds the key
+  from the header's tenant, signal, shard, hour and `input_set_hash` (and,
+  with `--verify`, the object's blake3) and exits 3 naming the segment that
+  differs; a local file's binding is not checked against a key, and the report
+  says so. `--term WORD` folds the word as `has_word` does and prints the
+  folded term's df, rows_total and per-block row counts, or "no entry"; `--top
+  N` prints the N terms with the highest df; `--verify` runs every
+  whole-object check and prints each crc32c, `--expect-blake3 HEX` with
+  `--verify` checks the whole object's blake3, and `--json` prints the report
+  as one object. A corrupt object exits 3, an incompatible one 4 and a blake3
+  mismatch 5 (issue #5264).
+- **Compaction and rewrite records can carry a count-index reference, and the
+  catalog part header carries the fold's copy of it.** This build reads
+  compaction records at versions 1 to 3 and rewrite records at versions 1 and
+  2 (ADR-5255 decision 5). A record is version 3 (compaction) or 2 (rewrite)
+  exactly when it sets the new `count_index` field 12, and decode refuses a
+  record whose version and field disagree, or whose reference has a zero kind,
+  container version or size, or a blake3 that is not 32 bytes. A non-zero kind
+  this build does not know decodes unchanged, so a later release's index kind
+  costs only the index, never the record or part (ADR-5255 decision 3). The
+  superseding hash domain of a compaction record is now picked by whether
+  `superseded_record_key` is set, not by its version, and `count_index` is in
+  no `input_set_hash`, so record keys do not change. The fold copies each live
+  record's reference into the `.csnap` part header (`count_indexes`, field 9)
+  with no `.csnap` or HEAD version bump, and `decode_part` refuses a list that
+  is out of order, names a record twice, names a record none of the part's
+  level-1 entries come from, or holds a reference with a zero kind, container
+  version or size. `compat init` accepts a store that already holds the new
+  record versions, and still writes version 1 for both families. The sweeps
+  and retention delete a count-index object with the record that names it
+  (ADR-5255 decision 8, #5266). No writer in this release sets `count_index`,
+  so every record and part this build writes is unchanged. The index is
+  planned for logs only; metrics, spans, alerts and audit carry none (issue
+  #5265).
+- **The delete rules cover count-index objects (#5266, ADR-5255 decision 8).**
+  The unreferenced-part sweep lists `cidx/` beside `l1/`, the superseded-input
+  sweep deletes a superseded record's index with its parts, and retention
+  deletes every key under a tombstoned bucket's `cidx/<shard>/<hour>/` prefix
+  and verifies it empty before the tombstone goes. The HEAD-reachability gate
+  reads part headers' count-index references, less those in a retired hour.
+  A shard-level legal hold, written as `l0/`, `c/` and `l1/` prefixes, also
+  holds the shard's count indexes: the unreferenced-part sweep checks an
+  index against its hour's `l1/` prefix as well as its own key.
+  Only the logs signal carries count indexes (ADR-5255 decision 1), so the
+  sweeps and retention LIST `cidx/` for logs only; every other signal issues
+  the same requests it did before.
+  No writer emits index objects yet, so on a store this build wrote the
+  `cidx/` prefixes are empty and no delete changes.
+- **A logs resolve returns the count-index references of the snapshot parts it
+  read.** `SnapshotParts`, returned by `Catalog::resolve_pruned_with_parts`
+  and its siblings, now carries the `count_indexes` of the `.csnap` part
+  headers a logs resolve decoded, without those of a retired hour, at no extra
+  store request. Other signals collect and charge nothing.
+  `SnapshotParts::count_index_groups` groups the served level-1 entries by
+  (shard, ingest hour) with their content hashes, before window pruning for
+  folded hours, and answers each group with the single reference that claims
+  it, `Missing`, `Overlapping`, or `NotCollected` for an hour whose references
+  the resolve did not read. `served_set_equals_objects` is the set comparison
+  that decides an index is stale (ADR-5255 decision 9 steps 1 and 2, issue
+  #5267). The count-index reader reads them behind `--count-index-reads`, off
+  by default; no writer exists in this release, so it finds no index.
+- **Internal: the count-index reader behind `--count-index-reads` plans
+  `has_word` counts over a logs snapshot.**
+  `ravel_query::count_index_read::plan_count_index_read` takes the snapshot
+  and `SnapshotParts` a logs resolve returned, one query token and an
+  event-time window that must be exactly the scan's row filter for the
+  statement, and reads each claimed `.cidx` object (its tail, a second read
+  only when the codec asks, the DICT block for the token, and the payload only
+  when per-block counts are needed), plus SKIP_IDX level 0 of every object
+  that straddles a window edge, whatever its size (ranged above the fetcher's
+  block-range threshold, one whole-object read at or below it). It decides
+  each (shard, ingest hour) output once, as `covered`, `erasure_pending`,
+  `missing`, `corrupt`, `stale`, `overlapping`, `incompatible`, `unindexed`,
+  `not_collected` or `reservation_refused`, and returns the covered count, the
+  scan list (whole segments and edge blocks), the erasure verify list (blocks
+  with a non-zero count, each with the block count OBJECTS states for the
+  caller to check), and the reason, the served segments and the index and
+  SKIP_IDX GETs and bytes per output (ADR-5255 decisions 4, 9 and 10, issue
+  #5267).
+- **`--count-index-reads` answers `has_word` counts from the count index.**
+  With the switch on (off by default, `RAVEL_COUNT_INDEX_READS`), `SELECT
+  count(*) FROM logs WHERE has_word(body, '<word>')`, alone or ANDed with `ts`
+  bounds, plans a `CountIndexExec` that counts covered outputs from their
+  `.cidx` objects (reading the block index and edge blocks of objects that
+  straddle the window), reads the in-window blocks that hold the word for
+  erasure-pending outputs, and scans everything else, all under the scan's own
+  row filter and pending erasure predicates over the merged resource, scope
+  and record view. The statement's request and byte limits are checked after
+  every read the shortcut makes, and a segment in the window whose recorded
+  format version this build cannot read fails the statement with the scan's
+  `UnsupportedVersion` error before any read, even when the index alone could
+  count it. Flight SQL statements and any other filter or aggregate plan
+  today's scan. `POST /api/v1/sql` reports `stats.countIndex` (outputs per
+  reason, covered rows, and the index's GETs and bytes by phase), and
+  `/metrics` counts outputs in `ravel_logs_count_index_outputs_total{reason}`.
+  The reader reserves every `.cidx` read through the statement's memory budget
+  (a refusal is the `reservation_refused` outcome, and the output is scanned),
+  skips a forced segment wholly outside the window, and verifies only the
+  blocks of a straddling erasure-pending object its bounds keep. An output
+  none of whose served objects can hold a row of the window is not read at
+  all, so a narrow window over a long resolve issues no `.cidx` GET for the
+  hours outside it and cannot be refused by `max_s3_requests` on their account
+  (ADR-5255 decisions 9, 10 and 12, issue #5267).
+- **`sys/compat` knows the `didx` family, and `compaction-record` and
+  `rewrite-record` can be activated to 3 and 2 (ADR-5255 decision 6).**
+  `didx`, the derived-index container of the logs count index, has baseline 0,
+  "write no index": `compat init` writes no entry for it, so an existing
+  store's `init` is unchanged, and `compat activate --family didx --version 1`
+  inserts the entry. That activation refuses with `PrerequisiteNotActive`,
+  naming the missing step, until `compaction-record` is active at 3 and
+  `rewrite-record` at 2, and activating `rewrite-record` 2 refuses until
+  `compaction-record` is active at 3. `compat activate` refuses version 0 for
+  any family (`ZeroTarget`). `rewrite-record` is now a content-versioned
+  ceiling: the erasure rewrite writes version 1 records whatever the active
+  version, and is refused only when that version is one the build cannot
+  write. The force 2 re-encode runs with `compaction-record` active at 2 or 3.
+  Activating `compaction-record` at 3 ends binary rollback below this release,
+  and `compat activate` prints that limit (`binary_rollback_limit` in
+  `--json`). No writer stores an index in this release, so logs, alerts and
+  audit data are written as before; `/metrics` renders `didx` as a known
+  `family` label of the `ravel_compat_*` series.
+- **The S3 adapter takes its whole-object read cap as a setting (ADR-5259).**
+  The cap a whole-object read is split at is now
+  `S3HttpConfig::max_whole_read_bytes`, set on `ravel-server` with
+  `--s3-max-whole-read-bytes` (`RAVEL_S3_MAX_WHOLE_READ_BYTES`), which refuses
+  a value below 1048576 or above 67200000 at startup. Its default rises from 8
+  MiB to 64 MiB (#5331; ADR-5259, Outcome, has the figures).
+  `S3HttpConfig::max_request_body_bytes` is removed: the cap is no longer
+  derived from the request timeout, which now only sets its upper limit.
+- **`/metrics` shows whether log piece coalescing engages.**
+  `ravel_ingest_log_piece_merges_total` and
+  `ravel_ingest_log_piece_merge_inputs_total` count the merges a log shard
+  buffer made of small columnar pieces and the pieces folded into them, and
+  `ravel_ingest_log_piece_merges_refused_total` counts the runs that reached
+  a coalesce mark and that a merge rule left unmerged, by `reason`:
+  `dictionary`, `two_blobs`, `directory_bytes` or `copy_cost`. Only runs of
+  submitted pieces are counted: pieces handed back between shards form runs
+  of their own, which merge but are not counted (issue #5304).
+- **`ravel-server --maintain-unit-cpu-low-priority` runs the CPU steps of a
+  compaction unit held on its CPU share on low-priority threads (#5350).** The
+  flag, and the `rlog_unit_cpu_low_priority` compactor setting it sets, act on
+  a logs or audit unit that the scatter route builds while the process ingests
+  and holds the unit on its CPU share; not in `--mode maintain`, with a share
+  of 1.0, or for a unit widened for its deadline. Such a unit gets one permit
+  per usable core, and every step the unit CPU budget counts (the spill's
+  decodes and pushes, and the build's entry listings, scratch reads, window
+  steps, segment encodes and read-backs) holds one and runs on the
+  `ravel-maint-cpu-N` threads at nice 19, its encodes and read-backs with no
+  read gate permit. Its spill can run up to one more worker than the physical
+  cores where that is above the share and fits the unit's memory: 5 on 8 vCPUs
+  of 4 physical cores at a share of 3. The flag is refused together with
+  `--maintain-unit-cpu-budget`. It sets nice 19 and does not set the idle
+  scheduling policy. The `scatter route built the unit` line gains
+  `cpu_low_priority` and `cpu_sched_policy`, and `spill_worker_bound` gains
+  the value `physical_cores`. With the flag off nothing changes. On two nodes
+  of 8 vCPUs on 4 physical cores ingesting 150,000 log lines/s, one with the
+  flag and one without (measured 2026-12-20, one run), the node with it
+  compacted each full hour in 2,961 to 3,304 s against 3,429 to 3,633 s, and
+  neither dropped a line. Ingest's async workers still waited 0.71 to 0.75
+  times their run time for a CPU near the end of a build, against 1.04 to 1.12
+  without the flag and 0.06 to 0.08 with ingest alone. The target set before
+  the run was at most 0.45, so the flag is off by default.
+- **`RavelCluster` selects the default acknowledgement mode (#5365).**
+  `spec.gateway.defaultIngestMode: strict` (or `buffered`) renders
+  `--default-ingest-mode` on the gateway Deployment, the one tier the operator
+  runs that serves OTLP and OTAP ingest, and rolls its pods; `strict` is the
+  setting for zero acknowledged loss in a crash. Unset renders no flag, so an
+  operator upgrade rolls no pods, and a 0.39.0 server image then runs
+  `buffered` where 0.38.1 was strict. The operator does not check the image's
+  version: set the field only with a `ravel-server` 0.39.0 or later image,
+  since an older one refuses the flag and the gateway pods restart-loop.
+- **An alert pages when a flush is dropped after its buffered rows were
+  acknowledged (#5370).** A buffered write is answered before its flush, so a
+  flush that is abandoned unwritten loses those rows with no error reaching
+  any client. The shipped rule file `deploy/prometheus/ravel.rules.yaml` now
+  has a `ravel-ingest-loss` group whose `RavelIngestAcknowledgedRowsDropped`
+  alert, severity critical and with no `for:`, fires on any increase of
+  `ravel_ingest_abandoned_retry_exhausted_total`,
+  `ravel_ingest_abandoned_queue_deadline_total`,
+  `ravel_ingest_abandoned_hour_bound_total`,
+  `ravel_ingest_abandoned_stale_provisioning_total` or
+  `ravel_ingest_abandoned_input_rejected_total`, by signal. A flush that held
+  only strict waiters answers them with an error and loses nothing
+  acknowledged, so the alert can fire without loss. Four rarer losses move
+  other counters and do not fire it: a lost encode job, an unfinished
+  shutdown drain, a raised format floor and a `sys/compat` refusal. The
+  troubleshooting guide names the counter for each. The standalone Grafana
+  dashboard graphs the five counters as one series, and the observability
+  and troubleshooting guides describe the alert and what to do.
+
+### Changed
+
+- **A `ts`-ordered TopK over logs no longer opens a row-group unit its bound
+  excludes.** With a read cache wired, `ORDER BY ts [DESC] LIMIT k` publishes
+  a planned object's row groups as units. Each unit now carries the least
+  stored minimum and greatest stored maximum `ts` of its own blocks, and a
+  partition that takes a unit the TopK's current bound strictly excludes does
+  not open it, so the scan phase issues no GET for it, where before it tested
+  the whole object's catalog span, fetched the unit and skipped its blocks
+  afterwards. Apart from the small objects in the next entry, what the plan
+  phase reads is unchanged: an object it reads whole is still read whole
+  before any unit is taken. A unit with a block that has no stored bounds, or
+  inverted ones, is never excluded this way. On that route
+  `stats.pruning.segmentsSkippedByThreshold` still counts units not opened,
+  now more of them, and three counters are new: `blocksSkippedBeforeFetch`
+  (the blocks those units own, for which the scan phase issued no GET),
+  `thresholdUnitsFetched` (planned units opened under the confirmed threshold)
+  and `thresholdUnitsDecoded` (of those, the units that decoded a block).
+  Results are unchanged (ADR-5173 decisions 1, 2 and 6, issue #5173).
+- **A `ts`-ordered TopK over logs no longer reads a small object in its plan
+  phase.** A logs object at or under the plan's whole-object bound is planned
+  only when the scan holds fewer such objects than partitions, and that plan
+  reads the object whole, unless a key index shows a key absent, before any
+  row is returned. Under `ORDER BY ts [DESC] LIMIT k` with a read cache wired,
+  such an object is now left unplanned whatever the partition count: it is one
+  unit, tested on its catalog `ts` span when a partition takes it, read with
+  one whole-object GET from the store (none on a warm read-cache hit) when the
+  TopK's bound does not exclude that span and not read when it does. For those
+  statements the plan entry's `wholeObjectWireBytes` no longer counts such
+  objects, and `stats.pruning.unplannedSegmentsOpened` counts the ones the
+  scan opened. A statement with no `ORDER BY`, a TopK on another column, a
+  TopK the scan does not confirm and a scan with no read cache plan such
+  objects as before. Results are unchanged (ADR-5173 decision 1, issue #5173).
+- **A `ts`-ordered TopK over logs whose objects overlap in time no longer
+  takes the whole-segment fast path.** A full-window logs statement with no
+  filter but text matches skips the plan phase and assigns whole objects to
+  partitions, where a TopK's bound can skip an object only on its catalog `ts`
+  span. Under `ORDER BY ts [DESC] LIMIT k` with a read cache wired, the scan
+  now runs the plan-then-stripe path instead when at least one relevant object
+  is above the plan's whole-object bound and more relevant objects than
+  `target_partitions` have catalog `ts` spans that share an instant. There the
+  plan reads the tail of each object above the bound, and the TopK's bound is
+  tested against each run of row groups before the run is fetched. A
+  `ravel-cli` built with the `sql-explain` feature shows
+  `fast_path_rejected_topk_threshold` once per partition for such a scan, and,
+  for a scan with a confirmed `ts` TopK and a read cache, the largest number
+  of relevant spans that share an instant as `overlap_depth=N`. A TopK with no
+  more than `target_partitions` spans sharing an instant, a scan that plans no
+  object (which includes the `request-minimal` fetch policy), a scan with no
+  read cache and a statement with no confirmed `ts` TopK keep the fast path. A
+  statement with a `LIKE '%lit%'` filter on a declared string column and a
+  decoded cache that moves this way does not serve its deferred columns from
+  that cache when the scan holds an object at or under the bound. Results are
+  unchanged (ADR-5173 decision 2, issue #5173).
+- **`/api/v1/sql` reports which logs opens a scan's GET bytes went to.** The
+  `scan` entry of `stats.phases`, and of each table's `phases` in
+  `stats.signals`, gains `thresholdUnitWireBytes` with
+  `thresholdUnitGetRequests`, the GETs of the opens of planned units under a
+  confirmed `ts` TopK, and `unplannedWireBytes` with `unplannedGetRequests`,
+  the GETs of the opens of unplanned units. Both pairs are wire bytes as
+  transferred and store GET calls, inside the entry's `s3GetWireBytes` and
+  `s3GetRequests`; the bytes in neither pair are the entry's other reads, a
+  fast-path open among them. `stats.pruning` gains `unplannedSegmentsOpened`,
+  the scan's `segments_unplanned` count. `LogsScanExec` publishes the four
+  figures as `threshold_unit_wire_bytes`, `threshold_unit_get_requests`,
+  `unplanned_wire_bytes` and `unplanned_get_requests`. An open of either kind
+  charges a child of the scan entry's accounting handle (the new
+  `ravel_types::accounting::QueryAccounting::child`), which applies each
+  charge to its own counters and to the entry's in the same call, so the entry
+  and the statement total are charged as they were: a GET's request when it is
+  issued and its bytes when the response arrives. Results are unchanged, and
+  so is every existing figure of a statement that runs to its end, except the
+  plan entry's GET figures on the fast path. Its serve-if-fits directory read
+  now charges the plan entry as it runs, so a read dropped part way is counted
+  where it was not. Internal: `ravel_sql::stats_json::phase_costs_json` now
+  takes a `ravel_sql::PhaseCosts`, which `SqlOutcome::phase_accounting` and
+  `SignalStats::phases` now are; it dereferences to the
+  `PhaseAccountingSnapshot` they were (ADR-5173 decision 6, issue #5173).
+- **`has_word` skips the tokenizer on ASCII rows that lack the word's bytes.**
+  When the rows of a block still selected number at least a tenth of its
+  page's rows (or of its dictionary's entries), the logs reader first searches
+  that string column's page, or its dictionary once, for the query tokens'
+  bytes, ignoring ASCII case. It then rejects, without tokenizing, an
+  all-ASCII row that lacks a needle the match needs. For a `has_word` whose
+  word has several tokens (a phrase), that is a row missing any of its three
+  longest distinct tokens, even if it holds the others. For an `OR` of
+  `has_word` calls, only each word's longest token is searched, and a row
+  holding none of those is rejected. Every other row is matched as before, so
+  results are unchanged. This covers `has_word` and an `OR` of up to eight
+  `has_word` calls on one column whose words all hold a token. A top-level
+  `AND` of `has_word` calls is split into separate arms and each gets the
+  pre-check; only a predicate tree (how a `NOT` or a nested combination
+  arrives) gets none. On the 1B searchbench tenant this cut server CPU by 30
+  to 37 percent on the three word-predicate statements measured (ADR-5009,
+  2026-12-15 amendment, issue #5198).
+- **The fold reads a bucket's commit records concurrently.** Up to 8 L0
+  commit-record GETs (`fold_bucket_concurrency`, which no flag sets) of one
+  `(shard, hour)` bucket are in flight at once, merged in listing order, so
+  the fold writes the same HEAD and parts as before. `catalog fold` reports
+  the record reads as `commit_record_gets`, also counted in `get_requests`.
+- **`ravel-cli load --parquet` decodes only the mapped columns.** Logs,
+  metrics and spans loads read the Parquet columns the load uses from the
+  `--mapping` and skip the rest. What is written does not change for a
+  readable file. One class of input differs: a column the mapping does not
+  name whose pages are corrupt or fail to decode used to fail the load with a
+  read error, and now loads, because that column is never read. A schema-level
+  failure still fails early, since the whole schema is converted when the
+  footer is read. The load summary prints `input_columns_total` and
+  `input_columns_read`, which reads `none (no row groups)` for a file with no
+  row groups.
+- **The unit CPU budget's idle tier admits a step only on measured idle CPU.**
+  With `--maintain-unit-cpu-budget` and `--maintain-unit-cpu-idle-cores` on,
+  an idle permit used to be handed out whenever the compaction permits held
+  were fewer than the usable cores, so ingest load went uncounted: on a node
+  of 8 vCPUs on 4 physical cores with ingest using about 4 vCPU, units held up
+  to 5 idle permits, and one unit's nice-19 steps ran 524 s on a CPU in 1,984
+  s. Now the process also measures its own CPU over a 250 ms window
+  (`/proc/self/stat`, less the maintenance CPU pool threads' own time) and
+  hands out an idle permit only while that shows at least one idle core more
+  than the idle permits already held. A step asks only when no share permit of
+  its unit is free (tests
+  `no_idle_permit_while_the_cpu_source_reports_the_cores_busy` and
+  `idle_permits_stop_at_the_measured_idle_capacity_not_at_the_usable_cores_less_the_share`).
+  Each share step more running now than when the measured window began takes
+  one core off the figure, since the window counted a step that started inside
+  it for at most part of its length. A share step counts from its first
+  instruction on its thread to its return, not from when its permit was handed
+  out, so steps that return and are replaced inside the window take nothing
+  off, and a permit handed out before the window counts once its step starts
+  (`share_steps_started_since_the_window_began_count_against_the_measured_idle_cpu`,
+  `share_steps_replaced_inside_the_window_take_no_core_off_the_measured_idle_cpu`,
+  `a_share_permit_handed_out_before_the_window_counts_once_its_step_starts`).
+  A window whose two reads are more than two windows apart, after a stretch
+  with no idle request, gives no figure and so no idle permit
+  (`a_read_more_than_two_windows_after_the_last_gives_no_idle_permit`). Idle
+  capacity is the physical cores that the CPUs of the process's affinity mask
+  sit on, read from the sysfs CPU topology, capped by the usable cores and so
+  by a cgroup CPU quota floored to whole cores: a low-priority step on the SMT
+  sibling of a busy core slows the thread beside it whatever its nice value.
+  On that node ingest at 4 vCPU leaves no idle core
+  (`the_proc_source_measures_the_process_less_its_idle_tier_threads_on_physical_cores`),
+  and a quota or a one-thread-per-core mask is not halved
+  (`capacity_is_the_physical_cores_of_the_affinity_mask_capped_by_the_usable_cores`).
+  Off Linux the CPU is not measured: a unit gets no idle tier and runs on its
+  share alone, and the maintenance CPU pool is not started
+  (`a_process_that_cannot_measure_its_cpu_builds_no_idle_tier`,
+  `a_process_that_cannot_measure_its_cpu_hands_out_no_idle_permit`). The share
+  tier and both flags' defaults are unchanged. The "scatter route built the
+  unit" line also reports `cpu_busy_oncpu_ns` and `cpu_idle_busy_oncpu_ns`,
+  the thread CPU time of the steps timed by `cpu_busy_ns` and
+  `cpu_idle_busy_ns`, at most their wall time up to the skew between the two
+  clocks, so a tier whose steps wait for a CPU shows on-CPU time below its
+  wall time (`a_step_reports_its_on_cpu_time_beside_its_wall_time`,
+  `f2_scatter_idle_tier_follows_the_measured_cpu_and_logs_on_cpu_time`); they
+  are 0 off Linux and with the budget off (issue #5202).
+- **A log shard buffer converts a write of the other shape, which direct
+  decode makes possible.** A buffer holding rows that receives a columnar
+  batch converts its rows into batches ahead of it, and a buffer holding
+  batches converts the rows it receives (ADR-5213 decision 6). The conversion
+  first refuses, with `StreamIdCollision`, rows that carry one stream id with
+  two `stream_attrs` blobs, then rows whose blob differs from the other side's
+  for the same stream id. A refused buffered write, which has no waiter, is
+  dropped, logged at WARN and counted by reason in
+  `ravel_ingest_lines_refused_without_waiter_total{mode,signal,reason}`.
+  Handed-back records refused the same way are counted there too and logged at
+  ERROR. A strict write refused at conversion is answered with the error and
+  not counted. The `conversion_limit` reason labels every other failure to
+  convert rows into batches. The conversion ends a batch before its value
+  bytes would pass the `u32` offset range, refusing the incoming write with
+  `SegmentBuild` when one record alone would, and once its validity bitmaps
+  outweigh its rows' estimated bytes. Internal:
+  `LogIngestRouter::submit_pieces` takes columnar pieces already split by
+  shard with the caller's pending-ack permit, and hands back the pieces and
+  the permit, with its byte charge refunded, when the route view gives another
+  shard count; `peek_shard_count` reads that count without touching the view.
+  `POST /v1/logs` submits the requests it can decode directly through
+  `submit_pieces` by default (#5223, #5226).
+- **Direct decode of OTLP/HTTP logs is on by default.** `POST /v1/logs` now
+  walks each request straight into columnar pieces unless the server is
+  started with `--logs-direct-decode=false`, which restores the row path; the
+  bare `--logs-direct-decode` still means on. In the cluster run at 140k
+  lines/s on one n2d-standard-8 with compaction running, the direct path
+  dropped no lines where the row path dropped 8.8% to 10.6% in every
+  compaction hour, and used 2.76 vCPU of server CPU before compaction against
+  3.91 (T7 readout, issue 5225). Peak server memory in that run was 6.42 GiB
+  with direct decode, still rising when the run ended, and 5.99 GiB without.
+  gRPC logs and every other signal are unchanged (ADR-5213 default-on
+  amendment, issue #5226).
+- **A log shard buffer merges small columnar pieces.** The direct OTLP/HTTP
+  log path (`--logs-direct-decode`) hands each shard one piece per request,
+  and each piece carried its own column directory and validity bitmaps.
+  Once the small pieces at the end of a shard buffer reach 4,096 rows or
+  4 MiB of buffered estimate, the buffer now replaces them with one batch
+  holding the same rows in the same order. The stored objects, every
+  write's acknowledgement and the buffered byte charge are unchanged. A
+  merge is skipped where the merged batch would hold more column directory
+  and bitmap bytes than the pieces, or would copy more than 64 rows and
+  cells per column instance it removes, where the copy costs more CPU than
+  the encode saves. At ADR-2467's sparse shapes, at every shape where the
+  walker builds 500-row pieces, they now peak at or under the row flush:
+  27.9 MB against 29.4 MB at 20,000 rows and 1,000 keys, where they peaked
+  at 35.2 MB unmerged. At 10,000 keys the 1,000-column cap routes every
+  request to the row path, so no piece is built there (ravel-ingest test
+  `mixed_shape_memory`, ADR-5213 and ADR-2467 coalesced pieces amendments,
+  issue #5285).
+- **Read-side CRC-64/NVME verification in the S3 adapter uses a SIMD
+  implementation.** The digest recomputed over the body of a full-object
+  read that came back with a stored `x-amz-checksum-crc64nvme` is now
+  computed by the `crc-fast` crate, which uses carry-less multiplication
+  instructions where the CPU has them, in place of a
+  one-table-lookup-per-byte loop (ADR-5259 task T1b, issue #5289). The digest
+  is identical: tests compare it with the former table implementation on
+  random bodies of up to 70,000 bytes, and a mismatch is still
+  `StoreError::Corrupted`. `crc-fast` 1.10.0 becomes a
+  direct dependency of `ravel-object-store`; it was already in the dependency
+  graph at that version under `object_store`.
+- **A compaction unit that can take the scatter route stays on the CPU
+  share.** While ingest is active, a logs or audit unit that fits its
+  admission limit at no grant on `--maintain-cpu-share`'s cores is now held
+  alone on the share's cores, with `cpu_share_reason="share_route"`, whenever
+  it can take the scatter route, even where more cores would let it fit. Its
+  plan line says `deadline_fits=true` when some count above the share would
+  have fit and `false` when none would, and it logs the forced-admit warn
+  line. `ravel_maintain_compaction_deadline_widened_total` no longer counts
+  such a unit. A unit that cannot take the route
+  (`--no-maintain-rlog-scatter`, no scratch directory, a stored-size segment
+  target below the memory split target, or a bucket with a remembered route
+  refusal, `share_route` lifetime abandon or lifetime abandon of a
+  route-priced attempt) is still widened to the least core count that fits, or
+  to the whole machine. On three nodes of 8 vCPUs on 4 physical cores on
+  default settings (measured 2026-12-18), widening ramp-hour units that could
+  take the route coincided with 13,745,328 lines dropped at 160,000 lines/s
+  and 5,931,200 at 150,000 lines/s, while the one unit on all 8 vCPUs built
+  about 16% faster than the units held on 3 cores on the same node (one unit).
+  With route units held on the share, one such node (n2d-standard-8) on
+  default server settings dropped nothing at 150,000 lines/s in two runs of 7
+  hours each (measured 2026-12-19 and 2026-12-20). The load writer asked for
+  buffered acknowledgement with `x-ravel-ingest-mode: buffered`; no strict run
+  at that rate was measured. Compaction kept up with about 2% to spare in the
+  first run (3,518 to 3,536 s for each hour of data) and did not keep up
+  throughout the second (3,560 to 3,633 s for the last four full hours, where
+  anything above 3,600 s falls behind), so compaction has no headroom on such
+  a node at that rate (ADR-3853 route-first amendment, issue #5325).
+- **Compaction admission prices a route unit's one-unit grant with the route
+  model.** While ingest is active, the one-unit grant (`k = 1`) on
+  `--maintain-cpu-share`'s cores of a logs or audit unit that can take the
+  scatter route is now priced by the scatter route's model, or its budgeted
+  model under `--maintain-unit-cpu-budget`, instead of the two-level merge
+  model. Every grant of more than one unit keeps the two-level price, and no
+  unit's `k`, resident ceiling or cores change. A full-hour unit of
+  137,262,256 rows on the default 3 of 8 cores is priced at 947.1 s where it
+  was 6,096.6 s, and is planned `cpu_share_reason="share"` at `k = 1` on the
+  share's 3 cores, not forced and with no forced-admit warn line, where it was
+  planned `share_route` on the same grant (predicted from the models).
+  `share_route` now starts where that price passes the admission limit: from
+  313,043,479 rows on a 3-core share and 208,695,653 on a 2-core share with
+  the unit CPU budget off (predicted). A lifetime abandon of a unit admitted
+  on the route price records a new per-bucket record,
+  `route_priced_abandoned`, and the bucket's next attempt is priced by the
+  two-level model as a unit that cannot take the route, and widened when it
+  fits at no grant on the share at that price. The plan line `compaction unit
+  planned under a CPU share` gains `estimate_secs` and `estimate_model`
+  (`route` or `two_level`), and the forced-admit warn line gains
+  `estimate_model` and the worker counts of that model. A unit whose route
+  price fits but whose grant is not free now waits with `reason="no_slots"`
+  where it waited with `reason="estimate"`. Whole-machine plans (idle
+  widening, `--mode maintain`, a share of 1.0) are unchanged. As an admission
+  price the route model is measured on a 3-core share only: three units there
+  took 0.912 to 0.924 of it with the budget off, while units on 4 cores took
+  1.20 to 1.24 times it and one on 8 cores 2.11 times (measured 2026-12-18);
+  one full-hour unit took 0.917 of it with the budget off and one 0.64 of the
+  budgeted model with the budget on (measured 2026-12-19). The route price on
+  a share of more than 3 cores is not measured.
+- **The default `--s3-max-whole-read-bytes` is now 64 MiB (ADR-5259 T3).** A
+  whole object up to 64 MiB (67108864 bytes) is read in one GET and
+  checksum-verified, where 0.38.1 had a fixed 8 MiB cap, with no flag, and
+  split it into several GETs that were counted in
+  `ravel_store_get_unverified_total`. On the measured 1B searchbench tenant a
+  full scan issues 435 GETs instead of 1,584, with cold wall time within 6% of
+  the 8 MiB default either way (pooled-median ratios 0.974 to 1.059, issue
+  #5259 comment 7856828070). A `ravel-server` on links slower than about 38
+  Mbps per connection should set `--s3-max-whole-read-bytes` lower;
+  `--s3-max-whole-read-bytes 8388608` restores the earlier behaviour.
+  `ravel-cli` and the operator's own store client read with the same 64 MiB
+  cap and have no flag to lower it.
+- **Full log scans take objects from a shared queue, largest first (#5335).**
+  A log scan over whole objects with no filter, limit or top-k now takes them
+  from a shared queue, largest first, so the end of the scan no longer waits
+  on the partition dealt the most bytes. On a 1B-row log tenant a cold full
+  scan went from 9.34 s to 8.04 s, pooled median, with the same requests and
+  bytes (issue #5335 comment 7870435023).
+- **Upgrade: an OTLP or OTAP request that names no acknowledgement mode is now
+  buffered (#5361, ADR-5361).** Affected: every client that sends no
+  `x-ravel-ingest-mode` header, which includes an OpenTelemetry Collector or
+  SDK exporter left at its defaults. Such a request was strict: answered once
+  its data object and commit record were in object storage, with a commit
+  token. It is now answered once admitted to memory, with no commit token, so
+  a crash can lose acknowledged rows. At the default flush settings that is
+  about 2 s plus the flush for a buffer with at least 256 KiB of estimated
+  object bytes, and about 40 s plus the flush for a smaller one, which is also
+  how long a small write can take to become queryable. `--max-flush-delay`,
+  `--max-flush-delay-idle`, `--min-flush-bytes`, `--adaptive-flush-delay` and
+  a flush the `--max-queued-flushes` cap defers all move it. With
+  `--idle-flush-byte-floor` set to a non-zero value (it shipped before
+  0.38.1), a buffer below that floor waits up to 1 h (`max_flush_lifetime`)
+  before its flush opens, so its acknowledged rows can be lost for up to 1 h
+  plus the flush; that was harmless while a request without a header was
+  strict. An operator who sets the floor decides on strict before upgrading,
+  and the startup log line names the 1 h window when the floor is set. A
+  shutdown that overruns `--shutdown-timeout` (25 s by default) loses what is
+  still buffered, so a restart can lose acknowledged rows as well as a crash.
+  Acknowledged rows can also be lost without a crash, when a flush cannot
+  complete within its time budget (docs/consistency-model.md, buffered mode).
+  `ravel-server --default-ingest-mode strict` (environment
+  `RAVEL_DEFAULT_INGEST_MODE=strict`) restores the old behaviour for every
+  request without a header; on a cluster the operator manages, set
+  `spec.gateway.defaultIngestMode: strict` on the `RavelCluster`. A client can
+  also send `x-ravel-ingest-mode: strict` per request. Unchanged: a header
+  value Ravel does not know is strict, a request with a non-empty
+  `x-ravel-idempotency-key` and no mode header is strict (the OTLP/gRPC and
+  OTAP entry under Fixed has how a repeated mode header resolves), and
+  Prometheus Remote Write ignores the flag and is always strict. The server
+  logs the default mode it runs with once at startup. The shipped demo, chaos,
+  disaster-recovery and compatibility scripts and the Antithesis drivers now
+  ask for strict where they read a commit token or query right after a write.
+
+### Removed
+
+- **The kind development environment and CI use RustFS as the only fake S3
+  backend; floci support was removed** (issue #5287). `scripts/kind-up.sh`
+  deploys `deploy/k8s/rustfs.yaml` by default and refuses any other
+  `RAVEL_FAKE_S3_BACKEND` value, `deploy/k8s/floci.yaml` and the
+  `floci_contract` test are gone, and the `object-store-contract` CI job no
+  longer starts floci. Production never used floci.
+
+### Fixed
+
+- **A worker polling Ravel Agents no longer takes over a turn that another
+  worker has just begun.** When a takeover lost its HEAD write to the owner's
+  new turn, it was applied again without checking that turn. The owner's
+  commit was then refused `ownership_lost` although its lease had not run
+  out, its work was discarded, and the turn ran again: an `at_least_once`
+  tool could execute twice and a `manual` one could end in doubt. The retry
+  is now refused and the takeover is decided again on the new state. (#3415)
+- **Test harness only: the agents simulation no longer reports a correct
+  commit as `OwnershipLost`.** No shipped binary changes. When a stale
+  worker's commit was refused after a takeover and the new owner then
+  committed and died before its answer arrived, the driver's reference had
+  already counted the refused commit as applied, so some seeds of the
+  worker-kill schedule failed. The runtime was correct. The driver now keeps
+  that refused commit away from the reference, and reports a commit that
+  applies after ownership moved and never answers.
+- **`ravel_capabilities` lists the Ravel Agents tools on a server that serves
+  them (#3444).** With `--mcp --agents`, `tools.enabled` now names the six
+  agents tools after the nine query tools, matching `tools/list`. A client that
+  starts with `ravel_capabilities`, as the server instructions say, can now find
+  them. Without `--agents` the answer is unchanged.
+- **The server log names the cause of a SQL storage error that crossed a
+  DataFusion exchange.** A failed read under a `GROUP BY` or another
+  repartitioned plan was logged as only the redacted client message, such as
+  `upstream storage temporarily unavailable`. The log line now carries the
+  object key and the store's own error, as it already did for other plans.
+  Client responses do not change. (#4174)
+- **Direct decode of OTLP/HTTP logs refuses a body or severity text past 4 GiB
+  and keeps no spare buffer capacity.** Stored data and answers do not change.
+  `ColumnarCellAppender::end_record` stored a record's body and severity text
+  unchecked, so a piece whose text passed `u32::MAX` bytes wrapped its
+  offsets; it now refuses the record with `CellAppendError::Batch`, naming the
+  column, and poisons the appender (test
+  `an_oversize_body_or_severity_text_is_refused`).
+  `ColumnarCellAppender::finish` now shrinks every column to its length: a
+  1,024-row piece of ten attributes over 1,000 sparse keys holds 498,970 heap
+  bytes, down from 627,622 (test `a_finished_piece_holds_no_spare_capacity`).
+  `ColumnarLogBatch` equality now compares residual attribute floats by bit
+  pattern, so a batch holding a NaN residual equals itself (test
+  `a_batch_holding_a_nan_residual_equals_itself`) (issue #5246).
+- **A log hand-back merge that stops partway closes its piece run.** The
+  batches it already merged into the shard buffer are no longer left in an
+  open run, where the next submitted piece could fold them into a counted
+  merge of submitted pieces. No shipped path reaches that early return today:
+  after the buffered rows are converted, no handed-back batch can be refused.
+  (#5310)
+- **A columnar log write is charged the lengths of the buffers it owns.** The
+  ingest byte budget and a log shard buffer's memory backstop charged each
+  columnar attribute cell a `(String, AttrValue)` header and its column name,
+  which a columnar batch does not hold. A columnar batch is now charged the
+  length of each buffer it owns times its element width, plus its
+  `ColumnarLogBatch` struct once. Row writes are charged as before. The size
+  trigger is unchanged; a columnar buffer that used to reach the memory
+  backstop first now reaches it later, so the same byte limit holds more log
+  data; resident memory per charged byte is not measured.
+  `ravel_ingest_buffered_bytes_total` reports the new figure for columnar log
+  writes, so it reads lower for the same data. The write gate reads the same
+  figure as a flush's input bytes, so a columnar log flush under the default 1
+  MiB inline floor now encodes inline with about 1,435 rows where it held
+  about 409 before (records modeled on the logs_ingest_cpu bench's cluster
+  shape; median inline encode 14.85 ms against 5.31 ms on an x86_64 16-vCPU
+  host).
+- **OTLP/gRPC and OTAP read the idempotency key and a repeated mode header as
+  OTLP/HTTP does (#5361).** An `x-ravel-idempotency-key` whose value is not
+  valid text was dropped over gRPC, so it recorded no marker and a retry wrote
+  the rows again. Its bytes now count as the key on every transport: a request
+  with such a key and no mode header is strict, a logs or traces export
+  records its marker and a retry with the same key replays the stored commit
+  token, and on a logs or traces export a key over 128 bytes is refused
+  (`INVALID_ARGUMENT` over gRPC, 400 over HTTP); a metrics export and OTAP
+  apply no length limit to the key. An `x-ravel-ingest-mode` header sent more
+  than once was read from its first value over HTTP and its last over gRPC; it
+  is now strict on both unless every value is the same, and then that value
+  decides. A repeated key header is read from its first value on both.
+
+## [0.38.1] - 2026-12-16
+
+### Fixed
+
+- **The catalog record caches charge the shared memory budget instead of
+  carving it.** In 0.38.0 the record caches' process-wide budget (2% of the
+  memory budget by default) was carved out of the SQL and fetch memory whether
+  the caches held anything or not, so a statement whose memory sat near the
+  limit spilled to disk: ClickBench q33 went from 3.3 s to 7.4 s hot on a
+  25.8 GB budget. The caches now charge the shared budget for the bytes they
+  hold, and decline an entry when it is full
+  (`ravel_catalog_record_cache_declined_total`). An explicit
+  `--catalog-record-cache-max-bytes` above the shared remainder is refused at
+  startup (issue #5247).
+
+## [0.38.0] - 2026-12-15
+
 **Upgrade: `rate` and `increase` can give lower values on a new or reset
 counter (#3788).** On a float counter in its first minutes, or after a reset
 that follows a missed scrape, they now give what Prometheus 2.53 and later
@@ -30,8 +957,10 @@ it starts on this release:
   maintain one bucket should share one `--maintain-key-file`.
 - One that maintains exits at startup if, under the default
   `--late-commit-fence on`, `--gc-max-flush-lifetime` is not at its default,
-  or if `--gc-protection-horizon` or `--gc-grace` differ from the bucket's
-  `sys/gc`. Fix the flag, or set `--disable-maintenance`.
+  if `--gc-protection-horizon` or `--gc-grace` differ from the bucket's
+  `sys/gc`, or if the stored protection horizon does not cover the process's
+  `--clock-skew-allowance` and its maximum compaction lifetime. Fix the
+  flag, or set `--disable-maintenance`.
 - A `--mode gateway`, `--mode query` or `--disable-maintenance` process now
   refuses to start with `--maintain-scratch-dir`,
   `--maintain-scratch-max-bytes`, `--no-maintain-scratch-dir`,
@@ -44,16 +973,21 @@ See the entries under Changed.
 **Upgrade: compaction defaults changed wherever the maintenance loop runs
 (#3853).**
 
-- While a `--mode all` process ingests, its compaction units use at most
-  `--maintain-cpu-share` of the usable cores, default 0.375 rounded up (3 of
-  8, 2 of 4, 6 of 16; only 8 cores were measured), so compaction there is
-  slower while ingest is active. The exception is a large logs or audit
-  unit that the admission model says cannot finish on the share's cores:
-  it runs alone on the least cores above the share at which it fits, up to
-  the whole machine, counted by
-  `ravel_maintain_compaction_deadline_widened_total`. Size a host for that
-  case, not for the share alone. `--maintain-cpu-share 1.0` restores the old
-  behaviour. Startup refuses `--maintain-ingest-idle-secs 0`, and a share
+- While a `--mode all` process ingests, its compaction units derive their
+  worker counts from `--maintain-cpu-share` of the usable cores, default
+  0.375 rounded up (3 of 8, 2 of 4, 6 of 16; only 8 cores were measured), and
+  at most that many units run at once, so compaction there is slower while
+  ingest is active. The share does not cap the threads a unit runs at once;
+  the opt-in `--maintain-unit-cpu-budget` bounds a unit's CPU-bound steps to
+  it. The exception is a large logs or audit unit that the admission model
+  says cannot finish on the share's cores: it runs alone on the least cores
+  above the share at which it fits, counted by
+  `ravel_maintain_compaction_deadline_widened_total`. A unit that fits at no
+  core count stays on the share's cores when the scatter route can take it,
+  the default, and runs on the whole machine only when it cannot. Size a
+  host for that case, not for the share alone. `--maintain-cpu-share 1.0`
+  gives the units the whole machine, as `--mode maintain` does. Startup
+  refuses `--maintain-ingest-idle-secs 0`, and a share
   below 1.0 given with `--no-maintain-unit-admission`.
 - Unit admission is on by default: a logs or audit unit whose grant is not
   free waits for a later tick, and the later hours of its shard wait with it.
@@ -74,7 +1008,8 @@ See the entries under Changed.
 
 - When the process memory budget is known, the catalog's commit-record and
   compaction-record caches share one process-wide budget, by default 2% of
-  the memory budget, and the per-tenant cap is gone.
+  the memory budget but never below 90 MB, or 10% of a memory budget below
+  900 MB, and the per-tenant cap is gone.
   `--catalog-record-cache-max-bytes-per-tenant 45000000` restores the
   previous per-tenant ceiling under it.
 - On GCS the store stamp is the object's `timeCreated`, and `head` sends two
@@ -82,8 +1017,10 @@ See the entries under Changed.
 - The MCP tools `ravel_query_sql`, `ravel_search_logs`, `ravel_get_trace`,
   `ravel_explain_query`, `ravel_query_promql` and `ravel_find_labels` report
   a budget or memory refusal as `budget_exceeded` where they reported
-  `unsupported`. `ravel_analyze_timeseries` and `ravel_describe_data` report
-  a window too wide to resolve as `budget_exceeded` where they reported
+  `unsupported`; `ravel_query_promql` still reports a nested-subquery
+  evaluation budget refusal as `unavailable`. `ravel_analyze_timeseries` and
+  `ravel_describe_data` report a window too wide to resolve as
+  `budget_exceeded` where they reported
   `unavailable`, and `ravel_analyze_timeseries` reports a stored object
   outside the build's reader window as `unsupported` where it reported
   `unavailable`. A client that matches on the old class must change. The
@@ -97,6 +1034,1400 @@ See the entries under Changed.
 - Upgrade maintain processes before ingest, as for 0.37.0: during a rolling
   upgrade an older compactor writes the `BOOL` zero count back on the parts
   it outputs, until they are compacted again.
+
+**Known issue, unchanged from 0.37.0: `--no-declared-stat-aggregates` does
+not change `.cstat` (#4716).** For each declared `I64` and `BOOL` column, the
+statistics object a fold writes holds the min, the max and, up to 10,000
+distinct values a segment, every value with its count. For an `I64` column it
+also holds the sum. No setting withholds them. Under a compliance lock on the
+catalog keyspace these stay until the lock's retain-until. A lock scoped to
+`catalog/<signal>/HEAD` keeps `.cstat` out of the lock, but HEAD itself holds
+indexed key values; see the entries on the catalog HEAD and on `.cstat` under
+Fixed, which correct the 0.37.0 wording of this issue.
+
+**Known issue, carried from 0.35.0: a commit record that lands after its hour
+sealed is never compacted (#4561).** Such a late record is still served and
+kept. An erasure request whose window overlaps it does not complete while the
+record is stored, and a format floor stays down. Each plan counts the records
+it leaves out in `ravel_maintain_late_commit_records_total`, and this release
+adds `ravel_maintain_all_inputs_late_buckets_total` and the shipped rule
+`RavelMaintainAllInputsLateBuckets` for a bucket whose records are all late. A
+later release disposes of late records. The 0.37.0 note said no release
+implements the erasure deadline alarm; this release does: a request pending
+past the deadline counts in `ravel_maintain_erasure_requests_past_deadline`,
+and the shipped rule `RavelMaintainErasureRequestPastDeadline` fires on it.
+
+**Known issue: on Azure the store stamp moves on a metadata update (#5077).**
+Ravel reads a blob's `Last-Modified` as its store stamp, for the late-commit
+fence, GC ages and late-write checks. Azure moves that time on Set Blob
+Metadata and Set Blob Properties, so a metadata-only change to a sealed commit
+record re-stamps it and the fence then leaves the record out of every
+compaction plan. GCS reads the object's creation time from this release; see
+the Upgrade paragraph on other changes above.
+
+**Known issue, also in 0.37.0: `histogram_quantile` over an exponential
+histogram stored at scale 31 or above returns wrong bounds (#5143).** OTLP
+admission accepts any scale above -53, and the engine computes a positive
+scale's bucket bound with a 32-bit shift. At scale 31 the bounds come out in
+inverted order, and from scale 32 a release build returns `2^idx`. Neither is
+reported as an error.
+
+### Added
+
+- **A selective erasure request pending past its 72 h deadline now raises an
+  alarm.** A `--mode maintain` process exports
+  `ravel_maintain_erasure_requests_past_deadline`, the count of requests still
+  pending more than 72 h (`erasure_rewrite_deadline`, a fixed threshold) after
+  their acknowledgement, and
+  `ravel_maintain_erasure_oldest_pending_request_age_seconds`, both by signal
+  and both 0 when nothing is pending. Each request past the deadline logs one
+  `WARN` line per maintenance tick naming its request id and age. The shipped
+  rule `RavelMaintainErasureRequestPastDeadline` fires on any value above 0,
+  the standalone Grafana dashboard graphs both gauges, and the troubleshooting
+  guide has a runbook, "Erasure request past its deadline" (issue #1375).
+- **`ravel-cli catalog fold` can re-list named ingest hours.**
+  `--refold-from-hour` and `--refold-to-hour` name an inclusive range of
+  ingest-hour buckets that the fold re-lists even outside its reconcile
+  window, so a rewrite in an old hour reaches HEAD on a deployment that runs
+  no scheduled fold. A range of more than 168 hours is refused before the
+  store is read. The report gains `refold_hours_asked`,
+  `refold_hours_relisted`, `refold_hours_not_named`, `refold_hours_unsealed`
+  and `refold_hours_not_advanced`; the command exits 3 when an unsealed or
+  not-advanced hour is left for a later run of the same command, and 0 when
+  every requested hour is re-listed or not named (issue #1920).
+- **`ravel-server` logs each compaction unit's store cost and request
+  latency.** A unit whose merge started now logs two `INFO` lines when it
+  ends, both carrying `bucket`, the bucket's commit prefix. `compaction store
+  requests by phase` has the unit's store requests for each of the phases
+  `list`, `record_read`, `catalog_read`, `block_read`, `part_put`, `publish`,
+  `coordinate` and `floor_read`, and wire bytes for every phase except `list`
+  and `coordinate`; the line existed for `ravel-cli`
+  and gains the `bucket` field. `compaction store request latency by phase`
+  is new and has, per phase, `<phase>_timed_requests`,
+  `<phase>_latency_ns_sum` and `<phase>_latency_ns_max`. A latency is a
+  call-site duration: from the compactor issuing a request to seeing its
+  result, including time the request waited in the process. It is not the
+  store's own latency, which stays in `ravel_store_latency_seconds`. Each unit
+  counts into a ledger of its own, so units that run at once report their own
+  figures. A visit that stops before the merge starts logs neither line.
+  `ravel-cli maintain compact-tenant` and `compact-bucket --scratch-dir` log
+  the latency line wherever they logged the request line. A compaction run
+  now reads the clock twice and updates three more counters per store
+  request, or per claim call for the claim's requests.
+- **`metricsbench_series_classes` measures what the ADR-4146 series index
+  costs on one metrics part.** It analyzes a downloaded part, or a synthetic
+  part it ingests through the real flush path and folds itself, and reports
+  the series and class counts, the class-size and ordinal-gap histograms,
+  which objects hold a contiguous run of their shard's series keys, the
+  encoded bytes of the three series-index fields, and the bytes and routed
+  objects per series of four cheaper routing forms (per-object key ranges,
+  class postings, per-series postings, and a class diff model). Synthetic
+  figures that depend on flush timing do not carry over to S3. `objects`
+  mode reads one object at a time and encodes `class_objects` one leaf at a
+  time. In `objects` mode a list with no L0 object is analysed in the fold's
+  part order: each L1 object is ordered by the ingest hour, shard, input-set
+  hash prefix and part index its key carries, and `objects_input.l1_loaded`
+  counts them. A list holding an L0 object skips its L1 objects.
+- **`ravel-cli catalog fold --metrics-series-index-max-ratio-ppm PPM` sets
+  the series-index byte cap.** It caps the three series fields of one part
+  together, in parts per million of the part's objects' bytes, for the fold
+  and for `--rebuild-key-index`: default 10,000 (1%, unchanged), from 1 to
+  1,000,000, and refused without `--metrics-series-index`. A later fold or
+  rebuild at a lower cap leaves a part's series fields as they are until a
+  fold re-encodes that part, which applies its own cap.
+- **`ravel-server --fold-metrics-series-index-max-ratio-ppm PPM` sets the
+  series-index byte cap of every fold the process runs.** It caps the three
+  series fields of one metrics part together, in parts per million of the
+  part's data bytes: default 10,000 (1%, unchanged), from 1 to 1,000,000,
+  refused without `--fold-metrics-series-index` and in `--mode gateway`. A
+  later fold at a lower cap leaves a part's series fields as they are until
+  it re-encodes that part, and then applies its own cap.
+- **`metricsbench_series_classes objects` reports what reading the series
+  index costs named statements.** `--leaf-read-holders PATH` (the
+  `holders.json` `metricsbench_holders` wrote for the same part) with
+  `--leaf-read-statements ID[,ID]` adds a `leaf_reads` key: for each
+  statement and each of today's index and candidates (a) to (d), the GETs,
+  `on_object` bytes (what ranged GETs of the stored index objects return,
+  with (a)'s table and (d)'s chunks under a modelled layout) and
+  `decompressed` bytes of every pass, computed from the bytes the tool
+  encodes plus (d)'s modelled offset table of 4 B per chunk, with no
+  allowance applied, and the objects each candidate routes the statement
+  to; a holders file whose object counts show it belongs to another part is
+  refused with exit 66. Without the flags the report has no `leaf_reads` key
+  (issue #4146).
+- **`ravel-cli erase status` says when a legal hold keeps unnamed catalog
+  objects.** After the request lines it prints "A legal hold keeps N unnamed
+  catalog objects of this tenant and signal. They may hold statistics of
+  erased rows." when an active hold covers N keys under the signal's catalog
+  `snap/` and `idx/` prefixes that the current HEAD does not name, and
+  nothing when N is 0. When the count cannot be computed the command prints
+  the request lines, then fails with an error instead of printing nothing.
+- **Maintenance now shows when an erasure request's `.done` waits on the
+  catalog.** A `--mode maintain` process exports, by signal,
+  `ravel_maintain_erasure_requests_blocked_by_head` (requests whose completion
+  the catalog HEAD still blocks), `ravel_maintain_erasure_requests_waiting_for_newer_head`
+  (requests held only until a fold publishes a newer HEAD),
+  `ravel_maintain_erasure_requests_without_refold_route_total` (one per such
+  request per pass in a process with no scheduled fold) and
+  `ravel_maintain_erasure_first_sights` (the size of the first-sight state the
+  erasure pass holds in memory). No alert is added:
+  `RavelMaintainErasureRequestPastDeadline` already pages for these requests
+  past 72 h. The troubleshooting runbook "Erasure request past its deadline"
+  names both catalog causes (issue #4747).
+- **Maintenance now counts the catalog objects a legal hold keeps.** A
+  `--mode maintain` process exports
+  `ravel_maintain_catalog_objects_held_by_legal_hold`, a gauge by signal: the
+  catalog objects the catalog HEAD no longer names, older than the protection
+  horizon, that the catalog sweep kept in the last cycle because of a legal
+  hold. The sweep's INFO line carries the same figure per tenant as
+  `held_by_legal_hold`. No alert is added: the figure stays up for as long
+  as the hold does, by design. A hold scoped to catalog keys only pauses
+  neither the erasure rewrite nor the request's `.done`; a hold that also
+  covers the bucket's commit records, as a whole-tenant scope does, pauses
+  both (issue #4747).
+- **The samples scans report compute time (#4805).** `RsegScanExec` and
+  `DistributedScanExec` now report `elapsed_compute` in `EXPLAIN ANALYZE`, and
+  `compute_ns` in the new Flight SQL statement figures line (next entry),
+  where an operator without a compute timer reads `null`: the time spent inside the scan's stream polls, leaving out store
+  GETs, read-gate permit waits, a worker's next frame and the segment catalog
+  decodes the read gate runs on its blocking pool (a decode reservation of
+  256 KiB or more).
+- **A Flight SQL `DoGet` carrying `x-ravel-query-id` logs its statement's
+  figures.** The id is 32 lowercase hex characters; any other value refuses
+  the `DoGet`. One `INFO` line on target `ravel_sql::flight::figures`, written
+  when the stream ends, fails or is dropped, holds the id, the outcome, the
+  wall time, each distributed slice's rows, decoded bytes, attempts and
+  outcome, and each operator's name, output rows and compute time, with no
+  statement text, label value or tenant. `RsegDedupExec` now reports its
+  input rows, output rows and compute time in `EXPLAIN ANALYZE`
+  (`ravel-cli sql explain --analyze`).
+- **PromQL responses report where the request's wall time went.**
+  `/api/v1/query` and `/api/v1/query_range` now carry `data.stats.timings`:
+  the request's wall time split into admission, resolve, fetch, fold,
+  evaluate, audit and encode stages plus `otherMs`, which add up to `wallMs`
+  (exactly, in the nanoseconds they are rendered from), along with the route
+  the metrics fetch took (`local`, `fanout`, `pushdown` or `fallback`, or
+  `none` when the request reached no metrics fetch), the resolved L0 and L1
+  segment counts, the predicted and opened segments, the series and samples
+  folded, and the peak reserved memory seen during the request. Each of the
+  six counts (`l0Segments`, `l1Parts`, `segmentsPredicted`,
+  `segmentsOpened`, `seriesFolded`, `samplesFolded`) is an integer or null:
+  it is written when the request reaches it, so a query that timed out, was
+  canceled or failed reports the counts it reached and null for the rest,
+  and a query that resolves nothing, such as `1 + 1`, renders all six as
+  null. See "Stage timings (ADR-4802)" in `docs/query-engine.md` (issues
+  #4818 and #4843).
+- **PromQL timings report per-phase time over concurrent work.**
+  `data.stats.timings.phases` carries, for each query phase (resolve, plan,
+  probe, scan, keyIndex, fetch), `busyMs` (the summed duration of its
+  intervals), `unionMs` (the wall those intervals cover), `waitMs` (GET
+  limiter and read gate waits) and `computeMs` (decode and fold sections run
+  without awaiting); resolve's and fetch's `waitMs` and `computeMs` are
+  `null`, and so is
+  `computeMs` for plan and keyIndex, whose synchronous work is not timed. The
+  stages block adds the catalog's resolve split: `resolveGenerationsMs`,
+  `resolveListWaveMs`, `resolveRecordsMs` and `resolveOtherMs`. See "Stage
+  timings (ADR-4802)" in `docs/query-engine.md` (issue #4818).
+- **Every PromQL query has an id, and every admitted one leaves a
+  diagnostic record.** `/api/v1/query` and `/api/v1/query_range` accept a
+  client's id in the `X-Ravel-Query-Id` header (32 hex digits or the
+  dashed uuid form, any case), mint one otherwise, and return the id that
+  counts in the same header on every response the two handlers return and
+  in `stats.timings.queryId`. Each request
+  that passed admission hands one diagnostic record to a sink on success,
+  error, deadline or a dropped request: the id, the tenant hash, the status,
+  the stage in flight with its elapsed time, the sealed timings block and
+  the per-phase costs, with no query text, label or error message, within
+  16 KiB. `stats.timings.route` names `fanout` or `pushdown` as soon as
+  the slices are asked. The `fetch` member of `stats.timings.phases`
+  reports `waitMs` and `computeMs` as `null`, since no PromQL path times
+  that phase (issue #4818).
+- **A metrics fan-out worker reports its own slice times to the
+  coordinator.** The fragment protocol's terminal summary gains field 7, a
+  slice report a metrics slice sends once its pinned resolve has succeeded:
+  the slice's wall time; busy and union time and GETs for resolve, plan,
+  probe and scan, with wait and compute time where the worker measures
+  them; the pushdown reduce time; the peak of all reservations on the
+  worker's memory budget, read at the slice's timer readings (in
+  `ravel-server` one budget for the whole process, so it includes other
+  queries' reservations); the pinned resolve's record GETs; and the timer
+  readings. It is reported only: no fold, budget check or refusal reads it,
+  and `data.stats.timings.fanout` renders it per slice (next entry); its
+  bytes count toward the
+  slice byte cap with the summary frame, at most 370 bytes per slice. A
+  worker built before it sends none and the coordinator records it as not
+  reported; an older coordinator skips it. The protocol version stays 5.
+  See "The worker's slice report (ADR-4802)" in `docs/query-engine.md`
+  (issue #4818).
+- **A distributed PromQL query lists each slice it started.**
+  `data.stats.timings.fanout` on `/api/v1/query` and `/api/v1/query_range`
+  carries one entry per metrics slice it started, at most 64, completed ones
+  in completion order and then, as `abandoned`, the ones the query stopped
+  waiting for (an early return, the deadline or a client disconnect):
+  its segments, status, coordinator wall time and the worker's own slice
+  report (worker wall, reduce time, peak reserved memory, record GETs and
+  per-phase times and GETs), with `reported: false` and `null` worker figures
+  for a worker that sends no report and for an abandoned slice. The
+  diagnostic record lists entries in order while it stays within its 16 KiB
+  bound, at least 5 at the worst case.
+  `firstFrameMs`, `worker` and `wireUnionMs` read `null` until the server's
+  transport stamps them. See "Stage timings (ADR-4802)" in
+  `docs/query-engine.md` (issue #4818).
+- **A PromQL query's diagnostic record can be fetched by its id, and a bad or
+  slow one is logged.** Each `/api/v1/query` and `/api/v1/query_range` request
+  that passes admission leaves a record of how it ended, the stage in flight
+  when it failed, and its timings, kept in a bounded in-memory ring per
+  process (`--query-diagnostics-max-bytes`, default 8 MiB or 512 records; `0`
+  turns it off). `GET /api/v1/query_diagnostics/{query_id}` returns a record
+  only to the tenant that ran the query, answers 404 for any other
+  well-formed id, and 400 for a value that is not 32 hex digits or the
+  dashed uuid form. A
+  query that ends in error, timeout or cancellation, or an `ok` query at or
+  above `--query-diagnostics-slow-threshold` (default `10s`), logs one `INFO`
+  line on the `ravel_server::query_diagnostics` target, at most 10 per second.
+  The records are not durable and are lost at restart (issue #4819).
+- **PromQL stage times reach `/metrics` of a process in `--mode all` or
+  `--mode query`.** The new histogram family
+  `ravel_query_stage_seconds` observes every `/api/v1/query` and
+  `/api/v1/query_range` request that passes admission once per stage, from its
+  diagnostic record, by `stage` (`admission`, `resolve`, `fetch`, `fold`,
+  `evaluate`, `audit`, `encode` or `other`) and by `outcome` (`ok`, `error`,
+  `timeout` or `canceled`), with buckets from 5 ms to 120 s. A stage the query
+  did not reach observes 0. The family carries no tenant label (issue #4819).
+- **A distributed PromQL query's remote slices report their worker and first
+  frame.** On a `--distributed-query` process, each `data.stats.timings.fanout`
+  slice entry on `/api/v1/query` and `/api/v1/query_range` that another process
+  answered carries `worker`, that process's fragment endpoint, and
+  `firstFrameMs`, the time from the slice's start to its first accepted frame,
+  so `fanout.wireUnionMs` reads a number whenever another process answered a
+  slice. A slice the coordinator ran itself, the fallback included, reports
+  `worker` `local` and `firstFrameMs` `null`, and an `error` or `abandoned`
+  entry keeps both `null`. Federated remote clusters are not covered. The
+  diagnostic record served by `GET /api/v1/query_diagnostics/{query_id}`
+  carries the same figures (issue #4819).
+- **MetricsBench can send one Flight SQL statement with a query id.** The new
+  `metricsbench_flight_sql` bin in `ravel-bench` sends one statement to a
+  running `ravel-server` over Flight SQL with an `x-ravel-query-id`, an
+  optional window and a bearer token read from a named environment variable,
+  and writes how the statement ended (outcome, phase, gRPC code, rows,
+  batches, endpoints and client-side elapsed time) as one JSON object with
+  schema `metricsbench-flight-sql/1`. It needs the `flight-lane` feature.
+  It exits 0 whenever it wrote that object, also for a failed or timed-out
+  statement, so the outcome is read from the object, not from the exit code
+  (issue #4820).
+- **A two-level RLOG merge can write its level-1 runs without token blooms.** The new `CompactorConfig::rlog_run_token_blooms` field, when `false`, writes each scratch run with an empty BLOOM covered list and stages no token; published parts and their covered set are unchanged. The default, `true`, keeps today's run bytes, and no command-line flag sets the field yet (ADR-3853 run token bloom amendment, issue #4901).
+- **RLOG copy census.** `ravel_maintain::rlog_copy_census::census` reads an
+  RLOG compaction bucket's inputs and counts the rows and stored bytes whose
+  blocks could reach the L1 output as copied pages, attributing every other
+  block to its first failing reason (overlap, descriptor, column renumber or
+  conflict, column cap, shared dictionary, minimum rows). It reports its own
+  GET requests and bytes per phase and, on request, what-if tables for
+  per-stream chunk windows and a `(slice, stream, ts)` output order. It writes
+  nothing. `rlog_compaction_profile --copy-census` runs it on the bench bucket
+  and checks its totals against the inputs' record counts and BLOCKS section
+  lengths; at seeds 3819 and 4902 every block overlaps, so no block is
+  copyable (issue #4902).
+- **`ravel-cli maintain backlog` reports compaction backlog in rows.** For
+  each shard and ingest hour of one tenant and signal (logs by default) it
+  reports committed, late, superseded, eligible outstanding, unsealed and
+  stranded rows, whether the hour is sealed and since when, and the age of
+  the oldest eligible hour per shard, with totals and the LIST pages, GETs
+  and bytes the run cost. Stranded rows are on-time rows no winning
+  compaction record names in an hour that already holds a compaction or
+  rewrite record, which the compactor never takes. It is read-only.
+  `--cache-file` keeps the counts read from each immutable record so a
+  repeat run GETs only new records (issue #4903).
+- **`ravel-cli maintain compact-bucket` and `compact-tenant` report the
+  call's cost.** After `wall_time_ms` they print process CPU, input records,
+  CPU per input record and peak RSS. When exactly one bucket ran the
+  two-level merge they also split wall time and CPU into plan, level 1,
+  level 2 and publish, with each level's CPU per input record; otherwise the
+  split prints `null` with the reason. `compact-bucket` now prints
+  `wall_time_ms` too.
+- **The RLOG copy census reports stream order, and `ravel-cli maintain
+  copy-census` runs it over one logs bucket.** With `--what-if`, the census
+  walks a bucket's inputs in canonical order, `(writer_id, writer_epoch,
+  writer_seq)`, and reports `stream_order`: rows whose ts is below a
+  maximum an earlier input reached for the same stream, the streams
+  affected, the largest displacement in inputs (how far back an ordered
+  merge has to reach for a row), and the inputs whose footer
+  ts range starts below an earlier input's. `rlog_compaction_profile
+  --copy-census` prints the same table. `maintain copy-census --tenant T
+  --signal logs --shard S --hour H [--min-block-rows N] [--what-if] [--json]`
+  is read-only, takes the on-time commit records a compactor would plan
+  from, refuses an unsealed, tombstoned, compacted or rewritten hour, and
+  reports its requests by phase (issue #4928).
+- **`rlog_writer_path_ab` measures row versus columnar RLOG encode CPU.** The
+  ravel-bench binary re-encodes RLOG L1 segments (`--parts-dir`, or a compacted
+  synthetic bucket with `--fixture`) through `RlogWriter::push`,
+  `push_columnar`, and `push_columnar` with dictionary-shaped columns, reports
+  thread CPU per record for each, and exits non-zero unless every input
+  segment was measured, the first encode of every arm reproduces each segment
+  byte for byte, and every arm encoded the record count the input segments'
+  footers sum to. See
+  `benchmarks/rlog-compaction/writer-path-ab.md`.
+- **Decoded RLOG block rows gather into a columnar batch.** `RowBlock::gather`
+  builds a `ColumnarLogBatch` from a range of a decoded block's rows without
+  rebuilding a `LogRecord` per row, keeping a dictionary-stored string column
+  dictionary-shaped. `ColumnarLogBatch::slice` and `ColumnarLogBatch::append`
+  cut and join batches; append unions dynamic columns by name and type, with
+  nulls where a side lacks one, and merges dictionaries entry by entry. An
+  object written from such batches is byte-identical to one written from the
+  rebuilt records. Nothing in the compactor uses them yet.
+- **`rlog_writer_path_ab` measures the gather decode, encode variations, the
+  encode's sections and parallel encodes.** A gather arm decodes each RLOG
+  block to a `RowBlock`, gathers it into a `ColumnarLogBatch` with no
+  `LogRecord`, times that decode apart from the `rebuild_record` one, and
+  checks that `push_columnar` of the gathered batches reproduces the segment.
+  Three variations report encode CPU and bytes for zstd level 1, token blooms
+  off, and POSTINGS without the capped-field retry's fields. With
+  `--features stage-timing` the columnar encode is split by section through
+  the new `RlogWriter::finish_compacted_with_sections` (compiled only under
+  ravel-logseg's `stage-timing` feature), and the run fails when the sections
+  exceed the measured encode, leave more than 5 % of it unattributed, or
+  leave a row negative.
+  `--threads N` encodes N segments in parallel and reports records per wall
+  second. See `benchmarks/rlog-compaction/writer-path-ab.md`.
+- **ravel-maintain has a scratch extent codec for the one-pass scatter
+  compaction route (#3853 phase 4).** `rlog_scratch_extent` buffers per-stream
+  fragments and appends them to large local scratch extents, one write call
+  per buffer budget, each frame with a crc32c checked on read and every append
+  charged to the unit's scratch allowance first. Its layout is private to
+  one process.
+- **An exact per-stream row-order iterator for the one-pass RLOG
+  scatter compaction route.** It emits one stream's rows from its fragments
+  as fragment row ranges in the merge's `(ts.div_euclid(W), input ordinal,
+  row ordinal)` order within one reservation batch, bulk-emitting a whole
+  fragment or a prefix that precedes every other fragment, and refuses a
+  stream whose overlap depth exceeds its open-head budget. The scatter route
+  sets no open-head budget, because its window budget already bounds what a
+  window holds, so no stream of a route build is refused this way.
+- **ravel-maintain can cut RLOG merge parts and stamp declared statistics from
+  columnar rows (#3853 phase 4, #4945).** A columnar part builder for the
+  one-pass scatter route sums each row's memory estimate from the
+  gathered columns, closes a part at the row the record path closes it at,
+  encodes it with `push_columnar` on the same configured part writer, and
+  folds declared statistics to the state the per-record fold leaves. A
+  stored-size target below the memory target, and a row where the gather moved
+  an overflowed occurrence of a typed attribute column beside another
+  occurrence of that name, are refused with typed errors. Gathered rows carry
+  the declared-statistics schema that check ran against, and folding or
+  joining them under another schema is refused. The scatter route as shipped
+  builds its parts from run-form batches through `RlogWriter::push_runs`
+  instead, so nothing in production calls this builder.
+- **The ranged RLOG block reader gathers its rows as a columnar batch.** A
+  block view (`StreamBlockRows`) returns its rows, or a sub-range of them, as
+  a `ColumnarLogBatch` in view order without building a `LogRecord`, with the
+  block row index and object stream of each row, the view's stream runs, and
+  a count of the rows holding an attribute that has no column in the object.
+  The view's row filter applies, and one gatherer per block serves every
+  range gathered from it. No caller uses the columnar `gather` yet; the
+  scatter spill uses the same gatherer through `gather_runs`.
+- **Scatter scratch extents read by chunk window.** `ExtentReader` (the
+  scatter compaction route's scratch) gains
+  `read_entries`, which reads any set of a range's chunk entries in the
+  order given, checking each frame as `read_range` does, through a shared
+  borrow so several threads can read one reader at once; and
+  `release_range`, which takes a consumed range's bytes off the live scratch
+  counter, deletes or truncates the extents it frees and, on Linux, punches
+  its frames out of extents still in use. Every reader method takes a shared
+  borrow (issue #4947).
+- **Columnar log rows can be moved between batches by range and in any
+  order.** `ColumnarBatchBuilder` appends rows of a prepared source batch
+  (`AppendSource`) one range at a time (`append_rows`) or as a list of runs
+  in the order given (`append_row_runs`), without building a batch per run.
+  The built batch unions streams by id and dynamic columns by name and type,
+  nulls a column over rows from sources without it, and keeps a string
+  column dictionary-shaped while every cell moved into it came from a
+  dictionary, merging entries by value. Its object bytes equal those of the
+  same rows built from records. No caller uses the builder yet.
+- **Scatter scratch fragments that hold one stream's rows from many inputs.**
+  `ExtentWriter::push_pieces` (the scatter compaction route's scratch)
+  writes one fragment made of pieces, each a sorted run of the stream's rows
+  from one input, with the piece table carried in the frame payload; `push`
+  stays as the one-piece case. A chunk entry now describes the whole
+  fragment (lowest and highest input, piece count, and the smallest and
+  largest key over every row), a `ScratchFragment` read back exposes each
+  piece's rows and input, and the read checks the decoded piece table
+  against the entry (issue #4951).
+- **The RLOG block encoder takes cell bytes it borrows.**
+  `write_block_borrowed_with` encodes a block from a `BorrowedBlockInput`:
+  each row's dynamic cells as `CellRef`s into a `ColumnarLogBatch`'s columns,
+  listed row by row in any order within a row, so building the input
+  allocates nothing per string or bytes cell. The block is byte-identical to
+  the one `write_block_columnar_with` encodes from the same rows. A cell list
+  that does not partition into the block's rows, names a column with no plan,
+  holds two cells for one row and column, or holds a cell of another type
+  than its plan is refused.
+- **ravel-maintain can spill a unit's L0 rows to scratch grouped by stream
+  (#3853 phase 4, #4961).** The spill stage of the one-pass scatter
+  route cuts the inputs, in canonical order, into consecutive groups under a
+  memory share, fetches each row group once, decodes and gathers each block
+  once with no `LogRecord`, and writes each stream's rows of a group as one
+  scratch fragment with one piece per input carrying the stream. It charges
+  the row data it holds to the unit's memory tracker and every extent write
+  to the unit's scratch allowance, refuses an input with a sort descriptor,
+  and reports per-stream row totals, overflowed rows, dynamic column pairs
+  and its peak tracked bytes for the caller to decide eligibility from.
+- **Scatter compaction builds published parts from spilled fragments.** The
+  scatter route's build stage reads each
+  stream's fragments back from the spill workers' scratch in windows bounded
+  by a byte budget, restores the two-level merge's row order across them,
+  appends the ordered rows into a run-form batch taken each time 8,192 rows
+  have gathered and at each window's end, and cuts, encodes and publishes
+  parts whose bytes, keys and metadata equal the
+  row path's, in part-index order, on one or more range workers. Rows that
+  must wait for a later window are carried; a stream whose carried rows
+  outgrow the budget is refused with a typed error. Each scratch range is
+  released once its last stream is built (issue #4962).
+- **One-pass scatter route for log compaction, on by default where the
+  maintenance loop runs.** The route builds a compaction unit bound for the
+  two-level merge in one pass: each input decoded once into local scratch
+  extents, each segment encoded once, with the same segment keys and bytes
+  and the same compaction record as the two-level merge.
+  `--no-maintain-rlog-scatter` turns it off; the entry under Changed for the
+  default scratch directory has the defaults and how to restore the earlier
+  behaviour. The route sizes its spill workers, range workers, encode tasks
+  and window budget from the unit's core share and resident ceiling, and
+  bounds each window's tracked bytes by its budget plus one fragment. A unit
+  the route cannot build exactly falls back whole to the two-level merge,
+  after its scratch is released and before any segment PUT: a unit where one
+  worker does not fit the ceiling is refused before the spill as
+  `worker_memory`, and with unit admission on, a unit whose estimated finish
+  under the route's own model passes the compaction lifetime is refused as
+  `estimate_over_lifetime` before it reserves scratch. The window check
+  behind the fallback lists one scratch range's chunk entries at a time. The
+  `scatter route built the unit` line reports the plan, whether the cores,
+  the ceiling or a configured count set each worker count, the planned
+  window count and peak carry beside the build's, and the largest tracked
+  peak of any range worker's windows (`peak_window_tracked_bytes`). The
+  `compaction merge ended` and store requests log lines report
+  `scatter_rows`, `fallback_rows` and `fallback_reason`. See ADR-3853's
+  #4963 correction and the maintenance guide.
+- **Measurement knobs for the scatter route's sizing.** Four compactor
+  settings that no command-line flag sets yet: the scatter route's spill
+  workers, spill group memory and encode tasks per range worker, unset by
+  default, and its scratch need percentage, default 300. A set spill worker count runs as given,
+  even above the unit's core share; a unit whose spill workers do not fit the
+  resident ceiling together is refused as `worker_memory` and built by the
+  two-level merge. The `scatter route built the unit` line now also reports
+  `group_memory_bound`, `encode_task_bound`, `stored_bytes` and the build's
+  wall timers (`read_ns`, `order_ns`, `append_ns`, `cut_ns`, `encode_ns`).
+- **`ravel-cli load` reads one entry of a `Map<Utf8, Utf8>` column.** A logs
+  `[[resource_attribute]]` or `[[attribute]]` mapping entry with `map_key`
+  takes its value from the map entry under that key, so a mapping can read
+  `k8s.pod.name` out of a `ResourceAttributes` map and give each pod its own
+  stream. A null map, a missing key or a null value gives the row no
+  attribute. A map holding the key twice, or a null key, fails the load at
+  that row, naming the column, the key and the row. `map_key` requires `type = "str"`, a non-map column is refused
+  naming its Arrow type, and a mapping without `map_key` loads as before
+  (issue #5016).
+- **`token_census`, a report-only measure of an exact token index.** The
+  `ravel-bench` binary resolves one tenant's logs snapshot, decodes every
+  served object's body column, groups the served objects by shard and ingest
+  hour, builds and drops one token index per group in memory, as per-output
+  packs (ADR-5060 decision 3) would hold them, and reports the sum of the
+  groups' layer bytes (dictionary, block postings, per-block distinct-row
+  counts, block locators, metadata) as a share of live bytes, optional row
+  sets by term frequency class, peak tracked memory (the largest group's),
+  and build CPU per row. The stamp and JSON report carry
+  `unit=compaction_output`, the group count, the largest group's rows
+  and objects, and the summed peak. `--decide` applies ADR-5060 decision 1's gate to that one
+  tenant. Nothing it builds is written to the store (issues #5062 and
+  #5071).
+- **SQL statements report their object-store I/O shape against report-only
+  budgets.** `POST /api/v1/sql` responses carry `stats.ioShape`: per phase
+  and in total, GET, LIST and HEAD requests, GET wire bytes, the requests and
+  bytes of retried attempts and of the plan's whole-object fallback,
+  a model dependency depth, serial LIST pages and service batches, counted over every
+  attempt the statement ran, on statements that succeed. `budgets` derives the request budget two ways,
+  from the flush cadence (the configured per-query budget) and from the
+  unfolded segments the resolve listed, a proxy for its commit records (9
+  requests per commit, 3/2 headroom, 5,000
+  overhead), and names the tighter; the depth, LIST-page, batch and byte
+  budgets are `null` because no ADR states a value for them. `wouldExceed`
+  names every budget the statement went past and by how much. Nothing is
+  refused or truncated on these figures. `stats.phases` entries on SQL and ES|QL also carry
+  `s3HeadRequests` (issue #5068, ADR-5060 decision 7).
+- **A bucket whose every commit record is late reports it.** With the
+  late-commit fence on, a compaction plan whose bucket lists at least
+  `min_compaction_inputs` commit records, all stamped at or after the
+  bucket's late-commit cutoff, now reports `AllInputsLate { count }` instead
+  of `BelowMinInputs { count: 0 }` (ADR-5060 decision 5.1). An all-late
+  bucket with fewer records than the minimum would not compact on time
+  either, so it reports `BelowMinInputs { count }` with its late records as
+  the count, logs no warn line from the compaction pass (only each record's
+  key at debug; the minimum applies to the compaction pass alone, so a
+  migration or erasure-rewrite plan of that bucket still logs its warn
+  line), and, like an `AllInputsLate` bucket, adds 0 to
+  `ravel_maintain_l0_records_pending`: a record the fence left out is not
+  waiting on a flush. For every other bucket with late records, not only an
+  `AllInputsLate` one, the maintain log carries one warn line per bucket
+  each time a compaction, migration or erasure-rewrite plan leaves records
+  out, with the tenant hash, signal, shard, hour and count, where it carried
+  one per late record; each record's key moves to debug. The new
+  counter `ravel_maintain_all_inputs_late_buckets_total{mode,signal}` counts
+  such a bucket each time a pass plans it. The maintenance loop remembers it
+  like any other bucket with nothing to do, so an interior hour is counted
+  on the first pass and then about once per `--maintain-interior-reverify`
+  (6 h by default), or sooner after a restart or an erasure on it. The
+  shipped rule `RavelMaintainAllInputsLateBuckets` fires when the counter
+  increased within 6h15m, which spans one default re-verify interval and
+  one pass, with `for: 5m`. `ravel-cli maintain compact-bucket` and
+  `compact-tenant` print the new outcome. What compacts is unchanged; the
+  maintenance guide describes the cause and the safe responses.
+- **`/api/v1/sql` reports the RLOG bytes a statement fetched twice.** Every
+  `stats.phases` entry carries `refetchWireBytes` and `refetchGetRequests`:
+  the wire bytes of that entry's GETs which the statement had already
+  fetched for the same object, and the GETs that fetched any. A re-fetch is
+  charged to the entry whose handle counted the GET, so both figures are
+  inside the same entry's `s3GetWireBytes` and `s3GetRequests`: a logs
+  scan's segment opens, suffix probes and directory reads included, charge
+  `scan`, its plan pass `plan`. A new `stats.refetch` object splits those
+  bytes by cause (`otherPhaseWireBytes`, `otherPartitionWireBytes`,
+  `samePartitionWireBytes`; partition 0 of two scans of one statement are
+  two partitions) and counts the GETs the per-statement tracker's bound left
+  uncompared (`unattributedGetRequests`, `unattributedWireBytes`).
+  Accounting only: what a statement fetches is unchanged. Cache-served bytes
+  are never counted (issue #5093).
+- **`ravel-server --cache-admit tail` keeps BLOCKS bytes out of the read
+  cache.** With `tail` the logs fetchers admit only the extents of a log data
+  object outside its BLOCKS section (the suffix probe, footer, directories,
+  BLOOM, POSTINGS and KEY_IDX), and never a BLOCKS range or a whole-object
+  read, so a repeated statement is served its tail sections from the cache and
+  fetches its BLOCKS bytes again. Every read, a whole section included, is
+  admitted only when its range shares no byte with BLOCKS as the parsed footer
+  locates it, so each statement that probes an object whose tail is shorter
+  than the probe fetches that probe again, and the startup warm-up reads no
+  logs part whole. The scope governs admission from startup on: a
+  `--cache-dir` disk tier filled under `all` still serves its unexpired
+  entries under `tail`, so start `tail` on an empty or fresh `--cache-dir`.
+  The default, `all`, admits as before. Startup refuses `tail` with
+  `--disable-cache` or when the read cache size resolves to 0, and logs the
+  resolved scope (ADR-5087 decision 1, issue #5100).
+- **The SQL `stats.phases` `probe` entry splits its RLOG GETs by what they
+  read.** It adds `tailSectionWireBytes`, `wholeObjectWireBytes` and
+  `otherWireBytes`, with their GET counts, for the probe-labelled reads of a
+  data read. On the SQL logs scan those GETs are counted in the `scan`
+  entry's `s3GetWireBytes`, so the split does not sum to the `probe` entry's
+  own `s3GetWireBytes`. The searchbench adapter writes
+  `probeTailSectionWireBytes` on each stats line, and the kit's judge leaves
+  those bytes out of the hot-cache leak check and judges them as
+  `hot_tail_section_ratio_probe`, which a 1B run fails above 0.05 (the pooled
+  `hot_tail_section_ratio` also counts them and is never judged), so a hot
+  try served
+  its scan's tail sections from the tail-only read cache is no longer
+  reported as a leak (issue #5121).
+- **Erasure completions name the buckets the request rewrote.** The `.done`
+  record the maintain loop writes now fills `bucket_drops` with one entry per
+  `(shard, ingest hour)` bucket the pass reached whose rewrite chain has a
+  record naming the request, retention-tombstoned buckets included, with the
+  records dropped there summed along the chain (0 where the window reached
+  the bucket but matched nothing; two live sibling rewrites over the same
+  inputs count once, and siblings over different inputs or a chain whose
+  superseded generation was already swept give a lower bound). `ravel-cli erase
+  status` prints them. Writing a `.done` costs one GET per rewrite record on
+  those chains, plus one listing of each bucket whose heads the completion
+  gather did not determine (a tombstoned bucket, or one not yet judgeable).
+  When a chain cannot be read the `.done` is withheld and the request stays
+  pending for the next pass. Completions written earlier stay as they are,
+  with an empty list (issue #5140).
+- **`token_census` splits the base index by term and reports a per-term scan
+  floor.** The base index pass reports, for each of four families (frequency
+  class, postings form, token class, token length), each split's terms,
+  `(term, block)` pairs, block postings bytes and counts bytes, which sum to
+  the base index's within a family, and a dictionary encoded from the split's
+  terms alone. A `--term` query also reports the summed stored body length of
+  the blocks holding the token and its frequency class in each output. No base
+  layer byte changes, and the split phase's CPU is taken out of the index
+  pass's (issue #5165).
+- **Statement stats report the HTTP requests behind a statement's GETs.**
+  Every `stats.phases` entry of a SQL or ES|QL response, and
+  `stats.accounting` on the SQL, ES|QL and analytics endpoints, carries
+  `s3GetHttpRequests` beside `s3GetRequests`: the store GET calls plus the
+  HTTP requests the store's connector counted beyond one per call, so a
+  whole-object read the S3 adapter splits into several ranged requests counts
+  each of them. `s3GetRequests` keeps its value and still counts store calls,
+  as do the PromQL response's accounting, `stats.ioShape` and
+  `ravel_query_s3_requests_total`. A distributed query's coordinator adds
+  the extra requests its workers' slices issued to its own count, for
+  metrics, logs, spans and federated fetches. The figure is a lower bound for
+  a read dropped mid-flight, for Parquet reads, for the GCS and Azure
+  profiles of `ExternalStore`, whose client counts no extra request, for a
+  SQL slice a worker ran over Flight, which returns rows and no accounting,
+  and for a slice a worker built before this release ran, which sends no
+  count and reads as 0. The field the worker sends is additive and the
+  fragment protocol version stays 5. The
+  searchbench adapter writes the summed figure on each stats line when the
+  server reports it, and the kit's judge prints `cold_s3_http_gets_common`
+  beside `cold_s3_gets_common`, or prints it as missing (ADR-5171, issue
+  #5171).
+- **`rlog_compaction_profile` reports the scatter route's encode sections.**
+  A scatter run prints the nine writer encode sections, their sum and the
+  share of `encode_ns` they leave unattributed, and exits 1 when one is
+  missing or duplicated or when that share is outside 0 to 5 percent.
+
+### Fixed
+
+- **MCP clients: an envelope reports `max_rows` only when the tool applied it
+  (#3452).** `ravel_capabilities`, `ravel_find_labels` and
+  `ravel_explain_query` never cut their rows at `max_rows`, but reported it in
+  `budget.effective`, and `ravel_capabilities` also in
+  `presentation.max_rows`. They now leave it out of `budget.effective` and
+  report `presentation.max_rows` as 0, and a refused or failed call of any
+  query tool leaves it out of `budget.effective` too.
+- **`rate` and `increase` now match Prometheus on a counter whose first
+  sample in the window follows a gap.** When that sample came at least 1.1
+  average scrape intervals after the window start and the counter's
+  extrapolated zero point lay between half an interval and 1.1 intervals
+  before it, as for a series in its first minutes or a counter reset after a
+  missed scrape, Ravel extrapolated back to the zero point where Prometheus
+  2.53 and later extrapolate half an interval. Such values are now lower,
+  never higher. With n samples in the window the old value was less than
+  (n + 0.1) / (n - 0.5) times the new one: up to about 13 percent higher for
+  a series one minute old at a 15 s scrape (five samples, 76.5 s against
+  67.5 s), and up to 40 percent higher with two samples. Alert rules on such
+  series can change state near their thresholds. (#3788)
+- **`rate` now rounds as Prometheus does.** Ravel divided the extrapolated
+  increase by the range after scaling it; Prometheus divides the
+  extrapolation factor by the range first. The two orders differ only in the
+  last bits (at most 2 ULP over the 36.3 million windows of the #3788
+  replay), so some `rate` values change there and, for ranges of whole
+  seconds, now equal Prometheus 3.13.1's. `increase` and `delta` do not
+  change. (#3788)
+- **`rate` over a range with a fraction of a second now matches Prometheus
+  in its last bits.** Ravel converted such a range to seconds with one
+  rounding where Prometheus adds the whole and the fractional seconds, which
+  differs by 1 ULP at 788 range lengths between 1.118 s and 31.952 s (for
+  example `[1118ms]`) and moved `rate` over them by a few ULP. Whole-second
+  ranges, `increase`, `delta` and native-histogram `rate` do not change.
+  (#3788)
+- **A transient S3, GCS or Azure error now names its transport kind and cause.** A transient object-store error (such as a connection reset mid-PUT) previously surfaced as "HTTP error: error sending request" with the underlying cause dropped; the message now appends `object_store`'s transport kind and the source chain down to the OS error, so an operator sees, for example, "error sending request (transport kind Interrupted): ... Connection reset by peer (os error 104)". On GCS and Azure, a LIST error still prints the short form.
+- **Compaction no longer fails a bucket on one transient segment write
+  error.** An L1 segment PUT that fails with a retryable store error, such as
+  a connection the store reset, is now tried up to three times in all, two
+  retries after the first attempt, before the bucket fails, and `ravel-cli maintain compact-tenant` reports
+  the retries as `part_put_retries` on each compacted or failed bucket's line
+  and in its summary.
+- **PromQL combines exponential native histograms whose scales are 32 or more apart correctly.** Aligning such a pair to the coarser scale, as `sum`, `rate` and `h + h` do, shifted the bucket index by more than its width. A release build wrapped the shift and put the counts in the wrong buckets; a debug build panicked. `FloatHistogram::copy_to_scale` now also returns an `IncompatibleSchemaError` for a conversion between custom and exponential buckets. No query reached that case. (#3888)
+- **MCP clients: `ravel_query_sql`, `ravel_search_logs`, `ravel_get_trace` and
+  `ravel_explain_query` report a budget or memory refusal as
+  `budget_exceeded`, not `unsupported` (#4655).** A client can now tell a
+  query that asked for too much from one the tool cannot run. The HTTP and
+  Flight SQL answers for the same refusals are unchanged.
+- **MCP clients: `ravel_query_promql` and `ravel_find_labels` report a budget
+  or memory refusal as `budget_exceeded`, not `unsupported`, and
+  `ravel_analyze_timeseries` and `ravel_describe_data` report a window too
+  wide to resolve as `budget_exceeded`, not `unavailable` (#4655).**
+  `ravel_analyze_timeseries` also reports a stored object outside this
+  build's reader window as `unsupported`, not `unavailable`. A nested-subquery
+  evaluation budget refusal still reports `unavailable`. The HTTP answers for
+  the same refusals are unchanged.
+- **`ravel-cli maintain compact-tenant` reports a held bucket as held, not
+  failed.** A bucket with one series over a segment's reader bound now prints
+  `outcome=HeldReaderBound` and counts on a new `held_reader_bound` summary
+  line, and a log bucket whose merge was refused for its part index prints
+  `outcome=PartIndexRefused` and counts on `geometry_unsupported`. Previously
+  both printed `outcome=Failed` and made the run exit nonzero; a held bucket
+  no longer changes the exit code.
+- **The documentation now states the `.cstat` exposure for `I64` and `BOOL`
+  typed attribute columns.** For such a column a `.cstat` object holds its
+  min, max, the `I64` sum and per-value counts where a fold keeps them. This
+  corrects the last sentence of the 0.37.0 known issue, which stated the
+  exposure for `STR` and `BYTES` columns only. The deletion guarantees, the
+  object store contract, the consistency model and the operator guides state
+  it. (#4716)
+- **An erasure request's `.done` is no longer written while the catalog HEAD
+  still names a pre-rewrite object.** A request now completes only when, in
+  addition to the served-set check, the HEAD of the tenant and signal that the
+  check read names no snapshot entry for an object the request's rewrites
+  superseded. The erasure pass that finds HEAD naming such an object queues
+  its hour for the scheduled fold of the tenant and signal, which runs in the
+  same maintain process, and queues it again on every pass that finds it, so
+  a request over an hour outside the fold's reconcile window can complete
+  once that fold re-lists the hour, without waiting for the protection
+  horizon; one fold re-lists at most 168 queued hours. In a process with no
+  scheduled fold the maintain tick logs the hours in a WARN line containing
+  `no refold route`, and the request stays pending until an operator fold
+  re-lists them (`ravel-cli catalog fold` with
+  `--refold-from-hour` and `--refold-to-hour`). For a request with a
+  rewrite outside a bucket that holds a retention tombstone, that HEAD must
+  also be present at a version different from each HEAD version the maintain
+  process read just after it listed a live rewrite record heading a gated
+  chain in a bucket that holds the request, other requests' records
+  included, so a fold that listed the hour before the rewrite can no longer
+  publish the superseded inputs after the `.done`. Such a request therefore waits for a
+  fold of its tenant and signal to write a new HEAD, and under
+  `--disable-fold`, or with no process folding the pair, it stays pending
+  until an operator runs a fold. A restart of the maintain process or a move
+  of shard 0 of the pair starts that wait again; a failed listing or gather
+  does not.
+- **A completed erasure request's `.dreq` kept by a stale catalog HEAD now
+  asks for the refold.** When the erasure-request sweep keeps a `.dreq` past
+  its protection horizon because the catalog HEAD still names an object the
+  request's rewrites superseded, the maintain tick now queues those hours for
+  the scheduled fold of the tenant and signal, in the erasure pass's one send,
+  on every pass that keeps it. Before, nothing queued them on the request's
+  behalf until the superseded-input sweep did, once the chain's live record
+  was past its own horizon. The refold
+  alone does not release the `.dreq`: it stays at least until a deleting
+  sweep has walked the chain and the pinned-query window has passed. In a
+  process with no scheduled
+  fold the tick logs the hours in a second WARN line containing
+  `no refold route`; such a request is not counted on
+  `ravel_maintain_erasure_requests_without_refold_route_total`, whose HELP
+  text no longer says every counted request waits for an operator fold
+  (#4747).
+- **The documentation now states that the catalog HEAD holds indexed key
+  values.** HEAD copies the slice bounds of every key-index leaf. An inner
+  bound is the `key8` of an indexed value or that key less one where the
+  neighbouring keys differ by less than 3 or the HEAD predates the cut
+  between keys, and otherwise lies between two such keys and narrows each
+  to an interval: for an `I64` column the key is the value with its sign bit
+  flipped, which gives the value back, for `trace_id` its first 8 bytes, and
+  for a string or bytes column, a metrics label name or value, or a metrics
+  label name-value pair, the first 8 bytes of its hash. A lock scoped to
+  `catalog/<signal>/HEAD` keeps them on every locked HEAD version at least
+  until its retain-until. The 0.37.0 upgrade option already says to shorten retention
+  to inside the erasure deadline, and the known issue says a HEAD-scoped lock
+  keeps `.cstat` out of the lock; neither says that HEAD itself holds values.
+  For a tenant with erasure obligations, the recommended catalog posture is
+  to lock HEAD alone among catalog keys and keep its retain-until inside the
+  erasure deadline, as for commit records. The object store contract, the deletion guarantees, the
+  consistency model, and the deployment, disaster recovery, Kubernetes and
+  configuration guides state that HEAD holds these keys. (#4754)
+- **Key-index slice bounds in the catalog HEAD now fall between keys.** When
+  the fold cuts a field's key-index leaves into key ranges, it places each
+  cut between the two neighbouring keys of the part, at the value with the
+  most trailing zero bits in the range those keys allow, so where the keys
+  differ by 3 or more neither range bound HEAD copies is a key. A bound
+  still narrows each neighbouring key to an interval of 2^t values, t the
+  cut's trailing zero bits: wide for hashed keys and trace ids, but a few
+  values, and sometimes one, for an `I64` column with small gaps. Where the
+  keys differ by 1 or 2, as in a dense `I64` column, the bound is still a
+  key or a key less one. Leaves and HEAD versions written before keep their
+  bounds until the part is re-encoded or rebuilt or the version replaced,
+  and a locked HEAD version until its retain-until. No format version
+  changes. (#4754)
+- **An instant query with `count_over_time` under a subquery no longer
+  answers empty with distributed fan-out on.** A query such as
+  `max_over_time(count_over_time(m[5m])[1h:1m])` returned no series when the
+  worker count pushdown took it. Such a call is no longer pushed to workers
+  and is evaluated from raw samples, with the same answer as on one process.
+  (#4803)
+- **The worker count pushdown enforces the series and sample caps.** An
+  instant `count_over_time` query answered by workers was checked against
+  neither `max_series` nor `max_samples`, so it could answer over the cap a
+  single process refuses. It now refuses with the same typed budget error,
+  counting every sample the matched series hold in the fetched segments as
+  the local path does. Such queries that answered before can now
+  refuse. (#4804)
+- **A distributed Flight SQL slice runs under the query's budgets.** A slice
+  ticket now carries the coordinator's byte, request and segment limits, and
+  the worker runs the slice under the lower of those and its own. A worker's
+  refusal under the byte, request, segment or series budget used to be
+  re-dispatched and read again on the coordinator, so it reached the client
+  as "the SQL query failed during execution", or as an answer when another
+  location could serve the slice. It now reaches the client with its own
+  status and message, and the slice is not retried. (#4805)
+- **Logs compaction no longer merges for an hour and then discards the work.** A compaction run now checks the 1 h compaction lifetime after its plan, between the levels of a two-level merge and before each part PUT, and abandons there instead of only at publish, counted once per abandoned run under `ravel_maintain_compaction_deadline_abandoned_total{reason}`, however many of its level-2 workers reach a check. A `ravel-server` that runs the maintenance loop (`--mode maintain`, or `--mode all` without `--disable-maintenance`) also admits each logs or audit unit with 1/k of the merge cursor budget as its resident ceiling and 1/k of the cores, for the largest k up to `--maintain-unit-concurrency` at which the unit's estimated wall time fits 0.6 of the lifetime. The estimate follows the level-1 and level-2 worker counts that grant gives, so four units shaped like the measured failure (about 92 million rows each on 32 vCPU, where each ran with one level-2 worker and was abandoned after 65 to 69 min) are no longer started together: the model runs at most two at once, with at least half the budget each. A unit whose grant is not free waits for a later tick, counted under `ravel_maintain_compaction_admission_deferred_total{reason}`, and the later hours of its shard wait with it: that tick lists and reads none of them, and the next tick tries the deferred hour first and, while that unit is still deferred, reads nothing of the shard's hours; the granted k, the granted ceiling and the ceilings held are gauges. A two-level merge whose estimate at its settled worker counts cannot finish inside the lifetime stops before level 1 (`reason="estimate_after_plan"`). Admission never refuses a unit; `--maintain-unit-admission-fraction` sets the share and `--no-maintain-unit-admission` turns it off.
+- **A metadata change on GCS no longer re-stamps an object.** `GcsStore`
+  listings, `head` and `pin_of` report an object's `timeCreated` as its
+  store stamp instead of its last-update time, so a metadata patch cannot
+  make a commit record look late to the late-commit fence or reset an age
+  check. A copy is still a new object with its own stamp. `head` now sends
+  two requests, the XML HEAD and a JSON metadata read with
+  `fields=timeCreated`, and a `head` of an object deleted between the two
+  is `NotFound` (issue #5063).
+- **`catalog_resolve_bench` and `read_path_accounting` honour
+  `RAVEL_S3_AUTH=instance-role`.** Each built its own `S3Config` from the
+  environment with static auth, so on an EC2 instance role the first request
+  went out with an empty access key (`AuthorizationHeaderMalformed`). They now
+  use the shared `RAVEL_S3_*` reader, which also reads
+  `RAVEL_S3_INSTANCE_METADATA_ENDPOINT`, as the new `token_census` does
+  (issue #5071).
+- **A failed RLOG GET is now counted in a logs statement's figures.** The
+  logs fetcher charged a GET only once the store returned it, so a GET that
+  failed (a timeout, a 5xx after the store client's own retries, a NotFound)
+  was in no request figure. It is now one request and no wire bytes in the
+  phase that issued it, in `stats.phases`, `stats.ioShape` and the
+  `max_s3_requests` budget, the same as on the catalog, metrics, spans and
+  key-index paths. It is not a re-fetch in `stats.refetch`. A logs statement
+  that hit store errors can report more GET requests than before. A GET is
+  now charged when it is issued, so one dropped mid-flight by a LIMIT or TopK
+  early stop or a deadline also counts as one request, and a statement cut
+  short that way can reach `max_s3_requests` where it did not before; a
+  statement that runs to completion ends with the same total. (#5129)
+
+### Changed
+
+- **`--mode all`, the default, runs the maintenance loop.** A server started
+  with no `--mode` used to ingest and fold but never compact, apply
+  retention, sweep or scrub, so a deployment run the default way never
+  reclaimed storage. It now runs the same loop as `--mode maintain`, which
+  costs that process more CPU, memory and object-store requests than before,
+  needs a backend with the `multipart` capability, and under per-role storage
+  credentials needs the Maintain grants. `--maintain-key-file` is optional in
+  `--mode all`: without it the process generates one random key at startup,
+  keeps it in memory, logs one warning and maintains every unit itself. Two
+  processes maintaining one bucket without a shared key file each maintain
+  everything; compaction stays correct because the compaction record's
+  create-if-absent write lets one of them publish. The bucket claim is keyed
+  by the bucket alone, so with `--maintain-claims on`, the default, the
+  process that does not hold a bucket's claim skips that bucket. The
+  duplicated listings, sweeps, scrub reads and folds are wasted, so give
+  them one `--maintain-key-file`. The new
+  `--disable-maintenance` keeps the old behaviour: set it on every `--mode
+  all` process that should not maintain, such as one beside a separate
+  `--mode maintain` tier. On upgrade a `--mode all` process is also held to
+  the startup checks that applied only to `--mode maintain` before, and
+  exits at startup if it fails one: under the default `--late-commit-fence
+  on`, `--gc-max-flush-lifetime` must be left at its default;
+  `--gc-protection-horizon` and `--gc-grace` must equal the values stored in
+  the bucket's `sys/gc`; and the stored protection horizon must cover the
+  process's `--clock-skew-allowance` and its maximum compaction lifetime.
+  Fix the flag, or set `--disable-maintenance`.
+- **The catalog's record caches share one process-wide byte budget.** When
+  the process memory budget is known, the commit-record and compaction-record
+  caches of every tenant are bounded together by
+  `--catalog-record-cache-max-bytes`, by default 2% of the memory budget and
+  at least 90,000,000 bytes (10% on a budget below 900,000,000 bytes), carved
+  from the SQL and fetch remainder as the fourth hard carve. Eviction is least
+  recently used across tenants and never takes a tenant's cache below a floor
+  of 9,000,000 charged bytes, 10,000 entries at the 900-byte planning rate,
+  so a tenant whose entries are larger keeps fewer. The cache partitions an
+  admission inspects to choose what to evict are bounded per admission,
+  independent of the number of tenants: 13 for an admission that evicts six
+  entries, at 4 tenants and at 30, and, when the tenants' floors together
+  exceed the budget, 4 for an admission that evicts one entry, at 4 tenants
+  and at 400. Unset, there is no per-tenant cap under that budget;
+  `--catalog-record-cache-max-bytes-per-tenant 45000000` restores the
+  previous per-tenant ceiling under it. On a host whose memory cannot be read
+  the previous per-tenant bounds are unchanged, but the compaction-record
+  cache now evicts least recently used, where it evicted in insertion order,
+  with or without the process-wide budget. New counters:
+  `ravel_catalog_record_cache_hits_total`,
+  `ravel_catalog_record_cache_misses_total` and
+  `ravel_catalog_record_cache_evictions_total{reason}`.
+- **A server that runs the maintenance loop (`--mode maintain`, or
+  `--mode all`, the default, without `--disable-maintenance`) now writes
+  compaction scratch to local temporary storage by default, when it can do
+  so safely, and builds many-input logs buckets through the one-pass
+  scatter route.** Without `--maintain-scratch-dir` the process tries
+  `ravel-maintain-scratch-<pid>-<suffix>`, the suffix 64 random bits, under
+  `TMPDIR`, or `/tmp`, at startup. It creates the directory with mode `0700`
+  by a create that fails if anything is at the path, never uses a path that
+  already exists (it draws a fresh suffix, a bounded number of times),
+  follows no symlink at that path, and holds a lock file in it for the life
+  of the process. Without `--maintain-scratch-max-bytes` the default
+  directory is capped at half the bytes available on its filesystem at
+  startup; one startup line logs the directory, the cap and the bytes
+  available. Compaction does not create the default directory, except in
+  one race the maintenance guide describes, where the unit is still
+  refused: a unit that finds it removed (an age-based temporary-file cleaner is the usual cause),
+  replaced, a symlink or opened to other users is refused under
+  `ravel_maintain_compaction_refused_total{reason="scratch_root_changed"}`
+  with nothing written there, and the process tries to create a fresh
+  directory before its next pass, with one warning naming what was found.
+  When the
+  default cannot be used (a read-only root filesystem, a missing temporary
+  directory, a shared temporary directory without the sticky bit), the
+  process logs one warning with the reason and starts without a scratch
+  directory, as earlier releases did; startup never fails because of the
+  default, and a configured directory is still created strictly, and on
+  demand when removed later. At startup
+  the process also removes default directories that earlier processes of the
+  same user left, each only when the sweep can take its owner lock, which
+  its owner holds from before the directory has its default name until it
+  exits; the process id in a directory's name decides nothing, so a
+  restarted container, which usually runs under its previous run's id,
+  reclaims its previous directory where the temporary directory survived
+  the restart. The sweep leaves the directory its own
+  process established, never follows a symlinked sibling, skips a sibling
+  another user owns without opening anything inside it, never creates a
+  lock file in a sibling, and leaves a sibling with no owner lock file alone. It logs the count, paths and bytes
+  reclaimed; a configured directory triggers no sweep. The directory is a
+  cache: nothing durable is read from it. The scatter route is on by
+  default, publishes the same segments as the two-level merge, and reserves
+  3 times a unit's stored input bytes of scratch (the two-level merge keeps
+  1.3 times); every unit it refuses goes to the two-level merge, which
+  builds it when 1.3 times its stored input bytes fits, and otherwise
+  refuses it under `reason="scratch_headroom"`. A
+  bucket that was refused under `reason="geometry"` for want of a scratch
+  directory now goes to the scatter route or the two-level merge. To restore
+  the earlier behaviour in full, pass both `--no-maintain-rlog-scatter` and
+  the new `--no-maintain-scratch-dir`; `--no-maintain-rlog-scatter` alone
+  keeps the route off but leaves the two-level merge a scratch directory,
+  the default one unless `--maintain-scratch-dir` is given. In a container
+  with a writable root and no volume the default directory is on the
+  container's writable layer, so set `--maintain-scratch-max-bytes` under
+  the pod's ephemeral-storage limit or mount a volume; operator-rendered
+  pods have a read-only root and get scratch only from
+  `spec.maintain.scratch`. A process that does not run the maintenance loop
+  (`--mode gateway`, `--mode query`, or `--mode all --disable-maintenance`)
+  creates no default directory, sweeps none and has the route off, and it
+  now refuses to start with `--maintain-scratch-dir`,
+  `--maintain-scratch-max-bytes`, `--no-maintain-scratch-dir`,
+  `--maintain-rlog-scatter` or `--no-maintain-rlog-scatter`, as it refuses
+  `--maintain-key-file`; drop those flags there. `ravel-cli maintain` is
+  unchanged and keeps the route off (#3853).
+- **Compaction yields CPU to ingest in `--mode all`, the default.** While a
+  default-mode process ingests, its compaction units derive their worker
+  counts from `--maintain-cpu-share` of the usable cores, default 0.375
+  rounded up (3 of 8), and at most that many units run at once; the share
+  does not cap the threads that run at once (see
+  `--maintain-unit-cpu-budget`). Compaction in that process is therefore
+  slower while ingest is active. On two 8-core nodes each
+  ingesting 120,000 log lines/s for 7 hours, a share of 3 of 8 compacted
+  each full hour in 2,977 to 3,044 s and a share of 2 of 8 in 3,587 to
+  3,668 s, so at 2 the backlog grew; ingest was unaffected on both (stored
+  over sent at least 0.998 in each 5-minute window, no line dropped; issue
+  #3853). The
+  share rounds up to whole cores, so the default gives compaction 2 cores
+  of 4 and 6 of 16; only 8-core nodes were measured. After
+  `--maintain-ingest-idle-secs` (default 60) without an ingest request,
+  units started later use the whole machine, while a running unit keeps the
+  share it started with. On one 8-core node, a build that held every unit
+  to a share of 2 of 8 raised the ingest rate at which the stored rate
+  first fell short of its target from about 110,000 to about 135,000 log
+  lines per second (issue #3853); this release lets a large unit run past
+  the share, as below, and that was not measured. Set
+  `--maintain-cpu-share 1.0` to give compaction the whole machine, as
+  `--mode maintain` does. `--mode maintain` is unchanged. A logs or audit unit whose estimate fits the admission
+  limit at no grant on the share runs alone on the least cores above the
+  share at which it fits. One that fits at no core count stays on the
+  share's cores when the scatter route can take it, which is the default
+  with a scratch directory, and the route's own estimate decides whether
+  the route builds it; with the route off or no scratch directory it runs
+  on the whole machine. When the route refuses such a unit, or
+  `max_compaction_lifetime` abandons it on the share's cores, the next
+  attempt of its bucket is planned without the route, past the share. So a
+  large unit is not held to the share's cores when the admission model says
+  a two-level merge cannot finish on them, unless the scatter route takes it
+  there; `ravel_maintain_compaction_deadline_widened_total` counts each
+  attempt planned past the share. Each unit
+  logs the share it was planned under and why. The share needs unit
+  admission: with `--no-maintain-unit-admission` it is off and startup logs
+  a warn line saying so, and `--maintain-cpu-share` below 1.0 given with
+  `--no-maintain-unit-admission` is refused at startup.
+  `--maintain-ingest-idle-secs 0` is refused at startup.
+- **The maintenance loop runs its next pass at once while compaction work is
+  pending.** It used to sleep `--maintain-interval-secs` after every pass, so
+  on a node that ingests continuously sealed hours queued up behind the
+  interval. A pass that compacted a bucket is now followed at once, no sooner
+  than one second after the previous pass started. A pass that compacted
+  nothing still pauses the interval, whether it found nothing to do or a unit
+  failed; one that only left units deferred by compaction admission is rerun
+  once first, and a deferred unit does not count as compacted. A pass that
+  compacted is followed at once even when another unit's scan or a tenant's
+  legal-hold refresh failed in it, so while some unit keeps compacting, each
+  failing unit or tenant is retried up to once a second instead of once per
+  interval; `ravel_maintain_units_scan_failed` above zero or
+  `ravel_maintain_legal_hold_refresh_failures_total` rising shows it.
+  Compaction catches up with a backlog faster, and the process issues more
+  object-store requests (listings and record reads of each owned unit's head
+  and tail hours, at most once a second) while the backlog drains. The sweeps,
+  the erasure pass, the query-audit and alert shards, the memo snapshot write
+  and the `--maintain-stalled-after-intervals` count still run at most once per
+  interval, and a loop with nothing to compact behaves as before.
+- **The one-pass scatter route's spill reads its next inputs ahead.** A spill
+  worker keeps the GETs of its group's next inputs in flight while it
+  decodes the current one, and once it has sent the GETs of its group it
+  claims its next group and fetches that group's first input as well, so
+  fetch time runs beside the decode and the write to scratch. A worker has
+  at most `input_read_concurrency` GETs in flight, the next group's first
+  input included. The core share does not enter. Read-ahead reserves no
+  memory: a worker fetches an input ahead only when its fetched bytes are no
+  more than the decode estimate the group memory already counts for it, and
+  the next group's first input only when it also fits the group memory
+  beside the current group's estimates, so groups are cut at the group
+  memory less the largest input's fetched bytes. A group claimed ahead stays
+  with its worker, and the last groups of a unit, one fewer than the spill
+  workers, are never claimed ahead. The route lifetime model's spill
+  constant was measured without read-ahead. A worker that stops or fails
+  drops the requests it had in flight, the next group's included, releases
+  the bytes it held ahead, and stops before its next input's decode. The
+  `scatter spill wrote the unit's rows to scratch` line carries
+  `spill_wall_ns`, `fetch_wait_ns` (the time the workers waited for a GET
+  with nothing to decode, summed over the workers), `spill_carry_inputs`
+  (the groups whose first input was requested ahead), `read_ahead_inputs_max`
+  and `read_ahead_bytes_peak`; the `scatter route built the unit` line
+  repeats them, the wait as `spill_fetch_wait_ns`. ADR-3853, the spill
+  read-ahead and spill carry amendments.
+- **The scatter route's log line splits the segment encode by section.**
+  `scatter route built the unit` now carries `encode_sections_sort_group_ns`,
+  `encode_sections_column_build_ns`, `encode_sections_page_encode_ns`,
+  `encode_sections_group_layout_ns`, `encode_sections_section_zstd_ns`,
+  `encode_sections_bloom_ns`, `encode_sections_postings_ns`,
+  `encode_sections_skip_key_idx_ns` and `encode_sections_framing_ns`, the
+  wall time of each section of the RLOG encode, and the block blooms'
+  staging counts `bloom_keys`, `bloom_keys_cached`, `bloom_probes`,
+  `bloom_staged` and `bloom_hashed`. Each is summed over the unit's segments
+  and is reported in every build. In 0.37.0 the encode had no section split:
+  only its bloom time was measured, and only in builds with the
+  `stage-timing` cargo feature, which release images do not enable. The
+  encode reads a monotonic clock 22 times for a segment, 6 more for each of
+  its blocks and 2 more when it carries a POSTINGS section. The bytes of a
+  segment are unchanged.
+- **RLOG page compression reuses a zstd context per thread.** Every page was
+  compressed on a context built and freed for that page. A thread that seals
+  pages now keeps one context for each of the two levels it used last, in
+  compaction and in the ingest flush, which write pages through the same
+  writer. Stored bytes are unchanged. At the default level 3 a context is
+  about 90 KB while the thread's pages are near 4 KB and about 1.3 MB after a
+  page of 1 MiB to 16 MiB. A thread holds at most 8 MiB between pages, until
+  it exits: a context over 4 MiB is freed after its page, which a
+  300,000-byte page causes at level 7 and at each higher level tested.
+- **A scatter route compaction unit can bound its CPU-bound steps to its
+  core share.** The route derives a unit's spill, range and encode worker
+  counts from the unit's cores, and that did not bound the threads running at
+  once: a unit planned on a share of 3 cores with 3 range workers and 3 encode
+  tasks used about 5.2 cores over its 263 s build, and ingest at 140,000 and
+  160,000 log lines/s on that 8-core node dropped lines during every unit's
+  build (measured 2026-12-14, issue #3853). With the new
+  `--maintain-unit-cpu-budget` (`CompactorConfig::rlog_unit_cpu_budget`) a
+  unit has as many permits as its core share, and each input decode and
+  group push of the spill and each entry listing, scratch read, window step,
+  part encode and part read-back of the build holds one while it runs. An
+  input a spill worker fetched ahead for its next group is decoded under a
+  permit like any other, and its fetch holds none. The
+  build's window step then runs on the blocking pool, not on an async worker
+  thread. The published segments are the same bytes either way. The flag is
+  off by default: a budgeted build of that unit is predicted, not measured,
+  to take 393 to 459 s, and this flag alone leaves thread priority
+  unchanged. With the flag on, the route's lifetime estimate prices the
+  build on the unit's share (`estimate_budgeted_route_secs`; see the entry on
+  `--maintain-unit-cpu-idle-cores`). The unit's `scatter route
+  built the unit` line gains `cpu_budget_cores` (0 when off),
+  `cpu_peak_running`, `cpu_wait_ns` and `cpu_busy_ns`. See ADR-3853, the
+  unit CPU budget amendment.
+- **The columnar RLOG writer reuses its block-loop buffers.** For every block
+  the columnar write path gathered the fixed columns, the plans and the
+  dictionary ids into new buffers and tracked the block's present columns in
+  an ordered set it inserted into once per cell. It also copied a key for
+  every cell of a dictionary-shaped column to probe the object dictionary,
+  and copied each distinct string of a block on its own for the row group
+  dictionary decision. It now refills one set of buffers, counts present
+  cells in a per-column array, probes the object dictionary once per entry of
+  the batch column's own dictionary, keeps a block's distinct strings in one
+  buffer, and builds the per-row `attrs_raw` table only for an object in
+  which some row has an attribute outside its dynamic columns. Stored bytes
+  are unchanged. In the allocation pin (`tests/block_loop_alloc_pin.rs`:
+  256-row blocks, eight string and bytes columns, five of them
+  dictionary-shaped, one indexed) a second block of the same shape costs
+  1,822 allocations, from 3,276. On the `ingest_shape` benchmark's serial
+  columnar arms, which time batch conversion too, one run each on a 16 vCPU
+  amd64 host took 364 ms from 379 ms for 30,000 records with `Estimated`
+  pages and 473 ms from 488 ms with `Exhaustive`.
+- **RLOG page encode and run batch building make fewer hash probes.** The
+  check that decides whether a string page is dictionary encoded looked
+  every value up in a hash map. A value equal to the one before it now takes
+  that value's id without a lookup, so a page makes at most one lookup per
+  run of equal values: 16 in place of 4,096 on a 4,096-value page of 16
+  runs. The time is in `encode_sections_page_encode_ns` on the `scatter
+  route built the unit` line, and the ingest flush encodes through the same
+  check. The run batch builder, new in this release, builds its value and
+  set indexes on the process's keyed SipHash and uses that hash as the map
+  hash: one pass for a value lookup and one per pair for a set lookup, in the
+  time `append_ns` reports on the same line. Values and sets that share a hash
+  are still told apart by comparing their content. Stored bytes are
+  unchanged.
+- **Two gauges say how far compaction is behind.** No server metric gave
+  the number of buckets waiting for compaction or how long the oldest had
+  waited: it took the `compaction merge started` and `ended` log lines, or
+  the `ravel-cli maintain backlog` command this release adds. A process that
+  runs maintenance now exports, by signal,
+  `ravel_maintain_compaction_backlog_buckets`, the shard-hour buckets its
+  units' most recent passes evaluated and left waiting for compaction, and
+  `ravel_maintain_compaction_backlog_oldest_age_seconds`, the clock at the
+  scrape minus the instant the oldest of them became plannable, 0 with no
+  backlog, so the age advances between passes. Each (tenant, shard) unit's
+  part of both gauges is replaced when that unit's pass returns: a bucket a
+  pass compacted leaves the count, and stops setting the age, when that pass
+  returns, and a unit the cycle has not reached yet keeps the figures of its
+  pass in the previous cycle. A unit whose scan failed, or that the process
+  stopped owning, keeps its figures until the cycle ends and adds nothing
+  after.
+  A bucket is plannable from the end of its ingest hour plus
+  `max_flush_lifetime` plus `clock_skew_allowance`, and under the late-commit
+  fence from that instant truncated to a whole second plus 60 s. Counted are
+  buckets whose unit admission deferred, runs abandoned without publishing,
+  and buckets whose claim another attempt holds or took. Buckets not sealed,
+  compacted, below `min_compaction_inputs`, held, refused or expired are not.
+  Nor are the hours a pass did not read behind a deferred hour of the same
+  shard: while a deferral stops a shard's pass early, the count is a lower
+  bound on what that pass would have counted had it gone on to those hours.
+  The oldest age is not affected, because the deferred hour is older than the
+  hours behind it. The count is taken from each pass's own outcomes, with no
+  added store request. An oldest age above 3,600 s, or a count that
+  rises from one cycle to the next, means compaction is not keeping up. The
+  `retention + compaction pass complete` line gains
+  `compaction_backlog_buckets` and `compaction_backlog_oldest_age_ns`. Issue
+  #3853.
+- **A budgeted compaction unit can use the idle cores above its share at
+  low priority, and the scatter route's lifetime estimate prices a budgeted
+  build on its share.** Under `--maintain-unit-cpu-budget` a unit on a
+  share of 3 of
+  8 cores leaves about 1.3 cores idle beside ingest at 140,000 log lines/s,
+  which needs about 3.7, and an hour ingested at that rate took 4,103 s to
+  compact (issue #3853). The new `--maintain-unit-cpu-idle-cores`
+  (`CompactorConfig::rlog_unit_cpu_idle_cores`) gives the budget a second,
+  idle tier that the process bounds and not the unit: a step that finds its
+  unit's share permits taken may take an idle permit while the permits held
+  by every budgeted unit of the process, share and idle together, are fewer
+  than the usable cores. Four units with a share of 2 each on 8 cores that
+  keep their share permits busy therefore get no idle permit. Share permits
+  are handed out as before, so share steps that start while other units
+  hold idle permits can take the count above the usable cores until those
+  idle steps return. A step under an idle permit runs on a pool of
+  `ravel-maint-cpu-N` threads, as many as the usable cores, that set
+  themselves to nice 19 on Linux (on
+  other systems they keep their starting priority). A segment encode or
+  read-back that runs there takes no read gate permit. The published
+  segments are the same bytes either way. The flag is off by default, needs
+  `--maintain-unit-cpu-budget`, and is refused at startup without it; no
+  run has measured it yet. The unit's `scatter route built the unit` line
+  gains `cpu_idle_cores` (the usable cores less the unit's share, an upper
+  bound the unit shares with the others; 0 when off),
+  `cpu_idle_peak_running` and
+  `cpu_idle_busy_ns`, and with idle cores on `cpu_peak_running` and
+  `cpu_busy_ns` count the share's permits only. Separately, under
+  `--maintain-unit-cpu-budget` only, the route's lifetime estimate uses a
+  budgeted model (`estimate_budgeted_route_secs`): its build term is `rows *
+  20.1 / share` microseconds, one measured build's CPU time over the
+  share's cores (`ROUTE_MODEL_BUDGETED_BUILD_CORE_US_PER_ROW`), in place of
+  `rows * 7.6 / min(range workers, share)`. At 2 spill workers on a share of
+  2 the `estimate_over_lifetime` refusal of a budgeted unit starts at
+  216,867,470 rows with no time elapsed. With the flag off, the default, the
+  estimate is `estimate_route_secs`, `rows * 7.6 / min(range workers,
+  share)` for the build: at 2 spill and 2 range workers on that share the
+  refusal starts at 347,826,087 rows.
+  See ADR-3853, the idle cores amendment, and ADR-1702, the idle-tier
+  amendment.
+- **The logs flush, `ravel-cli load`, logs compaction, migrate and force 2 no
+  longer write a zero count on the stamp of a `BOOL` typed attribute
+  column.** A `BOOL` stamp keeps its min, max and null count and carries
+  neither a sum nor a zero count; an `I64` stamp still carries both (ADR-4628,
+  BOOL zero count and compactor half amendments). The change is not
+  retroactive: a commit record or compaction part written by 0.37.0 keeps its
+  `BOOL` zero count, a locked one until its retain-until, a `.csnap` entry
+  folded from such a record keeps it through every fold that re-encodes its
+  part, and a folded hour's `.cstat` still holds the count of false rows where it keeps the column's
+  dictionary. During a rolling upgrade, an older compactor writes the `BOOL`
+  zero count back on the parts it outputs (#4729).
+- **A catalog fold given refold hours re-lists them without waiting for the
+  watermark to advance.** A fold that does not advance the watermark and
+  holds no hour open now runs the targeted re-fold pass over the requested
+  hours a snapshot entry names, up to the per-fold cap, for the scheduled
+  fold's queued hours and for the new `ravel-cli catalog fold
+  --refold-from-hour`; a fold that holds hours open already ran it over the
+  requested hours outside the held range. Such a fold loads the whole snapshot to
+  do so, lists one bucket per shard of each hour it re-lists, and writes one
+  HEAD at the same watermark only when that changed the snapshot; otherwise
+  it is a no-op that reports the hours it re-listed. A queued request whose
+  hours no entry names stays queued, and costs that snapshot load on each
+  fold, until a fold that advances the watermark. HEAD gains no field
+  (ADR-4747, owner question 1; #4747).
+- **The RLOG writer stages bloom tokens with fewer hash probes.** Each block's
+  bloom builder now keeps two fixed-size front caches, one for recently staged
+  keys and one for recently staged text values, and skips a token or a whole
+  value only when its exact bytes are already staged. On a forty-stream
+  fixture the staged-set probes fall from 15.1 to 2.2 per record and the
+  writer's thread CPU per record falls by about 3% on the row path and 6% on
+  the columnar path. The written bytes are unchanged, and each block builder
+  holds a fixed 55,392 extra bytes while it stages (issue #4943).
+- **The logs flush folds declared-column statistics once, over the batch it
+  writes, and only when the tenant declares an `I64` or `BOOL` typed column.**
+  A write that merges into the shard buffer no longer folds every attribute
+  of every record, so a tenant with no such column pays no fold at all, and
+  one that declares such a typed attribute column pays for its cells only. The stamps
+  are unchanged. The fold's cost moves from the `merge` stage to the flush's
+  `encode` phase. The `stage-timing` feature reports it as its own
+  `declared_stat_fold` stage and keeps it out of the `encode` stage, and
+  `LogIngestMetrics::declared_stat_fold_cells` counts the cells it reads in
+  every flush whose encode completed (#4957).
+- **OTLP/HTTP ingest decodes an uncompressed body from its contiguous
+  buffer.** Protobuf decode reads the request's own bytes as one slice
+  instead of through the chunked-body reader the gzip path uses. Messages,
+  errors, limits and byte charges are unchanged, and gzip bodies are decoded
+  as before.
+- **The RLOG writer tokenizes long bloom text values without validating
+  ASCII as UTF-8 first.** A string value longer than 64 bytes that the writer
+  holds as bytes is tokenized by the new `tokenizer::for_each_token_bytes`,
+  which scans for a byte at or above 0x80 and tokenizes all-ASCII input
+  directly; any other value is validated and tokenized exactly as before, so
+  invalid UTF-8 still yields no token. The staged bloom keys and the written
+  bytes are unchanged. Over ASCII bodies of 150 to 250 bytes, tokenizing
+  costs about 7% less thread CPU per body (issue #4960).
+- **The columnar RLOG writer encodes blocks from borrowed cells.**
+  `push_columnar` flushes now hand the block encoder each dynamic cell as a
+  `CellRef` into the batch, in one flat list reused across blocks, instead
+  of copying every string and bytes cell into a per-row buffer. Objects are
+  byte-identical to before. On 1,024 more rows of eight string and bytes
+  cells, a flush makes 85 more allocations, down from 9,299. The
+  ingest-shape columnar flush runs about 10% faster per row (single-block
+  probe) and 12% faster end to end (7,500-row bench). Tracked names still
+  copy their value for the stamp.
+- **The scatter route's scratch round trip costs less CPU.** Scratch frames
+  are lz4 blocks by default (`ExtentConfig::zstd_level` still selects zstd),
+  each reader keeps up to two sets of read and decompression buffers between
+  calls, each at most 16 MiB, and a read back checks a frame's structure
+  instead of re-validating its content, which the writer validated and the
+  frame's crc32c covers. The figures below compare against zstd level 1
+  scratch on the same fixture, an unreleased build of the route. On the
+  57-field
+  profile fixture with one worker, push plus read back falls from 5.73 to
+  4.17 us/record at 4 GiB of group memory and from 7.40 to 6.12 at 256 MiB;
+  release-build process CPU falls from 37.30 to 35.39 us/record and from
+  39.79 to 38.12. On that fixture, scratch grows from 2.25x stored to 3.15x
+  at 4 GiB, and from 3.27x to 5.21x at 256 MiB. The route's output is
+  byte-identical. The fixture's results are in
+  `benchmarks/rlog-compaction/scatter-scratch-2026-12-07.md`. Real
+  shard-hours use less: 14 units at the default 256 MiB group memory, each
+  65M to 145M rows from a 140,000 or 160,000 lines/s load, wrote 1.985x to
+  2.015x their stored input bytes, measured 2026-12-14
+  (`benchmarks/rlog-compaction/scatter-scratch-def6-2026-12-14.md`). The
+  route reserves 3x (`rlog_scatter_scratch_need_percent`, 300). A unit
+  whose spill would write past that reservation is refused before its
+  first part PUT and takes the two-level merge instead.
+- **The columnar RLOG writer stages bloom cells column by column, once per
+  run of equal cells.** The borrowed-cell loop feeds the bloom builder one
+  string column at a time and skips a cell equal to the previous cell of its
+  column in the block, so it keeps the value front cache's hits: 1.73
+  values tokenized and 25.0 keys per record on the cluster request shape,
+  the same as the owned-page loop, with objects byte-identical. Against an
+  unreleased build that fed cells in row order, the release ingest bench's
+  bloom stage drops from 4.08 to 3.32 µs per line and process CPU per line
+  by 0.67 µs.
+- **RLOG compaction's cost per row no longer grows linearly with the number
+  of input objects in a bucket.** The merge picks its next row from a
+  min-heap of the inputs' next rows instead of scanning every input for each
+  row; the output is unchanged.
+- **A logs statement whose block predicate is `has_word` arms only plans each
+  segment above the whole-object bound from its directories and BLOOM.** The
+  plan reads no BLOCKS byte and is not counted in `plan_full_reads`, and the
+  scan reuses the plan's footer and directories, so it issues no suffix probe
+  and reads no directory (ADR-5009 decision 1). The first `plan_concurrency`
+  segments with a surviving block to plan also carry their tail bytes, while
+  the fetch memory budget admits them, reserved once against that budget after
+  the directories and charged to `bytes_reused` by each open, and their scan
+  reads only the surviving blocks' pages; every other segment carries its
+  footer and directories alone, and its scan reads the footer and trailer
+  bytes and BLOOM, one GET each without a read cache, and no directory. A
+  carried tail keeps alive only the bytes it reserves.
+  Under memory pressure a tail gives way to the directories instead of failing
+  the statement: when a segment's directories reservation is refused, the
+  kept tails are released latest first, only as many as the directories need,
+  and no later segment keeps one.
+- **`has_word` matches a value in one pass without allocating.** The pushed
+  logs filter tokenizes the query once per scan into a `PhraseMatcher`, and
+  `phrase_match` makes no heap allocation for a query of up to 8 tokens.
+  Results are unchanged.
+- **An OR of `has_word` on one column is pushed down to the logs scan.**
+  `has_word(body, 'a') OR has_word(body, 'b')`, on `body` or `severity_text`,
+  becomes one `AnyHasWord` predicate: blocks whose bloom holds no word are
+  skipped, each row's text is tokenized once for all the words, and the
+  statement takes the bloom-guided plan. A disjunction that mixes columns or
+  holds any other condition is evaluated as before. Results are unchanged.
+- **`has_word` beside a numeric, attribute-equality, stream or exact-key arm
+  plans from tail sections.** Above the whole-object bound, a logs statement
+  whose content arms are all `has_word` and whose other arms are a numeric
+  range or not-equal, an `attrs['k']='v'` or declared-column equality, a
+  stream-attribute filter or a KEY_IDX arm now plans each segment from its
+  tail sections (plus POSTINGS for an equality) and reads no whole object in
+  the plan phase. A `LIKE '%x%'` arm beside `has_word` still takes the
+  whole-object plan. The SQL `stats.phases` `plan` entry adds
+  `tailSectionWireBytes`, `wholeObjectWireBytes` and `bridgedWireBytes`, with
+  their GET counts. The three sum to the plan's RLOG reads, which equal the
+  entry's `s3GetWireBytes` unless the statement also loaded a logs `.cstat`
+  (issue #5064).
+- **`ORDER BY ts DESC LIMIT k` over `logs` now skips blocks and segments the
+  way `ORDER BY ts LIMIT k` does.** Once the TopK's heap is full, a block or
+  segment whose stored maximum `ts` is strictly below the heap's worst `ts` is
+  not decoded or opened; one whose maximum equals it is still read, since its
+  rows can tie on `ts` and win on a later sort key. Segments and, with a read
+  cache, row groups are visited newest first, so the bound rises early. A
+  plain `ORDER BY ts DESC` (nulls first) qualifies because the logs `ts`
+  column is non-nullable; `ORDER BY ts ASC NULLS FIRST` still skips nothing.
+  `EXPLAIN` now names the direction: `topk_threshold=ts ASC` or
+  `topk_threshold=ts DESC` (issue #5067). With a read cache, each surviving
+  row group is its own unit under a descending TopK, newest first, so a
+  segment is opened once per surviving row group. A descending statement
+  whose scan evaluates a row filter (`WHERE "SearchPhrase" <> ''`) no longer
+  gets a per-partition TopK (`LogsPartitionTopK`) once its `ts` threshold is
+  confirmed, matching the ascending shapes.
+- **`regexp_like` no longer recompiles its pattern for every batch.** ravel-sql
+  registers its own `regexp_like` in place of DataFusion's built-in, with a
+  cache of compiled patterns per SQL session: each distinct (pattern, flags)
+  key compiles once per session, for up to 64 keys, after which the cache is
+  cleared. A statement that rebuilds its session (a bucket retry) compiles
+  again. Every batch matches through the one cached regex, so its search
+  cache stays warm. Answers, NULL handling and flags match the built-in; an
+  invalid pattern is an error in both at the same point, plan time or run
+  time, though for a pattern over the compiled size limit the error text
+  differs (ADR-5086 decision 1, issue #5095).
+- **Any AND/OR/NOT combination of `has_word` on one column is pushed down to
+  the logs scan.** A filter such as `(has_word(body, 'a') AND has_word(body,
+  'b')) OR has_word(body, 'c')`, on `body` or `severity_text`, becomes one
+  `HasWordTree` predicate: each row's text is tokenized once for all its
+  words, blocks whose bloom proves the combination false are skipped (a
+  `NOT` never skips a block), and the statement takes the bloom-guided plan.
+  In `has_word(body, 'a') AND NOT has_word(body, 'b')` the top-level AND is
+  split: `a` stays a `HasWord` arm and the `NOT` conjunct becomes a
+  `HasWordTree` arm. A statement whose only word filter is a `has_word` tree
+  under a `NOT` reads no BLOOM section, which could not prune for it. A
+  combination that mixes columns or holds any other condition is evaluated as
+  before. Results are unchanged.
+- **Body regex and `LIKE` filters are evaluated inside the logs scan.**
+  `regexp_like(body, 'pattern')` (with or without flags), `body ~ 'pattern'`
+  and its `~*`, `!~` and `!~*` forms, `body LIKE`, `ILIKE`, `NOT LIKE` and
+  `NOT ILIKE` against a literal, and `starts_with(body, 'prefix')` are pushed
+  down as one predicate the reader matches on each row's body, so rows it
+  rejects are never built into a result batch. Before running the regex on a
+  row it checks the literal text every match must contain and skips rows
+  without it; under the `i` flag only characters whose case variants are all
+  ASCII take part, so `KELVIN SIGN` and `LONG S` bodies still match `k` and
+  `s`. No block is skipped for these filters, and results are unchanged
+  (ADR-5086 decision 4, issue #5098).
+- **Logs statements filtered by an attribute equality plan from tail
+  sections.** Above the whole-object bound, a SQL logs statement with an
+  attribute equality and no `has_word` filter, alone or beside numeric
+  comparisons and key-index equalities, now plans each object from its
+  footer, directories and POSTINGS section instead of reading the object
+  whole. A statement like `WHERE "service.name" = 'cart' AND ts BETWEEN ...
+  ORDER BY ts DESC LIMIT 100` reports `wholeObjectGetRequests` 0 on its
+  `plan` phase. A statement whose only filters are numeric comparisons takes
+  the same plan, which now carries the tail bytes it read into the scan. A
+  `LIKE` on a typed attribute column beside an equality still keeps the
+  whole-object plan. Results are unchanged (ADR-5009, 2026-12-14 amendment,
+  issue #5137).
+- **Body regex and LIKE scans pre-check a dense page in one search per
+  needle.** When at least one row in seven of a plain body page is
+  selected, the literal pre-check that rejects most rows before the regex
+  runs searches the page's value buffer once per needle and maps the hits
+  back to rows; a sparser selection searches each cell on its own. A body
+  dictionary is pre-checked the same way, once per dictionary and body
+  predicate, when the selected rows number at least one seventh of its
+  entries. The rows a statement returns, its GETs and its bytes do not
+  change. On the 1B searchbench tenant on one m8gd.4xlarge, against the
+  per-cell search alone, Q16 used 15 to 17% fewer core-seconds and Q27 9 to
+  16% fewer; Q27's wall time did not improve, because at the default read
+  shape it follows the transfer. A scan keeps its pre-check scratch (a
+  lowercased copy of the page's value bytes and two one-bit-per-row
+  bitmaps), bounded by the largest page it has served and not charged to a
+  memory reservation (issue #5172).
+
+### Security
+
+- **parquet moves from 59.3.0 to 59.3.3 for RUSTSEC-2026-0595**, in which
+  `parquet` wrote bloom filters as plaintext when writing an encrypted Parquet
+  file. Six arrow crates take the same patch step with it (`arrow-array`,
+  `arrow-buffer`, `arrow-data`, `arrow-ipc`, `arrow-schema`, `arrow-select`);
+  `arrow` and the other arrow crates stay at 59.3.0. Ravel refuses encrypted
+  Parquet on read and configures no Parquet encryption. The change is a
+  lockfile patch bump. With it, Arrow stream and Flight SQL answers carry an
+  empty validity buffer for a column with no nulls, which the Arrow IPC format
+  allows; an arrow-rs client reads them back unchanged (#4695).
 
 ## [0.37.0] - 2026-11-28
 

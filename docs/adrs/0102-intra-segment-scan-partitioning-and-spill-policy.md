@@ -477,7 +477,10 @@ un-cached path uses (segment `j` in snapshot order to partition `j % n`, `n =
 min(target_partitions, relevant_segments)`) — with each segment read whole in
 one GET (`scan_whole_accounted_with_tenant`, a single `GetRange::Full`, no
 probe). The request count becomes exactly one whole-object read per relevant
-segment, zero suffix probes.
+segment, zero suffix probes. A full drain, a scan with no fetch limit, no
+limit hint and no confirmed TopK, takes these whole segments from one
+shared queue, largest object first, instead of the `j % n` deal (see the
+#5335 amendment below).
 
 The four conjuncts, all decidable from the resolved snapshot with zero I/O (they
 reuse `plan_segment`'s own fast-path gate per segment):
@@ -496,7 +499,9 @@ reuse `plan_segment`'s own fast-path gate per segment):
 4. there are at least `target_partitions` relevant segments, so whole-segment
    round-robin still fills every partition.
 
-When any conjunct fails, the unchanged plan-then-stripe path runs. The
+When any conjunct fails, the unchanged plan-then-stripe path runs. It also
+runs for a statement that meets all of them under a `ts` TopK whose catalog
+spans do not separate its segments (see the threshold-pair text below). The
 `object_size > block_range_threshold` conjunct keeps the fast path to the band
 where it actually saves a request: at or below the threshold the plan and scan
 reads already coalesce on the one `(0, object_size)` whole-object cache key, so
@@ -775,7 +780,9 @@ apache/datafusion#22710.
 Decision 1 striped a segment's surviving blocks across partitions by index,
 and the #693 amendment dealt whole segments by `j % n` when no read cache is
 wired. Both are replaced, outside the predicate-free fast path of the #693
-part 3 amendment (which keeps its `j % n` deal), by take-next ownership
+part 3 amendment (which keeps its `j % n` deal under a fetch limit, a limit
+hint or a confirmed TopK, and whose full drain takes from its own queue; see
+the #5335 amendment below), by take-next ownership
 (ADR-3072 decision 2, first step). The plan phase and its barrier are
 unchanged: once the plan resolves, it is published as one queue of units of
 work in a fixed order, and each partition takes the next unit when it
@@ -893,7 +900,9 @@ does.
   fetch limit the scan stops at the first rows it finds, so its rows would
   depend on the direction. None of these cases counts anything. The
   predicate-free whole-segment fast path of the #693 part 3 amendment
-  publishes no units and keeps its `j % n` deal over visit order, unchanged.
+  publishes no units and keeps its `j % n` deal over visit order, unchanged,
+  except in a full drain, whose largest-first queue is never reversed and
+  counts nothing (see the #5335 amendment below).
 
 Costs: on a working set the cache holds, every object is resident whichever
 end a scan starts from, so the change costs nothing there. Two statements
@@ -1152,3 +1161,161 @@ that records every GET with its range, that the scan issues no GET for an
 excluded unit (`a_unit_the_bound_excludes_is_never_fetched`) and that the
 rows equal an unskipped scan's at 1, 2 and 8 partitions
 (`threshold_fetch_returns_the_oracle_rows`).
+
+## Amendment (2026-12-15, #5173): the predicate-free fast path refuses a `ts` TopK whose spans do not separate its segments
+
+<!-- amendment-applies: sections="Amendment (2026-08-26, #693 part 3): predicate-free full-window whole-segment assignment" pointer="threshold-pair text" -->
+
+This is the second paragraph of the threshold-pair text, the one about the
+predicate-free fast path of the #693 part 3 amendment, applied with
+ADR-5173's task T3. The section above holds the first.
+
+The predicate-free fast path of the #693 part 3 text refuses a scan on the
+threshold route, with the reason `fast_path_rejected_topk_threshold`, when
+at least one relevant segment is above `plan_whole_object_bound()` and more
+than `target_partitions` relevant segments have catalog spans that share an
+instant. A TopK statement keeps the fast path, its visit order and its
+segment-span skip when its spans separate its segments, when no segment is
+planned (which includes `request-minimal`), and without a read cache.
+
+The threshold route is a confirmed `ts` TopK with a read cache (ADR-5173
+decision 1). The refusal is tested after the conjuncts of the #693 part 3
+amendment as the #739 amendment left them, so a scan one of those sends to
+the plan-then-stripe path records that conjunct's reason. A refused scan
+runs the plan-then-stripe path of the #3080 amendment unchanged, and the
+section above describes what its units carry. The number of relevant
+segments whose catalog spans share an instant is the scan's overlap depth:
+spans are inclusive at both ends, and a segment outside the query window
+or with an inverted span is not counted. The scan's explain line shows it
+as `overlap_depth=N` on the threshold route, whether or not the scan is
+refused.
+
+`crates/ravel-sql/src/logs_scan/threshold.rs` pins the depth against a
+count at every instant
+(`overlap_depth_counts_the_relevant_spans_that_share_an_instant`).
+`crates/ravel-sql/tests/logs_topk_threshold_fetch.rs` pins the refusal, its
+counter and the explain field
+(`overlapping_spans_refuse_the_fast_path_under_a_topk`), the fast path kept
+by spans that separate the segments
+(`time_disjoint_objects_keep_the_fast_path`), by a scan that plans no
+segment and by one with no read cache
+(`the_fast_path_stays_when_nothing_is_planned`), the plan reads of a
+refused statement (`a_moved_statement_plans_from_its_tail_on_every_branch`)
+and its rows against an unskipped scan's at 1, 2 and 8 partitions
+(`threshold_fetch_returns_the_oracle_rows`).
+
+## Amendment (2026-12-19, #5335): a full-drain fast-path scan takes whole segments from one queue, largest first
+
+<!-- amendment-applies: sections="Amendment (2026-08-26, #693 part 3): predicate-free full-window whole-segment assignment|Amendment (2026-10-21, #3080): partitions take whole units from one queue instead of the `i % n` deal|Amendment (2026-10-23, #3192): a repeated scan alternates its publication direction" pointer="#5335 amendment" -->
+
+This is the #5335 amendment. The predicate-free fast path of the #693 part 3
+amendment dealt relevant segment `j` to partition `j % n`. Object sizes on
+a real tenant are uneven, so one partition could be dealt far more bytes
+than the others, and a scan that reads every object ends when that
+partition does (issue #5335).
+
+- **A full drain takes from one shared queue.** A fast-path scan with no
+  pushed fetch limit, no limit hint and no confirmed TopK reads every
+  relevant segment to the end; it is a full drain. Its partitions join one
+  round (`UnitRounds`), and the first partition to need a segment, in its
+  planning step or its first take, publishes the queue for the round:
+  every relevant segment once, as one whole-segment unit, ordered by
+  `object_size` descending, ties by snapshot index
+  (`plan::full_drain_units`). Each partition takes the next segment when it
+  finishes its current one, until the queue is empty. The order is not
+  reversed on alternate executions and counts nothing in the #3192 record.
+- **Prefetch claims from the same queue.** A partition's prefetch slots
+  hold segments it has taken from the queue, never segments another
+  partition holds. A ranged segment is taken for prefetch only while it is
+  at the head of the queue; a whole-object head stops the prefetch, as it
+  does in the static deal. A prefetch takes from the queue only while the
+  queue holds more segments than the round has partitions, a test made and
+  the head taken under the queue's one lock; the last partitions-many
+  segments are taken only by a partition that needs its next segment. A
+  partition's own take is unaffected: it takes the head whenever it needs
+  its next segment. Without this bound, a partition whose first open is in
+  flight would claim the next segment as a prefetch, and with about as
+  many segments as partitions (the fast path requires at least as many)
+  half the partitions would get none. With it, every partition gets a
+  first segment and a prefetch never takes work an idle partition could
+  start; with many more segments than partitions, prefetch still runs
+  until the last partitions-many segments remain. A segment handed back by
+  a revoked prefetch or a refused open goes back to the partition that took
+  it, not to the queue.
+  A partition whose stream is dropped keeps what it has taken: those
+  segments are not returned to the queue and no other partition reads them.
+  DataFusion drops a scan stream when the query is cancelled or has failed,
+  and also on success when the consumer needs no more rows: a limit the
+  scan did not take as a fetch or a hint (`SELECT DISTINCT ... LIMIT n`),
+  or a join whose build side is empty. The unread segments change no
+  completed answer in either case.
+- **Every other fast-path scan keeps the static deal.** Under a fetch limit
+  or a limit hint the scan stops at the first rows it finds, and a
+  largest-first order would read the most bytes before that stop. Under a
+  confirmed TopK the visit order and the segment-span skip are chosen to
+  tighten the threshold early. These scans keep the `j % n` deal over
+  their visit order, unchanged.
+
+The assignment changes which partition opens a segment, not how. Each
+relevant segment has exactly one owner and is opened exactly once by the
+same read route as before: one whole-object GET, or the ranged reads of
+ADR-0107 above the block-range threshold. With a cold read cache and no
+fetch memory refusal, a full drain's GET count equals the static deal's.
+A warm cache's hits and the opens a refusal re-issues depend on the order
+segments are opened in, which the queue changes. A full drain stopped
+early by a limit it did not take as a fetch or a hint now reads the
+largest objects first, before it stops. Partition 0 still records the
+rows outside the query window. The declared partition count and the
+conjuncts that decide whether a scan takes the fast path are unchanged;
+object size orders a full drain's queue and decides nothing else.
+
+Before this change, the heaviest partition of the measured full scan was
+dealt 1.43 times the mean partition's bytes (issue #5335 comment
+7865413909). The A/B below is pre-registered in issue #5335 comment
+7868397741, amended in 7868481616. It ran on a 16-vCPU host with a
+15 Gbit/s network against a 1B-row log tenant (395 objects, 13.6 GB),
+default flags, 8 cold tries per binary per statement, and the two binaries
+differed only by this change.
+
+| figure | base | full drain | source |
+|---|---|---|---|
+| cold full-scan wall, pooled median, two statements (n=16) | 9.34 s | 8.04 s (0.860) | issue #5335 comment 7870435023 |
+| range of those 16 tries | 8.90 to 13.85 s | 7.88 to 8.52 s | issue #5335 comment 7870435023 |
+| GETs and bytes per full scan | 435, 13,616,730,744 | 435, 13,616,730,744 | issue #5335 comment 7870435023 |
+| confirmation with the prefetch threshold, pooled median (n=16) | 9.27 s | 8.04 s (0.868) | issue #5335 comment 7872495421 |
+| range of the confirmation's 16 tries | 8.88 to 11.63 s | 7.88 to 8.24 s | issue #5335 comment 7872495421 |
+| confirmation GETs and bytes per full scan | 435, 13,616,730,744 | 435, 13,616,730,744 | issue #5335 comment 7872495421 |
+
+The first three rows ran without the prefetch threshold above (a
+prefetch takes from the queue only while it holds more segments than the
+round has partitions). The confirmation rows ran with it, against the
+same base, and were pre-registered in issue #5335 comment 7871935057.
+
+In both runs the rows were identical in every try. The first run's
+pre-registration also had a slow-tail-seconds row and a control-statement
+GET-count row, and both missed because of how they were defined, not
+because of the change (issue #5335 comment 7870435023). In the
+confirmation, the slow-tail row missed again for the same reason, and the
+control row held (issue #5335 comment 7872495421).
+
+`crates/ravel-sql/src/logs_scan/plan.rs` pins the order and the take:
+`units_leave_the_queue_largest_first_ties_by_snapshot_index`,
+`take_next_if_leaves_a_refused_head_in_place`,
+`take_next_if_takes_only_while_the_queue_holds_more_than_k`, and
+`every_relevant_segment_once_in_descending_size` (a proptest).
+`crates/ravel-sql/src/logs_scan/scan.rs` pins take-next ownership
+(`partition_0_alone_drains_every_segment_and_leaves_the_rest_nothing`),
+the largest-first hand-out (`the_queue_hands_out_the_largest_object_first`),
+the static deal under a fetch limit, a limit hint and a confirmed TopK
+(`fetch_limit_hint_and_topk_scans_keep_the_static_deal`), what a dropped
+partition keeps
+(`a_dropped_partition_keeps_its_claims_and_no_segment_is_read_twice`),
+and the prefetch threshold: one segment per partition with as many
+segments as partitions
+(`as_many_segments_as_partitions_gives_each_partition_one`), and prefetch
+claims only while the queue holds more segments than partitions
+(`prefetch_claims_only_while_the_queue_holds_more_than_the_partitions`).
+`crates/ravel-sql/tests/logs_full_drain_queue.rs` pins, at 1, 2, 3 and 5
+partitions on both read routes, that a full drain opens every segment once
+and issues the same GETs per object as the static deal
+(`a_full_drain_opens_every_segment_once_and_reads_what_the_static_deal_reads`).

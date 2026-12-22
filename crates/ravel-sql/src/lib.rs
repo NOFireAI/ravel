@@ -63,6 +63,7 @@ mod compute_time;
 mod config;
 pub mod conformance;
 mod cost;
+mod count_index;
 #[cfg(test)]
 mod cross_signal_tests;
 mod ddl;
@@ -173,6 +174,9 @@ pub use config::{
     GROUP_VALUES_UNDERCOUNT_FACTOR, SQL_SPILL_SUBDIR, SpillConfig, SpillConfigError, SqlConfig,
     cache_spill_dir, compensated_group_values_ceiling, derive_spill_max_bytes, measure_free_bytes,
 };
+pub use count_index::{
+    COUNT_INDEX_AGGREGATE_RULE, CountIndexAggregate, CountIndexExec, CountIndexStats,
+};
 pub use ddl::{DEFAULT_MIN_GRACE_MS, DdlErrorClass, DdlExecuteError, DdlOutcome};
 pub use ddl_cost::{
     DDL_COST_BYTES, DDL_PHASE_COUNT, DdlCost, DdlExecution, DdlPhase, DdlPhaseCost,
@@ -201,10 +205,10 @@ pub use error::{
 };
 pub use executor::{
     AnalyzedRun, DecodedCacheStats, ExplainReport, HISTOGRAM_EXCLUDED_WARNING, KeyIndexStats,
-    LiveAccounting, ParquetPlan, PhaseWallTiming, PinnedLanes, PinnedPlanInputs, PinnedQuery,
-    PinnedResolve, PinnedStream, ScanTiming, SegmentTiming, SignalStats, SpillRetryReport,
-    SqlExecutor, SqlOutcome, SqlRequest, SqlStats, TargetSignal, refuse_several_tables,
-    segment_set_keys,
+    LiveAccounting, ParquetPlan, PhaseCosts, PhaseWallTiming, PinnedLanes, PinnedPlanInputs,
+    PinnedQuery, PinnedResolve, PinnedStream, ScanTiming, ScanWireSplit, SegmentTiming,
+    SignalStats, SpillRetryReport, SqlExecutor, SqlOutcome, SqlRequest, SqlStats, TargetSignal,
+    refuse_several_tables, segment_set_keys,
 };
 pub use first_groups::{
     FIRST_GROUPS_CONSUMER_PREFIX, FIRST_GROUPS_RULE, FirstGroupsExec, FirstGroupsLimit,
