@@ -3,21 +3,32 @@
 //! S3-setup amendments, #5340): with
 //! [`CompactorConfig::count_index_scatter_build`] on, one builder per range
 //! worker stages what the route's encodes write, the workers merge as a
-//! two-level merge's do, and the result reaches the installed report and
-//! nothing else. With it off the route is as it was.
+//! two-level merge's do, and the result is reported and published as every
+//! other route's is. With it off the route starts no builder.
 
+use ravel_catalog::compat::{FAMILY_COMPACTION_RECORD, FAMILY_DIDX};
 use ravel_codec::bloom::VALUE_MEMO_BYTES;
 use ravel_codec::count_index::{
     AbandonCause, CountIndexOutput, MIN_SHARE_BYTES, merge_scratch_bytes,
 };
+use ravel_object_store::fault::{FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule};
 
 use super::count_index::{
     abandon_warning, assert_counts_follow_the_scan, blocks_per_part, built, scanned_counts,
 };
-use super::count_index_publish::{OrderStore, cidx_keys, didx_active, is_cidx_key};
+use super::count_index_publish::{
+    OrderStore, assert_index_reads_back, cidx_keys, compat, didx_active, is_cidx_key, is_record_key,
+};
 use super::*;
-use crate::rlog::count_index::{GeometryFault, NOT_BUILT_SCATTER, NOT_BUILT_SHARE_TOO_SMALL};
-use crate::{CountIndexPublication, CountIndexReport, CountIndexResult};
+use crate::compat_policy::test_support::family;
+use crate::rlog::count_index::{
+    GeometryFault, NOT_BUILT_SCATTER, NOT_BUILT_SHARE_TOO_SMALL, put_skip_index,
+};
+use crate::{
+    CountIndexPublication, CountIndexReport, CountIndexResult, MaintainCompatPolicy,
+    NOT_PUBLISHED_DIDX_INACTIVE, NOT_PUBLISHED_NO_POLICY, NOT_PUBLISHED_PUT_FAILED,
+    NOT_PUBLISHED_RECORD_CEILING,
+};
 
 /// The records per published block, so a part holds several.
 const BLOCK: usize = 16;
@@ -315,61 +326,215 @@ async fn scatter_builder_counts_follow_put_bytes() {
     }
 }
 
-/// Writer-scope amendment: with `didx` active, `compaction-record` active at
-/// 3 and the writer on, a unit the scatter route builds with its builders on
-/// reports the finished index and publishes nothing of it. The run PUTs its
-/// 20 parts and the record and no `cidx/` object, the record is version 1
-/// with no field 12, and the publish step has no publication to report. The
-/// same unit through the two-level merge under the same policy does publish
-/// its index, so it is the route and not a gate that keeps this one back.
-#[tokio::test]
-async fn scatter_builder_publishes_nothing() {
-    let (base, report) = config(2, BUDGET, true, "publishes-nothing").await;
-    let scatter = CompactorConfig {
-        compat_policy: Some(didx_active().await),
+/// The fixture's config with the scatter builders on, 2 range workers and
+/// `budget` for them, under `policy`.
+async fn publishing(
+    budget: u64,
+    policy: Option<MaintainCompatPolicy>,
+    name: &str,
+) -> (CompactorConfig, CountIndexReport) {
+    let (base, report) = config(2, budget, true, name).await;
+    let config = CompactorConfig {
+        compat_policy: policy,
         ..base
     };
+    (config, report)
+}
+
+/// The output on `store` was published without an index: its record is
+/// version 1 with no field 12, and no `cidx/` object is stored.
+async fn assert_no_index(store: &dyn ObjectStoreBackend, case: &str) {
+    let (record, _) = read_output(store).await;
+    assert_eq!(record.format_version, 1, "{case}");
+    assert_eq!(record.count_index, None, "{case}");
+    assert_eq!(cidx_keys(store).await, Vec::<String>::new(), "{case}");
+}
+
+/// Decision 7: with `didx` active at 1 and `compaction-record` at 3, a unit
+/// the scatter route builds publishes its index as the other routes do. The
+/// run PUTs its 20 parts, one `cidx/` object and the record, the index before
+/// the record, which is version 3 and names it. Read back
+/// ([`assert_index_reads_back`]), OBJECTS lists each part with the blocks
+/// SKIP_IDX level 0 of its bytes holds, and every term's counts are those of
+/// an unbounded census of the published parts. The two-level merge of the
+/// same unit publishes the same record, so the same index bytes under the
+/// same key.
+///
+/// Rules out a route that hands over its index without the committed parts'
+/// block counts (`objects_mismatch`, so no field 12), and one that leaves the
+/// index in the report alone.
+#[tokio::test]
+async fn scatter_builder_publishes_its_index() {
+    let (scatter, report) = publishing(BUDGET, Some(didx_active().await), "publishes").await;
     let store = OrderStore::new(MemoryStore::new());
     seed_inputs(&store, &inputs()).await;
     let seeded = store.puts().len();
     let run = compact_on(&store, &scatter).await;
     assert_scatter(&run, 2);
-    let puts = store.puts().split_off(seeded);
-    assert!(!puts.iter().any(|k| is_cidx_key(k)), "{puts:?}");
-    assert_eq!(puts.len(), PARTS + 1, "the parts and the record: {puts:?}");
-    assert_eq!(cidx_keys(&store).await, Vec::<String>::new());
-    let (record, _) = read_output(&store).await;
-    assert_eq!(record.count_index, None);
-    assert_eq!(record.format_version, 1);
+
+    let (record, parts) = read_output(&store).await;
+    assert_eq!(record.format_version, 3);
     let out = built(&report);
-    assert_eq!(out.abandoned, None);
+    let skip_blocks: Vec<u64> = parts
+        .iter()
+        .map(|p| put_skip_index(p).expect("SKIP_IDX").l0.len() as u64)
+        .collect();
+    assert_eq!(
+        skip_blocks,
+        RANGE_BLOCKS.repeat(PARTS / RANGE_BLOCKS.len()),
+        "the blocks the parts hold"
+    );
+    assert_eq!(skip_blocks, blocks_per_part(&store).await);
+    let key = assert_index_reads_back(&store, &record, &out).await;
     assert_eq!(out.terms.len(), selected_terms().len());
-    assert_eq!(report.take_publications(), Vec::new());
+    assert_eq!(cidx_keys(&store).await, vec![key.clone()]);
+
+    let puts = store.puts().split_off(seeded);
+    assert_eq!(
+        puts.len(),
+        PARTS + 2,
+        "the parts, the index, the record: {puts:?}"
+    );
+    assert_eq!(puts[PARTS], key, "{puts:?}");
+    assert!(is_record_key(&puts[PARTS + 1]), "{puts:?}");
+    let size = record.count_index.as_ref().expect("field 12").size;
+    assert_eq!(
+        report.take_publications(),
+        vec![CountIndexPublication::Published {
+            key,
+            size,
+            reput: false,
+        }]
+    );
+    assert_eq!(run.report.count_index.requests, 1);
+    assert_eq!(run.report.count_index.wire_bytes_sent, size);
 
     let two_level = CompactorConfig {
         rlog_scatter_route: false,
         ..scatter
     };
-    let store = OrderStore::new(MemoryStore::new());
+    let store = MemoryStore::new();
     seed_inputs(&store, &inputs()).await;
     let run = compact_on(&store, &two_level).await;
     assert!(run.report.level1_groups > 0, "{:?}", run.report);
-    let (record, _) = read_output(&store).await;
-    assert!(record.count_index.is_some());
-    assert_eq!(record.format_version, 3);
-    assert_eq!(cidx_keys(&store).await.len(), 1);
-    let publications = report.take_publications();
-    assert!(
-        matches!(
-            publications.as_slice(),
-            [CountIndexPublication::Published { .. }]
+    assert_eq!(read_output(&store).await.0, record);
+}
+
+/// The gates of the other routes hold on the scatter route: with `didx` not
+/// activated, with `compaction-record` active below 3, and with no policy
+/// installed, the output is published without its index, for that reason, and
+/// its parts are those of the run that publishes one. The index was built
+/// each time, so it is the gate that keeps it back.
+///
+/// Rules out a scatter output named in the record without asking the gate.
+#[tokio::test]
+async fn scatter_builder_gates_publish_without_index() {
+    let (on, _) = publishing(BUDGET, Some(didx_active().await), "gate-on").await;
+    let (_, on_store, _) = compact_scatter(&on, 2).await;
+    let expected = output_of(&on_store).await;
+
+    let inactive = compat(vec![family(FAMILY_COMPACTION_RECORD, 3)]).await;
+    let low = compat(vec![
+        family(FAMILY_COMPACTION_RECORD, 2),
+        family(FAMILY_DIDX, 1),
+    ])
+    .await;
+    for (policy, reason) in [
+        (Some(inactive), NOT_PUBLISHED_DIDX_INACTIVE),
+        (Some(low), NOT_PUBLISHED_RECORD_CEILING),
+        (None, NOT_PUBLISHED_NO_POLICY),
+    ] {
+        let (config, report) = publishing(BUDGET, policy, &format!("gate-{reason}")).await;
+        let (_, store, _) = compact_scatter(&config, 2).await;
+        assert_no_index(&store, reason).await;
+        assert_eq!(built(&report).abandoned, None, "{reason}");
+        assert_eq!(
+            report.take_publications(),
+            vec![CountIndexPublication::NotPublished { reason }]
+        );
+        assert!(output_of(&store).await == expected, "{reason}");
+    }
+}
+
+/// With `didx` active, a scatter index its builders abandoned (a share that
+/// cannot hold a part's staged counts, and a staged block that is not the
+/// part's) publishes none, under its abandon cause, and one that never
+/// started (a share under the builder's minimum) has nothing to publish. The
+/// compaction publishes its parts each time.
+#[tokio::test]
+async fn scatter_builder_abandoned_index_is_not_published() {
+    let policy = didx_active().await;
+    let (on, _) = publishing(BUDGET, Some(policy.clone()), "abandoned-on").await;
+    let (_, on_store, _) = compact_scatter(&on, 2).await;
+    let expected = output_of(&on_store).await;
+
+    for (budget, fault, cause) in [
+        (2 * overflowing_share(), None, AbandonCause::StagingOverflow),
+        (
+            BUDGET,
+            Some(GeometryFault::JoinFirstTwo),
+            AbandonCause::BlockGeometry,
         ),
-        "{publications:?}"
-    );
+    ] {
+        let reason = cause.reason();
+        let (config, report) = publishing(budget, Some(policy.clone()), reason).await;
+        report.fault_geometry([fault]);
+        let (_, store, _) = compact_scatter(&config, 2).await;
+        assert_no_index(&store, reason).await;
+        assert_eq!(built(&report).abandoned, Some(cause));
+        assert_eq!(
+            report.take_publications(),
+            vec![CountIndexPublication::NotPublished { reason }]
+        );
+        assert_eq!(report.count_index_abandoned(), 1, "{reason}");
+        assert!(output_of(&store).await == expected, "{reason}");
+    }
+
+    let (tiny, report) = publishing(2 * MIN_SHARE_BYTES - 2, Some(policy), "not-started").await;
+    let (_, store, _) = compact_scatter(&tiny, 2).await;
+    assert_no_index(&store, NOT_BUILT_SHARE_TOO_SMALL).await;
     assert_eq!(
-        built(&report).terms,
-        out.terms,
-        "both routes build one index"
+        report.take_outputs(),
+        vec![CountIndexResult::NotBuilt {
+            reason: NOT_BUILT_SHARE_TOO_SMALL
+        }]
+    );
+    assert_eq!(report.take_publications(), Vec::new());
+    assert!(output_of(&store).await == expected);
+}
+
+/// A transient failure of a scatter output's `.cidx` PUT publishes the
+/// record without field 12 and reports `put_failed`, after one attempt; the
+/// compaction completes.
+#[tokio::test]
+async fn scatter_builder_index_put_failure_publishes_without_index() {
+    let (config, report) = publishing(BUDGET, Some(didx_active().await), "put-fails").await;
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(Op::Put, ScriptedFault::Transient("cidx put".into()))
+            .with_key_contains("/cidx/")
+            .with_occurrence(Occurrence::Nth(1)),
+    );
+    let faulted = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+    let store = OrderStore::new(Arc::clone(&faulted));
+    seed_inputs(&store, &inputs()).await;
+    let run = compact_on(&store, &config).await;
+    assert_scatter(&run, 2);
+
+    assert_eq!(faulted.fault_count(Op::Put, FaultKind::Transient), 1);
+    let puts = store.puts();
+    assert_eq!(
+        puts.iter().filter(|k| is_cidx_key(k)).count(),
+        1,
+        "{puts:?}"
+    );
+    assert_no_index(&store, NOT_PUBLISHED_PUT_FAILED).await;
+    assert_eq!(read_output(&store).await.0.parts.len(), PARTS);
+    assert_eq!(built(&report).abandoned, None);
+    assert_eq!(
+        report.take_publications(),
+        vec![CountIndexPublication::NotPublished {
+            reason: NOT_PUBLISHED_PUT_FAILED
+        }]
     );
 }
 
@@ -508,6 +673,13 @@ async fn scatter_builder_off_is_unchanged() {
     assert!(published_off == published(&oracle).await);
 }
 
+/// The share of each of two range workers that holds its filter, its part of
+/// the merge scratch and one encode's value memo, but not one part's staged
+/// counts.
+fn overflowing_share() -> u64 {
+    (merge_scratch_bytes(2).div_ceil(2) + VALUE_MEMO_BYTES) * 5 / 4 + 4 * 1024
+}
+
 /// Decision 7, "When a share fills", on the scatter route: a share that
 /// holds its filter, its part of the merge scratch and one encode's value
 /// memo, but not one part's staged counts, abandons the output's index with
@@ -520,7 +692,7 @@ async fn scatter_builder_share_too_small_abandons_the_index_not_the_compaction()
     let (_, off_store, _) = compact_scatter(&off, 2).await;
     let expected = output_of(&off_store).await;
 
-    let share = (merge_scratch_bytes(2).div_ceil(2) + VALUE_MEMO_BYTES) * 5 / 4 + 4 * 1024;
+    let share = overflowing_share();
     let (overflow, report) = config(2, 2 * share, true, "share-overflow").await;
     let (run, store, _) = compact_scatter(&overflow, 2).await;
     let out = built(&report);

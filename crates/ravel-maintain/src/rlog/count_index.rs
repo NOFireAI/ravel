@@ -774,7 +774,7 @@ impl CountIndexWorker {
 
 /// The SKIP_IDX of `object`, an encoded RLOG part, whose level 0 lists each
 /// block's rows: the footer and SKIP_IDX are decoded, nothing else.
-fn put_skip_index(object: &[u8]) -> std::result::Result<SkipIndex, LogSegError> {
+pub(super) fn put_skip_index(object: &[u8]) -> std::result::Result<SkipIndex, LogSegError> {
     let footer = ravel_logseg::footer::open(object)?;
     let desc = footer
         .section(ravel_logseg::footer::kind::SKIP_IDX)

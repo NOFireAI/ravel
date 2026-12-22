@@ -89,7 +89,7 @@ impl<S> OrderStore<S> {
     }
 }
 
-fn is_record_key(key: &str) -> bool {
+pub(super) fn is_record_key(key: &str) -> bool {
     matches!(
         keys::partition_bucket_entry(key),
         Ok(keys::BucketEntry::CompactionRecord(_))
@@ -164,7 +164,7 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for OrderStore<S> {
 
 /// A policy over a `sys/compat` holding `families`, on its own store, read
 /// once at [`T0`] and fresh for the whole test.
-async fn compat(families: Vec<sysproto::CompatFamily>) -> MaintainCompatPolicy {
+pub(super) async fn compat(families: Vec<sysproto::CompatFamily>) -> MaintainCompatPolicy {
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
     write_compat(store.as_ref(), families, HOUR_NS).await;
     policy(store, ManualClock::at(T0)).await
@@ -240,7 +240,7 @@ fn binding_of(record: &CompactionRecord) -> CountIndexBinding {
 /// part's content hash with the blocks its bytes hold, and every term
 /// decodes to the builder's counts, which equal a scan of the parts. Returns
 /// the key.
-async fn assert_index_reads_back(
+pub(super) async fn assert_index_reads_back(
     store: &dyn ObjectStoreBackend,
     record: &CompactionRecord,
     built: &CountIndexOutput,

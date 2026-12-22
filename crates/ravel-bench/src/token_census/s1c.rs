@@ -235,7 +235,7 @@ pub enum S1cPartsKind {
     /// admission grant it gives each unit ([`DefaultServerParts`]). Two
     /// settings diverge from that server: the scatter route stays off (a
     /// default server sends a unit that fails the geometry check to the route
-    /// first and reports `NOT_BUILT_SCATTER` for it), unless
+    /// first, and with the writer on builds its index there), unless
     /// [`S1cGeometry::with_scatter_route`] turns it on, and the unit is
     /// compacted alone, with no other unit's grant held.
     DefaultServer,
@@ -849,7 +849,7 @@ impl S1cGeometry {
     }
 
     /// This geometry with the scatter route on, as a default server has it, and
-    /// the route's count-index builders on, which no binary's flag turns on.
+    /// the route's count-index builders on, as `--count-index-build` sets them.
     /// Refused on any other geometry: the route refuses a stored target below
     /// the memory target, and `ravel-cli maintain` keeps it off.
     ///
