@@ -16,9 +16,10 @@
 # stranded rows), for at most RAVEL_SB_MAINTAIN_WAIT seconds (default 21600).
 # It stops the server and takes outputs_total, the sum of the last backlog's
 # winning_compaction_records, and fails unless it is above 0 and equals the
-# log's "count index published" lines plus its "scatter route built the unit"
-# lines: an output that built no index for share_too_small or tokenizer logs
-# neither. It runs catalog fold --writers-stopped, fails if `rlog footprint`
+# log's "count index published" lines. Every route, the scatter route
+# included, publishes an index, so an output with no such line built none
+# (share_too_small or tokenizer, which log no line) or did not publish it.
+# It runs catalog fold --writers-stopped, fails if `rlog footprint`
 # still resolves an L0 object, starts a query server (./start) and requires
 # SELECT count(*) FROM logs to equal the rows load-paced wrote.
 #
