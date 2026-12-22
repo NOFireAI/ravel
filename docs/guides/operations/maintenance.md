@@ -1825,6 +1825,8 @@ storage, as two `INFO` lines written when the run ends. Both carry `bucket`
   that drives them, so the two compare directly.
   `catalog_read_latency_ns_sum` adds up GETs that were in flight together,
   so it does not compare with `catalog_load_wall_ns`.
+  It also has the `prespill_` fields, described after the phase table, which
+  split the time before the merge reads its first block.
 
 | Phase | Requests it counts |
 |---|---|
@@ -1837,6 +1839,42 @@ storage, as two `INFO` lines written when the run ends. Both carry `bucket`
 | `coordinate` | The advisory claim's requests, such as its acquisition, renewals and completion. |
 | `floor_read` | The format-floor read of the provisioning record. |
 | `count_index` | The count index's PUT, the HEAD and re-PUT after the record when that PUT found the key present, and a losing run's HEAD of the winner's index. |
+
+The `prespill_` fields on the latency line are wall times in nanoseconds of
+consecutive intervals: each starts where the previous one ends. The stretch
+runs from just before the unit's planning LIST to its `rlog merge read mode`
+line, and `prespill_wall_ns` is its whole length. The fields below, with
+`catalog_load_wall_ns` in its place, add up to it. An interval marked CPU
+awaits nothing: it is work on the one task that drives the unit.
+
+| Field | What the unit does in it |
+|---|---|
+| `prespill_listing_wall_ns` | The planning LIST, every page. |
+| `prespill_gates_wall_ns` | Checks the listing and picks the commit records to read. CPU. |
+| `prespill_record_reads_wall_ns` | Reads the input commit records, from the start of the first read to the end of the last. It is a wall time, so it can be far below `record_read_latency_ns_sum`. |
+| `prespill_admit_and_claim_wall_ns` | Orders the inputs, admits the unit, reads the format floor and takes the claim. The unit's plan line and its `compaction merge started` line are logged at the end. |
+| `prespill_validate_and_hash_wall_ns` | Checks the input records and hashes the input set. CPU. |
+| `prespill_input_set_checkpoint_wall_ns` | Checks the claim, renewing it when due, and queues the catalog loads. |
+| `catalog_load_wall_ns` | Loads the inputs' catalogs, as described above. |
+| `prespill_unwritable_check_wall_ns` | Checks every loaded catalog for content the writer would refuse. For logs it decodes every stream's attributes in every input. CPU. |
+| `prespill_field_union_wall_ns` | Merges the inputs' lists of indexed, declared and key-indexed fields. CPU. |
+| `prespill_stream_union_wall_ns` | Merges the inputs' stream directories. CPU. |
+| `prespill_declared_schema_wall_ns` | Looks up the declared fields in the merged streams' attributes. CPU. |
+| `prespill_bloom_scope_wall_ns` | Reads the bloom scope from one input, with at most one GET. |
+| `prespill_plan_row_groups_wall_ns` | Plans the merge, first pass: every input's row groups and block costs. CPU. |
+| `prespill_plan_streams_wall_ns` | Plans the merge, second pass: looks up every merged stream in every input, prices it, and picks the read mode. CPU. |
+
+To account for the time between a unit's `compaction unit planned under a CPU
+share` line and its `rlog merge read mode` line, add the fields from
+`prespill_validate_and_hash_wall_ns` down. The listing, the record reads and
+the claim come before the first of those lines.
+
+The fields from `prespill_field_union_wall_ns` down belong to the logs merge.
+Metrics and spans units report 0 for them, and their stretch ends where the
+merge is handed the catalogs. A unit that fails part way reports 0 for the
+intervals it did not finish, except that a listing, record read or catalog
+load that fails counts up to its failure. Its `prespill_wall_ns` ends with the
+last interval it counted.
 
 `ravel-server` logs the two lines for every unit whose merge started, once,
 when the unit ends, whatever the merge returned. A visit that stops before

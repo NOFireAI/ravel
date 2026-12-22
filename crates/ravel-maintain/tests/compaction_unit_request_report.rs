@@ -243,6 +243,51 @@ async fn a_merged_unit_logs_both_lines_once_and_a_gated_visit_logs_none() {
 /// The two catalog load fields, in line order.
 const CATALOG_LOAD_FIELDS: [&str; 2] = ["catalog_load_wall_ns", "catalog_decode_ns_sum"];
 
+/// The pre-spill intervals every signal's rewrite has, in line order.
+const PRESPILL_SHARED_FIELDS: [&str; 7] = [
+    "prespill_listing_wall_ns",
+    "prespill_gates_wall_ns",
+    "prespill_record_reads_wall_ns",
+    "prespill_admit_and_claim_wall_ns",
+    "prespill_validate_and_hash_wall_ns",
+    "prespill_input_set_checkpoint_wall_ns",
+    "prespill_unwritable_check_wall_ns",
+];
+
+/// The pre-spill intervals only the logs codec has, in line order.
+const PRESPILL_LOGS_FIELDS: [&str; 6] = [
+    "prespill_field_union_wall_ns",
+    "prespill_stream_union_wall_ns",
+    "prespill_declared_schema_wall_ns",
+    "prespill_bloom_scope_wall_ns",
+    "prespill_plan_row_groups_wall_ns",
+    "prespill_plan_streams_wall_ns",
+];
+
+/// Assert `bucket`'s unit logged every pre-spill field exactly once, on its
+/// latency line, with each interval and their sum, the catalog load's wall
+/// included, no more than `prespill_wall_ns`. The bound has no slack: one
+/// clock reading ends an interval and starts the next. Returns the logs
+/// codec's intervals.
+fn prespill_logs_intervals(bucket: &Bucket) -> [u64; 6] {
+    let (requests, latency) = the_two_lines(bucket);
+    let read = |name: &str| {
+        let named = format!(" {name}=");
+        assert_eq!(latency.matches(&named).count(), 1, "{name}: {latency}");
+        assert_eq!(requests.matches(&named).count(), 0, "{name}: {requests}");
+        num(&latency, name)
+    };
+    let wall = read("prespill_wall_ns");
+    let mut sum = read("catalog_load_wall_ns");
+    for name in PRESPILL_SHARED_FIELDS.iter().chain(&PRESPILL_LOGS_FIELDS) {
+        let interval = read(name);
+        assert!(interval <= wall, "{name}: {latency}");
+        sum += interval;
+    }
+    assert!(sum <= wall, "{sum} ns of intervals: {latency}");
+    PRESPILL_LOGS_FIELDS.map(|name| num(&latency, name))
+}
+
 /// `bucket`'s catalog load wall and decode sum, asserting the unit logged each
 /// field exactly once, on its latency line.
 fn catalog_load(bucket: &Bucket) -> (u64, u64) {
@@ -259,7 +304,7 @@ fn catalog_load(bucket: &Bucket) -> (u64, u64) {
 /// A logs unit's latency line carries the wall time of its catalog load and
 /// the decode time summed over its inputs. With one load in flight over the
 /// in-memory store, the sum is at least the per-input floor times the inputs
-/// and at most the wall.
+/// and at most the wall. The line also carries every pre-spill field.
 ///
 /// Fails against a `RequestLedger::record_catalog_decode` that stores instead
 /// of adding: the sum reads one input's time, an eighth of the unit's.
@@ -287,10 +332,12 @@ async fn a_logs_unit_logs_its_catalog_load_wall_and_decode_sum_once() {
         "{decode} ns decoded over {INPUTS} inputs, floor {floor} ns each"
     );
     assert!(decode <= wall, "{decode} ns decoded in a {wall} ns load");
+    prespill_logs_intervals(&bucket);
 }
 
 /// Metrics and spans units report the wall of their catalog load and 0 for the
-/// decode sum: their loads have no decode timer.
+/// decode sum: their loads have no decode timer. They report the pre-spill
+/// intervals of the shared rewrite and 0 for the logs codec's.
 #[tokio::test]
 async fn metrics_and_spans_units_log_the_wall_and_no_decode() {
     let _serial = SERIAL.lock().await;
@@ -306,11 +353,18 @@ async fn metrics_and_spans_units_log_the_wall_and_no_decode() {
         let (wall, decode) = catalog_load(&bucket);
         assert!(wall > 0, "{:?}", bucket.signal);
         assert_eq!(decode, 0, "{:?}", bucket.signal);
+        assert_eq!(
+            prespill_logs_intervals(&bucket),
+            [0; 6],
+            "{:?}",
+            bucket.signal
+        );
     }
 }
 
 /// A unit whose second catalog load fails still logs the wall up to that
-/// failure and the decode time of the loads that ran.
+/// failure, inside its pre-spill stretch, and the decode time of the loads that
+/// ran. The pre-spill intervals after the load read 0.
 ///
 /// Fails against a fan-out that returns the load's error before it notes the
 /// wall: the wall reads 0.
@@ -341,6 +395,9 @@ async fn a_failed_catalog_load_logs_the_wall_and_decode_it_spent() {
     let (wall, decode) = catalog_load(&bucket);
     assert!(decode > 0, "the first input was decoded");
     assert!(decode <= wall, "{decode} ns decoded in a {wall} ns load");
+    assert_eq!(prespill_logs_intervals(&bucket), [0; 6]);
+    let (_, latency) = the_two_lines(&bucket);
+    assert_eq!(num(&latency, "prespill_unwritable_check_wall_ns"), 0);
 }
 
 /// With the setting left off and no ledger installed, a merged bucket logs
