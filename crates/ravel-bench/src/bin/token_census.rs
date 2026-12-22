@@ -1246,3 +1246,114 @@ fn query_line(q: &QueryAnswer) -> String {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use ravel_object_store::gcs::fake::FakeGcs;
+    use ravel_object_store::instrument::InstrumentedStore;
+
+    use super::*;
+
+    const BUCKET: &str = "token-census";
+    const TENANT: &str = "token-census-fixture";
+
+    fn writes(fake: &FakeGcs) -> Vec<String> {
+        fake.requests()
+            .iter()
+            .filter(|r| !matches!(r.method.as_str(), "GET" | "HEAD"))
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect()
+    }
+
+    /// A `--store gcs` run, the census and `--s1c`, over the fixture tenant in
+    /// a fake GCS bucket: the store is the one the flags build, pointed at the
+    /// fake's endpoint, and the run issues no PUT and no DELETE, by the store
+    /// calls and by the requests the endpoint received. With `--output` it
+    /// reads that output's data objects only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gcs_run_writes_nothing_to_the_store() {
+        let fake = FakeGcs::start(BUCKET).await.unwrap();
+        let tenant = TenantId::new(TENANT).hash();
+        publish_fixture(Arc::new(GcsStore::new(fake.config()).unwrap()), tenant)
+            .await
+            .unwrap();
+        // The endpoint records the writes a run would issue.
+        assert!(!writes(&fake).is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        for (mode, output) in [
+            (None, None),
+            (None, Some("1/1")),
+            (Some("--s1c"), None),
+            (Some("--s1c"), Some("1/1")),
+        ] {
+            let case = format!("{mode:?} {output:?}");
+            fake.clear_requests();
+            let report = dir.path().join("report.json");
+            let mut argv = vec![
+                "token_census",
+                "--store",
+                "gcs",
+                "--gcs-bucket",
+                BUCKET,
+                "--tenant",
+                TENANT,
+                "--repeat",
+                "1",
+                "--out",
+                report.to_str().unwrap(),
+            ];
+            argv.extend(mode);
+            argv.extend(output.iter().flat_map(|o| ["--output", *o]));
+            let args = Args::try_parse_from(argv).unwrap();
+
+            let StoreTarget::Gcs(mut config) = store_target(&args).unwrap() else {
+                panic!("--store gcs builds a GCS store");
+            };
+            assert_eq!(config.bucket, BUCKET);
+            assert_eq!(config.base_url, None);
+            let endpoint = fake.config();
+            config.base_url = endpoint.base_url;
+            config.allow_http = endpoint.allow_http;
+            config.skip_signature = endpoint.skip_signature;
+            let (store, store_name) = open_store(StoreTarget::Gcs(config)).unwrap();
+            let store = Arc::new(InstrumentedStore::new(store));
+            let metrics = store.metrics();
+
+            let selection = check_flags(&args).unwrap();
+            let source = Source {
+                store,
+                store_name,
+                tenant,
+                now_ns: FIXTURE_NOW_NS,
+            };
+            assert!(run_on(&args, selection, source).await.unwrap(), "{case}");
+
+            let calls = metrics.snapshot();
+            assert_eq!((calls.put.calls, calls.delete.calls), (0, 0), "{case}");
+            assert!(calls.get.calls > 0 && calls.list_calls() > 0, "{case}");
+            // The fixture serves four data objects, one of them in output 1/1.
+            let read: std::collections::BTreeSet<String> = fake
+                .requests()
+                .into_iter()
+                .map(|r| r.path)
+                .filter(|p| p.ends_with(".rseg"))
+                .collect();
+            assert_eq!(read.len(), output.map_or(4, |_| 1), "{case}: {read:?}");
+            assert_eq!(writes(&fake), Vec::<String>::new(), "{case}");
+
+            let json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+            let (named, stamp) = match mode {
+                None => (&json["stamp"], None),
+                Some(_) => (&json, json["stamp"].as_str()),
+            };
+            assert_eq!(named["store"], "gcs", "{case}");
+            assert_eq!(named["outputs_selected"], output.unwrap_or("all"), "{case}");
+            if let Some(stamp) = stamp {
+                assert!(stamp.contains(" store=gcs "), "{stamp}");
+            }
+        }
+    }
+}
