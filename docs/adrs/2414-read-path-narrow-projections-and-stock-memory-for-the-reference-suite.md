@@ -14,7 +14,9 @@ Implemented: A1 to A3 in `crates/ravel-query/src/config.rs`,
 `crates/ravel-query/src/log_fetcher.rs` and `crates/ravel-sql/src/logs_scan/`,
 B1 in `services/ravel-server/src/config.rs`, B2 as revised by the #2416
 amendment, and B3 in `docs/internal/clickbench-aws-runbook.md`. The
-coverage-verdict amendment (2026-12-22) is proposed and not built.
+coverage-verdict amendment (2026-12-22) is built in
+`crates/ravel-query/src/log_fetcher.rs` and
+`crates/ravel-sql/src/logs_scan/`; its Expected table is not measured yet.
 
 ## Context
 
@@ -97,7 +99,7 @@ whole-segment fast path prefetches the ranges of its next segments while the
 current one decodes, bounded by its share of the store GET concurrency
 (`store_get_concurrency / partitions`, at least 2), so a partition's wall
 time is its bytes over its share of throughput, not its round trips times
-the latency. Once the coverage-verdict amendment below is built, read-ahead
+the latency. By the coverage-verdict amendment below, read-ahead
 on a full drain under `cost-based` with a profile-derived rate waits for the
 statement's route decision; the pin below runs a fetcher with no break-even
 and stands. Pinned by a
@@ -374,7 +376,7 @@ columns holding most of an object's bytes) is estimated to skip more than it
 does and is routed ranged; if its pages then cover 75% of the object the
 coverage crossover reads it whole after the probe and directory reads, and
 below that it pays the ranged requests for a smaller saving than estimated.
-The coverage-verdict amendment below, once built, routes a full drain's
+The coverage-verdict amendment below routes a full drain's
 later segments whole when most of its first ranged opens read whole.
 Lowering the break-even from five request costs to three widens the band of
 object sizes where that misroute can happen. On the reference box the two
@@ -448,9 +450,9 @@ Pinned by `an_open_refused_by_its_own_fan_out_waits_for_a_turn`,
 
 <!-- amendment-applies: sections="Track A: narrow projections|Amendment (2026-10-04): the cost-based projection break-even is three request costs (issue #2555)" pointer="coverage-verdict amendment" -->
 
-Status: proposed (2026-12-22), not built. The text below states the rule
-the code change is to build; until it merges, the code routes as the
-sections above describe.
+Status: built (2026-12-22) by this change; "today" below means before it.
+The Expected table is pre-registered and predicted: no server run has
+measured it yet.
 
 This is the coverage-verdict amendment. It changes how a full drain on the
 whole-segment fast path (ADR-0102's #5335 amendment: no pushed fetch, no

@@ -57,8 +57,10 @@ impl PartitionCtx {
         }
     }
 
-    /// Whether the whole-segment fast path should open `seg` by column chunk
-    /// rather than with one whole-object GET (issue #862).
+    /// Whether the projection estimate routes `seg` by column chunk rather
+    /// than with one whole-object GET on the whole-segment fast path (issue
+    /// #862). A full drain can still open such a segment whole, on its own
+    /// sample's decision ([`LogScanStream::routes_ranged`]).
     ///
     /// The fast path's own conjuncts ([`LogsScanExec::whole_segment_fast_path`])
     /// prove every block of `seg` survives. That does not make the whole-object
@@ -86,7 +88,7 @@ impl PartitionCtx {
     }
 
     /// Record one whole-segment fast-path open on the route
-    /// [`open_by_column_chunk`](Self::open_by_column_chunk) just chose, on this
+    /// [`LogScanStream::routes_ranged`] just chose, on this
     /// query's accounting handle (ADR-0904 decision 5).
     ///
     /// The plan metrics carry the same split per partition
@@ -400,7 +402,7 @@ fn open_segment_whole(
 /// coalesced range per surviving `(row group, projected column)` instead of
 /// every byte of the object.
 ///
-/// Taken when [`PartitionCtx::open_by_column_chunk`] judges the skipped bytes
+/// Taken when [`LogScanStream::routes_ranged`] judges the skipped bytes
 /// worth the extra round trips. It passes the SAME [`ColumnSelection`] the
 /// decode uses, which is what ADR-0699 decision 5 requires of a version-4 fetch,
 /// and no block-index subset: the plan phase pruned no block of this segment,
@@ -421,11 +423,10 @@ fn open_segment_ranged(
 ) -> OpenFuture {
     Box::pin(async move {
         refuse_unreadable_version(&seg)?;
-        let fetcher = match verdict {
-            Some(sink) => ctx.fetcher.clone().with_coverage_verdict_sink(sink),
-            None => ctx.fetcher.clone(),
-        };
-        let mut scan = fetcher
+        let sampled = verdict.map(|sink| ctx.fetcher.clone().with_coverage_verdict_sink(sink));
+        let mut scan = sampled
+            .as_ref()
+            .unwrap_or(&ctx.fetcher)
             .scan_accounted_with_tenant_uncounted(
                 &seg,
                 ctx.tenant_hash,
@@ -1738,8 +1739,9 @@ impl LogScanStream {
     }
 
     /// The `attrs_raw` fallback's row-path reopen of `seg`, the current
-    /// segment: the route its first open took (#862) on the fast path, and on the striped route the same block-index list, survivor
-    /// list, footer and directories, with the carried whole object `take()`n,
+    /// segment: the route its first open took (#862) on the fast path, and on
+    /// the striped route the same block-index list, survivor list, footer and
+    /// directories, with the carried whole object `take()`n,
     /// so it is consumed at most once by construction.
     fn row_reopen(&mut self, seg: SegmentRef) -> OpenFuture {
         let reads = self.unit_handle(self.unit_kind());
