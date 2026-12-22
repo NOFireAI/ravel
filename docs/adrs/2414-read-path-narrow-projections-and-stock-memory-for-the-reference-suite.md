@@ -98,8 +98,9 @@ current one decodes, bounded by its share of the store GET concurrency
 (`store_get_concurrency / partitions`, at least 2), so a partition's wall
 time is its bytes over its share of throughput, not its round trips times
 the latency. Once the coverage-verdict amendment below is built, read-ahead
-on a full drain waits for the statement's route decision, and the pin below
-changes with it. Pinned by a
+on a full drain under `cost-based` with a profile-derived rate waits for the
+statement's route decision; the pin below runs a fetcher with no break-even
+and stands. Pinned by a
 `FaultStore::hold` test: with a partition owning
 three segments and the first segment's range GET held, the second segment's
 range GETs are issued before the hold releases; today they are not.
@@ -635,21 +636,18 @@ and is unchanged.
   explicit `--logs-request-cost-bytes`, routes and reads ahead exactly as
   today.
 
-The tests the three-request-cost amendment names are expected to stand. Decision
-A2's pins change: `a_partition_prefetches_its_next_segments_ranges` and
-`the_share_is_at_least_two` (ravel-sql `logs_scan::scan`) run partition 0 of
-two alone on a full drain with the first segment's GETs held from its probe,
-so no decision is reached and, under this rule, no read-ahead is claimed.
-The code change rewrites them so that the route is decided before the held
-GET, and lists every other `logs_scan` test that expects read-ahead on a
-full drain, with how each changes. Among them are
-`a_fallback_reopen_drains_the_prefetches_behind_it`, which holds the second
-segment and needs its open issued before the first finishes, and
-`a_prefetch_refused_by_the_memory_budget_reopens_sequentially`, which needs
-read-ahead to be refused exactly once. The sequential walk those
-pins compare against keeps the static deal and is unchanged. The
-server-level check follows `logs_fetch_policy_e2e`, which already asserts
-both open counters.
+The tests the three-request-cost amendment names are expected to stand.
+Decision A2's pins, `a_partition_prefetches_its_next_segments_ranges` and
+`the_share_is_at_least_two`, and the prefetch tests
+`a_fallback_reopen_drains_the_prefetches_behind_it` and
+`a_prefetch_refused_by_the_memory_budget_reopens_sequentially` (ravel-sql
+`logs_scan::scan`) build their fetcher with `ranged_fetcher`, which sets no
+projection break-even. That is a configuration this rule leaves unchanged,
+so they stand, and they keep showing that the pipeline is untouched outside
+`cost-based`. The code change adds `cost-based` variants of the two A2 pins,
+with a profile-derived break-even, whose route is decided before the held
+GET. The server-level check follows `logs_fetch_policy_e2e`, which already
+asserts both open counters.
 
 ```mermaid
 flowchart LR

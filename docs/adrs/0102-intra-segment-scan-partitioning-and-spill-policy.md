@@ -1261,8 +1261,9 @@ relevant segment has exactly one owner and is opened exactly once by the
 same read route as before: one whole-object GET, or the ranged reads of
 ADR-0107 above the block-range threshold. With a cold read cache and no
 fetch memory refusal, a full drain's GET count equals the static deal's.
-(Once ADR-2414's coverage-verdict amendment is built, a full drain may open
-whole a segment the static deal would open ranged, and both statements
+(Once ADR-2414's coverage-verdict amendment is built, a full drain under
+`cost-based` with a profile-derived rate may open whole a segment the static
+deal would open ranged, and both statements
 above then hold only for the static deal.)
 A warm cache's hits and the opens a refusal re-issues depend on the order
 segments are opened in, which the queue changes. A full drain stopped
