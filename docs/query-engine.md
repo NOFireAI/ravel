@@ -946,12 +946,12 @@ as one reading `body`: every object routes ranged, pays its probe and is then
 read whole. So a full drain (no pushed fetch, no limit hint, no confirmed
 TopK) whose fetcher has a projection break-even decides its route once, from
 its own crossovers (ADR-2414's coverage-verdict amendment). Its sample is the
-first ranged-routed segments partitions take from the shared queue, at most one
-per partition. Each sample open reports its coverage crossover's decision when
-it is made, before any data read; an open that ends without one counts as
-ranged. When every sample open has reported or ended, the route is decided for
-the rest of the statement: if more than half were covered, every segment taken
-from then on is opened whole, with no probe; otherwise each keeps the route the
+first ranged-routed segments partitions take from the shared queue, as many as
+the statement has partitions. Each sample open reports its coverage
+crossover's decision when it is made, before any data read; an open that ends
+without one counts as ranged. When every sample open has reported or ended,
+the route is decided for the rest of the statement: if more than half were
+covered, every segment taken from then on is opened whole, with no probe; otherwise each keeps the route the
 estimate gives it. A segment taken past the sample before the decision opens
 ranged and does not wait. Without a projection break-even (`byte-minimal`,
 `latency-first`, `request-minimal`, an explicit `--logs-request-cost-bytes`)

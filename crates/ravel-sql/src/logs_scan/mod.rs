@@ -192,7 +192,7 @@
 //!   it adds. That estimate counts columns, not bytes, so a full drain whose
 //!   projection break-even comes from the store cost profile (the
 //!   `cost-based` policy, [`LogSegmentFetcher::projection_break_even_bytes`])
-//!   checks it against its first ranged opens, at most one per partition
+//!   checks it against its first ranged opens, as many as it has partitions
 //!   ([`DrainRoute`], ADR-2414's coverage-verdict amendment): when more than
 //!   half of them turn out to read their object whole, every segment taken
 //!   after that is decided opens whole, with no probe.

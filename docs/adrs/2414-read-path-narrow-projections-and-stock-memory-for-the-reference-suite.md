@@ -14,9 +14,10 @@ Implemented: A1 to A3 in `crates/ravel-query/src/config.rs`,
 `crates/ravel-query/src/log_fetcher.rs` and `crates/ravel-sql/src/logs_scan/`,
 B1 in `services/ravel-server/src/config.rs`, B2 as revised by the #2416
 amendment, and B3 in `docs/internal/clickbench-aws-runbook.md`. The
-coverage-verdict amendment (2026-12-22) is built in
+coverage-verdict amendment (2026-12-22) is implemented in
 `crates/ravel-query/src/log_fetcher.rs` and
-`crates/ravel-sql/src/logs_scan/`; its Expected table is not measured yet.
+`crates/ravel-sql/src/logs_scan/`, and is not called built until a server
+run on #5398 measures its Expected table.
 
 ## Context
 
@@ -450,9 +451,9 @@ Pinned by `an_open_refused_by_its_own_fan_out_waits_for_a_turn`,
 
 <!-- amendment-applies: sections="Track A: narrow projections|Amendment (2026-10-04): the cost-based projection break-even is three request costs (issue #2555)" pointer="coverage-verdict amendment" -->
 
-Status: built (2026-12-22) by this change; "today" below means before it.
-The Expected table is pre-registered and predicted: no server run has
-measured it yet.
+Status: implemented (2026-12-22); "today" below means before that change.
+It is not called built until a server run on #5398 measures the Expected
+table below, which is pre-registered and predicted.
 
 This is the coverage-verdict amendment. It changes how a full drain on the
 whole-segment fast path (ADR-0102's #5335 amendment: no pushed fetch, no
