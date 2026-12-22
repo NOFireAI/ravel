@@ -3968,14 +3968,14 @@ fn decided_figures(scatter_route: bool) -> (&'static str, &'static str) {
 /// (`--expect-route any`), with an output whose input order is in doubt
 /// ([`S1cCell::order_offenders`]), or with an output whose builder reported
 /// NotBuilt in any index-on run ([`S1cCell::not_built`]) is EXPERIMENTAL at
-/// best. With the scatter
-/// route on the routes are what the cell measures, so `--expect-route any`
-/// prints no route row, the `ci_share` and `cpu` rows decide on the scatter
-/// outputs alone ([`decided_figures`]), and the cell is EXPERIMENTAL at best
-/// when no output took the route, when an output's index-on and index-off
-/// runs took different routes ([`S1cCell::mixed_route_pairs`]) or ran
-/// different range worker counts ([`S1cCell::mixed_worker_pairs`]), and, for
-/// S1, without the operator's `--expect-rows`.
+/// best. With the scatter route on the routes are what the cell measures, so
+/// `--expect-route any` prints no route row, the `ci_share` and `cpu` rows
+/// decide on the scatter outputs alone ([`decided_figures`]), and the cell is
+/// EXPERIMENTAL at best when no output took the route, when an output's
+/// index-on and index-off runs took different routes
+/// ([`S1cCell::mixed_route_pairs`]) or ran different range worker counts
+/// ([`S1cCell::mixed_worker_pairs`]), and, for S1, without the operator's
+/// `--expect-rows`.
 pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Option<Decision>) {
     let mut lines = Vec::new();
     let mut decisions: Vec<Option<Decision>> = Vec::new();
