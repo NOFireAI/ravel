@@ -938,8 +938,11 @@ differ from the HTTP endpoint's plan for data at the edges of the window.
   rather than the extra row read to detect the cut. The plan's metrics then
   cover only the work done before the cut, so they understate what the
   whole statement costs.
-- The engine runs with its default configuration, including its default
-  per-query memory ceiling, so the plan can differ from the server's. Pass
+- The per-query memory ceiling follows the server's default calculation on
+  the machine running the CLI. If host memory is unknown, it falls back to
+  256 MiB. To match a server with a different budget, pass its effective
+  limit in bytes, for example `--sql-max-query-bytes 1073741824` for 1 GiB.
+- The engine's default partition count can differ from the server's. Pass
   `--sql-partitions` with the server's `--sql-partition-count` to get the same
   partitioning. `--sql-partitions 0` is refused before any store request, as
   the server refuses a zero `--sql-partition-count`. A tenant's durable typed attribute columns
