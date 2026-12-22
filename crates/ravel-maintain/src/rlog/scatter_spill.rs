@@ -140,7 +140,7 @@
 //! start inside the job a stage runs in, which [`cpu_step`] starts once it
 //! holds a permit. They read the clock twice per input decoded, twice per
 //! fragment pushed, twice per group partitioned and twice per writer
-//! finished, and not once per row.
+//! finished, and not once per row. The clock is [`SpillParams::clock`].
 //!
 //! [`super::scatter::scatter_merge`] runs this stage when
 //! `CompactorConfig::rlog_scatter_route` is on.
@@ -202,6 +202,8 @@ pub(super) struct SpillParams {
     /// ([`cpu_step`]): on the blocking pool under a share permit, on the
     /// maintenance CPU pool under an idle or low-priority one.
     pub(super) cpu: UnitCpu,
+    /// What the stage timers read.
+    pub(super) clock: StageClock,
 }
 
 impl SpillParams {
@@ -217,6 +219,7 @@ impl SpillParams {
             extent: ExtentConfig::default(),
             runs: spill_gather_config(),
             cpu: UnitCpu::off(),
+            clock: StageClock::default(),
         }
     }
 }
@@ -766,20 +769,82 @@ struct StageTimes {
     push_ns: u64,
 }
 
+/// The clock the stage timers read: tokio's. Outside tests it has no
+/// fields, so a read is `tokio::time::Instant::now()` and nothing else.
+#[derive(Clone, Debug, Default)]
+pub(super) struct StageClock {
+    /// What a test reads in place of tokio's clock.
+    #[cfg(test)]
+    steps: Option<Arc<StepClock>>,
+}
+
+impl StageClock {
+    #[inline]
+    fn now(&self) -> tokio::time::Instant {
+        #[cfg(test)]
+        if let Some(steps) = &self.steps {
+            return steps.now();
+        }
+        tokio::time::Instant::now()
+    }
+}
+
+/// A test's stage clock, shared by every worker of a spill. Each read moves
+/// the reading thread's time on by `step` and no other thread's, so an
+/// interval timed inside one job is `step` times the reads that job made
+/// since the interval began, whatever the other workers read meanwhile.
+#[cfg(test)]
+#[derive(Debug)]
+struct StepClock {
+    base: tokio::time::Instant,
+    step: std::time::Duration,
+    /// The reads made, over every thread.
+    reads: AtomicU64,
+}
+
+#[cfg(test)]
+impl StepClock {
+    fn new(step: std::time::Duration) -> Self {
+        StepClock {
+            base: tokio::time::Instant::now(),
+            step,
+            reads: AtomicU64::new(0),
+        }
+    }
+
+    fn now(&self) -> tokio::time::Instant {
+        thread_local! {
+            static THREAD_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        let read = THREAD_READS.with(|reads| {
+            reads.set(reads.get() + 1);
+            reads.get()
+        });
+        self.base + self.step * read
+    }
+}
+
 /// A stage timer: each [`Self::split`] is one clock read, which ends one
 /// stage's stretch and starts the next one's.
-struct Lap(tokio::time::Instant);
+struct Lap<'c> {
+    clock: &'c StageClock,
+    at: tokio::time::Instant,
+}
 
-impl Lap {
-    fn start() -> Self {
-        Lap(tokio::time::Instant::now())
+impl<'c> Lap<'c> {
+    fn start(clock: &'c StageClock) -> Self {
+        Lap {
+            clock,
+            at: clock.now(),
+        }
     }
 
     /// Nanoseconds since the start or the last split.
     fn split(&mut self) -> u64 {
-        let now = tokio::time::Instant::now();
-        let since = now.saturating_duration_since(self.0);
-        self.0 = now;
+        let now = self.clock.now();
+        let since = now.saturating_duration_since(self.at);
+        self.at = now;
         u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
     }
 }
@@ -805,6 +870,7 @@ struct WorkerState {
     /// How the worker's gathers admit run-form columns.
     gather: RunGatherConfig,
     charges: SpillCharges,
+    clock: StageClock,
     tally: WorkerTally,
     /// Extent bytes already noted on the request ledger.
     noted_scratch_bytes: u64,
@@ -822,7 +888,7 @@ impl WorkerState {
         fetched: Vec<Bytes>,
         pair_cap: usize,
     ) -> Result<Vec<GatheredBlock>, SpillError> {
-        let mut lap = Lap::start();
+        let mut lap = Lap::start(&self.clock);
         let input_ordinal =
             u32::try_from(input).map_err(|_| invariant(format!("input {input} past u32")))?;
         if fetched.len() != plan.groups.len() {
@@ -926,7 +992,7 @@ impl WorkerState {
         blocks: Vec<GatheredBlock>,
         stream_ids: &[LogStreamId],
     ) -> Result<(), SpillError> {
-        let mut lap = Lap::start();
+        let mut lap = Lap::start(&self.clock);
         let WorkerState {
             writer,
             builder,
@@ -1334,6 +1400,7 @@ async fn spill_planned(
             builder: RunBatchBuilder::with_set_cap(params.runs.set_cap),
             gather: params.runs,
             charges: SpillCharges::new(config.merge_memory_tracker.clone(), Arc::clone(&meter)),
+            clock: params.clock.clone(),
             tally: WorkerTally {
                 stream_rows: vec![0; stream_ids.len()],
                 rows: 0,
@@ -1508,8 +1575,9 @@ async fn spill_worker(
     let result: Result<(), SpillError> = match (result, slot.take()) {
         (Ok(()), Some(mut state)) => {
             let writer = state.writer.take();
+            let clock = state.clock.clone();
             let finish = blocking(move || {
-                let mut lap = Lap::start();
+                let mut lap = Lap::start(&clock);
                 let finished = writer.map(ExtentWriter::finish);
                 (finished, lap.split())
             });
@@ -2824,6 +2892,7 @@ mod tests {
             },
             runs: RunGatherConfig::default(),
             cpu: UnitCpu::off(),
+            clock: StageClock::default(),
         }
     }
 
@@ -3722,6 +3791,7 @@ mod tests {
             builder: RunBatchBuilder::new(),
             gather: RunGatherConfig::default(),
             charges: SpillCharges::new(None, Arc::new(SpillMeter::default())),
+            clock: StageClock::default(),
             tally: WorkerTally {
                 stream_rows: vec![0; f.stream_ids.len()],
                 rows: 0,
@@ -4182,68 +4252,135 @@ mod tests {
         ]
     }
 
-    /// One worker over the main fixture in 19 groups of two or three inputs,
-    /// read from memory: its stages run one after another inside the
-    /// spill, so the three sums add to no more than the spill's wall time.
-    /// They add to at least half of it, since what they leave out here is
-    /// the input plans, creating the writer, freeing each group's rows and
-    /// one thread hop per input and per group. A sum of one group's times
-    /// alone is about a nineteenth of its stage.
-    #[tokio::test]
-    async fn one_workers_stage_sums_fill_the_spill_wall_time() {
-        let f = build(main_spec()).await;
-        let (spilled, unit) = spill(&f, &params(input_estimate(&f) * 2, 1)).await;
-        assert_eq!(spilled.workers, 1);
-        assert_eq!(spilled.groups, 19);
-        let sums = stage_sums(&spilled);
-        let wall = spilled.spill_wall_ns;
-        let total: u64 = sums.iter().sum();
-        println!(
-            "stage sums {sums:?} of {wall} ns over {} groups",
-            spilled.groups
+    /// `params` with its stage timers on a [`StepClock`], and that clock.
+    fn stepped(params: SpillParams) -> (SpillParams, Arc<StepClock>) {
+        let steps = Arc::new(StepClock::new(std::time::Duration::from_nanos(1_009)));
+        let clock = StageClock {
+            steps: Some(Arc::clone(&steps)),
+        };
+        (SpillParams { clock, ..params }, steps)
+    }
+
+    /// The groups a spill of `f` at `share` cuts and the fragments it
+    /// writes: one per stream with a row in a group, from the fixture's own
+    /// rows.
+    fn groups_and_fragments(f: &Fixture, share: u64) -> (u64, u64) {
+        let plans: Vec<InputPlan> = f
+            .catalogs
+            .iter()
+            .map(|c| plan_input(c, &f.stream_ids).expect("plan"))
+            .collect();
+        let estimates: Vec<u64> = plans.iter().map(|p| p.estimate).collect();
+        let largest_raw = plans.iter().map(|p| p.raw).max().expect("inputs");
+        let groups = plan_groups(&estimates, share - largest_raw);
+        let fragments = groups
+            .iter()
+            .map(|group| {
+                f.expected
+                    .iter()
+                    .filter(|rows| rows.iter().any(|r| group.contains(&(r.input as usize))))
+                    .count() as u64
+            })
+            .sum();
+        (groups.len() as u64, fragments)
+    }
+
+    /// Spill `f` at `share` under `on` with the stage timers on a
+    /// [`StepClock`], and check each stage sum against the clock's step
+    /// times the intervals the fixture gives that stage:
+    ///
+    /// - decode: one per input;
+    /// - partition: one before each of a group's pushes and one after its
+    ///   last, so one per fragment and one more per group;
+    /// - push: one per fragment and one per writer finished, a writer per
+    ///   worker.
+    ///
+    /// The clock is read twice per input, group, fragment and writer.
+    async fn assert_stage_sums_are_exact(f: &Fixture, share: u64, on: SpillParams, label: &str) {
+        let writers = on.decode_workers as u64;
+        let inputs = f.catalogs.len() as u64;
+        let (groups, fragments) = groups_and_fragments(f, share);
+        assert_eq!((inputs, groups), (41, 19), "{label}");
+        let (on, steps) = stepped(on);
+        let (spilled, unit) = spill(f, &on).await;
+        assert_eq!(
+            (
+                spilled.workers as u64,
+                spilled.groups as u64,
+                spilled.counters.fragments_written
+            ),
+            (writers, groups, fragments),
+            "{label}: workers, groups and fragments"
         );
-        assert!(sums.iter().all(|&ns| ns > 0), "{sums:?}");
-        assert!(total <= wall, "{sums:?} add past the wall time {wall}");
-        assert!(total >= wall / 2, "{sums:?} of a wall time of {wall}");
+        let step = steps.step.as_nanos() as u64;
+        assert_eq!(
+            stage_sums(&spilled),
+            [inputs, fragments + groups, fragments + writers].map(|n| n * step),
+            "{label}: decode, partition and push at {step} ns a read, {fragments} fragments"
+        );
+        assert_eq!(
+            steps.reads.load(Ordering::Relaxed),
+            2 * (inputs + groups + fragments + writers),
+            "{label}: clock reads"
+        );
         drop(spilled);
         std::fs::remove_dir_all(&unit).expect("cleanup");
     }
 
-    /// Four workers under a unit budget of 4 permits and of 1. The budget
-    /// times each decode step and each group push step on its own, from
-    /// inside the permit, which the stage sums are held against: decode and
-    /// partition add to no more than its busy time, so neither counts a wait
-    /// for a permit (at 1 permit the workers wait for most of the spill),
-    /// and the three add to at least 85 percent of it. Only freeing a
-    /// group's rows and the bookkeeping around a step are outside a stage,
-    /// about 1 percent here, and each stage is more than a fifth of the
-    /// steps' time, so one stage kept for its last worker or its last group
-    /// alone falls short. The three add to no more than four times the wall
-    /// time.
+    /// One worker over the main fixture in 19 groups of two or three inputs,
+    /// its stage timers on a clock that moves one step per read: each stage
+    /// sum is exactly one step per interval of that stage
+    /// ([`assert_stage_sums_are_exact`]), so every input, group and fragment
+    /// and the writer's finish is counted, once and under its own stage.
     #[tokio::test]
-    async fn stage_sums_cover_every_worker_and_leave_out_the_permit_wait() {
+    async fn one_workers_stage_sums_count_every_interval() {
         let f = build(main_spec()).await;
+        let share = input_estimate(&f) * 2;
+        assert_stage_sums_are_exact(&f, share, params(share, 1), "1 worker").await;
+    }
+
+    /// Four workers over the same groups, under a unit budget of 4 permits
+    /// and of 1: the decode and partition sums are exactly the one worker's,
+    /// and the push sum exceeds it by the three more writers finished, so
+    /// every worker's time is in each sum.
+    #[tokio::test]
+    async fn four_workers_stage_sums_count_every_interval() {
+        let f = build(main_spec()).await;
+        let share = input_estimate(&f) * 2;
         for permits in [4usize, 1] {
-            let (on, _) = budgeted(
-                params(input_estimate(&f) * 2, 4),
-                Some(permits),
-                StepProbe::counting(),
-            );
+            let (on, _) = budgeted(params(share, 4), Some(permits), StepProbe::counting());
+            let label = format!("4 workers, {permits} permits");
+            assert_stage_sums_are_exact(&f, share, on, &label).await;
+        }
+    }
+
+    /// On the real clock, with one worker and with four, each under a unit
+    /// budget of 4 permits and of 1: the three stage sums add to no more
+    /// than the workers times the spill's wall time, since one worker's
+    /// stages never overlap, and decode and partition add to no more than
+    /// the time the budget measured inside its permits, so neither holds a
+    /// wait for one (at 1 permit four workers wait for most of the spill).
+    /// Load stretches both sides of each bound alike. That nothing is
+    /// missing from the sums is the exact tests' claim, not this one's.
+    #[tokio::test]
+    async fn stage_sums_stay_within_the_wall_time_and_the_permits_busy_time() {
+        let f = build(main_spec()).await;
+        let share = input_estimate(&f) * 2;
+        for (workers, permits) in [(1usize, 4usize), (1, 1), (4, 4), (4, 1)] {
+            let (on, _) = budgeted(params(share, workers), Some(permits), StepProbe::counting());
             let (spilled, unit) = spill(&f, &on).await;
-            assert_eq!(spilled.workers, 4);
-            assert_eq!(spilled.groups, 19);
+            assert_eq!((spilled.workers, spilled.groups), (workers, 19));
             let cpu = on.cpu.snapshot();
             let sums = stage_sums(&spilled);
-            let total: u64 = sums.iter().sum();
             let wall = spilled.spill_wall_ns;
-            println!("{permits} permits: stage sums {sums:?} of {wall} ns, {cpu:?}");
-            assert!(sums.iter().all(|&ns| ns > 0), "{sums:?}");
-            assert!(total <= 4 * wall, "{sums:?} past 4 times {wall}");
+            assert!(
+                sums.iter().sum::<u64>() <= workers as u64 * wall,
+                "{workers} workers, {permits} permits: {sums:?} past {workers} times {wall}"
+            );
             assert!(
                 sums[0] + sums[1] <= cpu.busy_ns,
-                "{sums:?} hold more than the steps' {cpu:?}"
+                "{workers} workers, {permits} permits: {sums:?} hold more than the steps' {cpu:?}"
             );
-            assert!(total >= cpu.busy_ns / 100 * 85, "{sums:?} of {cpu:?}");
             drop(spilled);
             std::fs::remove_dir_all(&unit).expect("cleanup");
         }
@@ -5378,6 +5515,7 @@ mod tests {
                 builder: RunBatchBuilder::with_set_cap(spill_gather_config().set_cap),
                 gather: spill_gather_config(),
                 charges: SpillCharges::new(None, Arc::clone(&meter)),
+                clock: StageClock::default(),
                 tally: WorkerTally {
                     stream_rows: vec![0; stream_ids.len()],
                     rows: 0,
@@ -5530,6 +5668,10 @@ mod tests {
             partition + push
         );
         // The spill's own stage sums use the stage boundaries timed above.
+        // The two are separate runs on the real clock, so a loaded box can
+        // put them more than 25 percent apart with no defect. The check
+        // stays only because the probe is ignored by default; the exact
+        // check is `assert_stage_sums_are_exact`.
         for (k, name, timed) in [
             (0, "decode", read),
             (1, "partition", partition),
