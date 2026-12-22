@@ -4,7 +4,9 @@
 #
 # Starts ravel-server --mode maintain (or --mode all, without
 # --disable-maintenance, when RAVEL_SB_SERVER_EXTRA_FLAGS says so), keyed,
-# with --count-index-build, then RAVEL_SB_SERVER_EXTRA_FLAGS, logging to
+# with --count-index-build and --maintain-key-file (a key it writes to
+# maintain.key in the state directory, unless the extra flags name one), then
+# RAVEL_SB_SERVER_EXTRA_FLAGS, logging to
 # server-<n>.log in the state directory. It prints the server's startup
 # "performance default resolved" line for rlog_l1_part_memory_target_bytes
 # and fails unless that line carries count_index_build=true. It then polls
@@ -76,6 +78,22 @@ done
 flags=(--store s3 "${SB_TENANCY_ARGS[@]}" --shards "$RAVEL_SB_SHARDS"
   --listen-http "127.0.0.1:$RAVEL_SB_HTTP_PORT" --count-index-build)
 [ "$modes" = 1 ] || flags+=(--mode maintain)
+# --mode maintain requires --maintain-key-file (ADR-3130): the key signs this
+# process's maintain-worker registry record. A one-process run needs no key it
+# shares, so unless the extra flags name one, start-maintain writes a fresh
+# key (one 64-hex-character line) into the state directory and passes it.
+case " ${extra[*]-} " in
+  *" --maintain-key-file "* | *" --maintain-key-file="*) ;;
+  *)
+    mkey="$state/maintain.key"
+    if [ ! -s "$mkey" ]; then
+      (umask 077 && od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$mkey" && printf '\n' >>"$mkey") \
+        || sb_die "cannot write the maintain key file $mkey"
+    fi
+    [ "$(tr -d '\n' <"$mkey" | wc -c | tr -d ' ')" = 64 ] || sb_die "the maintain key file $mkey does not hold one 64-hex-character key"
+    flags+=(--maintain-key-file "$mkey")
+    ;;
+esac
 
 server_bin="$RAVEL_SB_SERVER_BIN"
 [[ "$server_bin" == /* ]] || server_bin="$PWD/$server_bin"

@@ -1408,6 +1408,10 @@ check "start-maintain: prints the server's rlog_l1_part_memory_target_bytes reso
   grep -qxF "$RESOLVED_LINE" "$TMP/out"
 check "start-maintain: launches the server in --mode maintain with --count-index-build" \
   eval 'head -n 1 "$S3T/server.argv" | grep -q -- "--count-index-build.*--mode maintain"'
+# Catches: a maintain server started without --maintain-key-file, which a
+# real ravel-server --mode maintain refuses at startup (ADR-3130).
+check "start-maintain: passes a --maintain-key-file holding one 64-hex-character key" \
+  eval 'k="$(head -n 1 "$S3T/server.argv" | sed -n "s/.*--maintain-key-file \([^ ]*\).*/\1/p")"; [ -n "$k" ] && grep -qxE "[0-9a-f]{64}" "$k"'
 check "start-maintain: polls the backlog until the second report shows every bucket done" \
   eq "$(grep -c 'maintain backlog --tenant t --signal logs --json' "$S3T/cli.argv")" 2
 check "start-maintain: folds with --writers-stopped after the last poll" \

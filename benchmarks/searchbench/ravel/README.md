@@ -244,7 +244,11 @@ fresh bucket:
    `load-paced.json`.
 4. `start-maintain` starts `ravel-server --store s3 --tenant-hash-key-file
    <file> --shards N --listen-http 127.0.0.1:PORT --count-index-build --mode
-   maintain`, then `RAVEL_SB_SERVER_EXTRA_FLAGS`, which may carry `--mode
+   maintain --maintain-key-file <state>/maintain.key`, then
+   `RAVEL_SB_SERVER_EXTRA_FLAGS`. `--mode maintain` requires a maintain key
+   file (ADR-3130); a one-process run shares it with nobody, so
+   `start-maintain` writes a fresh 64-hex-character key to `maintain.key`
+   unless the extra flags name `--maintain-key-file`. The extra flags which may carry `--mode
    maintain` or `--mode all` and refuses any other mode and
    `--disable-maintenance`. It prints the server's startup `performance
    default resolved` line for `rlog_l1_part_memory_target_bytes` and fails
