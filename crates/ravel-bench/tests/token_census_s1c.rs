@@ -606,6 +606,13 @@ fn s1c_fixture_run_prints_every_figure_once_and_exits_zero_on_stop() {
     let count = |prefix: &str| lines.iter().filter(|l| l.starts_with(prefix)).count();
     assert_eq!(count("stamp "), 1, "{stdout}");
     assert_eq!(count("s1c_stamp geometry=server_parts "), 1, "{stdout}");
+    assert!(
+        lines[0].ends_with(
+            " store=memory outputs_selected=all counts_cover=all_served_outputs rows=13"
+        ),
+        "{}",
+        lines[0]
+    );
     // Each output's line once, on stdout only.
     assert_eq!(count("s1c_output "), 3, "{stdout}");
     assert_eq!(
@@ -2448,4 +2455,83 @@ fn cell_s1_runs_the_scatter_route_and_takes_the_operators_totals() {
         assert_eq!(out.status.code(), Some(code), "{args:?}: {stderr}");
         assert!(stderr.contains(want), "{args:?}: {stderr}");
     }
+}
+
+/// `--s1c --output` compacts the named output only: one `s1c_output` line and
+/// one report row, the stamp's counts that output's and marked so, and
+/// `--expect-rows` and `--expect-indexed` read against it. The fixture's
+/// output 1/1 is one object of 2 rows, 1 of them holding `error`.
+#[test]
+fn s1c_output_runs_the_named_output_only() {
+    let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "token_census_s1c_output_{}.json",
+        std::process::id()
+    ));
+    let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+        .args(["--fixture", "--s1c", "--repeat", "1", "--output", "1/1"])
+        .args(["--expect-rows", "error=1", "--expect-indexed", "error=1"])
+        .arg("--out")
+        .arg(&out_path)
+        .output()
+        .expect("run token_census");
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    let count = |prefix: &str| lines.iter().filter(|l| l.starts_with(prefix)).count();
+    assert_eq!(count("s1c_output "), 1, "{stdout}");
+    for prefix in [
+        "s1c_output shard=1 hour=1 source_objects=1 ",
+        "figure s1c_outputs 1",
+        "figure s1c_rows 2",
+        "ci_decide s1c.expect_rows.error GO ",
+        "ci_decide s1c.outputs_indexed.error GO ",
+    ] {
+        assert_eq!(count(prefix), 1, "{prefix}: {stdout}");
+    }
+    let stamp = lines[0];
+    assert!(
+        stamp.contains(" objects=1 objects_l0=1 objects_l1=0 live_bytes=568 groups=1 "),
+        "{stamp}"
+    );
+    assert!(
+        stamp.ends_with(
+            " store=memory outputs_selected=1/1 counts_cover=selected_outputs_only rows=2"
+        ),
+        "{stamp}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).expect("report")).expect("json");
+    assert_eq!(report["cell"]["outputs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(report["store"], "memory");
+    assert_eq!(report["outputs_selected"], "1/1");
+    assert_eq!(report["counts_cover"], "selected_outputs_only");
+    let _ = std::fs::remove_file(&out_path);
+}
+
+/// A, A2 and A3 register the whole tenant's totals, so they refuse
+/// `--output`; a cell that registers none runs the named output.
+#[test]
+fn cells_with_registered_totals_refuse_output() {
+    let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "token_census_s1c_cell_output_{}.json",
+        std::process::id()
+    ));
+    for (cell, code) in [("A", 2), ("A2", 2), ("A3", 2), ("C1", 0), ("S1", 0)] {
+        let out = Command::new(env!("CARGO_BIN_EXE_token_census"))
+            .args(["--fixture", "--s1c", "--repeat", "1", "--cell", cell])
+            .args(["--output", "1/1"])
+            .arg("--out")
+            .arg(&out_path)
+            .output()
+            .expect("run token_census");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{cell}: {stderr}");
+        let refusal =
+            format!("the argument '--cell {cell}' cannot be used with '--output <SHARD/HOUR>'");
+        assert_eq!(stderr.contains(&refusal), code == 2, "{cell}: {stderr}");
+        assert_eq!(stdout.is_empty(), code == 2, "{cell}: {stdout}");
+    }
+    let _ = std::fs::remove_file(&out_path);
 }
