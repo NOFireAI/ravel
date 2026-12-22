@@ -37,7 +37,8 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::{Parser, ValueEnum};
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser, ValueEnum};
 use ravel_bench::token_census::count_index::{
     self, BoundedCiBuilder, BoundedRun, CiRule, ExpectRows, bounded_mismatches,
 };
@@ -131,9 +132,20 @@ struct Args {
     /// writer on, on the host the --server-host-* flags describe, with the
     /// stored target equal to it; each output runs on the admission grant
     /// that server gives a unit of its size while it ingests. The scatter
-    /// route stays off, unlike that server's. Any abandoned output is STOP.
+    /// route stays off, unlike that server's, without --scatter-route. Any
+    /// abandoned output is STOP.
     #[arg(long, requires = "s1c", conflicts_with = "server_parts")]
     default_server_parts: bool,
+    /// With --default-server-parts, turn the scatter route on, as that server
+    /// has it, and the route's count-index builders, which no ravel-server
+    /// flag turns on: a unit the compactor sends to the route is built by its
+    /// range workers, and any other unit runs as without the flag.
+    #[arg(
+        long,
+        requires = "default_server_parts",
+        conflicts_with = "server_parts"
+    )]
+    scatter_route: bool,
     /// With --default-server-parts, the server host's MemTotal in bytes; the
     /// census host's without it.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
@@ -156,20 +168,18 @@ struct Args {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     server_host_cores: Option<u64>,
     /// With --s1c, one of ADR-5255's cells (A, A2, A3, C1, C2, C3, D1, D2,
-    /// D3): sets that cell's registered --expect-rows and --expect-indexed (A,
-    /// A2 and A3) and its part geometry (--server-parts for A2, C2 and D2,
-    /// --default-server-parts for A3, C3 and D3), which then cannot be given.
-    /// Without --cell no run decides GO.
+    /// D3, S1): sets that cell's registered --expect-rows and --expect-indexed
+    /// (A, A2 and A3) and its part geometry (--server-parts for A2, C2 and D2,
+    /// --default-server-parts for A3, C3 and D3, --default-server-parts
+    /// --scatter-route for S1), which then cannot be given. S1, the scatter
+    /// builder's cell, runs over a tenant ingested in real order that is no
+    /// registered corpus: it takes the tenant's totals from --expect-rows and
+    /// cannot go without them. Without --cell no run decides GO.
     #[arg(
         long,
         value_parser = s1c::parse_cell,
         requires = "s1c",
-        conflicts_with_all = [
-            "expect_rows",
-            "expect_indexed",
-            "server_parts",
-            "default_server_parts"
-        ]
+        conflicts_with_all = ["server_parts", "default_server_parts", "scatter_route"]
     )]
     cell: Option<s1c::S1cCellPreset>,
     /// With --s1c, the level-2 worker count W2 every two-level output runs
@@ -179,9 +189,11 @@ struct Args {
     /// warning line says so.
     #[arg(long, requires = "s1c", value_parser = clap::value_parser!(u64).range(1..))]
     level2_workers: Option<u64>,
-    /// With --s1c, the route every output should take: single, two-level or
-    /// any. An output on another route makes the cell between, never STOP,
-    /// and is listed.
+    /// With --s1c, the route every output should take: single, two-level,
+    /// scatter (only with the scatter route on) or any. An output on another
+    /// route makes the cell between, never STOP, and is listed. With the
+    /// scatter route on, any reports the outputs and rows by route and gates
+    /// no route.
     #[arg(long, requires = "s1c", value_parser = s1c::parse_expect_route)]
     expect_route: Option<s1c::ExpectRoute>,
     /// With --s1c, the rows of ingest-time order each seeded L0 input holds.
@@ -193,7 +205,7 @@ struct Args {
     )]
     input_rows: u64,
     /// With --s1c, the directory the two-level merge writes its level-1 runs
-    /// under (a per-process subdirectory is made in it).
+    /// and the scatter route its extents under (a per-process subdirectory is made in it).
     #[arg(long, requires = "s1c")]
     s1c_scratch_dir: Option<std::path::PathBuf>,
 }
@@ -268,8 +280,38 @@ struct Report<'a> {
 const CPU_CLOCK: &str = "CLOCK_PROCESS_CPUTIME_ID around each object's decode, tokenize, \
      index or index-with-row-sets work and each index encode, never around a GET";
 
-fn main() -> ExitCode {
+/// The parsed flags. A cell that registers its expectations refuses the flags
+/// that would replace them; S1 registers none and takes them.
+fn parse_args() -> Args {
     let args = Args::parse();
+    if let Some(p) = &args.cell
+        && p.cell != s1c::S1cCellName::S1
+    {
+        for (given, flag) in [
+            (!args.expect_rows.is_empty(), "--expect-rows <EXPECT_ROWS>"),
+            (
+                !args.expect_indexed.is_empty(),
+                "--expect-indexed <EXPECT_INDEXED>",
+            ),
+        ] {
+            if given {
+                Args::command()
+                    .error(
+                        ErrorKind::ArgumentConflict,
+                        format!(
+                            "the argument '--cell {:?}' cannot be used with '{flag}'",
+                            p.cell
+                        ),
+                    )
+                    .exit();
+            }
+        }
+    }
+    args
+}
+
+fn main() -> ExitCode {
+    let args = parse_args();
     // S1c runs compaction, whose level-2 workers and encodes run as tasks.
     let rt = if args.s1c {
         tokio::runtime::Builder::new_multi_thread()
@@ -669,9 +711,20 @@ async fn run_s1c(
         .unwrap_or_else(std::env::temp_dir)
         .join(format!("ravel-s1c-{}", std::process::id()));
     // --cell conflicts with the flags it sets, so a cell's expectations are
-    // its preset's or none.
-    let (expect_rows, expect_indexed, parts) = match &args.cell {
-        Some(p) => (p.expect_rows.clone(), p.expect_indexed.clone(), p.parts),
+    // its preset's or none; S1 sets no expectation and takes the flags'.
+    let (expect_rows, expect_indexed, parts, scatter_route) = match &args.cell {
+        Some(p) if p.cell != s1c::S1cCellName::S1 => (
+            p.expect_rows.clone(),
+            p.expect_indexed.clone(),
+            p.parts,
+            p.scatter_route,
+        ),
+        Some(p) => (
+            args.expect_rows.clone(),
+            args.expect_indexed.clone(),
+            p.parts,
+            p.scatter_route,
+        ),
         None => (
             args.expect_rows.clone(),
             args.expect_indexed.clone(),
@@ -682,6 +735,7 @@ async fn run_s1c(
             } else {
                 s1c::S1cPartsKind::Cli
             },
+            args.scatter_route,
         ),
     };
     let host_flags: Vec<&str> = [
@@ -708,7 +762,7 @@ async fn run_s1c(
     .collect();
     if !host_flags.is_empty() && parts != s1c::S1cPartsKind::DefaultServer {
         return Err(format!(
-            "{} applies only to --default-server-parts or a cell that sets it (A3, C3, D3)",
+            "{} applies only to --default-server-parts or a cell that sets it (A3, C3, D3, S1)",
             host_flags.join(", ")
         ));
     }
@@ -727,9 +781,19 @@ async fn run_s1c(
             level2_workers,
         ),
     };
+    if scatter_route {
+        geometry = geometry.with_scatter_route()?;
+    }
     geometry.seed_input_rows =
         usize::try_from(args.input_rows).map_err(|_| "--input-rows past usize")?;
     let expect_route = args.expect_route.unwrap_or(s1c::ExpectRoute::Any);
+    if expect_route == s1c::ExpectRoute::Scatter && !scatter_route {
+        return Err(
+            "--expect-route scatter needs --scatter-route or --cell S1: with the \
+                    scatter route off no output takes it"
+                .into(),
+        );
+    }
     let mut seen = std::collections::BTreeSet::new();
     for e in &expect_indexed {
         if !seen.insert(&e.token) {
@@ -819,7 +883,7 @@ async fn run_s1c(
     for f in &figs {
         println!("{}", figure_line(f));
     }
-    for line in s1c::s1c_band_lines(geometry.budget_bytes, parts) {
+    for line in s1c::s1c_band_lines(geometry.budget_bytes, parts, scatter_route) {
         println!("{line}");
     }
     let gates = s1c::S1cGates {
@@ -835,12 +899,14 @@ async fn run_s1c(
         level2_workers: geometry.level2_workers,
         order_offenders: cell.order_offenders(),
         not_built: cell.not_built(),
+        scatter_route,
+        mixed_route_pairs: cell.mixed_route_pairs(),
     };
     let (decide_lines, decision) = s1c::s1c_decide(&figs, &gates);
     for line in &decide_lines {
         println!("{line}");
     }
-    let ok = s1c::s1c_complete(&figs, &tokens, &expect_rows);
+    let ok = s1c::s1c_complete(&figs, &tokens, &expect_rows, scatter_route);
     let report = S1cReport {
         stamp: &stamp,
         s1c_stamp: &s1c_stamp,

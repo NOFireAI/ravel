@@ -13,6 +13,7 @@ use ravel_bench::token_census::s1c::{
     S1cOverrides, S1cParts, S1cPartsKind, S1cResult, S1cRoute, S1cSource, SEED_SPILL_ROWS,
     SeededOutput, ServerHost, derive_default_server_parts, exactness_mismatches, part_closing_row,
     run_output, s1c_complete, s1c_decide, s1c_figure_names, s1c_figures, seed_output,
+    worker_budget_shares,
 };
 use ravel_bench::token_census::{Decision, Figure, OutputKey, figure};
 use ravel_codec::bloom::VALUE_MEMO_BYTES;
@@ -150,6 +151,7 @@ fn geometry(name: &str, stored_target_bytes: u64, budget_bytes: u64) -> S1cGeome
         seed_spill_rows: SEED_SPILL_ROWS,
         level2_workers: None,
         overrides: S1cOverrides::default(),
+        scatter_route: false,
         grant: None,
     }
 }
@@ -176,6 +178,8 @@ fn gates<'a>(
         level2_workers: Some(2),
         order_offenders: Vec::new(),
         not_built: Vec::new(),
+        scatter_route: false,
+        mixed_route_pairs: Vec::new(),
     }
 }
 
@@ -280,8 +284,8 @@ async fn s1c_exact_on_a_small_tenant() {
         outputs: 2,
     }];
     let figs = s1c_figures(&cell, &toks, &expects);
-    assert!(s1c_complete(&figs, &toks, &expects), "{figs:?}");
-    assert_eq!(figs.len(), s1c_figure_names(&toks, &expects).len());
+    assert!(s1c_complete(&figs, &toks, &expects, false), "{figs:?}");
+    assert_eq!(figs.len(), s1c_figure_names(&toks, &expects, false).len());
     assert_eq!(value(&figs, "s1c_exactness_mismatches"), 0.0);
     assert_eq!(value(&figs, "s1c_error_outputs_indexed"), 2.0);
     assert_eq!(value(&figs, "s1c_error_rows_scanned"), 0.0);
@@ -371,7 +375,7 @@ async fn out_of_hour_rows_make_order_experimental() {
     };
     let expects = expect_rows(1);
     let figs = s1c_figures(&cell, &toks, &expects);
-    assert!(s1c_complete(&figs, &toks, &expects), "{figs:?}");
+    assert!(s1c_complete(&figs, &toks, &expects, false), "{figs:?}");
     assert_eq!(value(&figs, "s1c_order_out_of_hour_rows"), 3_000.0);
     assert_eq!(value(&figs, "s1c_order_fallback_rows"), 0.0);
     assert_eq!(
@@ -430,7 +434,7 @@ async fn s1c_counts_an_abandoned_output_as_not_indexed() {
     };
     let expects = expect_rows(1);
     let figs = s1c_figures(&cell, &toks, &expects);
-    assert!(s1c_complete(&figs, &toks, &expects));
+    assert!(s1c_complete(&figs, &toks, &expects, false));
     assert_eq!(value(&figs, "s1c_abandoned_outputs"), 1.0);
     assert_eq!(value(&figs, "s1c_outputs_indexed"), 0.0);
     assert_eq!(value(&figs, "s1c_error_outputs_indexed"), 0.0);
@@ -537,7 +541,7 @@ async fn s1c_flags_a_mismatch() {
 fn s1c_missing_figure_fails() {
     let toks = tokens();
     let expects = expect_rows(1);
-    let names = s1c_figure_names(&toks, &expects);
+    let names = s1c_figure_names(&toks, &expects, false);
     let full: Vec<Figure> = names
         .iter()
         .map(|n| Figure {
@@ -546,14 +550,14 @@ fn s1c_missing_figure_fails() {
             noisy: false,
         })
         .collect();
-    assert!(s1c_complete(&full, &toks, &expects));
+    assert!(s1c_complete(&full, &toks, &expects, false));
     for gated in [
         "s1c_ci_share",
         "s1c_exactness_mismatches",
         "s1c_expect_rows.error",
     ] {
         let missing: Vec<Figure> = full.iter().filter(|f| f.name != gated).cloned().collect();
-        assert!(!s1c_complete(&missing, &toks, &expects), "{gated}");
+        assert!(!s1c_complete(&missing, &toks, &expects, false), "{gated}");
         let (lines, decision) = s1c_decide(
             &missing,
             &gates(&expects, &[], 160 << 20, S1cPartsKind::Cli),
@@ -561,7 +565,7 @@ fn s1c_missing_figure_fails() {
         assert_eq!(decision, None, "{gated}: {lines:#?}");
         let mut twice = full.clone();
         twice.push(full.iter().find(|f| f.name == gated).unwrap().clone());
-        assert!(!s1c_complete(&twice, &toks, &expects), "{gated}");
+        assert!(!s1c_complete(&twice, &toks, &expects, false), "{gated}");
         let (_, decision) = s1c_decide(&twice, &gates(&expects, &[], 160 << 20, S1cPartsKind::Cli));
         assert_eq!(decision, None, "{gated}");
     }
@@ -571,10 +575,10 @@ fn s1c_missing_figure_fails() {
         .filter(|f| f.name != "s1c_peak_staged_bytes")
         .cloned()
         .collect();
-    assert!(!s1c_complete(&missing, &toks, &expects));
+    assert!(!s1c_complete(&missing, &toks, &expects, false));
     let mut valueless = full.clone();
     valueless[0].value = None;
-    assert!(!s1c_complete(&valueless, &toks, &expects));
+    assert!(!s1c_complete(&valueless, &toks, &expects, false));
 }
 
 /// The binary's --s1c run on its fixture tenant prints the stamps, one
@@ -657,7 +661,7 @@ fn s1c_fixture_run_prints_every_figure_once_and_exits_zero_on_stop() {
         rows: 4,
     }];
     let toks = vec!["error".to_string()];
-    for name in s1c_figure_names(&toks, &expects) {
+    for name in s1c_figure_names(&toks, &expects, false) {
         let prefix = format!("figure {name} ");
         let hits: Vec<&&str> = lines.iter().filter(|l| l.starts_with(&prefix)).collect();
         assert_eq!(hits.len(), 1, "{name}: {stdout}");
@@ -1721,5 +1725,476 @@ fn cell_a3_runs_at_the_default_server_geometry() {
         "ci_decide s1c.cell GO cell=A3 ",
     ] {
         assert_eq!(count(prefix), 1, "{prefix}: {stdout}");
+    }
+}
+
+/// Range workers of the scatter fixture: the calibration grant's core share
+/// of a full-hour unit.
+const SCATTER_WORKERS: u64 = 3;
+/// The scatter fixture's builder budget, one byte past a multiple of 3, so a
+/// worker's share is rounded down.
+const SCATTER_BUDGET: u64 = (6 << 20) + 1;
+
+/// Row `n` of the scatter fixture: `error` in every third row and `payment`
+/// in every seventh, in a body of few distinct tokens, beside a string
+/// attribute no other row holds, which gives the objects their bytes.
+fn scatter_row(n: u64) -> LogRecord {
+    let mut r = row(n, HOUR, STREAMS);
+    let mut b = format!("request code{}", n % 5);
+    if n.is_multiple_of(3) {
+        b.push_str(" error");
+    }
+    if n.is_multiple_of(7) {
+        b.push_str(" payment");
+    }
+    r.body = b;
+    let noise: String = (0..12)
+        .map(|k| format!("{:016x}", mix(n * 12 + k)))
+        .collect();
+    r.attrs.push(("noise".to_string(), AttrValue::Str(noise)));
+    r
+}
+
+/// The ingest-shaped output of [`interleaved_parts`] over [`scatter_row`].
+fn scatter_parts() -> Vec<(S1cSource, Bytes)> {
+    let (low, high): (Vec<u64>, Vec<u64>) =
+        (0..INTERLEAVED_ROWS).partition(|n| n % STREAMS < STREAMS / 2);
+    sources(
+        "scatter",
+        vec![
+            object_of(low.into_iter().map(scatter_row).collect(), 1, |w| w),
+            object_of(high.into_iter().map(scatter_row).collect(), 2, |w| w),
+        ],
+    )
+}
+
+/// Cell S1's geometry on the calibration host, with the part targets, the
+/// builder budget and the compactor settings lowered so that a 32,000-row
+/// output fails the geometry check as a full-hour unit does.
+fn scatter_geometry(name: &str) -> S1cGeometry {
+    let dir = std::env::temp_dir().join(format!("ravel-s1c-test-{}-{name}", std::process::id()));
+    let mut g = S1cGeometry::default_server(calibration_host(), dir, None)
+        .expect("derives")
+        .with_scatter_route()
+        .expect("the default-server geometry has the route");
+    g.budget_bytes = SCATTER_BUDGET;
+    g.memory_target_bytes = 512 << 10;
+    g.stored_target_bytes = g.memory_target_bytes;
+    g.seed_input_rows = 1_000;
+    g.overrides = two_level_geometry(name, None).overrides;
+    g
+}
+
+/// The scatter fixture's output seeded, priced as a full-hour unit so that
+/// its grant is a lone unit's: `k = 1` on a core share of 3. Also its live
+/// bytes.
+async fn seed_scatter(g: &S1cGeometry) -> (SeededOutput, u64) {
+    let key = OutputKey {
+        shard: 0,
+        ingest_hour_bucket: HOUR,
+    };
+    let objects = scatter_parts();
+    let live = objects.iter().map(|(_, b)| b.len() as u64).sum();
+    let seeded = seed_output(tenant(), key, g, &objects).await.expect("seed");
+    (priced_as(seeded, 117, 1_000_000, 60_000_000), live)
+}
+
+/// One pair of compactions of the scatter fixture under `g`, as a cell whose
+/// CPU pairs are pinned equal, so the decision does not depend on this box.
+async fn scatter_cell(g: &S1cGeometry) -> S1cCell {
+    let (seeded, live_bytes) = seed_scatter(g).await;
+    let mut out = run_output(&seeded, g, &tokens(), 1).await.expect("run");
+    let _ = std::fs::remove_dir_all(&g.scratch_dir);
+    out.cpu_on_s = vec![1.0];
+    out.cpu_off_s = vec![1.0];
+    S1cCell {
+        geometry: g.clone(),
+        live_bytes,
+        outputs: vec![out],
+    }
+}
+
+/// The registered totals of `rows` rows of either fixture's `error` and
+/// `payment`.
+fn totals(rows: u64) -> Vec<ExpectRows> {
+    vec![
+        ExpectRows {
+            token: "error".into(),
+            rows: rows_holding(0..rows, 3),
+        },
+        ExpectRows {
+            token: "payment".into(),
+            rows: rows_holding(0..rows, 7),
+        },
+    ]
+}
+
+/// `cell` decided as `--cell S1 --repeat 5` would, with `expects` its
+/// `--expect-rows`: every gate read from the cell itself.
+fn decide_s1(cell: &S1cCell, expects: &[ExpectRows]) -> (Vec<String>, Option<Decision>) {
+    let toks = tokens();
+    let figs = s1c_figures(cell, &toks, expects);
+    assert!(s1c_complete(&figs, &toks, expects, true), "{figs:?}");
+    s1c_decide(
+        &figs,
+        &S1cGates {
+            expect_rows: expects,
+            expect_indexed: &[],
+            budget_bytes: cell.geometry.budget_bytes,
+            parts: S1cPartsKind::DefaultServer,
+            part_closings: cell.part_closings(),
+            repeat: 5,
+            cell: Some(S1cCellName::S1),
+            expect_route: ExpectRoute::Any,
+            route_mismatches: cell.route_mismatches(ExpectRoute::Any),
+            level2_workers: None,
+            order_offenders: cell.order_offenders(),
+            not_built: cell.not_built(),
+            scatter_route: cell.geometry.scatter_route,
+            mixed_route_pairs: cell.mixed_route_pairs(),
+        },
+    )
+}
+
+/// Three range workers need a grant of three cores, which a server takes
+/// from the host.
+fn too_few_cores() -> bool {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    if cores < 3 {
+        eprintln!("skipped: the scatter geometry needs 3 cores, this host has {cores}");
+    }
+    cores < 3
+}
+
+/// The `field=` value of a stamp or output line.
+fn field<'a>(line: &'a str, name: &str) -> &'a str {
+    line.split_whitespace()
+        .find_map(|f| f.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("no {name}: {line}"))
+}
+
+/// Cell S1 on a unit the geometry sends to the scatter route: the route
+/// builds it on the grant's three range workers, each with a third of one
+/// builder budget, the merged index equals the unbounded census of the
+/// published parts, and the cell reads GO. Without the operator's
+/// `--expect-rows` the same run is between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scatter_output_is_exact_and_the_s1_cell_goes() {
+    if too_few_cores() {
+        return;
+    }
+    let g = scatter_geometry("scatter");
+    let cell = scatter_cell(&g).await;
+    let o = &cell.outputs[0];
+    let line = o.line();
+    assert_eq!(o.route, S1cRoute::Scatter, "{line}");
+    assert_eq!(field(&line, "route"), "scatter");
+    assert_eq!(field(&line, "scatter_refused"), "none");
+    let (report, tracker, ledger) = (
+        CountIndexReport::new(),
+        MergeMemoryTracker::new(),
+        RequestLedger::new(),
+    );
+    let on = g.config(true, &report, &tracker, &ledger);
+    assert!(on.rlog_scatter_route && on.count_index_build && on.count_index_scatter_build);
+    let off = g.config(false, &report, &tracker, &ledger);
+    assert!(off.rlog_scatter_route && !off.count_index_build && !off.count_index_scatter_build);
+    assert_eq!(field(&line, "off_route_runs"), "0");
+    assert_eq!((o.level1_groups, o.rows), (0, INTERLEAVED_ROWS), "{line}");
+
+    // The shares are one budget split over the workers, not one each.
+    assert_eq!(field(&line, "range_workers"), SCATTER_WORKERS.to_string());
+    let shares: Vec<u64> = field(&line, "worker_budget_shares")
+        .split(',')
+        .map(|s| s.parse().expect("a share"))
+        .collect();
+    assert_eq!(shares, vec![SCATTER_BUDGET / SCATTER_WORKERS; 3], "{line}");
+    assert_eq!(shares.iter().sum::<u64>(), SCATTER_BUDGET - 1, "{line}");
+    assert_eq!(o.share_bytes, SCATTER_BUDGET - 1, "{line}");
+    assert_eq!(o.restage_share_bytes, SCATTER_BUDGET / SCATTER_WORKERS);
+
+    assert_eq!(o.result, S1cResult::Indexed, "{line}");
+    assert_eq!(o.mismatches, 0, "{line}");
+    let index = o.index.as_ref().expect("indexed");
+    assert_eq!(index.total_blocks, o.blocks);
+    assert!(o.blocks > 16 && !index.terms.is_empty(), "{line}");
+    assert_eq!(
+        exactness_mismatches(index, &o.census_passing, o.blocks).unwrap(),
+        0
+    );
+    assert!(o.index_bytes > 0, "{line}");
+
+    let stamp = cell.stamp_line(5, ExpectRoute::Any);
+    for (name, want) in [
+        ("geometry", "default_server_parts"),
+        ("scatter_route", "on"),
+        ("count_index_scatter_build", "on"),
+        ("single_outputs", "0"),
+        ("two_level_outputs", "0"),
+        ("scatter_outputs", "1"),
+        ("builders_per_output", "3"),
+        ("grant_unit_concurrency", "1"),
+        ("grant_core_share", "3"),
+    ] {
+        assert_eq!(field(&stamp, name), want, "{name}: {stamp}");
+    }
+
+    let expects = totals(INTERLEAVED_ROWS);
+    let figs = s1c_figures(&cell, &tokens(), &expects);
+    for (name, want) in [
+        ("s1c_scatter_outputs", 1),
+        ("s1c_single_outputs", 0),
+        ("s1c_two_level_outputs", 0),
+        ("s1c_scatter_rows", INTERLEAVED_ROWS),
+        ("s1c_two_level_rows", 0),
+        ("s1c_single_rows", 0),
+    ] {
+        assert_eq!(value(&figs, name), want as f64, "{name}");
+    }
+    let (lines, decision) = decide_s1(&cell, &expects);
+    assert_eq!(decision, Some(Decision::Go), "{line}\n{lines:#?}");
+    for want in [
+        "ci_decide s1c.scatter_outputs GO s1c_scatter_outputs=1 (GO >= 1, 0 is between: no \
+         output took the scatter route, no STOP)",
+        "ci_decide s1c.cell GO cell=S1 (the operator's registered --expect-rows totals applied)",
+        "s1c_decide GO",
+    ] {
+        assert!(lines.contains(&want.to_string()), "{want}: {lines:#?}");
+    }
+    assert!(!lines.iter().any(|l| l.starts_with("ci_decide s1c.route")));
+
+    let (lines, decision) = decide_s1(&cell, &[]);
+    assert_eq!(decision, Some(Decision::Experimental), "{lines:#?}");
+    assert!(
+        lines.contains(
+            &"ci_decide s1c.cell EXPERIMENTAL cell=S1 (no --expect-rows: the operator's \
+              registered totals were not given)"
+                .to_string()
+        ),
+        "{lines:#?}"
+    );
+}
+
+/// One count changed in a scatter output's merged index is a mismatch
+/// against the census of its published parts, and cell S1 is STOP on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scatter_output_mismatch_stops_the_s1_cell() {
+    if too_few_cores() {
+        return;
+    }
+    let mut cell = scatter_cell(&scatter_geometry("scatter-mismatch")).await;
+    let expects = totals(INTERLEAVED_ROWS);
+    assert_eq!(decide_s1(&cell, &expects).1, Some(Decision::Go));
+    let o = &mut cell.outputs[0];
+    assert_eq!(o.route, S1cRoute::Scatter, "{}", o.line());
+    let t = &mut o.index.as_mut().expect("indexed").terms[0];
+    let mut pairs: Vec<(u64, u64)> = t.counts.iter().map(|p| p.unwrap()).collect();
+    pairs[0].1 += 1;
+    t.rows_total += 1;
+    t.counts = CountStream::from_counts(pairs).unwrap();
+    o.recheck().unwrap();
+    let (lines, decision) = decide_s1(&cell, &expects);
+    assert_eq!(decision, Some(Decision::Stop), "{lines:#?}");
+    assert!(
+        lines.contains(
+            &"ci_decide s1c.exactness STOP s1c_exactness_mismatches=1 (GO 0, STOP any)".to_string()
+        ),
+        "{lines:#?}"
+    );
+}
+
+/// Cell S1 over an output the geometry keeps single-level: the route is on
+/// and nothing took it, so the scatter row, and with it the cell, is between
+/// although every other row is GO.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_s1_cell_with_no_scatter_output_is_between() {
+    if too_few_cores() {
+        return;
+    }
+    let mut g = scatter_geometry("no-scatter");
+    g.memory_target_bytes = 32 << 10;
+    g.stored_target_bytes = g.memory_target_bytes;
+    // Room for the small tenant's 32,000 distinct tokens.
+    g.budget_bytes = 160 << 20;
+    g.overrides = S1cOverrides::default();
+    let (mut out, live_bytes) = run(0, &g, &tokens(), 1).await;
+    out.cpu_on_s = vec![1.0];
+    out.cpu_off_s = vec![1.0];
+    let line = out.line();
+    assert_eq!(field(&line, "route"), "single");
+    assert_eq!(field(&line, "range_workers"), "none");
+    assert_eq!(field(&line, "worker_budget_shares"), "none");
+    let cell = S1cCell {
+        geometry: g,
+        live_bytes,
+        outputs: vec![out],
+    };
+    let stamp = cell.stamp_line(5, ExpectRoute::Any);
+    assert_eq!(field(&stamp, "scatter_route"), "on");
+    assert_eq!(field(&stamp, "scatter_outputs"), "0");
+    let (lines, decision) = decide_s1(&cell, &totals(ROWS_PER_OUTPUT));
+    assert_eq!(decision, Some(Decision::Experimental), "{line}\n{lines:#?}");
+    let not_go: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.starts_with("ci_decide ") && !l.contains(" GO "))
+        .collect();
+    assert_eq!(
+        not_go,
+        [
+            "ci_decide s1c.scatter_outputs EXPERIMENTAL s1c_scatter_outputs=0 (GO >= 1, 0 is \
+          between: no output took the scatter route, no STOP)"
+        ],
+        "{lines:#?}"
+    );
+}
+
+/// A builder budget that leaves no room for a range worker refuses the route
+/// on the index-on run only: that run is two-level, its index-off pair is
+/// not, the line says so, and the CPU row is reported, not decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pair_on_two_routes_does_not_decide_the_cpu_row() {
+    if too_few_cores() {
+        return;
+    }
+    let mut g = scatter_geometry("scatter-refused");
+    g.budget_bytes = g.overrides.merge_resident_ceiling_bytes.expect("set");
+    let cell = scatter_cell(&g).await;
+    let line = cell.outputs[0].line();
+    assert_eq!(field(&line, "route"), "two-level");
+    assert_eq!(field(&line, "scatter_refused"), "worker_memory");
+    assert_eq!(field(&line, "off_route_runs"), "1");
+    assert_eq!(cell.mixed_route_pairs(), [format!("0/{HOUR}=1")]);
+    let (lines, decision) = decide_s1(&cell, &totals(INTERLEAVED_ROWS));
+    assert_eq!(decision, Some(Decision::Experimental), "{line}\n{lines:#?}");
+    let cpu = format!(
+        "ci_decide s1c.cpu EXPERIMENTAL s1c_build_cpu_us_per_row=0 (reported, not decided: runs \
+         off their output's route in 0/{HOUR}=1; "
+    );
+    assert!(lines.iter().any(|l| l.starts_with(&cpu)), "{lines:#?}");
+}
+
+/// Builder shares are one budget split equally: a summed share past the
+/// budget (each worker given the whole of it) or one that does not divide is
+/// refused.
+#[test]
+fn worker_budget_shares_split_one_budget() {
+    assert_eq!(worker_budget_shares(9, 3, 10).unwrap(), [3, 3, 3]);
+    let e = worker_budget_shares(30, 3, 10).unwrap_err();
+    assert!(e.contains("summed share of 30 bytes"), "{e}");
+    assert!(worker_budget_shares(10, 3, 10).is_err());
+    assert!(worker_budget_shares(10, 0, 10).is_err());
+    let e = geometry("no-route", STORED_TARGET, 160 << 20)
+        .with_scatter_route()
+        .unwrap_err();
+    assert!(e.contains("not cli_parts"), "{e}");
+}
+
+/// `--cell S1` on the fixture tenant, whose outputs are all single-level:
+/// the default-server geometry with the route and its builders stamped on,
+/// each route's figure printed once, the operator's totals gated, and the
+/// scatter row between. The part-geometry flags still conflict with it, and
+/// a route no output can take is refused before anything runs.
+#[test]
+fn cell_s1_runs_the_scatter_route_and_takes_the_operators_totals() {
+    let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("token_census_s1c_s1_{}.json", std::process::id()));
+    let census = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_token_census"))
+            .args(["--fixture", "--s1c", "--repeat", "1"])
+            .args(args)
+            .arg("--out")
+            .arg(&out_path)
+            .output()
+            .expect("run token_census")
+    };
+    let host = calibration_flags();
+    let mut args = vec!["--cell", "S1", "--expect-rows", "error=4"];
+    args.extend(host.iter().map(String::as_str));
+    let out = census(&args);
+    if census_cores_below_grant(&out) {
+        return;
+    }
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    let count = |prefix: &str| lines.iter().filter(|l| l.starts_with(prefix)).count();
+    let stamp = lines
+        .iter()
+        .find(|l| l.starts_with("s1c_stamp "))
+        .expect("s1c_stamp");
+    for (name, want) in [
+        ("geometry", "default_server_parts"),
+        ("scatter_route", "on"),
+        ("count_index_scatter_build", "on"),
+        ("scatter_outputs", "0"),
+        ("single_outputs", "3"),
+        ("server_count_index_deduction_bytes", "671088640"),
+        ("cell", "S1"),
+    ] {
+        assert_eq!(field(stamp, name), want, "{name}: {stamp}");
+    }
+    let expects = vec![ExpectRows {
+        token: "error".into(),
+        rows: 4,
+    }];
+    for name in s1c_figure_names(&["error".to_string()], &expects, true) {
+        assert_eq!(count(&format!("figure {name} ")), 1, "{name}: {stdout}");
+    }
+    for prefix in [
+        "figure s1c_scatter_outputs 0",
+        "figure s1c_single_outputs 3",
+        "s1c_band s1c_scatter_outputs GO >= 1, 0 is between ",
+        "s1c_band route GO every output on --expect-route single, two-level or scatter, ",
+        "s1c_band cell GO with --cell S1 and --expect-rows, ",
+        "ci_decide s1c.expect_rows.error GO s1c_expect_rows.error=4 ",
+        "ci_decide s1c.scatter_outputs EXPERIMENTAL s1c_scatter_outputs=0 ",
+        "ci_decide s1c.part_closing GO ",
+        "ci_decide s1c.cell GO cell=S1 ",
+    ] {
+        assert_eq!(count(prefix), 1, "{prefix}: {stdout}");
+    }
+    assert_eq!(count("ci_decide s1c.route"), 0, "{stdout}");
+    let outputs: Vec<&&str> = lines
+        .iter()
+        .filter(|l| l.starts_with("s1c_output "))
+        .collect();
+    assert_eq!(outputs.len(), 3, "{stdout}");
+    for o in outputs {
+        assert_eq!(field(o, "route"), "single", "{o}");
+        assert_eq!(field(o, "range_workers"), "none", "{o}");
+    }
+
+    for (args, code, want) in [
+        (
+            &["--cell", "S1", "--default-server-parts"][..],
+            2,
+            "cannot be used with",
+        ),
+        (
+            &["--cell", "S1", "--default-server-parts", "--scatter-route"][..],
+            2,
+            "cannot be used with",
+        ),
+        (
+            &["--server-parts", "--scatter-route"][..],
+            2,
+            "cannot be used with",
+        ),
+        (&["--scatter-route"][..], 2, "--default-server-parts"),
+        (
+            &["--cell", "A3", "--expect-route", "scatter"][..],
+            1,
+            "--expect-route scatter needs --scatter-route or --cell S1",
+        ),
+    ] {
+        let out = census(args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {stderr}");
+        assert!(stderr.contains(want), "{args:?}: {stderr}");
     }
 }

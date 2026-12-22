@@ -27,8 +27,11 @@
 //! level-2 worker count pinned to the production value
 //! ([`S1cGeometry::level2_workers`]) or, when none is given, derived by the
 //! compactor and stamped with where its cores came from. The scatter route is
-//! off, because it builds no index; a default server's is on
-//! ([`S1cPartsKind::DefaultServer`] names that divergence).
+//! off, where a default server's is on ([`S1cPartsKind::DefaultServer`] names
+//! that divergence), unless the geometry turns it on
+//! ([`S1cGeometry::with_scatter_route`], cell S1, issue #5340): a unit the
+//! compactor then sends to the route is built by the route's range workers,
+//! one count-index builder each, and any other unit runs as with it off.
 //!
 //! The reference is the unbounded census ([`super::CensusBuilder`]) over the
 //! parts that compaction published, read back in part order, so the builder
@@ -70,8 +73,8 @@ use ravel_maintain::rlog::{estimate_record, listing_level1_shape, scatter_route_
 use ravel_maintain::{
     Bucket, CompactionOutcome, CompactorConfig, CountIndexReport, CountIndexResult,
     DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES, FixedClock, L1PartMemoryTargetSource,
-    MergeMemoryTracker, RequestLedger, ResolvedL1PartMemoryTarget, compact_bucket,
-    deduct_count_index_budget, host_memory_budget_bytes, merge_memory_budget_bytes,
+    MergeMemoryTracker, RequestLedger, ResolvedL1PartMemoryTarget, RunRequestReport,
+    compact_bucket, deduct_count_index_budget, host_memory_budget_bytes, merge_memory_budget_bytes,
 };
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, list_all};
@@ -216,8 +219,9 @@ impl S1cOverrides {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum S1cPartsKind {
-    /// `ravel-cli maintain`'s: the memory target derived for one merge, with
-    /// the stored target equal to it.
+    /// A hypothetical writer-on `ravel-cli maintain`'s
+    /// ([`S1cGeometry::production`]): the memory target derived for one merge,
+    /// with the stored target equal to it.
     Cli,
     /// `--server-parts`: the stored target at [`SERVER_PART_BYTES`], below
     /// the memory target, so parts close on the stored-target probe.
@@ -225,10 +229,11 @@ pub enum S1cPartsKind {
     /// `--default-server-parts`: the part targets a ravel-server started with
     /// default flags and the count-index writer on derives, and the
     /// admission grant it gives each unit ([`DefaultServerParts`]). Two
-    /// settings diverge from that server: the scatter route stays off, since
-    /// it builds no index (a default server sends a unit that fails the
-    /// geometry check to the route first and reports `NOT_BUILT_SCATTER` for
-    /// it), and the unit is compacted alone, with no other unit's grant held.
+    /// settings diverge from that server: the scatter route stays off (a
+    /// default server sends a unit that fails the geometry check to the route
+    /// first and reports `NOT_BUILT_SCATTER` for it), unless
+    /// [`S1cGeometry::with_scatter_route`] turns it on, and the unit is
+    /// compacted alone, with no other unit's grant held.
     DefaultServer,
 }
 
@@ -612,15 +617,19 @@ impl S1cGrant {
 /// the shape `listing_level1_shape` gives, with the route flag
 /// `decide_admission_under_plan` passes, as the server's own admission does
 /// for a unit with no learned shape. `level2_workers` pins `W2` in the
-/// pricing as it pins it in the run.
+/// pricing as it pins it in the run, and `scatter_build` is the run's
+/// `count_index_scatter_build`, whose budget the route model takes out of the
+/// ceiling before it predicts the range workers.
 pub fn server_grant(
     d: &DefaultServerParts,
     level2_workers: Option<usize>,
+    scatter_build: bool,
     object_sizes: &[u64],
     input_records: &[u64],
 ) -> Result<S1cGrant, String> {
     let config = CompactorConfig {
         level2_workers,
+        count_index_scatter_build: scatter_build,
         ..(*d.config).clone()
     };
     let cpu = d.steady_plan;
@@ -734,6 +743,10 @@ pub struct S1cGeometry {
     /// and ceiling, and on the others the census host's cores.
     pub level2_workers: Option<usize>,
     pub overrides: S1cOverrides,
+    /// The compactor tries the scatter route and builds its count index
+    /// (`rlog_scatter_route`, and on the index-on run
+    /// `count_index_scatter_build`). Set by [`Self::with_scatter_route`].
+    pub scatter_route: bool,
     /// The admission grant of the output being run, on the default-server
     /// geometry ([`Self::for_output`]); `None` on the cell's own geometry and
     /// on the other geometries.
@@ -741,13 +754,17 @@ pub struct S1cGeometry {
 }
 
 impl S1cGeometry {
-    /// The production settings of one geometry, as `ravel-cli maintain`
-    /// derives them for one merge at a time (`build_compactor_config`): the
-    /// RLOG memory target from `host_memory_total_bytes` less the overhead
-    /// reserve, the merge cursor budget and the builder budget, and the
-    /// stored target following it, or [`SERVER_PART_BYTES`] with
-    /// `server_parts`. `level2_workers` pins `W2`; `None` leaves it to the
-    /// compactor's own derivation.
+    /// The settings of a hypothetical `ravel-cli maintain` with the
+    /// count-index writer on, for one merge at a time. The shipped CLI has no
+    /// count-index switch and deducts no builder budget: its
+    /// `build_compactor_config` derives the RLOG memory target from
+    /// `host_memory_total_bytes` less the overhead reserve and the merge
+    /// cursor budget. This derivation also takes the builder budget out, as
+    /// `ravel-server --count-index-build` does over its concurrent merges, so
+    /// its target can be lower than the shipped CLI's on the same host. The
+    /// stored target follows the memory target, or is [`SERVER_PART_BYTES`]
+    /// with `server_parts`. `level2_workers` pins `W2`; `None` leaves it to
+    /// the compactor's own derivation.
     pub fn production(
         server_parts: bool,
         host_memory_total_bytes: Option<u64>,
@@ -795,6 +812,7 @@ impl S1cGeometry {
             seed_spill_rows: SEED_SPILL_ROWS,
             level2_workers,
             overrides: S1cOverrides::default(),
+            scatter_route: false,
             grant: None,
         }
     }
@@ -821,8 +839,33 @@ impl S1cGeometry {
             seed_spill_rows: SEED_SPILL_ROWS,
             level2_workers,
             overrides: S1cOverrides::default(),
+            scatter_route: false,
             grant: None,
         })
+    }
+
+    /// This geometry with the scatter route on, as a default server has it, and
+    /// the route's count-index builders on, which no binary's flag turns on.
+    /// Refused on any other geometry: the route refuses a stored target below
+    /// the memory target, and `ravel-cli maintain` keeps it off.
+    ///
+    /// A server's run also carries its admission, under which the route
+    /// refuses a unit it estimates to finish past the compaction lifetime. A
+    /// census run carries none, so that check does not run here. Admission's
+    /// own price of the unit is on its output line, as `grant_estimate_secs`
+    /// against `grant_limit_secs`.
+    pub fn with_scatter_route(mut self) -> Result<Self, String> {
+        let Some(d) = self.parts.default_server() else {
+            return Err(format!(
+                "the scatter route runs only on the default-server geometry, not {}",
+                self.name()
+            ));
+        };
+        if !d.scatter_route_available {
+            return Err("ravel-server's default configuration has no scatter route".into());
+        }
+        self.scatter_route = true;
+        Ok(self)
     }
 
     /// The geometry `seeded` runs at: on the default-server geometry, this
@@ -837,6 +880,7 @@ impl S1cGeometry {
         let grant = server_grant(
             d,
             self.level2_workers,
+            self.scatter_route,
             &seeded.input_object_sizes,
             &seeded.input_records,
         )?;
@@ -884,7 +928,8 @@ impl S1cGeometry {
             merge_memory_tracker: Some(tracker.clone()),
             request_ledger: Some(ledger.clone()),
             scratch_dir: Some(self.scratch_dir.clone()),
-            rlog_scatter_route: false,
+            rlog_scatter_route: self.scatter_route,
+            count_index_scatter_build: build && self.scatter_route,
             min_compaction_inputs: S1C_MIN_COMPACTION_INPUTS,
             rlog_l1_part_memory_target_bytes: Some(self.memory_target_bytes),
             rlog_max_l1_part_bytes: Some(self.stored_target_bytes),
@@ -903,6 +948,14 @@ impl S1cGeometry {
             },
             unit_pacing: grant.map(|g| Arc::new(grant_pacing(g.plan_cores, census_cores()))),
             rlog_zstd_level: server.map_or(base.rlog_zstd_level, |d| d.rlog_zstd_level),
+            rlog_unit_cpu_budget: server
+                .map_or(base.rlog_unit_cpu_budget, |d| d.config.rlog_unit_cpu_budget),
+            rlog_unit_cpu_idle_cores: server.map_or(base.rlog_unit_cpu_idle_cores, |d| {
+                d.config.rlog_unit_cpu_idle_cores
+            }),
+            rlog_unit_cpu_low_priority: server.map_or(base.rlog_unit_cpu_low_priority, |d| {
+                d.config.rlog_unit_cpu_low_priority
+            }),
             count_index_build: build,
             count_index_builder_budget_bytes: self.budget_bytes,
             count_index_report: build.then(|| report.clone()),
@@ -968,6 +1021,7 @@ impl S1cGeometry {
 pub enum S1cRoute {
     Single,
     TwoLevel,
+    Scatter,
 }
 
 impl S1cRoute {
@@ -975,8 +1029,52 @@ impl S1cRoute {
         match self {
             S1cRoute::Single => "single",
             S1cRoute::TwoLevel => "two-level",
+            S1cRoute::Scatter => "scatter",
         }
     }
+
+    /// The route one run took, from its request ledger: the scatter route
+    /// counts the rows it published, and a two-level merge its level-1
+    /// groups. A unit the route refused has neither count of it and runs
+    /// two-level.
+    pub fn of_run(report: &RunRequestReport) -> Self {
+        if report.scatter_rows > 0 {
+            S1cRoute::Scatter
+        } else if report.level1_groups > 0 {
+            S1cRoute::TwoLevel
+        } else {
+            S1cRoute::Single
+        }
+    }
+}
+
+/// What the scatter route ran for one output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct S1cScatter {
+    /// The range workers the route started, each with its own builder.
+    pub range_workers: u64,
+    /// Each range worker's share of the builder budget, in worker order
+    /// ([`worker_budget_shares`]); empty when the route started no builder.
+    pub worker_budget_shares: Vec<u64>,
+}
+
+/// Each of `workers` builders' share of the budget, from `summed`, the share
+/// they report ran under summed over them (`CountIndexStats::share_bytes`):
+/// `ravel_maintain` starts them with equal shares. Refused when the sum does
+/// not divide equally or passes `budget_bytes`, which the range workers of
+/// one unit share (ADR-5255, S3-setup amendment).
+pub fn worker_budget_shares(
+    summed: u64,
+    workers: u64,
+    budget_bytes: u64,
+) -> Result<Vec<u64>, String> {
+    if workers == 0 || !summed.is_multiple_of(workers) || summed > budget_bytes {
+        return Err(format!(
+            "{workers} range workers' builders report a summed share of {summed} bytes, which \
+             is not an equal split of one budget of {budget_bytes}"
+        ));
+    }
+    Ok((0..workers).map(|_| summed / workers).collect())
 }
 
 /// `--expect-route`: the route every output of the cell should take.
@@ -985,6 +1083,8 @@ impl S1cRoute {
 pub enum ExpectRoute {
     Single,
     TwoLevel,
+    /// Reachable only with [`S1cGeometry::scatter_route`] on.
+    Scatter,
     Any,
 }
 
@@ -993,6 +1093,7 @@ impl ExpectRoute {
         match self {
             ExpectRoute::Single => "single",
             ExpectRoute::TwoLevel => "two-level",
+            ExpectRoute::Scatter => "scatter",
             ExpectRoute::Any => "any",
         }
     }
@@ -1002,18 +1103,20 @@ impl ExpectRoute {
             ExpectRoute::Any => true,
             ExpectRoute::Single => route == S1cRoute::Single,
             ExpectRoute::TwoLevel => route == S1cRoute::TwoLevel,
+            ExpectRoute::Scatter => route == S1cRoute::Scatter,
         }
     }
 }
 
-/// Parses `single`, `two-level` or `any`.
+/// Parses `single`, `two-level`, `scatter` or `any`.
 pub fn parse_expect_route(s: &str) -> Result<ExpectRoute, String> {
     match s {
         "single" => Ok(ExpectRoute::Single),
         "two-level" => Ok(ExpectRoute::TwoLevel),
+        "scatter" => Ok(ExpectRoute::Scatter),
         "any" => Ok(ExpectRoute::Any),
         _ => Err(format!(
-            "--expect-route {s:?}: expected single, two-level or any"
+            "--expect-route {s:?}: expected single, two-level, scatter or any"
         )),
     }
 }
@@ -1035,9 +1138,11 @@ pub fn parse_expect_indexed(s: &str) -> Result<ExpectIndexed, String> {
     })
 }
 
-/// One of the six S1b cells (ADR-5255, "What S1b measured"), or one of the
-/// three default-server cells: A3, C3 and D3 are A2, C2 and D2 at
-/// `--default-server-parts`.
+/// One of the six S1b cells (ADR-5255, "What S1b measured"), one of the
+/// three default-server cells (A3, C3 and D3 are A2, C2 and D2 at
+/// `--default-server-parts`), or S1, the scatter builder's own cell (ADR-5255,
+/// writer-scope amendment): `--default-server-parts` with the scatter route
+/// and its builders on, over a tenant ingested in real order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum S1cCellName {
     A,
@@ -1049,6 +1154,7 @@ pub enum S1cCellName {
     D1,
     D2,
     D3,
+    S1,
 }
 
 /// What `--cell` sets: the ADR's registered totals and indexed-output counts
@@ -1059,6 +1165,9 @@ pub struct S1cCellPreset {
     pub expect_rows: Vec<ExpectRows>,
     pub expect_indexed: Vec<ExpectIndexed>,
     pub parts: S1cPartsKind,
+    /// The cell runs with [`S1cGeometry::with_scatter_route`]. Its tenant is
+    /// not a registered corpus, so its totals come from `--expect-rows`.
+    pub scatter_route: bool,
 }
 
 /// `error`'s registered total on A and A2 (comment 7748510702).
@@ -1069,7 +1178,7 @@ pub const CELL_A_PAYMENT_ROWS: u64 = 2_066_686;
 /// Parses a cell name, case-insensitively, into its preset. The ADR registers
 /// token totals and indexed-output counts for A and A2 only (A3 carries A2's);
 /// C1, C2, D1 and D2 register exactness, which every cell gates, and their
-/// part geometry.
+/// part geometry. S1 registers neither: the operator gives its totals.
 pub fn parse_cell(s: &str) -> Result<S1cCellPreset, String> {
     let cell = match s.to_ascii_uppercase().as_str() {
         "A" => S1cCellName::A,
@@ -1081,9 +1190,10 @@ pub fn parse_cell(s: &str) -> Result<S1cCellPreset, String> {
         "D1" => S1cCellName::D1,
         "D2" => S1cCellName::D2,
         "D3" => S1cCellName::D3,
+        "S1" => S1cCellName::S1,
         _ => {
             return Err(format!(
-                "--cell {s:?}: expected A, A2, A3, C1, C2, C3, D1, D2 or D3"
+                "--cell {s:?}: expected A, A2, A3, C1, C2, C3, D1, D2, D3 or S1"
             ));
         }
     };
@@ -1116,13 +1226,16 @@ pub fn cell_preset(cell: S1cCellName) -> S1cCellPreset {
         S1cCellName::A3 => (a_rows(), error_in(8), S1cPartsKind::DefaultServer),
         S1cCellName::C1 | S1cCellName::D1 => (Vec::new(), Vec::new(), S1cPartsKind::Cli),
         S1cCellName::C2 | S1cCellName::D2 => (Vec::new(), Vec::new(), S1cPartsKind::Server),
-        S1cCellName::C3 | S1cCellName::D3 => (Vec::new(), Vec::new(), S1cPartsKind::DefaultServer),
+        S1cCellName::C3 | S1cCellName::D3 | S1cCellName::S1 => {
+            (Vec::new(), Vec::new(), S1cPartsKind::DefaultServer)
+        }
     };
     S1cCellPreset {
         cell,
         expect_rows,
         expect_indexed,
         parts,
+        scatter_route: cell == S1cCellName::S1,
     }
 }
 
@@ -1970,10 +2083,21 @@ pub struct S1cOutput {
     /// count, or, when larger, the runs of consecutive part indexes.
     pub ranges: u64,
     pub route: S1cRoute,
-    /// Zero for a single-level merge.
+    /// What the scatter route ran; `None` on another route.
+    pub scatter: Option<S1cScatter>,
+    /// Why the scatter route refused the unit, which then ran two-level;
+    /// `None` when the route was off, was not reached, or built the unit.
+    pub scatter_refused: Option<String>,
+    /// Runs of the output, index on or off, that took another route than
+    /// [`Self::route`], the first index-on run's. The route sizes its range
+    /// workers with the builder budget taken out only when it builds an
+    /// index, so an index-on run can be refused where its index-off pair is
+    /// not, and their CPU difference is then not the builder's.
+    pub off_route_runs: u64,
+    /// Zero for a single-level merge and on the scatter route.
     pub level1_groups: u64,
-    /// The level-2 workers the compactor ran, each with its own builder; 1
-    /// for a single-level merge.
+    /// The level-2 workers, or the scatter route's range workers, the
+    /// compactor ran, each with its own builder; 1 for a single-level merge.
     pub builders: u64,
     pub result: S1cResult,
     /// The abandoned builder's `total_blocks`, kept for the report only.
@@ -2008,6 +2132,9 @@ pub struct S1cOutput {
     pub encode_cpu_s: Vec<f64>,
     /// The admission grant the output ran on (default-server geometry).
     pub grant: Option<S1cGrant>,
+    /// [`S1cGeometry::scatter_route`]: the line then prints the scatter
+    /// fields.
+    pub scatter_route: bool,
     #[serde(skip)]
     pub index: Option<CountIndexOutput>,
     #[serde(skip)]
@@ -2039,7 +2166,7 @@ impl S1cOutput {
              builders={} result={} indexed_terms={} passing_terms={} share_bytes={} \
              evicted_terms={} room_refusals={} filter_refusals={} tracked_peak_bytes={} \
              merge_peak_bytes={} mismatches={} index_bytes={} peak_staged_bytes={} \
-             staged_capped_parts={} restage_share_bytes={}{}",
+             staged_capped_parts={} restage_share_bytes={}{}{}",
             self.output.shard,
             self.output.ingest_hour_bucket,
             self.source_objects,
@@ -2076,6 +2203,34 @@ impl S1cOutput {
             self.grant
                 .as_ref()
                 .map_or_else(String::new, |g| format!(" {}", g.stamp())),
+            self.scatter_stamp(),
+        )
+    }
+
+    /// The scatter fields of [`Self::line`], with a leading space; empty with
+    /// the route off. `range_workers` and `worker_budget_shares` are `none`
+    /// on an output another route built.
+    fn scatter_stamp(&self) -> String {
+        if !self.scatter_route {
+            return String::new();
+        }
+        let shares: Vec<String> = self
+            .scatter
+            .iter()
+            .flat_map(|s| s.worker_budget_shares.iter().map(u64::to_string))
+            .collect();
+        format!(
+            " range_workers={} worker_budget_shares={} scatter_refused={} off_route_runs={}",
+            self.scatter
+                .as_ref()
+                .map_or_else(|| "none".to_string(), |s| s.range_workers.to_string()),
+            if shares.is_empty() {
+                "none".to_string()
+            } else {
+                shares.join(",")
+            },
+            self.scatter_refused.as_deref().unwrap_or("none"),
+            self.off_route_runs,
         )
     }
 
@@ -2276,8 +2431,8 @@ async fn covered_objects(
 }
 
 /// The share a published part is restaged into: the builder share of the
-/// worker that wrote it. Each of an output's `builders` level-2 workers (1
-/// for a single-level merge) gets `budget_bytes / builders`, as
+/// worker that wrote it. Each of an output's `builders` level-2 or scatter
+/// range workers (1 for a single-level merge) gets `budget_bytes / builders`, as
 /// `ravel_maintain`'s count-index start divides the merge's budget; raised to
 /// the builder's minimum, under which production builds nothing.
 pub fn restage_share(budget_bytes: u64, builders: u64) -> u64 {
@@ -2343,6 +2498,7 @@ pub async fn run_output(
     let mut compaction_cpu_on_s = Vec::with_capacity(repeat);
     let mut encode_cpu_s = Vec::with_capacity(repeat);
     let mut analysed: Option<S1cOutput> = None;
+    let mut routes = Vec::with_capacity(2 * repeat);
     for pass in 0..repeat {
         let order = if pass % 2 == 0 {
             [true, false]
@@ -2351,6 +2507,7 @@ pub async fn run_output(
         };
         for build in order {
             let run = compact_once(seeded, geometry, build).await?;
+            routes.push(S1cRoute::of_run(&run.ledger.report()));
             if build {
                 cpu_on_s.push(run.cpu_s);
                 compaction_cpu_on_s.push(run.compaction_cpu_s);
@@ -2373,6 +2530,7 @@ pub async fn run_output(
     out.cpu_off_s = cpu_off_s;
     out.compaction_cpu_on_s = compaction_cpu_on_s;
     out.encode_cpu_s = encode_cpu_s;
+    out.off_route_runs = routes.iter().filter(|r| **r != out.route).count() as u64;
     Ok(out)
 }
 
@@ -2450,9 +2608,9 @@ impl PartCloses {
 
     /// The counts against the merge's own: every probe close is a published
     /// part's, so the probe count is the tracker's; every memory close on the
-    /// single-level route is too, while a two-level merge's tracker also
-    /// counts its level-1 runs, so there the published count is at most the
-    /// tracker's.
+    /// single-level and scatter routes is too, while a two-level merge's
+    /// tracker also counts its level-1 runs, so there the published count is
+    /// at most the tracker's.
     pub fn check(&self, tracker: &MergeMemoryTracker, two_level: bool) -> Result<(), String> {
         let (memory, probe) = (
             tracker.memory_target_flushes(),
@@ -2472,7 +2630,7 @@ impl PartCloses {
                 if two_level {
                     "two-level, level-1 runs included"
                 } else {
-                    "single-level"
+                    "single-level or scatter"
                 }
             ));
         }
@@ -2502,7 +2660,14 @@ async fn analyse(
     });
     let cfg = RlogConfig::default();
     let report = run.ledger.report();
-    let builders = report.level2_workers.max(1);
+    let route = S1cRoute::of_run(&report);
+    // The scatter route records no worker count on the ledger; the tracker
+    // keeps one peak per range worker it started.
+    let builders = match route {
+        S1cRoute::Scatter => run.tracker.level2_worker_peak_bytes().len() as u64,
+        S1cRoute::Single | S1cRoute::TwoLevel => report.level2_workers,
+    }
+    .max(1);
     let share = restage_share(geometry.budget_bytes, builders);
     let (mut peak_staged, mut capped) = (0u64, 0u64);
     let mut closes = PartCloses::default();
@@ -2525,8 +2690,7 @@ async fn analyse(
             geometry.stored_target_bytes,
         ));
     }
-    let two_level = report.level1_groups > 0;
-    closes.check(&run.tracker, two_level)?;
+    closes.check(&run.tracker, route == S1cRoute::TwoLevel)?;
     let census = census_builder.finish()?;
     if census.rows != seeded.rows {
         return Err(format!(
@@ -2561,11 +2725,13 @@ async fn analyse(
         probes_run: run.tracker.probes_run(),
         tracker_memory_target_flushes: run.tracker.memory_target_flushes(),
         ranges: report.level2_ranges.max(part_index_runs(&indexes)),
-        route: if two_level {
-            S1cRoute::TwoLevel
-        } else {
-            S1cRoute::Single
-        },
+        route,
+        scatter: (route == S1cRoute::Scatter).then(|| S1cScatter {
+            range_workers: builders,
+            worker_budget_shares: Vec::new(),
+        }),
+        scatter_refused: report.fallback_reason.map(str::to_string),
+        off_route_runs: 0,
         level1_groups: report.level1_groups,
         builders,
         result: S1cResult::Indexed,
@@ -2589,6 +2755,7 @@ async fn analyse(
         compaction_cpu_on_s: Vec::new(),
         encode_cpu_s: Vec::new(),
         grant: geometry.grant.clone(),
+        scatter_route: geometry.scatter_route,
         index: None,
         census_passing: census.count_index.passing.clone(),
     };
@@ -2607,6 +2774,17 @@ async fn analyse(
             out.filter_refusals = s.filter_refusals;
             out.tracked_peak_bytes = s.peak_accounted_bytes;
             out.merge_peak_bytes = s.merge_peak_bytes;
+            // An abandoned output whose workers could not be ended reports no
+            // share.
+            if let Some(scatter) = out.scatter.as_mut()
+                && s.share_bytes > 0
+            {
+                scatter.worker_budget_shares = worker_budget_shares(
+                    s.share_bytes,
+                    scatter.range_workers,
+                    geometry.budget_bytes,
+                )?;
+            }
             match &built.abandoned {
                 Some(cause) => {
                     out.result = S1cResult::Abandoned {
@@ -2756,6 +2934,29 @@ impl S1cCell {
             .collect()
     }
 
+    /// The outputs `route` built and the rows they hold.
+    pub fn route_totals(&self, route: S1cRoute) -> (u64, u64) {
+        self.outputs
+            .iter()
+            .filter(|o| o.route == route)
+            .fold((0, 0), |(n, rows), o| (n + 1, rows + o.rows))
+    }
+
+    /// `shard/hour=runs` of every output with [`S1cOutput::off_route_runs`],
+    /// with the scatter route on; empty with it off.
+    pub fn mixed_route_pairs(&self) -> Vec<String> {
+        self.outputs
+            .iter()
+            .filter(|o| self.geometry.scatter_route && o.off_route_runs > 0)
+            .map(|o| {
+                format!(
+                    "{}/{}={}",
+                    o.output.shard, o.output.ingest_hour_bucket, o.off_route_runs
+                )
+            })
+            .collect()
+    }
+
     /// `shard/hour=reason` of every output whose builder reported
     /// `CountIndexResult::NotBuilt`.
     pub fn not_built(&self) -> Vec<String> {
@@ -2794,37 +2995,34 @@ impl S1cCell {
     }
 
     /// `s1c_stamp ...`: the geometry, worker counts, routes and part-closing
-    /// path.
+    /// path; with the scatter route on, also the outputs it built.
     pub fn stamp_line(&self, repeat: usize, expect_route: ExpectRoute) -> String {
         let g = &self.geometry;
         let builders: Vec<String> = self.builder_counts().iter().map(u64::to_string).collect();
-        let two_level = self
-            .outputs
-            .iter()
-            .filter(|o| o.route == S1cRoute::TwoLevel)
-            .count();
+        let (single, _) = self.route_totals(S1cRoute::Single);
+        let (two_level, _) = self.route_totals(S1cRoute::TwoLevel);
         format!(
             "s1c_stamp geometry={} budget_bytes={} memory_target_bytes={} \
              memory_target_source={} stored_target_bytes={} scatter_route={} \
              min_compaction_inputs={S1C_MIN_COMPACTION_INPUTS} \
              unit_concurrency={} level2_workers={} w2_source={} builders_per_output={} \
-             single_outputs={} two_level_outputs={two_level} expect_route={} part_closing={} \
+             single_outputs={single} two_level_outputs={two_level} expect_route={} part_closing={} \
              parts={} ranges={} memory_closed_parts={} probe_closed_parts={} \
              end_closed_parts={} probes_run={} \
              seed_input_cut=time seed_order=observed_ts_else_ts seed_input_rows={} \
              seed_spill_rows={} input_settings=copied_from_served_objects \
              config_overrides={} repeat={repeat} \
              cpu_clock=process_cpu_index_on_compaction_and_index_encode_minus_index_off_compaction \
-             peak_staged=restaged_published_parts{}",
+             peak_staged=restaged_published_parts{}{}",
             g.name(),
             g.budget_bytes,
             g.memory_target_bytes,
             g.memory_target_source,
             g.stored_target_bytes,
-            if g.parts.kind() == S1cPartsKind::DefaultServer {
-                "off_divergent_from_server"
-            } else {
-                "off"
+            match (g.scatter_route, g.parts.kind()) {
+                (true, _) => "on",
+                (false, S1cPartsKind::DefaultServer) => "off_divergent_from_server",
+                (false, S1cPartsKind::Cli | S1cPartsKind::Server) => "off",
             },
             if g.parts.kind() == S1cPartsKind::DefaultServer {
                 self.distinct_grant(|gr| gr.unit_concurrency.to_string())
@@ -2839,7 +3037,6 @@ impl S1cCell {
             } else {
                 builders.join(",")
             },
-            self.outputs.len() - two_level,
             expect_route.name(),
             self.part_closing(),
             self.outputs.iter().map(|o| o.parts).sum::<u64>(),
@@ -2872,6 +3069,14 @@ impl S1cCell {
                     self.distinct_grant(|gr| gr.core_share.to_string()),
                     self.distinct_grant(|gr| gr.forced.to_string()),
                 )),
+            if g.scatter_route {
+                format!(
+                    " count_index_scatter_build=on scatter_outputs={}",
+                    self.route_totals(S1cRoute::Scatter).0
+                )
+            } else {
+                String::new()
+            },
         )
     }
 
@@ -2960,9 +3165,25 @@ pub fn build_cpu_us_per_row(on_s: &[f64], off_s: &[f64], rows: u64) -> Option<f6
     crate::t13::median(&diffs).map(|d| d * 1e6 / rows as f64)
 }
 
+/// The figures a cell with the scatter route on reports after the others:
+/// outputs and rows by the route that built them. `s1c_two_level_outputs` is
+/// one of every cell's.
+const S1C_ROUTE_FIGURES: [&str; 5] = [
+    "s1c_scatter_outputs",
+    "s1c_single_outputs",
+    "s1c_scatter_rows",
+    "s1c_two_level_rows",
+    "s1c_single_rows",
+];
+
 /// The figure names a cell reports, in order, for coverage `tokens` and the
-/// registered totals `expect_rows`.
-pub fn s1c_figure_names(tokens: &[String], expect_rows: &[ExpectRows]) -> Vec<String> {
+/// registered totals `expect_rows`; with `scatter_route`, the outputs and
+/// rows by route too.
+pub fn s1c_figure_names(
+    tokens: &[String],
+    expect_rows: &[ExpectRows],
+    scatter_route: bool,
+) -> Vec<String> {
     let mut v: Vec<String> = [
         "s1c_outputs",
         "s1c_outputs_indexed",
@@ -3005,6 +3226,9 @@ pub fn s1c_figure_names(tokens: &[String], expect_rows: &[ExpectRows]) -> Vec<St
         .iter()
         .map(|s| s.to_string()),
     );
+    if scatter_route {
+        v.extend(S1C_ROUTE_FIGURES.iter().map(|s| s.to_string()));
+    }
     v
 }
 
@@ -3138,13 +3362,27 @@ pub fn s1c_figures(cell: &S1cCell, tokens: &[String], expect_rows: &[ExpectRows]
         "s1c_peak_staged_bytes".into(),
         Some(max(|o| o.peak_staged_bytes) as f64),
     );
+    if cell.geometry.scatter_route {
+        let (scatter, scatter_rows) = cell.route_totals(S1cRoute::Scatter);
+        let (_, two_level_rows) = cell.route_totals(S1cRoute::TwoLevel);
+        let (single, single_rows) = cell.route_totals(S1cRoute::Single);
+        let values = [scatter, single, scatter_rows, two_level_rows, single_rows];
+        for (name, v) in S1C_ROUTE_FIGURES.iter().zip(values) {
+            put(name.to_string(), Some(v as f64));
+        }
+    }
     figs
 }
 
 /// True when every name of [`s1c_figure_names`] appears exactly once with a
 /// value and nothing else appears.
-pub fn s1c_complete(figures: &[Figure], tokens: &[String], expect_rows: &[ExpectRows]) -> bool {
-    let names = s1c_figure_names(tokens, expect_rows);
+pub fn s1c_complete(
+    figures: &[Figure],
+    tokens: &[String],
+    expect_rows: &[ExpectRows],
+    scatter_route: bool,
+) -> bool {
+    let names = s1c_figure_names(tokens, expect_rows, scatter_route);
     figures.len() == names.len()
         && names.iter().all(|name| {
             let mut hits = figures.iter().filter(|f| f.name == *name);
@@ -3153,8 +3391,9 @@ pub fn s1c_complete(figures: &[Figure], tokens: &[String], expect_rows: &[Expect
 }
 
 /// The S1c bands, one line each; the part-closing band only on the
-/// default-server geometry, the one row it gates.
-pub fn s1c_band_lines(budget_bytes: u64, parts: S1cPartsKind) -> Vec<String> {
+/// default-server geometry, the one row it gates, and the scatter bands only
+/// with the scatter route on.
+pub fn s1c_band_lines(budget_bytes: u64, parts: S1cPartsKind, scatter_route: bool) -> Vec<String> {
     let mut v = vec![
         "s1c_band s1c_exactness_mismatches GO 0 STOP any".to_string(),
         "s1c_band s1c_expect_rows GO equal STOP any difference".to_string(),
@@ -3164,15 +3403,27 @@ pub fn s1c_band_lines(budget_bytes: u64, parts: S1cPartsKind) -> Vec<String> {
         format!("s1c_band s1c_tracked_peak_max GO <= {budget_bytes} STOP > {budget_bytes}"),
         format!(
             "s1c_band s1c_build_cpu_us_per_row GO <= {S1C_GO_CPU_US_PER_ROW} STOP > \
-             {S1C_STOP_CPU_US_PER_ROW}, decided only at --repeat >= {S1C_CPU_MIN_REPEAT}"
+             {S1C_STOP_CPU_US_PER_ROW}, decided only at --repeat >= {S1C_CPU_MIN_REPEAT}{}",
+            if scatter_route {
+                " and with every run of each output on that output's route"
+            } else {
+                ""
+            }
         ),
         "s1c_band s1c_abandoned_outputs GO 0 STOP any with --server-parts or \
          --default-server-parts, else any is between"
             .to_string(),
         "s1c_band s1c_not_built_outputs GO 0, any is between, no STOP".to_string(),
-        "s1c_band route GO every output on --expect-route single or two-level, any other is \
-         between, --expect-route any (the default) is between, no STOP"
-            .to_string(),
+        if scatter_route {
+            "s1c_band route GO every output on --expect-route single, two-level or scatter, any \
+             other is between, no STOP; --expect-route any (the default) is not gated and the \
+             outputs and rows are reported by route"
+                .to_string()
+        } else {
+            "s1c_band route GO every output on --expect-route single or two-level, any other is \
+             between, --expect-route any (the default) is between, no STOP"
+                .to_string()
+        },
         "s1c_band w2 GO with --level2-workers or on --default-server-parts (W2 derived on \
          the server grant), between otherwise (W2 derived on the census host), no STOP"
             .to_string(),
@@ -3180,7 +3431,12 @@ pub fn s1c_band_lines(budget_bytes: u64, parts: S1cPartsKind) -> Vec<String> {
             "s1c_band order s1c_order_out_of_hour_rows s1c_order_fallback_rows GO each <= \
              {S1C_ORDER_MAX_PER_MILLE} per mille of every output's rows, above is between, no STOP"
         ),
-        "s1c_band cell GO with --cell, between without it, no STOP".to_string(),
+        if scatter_route {
+            "s1c_band cell GO with --cell S1 and --expect-rows, between otherwise, no STOP"
+                .to_string()
+        } else {
+            "s1c_band cell GO with --cell, between without it, no STOP".to_string()
+        },
         "s1c_band s1c_evicted_terms s1c_filter_refusals s1c_peak_staged_bytes reported, no band"
             .to_string(),
     ];
@@ -3189,6 +3445,18 @@ pub fn s1c_band_lines(budget_bytes: u64, parts: S1cPartsKind) -> Vec<String> {
             "s1c_band part_closing GO probe_closed_parts 0 on every output (each published \
              part closed on the memory target or at the end of its range or input), STOP \
              otherwise or with no output"
+                .to_string(),
+        );
+    }
+    if scatter_route {
+        v.push(
+            "s1c_band s1c_scatter_outputs GO >= 1, 0 is between (no output took the scatter \
+             route), no STOP"
+                .to_string(),
+        );
+        v.push(
+            "s1c_band s1c_single_outputs s1c_two_level_outputs s1c_scatter_rows \
+             s1c_two_level_rows s1c_single_rows reported, no band"
                 .to_string(),
         );
     }
@@ -3237,6 +3505,11 @@ pub struct S1cGates<'a> {
     pub order_offenders: Vec<String>,
     /// [`S1cCell::not_built`].
     pub not_built: Vec<String>,
+    /// [`S1cGeometry::scatter_route`]: the cell gates `s1c_scatter_outputs`,
+    /// and its route row only with a route expected.
+    pub scatter_route: bool,
+    /// [`S1cCell::mixed_route_pairs`].
+    pub mixed_route_pairs: Vec<String>,
 }
 
 /// One `ci_decide s1c.<row>` line per gated row, then the cell's decision:
@@ -3246,7 +3519,12 @@ pub struct S1cGates<'a> {
 /// nor STOP. A cell without a pinned `W2`, without a checked route
 /// (`--expect-route any`), with an output whose input order is in doubt
 /// ([`S1cCell::order_offenders`]), or with an output whose builder reported
-/// NotBuilt ([`S1cCell::not_built`]) is EXPERIMENTAL at best.
+/// NotBuilt ([`S1cCell::not_built`]) is EXPERIMENTAL at best. With the scatter
+/// route on the routes are what the cell measures, so `--expect-route any`
+/// prints no route row, and the cell is EXPERIMENTAL at best when no output
+/// took the route, when an output's index-on and index-off runs took
+/// different routes ([`S1cCell::mixed_route_pairs`]), and, for S1, without
+/// the operator's `--expect-rows`.
 pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Option<Decision>) {
     let mut lines = Vec::new();
     let mut decisions: Vec<Option<Decision>> = Vec::new();
@@ -3331,9 +3609,16 @@ pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Opt
         &format!("GO <= {0}, STOP > {0}", gates.budget_bytes),
         &move |v| decide_band(v, budget, budget),
     );
-    let decided = gates.repeat >= S1C_CPU_MIN_REPEAT;
+    let paired = gates.mixed_route_pairs.is_empty();
+    let decided = gates.repeat >= S1C_CPU_MIN_REPEAT && paired;
     let cpu_bands = if decided {
         format!("GO <= {S1C_GO_CPU_US_PER_ROW}, STOP > {S1C_STOP_CPU_US_PER_ROW}")
+    } else if !paired {
+        format!(
+            "reported, not decided: runs off their output's route in {}; GO <= \
+             {S1C_GO_CPU_US_PER_ROW}, STOP > {S1C_STOP_CPU_US_PER_ROW}",
+            gates.mixed_route_pairs.join(",")
+        )
     } else {
         format!(
             "repeat {} < {S1C_CPU_MIN_REPEAT}: reported, not decided; GO <= \
@@ -3367,6 +3652,20 @@ pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Opt
             }
         },
     );
+    if gates.scatter_route {
+        row(
+            "scatter_outputs",
+            "s1c_scatter_outputs",
+            "GO >= 1, 0 is between: no output took the scatter route, no STOP",
+            &|v| {
+                if v >= 1.0 {
+                    Decision::Go
+                } else {
+                    Decision::Experimental
+                }
+            },
+        );
+    }
     if gates.parts == S1cPartsKind::DefaultServer {
         let (line, d) = part_closing_row(&gates.part_closings);
         lines.push(line);
@@ -3475,7 +3774,9 @@ pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Opt
             decisions.push(Some(Decision::Experimental));
         }
     }
-    if gates.expect_route == ExpectRoute::Any {
+    if gates.expect_route == ExpectRoute::Any && gates.scatter_route {
+        // Reported by route, not gated.
+    } else if gates.expect_route == ExpectRoute::Any {
         lines.push(
             "ci_decide s1c.route EXPERIMENTAL expect_route=any (--expect-route single or \
              two-level not given: the route was not checked)"
@@ -3503,6 +3804,22 @@ pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Opt
         decisions.push(Some(d));
     }
     match gates.cell {
+        Some(S1cCellName::S1) if gates.expect_rows.is_empty() => {
+            lines.push(
+                "ci_decide s1c.cell EXPERIMENTAL cell=S1 (no --expect-rows: the operator's \
+                 registered totals were not given)"
+                    .to_string(),
+            );
+            decisions.push(Some(Decision::Experimental));
+        }
+        Some(S1cCellName::S1) => {
+            lines.push(
+                "ci_decide s1c.cell GO cell=S1 (the operator's registered --expect-rows \
+                 totals applied)"
+                    .to_string(),
+            );
+            decisions.push(Some(Decision::Go));
+        }
         Some(c) => {
             lines.push(format!(
                 "ci_decide s1c.cell GO cell={c:?} (the ADR's registered expectations applied)"
@@ -3653,11 +3970,13 @@ mod tests {
             level2_workers: Some(4),
             order_offenders: Vec::new(),
             not_built: Vec::new(),
+            scatter_route: false,
+            mixed_route_pairs: Vec::new(),
         }
     }
 
     fn zero_figures(cpu: f64, noisy: bool) -> Vec<Figure> {
-        s1c_figure_names(&[], &[])
+        s1c_figure_names(&[], &[], false)
             .iter()
             .map(|n| {
                 let is_cpu = n == "s1c_build_cpu_us_per_row";
@@ -3945,6 +4264,14 @@ mod tests {
             assert_eq!(p.parts, parts, "{name}");
             assert!(p.expect_rows.is_empty() && p.expect_indexed.is_empty());
         }
+        for name in ["A", "A2", "A3", "C1", "C2", "C3", "D1", "D2", "D3"] {
+            assert!(!parse_cell(name).unwrap().scatter_route, "{name}");
+        }
+        let s1 = parse_cell("s1").unwrap();
+        assert_eq!(s1.cell, S1cCellName::S1);
+        assert_eq!(s1.parts, S1cPartsKind::DefaultServer);
+        assert!(s1.scatter_route);
+        assert!(s1.expect_rows.is_empty() && s1.expect_indexed.is_empty());
         assert!(parse_cell("B").is_err());
     }
 
@@ -3971,6 +4298,9 @@ mod tests {
             tracker_memory_target_flushes: memory,
             ranges: 1,
             route: S1cRoute::Single,
+            scatter: None,
+            scatter_refused: None,
+            off_route_runs: 0,
             level1_groups: 0,
             builders: 1,
             result: S1cResult::Indexed,
@@ -3994,6 +4324,7 @@ mod tests {
             compaction_cpu_on_s: Vec::new(),
             encode_cpu_s: Vec::new(),
             grant: None,
+            scatter_route: false,
             index: None,
             census_passing: Vec::new(),
         }
