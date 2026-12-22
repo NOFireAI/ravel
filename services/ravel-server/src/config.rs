@@ -1396,6 +1396,12 @@ pub struct Cli {
     /// `cpu_peak_running`, `cpu_wait_ns`, `cpu_busy_ns` (the steps' wall
     /// time) and `cpu_busy_oncpu_ns` (their threads' on-CPU time over the
     /// same intervals; 0 off Linux and with the budget off). A unit the
+    /// scatter route builds under the budget alone, without
+    /// `--maintain-unit-cpu-idle-cores`, does not punch holes in the scratch
+    /// it releases, so up to its spill peak can stay on disk until the build
+    /// ends, inside the scratch need admission already reserved. The same
+    /// line reports `scratch_punch` (whether the unit punches),
+    /// `scratch_punch_calls` and `scratch_punch_bytes`. A unit the
     /// two-level merge builds takes no budget. Refused at startup in a
     /// process that runs no maintenance loop (`--mode query`, `--mode
     /// gateway`, or `--mode all --disable-maintenance`).
