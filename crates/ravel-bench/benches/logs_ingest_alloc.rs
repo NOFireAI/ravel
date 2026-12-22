@@ -63,10 +63,17 @@ pub const DIRECT_SAMPLES_BAND: (f64, f64) = (15_000.0, 50_000.0);
 /// about 0.0045, so a 0.03 floor fails runs on sampling noise.
 pub const DIRECT_ALLOC_SHARE_BAND: (f64, f64) = (0.015, 0.30);
 
-/// Samples over expected samples, both arms, pre-registered on issue #5195
-/// (comments 7856754426 and 7858149854) at 997 Hz and at 199 Hz.
+/// Samples over expected samples, both arms, at 997 Hz, pre-registered on
+/// issue #5195 (comments 7856754426 and 7858149854).
 pub const SAMPLES_RATIO_BAND_997: (f64, f64) = (0.10, 0.35);
-pub const SAMPLES_RATIO_BAND_199: (f64, f64) = (0.80, 1.05);
+/// Samples over expected at 199 Hz, both arms: a measured loss band, decided
+/// on issue #5337, comment 7966960584. Measured 0.6372 to 0.7094, from
+/// benchmarks/profiling/lanes-stage0.md (runs sw-199-1 and sw-199-2),
+/// benchmarks/logs-ingest-cpu/allocator.md ("Rerun, 2026-12-19") and
+/// benchmarks/profiling/rerun-two-hosts-ravel-fleet-amd64-3.md. The upper
+/// edge is [`MIN_READABLE_SAMPLES_RATIO`], so a ratio above the readable floor
+/// fails this band and is seen.
+pub const SAMPLES_RATIO_BAND_199: (f64, f64) = (0.55, 0.80);
 /// Samples over expected at 49 Hz, both arms: 0.8785 to 0.9166 in eight arm
 /// runs on two hosts (issue #5337, comment 7905858966, task T9) and 0.88 to
 /// 0.92 in the T2 sweep (comment 7885251208). The band is the maintainer's
