@@ -2533,8 +2533,8 @@ pub struct CompactorConfig {
     /// as given: a derived spill worker count falls until its workers fit
     /// the resident ceiling together, and the unit refuses the route with
     /// `worker_memory` when one worker does not, or when a configured count
-    /// does not. A measurement knob (issue #4976); no command-line flag sets
-    /// it.
+    /// does not. A measurement knob (issue #4976); ravel-server sets it from
+    /// `--maintain-scatter-group-memory-bytes`.
     pub rlog_scatter_group_memory_bytes: Option<u64>,
     /// The scatter route's spill decode workers. `None` runs one per core of
     /// the unit's core share, fewer when that many do not fit the resident
