@@ -21,7 +21,10 @@ use crate::error::{MaintainError, Result};
 use crate::publish::{PublishOutcome, conserve_exact};
 use crate::read;
 use crate::read::list_bucket_with_ledger;
-use crate::request_ledger::{RequestLedger, RequestPhase, note_get, request_timer};
+use crate::request_ledger::{
+    PrespillStep, RequestLedger, RequestPhase, note_get, note_prespill, request_timer,
+    start_prespill,
+};
 use crate::rewrite::{FencedRewrite, UnwritableInputs};
 use crate::rlog::RlogCodec;
 use crate::rspan_codec::SpanCodec;
@@ -2460,7 +2463,10 @@ async fn compact_bucket_scoped(
         return Ok((ClaimedCompaction::Ran(deferred), None));
     }
 
-    let mut listing = list_bucket_with_ledger(store, bucket, Some(ledger)).await?;
+    start_prespill(Some(ledger));
+    let listed = list_bucket_with_ledger(store, bucket, Some(ledger)).await;
+    note_prespill(Some(ledger), PrespillStep::Listing);
+    let mut listing = listed?;
     if let Some(refused) = listing_gate(&listing) {
         return Ok((ClaimedCompaction::Ran(refused), None));
     }
@@ -2501,6 +2507,7 @@ async fn compact_bucket_scoped(
     // The input set, read once for the whole run. The claim is taken after
     // this read and before every read whose cost scales with the bucket
     // (catalogs, blocks) and every PUT.
+    note_prespill(Some(ledger), PrespillStep::Gates);
     let inputs = crate::read::load_inputs_with_ledger(
         store,
         bucket,
@@ -3845,7 +3852,7 @@ mod pacing_tests {
     use super::*;
     use crate::FixedClock;
     use crate::build::OUTPUT_FORMAT_VERSION;
-    use crate::request_ledger::{RequestLedger, RunRequestReport};
+    use crate::request_ledger::{PrespillStep, RequestLedger, RunRequestReport};
 
     const SHARD: u32 = 7;
     const HOUR: u32 = 495_000;
@@ -4225,6 +4232,156 @@ mod pacing_tests {
             compaction_deadline_abandoned_total(DeadlineAbandonReason::BetweenLevels) - before,
             1
         );
+    }
+
+    /// Every pre-spill step after the claim, in the order a logs rewrite of L0
+    /// inputs ends them.
+    const REWRITE_STEPS: [PrespillStep; 11] = [
+        PrespillStep::AdmitAndClaim,
+        PrespillStep::ValidateAndHash,
+        PrespillStep::InputSetCheckpoint,
+        PrespillStep::CatalogLoad,
+        PrespillStep::UnwritableCheck,
+        PrespillStep::FieldUnion,
+        PrespillStep::StreamUnion,
+        PrespillStep::DeclaredSchema,
+        PrespillStep::BloomScope,
+        PrespillStep::PlanRowGroups,
+        PrespillStep::PlanStreams,
+    ];
+
+    /// Each route that logs the latency line ends its pre-spill steps in this
+    /// order and no others: a compaction single-level and in two levels, whose
+    /// own merge plans add none, a format migration, which reads the records
+    /// before and after its claim, a rewrite driven directly, which lists
+    /// nothing, and a force 2 re-encode, which checks no input's writability.
+    ///
+    /// Fails when any `note_prespill` call on a route is removed or moved past
+    /// another, and against a two-level merge that hands its own plans the
+    /// ledger.
+    #[tokio::test]
+    async fn each_logs_route_ends_its_prespill_steps_in_order() {
+        use PrespillStep::{Gates, Listing, RecordReads, UnwritableCheck};
+        let clock = FixedClock::new(sealed_now_ns());
+        let ledger = RequestLedger::new();
+        let with_ledger = |config: CompactorConfig| CompactorConfig {
+            request_ledger: Some(ledger.clone()),
+            ..config
+        };
+        let config = with_ledger(CompactorConfig {
+            reencode_writer_enabled: true,
+            ..CompactorConfig::default()
+        });
+        let after = |head: &[PrespillStep]| [head, &REWRITE_STEPS[..]].concat();
+        let compacted = after(&[Listing, Gates, RecordReads]);
+
+        let dir = fresh_scratch("prespill");
+        let store = MemoryStore::new();
+        seed_two_level(&store).await;
+        let two_level = with_ledger(two_level_config(TWO_LEVEL_CEILING, dir.clone()));
+        compact_bucket(&store, &clock, &two_level, &logs_bucket(SHARD))
+            .await
+            .expect("two-level compaction");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            ledger.report().scratch_writes > 0,
+            "it merged in two levels"
+        );
+        assert_eq!(ledger.prespill_steps(), compacted, "two-level");
+
+        let store = MemoryStore::new();
+        seed_bucket(&store, SHARD, 3, 20, 2).await;
+        let migrated = crate::rewrite::migrate_bucket_format(
+            &store,
+            &clock,
+            &CompactorConfig {
+                dry_run: true,
+                ..config.clone()
+            },
+            &logs_bucket(SHARD),
+            u32::MAX,
+        )
+        .await
+        .expect("migrate");
+        assert!(
+            matches!(migrated, crate::MigrateOutcome::Rewritten { .. }),
+            "{migrated:?}"
+        );
+        assert_eq!(
+            ledger.prespill_steps(),
+            after(&[
+                Listing,
+                Gates,
+                RecordReads,
+                PrespillStep::AdmitAndClaim,
+                RecordReads
+            ]),
+            "migration"
+        );
+
+        let commit_keys = list_bucket_with_ledger(&store, &logs_bucket(SHARD), None)
+            .await
+            .expect("list")
+            .commit_keys;
+        crate::rewrite::rewrite_and_publish::<RlogCodec>(
+            &store,
+            &clock,
+            &CompactorConfig {
+                dry_run: true,
+                ..config.clone()
+            },
+            &logs_bucket(SHARD),
+            &commit_keys,
+            conserve_exact(),
+            clock.now_ns(),
+        )
+        .await
+        .expect("direct rewrite");
+        assert_eq!(
+            ledger.prespill_steps(),
+            after(&[Gates, RecordReads]),
+            "direct rewrite"
+        );
+
+        compact_bucket(&store, &clock, &config, &logs_bucket(SHARD))
+            .await
+            .expect("compaction");
+        assert_eq!(ledger.report().scratch_writes, 0);
+        assert_eq!(ledger.prespill_steps(), compacted, "single-level");
+
+        let listing = list_bucket_with_ledger(&store, &logs_bucket(SHARD), None)
+            .await
+            .expect("list");
+        let [key] = &listing.compaction_record_keys[..] else {
+            panic!("one compaction record: {listing:?}");
+        };
+        let stored = store
+            .get(key, ravel_object_store::GetRange::Full)
+            .await
+            .expect("record");
+        let mut stamped = record::decode_compaction(&stored.data).expect("decode");
+        for part in &mut stamped.parts {
+            part.segment_format_version = crate::rlog::OUTPUT_FORMAT_VERSION - 1;
+        }
+        store
+            .put(
+                key,
+                record::encode_compaction(&stamped),
+                PutOptions::default(),
+            )
+            .await
+            .expect("stamp the record below target");
+        let reencoded =
+            crate::rewrite::reencode_compaction_parts(&store, &clock, &config, &logs_bucket(SHARD))
+                .await
+                .expect("re-encode");
+        assert!(
+            matches!(reencoded, crate::rewrite::ReencodeOutcome::Reencoded { .. }),
+            "{reencoded:?}"
+        );
+        let mut expected = compacted;
+        expected.retain(|step| *step != UnwritableCheck);
+        assert_eq!(ledger.prespill_steps(), expected, "re-encode");
     }
 
     const LIFETIME_SECS: f64 = 3_600.0;

@@ -14,6 +14,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -24,8 +25,9 @@ use ravel_maintain::claim_guard::ClaimSleeper;
 use ravel_maintain::read_gate::MaintainReadGate;
 use ravel_maintain::{
     Bucket, ClaimParticipant, ClaimedCompaction, Clock, CompactionOutcome, CompactorConfig,
-    Coordination, FixedClock, PhaseLatency, PublishOutcome, RequestLedger, RequestPhase,
-    compact_bucket, compact_bucket_claimed,
+    Coordination, FixedClock, MigrateOutcome, PhaseLatency, PrespillWalls, PublishOutcome,
+    RequestLedger, RequestPhase, RunLatencyReport, compact_bucket, compact_bucket_claimed,
+    migrate_bucket_format,
 };
 use ravel_object_store::instrument::{InstrumentedStore, StoreMetricsSnapshot};
 use ravel_object_store::memory::MemoryStore;
@@ -43,6 +45,22 @@ const DELAY_NS: u64 = 7_000_000;
 /// it was issued, then counts it in the instrumented oracle.
 struct FixedDelayStore {
     inner: InstrumentedStore<MemoryStore>,
+    /// Delays served.
+    delays: AtomicU64,
+}
+
+impl FixedDelayStore {
+    fn new(store: MemoryStore) -> Self {
+        FixedDelayStore {
+            inner: InstrumentedStore::new(store),
+            delays: AtomicU64::new(0),
+        }
+    }
+
+    async fn delay(&self) {
+        tokio::time::sleep(DELAY).await;
+        self.delays.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[async_trait::async_trait]
@@ -53,19 +71,19 @@ impl ObjectStoreBackend for FixedDelayStore {
         data: Bytes,
         opts: PutOptions,
     ) -> Result<PutOutcome, StoreError> {
-        tokio::time::sleep(DELAY).await;
+        self.delay().await;
         self.inner.put(key, data, opts).await
     }
     async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
-        tokio::time::sleep(DELAY).await;
+        self.delay().await;
         self.inner.get(key, range).await
     }
     async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
-        tokio::time::sleep(DELAY).await;
+        self.delay().await;
         self.inner.head(key).await
     }
     async fn list(&self, prefix: &str, page: Option<PageToken>) -> Result<ListPage, StoreError> {
-        tokio::time::sleep(DELAY).await;
+        self.delay().await;
         self.inner.list(prefix, page).await
     }
     async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
@@ -154,9 +172,7 @@ fn assert_latency_matches(
 /// adds `floor_read` 1, the provisioning-record GET, which finds no record.
 #[tokio::test(start_paused = true)]
 async fn each_phase_times_every_request_at_the_stores_delay() {
-    let store = FixedDelayStore {
-        inner: InstrumentedStore::new(MemoryStore::new()),
-    };
+    let store = FixedDelayStore::new(MemoryStore::new());
     let bucket = seed_rlog_two_inputs(&store.inner).await;
     let metrics = store.inner.metrics();
     let before = metrics.snapshot();
@@ -224,6 +240,18 @@ async fn each_phase_times_every_request_at_the_stores_delay() {
         },
         "two commit-record GETs of 7 ms each"
     );
+    assert_eq!(latency.catalog_load_wall_ns, DELAY_NS);
+    assert_eq!(
+        latency.prespill,
+        PrespillWalls {
+            listing_wall_ns: DELAY_NS,
+            record_reads_wall_ns: DELAY_NS,
+            admit_and_claim_wall_ns: 2 * DELAY_NS,
+            wall_ns: 5 * DELAY_NS,
+            ..PrespillWalls::default()
+        },
+        "the claim's acquisition and the floor read are one after the other"
+    );
     assert_latency_matches(&ledger, &before, &after, "logs");
 }
 
@@ -244,9 +272,7 @@ async fn every_merge_times_every_request_inline_and_through_the_read_gate() {
         ("spans", true),
     ] {
         let what = format!("{signal} gated={gated}");
-        let store = FixedDelayStore {
-            inner: InstrumentedStore::new(MemoryStore::new()),
-        };
+        let store = FixedDelayStore::new(MemoryStore::new());
         let bucket: Bucket = if signal == "logs" {
             seed_rlog_two_inputs(&store.inner).await
         } else if signal == "metrics" {
@@ -356,9 +382,7 @@ async fn compact_logs(
 async fn the_stores_delay_is_in_the_catalog_load_wall_and_not_in_the_decode_sum() {
     for (concurrency, waits) in [(1usize, 24u64), (4, 6)] {
         let what = format!("concurrency {concurrency}");
-        let store = FixedDelayStore {
-            inner: InstrumentedStore::new(MemoryStore::new()),
-        };
+        let store = FixedDelayStore::new(MemoryStore::new());
         let bucket = seed_rlog_like_inputs(&store.inner, HOUR, 4).await;
         let metrics = store.inner.metrics();
         let before = metrics.snapshot();
@@ -370,6 +394,175 @@ async fn the_stores_delay_is_in_the_catalog_load_wall_and_not_in_the_decode_sum(
         assert_eq!(latency.catalog_read, delayed(24), "{what}");
         assert_eq!(latency.catalog_load_wall_ns, waits * DELAY_NS, "{what}");
         assert_eq!(latency.catalog_decode_ns_sum, 0, "{what}");
+    }
+}
+
+/// The pre-spill intervals of `latency` added up, the catalog load among them.
+fn prespill_sum(latency: &RunLatencyReport) -> u64 {
+    let PrespillWalls {
+        listing_wall_ns,
+        gates_wall_ns,
+        record_reads_wall_ns,
+        admit_and_claim_wall_ns,
+        validate_and_hash_wall_ns,
+        input_set_checkpoint_wall_ns,
+        unwritable_check_wall_ns,
+        field_union_wall_ns,
+        stream_union_wall_ns,
+        declared_schema_wall_ns,
+        bloom_scope_wall_ns,
+        plan_row_groups_wall_ns,
+        plan_streams_wall_ns,
+        wall_ns: _,
+    } = latency.prespill;
+    [
+        listing_wall_ns,
+        gates_wall_ns,
+        record_reads_wall_ns,
+        admit_and_claim_wall_ns,
+        validate_and_hash_wall_ns,
+        input_set_checkpoint_wall_ns,
+        latency.catalog_load_wall_ns,
+        unwritable_check_wall_ns,
+        field_union_wall_ns,
+        stream_union_wall_ns,
+        declared_schema_wall_ns,
+        bloom_scope_wall_ns,
+        plan_row_groups_wall_ns,
+        plan_streams_wall_ns,
+    ]
+    .iter()
+    .sum()
+}
+
+/// On the paused clock a logs unit's listing, record-read and catalog-load
+/// intervals are the delays their requests add at the configured concurrency,
+/// every interval that awaits no request is 0, and they add up to the stretch.
+/// The bucket's four commit records list in three pages of two, the last one
+/// empty; the pre-publish re-list is three more, outside the stretch. Each load
+/// awaits six GETs.
+///
+/// Fails against a stretch whose intervals all start at its start (the record
+/// reads then hold the listing too), one that drops an interval, and a
+/// record-read wall read off `record_read`'s latency sum, which is four delays
+/// at every concurrency.
+#[tokio::test(start_paused = true)]
+async fn the_prespill_intervals_are_the_delays_their_requests_add() {
+    for (concurrency, record_waits, load_waits) in [(1usize, 4u64, 24u64), (2, 2, 12), (4, 1, 6)] {
+        let what = format!("concurrency {concurrency}");
+        let store = FixedDelayStore::new(MemoryStore::with_page_size(2));
+        let bucket = seed_rlog_like_inputs(&store.inner, HOUR, 4).await;
+        let metrics = store.inner.metrics();
+        let before = metrics.snapshot();
+
+        let ledger = compact_logs(&store, &bucket, concurrency, 16).await;
+
+        let after = metrics.snapshot();
+        assert_latency_matches(&ledger, &before, &after, &what);
+        assert_eq!(
+            store.delays.load(Ordering::Relaxed),
+            oracle_requests(&before, &after),
+            "{what}: every request was delayed"
+        );
+        let latency = ledger.latency_report();
+        assert_eq!(latency.list, delayed(6), "{what}");
+        assert_eq!(latency.record_read, delayed(4), "{what}");
+        assert_eq!(
+            latency.catalog_load_wall_ns,
+            load_waits * DELAY_NS,
+            "{what}"
+        );
+        assert_eq!(
+            latency.prespill,
+            PrespillWalls {
+                listing_wall_ns: 3 * DELAY_NS,
+                record_reads_wall_ns: record_waits * DELAY_NS,
+                wall_ns: (3 + record_waits + load_waits) * DELAY_NS,
+                ..PrespillWalls::default()
+            },
+            "{what}"
+        );
+        assert_eq!(prespill_sum(&latency), latency.prespill.wall_ns, "{what}");
+    }
+}
+
+/// The other routes and signals tile their stretch the same way, one request
+/// in flight at a time: metrics and spans compactions, and a logs format
+/// migration, which reads its two commit records before and after its claim
+/// step and holds both walls in the one interval.
+///
+/// Fails against a migration that ends the record reads only once: the second
+/// read is then in another interval.
+#[tokio::test(start_paused = true)]
+async fn the_other_routes_tile_their_prespill_stretch() {
+    for route in ["metrics", "spans", "logs migration"] {
+        let store = FixedDelayStore::new(MemoryStore::new());
+        let bucket = match route {
+            "metrics" => {
+                for seq in [1u64, 2] {
+                    seed_input(
+                        &store.inner,
+                        &InputSpec::new(
+                            Uuid::from_u128(u128::from(seq)),
+                            10,
+                            seq,
+                            vec![raw_series("m", &[], &[(seq as i64, 1.0)])],
+                        ),
+                    )
+                    .await;
+                }
+                common::bucket()
+            }
+            "spans" => seed_rspan_two_inputs(&store.inner).await,
+            _ => seed_rlog_two_inputs(&store.inner).await,
+        };
+        let ledger = RequestLedger::new();
+        let config = CompactorConfig {
+            request_ledger: Some(ledger.clone()),
+            input_read_concurrency: 1,
+            ..CompactorConfig::default()
+        };
+        let clock = FixedClock::new(sealed_now_ns());
+        let record_waits = if route == "logs migration" {
+            let outcome = migrate_bucket_format(&store, &clock, &config, &bucket, u32::MAX)
+                .await
+                .expect("migrate");
+            assert!(
+                matches!(outcome, MigrateOutcome::Rewritten { .. }),
+                "{outcome:?}"
+            );
+            4
+        } else {
+            let outcome = compact_bucket(&store, &clock, &config, &bucket)
+                .await
+                .expect("compact");
+            assert!(
+                matches!(outcome, CompactionOutcome::Compacted { .. }),
+                "{route}: {outcome:?}"
+            );
+            2
+        };
+        let latency = ledger.latency_report();
+        assert!(store.delays.load(Ordering::Relaxed) > 0, "{route}");
+        assert_eq!(latency.record_read, delayed(record_waits), "{route}");
+        let load_waits = latency.catalog_read.timed_requests;
+        assert!(load_waits >= 2, "{route}: a GET per input at least");
+        assert_eq!(
+            latency.catalog_load_wall_ns,
+            load_waits * DELAY_NS,
+            "{route}"
+        );
+        assert_eq!(
+            latency.prespill,
+            PrespillWalls {
+                listing_wall_ns: DELAY_NS,
+                record_reads_wall_ns: record_waits * DELAY_NS,
+                wall_ns: (1 + record_waits + load_waits) * DELAY_NS,
+                ..PrespillWalls::default()
+            },
+            "{route}"
+        );
+        assert_eq!(prespill_sum(&latency), latency.prespill.wall_ns, "{route}");
     }
 }
 
@@ -386,9 +579,7 @@ async fn the_stores_delay_is_in_the_catalog_load_wall_and_not_in_the_decode_sum(
 #[tokio::test]
 async fn concurrent_loads_report_every_inputs_decode_and_none_of_the_delay() {
     const INPUTS: u64 = 8;
-    let store = FixedDelayStore {
-        inner: InstrumentedStore::new(MemoryStore::new()),
-    };
+    let store = FixedDelayStore::new(MemoryStore::new());
     let bucket = seed_rlog_like_inputs(&store.inner, HOUR, INPUTS).await;
     let floor = rlog_catalog_decode_floor_ns(&store.inner, &bucket).await;
     let metrics = store.inner.metrics();

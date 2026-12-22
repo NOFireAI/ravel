@@ -923,6 +923,27 @@ async fn run_rlog_entry_with(
     )
 }
 
+/// An erasure rewrite merges through the same logs merge as compaction and
+/// opens no pre-spill stretch, so a ledger installed over it reads 0 for every
+/// interval although its merge read the inputs' blocks.
+///
+/// Fails against a `cut_prespill` that opens a stretch when none is open.
+#[tokio::test]
+async fn an_erasure_rewrite_reports_no_prespill_interval() {
+    let mut ledger = None;
+    let (result, _, _) = run_rlog_entry_with(RlogEntry::Erasure, |config| {
+        ledger = config.request_ledger.clone();
+    })
+    .await;
+    result.expect("erasure rewrite");
+    let ledger = ledger.expect("installed ledger");
+    assert!(ledger.report().block_read.requests > 0, "its merge ran");
+    assert_eq!(
+        ledger.latency_report().prespill,
+        ravel_maintain::PrespillWalls::default()
+    );
+}
+
 /// An out-of-range `rlog_zstd_level` is refused by every RLOG-writing entry
 /// point before its first store request: the oracle sees zero requests and the
 /// ledger attributes zero, at both ends of the refused range.
