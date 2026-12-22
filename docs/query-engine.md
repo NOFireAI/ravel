@@ -951,11 +951,12 @@ the statement has partitions. Each sample open reports its coverage
 crossover's decision when it is made, before any data read; an open that ends
 without one counts as ranged. When every sample open has reported or ended,
 the route is decided for the rest of the statement: if more than half were
-covered, every segment taken from then on is opened whole, with no probe; otherwise each keeps the route the
-estimate gives it. A segment taken past the sample before the decision opens
-ranged and does not wait. Without a projection break-even (`byte-minimal`,
-`latency-first`, `request-minimal`, an explicit `--logs-request-cost-bytes`)
-and on the static deal, every segment keeps the estimate's route.
+covered, every segment taken from then on is opened whole, with no probe;
+otherwise each keeps the route the estimate gives it. A segment taken past the
+sample before the decision opens ranged and does not wait. Without a
+projection break-even (`byte-minimal`, `latency-first`, `request-minimal`, an
+explicit `--logs-request-cost-bytes`) and on the static deal, every segment
+keeps the estimate's route.
 
 `LogsScanExec` publishes
 `fast_path_ranged_segments` and `fast_path_whole_object_segments` so
