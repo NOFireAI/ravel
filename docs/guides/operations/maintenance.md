@@ -611,10 +611,12 @@ set it on every `all` process of a deployment that runs a separate `--mode
 maintain` tier, so that only that tier maintains, or on any `all` process
 that should spend no CPU, memory or object-store requests on maintenance. It
 is refused in every other mode, and `--maintain-key-file`,
-`--background-migrate` and the scratch and scatter route flags
+`--background-migrate`, the scratch and scatter route flags
 (`--maintain-scratch-dir`, `--no-maintain-scratch-dir`,
 `--maintain-scratch-max-bytes`, `--maintain-rlog-scatter` and
-`--no-maintain-rlog-scatter`) are refused with it. Such a process creates no
+`--no-maintain-rlog-scatter`) and the unit CPU flags
+(`--maintain-unit-cpu-budget`, `--maintain-unit-cpu-idle-cores` and
+`--maintain-unit-cpu-low-priority`) are refused with it. Such a process creates no
 default scratch directory and sweeps none.
 
 ### The default scratch directory
@@ -1412,6 +1414,24 @@ and decoded under one, like any other input. A segment's encode takes its
 permit before the encode section times above start, so those times leave out
 the wait for a permit. The segments published are the same bytes with the
 flag and without it.
+
+Under the budget alone, without `--maintain-unit-cpu-idle-cores`, a unit also
+stops punching holes in the scratch it releases. Every other unit the route
+builds punches each released stream range's fragments out of an extent file
+that is still in use (on Linux), which gives the space back early at the cost
+of one `fallocate` call per contiguous run. On an 8-vCPU node at 160,000 log
+lines/s that was 2.54 to 2.76 million calls a unit, and other writers on the
+node blocked for up to 14 s; under the budget with no punch no writer blocked
+and no line was dropped (measured 2026-12-21 and 2026-12-22).
+Without the punch an extent file is still truncated behind its last
+unreleased range and deleted with it, but up to the unit's spill peak can
+stay on disk until its build ends. That fits in the scratch need admission
+reserved for the unit, which no release lowers. The punch stays on with the
+budget off, with idle cores and on the low-priority pool, where no run has
+shown that ingest keeps its cores without it. The `scatter route built the
+unit` line reports `scratch_punch` (`true` when the unit punches),
+`scratch_punch_calls` (the punches that succeeded, 0 off Linux) and
+`scratch_punch_bytes` (the bytes of the runs they covered).
 
 The flag is off by default because a budgeted build takes longer. The build
 of the unit above was predicted at 393 to 459 s under a budget of 3, against

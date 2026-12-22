@@ -1395,7 +1395,7 @@ async fn spill_planned(
 }
 
 /// `into += from`, field by field.
-fn add_counters(into: &mut ExtentCounters, from: &ExtentCounters) {
+pub(super) fn add_counters(into: &mut ExtentCounters, from: &ExtentCounters) {
     into.fragments_written += from.fragments_written;
     into.pieces_written += from.pieces_written;
     into.rows_written += from.rows_written;
@@ -1410,6 +1410,8 @@ fn add_counters(into: &mut ExtentCounters, from: &ExtentCounters) {
     into.bytes_read += from.bytes_read;
     into.live_bytes += from.live_bytes;
     into.peak_live_bytes += from.peak_live_bytes;
+    into.punch_calls += from.punch_calls;
+    into.punch_bytes += from.punch_bytes;
 }
 
 /// One worker: its groups, then its writer finished into a reader. On an
