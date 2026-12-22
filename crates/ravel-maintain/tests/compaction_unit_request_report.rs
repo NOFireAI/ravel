@@ -363,7 +363,8 @@ async fn metrics_and_spans_units_log_the_wall_and_no_decode() {
 }
 
 /// A unit whose second catalog load fails still logs the wall up to that
-/// failure and the decode time of the loads that ran.
+/// failure, inside its pre-spill stretch, and the decode time of the loads that
+/// ran. The pre-spill intervals after the load read 0.
 ///
 /// Fails against a fan-out that returns the load's error before it notes the
 /// wall: the wall reads 0.
@@ -394,6 +395,9 @@ async fn a_failed_catalog_load_logs_the_wall_and_decode_it_spent() {
     let (wall, decode) = catalog_load(&bucket);
     assert!(decode > 0, "the first input was decoded");
     assert!(decode <= wall, "{decode} ns decoded in a {wall} ns load");
+    assert_eq!(prespill_logs_intervals(&bucket), [0; 6]);
+    let (_, latency) = the_two_lines(&bucket);
+    assert_eq!(num(&latency, "prespill_unwritable_check_wall_ns"), 0);
 }
 
 /// With the setting left off and no ledger installed, a merged bucket logs

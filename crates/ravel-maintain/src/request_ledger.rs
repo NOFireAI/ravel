@@ -96,9 +96,9 @@
 //! consecutive intervals on the same clock. One reading ends an interval and
 //! starts the next, so the intervals, with
 //! [`RunLatencyReport::catalog_load_wall_ns`] as the catalog load's, add up to
-//! [`PrespillWalls::wall_ns`] exactly. A figure covers the intervals the run
-//! finished: a run that stopped early reports 0 for the ones it did not reach,
-//! and its `wall_ns` ends where its last finished interval does.
+//! [`PrespillWalls::wall_ns`] exactly. A run that stopped early reports 0 for
+//! each interval it did not end, and its `wall_ns` stops where its last ended
+//! interval does. A listing, record read or catalog load ends when it fails.
 //!
 //! # Run scope
 //!
@@ -494,7 +494,7 @@ pub struct PrespillWalls {
     /// On the driving task.
     pub plan_streams_wall_ns: u64,
     /// The whole stretch, from its own start to the end of the last interval
-    /// the run finished. Read off the clock, not added up.
+    /// the run ended. Read off the clock, not added up.
     pub wall_ns: u64,
 }
 
