@@ -5108,7 +5108,7 @@ mod tests {
         g: &S1cGeometry,
         seeded: &SeededOutput,
         mut out: S1cOutput,
-    ) -> (Vec<Figure>, Vec<String>, Option<Decision>) {
+    ) -> (Vec<String>, Option<Decision>) {
         out.cpu_on_s = vec![1.0; out.cpu_on_s.len()];
         out.cpu_off_s = out.cpu_on_s.clone();
         let cell = S1cCell {
@@ -5121,7 +5121,7 @@ mod tests {
             rows: 10_667,
         }];
         let figs = s1c_figures(&cell, &["error".to_string()], &expects);
-        let (lines, d) = s1c_decide(
+        s1c_decide(
             &figs,
             &S1cGates {
                 expect_rows: &expects,
@@ -5138,32 +5138,33 @@ mod tests {
                 mixed_worker_pairs: cell.mixed_worker_pairs(),
                 ..gates(5)
             },
-        );
-        (figs, lines, d)
+        )
     }
 
-    /// The abandoned and not_built rows read every index-on run: an output
-    /// whose first run builds its index and whose later runs do not counts
-    /// once in its row, however many runs fell short, and keeps a cell S1 that
-    /// is otherwise GO from going: STOP on an abandoned run, between on one
-    /// not built.
+    /// The `ci_decide` lines that are not GO.
+    fn not_go(lines: &[String]) -> Vec<&str> {
+        lines
+            .iter()
+            .map(String::as_str)
+            .filter(|l| l.starts_with("ci_decide ") && l.split_whitespace().nth(2) != Some("GO"))
+            .collect()
+    }
+
+    /// The abandoned row reads every index-on run: an output whose first run
+    /// builds its index and whose two later runs abandon theirs counts once,
+    /// and stops a cell S1 that is GO when no run abandons.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_later_run_without_an_index_gates_the_s1_cell() {
-        let Some((seeded, g)) = scatter_output("later-runs", 6 << 20).await else {
+    async fn a_later_abandoned_run_stops_the_s1_cell() {
+        let Some((seeded, g)) = scatter_output("later-abandoned", 6 << 20).await else {
             return;
         };
         let toks = ["error".to_string()];
-        let not_go = |lines: &[String]| -> Vec<String> {
-            lines
-                .iter()
-                .filter(|l| l.starts_with("ci_decide ") && !l.contains(" GO s1c_"))
-                .filter(|l| !l.contains(" GO probe_") && !l.contains(" GO w2_"))
-                .filter(|l| !l.contains(" GO cell="))
-                .cloned()
-                .collect()
-        };
+        let clean = run_output(&seeded, &g, &toks, 1).await.expect("run");
+        assert_eq!(clean.route, S1cRoute::Scatter, "{}", clean.line());
+        let (lines, d) = decide_s1(&g, &seeded, clean);
+        assert_eq!(d, Some(Decision::Go), "{lines:#?}");
 
-        let abandoned = run_output_with(&seeded, &g, &toks, 3, |pass, run| {
+        let out = run_output_with(&seeded, &g, &toks, 3, |pass, run| {
             if pass > 0
                 && let [CountIndexResult::Built(built)] = run.results.as_mut_slice()
             {
@@ -5172,59 +5173,53 @@ mod tests {
         })
         .await
         .expect("run");
-        let line = abandoned.line();
-        assert_eq!(abandoned.route, S1cRoute::Scatter, "{line}");
-        assert_eq!(abandoned.result, S1cResult::Indexed, "{line}");
-        assert!(
-            line.contains(" result=indexed abandoned_runs=2 not_built_runs=0 "),
-            "{line}"
-        );
-
-        // The same runs with none abandoned: the cell goes.
-        let mut clean = abandoned.clone();
-        clean.repeat_results = vec![S1cResult::Indexed; 2];
-        let (figs, lines, d) = decide_s1(&g, &seeded, clean);
-        assert_eq!(d, Some(Decision::Go), "{lines:#?}");
-        assert_eq!(
-            crate::token_census::figure(&figs, "s1c_abandoned_outputs"),
-            Some(0.0)
-        );
-
-        let (figs, lines, d) = decide_s1(&g, &seeded, abandoned);
+        let _ = std::fs::remove_dir_all(&g.scratch_dir);
+        let line = out.line();
+        let (lines, d) = decide_s1(&g, &seeded, out);
         assert_eq!(d, Some(Decision::Stop), "{lines:#?}");
         assert_eq!(
             not_go(&lines),
             [
                 "ci_decide s1c.abandoned STOP s1c_abandoned_outputs=1 (GO 0, STOP any (server \
-              parts))"
+                 parts))"
             ]
         );
-        assert_eq!(
-            crate::token_census::figure(&figs, "s1c_not_built_outputs"),
-            Some(0.0)
+        assert!(
+            line.contains(" result=indexed abandoned_runs=2 not_built_runs=0 "),
+            "{line}"
         );
+    }
 
-        let not_built = run_output_with(&seeded, &g, &toks, 2, |pass, run| {
-            if pass == 1 {
+    /// The not_built row reads every index-on run: an output whose first run
+    /// builds its index and whose later runs build none counts once, is listed
+    /// with its reason, and keeps cell S1 from going.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_not_built_run_keeps_the_s1_cell_from_going() {
+        let Some((seeded, g)) = scatter_output("later-not-built", 6 << 20).await else {
+            return;
+        };
+        let toks = ["error".to_string()];
+        let out = run_output_with(&seeded, &g, &toks, 3, |pass, run| {
+            if pass > 0 {
                 run.results = vec![CountIndexResult::NotBuilt { reason: "test" }];
             }
         })
         .await
         .expect("run");
         let _ = std::fs::remove_dir_all(&g.scratch_dir);
-        let line = not_built.line();
-        assert!(
-            line.contains(" result=indexed abandoned_runs=0 not_built_runs=1 "),
-            "{line}"
-        );
-        let (_, lines, d) = decide_s1(&g, &seeded, not_built);
+        let line = out.line();
+        let (lines, d) = decide_s1(&g, &seeded, out);
         assert_eq!(d, Some(Decision::Experimental), "{lines:#?}");
         assert_eq!(
             not_go(&lines),
             [
                 "ci_decide s1c.not_built EXPERIMENTAL s1c_not_built_outputs=1 (GO 0, any is \
-              between; not built: 0/495000=test)"
+                 between; not built: 0/495000=test)"
             ]
+        );
+        assert!(
+            line.contains(" result=indexed abandoned_runs=0 not_built_runs=2 "),
+            "{line}"
         );
     }
 
