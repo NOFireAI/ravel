@@ -133,6 +133,15 @@
 //! landed and not yet decoded are freed, and their charges are released
 //! ([`read_group`]).
 //!
+//! # Stage times
+//!
+//! [`Spilled::decode_ns_sum`], [`Spilled::partition_ns_sum`] and
+//! [`Spilled::push_ns_sum`] split the workers' time by stage. The timers
+//! start inside the job a stage runs in, which [`cpu_step`] starts once it
+//! holds a permit. They read the clock twice per input decoded, twice per
+//! fragment pushed, twice per group partitioned and twice per writer
+//! finished, and not once per row.
+//!
 //! [`super::scatter::scatter_merge`] runs this stage when
 //! `CompactorConfig::rlog_scatter_route` is on.
 
@@ -331,6 +340,34 @@ pub(super) struct Spilled {
     /// The time the workers waited on a row group GET with no decode of
     /// their own running, summed over the workers, on tokio's clock.
     pub(super) fetch_wait_ns: u64,
+    /// The time spent decoding inputs: each input's fetched row groups
+    /// decoded and gathered into rows ([`WorkerState::decode_input`]).
+    ///
+    /// Like the two sums below it is wall time on tokio's clock, read on the
+    /// thread the stage runs on and summed over the workers, so with more
+    /// than one worker it can exceed [`Self::spill_wall_ns`]. It leaves out
+    /// the wait for a fetch ([`Self::fetch_wait_ns`]), for a permit of the
+    /// unit's CPU budget and for a thread to run on.
+    pub(super) decode_ns_sum: u64,
+    /// The time spent partitioning groups: assigning each group's rows to
+    /// their streams and building each stream's batch and piece table
+    /// ([`partition_group`]), with the memory charge, window cost and run
+    /// counts of each fragment.
+    ///
+    /// Summed over the workers, so it can exceed [`Self::spill_wall_ns`]. It
+    /// leaves out the pushes made in between, the waits
+    /// [`Self::decode_ns_sum`] leaves out, and freeing the group's rows once
+    /// it is pushed.
+    pub(super) partition_ns_sum: u64,
+    /// The time spent in the extent writers: each fragment's
+    /// [`ExtentWriter::push_run_pieces`], its encoding, compression and
+    /// scratch writes included, and each worker's [`ExtentWriter::finish`],
+    /// which takes no permit.
+    ///
+    /// Summed over the workers, so it can exceed [`Self::spill_wall_ns`]. It
+    /// leaves out the waits [`Self::decode_ns_sum`] leaves out and creating
+    /// the writers. A push blocked on the scratch volume counts here.
+    pub(super) push_ns_sum: u64,
     /// The most inputs any one worker had admitted to its read window ahead
     /// of its current input at once.
     pub(super) read_ahead_inputs_max: usize,
@@ -719,6 +756,34 @@ impl ColumnPairs {
     }
 }
 
+/// One worker's time in each stage, in nanoseconds, for
+/// [`Spilled::decode_ns_sum`], [`Spilled::partition_ns_sum`] and
+/// [`Spilled::push_ns_sum`].
+#[derive(Clone, Copy, Debug, Default)]
+struct StageTimes {
+    decode_ns: u64,
+    partition_ns: u64,
+    push_ns: u64,
+}
+
+/// A stage timer: each [`Self::split`] is one clock read, which ends one
+/// stage's stretch and starts the next one's.
+struct Lap(tokio::time::Instant);
+
+impl Lap {
+    fn start() -> Self {
+        Lap(tokio::time::Instant::now())
+    }
+
+    /// Nanoseconds since the start or the last split.
+    fn split(&mut self) -> u64 {
+        let now = tokio::time::Instant::now();
+        let since = now.saturating_duration_since(self.0);
+        self.0 = now;
+        u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+    }
+}
+
 /// What one worker counted.
 #[derive(Debug)]
 struct WorkerTally {
@@ -730,6 +795,7 @@ struct WorkerTally {
     blocks: u64,
     fragment_costs: FragmentCosts,
     run_tally: RunTally,
+    stages: StageTimes,
 }
 
 /// A worker's owned state, moved into each of its blocking jobs and back.
@@ -756,6 +822,7 @@ impl WorkerState {
         fetched: Vec<Bytes>,
         pair_cap: usize,
     ) -> Result<Vec<GatheredBlock>, SpillError> {
+        let mut lap = Lap::start();
         let input_ordinal =
             u32::try_from(input).map_err(|_| invariant(format!("input {input} past u32")))?;
         if fetched.len() != plan.groups.len() {
@@ -848,6 +915,7 @@ impl WorkerState {
             )));
         }
         self.tally.rows += rows;
+        self.tally.stages.decode_ns += lap.split();
         Ok(out)
     }
 
@@ -858,6 +926,7 @@ impl WorkerState {
         blocks: Vec<GatheredBlock>,
         stream_ids: &[LogStreamId],
     ) -> Result<(), SpillError> {
+        let mut lap = Lap::start();
         let WorkerState {
             writer,
             builder,
@@ -875,7 +944,9 @@ impl WorkerState {
             &mut |key, pieces, rows, batch| {
                 let heap = batch.heap_bytes() as u64;
                 charges.held(heap);
+                tally.stages.partition_ns += lap.split();
                 let pushed = writer.push_run_pieces(key, pieces, rows, batch);
+                tally.stages.push_ns += lap.split();
                 charges.release_held(heap);
                 pushed?;
                 let first = fragment_first_key(pieces, rows, batch.cells()).ok_or_else(|| {
@@ -899,6 +970,7 @@ impl WorkerState {
                 Ok(())
             },
         )?;
+        tally.stages.partition_ns += lap.split();
         drop(blocks);
         let held = self.charges.held;
         self.charges.release_held(held);
@@ -1271,6 +1343,7 @@ async fn spill_planned(
                 blocks: 0,
                 fragment_costs: FragmentCosts::new(),
                 run_tally: RunTally::default(),
+                stages: StageTimes::default(),
             },
             noted_scratch_bytes: 0,
         })
@@ -1329,6 +1402,9 @@ async fn spill_planned(
         run_tally: RunTally::default(),
         spill_wall_ns: 0,
         fetch_wait_ns: ctx.windows.fetch_wait_ns.load(Ordering::Relaxed),
+        decode_ns_sum: 0,
+        partition_ns_sum: 0,
+        push_ns_sum: 0,
         read_ahead_inputs_max: ctx.windows.inputs_max.load(Ordering::Relaxed),
         read_ahead_bytes_peak: ctx.windows.bytes_peak.load(Ordering::Relaxed),
         carry_inputs: ctx.windows.carry_inputs.load(Ordering::Relaxed),
@@ -1346,6 +1422,9 @@ async fn spill_planned(
         costs_recorded += tally.fragment_costs.len();
         spilled.fragment_costs.extend(tally.fragment_costs);
         spilled.run_tally.absorb(&tally.run_tally);
+        spilled.decode_ns_sum += tally.stages.decode_ns;
+        spilled.partition_ns_sum += tally.stages.partition_ns;
+        spilled.push_ns_sum += tally.stages.push_ns;
         add_counters(&mut spilled.counters, &reader.counters());
         spilled.readers.push(reader);
     }
@@ -1386,6 +1465,9 @@ async fn spill_planned(
         run_sets = spilled.run_tally.sets,
         spill_wall_ns = spilled.spill_wall_ns,
         fetch_wait_ns = spilled.fetch_wait_ns,
+        decode_ns_sum = spilled.decode_ns_sum,
+        partition_ns_sum = spilled.partition_ns_sum,
+        push_ns_sum = spilled.push_ns_sum,
         read_ahead_inputs_max = spilled.read_ahead_inputs_max,
         read_ahead_bytes_peak = spilled.read_ahead_bytes_peak,
         spill_carry_inputs = spilled.carry_inputs,
@@ -1426,16 +1508,22 @@ async fn spill_worker(
     let result: Result<(), SpillError> = match (result, slot.take()) {
         (Ok(()), Some(mut state)) => {
             let writer = state.writer.take();
-            match blocking(move || writer.map(ExtentWriter::finish)).await {
-                Ok(Some(Ok(reader))) => {
+            let finish = blocking(move || {
+                let mut lap = Lap::start();
+                let finished = writer.map(ExtentWriter::finish);
+                (finished, lap.split())
+            });
+            match finish.await {
+                Ok((Some(Ok(reader)), finish_ns)) => {
+                    state.tally.stages.push_ns += finish_ns;
                     if let Some(l) = &ctx.config.request_ledger {
                         let written = reader.counters().bytes_written;
                         l.record_scratch_write(written.saturating_sub(state.noted_scratch_bytes));
                     }
                     return Some((reader, state.tally));
                 }
-                Ok(Some(Err(e))) => Err(e.into()),
-                Ok(None) => Err(invariant("scatter spill worker has no writer".to_string())),
+                Ok((Some(Err(e)), _)) => Err(e.into()),
+                Ok((None, _)) => Err(invariant("scatter spill worker has no writer".to_string())),
                 Err(e) => Err(e),
             }
         }
@@ -2169,6 +2257,8 @@ mod tests {
         inner: MemoryStore,
         ranged: Mutex<HashMap<(String, u64, u64), u64>>,
         delay: Mutex<std::time::Duration>,
+        /// Ranged GETs whose delay ran to its end.
+        delayed: AtomicU64,
         flying: AtomicUsize,
         flying_max: AtomicUsize,
     }
@@ -2220,6 +2310,7 @@ mod tests {
                     let flying = self.flying.fetch_add(1, Ordering::Relaxed) + 1;
                     self.flying_max.fetch_max(flying, Ordering::Relaxed);
                     tokio::time::sleep(delay).await;
+                    self.delayed.fetch_add(1, Ordering::Relaxed);
                     self.flying.fetch_sub(1, Ordering::Relaxed);
                 }
             }
@@ -3640,6 +3731,7 @@ mod tests {
                 blocks: 0,
                 fragment_costs: FragmentCosts::new(),
                 run_tally: RunTally::default(),
+                stages: StageTimes::default(),
             },
             noted_scratch_bytes: 0,
         };
@@ -4077,6 +4169,114 @@ mod tests {
                 &f.expected,
                 "delayed",
             );
+            drop(spilled);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+    }
+
+    fn stage_sums(spilled: &Spilled) -> [u64; 3] {
+        [
+            spilled.decode_ns_sum,
+            spilled.partition_ns_sum,
+            spilled.push_ns_sum,
+        ]
+    }
+
+    /// One worker over the main fixture in groups of two inputs, at least 20
+    /// of them, from memory: its stages run one after another inside the
+    /// spill, so the three sums add to no more than the spill's wall time.
+    /// They add to at least half of it, since what they leave out here is
+    /// the input plans, creating the writer, freeing each group's rows and
+    /// one thread hop per input and per group. A sum of one group's times
+    /// alone is about a twentieth of its stage.
+    #[tokio::test]
+    async fn one_workers_stage_sums_fill_the_spill_wall_time() {
+        let f = build(main_spec()).await;
+        let (spilled, unit) = spill(&f, &params(input_estimate(&f) * 2, 1)).await;
+        assert_eq!(spilled.workers, 1);
+        assert!(spilled.groups >= 20, "{} groups", spilled.groups);
+        let sums = stage_sums(&spilled);
+        let wall = spilled.spill_wall_ns;
+        let total: u64 = sums.iter().sum();
+        println!(
+            "stage sums {sums:?} of {wall} ns over {} groups",
+            spilled.groups
+        );
+        assert!(sums.iter().all(|&ns| ns > 0), "{sums:?}");
+        assert!(total <= wall, "{sums:?} add past the wall time {wall}");
+        assert!(total >= wall / 2, "{sums:?} of a wall time of {wall}");
+        drop(spilled);
+        std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// Four workers under a unit budget of 4 permits and of 1. The budget
+    /// times each decode step and each group push step on its own, from
+    /// inside the permit, which the stage sums are held against: decode and
+    /// partition add to no more than its busy time, so neither counts a wait
+    /// for a permit (at 1 permit the workers wait for most of the spill),
+    /// and the three add to at least 7 tenths of it, which no one worker's
+    /// share of 20 groups reaches. The three add to no more than four times
+    /// the wall time.
+    #[tokio::test]
+    async fn stage_sums_cover_every_worker_and_leave_out_the_permit_wait() {
+        let f = build(main_spec()).await;
+        for permits in [4usize, 1] {
+            let (on, _) = budgeted(
+                params(input_estimate(&f) * 2, 4),
+                Some(permits),
+                StepProbe::counting(),
+            );
+            let (spilled, unit) = spill(&f, &on).await;
+            assert_eq!(spilled.workers, 4);
+            assert!(spilled.groups >= 20, "{} groups", spilled.groups);
+            let cpu = on.cpu.snapshot();
+            let sums = stage_sums(&spilled);
+            let total: u64 = sums.iter().sum();
+            let wall = spilled.spill_wall_ns;
+            println!("{permits} permits: stage sums {sums:?} of {wall} ns, {cpu:?}");
+            assert!(sums.iter().all(|&ns| ns > 0), "{sums:?}");
+            assert!(total <= 4 * wall, "{sums:?} past 4 times {wall}");
+            assert!(
+                sums[0] + sums[1] <= cpu.busy_ns,
+                "{sums:?} hold more than the steps' {cpu:?}"
+            );
+            assert!(total >= cpu.busy_ns / 10 * 7, "{sums:?} of {cpu:?}");
+            drop(spilled);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
+    }
+
+    /// A store that takes 40 ms per GET, one GET at a time, on a paused
+    /// clock that only the store's delay moves: the ten delays are the
+    /// spill's whole wall time and its fetch wait, and none of the three
+    /// stage sums holds any of them. With no delay all five are zero.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_fetch_raises_the_fetch_wait_and_no_stage_sum() {
+        let f = build(window_spec()).await;
+        let config = CompactorConfig {
+            input_read_concurrency: 1,
+            ..CompactorConfig::default()
+        };
+        for (delay_ms, delayed) in [(0u64, 0u64), (40, WINDOW_INPUTS as u64)] {
+            let delay = std::time::Duration::from_millis(delay_ms);
+            f.store.set_delay(delay);
+            let unit = unit_dir();
+            let spilled = spill_with(
+                &f,
+                &config,
+                &params(u64::MAX, 1),
+                &unit,
+                Arc::new(ByteAllowance::new(u64::MAX)),
+            )
+            .await
+            .expect("spill");
+            assert_eq!(f.store.delayed.load(Ordering::Relaxed), delayed);
+            let waited = delay.as_nanos() as u64 * delayed;
+            assert_eq!(
+                (spilled.spill_wall_ns, spilled.fetch_wait_ns),
+                (waited, waited)
+            );
+            assert_eq!(stage_sums(&spilled), [0, 0, 0], "at {delay:?} per GET");
             drop(spilled);
             std::fs::remove_dir_all(&unit).expect("cleanup");
         }
@@ -5182,6 +5382,7 @@ mod tests {
                     blocks: 0,
                     fragment_costs: FragmentCosts::new(),
                     run_tally: RunTally::default(),
+                    stages: StageTimes::default(),
                 },
                 noted_scratch_bytes: 0,
             };
