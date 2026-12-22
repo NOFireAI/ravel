@@ -2059,6 +2059,9 @@ pub struct S1cTerm {
 pub struct S1cOutput {
     pub output: OutputKey,
     pub source_objects: u64,
+    /// Bytes of the served objects the output was seeded from: its part of
+    /// the cell's live bytes.
+    pub live_bytes: u64,
     pub inputs: u64,
     pub input_rows_max: u64,
     /// Rows the seed ordered by event time ([`SeededOutput::ts_fallback_rows`]).
@@ -2253,7 +2256,7 @@ impl S1cOutput {
         format!(
             " range_workers={} worker_budget_share_derived={} scatter_refused={} \
              off_route_runs={} index_on_range_workers={} index_off_range_workers={} \
-             index_off_range_workers_pin={} exactness_runs={}",
+             index_off_range_workers_pin={} exactness_runs={} live_bytes={}",
             self.scatter
                 .as_ref()
                 .map_or_else(|| "none".to_string(), |s| s.range_workers.to_string()),
@@ -2269,6 +2272,7 @@ impl S1cOutput {
             self.range_workers_off_pin
                 .map_or_else(|| "none".to_string(), |w| w.to_string()),
             self.exactness_runs,
+            self.live_bytes,
         )
     }
 
@@ -2280,6 +2284,12 @@ impl S1cOutput {
             .zip(&self.range_workers_off)
             .filter(|(on, off)| **on > 0 && **off > 0 && on != off)
             .count() as u64
+    }
+
+    /// Every run took [`Self::route`], and no repeat's pair ran on different
+    /// range worker counts.
+    pub fn cpu_paired(&self) -> bool {
+        self.off_route_runs == 0 && self.range_worker_mismatches() == 0
     }
 
     /// `s1c_input_settings ...`: what the output's seeded inputs carried.
@@ -2889,6 +2899,7 @@ async fn analyse(
     let mut out = S1cOutput {
         output: seeded.output,
         source_objects: seeded.source_objects,
+        live_bytes: seeded.source_bytes,
         inputs: seeded.inputs,
         input_rows_max: seeded.input_rows_max,
         ts_fallback_rows: seeded.ts_fallback_rows,
@@ -3063,20 +3074,20 @@ pub struct S1cCell {
 }
 
 impl S1cCell {
-    /// Each repeat's CPU summed over outputs: `(on, off)`.
+    /// Each repeat's CPU summed over every output, whatever its route:
+    /// `(on, off)`.
     pub fn cpu_per_repeat(&self) -> (Vec<f64>, Vec<f64>) {
-        let n = self
-            .outputs
+        cpu_sums(&self.outputs.iter().collect::<Vec<_>>())
+    }
+
+    /// The outputs `route` built whose CPU pairs compare one route on one
+    /// range worker count ([`S1cOutput::cpu_paired`]): the ones the route's
+    /// CPU figure is taken over.
+    pub fn cpu_outputs(&self, route: S1cRoute) -> Vec<&S1cOutput> {
+        self.outputs
             .iter()
-            .map(|o| o.cpu_on_s.len().min(o.cpu_off_s.len()))
-            .min()
-            .unwrap_or(0);
-        let sum = |pick: fn(&S1cOutput) -> &Vec<f64>| -> Vec<f64> {
-            (0..n)
-                .map(|r| self.outputs.iter().map(|o| pick(o)[r]).sum())
-                .collect()
-        };
-        (sum(|o| &o.cpu_on_s), sum(|o| &o.cpu_off_s))
+            .filter(|o| o.route == route && o.cpu_paired())
+            .collect()
     }
 
     /// The level-2 worker counts the outputs ran, each once, ascending.
@@ -3362,6 +3373,21 @@ impl S1cPartClosing {
     }
 }
 
+/// Each repeat's CPU summed over `outputs`: `(on, off)`.
+fn cpu_sums(outputs: &[&S1cOutput]) -> (Vec<f64>, Vec<f64>) {
+    let n = outputs
+        .iter()
+        .map(|o| o.cpu_on_s.len().min(o.cpu_off_s.len()))
+        .min()
+        .unwrap_or(0);
+    let sum = |pick: fn(&S1cOutput) -> &Vec<f64>| -> Vec<f64> {
+        (0..n)
+            .map(|r| outputs.iter().map(|o| pick(o)[r]).sum())
+            .collect()
+    };
+    (sum(|o| &o.cpu_on_s), sum(|o| &o.cpu_off_s))
+}
+
 /// The build CPU in µs per row: the median over repeats of each repeat's
 /// index-on CPU minus its index-off CPU, over `rows`.
 pub fn build_cpu_us_per_row(on_s: &[f64], off_s: &[f64], rows: u64) -> Option<f64> {
@@ -3372,9 +3398,9 @@ pub fn build_cpu_us_per_row(on_s: &[f64], off_s: &[f64], rows: u64) -> Option<f6
     crate::t13::median(&diffs).map(|d| d * 1e6 / rows as f64)
 }
 
-/// The figures a cell with the scatter route on reports after the others:
-/// outputs and rows by the route that built them. `s1c_two_level_outputs` is
-/// one of every cell's.
+/// The outputs and rows by the route that built them, which a cell with the
+/// scatter route on reports after the others, before [`s1c_route_figures`].
+/// `s1c_two_level_outputs` is one of every cell's.
 const S1C_ROUTE_FIGURES: [&str; 5] = [
     "s1c_scatter_outputs",
     "s1c_single_outputs",
@@ -3383,9 +3409,94 @@ const S1C_ROUTE_FIGURES: [&str; 5] = [
     "s1c_single_rows",
 ];
 
+/// The routes and the name each one's figures carry.
+const S1C_ROUTE_STEMS: [(S1cRoute, &str); 3] = [
+    (S1cRoute::Scatter, "s1c_scatter"),
+    (S1cRoute::TwoLevel, "s1c_two_level"),
+    (S1cRoute::Single, "s1c_single"),
+];
+
+/// Outputs left out of their route's CPU figure ([`S1cOutput::cpu_paired`]).
+const S1C_CPU_EXCLUDED: &str = "s1c_cpu_excluded_outputs";
+
+/// The index share and build CPU of each route's outputs, with the scatter
+/// route on: `<route>_ci_share` is the route's index bytes over the live
+/// bytes of its outputs, and `<route>_build_cpu_us_per_row` is
+/// [`build_cpu_us_per_row`] over the rows of [`S1cCell::cpu_outputs`]. Each
+/// has no value when the count before it, `<route>_live_bytes` or
+/// `<route>_cpu_outputs`, is 0 ([`s1c_route_empty`]).
+fn s1c_route_figures(cell: &S1cCell) -> Vec<(String, Option<f64>)> {
+    let mut v = Vec::new();
+    for (route, stem) in S1C_ROUTE_STEMS {
+        let on_route = || cell.outputs.iter().filter(|o| o.route == route);
+        let live: u64 = on_route().map(|o| o.live_bytes).sum();
+        let index: u64 = on_route().map(|o| o.index_bytes).sum();
+        let timed = cell.cpu_outputs(route);
+        let (on, off) = cpu_sums(&timed);
+        let rows = timed.iter().map(|o| o.rows).sum();
+        v.push((format!("{stem}_index_bytes"), Some(index as f64)));
+        v.push((format!("{stem}_live_bytes"), Some(live as f64)));
+        v.push((
+            format!("{stem}_ci_share"),
+            (live > 0).then(|| index as f64 / live as f64),
+        ));
+        v.push((format!("{stem}_cpu_outputs"), Some(timed.len() as f64)));
+        v.push((
+            format!("{stem}_build_cpu_us_per_row"),
+            build_cpu_us_per_row(&on, &off, rows),
+        ));
+    }
+    let excluded = cell.outputs.iter().filter(|o| !o.cpu_paired()).count();
+    v.push((S1C_CPU_EXCLUDED.to_string(), Some(excluded as f64)));
+    v
+}
+
+/// The names of [`s1c_route_figures`], in order.
+fn s1c_route_figure_names() -> Vec<String> {
+    let mut v = Vec::new();
+    for (_, stem) in S1C_ROUTE_STEMS {
+        for f in [
+            "index_bytes",
+            "live_bytes",
+            "ci_share",
+            "cpu_outputs",
+            "build_cpu_us_per_row",
+        ] {
+            v.push(format!("{stem}_{f}"));
+        }
+    }
+    v.push(S1C_CPU_EXCLUDED.to_string());
+    v
+}
+
+/// True when `name` is a route's index share or build CPU and `figures` hold
+/// the count it is taken over once, at 0: the figure then has no value and is
+/// not missing.
+fn s1c_route_empty(figures: &[Figure], name: &str) -> bool {
+    S1C_ROUTE_STEMS.iter().any(|(_, stem)| {
+        let over = match name.strip_prefix(stem) {
+            Some("_ci_share") => format!("{stem}_live_bytes"),
+            Some("_build_cpu_us_per_row") => format!("{stem}_cpu_outputs"),
+            _ => return false,
+        };
+        let mut hits = figures.iter().filter(|f| f.name == over);
+        matches!((hits.next(), hits.next()), (Some(f), None) if f.value == Some(0.0))
+    })
+}
+
+/// `f`'s [`super::figure_line`]; a route figure with nothing to take it over
+/// ([`s1c_route_empty`]) reads `none`, not `missing`.
+pub fn s1c_figure_line(figures: &[Figure], f: &Figure) -> String {
+    if f.value.is_none() && s1c_route_empty(figures, &f.name) {
+        format!("figure {} none", f.name)
+    } else {
+        super::figure_line(f)
+    }
+}
+
 /// The figure names a cell reports, in order, for coverage `tokens` and the
-/// registered totals `expect_rows`; with `scatter_route`, the outputs and
-/// rows by route too.
+/// registered totals `expect_rows`; with `scatter_route`, the outputs, rows,
+/// index share and build CPU by route too.
 pub fn s1c_figure_names(
     tokens: &[String],
     expect_rows: &[ExpectRows],
@@ -3435,6 +3546,7 @@ pub fn s1c_figure_names(
     );
     if scatter_route {
         v.extend(S1C_ROUTE_FIGURES.iter().map(|s| s.to_string()));
+        v.extend(s1c_route_figure_names());
     }
     v
 }
@@ -3446,7 +3558,7 @@ pub fn s1c_figures(cell: &S1cCell, tokens: &[String], expect_rows: &[ExpectRows]
     let max = |f: fn(&S1cOutput) -> u64| -> u64 { outs.iter().map(f).max().unwrap_or(0) };
     let mut figs = Vec::new();
     let mut put = |name: String, value: Option<f64>| {
-        let noisy = name == "s1c_build_cpu_us_per_row"
+        let noisy = name.ends_with("_build_cpu_us_per_row")
             && value.is_some_and(|v| !(v.is_finite() && v >= 0.0));
         figs.push(Figure { name, value, noisy });
     };
@@ -3577,12 +3689,16 @@ pub fn s1c_figures(cell: &S1cCell, tokens: &[String], expect_rows: &[ExpectRows]
         for (name, v) in S1C_ROUTE_FIGURES.iter().zip(values) {
             put(name.to_string(), Some(v as f64));
         }
+        for (name, v) in s1c_route_figures(cell) {
+            put(name, v);
+        }
     }
     figs
 }
 
 /// True when every name of [`s1c_figure_names`] appears exactly once with a
-/// value and nothing else appears.
+/// value, or without one where [`s1c_route_empty`] says there is none, and
+/// nothing else appears.
 pub fn s1c_complete(
     figures: &[Figure],
     tokens: &[String],
@@ -3593,7 +3709,8 @@ pub fn s1c_complete(
     figures.len() == names.len()
         && names.iter().all(|name| {
             let mut hits = figures.iter().filter(|f| f.name == *name);
-            matches!((hits.next(), hits.next()), (Some(f), None) if f.value.is_some())
+            matches!((hits.next(), hits.next()), (Some(f), None)
+                if f.value.is_some() || s1c_route_empty(figures, name))
         })
 }
 
@@ -3601,18 +3718,21 @@ pub fn s1c_complete(
 /// default-server geometry, the one row it gates, and the scatter bands only
 /// with the scatter route on.
 pub fn s1c_band_lines(budget_bytes: u64, parts: S1cPartsKind, scatter_route: bool) -> Vec<String> {
+    let (ci_share, build_cpu) = decided_figures(scatter_route);
     let mut v = vec![
         "s1c_band s1c_exactness_mismatches GO 0 STOP any".to_string(),
         "s1c_band s1c_expect_rows GO equal STOP any difference".to_string(),
         "s1c_band s1c_<token>_outputs_indexed GO >= --expect-indexed, fewer is between, no STOP"
             .to_string(),
-        format!("s1c_band s1c_ci_share GO <= {S1C_GO_SHARE} STOP > {S1C_STOP_SHARE}"),
+        format!("s1c_band {ci_share} GO <= {S1C_GO_SHARE} STOP > {S1C_STOP_SHARE}"),
         format!("s1c_band s1c_tracked_peak_max GO <= {budget_bytes} STOP > {budget_bytes}"),
         format!(
-            "s1c_band s1c_build_cpu_us_per_row GO <= {S1C_GO_CPU_US_PER_ROW} STOP > \
+            "s1c_band {build_cpu} GO <= {S1C_GO_CPU_US_PER_ROW} STOP > \
              {S1C_STOP_CPU_US_PER_ROW}, decided only at --repeat >= {S1C_CPU_MIN_REPEAT}{}",
             if scatter_route {
-                " and with every run of each output on that output's route"
+                " and with every run of each output on that output's route and each pair on one \
+                 range worker count (an output off either is out of the figure and counted in \
+                 s1c_cpu_excluded_outputs)"
             } else {
                 ""
             }
@@ -3664,6 +3784,12 @@ pub fn s1c_band_lines(budget_bytes: u64, parts: S1cPartsKind, scatter_route: boo
         v.push(
             "s1c_band s1c_single_outputs s1c_two_level_outputs s1c_scatter_rows \
              s1c_two_level_rows s1c_single_rows reported, no band"
+                .to_string(),
+        );
+        v.push(
+            "s1c_band s1c_ci_share s1c_build_cpu_us_per_row (pooled over every route) and each \
+             route's index_bytes live_bytes cpu_outputs, with the two-level and single ci_share \
+             and build_cpu_us_per_row, reported, no band"
                 .to_string(),
         );
     }
@@ -3721,6 +3847,18 @@ pub struct S1cGates<'a> {
     pub mixed_worker_pairs: Vec<String>,
 }
 
+/// The figures the `ci_share` and `cpu` rows decide on. With the scatter
+/// route on, the scatter outputs' own: outputs on another route would
+/// otherwise dilute the scatter builder's share and CPU, and the pooled
+/// figures are reported only.
+fn decided_figures(scatter_route: bool) -> (&'static str, &'static str) {
+    if scatter_route {
+        ("s1c_scatter_ci_share", "s1c_scatter_build_cpu_us_per_row")
+    } else {
+        ("s1c_ci_share", "s1c_build_cpu_us_per_row")
+    }
+}
+
 /// One `ci_decide s1c.<row>` line per gated row, then the cell's decision:
 /// GO only when every gated row is GO, STOP when any is STOP, EXPERIMENTAL
 /// otherwise; `None` when a gated figure is missing. A noisy CPU figure, or
@@ -3730,7 +3868,8 @@ pub struct S1cGates<'a> {
 /// ([`S1cCell::order_offenders`]), or with an output whose builder reported
 /// NotBuilt ([`S1cCell::not_built`]) is EXPERIMENTAL at best. With the scatter
 /// route on the routes are what the cell measures, so `--expect-route any`
-/// prints no route row, and the cell is EXPERIMENTAL at best when no output
+/// prints no route row, the `ci_share` and `cpu` rows decide on the scatter
+/// outputs alone ([`decided_figures`]), and the cell is EXPERIMENTAL at best when no output
 /// took the route, when an output's index-on and index-off runs took
 /// different routes ([`S1cCell::mixed_route_pairs`]) or ran different range
 /// worker counts ([`S1cCell::mixed_worker_pairs`]), and, for S1, without the
@@ -3755,6 +3894,13 @@ pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Opt
                     shown(*v)
                 ));
                 decisions.push(Some(d));
+            }
+            (Some(_), None) if s1c_route_empty(figures, name) => {
+                lines.push(format!(
+                    "ci_decide s1c.{row} EXPERIMENTAL {name}=none (no output to take it over; \
+                     {bands})"
+                ));
+                decisions.push(Some(Decision::Experimental));
             }
             _ => {
                 lines.push(format!(
@@ -3806,9 +3952,10 @@ pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Opt
             },
         );
     }
+    let (ci_share, build_cpu) = decided_figures(gates.scatter_route);
     row(
         "ci_share",
-        "s1c_ci_share",
+        ci_share,
         &format!("GO <= {S1C_GO_SHARE}, STOP > {S1C_STOP_SHARE}"),
         &|v| decide_band(v, S1C_GO_SHARE, S1C_STOP_SHARE),
     );
@@ -3848,7 +3995,7 @@ pub fn s1c_decide(figures: &[Figure], gates: &S1cGates<'_>) -> (Vec<String>, Opt
             gates.repeat
         )
     };
-    row("cpu", "s1c_build_cpu_us_per_row", &cpu_bands, &move |v| {
+    row("cpu", build_cpu, &cpu_bands, &move |v| {
         if decided {
             decide_band(v, S1C_GO_CPU_US_PER_ROW, S1C_STOP_CPU_US_PER_ROW)
         } else {
@@ -4505,6 +4652,7 @@ mod tests {
                 ingest_hour_bucket: 1,
             },
             source_objects: 0,
+            live_bytes: 0,
             inputs: 0,
             input_rows_max: 0,
             ts_fallback_rows: 0,
@@ -4655,6 +4803,119 @@ mod tests {
         assert!(e.contains("single-level"), "{e}");
         tracker.note_stored_target_flush();
         assert!(closes.check(&tracker, true).is_err());
+    }
+
+    /// A seeded single-level output of 2,000 rows, and a geometry that cuts it
+    /// into small parts.
+    async fn small_output(name: &str) -> (SeededOutput, S1cGeometry) {
+        const HOUR: u32 = 495_000;
+        let resource = vec![("service.name".to_string(), AttrValue::Str("svc".into()))];
+        let base = i64::from(HOUR) * NS_PER_HOUR;
+        let tenant = TenantHash([7; 16]);
+        let mut w = RlogWriter::new(
+            RlogConfig::default(),
+            ObjectIdentity {
+                tenant_hash: tenant.0,
+                shard: 0,
+                writer_id: [0x51; 16],
+                writer_epoch: 1,
+                writer_seq: 1,
+            },
+        );
+        for n in 0..2_000i64 {
+            w.push(LogRecord {
+                stream_id: ravel_types::logstream::log_stream_id(&resource, "s1c", "1", &[]),
+                stream_attrs: ravel_logseg::stream_attrs_bytes(&resource, "s1c", "1", &[]),
+                ts_ns: base + n * 1_000,
+                observed_ts_ns: base + n * 1_000,
+                severity_num: 9,
+                severity_text: String::new(),
+                body: format!("request r{n}"),
+                trace_id: None,
+                span_id: None,
+                flags: 0,
+                attrs: Vec::new(),
+            })
+            .expect("push");
+        }
+        let dir =
+            std::env::temp_dir().join(format!("ravel-s1c-unit-{}-{name}", std::process::id()));
+        let mut g = S1cGeometry::production(false, Some(32 << 30), dir, Some(1));
+        g.memory_target_bytes = 16 << 10;
+        g.stored_target_bytes = g.memory_target_bytes;
+        let key = OutputKey {
+            shard: 0,
+            ingest_hour_bucket: HOUR,
+        };
+        let src = S1cSource {
+            key: "source".into(),
+            declared: Vec::new(),
+        };
+        let bytes = Bytes::from(w.finish().expect("finish"));
+        let seeded = seed_output(tenant, key, &g, &[(src, bytes)])
+            .await
+            .expect("seed");
+        (seeded, g)
+    }
+
+    /// Every index-on run's index is compared with the census: a count wrong
+    /// in the third run alone is a mismatch of the output and stops the
+    /// exactness row, and a run without an index is not counted as checked.
+    #[tokio::test]
+    async fn exactness_is_checked_on_every_index_on_run() {
+        let (seeded, g) = small_output("exact").await;
+        let clean = run_output(&seeded, &g, &[], 3).await.expect("run");
+        assert_eq!((clean.mismatches, clean.exactness_runs), (0, 3));
+        assert!(clean.indexed_terms > 0, "{}", clean.line());
+
+        let bad = run_output_with(&seeded, &g, &[], 3, |pass, run| {
+            if pass == 2
+                && let [CountIndexResult::Built(built)] = run.results.as_mut_slice()
+            {
+                built.terms[0].rows_total += 1;
+            }
+        })
+        .await
+        .expect("run");
+        assert_eq!((bad.mismatches, bad.exactness_runs), (1, 3));
+        let cell = S1cCell {
+            geometry: g.clone(),
+            live_bytes: seeded.source_bytes,
+            outputs: vec![bad],
+        };
+        let (lines, d) = s1c_decide(&s1c_figures(&cell, &[], &[]), &gates(5));
+        assert_eq!(d, Some(Decision::Stop), "{lines:#?}");
+        assert!(
+            lines[0].starts_with("ci_decide s1c.exactness STOP s1c_exactness_mismatches=1 "),
+            "{lines:#?}"
+        );
+
+        let missing = run_output_with(&seeded, &g, &[], 2, |pass, run| {
+            if pass == 1 {
+                run.results = vec![CountIndexResult::NotBuilt { reason: "test" }];
+            }
+        })
+        .await
+        .expect("run");
+        assert_eq!((missing.mismatches, missing.exactness_runs), (0, 1));
+    }
+
+    /// A later run whose parts are not the first run's is compared with a
+    /// census of its own parts; one with the same parts, with the first's.
+    #[tokio::test]
+    async fn a_later_run_with_other_parts_gets_its_own_census() {
+        let (seeded, g) = small_output("other-parts").await;
+        let mut first = run_output(&seeded, &g, &[], 1).await.expect("run");
+        let run = compact_once(&seeded, &g, true, None).await.expect("run");
+        let (_, parts) = covered_objects(&run.store, &seeded).await.expect("parts");
+        assert!(parts.len() > 1);
+        // The first run's census emptied: only a census of its own parts
+        // still finds the run exact.
+        first.census_passing.clear();
+        let own = later_run_mismatches(&run, &seeded, &[], &first).await;
+        assert_eq!(own, Ok(Some(0)));
+        let reused = later_run_mismatches(&run, &seeded, &parts, &first).await;
+        assert_eq!(reused, Ok(Some(first.indexed_terms)));
     }
 
     #[test]

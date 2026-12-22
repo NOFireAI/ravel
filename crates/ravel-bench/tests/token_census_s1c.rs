@@ -21,6 +21,7 @@ use ravel_codec::count_index::{CountStream, MIN_SHARE_BYTES, merge_scratch_bytes
 use ravel_logseg::footer::{SortBucketWidth, SortDescriptor, SortKeyColumn, SortKeyType};
 use ravel_logseg::key_index::KeyType;
 use ravel_logseg::{AttrValue, BloomScope, LogRecord, ObjectIdentity, RlogConfig, RlogWriter};
+use ravel_maintain::compact::{UnitGrant, route_unit_estimate};
 use ravel_maintain::{CountIndexReport, MergeMemoryTracker, RequestLedger};
 use ravel_object_store::{GetRange, ObjectStoreBackend, list_all};
 use ravel_types::declared_stats::DeclaredStatType;
@@ -1937,6 +1938,8 @@ async fn a_scatter_output_is_exact_and_the_s1_cell_goes() {
         ("builders_per_output", "3"),
         ("grant_unit_concurrency", "1"),
         ("grant_core_share", "3"),
+        ("scatter_lifetime_check", "not_run"),
+        ("index_off_range_workers_source", "index_on_plan"),
     ] {
         assert_eq!(field(&stamp, name), want, "{name}: {stamp}");
     }
@@ -2006,8 +2009,9 @@ async fn a_scatter_output_mismatch_stops_the_s1_cell() {
 }
 
 /// Cell S1 over an output the geometry keeps single-level: the route is on
-/// and nothing took it, so the scatter row, and with it the cell, is between
-/// although every other row is GO.
+/// and nothing took it, so the scatter row and the two rows read off scatter
+/// outputs, and with them the cell, are between although every other row is
+/// GO.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_s1_cell_with_no_scatter_output_is_between() {
     if too_few_cores() {
@@ -2036,15 +2040,15 @@ async fn an_s1_cell_with_no_scatter_output_is_between() {
     assert_eq!(field(&stamp, "scatter_outputs"), "0");
     let (lines, decision) = decide_s1(&cell, &totals(ROWS_PER_OUTPUT));
     assert_eq!(decision, Some(Decision::Experimental), "{line}\n{lines:#?}");
-    let not_go: Vec<&String> = lines
-        .iter()
-        .filter(|l| l.starts_with("ci_decide ") && !l.contains(" GO "))
-        .collect();
     assert_eq!(
-        not_go,
+        not_go(&lines),
         [
+            "ci_decide s1c.ci_share EXPERIMENTAL s1c_scatter_ci_share=none (no output to take it \
+             over; GO <= 0.02, STOP > 0.04)",
+            "ci_decide s1c.cpu EXPERIMENTAL s1c_scatter_build_cpu_us_per_row=none (no output to \
+             take it over; GO <= 2.5, STOP > 4)",
             "ci_decide s1c.scatter_outputs EXPERIMENTAL s1c_scatter_outputs=0 (GO >= 1, 0 is \
-          between: no output took the scatter route, no STOP)"
+             between: no output took the scatter route, no STOP)"
         ],
         "{lines:#?}"
     );
@@ -2069,10 +2073,215 @@ async fn a_pair_on_two_routes_does_not_decide_the_cpu_row() {
     let (lines, decision) = decide_s1(&cell, &totals(INTERLEAVED_ROWS));
     assert_eq!(decision, Some(Decision::Experimental), "{line}\n{lines:#?}");
     let cpu = format!(
-        "ci_decide s1c.cpu EXPERIMENTAL s1c_build_cpu_us_per_row=0 (reported, not decided: runs \
-         off their output's route in 0/{HOUR}=1; "
+        "ci_decide s1c.cpu EXPERIMENTAL s1c_scatter_build_cpu_us_per_row=none (no output to take \
+         it over; reported, not decided: runs off their output's route in 0/{HOUR}=1; "
     );
     assert!(lines.iter().any(|l| l.starts_with(&cpu)), "{lines:#?}");
+    let figs = s1c_figures(&cell, &tokens(), &[]);
+    assert_eq!(value(&figs, "s1c_two_level_cpu_outputs"), 0.0);
+    assert_eq!(value(&figs, "s1c_cpu_excluded_outputs"), 1.0);
+}
+
+/// A mixed S1 cell: `scatter` as it ran, beside two single-level outputs of
+/// the same rows and live bytes in later hours. Every output's build CPU is
+/// 1 µs per row and its index 1 % of its live bytes. Also the cell's totals.
+fn mixed_cell(g: &S1cGeometry, mut scatter: S1cOutput) -> (S1cCell, Vec<ExpectRows>) {
+    assert_eq!(scatter.route, S1cRoute::Scatter, "{}", scatter.line());
+    scatter.index_bytes = scatter.live_bytes / 100;
+    set_cpu_us_per_row(&mut scatter, 1.0);
+    let mut outputs = vec![scatter.clone()];
+    for i in 1..3 {
+        let mut o = scatter.clone();
+        o.output.ingest_hour_bucket += i;
+        o.route = S1cRoute::Single;
+        o.scatter = None;
+        o.range_workers_on = vec![0];
+        o.range_workers_off = vec![0];
+        o.range_workers_off_pin = None;
+        outputs.push(o);
+    }
+    let mut expects = totals(INTERLEAVED_ROWS);
+    for e in &mut expects {
+        e.rows *= 3;
+    }
+    let cell = S1cCell {
+        geometry: g.clone(),
+        live_bytes: outputs.iter().map(|o| o.live_bytes).sum(),
+        outputs,
+    };
+    (cell, expects)
+}
+
+/// One repeat whose index-on run took `us` µs per row more than its
+/// index-off run.
+fn set_cpu_us_per_row(o: &mut S1cOutput, us: f64) {
+    o.cpu_off_s = vec![1.0];
+    o.cpu_on_s = vec![1.0 + us * o.rows as f64 / 1e6];
+}
+
+/// The `ci_decide` lines that are not GO.
+fn not_go(lines: &[String]) -> Vec<&str> {
+    lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.starts_with("ci_decide ") && l.split_whitespace().nth(2) != Some("GO"))
+        .collect()
+}
+
+/// In a cell of one scatter and two single-level outputs, the cpu and
+/// ci_share rows read the scatter output alone: past STOP there and inside GO
+/// over the pool, each row, and with it the cell, is STOP; past STOP on the
+/// single-level outputs and inside GO on the scatter one, the cell is GO.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mixed_s1_cell_decides_on_its_scatter_outputs() {
+    if too_few_cores() {
+        return;
+    }
+    let g = scatter_geometry("mixed");
+    let scatter = scatter_cell(&g).await.outputs.remove(0);
+    let (base, expects) = mixed_cell(&g, scatter);
+    let (lines, decision) = decide_s1(&base, &expects);
+    assert_eq!(decision, Some(Decision::Go), "{lines:#?}");
+    let near = |figs: &[Figure], name: &str, want: f64| {
+        let got = value(figs, name);
+        assert!((got - want).abs() < 1e-3, "{name}: {got}, want {want}");
+    };
+
+    // CPU: 5 µs per row on the scatter output, 0.5 on the others: 2 pooled.
+    let mut cell = base.clone();
+    set_cpu_us_per_row(&mut cell.outputs[0], 5.0);
+    set_cpu_us_per_row(&mut cell.outputs[1], 0.5);
+    set_cpu_us_per_row(&mut cell.outputs[2], 0.5);
+    let figs = s1c_figures(&cell, &tokens(), &expects);
+    near(&figs, "s1c_build_cpu_us_per_row", 2.0);
+    near(&figs, "s1c_scatter_build_cpu_us_per_row", 5.0);
+    near(&figs, "s1c_single_build_cpu_us_per_row", 0.5);
+    assert_eq!(value(&figs, "s1c_scatter_cpu_outputs"), 1.0);
+    assert_eq!(value(&figs, "s1c_single_cpu_outputs"), 2.0);
+    let (lines, decision) = decide_s1(&cell, &expects);
+    assert_eq!(decision, Some(Decision::Stop), "{lines:#?}");
+    let bad = not_go(&lines);
+    assert_eq!(bad.len(), 1, "{lines:#?}");
+    assert!(
+        bad[0].starts_with("ci_decide s1c.cpu STOP s1c_scatter_build_cpu_us_per_row="),
+        "{lines:#?}"
+    );
+
+    // Index share: 5 % on the scatter output, 0.2 % on the others: 1.8 %
+    // pooled.
+    let mut cell = base.clone();
+    let live = cell.outputs[0].live_bytes;
+    cell.outputs[0].index_bytes = live / 20;
+    cell.outputs[1].index_bytes = live / 500;
+    cell.outputs[2].index_bytes = live / 500;
+    let figs = s1c_figures(&cell, &tokens(), &expects);
+    near(&figs, "s1c_ci_share", 0.018);
+    near(&figs, "s1c_scatter_ci_share", 0.05);
+    near(&figs, "s1c_single_ci_share", 0.002);
+    assert_eq!(value(&figs, "s1c_scatter_live_bytes"), live as f64);
+    assert_eq!(value(&figs, "s1c_single_live_bytes"), 2.0 * live as f64);
+    let (lines, decision) = decide_s1(&cell, &expects);
+    assert_eq!(decision, Some(Decision::Stop), "{lines:#?}");
+    let bad = not_go(&lines);
+    assert_eq!(bad.len(), 1, "{lines:#?}");
+    assert!(
+        bad[0].starts_with("ci_decide s1c.ci_share STOP s1c_scatter_ci_share=0.0"),
+        "{lines:#?}"
+    );
+
+    // The other way round: only the single-level outputs are past STOP.
+    let mut cell = base;
+    for o in &mut cell.outputs[1..] {
+        set_cpu_us_per_row(o, 50.0);
+        o.index_bytes = o.live_bytes / 4;
+    }
+    let figs = s1c_figures(&cell, &tokens(), &expects);
+    assert!(value(&figs, "s1c_build_cpu_us_per_row") > 4.0);
+    assert!(value(&figs, "s1c_ci_share") > 0.04);
+    let (lines, decision) = decide_s1(&cell, &expects);
+    assert_eq!(decision, Some(Decision::Go), "{lines:#?}");
+}
+
+/// The route sizes its range workers with the builder budget taken out only
+/// when it builds an index. At a budget that leaves the index-on run memory
+/// for two workers, an index-off run left alone plans three; the census runs
+/// it on two, in both run orders, and the line says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_off_run_takes_the_index_on_runs_range_workers() {
+    if too_few_cores() {
+        return;
+    }
+    let mut g = scatter_geometry("pinned-off");
+    // 3 MiB of the 16 MiB ceiling is left for the build: two workers of
+    // 8/3 x 512 KiB fit it, three do not.
+    g.budget_bytes = 13 << 20;
+    let (seeded, live_bytes) = seed_scatter(&g).await;
+    let run_g = g.for_output(&seeded).expect("grant");
+    let planned = |build: bool| {
+        let config = run_g.config(
+            build,
+            &CountIndexReport::new(),
+            &MergeMemoryTracker::new(),
+            &RequestLedger::new(),
+        );
+        let grant = UnitGrant {
+            units: 1,
+            ceiling: config.merge_resident_ceiling(),
+            core_share: S1cGeometry::run_core_share(&config),
+        };
+        route_unit_estimate(&config, 0, seeded.rows, &grant)
+            .expect("the route fits")
+            .range_workers
+    };
+    assert_eq!((planned(true), planned(false)), (2, 3));
+
+    let mut o = run_output(&seeded, &g, &tokens(), 2).await.expect("run");
+    let _ = std::fs::remove_dir_all(&g.scratch_dir);
+    let line = o.line();
+    assert_eq!(o.route, S1cRoute::Scatter, "{line}");
+    assert_eq!(field(&line, "off_route_runs"), "0");
+    assert_eq!(field(&line, "index_on_range_workers"), "2,2", "{line}");
+    assert_eq!(field(&line, "index_off_range_workers"), "2,2", "{line}");
+    assert_eq!(field(&line, "index_off_range_workers_pin"), "2");
+    assert_eq!(field(&line, "exactness_runs"), "2");
+    assert_eq!(field(&line, "mismatches"), "0");
+    assert_eq!(o.range_worker_mismatches(), 0);
+    set_cpu_us_per_row(&mut o, 1.0);
+
+    // A second scatter output, whose index-off run ran three workers all the
+    // same and whose pair reads far past STOP: it is out of the figure,
+    // counted and named, and the row is not decided.
+    let mut off = o.clone();
+    off.output.ingest_hour_bucket += 1;
+    off.range_workers_off = vec![2, 3];
+    set_cpu_us_per_row(&mut off, 100.0);
+    let cell = S1cCell {
+        geometry: g,
+        live_bytes: 2 * live_bytes,
+        outputs: vec![o, off],
+    };
+    let mut expects = totals(INTERLEAVED_ROWS);
+    for e in &mut expects {
+        e.rows *= 2;
+    }
+    let figs = s1c_figures(&cell, &tokens(), &expects);
+    let cpu = value(&figs, "s1c_scatter_build_cpu_us_per_row");
+    assert!((cpu - 1.0).abs() < 1e-3, "{cpu}");
+    assert_eq!(value(&figs, "s1c_scatter_cpu_outputs"), 1.0);
+    assert_eq!(value(&figs, "s1c_cpu_excluded_outputs"), 1.0);
+    assert_eq!(cell.mixed_worker_pairs(), [format!("0/{}=1", HOUR + 1)]);
+    let (lines, _) = decide_s1(&cell, &expects);
+    let want = format!(
+        "(reported, not decided: index-on and index-off runs on different range worker counts \
+         in 0/{}=1; ",
+        HOUR + 1
+    );
+    assert!(
+        lines.iter().any(|l| l
+            .starts_with("ci_decide s1c.cpu EXPERIMENTAL s1c_scatter_build_cpu_us_per_row=")
+            && l.contains(&want)),
+        "{lines:#?}"
+    );
 }
 
 /// Builder shares are one budget split equally: a summed share past the
@@ -2135,6 +2344,8 @@ fn cell_s1_runs_the_scatter_route_and_takes_the_operators_totals() {
         ("count_index_scatter_build", "on"),
         ("scatter_outputs", "0"),
         ("single_outputs", "3"),
+        ("scatter_lifetime_check", "not_run"),
+        ("index_off_range_workers_source", "index_on_plan"),
         ("server_count_index_deduction_bytes", "671088640"),
         ("cell", "S1"),
     ] {
@@ -2150,6 +2361,15 @@ fn cell_s1_runs_the_scatter_route_and_takes_the_operators_totals() {
     for prefix in [
         "figure s1c_scatter_outputs 0",
         "figure s1c_single_outputs 3",
+        "figure s1c_scatter_ci_share none",
+        "figure s1c_scatter_build_cpu_us_per_row none",
+        "figure s1c_two_level_ci_share none",
+        "figure s1c_cpu_excluded_outputs 0",
+        "s1c_band s1c_scatter_ci_share GO <= 0.02 STOP > 0.04",
+        "s1c_band s1c_scatter_build_cpu_us_per_row GO <= 2.5 STOP > 4, ",
+        "s1c_band s1c_ci_share s1c_build_cpu_us_per_row (pooled over every route) ",
+        "ci_decide s1c.ci_share EXPERIMENTAL s1c_scatter_ci_share=none ",
+        "ci_decide s1c.cpu EXPERIMENTAL s1c_scatter_build_cpu_us_per_row=none ",
         "s1c_band s1c_scatter_outputs GO >= 1, 0 is between ",
         "s1c_band route GO every output on --expect-route single, two-level or scatter, ",
         "s1c_band cell GO with --cell S1 and --expect-rows, ",

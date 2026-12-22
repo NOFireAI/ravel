@@ -881,7 +881,7 @@ async fn run_s1c(
     }
     let figs = s1c::s1c_figures(&cell, &tokens, &expect_rows);
     for f in &figs {
-        println!("{}", figure_line(f));
+        println!("{}", s1c::s1c_figure_line(&figs, f));
     }
     for line in s1c::s1c_band_lines(geometry.budget_bytes, parts, scatter_route) {
         println!("{line}");
