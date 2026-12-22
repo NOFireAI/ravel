@@ -27,12 +27,23 @@ done
 # (the documented bootstrap order: store qualify, then the first server start).
 # Such a bucket holds no tenant data (no t/ object), so its tenant is empty by
 # construction; the marker is pinned below, after qualify.
+# The key file is checked here, before anything is stopped or cleared.
+sb_tenancy_args
 pin_tenancy=0
-if [ -n "${RAVEL_SB_TENANT_HASH_KEY_FILE:-}" ] \
-  && ! sb_aws s3api head-object --bucket "$RAVEL_SB_BUCKET" --key sys/tenancy >/dev/null 2>&1; then
+tenancy_absent=0
+if [ -n "${RAVEL_SB_TENANT_HASH_KEY_FILE:-}" ]; then
+  head_err="$(sb_aws s3api head-object --bucket "$RAVEL_SB_BUCKET" --key sys/tenancy 2>&1 >/dev/null)" \
+    || case "$head_err" in
+      *"Not Found"* | *"(404)"* | *NoSuchKey*) tenancy_absent=1 ;;
+      *) sb_die "cannot read s3://$RAVEL_SB_BUCKET/sys/tenancy: $head_err" ;;
+    esac
+fi
+if [ "$tenancy_absent" = 1 ]; then
+  # An empty prefix lists no Contents key, or prints nothing at all (as
+  # data-size handles it): slurp, so either reads as 0.
   listing="$(sb_aws s3api list-objects-v2 --bucket "$RAVEL_SB_BUCKET" --prefix t/ --max-items 1 --output json)" \
     || sb_die "cannot list s3://$RAVEL_SB_BUCKET/t/ to check the unpinned bucket is empty"
-  [ "$(jq -r '(.Contents // []) | length' <<<"$listing")" = 0 ] \
+  [ "$(jq -s '[.[] | .Contents[]?] | length' <<<"$listing")" = 0 ] \
     || sb_die "s3://$RAVEL_SB_BUCKET has tenant data under t/ but no sys/tenancy marker: it is an unkeyed bucket, and a keyed run cannot use it"
   pin_tenancy=1
 else
