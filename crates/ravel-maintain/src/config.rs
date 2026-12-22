@@ -2558,8 +2558,10 @@ pub struct CompactorConfig {
     /// than on the range worker's own task. When set, the route's lifetime
     /// check also prices the unit with
     /// [`crate::compact::estimate_budgeted_route_secs`] in place of
-    /// [`crate::compact::estimate_route_secs`]. Default `false`, which runs
-    /// every step where it ran before the budget existed unless
+    /// [`crate::compact::estimate_route_secs`]. When set and
+    /// [`Self::rlog_unit_cpu_idle_cores`] is not, the unit also punches no
+    /// holes in the scratch it releases (issue #5385). Default `false`, which
+    /// runs every step where it ran before the budget existed unless
     /// [`Self::rlog_unit_cpu_low_priority`] moves a unit's steps to the
     /// maintenance CPU pool; ravel-server sets it from
     /// `--maintain-unit-cpu-budget`.
