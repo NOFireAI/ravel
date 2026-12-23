@@ -76,7 +76,6 @@
 
 use std::collections::BTreeMap;
 
-use futures::stream::{StreamExt, TryStreamExt, iter as stream_iter};
 use ravel_catalog::select_authoritative_compaction_records;
 use ravel_commit::keys;
 use ravel_object_store::{GetRange, ObjectStoreBackend};
@@ -92,6 +91,7 @@ use ravel_types::{Sample, Signal};
 
 use crate::bucket::Bucket;
 use crate::build::{BuiltPart, PartPut, PartPutRetry, put_part_with_ledger};
+use crate::catalog_load::load_in_input_order;
 use crate::claim_guard::{BucketClaim, Checkpoint, ClaimSkipReason, claim_bucket};
 use crate::clock::Clock;
 use crate::codec::{BuiltOutput, RsegCodec, SegmentCodec};
@@ -333,6 +333,7 @@ pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bo
         catalog_read_latency_ns_sum = l.catalog_read.latency_ns_sum,
         catalog_read_latency_ns_max = l.catalog_read.latency_ns_max,
         catalog_load_wall_ns = l.catalog_load_wall_ns,
+        catalog_load_in_flight_max = l.catalog_load_in_flight_max,
         catalog_decode_ns_sum = l.catalog_decode_ns_sum,
         prespill_listing_wall_ns = p.listing_wall_ns,
         prespill_gates_wall_ns = p.gates_wall_ns,
@@ -662,38 +663,32 @@ async fn rewrite_and_publish_guarded<C: SegmentCodec>(
 
     // Catalogs aligned one-to-one with `inputs` (canonical order): the merge
     // relies on that alignment for deterministic tie-breaking, same as
-    // compaction's pipeline. `buffered` (not `buffer_unordered`) keeps that
-    // alignment while `input_read_concurrency` catalog loads are in flight:
-    // it yields results in input order regardless of completion order.
+    // compaction's pipeline. `load_in_input_order` keeps that alignment while
+    // `input_read_concurrency` catalog loads are in flight, whatever order they
+    // finish in.
     //
     // The futures are built in a plain loop rather than a `.map()` closure:
     // a closure returning a future that borrows its `&InputRecord` argument is
     // inferred as higher-ranked over that lifetime, and its auto-traits then
-    // fail to leak through the stream adapter with "implementation of `FnOnce`
+    // fail to leak through the fan-out with "implementation of `FnOnce`
     // is not general enough" wherever the maintain loop is `tokio::spawn`ed.
     let mut pending = Vec::with_capacity(inputs.len());
     for input in &inputs {
         pending.push(load_input_catalog_noting_version::<C>(store, config, input));
     }
-    let mut catalogs: Vec<C::Catalog> = Vec::with_capacity(inputs.len());
-    {
+    let mut catalogs: Vec<C::Catalog> = {
         let load_wall = note_prespill(ledger, PrespillStep::InputSetCheckpoint);
-        let mut loads =
-            std::pin::pin!(stream_iter(pending).buffered(config.input_read_concurrency.max(1)));
         let mut load_state = C::LoadState::default();
-        let loaded = loop {
-            match loads.try_next().await {
-                Ok(Some(mut catalog)) => {
-                    C::admit_catalog(config, &mut load_state, &mut catalog);
-                    catalogs.push(catalog);
-                }
-                Ok(None) => break Ok(()),
-                Err(err) => break Err(err),
-            }
-        };
+        let loaded = load_in_input_order(
+            pending,
+            config.input_read_concurrency,
+            ledger,
+            |catalog: &mut C::Catalog| C::admit_catalog(config, &mut load_state, catalog),
+        )
+        .await;
         note_catalog_load_wall(ledger, load_wall);
-        loaded?;
-    }
+        loaded?
+    };
     // Both arms below pair inputs with catalogs by zipping, which stops at the
     // shorter side and would pass an input it never checked.
     if inputs.len() != catalogs.len() {
@@ -1729,7 +1724,7 @@ async fn reencode_and_publish(
             None,
         ),
         Signal::Logs => {
-            let pending = predecessor
+            let pending: Vec<_> = predecessor
                 .parts
                 .iter()
                 .zip(&part_keys)
@@ -1745,11 +1740,10 @@ async fn reencode_and_publish(
                         .await),
                         ok => ok,
                     }
-                });
-            let loaded: Result<Vec<_>> = stream_iter(pending)
-                .buffered(config.input_read_concurrency.max(1))
-                .try_collect()
-                .await;
+                })
+                .collect();
+            let loaded =
+                load_in_input_order(pending, config.input_read_concurrency, ledger, |_| {}).await;
             note_catalog_load_wall(ledger, load_wall);
             let catalogs = loaded?;
             let mut indexed_fields: Vec<String> = catalogs
@@ -1782,7 +1776,7 @@ async fn reencode_and_publish(
             (merged.parts, count_index)
         }
         Signal::Spans => {
-            let pending = predecessor
+            let pending: Vec<_> = predecessor
                 .parts
                 .iter()
                 .zip(&part_keys)
@@ -1798,11 +1792,10 @@ async fn reencode_and_publish(
                         .await),
                         ok => ok,
                     }
-                });
-            let loaded: Result<Vec<_>> = stream_iter(pending)
-                .buffered(config.input_read_concurrency.max(1))
-                .try_collect()
-                .await;
+                })
+                .collect();
+            let loaded =
+                load_in_input_order(pending, config.input_read_concurrency, ledger, |_| {}).await;
             note_catalog_load_wall(ledger, load_wall);
             let catalogs = loaded?;
             let parts = crate::rspan_codec::merge(
@@ -3321,5 +3314,159 @@ mod tests {
         .await;
         assert_unaddressable(result, &foreign);
         assert_eq!(read_record(&store).await, None, "nothing is published");
+    }
+
+    /// A codec that loads no object. Each load finishes after a delay that
+    /// puts it out of input order, each catalog remembers its input and its
+    /// place in the admission order, and the merge fails with both.
+    struct OrderCodec;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct OrderCatalog {
+        writer_seq: u64,
+        admitted: Option<u64>,
+    }
+
+    impl SegmentCodec for OrderCodec {
+        type Catalog = OrderCatalog;
+        type LoadState = u64;
+
+        async fn load_input_catalog(
+            _store: &dyn ObjectStoreBackend,
+            _config: &CompactorConfig,
+            input: &crate::read::InputRecord,
+        ) -> Result<OrderCatalog> {
+            let writer_seq = input.record.writer_seq;
+            tokio::time::sleep(std::time::Duration::from_millis(1 + writer_seq * 5 % 7)).await;
+            Ok(OrderCatalog {
+                writer_seq,
+                admitted: None,
+            })
+        }
+
+        fn admit_catalog(_: &CompactorConfig, state: &mut u64, catalog: &mut OrderCatalog) {
+            *state += 1;
+            catalog.admitted = Some(*state);
+        }
+
+        async fn build_parts(
+            _store: &dyn ObjectStoreBackend,
+            _config: &CompactorConfig,
+            _bucket: &Bucket,
+            _inputs: &[crate::read::InputRecord],
+            catalogs: Vec<OrderCatalog>,
+            _input_set_hash: &[u8; 32],
+        ) -> Result<BuiltOutput> {
+            Err(MaintainError::Invariant(format!("{catalogs:?}")))
+        }
+    }
+
+    /// The rewrite admits each input's catalog in input order and hands the
+    /// merge the catalogs in input order, whatever order the loads finish in.
+    ///
+    /// Fails against a fan-out that admits in completion order, and against
+    /// one that returns in completion order.
+    #[tokio::test(start_paused = true)]
+    async fn the_merge_gets_catalogs_admitted_and_ordered_by_input() {
+        let inputs: Vec<crate::read::InputRecord> = (1..=9)
+            .map(|writer_seq| crate::read::InputRecord {
+                commit_key: format!("c/{writer_seq}"),
+                record: ravel_proto::commit::v1::CommitRecord {
+                    writer_seq,
+                    ..Default::default()
+                },
+            })
+            .collect();
+        let expected: Vec<OrderCatalog> = (1..=9)
+            .map(|n| OrderCatalog {
+                writer_seq: n,
+                admitted: Some(n),
+            })
+            .collect();
+        let config = CompactorConfig {
+            input_read_concurrency: 4,
+            ..CompactorConfig::default()
+        };
+        let err = rewrite_and_publish_loaded::<OrderCodec>(
+            &MemoryStore::new(),
+            &FixedClock::new(sealed_now_ns()),
+            &config,
+            &bucket(),
+            inputs,
+            conserve_exact(),
+            sealed_now_ns(),
+            None,
+            UnwritableInputs::Fail,
+        )
+        .await
+        .expect_err("the merge reports what it was given");
+        assert!(err.to_string().contains(&format!("{expected:?}")), "{err}");
+    }
+
+    /// Metrics catalogs loaded out of order hold one label set per distinct
+    /// series, as a one-at-a-time load in input order leaves them.
+    ///
+    /// Fails against a fan-out that never calls `admit`: every (input, series)
+    /// entry then holds its own.
+    #[tokio::test(start_paused = true)]
+    async fn an_out_of_order_metrics_load_interns_one_label_set_per_series() {
+        fn label_sets(catalogs: &[crate::read::InputCatalog]) -> (usize, usize) {
+            let entries: Vec<_> = catalogs
+                .iter()
+                .flat_map(|c| &c.series)
+                .map(|s| Arc::as_ptr(&s.labels))
+                .collect();
+            let distinct: std::collections::HashSet<_> = entries.iter().collect();
+            (entries.len(), distinct.len())
+        }
+
+        let store = MemoryStore::new();
+        for seq in 1..=8u64 {
+            let metrics = ["m0", "m1", "m2"].iter().take(1 + seq as usize % 3);
+            seed(
+                &store,
+                seq,
+                metrics.map(|m| series(m, &[(seq as i64, 1.0)])).collect(),
+            )
+            .await;
+        }
+        let config = CompactorConfig::default();
+        let keys = list_bucket(&store, &bucket())
+            .await
+            .expect("list")
+            .commit_keys;
+        let inputs = load_inputs(&store, &bucket(), &keys, 1)
+            .await
+            .expect("inputs");
+
+        let mut one_at_a_time = Vec::new();
+        let mut state = crate::read::LabelInterner::default();
+        for input in &inputs {
+            let mut catalog = RsegCodec::load_input_catalog(&store, &config, input)
+                .await
+                .expect("load");
+            RsegCodec::admit_catalog(&config, &mut state, &mut catalog);
+            one_at_a_time.push(catalog);
+        }
+
+        let mut loads = Vec::new();
+        for (index, input) in inputs.iter().enumerate() {
+            let (store, config) = (&store, &config);
+            loads.push(async move {
+                let delay = std::time::Duration::from_millis(10 - index as u64);
+                tokio::time::sleep(delay).await;
+                RsegCodec::load_input_catalog(store, config, input).await
+            });
+        }
+        let mut state = crate::read::LabelInterner::default();
+        let catalogs = load_in_input_order(loads, 4, None, |catalog| {
+            RsegCodec::admit_catalog(&config, &mut state, catalog)
+        })
+        .await
+        .expect("load");
+
+        assert_eq!(state.len(), 3, "interned series");
+        assert_eq!(label_sets(&catalogs), (17, 3), "entries and label sets");
+        assert_eq!(label_sets(&catalogs), label_sets(&one_at_a_time));
     }
 }

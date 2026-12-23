@@ -1192,3 +1192,105 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for CountingStore<S> {
         self.inner.capabilities()
     }
 }
+
+/// One GET of an L0 data object a [`ScheduledStore`] answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataGet {
+    pub key: String,
+    /// L0 data GETs in flight as this one was issued, this one included.
+    pub in_flight: usize,
+    pub issued: tokio::time::Instant,
+    pub done: tokio::time::Instant,
+}
+
+/// How long a [`ScheduledStore`] holds the GET of a key.
+pub type GetSchedule = Box<dyn Fn(&str) -> std::time::Duration + Send + Sync>;
+
+/// A store that holds every GET for as long as its schedule says, on tokio's
+/// clock, and records the GETs of L0 data objects. Every other call goes
+/// straight to `inner`.
+pub struct ScheduledStore<S> {
+    pub inner: S,
+    schedule: GetSchedule,
+    data_in_flight: std::sync::atomic::AtomicUsize,
+    data_gets: std::sync::Mutex<Vec<DataGet>>,
+}
+
+impl<S> ScheduledStore<S> {
+    pub fn new(inner: S, schedule: GetSchedule) -> Self {
+        ScheduledStore {
+            inner,
+            schedule,
+            data_in_flight: std::sync::atomic::AtomicUsize::new(0),
+            data_gets: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The L0 data GETs answered so far, in the order they finished.
+    pub fn data_gets(&self) -> Vec<DataGet> {
+        self.data_gets.lock().expect("data gets").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl<S: ObjectStoreBackend> ObjectStoreBackend for ScheduledStore<S> {
+    async fn put(
+        &self,
+        key: &str,
+        data: Bytes,
+        opts: PutOptions,
+    ) -> Result<ravel_object_store::PutOutcome, ravel_object_store::StoreError> {
+        self.inner.put(key, data, opts).await
+    }
+    async fn get(
+        &self,
+        key: &str,
+        range: ravel_object_store::GetRange,
+    ) -> Result<ravel_object_store::GetOutcome, ravel_object_store::StoreError> {
+        use std::sync::atomic::Ordering;
+        let data = key.contains("/l0/");
+        let issued = tokio::time::Instant::now();
+        let in_flight = if data {
+            self.data_in_flight.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            0
+        };
+        tokio::time::sleep((self.schedule)(key)).await;
+        let got = self.inner.get(key, range).await;
+        if data {
+            self.data_in_flight.fetch_sub(1, Ordering::Relaxed);
+            self.data_gets.lock().expect("data gets").push(DataGet {
+                key: key.to_string(),
+                in_flight,
+                issued,
+                done: tokio::time::Instant::now(),
+            });
+        }
+        got
+    }
+    async fn head(
+        &self,
+        key: &str,
+    ) -> Result<ravel_object_store::ObjectMeta, ravel_object_store::StoreError> {
+        self.inner.head(key).await
+    }
+    async fn list(
+        &self,
+        prefix: &str,
+        page: Option<ravel_object_store::PageToken>,
+    ) -> Result<ravel_object_store::ListPage, ravel_object_store::StoreError> {
+        self.inner.list(prefix, page).await
+    }
+    async fn list_delimited(
+        &self,
+        prefix: &str,
+    ) -> Result<ravel_object_store::DelimitedList, ravel_object_store::StoreError> {
+        self.inner.list_delimited(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), ravel_object_store::StoreError> {
+        self.inner.delete(key).await
+    }
+    fn capabilities(&self) -> ravel_object_store::Capabilities {
+        self.inner.capabilities()
+    }
+}

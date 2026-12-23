@@ -1829,10 +1829,14 @@ storage, as two `INFO` lines written when the run ends. Both carry `bucket`
   the merge's counters.
 - `compaction store request latency by phase` has each phase's
   `<phase>_timed_requests`, `<phase>_latency_ns_sum` and
-  `<phase>_latency_ns_max`, and two figures for the load of the inputs'
+  `<phase>_latency_ns_max`, and three figures for the load of the inputs'
   catalogs. `catalog_load_wall_ns` is the wall time of that load, from just
   before its first read to the last catalog admitted, or to the load that
-  failed it, and 0 for a run that loaded none. `catalog_decode_ns_sum` is the time the logs catalog loads
+  failed it, and 0 for a run that loaded none. `catalog_load_in_flight_max`
+  is the largest number of catalog loads in flight at once, at most
+  `input_read_concurrency`. A value below both that and the unit's input count
+  means the loads finished faster than new ones began.
+  `catalog_decode_ns_sum` is the time the logs catalog loads
   spent outside their store GETs (footer and section decodes, pricing and
   building the catalog), summed over the inputs; it is 0 for metrics and
   spans, whose loads have no decode timer. The loads decode on the one task
