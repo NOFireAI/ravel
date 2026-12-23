@@ -38,8 +38,8 @@
 //! (input, series). Both grow with `N * M` (inputs times series per input) and
 //! no configured number sizes them; `tests/rseg_merge_memory.rs` measures each term at two input counts.
 //! The series' label sets are the exception: [`SegmentCodec::admit_catalog`]
-//! interns them by series id as each catalog loads, so they are one copy per
-//! bucket series whatever `N` is (issue #3817).
+//! interns them by series id during the load, so the loaded catalogs hold one
+//! copy per bucket series whatever `N` is (issue #3817).
 //!
 //! [`crate::rspan_codec::SpanCodec`] (RSPAN, spans) is the third
 //! implementation and holds the same shape: `ravel-rspan`'s `RspanRangeReader` fetches SKIP_IDX by
@@ -144,7 +144,9 @@ pub trait SegmentCodec {
     ) -> Result<BuiltOutput>;
 
     /// Called once per loaded catalog, in canonical input order, before the
-    /// merge sees it. A codec may share metadata between inputs here; the
+    /// merge sees it and as soon as every earlier input's catalog has been
+    /// admitted. Up to four finished catalogs per load in flight wait for that,
+    /// unadmitted. A codec may share metadata between inputs here; the
     /// default keeps every catalog as loaded.
     fn admit_catalog(
         _config: &CompactorConfig,

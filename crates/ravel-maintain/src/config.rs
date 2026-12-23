@@ -2312,7 +2312,9 @@ pub struct CompactorConfig {
     ///
     /// It bounds requests in flight, and through them some transient bytes:
     /// one footer probe of [`Self::rlog_footer_probe_bytes`] per catalog load
-    /// in flight, and, when the RLOG merge fetches row groups per pass, the
+    /// in flight, up to four finished catalogs per load in flight waiting for
+    /// an earlier input's (a compaction, format migration or force 2 re-encode;
+    /// for metrics each holds its own label sets until then), and, when the RLOG merge fetches row groups per pass, the
     /// `input_read_concurrency` largest input row groups, which the merge plan
     /// reserves against its resident ceiling. Values below 1 are treated as 1.
     /// Output bytes do not depend on it -- inputs are re-sorted into canonical
