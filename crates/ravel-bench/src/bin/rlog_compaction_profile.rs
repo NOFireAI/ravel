@@ -1968,6 +1968,7 @@ mod prof {
     ];
     const PLAN: &[&str] = &[
         "rlog::plan_merge",
+        "rlog::plan_streams::",
         "rlog::hot_split",
         "rlog::input_cursor_pricing",
         "rlog::block_decode_ceiling_bytes",
@@ -2574,6 +2575,27 @@ mod prof {
 
         fn stack(frames: &[&str]) -> Vec<String> {
             frames.iter().map(|f| f.to_string()).collect()
+        }
+
+        /// The plan's frames live under `rlog::plan_streams`. A directory
+        /// read there has a ranged-reader frame on the stack and a pricing
+        /// step runs off the unit's task; both are the plan phase.
+        #[test]
+        fn plan_streams_stacks_are_the_plan_phase() {
+            let cases = [
+                vec![
+                    "<ravel_logseg::ranged::RangedReader>::stream_blocks",
+                    "<ravel_maintain::rlog::plan_streams::InputStreams>::read",
+                    "ravel_maintain::rlog::plan_streams::plan_merge",
+                ],
+                vec![
+                    "ravel_maintain::rlog::plan_streams::price_runs",
+                    "ravel_maintain::unit_cpu::run_step",
+                ],
+            ];
+            for frames in cases {
+                assert_eq!(classify(&stack(&frames)), PHASES[1], "{frames:?}");
+            }
         }
 
         /// Each spill part on a stack shaped as the spill's: the innermost
