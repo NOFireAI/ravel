@@ -230,7 +230,9 @@ available before, are gone: the in-place rows measure what they could not.
 `LogIngestRouter::stage_timings().cpu_snapshot()` and need `--features
 stage-timing`; they read n/a without it, and so does the wall stage clock
 (`admit`, `route`, `buffer_merge`, `declared_stats_fold`, `encode`,
-`encode_bloom`). `handler_poll_cpu` and the replay rows need no feature.
+`encode_bloom`). `handler_poll_cpu` and the replay rows need no feature,
+except `blake3_bloom_keys`: its call count comes from the writer under
+`stage-timing`, and without the feature the row is reported missing.
 Replay rows run after the timed window on one thread, over the first
 `--replay-requests` requests (`request_decode` to `stream_admission`) or over
 every stored object (`content_hash`), and divide by the lines they covered.
