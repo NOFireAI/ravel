@@ -24,6 +24,7 @@ use common::{
     seed_input, seed_rlog_like_inputs, seed_rspan_two_inputs,
 };
 use ravel_commit::keys;
+use ravel_maintain::compact::{DEFAULT_ADMISSION_SAFETY_FRACTION, UnitPacing};
 use ravel_maintain::{
     Bucket, CompactionOutcome, CompactorConfig, FixedClock, PublishOutcome, RequestLedger,
     RequestPhase, RunRequestReport, compact_bucket,
@@ -384,6 +385,96 @@ async fn a_unit_logs_its_most_record_reads_and_catalog_loads_in_flight() {
             );
         }
     }
+}
+
+/// The warn line of a deferral after a read, up to the reason.
+const DEFERRED_LINE: &str = "compaction deferred a unit to a later tick: ";
+
+/// A unit admission defers after its record read, while another unit of the
+/// process merges, logs how many records it kept; the unit's next attempt logs
+/// them as reused, no commit record read and a record read wall of 0. The
+/// merging unit, which read its own records, logs 0 reused and the 7 ms every
+/// GET takes on the paused clock.
+///
+/// Fails against a line without either field, and against a next attempt that
+/// reads its records again.
+#[tokio::test(start_paused = true)]
+async fn a_deferred_units_next_attempt_logs_its_records_as_reused() {
+    const INPUTS: u64 = 5;
+    const READ_WALL_NS: u64 = 7_000_000;
+    let _serial = SERIAL.lock().await;
+    capture();
+    let store = ScheduledStore::new(
+        FaultStore::new(MemoryStore::new(), FaultPlan::empty()),
+        Box::new(|_: &str| Duration::from_millis(7)),
+    );
+    let merging = seed_rlog_like_inputs(store.inner.inner(), FIRST_HOUR + 18, 2).await;
+    let waiting = seed_rlog_like_inputs(store.inner.inner(), FIRST_HOUR + 19, INPUTS).await;
+    let clock = sealed_clock();
+    let pacing = UnitPacing::new(Arc::new(clock.clone()))
+        .with_admission(DEFAULT_ADMISSION_SAFETY_FRACTION, Some(8));
+    let config = CompactorConfig {
+        unit_concurrency: 1,
+        unit_pacing: Some(Arc::new(pacing)),
+        ..unit_reporting()
+    };
+    let waiting_record_gets = || {
+        let prefix = prefix(&waiting);
+        let gets = store.record_gets();
+        gets.iter().filter(|g| g.key.starts_with(&prefix)).count() as u64
+    };
+
+    let gate = store
+        .inner
+        .hold(Op::Put, Some(L1_KEYS.to_string()), Occurrence::Nth(1));
+    let (merged, ()) = tokio::join!(compact_bucket(&store, &clock, &config, &merging), async {
+        gate.wait_until_held(1).await;
+        let deferred = compact_bucket(&store, &clock, &config, &waiting)
+            .await
+            .expect("deferred attempt");
+        assert_eq!(
+            deferred,
+            CompactionOutcome::Compacted {
+                parts: 0,
+                publish: PublishOutcome::Abandoned,
+            }
+        );
+        for id in gate.held() {
+            assert!(gate.release(id));
+        }
+    });
+    let merged = merged.expect("merging unit");
+    assert!(published(&merged), "{merged:?}");
+    assert_eq!(waiting_record_gets(), INPUTS);
+
+    let log = String::from_utf8_lossy(&capture().0.lock().expect("log buffer lock")).into_owned();
+    let hour = format!(" ingest_hour_bucket={} ", waiting.ingest_hour_bucket);
+    let deferrals: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains(DEFERRED_LINE) && l.contains(&hour))
+        .collect();
+    assert_eq!(deferrals.len(), 1, "{deferrals:#?}");
+    assert_eq!(num(deferrals[0], "kept_records"), INPUTS);
+
+    let reused = compact_bucket(&store, &clock, &config, &waiting)
+        .await
+        .expect("next attempt");
+    assert!(published(&reused), "{reused:?}");
+    assert_eq!(waiting_record_gets(), INPUTS, "no record is read again");
+
+    let figures = |bucket: &Bucket| {
+        let (requests, latency) = the_two_lines(bucket);
+        assert_eq!(latency.matches(" record_reads_reused=").count(), 1);
+        assert_eq!(requests.matches(" record_reads_reused=").count(), 0);
+        [
+            num(&latency, "record_reads_reused"),
+            num(&latency, "record_read_timed_requests"),
+            num(&latency, "record_reads_in_flight_max"),
+            num(&latency, "prespill_record_reads_wall_ns"),
+        ]
+    };
+    assert_eq!(figures(&merging), [0, 2, 2, READ_WALL_NS]);
+    assert_eq!(figures(&waiting), [INPUTS, 0, 0, 0]);
 }
 
 /// Metrics and spans units report the wall of their catalog load and 0 for the

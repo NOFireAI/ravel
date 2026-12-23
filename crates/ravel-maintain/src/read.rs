@@ -339,6 +339,13 @@ pub async fn load_inputs_with_ledger(
         .await;
     note_prespill(ledger, PrespillStep::RecordReads);
     let mut inputs = read?;
+    sort_canonically(&mut inputs);
+    Ok(inputs)
+}
+
+/// Sort `inputs` by `(writer_id, writer_epoch, writer_seq)`, the canonical
+/// order [`load_inputs`] returns them in.
+pub(crate) fn sort_canonically(inputs: &mut [InputRecord]) {
     inputs.sort_by(|a, b| {
         (
             a.record.writer_id.as_str(),
@@ -351,7 +358,6 @@ pub async fn load_inputs_with_ledger(
                 b.record.writer_seq,
             ))
     });
-    Ok(inputs)
 }
 
 /// GET, decode and verify one L0 commit record, counted in `in_flight` while

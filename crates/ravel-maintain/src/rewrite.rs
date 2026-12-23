@@ -330,6 +330,7 @@ pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bo
         record_read_latency_ns_sum = l.record_read.latency_ns_sum,
         record_read_latency_ns_max = l.record_read.latency_ns_max,
         record_reads_in_flight_max = l.record_reads_in_flight_max,
+        record_reads_reused = l.record_reads_reused,
         catalog_read_timed_requests = l.catalog_read.timed_requests,
         catalog_read_latency_ns_sum = l.catalog_read.latency_ns_sum,
         catalog_read_latency_ns_max = l.catalog_read.latency_ns_max,
