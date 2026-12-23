@@ -1874,8 +1874,8 @@ interval is the exception for a large unit, as its row says.
 | `prespill_plan_streams_wall_ns` | Plans the merge, second pass: prices every merged stream from what the first pass kept, and picks the read mode. CPU for a small unit. From 65,536 pairs of a merged stream and an input that carries it, it runs on up to the unit's core share of threads instead, under the unit's CPU permits when it has a budget, and the interval includes any wait for them. |
 
 `plan_stream_workers` on the `rlog merge read mode` line is the number of
-workers the second pass was split over, each on one thread. It is 1 for a small unit and for a unit with a
-share of one core.
+workers the second pass was split over, each on one thread. It is 1 for a
+small unit and for a unit with a share of one core.
 
 To account for the time between a unit's `compaction unit planned under a CPU
 share` line and its `rlog merge read mode` line, add the fields from
