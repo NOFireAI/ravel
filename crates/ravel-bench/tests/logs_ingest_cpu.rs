@@ -2629,6 +2629,7 @@ fn the_replayed_bloom_key_digest_is_the_builders() {
         (0u64, 1u32, &b"checkout"[..]),
         (7, 40, b""),
         (u64::MAX, u32::MAX, &[b'x'; 64]),
+        (3, 9, &[b'y'; 65]),
     ] {
         let mut b = ravel_codec::bloom::BloomBuilder::new(seed);
         b.insert(column, token);

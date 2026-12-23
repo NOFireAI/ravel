@@ -2834,15 +2834,30 @@ impl HashReplay {
 /// Calls a bloom key or tenant hash replay times.
 const HASH_REPLAY_CALLS: u64 = 1 << 20;
 
+/// Longest token the bloom builder hashes with one BLAKE3 call over a stack
+/// buffer: the format's 64-byte token cap (docs/log-segment-format.md
+/// "BLOOM"). A longer token is hashed incrementally.
+const BLOOM_KEY_ONE_SHOT_MAX: usize = 64;
+
 /// The digest the bloom builder takes of one key: seed (8 bytes LE), column
-/// id (4 bytes LE), token. The builder's own function is private; the test
+/// id (4 bytes LE), token, taken the way the builder takes it. The builder's
+/// own function is private; the test
 /// `the_replayed_bloom_key_digest_is_the_builders` compares the two.
 pub fn bloom_key_digest(seed: u64, column_id: u32, token: &[u8]) -> blake3::Hash {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&seed.to_le_bytes());
-    hasher.update(&column_id.to_le_bytes());
-    hasher.update(token);
-    hasher.finalize()
+    if token.len() <= BLOOM_KEY_ONE_SHOT_MAX {
+        let mut buf = [0u8; 12 + BLOOM_KEY_ONE_SHOT_MAX];
+        let end = 12 + token.len();
+        buf[..8].copy_from_slice(&seed.to_le_bytes());
+        buf[8..12].copy_from_slice(&column_id.to_le_bytes());
+        buf[12..end].copy_from_slice(token);
+        blake3::hash(&buf[..end])
+    } else {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&seed.to_le_bytes());
+        hasher.update(&column_id.to_le_bytes());
+        hasher.update(token);
+        hasher.finalize()
+    }
 }
 
 /// `n` token lengths, each the recorded mean rounded down or up, whose sum
