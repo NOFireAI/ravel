@@ -1655,6 +1655,35 @@ mod front_cache_tests {
         );
     }
 
+    /// The counts no front-cache geometry may move, over a fixed sequence
+    /// with more distinct keys than the key cache holds. `keys`, `staged`,
+    /// `texts` and `texts_skipped` are pinned from the builder at commit
+    /// a0ce462, which answered 84,847 of the keys from its cache.
+    #[test]
+    fn the_key_cache_moves_only_cached_and_probes() {
+        let mut builder = BloomBuilder::new(23);
+        for i in 0..6_000u32 {
+            let (a, b) = (i * 37 % 2_903, i * 53 % 911);
+            let body = format!(
+                "request {a} to backend{b} finished with status {} after a wait of {} ms in all",
+                200 + i % 4,
+                i % 97
+            );
+            assert!(body.len() > RECENT_MAX);
+            builder.insert_text_str(1, &body, EXACT_MAX);
+            builder.insert_text(2 + i % 3, format!("svc-{}", i % 331).as_bytes(), EXACT_MAX);
+            builder.insert(6, format!("{:032x}", u64::from(i % 1_500)).as_bytes());
+        }
+        let c = builder.staging_counts();
+        assert_eq!(
+            (c.keys, c.staged, c.texts, c.texts_skipped),
+            (119_850, 7_315, 12_000, 50),
+            "{c:?}"
+        );
+        assert_eq!(c.keys_cached + c.probes, c.keys);
+        assert!(c.keys_cached >= 84_847, "{c:?}");
+    }
+
     /// The struct doc's arithmetic: 72-byte slots, 512 + 256 of them, 55,296
     /// bytes, allocated once and not grown by further staging, plus 96 inline
     /// bytes of `Vec` headers and counters: 55,392 in all.

@@ -178,6 +178,90 @@ fn a_builder_with_no_sink_never_allocates_the_memo() {
     assert_eq!(VALUE_MEMO_BYTES, 33_024);
 }
 
+/// The token sequence a sink receives over value-cache misses, hits and
+/// evictions, pinned from the builder at commit a0ce462. A miss hands over
+/// every token with its repeats and a hit only the distinct ones, so the
+/// sequence depends on which values the value cache still holds:
+/// `word0 word0` and `word156 word156` share a slot of 256 but not of 512,
+/// and `word1 word1` and `word100 word100` a slot of 128 but not of 256.
+#[test]
+fn the_sink_token_sequence_is_pinned() {
+    let long = "late late late words past the exact cap so that no value slot holds this one";
+    assert!(long.len() > RECENT_MAX);
+    let mut b = BloomBuilder::new(0);
+    let mut sink = Rows::default();
+    for v in [
+        "word0 word0",
+        "word156 word156",
+        "word0 word0",
+        "word0 word0",
+        "word1 word1",
+        "word100 word100",
+        "word1 word1",
+        long,
+        long,
+    ] {
+        sink.rows.push(Vec::new());
+        b.insert_text_str_sink(1, v, EXACT_MAX, &mut sink);
+        sink.rows.push(Vec::new());
+        b.insert_text_sink(2, v.as_bytes(), EXACT_MAX, &mut sink);
+    }
+    let long: Vec<&str> = long.split(' ').collect();
+    let want: [&[&str]; 9] = [
+        &["word0", "word0"],
+        &["word156", "word156"],
+        &["word0", "word0"],
+        &["word0"],
+        &["word1", "word1"],
+        &["word100", "word100"],
+        &["word1"],
+        &long,
+        &long,
+    ];
+    let got: Vec<Vec<&str>> = sink
+        .rows
+        .iter()
+        .step_by(2)
+        .map(|row| {
+            row.iter()
+                .map(|t| std::str::from_utf8(t).expect("utf-8"))
+                .collect()
+        })
+        .collect();
+    assert_eq!(got, want);
+
+    // Thousands of calls over more values than the cache has slots, under
+    // two columns, as one digest of every call's token list.
+    for i in 0..6_000u32 {
+        let n = i * 7 % 401;
+        let v = format!("w{n} x{} w{n}", n % 5);
+        sink.rows.push(Vec::new());
+        b.insert_text_str_sink(1 + i % 2, &v, EXACT_MAX, &mut sink);
+    }
+    let mut digest = blake3::Hasher::new();
+    let mut tokens = 0;
+    for row in &sink.rows {
+        digest.update(&[row.len() as u8]);
+        for t in row {
+            digest.update(&[t.len() as u8]);
+            digest.update(t);
+            tokens += 1;
+        }
+    }
+    assert_eq!(
+        (
+            tokens,
+            b.staging_counts().texts_skipped,
+            digest.finalize().to_hex().to_string()
+        ),
+        (
+            17_873,
+            219,
+            "7aca876e650092eb80b32fbfe8f1a4940564f19174563e58e5a1d1197a37b05b".to_string()
+        )
+    );
+}
+
 fn value() -> impl Strategy<Value = String> {
     prop::collection::vec(
         prop_oneof![
