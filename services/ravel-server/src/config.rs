@@ -2510,8 +2510,9 @@ pub struct MaintenanceArgs {
     pub late_commit_fence: LateCommitFenceArg,
 }
 
-/// The scatter route's sizing, apart from [`MaintenanceArgs`] so that group's
-/// `augment_args` frame does not grow with it (see [`Cli`]).
+/// The measurement settings of a compaction unit: the scatter route's sizing
+/// and the unit's metadata read width. Apart from [`MaintenanceArgs`] so that
+/// group's `augment_args` frame does not grow with them (see [`Cli`]).
 #[derive(Debug, clap::Args)]
 pub struct MaintainScatterArgs {
     /// The group memory of the scatter route's spill, in bytes: what the
@@ -2529,6 +2530,22 @@ pub struct MaintainScatterArgs {
     /// a process that does not run the maintenance loop.
     #[arg(long = "maintain-scatter-group-memory-bytes", value_name = "BYTES")]
     pub maintain_scatter_group_memory_bytes: Option<u64>,
+
+    /// How many small metadata reads a compaction unit keeps in flight at
+    /// once: the GETs of its input commit records, then the loads of its
+    /// input catalogs, which are separate steps. Omitted, both run at the
+    /// compactor's `input_read_concurrency`, 32. This is a measurement
+    /// setting: leave it unset outside a sweep. It also applies to a format
+    /// migration's rewrite of one bucket. It does not change how many of the
+    /// merge's own block reads are in flight, and it does not change what is
+    /// written. A higher value holds more in memory while the catalogs load:
+    /// one footer read per load in flight (128 KiB for logs, 64 KiB for
+    /// metrics and spans), and up to four loaded catalogs per load in flight
+    /// that wait for an earlier input's. `0` and values above 1024 are
+    /// refused at startup, and so is the flag in a process that does not run
+    /// the maintenance loop.
+    #[arg(long = "maintain-metadata-read-concurrency", value_name = "N")]
+    pub maintain_metadata_read_concurrency: Option<usize>,
 }
 
 /// Retention windows: the defaults, per-tenant overrides, and the alert and
@@ -6424,6 +6441,9 @@ pub const DERIVED_QUERY_DEADLINE: Duration = Duration::from_secs(11 * 60);
 /// The least `--maintain-scatter-group-memory-bytes` startup accepts, 1 MiB.
 pub const MIN_MAINTAIN_SCATTER_GROUP_MEMORY_BYTES: u64 = 1 << 20;
 
+/// The most `--maintain-metadata-read-concurrency` startup accepts.
+pub const MAX_MAINTAIN_METADATA_READ_CONCURRENCY: usize = 1024;
+
 /// [`ResolvedPerformanceDefaults`] source: the operator set the flag, and its
 /// value is used verbatim.
 pub const PERF_SOURCE_FLAG: &str = "flag";
@@ -10297,6 +10317,24 @@ impl Cli {
         Ok(Some(bytes))
     }
 
+    /// Parse `--maintain-metadata-read-concurrency` into
+    /// [`ravel_maintain::CompactorConfig::metadata_read_concurrency`], `None`
+    /// when unset. Refuses 0 and a value above
+    /// [`MAX_MAINTAIN_METADATA_READ_CONCURRENCY`].
+    pub fn parse_maintain_metadata_read_concurrency(&self) -> anyhow::Result<Option<usize>> {
+        let Some(width) = self.maintain_scatter.maintain_metadata_read_concurrency else {
+            return Ok(None);
+        };
+        if !(1..=MAX_MAINTAIN_METADATA_READ_CONCURRENCY).contains(&width) {
+            anyhow::bail!(
+                "--maintain-metadata-read-concurrency {width} must be from 1 to \
+                 {MAX_MAINTAIN_METADATA_READ_CONCURRENCY}; drop the flag to run these reads at \
+                 the compactor's input_read_concurrency"
+            );
+        }
+        Ok(Some(width))
+    }
+
     /// Parse `--alert-retention` into nanoseconds (ADR-1688 decision 5),
     /// defaulting to [`ravel_maintain::config::DEFAULT_ALERT_RETENTION_NS`].
     /// Zero is accepted and returned verbatim: it is the documented "disable
@@ -10526,6 +10564,7 @@ impl Cli {
         config.count_index_scatter_build = config.count_index_build;
         config.rlog_scatter_group_memory_bytes =
             self.parse_maintain_scatter_group_memory_bytes(config.merge_cursor_budget_bytes)?;
+        config.metadata_read_concurrency = self.parse_maintain_metadata_read_concurrency()?;
         let memory_target = self.resolve_l1_part_memory_target(
             performance,
             config.claim_lease_duration,
@@ -10603,6 +10642,18 @@ impl Cli {
                 setting = "rlog_scatter_group_memory_bytes",
                 value = config.rlog_scatter_group_memory_bytes,
                 source = if config.rlog_scatter_group_memory_bytes.is_some() {
+                    PERF_SOURCE_FLAG
+                } else {
+                    PERF_SOURCE_DERIVED
+                },
+                "performance default resolved"
+            );
+        }
+        if self.runs_maintenance() {
+            tracing::info!(
+                setting = "metadata_read_concurrency",
+                value = config.resolved_metadata_read_concurrency(),
+                source = if config.metadata_read_concurrency.is_some() {
                     PERF_SOURCE_FLAG
                 } else {
                     PERF_SOURCE_DERIVED
@@ -11398,6 +11449,12 @@ impl Cli {
                         .maintain_scatter_group_memory_bytes
                         .is_some(),
                     "--maintain-scatter-group-memory-bytes",
+                ),
+                (
+                    self.maintain_scatter
+                        .maintain_metadata_read_concurrency
+                        .is_some(),
+                    "--maintain-metadata-read-concurrency",
                 ),
                 (self.maintain_unit_cpu_budget, "--maintain-unit-cpu-budget"),
                 (
@@ -21539,7 +21596,8 @@ mod tests {
         .expect("turning the route off needs no directory");
     }
 
-    /// The scratch and scatter route flags follow `Cli::runs_maintenance`
+    /// The scratch and scatter route flags and
+    /// `--maintain-metadata-read-concurrency` follow `Cli::runs_maintenance`
     /// the way `--maintain-key-file` and `--background-migrate` do: each
     /// validates in `--mode maintain` and in `--mode all`, and refuses
     /// startup, naming itself, in `all --disable-maintenance`, `query` and
@@ -21553,13 +21611,14 @@ mod tests {
     fn scratch_flags_are_refused_where_no_maintenance_loop_runs() {
         let key = fragment_key_tmp();
         let key_path = key.path().to_str().expect("utf8");
-        let flags: [&[&str]; 6] = [
+        let flags: [&[&str]; 7] = [
             &["--maintain-scratch-dir", "/scratch"],
             &["--no-maintain-scratch-dir"],
             &["--maintain-scratch-max-bytes", "1073741824"],
             &["--maintain-rlog-scatter"],
             &["--no-maintain-rlog-scatter"],
             &["--maintain-scatter-group-memory-bytes", "1073741824"],
+            &["--maintain-metadata-read-concurrency", "64"],
         ];
         for flag in flags {
             for base in [
@@ -21581,7 +21640,7 @@ mod tests {
                 let mut args = base.to_vec();
                 args.extend_from_slice(flag);
                 let err = cli(&args).validate().expect_err(
-                    "a scratch flag where no maintenance loop runs must refuse startup",
+                    "a maintenance flag where no maintenance loop runs must refuse startup",
                 );
                 assert!(
                     err.to_string()
@@ -22617,6 +22676,70 @@ mod tests {
             ])
             .expect("the later route flag wins");
             assert_eq!(on.rlog_scatter_group_memory_bytes, Some(1 << 30), "{mode}");
+        }
+    }
+
+    /// `--maintain-metadata-read-concurrency` reaches the compactor config in
+    /// both modes that run the maintenance loop: unset, the width resolves to
+    /// `input_read_concurrency`; set, to the value, from 1 to 1024 inclusive,
+    /// and `input_read_concurrency` stays 32. The startup log names the
+    /// resolved width once, under `flag` or `derived`, and not at all where no
+    /// maintenance loop runs.
+    ///
+    /// Fails against a `resolve_compactor_config` that parses the flag and
+    /// does not write it to the config.
+    #[test]
+    fn maintain_metadata_read_concurrency_reaches_the_compactor() {
+        const FLAG: &str = "--maintain-metadata-read-concurrency";
+        let resolve = |args: &[&str]| {
+            let (captured, guard) = capture_events(tracing::Level::INFO);
+            let config = compactor(args).expect("resolves");
+            drop(guard);
+            let lines: Vec<String> = captured
+                .lock()
+                .iter()
+                .filter(|l| l.contains("setting=\"metadata_read_concurrency\""))
+                .cloned()
+                .collect();
+            assert_eq!(config.input_read_concurrency, 32, "{args:?}");
+            (config, lines)
+        };
+        for mode in ["all", "maintain"] {
+            let (unset, lines) = resolve(&["--mode", mode]);
+            assert_eq!(unset.metadata_read_concurrency, None, "{mode}");
+            assert_eq!(unset.resolved_metadata_read_concurrency(), 32, "{mode}");
+            assert_eq!(lines.len(), 1, "{mode}: {lines:?}");
+            assert!(
+                lines[0].contains("value=32 source=\"derived\""),
+                "{lines:?}"
+            );
+
+            for width in [1usize, 8, 128, 1024] {
+                let (set, lines) = resolve(&["--mode", mode, FLAG, &width.to_string()]);
+                assert_eq!(set.resolved_metadata_read_concurrency(), width, "{mode}");
+                assert_eq!(lines.len(), 1, "{mode}: {lines:?}");
+                assert!(
+                    lines[0].contains(&format!("value={width} source=\"flag\"")),
+                    "{lines:?}"
+                );
+            }
+        }
+        let (_, lines) = resolve(&["--mode", "all", "--disable-maintenance"]);
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    /// `--maintain-metadata-read-concurrency` of 0 or 1025 fails startup
+    /// naming the flag and its bounds.
+    #[test]
+    fn maintain_metadata_read_concurrency_outside_its_bounds_is_refused() {
+        const FLAG: &str = "--maintain-metadata-read-concurrency";
+        for width in ["0", "1025"] {
+            let err = compactor(&[FLAG, width]).expect_err("out of bounds is refused");
+            let text = format!("{err:#}");
+            assert!(
+                text.starts_with(&format!("{FLAG} {width} must be from 1 to 1024")),
+                "{text}"
+            );
         }
     }
 

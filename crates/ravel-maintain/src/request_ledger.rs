@@ -394,6 +394,12 @@ pub struct RunLatencyReport {
     pub list: PhaseLatency,
     /// Input commit-record reads ([`RequestPhase::RecordRead`]).
     pub record_read: PhaseLatency,
+    /// The largest number of [`Self::record_read`]'s GETs in flight at once. A
+    /// compaction or format migration reaches at most
+    /// [`crate::CompactorConfig::resolved_metadata_read_concurrency`]; a force
+    /// 2 re-encode reads its compaction records one at a time. Zero for a run
+    /// that read no record.
+    pub record_reads_in_flight_max: u64,
     /// Per-input catalog reads ([`RequestPhase::CatalogRead`]). Its sum adds
     /// up requests that were in flight together, so it is not comparable to
     /// [`Self::catalog_load_wall_ns`].
@@ -408,8 +414,8 @@ pub struct RunLatencyReport {
     /// none.
     pub catalog_load_wall_ns: u64,
     /// The largest number of loads of that fan-out in flight at once: begun and
-    /// not finished. At most [`crate::CompactorConfig::input_read_concurrency`].
-    /// Zero for a run that reached no fan-out.
+    /// not finished. At most
+    /// [`crate::CompactorConfig::resolved_metadata_read_concurrency`]. Zero for a run that reached no fan-out.
     pub catalog_load_in_flight_max: u64,
     /// Time the RLOG catalog loads spent outside their store GETs, in
     /// nanoseconds, summed over inputs: footer open, section decodes, cursor
@@ -583,6 +589,7 @@ struct RequestLedgerInner {
     /// The steps recorded since the ledger was last cleared, in order.
     #[cfg(test)]
     prespill_steps: Mutex<Vec<PrespillStep>>,
+    record_reads_in_flight_max: AtomicU64,
     catalog_load_in_flight_max: AtomicU64,
     catalog_decode_ns_sum: AtomicU64,
     part_put_retries: AtomicU64,
@@ -821,6 +828,14 @@ impl RequestLedger {
         }
     }
 
+    /// Account `in_flight` record reads in flight at once
+    /// ([`RunLatencyReport::record_reads_in_flight_max`]).
+    fn record_record_reads_in_flight(&self, in_flight: u64) {
+        self.inner
+            .record_reads_in_flight_max
+            .fetch_max(in_flight, Ordering::Relaxed);
+    }
+
     /// Account `in_flight` catalog loads in flight at once
     /// ([`RunLatencyReport::catalog_load_in_flight_max`]).
     fn record_catalog_loads_in_flight(&self, in_flight: u64) {
@@ -852,6 +867,10 @@ impl RequestLedger {
         RunLatencyReport {
             list: read(RequestPhase::List),
             record_read: read(RequestPhase::RecordRead),
+            record_reads_in_flight_max: self
+                .inner
+                .record_reads_in_flight_max
+                .load(Ordering::Relaxed),
             catalog_read: read(RequestPhase::CatalogRead),
             prespill: self.prespill_walls(),
             catalog_load_wall_ns: self.inner.step_wall_ns[PrespillStep::CatalogLoad as usize]
@@ -927,6 +946,9 @@ impl RequestLedger {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.inner
+            .record_reads_in_flight_max
+            .store(0, Ordering::Relaxed);
         self.inner
             .catalog_load_in_flight_max
             .store(0, Ordering::Relaxed);
@@ -1248,6 +1270,14 @@ impl Drop for CatalogDecodeTimer<'_> {
 pub(crate) fn note_catalog_load_wall(ledger: Option<&RequestLedger>, timer: RequestTimer) {
     if let Some(l) = ledger {
         l.record_catalog_load_wall(timer);
+    }
+}
+
+/// Record that `in_flight` record reads of one run are in flight into `ledger`
+/// if one is installed.
+pub(crate) fn note_record_reads_in_flight(ledger: Option<&RequestLedger>, in_flight: u64) {
+    if let Some(l) = ledger {
+        l.record_record_reads_in_flight(in_flight);
     }
 }
 
@@ -1610,6 +1640,9 @@ mod tests {
         for in_flight in [1, 2, 1] {
             note_catalog_loads_in_flight(Some(ledger), in_flight);
         }
+        for in_flight in [1, 2, 3, 2] {
+            note_record_reads_in_flight(Some(ledger), in_flight);
+        }
         note_catalog_load_wall(Some(ledger), wall);
     }
 
@@ -1645,6 +1678,7 @@ mod tests {
                 part_put: latency(2, 14, 11),
                 coordinate: latency(3, 30, 30),
                 catalog_load_wall_ns: 40 * MS,
+                record_reads_in_flight_max: 3,
                 catalog_load_in_flight_max: 2,
                 catalog_decode_ns_sum: 19 * MS,
                 ..RunLatencyReport::default()
@@ -1667,8 +1701,8 @@ mod tests {
     /// scope. One that finds the scope open clears nothing.
     ///
     /// Fails against a `zero_counters` that leaves the three latency atomics,
-    /// or any catalog load atomic, alone: the first run's figures are still
-    /// there after the reset.
+    /// the record read peak, or any catalog load atomic, alone: the first run's
+    /// figures are still there after the reset.
     #[tokio::test(start_paused = true)]
     async fn both_clear_paths_clear_the_latency() {
         let ledger = RequestLedger::new();
@@ -1678,11 +1712,12 @@ mod tests {
         assert_eq!(first.catalog_read, latency(3, 32, 20));
         assert_eq!(
             (
+                first.record_reads_in_flight_max,
                 first.catalog_load_wall_ns,
                 first.catalog_load_in_flight_max,
                 first.catalog_decode_ns_sum
             ),
-            (40 * MS, 2, 19 * MS)
+            (3, 40 * MS, 2, 19 * MS)
         );
 
         ledger.reset_for_run();
