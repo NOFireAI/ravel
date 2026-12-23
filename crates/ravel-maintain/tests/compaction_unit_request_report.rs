@@ -336,17 +336,26 @@ async fn a_logs_unit_logs_its_catalog_load_wall_and_decode_sum_once() {
     prespill_logs_intervals(&bucket);
 }
 
-/// A unit's latency line carries the most catalog loads it had in flight at
-/// once, on that line only. Every GET takes the same time on the paused clock,
-/// so that is the smaller of its inputs and `input_read_concurrency`.
+/// A unit's latency line carries the most commit record reads and the most
+/// catalog loads it had in flight at once, on that line only. Every GET takes
+/// the same time on the paused clock, so each is the smaller of its inputs and
+/// `metadata_read_concurrency`, or `input_read_concurrency` when that is unset.
 ///
-/// Fails against a line without the field, and against a fan-out that runs one
-/// load at a time.
+/// Fails against a line without either field, against a fan-out that runs one
+/// read at a time, and against a width applied to one of the two alone.
 #[tokio::test(start_paused = true)]
-async fn a_unit_logs_its_most_catalog_loads_in_flight() {
+async fn a_unit_logs_its_most_record_reads_and_catalog_loads_in_flight() {
     let _serial = SERIAL.lock().await;
     capture();
-    for (offset, inputs, concurrency) in [(11, 3u64, 8usize), (12, 9, 4), (13, 5, 1), (14, 5, 5)] {
+    for (offset, inputs, concurrency, metadata) in [
+        (11, 3u64, 8usize, None),
+        (12, 9, 4, None),
+        (13, 5, 1, None),
+        (14, 5, 5, None),
+        (15, 9, 4, Some(7usize)),
+        (16, 9, 4, Some(2)),
+        (17, 9, 4, Some(64)),
+    ] {
         let store = ScheduledStore::new(
             MemoryStore::new(),
             Box::new(|_: &str| Duration::from_millis(7)),
@@ -355,6 +364,7 @@ async fn a_unit_logs_its_most_catalog_loads_in_flight() {
         let bucket = seed(&store.inner, hour, 0x1000 * u128::from(offset), inputs).await;
         let config = CompactorConfig {
             input_read_concurrency: concurrency,
+            metadata_read_concurrency: metadata,
             ..unit_reporting()
         };
         let outcome = compact_bucket(&store, &sealed_clock(), &config, &bucket)
@@ -363,14 +373,16 @@ async fn a_unit_logs_its_most_catalog_loads_in_flight() {
         assert!(published(&outcome), "{outcome:?}");
 
         let (requests, latency) = the_two_lines(&bucket);
-        let named = " catalog_load_in_flight_max=";
-        assert_eq!(latency.matches(named).count(), 1, "{latency}");
-        assert_eq!(requests.matches(named).count(), 0, "{requests}");
-        assert_eq!(
-            num(&latency, "catalog_load_in_flight_max"),
-            inputs.min(concurrency as u64),
-            "{inputs} inputs, concurrency {concurrency}"
-        );
+        for name in ["record_reads_in_flight_max", "catalog_load_in_flight_max"] {
+            let named = format!(" {name}=");
+            assert_eq!(latency.matches(&named).count(), 1, "{latency}");
+            assert_eq!(requests.matches(&named).count(), 0, "{requests}");
+            assert_eq!(
+                num(&latency, name),
+                inputs.min(metadata.unwrap_or(concurrency) as u64),
+                "{name}: {inputs} inputs, concurrency {concurrency}, metadata {metadata:?}"
+            );
+        }
     }
 }
 

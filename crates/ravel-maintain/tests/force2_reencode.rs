@@ -1604,3 +1604,73 @@ async fn a_logs_or_spans_reencode_reports_its_catalog_load_wall() {
         assert!(latency.catalog_decode_ns_sum <= latency.catalog_load_wall_ns);
     }
 }
+
+/// A logs or spans re-encode loads its parts' catalogs at
+/// `metadata_read_concurrency`, or at `input_read_concurrency` when it is
+/// unset, and reads its compaction record alone. Every GET takes the same time
+/// on the paused clock.
+///
+/// Fails against either signal's load left at `input_read_concurrency`.
+#[tokio::test(start_paused = true)]
+async fn a_logs_or_spans_reencode_loads_catalogs_at_the_metadata_width() {
+    for (signal, parts) in [(Signal::Logs, 4u64), (Signal::Spans, 3)] {
+        for (input_read_concurrency, metadata_read_concurrency, width) in [
+            (2usize, None, 2u64),
+            (1, Some(2usize), 2),
+            (3, Some(1), 1),
+            (1, Some(64), parts),
+        ] {
+            let what = format!(
+                "{signal:?}: {input_read_concurrency}, metadata {metadata_read_concurrency:?}"
+            );
+            let store = ScheduledStore::new(
+                MemoryStore::new(),
+                Box::new(|_: &str| Duration::from_millis(7)),
+            );
+            let b = seed_small_parts(&store.inner, signal).await;
+            let (_, stamped) = stamp_parts_below_target(&store.inner, &b).await;
+            assert_eq!(stamped.parts.len() as u64, parts, "{what}");
+            let ledger = RequestLedger::new();
+            let config = CompactorConfig {
+                request_ledger: Some(ledger.clone()),
+                input_read_concurrency,
+                metadata_read_concurrency,
+                ..reencode_cfg()
+            };
+            let clock = FixedClock::new(sealed_now_ns() + 1_000);
+            let outcome = reencode_compaction_parts(&store, &clock, &config, &b)
+                .await
+                .expect("re-encode");
+            assert!(
+                matches!(outcome, ReencodeOutcome::Reencoded { .. }),
+                "{what}: {outcome:?}"
+            );
+            assert!(store.delays() > parts, "{what}: the parts' GETs were held");
+            let latency = ledger.latency_report();
+            assert_eq!(latency.catalog_load_in_flight_max, width, "{what}");
+            assert_eq!(latency.record_reads_in_flight_max, 1, "{what}");
+        }
+    }
+}
+
+/// A two-input bucket compacted under a part target of one byte, which closes
+/// a part at each of the logs fixture's four records and each of the spans
+/// fixture's three traces.
+async fn seed_small_parts(
+    store: &dyn ObjectStoreBackend,
+    signal: Signal,
+) -> ravel_maintain::Bucket {
+    let b = match signal {
+        Signal::Logs => seed_rlog_two_inputs(store).await,
+        _ => seed_rspan_two_inputs(store).await,
+    };
+    let config = CompactorConfig {
+        max_l1_part_bytes: 1,
+        l1_part_memory_target_bytes: 1,
+        ..CompactorConfig::default()
+    };
+    compact_bucket(store, &FixedClock::new(sealed_now_ns()), &config, &b)
+        .await
+        .expect("compact");
+    b
+}
