@@ -4427,7 +4427,10 @@ mod tests {
     /// every GET taking a fixed delay on a paused clock, one worker at
     /// `input_read_concurrency` 3 never has more than 3 GETs in flight,
     /// issues each row group's GET once, and takes one delay per 3 row
-    /// groups, 40 delays.
+    /// groups, 40 delays. A `metadata_read_concurrency` above or below that
+    /// changes none of it.
+    ///
+    /// Fails against a worker capped at the metadata read width.
     #[tokio::test(start_paused = true)]
     async fn the_request_cap_spans_the_inputs_of_a_window() {
         let f = build(main_spec()).await;
@@ -4444,37 +4447,43 @@ mod tests {
         assert_eq!(row_groups, 120, "the fixture's row groups");
         let delay = std::time::Duration::from_millis(40);
         f.store.set_delay(delay);
-        let config = CompactorConfig {
-            input_read_concurrency: 3,
-            ..CompactorConfig::default()
-        };
-        let unit = unit_dir();
-        let started = tokio::time::Instant::now();
-        let spilled = spill_with(
-            &f,
-            &config,
-            &params(u64::MAX, 1),
-            &unit,
-            Arc::new(ByteAllowance::new(u64::MAX)),
-        )
-        .await
-        .expect("spill");
-        // hygiene-allow: wall-clock -- start_paused: elapsed() reads tokio's injected clock
-        assert_eq!(started.elapsed(), delay * 40);
-        assert_eq!(f.store.flying_max(), 3);
-        let got = f.store.ranged();
-        assert_eq!(
-            (got.len(), got.values().sum::<u64>(), spilled.fetches),
-            (row_groups, row_groups as u64, row_groups as u64)
-        );
-        assert_eq!((spilled.groups, spilled.workers), (1, 1));
-        assert_rows(
-            &per_stream(&read_back(&spilled), f.stream_ids.len()),
-            &f.expected,
-            "capped",
-        );
-        drop(spilled);
-        std::fs::remove_dir_all(&unit).expect("cleanup");
+        for metadata_read_concurrency in [None, Some(1), Some(64)] {
+            let what = format!("metadata_read_concurrency {metadata_read_concurrency:?}");
+            let config = CompactorConfig {
+                input_read_concurrency: 3,
+                metadata_read_concurrency,
+                ..CompactorConfig::default()
+            };
+            f.store.reset();
+            let unit = unit_dir();
+            let started = tokio::time::Instant::now();
+            let spilled = spill_with(
+                &f,
+                &config,
+                &params(u64::MAX, 1),
+                &unit,
+                Arc::new(ByteAllowance::new(u64::MAX)),
+            )
+            .await
+            .expect("spill");
+            // hygiene-allow: wall-clock -- start_paused: elapsed() reads tokio's injected clock
+            assert_eq!(started.elapsed(), delay * 40, "{what}");
+            assert_eq!(f.store.flying_max(), 3, "{what}");
+            let got = f.store.ranged();
+            assert_eq!(
+                (got.len(), got.values().sum::<u64>(), spilled.fetches),
+                (row_groups, row_groups as u64, row_groups as u64),
+                "{what}"
+            );
+            assert_eq!((spilled.groups, spilled.workers), (1, 1), "{what}");
+            assert_rows(
+                &per_stream(&read_back(&spilled), f.stream_ids.len()),
+                &f.expected,
+                &what,
+            );
+            drop(spilled);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
     }
 
     /// The group share bounds the window and the carry. Over six inputs of

@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::stream::{StreamExt, TryStreamExt, iter as stream_iter};
 use ravel_commit::erasure::compute_compaction_input_set_hash;
@@ -50,7 +51,7 @@ use crate::config::CompactorConfig;
 use crate::error::{MaintainError, Result};
 use crate::request_ledger::{
     PrespillStep, RequestLedger, RequestPhase, note_get, note_metadata, note_prespill,
-    request_timer,
+    note_record_reads_in_flight, request_timer,
 };
 use ravel_cpu_gate::ReadSite;
 
@@ -289,7 +290,10 @@ pub struct InputRecord {
 /// the bucket, then sort the inputs canonically by
 /// `(writer_id, writer_epoch, writer_seq)`.
 ///
-/// The GETs run `concurrency` at a time (`CompactorConfig::input_read_concurrency`).
+/// The GETs run `concurrency` at a time: a compaction or a migration's bucket
+/// rewrite passes [`crate::CompactorConfig::resolved_metadata_read_concurrency`],
+/// every other caller in this crate
+/// [`crate::CompactorConfig::input_read_concurrency`].
 /// A bucket with hundreds of L0 inputs is otherwise one full store round trip
 /// per input in sequence. Completion order does not reach the caller: the
 /// canonical sort below re-establishes the one ordering the merge's tie-break
@@ -307,7 +311,8 @@ pub async fn load_inputs(
 
 /// [`load_inputs`], counting each commit-record GET into `ledger`'s
 /// [`RequestPhase::RecordRead`] with the response bytes it returned (ADR-0996
-/// task 996-8).
+/// task 996-8), and the most of them in flight at once
+/// ([`crate::RunLatencyReport::record_reads_in_flight_max`]).
 pub async fn load_inputs_with_ledger(
     store: &dyn ObjectStoreBackend,
     bucket: &Bucket,
@@ -321,9 +326,12 @@ pub async fn load_inputs_with_ledger(
     // makes rustc infer a late-bound lifetime whose `Send` it cannot prove is
     // general enough where the maintain loop is `tokio::spawn`ed.
     type InputFuture<'f> = Pin<Box<dyn Future<Output = Result<InputRecord>> + Send + 'f>>;
+    let in_flight = AtomicU64::new(0);
     let futures: Vec<InputFuture<'_>> = commit_keys
         .iter()
-        .map(|key| Box::pin(load_one_input(store, bucket, key, ledger)) as InputFuture<'_>)
+        .map(|key| {
+            Box::pin(load_one_input(store, bucket, key, &in_flight, ledger)) as InputFuture<'_>
+        })
         .collect();
     let read: Result<Vec<InputRecord>> = stream_iter(futures)
         .buffer_unordered(concurrency.max(1))
@@ -346,17 +354,21 @@ pub async fn load_inputs_with_ledger(
     Ok(inputs)
 }
 
-/// GET, decode and verify one L0 commit record. Named (not an inline `async`
+/// GET, decode and verify one L0 commit record, counted in `in_flight` while
+/// its GET is. Named (not an inline `async`
 /// block) so its future is `Send`-general over the borrowed store; see the
 /// call site in [`load_inputs`].
 async fn load_one_input(
     store: &dyn ObjectStoreBackend,
     bucket: &Bucket,
     key: &str,
+    in_flight: &AtomicU64,
     ledger: Option<&RequestLedger>,
 ) -> Result<InputRecord> {
+    note_record_reads_in_flight(ledger, in_flight.fetch_add(1, Ordering::Relaxed) + 1);
     let timer = request_timer(ledger);
     let got = store.get(key, GetRange::Full).await;
+    in_flight.fetch_sub(1, Ordering::Relaxed);
     note_get(ledger, RequestPhase::RecordRead, timer, &got);
     let got = got?;
     let record = record::decode(&got.data)?;
