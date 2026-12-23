@@ -22,7 +22,9 @@ this bench (issue #5224), is in
 The per-shape CPU bands' measurement is in
 [band-2026-12-16.md](band-2026-12-16.md). The split of process CPU by task,
 with the `cpu_tasks` remainder band's measurement, is in
-[cpu-partition.md](cpu-partition.md).
+[cpu-partition.md](cpu-partition.md). The BLAKE3 cost of the bloom key, stream
+id and tenant hashes (issue #5364) is in
+[blake3-callers.md](blake3-callers.md).
 
 ## Running it
 
@@ -181,7 +183,7 @@ stored are the sum of their `sample_count`, objects written are their count,
 and streams are the distinct stream ids in the STREAM_DIR of every committed
 data object, per shard and in total.
 
-Each stage row names its source and clock. There are 40 rows, in this order:
+Each stage row names its source and clock. There are 43 rows, in this order:
 
 | Stage | Source | Clock |
 |---|---|---|
@@ -203,6 +205,9 @@ Each stage row names its source and clock. There are 40 rows, in this order:
 | `flush_encode_phase` | flush-phase histogram `Encode`: write-gate wait, encode and content hash | wall |
 | `content_hash` | bench replay: blake3 over each stored data object | thread CPU |
 | `content_hash_cpu` | in-place CPU clock `LogCpuStage::ContentHash`, nested in `encode_job_cpu` | thread CPU |
+| `blake3_bloom_keys` | bench replay: the bloom key hash over synthetic tokens of the recorded mean length, scaled to the keys the flushes' block blooms hashed (`LogCpuSnapshot::bloom_keys`, needs `stage-timing`); samples are calls; work inside `enc_bloom_cpu` | thread CPU |
+| `blake3_stream_id` | bench replay: `log_stream_id_from_preimage` over the replayed requests' own preimages, scaled to one call per `ScopeLogs` sent; samples are calls; work inside `normalize` | thread CPU |
+| `blake3_tenant_hash` | bench replay: `TenantId::hash` on the bench tenant, scaled to three calls per row-path request and two per direct-path one; samples are calls | thread CPU |
 | `put` | flush-phase histogram `DataPut` | wall |
 | `put_cpu` | in-place CPU clock `LogCpuStage::Put`, nested in `flush_task_cpu` | thread CPU |
 | `commit_build` | flush-phase histogram `CommitBuild` | wall |
@@ -229,7 +234,10 @@ stage-timing`; they read n/a without it, and so does the wall stage clock
 Replay rows run after the timed window on one thread, over the first
 `--replay-requests` requests (`request_decode` to `stream_admission`) or over
 every stored object (`content_hash`), and divide by the lines they covered.
-Every other row divides by lines sent. Wall-clock rows sum durations across
+The three `blake3_*` rows are the exception: each is the run's call count times
+the CPU per call the replay measured, divided by lines sent, and also reports
+`input_bytes`, the bytes those calls hash. They are parts of other rows, so no
+account sums them. Every other row divides by lines sent. Wall-clock rows sum durations across
 concurrent tasks, so they count waiting as well as work; `flush_encode_phase`
 and `encode` overlap, `encode_bloom` sits inside `encode`, and `flush_total`
 contains every flush row, so the rows do not add up to the CPU total. The
@@ -308,6 +316,14 @@ reading at all, because the code exposes no clock for them:
   replay rows cover.
 - The content hash has an in-place CPU row, `content_hash_cpu`, inside
   `encode_job_cpu`; the replay row `content_hash` stays beside it.
+- The bloom key, stream id and tenant hashes have no in-place clock: a clock
+  read costs about as much as one of these hashes. The writer counts the bloom
+  keys instead, and the replay times each hash over many calls between two
+  clock reads. The per-flush tenant hash in the shard actor is not counted.
+  Counting the bloom keys walks each block's staged keys inside the bloom
+  section, so in a stage-timing build `enc_bloom_cpu`, `encode_bloom`,
+  `encode_job_cpu` and process CPU include that walk. Its cost was not
+  measured apart.
 - The poll clock reads only the polling thread. Work a request future hands
   to another task or thread is read by that task's own row, or by none: the
   `cpu_tasks` remainder is what no row reads.
@@ -408,7 +424,18 @@ A repetition fails, and the bench exits 1, when any of these does not hold:
   gave the band;
 - `encode_job_rows_within_parent`: the 13 rows of the `encode_job` account are
   present and their sum does not exceed `encode_job_cpu`. It reports `not
-  evaluated`, and does not fail, in a build without stage-timing.
+  evaluated`, and does not fail, in a build without stage-timing;
+- `blake3_callers_in_band`: `blake3_bloom_keys`, `blake3_stream_id` and
+  `blake3_tenant_hash` are each present exactly once with a figure, and inside
+  the bands registered on issue #5364 (comment 7999913319): 0.5 to 12 bloom
+  calls per line, 1,500,000 to 1,800,000 stream id calls and 3,000 to 3,010
+  tenant hash calls per repetition, 0.05 to 0.50 µs per line for the stream id
+  hash, under 0.001 of process CPU for the tenant hash, and 0.25 to 1.0 µs per
+  line for the three together. The bands hold for the cluster shape at the
+  configuration `cpu_tasks_remainder_in_band` names. A run that differs from it
+  still fails on a row missing, repeated or empty; otherwise the check reports
+  `not evaluated` and names every setting that differs. In a build without
+  stage-timing it is `not evaluated`.
 
 A check that was not evaluated prints `n/e` in the text table and
 `"evaluated": false` in the JSON, with the reason in its detail.

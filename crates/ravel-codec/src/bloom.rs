@@ -694,6 +694,33 @@ impl BloomBuilder {
         self.counts
     }
 
+    /// `(keys, token bytes)` that `finish` will hash: the distinct staged
+    /// keys, each of which takes one `key_hash` call, and the sum of their
+    /// token lengths, without the 12 bytes of seed and column id each call
+    /// also hashes. Computes no hash: it reads the length of every staged
+    /// entry.
+    pub fn distinct_keys(&self) -> (u64, u64) {
+        let StagedKeys {
+            bytes,
+            overflow_keys,
+            ..
+        } = &self.staged;
+        let (mut keys, mut token_bytes) = (0u64, 0u64);
+        let mut at = 0;
+        while at < bytes.len() {
+            let (_, token, next) = arena_entry(bytes, at);
+            keys += 1;
+            token_bytes += token.len() as u64;
+            at = next;
+        }
+        for key in overflow_keys {
+            // An overflow key is its 4-byte column id, then the token.
+            keys += 1;
+            token_bytes += key.len() as u64 - 4;
+        }
+        (keys, token_bytes)
+    }
+
     /// Stages one field-scoped token. Duplicates collapse; the filter is
     /// sized by the distinct-*triple* count `finish` computes after hashing
     /// and re-deduping the staged keys, not by the staged distinct-key
@@ -1165,6 +1192,57 @@ mod tests {
             m,
             "distinct-key count must equal BLAKE3 invocations"
         );
+    }
+
+    /// `distinct_keys` equals the BLAKE3 calls `finish` makes and the token
+    /// bytes they hash, over duplicates, a token long enough for the 9-byte
+    /// arena header, and keys past the arena limit; reading it changes no
+    /// output byte.
+    #[test]
+    fn the_distinct_key_count_equals_the_hash_calls_at_finish() {
+        const SEED: u64 = 9;
+        // 41 of the 9-byte entries below fit in 369 bytes. The long token and
+        // every later distinct key go to the overflow set.
+        const LIMIT: usize = 9 * 41;
+        let long = [b'x'; 300];
+        let fill = |b: &mut BloomBuilder| {
+            for round in 0..3u32 {
+                for i in 0..100u32 {
+                    b.insert(5, format!("t{i:03}").as_bytes());
+                    // A second column makes the same token another key.
+                    if i % 10 == 0 {
+                        b.insert(6, format!("t{i:03}").as_bytes());
+                    }
+                }
+                b.insert(7, &long);
+                b.insert(7, b"");
+                if round == 0 {
+                    b.insert_text(8, b"alpha beta alpha", 64);
+                }
+            }
+        };
+        // 100 + 10 four-byte tokens, one of 300 bytes, one empty, then
+        // "alpha", "beta" and the 16-byte exact value.
+        const KEYS: u64 = 100 + 10 + 1 + 1 + 3;
+        const TOKEN_BYTES: u64 = 110 * 4 + 300 + 5 + 4 + 16;
+
+        for (limit, in_overflow) in [(ARENA_LIMIT, false), (LIMIT, true)] {
+            let mut read = BloomBuilder::with_staging(SEED, limit, false);
+            let mut unread = BloomBuilder::with_staging(SEED, limit, false);
+            fill(&mut read);
+            fill(&mut unread);
+            assert_eq!(!read.staged.overflow.is_empty(), in_overflow);
+            assert_ne!(read.staged.keys, 0, "the arena holds keys");
+
+            hash_calls::reset();
+            let (keys, token_bytes) = read.distinct_keys();
+            assert_eq!(hash_calls::count(), 0, "the accessor must not hash");
+            assert_eq!((keys, token_bytes), (KEYS, TOKEN_BYTES), "limit {limit}");
+            let bytes = read.finish();
+            assert_eq!(hash_calls::count(), keys, "limit {limit}");
+            assert_eq!(bytes, unread.finish(), "limit {limit}");
+        }
+        assert_eq!(BloomBuilder::new(SEED).distinct_keys(), (0, 0));
     }
 
     #[test]
