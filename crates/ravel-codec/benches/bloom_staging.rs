@@ -1,17 +1,18 @@
-//! Bloom builder staging, old against new (issue #3853), under a counting
-//! allocator: allocations, bytes allocated and peak bytes held per build,
-//! with the peak kill band (new more than 5% above old). Its CPU figures
+//! Bloom builder staging, two earlier builders (`old`, issue #3853, and
+//! `base`, issue #5421) against new, under a counting allocator: allocations,
+//! bytes allocated and peak bytes held per build, with the peak bands (new
+//! more than 5% above old, or more than 10% above base). Its CPU figures
 //! include the counter's cost on every allocation; `bloom_staging_cpu`
-//! measures CPU without it. The shared harness, fixture and old builder are
-//! in benches/common/bloom_staging.rs.
+//! measures CPU without it. The shared harness, fixture and earlier builders
+//! are in benches/common/bloom_staging.rs.
 //!
 //! ```sh
 //! CARGO_BUILD_JOBS=4 cargo bench -p ravel-codec --bench bloom_staging
 //! ```
 //!
-//! Exits 1 when the two builders' filter bytes or staging counts differ, a
-//! block's novel keys per row are outside 1 to 12, a peak was not measured,
-//! or the new builder's peak is more than 5% above the old one's.
+//! Exits 1 when the builders' filter bytes, keys or novel keys differ, new
+//! probes more than base, a block's novel keys per row are outside 1 to 12, a
+//! peak was not measured, or the new builder's peak is outside a band.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::alloc::System;
