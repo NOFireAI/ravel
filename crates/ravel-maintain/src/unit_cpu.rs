@@ -15,6 +15,11 @@
 //!   gate) holds its permit across the call and times itself with
 //!   [`UnitCpu::busy`].
 //!
+//! The unit's merge plan comes before the route. When it is large enough to
+//! leave the unit's task it builds a budget of its own in the same mode, and
+//! has given every permit back by the time the route builds the budget above
+//! (issue #5418).
+//!
 //! With [`crate::config::CompactorConfig::rlog_unit_cpu_idle_cores`] on as
 //! well, the budget has a second, idle tier, which has no permits of its
 //! own: it is bounded by the process, on two counts (issue #5202). A

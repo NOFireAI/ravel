@@ -133,7 +133,7 @@ pub(super) fn plan_merge_with(
     Prepared::read(config, catalogs, stream_ids, width_ns, ceiling, floor)?.finish_here(config)
 }
 
-/// A unit's plan and the threads its stream pass ran on.
+/// A unit's plan and the workers its stream pass was split over.
 #[derive(Debug)]
 pub(super) struct UnitPlan {
     pub(super) plan: MergePlan,
@@ -236,6 +236,8 @@ impl InputStreams {
             let Some(locs) = catalog.reader.stream_blocks(&entry.stream_id)? else {
                 continue;
             };
+            // A location spans its blocks' whole row group, so every stream
+            // that names a block gives the same extent for it.
             for loc in &locs {
                 let mut known = true;
                 for &block in loc.block_indices() {
