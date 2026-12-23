@@ -792,7 +792,7 @@ struct UnitAdmission {
     cores: Option<usize>,
     running: Mutex<RunningUnits>,
     learned: Mutex<std::collections::VecDeque<LearnedUnit>>,
-    /// The commit records of units deferred after their read, for each one's
+    /// The commit records units held when they were deferred, for each one's
     /// next attempt.
     kept: Mutex<KeptRecords>,
 }
@@ -995,9 +995,9 @@ fn lock_kept(kept: &Mutex<KeptRecords>) -> MutexGuard<'_, KeptRecords> {
     kept.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The commit records an attempt of `bucket` deferred after its read kept, out
-/// of the keep, when they were read for exactly `planning_keys`. `None` leaves
-/// nothing of the bucket in the keep, and the caller reads the store.
+/// The commit records a deferred attempt of `bucket` kept, out of the keep,
+/// when that attempt's planning keys were exactly `planning_keys`. `None`
+/// leaves nothing of the bucket in the keep, and the caller reads the store.
 fn take_kept_records(
     config: &CompactorConfig,
     bucket: &Bucket,
@@ -1859,11 +1859,19 @@ fn admission_limits(
     (cpu.cores, cpu.bound_units(config.unit_concurrency))
 }
 
+/// The commit records an attempt held when admission deferred it.
+#[derive(Debug, Clone, Copy)]
+struct HeldRecords {
+    /// How many of them are kept for the bucket's next attempt.
+    kept: usize,
+    /// They came from the keep, not from the store.
+    reused: bool,
+}
+
 /// Count and log one deferral of `unit`, keep its inputs for the pre-read
 /// check of its next attempt ([`defer_before_reads`]), and return the
-/// deferred outcome. `kept_records` is `None` for an attempt deferred before it
-/// read the bucket's listing and commit records, else how many of those
-/// records the deferral kept for the next attempt.
+/// deferred outcome. `held` is `None` for an attempt deferred before it listed
+/// the bucket, else the commit records it had in hand.
 #[allow(clippy::too_many_arguments)]
 fn defer_unit(
     admission: &UnitAdmission,
@@ -1874,10 +1882,16 @@ fn defer_unit(
     stream_estimate_known: bool,
     estimate_secs: f64,
     limit_secs: f64,
-    kept_records: Option<usize>,
+    held: Option<HeldRecords>,
 ) -> CompactionOutcome {
     reason.counter().fetch_add(1, Ordering::Relaxed);
-    if let Some(kept_records) = kept_records {
+    if let Some(HeldRecords { kept, reused }) = held {
+        let source = if reused {
+            "its listing was read and its commit records reused from those kept at an earlier \
+             deferral"
+        } else {
+            "its listing and commit records were read from the store"
+        };
         tracing::warn!(
             signal = ?bucket.signal,
             shard = bucket.shard,
@@ -1889,11 +1903,10 @@ fn defer_unit(
             stream_estimate_known,
             estimate_secs,
             limit_secs,
-            kept_records,
+            kept_records = kept,
             "compaction deferred a unit to a later tick: the grant it fits the \
              admission limit at is not free, or it fits at none while other \
-             units run; its listing and commit records were read, nothing \
-             claimed, written or merged"
+             units run; {source}, nothing claimed, written or merged"
         );
     } else {
         tracing::warn!(
@@ -1983,15 +1996,15 @@ pub(crate) fn unit_deferred(config: &CompactorConfig, bucket: &Bucket) -> bool {
 /// bytes and `input_records` rows. `Ok(None)` is a unit admission does not
 /// apply to (pacing or admission off, or a signal the estimate is not
 /// calibrated for); `Err` carries the deferred outcome. `keep` runs only on a
-/// deferral: it keeps what the attempt read for the unit's next one and
-/// returns how many records that is.
+/// deferral: it keeps the records the attempt holds for the unit's next one,
+/// and returns how many that is and whether the attempt had reused them.
 fn admit_unit(
     config: &CompactorConfig,
     bucket: &Bucket,
     object_sizes: &[u64],
     input_records: &[u64],
     cpu: &crate::cpu_share::UnitCpuPlan,
-    keep: impl FnOnce(&UnitAdmission) -> usize,
+    keep: impl FnOnce(&UnitAdmission) -> HeldRecords,
 ) -> std::result::Result<Option<(AdmissionTicket, AdmittedUnit)>, CompactionOutcome> {
     let Some((pacing, admission)) = unit_admission(config, bucket) else {
         return Ok(None);
@@ -2535,13 +2548,13 @@ async fn compact_bucket_scoped(
     }
 
     // The input set, read once for the whole run, or taken from an earlier
-    // attempt that read exactly these keys and was then deferred (issue
-    // #5446). The claim is taken after this and before every read whose cost
-    // scales with the bucket (catalogs, blocks) and every PUT.
+    // attempt that held the records of exactly these keys and was then
+    // deferred (issue #5446). The claim is taken after this and before every
+    // read whose cost scales with the bucket (catalogs, blocks) and every PUT.
     note_prespill(Some(ledger), PrespillStep::Gates);
-    let reused = take_kept_records(config, bucket, &planning_keys);
-    let read_from_store = reused.is_none();
-    let inputs = match reused {
+    let taken = take_kept_records(config, bucket, &planning_keys);
+    let reused = taken.is_some();
+    let inputs = match taken {
         Some(records) => {
             note_prespill(Some(ledger), PrespillStep::RecordReads);
             note_record_reads_reused(Some(ledger), records.len());
@@ -2598,18 +2611,21 @@ async fn compact_bucket_scoped(
     // its grant until this function returns.
     let object_sizes: Vec<u64> = inputs.iter().map(|i| i.record.object_size).collect();
     let input_records: Vec<u64> = inputs.iter().map(|i| i.record.sample_count).collect();
-    // Only what this attempt read itself is kept, as it was read: with the
-    // skipped inputs, in canonical order.
+    // A deferred attempt keeps the record set it holds, read or reused, under
+    // the planning keys of its own listing: the skipped inputs included, in
+    // canonical order. Keeping a reused set again is as safe as keeping a read
+    // one. A commit record is created if absent and never rewritten under its
+    // key; the set was handed out only on an exact match with these planning
+    // keys; and every later attempt still lists the bucket and compares keys
+    // before it reuses, with the claim and the pre-publish re-list after that.
     let keep = |admission: &UnitAdmission| {
-        if !read_from_store {
-            return 0;
-        }
         let mut records = std::mem::take(&mut inputs);
         if !skipped.is_empty() {
             records.extend(skipped);
             crate::read::sort_canonically(&mut records);
         }
-        lock_kept(&admission.kept).keep(bucket, planning_keys, records)
+        let kept = lock_kept(&admission.kept).keep(bucket, planning_keys, records);
+        HeldRecords { kept, reused }
     };
     let admitted = match cpu_plan.as_ref() {
         Some(cpu) => admit_unit(config, bucket, &object_sizes, &input_records, cpu, keep),
@@ -7208,6 +7224,14 @@ mod pacing_tests {
         }
     }
 
+    /// The `keep` of an [`admit_unit`] call that holds no commit records.
+    fn keep_none(_: &UnitAdmission) -> HeldRecords {
+        HeldRecords {
+            kept: 0,
+            reused: false,
+        }
+    }
+
     /// Admit a unit of `rows` rows priced with run C's shape, and with run
     /// C's stream estimate when `known`, under `plan`.
     fn admit_run_c(
@@ -7223,7 +7247,7 @@ mod pacing_tests {
             l.shape = Some(run_c_shape());
             l.stream_estimate = known.then_some(RUN_C_STREAM_ESTIMATE);
         });
-        let Ok(Some(admitted)) = admit_unit(config, bucket, &[1], &[rows], plan, |_| 0) else {
+        let Ok(Some(admitted)) = admit_unit(config, bucket, &[1], &[rows], plan, keep_none) else {
             panic!("the unit is admitted");
         };
         admitted
@@ -7975,7 +7999,7 @@ mod pacing_tests {
         let plan = pacing.plan_unit_cpu();
         let before = compaction_deadline_widened_total();
         let Ok(Some((ticket, admitted))) =
-            admit_unit(&config, &big, &[1], &[117_000_000], &plan, |_| 0)
+            admit_unit(&config, &big, &[1], &[117_000_000], &plan, keep_none)
         else {
             panic!("the unit is admitted");
         };

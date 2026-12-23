@@ -2320,21 +2320,34 @@ listing and the tenant config GET retention makes, however many hours wait
 behind it. In the test that pins this, a shard with six pending two-input
 hours costs one bucket LIST and two record GETs on the tick that first
 defers, and no bucket LIST or record GET on the next, where every hour was
-listed and read on every tick before. The warn line says which case it was:
-"its listing and commit records were read, nothing claimed, written or
-merged", or "nothing read". If the learned shapes the deferral is kept with
-(256 buckets per process) have dropped the unit, the tick reads it first
-and then defers it.
+listed and read on every tick before. If the learned shapes the deferral is
+kept with (256 buckets per process) have dropped the unit, the tick reads it
+first and then defers it.
 
-A unit deferred after it read its commit records leaves them in the
-process's memory for its next attempt; `kept_records` on the warn line is how
-many. The process keeps the records of at most 4 units and at most 64 MiB of
-them, counted as each record's key length plus its encoded length, and evicts
-the oldest unit's first. The next attempt still lists the bucket, and uses the
-kept records only when the commit record keys it would read, those left once
-the late-commit fence has set late records aside, are exactly the keys the
-kept records were read for. On any difference it drops them and reads every
-record from the store. Kept records are used once, and a restart loses them.
+The warn line says which of three cases a deferral was:
+
+- Deferred before reading: "nothing read". The line has no `kept_records`.
+- Deferred after reading: "its listing and commit records were read from the
+  store, nothing claimed, written or merged".
+- Deferred after reusing: "its listing was read and its commit records reused
+  from those kept at an earlier deferral, nothing claimed, written or merged".
+  When a slot frees, several deferred units can pass the check before their
+  reads, and all but the one that gets the slot are deferred again this way.
+
+A unit deferred with its commit records in hand, read or reused, leaves them in
+the process's memory for its next attempt; `kept_records` on the warn line is
+how many. The next attempt still lists the bucket, and uses the kept records
+only when the commit record keys it would read, those left once the late-commit
+fence has set late records aside, are exactly the keys the records were kept
+for. On any difference it drops them and reads every record from the store.
+
+The process keeps the records of at most 4 units and at most 64 MiB of them,
+and evicts the oldest unit's first. Those two bounds are the only limit on how
+long kept records last, apart from a restart, which loses them. The 64 MiB is a
+bound on an estimate of the heap the decoded records and their keys take
+(struct sizes plus the capacity of their strings and lists, without the
+allocator's own overhead), not on their stored size. This memory is outside the
+merge budget unit admission grants from.
 
 A two-level merge's wall time is set by its level worker counts, not by the
 cores it is given, and its level-2 worker count `W2` is set by memory: the

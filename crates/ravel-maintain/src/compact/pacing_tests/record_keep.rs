@@ -26,10 +26,17 @@ const DELAY_NS: u64 = 7_000_000;
 /// The inputs a fixture bucket starts with.
 const INPUTS: u32 = 5;
 
+/// Takes an admission slot and returns the ticket that holds it.
+type TakeSlot = Box<dyn FnOnce() -> AdmissionTicket + Send>;
+
 /// A store that holds every GET for [`DELAY`] and records its key.
 struct DelayedStore {
     inner: FaultStore<MemoryStore>,
     gets: Mutex<Vec<String>>,
+    /// Run once, at the next LIST.
+    at_next_list: Mutex<Option<TakeSlot>>,
+    /// What [`Self::at_next_list`] returned.
+    slot_taken: Mutex<Option<AdmissionTicket>>,
 }
 
 impl DelayedStore {
@@ -37,6 +44,8 @@ impl DelayedStore {
         DelayedStore {
             inner: FaultStore::new(MemoryStore::new(), plan),
             gets: Mutex::new(Vec::new()),
+            at_next_list: Mutex::new(None),
+            slot_taken: Mutex::new(None),
         }
     }
 
@@ -86,6 +95,10 @@ impl ObjectStoreBackend for DelayedStore {
         prefix: &str,
         page: Option<ravel_object_store::PageToken>,
     ) -> std::result::Result<ravel_object_store::ListPage, ravel_object_store::StoreError> {
+        let take_slot = self.at_next_list.lock().expect("hook").take();
+        if let Some(take_slot) = take_slot {
+            *self.slot_taken.lock().expect("ticket") = Some(take_slot());
+        }
         self.inner.list(prefix, page).await
     }
     async fn list_delimited(
@@ -259,6 +272,21 @@ impl Process {
         assert_eq!(self.held().0, 1);
     }
 
+    /// One attempt of the bucket at [`SHARD`] that loses the slot: it is free
+    /// at the pre-read check and another unit takes it during the LIST, so
+    /// the attempt is deferred with its records in hand. The slot is free
+    /// again when this returns.
+    async fn attempt_losing_the_slot(&self) -> Attempt {
+        let (pacing, config) = (Arc::clone(&self.pacing), self.config.clone());
+        *self.store.at_next_list.lock().expect("hook") =
+            Some(Box::new(move || take_the_slot(&pacing, &config)));
+        let attempt = self.attempt(SHARD).await;
+        let ticket = self.store.slot_taken.lock().expect("ticket").take();
+        assert!(ticket.is_some(), "the attempt listed the bucket");
+        assert!(attempt.deferred(), "{:?}", attempt.outcome);
+        attempt
+    }
+
     fn admission(&self) -> &UnitAdmission {
         self.pacing.admission.as_ref().expect("admission")
     }
@@ -321,18 +349,37 @@ fn writer(input: u32) -> Uuid {
     Uuid::from_u128(u128::from(input) + 1)
 }
 
+/// The planning keys and the records of `shard`, read directly, the records in
+/// a buffer with no spare capacity, as an attempt holds them.
+async fn load(process: &Process, shard: u32) -> (Vec<String>, Vec<read::InputRecord>) {
+    let keys = process.listing(shard).await.planning_commit_keys();
+    let mut records = read::load_inputs(&process.store.inner, &logs_bucket(shard), &keys, 1)
+        .await
+        .expect("load");
+    records.shrink_to_fit();
+    (keys, records)
+}
+
 /// The figure `kept_bytes` gives the records of `shard`, read directly.
 async fn bytes_of(process: &Process, shard: u32) -> usize {
-    let listing = process.listing(shard).await;
-    let records = read::load_inputs(
-        &process.store.inner,
-        &logs_bucket(shard),
-        &listing.planning_commit_keys(),
-        1,
-    )
-    .await
-    .expect("load");
-    kept_bytes(&records)
+    let (keys, records) = load(process, shard).await;
+    kept_bytes(&keys, &records)
+}
+
+/// `reusing` wrote the compaction record and the parts, byte for byte, that
+/// `reading` wrote.
+async fn assert_same_objects(reusing: &Process, reading: &Process) {
+    let (reused, read) = (reusing.outputs().await, reading.outputs().await);
+    let parts = read.keys().filter(|k| k.contains(PART_KEY)).count();
+    assert!(parts > 1, "{:?}", read.keys());
+    assert!(read.keys().any(|k| k.ends_with(".cmt")));
+    assert_eq!(
+        reused.keys().collect::<Vec<_>>(),
+        read.keys().collect::<Vec<_>>()
+    );
+    for (key, bytes) in &read {
+        assert!(reused[key] == bytes, "{key} differs");
+    }
 }
 
 /// Capture what this thread logs at `level` and up until the guard drops.
@@ -400,33 +447,29 @@ async fn a_deferred_units_next_attempt_reads_no_commit_record() {
     );
 }
 
-/// A reusing run writes the compaction record and the parts, byte for byte,
-/// that a run reading from the store writes.
+/// A run that reuses its records, after one deferral or after two, writes the
+/// compaction record and the parts, byte for byte, that a run reading from the
+/// store writes.
 #[tokio::test(start_paused = true)]
 async fn a_reusing_run_publishes_the_same_objects() {
     let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
-    let reusing = Process::seeded().await;
-    reusing.defer_after_reading(INPUTS).await;
-    assert!(reusing.outputs().await.is_empty(), "a deferral writes none");
-    let second = reusing.attempt(SHARD).await;
-    assert!(second.published(), "{:?}", second.outcome);
-    second.assert_reused(INPUTS);
-
     let reading = Process::seeded().await;
     let direct = reading.attempt(SHARD).await;
     assert!(direct.published(), "{:?}", direct.outcome);
     direct.assert_read(INPUTS);
 
-    let (reused, read) = (reusing.outputs().await, reading.outputs().await);
-    let parts = read.keys().filter(|k| k.contains(PART_KEY)).count();
-    assert!(parts > 1, "{:?}", read.keys());
-    assert!(read.keys().any(|k| k.ends_with(".cmt")));
-    assert_eq!(
-        reused.keys().collect::<Vec<_>>(),
-        read.keys().collect::<Vec<_>>()
-    );
-    for (key, bytes) in &read {
-        assert!(reused[key] == bytes, "{key} differs");
+    for reused_before in [0, 1] {
+        let reusing = Process::seeded().await;
+        reusing.defer_after_reading(INPUTS).await;
+        for _ in 0..reused_before {
+            let deferred = reusing.attempt_losing_the_slot().await;
+            deferred.assert_reused(INPUTS);
+        }
+        assert!(reusing.outputs().await.is_empty(), "a deferral writes none");
+        let last = reusing.attempt(SHARD).await;
+        assert!(last.published(), "{:?}", last.outcome);
+        last.assert_reused(INPUTS);
+        assert_same_objects(&reusing, &reading).await;
     }
 }
 
@@ -628,42 +671,111 @@ async fn a_fifth_deferred_unit_evicts_the_oldest() {
     assert_eq!(process.held(), (3, sizes[2..].iter().sum()));
 }
 
-/// An entry is used once. A second attempt admission lets past its pre-read
-/// check takes the records, finds the slot taken by the time it asks for its
-/// grant, and is deferred again: it read nothing itself, so nothing is kept,
-/// and the third attempt reads the store.
+/// A second attempt admission lets past its pre-read check takes the records,
+/// finds the slot taken by the time it asks for its grant, and is deferred
+/// again: it keeps the records it reused, the same entry as before, and the
+/// third attempt reads no commit record either. The attempt that runs leaves
+/// nothing kept.
 ///
-/// Fails against a reuse that leaves its entry in place, or clones it.
+/// Fails against a keep only of what the attempt itself read.
 #[tokio::test(start_paused = true)]
-async fn an_entry_is_used_once() {
+async fn a_unit_deferred_again_keeps_the_records_it_reused() {
     let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
     let process = Process::seeded().await;
     process.defer_after_reading(INPUTS).await;
+    let held = process.held();
 
-    // The slot is free at the pre-read check and taken during the LIST.
-    let prefix =
-        keys::commit_shard_hour_prefix(&tenant_hash(), Signal::Logs, SHARD, HOUR).expect("prefix");
-    let gate = process
-        .store
-        .inner
-        .hold(Op::List, Some(prefix), Occurrence::Nth(1));
-    let (second, ticket) = tokio::join!(process.attempt(SHARD), async {
-        gate.wait_until_held(1).await;
-        let ticket = process.take_slot();
-        for id in gate.held() {
-            assert!(gate.release(id));
-        }
-        ticket
-    });
-    assert!(second.deferred(), "{:?}", second.outcome);
+    let second = process.attempt_losing_the_slot().await;
     second.assert_reused(INPUTS);
-    assert_eq!(process.held(), (0, 0), "taken, and not kept again");
-    drop(ticket);
+    assert_eq!(process.held(), held, "taken, and kept again");
 
     let third = process.attempt(SHARD).await;
     assert!(third.published(), "{:?}", third.outcome);
-    third.assert_read(INPUTS);
+    third.assert_reused(INPUTS);
+    process.assert_names(&[0, 1, 2, 3, 4]).await;
     assert_eq!(process.held(), (0, 0));
+}
+
+/// A reused set kept again is still refused when the listing gained or lost a
+/// record before the third attempt, which reads every record and names exactly
+/// the ones listed.
+///
+/// Fails against a second reuse that does not compare keys.
+#[tokio::test(start_paused = true)]
+async fn a_set_kept_again_is_refused_when_the_listing_changed() {
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+    let gained: (bool, &[u32]) = (true, &[0, 1, 2, 3, 4, 5]);
+    let lost: (bool, &[u32]) = (false, &[0, 1, 3, 4]);
+    for (gains, named) in [gained, lost] {
+        let process = Process::seeded().await;
+        process.defer_after_reading(INPUTS).await;
+        let second = process.attempt_losing_the_slot().await;
+        second.assert_reused(INPUTS);
+        assert_eq!(process.held().0, 1);
+
+        if gains {
+            process.seed(SHARD, INPUTS).await;
+        } else {
+            process.delete_record(2).await;
+        }
+        let third = process.attempt(SHARD).await;
+        assert!(third.published(), "{:?}", third.outcome);
+        third.assert_read(named.len() as u32);
+        process.assert_names(named).await;
+        assert_eq!(process.held(), (0, 0), "the stale entry is dropped");
+    }
+}
+
+/// The second attempt lists one record more than the first, reads all six and
+/// is deferred. Its records are kept under the keys it listed itself: a third
+/// attempt that lists the same six reuses them, and one that lists the first
+/// attempt's five again reads those five.
+///
+/// Fails against a keep under the keys of the first attempt's listing.
+#[tokio::test(start_paused = true)]
+async fn a_set_is_kept_under_the_keys_of_its_own_attempt() {
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+    for back_to_five in [false, true] {
+        let process = Process::seeded().await;
+        process.defer_after_reading(INPUTS).await;
+        process.seed(SHARD, INPUTS).await;
+        let second = process.attempt_losing_the_slot().await;
+        second.assert_read(INPUTS + 1);
+        assert_eq!(process.held().0, 1);
+
+        if back_to_five {
+            process.delete_record(INPUTS).await;
+        }
+        let third = process.attempt(SHARD).await;
+        assert!(third.published(), "{:?}", third.outcome);
+        if back_to_five {
+            third.assert_read(INPUTS);
+            process.assert_names(&[0, 1, 2, 3, 4]).await;
+        } else {
+            third.assert_reused(INPUTS + 1);
+            process.assert_names(&[0, 1, 2, 3, 4, 5]).await;
+        }
+    }
+}
+
+/// An entry counts at least the decoded struct of each record it holds, and
+/// the two keys each record owns besides.
+///
+/// Fails against a size taken from the encoded length.
+#[tokio::test(start_paused = true)]
+async fn an_entry_counts_at_least_its_decoded_structs() {
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+    let process = Process::seeded().await;
+    process.defer_after_reading(INPUTS).await;
+    let (_, records) = load(&process, SHARD).await;
+    assert_eq!(records.len(), INPUTS as usize);
+    let structs = records.len() * std::mem::size_of::<read::InputRecord>();
+    let owned: usize = records
+        .iter()
+        .map(|r| r.commit_key.len() + r.record.object_key.len())
+        .sum();
+    let (_, bytes) = process.held();
+    assert!(bytes >= structs + owned, "{bytes} < {structs} + {owned}");
 }
 
 /// The first attempt's read fails on one record: that attempt fails, keeps
@@ -797,10 +909,7 @@ async fn a_skipped_input_is_kept_and_skipped_again() {
         process.seed(shard, input).await;
     }
     let bucket = logs_bucket(shard);
-    let keys = process.listing(shard).await.planning_commit_keys();
-    let loaded = read::load_inputs(&process.store.inner, &bucket, &keys, 1)
-        .await
-        .expect("load");
+    let (keys, loaded) = load(&process, shard).await;
     let skipped = keys::reconstruct_data_key(&loaded[2].record).expect("data key");
     note_skipped_input(
         &bucket,
@@ -813,7 +922,7 @@ async fn a_skipped_input_is_kept_and_skipped_again() {
     let first = process.attempt(shard).await;
     assert!(first.deferred(), "{:?}", first.outcome);
     first.assert_read(INPUTS);
-    assert_eq!(process.held(), (1, kept_bytes(&loaded)));
+    assert_eq!(process.held(), (1, kept_bytes(&keys, &loaded)));
     let kept = lock_kept(&process.admission().kept)
         .take(&bucket, &keys)
         .expect("kept");
@@ -840,13 +949,18 @@ async fn a_skipped_input_is_kept_and_skipped_again() {
     assert_eq!(named, expected);
 }
 
-/// The warn line of a deferral after a read carries how many records it kept:
-/// all of them after a store read, 0 after a reuse. The line of a deferral
-/// before the reads has no such field.
+/// The warn line of a unit deferred with its records in hand says whether they
+/// were read from the store or reused, and `kept_records` is how many it kept,
+/// in both cases. The line of a deferral before the reads has no such field.
+///
+/// Fails against a line that says the records were read in every case.
 #[tokio::test(start_paused = true)]
-async fn the_deferral_line_says_how_many_records_were_kept() {
+async fn the_deferral_line_says_where_the_records_came_from() {
     const AFTER_READS: &str = "compaction deferred a unit to a later tick: ";
     const BEFORE_READS: &str = "compaction deferred a unit to a later tick before reading it";
+    const READ: &str = "its listing and commit records were read from the store, nothing claimed";
+    const REUSED: &str = "its listing was read and its commit records reused from those kept at \
+                          an earlier deferral, nothing claimed";
     let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
     let process = Process::seeded().await;
     let (log, _guard) = capture(tracing::Level::WARN);
@@ -855,6 +969,8 @@ async fn the_deferral_line_says_how_many_records_were_kept() {
     process.attempt(SHARD).await;
     let lines = take_lines(&log, AFTER_READS);
     assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(READ), "{}", lines[0]);
+    assert!(!lines[0].contains("reused"), "{}", lines[0]);
     assert_eq!(log_value(&lines[0], "kept_records"), "5");
     assert_eq!(log_value(&lines[0], "inputs"), "5");
 
@@ -864,22 +980,17 @@ async fn the_deferral_line_says_how_many_records_were_kept() {
     assert!(!lines[0].contains("kept_records"), "{}", lines[0]);
     drop(ticket);
 
-    let prefix =
-        keys::commit_shard_hour_prefix(&tenant_hash(), Signal::Logs, SHARD, HOUR).expect("prefix");
-    let gate = process
-        .store
-        .inner
-        .hold(Op::List, Some(prefix), Occurrence::Nth(1));
-    let (second, _ticket) = tokio::join!(process.attempt(SHARD), async {
-        gate.wait_until_held(1).await;
-        let ticket = process.take_slot();
-        for id in gate.held() {
-            assert!(gate.release(id));
-        }
-        ticket
-    });
-    assert!(second.deferred(), "{:?}", second.outcome);
+    process.attempt_losing_the_slot().await.assert_reused(5);
     let lines = take_lines(&log, AFTER_READS);
     assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_eq!(log_value(&lines[0], "kept_records"), "0");
+    assert!(lines[0].contains(REUSED), "{}", lines[0]);
+    assert!(!lines[0].contains("from the store"), "{}", lines[0]);
+    assert_eq!(log_value(&lines[0], "kept_records"), "5");
+
+    process.seed(SHARD, INPUTS).await;
+    process.attempt_losing_the_slot().await.assert_read(6);
+    let lines = take_lines(&log, AFTER_READS);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(READ), "{}", lines[0]);
+    assert_eq!(log_value(&lines[0], "kept_records"), "6");
 }
