@@ -88,6 +88,7 @@
 //! polled by one task and decode on it, so their decode stretches do not
 //! overlap and the sum compares with the wall. Their GETs do overlap, so the
 //! `catalog_read` latency sum does not.
+//! [`RunLatencyReport::catalog_load_in_flight_max`] says how many loads did.
 //!
 //! # Pre-spill stretch
 //!
@@ -406,6 +407,10 @@ pub struct RunLatencyReport {
     /// it. Zero for a run that reached no fan-out; the metrics re-encode has
     /// none.
     pub catalog_load_wall_ns: u64,
+    /// The largest number of loads of that fan-out in flight at once: begun and
+    /// not finished. At most [`crate::CompactorConfig::input_read_concurrency`].
+    /// Zero for a run that reached no fan-out.
+    pub catalog_load_in_flight_max: u64,
     /// Time the RLOG catalog loads spent outside their store GETs, in
     /// nanoseconds, summed over inputs: footer open, section decodes, cursor
     /// pricing and catalog construction. The loads decode on the task that
@@ -571,6 +576,7 @@ struct RequestLedgerInner {
     /// The steps recorded since the ledger was last cleared, in order.
     #[cfg(test)]
     prespill_steps: Mutex<Vec<PrespillStep>>,
+    catalog_load_in_flight_max: AtomicU64,
     catalog_decode_ns_sum: AtomicU64,
     part_put_retries: AtomicU64,
     merge_passes: AtomicU64,
@@ -808,6 +814,14 @@ impl RequestLedger {
         }
     }
 
+    /// Account `in_flight` catalog loads in flight at once
+    /// ([`RunLatencyReport::catalog_load_in_flight_max`]).
+    fn record_catalog_loads_in_flight(&self, in_flight: u64) {
+        self.inner
+            .catalog_load_in_flight_max
+            .fetch_max(in_flight, Ordering::Relaxed);
+    }
+
     /// Account one catalog load's decode time
     /// ([`RunLatencyReport::catalog_decode_ns_sum`]).
     fn record_catalog_decode(&self, decode_ns: u64) {
@@ -834,6 +848,10 @@ impl RequestLedger {
             catalog_read: read(RequestPhase::CatalogRead),
             prespill: self.prespill_walls(),
             catalog_load_wall_ns: self.inner.step_wall_ns[PrespillStep::CatalogLoad as usize]
+                .load(Ordering::Relaxed),
+            catalog_load_in_flight_max: self
+                .inner
+                .catalog_load_in_flight_max
                 .load(Ordering::Relaxed),
             catalog_decode_ns_sum: self.inner.catalog_decode_ns_sum.load(Ordering::Relaxed),
             block_read: read(RequestPhase::BlockRead),
@@ -902,6 +920,9 @@ impl RequestLedger {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.inner
+            .catalog_load_in_flight_max
+            .store(0, Ordering::Relaxed);
         self.inner.catalog_decode_ns_sum.store(0, Ordering::Relaxed);
         self.inner.part_put_retries.store(0, Ordering::Relaxed);
         self.inner.merge_passes.store(0, Ordering::Relaxed);
@@ -1220,6 +1241,14 @@ impl Drop for CatalogDecodeTimer<'_> {
 pub(crate) fn note_catalog_load_wall(ledger: Option<&RequestLedger>, timer: RequestTimer) {
     if let Some(l) = ledger {
         l.record_catalog_load_wall(timer);
+    }
+}
+
+/// Record that `in_flight` catalog loads of one fan-out are in flight into
+/// `ledger` if one is installed.
+pub(crate) fn note_catalog_loads_in_flight(ledger: Option<&RequestLedger>, in_flight: u64) {
+    if let Some(l) = ledger {
+        l.record_catalog_loads_in_flight(in_flight);
     }
 }
 
@@ -1571,6 +1600,9 @@ mod tests {
             decode.start();
             ms(9).await;
         }
+        for in_flight in [1, 2, 1] {
+            note_catalog_loads_in_flight(Some(ledger), in_flight);
+        }
         note_catalog_load_wall(Some(ledger), wall);
     }
 
@@ -1606,6 +1638,7 @@ mod tests {
                 part_put: latency(2, 14, 11),
                 coordinate: latency(3, 30, 30),
                 catalog_load_wall_ns: 40 * MS,
+                catalog_load_in_flight_max: 2,
                 catalog_decode_ns_sum: 19 * MS,
                 ..RunLatencyReport::default()
             },
@@ -1627,7 +1660,7 @@ mod tests {
     /// scope. One that finds the scope open clears nothing.
     ///
     /// Fails against a `zero_counters` that leaves the three latency atomics,
-    /// or either catalog load atomic, alone: the first run's figures are still
+    /// or any catalog load atomic, alone: the first run's figures are still
     /// there after the reset.
     #[tokio::test(start_paused = true)]
     async fn both_clear_paths_clear_the_latency() {
@@ -1637,8 +1670,12 @@ mod tests {
         let first = ledger.latency_report();
         assert_eq!(first.catalog_read, latency(3, 32, 20));
         assert_eq!(
-            (first.catalog_load_wall_ns, first.catalog_decode_ns_sum),
-            (40 * MS, 19 * MS)
+            (
+                first.catalog_load_wall_ns,
+                first.catalog_load_in_flight_max,
+                first.catalog_decode_ns_sum
+            ),
+            (40 * MS, 2, 19 * MS)
         );
 
         ledger.reset_for_run();

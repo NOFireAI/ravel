@@ -17,10 +17,11 @@ mod common;
 
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use common::{
-    InputSpec, NS_PER_HOUR, bucket_at, raw_series, rlog_catalog_decode_floor_ns, seed_input,
-    seed_rlog_like_inputs, seed_rspan_two_inputs,
+    InputSpec, NS_PER_HOUR, ScheduledStore, bucket_at, raw_series, rlog_catalog_decode_floor_ns,
+    seed_input, seed_rlog_like_inputs, seed_rspan_two_inputs,
 };
 use ravel_commit::keys;
 use ravel_maintain::{
@@ -333,6 +334,44 @@ async fn a_logs_unit_logs_its_catalog_load_wall_and_decode_sum_once() {
     );
     assert!(decode <= wall, "{decode} ns decoded in a {wall} ns load");
     prespill_logs_intervals(&bucket);
+}
+
+/// A unit's latency line carries the most catalog loads it had in flight at
+/// once, on that line only. Every GET takes the same time on the paused clock,
+/// so that is the smaller of its inputs and `input_read_concurrency`.
+///
+/// Fails against a line without the field, and against a fan-out that runs one
+/// load at a time.
+#[tokio::test(start_paused = true)]
+async fn a_unit_logs_its_most_catalog_loads_in_flight() {
+    let _serial = SERIAL.lock().await;
+    capture();
+    for (offset, inputs, concurrency) in [(11, 3u64, 8usize), (12, 9, 4), (13, 5, 1), (14, 5, 5)] {
+        let store = ScheduledStore::new(
+            MemoryStore::new(),
+            Box::new(|_: &str| Duration::from_millis(7)),
+        );
+        let hour = FIRST_HOUR + offset;
+        let bucket = seed(&store.inner, hour, 0x1000 * u128::from(offset), inputs).await;
+        let config = CompactorConfig {
+            input_read_concurrency: concurrency,
+            ..unit_reporting()
+        };
+        let outcome = compact_bucket(&store, &sealed_clock(), &config, &bucket)
+            .await
+            .expect("compact");
+        assert!(published(&outcome), "{outcome:?}");
+
+        let (requests, latency) = the_two_lines(&bucket);
+        let named = " catalog_load_in_flight_max=";
+        assert_eq!(latency.matches(named).count(), 1, "{latency}");
+        assert_eq!(requests.matches(named).count(), 0, "{requests}");
+        assert_eq!(
+            num(&latency, "catalog_load_in_flight_max"),
+            inputs.min(concurrency as u64),
+            "{inputs} inputs, concurrency {concurrency}"
+        );
+    }
 }
 
 /// Metrics and spans units report the wall of their catalog load and 0 for the

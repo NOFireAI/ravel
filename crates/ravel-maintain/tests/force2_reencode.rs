@@ -1595,6 +1595,7 @@ async fn a_logs_or_spans_reencode_reports_its_catalog_load_wall() {
 
         let latency = ledger.latency_report();
         assert!(latency.catalog_load_wall_ns > 0, "{signal:?}");
+        assert!(latency.catalog_load_in_flight_max > 0, "{signal:?}");
         assert_eq!(
             latency.catalog_decode_ns_sum > 0,
             signal == Signal::Logs,
