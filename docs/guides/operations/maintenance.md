@@ -167,6 +167,7 @@ visible:
 | `--maintain-level2-workers` | derived | How many level-2 range workers one two-level merge runs, each merging its own contiguous share of the bucket's ranges into its own parts. Omitted, it is derived jointly with `--maintain-level1-workers` from the same core share. No more workers run than the bucket has ranges, and a count whose level-2 read side does not fit the unit's memory ceiling is refused. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
 | `--maintain-run-block-records` | `1024` | Records per block of a level-1 run; it changes what level 2 reads and holds per run. Leave it unset outside a measurement. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
 | `--no-maintain-rlog-scatter` | route on | Turns the one-pass scatter route off, so a logs unit bound for the two-level merge runs that merge directly. `--maintain-rlog-scatter` turns it on again, and the later of the two flags wins; `--maintain-rlog-scatter` with no directory to use is refused at startup. A process that does not run the maintenance loop has the route off and refuses both flags at startup. See [One-pass scatter route](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-scatter-group-memory-bytes` | the smaller of 256 MiB and the unit's memory ceiling divided by its spill workers | The group memory of the scatter route's spill, in bytes: what the decode estimates of the inputs one spill worker reads as one group may sum to, a group holding at least one input whatever its estimate. A measurement setting; leave it unset outside a sweep. A larger value makes fewer, larger groups, and a unit runs fewer spill workers when the ones it would run do not fit its memory ceiling together. A unit whose ceiling one worker does not fit is refused under `reason="worker_memory"` and built by the two-level merge. That ceiling is the 1/k share of the 20 GiB merge cursor budget that unit admission grants the unit; with `--no-maintain-unit-admission` it is always the budget divided by `--maintain-unit-concurrency`, 5 GiB at the default 4, so startup accepts values there that no unit can hold. Refused at startup below 1 MiB, above the 20 GiB budget, with `--no-maintain-rlog-scatter`, with no directory to use, or in a process that does not run the maintenance loop. See [workers and memory](#one-pass-scatter-route-on-by-default-in-ravel-server). |
 | `--no-maintain-scratch-dir` | default directory on | Runs with no scratch directory, as earlier releases did without `--maintain-scratch-dir`: no default directory is created, capped or swept, and a unit that needs scratch is refused under `reason="geometry"`. Together with `--no-maintain-rlog-scatter` it restores the earlier releases' maintenance behaviour in full. It cannot be combined with `--maintain-scratch-dir`, the flags that need a directory are refused with it, and it is refused at startup in a process that does not run the maintenance loop. |
 | `--maintain-stalled-after-intervals` | `3` | Consecutive failed ticks a unit must accrue, with no intervening success, before it counts as stalled. Lower it to be paged sooner on a flaky unit at the cost of noise from transient faults; raise it to tolerate a noisier store at the cost of a slower page. A single success resets that unit's counter. Only passes that run the per-interval work count, so the threshold stays a number of intervals while passes run back to back. |
 | `--maintain-interior-reverify` | `6h` | The slow safety-net cadence for hours that are neither at the head nor the tail of the keyspace this tick. An interior bucket's memoized state is re-verified no less often than this, and the sweeper runs a full-keyspace pass on the same cadence instead of its per-tick head-and-tail pass. Head and tail hours are unaffected and are evaluated every tick. Zero disables the safety net, which makes every interior bucket always due. |
@@ -613,8 +614,9 @@ that should spend no CPU, memory or object-store requests on maintenance. It
 is refused in every other mode, and `--maintain-key-file`,
 `--background-migrate`, the scratch and scatter route flags
 (`--maintain-scratch-dir`, `--no-maintain-scratch-dir`,
-`--maintain-scratch-max-bytes`, `--maintain-rlog-scatter` and
-`--no-maintain-rlog-scatter`) and the unit CPU flags
+`--maintain-scratch-max-bytes`, `--maintain-rlog-scatter`,
+`--no-maintain-rlog-scatter` and `--maintain-scatter-group-memory-bytes`) and
+the unit CPU flags
 (`--maintain-unit-cpu-budget`, `--maintain-unit-cpu-idle-cores` and
 `--maintain-unit-cpu-low-priority`) are refused with it. Such a process creates no
 default scratch directory and sweeps none.
@@ -1351,7 +1353,10 @@ and `worker_share_bytes`, and `spill_worker_bound`, `group_memory_bound`,
 pool at its physical cores plus one), for what set that figure. The line also carries `stored_bytes`, the inputs'
 stored bytes the scratch need is taken from, and the build's wall timers
 summed over its tasks: `read_ns`, `order_ns`, `append_ns`, `cut_ns` and
-`encode_ns`. The spill workers, group memory, encode tasks and scratch need
+`encode_ns`. `--maintain-scatter-group-memory-bytes` sets the group memory:
+the line then carries its value as `group_memory_bytes`, with
+`group_memory_bound="configured"`, and the published segments are the same
+bytes as without it. The spill workers, encode tasks and scratch need
 percentage can also be set by compactor settings that no command-line flag
 reaches yet (the profile binary `rlog_compaction_profile` sets them); a set
 spill worker count runs as given, even above the core share, and the route
