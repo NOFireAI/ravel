@@ -18,12 +18,13 @@ use crate::clock::Clock;
 use crate::codec::{RsegCodec, SegmentCodec};
 use crate::config::CompactorConfig;
 use crate::error::{MaintainError, Result};
+use crate::kept_records::KeptRecords;
 use crate::publish::{PublishOutcome, conserve_exact};
 use crate::read;
 use crate::read::list_bucket_with_ledger;
 use crate::request_ledger::{
-    PrespillStep, RequestLedger, RequestPhase, note_get, note_prespill, request_timer,
-    start_prespill,
+    PrespillStep, RequestLedger, RequestPhase, note_get, note_prespill, note_record_reads_reused,
+    request_timer, start_prespill,
 };
 use crate::rewrite::{FencedRewrite, UnwritableInputs};
 use crate::rlog::RlogCodec;
@@ -207,18 +208,22 @@ pub fn compaction_inputs_skipped_total(signal: Signal, reason: CompactionInputSk
         .unwrap_or(0)
 }
 
-/// `inputs` less every object this process already skipped, in order.
+/// `inputs` less every object this process already skipped, and the ones left
+/// out, each in order.
 fn drop_skipped_inputs(
     inputs: Vec<crate::read::InputRecord>,
-) -> Result<Vec<crate::read::InputRecord>> {
+) -> Result<(Vec<crate::read::InputRecord>, Vec<crate::read::InputRecord>)> {
     let mut kept = Vec::with_capacity(inputs.len());
+    let mut skipped = Vec::new();
     for input in inputs {
         let key = ravel_commit::keys::reconstruct_data_key(&input.record)?;
-        if !skipped_inputs().keys.contains(&key) {
+        if skipped_inputs().keys.contains(&key) {
+            skipped.push(input);
+        } else {
             kept.push(input);
         }
     }
-    Ok(kept)
+    Ok((kept, skipped))
 }
 
 /// Record that compaction of `bucket` skipped the input object `key` for
@@ -787,6 +792,9 @@ struct UnitAdmission {
     cores: Option<usize>,
     running: Mutex<RunningUnits>,
     learned: Mutex<std::collections::VecDeque<LearnedUnit>>,
+    /// The commit records of units deferred after their read, for each one's
+    /// next attempt.
+    kept: Mutex<KeptRecords>,
 }
 
 #[derive(Debug, Default)]
@@ -900,6 +908,7 @@ impl UnitPacing {
             cores,
             running: Mutex::new(RunningUnits::default()),
             learned: Mutex::new(std::collections::VecDeque::new()),
+            kept: Mutex::new(KeptRecords::default()),
         });
         self
     }
@@ -980,6 +989,22 @@ fn lock_learned(
     learned: &Mutex<std::collections::VecDeque<LearnedUnit>>,
 ) -> MutexGuard<'_, std::collections::VecDeque<LearnedUnit>> {
     learned.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_kept(kept: &Mutex<KeptRecords>) -> MutexGuard<'_, KeptRecords> {
+    kept.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The commit records an attempt of `bucket` deferred after its read kept, out
+/// of the keep, when they were read for exactly `planning_keys`. `None` leaves
+/// nothing of the bucket in the keep, and the caller reads the store.
+fn take_kept_records(
+    config: &CompactorConfig,
+    bucket: &Bucket,
+    planning_keys: &[String],
+) -> Option<Vec<crate::read::InputRecord>> {
+    let (_, admission) = unit_admission(config, bucket)?;
+    lock_kept(&admission.kept).take(bucket, planning_keys)
 }
 
 /// Update `bucket`'s [`LearnedUnit`] with `update`, adding it when absent.
@@ -1836,8 +1861,9 @@ fn admission_limits(
 
 /// Count and log one deferral of `unit`, keep its inputs for the pre-read
 /// check of its next attempt ([`defer_before_reads`]), and return the
-/// deferred outcome. `read` is whether this attempt read the bucket's
-/// listing and commit records before admission decided.
+/// deferred outcome. `kept_records` is `None` for an attempt deferred before it
+/// read the bucket's listing and commit records, else how many of those
+/// records the deferral kept for the next attempt.
 #[allow(clippy::too_many_arguments)]
 fn defer_unit(
     admission: &UnitAdmission,
@@ -1848,10 +1874,10 @@ fn defer_unit(
     stream_estimate_known: bool,
     estimate_secs: f64,
     limit_secs: f64,
-    read: bool,
+    kept_records: Option<usize>,
 ) -> CompactionOutcome {
     reason.counter().fetch_add(1, Ordering::Relaxed);
-    if read {
+    if let Some(kept_records) = kept_records {
         tracing::warn!(
             signal = ?bucket.signal,
             shard = bucket.shard,
@@ -1863,6 +1889,7 @@ fn defer_unit(
             stream_estimate_known,
             estimate_secs,
             limit_secs,
+            kept_records,
             "compaction deferred a unit to a later tick: the grant it fits the \
              admission limit at is not free, or it fits at none while other \
              units run; its listing and commit records were read, nothing \
@@ -1937,7 +1964,7 @@ fn defer_before_reads(
             stream_estimate_known,
             estimate_secs,
             limit_secs,
-            false,
+            None,
         )),
     }
 }
@@ -1955,13 +1982,16 @@ pub(crate) fn unit_deferred(config: &CompactorConfig, bucket: &Bucket) -> bool {
 /// Admit or defer one RLOG unit whose inputs have `object_sizes` stored
 /// bytes and `input_records` rows. `Ok(None)` is a unit admission does not
 /// apply to (pacing or admission off, or a signal the estimate is not
-/// calibrated for); `Err` carries the deferred outcome.
+/// calibrated for); `Err` carries the deferred outcome. `keep` runs only on a
+/// deferral: it keeps what the attempt read for the unit's next one and
+/// returns how many records that is.
 fn admit_unit(
     config: &CompactorConfig,
     bucket: &Bucket,
     object_sizes: &[u64],
     input_records: &[u64],
     cpu: &crate::cpu_share::UnitCpuPlan,
+    keep: impl FnOnce(&UnitAdmission) -> usize,
 ) -> std::result::Result<Option<(AdmissionTicket, AdmittedUnit)>, CompactionOutcome> {
     let Some((pacing, admission)) = unit_admission(config, bucket) else {
         return Ok(None);
@@ -2075,7 +2105,7 @@ fn admit_unit(
                 stream_estimate_known,
                 estimate_secs,
                 limit_secs,
-                true,
+                Some(keep(admission)),
             ))
         }
     }
@@ -2504,24 +2534,36 @@ async fn compact_bucket_scoped(
         ));
     }
 
-    // The input set, read once for the whole run. The claim is taken after
-    // this read and before every read whose cost scales with the bucket
-    // (catalogs, blocks) and every PUT.
+    // The input set, read once for the whole run, or taken from an earlier
+    // attempt that read exactly these keys and was then deferred (issue
+    // #5446). The claim is taken after this and before every read whose cost
+    // scales with the bucket (catalogs, blocks) and every PUT.
     note_prespill(Some(ledger), PrespillStep::Gates);
-    let inputs = crate::read::load_inputs_with_ledger(
-        store,
-        bucket,
-        &planning_keys,
-        config.resolved_metadata_read_concurrency(),
-        Some(ledger),
-    )
-    .await?;
+    let reused = take_kept_records(config, bucket, &planning_keys);
+    let read_from_store = reused.is_none();
+    let inputs = match reused {
+        Some(records) => {
+            note_prespill(Some(ledger), PrespillStep::RecordReads);
+            note_record_reads_reused(Some(ledger), records.len());
+            records
+        }
+        None => {
+            crate::read::load_inputs_with_ledger(
+                store,
+                bucket,
+                &planning_keys,
+                config.resolved_metadata_read_concurrency(),
+                Some(ledger),
+            )
+            .await?
+        }
+    };
 
     // An object an earlier run of this process skipped is left out before the
     // claim and before its catalog is read again, and the minimum is applied
     // to what remains.
     let loaded = inputs.len();
-    let inputs = drop_skipped_inputs(inputs)?;
+    let (mut inputs, skipped) = drop_skipped_inputs(inputs)?;
     if inputs.len() != loaded && (inputs.is_empty() || inputs.len() < config.min_compaction_inputs)
     {
         return Ok((
@@ -2556,8 +2598,21 @@ async fn compact_bucket_scoped(
     // its grant until this function returns.
     let object_sizes: Vec<u64> = inputs.iter().map(|i| i.record.object_size).collect();
     let input_records: Vec<u64> = inputs.iter().map(|i| i.record.sample_count).collect();
+    // Only what this attempt read itself is kept, as it was read: with the
+    // skipped inputs, in canonical order.
+    let keep = |admission: &UnitAdmission| {
+        if !read_from_store {
+            return 0;
+        }
+        let mut records = std::mem::take(&mut inputs);
+        if !skipped.is_empty() {
+            records.extend(skipped);
+            crate::read::sort_canonically(&mut records);
+        }
+        lock_kept(&admission.kept).keep(bucket, planning_keys, records)
+    };
     let admitted = match cpu_plan.as_ref() {
-        Some(cpu) => admit_unit(config, bucket, &object_sizes, &input_records, cpu),
+        Some(cpu) => admit_unit(config, bucket, &object_sizes, &input_records, cpu, keep),
         None => Ok(None),
     };
     let (_admission_ticket, admitted) = match admitted {
@@ -7160,7 +7215,7 @@ mod pacing_tests {
             l.shape = Some(run_c_shape());
             l.stream_estimate = known.then_some(RUN_C_STREAM_ESTIMATE);
         });
-        let Ok(Some(admitted)) = admit_unit(config, bucket, &[1], &[rows], plan) else {
+        let Ok(Some(admitted)) = admit_unit(config, bucket, &[1], &[rows], plan, |_| 0) else {
             panic!("the unit is admitted");
         };
         admitted
@@ -7911,7 +7966,8 @@ mod pacing_tests {
         });
         let plan = pacing.plan_unit_cpu();
         let before = compaction_deadline_widened_total();
-        let Ok(Some((ticket, admitted))) = admit_unit(&config, &big, &[1], &[117_000_000], &plan)
+        let Ok(Some((ticket, admitted))) =
+            admit_unit(&config, &big, &[1], &[117_000_000], &plan, |_| 0)
         else {
             panic!("the unit is admitted");
         };
