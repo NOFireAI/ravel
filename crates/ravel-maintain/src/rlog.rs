@@ -325,6 +325,8 @@ use ravel_cpu_gate::ReadSite;
 
 pub(crate) mod count_index;
 use count_index::{CountIndexResult, CountIndexWorker, IndexPlan, OutputCountIndex, StagingSlot};
+mod plan_streams;
+use plan_streams::{UnitPlan, plan_merge, plan_merge_with, plan_unit_merge};
 mod scatter;
 mod scatter_build;
 mod scatter_emit;
@@ -427,6 +429,11 @@ pub struct InputCursorPricing {
     /// entries' `record_count`. A candidate block index from
     /// [`RlogRangeReader::stream_blocks`] indexes straight into it.
     pub block_rows: Vec<u32>,
+    /// Each whole-object block's `(min_ts, max_ts)`, from the same SKIP_IDX
+    /// level-0 entries as [`Self::block_rows`] and aligned with it. The
+    /// min/max over a stream's candidate blocks is
+    /// [`RlogRangeReader::stream_ts_bounds`] without its directory lookup.
+    pub block_ts: Vec<(i64, i64)>,
     /// Per whole-object block index, the sum of PAGE_DIR `uncomp_len` over that
     /// block's STRING pages only: the decompressed payload the block's string
     /// and byte-valued cells own after decode. The numeric pages' `uncomp_len`
@@ -742,8 +749,8 @@ async fn load_catalog_noted(
     // The per-block shape and string-payload figures the bounded merge reserves
     // a cursor's decode against (ADR-0979 decision 4). Decoded here, once, from
     // directory bytes already fetched: these are the same decodes the range
-    // reader runs internally, and this keeps only the per-block figures (one u32
-    // and one u64 per block) rather than a second copy of the directories. The
+    // reader runs internally, and this keeps only the per-block figures (one u32,
+    // two i64 and one u64 per block) rather than a second copy of the directories. The
     // reader's own `from_sections_with_page_dir` below re-decodes and fully
     // validates the same bytes, so a corrupt directory still fails loud there.
     let pricing = input_cursor_pricing(&field_dir_raw, &skip_idx_raw, &page_dir_raw)?;
@@ -783,10 +790,13 @@ async fn load_catalog_noted(
             + skip_idx_raw.len() as u64
             + page_dir_raw.len() as u64
             // The retained per-block reservation figures are derived from the
-            // directories but held past them, so charge them too: one u32 (rows)
-            // and one u64 (string payload) per block.
+            // directories but held past them, so charge them too: one u32
+            // (rows), two i64 (ts bounds) and one u64 (string payload) per
+            // block.
             + (pricing.block_rows.len() as u64)
                 .saturating_mul(std::mem::size_of::<u32>() as u64)
+            + (pricing.block_ts.len() as u64)
+                .saturating_mul(std::mem::size_of::<(i64, i64)>() as u64)
             + (pricing.block_string_uncomp_lens.len() as u64)
                 .saturating_mul(std::mem::size_of::<u64>() as u64)
             // The string FIELD_DIR entries and BLOOM list prefix kept for the
@@ -963,6 +973,7 @@ fn input_cursor_pricing(
 
     let skip = SkipIndex::decode(skip_idx_raw, MAX_BLOCKS)?;
     let block_rows: Vec<u32> = skip.l0.iter().map(|e| e.record_count).collect();
+    let block_ts: Vec<(i64, i64)> = skip.l0.iter().map(|e| (e.min_ts, e.max_ts)).collect();
 
     let page_dir = PageDir::decode(page_dir_raw)?;
     let block_count = page_dir.block_count();
@@ -992,6 +1003,7 @@ fn input_cursor_pricing(
     }
     Ok(InputCursorPricing {
         block_rows,
+        block_ts,
         block_string_uncomp_lens,
         total_cols,
         string_cols,
@@ -1019,11 +1031,12 @@ fn input_cursor_pricing(
 /// holds. On a block of a few rows they exceed the per-row terms, so a ceiling
 /// that omits them is not a ceiling there.
 fn block_decode_ceiling_bytes(pricing: &InputCursorPricing, block: usize) -> Result<u64> {
-    let rows = u64::from(*pricing.block_rows.get(block).ok_or_else(|| {
-        MaintainError::Invariant(
-            "stream candidate block index past the input's SKIP_IDX block count".to_string(),
-        )
-    })?);
+    let rows = u64::from(
+        *pricing
+            .block_rows
+            .get(block)
+            .ok_or_else(block_past_skip_index)?,
+    );
     let string_bytes = *pricing.block_string_uncomp_lens.get(block).ok_or_else(|| {
         MaintainError::Invariant(
             "stream candidate block index past the input's PAGE_DIR block count".to_string(),
@@ -1043,6 +1056,14 @@ fn block_decode_ceiling_bytes(pricing: &InputCursorPricing, block: usize) -> Res
         .saturating_add(string_bytes)
         .saturating_add(string_slots)
         .saturating_add(slot_spines))
+}
+
+/// The error for a stream whose candidate block the input's SKIP_IDX does not
+/// frame.
+fn block_past_skip_index() -> MaintainError {
+    MaintainError::Invariant(
+        "stream candidate block index past the input's SKIP_IDX block count".to_string(),
+    )
 }
 
 /// One catalog per object key, `input_read_concurrency` loads in flight.
@@ -1552,7 +1573,30 @@ async fn merge_catalogs_with_geometry(
     let stream_ids: Vec<LogStreamId> = merged.keys().copied().collect();
     let width_ns = clustering.merge_width_ns.max(1);
     note_prespill(ledger, PrespillStep::BloomScope);
-    let plan = plan_merge(config, catalogs, &stream_ids, width_ns, ledger)?;
+    // Only a compaction has a CPU share, and only the scatter route has a unit
+    // CPU budget; a rewrite plans on one thread.
+    let (plan_share, plan_cpu) = match geometry {
+        GeometryCheck::Refuse(_) => {
+            let usable = usable_cores();
+            let share = config.unit_core_share(usable);
+            (share, scatter::PlanCpu::of(config, share, usable))
+        }
+        GeometryCheck::Off => (1, scatter::PlanCpu::Unbudgeted),
+    };
+    // Boxed for the same reason as the routes below.
+    let UnitPlan {
+        plan,
+        stream_workers,
+    } = Box::pin(plan_unit_merge(
+        config,
+        catalogs,
+        &stream_ids,
+        width_ns,
+        plan_share,
+        || plan_cpu.build(),
+        ledger,
+    ))
+    .await?;
     note_prespill(ledger, PrespillStep::PlanStreams);
     tracing::info!(
         signal = ?bucket.signal,
@@ -1569,6 +1613,7 @@ async fn merge_catalogs_with_geometry(
         mode = plan.mode.name(),
         input_records = plan.input_records,
         predicted_decoded_rows = plan.predicted_decoded_rows,
+        plan_stream_workers = stream_workers,
         "rlog merge read mode (compared = the held raw bytes + pass floor + largest hot-stream cursor charge that decided the mode)"
     );
     // `T` is the inputs' footer sum, refused against the part key space before
@@ -2231,14 +2276,14 @@ fn level2_pipeline_plan(
     for k in (1..=fit.builders).rev() {
         let reserved = (k as u64).saturating_mul(fit.part_target);
         let ceiling = fit.ceiling.saturating_sub(reserved);
-        let plan = plan_merge_with(config, runs, stream_ids, width_ns, ceiling, floor, None)?;
+        let plan = plan_merge_with(config, runs, stream_ids, width_ns, ceiling, floor)?;
         if plan.mode != MergeReadMode::Cursor {
             return Ok((plan, k.max(2)));
         }
     }
     let plan = match whole {
         Some(plan) => plan,
-        None => plan_merge_with(config, runs, stream_ids, width_ns, fit.ceiling, floor, None)?,
+        None => plan_merge_with(config, runs, stream_ids, width_ns, fit.ceiling, floor)?,
     };
     Ok((plan, 2))
 }
@@ -3850,7 +3895,6 @@ async fn level1_worker_groups(
             groups.width_ns,
             groups.ceiling,
             groups.run_target,
-            None,
         )?;
         #[cfg(test)]
         if let Some(probe) = &groups.probe {
@@ -4243,15 +4287,7 @@ fn level2_plans(
                 .map(|w| {
                     let streams =
                         level2_streams(ranges, &level2_assignment(ranges.len(), workers, w));
-                    plan_merge_with(
-                        config,
-                        runs,
-                        &stream_ids[streams],
-                        width_ns,
-                        passes,
-                        floor,
-                        None,
-                    )
+                    plan_merge_with(config, runs, &stream_ids[streams], width_ns, passes, floor)
                 })
                 .collect::<Result<Vec<MergePlan>>>()?;
             Some(plans)
@@ -4727,7 +4763,7 @@ async fn merge_in_unit(
     }
     let in_flight = largest_in_flight(lens, config.input_read_concurrency);
     let part_target = config.rlog_memory_target_bytes();
-    let plan = plan_merge(config, &runs, stream_ids, width_ns, None)?;
+    let plan = plan_merge(config, &runs, stream_ids, width_ns)?;
     let stream_estimate = plan.estimates.iter().copied().max().unwrap_or(0);
     crate::compact::note_stream_estimate(config, stream_estimate);
     let resident = (runs_count as u64)
@@ -5007,6 +5043,7 @@ impl MergeReadMode {
 
 /// The read plan [`plan_merge`] derives from catalog metadata alone, before any
 /// BLOCKS byte is fetched.
+#[derive(Debug, PartialEq, Eq)]
 struct MergePlan {
     mode: MergeReadMode,
     /// What one stream-range pass may hold in decoded blocks: the
@@ -5210,264 +5247,6 @@ fn lease_renewal_spacing(
         usize::try_from(fetches).unwrap_or(usize::MAX),
         usize::try_from(blocks).unwrap_or(usize::MAX),
     )
-}
-
-/// Decide how [`merge_catalogs`] reads its inputs (ADR-3819), from resident
-/// catalog metadata alone.
-///
-/// The resident path is taken when `raw + floor + c <= ceiling`, where `raw` is
-/// every input's candidate row groups, `floor` is the pass floor
-/// ([`CompactorConfig::rlog_memory_target_bytes`]), and `c` is the largest
-/// worst-case charge of a stream left on cursors (D3), counted without the
-/// cursors' `2 * G` raw term since resident reads hold no raw bytes of their
-/// own. Otherwise the fetch-per-pass path is taken when the same holds with
-/// `raw` replaced by the `input_read_concurrency` largest groups and `c` by the
-/// cursor charge with its raw term, and otherwise every stream goes through the
-/// cursor merge. The pass budget is what is left after `raw` (or the in-flight
-/// groups) and `c`.
-///
-/// A stream's estimate, which picks the D3 streams, is what a pass of that
-/// stream alone holds: the [`pass_block_cost`] of each of its candidate blocks
-/// on every input carrying it, the whole block's decoded ceiling whatever share
-/// of its rows the stream owns, since a pass holds a decoded block whole until
-/// its last wanted row is emitted. [`MergePlan::cut`] sizes passes by the same
-/// costs over the union of a range's blocks, so a pass never holds more than
-/// the pass budget, and no pass is retried.
-///
-/// A stream's worst-case cursor charge is the largest reservation-batch sum
-/// [`merge_stream_into_parts`] would admit for it, capped at
-/// [`CompactorConfig::merge_cursor_budget_bytes`], which the cursor budget
-/// never lets a stream's charge exceed. The D3 set is the smallest prefix `k`
-/// of the streams by descending estimate such that the next stream's estimate
-/// fits a pass budget computed with `c` over that prefix.
-fn plan_merge(
-    config: &CompactorConfig,
-    catalogs: &[RlogInputCatalog],
-    stream_ids: &[LogStreamId],
-    width_ns: i64,
-    prespill: Option<&RequestLedger>,
-) -> Result<MergePlan> {
-    plan_merge_with(
-        config,
-        catalogs,
-        stream_ids,
-        width_ns,
-        config.merge_resident_ceiling(),
-        config.rlog_memory_target_bytes(),
-        prespill,
-    )
-}
-
-/// [`plan_merge`] under an explicit `ceiling` and pass `floor`: a two-level
-/// merge plans each level-1 group under its share of the ceiling with the run
-/// target as the floor (ADR-3853 D1). `prespill` is the ledger whose pre-spill
-/// stretch the plan is part of, `None` for a two-level merge's own plans.
-fn plan_merge_with(
-    config: &CompactorConfig,
-    catalogs: &[RlogInputCatalog],
-    stream_ids: &[LogStreamId],
-    width_ns: i64,
-    ceiling: u64,
-    floor: u64,
-    prespill: Option<&RequestLedger>,
-) -> Result<MergePlan> {
-    let concurrency = config.input_read_concurrency.max(1);
-    let streams = stream_ids.len();
-
-    // Per input: its candidate row groups, and every block's pass cost.
-    let mut groups: Vec<Vec<(u64, u64)>> = Vec::with_capacity(catalogs.len());
-    let mut block_costs: Vec<Vec<u64>> = Vec::with_capacity(catalogs.len());
-    for catalog in catalogs {
-        let mut extents: BTreeSet<(u64, u64)> = BTreeSet::new();
-        for entry in catalog.reader.stream_dir().entries() {
-            let Some(locs) = catalog.reader.stream_blocks(&entry.stream_id)? else {
-                continue;
-            };
-            extents.extend(locs.iter().map(|loc| (loc.start(), loc.end())));
-        }
-        groups.push(extents.into_iter().collect());
-        let costs = (0..catalog.pricing.block_rows.len())
-            .map(|b| pass_block_cost(&catalog.pricing, b))
-            .collect::<Result<Vec<u64>>>()?;
-        block_costs.push(costs);
-    }
-    let raw_bytes = groups
-        .iter()
-        .flatten()
-        .fold(0u64, |a, (s, e)| a.saturating_add(e.saturating_sub(*s)));
-    let mut lens: Vec<u64> = groups
-        .iter()
-        .flatten()
-        .map(|(s, e)| e.saturating_sub(*s))
-        .collect();
-    lens.sort_unstable_by(|a, b| b.cmp(a));
-    let in_flight = lens
-        .iter()
-        .take(concurrency)
-        .fold(0u64, |a, l| a.saturating_add(*l));
-    let largest_group = lens.first().copied().unwrap_or(0);
-    note_prespill(prespill, PrespillStep::PlanRowGroups);
-
-    let budget = config.merge_cursor_budget_bytes;
-    let mut estimates = Vec::with_capacity(streams);
-    let mut stream_blocks = Vec::with_capacity(streams);
-    let mut d3_resident = Vec::with_capacity(streams);
-    let mut d3_fetched = Vec::with_capacity(streams);
-    let mut two_g = vec![0u64; catalogs.len()];
-    let mut largest_block = 0u64;
-    let mut predicted_decoded_rows = 0u64;
-    for stream_id in stream_ids {
-        let mut estimate = 0u64;
-        let mut carriers: Vec<PendingCursor> = Vec::new();
-        let mut blocks_of: Vec<(usize, Vec<usize>)> = Vec::new();
-        for (input_index, catalog) in catalogs.iter().enumerate() {
-            let Some((lower_bound, upper_bound)) = catalog.reader.stream_ts_bounds(stream_id)
-            else {
-                continue;
-            };
-            let Some(locs) = catalog.reader.stream_blocks(stream_id)? else {
-                continue;
-            };
-            if locs.is_empty() {
-                continue;
-            }
-            let reservation = reservation_of_locs(&catalog.pricing, &locs)?;
-            if let Some(slot) = two_g.get_mut(input_index) {
-                *slot = reservation.two_g;
-            }
-            carriers.push(PendingCursor {
-                input_index,
-                lower_bound,
-                upper_bound,
-                reservation: reservation.total(),
-            });
-            let mut blocks: Vec<usize> = locs
-                .iter()
-                .flat_map(|loc| loc.block_indices().iter().copied())
-                .collect();
-            blocks.sort_unstable();
-            blocks.dedup();
-            let costs = block_costs
-                .get(input_index)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            for &b in &blocks {
-                predicted_decoded_rows = predicted_decoded_rows.saturating_add(u64::from(
-                    catalog.pricing.block_rows.get(b).copied().unwrap_or(0),
-                ));
-                let cost = costs.get(b).copied().ok_or_else(|| {
-                    MaintainError::Invariant(
-                        "stream candidate block index past the input's SKIP_IDX block count"
-                            .to_string(),
-                    )
-                })?;
-                largest_block = largest_block.max(cost);
-                estimate = estimate.saturating_add(cost);
-            }
-            blocks_of.push((input_index, blocks));
-        }
-        let mut worst_held = 0u64;
-        let mut worst_fetched = 0u64;
-        for batch in reservation_batches(&carriers, width_ns, budget) {
-            let fetched = batch
-                .iter()
-                .fold(0u64, |a, p| a.saturating_add(p.reservation));
-            let held = batch.iter().fold(0u64, |a, p| {
-                let g = two_g.get(p.input_index).copied().unwrap_or(0);
-                a.saturating_add(p.reservation.saturating_sub(g))
-            });
-            worst_fetched = worst_fetched.max(fetched);
-            worst_held = worst_held.max(held);
-        }
-        estimates.push(estimate);
-        stream_blocks.push(blocks_of);
-        d3_resident.push(worst_held.min(budget));
-        d3_fetched.push(worst_fetched.min(budget));
-    }
-    let (renew_every_fetches, renew_every_blocks) =
-        lease_renewal_spacing(config, largest_group, largest_block);
-    let input_records = catalogs
-        .iter()
-        .fold(0u64, |a, c| a.saturating_add(c.record_count));
-    let input_blocks = catalogs
-        .iter()
-        .fold(0usize, |a, c| a.saturating_add(c.pricing.block_rows.len()));
-
-    let cursor_plan = |compared_bytes: u64, estimates: Vec<u64>| MergePlan {
-        mode: MergeReadMode::Cursor,
-        pass_budget: 0,
-        hot: vec![true; streams],
-        estimates,
-        stream_blocks: Vec::new(),
-        block_costs: Vec::new(),
-        raw_bytes,
-        compared_bytes,
-        ceiling_bytes: ceiling,
-        groups: Vec::new(),
-        renew_every_fetches,
-        renew_every_blocks,
-        predicted_decoded_rows,
-        input_records,
-        input_blocks,
-    };
-    // No pass budget can reach the floor under a ceiling below it; the sum
-    // logged is the fetch-per-pass one with no hot stream, the smallest any
-    // mode could have compared.
-    if ceiling == 0 || ceiling < floor {
-        return Ok(cursor_plan(in_flight.saturating_add(floor), estimates));
-    }
-
-    let mut order: Vec<usize> = (0..streams).collect();
-    order.sort_by(|&a, &b| estimates[b].cmp(&estimates[a]).then(a.cmp(&b)));
-
-    let resident_base = ceiling.saturating_sub(raw_bytes);
-    let (resident_hot, resident_c) = hot_split(&order, &estimates, &d3_resident, resident_base);
-    let resident_compared = raw_bytes.saturating_add(floor).saturating_add(resident_c);
-    let resident_budget = resident_base.saturating_sub(resident_c);
-    let (chosen, compared_bytes) = if resident_compared <= ceiling && resident_budget > 0 {
-        (
-            Some((MergeReadMode::Resident, resident_hot, resident_budget)),
-            resident_compared,
-        )
-    } else {
-        let base = ceiling.saturating_sub(in_flight);
-        let (hot, c) = hot_split(&order, &estimates, &d3_fetched, base);
-        let pass_budget = base.saturating_sub(c);
-        let compared = in_flight.saturating_add(c).saturating_add(floor);
-        let fits = compared <= ceiling && pass_budget > 0;
-        (
-            fits.then_some((MergeReadMode::FetchPerPass, hot, pass_budget)),
-            compared,
-        )
-    };
-    let Some((mode, hot_count, pass_budget)) = chosen else {
-        return Ok(cursor_plan(compared_bytes, estimates));
-    };
-    let mut hot = vec![false; streams];
-    for &j in order.iter().take(hot_count) {
-        hot[j] = true;
-    }
-    Ok(MergePlan {
-        mode,
-        pass_budget,
-        hot,
-        estimates,
-        stream_blocks,
-        block_costs,
-        raw_bytes,
-        compared_bytes,
-        ceiling_bytes: ceiling,
-        groups: if mode == MergeReadMode::Resident {
-            groups
-        } else {
-            Vec::new()
-        },
-        renew_every_fetches,
-        renew_every_blocks,
-        predicted_decoded_rows,
-        input_records,
-        input_blocks,
-    })
 }
 
 /// The smallest `k` such that, with the `k` largest-estimate streams (`order`
@@ -8610,13 +8389,19 @@ impl CursorBudget<'_> {
 /// pre-decode reservation and again in the reconciled residency, because the
 /// cursor holds it in both states.
 fn loc_metadata_bytes(locs: &[StreamBlockLoc]) -> u64 {
+    let blocks = locs.iter().fold(0u64, |a, l| {
+        a.saturating_add(l.block_indices().len() as u64)
+    });
+    loc_metadata_bytes_of(locs.len() as u64, blocks)
+}
+
+/// [`loc_metadata_bytes`] of `locs` locs that name `blocks` blocks between
+/// them.
+fn loc_metadata_bytes_of(locs: u64, blocks: u64) -> u64 {
     let loc_slot = std::mem::size_of::<StreamBlockLoc>() as u64;
     let idx_slot = std::mem::size_of::<usize>() as u64;
-    let mut total = (locs.len() as u64).saturating_mul(loc_slot);
-    for l in locs {
-        total = total.saturating_add((l.block_indices().len() as u64).saturating_mul(idx_slot));
-    }
-    total
+    locs.saturating_mul(loc_slot)
+        .saturating_add(blocks.saturating_mul(idx_slot))
 }
 
 /// The pre-decode reservation one input's cursor over `stream_id` is charged
@@ -17191,6 +16976,7 @@ mod tests {
         mod count_index_force2;
         mod count_index_publish;
         mod heap_merge;
+        mod plan_streams;
         mod scatter_count_index;
         mod scatter_differential;
 
@@ -17507,7 +17293,7 @@ mod tests {
             let width = OutputClustering::from_inputs(&catalogs)
                 .merge_width_ns
                 .max(1);
-            let plan = plan_merge(config, &catalogs, &stream_ids, width, None).expect("plan");
+            let plan = plan_merge(config, &catalogs, &stream_ids, width).expect("plan");
             (plan, stream_ids)
         }
 

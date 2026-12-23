@@ -487,11 +487,18 @@ pub struct PrespillWalls {
     /// part writer's settings.
     pub bloom_scope_wall_ns: u64,
     /// The merge plan's pass over every input: each stream's candidate row
-    /// groups and each block's cost. On the driving task.
+    /// groups, each block's cost, and which merged streams the input carries
+    /// with each one's candidate blocks. Every stream directory lookup of the
+    /// plan is here. On the driving task.
     pub plan_row_groups_wall_ns: u64,
-    /// The merge plan's pass over every merged stream, which looks the stream
-    /// up in every input and prices its blocks, then the choice of read mode.
-    /// On the driving task.
+    /// The merge plan's pass over every merged stream, which prices the
+    /// stream's blocks from what the pass before kept, then the choice of read
+    /// mode. It looks nothing up in a stream directory. On the driving task
+    /// for a small plan; from 65,536 pairs of a merged stream and an input
+    /// that carries it, on up to the unit's core share of threads off that
+    /// task, and then the interval includes the wait for those threads and
+    /// for the unit's CPU permits. The `rlog merge read mode` line reports how
+    /// many as `plan_stream_workers`.
     pub plan_streams_wall_ns: u64,
     /// The whole stretch, from its own start to the end of the last interval
     /// the run ended. Read off the clock, not added up.

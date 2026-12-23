@@ -644,6 +644,65 @@ fn punches_released_scratch(config: &CompactorConfig, low_priority: bool) -> boo
     low_priority || !config.rlog_unit_cpu_budget || config.rlog_unit_cpu_idle_cores
 }
 
+/// The low-priority budget of a unit of [`low_priority_unit`], when the
+/// process has a low-priority pool.
+fn low_priority_cpu(config: &CompactorConfig, usable: usize) -> Option<UnitCpu> {
+    low_priority_unit(config)
+        .then(|| UnitCpu::low_priority(usable))
+        .filter(UnitCpu::is_low_priority)
+}
+
+/// The budget the unit CPU budget settings give a unit of `share` cores that
+/// is not on the low-priority pool, or none.
+fn settings_cpu(config: &CompactorConfig, share: usize, usable: usize) -> UnitCpu {
+    match (config.rlog_unit_cpu_budget, config.rlog_unit_cpu_idle_cores) {
+        (true, true) => UnitCpu::for_unit_with_idle(share, usable),
+        (true, false) => UnitCpu::for_unit(share),
+        (false, _) => UnitCpu::off(),
+    }
+}
+
+/// The CPU mode a unit's merge planning runs under, built only by a plan
+/// large enough to leave the unit's task.
+pub(super) enum PlanCpu<'a> {
+    /// No budget: the unit cannot take the route.
+    Unbudgeted,
+    /// The mode [`RoutePlan::new`] gives the unit, as a budget of the plan's
+    /// own. The plan has given every permit back before the route starts and
+    /// builds its budget, so the unit never runs on both at once.
+    Route {
+        config: &'a CompactorConfig,
+        share: usize,
+        usable: usize,
+    },
+}
+
+impl<'a> PlanCpu<'a> {
+    pub(super) fn of(config: &'a CompactorConfig, share: usize, usable: usize) -> Self {
+        if config.rlog_scatter_route {
+            PlanCpu::Route {
+                config,
+                share,
+                usable,
+            }
+        } else {
+            PlanCpu::Unbudgeted
+        }
+    }
+
+    pub(super) fn build(&self) -> UnitCpu {
+        match self {
+            PlanCpu::Unbudgeted => UnitCpu::off(),
+            PlanCpu::Route {
+                config,
+                share,
+                usable,
+            } => low_priority_cpu(config, *usable)
+                .unwrap_or_else(|| settings_cpu(config, *share, *usable)),
+        }
+    }
+}
+
 impl RoutePlan {
     /// The spill's workers and group memory from [`spill_sizing_capped`], the
     /// build's range workers, `E` and window budget from [`build_sizing`].
@@ -686,11 +745,7 @@ impl RoutePlan {
         let usable = usable_cores();
         let share = config.unit_core_share(usable);
         let ceiling = config.merge_resident_ceiling();
-        let low_priority = if low_priority_unit(config) {
-            Some(UnitCpu::low_priority(usable)).filter(UnitCpu::is_low_priority)
-        } else {
-            None
-        };
+        let low_priority = low_priority_cpu(config, usable);
         let spill_cap = match low_priority {
             Some(_) => crate::unit_cpu::physical_cores(usable)
                 .map_or(share, |physical| share.max(physical.saturating_add(1))),
@@ -719,11 +774,7 @@ impl RoutePlan {
         let punch_released = punches_released_scratch(config, low_priority.is_some());
         let cpu = match low_priority {
             Some(cpu) => cpu,
-            None => match (config.rlog_unit_cpu_budget, config.rlog_unit_cpu_idle_cores) {
-                (true, true) => UnitCpu::for_unit_with_idle(share, usable),
-                (true, false) => UnitCpu::for_unit(share),
-                (false, _) => UnitCpu::off(),
-            },
+            None => settings_cpu(config, share, usable),
         };
         Ok(RoutePlan {
             share,

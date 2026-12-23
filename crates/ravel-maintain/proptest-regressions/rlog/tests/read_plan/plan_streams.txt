@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 31bcc29cbc70a476a67ccd6d03258d0ecd1ff47fbde2fb7758284bb3776be9cc # shrinks to case = Case { inputs: [InputShape { streams: {7, 22}, blocks: [Block { first_ref: 0, last_ref: 3, min_ts: 33, max_ts: 145, rows: 1147 }, Block { first_ref: 11, last_ref: 14, min_ts: 21, max_ts: 125, rows: 704 }], per_group: 1, damage: None }], absent: {25, 29}, part: None, width_ns: 10, budget: 1, floor: 50000000, ceiling: Resident(4), concurrency: 1 }
+cc d07d4ae0f1d681ae4eb1518258215d0352722f810a85331ea2203db8c288094f # shrinks to case = Case { inputs: [InputShape { streams: {0, 2}, blocks: [Block { first_ref: 0, last_ref: 0, min_ts: 0, max_ts: 0, rows: 0 }], per_group: 1, damage: None }], absent: {}, part: None, width_ns: 1, budget: 1, floor: 1, ceiling: Zero, concurrency: 1 }
+cc c9dc571c351cd0076edeb8a81f6fd68ec76205d6a772e763106e3646172afe3d # shrinks to case = Case { inputs: [InputShape { streams: {0, 1, 3, 4, 5}, blocks: [Block { first_ref: 0, last_ref: 0, min_ts: 0, max_ts: 0, rows: 1 }], per_group: 1, damage: None }], absent: {}, part: None, width_ns: 1, budget: 1, floor: 1, ceiling: Zero, concurrency: 1 }
+cc 6a57274569ed6a634d6a0e3de1ca821eeec43aab804286c72fd6ac4e5bde21d6 # shrinks to case = Case { inputs: [InputShape { streams: {0, 1, 2, 3, 6, 7}, blocks: [Block { first_ref: 0, last_ref: 0, min_ts: 0, max_ts: 0, rows: 0 }, Block { first_ref: 3, last_ref: 4, min_ts: 0, max_ts: 0, rows: 0 }, Block { first_ref: 5, last_ref: 5, min_ts: 0, max_ts: 0, rows: 0 }], per_group: 1, damage: None }], absent: {}, part: None, width_ns: 1, budget: 500000, floor: 1, ceiling: Zero, concurrency: 1 }

@@ -2559,7 +2559,10 @@ pub struct CompactorConfig {
     /// listings, scratch reads, window steps, part encodes and part
     /// read-backs. When set, each of those steps holds one permit while it
     /// runs, and the build's window step runs on the blocking pool rather
-    /// than on the range worker's own task. When set, the route's lifetime
+    /// than on the range worker's own task. A merge plan large enough to
+    /// leave the unit's task takes its permits from a budget of the same size
+    /// that ends before the route starts, whether or not the unit then takes
+    /// the route (issue #5418). When set, the route's lifetime
     /// check also prices the unit with
     /// [`crate::compact::estimate_budgeted_route_secs`] in place of
     /// [`crate::compact::estimate_route_secs`]. When set and
@@ -2602,7 +2605,10 @@ pub struct CompactorConfig {
     /// count (the spill's input decodes and group pushes, and the build's
     /// entry listings, scratch reads, window steps, part encodes and part
     /// read-backs) holds one and runs on the process's maintenance CPU pool,
-    /// a part encode or read-back without the read gate. Its spill derives
+    /// a part encode or read-back without the read gate. The steps of a merge
+    /// plan large enough to leave the unit's task run on that pool too, on no
+    /// more threads than the core share, and before the unit is known to take
+    /// the route (issue #5418). Its spill derives
     /// up to `max(share, P + 1)` workers that fit the resident ceiling, `P`
     /// being the physical cores of the process's affinity mask capped by
     /// the usable cores, or up to the share when those cannot be read. The
