@@ -50,6 +50,7 @@ use ravel_server::ipcrypt::IpcryptPolicy;
 use ravel_server::logs_direct::{DirectDecode, FallbackReason};
 use ravel_server::normalize_reject_metrics::NormalizeRejectMetrics;
 use ravel_server::otlp_http::{GatewayState, INGEST_MODE_HEADER};
+use ravel_types::logstream::log_stream_id_from_preimage;
 use ravel_types::{Signal, TenantId};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
@@ -157,6 +158,31 @@ pub const CLUSTER_EXPECTED_CPU_REMAINDER_US_PER_LINE: (f64, f64) = (0.0, 0.5);
 
 /// The same for the grouped shape.
 pub const GROUPED_EXPECTED_CPU_REMAINDER_US_PER_LINE: (f64, f64) = (0.0, 0.5);
+
+/// The bands of the three small-input BLAKE3 callers, registered on issue
+/// #5364, comment 7999913319, before the run that measured them
+/// (benchmarks/logs-ingest-cpu/blake3-callers.md). They hold for the cluster
+/// shape at the default flags; `blake3_callers_in_band` checks them.
+///
+/// Stream id hash calls per repetition.
+pub const BLAKE3_STREAM_ID_CALLS_BAND: (f64, f64) = (1_500_000.0, 1_800_000.0);
+/// Tenant hash calls per repetition.
+pub const BLAKE3_TENANT_HASH_CALLS_BAND: (f64, f64) = (3_000.0, 3_010.0);
+/// Bloom key hash calls per line sent.
+pub const BLAKE3_BLOOM_CALLS_PER_LINE_BAND: (f64, f64) = (0.5, 12.0);
+/// Stream id hash CPU, in µs per line.
+pub const BLAKE3_STREAM_ID_US_PER_LINE_BAND: (f64, f64) = (0.05, 0.50);
+/// The share of process CPU the tenant hash must stay under.
+pub const BLAKE3_TENANT_HASH_CPU_SHARE_BELOW: f64 = 0.001;
+/// CPU of the three callers together, in µs per line.
+pub const BLAKE3_SUM_US_PER_LINE_BAND: (f64, f64) = (0.25, 1.0);
+
+/// Tenant hashes `LogIngestRouter::write` computes for one row-path request.
+const TENANT_HASHES_PER_ROW_REQUEST: u64 = 3;
+/// Tenant hashes of one direct-path request: the shard count lookup in
+/// `ravel_server::logs_direct::walk_request` and one in
+/// `LogIngestRouter::submit_pieces`.
+const TENANT_HASHES_PER_DIRECT_REQUEST: u64 = 2;
 
 /// The note printed when a stage-timing run checks the `cpu_tasks` remainder
 /// against a shape band on a CPU model other than
@@ -513,6 +539,9 @@ pub struct FixtureStats {
     /// Distinct streams (resource and scope) in each request.
     pub streams_per_request: Vec<usize>,
     pub resource_logs_per_request: Vec<usize>,
+    /// `ScopeLogs` in each request, each of which normalization gives one
+    /// stream id hash.
+    pub scope_logs_per_request: Vec<usize>,
     pub records: u64,
     pub resource_logs: u64,
     /// Records by their record attribute count.
@@ -607,6 +636,7 @@ impl FixtureStats {
     fn add(&mut self, r: RequestStats) {
         self.streams_per_request.push(r.streams);
         self.resource_logs_per_request.push(r.resource_logs);
+        self.scope_logs_per_request.push(r.scope_logs);
         self.records += r.records;
         self.resource_logs += r.resource_logs as u64;
         for (k, n) in r.record_attrs {
@@ -623,6 +653,7 @@ struct RequestStats {
     slots: Vec<usize>,
     streams: usize,
     resource_logs: usize,
+    scope_logs: usize,
     records: u64,
     record_attrs: BTreeMap<usize, u64>,
     resource_attr_counts: BTreeSet<usize>,
@@ -637,6 +668,7 @@ fn request_stats(req: &ExportLogsServiceRequest, slots: Vec<usize>, wire: &Bytes
         slots,
         streams: 0,
         resource_logs: req.resource_logs.len(),
+        scope_logs: req.resource_logs.iter().map(|r| r.scope_logs.len()).sum(),
         records: 0,
         record_attrs: BTreeMap::new(),
         resource_attr_counts: BTreeSet::new(),
@@ -1967,6 +1999,8 @@ pub struct StageFigure {
     pub total_ns: Option<u64>,
     /// The lines `total_ns` was spent on.
     pub basis_lines: u64,
+    /// Bytes hashed, on the BLAKE3 caller rows only.
+    pub input_bytes: Option<u64>,
     pub note: &'static str,
 }
 
@@ -1979,7 +2013,7 @@ impl StageFigure {
 
 /// Every stage the report names, in pipeline order. Each appears exactly
 /// once in a report.
-pub const EXPECTED_STAGES: [&str; 40] = [
+pub const EXPECTED_STAGES: [&str; 43] = [
     "request_decode",
     "projection",
     "normalize",
@@ -1998,6 +2032,9 @@ pub const EXPECTED_STAGES: [&str; 40] = [
     "flush_encode_phase",
     "content_hash",
     "content_hash_cpu",
+    "blake3_bloom_keys",
+    "blake3_stream_id",
+    "blake3_tenant_hash",
     "put",
     "put_cpu",
     "commit_build",
@@ -2143,6 +2180,15 @@ const FOLD_ROWS: [&str; 2] = ["declared_stats_fold", "declared_stats_fold_cpu"];
 /// columnar pieces, so a run with `--direct-decode` has no pivot to time.
 const DIRECT_PIVOT_ROWS: [&str; 2] = ["encode_row_sort_cpu", "encode_pivot_cpu"];
 
+/// The replay rows of the callers that hash small inputs with BLAKE3. Each
+/// is work already inside another row (`enc_bloom_cpu`, `normalize` and the
+/// router's part of `handler_poll_cpu`), so none enters an account.
+pub const BLAKE3_CALLER_ROWS: [&str; 3] = [
+    "blake3_bloom_keys",
+    "blake3_stream_id",
+    "blake3_tenant_hash",
+];
+
 /// The four task rows besides `handler_poll_cpu`, plus it: the rows of the
 /// `cpu_tasks` account.
 pub const CPU_TASK_ROWS: [&str; 5] = [
@@ -2280,14 +2326,14 @@ impl RunReport {
     }
 
     /// The measured stage with the largest per-line figure. Left out: the
-    /// nested stage `encode_bloom`, the `flush_total` envelope, and every
-    /// `*_cpu` row (the task rows, which are envelopes, and the rows nested
+    /// nested stage `encode_bloom`, the `flush_total` envelope, the nested
+    /// `BLAKE3_CALLER_ROWS`, and every `*_cpu` row (the task rows, which are envelopes, and the rows nested
     /// in them), so the ranking covers the stage set earlier reports ranked.
     pub fn largest_stage(&self) -> Option<&StageFigure> {
         self.stages
             .iter()
             .filter(|s| !matches!(s.name, "encode_bloom" | "flush_total"))
-            .filter(|s| !s.name.ends_with("_cpu"))
+            .filter(|s| !s.name.ends_with("_cpu") && !BLAKE3_CALLER_ROWS.contains(&s.name))
             .filter(|s| s.us_per_line().is_some())
             .max_by(|a, b| {
                 a.us_per_line()
@@ -2326,7 +2372,7 @@ pub fn run(
     drop(rt);
     let replay = replay(fixture, cfg.replay_requests)?;
     let lines_sent = fixture.lines_total();
-    let stages = stage_figures(&timed, &replay, lines_sent);
+    let stages = stage_figures(&timed, &replay, fixture);
     Ok(RunReport {
         mode: cfg.mode,
         gzip: fixture.config.gzip,
@@ -2397,6 +2443,8 @@ struct StageClockTotals {
     /// (samples, thread-CPU total_ns) by `LogCpuStage` name; a stage that
     /// recorded nothing reads (0, 0).
     cpu_by_name: Vec<(&'static str, u64, u64)>,
+    /// (keys, token bytes) every flush's block blooms hashed.
+    bloom_keys: (u64, u64),
 }
 
 impl StageClockTotals {
@@ -2650,9 +2698,11 @@ fn stage_clock_totals(router: &LogIngestRouter) -> Option<StageClockTotals> {
             )
         })
         .collect();
+    let bloom = cpu.bloom_keys();
     Some(StageClockTotals {
         by_name,
         cpu_by_name,
+        bloom_keys: (bloom.keys, bloom.token_bytes),
     })
 }
 
@@ -2756,6 +2806,141 @@ struct Replay {
     projection_ns: u64,
     normalize_ns: u64,
     admission_ns: u64,
+    /// The stream id hash over the replayed requests' own preimages.
+    stream_id: HashReplay,
+    tenant_hash: HashReplay,
+}
+
+/// One BLAKE3 caller's hash repeated on this thread under the thread CPU
+/// clock, read once around many calls because one read costs about as much
+/// as one of these hashes.
+#[derive(Clone, Copy, Debug, Default)]
+struct HashReplay {
+    calls: u64,
+    input_bytes: u64,
+    cpu_ns: u64,
+}
+
+impl HashReplay {
+    /// (input bytes, CPU ns) of `calls` calls at this replay's means.
+    fn scaled_to(&self, calls: u64) -> (u64, u64) {
+        let scale = |total: u64| {
+            (u128::from(total) * u128::from(calls) / u128::from(self.calls.max(1))) as u64
+        };
+        (scale(self.input_bytes), scale(self.cpu_ns))
+    }
+}
+
+/// Calls a bloom key or tenant hash replay times.
+const HASH_REPLAY_CALLS: u64 = 1 << 20;
+
+/// The digest the bloom builder takes of one key: seed (8 bytes LE), column
+/// id (4 bytes LE), token. The builder's own function is private; the test
+/// `the_replayed_bloom_key_digest_is_the_builders` compares the two.
+pub fn bloom_key_digest(seed: u64, column_id: u32, token: &[u8]) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&seed.to_le_bytes());
+    hasher.update(&column_id.to_le_bytes());
+    hasher.update(token);
+    hasher.finalize()
+}
+
+/// `n` token lengths, each the recorded mean rounded down or up, whose sum
+/// is `n` times that mean rounded down.
+pub fn token_lengths(keys: u64, token_bytes: u64, n: u64) -> Vec<usize> {
+    let upto = |i: u64| u128::from(i) * u128::from(token_bytes) / u128::from(keys.max(1));
+    (0..n).map(|i| (upto(i + 1) - upto(i)) as usize).collect()
+}
+
+/// Times the bloom key hash over synthetic tokens of the recorded mean
+/// length, laid back to back as the builder's arena lays them.
+fn replay_bloom_keys(keys: u64, token_bytes: u64) -> HashReplay {
+    const TOKENS: u64 = 1 << 16;
+    let mut rng = Rng::new(0, 3 << 40);
+    let lengths = token_lengths(keys, token_bytes, TOKENS);
+    let arena: Vec<u8> = (0..lengths.iter().sum::<usize>())
+        .map(|_| b'a' + rng.below(26) as u8)
+        .collect();
+    let pass = || {
+        let mut at = 0;
+        for (i, len) in lengths.iter().enumerate() {
+            let token = std::hint::black_box(&arena[at..at + len]);
+            std::hint::black_box(bloom_key_digest(0, i as u32 % 32, token));
+            at += len;
+        }
+    };
+    pass();
+    let passes = HASH_REPLAY_CALLS / TOKENS;
+    let before = thread_cpu_ns();
+    for _ in 0..passes {
+        pass();
+    }
+    let cpu_ns = thread_cpu_ns().saturating_sub(before);
+    HashReplay {
+        calls: passes * TOKENS,
+        input_bytes: passes * (12 * TOKENS + arena.len() as u64),
+        cpu_ns,
+    }
+}
+
+/// Times `TenantId::hash` on the bench tenant. Under the default scheme each
+/// call hashes the 15-byte domain string and the tenant id.
+fn replay_tenant_hash(tenant: &TenantId) -> HashReplay {
+    let pass = |n: u64| {
+        for _ in 0..n {
+            std::hint::black_box(std::hint::black_box(tenant).hash());
+        }
+    };
+    pass(1_000);
+    let before = thread_cpu_ns();
+    pass(HASH_REPLAY_CALLS);
+    let cpu_ns = thread_cpu_ns().saturating_sub(before);
+    HashReplay {
+        calls: HASH_REPLAY_CALLS,
+        input_bytes: HASH_REPLAY_CALLS * (b"ravel-tenant-v1".len() + TENANT.len()) as u64,
+        cpu_ns,
+    }
+}
+
+/// Times the stream id hash over the preimage of every `ScopeLogs` of one
+/// normalized request, which its records carry as one shared blob per
+/// `ScopeLogs`. The untimed pass before it checks each preimage hashes to the
+/// id its records carry, and leaves the preimages in cache, where
+/// normalization has them when it hashes.
+fn replay_stream_ids(
+    records: &[ravel_otlp::NormalizedLogRecord],
+    scope_logs: usize,
+    out: &mut HashReplay,
+) -> anyhow::Result<()> {
+    let mut preimages: Vec<&Arc<[u8]>> = Vec::with_capacity(scope_logs);
+    for r in records {
+        if preimages
+            .last()
+            .is_none_or(|p| !Arc::ptr_eq(p, &r.stream_attrs))
+        {
+            if log_stream_id_from_preimage(&r.stream_attrs) != r.stream_id {
+                bail!("a record's stream attributes do not hash to its stream id");
+            }
+            preimages.push(&r.stream_attrs);
+        }
+    }
+    if preimages.len() != scope_logs {
+        bail!(
+            "{} stream preimages for {scope_logs} ScopeLogs",
+            preimages.len()
+        );
+    }
+    let before = thread_cpu_ns();
+    for p in &preimages {
+        std::hint::black_box(log_stream_id_from_preimage(std::hint::black_box(p)));
+    }
+    out.cpu_ns += thread_cpu_ns().saturating_sub(before);
+    out.calls += preimages.len() as u64;
+    out.input_bytes += preimages
+        .iter()
+        .map(|p| (b"ravel-logstream-v1".len() + p.len()) as u64)
+        .sum::<u64>();
+    Ok(())
 }
 
 /// Times the request-side steps the server runs before the router, each
@@ -2773,6 +2958,8 @@ fn replay(fixture: &Fixture, requests: usize) -> anyhow::Result<Replay> {
         projection_ns: 0,
         normalize_ns: 0,
         admission_ns: 0,
+        stream_id: HashReplay::default(),
+        tenant_hash: replay_tenant_hash(&tenant),
     };
     let ingest_ts_ns = now_ns();
     for i in 0..requests.min(fixture.bodies.len()) {
@@ -2800,18 +2987,27 @@ fn replay(fixture: &Fixture, requests: usize) -> anyhow::Result<Replay> {
         out.projection_ns += t2 - t1;
         out.normalize_ns += t3 - t2;
         out.admission_ns += t4 - t3;
+        let scope_logs = fixture
+            .stats
+            .scope_logs_per_request
+            .get(i)
+            .copied()
+            .unwrap_or(0);
+        replay_stream_ids(&normalized.records, scope_logs, &mut out.stream_id)?;
         drop(normalized);
     }
     Ok(out)
 }
 
-fn stage_figures(timed: &Timed, replay: &Replay, lines_sent: u64) -> Vec<StageFigure> {
+fn stage_figures(timed: &Timed, replay: &Replay, fixture: &Fixture) -> Vec<StageFigure> {
+    let lines_sent = fixture.lines_total();
     let replayed = |name, total: u64, note| StageFigure {
         name,
         source: Source::Replay,
         samples: replay.lines,
         total_ns: Some(total),
         basis_lines: replay.lines,
+        input_bytes: None,
         note,
     };
     let missing = |name, why: &'static str| StageFigure {
@@ -2820,6 +3016,7 @@ fn stage_figures(timed: &Timed, replay: &Replay, lines_sent: u64) -> Vec<StageFi
         samples: 0,
         total_ns: None,
         basis_lines: lines_sent,
+        input_bytes: None,
         note: why,
     };
     let clock = |name, stage: &str, note| match &timed.stage_clock {
@@ -2831,6 +3028,7 @@ fn stage_figures(timed: &Timed, replay: &Replay, lines_sent: u64) -> Vec<StageFi
                 samples,
                 total_ns: Some(total),
                 basis_lines: lines_sent,
+                input_bytes: None,
                 note,
             }
         }
@@ -2848,6 +3046,7 @@ fn stage_figures(timed: &Timed, replay: &Replay, lines_sent: u64) -> Vec<StageFi
             samples,
             total_ns: Some(total),
             basis_lines: lines_sent,
+            input_bytes: None,
             note,
         }
     };
@@ -2866,12 +3065,41 @@ fn stage_figures(timed: &Timed, replay: &Replay, lines_sent: u64) -> Vec<StageFi
                     samples,
                     total_ns: Some(total),
                     basis_lines: lines_sent,
+                    input_bytes: None,
                     note,
                 }
             }
             None => missing(row, "build with --features stage-timing"),
         }
     };
+    let hashed = |name, calls: u64, replayed: HashReplay, note| {
+        let (input_bytes, cpu_ns) = replayed.scaled_to(calls);
+        StageFigure {
+            name,
+            source: Source::Replay,
+            samples: calls,
+            total_ns: Some(cpu_ns),
+            basis_lines: lines_sent,
+            input_bytes: Some(input_bytes),
+            note,
+        }
+    };
+    let bloom_keys = match &timed.stage_clock {
+        Some(totals) => {
+            let (keys, token_bytes) = totals.bloom_keys;
+            hashed(
+                "blake3_bloom_keys",
+                keys,
+                replay_bloom_keys(keys, token_bytes),
+                "bloom key hash, inside enc_bloom_cpu; samples are calls",
+            )
+        }
+        None => missing("blake3_bloom_keys", "build with --features stage-timing"),
+    };
+    let scope_logs: usize = fixture.stats.scope_logs_per_request.iter().sum();
+    let direct = timed.direct_requests;
+    let tenant_hashes = TENANT_HASHES_PER_DIRECT_REQUEST * direct
+        + TENANT_HASHES_PER_ROW_REQUEST * (fixture.bodies.len() as u64).saturating_sub(direct);
     let figures: Vec<StageFigure> = [
         replayed(
             "request_decode",
@@ -2895,6 +3123,7 @@ fn stage_figures(timed: &Timed, replay: &Replay, lines_sent: u64) -> Vec<StageFi
             samples: timed.handler_poll.0,
             total_ns: Some(timed.handler_poll.1),
             basis_lines: lines_sent,
+            input_bytes: None,
             note: "polls of the request future; one sample per poll",
         },
         clock("admit", "admit", "router byte-budget charge"),
@@ -2932,8 +3161,22 @@ fn stage_figures(timed: &Timed, replay: &Replay, lines_sent: u64) -> Vec<StageFi
             samples: timed.readback.objects,
             total_ns: Some(timed.readback.hash_cpu_ns),
             basis_lines: timed.readback.hashed_lines,
+            input_bytes: None,
             note: "blake3 over each stored data object",
         },
+        bloom_keys,
+        hashed(
+            "blake3_stream_id",
+            scope_logs as u64,
+            replay.stream_id,
+            "stream id hash, inside normalize; samples are calls",
+        ),
+        hashed(
+            "blake3_tenant_hash",
+            tenant_hashes,
+            replay.tenant_hash,
+            "tenant hash, per routed request; samples are calls",
+        ),
         phase("put", FlushPhase::DataPut, "data object PUT, memory store"),
         phase(
             "commit_build",
@@ -3411,6 +3654,7 @@ pub fn checks(r: &RunReport) -> Vec<Check> {
     );
     out.push(cpu_tasks_check(r));
     out.push(encode_job_check(r));
+    out.push(blake3_callers_check(r));
     out
 }
 
@@ -3492,6 +3736,21 @@ fn cpu_remainder_band_unmeasured(r: &RunReport) -> Option<String> {
     if r.cpu_remainder_band_given {
         return None;
     }
+    let differs = measured_setting_differences(r);
+    if differs.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "the shape's remainder band was measured with strict mode, {MEASURED_CLIENTS} \
+         clients, {MEASURED_LINES} lines, seed {MEASURED_SEED:#x} and no other flag; this run \
+         differs in {}",
+        differs.join(", ")
+    ))
+}
+
+/// Every setting in which the run differs from the measured configuration,
+/// the shape apart.
+fn measured_setting_differences(r: &RunReport) -> Vec<String> {
     let mut differs = Vec::new();
     if r.mode != Mode::Strict {
         differs.push(format!("mode {} (measured: strict)", r.mode.name()));
@@ -3525,15 +3784,7 @@ fn cpu_remainder_band_unmeasured(r: &RunReport) -> Option<String> {
             differs.push(format!("{name} (measured: unset)"));
         }
     }
-    if differs.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "the shape's remainder band was measured with strict mode, {MEASURED_CLIENTS} \
-         clients, {MEASURED_LINES} lines, seed {MEASURED_SEED:#x} and no other flag; this run \
-         differs in {}",
-        differs.join(", ")
-    ))
+    differs
 }
 
 /// The five task rows partition process CPU: each must be measured with
@@ -3667,6 +3918,108 @@ fn encode_job_check(r: &RunReport) -> Check {
             us(account.sum_ns_per_line),
             us(account.total_ns_per_line),
             signed_us(remainder),
+            if problems.is_empty() { "" } else { ": " },
+            problems.join("; ")
+        ),
+        evaluated: true,
+    }
+}
+
+/// Each BLAKE3 caller row must be present exactly once with a figure, and
+/// inside its registered band. The bands hold for the cluster shape at the
+/// configuration of [`measured_setting_differences`]; elsewhere the presence
+/// is still checked and a report that passes it is not evaluated.
+fn blake3_callers_check(r: &RunReport) -> Check {
+    const NAME: &str = "blake3_callers_in_band";
+    if !r.stage_timing {
+        return not_evaluated(NAME, "build with --features stage-timing".to_string());
+    }
+    let mut problems = Vec::new();
+    // (calls, µs per line) of each row, in `BLAKE3_CALLER_ROWS` order.
+    let mut figures = Vec::new();
+    for name in BLAKE3_CALLER_ROWS {
+        let hits: Vec<&StageFigure> = r.stages.iter().filter(|s| s.name == name).collect();
+        match hits.as_slice() {
+            [one] => match one.us_per_line() {
+                Some(us) if one.samples > 0 => figures.push((one.samples as f64, us)),
+                _ => problems.push(format!("{name} has no figure")),
+            },
+            _ => problems.push(format!("{name} present {} times", hits.len())),
+        }
+    }
+    let ([bloom, stream, tenant], true) = (
+        <[(f64, f64); 3]>::try_from(figures).unwrap_or_default(),
+        problems.is_empty(),
+    ) else {
+        return Check {
+            name: NAME,
+            ok: false,
+            detail: problems.join("; "),
+            evaluated: true,
+        };
+    };
+    let mut differs = measured_setting_differences(r);
+    if r.shape != RequestShape::Cluster {
+        differs.insert(
+            0,
+            format!("the {} shape (measured: cluster)", r.shape.name()),
+        );
+    }
+    if !differs.is_empty() {
+        return not_evaluated(
+            NAME,
+            format!(
+                "the bands were registered for the cluster shape, strict mode, \
+                 {MEASURED_CLIENTS} clients, {MEASURED_LINES} lines, seed {MEASURED_SEED:#x} and \
+                 no other flag; this run differs in {}",
+                differs.join(", ")
+            ),
+        );
+    }
+    let process = r.cpu_us_per_line();
+    let sum = bloom.1 + stream.1 + tenant.1;
+    let bloom_per_line = bloom.0 / r.lines_sent.max(1) as f64;
+    for (what, value, (lo, hi)) in [
+        (
+            "bloom calls per line",
+            bloom_per_line,
+            BLAKE3_BLOOM_CALLS_PER_LINE_BAND,
+        ),
+        ("stream id calls", stream.0, BLAKE3_STREAM_ID_CALLS_BAND),
+        ("tenant hash calls", tenant.0, BLAKE3_TENANT_HASH_CALLS_BAND),
+        (
+            "stream id µs/line",
+            stream.1,
+            BLAKE3_STREAM_ID_US_PER_LINE_BAND,
+        ),
+        ("sum µs/line", sum, BLAKE3_SUM_US_PER_LINE_BAND),
+    ] {
+        if !inside_band((lo, hi), &[value]) {
+            problems.push(format!("{what} {value:.3} outside [{lo}, {hi}]"));
+        }
+    }
+    let share = |us: f64| us / process;
+    let tenant_share = share(tenant.1);
+    if tenant_share >= BLAKE3_TENANT_HASH_CPU_SHARE_BELOW || tenant_share.is_nan() {
+        problems.push(format!(
+            "tenant hash share {tenant_share:.6} not under {BLAKE3_TENANT_HASH_CPU_SHARE_BELOW}"
+        ));
+    }
+    Check {
+        name: NAME,
+        ok: problems.is_empty(),
+        detail: format!(
+            "bloom {bloom_per_line:.3} calls/line {:.4} µs/line (share {:.5}), stream id {} calls \
+             {:.4} ({:.5}), tenant hash {} calls {:.6} ({tenant_share:.7}), sum {sum:.4} \
+             ({:.5}){}{}",
+            bloom.1,
+            share(bloom.1),
+            stream.0,
+            stream.1,
+            share(stream.1),
+            tenant.0,
+            tenant.1,
+            share(sum),
             if problems.is_empty() { "" } else { ": " },
             problems.join("; ")
         ),
@@ -3878,6 +4231,7 @@ pub fn stage_json(s: &StageFigure) -> Value {
         "total_ns": s.total_ns,
         "basis_lines": s.basis_lines,
         "us_per_line": s.us_per_line(),
+        "input_bytes": s.input_bytes,
         "note": s.note,
     })
 }
@@ -4009,13 +4363,15 @@ pub fn report_table(r: &RunReport) -> String {
             .map_or_else(|| "n/a".to_string(), |v| format!("{v:.3}"));
         let _ = writeln!(
             s,
-            "{:<24} {:>10} {:>12} {:<11} {}: {}",
+            "{:<24} {:>10} {:>12} {:<11} {}: {}{}",
             st.name,
             v,
             st.samples,
             st.source.clock(),
             st.source.name(),
-            st.note
+            st.note,
+            st.input_bytes
+                .map_or_else(String::new, |n| format!("; {n} input bytes"))
         );
     }
     for a in accounts(r) {

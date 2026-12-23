@@ -1,6 +1,35 @@
 //! The calling thread's CPU clock, read by the `stage-timing` encode
 //! sections (ADR-0104 decision 1: a measurement seam compiled out of every
-//! shipping build, read by nothing that makes a decision).
+//! shipping build, read by nothing that makes a decision), and the count of
+//! bloom keys an encode hashed, taken inside its bloom section.
+
+use crate::bloom::BloomBuilder;
+
+/// The bloom keys an encode hashed, summed over its blocks: what the BLAKE3
+/// part of the bloom section worked on. A clock read costs about as much as
+/// one key hash, so the hashes are counted here and not timed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BloomKeyTotals {
+    /// Distinct keys per block, each hashed once when its filter is built.
+    pub keys: u64,
+    /// The token bytes of those keys, without the 8-byte seed and 4-byte
+    /// column id hashed with each.
+    pub token_bytes: u64,
+}
+
+impl BloomKeyTotals {
+    /// Adds one block's builder, read as its `finish` is about to run.
+    pub(crate) fn add_block(&mut self, builder: &BloomBuilder) {
+        let (keys, token_bytes) = builder.distinct_keys();
+        self.add(&BloomKeyTotals { keys, token_bytes });
+    }
+
+    /// Adds another encode's totals to this sum.
+    pub fn add(&mut self, o: &BloomKeyTotals) {
+        self.keys = self.keys.saturating_add(o.keys);
+        self.token_bytes = self.token_bytes.saturating_add(o.token_bytes);
+    }
+}
 
 /// The calling thread's CPU time in nanoseconds (`ClockId::ThreadCPUTime`).
 /// Only differences between two reads on the same thread mean anything.

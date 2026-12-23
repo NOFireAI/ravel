@@ -18,13 +18,14 @@ use logs_ingest_cpu::{
     now_ns, per_line_fields_of_each_kind, run,
 };
 use logs_ingest_cpu::{
-    AccountRow, CLUSTER_EXPECTED_CPU_REMAINDER_US_PER_LINE, CLUSTER_EXPECTED_CPU_US_PER_LINE,
-    CLUSTER_MEASURED_CPU_REMAINDER_US_PER_LINE, CLUSTER_MEASURED_CPU_US_PER_LINE, CPU_BAND_MODEL,
-    CPU_REMAINDER_BAND_MODEL, FixtureStats, GROUPED_BANDS,
-    GROUPED_EXPECTED_CPU_REMAINDER_US_PER_LINE, GROUPED_EXPECTED_CPU_US_PER_LINE,
+    AccountRow, BLAKE3_CALLER_ROWS, CLUSTER_EXPECTED_CPU_REMAINDER_US_PER_LINE,
+    CLUSTER_EXPECTED_CPU_US_PER_LINE, CLUSTER_MEASURED_CPU_REMAINDER_US_PER_LINE,
+    CLUSTER_MEASURED_CPU_US_PER_LINE, CPU_BAND_MODEL, CPU_REMAINDER_BAND_MODEL, FixtureStats,
+    GROUPED_BANDS, GROUPED_EXPECTED_CPU_REMAINDER_US_PER_LINE, GROUPED_EXPECTED_CPU_US_PER_LINE,
     GROUPED_MEASURED_CPU_REMAINDER_US_PER_LINE, GROUPED_MEASURED_CPU_US_PER_LINE, Source,
-    StageFigure, account_table, accounts, cpu_band_flags_note, cpu_band_model_note,
-    cpu_model_from_cpuinfo, cpu_remainder_band_model_note, inside_band, report_json, report_table,
+    StageFigure, account_table, accounts, bloom_key_digest, cpu_band_flags_note,
+    cpu_band_model_note, cpu_model_from_cpuinfo, cpu_remainder_band_model_note, inside_band,
+    report_json, report_table, token_lengths,
 };
 use logs_ingest_cpu::{
     PAIRED_BUILT_IN_BANDS, PAIRED_FIGURES, PinnedWriter, figure_band_checks,
@@ -358,6 +359,16 @@ fn direct_decode_run_passes_every_check() {
     assert_eq!(on.direct_requests, 8);
     assert_eq!(on.direct_fallbacks_total(), 0);
     assert_eq!(on.direct_fallbacks.len(), every_reason_rendered());
+    // Both paths hash one stream id per `ScopeLogs`; the direct path hashes
+    // the tenant twice a request, the row path three times.
+    let calls = |r: &RunReport, name: &str| {
+        let s = r.stages.iter().find(|s| s.name == name).expect(name);
+        s.samples
+    };
+    for (r, per_request) in [(&on, 2), (&off, 3)] {
+        assert_eq!(calls(r, "blake3_stream_id"), 80);
+        assert_eq!(calls(r, "blake3_tenant_hash"), 8 * per_request);
+    }
 
     // Object bytes, one client, for both shapes. The cluster records carry
     // their observed time, which the server otherwise stamps per request.
@@ -1117,6 +1128,9 @@ fn fixed_report() -> RunReport {
             "encode_bloom" => 5_277,
             "flush_encode_phase" => 17_855,
             "content_hash" => 21,
+            "blake3_bloom_keys" => 400,
+            "blake3_stream_id" => 120,
+            "blake3_tenant_hash" => 0,
             "put" => 1_097,
             "commit_build" => 0,
             "commit_publish" => 236,
@@ -1151,7 +1165,8 @@ fn fixed_report() -> RunReport {
         .map(|&name| {
             let source = match name {
                 "request_decode" | "projection" | "normalize" | "stream_admission"
-                | "content_hash" => Source::Replay,
+                | "content_hash" | "blake3_bloom_keys" | "blake3_stream_id"
+                | "blake3_tenant_hash" => Source::Replay,
                 "admit"
                 | "route"
                 | "buffer_merge"
@@ -1171,6 +1186,7 @@ fn fixed_report() -> RunReport {
                 source,
                 total_ns: total,
                 basis_lines: FIXED_LINES,
+                input_bytes: None,
                 note: "fixed",
             }
         })
@@ -1643,6 +1659,7 @@ fn largest_stage_ignores_the_cpu_envelope_and_nested_rows() {
     set_row(&mut r, "handler_poll_cpu", 900_000, 1);
     set_row(&mut r, "encode_job_cpu", 800_000, 1);
     set_row(&mut r, "put_cpu", 700_000, 1);
+    set_row(&mut r, "blake3_bloom_keys", 600_000, 1);
     assert_eq!(r.largest_stage().expect("stage").name, expected);
 }
 
@@ -1937,6 +1954,7 @@ fn a_default_build_measures_the_handler_poll_clock_only() {
     for name in [
         "cpu_tasks_remainder_in_band",
         "encode_job_rows_within_parent",
+        "blake3_callers_in_band",
     ] {
         let c = checks(&report)
             .into_iter()
@@ -1968,6 +1986,61 @@ fn stage_timing_builds_measure_the_stage_clock_stages() {
         let s = report.stages.iter().find(|s| s.name == name).expect(name);
         assert!(s.samples > 0 && s.us_per_line().is_some(), "{name}: {s:?}");
     }
+}
+
+/// A stage-timing run carries the three BLAKE3 caller rows in its table with
+/// exact call counts for the stream id (one per `ScopeLogs` sent, 8 requests
+/// of 10) and the tenant hash (three per request), and a bloom key count the
+/// flushes recorded inside a range.
+#[cfg(feature = "stage-timing")]
+#[test]
+fn a_stage_timing_run_reports_each_blake3_caller_once() {
+    let builds = FixtureBuilds::default();
+    let fixture = Fixture::build(&small(16), &builds).expect("fixture");
+    let report = run(
+        &fixture,
+        &builds,
+        &small_run(Mode::Buffered, TestHooks::default()),
+    )
+    .expect("run");
+    let table = report_table(&report);
+    let row = |name: &str| {
+        let hits: Vec<_> = report.stages.iter().filter(|s| s.name == name).collect();
+        assert_eq!(hits.len(), 1, "{name}");
+        assert_eq!(
+            table.lines().filter(|l| l.starts_with(name)).count(),
+            1,
+            "{name}"
+        );
+        assert_eq!(hits[0].source, Source::Replay, "{name}");
+        assert_eq!(hits[0].basis_lines, 1_600, "{name}");
+        (hits[0].samples, hits[0].input_bytes.expect("hashed bytes"))
+    };
+    let (stream_ids, stream_bytes) = row("blake3_stream_id");
+    assert_eq!(stream_ids, 80);
+    // Every preimage holds 27 resource attributes after the 18-byte domain.
+    assert!(stream_bytes > 80 * (18 + 27 * 4), "{stream_bytes}");
+    // 15 domain bytes and the 12 of `bench-tenant`.
+    assert_eq!(row("blake3_tenant_hash"), (24, 24 * 27));
+    let (keys, key_bytes) = row("blake3_bloom_keys");
+    // With one block per shard the fixture's records make 13,173 distinct keys.
+    // A flush cut early splits a shard's rows over more blocks, one per
+    // request at most, and each block hashes its own keys.
+    const ONE_BLOCK_PER_SHARD: u64 = 13_173;
+    assert!(
+        (ONE_BLOCK_PER_SHARD..=8 * ONE_BLOCK_PER_SHARD).contains(&keys),
+        "{keys} keys"
+    );
+    assert!(
+        (13 * keys..=(12 + 64) * keys).contains(&key_bytes),
+        "{key_bytes} bytes over {keys} keys"
+    );
+    let c = blake3_check(&report);
+    assert!(!c.evaluated && c.ok, "{c:?}");
+    assert!(
+        c.detail.contains("the grouped shape (measured: cluster)"),
+        "{c:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2355,6 +2428,242 @@ fn measured_report() -> RunReport {
     r.cpu_remainder_band = Some(CLUSTER_EXPECTED_CPU_REMAINDER_US_PER_LINE);
     r.cpu_remainder_band_given = false;
     r
+}
+
+/// The measured report with the three BLAKE3 caller rows inside every
+/// registered band: 8 bloom keys per line at 0.4 µs, 1,648,000 stream ids at
+/// 0.12 µs, 3,000 tenant hashes at 60 ns each.
+fn blake3_report() -> RunReport {
+    let mut r = measured_report();
+    for (name, calls, total_ns) in [
+        ("blake3_bloom_keys", 16_000_000, 800_000_000),
+        ("blake3_stream_id", 1_648_000, 240_000_000),
+        ("blake3_tenant_hash", 3_000, 180_000),
+    ] {
+        set_hash_row(&mut r, name, calls, total_ns);
+    }
+    r
+}
+
+fn set_hash_row(r: &mut RunReport, name: &str, calls: u64, total_ns: u64) {
+    let s = r.stages.iter_mut().find(|s| s.name == name).expect(name);
+    s.samples = calls;
+    s.total_ns = Some(total_ns);
+}
+
+fn blake3_check(report: &RunReport) -> Check {
+    let hits: Vec<Check> = checks(report)
+        .into_iter()
+        .filter(|c| c.name == "blake3_callers_in_band")
+        .collect();
+    assert_eq!(hits.len(), 1, "the check is reported once");
+    hits[0].clone()
+}
+
+/// Every caller row must be there exactly once with a figure, in the measured
+/// configuration and off it, where only the bands are waived.
+#[test]
+fn a_blake3_caller_figure_missing_or_doubled_fails_the_check() {
+    let sound = blake3_report();
+    let c = blake3_check(&sound);
+    assert!(c.evaluated && c.ok, "{c:?}");
+
+    let mut off_config = sound.clone();
+    off_config.clients = 4;
+    let c = blake3_check(&off_config);
+    assert!(!c.evaluated && c.ok, "{c:?}");
+    assert!(
+        c.detail.ends_with("differs in 4 clients (measured: 32)"),
+        "{c:?}"
+    );
+
+    for base in [sound, off_config] {
+        for name in BLAKE3_CALLER_ROWS {
+            let mut missing = base.clone();
+            missing.stages.retain(|s| s.name != name);
+            let c = blake3_check(&missing);
+            assert!(c.evaluated && !c.ok, "{c:?}");
+            assert_eq!(c.detail, format!("{name} present 0 times"));
+
+            let mut doubled = base.clone();
+            let row = doubled.stages.iter().find(|s| s.name == name).expect(name);
+            let row = row.clone();
+            doubled.stages.push(row);
+            let c = blake3_check(&doubled);
+            assert!(c.evaluated && !c.ok, "{c:?}");
+            assert_eq!(c.detail, format!("{name} present 2 times"));
+
+            let mut empty = base.clone();
+            set_hash_row(&mut empty, name, 0, 0);
+            let c = blake3_check(&empty);
+            assert!(c.evaluated && !c.ok, "{c:?}");
+            assert_eq!(c.detail, format!("{name} has no figure"));
+        }
+    }
+}
+
+/// Each registered band rejects a figure just past each of its ends and
+/// takes the ends themselves.
+#[test]
+fn a_blake3_caller_figure_outside_its_band_fails_the_check() {
+    const LINES: u64 = 2_000_000;
+    // (row, calls, CPU ns, the problem named; none when the ends hold).
+    let cases: [(&str, u64, u64, Option<&str>); 18] = [
+        ("blake3_bloom_keys", LINES / 2, 800_000_000, None),
+        ("blake3_bloom_keys", 12 * LINES, 800_000_000, None),
+        (
+            "blake3_bloom_keys",
+            980_000,
+            800_000_000,
+            Some("bloom calls per line 0.490"),
+        ),
+        (
+            "blake3_bloom_keys",
+            24_020_000,
+            800_000_000,
+            Some("bloom calls per line 12.010"),
+        ),
+        ("blake3_stream_id", 1_500_000, 240_000_000, None),
+        ("blake3_stream_id", 1_800_000, 240_000_000, None),
+        (
+            "blake3_stream_id",
+            1_499_999,
+            240_000_000,
+            Some("stream id calls 1499999.000"),
+        ),
+        (
+            "blake3_stream_id",
+            1_800_001,
+            240_000_000,
+            Some("stream id calls 1800001.000"),
+        ),
+        (
+            "blake3_stream_id",
+            1_648_000,
+            98_000_000,
+            Some("stream id µs/line 0.049"),
+        ),
+        (
+            "blake3_stream_id",
+            1_648_000,
+            1_002_000_000,
+            Some("stream id µs/line 0.501"),
+        ),
+        ("blake3_tenant_hash", 3_010, 180_000, None),
+        (
+            "blake3_tenant_hash",
+            2_999,
+            180_000,
+            Some("tenant hash calls 2999.000"),
+        ),
+        (
+            "blake3_tenant_hash",
+            3_011,
+            180_000,
+            Some("tenant hash calls 3011.000"),
+        ),
+        // 0.001 of the report's 33.23 µs/line is 66.46 ms.
+        ("blake3_tenant_hash", 3_000, 66_459_000, None),
+        (
+            "blake3_tenant_hash",
+            3_000,
+            66_461_000,
+            Some("tenant hash share 0.001000 not under"),
+        ),
+        // The other two rows are 240.18 ms of CPU: 0.25 and 1.0 µs/line are
+        // 500 ms and 2,000 ms of the three.
+        ("blake3_bloom_keys", 16_000_000, 259_820_001, None),
+        (
+            "blake3_bloom_keys",
+            16_000_000,
+            257_820_000,
+            Some("sum µs/line 0.249"),
+        ),
+        (
+            "blake3_bloom_keys",
+            16_000_000,
+            1_761_820_000,
+            Some("sum µs/line 1.001"),
+        ),
+    ];
+    for (row, calls, total_ns, problem) in cases {
+        let mut r = blake3_report();
+        set_hash_row(&mut r, row, calls, total_ns);
+        let c = blake3_check(&r);
+        assert!(c.evaluated, "{row} {calls} {total_ns}: {c:?}");
+        assert_eq!(c.ok, problem.is_none(), "{row} {calls} {total_ns}: {c:?}");
+        if let Some(problem) = problem {
+            let (_, problems) = c.detail.split_once("): ").expect("problems named");
+            assert!(problems.starts_with(problem), "{problem}: {c:?}");
+            assert!(!problems.contains("; "), "one band broken: {c:?}");
+        }
+    }
+
+    let mut grouped = blake3_report();
+    grouped.shape = RequestShape::Grouped;
+    set_hash_row(&mut grouped, "blake3_stream_id", 50_000, 1_000_000);
+    let c = blake3_check(&grouped);
+    assert!(!c.evaluated && c.ok, "{c:?}");
+    assert!(
+        c.detail
+            .ends_with("differs in the grouped shape (measured: cluster)"),
+        "{c:?}"
+    );
+
+    let mut default_build = blake3_report();
+    default_build.stage_timing = false;
+    set_hash_row(&mut default_build, "blake3_tenant_hash", 1, 1);
+    let c = blake3_check(&default_build);
+    assert!(!c.evaluated && c.ok, "{c:?}");
+    assert_eq!(
+        c.detail,
+        "not evaluated: build with --features stage-timing"
+    );
+}
+
+/// The digest the bench replays selects the seven bits the bloom builder sets
+/// for the same key, in a one-block filter.
+#[test]
+fn the_replayed_bloom_key_digest_is_the_builders() {
+    for (seed, column, token) in [
+        (0u64, 1u32, &b"checkout"[..]),
+        (7, 40, b""),
+        (u64::MAX, u32::MAX, &[b'x'; 64]),
+    ] {
+        let mut b = ravel_codec::bloom::BloomBuilder::new(seed);
+        b.insert(column, token);
+        let entry = b.finish();
+        let bits = &entry[entry.len() - 64..];
+        let digest = bloom_key_digest(seed, column, token);
+        let word = |i: usize| {
+            u64::from_le_bytes(
+                digest.as_bytes()[i * 8..(i + 1) * 8]
+                    .try_into()
+                    .expect("8 bytes"),
+            )
+        };
+        let (g1, g2) = (word(1), word(2) | 1);
+        let mut expected = [0u8; 64];
+        for i in 0..7u64 {
+            let bit = g1.wrapping_add(i.wrapping_mul(g2)) % 512;
+            expected[(bit / 8) as usize] |= 1 << (bit % 8);
+        }
+        assert_eq!(bits, &expected[..], "{seed} {column} {}", token.len());
+    }
+}
+
+/// Synthetic token lengths keep the recorded mean and are its floor or
+/// ceiling.
+#[test]
+fn synthetic_token_lengths_keep_the_recorded_mean() {
+    // 37 bytes over 4 keys: 9.25 a key.
+    let lengths = token_lengths(4, 37, 1_000);
+    assert_eq!(lengths.len(), 1_000);
+    assert_eq!(lengths.iter().sum::<usize>(), 9_250);
+    assert_eq!(
+        lengths.iter().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([9, 10])
+    );
 }
 
 /// The default run with a remainder of 1.33 µs per line, over the shape's

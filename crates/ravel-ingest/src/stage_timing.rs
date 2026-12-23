@@ -46,6 +46,7 @@ mod imp {
     use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
 
+    use ravel_logseg::stage_cpu::BloomKeyTotals;
     use ravel_logseg::writer::EncodeStats;
 
     /// A wired stage of the logs ingest pipeline (ADR-0104 decision 2, logs
@@ -568,6 +569,9 @@ mod imp {
         bloom: StageCell,
         /// One cell per [`LogCpuStage`], indexed by its declaration order.
         cpu: [StageCell; LogCpuStage::ALL.len()],
+        /// The keys the flushes' block blooms hashed, and their token bytes.
+        bloom_keys: AtomicU64,
+        bloom_key_token_bytes: AtomicU64,
         /// Replaces `Instant::now()` at the [`EncodeTimer`] boundaries, so a
         /// test can pin the encode and fold figures exactly.
         #[cfg(test)]
@@ -695,7 +699,8 @@ mod imp {
 
         /// Records one flush's [`EncodeCpuSplit`]: one `EncodeJob` sample, one
         /// sample for each nested part the job ran, one per writer section,
-        /// and the off-thread page jobs under `PageTasks`.
+        /// the off-thread page jobs under `PageTasks`, and the bloom keys the
+        /// writer hashed.
         pub(crate) fn record_encode_cpu(&self, split: EncodeCpuSplit) {
             self.record_cpu(LogCpuStage::EncodeJob, split.job);
             if let Some(ns) = split.row_sort {
@@ -732,6 +737,10 @@ mod imp {
                     writer.page_jobs_off_thread,
                     writer.page_jobs_off_thread_cpu_ns,
                 );
+                self.bloom_keys
+                    .fetch_add(writer.bloom_keys.keys, Ordering::Relaxed);
+                self.bloom_key_token_bytes
+                    .fetch_add(writer.bloom_keys.token_bytes, Ordering::Relaxed);
             }
         }
 
@@ -787,7 +796,13 @@ mod imp {
                     );
                 }
             }
-            LogCpuSnapshot { entries }
+            LogCpuSnapshot {
+                entries,
+                bloom_keys: BloomKeyTotals {
+                    keys: self.bloom_keys.load(Ordering::Relaxed),
+                    token_bytes: self.bloom_key_token_bytes.load(Ordering::Relaxed),
+                },
+            }
         }
     }
 
@@ -796,9 +811,17 @@ mod imp {
     #[derive(Debug, Clone, Default)]
     pub struct LogCpuSnapshot {
         entries: BTreeMap<LogCpuStage, StageTotals>,
+        bloom_keys: BloomKeyTotals,
     }
 
     impl LogCpuSnapshot {
+        /// The keys the block blooms of every recorded flush hashed, and
+        /// their token bytes: the BLAKE3 work inside
+        /// [`LogCpuStage::EncBloom`].
+        pub fn bloom_keys(&self) -> BloomKeyTotals {
+            self.bloom_keys
+        }
+
         /// Every stage that recorded at least one sample, in declaration
         /// order.
         pub fn stages(&self) -> impl Iterator<Item = LogCpuStage> + '_ {
@@ -1205,6 +1228,7 @@ mod tests {
     fn record_encode_cpu_maps_every_part_and_writer_section_to_its_stage() {
         use std::sync::atomic::{AtomicU64, Ordering};
 
+        use ravel_logseg::stage_cpu::BloomKeyTotals;
         use ravel_logseg::writer::{EncodeSections, EncodeStats};
 
         use super::{EncodeJobCpu, LogCpuStage, LogStageTimings};
@@ -1241,9 +1265,20 @@ mod tests {
             },
             page_jobs_off_thread: 3,
             page_jobs_off_thread_cpu_ns: 211,
+            bloom_keys: BloomKeyTotals {
+                keys: 31,
+                token_bytes: 173,
+            },
             ..EncodeStats::default()
         });
         timings.record_encode_cpu(job.finish());
+        assert_eq!(
+            timings.cpu_snapshot().bloom_keys(),
+            BloomKeyTotals {
+                keys: 31,
+                token_bytes: 173,
+            }
+        );
 
         let snap = timings.cpu_snapshot();
         let expected = [
@@ -1274,6 +1309,24 @@ mod tests {
             let t = snap.get(stage).expect("stage recorded");
             assert_eq!((t.samples, t.total_ns), (samples, ns), "{}", stage.name());
         }
+
+        // A second flush adds its keys to the first's.
+        let job = EncodeJobCpu::start(Arc::clone(&timings));
+        job.writer(EncodeStats {
+            bloom_keys: BloomKeyTotals {
+                keys: 2,
+                token_bytes: 9,
+            },
+            ..EncodeStats::default()
+        });
+        timings.record_encode_cpu(job.finish());
+        assert_eq!(
+            timings.cpu_snapshot().bloom_keys(),
+            BloomKeyTotals {
+                keys: 33,
+                token_bytes: 182,
+            }
+        );
     }
 
     /// A CPU clock that reads lower than it did at a window's start adds

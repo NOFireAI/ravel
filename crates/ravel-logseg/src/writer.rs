@@ -283,6 +283,11 @@ pub struct EncodeStats {
     /// outside every section of [`Self::sections_cpu`].
     #[cfg(feature = "stage-timing")]
     pub page_jobs_off_thread_cpu_ns: u64,
+    /// The keys the object's block blooms hashed and their token bytes, read
+    /// from each block's builder just before its filter is built. The read
+    /// walks the builder's staged keys inside the timed bloom region.
+    #[cfg(feature = "stage-timing")]
+    pub bloom_keys: crate::stage_cpu::BloomKeyTotals,
 }
 
 impl EncodeStats {
@@ -299,6 +304,7 @@ impl EncodeStats {
             self.page_jobs_off_thread_cpu_ns = self
                 .page_jobs_off_thread_cpu_ns
                 .saturating_add(o.page_jobs_off_thread_cpu_ns);
+            self.bloom_keys.add(&o.bloom_keys);
         }
     }
 }
@@ -1362,6 +1368,8 @@ impl RlogWriter {
         let mut bloom_total_ns: u64 = 0;
         #[cfg(feature = "stage-timing")]
         let mut bloom_blocks: u32 = 0;
+        #[cfg(feature = "stage-timing")]
+        let mut bloom_keys = crate::stage_cpu::BloomKeyTotals::default();
 
         // POSTINGS accumulation: per indexed column, term -> sorted block
         // indices. `BTreeMap`/`BTreeSet` throughout, never `HashMap`, so
@@ -1517,6 +1525,8 @@ impl RlogWriter {
             }
             bloom_probe::record(&builder);
             bloom_staging.add_block(builder.staging_counts());
+            #[cfg(feature = "stage-timing")]
+            bloom_keys.add_block(&builder);
             bloom_entries.push(builder.finish_exact());
             #[cfg(feature = "stage-timing")]
             {
@@ -1760,6 +1770,8 @@ impl RlogWriter {
                 page_jobs_off_thread: 0,
                 #[cfg(feature = "stage-timing")]
                 page_jobs_off_thread_cpu_ns: 0,
+                #[cfg(feature = "stage-timing")]
+                bloom_keys,
             },
         ))
     }
@@ -2418,6 +2430,8 @@ impl RlogWriter {
         let mut bloom_total_ns: u64 = 0;
         #[cfg(feature = "stage-timing")]
         let mut bloom_blocks: u32 = 0;
+        #[cfg(feature = "stage-timing")]
+        let mut bloom_keys = crate::stage_cpu::BloomKeyTotals::default();
         let mut postings_terms: BTreeMap<u32, BTreeMap<Vec<u8>, BTreeSet<u32>>> = BTreeMap::new();
         let mut postings_capped: BTreeSet<u32> = BTreeSet::new();
         let mut min_ts = i64::MAX;
@@ -2979,6 +2993,8 @@ impl RlogWriter {
             }
             bloom_probe::record(&builder);
             bloom_staging.add_block(builder.staging_counts());
+            #[cfg(feature = "stage-timing")]
+            bloom_keys.add_block(&builder);
             bloom_entries.push(builder.finish_exact());
             #[cfg(feature = "stage-timing")]
             {
@@ -3262,6 +3278,8 @@ impl RlogWriter {
                 page_jobs_off_thread: 0,
                 #[cfg(feature = "stage-timing")]
                 page_jobs_off_thread_cpu_ns: 0,
+                #[cfg(feature = "stage-timing")]
+                bloom_keys,
             },
         ))
     }
@@ -7667,6 +7685,10 @@ mod tests {
             },
             page_jobs_off_thread: 2,
             page_jobs_off_thread_cpu_ns: 5,
+            bloom_keys: crate::stage_cpu::BloomKeyTotals {
+                keys: 7,
+                token_bytes: 11,
+            },
             ..EncodeStats::default()
         };
         let mut sum = one;
@@ -7674,6 +7696,45 @@ mod tests {
         assert_eq!(sum.sections_cpu.bloom_ns, 6);
         assert_eq!(sum.page_jobs_off_thread, 4);
         assert_eq!(sum.page_jobs_off_thread_cpu_ns, 10);
+        assert_eq!(sum.bloom_keys.keys, 14);
+        assert_eq!(sum.bloom_keys.token_bytes, 22);
+    }
+
+    /// A flush records the key count its bloom builders report, and those
+    /// keys' token bytes, on the row path and the columnar one. Each of the
+    /// ten 3-record blocks hashes `hello`, `w00` to `w02` and the three
+    /// 9-byte bodies, plus `info` and `INFO` for the severity: 9 keys and
+    /// 5 + 9 + 27 + 8 = 49 token bytes.
+    #[cfg(feature = "stage-timing")]
+    #[test]
+    fn a_flush_records_the_bloom_key_count_its_builders_report() {
+        let recs: Vec<LogRecord> = (0..30)
+            .map(|i| LogRecord {
+                body: format!("hello w{i:02}"),
+                ..base_record(0, i)
+            })
+            .collect();
+        let cfg = RlogConfig {
+            block_target_records: 3,
+            ..RlogConfig::default()
+        };
+        let mut row = RlogWriter::new(cfg, identity());
+        for r in &recs {
+            row.push(r.clone()).expect("push");
+        }
+        let mut columnar = RlogWriter::new(cfg, identity());
+        columnar
+            .push_columnar(ColumnarLogBatch::from_records(&recs))
+            .expect("push_columnar");
+        for (path, w) in [("row", row), ("columnar", columnar)] {
+            let _ = bloom_probe::take_staging_counts();
+            let (_, stats, encode) = w.finish_with_encode_stats().expect("finish");
+            let staged = bloom_probe::take_staging_counts().staged;
+            assert_eq!(stats.bloom_blocks, 10, "{path}");
+            assert_eq!(encode.bloom_keys.keys, staged, "{path}");
+            assert_eq!(encode.bloom_keys.keys, 10 * 9, "{path}");
+            assert_eq!(encode.bloom_keys.token_bytes, 10 * 49, "{path}");
+        }
     }
 
     /// `bloom_blocks` counts one block per bloom sample, no more, no fewer
