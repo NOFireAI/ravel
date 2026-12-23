@@ -39,6 +39,7 @@ pub mod audit_retention;
 mod audit_write;
 pub mod bucket;
 pub mod build;
+mod catalog_load;
 pub mod claim_guard;
 pub mod clock;
 pub mod codec;
