@@ -2189,6 +2189,18 @@ impl UnitCpu {
         self.budget.as_ref().is_some_and(|b| b.is_low_priority())
     }
 
+    /// The permits the budget was built with, leaving out an idle tier's: the
+    /// share's, or a low-priority budget's own. `None` with no budget.
+    pub(crate) fn permits(&self) -> Option<usize> {
+        self.budget.as_ref().map(|b| {
+            if b.is_low_priority() {
+                b.idle_cores()
+            } else {
+                b.cores
+            }
+        })
+    }
+
     /// The scheduling a low-priority budget's pool read back when it
     /// started ([`PoolPriority::label`]); `none` for anything else.
     pub(crate) fn sched_policy(&self) -> &'static str {
