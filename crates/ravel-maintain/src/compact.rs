@@ -2512,7 +2512,7 @@ async fn compact_bucket_scoped(
         store,
         bucket,
         &planning_keys,
-        config.input_read_concurrency,
+        config.resolved_metadata_read_concurrency(),
         Some(ledger),
     )
     .await?;

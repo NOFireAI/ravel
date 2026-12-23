@@ -1193,11 +1193,13 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for CountingStore<S> {
     }
 }
 
-/// One GET of an L0 data object a [`ScheduledStore`] answered.
+/// One GET of an L0 data object or an input commit record a
+/// [`ScheduledStore`] answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataGet {
     pub key: String,
-    /// L0 data GETs in flight as this one was issued, this one included.
+    /// GETs of the same kind in flight as this one was issued, this one
+    /// included.
     pub in_flight: usize,
     pub issued: tokio::time::Instant,
     pub done: tokio::time::Instant,
@@ -1207,13 +1209,22 @@ pub struct DataGet {
 pub type GetSchedule = Box<dyn Fn(&str) -> std::time::Duration + Send + Sync>;
 
 /// A store that holds every GET for as long as its schedule says, on tokio's
-/// clock, and records the GETs of L0 data objects. Every other call goes
-/// straight to `inner`.
+/// clock, and records the GETs of L0 data objects and those of input commit
+/// records. Every other call goes straight to `inner`.
 pub struct ScheduledStore<S> {
     pub inner: S,
     schedule: GetSchedule,
-    data_in_flight: std::sync::atomic::AtomicUsize,
-    data_gets: std::sync::Mutex<Vec<DataGet>>,
+    data: GetLog,
+    records: GetLog,
+    /// GETs held for longer than zero, to the end of their hold.
+    delays: std::sync::atomic::AtomicU64,
+}
+
+/// The GETs of one kind a [`ScheduledStore`] answered.
+#[derive(Default)]
+struct GetLog {
+    in_flight: std::sync::atomic::AtomicUsize,
+    gets: std::sync::Mutex<Vec<DataGet>>,
 }
 
 impl<S> ScheduledStore<S> {
@@ -1221,14 +1232,25 @@ impl<S> ScheduledStore<S> {
         ScheduledStore {
             inner,
             schedule,
-            data_in_flight: std::sync::atomic::AtomicUsize::new(0),
-            data_gets: std::sync::Mutex::new(Vec::new()),
+            data: GetLog::default(),
+            records: GetLog::default(),
+            delays: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     /// The L0 data GETs answered so far, in the order they finished.
     pub fn data_gets(&self) -> Vec<DataGet> {
-        self.data_gets.lock().expect("data gets").clone()
+        self.data.gets.lock().expect("data gets").clone()
+    }
+
+    /// The commit record GETs answered so far, in the order they finished.
+    pub fn record_gets(&self) -> Vec<DataGet> {
+        self.records.gets.lock().expect("record gets").clone()
+    }
+
+    /// How many GETs waited out a hold longer than zero.
+    pub fn delays(&self) -> u64 {
+        self.delays.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -1248,18 +1270,24 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for ScheduledStore<S> {
         range: ravel_object_store::GetRange,
     ) -> Result<ravel_object_store::GetOutcome, ravel_object_store::StoreError> {
         use std::sync::atomic::Ordering;
-        let data = key.contains("/l0/");
-        let issued = tokio::time::Instant::now();
-        let in_flight = if data {
-            self.data_in_flight.fetch_add(1, Ordering::Relaxed) + 1
+        let log = if key.contains("/l0/") {
+            Some(&self.data)
+        } else if key.ends_with(".cmt") {
+            Some(&self.records)
         } else {
-            0
+            None
         };
-        tokio::time::sleep((self.schedule)(key)).await;
+        let issued = tokio::time::Instant::now();
+        let in_flight = log.map_or(0, |l| l.in_flight.fetch_add(1, Ordering::Relaxed) + 1);
+        let hold = (self.schedule)(key);
+        tokio::time::sleep(hold).await;
+        if !hold.is_zero() {
+            self.delays.fetch_add(1, Ordering::Relaxed);
+        }
         let got = self.inner.get(key, range).await;
-        if data {
-            self.data_in_flight.fetch_sub(1, Ordering::Relaxed);
-            self.data_gets.lock().expect("data gets").push(DataGet {
+        if let Some(log) = log {
+            log.in_flight.fetch_sub(1, Ordering::Relaxed);
+            log.gets.lock().expect("gets").push(DataGet {
                 key: key.to_string(),
                 in_flight,
                 issued,

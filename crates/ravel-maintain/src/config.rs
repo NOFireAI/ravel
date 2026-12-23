@@ -1700,8 +1700,9 @@ pub const DEFAULT_RLOG_FOOTER_PROBE_BYTES: u64 = 128 * 1024;
 /// moved 16, 72 and 108 MB/s at 8, 32 and 64 reads in flight (#3819).
 ///
 /// What it costs in memory: the merge's fetch-per-pass plan reserves the 32
-/// largest input row groups, and the catalog phase holds up to 32 footer
-/// probes: 4 MiB for RLOG inputs at [`DEFAULT_RLOG_FOOTER_PROBE_BYTES`], 2 MiB
+/// largest input row groups, and the catalog phase, unless
+/// [`CompactorConfig::metadata_read_concurrency`] sets its own width, holds up
+/// to 32 footer probes: 4 MiB for RLOG inputs at [`DEFAULT_RLOG_FOOTER_PROBE_BYTES`], 2 MiB
 /// for RSEG and RSPAN inputs at [`DEFAULT_FOOTER_PROBE_BYTES`]. On the #3819 GCS
 /// bucket (hour 498273: 16.7 GiB over 19,177 L0 inputs, each one row group,
 /// 0.94 MB per input on average) the reservation is about 32 x 0.94 MB =
@@ -2305,10 +2306,17 @@ pub struct CompactorConfig {
     /// this is larger than [`Self::footer_probe_bytes`].
     pub rlog_footer_probe_bytes: u64,
     /// How many per-input reads a compaction or rewrite keeps in flight at
-    /// once: the commit-record GETs of [`crate::read::load_inputs`] and the
-    /// per-input catalog loads that follow it. A bucket with hundreds of
-    /// inputs otherwise pays one full store round trip per input in sequence,
-    /// which dominates the merge on any real object store.
+    /// once: the commit-record GETs of [`crate::read::load_inputs`], the
+    /// per-input catalog loads that follow it, and the merge's row group
+    /// GETs. A bucket with hundreds of inputs otherwise pays one full store
+    /// round trip per input in sequence, which dominates the merge on any
+    /// real object store.
+    ///
+    /// When [`Self::metadata_read_concurrency`] is set, this no longer covers
+    /// the commit-record reads and catalog loads of a compaction or a format
+    /// migration's bucket rewrite, nor the catalog loads of a force 2
+    /// re-encode. It still covers the row group GETs, the erasure rewrites and
+    /// the record reads of the migration walk.
     ///
     /// It bounds requests in flight, and through them some transient bytes:
     /// one footer probe of [`Self::rlog_footer_probe_bytes`] per catalog load
@@ -2316,12 +2324,27 @@ pub struct CompactorConfig {
     /// earlier input's in a compaction or format migration (for metrics each
     /// holds its own label sets until then), and, when the RLOG merge fetches
     /// row groups per pass, the `input_read_concurrency` largest input row
-    /// groups, which the merge plan reserves against its resident ceiling. Values below 1 are treated as 1.
+    /// groups, which the merge plan reserves against its resident ceiling.
+    /// Values below 1 are treated as 1.
     /// Output bytes do not depend on it -- inputs are re-sorted into canonical
     /// order after loading and the merge is a deterministic k-way merge over
     /// that order -- so raising it can change timing but never content.
     /// Default [`DEFAULT_INPUT_READ_CONCURRENCY`] (32).
     pub input_read_concurrency: usize,
+    /// How many of a unit's small metadata reads are in flight at once: the
+    /// commit-record GETs and the catalog loads of a compaction or a format
+    /// migration's bucket rewrite, and the catalog loads of a logs or spans
+    /// force 2 re-encode. `None` (the default) runs them at
+    /// [`Self::input_read_concurrency`]; read it through
+    /// [`Self::resolved_metadata_read_concurrency`].
+    ///
+    /// The catalog load's transient bytes follow this width: one footer probe
+    /// per load in flight, and at most four times this many finished catalogs
+    /// waiting for an earlier input's. Like [`Self::input_read_concurrency`]
+    /// it changes timing and never output bytes. A measurement knob (issue
+    /// #5420); ravel-server sets it from
+    /// `--maintain-metadata-read-concurrency`.
+    pub metadata_read_concurrency: Option<usize>,
     /// The RLOG merge's per-stream cursor-memory budget (ADR-0979 decision 4).
     /// Unlike the two part-split targets and `input_read_concurrency`, this one
     /// DOES bound resident memory: it caps the sum, over the cursors open at
@@ -2960,6 +2983,7 @@ impl Default for CompactorConfig {
             footer_probe_bytes: DEFAULT_FOOTER_PROBE_BYTES,
             rlog_footer_probe_bytes: DEFAULT_RLOG_FOOTER_PROBE_BYTES,
             input_read_concurrency: DEFAULT_INPUT_READ_CONCURRENCY,
+            metadata_read_concurrency: None,
             merge_cursor_budget_bytes: DEFAULT_MERGE_CURSOR_BUDGET_BYTES,
             merge_resident_ceiling_bytes: None,
             scratch_dir: None,
@@ -3068,6 +3092,14 @@ impl CompactorConfig {
     pub fn unit_core_share(&self, cores: usize) -> usize {
         let cores = self.unit_cpu.map_or(cores, |plan| plan.bound_cores(cores));
         (cores / self.unit_concurrency.max(1)).max(1)
+    }
+
+    /// [`Self::metadata_read_concurrency`], or
+    /// [`Self::input_read_concurrency`] when it is unset, and at least 1.
+    pub fn resolved_metadata_read_concurrency(&self) -> usize {
+        self.metadata_read_concurrency
+            .unwrap_or(self.input_read_concurrency)
+            .max(1)
     }
 
     /// [`Self::merge_resident_ceiling_bytes`], or
@@ -3269,6 +3301,36 @@ mod tests {
     fn the_default_input_read_concurrency_is_32() {
         assert_eq!(DEFAULT_INPUT_READ_CONCURRENCY, 32);
         assert_eq!(CompactorConfig::default().input_read_concurrency, 32);
+    }
+
+    /// Unset, the metadata read width is `input_read_concurrency` whatever
+    /// that is; set, it is the set value on either side of it; and it is
+    /// never below 1.
+    ///
+    /// Fails against an unset width that resolves to a constant.
+    #[test]
+    fn the_metadata_read_width_falls_back_to_input_read_concurrency() {
+        assert_eq!(CompactorConfig::default().metadata_read_concurrency, None);
+        for (input, metadata, want) in [
+            (32usize, None, 32usize),
+            (5, None, 5),
+            (200, None, 200),
+            (0, None, 1),
+            (32, Some(128), 128),
+            (32, Some(4), 4),
+            (32, Some(0), 1),
+        ] {
+            let config = CompactorConfig {
+                input_read_concurrency: input,
+                metadata_read_concurrency: metadata,
+                ..CompactorConfig::default()
+            };
+            assert_eq!(
+                config.resolved_metadata_read_concurrency(),
+                want,
+                "input_read_concurrency {input}, metadata_read_concurrency {metadata:?}"
+            );
+        }
     }
 
     /// `with_claim_participant` installs the participant only when coordination

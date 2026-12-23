@@ -145,8 +145,9 @@ pub trait SegmentCodec {
 
     /// Called once per loaded catalog, in canonical input order, before the
     /// merge sees it and as soon as every earlier input's catalog has been
-    /// admitted. At most `4 * input_read_concurrency` finished catalogs wait for
-    /// that, unadmitted. A codec may share metadata between inputs here; the
+    /// admitted. At most four times
+    /// [`CompactorConfig::resolved_metadata_read_concurrency`] finished catalogs
+    /// wait for that, unadmitted. A codec may share metadata between inputs here; the
     /// default keeps every catalog as loaded.
     fn admit_catalog(
         _config: &CompactorConfig,

@@ -164,7 +164,9 @@ impl OverlapGate {
 }
 
 /// The store the server runs over: a `MemoryStore` that counts the LISTs of
-/// each exact prefix and, when a gate is installed, holds part PUTs at it.
+/// each exact prefix, answers a GET only on its second poll, so reads issued
+/// together are in flight together, and, when a gate is installed, holds part
+/// PUTs at it.
 struct WatchedStore {
     inner: MemoryStore,
     lists: Mutex<Vec<String>>,
@@ -210,6 +212,7 @@ impl ObjectStoreBackend for WatchedStore {
         self.inner.put(key, data, opts).await
     }
     async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+        tokio::task::yield_now().await;
         self.inner.get(key, range).await
     }
     async fn get_pinned(
@@ -714,5 +717,51 @@ async fn concurrent_units_each_log_their_own_cost() {
             parts,
             "this unit's own part PUTs: {requests}"
         );
+    }
+}
+
+/// `--maintain-metadata-read-concurrency` on the command line sets how many
+/// commit record reads and catalog loads a unit of the running server has in
+/// flight: 3 of the bucket's 7 inputs with the flag at 3, and all 7 without
+/// it, where the width is `input_read_concurrency`, 32.
+///
+/// Fails against a flag that is parsed and not copied into the config.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_metadata_read_flag_sets_the_width_of_a_units_small_reads() {
+    let _serial = SERIAL.lock().await;
+    capture();
+    let hour = sealed_hour();
+    for (name, flag, width) in [
+        ("unset", &[][..], u64::from(SMALL_INPUTS)),
+        (
+            "three",
+            &["--maintain-metadata-read-concurrency", "3"][..],
+            3,
+        ),
+    ] {
+        let tenant = TenantId::new(format!("maintain-metadata-width-{name}-e2e"));
+        let inner = MemoryStore::new();
+        publish_inputs(&inner, &tenant, 0, hour, SMALL_INPUTS).await;
+        let store = Arc::new(WatchedStore::new(inner, None));
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let mut flags = vec![
+            "--maintain-scratch-dir",
+            scratch.path().to_str().expect("utf-8 path"),
+        ];
+        flags.extend_from_slice(flag);
+        let prefix = bucket_prefix(&tenant, 0, hour);
+        run_until_compacted_and_revisited(
+            &store,
+            maintain_config(&tenant, 1, compactor(&flags)),
+            std::slice::from_ref(&prefix),
+            0,
+        )
+        .await;
+
+        the_one_report(&prefix);
+        let latency = &lines(LATENCY_LINE, &prefix)[0];
+        for field in ["record_reads_in_flight_max", "catalog_load_in_flight_max"] {
+            assert_eq!(num(latency, field), width, "{name}: {field}: {latency}");
+        }
     }
 }
