@@ -2458,9 +2458,11 @@ pub struct CompactorConfig {
     /// one-pass scatter route (ADR-3853 S2): every input decoded once into
     /// scratch extents, then the published parts built from them in the
     /// order the two-level merge emits the same rows, with the same bytes and
-    /// keys. The route refuses a unit in these cases, and the unit then runs
-    /// the two-level merge as if this were `false`: an input with a sort
-    /// descriptor, a stored-size target below the memory split target,
+    /// keys. [`Self::rlog_scatter_min_unit_rows`] sends the route some units
+    /// the single-level merge would build too. The route refuses a unit in
+    /// these cases, and the unit then runs the merge it would run if this were
+    /// `false`: an input with a sort descriptor, a stored-size target below
+    /// the memory split target,
     /// range cutting off, no [`Self::scratch_dir`], one spill or range
     /// worker (or a configured [`Self::level2_workers`] count) that does not
     /// fit the unit's resident ceiling, an estimated finish past the
@@ -2475,6 +2477,40 @@ pub struct CompactorConfig {
     /// ravel-server turns it off with `--no-maintain-rlog-scatter`;
     /// `ravel-cli maintain` keeps it off.
     pub rlog_scatter_route: bool,
+    /// The fewest input records at which a unit the single-level RLOG merge
+    /// would build tries the scatter route first (ADR-3853, widened route
+    /// measurement amendment). `None`, the default, sends the route only units
+    /// bound for the two-level merge. `Some(n)` also sends it a unit of
+    /// compaction, or of L0 format migration, which shares the merge, when
+    /// all five of these hold:
+    ///
+    /// - [`Self::rlog_scatter_route`] is on;
+    /// - this field is set;
+    /// - the unit holds at least `n` input records;
+    /// - its read plan is resident or fetch-per-pass, not cursor;
+    /// - the unit is eligible: no input carries a sort descriptor, and the
+    ///   route's configuration check passes (a stored-size target at or above
+    ///   the memory split target, range cutting on, a [`Self::scratch_dir`]).
+    ///
+    /// A unit the route then refuses runs the single-level merge, as with
+    /// `None`, and never the two-level merge. A scratch fault, as opposed to
+    /// a refusal, fails the unit as it fails any other unit on the route,
+    /// although the single-level merge needs no scratch. The tests hold the
+    /// parts the same either way on their fixtures. With
+    /// [`Self::count_index_build`] on and [`Self::count_index_scatter_build`]
+    /// off, a unit the route builds has no count index. The fault and the
+    /// missing index apply to a migration unit too.
+    ///
+    /// A known interaction, left to a later task: a widened unit reserves
+    /// [`Self::rlog_scatter_scratch_need_percent`] of its stored bytes in the
+    /// scratch directory every unit of the process shares, where the
+    /// single-level merge reserves none. A two-level unit running beside it
+    /// can then be refused for scratch headroom
+    /// ([`crate::error::MaintainError::ScratchHeadroom`]) that it would have
+    /// had with this field `None`.
+    ///
+    /// A measurement setting (issue #5201): no command-line flag sets it.
+    pub rlog_scatter_min_unit_rows: Option<u64>,
     /// Whether RLOG compaction, the erasure rewrite and the force-2 re-encode
     /// of a logs output build a count index over its body tokens while they
     /// encode the parts (docs/adrs/5255-persistent-count-index.md decisions 1,
@@ -2513,9 +2549,10 @@ pub struct CompactorConfig {
     /// The range workers share one [`Self::count_index_builder_budget_bytes`]
     /// equally, and the route takes that budget out of the unit's resident
     /// ceiling ([`Self::merge_resident_ceiling`]) before it sizes its range
-    /// workers, so a unit can run fewer of them, or be refused to the
-    /// two-level merge as `worker_memory`, where it was not with this off. The
-    /// two-level merge then builds and publishes its own index.
+    /// workers, so a unit can run fewer of them, or be refused as
+    /// `worker_memory`, where it was not with this off. The merge that then
+    /// builds the unit, two-level or single-level, builds and publishes its
+    /// own index.
     ///
     /// Default `false`. `ravel-server` sets it to the value of
     /// [`Self::count_index_build`], so `--count-index-build` indexes the
@@ -2993,6 +3030,7 @@ impl Default for CompactorConfig {
             rlog_run_block_target_records: crate::rlog::RUN_BLOCK_TARGET_RECORDS,
             rlog_run_token_blooms: true,
             rlog_scatter_route: true,
+            rlog_scatter_min_unit_rows: None,
             count_index_build: false,
             count_index_scatter_build: false,
             count_index_builder_budget_bytes: DEFAULT_COUNT_INDEX_BUILDER_BUDGET_BYTES,
@@ -3381,12 +3419,14 @@ mod tests {
         assert_eq!(CompactorConfig::default().rlog_zstd_level, 3);
     }
 
-    /// Issue #3853: the scatter route is on by default and reserves 300
-    /// percent of its inputs' stored bytes.
+    /// Issue #3853: the scatter route is on by default, reserves 300 percent
+    /// of its inputs' stored bytes, and is widened to no unit the single-level
+    /// merge would build (issue #5201).
     #[test]
     fn the_scatter_route_is_on_by_default_at_a_300_percent_need() {
         let defaults = CompactorConfig::default();
         assert!(defaults.rlog_scatter_route);
+        assert_eq!(defaults.rlog_scatter_min_unit_rows, None);
         assert_eq!(DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT, 300);
         assert_eq!(defaults.rlog_scatter_scratch_need_percent, 300);
     }

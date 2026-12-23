@@ -1056,8 +1056,9 @@ pub(crate) fn note_stream_estimate(config: &CompactorConfig, stream_estimate: u6
 
 /// Record that the scatter route refused this run's unit, for admission of a
 /// later attempt of the same bucket (issue #3853). Every refusal is recorded,
-/// since each sends the whole unit to the two-level merge on the cores
-/// admission planned for the route.
+/// since each sends the whole unit to the merge it runs without the route, the
+/// two-level or the single-level one, on the cores admission planned for the
+/// route.
 pub(crate) fn note_route_refused(config: &CompactorConfig) {
     if let Some((admission, deadline)) = run_admission(config) {
         learn(admission, &deadline.bucket, |l| l.route_refused = true);
@@ -1523,17 +1524,18 @@ fn decide_admission(
 /// is decided by `route`. When `route` says it can take the scatter route, it
 /// is force-admitted alone on the share's cores at `k = 1`, whether or not a
 /// count above the share would fit; the merge calls the route when the unit's
-/// geometry sends it to the two-level merge, and the route's own checks
-/// decide whether the route builds it. When it cannot, it is admitted alone
-/// at `k = 1` on the least core count above the share, up to the usable
-/// cores, at which its estimate fits `limit_secs`, or force-admitted on the
-/// usable cores when it fits at none, as with no share. The upward search
-/// runs in both cases: the widening's `fits` says whether some count above
-/// the share fits. [`decide_unit`] passes `route` false for a bucket with a
-/// route refusal, a `share_route` lifetime abandon or a lifetime abandon of
-/// a route-priced run recorded. A unit planned on the whole machine, or one
-/// that fits at some grant on the share's cores, is decided exactly as
-/// [`decide_admission`] decides it.
+/// geometry sends it to the two-level merge, or when
+/// [`CompactorConfig::rlog_scatter_min_unit_rows`] widens the route to it, and
+/// the route's own checks decide whether the route builds it. When it cannot,
+/// it is admitted alone at `k = 1` on the least core count above the share, up
+/// to the usable cores, at which its estimate fits `limit_secs`, or
+/// force-admitted on the usable cores when it fits at none, as with no share.
+/// The upward search runs in both cases: the widening's `fits` says whether
+/// some count above the share fits. [`decide_unit`] passes `route` false for a
+/// bucket with a route refusal, a `share_route` lifetime abandon or a lifetime
+/// abandon of a route-priced run recorded. A unit planned on the whole
+/// machine, or one that fits at some grant on the share's cores, is decided
+/// exactly as [`decide_admission`] decides it.
 ///
 /// `estimate` prices a grant; its flag is [`unit_estimate`]'s `route_model`,
 /// which this function sets to `route` under a limited share plan (reason

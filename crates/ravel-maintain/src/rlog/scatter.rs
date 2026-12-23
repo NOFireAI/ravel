@@ -2,12 +2,15 @@
 //! ADR-3853, scatter amendment S1, S2, S4, S6).
 //!
 //! With [`CompactorConfig::rlog_scatter_route`] on, the merge calls
-//! [`scatter_merge`] where it would call `two_level_merge`, and nowhere
-//! else. The route spills the unit's rows to scratch ([`spill_inputs`]) and
-//! builds the published parts from them ([`build_parts`]). It either returns
-//! the parts it built or a [`ScatterRefusal`], after which the merge runs
-//! `two_level_merge` exactly as with the switch off. Checks, in the order
-//! they run:
+//! [`scatter_merge`] where it would call `two_level_merge`, and for a unit
+//! the single-level merge would build that
+//! [`CompactorConfig::rlog_scatter_min_unit_rows`] widens the route to
+//! (`super::scatter_widened`), and nowhere else. The route spills the unit's
+//! rows to scratch ([`spill_inputs`]) and builds the published parts from
+//! them ([`build_parts`]). It either returns the parts it built or a
+//! [`ScatterRefusal`], after which the unit runs the merge its
+//! [`ScatterFallback`] names, exactly as with the switch off. Checks, in the
+//! order they run:
 //!
 //! 1. Before any read, [`precheck`]: an input with a sort descriptor, a
 //!    stored-size target below the memory split target, range cutting off,
@@ -25,8 +28,9 @@
 //!    [`crate::compact::estimate_budgeted_route_secs`] for a unit under
 //!    [`CompactorConfig::rlog_unit_cpu_budget`]) says cannot publish inside
 //!    its lifetime at these counts refuses. The check records no abandon on the run's deadline, so the
-//!    two-level merge's own after-plan estimate check, at its own worker
-//!    counts, decides whether the unit runs or is abandoned.
+//!    fallback merge's own deadline checks decide whether the unit runs or is
+//!    abandoned, the two-level merge's after-plan estimate check, at its own
+//!    worker counts, among them.
 //! 4. Before the first block GET, the unit reserves its scratch need
 //!    ([`CompactorConfig::rlog_scatter_scratch_need_percent`] of its inputs'
 //!    stored bytes, by default the two-level merge's figure, ADR-3853 D2). A
@@ -35,8 +39,10 @@
 //!    [`RouteAllowance`], which refuses a write that would take the spill's
 //!    bytes past that need or the unit past `--maintain-scratch-max-bytes`.
 //! 6. After the spill, [`crate::compact::check_run_deadline`] at
-//!    [`DeadlineAbandonReason::BetweenLevels`] stops a unit past its
-//!    deadline with an error.
+//!    [`DeadlineAbandonReason::BetweenLevels`], or at
+//!    [`DeadlineAbandonReason::BeforePartPut`] for a
+//!    [`ScatterFallback::SingleLevel`] unit, stops a unit past its deadline
+//!    with an error.
 //! 7. After the spill, [`decide`]: a gathered row with a residual attribute
 //!    that has no column in its input, or more distinct dynamic column
 //!    `(name, type)` pairs than the published writer's column cap, refuses.
@@ -101,8 +107,9 @@ use crate::rlog_scratch_extent::{
 use crate::scratch_root::ScratchRoot;
 use crate::unit_cpu::UnitCpu;
 
-/// Why the scatter route declined a unit, which the two-level merge then
-/// builds. Every variant is decided before the route's first part PUT.
+/// Why the scatter route declined a unit, which the merge its
+/// [`ScatterFallback`] names then builds. Every variant is decided before the
+/// route's first part PUT.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(super) enum ScatterRefusal {
     /// Input `input` carries a sort descriptor (ADR-3853 S2).
@@ -199,14 +206,52 @@ impl ScatterRefusal {
 pub(super) enum ScatterOutcome {
     /// The route published the unit.
     Built(Box<MergeOutput>),
-    /// The route declined the unit and released its scratch; the two-level
-    /// merge builds it. [`fall_back`] has logged the refusal and put its
-    /// label on the request ledger.
+    /// The route declined the unit and released its scratch; the merge the
+    /// unit's [`ScatterFallback`] names builds it. [`fall_back`] has logged
+    /// the refusal and put its label on the request ledger.
     Refused,
 }
 
+/// The merge that builds a unit the route refuses: the one it runs with the
+/// route off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScatterFallback {
+    /// The two-level merge, for a unit the D0 refusal would stop.
+    TwoLevel,
+    /// The single-level merge, for a unit `super::scatter_widened` admitted.
+    SingleLevel,
+}
+
+impl ScatterFallback {
+    /// The `fallback` field of the route's refusal line.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            ScatterFallback::TwoLevel => "two_level",
+            ScatterFallback::SingleLevel => "single_level",
+        }
+    }
+
+    /// The merge as the refusal line's message names it.
+    fn merge_name(self) -> &'static str {
+        match self {
+            ScatterFallback::TwoLevel => "two-level",
+            ScatterFallback::SingleLevel => "single-level",
+        }
+    }
+
+    /// The checkpoint of the deadline check after the spill. A single-level
+    /// unit has no levels to be between, and no part of it has been PUT yet.
+    fn after_spill(self) -> DeadlineAbandonReason {
+        match self {
+            ScatterFallback::TwoLevel => DeadlineAbandonReason::BetweenLevels,
+            ScatterFallback::SingleLevel => DeadlineAbandonReason::BeforePartPut,
+        }
+    }
+}
+
 /// The unit the merge hands the route: where its parts go, its inputs in
-/// canonical order and its stream order.
+/// canonical order, its stream order and the merge that builds it on a
+/// refusal.
 pub(super) struct ScatterUnit<'a> {
     pub(super) store: &'a dyn ObjectStoreBackend,
     pub(super) config: &'a CompactorConfig,
@@ -220,6 +265,7 @@ pub(super) struct ScatterUnit<'a> {
     /// [`IndexPlan::Build`] builds the output's count index beside its parts;
     /// [`IndexPlan::NotBuilt`] reports its reason and builds none.
     pub(super) index_plan: IndexPlan,
+    pub(super) fallback: ScatterFallback,
 }
 
 /// Settings a test pins in place of the route's derived ones.
@@ -909,6 +955,22 @@ pub(super) fn config_check(
     config.scratch_root().ok_or(ScatterRefusal::NoScratchDir)
 }
 
+/// Whether [`precheck`] would pass a unit of `catalogs`: no input carries a
+/// sort descriptor and [`config_check`] passes. The merge asks this before
+/// it widens the route to a unit, so one [`precheck`] would refuse for its
+/// inputs or its settings does not reach the route and counts no fallback.
+/// Under an established scratch root the directory is read anew each time
+/// ([`CompactorConfig::scratch_root`]), so a root lost between this call and
+/// [`precheck`] still refuses a widened unit with
+/// [`ScatterRefusal::NoScratchDir`] and counts a fallback.
+pub(super) fn widen_eligible(
+    config: &CompactorConfig,
+    catalogs: &[RlogInputCatalog],
+    range_cut: RangeCut,
+) -> bool {
+    catalogs.iter().all(|c| c.sort_descriptor.is_none()) && config_check(config, range_cut).is_ok()
+}
+
 /// Check 7 of the module docs, over what the spill reports, with `pair_cap`
 /// the spill's column pair cap.
 fn decide(
@@ -1057,9 +1119,9 @@ enum InUnit {
 
 /// Run the route for `unit` (see the module docs), publishing with `output`.
 /// Returns the parts it built, or the refusal after which the caller runs the
-/// two-level merge; the route's scratch is released either way before this
-/// returns. Counts the unit's rows on the request ledger as scatter rows or
-/// fallback rows.
+/// merge `unit.fallback` names; the route's scratch is released either way
+/// before this returns. Counts the unit's rows on the request ledger as
+/// scatter rows or fallback rows.
 pub(super) async fn scatter_merge(
     unit: &ScatterUnit<'_>,
     output: &OutputSpec,
@@ -1086,8 +1148,8 @@ pub(super) async fn scatter_merge(
         Ok(plan) => plan,
         Err(refusal) => return Ok(fall_back(unit, refusal, unit_rows, Some(0))),
     };
-    // Recording nothing on the run's deadline, so the two-level merge's own
-    // estimate check after a refusal still counts the run's first abandon.
+    // Recording nothing on the run's deadline, so the fallback merge's own
+    // deadline checks after a refusal still count the run's first abandon.
     if let Some(past) = crate::compact::route_estimate_past_lifetime(
         config,
         unit_rows,
@@ -1112,8 +1174,8 @@ pub(super) async fn scatter_merge(
     let need = stored
         .saturating_mul(route_need_percent(config))
         .div_ceil(100);
-    // A changed established root is not a refusal of the route: the unit is
-    // refused whole, as the two-level merge would refuse it.
+    // A changed established root is not a refusal of the route: it fails the
+    // unit, whichever merge a refusal would have sent it to.
     prepare_and_lock_scratch_root(config, &scratch_root).await?;
     let scratch_dir = scratch_root.path();
     let reservation =
@@ -1151,7 +1213,7 @@ pub(super) async fn scatter_merge(
         unit_rows,
     )
     .await;
-    // The reservation is given back here, before a refusal reaches the
+    // The reservation is given back here, before a refusal reaches a
     // two-level merge's admission.
     scratch.close().await;
     match ran? {
@@ -1240,6 +1302,14 @@ pub(super) async fn scatter_merge(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What the merge memory tracker held when the route last refused a unit
+    /// on this thread.
+    pub(super) static LIVE_AT_REFUSAL: std::cell::Cell<Option<crate::config::MergeLiveBytes>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Log and count a refusal, after the route's scratch is released, and tell
 /// admission the bucket's next attempt cannot count on the route
 /// ([`crate::compact::note_route_refused`]).
@@ -1249,6 +1319,15 @@ fn fall_back(
     unit_rows: u64,
     rows_read: Option<u64>,
 ) -> ScatterOutcome {
+    #[cfg(test)]
+    LIVE_AT_REFUSAL.with(|l| {
+        l.set(
+            unit.config
+                .merge_memory_tracker
+                .as_ref()
+                .map(crate::config::MergeMemoryTracker::live_bytes),
+        );
+    });
     if let Some(ledger) = &unit.config.request_ledger {
         ledger.record_scatter_fallback(unit_rows, refusal.label());
     }
@@ -1261,7 +1340,9 @@ fn fall_back(
         detail = %refusal,
         rows_read,
         unit_rows,
-        "scatter route refused the unit; the two-level merge builds it (rows_read is absent when the spill stopped partway)"
+        fallback = unit.fallback.label(),
+        "scatter route refused the unit; the {} merge builds it (rows_read is absent when the spill stopped partway)",
+        unit.fallback.merge_name()
     );
     ScatterOutcome::Refused
 }
@@ -1328,8 +1409,8 @@ async fn run_in_unit(
         carry_inputs: spilled.carry_inputs,
     };
     let readers: Arc<[ExtentReader]> = spilled.readers.into();
-    let checked = crate::compact::check_run_deadline(config, DeadlineAbandonReason::BetweenLevels)
-        .map(|()| {
+    let checked =
+        crate::compact::check_run_deadline(config, unit.fallback.after_spill()).map(|()| {
             decide(
                 spilled.overflow_rows,
                 spilled.column_pairs_capped,

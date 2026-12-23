@@ -33,6 +33,11 @@
 //! changing mid-run, one absent on some inputs) with a part cut inside a
 //! stream, and the route builds the unit. Every unit the route builds logs
 //! the run-form cells and sets its batches handed the writers.
+//!
+//! The `widened` tests (ADR-3853, widened route measurement amendment) set
+//! [`CompactorConfig::rlog_scatter_min_unit_rows`] on units the single-level
+//! merge would build, and compare what the route or its refusal publishes
+//! with that merge.
 
 use super::*;
 use crate::config::DEFAULT_RLOG_ZSTD_LEVEL;
@@ -479,29 +484,34 @@ async fn differential(
         }
     }
 
-    let (oracle_keys, oracle_out) = published(&oracle.store).await;
-    let (got_keys, got_out) = published(&candidate.store).await;
-    assert_eq!(got_keys, oracle_keys, "{name}: segment keys");
-    assert!(got_out.parts == oracle_out.parts, "{name}: segment bytes");
+    let parts = same_objects(name, &oracle.store, &candidate.store).await;
+    Pair {
+        parts,
+        oracle,
+        candidate,
+    }
+}
+
+/// Asserts `got` holds what `want` does: the same segment keys, segment bytes
+/// and compaction record bytes, and every other object equal. Returns the
+/// segment count.
+async fn same_objects(name: &str, want: &MemoryStore, got: &MemoryStore) -> usize {
+    let (want_keys, want_out) = published(want).await;
+    let (got_keys, got_out) = published(got).await;
+    assert_eq!(got_keys, want_keys, "{name}: segment keys");
+    assert!(got_out.parts == want_out.parts, "{name}: segment bytes");
     assert!(
-        compaction_record(&candidate.store).await == compaction_record(&oracle.store).await,
+        compaction_record(got).await == compaction_record(want).await,
         "{name}: compaction record bytes"
     );
-    let (want, got) = (
-        snapshot(&oracle.store).await,
-        snapshot(&candidate.store).await,
-    );
+    let (want, got) = (snapshot(want).await, snapshot(got).await);
     let differ: Vec<&String> = want
         .keys()
         .chain(got.keys())
         .filter(|k| want.get(*k) != got.get(*k))
         .collect();
     assert!(differ.is_empty(), "{name}: objects differ: {differ:?}");
-    Pair {
-        parts: oracle_keys.len(),
-        oracle,
-        candidate,
-    }
+    want_keys.len()
 }
 
 /// The resident ceiling of a fixture: `groups` level-1 groups' worth over
@@ -1204,10 +1214,8 @@ async fn f11_scatter_publishes_the_two_level_bytes_for_run_shaped_inputs() {
     }
 }
 
-/// F4: F1 clustered on `k` at a one-hour width. The route refuses a unit
-/// with a sort descriptor before it reads anything.
-#[tokio::test]
-async fn f4_scatter_refuses_a_sort_descriptor() {
+/// F1 clustered on `k` at a one-hour width.
+fn f4() -> Vec<Seeded> {
     let mut fixture = f1();
     for (i, s) in fixture.iter_mut().enumerate() {
         s.input.clustering = Some((keyed_on_k(footer::SortBucketWidth::OneHour), 1));
@@ -1218,6 +1226,14 @@ async fn f4_scatter_refuses_a_sort_descriptor() {
             )];
         }
     }
+    fixture
+}
+
+/// F4: the route refuses a unit with a sort descriptor before it reads
+/// anything.
+#[tokio::test]
+async fn f4_scatter_refuses_a_sort_descriptor() {
+    let fixture = f4();
     let base = f1_config(&fixture).await;
     let pair = differential(
         "scatter-f4",
@@ -2949,4 +2965,826 @@ fn a_unit_planned_on_its_share_publishes_the_same_bytes_as_one_planned_in_sequen
             assert!(objects.get(key) == Some(bytes), "{name}: {key} differs");
         }
     }
+}
+
+/// A ceiling every widened fixture plans resident under, with room for the
+/// route's workers.
+const RESIDENT_CEILING: u64 = 64 << 20;
+
+/// `base` under `ceiling` with the route's switch on and
+/// `rlog_scatter_min_unit_rows` at `min_rows`.
+fn widened(base: &CompactorConfig, ceiling: u64, min_rows: Option<u64>) -> CompactorConfig {
+    CompactorConfig {
+        merge_resident_ceiling_bytes: Some(ceiling),
+        rlog_scatter_route: true,
+        rlog_scatter_min_unit_rows: min_rows,
+        ..base.clone()
+    }
+}
+
+/// The plan of `fixture` under `config`.
+async fn plan_of(fixture: &[Seeded], config: &CompactorConfig) -> MergePlan {
+    let store = MemoryStore::new();
+    let keys = seed_fixture(&store, fixture).await;
+    plan_for(&store, &keys, config).await.0
+}
+
+/// A leg's scatter rows, fallback rows, fallback reason and level-1 groups.
+fn route_figures(run: &Run) -> (u64, u64, Option<&'static str>, u64) {
+    let r = &run.report;
+    (
+        r.scatter_rows,
+        r.fallback_rows,
+        r.fallback_reason,
+        r.level1_groups,
+    )
+}
+
+/// Asserts a leg's read mode line names `mode`, the plan's `ceiling` and
+/// `scatter_widened` at `widened`.
+fn assert_mode_line(name: &str, run: &Run, mode: MergeReadMode, ceiling: u64, widened: bool) {
+    let line = run.mode_line();
+    assert!(
+        line.contains(&format!(" mode={:?} ", mode.name())),
+        "{name}: {line}"
+    );
+    assert!(
+        line.contains(&format!(" scatter_widened={widened}")),
+        "{name}: {line}"
+    );
+    assert_eq!(log_field(&line, "ceiling_bytes"), ceiling, "{name}: {line}");
+}
+
+/// Compacts `fixture` under `base` and `ceiling`, where its plan is `mode`,
+/// with the knob `None` and then `Some(1)`. The first leg is the single-level
+/// merge and never reaches the route; the route builds the second whole,
+/// under the configured ceiling, and both stores hold the same objects.
+async fn widened_pair(
+    name: &str,
+    fixture: &[Seeded],
+    base: &CompactorConfig,
+    mode: MergeReadMode,
+    ceiling: u64,
+) {
+    let rows = unit_rows(fixture);
+    let none = leg(
+        fixture,
+        &widened(base, ceiling, None),
+        fresh_scratch(&format!("{name}-none")),
+        Knobs::default(),
+    )
+    .await;
+    assert_eq!(route_figures(&none.run), (0, 0, None, 0), "{name}");
+    assert!(
+        !none.run.log.contains("scatter route"),
+        "{name}: {}",
+        none.run.log
+    );
+    assert_mode_line(name, &none.run, mode, ceiling, false);
+
+    let built = leg(
+        fixture,
+        &widened(base, ceiling, Some(1)),
+        fresh_scratch(&format!("{name}-widened")),
+        Knobs::default(),
+    )
+    .await;
+    assert_eq!(
+        route_figures(&built.run),
+        (rows, 0, None, 0),
+        "{name}: the route built every row: {}",
+        built.run.log
+    );
+    assert_mode_line(name, &built.run, mode, ceiling, true);
+    // A range worker's share is the unit's ceiling over the range workers, so
+    // it states the ceiling the route sized itself under.
+    let line = built.run.line("scatter route built the unit");
+    assert_eq!(
+        log_field(&line, "worker_share_bytes"),
+        ceiling / log_field(&line, "range_workers"),
+        "{name}: {line}"
+    );
+    assert_eq!(log_field(&line, "rows"), rows, "{name}: {line}");
+
+    let parts = same_objects(name, &none.store, &built.store).await;
+    assert!(parts >= 4, "{name}: {parts} segments");
+}
+
+/// F2 under a resident plan: with the knob set the route builds the unit the
+/// single-level merge would, and publishes that merge's objects.
+#[tokio::test]
+async fn widened_unit_publishes_the_single_level_bytes() {
+    let fixture = f2();
+    let base = f2_config(&fixture).await;
+    widened_pair(
+        "widened-resident",
+        &fixture,
+        &base,
+        MergeReadMode::Resident,
+        RESIDENT_CEILING,
+    )
+    .await;
+}
+
+/// The lowest ceiling up to [`RESIDENT_CEILING`] at which `fixture` does not
+/// plan a cursor merge under `base`, by bisection.
+async fn lowest_pass_ceiling(fixture: &[Seeded], base: &CompactorConfig) -> u64 {
+    let store = MemoryStore::new();
+    let keys = seed_fixture(&store, fixture).await;
+    let catalogs = catalogs_of(&store, &keys).await;
+    let stream_ids = stream_ids_of(&catalogs);
+    let cursor_at = |ceiling: u64| {
+        let config = with_ceiling(base, Some(ceiling));
+        let plan = plan_merge(&config, &catalogs, &stream_ids, 1).expect("plan");
+        plan.mode == MergeReadMode::Cursor
+    };
+    let (mut cursor, mut passes) = (1, RESIDENT_CEILING);
+    assert!(cursor_at(cursor) && !cursor_at(passes));
+    while passes - cursor > 1 {
+        let mid = cursor + (passes - cursor) / 2;
+        if cursor_at(mid) {
+            cursor = mid;
+        } else {
+            passes = mid;
+        }
+    }
+    passes
+}
+
+/// F1 at the range fixture's quantum and part target, under the lowest ceiling
+/// that plans no cursor merge, where the plan is fetch-per-pass.
+#[tokio::test]
+async fn widened_unit_under_a_fetch_per_pass_plan_publishes_the_single_level_bytes() {
+    let fixture = f1();
+    let base = at_range_quantum(two_level_config(
+        RESIDENT_CEILING,
+        TWO_LEVEL_RUN_TARGET,
+        None,
+    ));
+    let ceiling = lowest_pass_ceiling(&fixture, &base).await;
+    widened_pair(
+        "widened-fetch-per-pass",
+        &fixture,
+        &base,
+        MergeReadMode::FetchPerPass,
+        ceiling,
+    )
+    .await;
+}
+
+/// F2 under a resident plan with the knob set and `knobs`, under which the
+/// route refuses the widened unit for `reason`. The single-level merge, not
+/// the two-level one, builds it with the objects it publishes with the knob
+/// `None`, and the refusal line says so. The merge memory tracker holds
+/// nothing when the route hands the unit back, nor once the run ends.
+/// Returns the refused leg's run.
+async fn widened_refusal(name: &str, base: &CompactorConfig, knobs: Knobs, reason: &str) -> Run {
+    let fixture = f2();
+    let rows = unit_rows(&fixture);
+    let none = leg(
+        &fixture,
+        &widened(base, RESIDENT_CEILING, None),
+        fresh_scratch(&format!("{name}-none")),
+        Knobs::default(),
+    )
+    .await;
+    assert_eq!(route_figures(&none.run), (0, 0, None, 0), "{name}");
+    scatter::LIVE_AT_REFUSAL.with(|l| l.set(None));
+    let refused = leg(
+        &fixture,
+        &widened(base, RESIDENT_CEILING, Some(1)),
+        fresh_scratch(name),
+        knobs,
+    )
+    .await;
+    assert_eq!(
+        route_figures(&refused.run),
+        (0, rows, Some(reason), 0),
+        "{name}: {}",
+        refused.run.log
+    );
+    assert_mode_line(
+        name,
+        &refused.run,
+        MergeReadMode::Resident,
+        RESIDENT_CEILING,
+        true,
+    );
+    let line = refused.run.line("scatter route refused the unit");
+    assert!(line.contains(&format!(" reason={reason:?}")), "{line}");
+    assert!(line.contains(" fallback=\"single_level\""), "{line}");
+    assert!(line.contains("the single-level merge builds it"), "{line}");
+    assert_eq!(log_field(&line, "unit_rows"), rows, "{line}");
+    assert!(
+        !refused.run.log.contains("rlog two-level merge"),
+        "{name}: {}",
+        refused.run.log
+    );
+    assert_eq!(
+        scatter::LIVE_AT_REFUSAL.with(std::cell::Cell::take),
+        Some(MergeLiveBytes::default()),
+        "{name}: what the tracker held when the route refused"
+    );
+    assert_eq!(
+        refused.run.tracker.live_bytes(),
+        MergeLiveBytes::default(),
+        "{name}: what the tracker held after the run"
+    );
+    same_objects(name, &none.store, &refused.store).await;
+    refused.run
+}
+
+/// A scratch need of 1 percent, which the spill passes: the refusal comes
+/// partway through the spill, so its line carries no `rows_read`.
+#[tokio::test]
+async fn widened_refusal_runs_the_single_level_merge() {
+    let base = f2_config(&f2()).await;
+    let knobs = Knobs {
+        need_percent: Some(1),
+        ..Knobs::default()
+    };
+    let run = widened_refusal("widened-refusal", &base, knobs, "scratch_need").await;
+    let line = run.line("scatter route refused the unit");
+    assert!(
+        !line.contains(" rows_read="),
+        "the spill stopped partway: {line}"
+    );
+    assert!(!run.log.contains("scatter spill wrote"), "{}", run.log);
+}
+
+/// Refusals after a complete spill: by the check of what the spill reports
+/// (`column_pairs`) and by the window plan (`carry_over_budget`, under a
+/// 1-byte window budget, so each window loads one fragment). The line's
+/// `rows_read` is the rows the spill's own line reports, the whole unit.
+#[tokio::test]
+async fn widened_refusal_after_the_spill_runs_the_single_level_merge() {
+    let fixture = f2();
+    let base = f2_config(&fixture).await;
+    for (reason, tuning) in [
+        (
+            "column_pairs",
+            scatter::RouteTuning {
+                column_pair_cap: Some(1),
+                ..scatter::RouteTuning::default()
+            },
+        ),
+        (
+            "carry_over_budget",
+            scatter::RouteTuning {
+                spill_workers: Some(1),
+                group_memory_bytes: Some(base.merge_resident_ceiling() / 2),
+                window_budget_bytes: Some(1),
+                column_pair_cap: None,
+            },
+        ),
+    ] {
+        let knobs = Knobs {
+            tuning,
+            ..Knobs::default()
+        };
+        let run = widened_refusal(&format!("widened-late-{reason}"), &base, knobs, reason).await;
+        let spilled = log_field(&run.line("scatter spill wrote the unit's rows"), "rows");
+        assert_eq!(spilled, unit_rows(&fixture), "{reason}");
+        let line = run.line("scatter route refused the unit");
+        assert_eq!(log_field(&line, "rows_read"), spilled, "{line}");
+    }
+}
+
+/// A known interaction of the knob: a widened unit holds the route's scratch
+/// need, 300 percent of its stored bytes, while it runs, where the
+/// single-level merge holds none. F2, resident, is stopped at its first part
+/// PUT with the knob `None` and then at 1, under a scratch cap one byte short
+/// of its need plus the two-level need of F1, a D0 unit whose own route run is
+/// refused. F1 then compacts in two levels with the knob `None`, and is
+/// refused as `ScratchHeadroom` beside the widened unit, whose need is
+/// `reserved` and whose extents on disk come off the cap's free figure.
+#[tokio::test]
+async fn a_widened_unit_takes_the_headroom_a_d0_unit_needs() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (wide, d0) = (f2(), f1());
+    let wide_need = stored_bytes(&wide).await * 3;
+    let d0_need = (stored_bytes(&d0).await * 130).div_ceil(100);
+    let cap = wide_need + d0_need - 1;
+    let wide_base = f2_config(&wide).await;
+    let d0_base = f1_config(&d0).await;
+    for (min_rows, held) in [(None, 0), (Some(1), wide_need)] {
+        let name = format!("widened-headroom-{}", min_rows.is_some());
+        let dir = fresh_scratch(&name);
+        let ledger = RequestLedger::new();
+        let wide_config = CompactorConfig {
+            scratch_dir: Some(dir.clone()),
+            scratch_max_bytes: Some(cap),
+            request_ledger: Some(ledger.clone()),
+            ..widened(&wide_base, RESIDENT_CEILING, min_rows)
+        };
+        let store = StallStore {
+            inner: MemoryStore::new(),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            stalled: std::sync::atomic::AtomicBool::new(false),
+        };
+        seed_fixture(&store, &wide).await;
+        store.armed.store(true, SeqCst);
+        let clock = FixedClock::new(sealed_now_ns());
+        let target = bucket();
+        USABLE_CORES_OVERRIDE.with(|c| c.set(Some(CORES)));
+        let mut running = Box::pin(compact_bucket(&store, &clock, &wide_config, &target));
+        tokio::select! {
+            out = &mut running => panic!("{name}: finished past a stalled PUT: {out:?}"),
+            () = async {
+                while !store.stalled.load(SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        assert_eq!(scratch_reserved(&dir), held, "{name}: the running unit");
+        let written = ledger.report().scratch_write_bytes;
+
+        let d0_config = CompactorConfig {
+            scratch_max_bytes: Some(cap),
+            rlog_scatter_route: true,
+            rlog_scatter_min_unit_rows: min_rows,
+            ..d0_base.clone()
+        };
+        let knobs = Knobs {
+            tuning: scatter::RouteTuning {
+                column_pair_cap: Some(0),
+                ..scatter::RouteTuning::default()
+            },
+            ..Knobs::default()
+        };
+        let (outcome, got) = run_leg(&d0, &d0_config, &dir, knobs).await;
+        let line = got.run.line("scatter route refused the unit");
+        assert!(line.contains(" fallback=\"two_level\""), "{line}");
+        if min_rows.is_none() {
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(CompactionOutcome::Compacted {
+                        publish: crate::PublishOutcome::Published,
+                        ..
+                    })
+                ),
+                "{outcome:?}"
+            );
+            assert!(got.run.report.level1_groups > 0, "{:?}", got.run.report);
+        } else {
+            match outcome {
+                Ok(CompactionOutcome::ScratchHeadroom {
+                    need,
+                    free,
+                    reserved,
+                    path,
+                }) => assert_eq!(
+                    (need, free, reserved, path),
+                    (d0_need, cap - written, wide_need, dir.clone())
+                ),
+                other => panic!("the D0 unit was admitted: {other:?}"),
+            }
+            // Refused twice at admission, by the route and then the two-level
+            // merge, so it read no block and wrote nothing.
+            assert!(line.contains(" reason=\"scratch_headroom\""), "{line}");
+            let r = &got.run.report;
+            assert_eq!(
+                (
+                    r.block_read.requests,
+                    r.scratch_write_bytes,
+                    r.part_put.requests
+                ),
+                (0, 0, 0),
+                "{r:?}"
+            );
+        }
+        drop(running);
+        assert_eq!(scratch_reserved(&dir), 0, "{name}");
+    }
+}
+
+/// L0 format migration builds its output through the same merge as
+/// compaction, so the knob widens the route to its units too: F2 migrated
+/// with the knob at 1 is built whole by the route and holds the objects it
+/// holds with the knob `None`. With the index build on and the scatter one
+/// off, the route's unit reports `NotBuilt` where the single-level merge
+/// builds an index, and a failed free-space read fails the migration with
+/// nothing published.
+#[tokio::test]
+async fn widened_route_takes_a_migration_unit() {
+    let fixture = f2();
+    let rows = unit_rows(&fixture);
+    let base = f2_config(&fixture).await;
+    let migrate = async |name: &str, min_rows: Option<u64>, scratch_fault: bool| {
+        let dir = fresh_scratch(name);
+        let ledger = RequestLedger::new();
+        let report = crate::CountIndexReport::new();
+        let config = CompactorConfig {
+            scratch_dir: Some(dir.clone()),
+            request_ledger: Some(ledger.clone()),
+            count_index_build: true,
+            count_index_scatter_build: false,
+            count_index_report: Some(report.clone()),
+            ..widened(&base, RESIDENT_CEILING, min_rows)
+        };
+        let store = MemoryStore::new();
+        seed_fixture(&store, &fixture).await;
+        let clock = FixedClock::new(sealed_now_ns());
+        USABLE_CORES_OVERRIDE.with(|c| c.set(Some(CORES)));
+        SCRATCH_FREE_OVERRIDE.with(|f| f.set(scratch_fault.then_some(Err(5))));
+        // Every input is below this target, so the bucket needs migrating.
+        let outcome =
+            crate::migrate_bucket_format(&store, &clock, &config, &bucket(), u32::MAX).await;
+        SCRATCH_FREE_OVERRIDE.with(|f| f.set(None));
+        USABLE_CORES_OVERRIDE.with(|c| c.set(None));
+        assert!(scratch_entries(&dir).is_empty(), "{name}");
+        (outcome, store, ledger.report(), report.take_outputs())
+    };
+    let figures = |r: &RunRequestReport| {
+        (
+            r.scatter_rows,
+            r.fallback_rows,
+            r.fallback_reason,
+            r.level1_groups,
+        )
+    };
+    let rewritten = |outcome: &Result<crate::MigrateOutcome>| {
+        matches!(
+            outcome,
+            Ok(crate::MigrateOutcome::Rewritten {
+                publish: crate::PublishOutcome::Published,
+                ..
+            })
+        )
+    };
+
+    let (outcome, none, report, index) = migrate("widened-migrate-none", None, false).await;
+    assert!(rewritten(&outcome), "{outcome:?}");
+    assert_eq!(figures(&report), (0, 0, None, 0));
+    assert!(
+        matches!(index.as_slice(), [crate::CountIndexResult::Built(_)]),
+        "{index:?}"
+    );
+
+    let (outcome, built, report, index) = migrate("widened-migrate", Some(1), false).await;
+    assert!(rewritten(&outcome), "{outcome:?}");
+    assert_eq!(figures(&report), (rows, 0, None, 0));
+    assert_eq!(
+        index,
+        vec![crate::CountIndexResult::NotBuilt {
+            reason: crate::rlog::count_index::NOT_BUILT_SCATTER
+        }]
+    );
+    let parts = same_objects("widened-migrate", &none, &built).await;
+    assert!(parts >= 4, "{parts} segments");
+
+    let (outcome, _, report, _) = migrate("widened-migrate-fault", Some(1), true).await;
+    assert!(
+        matches!(outcome, Err(MaintainError::ScratchFreeUnreadable { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(report.part_put.requests, 0);
+}
+
+/// A unit D0 stops names the two-level merge on its refusal line, whatever
+/// the knob says, and is not a widened one.
+#[tokio::test]
+async fn a_refused_d0_unit_falls_back_to_the_two_level_merge_with_the_knob_set() {
+    let fixture = f1();
+    let base = CompactorConfig {
+        rlog_scatter_min_unit_rows: Some(1),
+        ..f1_config(&fixture).await
+    };
+    let ceiling = base.merge_resident_ceiling();
+    let pair = differential(
+        "widened-d0-refusal",
+        &fixture,
+        &base,
+        Knobs {
+            tuning: scatter::RouteTuning {
+                column_pair_cap: Some(0),
+                ..scatter::RouteTuning::default()
+            },
+            ..Knobs::default()
+        },
+        Expect::Fallback("column_pairs"),
+    )
+    .await;
+    let run = &pair.candidate.run;
+    assert_mode_line("d0", run, MergeReadMode::Cursor, ceiling, false);
+    let line = run.line("scatter route refused the unit");
+    assert!(line.contains(" fallback=\"two_level\""), "{line}");
+    assert!(line.contains("the two-level merge builds it"), "{line}");
+}
+
+/// A scratch fault is not a refusal: a widened unit whose free-space read
+/// fails is failed whole, with nothing published, though the single-level
+/// merge needs no scratch.
+#[tokio::test]
+async fn widened_unit_with_a_scratch_fault_fails() {
+    let fixture = f2();
+    let config = widened(&f2_config(&fixture).await, RESIDENT_CEILING, Some(1));
+    let dir = fresh_scratch("widened-scratch-fault");
+    SCRATCH_FREE_OVERRIDE.with(|f| f.set(Some(Err(5))));
+    let (outcome, got) = run_leg(&fixture, &config, &dir, Knobs::default()).await;
+    SCRATCH_FREE_OVERRIDE.with(|f| f.set(None));
+    assert!(
+        matches!(outcome, Err(MaintainError::ScratchFreeUnreadable { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(route_figures(&got.run), (0, 0, None, 0));
+    assert_eq!(got.run.report.part_put.requests, 0);
+}
+
+/// A widened unit whose clock crosses its lifetime once the spill has written
+/// scratch is abandoned by the route's check after the spill as
+/// `before_part_put`: it has no levels to be between.
+#[tokio::test]
+async fn widened_unit_past_its_deadline_after_the_spill_abandons_before_part_put() {
+    use crate::compact::DeadlineAbandonReason::{BeforePartPut, BetweenLevels};
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+    let fixture = f2();
+    let base = f2_config(&fixture).await;
+    let dir = fresh_scratch("widened-deadline");
+    let ledger = RequestLedger::new();
+    let clock = Arc::new(SpillTripClock {
+        ledger: ledger.clone(),
+        lifetime_ns: base.max_compaction_lifetime_ns,
+        armed: std::sync::atomic::AtomicBool::new(true),
+    });
+    let config = CompactorConfig {
+        scratch_dir: Some(dir.clone()),
+        unit_pacing: Some(Arc::new(crate::compact::UnitPacing::new(clock))),
+        request_ledger: Some(ledger.clone()),
+        ..widened(&base, RESIDENT_CEILING, Some(1))
+    };
+    let store = MemoryStore::new();
+    seed_fixture(&store, &fixture).await;
+    let counted =
+        || [BetweenLevels, BeforePartPut].map(crate::compact::compaction_deadline_abandoned_total);
+    let before = counted();
+    USABLE_CORES_OVERRIDE.with(|c| c.set(Some(CORES)));
+    let (outcome, log) = compact_captured(&store, &config, false).await;
+    USABLE_CORES_OVERRIDE.with(|c| c.set(None));
+    let after = counted();
+    let run = Run {
+        report: ledger.report(),
+        tracker: MergeMemoryTracker::new(),
+        log,
+    };
+    assert!(
+        matches!(
+            outcome,
+            Ok(CompactionOutcome::Compacted {
+                parts: 0,
+                publish: crate::PublishOutcome::Abandoned,
+            })
+        ),
+        "{outcome:?}\n{}",
+        run.log
+    );
+    let spill = run.line("scatter spill wrote the unit's rows");
+    assert_eq!(log_field(&spill, "rows"), unit_rows(&fixture), "{spill}");
+    let (written, stored) = (run.report.scratch_write_bytes, stored_bytes(&fixture).await);
+    assert_eq!(written, log_field(&spill, "scratch_bytes"), "{spill}");
+    assert!(
+        (stored / 2..=stored * 3).contains(&written),
+        "the spill wrote {written} bytes for {stored} stored, outside half of it to the need"
+    );
+    assert_eq!(route_figures(&run), (0, 0, None, 0));
+    assert!(
+        !run.log.contains("scatter build handed"),
+        "the build never ran: {}",
+        run.log
+    );
+    assert_eq!(run.report.part_put.requests, 0);
+    let abandon = run.line("compaction abandoned:");
+    assert!(abandon.contains("reason=\"before_part_put\""), "{abandon}");
+    assert_eq!(
+        [after[0] - before[0], after[1] - before[1]],
+        [0, 1],
+        "one before_part_put abandon and no between_levels one"
+    );
+    assert!(scratch_entries(&dir).is_empty(), "scratch left behind");
+}
+
+/// [`scatter_widened`] over F1's plan with one condition broken per row, the
+/// eligibility being the route's own ([`scatter::widen_eligible`]) over real
+/// catalogs.
+#[tokio::test]
+async fn scatter_widened_needs_every_condition() {
+    use MergeReadMode::{Cursor, FetchPerPass, Resident};
+    let fixture = f1();
+    let rows = unit_rows(&fixture);
+    let store = MemoryStore::new();
+    let keys = seed_fixture(&store, &fixture).await;
+    let plain = catalogs_of(&store, &keys).await;
+    let keyed_store = MemoryStore::new();
+    let mut one_keyed = f1();
+    let at = one_keyed.len() - 1;
+    one_keyed[at] = f4()[at].clone();
+    let keyed_keys = seed_fixture(&keyed_store, &one_keyed).await;
+    let keyed = catalogs_of(&keyed_store, &keyed_keys).await;
+    assert_eq!(
+        keyed.iter().filter(|c| c.sort_descriptor.is_some()).count(),
+        1
+    );
+
+    let base = CompactorConfig {
+        scratch_dir: Some(fresh_scratch("widened-table")),
+        ..two_level_config(RESIDENT_CEILING, TWO_LEVEL_RUN_TARGET, None)
+    };
+    let at_rows = |n: Option<u64>| widened(&base, RESIDENT_CEILING, n);
+    let on = at_rows(Some(rows));
+    let switch_off = CompactorConfig {
+        rlog_scatter_route: false,
+        ..on.clone()
+    };
+    let no_scratch = CompactorConfig {
+        scratch_dir: None,
+        ..on.clone()
+    };
+    let low_stored_target = CompactorConfig {
+        rlog_max_l1_part_bytes: Some(TWO_LEVEL_PART / 2),
+        ..on.clone()
+    };
+    let (mut plan, _) = plan_for(&store, &keys, &on).await;
+    assert_eq!((plan.mode, plan.input_records), (Resident, rows));
+
+    type Row<'a> = (
+        &'a str,
+        CompactorConfig,
+        MergeReadMode,
+        &'a [RlogInputCatalog],
+        bool,
+    );
+    let table: [Row<'_>; 10] = [
+        ("rows equal to n", on.clone(), Resident, &plain, true),
+        ("fetch-per-pass", on.clone(), FetchPerPass, &plain, true),
+        ("knob None", at_rows(None), Resident, &plain, false),
+        (
+            "rows below n",
+            at_rows(Some(rows + 1)),
+            Resident,
+            &plain,
+            false,
+        ),
+        ("cursor plan", on.clone(), Cursor, &plain, false),
+        ("route switch off", switch_off, Resident, &plain, false),
+        ("one keyed input", on.clone(), Resident, &keyed, false),
+        ("no scratch directory", no_scratch, Resident, &plain, false),
+        (
+            "stored target below memory",
+            low_stored_target,
+            Resident,
+            &plain,
+            false,
+        ),
+        ("n under the rows", at_rows(Some(1)), Resident, &plain, true),
+    ];
+    for (name, config, mode, catalogs, want) in table {
+        plan.mode = mode;
+        let got = scatter_widened(&config, &plan, || {
+            scatter::widen_eligible(&config, catalogs, RangeCut::On)
+        });
+        assert_eq!(got, want, "{name}");
+    }
+    assert!(
+        !scatter::widen_eligible(&on, &plain, RangeCut::Off),
+        "range cutting off"
+    );
+}
+
+/// The eligibility check runs only once every other condition holds: not with
+/// the knob `None`, the switch off, too few rows or a cursor plan, and once
+/// when they all pass.
+#[tokio::test]
+async fn scatter_widened_asks_nothing_with_the_knob_none() {
+    let fixture = f1();
+    let rows = unit_rows(&fixture);
+    let base = two_level_config(RESIDENT_CEILING, TWO_LEVEL_RUN_TARGET, None);
+    let resident = plan_of(&fixture, &base).await;
+    assert_eq!(resident.mode, MergeReadMode::Resident);
+    let mut cursor = plan_of(&fixture, &base).await;
+    cursor.mode = MergeReadMode::Cursor;
+    let on = widened(&base, RESIDENT_CEILING, Some(1));
+    let switch_off = CompactorConfig {
+        rlog_scatter_route: false,
+        ..on.clone()
+    };
+    let none = widened(&base, RESIDENT_CEILING, None);
+    let too_many = widened(&base, RESIDENT_CEILING, Some(rows + 1));
+    for (name, config, plan, asks) in [
+        ("knob None", &none, &resident, 0u32),
+        ("switch off", &switch_off, &resident, 0),
+        ("rows below n", &too_many, &resident, 0),
+        ("cursor plan", &on, &cursor, 0),
+        ("every other condition", &on, &resident, 1),
+    ] {
+        let mut asked = 0u32;
+        let got = scatter_widened(config, plan, || {
+            asked += 1;
+            true
+        });
+        assert_eq!((got, asked), (asks == 1, asks), "{name}");
+    }
+}
+
+/// F2 at its two-level ceiling under D0's default floor: the plan is a cursor
+/// plan D0 leaves on the single-level merge, and the knob does not send it to
+/// the route.
+#[tokio::test]
+async fn widened_route_leaves_a_cursor_plan_under_the_floor_alone() {
+    let fixture = f2();
+    let base = f2_config(&fixture).await;
+    let ceiling = base.merge_resident_ceiling();
+    let config = CompactorConfig {
+        geometry_floor_decoded_rows: MIN_GEOMETRY_PREDICTED_DECODED_ROWS,
+        ..widened(&base, ceiling, Some(1))
+    };
+    let plan = plan_of(&fixture, &config).await;
+    assert!(
+        plan.predicted_decoded_rows > MAX_CURSOR_DECODE_AMPLIFICATION * plan.input_records
+            && plan.predicted_decoded_rows <= MIN_GEOMETRY_PREDICTED_DECODED_ROWS,
+        "only the floor keeps it from D0: {} decoded rows for {} records",
+        plan.predicted_decoded_rows,
+        plan.input_records
+    );
+    let got = leg(
+        &fixture,
+        &config,
+        fresh_scratch("widened-cursor"),
+        Knobs::default(),
+    )
+    .await;
+    assert_eq!(route_figures(&got.run), (0, 0, None, 0));
+    assert_eq!(got.run.report.scratch_write_bytes, 0);
+    assert_mode_line("cursor", &got.run, MergeReadMode::Cursor, ceiling, false);
+    assert!(!got.run.log.contains("scatter route"), "{}", got.run.log);
+}
+
+/// The erasure rewrite of a unit whose compaction the knob sends to the route
+/// runs the single-level merge, which drops the records its request matches;
+/// the route takes no record filter and would keep them.
+#[tokio::test]
+async fn widened_route_is_not_reached_by_the_erasure_rewrite() {
+    let fixture = f2();
+    let rows = unit_rows(&fixture);
+    let base = f2_config(&fixture).await;
+    let config = widened(&base, RESIDENT_CEILING, Some(1));
+    let compacted = leg(
+        &fixture,
+        &config,
+        fresh_scratch("widened-erasure-compacted"),
+        Knobs::default(),
+    )
+    .await;
+    assert_eq!(route_figures(&compacted.run), (rows, 0, None, 0));
+
+    // Stream 3's records carry `service.name` on their resource alone.
+    let (stream, _) = f2_stream(3);
+    let matching = fixture
+        .iter()
+        .flat_map(|s| &s.input.records)
+        .filter(|r| r.stream_id == stream)
+        .count() as u64;
+    assert!(matching > 0 && matching < rows, "{matching} of {rows}");
+    let request = ravel_proto::commit::v1::ErasureRequest {
+        request_id: Uuid::from_u128(1).to_string(),
+        predicate: vec![ravel_proto::commit::v1::ErasurePredicateMatcher {
+            key: "service.name".to_string(),
+            value: "svc3".to_string(),
+        }],
+        ..Default::default()
+    };
+    let applicable = [crate::erasure_rewrite::ApplicableLogRequest {
+        request_id: request.request_id.clone(),
+        matcher: crate::erasure_rewrite::LogErasureMatcher::from_request(&request),
+    }];
+    let dir = fresh_scratch("widened-erasure");
+    let ledger = RequestLedger::new();
+    let config = CompactorConfig {
+        scratch_dir: Some(dir.clone()),
+        request_ledger: Some(ledger.clone()),
+        ..config
+    };
+    let store = MemoryStore::new();
+    let keys = seed_fixture(&store, &fixture).await;
+    let build = crate::erasure_rewrite::build_rewrite_logs(
+        &store,
+        &bucket(),
+        &config,
+        &keys,
+        &applicable,
+        &[7u8; 32],
+    )
+    .await
+    .expect("rewrite");
+    assert_eq!(
+        (build.input_sample_count, build.output_sample_count),
+        (rows, rows - matching)
+    );
+    let r = ledger.report();
+    assert_eq!(
+        (r.scatter_rows, r.fallback_rows, r.fallback_reason),
+        (0, 0, None)
+    );
+    assert_eq!(r.scratch_write_bytes, 0);
+    assert!(scratch_entries(&dir).is_empty());
 }
