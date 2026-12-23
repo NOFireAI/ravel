@@ -912,6 +912,62 @@ async fn f1_scatter_reports_each_spill_stage_once_on_the_spill_line() {
     );
 }
 
+/// F1 under two configured group memories
+/// ([`CompactorConfig::rlog_scatter_group_memory_bytes`]), a 64th and a half
+/// of the unit's ceiling: the smaller cuts the inputs into more groups and
+/// runs more spill workers, each run's line carries its value as
+/// `configured`, and both publish the same objects, byte for byte.
+#[tokio::test]
+async fn f1_scatter_at_two_configured_group_memories_publishes_the_same_parts() {
+    let fixture = f1();
+    let base = f1_config(&fixture).await;
+    let ceiling = base.merge_resident_ceiling();
+    let mut runs = Vec::new();
+    for (divisor, workers) in [(64, CORES as u64), (2, 2)] {
+        let group_memory = ceiling / divisor;
+        let config = CompactorConfig {
+            rlog_scatter_group_memory_bytes: Some(group_memory),
+            ..base.clone()
+        };
+        let name = format!("scatter-f1-group-memory-{divisor}");
+        let knobs = Knobs::default();
+        let pair = differential(&name, &fixture, &config, knobs, Expect::Scatter).await;
+        let built = pair.candidate.run.line("scatter route built the unit");
+        assert_eq!(
+            log_field_once(&built, "group_memory_bytes"),
+            group_memory,
+            "{name}: {built}"
+        );
+        assert!(
+            built.contains(" group_memory_bound=\"configured\""),
+            "{name}: {built}"
+        );
+        assert_eq!(
+            log_field_once(&built, "spill_workers"),
+            workers,
+            "{name}: {built}"
+        );
+        let spill = pair
+            .candidate
+            .run
+            .line("scatter spill wrote the unit's rows");
+        runs.push((
+            log_field(&spill, "groups"),
+            pair.parts,
+            snapshot(&pair.candidate.store).await,
+        ));
+    }
+    let [(small_groups, parts, small), (large_groups, _, large)] = &runs[..] else {
+        panic!("two runs");
+    };
+    assert!(
+        small_groups > large_groups,
+        "{small_groups} groups at the smaller group memory, {large_groups} at the larger"
+    );
+    assert!(*parts > 1, "{parts} parts");
+    assert!(small == large, "the two runs published different objects");
+}
+
 /// The route line's encode section fields, one per `EncodeSections` field.
 const ENCODE_SECTION_FIELDS: [&str; 9] = [
     "encode_sections_sort_group_ns",
