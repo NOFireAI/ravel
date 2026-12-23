@@ -2769,91 +2769,127 @@ fn plan_threshold_fixture() -> Vec<Seeded> {
     plain(blocked(inputs, 128))
 }
 
+/// Compacts the L0 objects `seeded` on a share of 3 of 8 cores under
+/// `ceiling`, planning off the unit's task from `min_visits` visits on, or
+/// from the production threshold. Asserts the scatter route published the unit
+/// from a cursor plan of `workers` threads, and returns every object the
+/// store then holds.
+async fn planned_on_the_share(
+    name: &str,
+    seeded: &BTreeMap<String, Bytes>,
+    ceiling: u64,
+    min_visits: Option<usize>,
+    unit_cpu_budget: bool,
+    workers: u64,
+) -> BTreeMap<String, Bytes> {
+    use super::super::super::plan_streams::{OFFLOAD_MIN_VISITS, OFFLOAD_MIN_VISITS_OVERRIDE};
+
+    let (_process, _own_process) = crate::unit_cpu::ProcessCpu::scoped();
+    let clock = FixedClock::new(sealed_now_ns());
+    let activity = crate::cpu_share::IngestActivity::new(Arc::new(clock.clone()));
+    let pacing = crate::compact::UnitPacing::new(Arc::new(clock))
+        .with_admission(0.001 / 3_600.0, Some(8))
+        .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
+            0.375,
+            crate::cpu_share::DEFAULT_INGEST_IDLE,
+            Arc::new(activity),
+        ));
+    let dir = fresh_scratch(name);
+    let config = CompactorConfig {
+        rlog_l1_part_memory_target_bytes: Some(ceiling / 4),
+        rlog_max_l1_part_bytes: Some(ceiling),
+        rlog_scatter_route: true,
+        rlog_scatter_scratch_need_percent: 400,
+        rlog_unit_cpu_budget: unit_cpu_budget,
+        merge_cursor_budget_bytes: ceiling,
+        unit_pacing: Some(Arc::new(pacing)),
+        ..two_level_config(ceiling, TWO_LEVEL_RUN_TARGET, Some(dir.clone()))
+    };
+    let store = MemoryStore::new();
+    for (key, bytes) in seeded {
+        store
+            .put(key, bytes.clone(), PutOptions::default())
+            .await
+            .expect("put");
+    }
+    USABLE_CORES_OVERRIDE.with(|c| c.set(Some(8)));
+    OFFLOAD_MIN_VISITS_OVERRIDE.with(|o| o.set(min_visits));
+    let (outcome, run) = compact_logged(&store, &config).await;
+    OFFLOAD_MIN_VISITS_OVERRIDE.with(|o| o.set(None));
+    USABLE_CORES_OVERRIDE.with(|c| c.set(None));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        matches!(
+            outcome,
+            Ok(CompactionOutcome::Compacted {
+                publish: crate::PublishOutcome::Published,
+                ..
+            })
+        ),
+        "{name}: {outcome:?}\n{}",
+        run.log
+    );
+    let share = run.line("compaction unit planned under a CPU share");
+    assert_eq!(log_field(&share, "cpu_share_cores"), 3, "{share}");
+    let mode = run.mode_line();
+    assert!(mode.contains("mode=\"cursor\""), "{mode}");
+    assert_eq!(mode.matches(" plan_stream_workers=").count(), 1, "{mode}");
+    assert_eq!(log_field(&mode, "plan_stream_workers"), workers, "{mode}");
+    assert_eq!(run.report.scatter_rows, OFFLOAD_MIN_VISITS as u64, "{name}");
+    snapshot(&store).await
+}
+
 /// Issue #5418, through `compact_bucket`: a unit on a share of 3 of 8 cores,
 /// whose 65,536 visits are the production threshold, plans its streams on 3
 /// threads, with the unit CPU budget and without it. With the threshold out of
 /// reach it plans them on one. The scatter route builds the unit each time,
 /// and the three stores hold the same objects, byte for byte. The read mode
-/// line carries the thread count.
-#[tokio::test]
-async fn a_unit_planned_on_its_share_publishes_the_same_bytes_as_one_planned_in_sequence() {
-    use super::super::super::plan_streams::{OFFLOAD_MIN_VISITS, OFFLOAD_MIN_VISITS_OVERRIDE};
+/// line carries the thread count. The legs run on a thread each, since the
+/// overrides they set are the thread's.
+#[test]
+fn a_unit_planned_on_its_share_publishes_the_same_bytes_as_one_planned_in_sequence() {
+    fn run<F: Future>(leg: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(leg)
+    }
 
-    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
-    let (_process, _own_process) = crate::unit_cpu::ProcessCpu::scoped();
+    let _serial = crate::test_serial::COUNTER_SERIAL.blocking_lock();
     let fixture = plan_threshold_fixture();
-    assert_eq!(unit_rows(&fixture), OFFLOAD_MIN_VISITS as u64);
-    // Half of what the cheapest stream's pass holds, so no pass fits.
-    let ceiling = {
+    let (seeded, ceiling) = run(async {
         let store = MemoryStore::new();
         let keys = seed_fixture(&store, &fixture).await;
         let (plan, _) = plan_for(&store, &keys, &CompactorConfig::default()).await;
-        plan.estimates.iter().min().expect("streams") / 2
-    };
-    let mut reference: Option<BTreeMap<String, Bytes>> = None;
-    for (name, min_visits, budget, workers) in [
-        ("plan-sequential", Some(usize::MAX), false, 1),
-        ("plan-off-task", None, false, 3),
-        ("plan-off-task-budget", None, true, 3),
-    ] {
-        let clock = FixedClock::new(sealed_now_ns());
-        let activity = crate::cpu_share::IngestActivity::new(Arc::new(clock.clone()));
-        let pacing = crate::compact::UnitPacing::new(Arc::new(clock))
-            .with_admission(0.001 / 3_600.0, Some(8))
-            .with_cpu_share(crate::cpu_share::CpuSharePolicy::new(
-                0.375,
-                crate::cpu_share::DEFAULT_INGEST_IDLE,
-                Arc::new(activity),
-            ));
-        let dir = fresh_scratch(name);
-        let config = CompactorConfig {
-            rlog_l1_part_memory_target_bytes: Some(ceiling / 4),
-            rlog_max_l1_part_bytes: Some(ceiling),
-            rlog_scatter_route: true,
-            rlog_scatter_scratch_need_percent: 400,
-            rlog_unit_cpu_budget: budget,
-            merge_cursor_budget_bytes: ceiling,
-            unit_pacing: Some(Arc::new(pacing)),
-            ..two_level_config(ceiling, TWO_LEVEL_RUN_TARGET, Some(dir.clone()))
-        };
-        let store = MemoryStore::new();
-        seed_fixture(&store, &fixture).await;
-        USABLE_CORES_OVERRIDE.with(|c| c.set(Some(8)));
-        OFFLOAD_MIN_VISITS_OVERRIDE.with(|o| o.set(min_visits));
-        let (outcome, run) = compact_logged(&store, &config).await;
-        OFFLOAD_MIN_VISITS_OVERRIDE.with(|o| o.set(None));
-        USABLE_CORES_OVERRIDE.with(|c| c.set(None));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            matches!(
-                outcome,
-                Ok(CompactionOutcome::Compacted {
-                    publish: crate::PublishOutcome::Published,
-                    ..
-                })
-            ),
-            "{name}: {outcome:?}\n{}",
-            run.log
-        );
-        let share = run.line("compaction unit planned under a CPU share");
-        assert_eq!(log_field(&share, "cpu_share_cores"), 3, "{share}");
-        let mode = run.mode_line();
-        assert!(mode.contains("mode=\"cursor\""), "{mode}");
-        assert_eq!(log_field(&mode, "plan_stream_workers"), workers, "{mode}");
-        assert_eq!(run.report.scatter_rows, unit_rows(&fixture), "{name}");
-
-        let objects = snapshot(&store).await;
-        assert!(objects.len() > 2 * fixture.len(), "{name}: published");
-        let Some(reference) = &reference else {
-            reference = Some(objects);
-            continue;
-        };
+        // Half of what the cheapest stream's pass holds, so no pass fits.
+        let ceiling = plan.estimates.iter().min().expect("streams") / 2;
+        (snapshot(&store).await, ceiling)
+    });
+    let seeded = &seeded;
+    let [sequential, off_task, budgeted] = std::thread::scope(|threads| {
+        [
+            ("plan-sequential", Some(usize::MAX), false, 1),
+            ("plan-off-task", None, false, 3),
+            ("plan-off-task-budget", None, true, 3),
+        ]
+        .map(|(name, min_visits, budget, workers)| {
+            threads.spawn(move || {
+                run(planned_on_the_share(
+                    name, seeded, ceiling, min_visits, budget, workers,
+                ))
+            })
+        })
+        .map(|leg| leg.join().expect("the leg published"))
+    });
+    assert!(sequential.len() > seeded.len() + 1, "parts and a record");
+    for (name, objects) in [("off the task", off_task), ("budgeted", budgeted)] {
         assert_eq!(
             objects.keys().collect::<Vec<_>>(),
-            reference.keys().collect::<Vec<_>>(),
+            sequential.keys().collect::<Vec<_>>(),
             "{name}"
         );
-        for (key, bytes) in reference {
+        for (key, bytes) in &sequential {
             assert!(objects.get(key) == Some(bytes), "{name}: {key} differs");
         }
     }
