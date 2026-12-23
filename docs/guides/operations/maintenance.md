@@ -1410,8 +1410,8 @@ window's scratch read, each window step (order, append and cut), each
 segment's encode and each segment's read-back before its PUT. With the flag,
 the window step also runs on the blocking pool instead of on an async worker
 thread. Store requests, opening and finishing a scratch extent and the
-spill's read-ahead hold no permit, and neither does a unit the two-level
-merge builds. The first input of a worker's next group, when the worker
+spill's read-ahead hold no permit, and neither does the build of a unit the
+two-level merge builds. The first input of a worker's next group, when the worker
 fetched it ahead (read-ahead in the spill, below), is fetched with no permit
 and decoded under one, like any other input. A segment's encode takes its
 permit before the encode section times above start, so those times leave out
@@ -1605,7 +1605,8 @@ What holds no permit under the budget holds none here either and runs
 where it ran: store requests, opening, finishing and dropping a scratch
 extent, the window plan's replay and the spill's read-ahead. The steps of a
 large merge plan run on the pool as well, no more of them at once than the
-unit's core share, and before the route has accepted the unit. The pool has
+unit's core share. They run before the route has accepted the unit, so a unit
+the two-level merge then builds has run them there too. The pool has
 as many threads as there are usable cores, so a step that holds a permit
 can still wait for a thread, and that wait is in no field.
 
@@ -1874,8 +1875,8 @@ interval is the exception for a large unit, as its row says.
 | `prespill_plan_streams_wall_ns` | Plans the merge, second pass: prices every merged stream from what the first pass kept, and picks the read mode. CPU for a small unit. From 65,536 pairs of a merged stream and an input that carries it, it runs on up to the unit's core share of threads instead, under the unit's CPU permits when it has a budget, and the interval includes any wait for them. |
 
 `plan_stream_workers` on the `rlog merge read mode` line is the number of
-workers the second pass was split over, each on one thread. It is 1 for a small unit and for a unit with a
-share of one core.
+workers the second pass was split over, each on one thread. It is 1 for a
+small unit and for a unit with a share of one core.
 
 To account for the time between a unit's `compaction unit planned under a CPU
 share` line and its `rlog merge read mode` line, add the fields from

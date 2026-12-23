@@ -214,14 +214,19 @@ struct InputStreams {
     figures: Vec<BlockFigures>,
 }
 
+/// What the row group pass reads of one input.
+struct ReadInput {
+    streams: InputStreams,
+    /// Its candidate row group extents, ascending.
+    groups: Vec<(u64, u64)>,
+    /// [`pass_block_cost`] by block index.
+    block_costs: Vec<u64>,
+}
+
 impl InputStreams {
-    /// Walks `catalog`'s stream directory once. Returns its tables, its
-    /// candidate row group extents and its [`pass_block_cost`] per block. A
-    /// directory entry outside `stream_ids` adds its row groups only.
-    fn read(
-        catalog: &RlogInputCatalog,
-        stream_ids: &[LogStreamId],
-    ) -> Result<(Self, Vec<(u64, u64)>, Vec<u64>)> {
+    /// Walks `catalog`'s stream directory once. A directory entry outside
+    /// `stream_ids` adds its row groups only.
+    fn read(catalog: &RlogInputCatalog, stream_ids: &[LogStreamId]) -> Result<ReadInput> {
         let pricing = &catalog.pricing;
         let entries = catalog.reader.stream_dir().entries();
         let mut extents: BTreeSet<(u64, u64)> = BTreeSet::new();
@@ -271,12 +276,15 @@ impl InputStreams {
             .map(|b| pass_block_cost(pricing, b))
             .collect::<Result<Vec<u64>>>()?;
         let figures = block_figures(pricing, &costs, &group_bytes)?;
-        let input = InputStreams {
-            carried,
-            blocks,
-            figures,
-        };
-        Ok((input, extents.into_iter().collect(), costs))
+        Ok(ReadInput {
+            streams: InputStreams {
+                carried,
+                blocks,
+                figures,
+            },
+            groups: extents.into_iter().collect(),
+            block_costs: costs,
+        })
     }
 
     /// The carried streams in `streams`, each with its candidate blocks.
@@ -673,10 +681,10 @@ impl Prepared {
         let mut groups: Vec<Vec<(u64, u64)>> = Vec::with_capacity(catalogs.len());
         let mut block_costs: Vec<Vec<u64>> = Vec::with_capacity(catalogs.len());
         for catalog in catalogs {
-            let (input, extents, costs) = InputStreams::read(catalog, stream_ids)?;
-            inputs.push(input);
-            groups.push(extents);
-            block_costs.push(costs);
+            let read = InputStreams::read(catalog, stream_ids)?;
+            inputs.push(read.streams);
+            groups.push(read.groups);
+            block_costs.push(read.block_costs);
         }
         let mut lens: Vec<u64> = groups
             .iter()
