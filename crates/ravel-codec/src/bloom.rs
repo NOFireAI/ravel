@@ -11,9 +11,10 @@
 //! and field-scoped (the column id is hashed in) so a `body` match never
 //! collides with an `attr.k` match.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::sync::Arc;
 
 use crate::error::CodecError;
 use crate::tokenizer::for_each_token;
@@ -26,13 +27,20 @@ const BLOCK_BITS: u64 = 512;
 /// Bits per element for p = 0.01: `-ln(0.01) / (ln 2)^2`.
 const BITS_PER_ELEM: f64 = 9.585;
 
-/// Longest token, and longest text value, a front-cache slot holds: the
-/// format's 64-byte token and exact-value cap (docs/log-segment-format.md
-/// "BLOOM"). Longer input bypasses the caches and is staged as before.
+/// Longest token, and longest text value, the front caches answer for, and
+/// the longest token [`key_hash`] hashes in one call: the format's 64-byte
+/// token and exact-value cap (docs/log-segment-format.md "BLOOM"). Longer
+/// input bypasses the caches.
 const RECENT_MAX: usize = 64;
-/// log2 of the key front cache's slot count.
-const RECENT_KEY_BITS: u32 = 9;
-/// log2 of the text value front cache's slot count.
+/// log2 of the key front cache's slot count: 16,384 slots of 8 bytes,
+/// 131,072 bytes.
+const RECENT_KEY_BITS: u32 = 14;
+/// The low bits of a key front-cache slot: the cached key's position in
+/// [`StagedKeys`], 0 in an empty slot. The 24 bits above it are a tag, the
+/// hash bits after those that index the slot.
+const KEY_POS_MASK: u64 = (1 << 40) - 1;
+/// log2 of the text value front cache's slot count: 256 slots of 72 bytes,
+/// 18,432 bytes.
 const RECENT_VALUE_BITS: u32 = 8;
 /// `RecentSlot::len` of a slot that holds nothing (an empty token is a key).
 const EMPTY_SLOT: u8 = u8::MAX;
@@ -101,8 +109,8 @@ fn memo_tokens(mut list: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// One direct-mapped front-cache slot: a column id and up to [`RECENT_MAX`]
-/// bytes. `staged` marks, in the value cache, that the value's exact bytes
+/// One direct-mapped slot of the value front cache: a column id and a value
+/// of up to [`RECENT_MAX`] bytes. `staged` marks that the value's exact bytes
 /// were staged too, not only its tokens.
 #[derive(Clone, Copy)]
 struct RecentSlot {
@@ -138,25 +146,47 @@ impl RecentSlot {
     }
 }
 
-/// The slot of `(column_id, bytes)` in a front cache of `1 << bits` slots,
-/// from the column id, the length and the first and last 8 bytes only. Two
-/// keys that agree on all of those share a slot; [`RecentSlot::holds`]
-/// compares the full bytes, so sharing a slot costs a miss, never a key.
+/// The slot of `(column_id, bytes)` in a front cache of `1 << bits` slots:
+/// the top bits of [`recent_hash`]. Two keys can share a slot; a hit compares
+/// the full bytes, so sharing one costs a miss, never a key.
 fn recent_index(column_id: u32, bytes: &[u8], bits: u32) -> usize {
+    (recent_hash(column_id, bytes) >> (64 - bits)) as usize
+}
+
+/// The front caches' hash of `(column_id, bytes)`, from the column id, the
+/// length and the first and last 8 bytes only (all of them, zero-padded, when
+/// there are fewer than 8).
+fn recent_hash(column_id: u32, bytes: &[u8]) -> u64 {
     const M: u64 = 0x9E37_79B9_7F4A_7C15;
     let n = bytes.len();
-    let mut head = [0u8; 8];
-    let mut tail = [0u8; 8];
-    if n >= 8 {
-        head.copy_from_slice(&bytes[..8]);
-        tail.copy_from_slice(&bytes[n - 8..]);
-    } else {
-        head[..n].copy_from_slice(bytes);
-    }
+    let (head, tail) = match (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
+        (Some(head), Some(tail)) => (u64::from_le_bytes(*head), u64::from_le_bytes(*tail)),
+        _ => (padded_word(bytes), 0),
+    };
     let mut h = ((u64::from(column_id) << 32) | n as u64).wrapping_mul(M);
-    h = (h ^ u64::from_le_bytes(head)).wrapping_mul(M);
-    h = (h ^ u64::from_le_bytes(tail)).wrapping_mul(M);
-    (h >> (64 - bits)) as usize
+    h = (h ^ head).wrapping_mul(M);
+    (h ^ tail).wrapping_mul(M)
+}
+
+/// `bytes`, fewer than 8 of them, zero-padded to a little-endian `u64`. Reads
+/// overlapping fixed-size pieces: a copy of a length known only at run time
+/// is a `memcpy` call, whose cost on every key
+/// benchmarks/logs-ingest-cpu/bloom-front-cache-5421.md measures.
+fn padded_word(bytes: &[u8]) -> u64 {
+    let n = bytes.len();
+    if let (Some(a), Some(b)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+        let (a, b) = (u32::from_le_bytes(*a), u32::from_le_bytes(*b));
+        return u64::from(a) | (u64::from(b) << (8 * (n - 4)));
+    }
+    match bytes {
+        [] => 0,
+        [first, .., last] => {
+            u64::from(*first)
+                | (u64::from(bytes[n / 2]) << (8 * (n / 2)))
+                | (u64::from(*last) << (8 * (n - 1)))
+        }
+        [only] => u64::from(*only),
+    }
 }
 
 /// The three 64-bit hashes for a `(column_id, token)` key under `seed`,
@@ -197,14 +227,51 @@ mod hash_calls {
     }
 }
 
+/// Bytes hashed before the token: the seed and the column id.
+const HASH_PREFIX: usize = 8 + 4;
+
 /// `h = blake3(seed_le || column_id_le || token)`. `block` is bytes 0..8 LE,
 /// `g1` is bytes 8..16 LE, `g2` is bytes 16..24 LE with the low bit forced
 /// set. Using disjoint digest bytes for the block and the offsets keeps the
 /// first probe from being congruent to the block index (which would collapse
 /// most set bits onto two offsets and wreck the false-positive rate).
+///
+/// A token of at most [`RECENT_MAX`] bytes is hashed with one call over a
+/// stack buffer, a longer one incrementally: the same digest either way.
 fn key_hash(seed: u64, column_id: u32, token: &[u8]) -> KeyHash {
     #[cfg(test)]
     hash_calls::bump();
+    let digest = if token.len() <= RECENT_MAX {
+        let mut buf = [0u8; HASH_PREFIX + RECENT_MAX];
+        let end = HASH_PREFIX + token.len();
+        buf[..8].copy_from_slice(&seed.to_le_bytes());
+        buf[8..HASH_PREFIX].copy_from_slice(&column_id.to_le_bytes());
+        buf[HASH_PREFIX..end].copy_from_slice(token);
+        blake3::hash(&buf[..end])
+    } else {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&seed.to_le_bytes());
+        hasher.update(&column_id.to_le_bytes());
+        hasher.update(token);
+        hasher.finalize()
+    };
+    let bytes = digest.as_bytes();
+    let le = |range: std::ops::Range<usize>| {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(&bytes[range]);
+        u64::from_le_bytes(a)
+    };
+    KeyHash {
+        block: le(0..8),
+        g1: le(8..16),
+        g2: le(16..24) | 1,
+    }
+}
+
+/// [`key_hash`] with one BLAKE3 hasher fed three updates at every token
+/// length: the oracle for its one-call path.
+#[cfg(test)]
+fn key_hash_incremental(seed: u64, column_id: u32, token: &[u8]) -> KeyHash {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&seed.to_le_bytes());
     hasher.update(&column_id.to_le_bytes());
@@ -343,22 +410,26 @@ pub struct StagingCounts {
 /// filter bits are set in place in the returned `Vec`.
 ///
 /// Two fixed-size, direct-mapped front caches sit in front of `staged`
-/// (issue #4943): `recent_keys`, 512 slots of recently staged keys, and
-/// `recent_values`, 256 slots of recently staged text values (see
-/// [`BloomBuilder::insert_text`]). Each slot is a [`RecentSlot`] of 72 bytes
-/// (a 4-byte column id, a length byte, a flag byte and 64 key bytes), so the
-/// two add at most `(512 + 256) * 72 = 55,296` bytes per builder, whatever
-/// the key count. `recent_keys` is allocated on the first key, and
+/// (issues #4943 and #5421). `recent_keys` has 16,384 slots of 8 bytes, each
+/// the position in `staged` of a recently staged key under a 24-bit tag of
+/// its hash. `recent_values` has 256 slots of recently staged text values
+/// (see [`BloomBuilder::insert_text`]), each a [`RecentSlot`] of 72 bytes (a
+/// 4-byte column id, a length byte, a flag byte and 64 value bytes, padded to
+/// 4). The two take `16,384 * 8 + 256 * 72 = 131,072 + 18,432 = 149,504` heap
+/// bytes per builder, whatever the key count, and their two `Vec` headers and
+/// the six `u64` of [`StagingCounts`] take `2 * 24 + 48 = 96` bytes inline:
+/// 149,600 in all. `recent_keys` is allocated on the first key, and
 /// `recent_values` on the first text value, of at most [`RECENT_MAX`] bytes;
-/// longer ones bypass the caches. Both are freed when `finish` starts, so the
-/// per-key peak above is unchanged. The struct itself grows by two `Vec`
-/// headers and the six `u64` of [`StagingCounts`], `2 * 24 + 48 = 96` bytes.
-/// The staging phase's bound therefore grows by 55,392 bytes, whatever the key
-/// count. A key slot only ever holds
-/// a key already in `staged`; a value slot holds a value whose token keys
-/// are in `staged`, flagged with whether its exact bytes are too. A hit
-/// compares the full bytes, so a cache can skip only work that would stage
-/// nothing new; a miss falls through to `staged`.
+/// neither grows, and longer keys and values bypass the caches. Both are
+/// freed when `finish` starts, so they add to the staging phase's bytes and
+/// not to those `finish` holds.
+///
+/// A key slot is written after its key is in `staged`, whose keys never move
+/// or leave, and a hit compares the column id and the full token bytes with
+/// the staged key's own. A value slot holds a value whose token keys are in
+/// `staged`, flagged with whether its exact bytes are too, and a hit compares
+/// the full bytes. So a cache can skip only work that would stage nothing
+/// new; a miss falls through to `staged`.
 ///
 /// The token-sink calls ([`BloomBuilder::insert_text_sink`]) add a value memo
 /// beside `recent_values`: per slot, the distinct tokens of the value cached
@@ -372,15 +443,17 @@ pub struct StagingCounts {
 /// are counted with no hasher at all. The front caches are bounded and index
 /// with a cheap multiplicative hash; an adversarial key
 /// stream can make every lookup miss, which costs the SipHash probe the
-/// builder paid before them plus one slot compare and one slot write of at
-/// most 64 bytes.
+/// builder paid before them plus, in the key cache, one slot read, at most one
+/// compare with a staged key and one 8-byte slot write, and in the value cache
+/// one slot compare and one slot write of at most 64 bytes.
 pub struct BloomBuilder {
     seed: u64,
     /// Distinct `(column_id, token)` keys.
     staged: StagedKeys,
-    /// Keys known to be in `staged`, `1 << RECENT_KEY_BITS` slots once the
-    /// first key of at most [`RECENT_MAX`] bytes arrives.
-    recent_keys: Vec<RecentSlot>,
+    /// Positions in `staged` of recently staged keys, each under its key's
+    /// tag ([`KEY_POS_MASK`]): `1 << RECENT_KEY_BITS` slots once the first key
+    /// of at most [`RECENT_MAX`] bytes arrives.
+    recent_keys: Vec<u64>,
     /// Text values whose token keys are all in `staged`,
     /// `1 << RECENT_VALUE_BITS` slots once the first value of at most
     /// [`RECENT_MAX`] bytes arrives.
@@ -412,6 +485,11 @@ const LONG_LEN: u8 = u8::MAX;
 /// fits a [`Slot`]'s `u32`. Keys past it go to [`StagedKeys::overflow`].
 const ARENA_LIMIT: usize = u32::MAX as usize - 1;
 
+/// The position [`StagedKeys::insert`] gives the first key of its overflow
+/// set; the later ones follow. A key in the arena is at its entry offset plus
+/// one, which is below this, and no key is at 0.
+const OVERFLOW_POS: u64 = 1 << 32;
+
 /// A set of distinct `(column_id, token)` keys: each key's entry back to back
 /// in `bytes`, in staging order, and an open-addressing table over them.
 ///
@@ -432,8 +510,11 @@ struct StagedKeys {
     /// Keys in `slots`.
     keys: usize,
     /// Keys staged once `bytes` could not take them, as `column_id_le ||
-    /// token`. Empty unless a builder stages about 4 GiB of keys.
-    overflow: HashSet<Box<[u8]>>,
+    /// token`, with their index in `overflow_keys`. Empty unless a builder
+    /// stages about 4 GiB of keys.
+    overflow: HashMap<Arc<[u8]>, u64>,
+    /// The keys of `overflow` in staging order.
+    overflow_keys: Vec<Arc<[u8]>>,
     /// [`ARENA_LIMIT`], lowered by tests to reach `overflow`.
     limit: usize,
     /// Every key gets tag 0, so every key shares one probe sequence and each
@@ -469,11 +550,12 @@ impl StagedKeys {
         }
     }
 
-    /// Stages `(column_id, token)` unless it is already staged; true when it
-    /// was not. One SipHash and one probe sequence either way, and no
-    /// allocation beyond the amortized growth of `bytes` and `slots`; a key
-    /// past the arena limit also takes the overflow set's lookup and a box.
-    fn insert(&mut self, column_id: u32, token: &[u8]) -> bool {
+    /// Stages `(column_id, token)` unless it is already staged: the key's
+    /// position, which never changes, and whether it is new. One SipHash and
+    /// one probe sequence either way, and no allocation beyond the amortized
+    /// growth of `bytes` and `slots`; a key past the arena limit also takes
+    /// the overflow set's lookups and an allocation of its own.
+    fn insert(&mut self, column_id: u32, token: &[u8]) -> (u64, bool) {
         let mut hasher = self.hasher.build_hasher();
         hasher.write(&column_id.to_le_bytes());
         hasher.write(token);
@@ -493,7 +575,7 @@ impl StagedKeys {
             if slot.tag == tag {
                 let (c, t, _) = arena_entry(&self.bytes, slot.at as usize - 1);
                 if c == column_id && t == token {
-                    return false;
+                    return (u64::from(slot.at), false);
                 }
             }
             i = (i + 1) & mask;
@@ -532,16 +614,39 @@ impl StagedKeys {
             at: at_plus_one,
         };
         self.keys += 1;
-        true
+        (u64::from(at_plus_one), true)
     }
 
-    /// The staging path for a key `bytes` cannot take: a SipHash set of
-    /// boxed keys.
-    fn insert_overflow(&mut self, column_id: u32, token: &[u8]) -> bool {
+    /// The staging path for a key `bytes` cannot take: a SipHash map of
+    /// separately allocated keys.
+    fn insert_overflow(&mut self, column_id: u32, token: &[u8]) -> (u64, bool) {
         let mut key = Vec::with_capacity(4 + token.len());
         key.extend_from_slice(&column_id.to_le_bytes());
         key.extend_from_slice(token);
-        self.overflow.insert(key.into_boxed_slice())
+        if let Some(i) = self.overflow.get(key.as_slice()) {
+            return (OVERFLOW_POS + i, false);
+        }
+        let i = self.overflow_keys.len() as u64;
+        let key: Arc<[u8]> = key.into();
+        self.overflow_keys.push(Arc::clone(&key));
+        self.overflow.insert(key, i);
+        (OVERFLOW_POS + i, true)
+    }
+
+    /// True when the key at `pos`, 0 or a position [`StagedKeys::insert`]
+    /// returned, is exactly `(column_id, token)`, compared on its bytes.
+    fn holds(&self, pos: u64, column_id: u32, token: &[u8]) -> bool {
+        if let Some(i) = pos.checked_sub(OVERFLOW_POS) {
+            return self
+                .overflow_keys
+                .get(i as usize)
+                .is_some_and(|k| k[..4] == column_id.to_le_bytes() && k[4..] == *token);
+        }
+        let Some(at) = pos.checked_sub(1) else {
+            return false;
+        };
+        let (c, t, _) = arena_entry(&self.bytes, at as usize);
+        c == column_id && t == token
     }
 
     /// Doubles the slot table (16 slots at first), placing each key by its
@@ -615,23 +720,30 @@ impl BloomBuilder {
             return;
         }
         if self.recent_keys.is_empty() {
-            self.recent_keys = vec![RecentSlot::EMPTY; 1 << RECENT_KEY_BITS];
+            self.recent_keys = vec![0; 1 << RECENT_KEY_BITS];
         }
-        let slot = recent_index(column_id, token, RECENT_KEY_BITS);
-        if self.recent_keys[slot].holds(column_id, token) {
+        let hash = recent_hash(column_id, token);
+        let i = (hash >> (64 - RECENT_KEY_BITS)) as usize;
+        let tag = (hash << RECENT_KEY_BITS) & !KEY_POS_MASK;
+        // At most the mask exactly when the slot's tag is `tag`, and then the
+        // slot's position.
+        let pos = self.recent_keys[i] ^ tag;
+        if pos <= KEY_POS_MASK && self.staged.holds(pos, column_id, token) {
             self.counts.keys_cached += 1;
             return;
         }
-        self.stage(column_id, token);
-        self.recent_keys[slot].set(column_id, token, true);
+        self.recent_keys[i] = tag | self.stage(column_id, token);
     }
 
-    /// Adds `column_id_le || token` to `staged` unless it is already there.
-    fn stage(&mut self, column_id: u32, token: &[u8]) {
+    /// Adds `(column_id, token)` to `staged` unless it is already there, and
+    /// returns its position there.
+    fn stage(&mut self, column_id: u32, token: &[u8]) -> u64 {
         self.counts.probes += 1;
-        if self.staged.insert(column_id, token) {
+        let (pos, new) = self.staged.insert(column_id, token);
+        if new {
             self.counts.staged += 1;
         }
+        pos
     }
 
     /// Stages a text value under `column_id`: each word token of `value`
@@ -848,13 +960,15 @@ impl BloomBuilder {
             slots,
             keys,
             overflow,
+            overflow_keys,
             ..
         } = staged;
         drop(slots);
+        drop(overflow);
         // Hash each distinct raw key once, then dedup by triple exactly as the
         // old insert-time path did (idempotent for bit-setting, but the
         // distinct-triple count is what sizes the filter).
-        let mut triples: Vec<(u64, u64, u64)> = Vec::with_capacity(keys + overflow.len());
+        let mut triples: Vec<(u64, u64, u64)> = Vec::with_capacity(keys + overflow_keys.len());
         let mut at = 0;
         while at < bytes.len() {
             let (column_id, token, next) = arena_entry(&bytes, at);
@@ -863,7 +977,7 @@ impl BloomBuilder {
             at = next;
         }
         drop(bytes);
-        for key in overflow {
+        for key in overflow_keys {
             let mut col = [0u8; 4];
             col.copy_from_slice(&key[..4]);
             let h = key_hash(seed, u32::from_le_bytes(col), &key[4..]);
@@ -1326,7 +1440,42 @@ mod proptests {
         }
     }
 
+    fn words(h: &KeyHash) -> (u64, u64, u64) {
+        (h.block, h.g1, h.g2)
+    }
+
+    /// The one-call hash and the incremental one agree at every token length
+    /// on both sides of the 64-byte switch.
+    #[test]
+    fn key_hash_matches_the_incremental_oracle_at_every_length() {
+        let bytes: Vec<u8> = (0..200u32).map(|i| (i * 151 + 7) as u8).collect();
+        for seed in [0, 1, 0x005e_ed0f_3495, u64::MAX] {
+            for column_id in [0, 1, 5, 0x0102_0304, u32::MAX] {
+                for n in 0..=bytes.len() {
+                    let token = &bytes[..n];
+                    assert_eq!(
+                        words(&key_hash(seed, column_id, token)),
+                        words(&key_hash_incremental(seed, column_id, token)),
+                        "seed {seed} column {column_id} length {n}"
+                    );
+                }
+            }
+        }
+    }
+
     proptest! {
+        #[test]
+        fn key_hash_matches_the_incremental_oracle(
+            seed in any::<u64>(),
+            column_id in any::<u32>(),
+            token in proptest::collection::vec(any::<u8>(), 0..=300usize),
+        ) {
+            prop_assert_eq!(
+                words(&key_hash(seed, column_id, &token)),
+                words(&key_hash_incremental(seed, column_id, &token))
+            );
+        }
+
         #[test]
         fn no_false_negatives(
             tokens in proptest::collection::vec(
@@ -1655,18 +1804,51 @@ mod front_cache_tests {
         );
     }
 
-    /// The struct doc's arithmetic: 72-byte slots, 512 + 256 of them, 55,296
-    /// bytes, allocated once and not grown by further staging, plus 96 inline
-    /// bytes of `Vec` headers and counters: 55,392 in all.
+    /// The counts no key-cache geometry may move, over a fixed sequence that
+    /// evicts and restages keys. `keys`, `staged`, `texts` and `texts_skipped`
+    /// are pinned from the builder at commit a0ce462, whose 512-slot key cache
+    /// answered 84,847 of the keys.
+    #[test]
+    fn the_key_cache_moves_only_cached_and_probes() {
+        let mut builder = BloomBuilder::new(23);
+        for i in 0..6_000u32 {
+            let (a, b) = (i * 37 % 2_903, i * 53 % 911);
+            let body = format!(
+                "request {a} to backend{b} finished with status {} after a wait of {} ms in all",
+                200 + i % 4,
+                i % 97
+            );
+            assert!(body.len() > RECENT_MAX);
+            builder.insert_text_str(1, &body, EXACT_MAX);
+            builder.insert_text(2 + i % 3, format!("svc-{}", i % 331).as_bytes(), EXACT_MAX);
+            builder.insert(6, format!("{:032x}", u64::from(i % 1_500)).as_bytes());
+        }
+        let c = builder.staging_counts();
+        assert_eq!(
+            (c.keys, c.staged, c.texts, c.texts_skipped),
+            (119_850, 7_315, 12_000, 50),
+            "{c:?}"
+        );
+        assert_eq!(c.keys_cached + c.probes, c.keys);
+        assert_eq!(c.keys_cached, 106_122, "up from 84,847");
+    }
+
+    /// The struct doc's arithmetic: 16,384 key slots of 8 bytes and 256 value
+    /// slots of 72, 149,504 bytes, each allocated once and not grown by
+    /// further staging, plus 96 inline bytes of `Vec` headers and counters:
+    /// 149,600 in all. The key cache stays inside the 147,456-byte bound of
+    /// issue #5421.
     #[test]
     fn front_caches_have_the_documented_fixed_size() {
         assert_eq!(std::mem::size_of::<RecentSlot>(), 72);
-        let inline =
-            2 * std::mem::size_of::<Vec<RecentSlot>>() + std::mem::size_of::<StagingCounts>();
+        let inline = std::mem::size_of::<Vec<u64>>()
+            + std::mem::size_of::<Vec<RecentSlot>>()
+            + std::mem::size_of::<StagingCounts>();
         assert_eq!(inline, 96);
+        let key_bytes = |b: &BloomBuilder| std::mem::size_of_val(b.recent_keys.as_slice());
         let cache_bytes = |b: &BloomBuilder| {
-            (b.recent_keys.capacity() + b.recent_values.capacity())
-                * std::mem::size_of::<RecentSlot>()
+            b.recent_keys.capacity() * std::mem::size_of::<u64>()
+                + b.recent_values.capacity() * std::mem::size_of::<RecentSlot>()
         };
         let mut builder = BloomBuilder::new(0);
         builder.insert(1, &[b'k'; RECENT_MAX + 1]);
@@ -1674,16 +1856,179 @@ mod front_cache_tests {
         builder.insert_text(1, &[b'v'; RECENT_MAX + 1], EXACT_MAX);
         assert_eq!(
             cache_bytes(&builder),
-            512 * 72,
+            16_384 * 8,
             "a longer value allocates only the key cache, for its token"
         );
+        assert_eq!(key_bytes(&builder), 131_072);
+        assert!(key_bytes(&builder) <= 147_456);
+        let key_slots = builder.recent_keys.as_ptr();
         builder.insert_text(1, b"first value", EXACT_MAX);
-        assert_eq!(cache_bytes(&builder), 55_296);
+        assert_eq!(cache_bytes(&builder), 149_504);
         for i in 0..20_000u32 {
             builder.insert_text(i % 7, format!("value {i} of many").as_bytes(), EXACT_MAX);
         }
-        assert_eq!(cache_bytes(&builder), 55_296);
-        assert_eq!(cache_bytes(&builder) + inline, 55_392);
+        assert_eq!(cache_bytes(&builder), 149_504);
+        assert_eq!(cache_bytes(&builder) + inline, 149_600);
+        assert_eq!(key_bytes(&builder), 131_072);
+        assert_eq!(
+            builder.recent_keys.as_ptr(),
+            key_slots,
+            "the key cache is allocated once"
+        );
+    }
+
+    /// [`recent_hash`] is a function of the zero-padded first word, the last
+    /// word and the length, whichever way it loads them, so a value keeps its
+    /// value-cache slot.
+    #[test]
+    fn recent_hash_reads_zero_padded_words() {
+        let bytes: Vec<u8> = (0..=64u8).map(|i| 255 - i * 3).collect();
+        for n in 0..=RECENT_MAX {
+            let b = &bytes[..n];
+            let mut head = [0u8; 8];
+            let mut tail = [0u8; 8];
+            if n >= 8 {
+                head.copy_from_slice(&b[..8]);
+                tail.copy_from_slice(&b[n - 8..]);
+            } else {
+                head[..n].copy_from_slice(b);
+            }
+            const M: u64 = 0x9E37_79B9_7F4A_7C15;
+            for column_id in [0, 7, u32::MAX] {
+                let mut h = ((u64::from(column_id) << 32) | n as u64).wrapping_mul(M);
+                h = (h ^ u64::from_le_bytes(head)).wrapping_mul(M);
+                h = (h ^ u64::from_le_bytes(tail)).wrapping_mul(M);
+                assert_eq!(recent_hash(column_id, b), h, "length {n}");
+            }
+        }
+    }
+
+    /// Two keys that share a key-cache slot under different tags, so each
+    /// evicts the other: the second insert of an evicted key probes `staged`
+    /// again, stages nothing, and leaves the bytes as they were.
+    #[test]
+    fn an_evicted_key_is_not_staged_twice() {
+        let a = b"evicted".as_slice();
+        let slot = |t: &[u8]| recent_index(3, t, RECENT_KEY_BITS);
+        let tag = |t: &[u8]| (recent_hash(3, t) << RECENT_KEY_BITS) & !KEY_POS_MASK;
+        let b = (0..1_000_000u32)
+            .map(|i| format!("evictor {i}").into_bytes())
+            .find(|t| slot(t) == slot(a) && tag(t) != tag(a))
+            .expect("a key that shares the slot");
+        let key = |token: &[u8]| Op::Key {
+            column_id: 3,
+            token: token.to_vec(),
+        };
+        let ops = [key(a), key(&b), key(a), key(a), key(&b)];
+        let mut builder = BloomBuilder::new(29);
+        apply_new(&mut builder, &ops);
+        let c = builder.staging_counts();
+        assert_eq!((c.keys, c.keys_cached, c.probes, c.staged), (5, 1, 4, 2));
+        let (mine, oracle) = finish_both(29, &ops);
+        assert_eq!(mine, oracle);
+        let (once, _) = finish_both(29, &ops[..2]);
+        assert_eq!(mine, once);
+    }
+
+    /// A key staged past the arena limit is answered by the key cache as one
+    /// in the arena is, on its own bytes: a key with the same hash is not.
+    #[test]
+    fn keys_in_the_overflow_set_are_cached() {
+        let [a, b] = SHARED_SLOT;
+        let mut builder = BloomBuilder::with_staging(31, 0, false);
+        for token in [a, a, b, b, a] {
+            builder.insert(5, token);
+        }
+        builder.insert(6, a);
+        let c = builder.staging_counts();
+        assert_eq!((c.keys, c.keys_cached, c.probes, c.staged), (6, 2, 4, 3));
+        assert_eq!(builder.staged.overflow_keys.len(), 3);
+    }
+
+    /// Splitmix64 for the pools below.
+    fn next(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// `n` keys of 0 to 80 bytes under five columns. About half the pool is
+    /// families of four that differ only in bytes [`recent_hash`] does not
+    /// read, so a family shares a key-cache slot and its tag.
+    fn thrash_pool(n: usize, state: &mut u64) -> Vec<(u32, Vec<u8>)> {
+        let mut pool = Vec::with_capacity(n + 3);
+        while pool.len() < n {
+            let r = next(state);
+            let column_id = [0, 1, 2, 9, u32::MAX][(r % 5) as usize];
+            let len = (r >> 8) as usize % 81;
+            let mut token = Vec::with_capacity(len + 8);
+            while token.len() < len {
+                if r >> 63 == 0 {
+                    token.extend_from_slice(&next(state).to_le_bytes());
+                } else {
+                    token.extend_from_slice(format!("{:x} ", next(state) >> 36).as_bytes());
+                }
+            }
+            token.truncate(len);
+            if len > 17 && r >> 62 & 1 == 0 {
+                for m in 0..4 {
+                    token[len / 2] = b'a' + m;
+                    pool.push((column_id, token.clone()));
+                }
+            } else {
+                pool.push((column_id, token));
+            }
+        }
+        pool
+    }
+
+    proptest! {
+        // Each case stages tens of thousands of keys through four builders.
+        #![proptest_config(ProptestConfig::with_cases(12))]
+
+        // Byte-equal to the oracle in both finish forms over pools of 1 to 4
+        // times the key cache's slot count, which fill, overflow and thrash
+        // it: three draws in four come from an eighth of the pool, so keys
+        // both hit and are staged again after an eviction.
+        #[test]
+        fn a_thrashed_key_cache_matches_the_oracle(
+            quarters in 4usize..=16,
+            draw in any::<u64>(),
+            seed in any::<u64>(),
+        ) {
+            let mut state = draw;
+            let pool = thrash_pool((quarters << RECENT_KEY_BITS) / 4, &mut state);
+            let ops: Vec<Op> = (0..pool.len() * 2)
+                .map(|_| {
+                    let r = next(&mut state);
+                    let among = if r % 4 == 0 { pool.len() } else { pool.len() / 8 };
+                    let (column_id, bytes) = pool[(r >> 8) as usize % among].clone();
+                    if (r >> 2) % 4 == 0 {
+                        Op::Text {
+                            column_id,
+                            value: bytes,
+                            exact_max: EXACT_MAX,
+                            as_str: r >> 63 == 0,
+                        }
+                    } else {
+                        Op::Key {
+                            column_id,
+                            token: bytes,
+                        }
+                    }
+                })
+                .collect();
+            let mut builder = BloomBuilder::new(seed);
+            apply_new(&mut builder, &ops);
+            let c = builder.staging_counts();
+            prop_assert_eq!(c.keys_cached + c.probes, c.keys);
+            prop_assert!(c.keys_cached > 0 && c.probes > c.staged, "{:?}", c);
+            let (mine, oracle) = finish_both(seed, &ops);
+            prop_assert!(mine.0 == oracle.0, "finish bytes differ");
+            prop_assert!(mine.1 == oracle.1, "finish_exact bytes differ");
+        }
     }
 
     fn value_strategy() -> impl Strategy<Value = Vec<u8>> {
@@ -1770,6 +2115,9 @@ mod staged_keys_tests {
     /// The writer's exact-value cap (`EXACT_BLOOM_MAX` in ravel-logseg).
     const EXACT_MAX: usize = 64;
 
+    /// log2 of the key front cache's slot count before issue #5421.
+    const CURRENT_KEY_BITS: u32 = 9;
+
     /// The builder at the commit before issue #3853, front caches included.
     struct CurrentBuilder {
         seed: u64,
@@ -1799,9 +2147,9 @@ mod staged_keys_tests {
                 return;
             }
             if self.recent_keys.is_empty() {
-                self.recent_keys = vec![RecentSlot::EMPTY; 1 << RECENT_KEY_BITS];
+                self.recent_keys = vec![RecentSlot::EMPTY; 1 << CURRENT_KEY_BITS];
             }
-            let slot = recent_index(column_id, token, RECENT_KEY_BITS);
+            let slot = recent_index(column_id, token, CURRENT_KEY_BITS);
             if self.recent_keys[slot].holds(column_id, token) {
                 self.counts.keys_cached += 1;
                 return;
@@ -1976,7 +2324,8 @@ mod staged_keys_tests {
 
     proptest! {
         // Byte-equal to the current builder in both finish forms, with equal
-        // staging counts, over random insert sequences with duplicates, keys
+        // staging counts except that the larger key cache may move keys from
+        // `probes` to `keys_cached` and never back, over random insert sequences with duplicates, keys
         // longer than the recent-cache bound and than a one-byte arena length,
         // one token under two column ids, and empty tokens. `collide` gives
         // every key the same tag, so equal tags must still stage distinct
@@ -1996,7 +2345,12 @@ mod staged_keys_tests {
             let (mine, current, (mine_counts, current_counts)) = run(seed, limit, collide, &ops);
             prop_assert_eq!(mine.0, current.0);
             prop_assert_eq!(mine.1, current.1);
-            prop_assert_eq!(mine_counts, current_counts);
+            let shared = |c: StagingCounts| (c.texts, c.texts_skipped, c.keys, c.staged);
+            prop_assert_eq!(shared(mine_counts), shared(current_counts));
+            prop_assert!(mine_counts.probes <= current_counts.probes);
+            for c in [mine_counts, current_counts] {
+                prop_assert_eq!(c.keys_cached + c.probes, c.keys);
+            }
         }
     }
 
@@ -2047,8 +2401,11 @@ mod staged_keys_tests {
             .map(|&n| (0..n).map(|i| i as u8).collect())
             .collect();
         for (i, t) in tokens.iter().enumerate() {
-            assert!(staged.insert(i as u32, t));
-            assert!(!staged.insert(i as u32, t));
+            let (pos, new) = staged.insert(i as u32, t);
+            assert!(new);
+            assert_eq!(staged.insert(i as u32, t), (pos, false));
+            assert!(staged.holds(pos, i as u32, t));
+            assert!(!staged.holds(pos, i as u32 + 1, t));
         }
         let mut at = 0;
         for (i, t) in tokens.iter().enumerate() {

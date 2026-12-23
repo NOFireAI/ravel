@@ -61,11 +61,12 @@ fn cluster_staging_is_at_or_below_the_owned_page_loop() {
             texts: 93_901,
             texts_skipped: 65_596,
             keys: 410_111,
-            keys_cached: 85_992,
-            probes: 324_119,
+            keys_cached: 330_270,
+            probes: 79_841,
             staged: 52_763,
         }
     );
+    assert_eq!(c.keys_cached + c.probes, c.keys);
     assert!(c.texts <= OWNED_PAGE_TEXTS);
     assert!(c.texts - c.texts_skipped <= OWNED_PAGE_TOKENIZED);
     assert!(c.keys <= OWNED_PAGE_KEYS);

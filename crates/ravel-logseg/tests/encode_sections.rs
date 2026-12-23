@@ -218,10 +218,14 @@ fn bloom_staging_maps_each_staging_count_on_the_cluster_fixture() {
         stats.bloom,
         BloomStaging {
             keys: 410_111,
-            keys_cached: 85_992,
-            probes: 324_119,
+            keys_cached: 330_270,
+            probes: 79_841,
             staged: 52_763,
             hashed: 52_763,
         }
+    );
+    assert_eq!(
+        stats.bloom.keys_cached + stats.bloom.probes,
+        stats.bloom.keys
     );
 }
