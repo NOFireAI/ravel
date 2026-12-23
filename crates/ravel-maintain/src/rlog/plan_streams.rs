@@ -740,33 +740,55 @@ impl Prepared {
         workers: usize,
     ) -> Result<UnitPlan> {
         let Prepared { inputs, totals } = self;
-        let queue = Arc::new(RunQueue::new(inputs.streams, workers));
-        let workers = workers.min(queue.runs()).max(1);
         let inputs = Arc::new(inputs);
-        let stop = StopOnDrop(Arc::clone(&queue));
-        let steps = (0..workers).map(|_| {
-            let (inputs, queue) = (Arc::clone(&inputs), Arc::clone(&queue));
-            let stop = &stop;
-            async move {
-                let step = off_task(cpu, move || price_runs(&inputs, &queue)).await;
-                if step.is_err() {
-                    stop.0.stop();
-                }
-                step
-            }
-        });
-        let mut runs = Vec::with_capacity(queue.runs());
-        for step in join_all(steps).await {
-            runs.extend(step?);
-        }
-        let priced = in_stream_order(runs).map_err(|_| block_past_skip_index())?;
+        let (priced, stream_workers) = price_off_task(&inputs, cpu, workers).await?;
+        let priced = priced.map_err(|_| block_past_skip_index())?;
         let spacing = totals.spacing(config, &priced);
         let plan = off_task(cpu, move || totals.choose(&inputs, priced, spacing)).await??;
         Ok(UnitPlan {
             plan,
-            stream_workers: workers,
+            stream_workers,
         })
     }
+
+    /// Every stream's figures, priced off the calling task.
+    #[cfg(test)]
+    pub(super) async fn stream_figures_off_task(
+        self,
+        cpu: &UnitCpu,
+        workers: usize,
+    ) -> Result<std::result::Result<Vec<StreamFigures>, UnframedBlock>> {
+        let (priced, _) = price_off_task(&Arc::new(self.inputs), cpu, workers).await?;
+        Ok(priced.map(|priced| priced.streams))
+    }
+}
+
+/// The stream pass on up to `workers` steps at once, and the count it used
+/// ([`Prepared::finish_off_task`]).
+async fn price_off_task(
+    inputs: &Arc<StreamInputs>,
+    cpu: &UnitCpu,
+    workers: usize,
+) -> Result<(std::result::Result<PricedStreams, UnframedBlock>, usize)> {
+    let queue = Arc::new(RunQueue::new(inputs.streams, workers));
+    let workers = workers.min(queue.runs()).max(1);
+    let stop = StopOnDrop(Arc::clone(&queue));
+    let steps = (0..workers).map(|_| {
+        let (inputs, queue) = (Arc::clone(inputs), Arc::clone(&queue));
+        let stop = &stop;
+        async move {
+            let step = off_task(cpu, move || price_runs(&inputs, &queue)).await;
+            if step.is_err() {
+                stop.0.stop();
+            }
+            step
+        }
+    });
+    let mut runs = Vec::with_capacity(queue.runs());
+    for step in join_all(steps).await {
+        runs.extend(step?);
+    }
+    Ok((in_stream_order(runs), workers))
 }
 
 impl Totals {
@@ -879,5 +901,75 @@ impl Totals {
             input_records,
             input_blocks,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn run(estimates: &[u64], largest_block: u64, decoded_rows: u64) -> PricedStreams {
+        PricedStreams {
+            streams: estimates
+                .iter()
+                .map(|&estimate| StreamFigures {
+                    estimate,
+                    d3_resident: 0,
+                    d3_fetched: 0,
+                })
+                .collect(),
+            largest_block,
+            decoded_rows,
+        }
+    }
+
+    /// Runs that finished in another order come out in stream order, with the
+    /// largest block and the decoded rows of all of them. The largest block is
+    /// in the middle run.
+    #[test]
+    fn runs_join_in_stream_order_whatever_order_they_finished_in() {
+        let runs = vec![
+            (2, Ok(run(&[5], 3, 100))),
+            (0, Ok(run(&[1, 2], 7, 10))),
+            (1, Ok(run(&[3, 4], 9, 1))),
+        ];
+        let all = in_stream_order(runs).expect("no run failed");
+        let estimates: Vec<u64> = all.streams.iter().map(|s| s.estimate).collect();
+        assert_eq!(estimates, [1, 2, 3, 4, 5]);
+        assert_eq!(all.largest_block, 9);
+        assert_eq!(all.decoded_rows, 111);
+    }
+
+    /// Of several failed runs, the earliest in stream order gives the error.
+    #[test]
+    fn the_first_failed_run_in_stream_order_gives_the_error() {
+        let failed = |stream, input| UnframedBlock { stream, input };
+        let runs = vec![
+            (3, Err(failed(9, 0))),
+            (0, Ok(run(&[1], 1, 1))),
+            (1, Err(failed(4, 6))),
+        ];
+        assert_eq!(in_stream_order(runs).expect_err("two failed"), failed(4, 6));
+    }
+
+    /// A stopped queue hands out nothing more, and the runs it hands out cover
+    /// every stream once, in order.
+    #[test]
+    fn a_queue_covers_every_stream_once_and_stops() {
+        for (streams, workers) in [(0, 1), (1, 3), (7, 2), (200, 3), (1_221, 3)] {
+            let queue = RunQueue::new(streams, workers);
+            let mut next = 0;
+            while let Some((_, run)) = queue.claim() {
+                assert_eq!(run.start, next, "{streams} streams, {workers} workers");
+                assert!((1..=MAX_RUN_STREAMS).contains(&run.len()));
+                next = run.end;
+            }
+            assert_eq!(next, streams, "{workers} workers");
+        }
+        let queue = RunQueue::new(200, 3);
+        assert!(queue.claim().is_some());
+        queue.stop();
+        assert!(queue.claim().is_none());
     }
 }
