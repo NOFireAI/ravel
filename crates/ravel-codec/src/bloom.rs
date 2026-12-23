@@ -153,21 +153,39 @@ fn recent_index(column_id: u32, bytes: &[u8], bits: u32) -> usize {
 }
 
 /// The front caches' hash of `(column_id, bytes)`, from the column id, the
-/// length and the first and last 8 bytes only.
+/// length and the first and last 8 bytes only (all of them, zero-padded, when
+/// there are fewer than 8).
 fn recent_hash(column_id: u32, bytes: &[u8]) -> u64 {
     const M: u64 = 0x9E37_79B9_7F4A_7C15;
     let n = bytes.len();
-    let mut head = [0u8; 8];
-    let mut tail = [0u8; 8];
-    if n >= 8 {
-        head.copy_from_slice(&bytes[..8]);
-        tail.copy_from_slice(&bytes[n - 8..]);
-    } else {
-        head[..n].copy_from_slice(bytes);
-    }
+    let (head, tail) = match (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
+        (Some(head), Some(tail)) => (u64::from_le_bytes(*head), u64::from_le_bytes(*tail)),
+        _ => (padded_word(bytes), 0),
+    };
     let mut h = ((u64::from(column_id) << 32) | n as u64).wrapping_mul(M);
-    h = (h ^ u64::from_le_bytes(head)).wrapping_mul(M);
-    (h ^ u64::from_le_bytes(tail)).wrapping_mul(M)
+    h = (h ^ head).wrapping_mul(M);
+    (h ^ tail).wrapping_mul(M)
+}
+
+/// `bytes`, fewer than 8 of them, zero-padded to a little-endian `u64`. Reads
+/// overlapping fixed-size pieces: a copy of a length known only at run time
+/// is a `memcpy` call, about 4% of a block's staging and finish CPU
+/// (benchmarks/logs-ingest-cpu/bloom-front-cache-5421.md).
+fn padded_word(bytes: &[u8]) -> u64 {
+    let n = bytes.len();
+    if let (Some(a), Some(b)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+        let (a, b) = (u32::from_le_bytes(*a), u32::from_le_bytes(*b));
+        return u64::from(a) | (u64::from(b) << (8 * (n - 4)));
+    }
+    match bytes {
+        [] => 0,
+        [first, .., last] => {
+            u64::from(*first)
+                | (u64::from(bytes[n / 2]) << (8 * (n / 2)))
+                | (u64::from(*last) << (8 * (n - 1)))
+        }
+        [only] => u64::from(*only),
+    }
 }
 
 /// The three 64-bit hashes for a `(column_id, token)` key under `seed`,
@@ -1785,10 +1803,10 @@ mod front_cache_tests {
         );
     }
 
-    /// The counts no front-cache geometry may move, over a fixed sequence
-    /// with more distinct keys than the key cache holds. `keys`, `staged`,
-    /// `texts` and `texts_skipped` are pinned from the builder at commit
-    /// a0ce462, which answered 84,847 of the keys from its cache.
+    /// The counts no key-cache geometry may move, over a fixed sequence that
+    /// evicts and restages keys. `keys`, `staged`, `texts` and `texts_skipped`
+    /// are pinned from the builder at commit a0ce462, whose 512-slot key cache
+    /// answered 84,847 of the keys.
     #[test]
     fn the_key_cache_moves_only_cached_and_probes() {
         let mut builder = BloomBuilder::new(23);
@@ -1811,7 +1829,7 @@ mod front_cache_tests {
             "{c:?}"
         );
         assert_eq!(c.keys_cached + c.probes, c.keys);
-        assert!(c.keys_cached >= 84_847, "{c:?}");
+        assert_eq!(c.keys_cached, 106_122, "up from 84,847");
     }
 
     /// The struct doc's arithmetic: 16,384 key slots of 8 bytes and 256 value
@@ -1856,6 +1874,32 @@ mod front_cache_tests {
             key_slots,
             "the key cache is allocated once"
         );
+    }
+
+    /// [`recent_hash`] is a function of the zero-padded first word, the last
+    /// word and the length, whichever way it loads them, so a value keeps its
+    /// value-cache slot.
+    #[test]
+    fn recent_hash_reads_zero_padded_words() {
+        let bytes: Vec<u8> = (0..=64u8).map(|i| 255 - i * 3).collect();
+        for n in 0..=RECENT_MAX {
+            let b = &bytes[..n];
+            let mut head = [0u8; 8];
+            let mut tail = [0u8; 8];
+            if n >= 8 {
+                head.copy_from_slice(&b[..8]);
+                tail.copy_from_slice(&b[n - 8..]);
+            } else {
+                head[..n].copy_from_slice(b);
+            }
+            const M: u64 = 0x9E37_79B9_7F4A_7C15;
+            for column_id in [0, 7, u32::MAX] {
+                let mut h = ((u64::from(column_id) << 32) | n as u64).wrapping_mul(M);
+                h = (h ^ u64::from_le_bytes(head)).wrapping_mul(M);
+                h = (h ^ u64::from_le_bytes(tail)).wrapping_mul(M);
+                assert_eq!(recent_hash(column_id, b), h, "length {n}");
+            }
+        }
     }
 
     /// Two keys that share a key-cache slot under different tags, so each
