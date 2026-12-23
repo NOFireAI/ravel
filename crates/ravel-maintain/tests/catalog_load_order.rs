@@ -1,6 +1,8 @@
-//! The load of a compaction unit's input catalogs (issue #5420), driven
-//! through `compact_bucket` over a store that answers the inputs' GETs out of
-//! input order on tokio's paused clock.
+//! A compaction unit's two bursts of small reads (issue #5420), its input
+//! commit records and its input catalogs: how many of each are in flight, and
+//! that neither the width nor the order they finish in reaches the output.
+//! Driven through `compact_bucket` over a store that holds each GET for a
+//! scheduled time on tokio's paused clock.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 mod common;
@@ -11,8 +13,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::*;
 use ravel_maintain::{
-    Bucket, CompactionOutcome, CompactorConfig, FixedClock, MergeMemoryTracker, PublishOutcome,
-    compact_bucket,
+    Bucket, CompactionOutcome, CompactorConfig, FixedClock, MergeMemoryTracker, MigrateOutcome,
+    PublishOutcome, RequestLedger, compact_bucket, migrate_bucket_format,
 };
 use ravel_object_store::fault::{
     FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
@@ -37,6 +39,11 @@ fn data_key_part(index: u64) -> String {
 /// The input a data object key belongs to.
 fn input_of(key: &str) -> Option<u64> {
     (0..16).find(|i| key.contains(&data_key_part(*i)))
+}
+
+/// The input a data object key or a commit record key belongs to.
+fn writer_of(key: &str) -> Option<u64> {
+    (0..16).find(|i| key.contains(&format!("/{}.", writer(*i))))
 }
 
 /// Seed `inputs` inputs that all carry the same series, stream or trace at the
@@ -148,9 +155,121 @@ async fn a_slow_first_input_keeps_the_other_reads_at_the_cap() {
     }
 }
 
-/// A unit whose catalog reads finish in reverse and in a scrambled order writes
-/// the objects, record included, that a unit reading one catalog at a time
-/// writes, and for metrics holds the same label heap.
+/// Hold every GET for the same time, so a burst fills its width at once.
+fn even_store() -> ScheduledStore<MemoryStore> {
+    ScheduledStore::new(
+        MemoryStore::new(),
+        Box::new(|_: &str| Duration::from_millis(7)),
+    )
+}
+
+/// The most commit record GETs, and the most catalog loads, the store had in
+/// flight at once. Each load is counted at its first GET, which is that
+/// input's first data GET; the merge's block reads come after it.
+fn widths(store: &ScheduledStore<MemoryStore>) -> (usize, usize) {
+    let records = store.record_gets().iter().map(|g| g.in_flight).max();
+    let mut data = store.data_gets();
+    data.sort_by_key(|g| g.issued);
+    let mut begun = std::collections::BTreeSet::new();
+    data.retain(|g| begun.insert(input_of(&g.key)));
+    let loads = data.iter().map(|g| g.in_flight).max();
+    (records.unwrap_or(0), loads.unwrap_or(0))
+}
+
+/// `(input_read_concurrency, metadata_read_concurrency, width)` over twelve
+/// inputs: unset at two values of the first, then set above it, below it and
+/// above the inputs.
+const WIDTHS: [(usize, Option<usize>, usize); 5] = [
+    (4, None, 4),
+    (7, None, 7),
+    (4, Some(9), 9),
+    (4, Some(2), 2),
+    (4, Some(64), 12),
+];
+
+/// The commit record reads and the catalog loads of a unit each reach exactly
+/// `metadata_read_concurrency` in flight, or `input_read_concurrency` when it
+/// is unset, or the inputs when they are fewer. The store and the run's ledger
+/// agree on both figures.
+///
+/// Fails against record reads left at `input_read_concurrency` and against an
+/// unset width that is a constant.
+#[tokio::test(start_paused = true)]
+async fn both_metadata_bursts_reach_the_resolved_width() {
+    const INPUTS: u64 = 12;
+    for signal in SIGNALS {
+        for (input_read_concurrency, metadata_read_concurrency, width) in WIDTHS {
+            let what = format!(
+                "{signal:?}: {input_read_concurrency}, metadata {metadata_read_concurrency:?}"
+            );
+            let store = even_store();
+            let bucket = seed_ties(&store.inner, signal, INPUTS).await;
+            let ledger = RequestLedger::new();
+            let config = CompactorConfig {
+                input_read_concurrency,
+                metadata_read_concurrency,
+                request_ledger: Some(ledger.clone()),
+                ..CompactorConfig::default()
+            };
+            compact(&store, &bucket, &config).await;
+
+            assert_eq!(widths(&store), (width, width), "{what}");
+            let latency = ledger.latency_report();
+            assert_eq!(
+                (
+                    latency.record_reads_in_flight_max,
+                    latency.catalog_load_in_flight_max
+                ),
+                (width as u64, width as u64),
+                "{what}"
+            );
+            assert_eq!(store.record_gets().len() as u64, INPUTS, "{what}");
+            assert!(
+                store.delays() >= (store.record_gets().len() + store.data_gets().len()) as u64,
+                "{what}: every one of those GETs was held"
+            );
+        }
+    }
+}
+
+/// A format migration's rewrite of a bucket reads its commit records, before
+/// and after its claim step, and its catalogs at the same width.
+///
+/// Fails, in the row below `input_read_concurrency`, against either record
+/// read left at `input_read_concurrency`.
+#[tokio::test(start_paused = true)]
+async fn a_migrated_bucket_reads_at_the_resolved_width() {
+    const INPUTS: u64 = 12;
+    for (input_read_concurrency, metadata_read_concurrency, width) in WIDTHS {
+        let store = even_store();
+        let bucket = seed_ties(&store.inner, Signal::Logs, INPUTS).await;
+        let config = CompactorConfig {
+            input_read_concurrency,
+            metadata_read_concurrency,
+            ..CompactorConfig::default()
+        };
+        let clock = FixedClock::new(sealed_now_ns());
+        let outcome = migrate_bucket_format(&store, &clock, &config, &bucket, u32::MAX)
+            .await
+            .expect("migrate");
+        assert!(
+            matches!(outcome, MigrateOutcome::Rewritten { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(store.record_gets().len() as u64, 2 * INPUTS);
+        assert_eq!(
+            widths(&store),
+            (width, width),
+            "{input_read_concurrency}, metadata {metadata_read_concurrency:?}"
+        );
+    }
+}
+
+/// A unit whose commit record and catalog reads finish in reverse and in a
+/// scrambled order, at any `input_read_concurrency` and any
+/// `metadata_read_concurrency`, writes the objects, record included, that a
+/// unit reading one input at a time writes, and for metrics holds the same
+/// label heap.
 ///
 /// Fails against a fan-out that returns the catalogs in completion order.
 #[tokio::test(start_paused = true)]
@@ -158,17 +277,27 @@ async fn the_unit_writes_the_same_objects_in_any_completion_order() {
     const INPUTS: u64 = 9;
     for signal in SIGNALS {
         let mut runs = Vec::new();
-        for (concurrency, order) in [(1usize, 0u64), (4, 8), (9, 8), (4, 4), (9, 4)] {
+        for (concurrency, metadata, order) in [
+            (1usize, None, 0u64),
+            (4, None, 8),
+            (9, None, 8),
+            (4, None, 4),
+            (9, None, 4),
+            (1, Some(9), 8),
+            (4, Some(64), 4),
+            (9, Some(3), 8),
+        ] {
             // Input i waits (i * order) mod 9 steps: 8 reverses the inputs, 4
             // scrambles them and 0 answers them all alike.
             let schedule = move |key: &str| {
-                Duration::from_millis(input_of(key).map_or(0, |i| 5 + (i * order) % INPUTS))
+                Duration::from_millis(writer_of(key).map_or(0, |i| 5 + (i * order) % INPUTS))
             };
             let store = ScheduledStore::new(MemoryStore::new(), Box::new(schedule));
             let bucket = seed_ties(&store.inner, signal, INPUTS).await;
             let tracker = MergeMemoryTracker::new();
             let config = CompactorConfig {
                 input_read_concurrency: concurrency,
+                metadata_read_concurrency: metadata,
                 merge_memory_tracker: Some(tracker.clone()),
                 ..CompactorConfig::default()
             };

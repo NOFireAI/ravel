@@ -107,7 +107,7 @@ use crate::read::{
 };
 use crate::request_ledger::{
     PrespillStep, RequestLedger, RequestPhase, note_catalog_load_wall, note_get, note_prespill,
-    request_timer, start_prespill,
+    note_record_reads_in_flight, request_timer, start_prespill,
 };
 use crate::rlog::RlogCodec;
 use crate::rspan_codec::SpanCodec;
@@ -329,6 +329,7 @@ pub(crate) fn emit_ledger_report(ledger: &RequestLedger, bucket: &Bucket, ok: bo
         record_read_timed_requests = l.record_read.timed_requests,
         record_read_latency_ns_sum = l.record_read.latency_ns_sum,
         record_read_latency_ns_max = l.record_read.latency_ns_max,
+        record_reads_in_flight_max = l.record_reads_in_flight_max,
         catalog_read_timed_requests = l.catalog_read.timed_requests,
         catalog_read_latency_ns_sum = l.catalog_read.latency_ns_sum,
         catalog_read_latency_ns_max = l.catalog_read.latency_ns_max,
@@ -396,7 +397,7 @@ async fn load_then_rewrite<C: SegmentCodec>(
         store,
         bucket,
         commit_keys,
-        config.input_read_concurrency,
+        config.resolved_metadata_read_concurrency(),
         config.request_ledger.as_ref(),
     )
     .await?;
@@ -664,8 +665,8 @@ async fn rewrite_and_publish_guarded<C: SegmentCodec>(
     // Catalogs aligned one-to-one with `inputs` (canonical order): the merge
     // relies on that alignment for deterministic tie-breaking, same as
     // compaction's pipeline. `load_in_input_order` keeps that alignment while
-    // `input_read_concurrency` catalog loads are in flight, whatever order they
-    // finish in.
+    // up to the metadata read width of catalog loads are in flight, whatever
+    // order they finish in.
     //
     // The futures are built in a plain loop rather than a `.map()` closure:
     // a closure returning a future that borrows its `&InputRecord` argument is
@@ -681,7 +682,7 @@ async fn rewrite_and_publish_guarded<C: SegmentCodec>(
         let mut load_state = C::LoadState::default();
         let loaded = load_in_input_order(
             pending,
-            config.input_read_concurrency,
+            config.resolved_metadata_read_concurrency(),
             ledger,
             |catalog: &mut C::Catalog| C::admit_catalog(config, &mut load_state, catalog),
         )
@@ -1023,7 +1024,7 @@ async fn migrate_bucket_format_scoped(
         store,
         bucket,
         &planning_keys,
-        config.input_read_concurrency,
+        config.resolved_metadata_read_concurrency(),
         ledger,
     )
     .await?;
@@ -1667,6 +1668,7 @@ async fn read_compaction_records(
 ) -> Result<Vec<(String, CompactionRecord)>> {
     let mut records = Vec::with_capacity(record_keys.len());
     for key in record_keys {
+        note_record_reads_in_flight(ledger, 1);
         let timer = request_timer(ledger);
         let got = store.get(key, GetRange::Full).await;
         note_get(ledger, RequestPhase::RecordRead, timer, &got);
@@ -1742,8 +1744,8 @@ async fn reencode_and_publish(
                     }
                 })
                 .collect();
-            let loaded =
-                load_in_input_order(pending, config.input_read_concurrency, ledger, |_| {}).await;
+            let width = config.resolved_metadata_read_concurrency();
+            let loaded = load_in_input_order(pending, width, ledger, |_| {}).await;
             note_catalog_load_wall(ledger, load_wall);
             let catalogs = loaded?;
             let mut indexed_fields: Vec<String> = catalogs
@@ -1794,8 +1796,8 @@ async fn reencode_and_publish(
                     }
                 })
                 .collect();
-            let loaded =
-                load_in_input_order(pending, config.input_read_concurrency, ledger, |_| {}).await;
+            let width = config.resolved_metadata_read_concurrency();
+            let loaded = load_in_input_order(pending, width, ledger, |_| {}).await;
             note_catalog_load_wall(ledger, load_wall);
             let catalogs = loaded?;
             let parts = crate::rspan_codec::merge(

@@ -37,9 +37,9 @@ const WAITING_PER_LOAD: usize = 4;
 ///
 /// The first failure to finish ends the fan-out. No further load starts, and
 /// the loads in flight are polled without waiting and then dropped. The error
-/// returned is that of the lowest input index among the failures seen by then. A load of an earlier input that was still
-/// waiting on the store is not waited for, so its failure, had it come, is not
-/// reported.
+/// returned is that of the lowest input index among the failures seen by then.
+/// A load of an earlier input that was still waiting on the store is not
+/// waited for, so its failure, had it come, is not reported.
 ///
 /// The largest number of loads in flight at once goes into `ledger`
 /// ([`crate::RunLatencyReport::catalog_load_in_flight_max`]).
