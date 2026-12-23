@@ -3909,6 +3909,8 @@ mod pacing_tests {
     use crate::build::OUTPUT_FORMAT_VERSION;
     use crate::request_ledger::{PrespillStep, RequestLedger, RunRequestReport};
 
+    mod record_keep;
+
     const SHARD: u32 = 7;
     const HOUR: u32 = 495_000;
     const NS_PER_HOUR: i64 = 3_600_000_000_000;
@@ -6122,7 +6124,9 @@ mod pacing_tests {
     /// records and is deferred, and the 5 later hours are neither listed nor
     /// read; on the next pass, still without a slot, the deferred hour is
     /// deferred again before its LIST, so the shard reads nothing. Once the
-    /// slot is free, every hour is listed, read and compacted.
+    /// slot is free, every hour is listed and compacted, the deferred one on
+    /// the 2 records its first deferral kept (issue #5446) and the others on
+    /// records they read.
     #[tokio::test]
     async fn a_deferred_unit_stops_its_shards_maintain_pass() {
         let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
@@ -6208,6 +6212,12 @@ mod pacing_tests {
             "the tenant config GET and the shard's hour LIST only"
         );
         assert_eq!(report.compacted, hours);
+        // Where assertions evaluate, a winning publish reads its record back
+        // once more (`assert_record_is_ours`).
+        let read_back = u64::from(ravel_invariant::EVALUATES);
+        let mut free_record_gets = vec![2 + read_back; hours];
+        // The first hour's 2 commit records were kept by its deferral.
+        free_record_gets[0] = read_back;
         assert_eq!(
             free,
             PassRequests {
@@ -6215,15 +6225,13 @@ mod pacing_tests {
                 cursor_requests: 0,
                 hour_lists: 1,
                 bucket_lists: vec![2; hours],
-                // Where assertions evaluate, a winning publish reads its
-                // record back once more (`assert_record_is_ours`).
-                record_gets: vec![2 + u64::from(ravel_invariant::EVALUATES); hours],
+                record_gets: free_record_gets,
                 object_gets: 4 * u64::from(PENDING_HOURS),
                 part_puts: u64::from(PENDING_HOURS),
                 record_puts: vec![1; hours],
                 other: Vec::new(),
             },
-            "every hour listed, read, merged and published"
+            "every hour listed, merged and published, and every hour but the deferred one read"
         );
         assert_eq!(
             (
