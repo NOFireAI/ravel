@@ -1832,7 +1832,13 @@ storage, as two `INFO` lines written when the run ends. Both carry `bucket`
   `<phase>_timed_requests`, `<phase>_latency_ns_sum` and
   `<phase>_latency_ns_max`. `record_reads_in_flight_max`, beside the
   `record_read` figures, is the largest number of commit record GETs in flight
-  at once. Three figures cover the load of the inputs'
+  at once. `record_reads_reused` is the number of commit records the unit took
+  from memory, where an earlier attempt that unit admission deferred had left
+  them (see [Unit
+  admission](#compaction-lifetime-deadline-checks-and-unit-admission)), and 0
+  for a unit that read its records from the store. When it is not 0, the unit
+  read no commit record: `record_read_timed_requests` and
+  `record_reads_in_flight_max` are 0. Three figures cover the load of the inputs'
   catalogs. `catalog_load_wall_ns` is the wall time of that load, from just
   before its first read to the last catalog admitted, or to the load that
   failed it, and 0 for a run that loaded none. `catalog_load_in_flight_max`
@@ -1877,7 +1883,7 @@ interval is the exception for a large unit, as its row says.
 |---|---|
 | `prespill_listing_wall_ns` | The planning LIST, every page. |
 | `prespill_gates_wall_ns` | Checks the listing and picks the commit records to read. CPU. |
-| `prespill_record_reads_wall_ns` | Reads the input commit records, from the start of the first read to the end of the last. It is a wall time, so it can be far below `record_read_latency_ns_sum`. |
+| `prespill_record_reads_wall_ns` | Reads the input commit records, from the start of the first read to the end of the last. It is a wall time, so it can be far below `record_read_latency_ns_sum`. For a unit that took its records from memory (`record_reads_reused` above 0) it is the time that took. |
 | `prespill_admit_and_claim_wall_ns` | Orders the inputs, admits the unit, reads the format floor and takes the claim. The unit's plan line and its `compaction merge started` line are logged at the end. |
 | `prespill_validate_and_hash_wall_ns` | Checks the input records and hashes the input set. CPU. |
 | `prespill_input_set_checkpoint_wall_ns` | Checks the claim, renewing it when due, and queues the catalog loads. |
@@ -2319,6 +2325,16 @@ listed and read on every tick before. The warn line says which case it was:
 merged", or "nothing read". If the learned shapes the deferral is kept with
 (256 buckets per process) have dropped the unit, the tick reads it first
 and then defers it.
+
+A unit deferred after it read its commit records leaves them in the
+process's memory for its next attempt; `kept_records` on the warn line is how
+many. The process keeps the records of at most 4 units and at most 64 MiB of
+them, counted as each record's key length plus its encoded length, and evicts
+the oldest unit's first. The next attempt still lists the bucket, and uses the
+kept records only when the commit record keys it would read, those left once
+the late-commit fence has set late records aside, are exactly the keys the
+kept records were read for. On any difference it drops them and reads every
+record from the store. Kept records are used once, and a restart loses them.
 
 A two-level merge's wall time is set by its level worker counts, not by the
 cores it is given, and its level-2 worker count `W2` is set by memory: the

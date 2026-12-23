@@ -496,8 +496,7 @@ async fn as_many_keys_with_one_changed_do_not_reuse() {
 ///   reverse, leaves the listed keys as they were and changes the planning
 ///   keys, and the second attempt reads the store.
 ///
-/// Fails, in all three, against a keep that compares the listing's
-/// `commit_keys`.
+/// Fails against a keep that compares the listing's `commit_keys`.
 #[tokio::test(start_paused = true)]
 async fn with_the_fence_on_the_planning_keys_decide() {
     let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
