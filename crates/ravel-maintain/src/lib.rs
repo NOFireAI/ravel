@@ -56,6 +56,7 @@ pub mod erasure_rewrite;
 pub mod error;
 mod format_floor;
 pub mod gc_config;
+mod kept_records;
 pub mod late_commit;
 pub mod late_writes;
 pub mod legal_hold;

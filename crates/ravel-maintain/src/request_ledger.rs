@@ -400,6 +400,12 @@ pub struct RunLatencyReport {
     /// 2 re-encode reads its compaction records one at a time. Zero for a run
     /// that read no record.
     pub record_reads_in_flight_max: u64,
+    /// The input commit records a compaction took from memory, kept there by
+    /// an earlier attempt of the bucket that unit admission deferred after its
+    /// read, in place of reading them. Such a run issues no
+    /// [`Self::record_read`] request; a run that read its records from the
+    /// store reports 0.
+    pub record_reads_reused: u64,
     /// Per-input catalog reads ([`RequestPhase::CatalogRead`]). Its sum adds
     /// up requests that were in flight together, so it is not comparable to
     /// [`Self::catalog_load_wall_ns`].
@@ -466,7 +472,9 @@ pub struct PrespillWalls {
     /// of the last, with the decode and key check each record gets on the
     /// driving task as its read lands. A format migration reads the records
     /// twice, before and after its claim, and both walls are here. A force 2
-    /// re-encode reads the bucket's compaction records instead.
+    /// re-encode reads the bucket's compaction records instead. For a run that
+    /// took its records from memory ([`RunLatencyReport::record_reads_reused`])
+    /// it is the lookup and the comparison of the planning commit keys.
     pub record_reads_wall_ns: u64,
     /// From the last record read to the start of the rewrite: ordering the
     /// inputs, admission, the compat and format-floor reads and the claim.
@@ -590,6 +598,7 @@ struct RequestLedgerInner {
     #[cfg(test)]
     prespill_steps: Mutex<Vec<PrespillStep>>,
     record_reads_in_flight_max: AtomicU64,
+    record_reads_reused: AtomicU64,
     catalog_load_in_flight_max: AtomicU64,
     catalog_decode_ns_sum: AtomicU64,
     part_put_retries: AtomicU64,
@@ -836,6 +845,14 @@ impl RequestLedger {
             .fetch_max(in_flight, Ordering::Relaxed);
     }
 
+    /// Account `records` commit records taken from memory
+    /// ([`RunLatencyReport::record_reads_reused`]).
+    fn record_record_reads_reused(&self, records: u64) {
+        self.inner
+            .record_reads_reused
+            .fetch_add(records, Ordering::Relaxed);
+    }
+
     /// Account `in_flight` catalog loads in flight at once
     /// ([`RunLatencyReport::catalog_load_in_flight_max`]).
     fn record_catalog_loads_in_flight(&self, in_flight: u64) {
@@ -871,6 +888,7 @@ impl RequestLedger {
                 .inner
                 .record_reads_in_flight_max
                 .load(Ordering::Relaxed),
+            record_reads_reused: self.inner.record_reads_reused.load(Ordering::Relaxed),
             catalog_read: read(RequestPhase::CatalogRead),
             prespill: self.prespill_walls(),
             catalog_load_wall_ns: self.inner.step_wall_ns[PrespillStep::CatalogLoad as usize]
@@ -949,6 +967,7 @@ impl RequestLedger {
         self.inner
             .record_reads_in_flight_max
             .store(0, Ordering::Relaxed);
+        self.inner.record_reads_reused.store(0, Ordering::Relaxed);
         self.inner
             .catalog_load_in_flight_max
             .store(0, Ordering::Relaxed);
@@ -1278,6 +1297,14 @@ pub(crate) fn note_catalog_load_wall(ledger: Option<&RequestLedger>, timer: Requ
 pub(crate) fn note_record_reads_in_flight(ledger: Option<&RequestLedger>, in_flight: u64) {
     if let Some(l) = ledger {
         l.record_record_reads_in_flight(in_flight);
+    }
+}
+
+/// Record that a run took `records` commit records from memory in place of
+/// reading them into `ledger` if one is installed.
+pub(crate) fn note_record_reads_reused(ledger: Option<&RequestLedger>, records: usize) {
+    if let Some(l) = ledger {
+        l.record_record_reads_reused(records as u64);
     }
 }
 
@@ -1643,6 +1670,7 @@ mod tests {
         for in_flight in [1, 2, 3, 2] {
             note_record_reads_in_flight(Some(ledger), in_flight);
         }
+        note_record_reads_reused(Some(ledger), 6);
         note_catalog_load_wall(Some(ledger), wall);
     }
 
@@ -1679,6 +1707,7 @@ mod tests {
                 coordinate: latency(3, 30, 30),
                 catalog_load_wall_ns: 40 * MS,
                 record_reads_in_flight_max: 3,
+                record_reads_reused: 6,
                 catalog_load_in_flight_max: 2,
                 catalog_decode_ns_sum: 19 * MS,
                 ..RunLatencyReport::default()
