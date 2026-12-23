@@ -1253,10 +1253,11 @@ maintenance loop (`--mode maintain`, or `--mode all` without
 it on; the later of the two wins. `ravel-cli maintain compact-bucket` and
 `compact-tenant` keep it off, and no `ravel-cli` flag turns it on. When it is
 on, only a compaction unit that would otherwise take the two-level merge
-reaches it: a unit that merges in one pass keeps that merge, and rewrites and
-erasure rewrites never reach the route. It uses the two-level merge's scratch
-directory, lock and admission. A unit is admitted only when 3 times its
-stored input bytes is free (the compactor setting
+reaches it: a unit that merges in one pass keeps that merge unless the
+compactor setting `rlog_scatter_min_unit_rows` is set (see **Fallback**
+below), and rewrites and erasure rewrites never reach the route. It uses the
+two-level merge's scratch directory, lock and admission. A unit is admitted
+only when 3 times its stored input bytes is free (the compactor setting
 `rlog_scatter_scratch_need_percent`, 300 by default; no flag sets it), and
 every extent write is charged, cumulatively, against that need and against
 `--maintain-scratch-max-bytes` when set. The two-level merge keeps its own
@@ -1278,12 +1279,20 @@ it would have had with the route off. A unit directory the route fails to
 remove stays counted until the next process to lock the directory reclaims
 it. Every refusal comes before the route's first segment PUT. A refusal
 logs one info line, `scatter route refused the unit; the two-level merge
-builds it`, with the bucket, `reason`, `detail`, `rows_read` and `unit_rows`.
-`rows_read` is absent when the spill stopped partway. An error that is not a
-refusal fails the run exactly as a two-level merge error would, and does not
-fall back: a store error, a scratch I/O error, or a deadline check that
-abandons the run. A spill whose row total differs from the inputs' footers is
-such an error, not a refusal.
+builds it`, with the bucket, `reason`, `detail`, `rows_read`, `unit_rows` and
+`fallback`. `rows_read` is absent when the spill stopped partway. `fallback`
+names the merge that then builds the unit, and the message names the same one:
+
+- `two_level`: the two-level merge. This is the value for every unit when the
+  compactor setting `rlog_scatter_min_unit_rows` is unset, as it is by default.
+- `single_level`: the single-level merge. That setting sends the route some
+  units the single-level merge would build, and such a unit goes back to that
+  merge when the route refuses it. No flag sets it and no binary does.
+
+An error that is not a refusal fails the run exactly as a two-level merge
+error would, and does not fall back: a store error, a scratch I/O error, or a
+deadline check that abandons the run. A spill whose row total differs from the
+inputs' footers is such an error, not a refusal.
 
 | `reason` | When |
 |---|---|

@@ -313,14 +313,16 @@ pub struct RunRequestReport {
     /// holds at once, the open one included (ADR-3853 D3); zero for a
     /// single-level merge. Not a request count.
     pub encode_builders: u64,
-    /// Records the one-pass scatter route (ADR-3853 S2) published for a
-    /// unit bound for the two-level merge; zero when the route was off, was
-    /// not reached, or refused the unit. Not a request count.
+    /// Records the one-pass scatter route (ADR-3853 S2) published, for a
+    /// unit bound for the two-level merge or one
+    /// [`crate::CompactorConfig::rlog_scatter_min_unit_rows`] widened the
+    /// route to; zero when the route was off, was not reached, or refused the
+    /// unit. Not a request count.
     pub scatter_rows: u64,
-    /// Records of a unit the scatter route refused and handed to the
-    /// two-level merge, whatever share of them it had read when it refused;
-    /// zero when the route was off, was not reached, or published the unit.
-    /// Not a request count.
+    /// Records of a unit the scatter route refused and handed to the merge
+    /// the unit runs without the route, two-level or single-level, whatever
+    /// share of them it had read when it refused; zero when the route was off,
+    /// was not reached, or published the unit. Not a request count.
     pub fallback_rows: u64,
     /// The stable label of the scatter route's last refusal in the run, or
     /// `None` when it refused nothing.
@@ -1059,7 +1061,8 @@ impl RequestLedger {
     }
 
     /// Account a unit of `rows` records the scatter route refused with the
-    /// refusal labelled `reason` and handed to the two-level merge.
+    /// refusal labelled `reason` and handed to the merge the unit runs
+    /// without the route.
     pub fn record_scatter_fallback(&self, rows: u64, reason: &'static str) {
         self.inner.fallback_rows.fetch_add(rows, Ordering::Relaxed);
         *self.fallback_reason() = Some(reason);

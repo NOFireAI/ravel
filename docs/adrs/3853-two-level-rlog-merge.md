@@ -126,7 +126,9 @@ After this ADR's merge ships, the same plan routes instead: a plan that is
 resident over all inputs runs the single-level merge as today; any other
 plan (fetch-per-pass or cursor over all inputs) runs the two-level merge
 (an eligible unkeyed bucket may take a one-pass scatter route instead; see
-the scatter route amendment below). The refusal remains for a two-level
+the scatter route amendment below). (With a second knob set, a resident or
+fetch-per-pass unit may try that route before the single-level merge; see
+the widened route measurement amendment below.) The refusal remains for a two-level
 plan that cannot run: a group size under 2, a level-2 plan that is
 neither resident nor fetch-per-pass at one level-1 worker (D4's
 constraint (b) fails at `W1 = 1`), or scratch headroom below the unit's
@@ -1563,7 +1565,9 @@ what that requires of a builder that has no `LogRecord`.
 - **Not eligible:** a bucket in which any input carries a sort
   descriptor, whether every input carries one or only some do. They take the existing two-level route, as does
   every bucket while the knob is off. A plan resident over all inputs keeps
-  the single-level merge whatever the bucket.
+  the single-level merge whatever the bucket (unless a second knob sends an
+  eligible one to the route first; see the widened route measurement
+  amendment below).
 - **Ordering budget.** Step 3 holds, for one stream at a time, the
   fragments of every input whose ts span overlaps the rows being emitted.
   A range whose overlap would exceed the route's ordering budget is built
@@ -5093,3 +5097,112 @@ the price, the parts and their bytes, the failures, and the line's fields.
 - `a_low_priority_step_runs_at_nice_19_on_a_pool_thread` and
   `an_idle_step_runs_at_nice_19_on_a_pool_thread_and_a_share_step_does_not`,
   unchanged, still read nice 19 inside a step on a pool thread (P2).
+
+## Amendment (2026-12-23): the widened route measurement amendment, a knob, unset by default, lets a unit the single-level merge would build try the scatter route first (#5201)
+
+<!-- amendment-applies: sections="D0. Refuse or route|Amendment (2026-12-06): the scatter route amendment, one decode and one encode per row for unkeyed buckets (#4937)" pointer="widened route measurement amendment" -->
+
+The scatter route takes only a unit D0 would otherwise send to the two-level
+merge. Issue #5201 asks whether the route should also build units the
+single-level merge builds today. Answering that needs both merges run over
+the same unit at the same resident ceiling, and no setting allowed it: at a
+ceiling that holds the unit resident, the route was not reached. This
+amendment adds the setting. It changes no default and decides nothing about
+turning the wider route on.
+
+**The rule.** `CompactorConfig::rlog_scatter_min_unit_rows` is `None` by
+default. A unit D0 does not refuse tries the scatter route first when all
+five of these hold (`scatter_widened` in `crates/ravel-maintain/src/rlog.rs`):
+
+1. `rlog_scatter_route` is on;
+2. the knob is `Some(n)`;
+3. the unit holds at least `n` input records, by its inputs' footers;
+4. its read plan is resident or fetch-per-pass, not cursor;
+5. no input carries a sort descriptor, and the route's configuration check
+   passes: a stored-size target at or above the memory split target, range
+   cutting on, and a scratch directory (`scatter::widen_eligible`).
+
+The rule is asked where D0 is: by compaction, and by L0 format migration,
+which builds its output through the same `RlogCodec::build_parts`. What this
+amendment says of a unit holds for a migration unit too, the scratch fault and
+the `NotBuilt` stamp below included. The erasure rewrite and the force-2
+re-encode do not ask D0, so they do not ask this either. A cursor plan D0
+leaves alone stays on the single-level merge.
+
+**The fallback.** A unit of this kind that the route refuses runs the
+single-level merge, as with the knob unset, and never the two-level merge. A
+unit D0 refuses still falls back to the two-level merge. The refusal line
+names which in its `fallback` field (`single_level` or `two_level`), and the
+read mode line says in `scatter_widened` whether the rule held. A unit past
+its deadline after the spill is abandoned as `before_part_put`, not
+`between_levels`, since it has no levels.
+
+**What it publishes.** The part keys, the part bytes and, with no count index
+published, the compaction record are those of the single-level merge, whether
+the route builds the unit or refuses it. The tests below hold this on their
+fixtures. The count index is the exception, for a unit the route builds:
+
+- with `count_index_build` on and `count_index_scatter_build` off, the unit
+  reports `NotBuilt` with reason `scatter`, as every route unit does (ADR-5255
+  decision 7), where the single-level merge builds an index;
+- with both on, the unit's index is not claimed to be the single-level merge's
+  bytes (ADR-5255 decision 7, step 5 of its algorithm). The route's range
+  workers split one builder budget, which can change what each evicts, and
+  META stamps the sum of their shares. On the test's fixture nothing is
+  evicted: the terms and counts are equal, and the two objects differ because
+  2 workers' shares of an odd budget sum to one byte less.
+
+Where a count index is published, the record's index reference follows it, and
+the rest of the record is the single-level merge's on that fixture. A unit the
+route refuses gets its index from the single-level merge.
+
+**Off everywhere.** No binary sets the knob and no flag exists for it, so
+every unit runs the merge it ran before this amendment. The sections above
+describe the route with the knob unset.
+
+**Not built yet.** Each of these waits for the measurement:
+
+- a memo that keeps a shard whose units the route refuses after their spill
+  from paying for that spill again;
+- a refusal for a scratch fault. A scratch fault on such a unit fails the
+  unit today, although the single-level merge that would build it needs no
+  scratch;
+- a rule for scratch shared with D0 units, a known interaction. A widened unit
+  reserves the route's need, 300 percent of its stored bytes by default, only
+  because of the knob. A D0 unit running beside it that the route refuses goes
+  to the two-level merge, whose admission then finds less headroom and can
+  refuse the unit with `ScratchHeadroom`, where it would have run with the knob
+  unset. The planned direction is that D0 units keep priority;
+- a command-line flag.
+
+**Not measured.** The route's cost against the single-level merge's at equal
+ceilings, in CPU, wall time, memory or scratch. This amendment states no
+figure for it.
+
+**Tests.** In
+`crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`
+unless named otherwise:
+
+- `widened_unit_publishes_the_single_level_bytes` and
+  `widened_unit_under_a_fetch_per_pass_plan_publishes_the_single_level_bytes`:
+  the same store contents with the knob unset and at 1, the route having
+  built every row under the configured ceiling;
+- `widened_refusal_runs_the_single_level_merge`: a refusal during the spill,
+  no level 1 group, the same store contents, the merge memory tracker back at
+  zero;
+- `widened_refusal_after_the_spill_runs_the_single_level_merge`: the same for
+  refusals after a complete spill, with the spill's rows in `rows_read`;
+- `a_widened_unit_takes_the_headroom_a_d0_unit_needs`: the scratch interaction
+  above;
+- `widened_route_takes_a_migration_unit`: L0 format migration, with the
+  `NotBuilt` stamp and the scratch fault;
+- `a_refused_d0_unit_falls_back_to_the_two_level_merge_with_the_knob_set`;
+- `scatter_widened_needs_every_condition` and
+  `scatter_widened_asks_nothing_with_the_knob_none`: the rule;
+- `widened_route_leaves_a_cursor_plan_under_the_floor_alone` and
+  `widened_route_is_not_reached_by_the_erasure_rewrite`;
+- `widened_unit_past_its_deadline_after_the_spill_abandons_before_part_put`
+  and `widened_unit_with_a_scratch_fault_fails`;
+- `widened_unit_reports_its_count_index` and
+  `widened_refusal_reports_one_built_index`, in `scatter_count_index.rs` beside
+  it.

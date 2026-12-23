@@ -747,3 +747,161 @@ async fn scatter_builder_block_check_abandons_the_index() {
     assert!(line.contains("reason=block_geometry"), "{line}");
     assert!(output_of(&store).await == output_of(&off_store).await);
 }
+
+/// The fixture on 2 range workers under a ceiling its plan is resident at, so
+/// the single-level merge builds it, with `rlog_scatter_min_unit_rows` at
+/// `min_rows` (ADR-3853, widened route measurement amendment).
+async fn widened_config(
+    scatter_build: bool,
+    min_rows: Option<u64>,
+    name: &str,
+) -> (CompactorConfig, CountIndexReport) {
+    let (config, report) = config(2, BUDGET, scatter_build, name).await;
+    let config = CompactorConfig {
+        merge_resident_ceiling_bytes: Some(1 << 30),
+        rlog_scatter_min_unit_rows: min_rows,
+        compat_policy: Some(didx_active().await),
+        ..config
+    };
+    (config, report)
+}
+
+/// A unit the route is widened to reports its count index as every route
+/// unit does. With [`CompactorConfig::count_index_scatter_build`] on, one
+/// index, not abandoned, with the blocks, terms and counts of the index the
+/// single-level merge builds for the unit, published and named by the record.
+/// With it off, `NotBuilt` with reason `scatter`, and a record naming no
+/// index, where the single-level merge publishes one. Either way the parts are
+/// the single-level merge's, and so is every field of the record but the
+/// index reference and the version that follows it.
+#[tokio::test]
+async fn widened_unit_reports_its_count_index() {
+    for scatter_build in [true, false] {
+        let (none, none_report) = widened_config(
+            scatter_build,
+            None,
+            &format!("widened-none-{scatter_build}"),
+        )
+        .await;
+        let (run, none_store) = compact(&none).await;
+        let r = &run.report;
+        assert_eq!(
+            (r.scatter_rows, r.fallback_rows, r.level1_groups),
+            (0, 0, 0),
+            "{r:?}"
+        );
+        assert!(
+            run.mode_line().contains(" mode=\"resident\" "),
+            "{}",
+            run.mode_line()
+        );
+        let single_level = built(&none_report);
+        assert_eq!(single_level.abandoned, None, "{:?}", single_level.stats);
+        assert_eq!(single_level.total_blocks, BLOCKS);
+        let (none_record, _) = read_output(&none_store).await;
+        assert_index_reads_back(&none_store, &none_record, &single_level).await;
+
+        let (on, report) =
+            widened_config(scatter_build, Some(1), &format!("widened-{scatter_build}")).await;
+        let (run, store, _) = compact_scatter(&on, 2).await;
+        assert!(
+            run.mode_line().contains(" scatter_widened=true"),
+            "{}",
+            run.mode_line()
+        );
+        let (record, _) = read_output(&store).await;
+        if scatter_build {
+            let out = built(&report);
+            assert_eq!(out.abandoned, None, "{:?}", out.stats);
+            assert_eq!(out.total_blocks, single_level.total_blocks);
+            assert!(out.terms == single_level.terms, "the terms and counts");
+            // The route's 2 workers split the budget, and META stamps the sum
+            // of the shares, so the two objects' bytes are not compared.
+            assert_eq!(
+                (out.stats.share_bytes, single_level.stats.share_bytes),
+                (BUDGET / 2 * 2, BUDGET)
+            );
+            assert_eq!(record.format_version, none_record.format_version);
+            assert_index_reads_back(&store, &record, &out).await;
+        } else {
+            assert_eq!(
+                report.take_outputs(),
+                vec![CountIndexResult::NotBuilt {
+                    reason: NOT_BUILT_SCATTER
+                }]
+            );
+            assert_no_index(&store, "scatter build off").await;
+        }
+        let without_index = |r: &CompactionRecord| CompactionRecord {
+            format_version: 1,
+            count_index: None,
+            ..r.clone()
+        };
+        assert_eq!(none_record.format_version, 3);
+        assert_eq!(without_index(&record), without_index(&none_record));
+        assert!(published(&store).await == published(&none_store).await);
+    }
+}
+
+/// The bytes of the one `cidx/` object on `store`, under its key.
+async fn index_object(store: &dyn ObjectStoreBackend) -> (String, Bytes) {
+    let found = cidx_keys(store).await;
+    let [key] = found.as_slice() else {
+        panic!("one index: {found:?}");
+    };
+    let got = store.get(key, GetRange::Full).await.expect("get");
+    (key.clone(), got.data)
+}
+
+/// A widened unit the route refuses after its spill, with both index switches
+/// on: the route starts no builder and reports nothing, so the run reports the
+/// single-level merge's index alone, built and not abandoned. The store then
+/// holds the record and the index object of a run with the knob `None`.
+#[tokio::test]
+async fn widened_refusal_reports_one_built_index() {
+    let (none, none_report) = widened_config(true, None, "widened-refused-none").await;
+    let (_, none_store) = compact(&none).await;
+    let single_level = built(&none_report);
+
+    let (on, report) = widened_config(true, Some(1), "widened-refused").await;
+    scatter::ROUTE_TUNING.with(|t| {
+        t.set(scatter::RouteTuning {
+            column_pair_cap: Some(0),
+            ..scatter::RouteTuning::default()
+        });
+    });
+    let (run, store) = compact(&on).await;
+    scatter::ROUTE_TUNING.with(|t| t.set(scatter::RouteTuning::default()));
+    let r = &run.report;
+    assert_eq!(
+        (
+            r.scatter_rows,
+            r.fallback_rows,
+            r.fallback_reason,
+            r.level1_groups
+        ),
+        (0, 2_400, Some("column_pairs"), 0),
+        "{r:?}\n{}",
+        run.log
+    );
+    let line = run.line("scatter route refused the unit");
+    assert_eq!(log_field(&line, "rows_read"), 2_400, "{line}");
+
+    let outputs = report.take_outputs();
+    let [CountIndexResult::Built(out)] = outputs.as_slice() else {
+        panic!("one built index: {outputs:?}");
+    };
+    assert_eq!(out.abandoned, None, "{:?}", out.stats);
+    assert_eq!(report.count_index_abandoned(), 0);
+    assert_eq!(out.stats, single_level.stats);
+    assert!(out.terms == single_level.terms, "the terms and counts");
+    assert_eq!(
+        read_output(&store).await.0,
+        read_output(&none_store).await.0
+    );
+    assert!(published(&store).await == published(&none_store).await);
+    assert!(
+        index_object(&store).await == index_object(&none_store).await,
+        "the index object"
+    );
+}
