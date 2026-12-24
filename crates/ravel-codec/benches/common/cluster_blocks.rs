@@ -25,7 +25,7 @@ pub struct Block {
 
 impl Block {
     /// Calls `f` with the column id and value of each staging call, in order.
-    pub fn for_each_text(&self, mut f: impl FnMut(u32, &[u8])) {
+    pub fn for_each_text<'a>(&'a self, mut f: impl FnMut(u32, &'a [u8])) {
         for (body, sev) in self.bodies.iter().zip(&self.severities) {
             f(COL_BODY, body.as_bytes());
             f(COL_SEVERITY_TEXT, sev.as_bytes());
