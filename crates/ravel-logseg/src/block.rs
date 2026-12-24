@@ -12,6 +12,7 @@
 use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2432,6 +2433,15 @@ impl StrColumn {
             StrColumn::Dict(d) => d.cell(row),
         }
     }
+
+    /// Whether some block row in `rows` is present. A dictionary entry that
+    /// is not UTF-8 is present here.
+    pub(crate) fn any_present_in(&self, rows: &Range<usize>) -> bool {
+        match self {
+            StrColumn::Plain(p) => p.present.any_set_in(rows),
+            StrColumn::Dict(d) => d.present.any_set_in(rows),
+        }
+    }
 }
 
 /// One decoded column in the form the decoded-column cache holds
@@ -2764,6 +2774,31 @@ impl I64Column {
         }
     }
 
+    /// Whether some block row in `rows` carries a value, a popcount per
+    /// validity byte the range touches; rows past the end carry none.
+    pub(crate) fn any_valid_in(&self, rows: &Range<usize>) -> bool {
+        let end = rows.end.min(self.values.len());
+        if rows.start >= end {
+            return false;
+        }
+        let Some(bits) = &self.validity else {
+            return true;
+        };
+        let (first, last) = (rows.start / 8, (end - 1) / 8);
+        let head = u8::MAX << (rows.start % 8);
+        let tail = u8::MAX >> (7 - (end - 1) % 8);
+        bits[first..=last].iter().enumerate().any(|(i, &b)| {
+            let mut b = b;
+            if i == 0 {
+                b &= head;
+            }
+            if first + i == last {
+                b &= tail;
+            }
+            b.count_ones() > 0
+        })
+    }
+
     /// The column as per-row cells, `None` for an absent row.
     pub fn to_options(&self) -> Vec<Option<i64>> {
         (0..self.values.len()).map(|row| self.get(row)).collect()
@@ -2777,6 +2812,15 @@ impl I64Column {
         self.values.len() * std::mem::size_of::<i64>()
             + self.validity.as_ref().map_or(0, |v| v.len())
     }
+}
+
+/// Whether some block row in `rows` is present in `cells`, a column held as
+/// one `Option` per row; rows past the end are absent.
+pub(crate) fn any_cell_in<T>(cells: &[Option<T>], rows: &Range<usize>) -> bool {
+    let end = rows.end.min(cells.len());
+    cells
+        .get(rows.start..end)
+        .is_some_and(|c| c.iter().any(Option::is_some))
 }
 
 /// Decodes an integer value page into a fresh block-length buffer with its
@@ -3227,6 +3271,12 @@ impl DecodedBlock {
         let mut block = Self::with_i64_columns(record_count, Vec::new());
         block.str_cols.insert(column_id, col);
         block
+    }
+
+    /// Adds string column `column_id`, for tests.
+    #[cfg(test)]
+    pub(crate) fn insert_str_column(&mut self, column_id: u32, col: StrColumn) {
+        self.str_cols.insert(column_id, col);
     }
 
     /// The dictionary form of string column `column_id`: its shared dictionary
