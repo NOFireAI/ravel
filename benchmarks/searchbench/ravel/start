@@ -10,7 +10,8 @@
 # runs at its own cache defaults (S3's warm try, ADR-5255 decision 11); cold
 # passes a zero read cache and a zero decoded cache. The four flags that decide
 # those caches are refused in RAVEL_SB_SERVER_EXTRA_FLAGS in every mode.
-# RAVEL_SB_COUNT_INDEX_READS=true adds --count-index-reads.
+# RAVEL_SB_COUNT_INDEX_READS=true adds --count-index-reads; false or unset adds
+# --count-index-reads=false, since the server reads the index by default.
 #
 # Every server runs in --mode query: it serves queries and runs no maintenance
 # loop and no scheduled fold; any other mode can write to the tenant. The flag is
@@ -145,7 +146,8 @@ flags=(--store s3 "${SB_TENANCY_ARGS[@]}" --shards "$RAVEL_SB_SHARDS"
   --tenant-token-file "$state/tenant-tokens"
   --listen-http "127.0.0.1:$RAVEL_SB_HTTP_PORT"
   ${cache_flags[@]+"${cache_flags[@]}"})
-[ "$SB_COUNT_INDEX_READS" = false ] || flags+=(--count-index-reads)
+# The server reads the index by default, so the reads-off arm says so.
+if [ "$SB_COUNT_INDEX_READS" = true ]; then flags+=(--count-index-reads); else flags+=(--count-index-reads=false); fi
 [ "$have_mode" = 1 ] || flags+=(--mode query)
 
 server_bin="$RAVEL_SB_SERVER_BIN"

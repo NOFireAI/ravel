@@ -66,6 +66,8 @@ fn compactor(flags: &[&str]) -> ravel_maintain::CompactorConfig {
         UNIT_CONCURRENCY,
         "--maintain-l1-part-memory-target-bytes",
         "16777216",
+        // What `main` resolves on these tests' unkeyed stores.
+        "--count-index-build=false",
     ];
     argv.extend_from_slice(flags);
     let cli = Cli::try_parse_from(argv).expect("flags parse");

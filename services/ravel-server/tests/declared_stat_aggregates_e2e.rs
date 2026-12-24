@@ -776,8 +776,9 @@ async fn the_ingest_role_withholds_the_stamp_aggregates_with_the_flag() {
     assert_statements(&emitted, &withheld, OBJECTS, 0, "ingest").await;
 }
 
-/// The `CompactorConfig` a `--mode maintain` process resolves from `cli`,
-/// as `main` does before handing it to every maintain task.
+/// The `CompactorConfig` the flags of `cli` resolve to. `main` first runs
+/// `count_index_build::gate` over the store and this helper does not, so the
+/// count-index build stays as the flags set it, on by default.
 fn maintain_compactor(cli: &Cli) -> ravel_maintain::CompactorConfig {
     let gc_runtime = cli
         .resolve_gc_runtime(Duration::from_secs(30))

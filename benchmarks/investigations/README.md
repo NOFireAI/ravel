@@ -75,7 +75,9 @@ permissions, and starts one on-demand instance (default `c6a.4xlarge`; no
 spot) with `--instance-initiated-shutdown-behavior terminate`. Its user-data
 arms `shutdown -h +<box.max_minutes>` (default 600, at most 600) before
 anything else, writes `/root/inv/RUN_ID`, and runs `run.sh --lane s3`.
-`run.sh` checks out `box.sha` detached, builds `ravel-cli` and `ravel-server
+`run.sh` checks out `box.sha` detached (at or after the count-index default
+flip: every server start passes `--count-index-reads=false`, and a server that
+refuses it ends the run right after the build), builds `ravel-cli` and `ravel-server
 --features sql` in separate `cargo build --release --locked` runs with frame
 pointers on, installs pyarrow 17.0.0 (T12's pin; the generator uses only
 `pyarrow.Table` and `pyarrow.parquet.write_table`, its `merge-days` only

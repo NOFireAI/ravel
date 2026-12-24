@@ -42,7 +42,7 @@ unset exits non-zero and names it (`sb_require` in `lib.sh`).
 | `RAVEL_SB_TEST_CLOCK` | no | Test hook: a file holding epoch seconds that `load-paced` and `start-maintain` read as the clock and add to instead of sleeping, and whose presence `stamps` records as `test_clock`. Never set it in a run |
 | `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log`. It must not carry a `--mode` other than `query`, a second `--mode`, `--disable-maintenance`, `--audit-mode`, `--alert-rules-file`, `--cache-max-bytes`, `--cache-admit`, `--decoded-cache-max-bytes`, `--disable-cache` or a newline: `start` refuses them. `start` also refuses a `RAVEL_AUDIT_MODE` other than `off` |
 | `RAVEL_SB_CACHE_MODE` | no | The cache flags `start` passes. `tail` (the default): `--cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0`, the cache ADR-5087 decision 2 sets for the ordinary driver's runs. `warm`: none, so the server runs at its own cache defaults. `cold`: `--cache-max-bytes 0 --decoded-cache-max-bytes 0`. Any other value is refused. The ordinary driver sets no mode and so gets `tail`; `rounds` sets `cold` or `warm` for each start |
-| `RAVEL_SB_COUNT_INDEX_READS` | no | `true` makes `start` pass `--count-index-reads`; `false` or unset leaves it out. Any other value is refused. `start` also refuses `--count-index-reads` in `RAVEL_SB_SERVER_EXTRA_FLAGS` and a non-empty `RAVEL_COUNT_INDEX_READS`, which the server would read itself |
+| `RAVEL_SB_COUNT_INDEX_READS` | no | `true` makes `start` pass `--count-index-reads`; `false` or unset passes `--count-index-reads=false`, because the server reads the index by default. Any other value is refused. `start` also refuses `--count-index-reads` in `RAVEL_SB_SERVER_EXTRA_FLAGS` and a non-empty `RAVEL_COUNT_INDEX_READS`, which the server would read itself |
 | `RAVEL_SB_ROUNDS` | no | Rounds that `rounds` runs (default 5) |
 | `RAVEL_SB_DROP_CACHES` | no | `off` makes `rounds` skip the page-cache drop, for tests; each cold try's stamp then reads `drop_caches=off`. Default `on`. Never turn it off in a run |
 | `RAVEL_SB_START_TIMEOUT` | no | Seconds `start` waits for `check` to pass (default 180) |
@@ -75,7 +75,8 @@ and `load`, the `aws` CLI. `install` checks all of them.
   --mode query`, then `RAVEL_SB_SERVER_EXTRA_FLAGS`
   (`RAVEL_SB_CACHE_MODE` adds the cache flags in the table above, for `tail`,
   the default, and `cold`;
-  `RAVEL_SB_COUNT_INDEX_READS=true` adds `--count-index-reads`; with
+  `RAVEL_SB_COUNT_INDEX_READS=true` adds `--count-index-reads`, and `false`
+  or unset adds `--count-index-reads=false`; with
   `RAVEL_SB_TENANT_HASH_KEY_FILE` set, `--tenant-hash-key-file <file>` in
   place of `--tenant-hash-unkeyed`). Every server runs in
   `--mode query`, which runs no maintenance loop and no scheduled fold (any other

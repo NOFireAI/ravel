@@ -775,10 +775,12 @@ and the CAS read/write helpers.
   3 exactly when its run published a count index, which needs
   `CompactorConfig::count_index_build` on and `didx` active at 1 under a
   `compaction-record` ceiling of 3 or more (compaction and `maintain
-  migrate`, `crates/ravel-maintain/src/publish.rs`). No server or CLI
-  command turns the build on yet, so the records those binaries write are
-  version 1 or 2 (compaction). No writer sets the rewrite record's
-  `count_index` yet: every rewrite record this build writes is version 1.
+  migrate`, `crates/ravel-maintain/src/publish.rs`). `ravel-server`'s maintenance loop
+  turns the build on by default where both are active, and no `ravel-cli`
+  command does. The erasure rewrite sets the rewrite record's `count_index`
+  when it builds the index over the rows it keeps, under the same switch,
+  with `didx` active and `rewrite-record` active at 2; that record is version
+  2, and any other rewrite record is version 1.
 - Selective-erasure request and completion records (ADR-0064 decision 1) live
   under a separate `t/<tenant_hash>/<signal>/del/` prefix, not in `c/`, so the
   bucket-resolution LIST never sees them; the resolver LISTs `del/` once per
@@ -3010,10 +3012,10 @@ on the catalog. An empty list encodes byte for byte what the pre-field
 writer wrote (a checked-in part written by the pre-field encoder,
 `crates/ravel-catalog/tests/fixtures/pre_count_index_part_v1.csnap`, pins
 it), so no existing part changes its content address. A record carries field 12
-only when its run had `count_index_build` on, which only
-`ravel-server --count-index-build` sets (off by default; `ravel-cli` never sets
-it), so on a store no server compacted with that flag every part's list is
-empty.
+only when its run had `count_index_build` on, which only `ravel-server` sets
+(`--count-index-build`, on by default where `didx` is active; `ravel-cli`
+never sets it), so on a store no server compacted with the build on every
+part's list is empty.
 
 Config discipline: `max_flush_lifetime` and `clock_skew_allowance` may only
 be raised for writers after every folder's seal computation uses the raised
@@ -4586,7 +4588,8 @@ the count index (ADR-5255 decisions 3 and 4). The codec is
 `ravel_codec::didx`. Compaction and `maintain migrate` write it for an RLOG
 output when `CompactorConfig::count_index_build` is on and `didx` is active
 at 1 (`crates/ravel-maintain/src/publish.rs`, ADR-5255 decision 12 step 4);
-no server or CLI command turns the build on yet. ADR-5255 decision 1 builds
+`ravel-server`'s maintenance loop turns the build on by default, and no
+`ravel-cli` command does. ADR-5255 decision 1 builds
 the count index for the logs signal only; alerts and audit RLOG objects get
 none. The codec itself does not check the signal.
 

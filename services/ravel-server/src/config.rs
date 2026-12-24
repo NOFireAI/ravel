@@ -2333,13 +2333,18 @@ pub struct MaintenanceArgs {
 
     /// Build the logs count index during compaction and publish it with the
     /// output (ADR-5255 decisions 7 and 12, the writer side of
-    /// `--count-index-reads`). Publication also needs the `didx` family
-    /// activated in `sys/compat` (`ravel-cli compat activate --family didx
-    /// --version 1`); otherwise each output publishes without its index, and
-    /// the compaction still completes. The switch has effect only in a
-    /// process that runs the maintenance loop (`--mode maintain`, or `--mode
-    /// all` without `--disable-maintenance`), the one place a compat policy is
-    /// installed; ravel-cli has no such switch. With the switch on, 160 MiB
+    /// `--count-index-reads`). On by default; `--count-index-build=false`
+    /// turns it off, and the flag with no value means `true`. The server
+    /// builds only what it can publish: at startup it reads `sys/compat` once,
+    /// and runs with the build off, deducting nothing, unless `didx` is active
+    /// at 1 (`ravel-cli compat activate --family didx --version 1`) and
+    /// `compaction-record` is active at 3. It then logs one `count index build
+    /// off: <reason>` line. A failed read of `sys/compat` turns the build off
+    /// too, until the next restart. An activation made while the server runs
+    /// takes effect at its next restart. The switch has effect
+    /// only in a process that runs the maintenance loop (`--mode maintain`, or
+    /// `--mode all` without `--disable-maintenance`), the one place a compat
+    /// policy is installed; ravel-cli has no such switch. With the build on, 160 MiB
     /// (the builder budget) per concurrent merge, times
     /// --maintain-unit-concurrency, is deducted from the merge memory budget
     /// before the log part memory target is derived; an explicit
@@ -2348,9 +2353,16 @@ pub struct MaintenanceArgs {
     /// (--maintain-rlog-scatter) builds and publishes the index of the outputs
     /// it writes too: its range workers share one builder budget, which the
     /// route takes out of the unit's memory ceiling before it sizes them. The
-    /// startup log's `performance default resolved` line names the switch and
-    /// the bytes deducted. Off by default.
-    #[arg(long, env = "RAVEL_COUNT_INDEX_BUILD")]
+    /// startup log's `performance default resolved` line names the resolved
+    /// switch and the bytes deducted.
+    #[arg(
+        long,
+        env = "RAVEL_COUNT_INDEX_BUILD",
+        num_args = 0..=1,
+        default_value_t = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+    )]
     pub count_index_build: bool,
 
     /// The local directory the scatter route and the two-level RLOG merge
@@ -3057,11 +3069,18 @@ pub struct SqlArgs {
     /// reading the block index and edge blocks of objects that straddle the
     /// `ts` window; outputs with a pending erasure read their in-window
     /// blocks that hold the word and apply the erasure; every other output
-    /// falls back to the scan. Answers equal the scan's. Off by default,
-    /// which plans every statement as before. Meaningful only in a build
-    /// with the `sql` feature; inert
-    /// otherwise.
-    #[arg(long, env = "RAVEL_COUNT_INDEX_READS")]
+    /// falls back to the scan. Answers equal the scan's. On by default;
+    /// `--count-index-reads=false` plans every statement as a scan, and the
+    /// flag with no value means `true`. Meaningful only in a build with the
+    /// `sql` feature; inert otherwise.
+    #[arg(
+        long,
+        env = "RAVEL_COUNT_INDEX_READS",
+        num_args = 0..=1,
+        default_value_t = true,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+    )]
     pub count_index_reads: bool,
 
     /// Bounded ephemeral SQL spill (ADR-0954, amended by issue #2416). `auto`
@@ -5452,7 +5471,7 @@ pub struct QueryBudgets {
     pub sql_scan_decode_inline: bool,
     /// `--count-index-reads`: plan eligible `has_word` counts over the count
     /// index (ADR-5255 decision 12). Reaches
-    /// `ravel_sql::SqlConfig::count_index_reads`. Default `false`.
+    /// `ravel_sql::SqlConfig::count_index_reads`. Default `true`.
     pub count_index_reads: bool,
     /// `--cache-bulk-scan-min-bytes`: the read-bytes threshold at or above
     /// which a filtered `logs` statement sent as SQL text reads as a bulk
@@ -5583,7 +5602,7 @@ impl Default for QueryBudgets {
             sql_parallel_final_aggregation: true,
             sql_bucketed_final_aggregation: false,
             sql_scan_decode_inline: false,
-            count_index_reads: false,
+            count_index_reads: true,
             sql_cache_bulk_scan_min_bytes: None,
             logs_block_range_threshold: None,
             logs_request_cost_bytes: None,
@@ -10513,6 +10532,10 @@ impl Cli {
     /// written with [`ravel_maintain::ResolvedL1PartMemoryTarget::apply_to`]
     /// (a derived value reaches the RLOG merge only), and is logged once, as a
     /// `performance default resolved` line.
+    ///
+    /// `--count-index-build` is taken as it stands and no store is read here,
+    /// so a caller that will run the maintenance loop calls
+    /// [`crate::count_index_build::gate`] first, as `main` does.
     pub fn resolve_compactor_config(
         &self,
         gc_runtime: &GcRuntimeConfig,
@@ -21771,7 +21794,9 @@ mod tests {
     /// 30064771072, less the 20 GiB merge cursor budget, 8589934592) over
     /// `--maintain-unit-concurrency` (issue #2351), and the resolved-defaults
     /// line names the value, its source and the term that bound it. The RLOG
-    /// stored-size cap follows the derived target.
+    /// stored-size cap follows the derived target. The count-index build is
+    /// off here; `count_index_build_deducts_budget_before_part_target` covers
+    /// its deduction.
     ///
     /// (28 - 20) GiB / 8 / 4 (the default unit concurrency) = 268435456, the
     /// share tying the floor; at concurrency 1 it is 1073741824; at 2 it is
@@ -21794,7 +21819,7 @@ mod tests {
     #[test]
     fn compactor_memory_target_is_derived_from_the_memory_budget() {
         let (lines, guard) = capture_events(tracing::Level::INFO);
-        let default = compactor(&[]).expect("default");
+        let default = compactor(&["--count-index-build=false"]).expect("default");
         drop(guard);
         assert_eq!(default.rlog_memory_target_bytes(), 268_435_456);
         assert_eq!(
@@ -21828,15 +21853,24 @@ mod tests {
             "{line}"
         );
 
-        let one = compactor(&["--maintain-unit-concurrency", "1"]).expect("concurrency 1");
+        let one = compactor(&[
+            "--count-index-build=false",
+            "--maintain-unit-concurrency",
+            "1",
+        ])
+        .expect("concurrency 1");
         assert_eq!(one.rlog_memory_target_bytes(), 1_073_741_824);
         assert_eq!(one.rlog_stored_target_bytes(), 1_073_741_824);
         assert_eq!(one.max_l1_part_bytes, 268_435_456);
         assert_eq!(one.l1_part_memory_target_bytes, 268_435_456);
         assert_eq!(
-            compactor(&["--maintain-unit-concurrency", "2"])
-                .expect("concurrency 2")
-                .rlog_memory_target_bytes(),
+            compactor(&[
+                "--count-index-build=false",
+                "--maintain-unit-concurrency",
+                "2"
+            ])
+            .expect("concurrency 2")
+            .rlog_memory_target_bytes(),
             536_870_912
         );
 
@@ -21844,7 +21878,11 @@ mod tests {
         // default 300 s lease supports a 1500 MiB part, so the lease binds; a
         // one-hour lease supports 18000 MiB and the 8 GiB ceiling binds.
         let big_host = |extra: &[&str]| {
-            let mut args = vec!["--maintain-unit-concurrency", "1"];
+            let mut args = vec![
+                "--count-index-build=false",
+                "--maintain-unit-concurrency",
+                "1",
+            ];
             args.extend_from_slice(extra);
             let big = cli(&args);
             let gc_runtime = big
@@ -21958,7 +21996,11 @@ mod tests {
         // PERF_SOURCE_FLAG. A 32 GiB flagged budget less the 20 GiB merge
         // cursor share, /8/4 concurrent merges, derives 402653184 -- above
         // the 256 MiB floor, so this arm also proves the byte value moved.
-        let flagged = cli(&["--memory-budget-bytes", "34359738368"]); // 32 GiB
+        let flagged = cli(&[
+            "--memory-budget-bytes",
+            "34359738368", // 32 GiB
+            "--count-index-build=false",
+        ]);
         let performance = flagged
             .resolve_performance(HostProfile::new(16, None, None, None, None, None))
             .expect("performance defaults resolve");
@@ -21994,25 +22036,45 @@ mod tests {
             .expect("compactor config")
     }
 
-    /// `--count-index-build` is off without the flag and reaches the
-    /// resolved `CompactorConfig::count_index_build` with it, and
-    /// `count_index_scatter_build` has the same value either way. The
-    /// `RAVEL_COUNT_INDEX_BUILD` spelling is tested in
+    /// `--count-index-build` and `--count-index-reads` are on without the
+    /// flag and with the bare flag, also when another flag follows it, and
+    /// off with `=false`. The build value reaches the resolved
+    /// `CompactorConfig::count_index_build` and `count_index_scatter_build`
+    /// alike, and the reads value [`QueryBudgets::count_index_reads`], whose
+    /// `Default` is the flag's. The environment spellings are tested in
     /// `tests/count_index_build_flag.rs`, in a child process, since setting a
     /// variable here would leak into every other test of this binary.
     #[test]
-    fn count_index_build_flag_defaults_off_and_parses() {
-        assert!(!cli(&[]).maintenance.count_index_build);
-        let switches = |args: &[&str]| {
+    fn count_index_flags_default_on_and_parse() {
+        let build = |args: &[&str]| {
             let config = compactor(args).expect("resolves");
-            (config.count_index_build, config.count_index_scatter_build)
+            assert_eq!(config.count_index_build, config.count_index_scatter_build);
+            assert_eq!(
+                cli(args).maintenance.count_index_build,
+                config.count_index_build
+            );
+            config.count_index_build
         };
-        assert_eq!(switches(&[]), (false, false));
-        assert_eq!(switches(&["--count-index-build"]), (true, true));
-        assert_eq!(
-            switches(&["--mode", "maintain", "--count-index-build"]),
-            (true, true)
-        );
+        let reads = |args: &[&str]| {
+            let cli = cli(args);
+            let budgets = cli.query_budgets(&resolved_from(&cli)).expect("resolves");
+            assert_eq!(cli.sql.count_index_reads, budgets.count_index_reads);
+            budgets.count_index_reads
+        };
+        assert!(build(&[]));
+        assert!(build(&["--count-index-build"]));
+        assert!(build(&["--count-index-build", "--mode", "maintain"]));
+        assert!(build(&["--count-index-build=true"]));
+        assert!(!build(&["--count-index-build=false"]));
+        assert!(reads(&[]));
+        assert!(reads(&["--count-index-reads"]));
+        assert!(reads(&["--count-index-reads", "--mode", "query"]));
+        assert!(reads(&["--count-index-reads=true"]));
+        assert!(!reads(&["--count-index-reads=false"]));
+        assert!(QueryBudgets::default().count_index_reads);
+        for refused in ["--count-index-build=1", "--count-index-reads=1"] {
+            assert!(Cli::try_parse_from(["ravel-server", refused]).is_err());
+        }
     }
 
     /// ADR-5255 decision 7: with `--count-index-build` the builder budget of
@@ -22055,9 +22117,21 @@ mod tests {
             assert_eq!(bound, ravel_maintain::L1PartMemoryTargetBound::MemoryShare);
             assert_eq!(derived, on, "{budget} at {concurrency}");
             assert_eq!(
-                target(budget, &["--maintain-unit-concurrency", &k]),
+                target(
+                    budget,
+                    &[
+                        "--maintain-unit-concurrency",
+                        &k,
+                        "--count-index-build=false"
+                    ]
+                ),
                 off,
                 "{budget} at {concurrency}"
+            );
+            assert_eq!(
+                target(budget, &["--maintain-unit-concurrency", &k]),
+                on,
+                "{budget} at {concurrency}, no flag"
             );
             assert_eq!(
                 target(
@@ -22083,7 +22157,14 @@ mod tests {
         }
         let floor = ravel_maintain::config::DEFAULT_L1_PART_MEMORY_TARGET_BYTES;
         assert_eq!(
-            target(28 * GIB, &["--maintain-unit-concurrency", "4"]),
+            target(
+                28 * GIB,
+                &[
+                    "--maintain-unit-concurrency",
+                    "4",
+                    "--count-index-build=false"
+                ]
+            ),
             floor
         );
         assert_eq!(
@@ -22117,7 +22198,14 @@ mod tests {
             assert_eq!(resolved.len(), 1, "exactly one resolved line: {resolved:?}");
             resolved[0].clone()
         };
-        let off = line(30 * GIB, &["--maintain-unit-concurrency", "1"]);
+        let off = line(
+            30 * GIB,
+            &[
+                "--maintain-unit-concurrency",
+                "1",
+                "--count-index-build=false",
+            ],
+        );
         assert!(off.contains(" count_index_build=false"), "{off}");
         assert!(off.contains(" count_index_deduction_bytes=0"), "{off}");
         let one = line(

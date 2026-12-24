@@ -1959,9 +1959,9 @@ fn build_sql_state_inner(
         // metric registrations.
         segment_timing: SqlConfig::default().segment_timing,
         aggregate_reserve_ahead: SqlConfig::default().aggregate_reserve_ahead,
-        // ADR-5255 decision 12: off here; `--count-index-reads` turns it on
-        // through `SqlExecutor::set_count_index_reads` once this state is
-        // built.
+        // ADR-5255 decision 12: off here; `start` turns it on through
+        // `SqlExecutor::set_count_index_reads` once this state is built,
+        // unless `--count-index-reads=false`.
         count_index_reads: false,
     }
     .with_spill_resolved(

@@ -388,7 +388,8 @@ per decoded (ordinal, count) pair on top. A refusal makes that output
 ### The SQL shortcut (`--count-index-reads`)
 
 With `SqlConfig::count_index_reads` on (ravel-server's
-`--count-index-reads`, `RAVEL_COUNT_INDEX_READS`, off by default), the
+`--count-index-reads`, `RAVEL_COUNT_INDEX_READS`, on by default;
+`--count-index-reads=false` turns it off), the
 physical optimizer rule `count_index_aggregate` replaces `SELECT count(*)
 FROM logs WHERE has_word(body, '<word>')`, alone or ANDed with `ts`
 bounds, with a `CountIndexExec` over the logs scan. The rule fires only
@@ -465,20 +466,21 @@ metric on the HTTP response and on `/metrics`.
 
 The indexes this reader reads are written by compaction when its writer
 switch is on. ravel-server's `--count-index-build`
-(`RAVEL_COUNT_INDEX_BUILD`, off by default) is the only such switch, and
-it acts in the server's maintenance loop; `ravel-cli maintain` has none.
-A compaction publishes an index only when the `didx` family is activated
-in `sys/compat` and a compat policy is installed, as the maintenance loop
-installs one; with no policy the reason is `no_policy`. Otherwise its
-output is published without an index and reads `missing` here, so its
-rows are scanned.
+(`RAVEL_COUNT_INDEX_BUILD`, on by default) is the only such switch, and
+it acts in the server's maintenance loop; `ravel-cli maintain` has none
+and keeps the build off. The server builds only where `sys/compat`, read
+once at startup, has `didx` active at 1 and `compaction-record` at 3;
+elsewhere it runs with the build off. An output published without an index,
+a force-2 re-encode through `ravel-cli` included, reads
+`missing` here, so its rows are scanned.
 An output the scatter route writes builds and publishes its index the same
-way, its range workers sharing one builder budget. With the switch on, the builders'
+way, its range workers sharing one builder budget. With the build on, the builders'
 budget, 160 MiB per concurrent merge, is deducted from the merge memory
 budget before the part memory target is derived (ADR-5255 decision 7;
 [Count index switches](guides/operations/configuration.md#count-index-switches)).
-`services/ravel-server/tests/count_index_build_e2e.rs` runs the switch
-through the server's maintenance loop with `didx` active and not.
+`services/ravel-server/tests/count_index_build_e2e.rs` runs a server with
+no count-index flag through its maintenance loop, with `didx` active and
+not, and answers a count over SQL from the index it published.
 
 The tests in `crates/ravel-query/tests/count_index_read.rs` build real RLOG
 parts and `.cidx` objects in a `MemoryStore`, fold them with the catalog
