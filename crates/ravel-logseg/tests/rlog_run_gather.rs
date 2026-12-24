@@ -27,6 +27,8 @@ use std::ops::Range;
 
 use parity::write_versions;
 use proptest::prelude::*;
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestRunner;
 use ravel_logseg::SetCap;
 use ravel_logseg::footer::kind;
 use ravel_logseg::footer::{WriteVersion, open};
@@ -366,7 +368,7 @@ fn stream_attrs_of(s: u32, mask: u16) -> Vec<(String, AttrValue)> {
     attrs
 }
 
-fn arb_records() -> impl Strategy<Value = Vec<LogRecord>> {
+fn arb_records(max_rows: usize) -> impl Strategy<Value = Vec<LogRecord>> {
     let name = prop::sample::select(vec!["a", "k.svc", "k.code", "z.x"]);
     let record = (
         0u32..5,
@@ -391,7 +393,7 @@ fn arb_records() -> impl Strategy<Value = Vec<LogRecord>> {
                 attrs,
             }
         });
-    proptest::collection::vec(record, 1..160)
+    proptest::collection::vec(record, 1..max_rows)
 }
 
 proptest! {
@@ -399,7 +401,7 @@ proptest! {
 
     #[test]
     fn gather_runs_expands_to_gather_for_any_records(
-        records in arb_records(),
+        records in arb_records(160),
         block_target in 3usize..48,
         group_target in 1usize..4,
         estimated in any::<bool>(),
@@ -494,42 +496,101 @@ fn arb_config() -> impl Strategy<Value = RunGatherConfig> {
     )
 }
 
+/// One object of the general-loop parity test: its records and its shape.
+#[derive(Debug)]
+struct ParityCase {
+    records: Vec<LogRecord>,
+    /// Each record holds at most one attribute of a name and no `List` or
+    /// `Map`, under a column cap the names do not reach, so no block has an
+    /// `attrs_raw` page and every gather takes the listed path.
+    plain_attrs: bool,
+    shape: Shape,
+}
+
+/// Blocks of up to 199 rows, so a stream run can cross 64-row presence words.
+/// Most cases have `plain_attrs`: a block with an `attrs_raw` page takes the
+/// general loop, which the test would compare with itself.
+fn arb_parity_case() -> impl Strategy<Value = ParityCase> {
+    (
+        arb_records(400),
+        prop::bool::weighted(0.9),
+        3usize..200,
+        1usize..4,
+        any::<bool>(),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(mut records, plain_attrs, block_target, group_target, estimated, low_cap)| {
+                if plain_attrs {
+                    for r in &mut records {
+                        let mut seen = std::collections::BTreeSet::new();
+                        r.attrs.retain(|(k, v)| {
+                            !matches!(v, AttrValue::List(_) | AttrValue::Map(_))
+                                && seen.insert(k.clone())
+                        });
+                    }
+                }
+                let page_choice = if estimated {
+                    PageChoice::Estimated
+                } else {
+                    PageChoice::Exhaustive
+                };
+                let cap = if low_cap && !plain_attrs { 3 } else { 1000 };
+                ParityCase {
+                    records,
+                    plain_attrs,
+                    shape: (block_target, group_target, page_choice, cap),
+                }
+            },
+        )
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// `plain_attrs` keeps at most one attribute of each name in a record and
-    /// no `List` or `Map`, under a column cap the names do not reach, so no
-    /// block has an `attrs_raw` page and every gather takes the listed path.
     #[test]
     fn gather_runs_equals_the_general_gather_for_any_records(
-        records in arb_records(),
-        plain_attrs in any::<bool>(),
-        block_target in 3usize..48,
-        group_target in 1usize..4,
-        estimated in any::<bool>(),
-        low_cap in any::<bool>(),
+        case in arb_parity_case(),
         config in arb_config(),
     ) {
-        let mut records = records;
-        if plain_attrs {
-            for r in &mut records {
-                let mut seen = std::collections::BTreeSet::new();
-                r.attrs.retain(|(k, v)| {
-                    !matches!(v, AttrValue::List(_) | AttrValue::Map(_)) && seen.insert(k.clone())
-                });
-            }
-        }
-        let page_choice = if estimated { PageChoice::Estimated } else { PageChoice::Exhaustive };
-        let cap = if low_cap && !plain_attrs { 3 } else { 1000 };
         for version in write_versions() {
-            let object = write_object(&records, (block_target, group_target, page_choice, cap), version);
+            let object = write_object(&case.records, case.shape, version);
             let paths =
                 check_general_parity(&object, &config, &format!("version {}", version.number()))?;
-            if plain_attrs {
+            if case.plain_attrs {
                 prop_assert_eq!(paths.general, 0);
             }
         }
     }
+}
+
+/// Over a fixed seed, at least two thirds of the blocks
+/// [`arb_parity_case`] generates take the listed path, and some of those hold
+/// more than 130 rows.
+#[test]
+fn most_generated_parity_blocks_take_the_listed_path() {
+    let mut runner = TestRunner::deterministic();
+    let strategy = arb_parity_case();
+    let mut blocks = RunGatherPaths::default();
+    let mut long_listed = 0usize;
+    for _ in 0..64 {
+        let case = strategy.new_tree(&mut runner).expect("case").current();
+        let object = write_object(&case.records, case.shape, WriteVersion::CURRENT);
+        let reader = range_reader(&object);
+        for (b, loc) in block_locs(&reader) {
+            let v = view(&reader, &object, b, &loc);
+            let g = v.gatherer();
+            g.gather_runs(0..v.row_count(), &RunGatherConfig::default())
+                .expect("gather_runs");
+            let paths = g.run_gather_paths();
+            blocks.listed += paths.listed;
+            blocks.general += paths.general;
+            long_listed += usize::from(paths == LISTED && v.row_count() > 130);
+        }
+    }
+    let total = blocks.listed + blocks.general;
+    assert!(blocks.listed * 3 >= total * 2, "{blocks:?}");
+    assert!(long_listed > 0, "{blocks:?}");
 }
 
 /// The proptest's generator over a fixed seed reaches every path under each
@@ -1390,7 +1451,7 @@ fn whole_block(
     page_choice: PageChoice,
     config: &RunGatherConfig,
 ) -> (GatheredRunRows, RunGatherPaths) {
-    let object = write_object(records, (64, 1, page_choice, 1000), WriteVersion::CURRENT);
+    let object = write_object(records, (512, 1, page_choice, 1000), WriteVersion::CURRENT);
     let reader = range_reader(&object);
     let v = only_block(&reader, &object);
     let all = 0..v.row_count();
@@ -1514,6 +1575,75 @@ fn a_cell_on_a_runs_last_row_alone_is_kept() {
                     "{page_choice:?} {admit:?} {name}"
                 );
             }
+        }
+    }
+}
+
+/// One block of 460 rows whose runs cross 64-row presence words: a column of
+/// each kind (plain string, dictionary string, integer, float, bool) that is
+/// present on the rows `present` lists and nowhere else. By run:
+///
+/// - 0..70, 320..335 and 400..460: present on some rows, absent on others;
+/// - 70..150: present on its last row alone, a word past its first row's;
+/// - 150..230: present on its first row alone;
+/// - 230..320: ends on a word boundary, present on its last row alone;
+/// - 335..400: absent on every row, over two words.
+#[test]
+fn sparse_columns_over_runs_that_cross_presence_words_keep_their_cells() {
+    let runs = [
+        0..70usize,
+        70..150,
+        150..230,
+        230..320,
+        320..335,
+        335..400,
+        400..460,
+    ];
+    let mut present: Vec<usize> = (0..70).step_by(5).collect();
+    present.extend([149, 150, 319, 322, 331]);
+    present.extend((403..460).step_by(7));
+
+    let mut records = Vec::new();
+    for (s, rows) in (1u32..).zip(&runs) {
+        for i in rows.clone() {
+            let mut attrs = vec![("env", AttrValue::I64(i64::from(s)))];
+            if present.contains(&i) {
+                let unique = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                attrs.extend([
+                    ("plain", str_value(&format!("{unique:016x}"))),
+                    ("dict", str_value(["alpha-alpha", "beta-beta"][i % 2])),
+                    ("i", AttrValue::I64(i as i64)),
+                    ("f", AttrValue::F64(i as f64)),
+                    ("b", AttrValue::Bool(i % 2 == 0)),
+                ]);
+            }
+            records.push(rec(s, i as i64, attrs));
+        }
+    }
+
+    for page_choice in CHOICES {
+        for admit in RULES {
+            let (got, paths) = whole_block(&records, page_choice, &admit_config(admit));
+            assert_eq!(paths, LISTED, "{page_choice:?} {admit:?}");
+            let got_runs: Vec<Range<usize>> = (0..got.batch.num_runs())
+                .map(|k| got.batch.run(k).expect("run").0)
+                .collect();
+            assert_eq!(got_runs, runs, "{page_choice:?} {admit:?}");
+            assert_eq!(run_form_cells(&got.batch), 460, "{page_choice:?} {admit:?}");
+            for name in ["plain", "dict", "i", "f", "b"] {
+                assert_eq!(
+                    cell_rows(&got.batch, name),
+                    present,
+                    "{page_choice:?} {admit:?} {name}"
+                );
+            }
+            let cells = got.batch.cells();
+            let dictionary = |name: &str| {
+                let c = cells.dyn_columns.iter().position(|c| c.name == name);
+                cells.dyn_col_dicts[c.expect("column")].is_some()
+            };
+            assert!(dictionary("dict"), "{page_choice:?} {admit:?}");
+            assert!(!dictionary("plain"), "{page_choice:?} {admit:?}");
         }
     }
 }
