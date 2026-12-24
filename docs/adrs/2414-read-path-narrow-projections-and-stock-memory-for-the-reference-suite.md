@@ -602,7 +602,7 @@ comment that reports each figure):
 | ten full scans, sum at 32/32 | 85.4 s plus or minus 3% | outside | predicted from the cost-based cell, 85.39 s, comment 7928994101; base-a rounds spread 292 to 300 s | 85.42 s, srv4, comment 8039278238 |
 | GETs per full scan without the cache | request-minimal count plus at most the partition count | above | predicted from the decision; counts in comment 7930678285 | exactly plus 32 at 32/32 and plus 64 at 64/64, every statement, srv3, comment 8012061692 |
 | ranged opens per full scan | at most the partition count | above | predicted from the decision: the sample's opens, with no take past the sample before the decision | one per partition, read from the no-cache GET count above (the HTTP stats carry no open counts), srv3, comment 8012061692 |
-| the A3 one-column statement, route | ranged and whole open counts as today | any change | predicted: its sample's verdicts are ranged, so the route stays as today | scan GETs and scan wire bytes identical for both binaries (800 and 312,736,692 on every try), comment 8037686717 |
+| the A3 one-column statement, route | ranged and whole open counts as today | any change | predicted: its sample's verdicts are ranged, so the route stays as today | unchanged, read from the scan GETs and scan wire bytes (the HTTP stats carry no open counts): identical for both binaries, 800 and 312,736,692 on every try, comment 8037686717 |
 | the A3 one-column statement, cold wall | at most 0.2 s above its 2.05 s sweep figure | above | predicted from the hold with the wake-up, one to two request latencies | median 1.953 s, 0.032 s below the old binary's in the same session, comment 8037686717 |
 
 **What this makes false elsewhere, fixed with the code change.** The
