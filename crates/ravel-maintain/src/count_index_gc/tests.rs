@@ -1,8 +1,9 @@
 //! The count-index lifecycle on the delete paths (ADR-5255 decision 8): each
 //! test writes index objects and records carrying field 12 as fixtures, so it
 //! controls the exact keys present. Compaction and `maintain migrate` write
-//! both only with `CompactorConfig::count_index_build` on, which only
-//! `ravel-server --count-index-build` sets.
+//! both only with `CompactorConfig::count_index_build` on, which
+//! `ravel-server` sets by default where the store's `sys/compat` allows it,
+//! and `ravel-cli maintain migrate --count-index-build` sets for re-encodes.
 //!
 //! Every test that deletes asserts the exact keys deleted, through
 //! [`DeleteLog`], which records each delete the store accepted.

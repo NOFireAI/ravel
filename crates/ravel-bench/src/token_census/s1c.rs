@@ -761,8 +761,9 @@ pub struct S1cGeometry {
 
 impl S1cGeometry {
     /// The settings of a hypothetical `ravel-cli maintain` with the
-    /// count-index writer on, for one merge at a time. The shipped CLI has no
-    /// count-index switch and deducts no builder budget: its
+    /// count-index writer on, for one merge at a time. The shipped CLI's
+    /// compactor (outside `maintain migrate --count-index-build`) builds no
+    /// index and deducts no builder budget: its
     /// `build_compactor_config` derives the RLOG memory target from
     /// `host_memory_total_bytes` less the overhead reserve and the merge
     /// cursor budget. This derivation also takes the builder budget out, as
