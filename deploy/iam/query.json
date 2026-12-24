@@ -8,7 +8,7 @@
       "Resource": "arn:aws:s3:::my-ravel-bucket",
       "Condition": {
         "StringLike": {
-          "s3:prefix": ["t/", "t/*/*/c/*", "t/*/*/l0/*", "t/*/*/l1/*", "t/*/catalog/*/*", "admission/query/*", "sys/query/workers/*", "t/*/pq/t/*", "t/*/ag/*"]
+          "s3:prefix": ["t/", "t/*/*/c/*", "t/*/*/l0/*", "t/*/*/l1/*", "t/*/l/cidx/*", "t/*/catalog/*/*", "admission/query/*", "sys/query/workers/*", "t/*/pq/t/*", "t/*/ag/*"]
         }
       }
     },
@@ -42,6 +42,7 @@
         "arn:aws:s3:::my-ravel-bucket/t/*/*/c/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/*/l0/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/*/l1/*",
+        "arn:aws:s3:::my-ravel-bucket/t/*/l/cidx/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/catalog/*/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/*/prov",
         "arn:aws:s3:::my-ravel-bucket/admission/query/*",

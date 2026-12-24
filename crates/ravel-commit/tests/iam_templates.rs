@@ -22,6 +22,7 @@ use ravel_agents_core::keys::{
     AgentKey, AgentKind, DueBucket, agent_prefix, dir_key, dir_prefix, head_key, object_key,
     tenant_prefix as agents_tenant_prefix, wake_key, wake_prefix,
 };
+use ravel_codec::didx::{CIDX_KEY_DIR, cidx_key};
 use ravel_commit::keys::{
     commit_key, commit_shard_hour_prefix, commit_shard_prefix, compaction_record_key, data_key,
     del_prefix, erasure_completion_key, erasure_request_key, ingest_hour_string, l1_part_key,
@@ -484,11 +485,40 @@ fn agents_witness_prefixes() -> Vec<String> {
     ]
 }
 
+/// The one signal count indexes are built for (ADR-5255 decision 1;
+/// `signal_carries_count_indexes` in `crates/ravel-maintain/src/count_index_gc.rs`).
+const COUNT_INDEX_SIGNAL: Signal = Signal::Logs;
+
+/// The count-index key of `signal` for `test_tenant()`, built by `cidx_key`,
+/// the constructor the writer, the sweeps and the reader all derive it with.
+fn count_index_key(signal: Signal) -> String {
+    cidx_key(
+        &test_tenant().0,
+        signal.key_prefix(),
+        3,
+        480_000,
+        &[0x11; 32],
+        &[0x22; 32],
+    )
+    .expect("cidx_key")
+}
+
+/// The two prefixes the maintain sweeps LIST for the bucket of
+/// `count_index_key(signal)`: the shard's (`cidx_shard_prefix`) and the hour
+/// bucket's (`cidx_bucket_prefix`), cut from the key rather than retyped.
+fn count_index_list_prefixes(signal: Signal) -> [String; 2] {
+    let key = count_index_key(signal);
+    let (bucket, _object) = key.rsplit_once('/').expect("object segment");
+    let (shard, _hour) = bucket.rsplit_once('/').expect("hour segment");
+    [format!("{shard}/"), format!("{bucket}/")]
+}
+
 /// The key domain the value-level checks in this file evaluate a pattern
 /// against: every key `ravel-commit`'s constructors can produce, plus one
 /// witness per non-tenant keyspace the templates name, plus one per
 /// tenant-routed keyspace no constructor builds, plus the `quarantine/` copies
-/// and prefixes the ADR-0058 reaper works over. Built once.
+/// and prefixes the ADR-0058 reaper works over, plus the logs count index.
+/// Built once.
 fn key_domain() -> &'static [String] {
     static DOMAIN: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     DOMAIN.get_or_init(|| {
@@ -500,6 +530,7 @@ fn key_domain() -> &'static [String] {
         keys.extend(quarantine_witness_keys());
         keys.extend(parquet_and_admission_witness_keys());
         keys.extend(agents_witness_keys());
+        keys.push(count_index_key(COUNT_INDEX_SIGNAL));
         keys
     })
 }
@@ -2287,6 +2318,12 @@ struct ExpectedRolePatterns {
     kms_resources: &'static [(&'static str, &'static [&'static str])],
 }
 
+/// The count-index keyspace as Query and Maintain are granted it. The signal
+/// segment is the literal `l`, not the `*` of the `l1/` grants: IAM's `*`
+/// crosses `/`, so a wildcard there would also reach the manifests of a Parquet
+/// table named `cidx` (`count_index_grants_reach_no_parquet_manifest`).
+const COUNT_INDEX_PATTERN: &str = "t/*/l/cidx/*";
+
 const EXPECTED_PATTERNS: [ExpectedRolePatterns; 4] = [
     // Gateway: ingest. Writes L0 data, commit records, idempotency and
     // admission records, and provenance. A gateway-mode process writes no
@@ -2422,6 +2459,8 @@ const EXPECTED_PATTERNS: [ExpectedRolePatterns; 4] = [
     // prefixes make S3 answer a GET of a segment a compaction or retention
     // delete removed with 404 rather than 403, so the engine's re-resolve
     // retry runs (query_lists_the_data_prefixes_so_a_deleted_segment_reads_as_missing).
+    // COUNT_INDEX_PATTERN is on the list axis for the same 404
+    // (query_template_reads_count_indexes_and_writes_none).
     ExpectedRolePatterns {
         role: "query",
         list_prefixes: &[
@@ -2429,6 +2468,7 @@ const EXPECTED_PATTERNS: [ExpectedRolePatterns; 4] = [
             "t/*/*/c/*",
             "t/*/*/l0/*",
             "t/*/*/l1/*",
+            COUNT_INDEX_PATTERN,
             "t/*/catalog/*/*",
             "admission/query/*",
             "sys/query/workers/*",
@@ -2458,6 +2498,7 @@ const EXPECTED_PATTERNS: [ExpectedRolePatterns; 4] = [
             "t/*/*/c/*",
             "t/*/*/l0/*",
             "t/*/*/l1/*",
+            COUNT_INDEX_PATTERN,
             "t/*/catalog/*/*",
             "t/*/*/prov",
             "admission/query/*",
@@ -2607,6 +2648,10 @@ const EXPECTED_PATTERNS: [ExpectedRolePatterns; 4] = [
     // keep set from, and the two listings alert_keyspace_is_empty issues.
     // Asserted by maintain_template_covers_the_alert_retention_reads.
     //
+    // COUNT_INDEX_PATTERN appears on all four axes: this role builds, sweeps
+    // and retires the logs count indexes. Asserted by
+    // maintain_template_covers_every_count_index_call.
+    //
     // t/*/pq/t/* appears on the list and delete axes for `ravel-cli parquet
     // sweep`, which runs under this credential: it lists a tenant's Parquet
     // table manifests and deletes the superseded ones, and reads none of them.
@@ -2637,6 +2682,7 @@ const EXPECTED_PATTERNS: [ExpectedRolePatterns; 4] = [
             "t/*/*/l0/*",
             "t/*/*/c/*",
             "t/*/*/l1/*",
+            COUNT_INDEX_PATTERN,
             "t/*/*/idem/*",
             "t/*/*/del/*",
             "t/*/*/maint/*",
@@ -2676,6 +2722,7 @@ const EXPECTED_PATTERNS: [ExpectedRolePatterns; 4] = [
             "t/*/*/l0/*",
             "t/*/*/c/*",
             "t/*/*/l1/*",
+            COUNT_INDEX_PATTERN,
             "t/*/*/maint/*",
             "t/*/u/*",
             "t/*/*/prov",
@@ -2696,6 +2743,7 @@ const EXPECTED_PATTERNS: [ExpectedRolePatterns; 4] = [
         get_actions: &["s3:GetObject"],
         puts: &[
             "t/*/*/l1/*",
+            COUNT_INDEX_PATTERN,
             "t/*/*/c/*",
             "t/*/*/maint/*",
             "t/*/*/del/*.done",
@@ -2732,6 +2780,7 @@ const EXPECTED_PATTERNS: [ExpectedRolePatterns; 4] = [
             "t/*/*/l0/*",
             "t/*/*/c/*",
             "t/*/*/l1/*",
+            COUNT_INDEX_PATTERN,
             "t/*/*/idem/*",
             "t/*/*/maint/*",
             "t/*/u/*/0001/*",
@@ -7001,7 +7050,8 @@ fn an_idempotency_list_grant_widened_to_any_idem_prefix_reaches_the_lookalikes()
 /// caller's ListBucket grants has an `s3:prefix` value matching that key, and
 /// with 403 otherwise. A query read of a segment that a compaction or retention
 /// delete removed must see `NotFound`, the one error the engine's re-resolve
-/// retry fires on. The template therefore admits an `l0/` listing as well, and
+/// retry fires on. `t/*/l/cidx/*` is there for the same 404, on a count index a
+/// sweep deleted. The template therefore admits an `l0/` listing as well, and
 /// what keeps the startup check from issuing one is the ravel-server test
 /// `query_mode_startup_over_in_range_committed_data_lists_commits_and_writes_nothing`,
 /// not this grant.
@@ -7048,6 +7098,7 @@ fn query_template_admits_the_startup_commit_listing_and_lists_the_data_prefixes(
                 "t/*/*/c/*",
                 "t/*/*/l0/*",
                 "t/*/*/l1/*",
+                COUNT_INDEX_PATTERN,
                 "t/*/catalog/*/*",
                 "admission/query/*",
                 "sys/query/workers/*",
@@ -9495,6 +9546,7 @@ fn every_in_scope_policy_pattern_matches_a_real_key_shape() {
     let mut keys = representative_keys();
     keys.extend(quarantine_witness_keys());
     keys.extend(agents_witness_keys());
+    keys.push(count_index_key(COUNT_INDEX_SIGNAL));
     for role in ALL_ROLES {
         let policy = load_policy(role);
         // None: this is a shape check (does every pattern name a real key?), not
@@ -11878,6 +11930,157 @@ fn maintain_template_covers_every_unnamed_marker_call() {
                  Denies: {denied:?}"
             );
         }
+    }
+}
+
+/// The maintain role's calls on count indexes (ADR-5255), each against the
+/// real key: `put_index` PUTs one create-if-absent, `confirm_existing_index`
+/// and `check_winner_index` HEAD one (all in
+/// `crates/ravel-maintain/src/publish.rs`), and the unreferenced-part sweep,
+/// the superseded-input sweep and retention DELETE one. The unreferenced-part
+/// sweep LISTs the shard's or the hour bucket's `cidx/` prefix and retention
+/// the hour bucket's, on the logs signal, whether or not the index build is on.
+#[test]
+fn maintain_template_covers_every_count_index_call() {
+    let maintain = load_policy("maintain");
+    let key = count_index_key(COUNT_INDEX_SIGNAL);
+
+    let list_prefixes = list_prefix_patterns(&maintain, Some("Allow"));
+    for prefix in count_index_list_prefixes(COUNT_INDEX_SIGNAL) {
+        assert!(
+            list_prefixes.iter().any(|p| glob_matches(p, &prefix)),
+            "maintain: no ListBucket s3:prefix admits {prefix:?}, which the \
+             unreferenced-part sweep and retention list for every logs shard. \
+             s3:prefix values: {list_prefixes:?}"
+        );
+    }
+    assert!(
+        list_prefixes.iter().any(|p| glob_matches(p, &key)),
+        "maintain: no ListBucket s3:prefix matches {key:?}, so a HEAD of an \
+         absent index answers 403 and not 404. s3:prefix values: {list_prefixes:?}"
+    );
+
+    let puts = unconditioned_put_patterns(&maintain);
+    assert!(
+        puts.iter().any(|p| glob_matches(p, &key)),
+        "maintain: no PutObject Allow reaches {key:?}, so every index the \
+         compactor builds is refused. Grants: {puts:?}"
+    );
+    for operation in ["s3:GetObject", "s3:DeleteObject", "s3:DeleteObjectVersion"] {
+        let allowed = key_patterns_for(&maintain, &[operation], Some("Allow"));
+        assert!(
+            allowed.iter().any(|p| glob_matches(p, &key)),
+            "maintain: no {operation} Allow reaches the count index {key:?}. \
+             Grants: {allowed:?}"
+        );
+        let denied = key_patterns_for(&maintain, &[operation], Some("Deny"));
+        assert!(
+            !denied.iter().any(|p| glob_matches(p, &key)),
+            "maintain: a {operation} Deny reaches the count index {key:?}. \
+             Denies: {denied:?}"
+        );
+    }
+}
+
+/// The query role's one call on a count index is a GET at the key it derives
+/// from the catalog's reference (`get_range` in
+/// `crates/ravel-query/src/count_index_read.rs`); it lists nothing. The list
+/// grant is there so S3 answers a GET of an index a sweep deleted with 404,
+/// which the reader counts as `missing`, and not 403, which it counts as
+/// `corrupt`. Query writes and deletes no index.
+#[test]
+fn query_template_reads_count_indexes_and_writes_none() {
+    let query = load_policy("query");
+    let key = count_index_key(COUNT_INDEX_SIGNAL);
+    let gets = key_patterns_for(&query, &["s3:GetObject"], Some("Allow"));
+    assert!(
+        gets.iter().any(|p| glob_matches(p, &key)),
+        "query: no GetObject Allow reaches the count index {key:?}, so every \
+         index read is refused and its output scanned. Grants: {gets:?}"
+    );
+    let list_prefixes = list_prefix_patterns(&query, Some("Allow"));
+    assert!(
+        list_prefixes.iter().any(|p| glob_matches(p, &key)),
+        "query: no ListBucket s3:prefix matches {key:?}, so a GET of a deleted \
+         index answers 403 and not 404. s3:prefix values: {list_prefixes:?}"
+    );
+    for operation in ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"] {
+        let allowed = key_patterns_for(&query, &[operation], Some("Allow"));
+        assert!(
+            !allowed.iter().any(|p| glob_matches(p, &key)),
+            "query: a {operation} Allow reaches the count index {key:?}; only \
+             Maintain writes or deletes one. Grants: {allowed:?}"
+        );
+    }
+}
+
+/// No gateway path touches a count index, so `gateway.json` grants no
+/// operation on one. Admin reads and lists them through its `t/*` grants
+/// (`ravel-cli maintain verify-custody`, `ravel-cli inspect cidx`) and writes
+/// and deletes none.
+#[test]
+fn gateway_reaches_no_count_index_and_admin_only_reads_them() {
+    let key = count_index_key(COUNT_INDEX_SIGNAL);
+    let [shard_prefix, _] = count_index_list_prefixes(COUNT_INDEX_SIGNAL);
+    let reaches = |policy: &Policy, operation: &str| {
+        key_patterns_for(policy, &[operation], Some("Allow"))
+            .iter()
+            .any(|p| glob_matches(p, &key))
+    };
+    for (role, reads) in [("gateway", false), ("admin", true)] {
+        let policy = load_policy(role);
+        assert_eq!(
+            reaches(&policy, "s3:GetObject"),
+            reads,
+            "{role}: GetObject on {key:?}"
+        );
+        let list_prefixes = list_prefix_patterns(&policy, Some("Allow"));
+        assert_eq!(
+            list_prefixes.iter().any(|p| glob_matches(p, &shard_prefix)),
+            reads,
+            "{role}: ListBucket of {shard_prefix:?}. s3:prefix values: {list_prefixes:?}"
+        );
+        for operation in ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"] {
+            assert!(
+                !reaches(&policy, operation),
+                "{role}: a {operation} Allow reaches the count index {key:?}; \
+                 only Maintain writes or deletes one"
+            );
+        }
+    }
+}
+
+/// The count-index grants name the logs signal alone and reach no manifest of
+/// a Parquet table named `cidx`. `validate_table`
+/// (`crates/ravel-pqtable/src/names.rs`) accepts that name, so a grant spelled
+/// `t/*/*/cidx/*` would hand Maintain a write and Query a list and read of
+/// that table's manifests through a pattern meant for indexes.
+#[test]
+fn count_index_grants_reach_no_parquet_manifest() {
+    let manifests = format!("{}{CIDX_KEY_DIR}/v/", parquet_tenant_manifest_prefix());
+    let manifest = format!("{manifests}{:020}.pqm", 1);
+    assert!(
+        glob_matches("t/*/*/cidx/*", &manifest),
+        "fixture: the l1/ shape reaches {manifest:?}"
+    );
+    for key in [&manifests, &manifest] {
+        assert!(
+            !glob_matches(COUNT_INDEX_PATTERN, key),
+            "{COUNT_INDEX_PATTERN:?} reaches the Parquet key {key:?}"
+        );
+    }
+    let maintain = load_policy("maintain");
+    let puts = key_patterns_for(&maintain, &["s3:PutObject"], Some("Allow"));
+    assert!(
+        !puts.iter().any(|p| glob_matches(p, &manifest)),
+        "maintain: a PutObject Allow reaches the manifest {manifest:?}: {puts:?}"
+    );
+    for signal in ALL_SIGNALS {
+        assert_eq!(
+            glob_matches(COUNT_INDEX_PATTERN, &count_index_key(signal)),
+            signal == COUNT_INDEX_SIGNAL,
+            "{signal:?}"
+        );
     }
 }
 
