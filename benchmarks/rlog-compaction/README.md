@@ -760,3 +760,8 @@ census of one log bucket").
   the wall time. Single-level did not move when pinned. The command of M1,
   the 2026-12-16 scatter measurement of issue #5201, read 12.027 us per row
   against its original 12.358.
+- [run-gather-5422.md](run-gather-5422.md): the run gather that walks only
+  the entries a stream run can use (issue #5422), cluster shape at 600 inputs,
+  4 pinned cores and 3 spill workers. The gather fell from 1.463 to 1.184 us
+  per input row (HIT against a fall of 0.17), page decode stayed within 0.05
+  and the output was identical.

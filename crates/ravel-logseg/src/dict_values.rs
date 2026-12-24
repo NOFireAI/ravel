@@ -7,6 +7,7 @@
 //! per-block dictionary page (tag 7) decodes into the same shape once per
 //! block.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::LogSegError;
@@ -57,6 +58,28 @@ impl Validity {
     /// The number of set positions.
     pub(crate) fn count_set(&self) -> usize {
         self.words.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    /// Whether some position in `range` is set, a popcount per word the range
+    /// touches; positions past [`len`](Self::len) count as unset.
+    pub(crate) fn any_set_in(&self, range: &Range<usize>) -> bool {
+        let end = range.end.min(self.len);
+        if range.start >= end {
+            return false;
+        }
+        let (first, last) = (range.start / 64, (end - 1) / 64);
+        let head = u64::MAX << (range.start % 64);
+        let tail = u64::MAX >> (63 - (end - 1) % 64);
+        self.words[first..=last].iter().enumerate().any(|(i, &w)| {
+            let mut w = w;
+            if i == 0 {
+                w &= head;
+            }
+            if first + i == last {
+                w &= tail;
+            }
+            w.count_ones() > 0
+        })
     }
 
     /// The bits as 64-bit words, position `i` at bit `i % 64` of word
