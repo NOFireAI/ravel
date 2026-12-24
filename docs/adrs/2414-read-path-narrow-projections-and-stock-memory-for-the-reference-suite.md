@@ -16,8 +16,8 @@ B1 in `services/ravel-server/src/config.rs`, B2 as revised by the #2416
 amendment, and B3 in `docs/internal/clickbench-aws-runbook.md`. The
 coverage-verdict amendment (2026-12-22) is implemented in
 `crates/ravel-query/src/log_fetcher.rs` and
-`crates/ravel-sql/src/logs_scan/`, and is not called built until a server
-run on #5398 measures its Expected table.
+`crates/ravel-sql/src/logs_scan/`, and is built: server runs on #5398
+measured every row of its Expected table within band (2026-12-24).
 
 ## Context
 
@@ -451,9 +451,11 @@ Pinned by `an_open_refused_by_its_own_fan_out_waits_for_a_turn`,
 
 <!-- amendment-applies: sections="Track A: narrow projections|Amendment (2026-10-04): the cost-based projection break-even is three request costs (issue #2555)" pointer="coverage-verdict amendment" -->
 
-Status: implemented (2026-12-22); "today" below means before that change.
-It is not called built until a server run on #5398 measures the Expected
-table below, which is pre-registered and predicted.
+Status: built (2026-12-24); implemented 2026-12-22, and "today" below means
+before that change. Every row of the Expected table below was measured
+within band against pre-registrations on #5398: the request counts in run
+srv3 (comment 8012061692), the full-scan timing in run srv4 (comment
+8039278238) and the A3 statement on the reference box (comment 8037686717).
 
 This is the coverage-verdict amendment. It changes how a full drain on the
 whole-segment fast path (ADR-0102's #5335 amendment: no pushed fetch, no
@@ -590,18 +592,18 @@ is such a drain, since a `NumNotEq` arm is route-neutral. It is bound by
 requests and measured 1.97 s cold in a probe and 2.05 s in the sweep, at the
 edge of A3's under-2 s band. It may move by up to about 0.2 s.
 
-**Expected** (predicted, from the srv2 cells in comment 7928994101; a server
-run measures them against a pre-registration on #5398 before this is called
-built):
+**Expected** (predicted from the srv2 cells in comment 7928994101, then
+measured against pre-registrations on #5398; the measured column cites the
+comment that reports each figure):
 
-| figure | expected | miss | basis |
-|---|---|---|---|
-| ten full scans, sum at 64/64 over 32/32 (cost-based, cache on) | about 0.99 | above 1.02 | predicted from the request-minimal cells, 0.994, comment 7928994101 |
-| ten full scans, sum at 32/32 | 85.4 s plus or minus 3% | outside | predicted from the cost-based cell, 85.39 s, comment 7928994101; base-a rounds spread 292 to 300 s |
-| GETs per full scan without the cache | request-minimal count plus at most the partition count | above | predicted from the decision; counts in comment 7930678285 |
-| ranged opens per full scan | at most the partition count | above | predicted from the decision: the sample's opens, with no take past the sample before the decision |
-| the A3 one-column statement, route | ranged and whole open counts as today | any change | predicted: its sample's verdicts are ranged, so the route stays as today |
-| the A3 one-column statement, cold wall | at most 0.2 s above its 2.05 s sweep figure | above | predicted from the hold with the wake-up, one to two request latencies |
+| figure | expected | miss | basis | measured |
+|---|---|---|---|---|
+| ten full scans, sum at 64/64 over 32/32 (cost-based, cache on) | about 0.99 | above 1.02 | predicted from the request-minimal cells, 0.994, comment 7928994101 | 0.9995 (old binary 1.068), srv4, comment 8039278238 |
+| ten full scans, sum at 32/32 | 85.4 s plus or minus 3% | outside | predicted from the cost-based cell, 85.39 s, comment 7928994101; base-a rounds spread 292 to 300 s | 85.42 s, srv4, comment 8039278238 |
+| GETs per full scan without the cache | request-minimal count plus at most the partition count | above | predicted from the decision; counts in comment 7930678285 | exactly plus 32 at 32/32 and plus 64 at 64/64, every statement, srv3, comment 8012061692 |
+| ranged opens per full scan | at most the partition count | above | predicted from the decision: the sample's opens, with no take past the sample before the decision | one per partition, read from the no-cache GET count above (the HTTP stats carry no open counts), srv3, comment 8012061692 |
+| the A3 one-column statement, route | ranged and whole open counts as today | any change | predicted: its sample's verdicts are ranged, so the route stays as today | scan GETs and scan wire bytes identical for both binaries (800 and 312,736,692 on every try), comment 8037686717 |
+| the A3 one-column statement, cold wall | at most 0.2 s above its 2.05 s sweep figure | above | predicted from the hold with the wake-up, one to two request latencies | median 1.953 s, 0.032 s below the old binary's in the same session, comment 8037686717 |
 
 **What this makes false elsewhere, fixed with the code change.** The
 `logs_scan` module doc says every relevant segment is opened "through the
