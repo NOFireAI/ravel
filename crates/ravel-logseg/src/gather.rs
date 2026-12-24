@@ -19,6 +19,7 @@
 //! long enough run of the call) is held once in that run's constant set, and
 //! its cells there stay out of the cell tier.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -31,7 +32,7 @@ use crate::columnar_batch::{
 use crate::dict_values::DictValues;
 use crate::error::LogSegError;
 use crate::field_dir::FieldDir;
-use crate::ranged::{RunAdmit, RunGatherConfig};
+use crate::ranged::{RunAdmit, RunGatherConfig, RunGatherPaths};
 use crate::reader::decode_canonical_attrs_into;
 use crate::record::{
     COL_ATTRS_RAW, COL_BODY, COL_FLAGS, COL_OBSERVED_TS, COL_SEVERITY_NUM, COL_SEVERITY_TEXT,
@@ -360,6 +361,8 @@ pub(crate) struct BlockPlan<'b> {
     by_name: HashMap<&'b str, [Option<usize>; 5]>,
     /// The FIELD_DIR entries `block` holds a column for, in directory order.
     entries: Vec<EntryPlan<'b>>,
+    /// Run gathers over this block by the row loop they took, for tests.
+    paths: Cell<RunGatherPaths>,
 }
 
 /// One gather's output.
@@ -504,7 +507,13 @@ impl<'b> BlockPlan<'b> {
             template,
             by_name,
             entries,
+            paths: Cell::default(),
         }
+    }
+
+    /// Run gathers over this block so far, by the row loop they took.
+    pub(crate) fn run_paths(&self) -> RunGatherPaths {
+        self.paths.get()
     }
 
     /// The batch holding block rows `rows`, in that order, as
@@ -553,6 +562,9 @@ impl<'b> BlockPlan<'b> {
         let stream_refs = self.gather_streams(rows, &mut out)?;
         self.gather_fixed(rows, &mut out)?;
         let plan = self.plan_runs(rows, &out.stream_refs, config)?;
+        let mut paths = self.paths.get();
+        paths.general += 1;
+        self.paths.set(paths);
         let overflow_rows = self.gather_dynamic(rows, &mut out, Some(&plan))?;
         let batch = RunLogBatch::new(
             out,
@@ -567,6 +579,16 @@ impl<'b> BlockPlan<'b> {
             stream_refs,
             overflow_rows,
         })
+    }
+
+    /// [`Self::gather_runs`] by the general row loop whatever the block
+    /// holds: the oracle the tests compare it against.
+    pub(crate) fn gather_runs_general<R: BlockRow>(
+        &self,
+        rows: &[R],
+        config: &RunGatherConfig,
+    ) -> Result<GatheredRuns, LogSegError> {
+        self.gather_runs(rows, config)
     }
 
     /// The run tier of [`Self::gather_runs`] over `rows`, whose batch-local

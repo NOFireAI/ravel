@@ -13,6 +13,10 @@
 //! [`RunAdmit::ConsistentColumns`] changes: a per-row column constant over
 //! most runs by chance, a column present for half the streams, a value that
 //! changes inside one run, and a single-run call.
+//!
+//! The gather also equals, field for field, the one the general row loop
+//! gives, for any records and any [`RunGatherConfig`], and fixed cases pin
+//! which of the two row loops a block takes.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 #[path = "support/parity.rs"]
@@ -27,7 +31,7 @@ use ravel_logseg::SetCap;
 use ravel_logseg::footer::kind;
 use ravel_logseg::footer::{WriteVersion, open};
 use ravel_logseg::ranged::{
-    GatheredRows, GatheredRunRows, RangedGatherer, RunAdmit, RunGatherConfig,
+    GatheredRows, GatheredRunRows, RangedGatherer, RunAdmit, RunGatherConfig, RunGatherPaths,
 };
 use ravel_logseg::{
     AttrValue, ColumnarLogBatch, LogRecord, LogStreamId, ObjectIdentity, PageChoice, RlogConfig,
@@ -408,6 +412,112 @@ proptest! {
         for version in write_versions() {
             let object = write_object(&records, (block_target, group_target, page_choice, cap), version);
             check_object(&object, admit, &format!("version {} {admit:?}", version.number()))?;
+        }
+    }
+}
+
+/// Asserts `got` equals `want` field for field: the cell tier, the run
+/// columns, every set's pairs, every run's end and set, the stream refs, the
+/// block rows and the overflow count.
+fn assert_same_batch(
+    got: &GatheredRunRows,
+    want: &GatheredRunRows,
+    what: &str,
+) -> Result<(), TestCaseError> {
+    prop_assert_eq!(got.batch.cells(), want.batch.cells(), "{}: cells", what);
+    prop_assert_eq!(
+        got.batch.run_columns(),
+        want.batch.run_columns(),
+        "{}: run columns",
+        what
+    );
+    let sets = |b: &RunLogBatch| {
+        (0..b.num_sets())
+            .map(|s| b.set(s).to_vec())
+            .collect::<Vec<_>>()
+    };
+    prop_assert_eq!(sets(&got.batch), sets(&want.batch), "{}: sets", what);
+    let runs = |b: &RunLogBatch| (0..b.num_runs()).map(|k| b.run(k)).collect::<Vec<_>>();
+    prop_assert_eq!(runs(&got.batch), runs(&want.batch), "{}: runs", what);
+    prop_assert_eq!(&got.block_rows, &want.block_rows, "{}: block rows", what);
+    prop_assert_eq!(
+        &got.batch_stream_refs,
+        &want.batch_stream_refs,
+        "{}: stream refs",
+        what
+    );
+    prop_assert_eq!(got.overflow_rows, want.overflow_rows, "{}: overflow", what);
+    Ok(())
+}
+
+/// Every block of `object`, every range [`ranges`] lists: `gather_runs`
+/// under `config` against the general row loop.
+fn check_general_parity(
+    object: &[u8],
+    config: &RunGatherConfig,
+    what: &str,
+) -> Result<(), TestCaseError> {
+    let reader = range_reader(object);
+    for (b, loc) in block_locs(&reader) {
+        let v = view(&reader, object, b, &loc);
+        let g = v.gatherer();
+        let runs: Vec<Range<usize>> = v.stream_runs().map(|(_, r)| r).collect();
+        for range in ranges(v.row_count(), &runs) {
+            let got = g.gather_runs(range.clone(), config).expect("gather_runs");
+            let want = g
+                .gather_runs_general(range.clone(), config)
+                .expect("general gather");
+            let what = format!("{what}, block {b}, rows {range:?}, {config:?}");
+            assert_same_batch(&got, &want, &what)?;
+        }
+    }
+    Ok(())
+}
+
+fn arb_config() -> impl Strategy<Value = RunGatherConfig> {
+    (0usize..7, 0usize..5, 0usize..24, any::<bool>()).prop_map(
+        |(min_run_rows, sets, per_rows, consistent)| RunGatherConfig {
+            min_run_rows,
+            set_cap: SetCap { sets, per_rows },
+            admit: if consistent {
+                RunAdmit::ConsistentColumns
+            } else {
+                RunAdmit::EveryRun
+            },
+        },
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// `plain_attrs` keeps only the per-stream attributes, at most one of
+    /// each name, under a column cap none of them passes, so a block has no
+    /// `attrs_raw` page.
+    #[test]
+    fn gather_runs_equals_the_general_gather_for_any_records(
+        records in arb_records(),
+        plain_attrs in any::<bool>(),
+        block_target in 3usize..48,
+        group_target in 1usize..4,
+        estimated in any::<bool>(),
+        low_cap in any::<bool>(),
+        config in arb_config(),
+    ) {
+        let mut records = records;
+        if plain_attrs {
+            for r in &mut records {
+                let mut seen = std::collections::BTreeSet::new();
+                r.attrs.retain(|(k, v)| {
+                    !matches!(v, AttrValue::List(_) | AttrValue::Map(_)) && seen.insert(k.clone())
+                });
+            }
+        }
+        let page_choice = if estimated { PageChoice::Estimated } else { PageChoice::Exhaustive };
+        let cap = if low_cap && !plain_attrs { 3 } else { 1000 };
+        for version in write_versions() {
+            let object = write_object(&records, (block_target, group_target, page_choice, cap), version);
+            check_general_parity(&object, &config, &format!("version {}", version.number()))?;
         }
     }
 }
@@ -1241,5 +1351,220 @@ fn measure_consistent_admission() {
             (0.90..=1.10).contains(&ratio),
             "{regime}: cpu ratio {ratio:.3}"
         );
+    }
+}
+
+/// The one block of `records` gathered whole under `config`, checked against
+/// the general row loop and the plain gather, with the paths the first of
+/// those gathers took.
+fn whole_block(
+    records: &[LogRecord],
+    page_choice: PageChoice,
+    config: &RunGatherConfig,
+) -> (GatheredRunRows, RunGatherPaths) {
+    let object = write_object(records, (64, 1, page_choice, 1000), WriteVersion::CURRENT);
+    let reader = range_reader(&object);
+    let v = only_block(&reader, &object);
+    let all = 0..v.row_count();
+    let g = v.gatherer();
+    let got = g.gather_runs(all.clone(), config).expect("gather_runs");
+    let paths = g.run_gather_paths();
+    let general = g
+        .gather_runs_general(all.clone(), config)
+        .expect("general gather");
+    let what = format!("{page_choice:?} {config:?}");
+    assert_same_batch(&got, &general, &what).expect("general parity");
+    let want = g.gather(all.clone()).expect("gather");
+    assert_runs(&got, &want, &all, config, &what, &mut Seen::default()).expect("parity");
+    (got, paths)
+}
+
+const CHOICES: [PageChoice; 2] = [PageChoice::Exhaustive, PageChoice::Estimated];
+
+/// The rows of the cell tier's column `name` that hold a cell.
+fn cell_rows(b: &RunLogBatch, name: &str) -> Vec<usize> {
+    b.cells()
+        .dyn_columns
+        .iter()
+        .filter(|c| c.name == name)
+        .flat_map(|c| (0..b.num_rows()).filter(|&r| c.validity.get(r)))
+        .collect()
+}
+
+/// `code` is constant over stream 1's five rows and varies over stream 2's,
+/// so under [`RunAdmit::EveryRun`] it is run-form on the first run and
+/// cell-form on the second.
+#[test]
+fn a_column_run_form_on_one_run_is_cell_form_on_the_next() {
+    let mut records = Vec::new();
+    for i in 0..5 {
+        records.push(rec(1, i, vec![("code", AttrValue::I64(7))]));
+    }
+    for i in 0..5 {
+        records.push(rec(2, 10 + i, vec![("code", AttrValue::I64(i))]));
+    }
+    for page_choice in CHOICES {
+        let (got, _paths) = whole_block(&records, page_choice, &admit_config(RunAdmit::EveryRun));
+        assert_eq!(run_form_cells(&got.batch), 5, "{page_choice:?}");
+        assert_eq!(cell_rows(&got.batch, "code"), vec![5, 6, 7, 8, 9]);
+    }
+}
+
+/// Every type of column absent on the whole of stream 1's run and varying
+/// over stream 2's, whose first and last rows are the first and last present
+/// ones: one run boundary that a presence test reading outside, or short of,
+/// the run would get wrong.
+#[test]
+fn a_column_absent_on_a_whole_run_keeps_the_next_runs_cells() {
+    let mut records = Vec::new();
+    for i in 0..5 {
+        records.push(rec(1, i, vec![("on_all", AttrValue::I64(i))]));
+    }
+    for i in 0..5 {
+        records.push(rec(
+            2,
+            10 + i,
+            vec![
+                ("on_all", AttrValue::I64(i)),
+                ("s", str_value(&format!("v{i}"))),
+                ("i", AttrValue::I64(i)),
+                ("f", AttrValue::F64(i as f64)),
+                ("b", AttrValue::Bool(i % 2 == 0)),
+                ("y", AttrValue::Bytes(vec![i as u8, 0xFF])),
+            ],
+        ));
+    }
+    for page_choice in CHOICES {
+        for admit in RULES {
+            let (got, _paths) = whole_block(&records, page_choice, &admit_config(admit));
+            for name in ["s", "i", "f", "b", "y"] {
+                assert_eq!(
+                    cell_rows(&got.batch, name),
+                    vec![5, 6, 7, 8, 9],
+                    "{page_choice:?} {admit:?} {name}"
+                );
+            }
+        }
+    }
+}
+
+/// A column present on a run's last row alone, for every type: a presence
+/// test one row short of the run's end loses the cell.
+#[test]
+fn a_cell_on_a_runs_last_row_alone_is_kept() {
+    let mut records = Vec::new();
+    for s in 1..=2u32 {
+        for i in 0..5 {
+            let mut attrs = vec![("on_all", AttrValue::I64(i))];
+            if i == 4 {
+                attrs.extend([
+                    ("s", str_value("v")),
+                    ("i", AttrValue::I64(3)),
+                    ("f", AttrValue::F64(-0.0)),
+                    ("b", AttrValue::Bool(true)),
+                    ("y", AttrValue::Bytes(vec![0xFF])),
+                ]);
+            }
+            records.push(rec(s, i64::from(s) * 10 + i, attrs));
+        }
+    }
+    for page_choice in CHOICES {
+        for admit in RULES {
+            let (got, _paths) = whole_block(&records, page_choice, &admit_config(admit));
+            for name in ["s", "i", "f", "b", "y"] {
+                assert_eq!(
+                    cell_rows(&got.batch, name),
+                    vec![4, 9],
+                    "{page_choice:?} {admit:?} {name}"
+                );
+            }
+        }
+    }
+}
+
+/// A run of three rows is under the minimum of four, so its constant column
+/// stays cell-form beside a run that carries the column run-form.
+#[test]
+fn a_run_under_the_minimum_stays_cell_form() {
+    let mut records = Vec::new();
+    for i in 0..3 {
+        records.push(rec(1, i, vec![("env", AttrValue::I64(1))]));
+    }
+    for i in 0..4 {
+        records.push(rec(2, 10 + i, vec![("env", AttrValue::I64(1))]));
+    }
+    for page_choice in CHOICES {
+        let (got, _paths) = whole_block(&records, page_choice, &RunGatherConfig::default());
+        let sets: Vec<u32> = (0..2).map(|k| got.batch.run(k).expect("run").1).collect();
+        assert_eq!(sets, vec![0, 1], "{page_choice:?}");
+        assert_eq!(cell_rows(&got.batch, "env"), vec![0, 1, 2]);
+    }
+}
+
+/// A run-form column with no cell on any row keeps its empty column in the
+/// cell tier.
+#[test]
+fn a_run_form_column_with_no_cell_stays_in_the_cell_tier() {
+    let records: Vec<LogRecord> = (0..4)
+        .map(|i| rec(1, i, vec![("env", AttrValue::I64(1))]))
+        .collect();
+    for page_choice in CHOICES {
+        let (got, _paths) = whole_block(&records, page_choice, &RunGatherConfig::default());
+        let names: Vec<(&str, usize)> = got
+            .batch
+            .cells()
+            .dyn_columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.cells.len()))
+            .collect();
+        assert_eq!(names, vec![("env", 0)], "{page_choice:?}");
+    }
+}
+
+/// A block with an `attrs_raw` page takes the general row loop: once for an
+/// attribute past the object's column cap, once for a record repeating a
+/// `(name, type)`, whose second value the writer stores there.
+#[test]
+fn a_block_with_an_attrs_raw_page_takes_the_general_path() {
+    let general = RunGatherPaths {
+        listed: 0,
+        general: 1,
+    };
+    let repeated: Vec<LogRecord> = (0..5)
+        .map(|i| {
+            let mut attrs = vec![("env", AttrValue::I64(1))];
+            if i == 2 {
+                attrs.push(("env", AttrValue::I64(9)));
+            }
+            rec(1, i, attrs)
+        })
+        .collect();
+    for page_choice in CHOICES {
+        let (got, paths) = whole_block(&repeated, page_choice, &RunGatherConfig::default());
+        assert_eq!(paths, general, "{page_choice:?}");
+        assert_eq!(got.overflow_rows, 0, "{page_choice:?}");
+        assert_eq!(
+            got.batch.cells().residual_attrs[2],
+            vec![("env".to_string(), AttrValue::I64(9))],
+            "{page_choice:?}"
+        );
+
+        let records: Vec<LogRecord> = (0..5)
+            .map(|i| {
+                rec(
+                    1,
+                    i,
+                    vec![("a", AttrValue::I64(1)), ("b", AttrValue::I64(2))],
+                )
+            })
+            .collect();
+        let object = write_object(&records, (64, 1, page_choice, 1), WriteVersion::CURRENT);
+        let reader = range_reader(&object);
+        let v = only_block(&reader, &object);
+        let g = v.gatherer();
+        let config = RunGatherConfig::default();
+        let got = g.gather_runs(0..5, &config).expect("gather_runs");
+        assert_eq!(g.run_gather_paths(), general, "{page_choice:?}");
+        assert_eq!(got.overflow_rows, 5, "{page_choice:?}");
     }
 }
