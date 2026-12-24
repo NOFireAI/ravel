@@ -183,6 +183,34 @@ fn ascii_tokens<B>(text: &[u8], f: &mut impl FnMut(&[u8]) -> ControlFlow<B>) -> 
     ControlFlow::Continue(())
 }
 
+/// The byte-at-a-time ASCII loop: the oracle `ascii_tokens` is tested
+/// against.
+#[cfg(test)]
+fn ascii_tokens_reference<B>(
+    text: &[u8],
+    f: &mut impl FnMut(&[u8]) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    let mut buf = [0u8; TOKEN_MAX_BYTES];
+    let mut len = 0;
+    for &b in text {
+        if b.is_ascii_alphanumeric() {
+            // Every character is one byte here, so a word past the cap just
+            // stops appending.
+            if len < TOKEN_MAX_BYTES {
+                buf[len] = b.to_ascii_lowercase();
+                len += 1;
+            }
+        } else if len > 0 {
+            f(&buf[..len])?;
+            len = 0;
+        }
+    }
+    if len > 0 {
+        f(&buf[..len])?;
+    }
+    ControlFlow::Continue(())
+}
+
 fn unicode_tokens<B>(text: &str, f: &mut impl FnMut(&[u8]) -> ControlFlow<B>) -> ControlFlow<B> {
     let mut buf = [0u8; TOKEN_MAX_BYTES];
     let mut len = 0;
@@ -220,6 +248,9 @@ fn unicode_tokens<B>(text: &str, f: &mut impl FnMut(&[u8]) -> ControlFlow<B>) ->
     }
     ControlFlow::Continue(())
 }
+
+#[cfg(test)]
+mod ascii_tests;
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
