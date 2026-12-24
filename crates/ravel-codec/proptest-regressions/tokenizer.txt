@@ -6,3 +6,8 @@
 # everyone who runs the test benefits from these saved cases.
 cc 1d23458ab8cbb00026db21584c8dcd1aa47d51a465ce54ae13b548a89ba969c2 # shrinks to text = "İ"
 cc 8f5e09307e7cf000cd856ffda3a6a21e304c3ae4885fed9f7469f1685b6c9355 # shrinks to text = "İ"
+cc cedee8072d0cd22734dc866d001787eda617f307c82c7825eee35efc57ad0d72 # shrinks to text = "{"
+cc 062a6768e8597779ae42e99b1a71ef6e058fa20bc5243d1fafaaa23ee2f08c9c # shrinks to bytes = [123]
+cc 16d674d8bc5ba157499cfb90752ff8ee864e7f5820ef61d84857eb75528e2945 # shrinks to bytes = [48, 65, 97, 65, 32, 97, 48, 65, 32, 48, 65, 97, 48, 32, 32, 32, 97, 48, 97, 48, 97, 97, 97, 97, 65, 65, 48, 32, 97, 48, 65, 97, 48, 48, 97, 97, 32, 97, 48, 97, 97, 65, 97, 32, 65, 65, 97, 32, 65, 48, 65, 48, 97, 65, 65, 97, 65, 97, 65, 48, 97, 32, 97, 65]
+cc 1ddf0df251d1cc4dedb6d711ed617260d750ec10d4c5e8688b93e71095a88676 # shrinks to text = "00aA0Aa0 A00a AA 0aaa a aa0 aaAAa  0  aaa 0A aa0aA A0 a 0a AAaaa"
+cc f485fabc28fc79180726128bb12211263bb817608bb527dbba2004d898e633be # shrinks to bytes = [16]

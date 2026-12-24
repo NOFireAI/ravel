@@ -8,6 +8,8 @@
 use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
+use crate::bloom::padded_word;
+
 /// Byte cap on a single token (docs/log-segment-format.md constant).
 pub const TOKEN_MAX_BYTES: usize = 64;
 
@@ -105,9 +107,10 @@ pub fn tokens(text: &str) -> Vec<Vec<u8>> {
 }
 
 /// Calls `f` with each of [`tokens`]`(text)`, in order, as a byte slice
-/// borrowed from a stack buffer. Allocates nothing.
+/// borrowed from a stack buffer or, for an ASCII word with no uppercase
+/// letter, from `text`. Allocates nothing.
 ///
-/// All-ASCII `text` takes a byte-wise path, where `char::is_alphanumeric`
+/// All-ASCII `text` takes an ASCII path, where `char::is_alphanumeric`
 /// and `char::to_lowercase` agree with their ASCII forms; any byte at or
 /// above 0x80 sends the whole text through the Unicode path.
 pub fn for_each_token(text: &str, mut f: impl FnMut(&[u8])) {
@@ -135,7 +138,7 @@ pub fn try_for_each_token<B>(
 /// nothing.
 ///
 /// All-ASCII `bytes` is tokenized without UTF-8 validation: a scan for a
-/// byte at or above 0x80, then the byte-wise path. Any such byte sends
+/// byte at or above 0x80, then the ASCII path. Any such byte sends
 /// the whole value through `std::str::from_utf8` and the Unicode path, so an
 /// invalid value yields no token, not even from an all-ASCII prefix.
 pub fn for_each_token_bytes(bytes: &[u8], mut f: impl FnMut(&[u8])) {
@@ -161,26 +164,125 @@ pub fn try_for_each_token_bytes<B>(
     }
 }
 
+/// Bytes [`ascii_tokens`] classifies at a time.
+const ASCII_BLOCK: usize = 64;
+
+/// The tokens of `text`, which must be all ASCII: a byte at or above 0x80
+/// breaks the byte-lane arithmetic of [`ascii_classes`].
+///
+/// A word with no uppercase letter is passed as a slice of `text`, any other
+/// as a slice of a lowercased copy on the stack.
 fn ascii_tokens<B>(text: &[u8], f: &mut impl FnMut(&[u8]) -> ControlFlow<B>) -> ControlFlow<B> {
-    let mut buf = [0u8; TOKEN_MAX_BYTES];
-    let mut len = 0;
-    for &b in text {
-        if b.is_ascii_alphanumeric() {
-            // Every character is one byte here, so a word past the cap just
-            // stops appending.
-            if len < TOKEN_MAX_BYTES {
-                buf[len] = b.to_ascii_lowercase();
-                len += 1;
+    // The word the previous block ended inside: where it starts, and whether
+    // it holds an uppercase letter so far.
+    let mut open: Option<(usize, bool)> = None;
+    let mut base = 0;
+    // `<=`: when the text ends at a block boundary, the empty block after it
+    // closes an open word.
+    while base <= text.len() {
+        let AsciiBlock {
+            mut word,
+            upper,
+            lower,
+        } = ascii_block(&text[base..text.len().min(base + ASCII_BLOCK)]);
+        if let Some((start, had_upper)) = open {
+            let run = word.trailing_ones();
+            if run == u64::BITS {
+                open = Some((start, had_upper || upper != 0));
+                base += ASCII_BLOCK;
+                continue;
             }
-        } else if len > 0 {
-            f(&buf[..len])?;
-            len = 0;
+            let in_run = (1u64 << run) - 1;
+            let end = (base + run as usize).min(start + TOKEN_MAX_BYTES);
+            let token = &text[start..end];
+            if had_upper || upper & in_run != 0 {
+                let mut buf = [0u8; TOKEN_MAX_BYTES];
+                for (folded, b) in buf.iter_mut().zip(token) {
+                    *folded = b.to_ascii_lowercase();
+                }
+                f(&buf[..token.len()])?;
+            } else {
+                f(token)?;
+            }
+            open = None;
+            word &= !in_run;
         }
-    }
-    if len > 0 {
-        f(&buf[..len])?;
+        while word != 0 {
+            let start = word.trailing_zeros();
+            let end = start + (word >> start).trailing_ones();
+            if end == u64::BITS {
+                open = Some((base + start as usize, upper >> start != 0));
+                break;
+            }
+            // The word ends inside the block, so it is under the cap.
+            let after = u64::MAX << end;
+            let (start, end) = (start as usize, end as usize);
+            f(if upper & word & !after == 0 {
+                &text[base + start..base + end]
+            } else {
+                &lower[start..end]
+            })?;
+            word &= after;
+        }
+        base += ASCII_BLOCK;
     }
     ControlFlow::Continue(())
+}
+
+/// At most [`ASCII_BLOCK`] ASCII bytes, classified. Bit `i` of a mask is byte
+/// `i`; bits past the end are clear.
+struct AsciiBlock {
+    /// The ASCII letters and digits.
+    word: u64,
+    /// The uppercase letters.
+    upper: u64,
+    /// The bytes with bit 5 set, which lowercases a letter and leaves a digit
+    /// as it is. A byte that is neither holds no meaningful value.
+    lower: [u8; ASCII_BLOCK],
+}
+
+#[inline(always)]
+fn ascii_block(bytes: &[u8]) -> AsciiBlock {
+    let mut block = AsciiBlock {
+        word: 0,
+        upper: 0,
+        lower: [0; ASCII_BLOCK],
+    };
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    // NUL is not a word byte, so the padding ends the last word.
+    let last = (!rest.is_empty()).then(|| padded_word(rest));
+    let eights = chunks.iter().map(|c| u64::from_le_bytes(*c)).chain(last);
+    let (lowers, _) = block.lower.as_chunks_mut::<8>();
+    let mut shift = 0;
+    for (x, lower) in eights.zip(lowers) {
+        let folded = x | (ONES * 0x20);
+        let (word, upper) = ascii_classes(x, folded);
+        block.word |= word << shift;
+        block.upper |= upper << shift;
+        *lower = folded.to_le_bytes();
+        shift += 8;
+    }
+    block
+}
+
+/// A 1 in each byte.
+const ONES: u64 = 0x0101_0101_0101_0101;
+
+/// Of the eight ASCII bytes of `x`, the word bytes and the uppercase letters,
+/// bit `i` for byte `i` counted from the least significant. `folded` is `x`
+/// with bit 5 of each byte set.
+#[inline(always)]
+fn ascii_classes(x: u64, folded: u64) -> (u64, u64) {
+    // The top bit of each byte that is at least `c`. Bytes and addend are at
+    // most 0x7F and 0x80, so no lane carries into the next.
+    let at_least = |x: u64, c: u8| x + ONES * u64::from(0x80 - c);
+    let digit = at_least(x, b'0') & !at_least(x, b'9' + 1);
+    let letter = at_least(folded, b'a') & !at_least(folded, b'z' + 1);
+    // Bit 5 is clear in an uppercase letter; the shift moves it to the top.
+    let upper = letter & !(x << 2);
+    // Gathers the eight top bits into the low byte.
+    let pack = |m: u64| ((m >> 7) & ONES).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+    (pack(digit | letter), pack(upper))
 }
 
 /// The byte-at-a-time ASCII loop: the oracle `ascii_tokens` is tested
