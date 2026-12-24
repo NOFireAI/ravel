@@ -35,6 +35,26 @@
 //! built every record; without it, a scratch directory and a resident
 //! ceiling must have produced level-1 groups.
 //!
+//! `--scatter-min-unit-rows N` (issue #5201) sets
+//! `CompactorConfig::rlog_scatter_min_unit_rows`, which also sends the route
+//! units the single-level merge would build. Such a run must report a
+//! resident or fetch-per-pass read mode with `scatter_widened` true, and the
+//! realism band is not applied to it. `--count-index-build` builds the count
+//! index on every route and reports it under `count_index`. Every run reports
+//! the process peak resident set (`peak_rss_bytes`, VmHWM, null off Linux),
+//! which includes the generated inputs and the in-memory store.
+//!
+//! `--m2-verdict` compacts nothing: it reads the saved stdout documents of
+//! earlier runs (`--m2-single`, `--m2-scatter`, paired in the order given),
+//! prints the `m2` verdict object for `--m2-fixture` against the bands
+//! pre-registered on issue 5201, and exits non-zero unless the verdict is HIT
+//! or REPORT_ONLY_OK. `--m2-reference` names the cluster fixture's verdict
+//! document, which cluster-index and cluster4x are compared against. A
+//! cluster HIT on `r` with a CPU, scratch, peak RSS or block GET figure
+//! outside its band is HIT_PENDING_SURPRISE. The binary judges one fixture
+//! at a time; the rule that an overall HIT needs no fixture at
+//! HIT_PENDING_SURPRISE is applied by whoever reads the verdicts.
+//!
 //! `--scatter-group-memory-bytes`, `--scatter-spill-workers` and
 //! `--scatter-encode-tasks` set the route's spill group share, spill workers
 //! and part encode tasks; its range workers follow `--level2-workers`.
@@ -95,11 +115,11 @@ use ravel_maintain::rlog_copy_census::{
     self, CensusParams, Classification, CopyCensus, PhaseCost, ReadCost, Reason, StreamOrder, Tally,
 };
 use ravel_maintain::{
-    Bucket, CompactionOutcome, CompactorConfig, FixedClock, MergeMemoryTracker, PhaseRequests,
-    RequestLedger, ResolvedL1PartMemoryTarget, RunRequestReport, compact_bucket,
-    detect_host_memory_total_bytes, host_memory_budget_bytes, merge_memory_budget_bytes,
-    validate_rlog_level2_settings, validate_rlog_run_block_target_records,
-    validate_rlog_zstd_level,
+    Bucket, CompactionOutcome, CompactorConfig, CountIndexReport, CountIndexResult, FixedClock,
+    MergeMemoryTracker, PhaseRequests, RequestLedger, ResolvedL1PartMemoryTarget, RunRequestReport,
+    compact_bucket, detect_host_memory_total_bytes, host_memory_budget_bytes,
+    merge_memory_budget_bytes, validate_rlog_level2_settings,
+    validate_rlog_run_block_target_records, validate_rlog_zstd_level,
 };
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{
@@ -314,10 +334,11 @@ struct Args {
     #[arg(long, default_value_t = 1_024)]
     census_min_rows: u32,
     /// Sets `CompactorConfig::rlog_scatter_route`: a unit bound for the
-    /// two-level merge first tries the one-pass scatter route (ADR-3853 S2).
-    /// Off unless given, whatever the compactor's default. Needs
-    /// --scratch-dir. The run exits non-zero unless
-    /// the route built every record of the bucket.
+    /// two-level merge, and with --scatter-min-unit-rows some single-level
+    /// units, first tries the one-pass scatter route (ADR-3853 S2). Off
+    /// unless given, whatever the compactor's default. Needs --scratch-dir.
+    /// The run exits non-zero unless the route built every record of the
+    /// bucket.
     #[arg(long)]
     scatter: bool,
     /// Sets `CompactorConfig::rlog_scatter_scratch_need_percent`, the scatter
@@ -390,6 +411,32 @@ struct Args {
     /// two-level merge.
     #[arg(long)]
     geometry_floor_decoded_rows: Option<u64>,
+    /// Sets `CompactorConfig::rlog_scatter_min_unit_rows`: the fewest input
+    /// records at which a unit the single-level merge would build tries the
+    /// scatter route. Needs --scatter.
+    #[arg(long)]
+    scatter_min_unit_rows: Option<u64>,
+    /// Sets `CompactorConfig::count_index_build` and
+    /// `count_index_scatter_build` and reports the result. The run exits
+    /// non-zero unless exactly one output reported one.
+    #[arg(long)]
+    count_index_build: bool,
+    /// Judge saved run documents instead of compacting. Needs --m2-fixture.
+    #[arg(long)]
+    m2_verdict: bool,
+    /// The fixture --m2-verdict judges.
+    #[arg(long, value_enum)]
+    m2_fixture: Option<M2Fixture>,
+    /// A saved stdout document of a single-level run; repeat once per pair.
+    #[arg(long, value_name = "FILE")]
+    m2_single: Vec<PathBuf>,
+    /// A saved stdout document of a scatter run; repeat once per pair.
+    #[arg(long, value_name = "FILE")]
+    m2_scatter: Vec<PathBuf>,
+    /// The cluster fixture's saved verdict document, for cluster-index and
+    /// cluster4x.
+    #[arg(long, value_name = "FILE")]
+    m2_reference: Option<PathBuf>,
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,6 +452,26 @@ impl Args {
     /// --scatter without a scratch directory, where the route can only
     /// refuse, and a scatter need percent without --scatter.
     fn validate_knobs(&self) -> Result<(), String> {
+        if self.m2_verdict {
+            let Some(fixture) = self.m2_fixture else {
+                return Err("--m2-verdict needs --m2-fixture".to_string());
+            };
+            if self.m2_single.is_empty() || self.m2_scatter.is_empty() {
+                return Err("--m2-verdict needs --m2-single and --m2-scatter".to_string());
+            }
+            if fixture.needs_reference() != self.m2_reference.is_some() {
+                return Err(
+                    "--m2-reference goes with --m2-fixture cluster-index or cluster4x, and only those"
+                        .to_string(),
+                );
+            }
+        } else if self.m2_fixture.is_some()
+            || !self.m2_single.is_empty()
+            || !self.m2_scatter.is_empty()
+            || self.m2_reference.is_some()
+        {
+            return Err("the --m2- flags need --m2-verdict".to_string());
+        }
         for (set, flag) in [
             (
                 self.scatter_scratch_need_percent.is_some(),
@@ -421,6 +488,10 @@ impl Args {
             (
                 self.scatter_encode_tasks.is_some(),
                 "--scatter-encode-tasks",
+            ),
+            (
+                self.scatter_min_unit_rows.is_some(),
+                "--scatter-min-unit-rows",
             ),
         ] {
             if set && !self.scatter {
@@ -445,6 +516,7 @@ impl Args {
                 "--scatter-encode-tasks",
             ),
             (self.fields.map(|n| n as u64), "--fields"),
+            (self.scatter_min_unit_rows, "--scatter-min-unit-rows"),
         ] {
             if value == Some(0) {
                 return Err(format!("{flag} must be at least 1, got 0"));
@@ -2696,6 +2768,12 @@ fn compactor_config(args: &Args, ledger: RequestLedger) -> (CompactorConfig, Val
     config.rlog_scatter_group_memory_bytes = args.scatter_group_memory_bytes;
     config.rlog_scatter_spill_workers = args.scatter_spill_workers;
     config.rlog_scatter_encode_tasks = args.scatter_encode_tasks;
+    config.rlog_scatter_min_unit_rows = args.scatter_min_unit_rows;
+    if args.count_index_build {
+        config.count_index_build = true;
+        config.count_index_scatter_build = true;
+        config.count_index_report = Some(CountIndexReport::new());
+    }
     let host_total = detect_host_memory_total_bytes();
     let budget = host_total.map(|total| {
         merge_memory_budget_bytes(
@@ -2749,6 +2827,9 @@ fn compactor_config(args: &Args, ledger: RequestLedger) -> (CompactorConfig, Val
         "rlog_scatter_group_memory_bytes": config.rlog_scatter_group_memory_bytes,
         "rlog_scatter_spill_workers": config.rlog_scatter_spill_workers,
         "rlog_scatter_encode_tasks": config.rlog_scatter_encode_tasks,
+        "rlog_scatter_min_unit_rows": config.rlog_scatter_min_unit_rows,
+        "count_index_build": config.count_index_build,
+        "count_index_scatter_build": config.count_index_scatter_build,
         "attribute_fields": args.fields.unwrap_or(FIELDS.len()),
         "rlog_stored_target_bytes": config.rlog_stored_target_bytes(),
         "rlog_memory_target_bytes": config.rlog_memory_target_bytes(),
@@ -2895,6 +2976,17 @@ impl BuildTimers {
         }
     }
 
+    /// [`Self::from_event`], with the sections nulled when `run.count_index`
+    /// reports an index built and not abandoned: indexed parts add no
+    /// sections to the event.
+    fn for_report(e: Option<&CapturedEvent>, count_index: Option<&Value>) -> Self {
+        let mut timers = Self::from_event(e);
+        if count_index.is_some_and(count_index_built) {
+            timers.sections = [None; 9];
+        }
+        timers
+    }
+
     /// The nine sections' sum in nanoseconds, `None` when any is absent.
     fn sections_sum_ns(&self) -> Option<u64> {
         self.sections
@@ -3009,6 +3101,52 @@ fn output_identity(parts: &[(String, Bytes)], record_key: &str, record: &[u8]) -
         "compaction_record_key": record_key,
         "compaction_record_blake3": rec.finalize().to_hex().to_string(),
     })
+}
+
+/// The process's peak resident set (VmHWM), `None` off Linux.
+#[cfg(target_os = "linux")]
+fn peak_rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let rest = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
+    let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peak_rss_bytes() -> Option<u64> {
+    None
+}
+
+/// Whether `run.count_index` reports an index that was built and not abandoned.
+fn count_index_built(count_index: &Value) -> bool {
+    count_index["result"] == "built" && count_index.get("abandoned").is_some_and(Value::is_null)
+}
+
+/// `run.count_index`: how many results the report holds, and the first one.
+/// [`check_count_index`] refuses any count but one.
+fn count_index_json(results: &[CountIndexResult]) -> Value {
+    let mut out = json!({
+        "outputs": results.len(),
+        "result": null,
+        "not_built_reason": null,
+        "abandoned": null,
+        "terms": null,
+        "share_bytes": null,
+    });
+    match results.first() {
+        Some(CountIndexResult::Built(built)) => {
+            out["result"] = json!("built");
+            out["abandoned"] = json!(built.abandoned.map(|c| c.reason()));
+            out["terms"] = json!(built.terms.len());
+            out["share_bytes"] = json!(built.stats.share_bytes);
+        }
+        Some(CountIndexResult::NotBuilt { reason }) => {
+            out["result"] = json!("not_built");
+            out["not_built_reason"] = json!(reason);
+        }
+        None => {}
+    }
+    out
 }
 
 struct Compacted {
@@ -3218,6 +3356,11 @@ async fn run_tuned(
     #[cfg(not(feature = "profiling"))]
     let profile: Option<Value> = None;
     store.armed.store(false, Ordering::Relaxed);
+    let peak_rss = peak_rss_bytes();
+    let count_index = config
+        .count_index_report
+        .as_ref()
+        .map(|r| count_index_json(&r.take_outputs()));
 
     let (parts_written, publish) = match outcome {
         CompactionOutcome::Compacted { parts, publish } => (parts, publish),
@@ -3370,7 +3513,7 @@ async fn run_tuned(
             built_event.map(mark),
             find("compaction merge ended").map(mark),
             Mark { wall_s, cpu_s },
-            BuildTimers::from_event(built_event),
+            BuildTimers::for_report(built_event, count_index.as_ref()),
             l0_records,
         ),
     });
@@ -3485,7 +3628,7 @@ async fn run_tuned(
 
     let tracker = config.merge_memory_tracker.as_ref().expect("tracker");
     let peaks = tracker.phase_peaks();
-    let report = json!({
+    let mut report = json!({
         "issue": 3819,
         "build": {
             "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
@@ -3538,6 +3681,9 @@ async fn run_tuned(
         "warnings": warnings,
         "profile": profile,
     });
+    // Outside the macro, which is at its recursion limit.
+    report["count_index"] = json!(count_index);
+    report["peak_rss_bytes"] = json!(peak_rss);
     Compacted {
         report,
         parts,
@@ -3689,6 +3835,12 @@ fn render_table(doc: &Value) -> String {
         f(&r["cpu_us_per_input_row"]),
         f(&r["busiest_thread_cpu_s"]),
         f(&r["records_per_s_per_core (records / process cpu)"])
+    );
+    let _ = writeln!(
+        out,
+        "peak RSS {} bytes | count index {}",
+        f(&r["peak_rss_bytes"]),
+        r["count_index"]
     );
     let tl = &r["two_level"];
     let split = &tl["split"];
@@ -4411,6 +4563,9 @@ fn main() {
         eprintln!("rlog_compaction_profile: {e}");
         std::process::exit(2);
     }
+    if args.m2_verdict {
+        std::process::exit(m2_main(&args));
+    }
     let events = Arc::new(Mutex::new(Vec::new()));
     tracing_subscriber::registry()
         .with(EventCapture {
@@ -4494,29 +4649,20 @@ fn main() {
         "page_choice_ab": page_choice_ab,
         "copy_census": compacted.census,
     });
+    // Lets --m2-verdict hold that the runs of a fixture came from one binary.
+    doc["run"]["build"]["binary_blake3"] = json!(binary_blake3());
     let profiled = cfg!(feature = "profiling")
         && std::env::var_os(ravel_bench::profiling::PROFILE_ENV).is_some_and(|p| !p.is_empty());
     let mut failures = check_figures(&doc, inputs, args.page_choice_ab, profiled);
     failures.extend(check_route(&doc, &args));
     failures.extend(check_scatter_stages(&doc, MAX_ENCODE_UNATTRIBUTED_PCT));
     failures.extend(check_two_level(&doc, &args));
+    failures.extend(check_count_index(&doc, &args));
     failures.extend(check_workload(&doc, &args));
     failures.extend(check_copy_census(&doc, args.copy_census));
     let rate = doc["run"][RATE_KEY].as_f64().unwrap_or(f64::NAN);
-    let realism = if inputs == REALISM_INPUTS && args.l0_dir.is_none() {
-        match check_realism(rate) {
-            Ok(()) => "pass".to_string(),
-            Err(e) => {
-                failures.push(e.clone());
-                e
-            }
-        }
-    } else {
-        format!(
-            "not applied: the band is calibrated at --inputs {REALISM_INPUTS}, this run has {}",
-            inputs
-        )
-    };
+    let (realism, realism_failure) = realism_verdict(&args, inputs, rate);
+    failures.extend(realism_failure);
     if !doc["run"]["profile"]["attribution_error"].is_null() {
         failures.push("profile attribution error".to_string());
     }
@@ -4551,6 +4697,34 @@ fn check_realism(records_per_s_per_core: f64) -> Result<(), String> {
             "realism band missed: {records_per_s_per_core:.0} records/s per core, band [{lo:.0}, {hi:.0}]"
         ))
     }
+}
+
+/// `checks.realism`, and the failure it adds when the band applies and is
+/// missed.
+fn realism_verdict(args: &Args, inputs: usize, rate: f64) -> (String, Option<String>) {
+    if args.scatter_min_unit_rows.is_some() {
+        return (
+            "not applied: the band was calibrated on the single-level route".to_string(),
+            None,
+        );
+    }
+    if inputs != REALISM_INPUTS || args.l0_dir.is_some() {
+        return (
+            format!(
+                "not applied: the band is calibrated at --inputs {REALISM_INPUTS}, this run has {inputs}"
+            ),
+            None,
+        );
+    }
+    match check_realism(rate) {
+        Ok(()) => ("pass".to_string(), None),
+        Err(e) => (e.clone(), Some(e)),
+    }
+}
+
+fn binary_blake3() -> Option<String> {
+    let bytes = std::fs::read(std::env::current_exe().ok()?).ok()?;
+    Some(blake3::hash(&bytes).to_hex().to_string())
 }
 
 /// The figures every run reports under `run`, each exactly once.
@@ -4750,8 +4924,11 @@ const MAX_ENCODE_UNATTRIBUTED_PCT: f64 = 5.0;
 
 /// The scatter route's build timers: each is reported once, non-null, the
 /// route built the unit in one built event, and the encode sections account
-/// for `encode_ns` within `max_unattributed_pct`. Checks nothing on another
-/// route.
+/// for `encode_ns` within `max_unattributed_pct`. With a count index built
+/// and not abandoned the sections are nulled, and with one abandoned they
+/// cover only the parts encoded without it: in both cases only the build
+/// timers are required and the upper bound is not applied. Checks nothing on
+/// another route.
 fn check_scatter_stages(doc: &Value, max_unattributed_pct: f64) -> Vec<String> {
     let run = &doc["run"];
     if run["route"] != "scatter" {
@@ -4783,6 +4960,12 @@ fn check_scatter_stages(doc: &Value, max_unattributed_pct: f64) -> Vec<String> {
     );
     keys.push(SECTIONS_SUM_KEY.to_string());
     keys.push(UNATTRIBUTED_KEY.to_string());
+    // The route's build takes no encode stats from a part it indexes, so a
+    // run that built an index, abandoned or not, has no complete split.
+    let partial_split = run["count_index"]["result"] == "built";
+    if partial_split {
+        keys.truncate(5);
+    }
     for key in &keys {
         let quoted = serde_json::to_string(key).unwrap_or_default();
         let count = text.matches(&format!("{quoted}:")).count();
@@ -4798,13 +4981,26 @@ fn check_scatter_stages(doc: &Value, max_unattributed_pct: f64) -> Vec<String> {
             failures.push(format!(
                 "encode sections sum to more than encode_ns: unattributed {pct:.2} percent"
             ));
-        } else if pct > max_unattributed_pct {
+        } else if !partial_split && pct > max_unattributed_pct {
             failures.push(format!(
                 "encode sections leave {pct:.2} percent of encode_ns unattributed, above {max_unattributed_pct}"
             ));
         }
     }
     failures
+}
+
+/// [`check_route`]'s failure for a scatter run the route did not wholly build.
+fn route_failure(run: &Value) -> String {
+    let sc = &run["scatter"];
+    format!(
+        "route {}: scatter_rows {} fallback_rows {} fallback_reason {} for {} records, want every record built by the scatter route",
+        run["route"],
+        sc["scatter_rows"],
+        sc["fallback_rows"],
+        sc["fallback_reason"],
+        run["records_in"]
+    )
 }
 
 /// The route the run report says built the bucket, against the flags. With
@@ -4814,7 +5010,9 @@ fn check_scatter_stages(doc: &Value, max_unattributed_pct: f64) -> Vec<String> {
 /// Without it, a scratch directory and a resident ceiling must have sent the
 /// bucket through level 1 (`level1_groups` above zero). The figures are the
 /// request ledger's, so a run whose route fell back fails whatever the flags
-/// asked for.
+/// asked for. With `--scatter-min-unit-rows` the unit must also be one the
+/// widening admitted: a resident or fetch-per-pass plan and the read mode
+/// event's `scatter_widened` true.
 fn check_route(doc: &Value, args: &Args) -> Vec<String> {
     let mut failures = Vec::new();
     let run = &doc["run"];
@@ -4824,14 +5022,7 @@ fn check_route(doc: &Value, args: &Args) -> Vec<String> {
         let scatter_rows = sc["scatter_rows"].as_u64();
         let fallback_rows = sc["fallback_rows"].as_u64();
         if records.is_none() || scatter_rows != records || fallback_rows != Some(0) {
-            failures.push(format!(
-                "route {}: scatter_rows {} fallback_rows {} fallback_reason {} for {} records, want every record built by the scatter route",
-                run["route"],
-                sc["scatter_rows"],
-                sc["fallback_rows"],
-                sc["fallback_reason"],
-                run["records_in"]
-            ));
+            failures.push(route_failure(run));
         }
         if run["config"]["rlog_scatter_route"] != true {
             failures.push(format!(
@@ -4846,6 +5037,27 @@ fn check_route(doc: &Value, args: &Args) -> Vec<String> {
                 "config rlog_scatter_scratch_need_percent {}, want {want}",
                 run["config"]["rlog_scatter_scratch_need_percent"]
             ));
+        }
+        if let Some(want) = args.scatter_min_unit_rows {
+            if run["config"]["rlog_scatter_min_unit_rows"].as_u64() != Some(want) {
+                failures.push(format!(
+                    "config rlog_scatter_min_unit_rows {}, want {want}",
+                    run["config"]["rlog_scatter_min_unit_rows"]
+                ));
+            }
+            let mode = run["merge_read_mode"].as_str();
+            if !matches!(mode, Some("resident" | "fetch-per-pass")) {
+                failures.push(format!(
+                    "merge_read_mode {}, want resident or fetch-per-pass with --scatter-min-unit-rows",
+                    run["merge_read_mode"]
+                ));
+            }
+            let widened = &run["read_mode_event_fields"]["scatter_widened"];
+            if widened != "true" {
+                failures.push(format!(
+                    "read mode event scatter_widened {widened}, want true"
+                ));
+            }
         }
         // The route's own events, not the config, say which knobs it ran. A
         // run without a tracing capture has no events to check.
@@ -4876,6 +5088,16 @@ fn check_route(doc: &Value, args: &Args) -> Vec<String> {
         }
     }
     failures
+}
+
+/// With `--count-index-build`, exactly one output must have reported a count
+/// index result.
+fn check_count_index(doc: &Value, args: &Args) -> Vec<String> {
+    let outputs = &doc["run"]["count_index"]["outputs"];
+    if args.count_index_build && outputs.as_u64() != Some(1) {
+        return vec![format!("count_index outputs {outputs}, want exactly 1")];
+    }
+    Vec::new()
 }
 
 /// With `--scratch-dir` set the run must have taken the two-level route
@@ -4956,6 +5178,777 @@ fn check_two_level(doc: &Value, args: &Args) -> Vec<String> {
         }
     }
     failures
+}
+
+// ---------------------------------------------------------------------------
+// Measurement M2 of issue 5201: the verdict over saved run documents.
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum M2Fixture {
+    Cluster,
+    ClusterIndex,
+    Profile,
+    Fields8,
+    Cluster4x,
+}
+
+impl M2Fixture {
+    fn name(self) -> &'static str {
+        match self {
+            M2Fixture::Cluster => "cluster",
+            M2Fixture::ClusterIndex => "cluster-index",
+            M2Fixture::Profile => "profile",
+            M2Fixture::Fields8 => "fields8",
+            M2Fixture::Cluster4x => "cluster4x",
+        }
+    }
+
+    fn needs_reference(self) -> bool {
+        matches!(self, M2Fixture::ClusterIndex | M2Fixture::Cluster4x)
+    }
+
+    fn pairs(self) -> usize {
+        if self == M2Fixture::Cluster { 5 } else { 3 }
+    }
+
+    /// `workload.shape`, `config.attribute_fields` and `l0_objects` of the
+    /// fixture's runs.
+    fn bucket(self) -> (&'static str, u64, u64) {
+        let all = FIELDS.len() as u64;
+        match self {
+            M2Fixture::Cluster | M2Fixture::ClusterIndex => ("cluster", all, 230),
+            M2Fixture::Profile => ("profile", all, 230),
+            M2Fixture::Fields8 => ("profile", 8, 230),
+            M2Fixture::Cluster4x => ("cluster", all, 920),
+        }
+    }
+
+    /// The figures the fixture's `m2` object reports, each exactly once.
+    fn figures(self) -> Vec<&'static str> {
+        let mut figures = M2_FIGURES.to_vec();
+        match self {
+            M2Fixture::ClusterIndex => figures.extend(M2_INDEX_FIGURES),
+            M2Fixture::Cluster4x => figures.push("r_minus_cluster_r"),
+            _ => {}
+        }
+        figures
+    }
+}
+
+const M2_FIGURES: [&str; 10] = [
+    "single_cpu_us_per_row_median",
+    "scatter_cpu_us_per_row_median",
+    "r",
+    "single_cpu_spread",
+    "scatter_cpu_spread",
+    "scratch_over_stored_median",
+    "peak_rss_delta_bytes",
+    "block_get_ratio",
+    "part_put_equal",
+    "identity_equal",
+];
+
+const M2_INDEX_FIGURES: [&str; 5] = [
+    "count_index_all_built",
+    "single_count_index_terms",
+    "scatter_count_index_terms",
+    "single_index_added_cpu_us_per_row",
+    "scatter_index_added_cpu_us_per_row",
+];
+
+/// Arm B's scratch need, the merge cursor budget both arms must resolve, and
+/// the widest CPU spread an arm may show.
+const M2_SCRATCH_NEED_PERCENT: u64 = 300;
+const M2_CURSOR_BUDGET_BYTES: u64 = 21_474_836_480;
+const M2_MAX_SPREAD: f64 = 0.10;
+
+/// The bar on `r`, scatter CPU per row over single-level: HIT at or below the
+/// first figure, MISS above the second, INCONCLUSIVE between.
+fn m2_ratio_verdict(fixture: M2Fixture, r: f64) -> &'static str {
+    let (hit, miss) = match fixture {
+        M2Fixture::Fields8 => (1.00, Some(1.10)),
+        M2Fixture::Profile => (0.90, None),
+        _ => (0.70, Some(0.85)),
+    };
+    if r <= hit {
+        "HIT"
+    } else if miss.is_some_and(|miss| r > miss) {
+        "MISS"
+    } else {
+        "INCONCLUSIVE"
+    }
+}
+
+fn median(values: &[f64]) -> Option<f64> {
+    let mut v = values.to_vec();
+    v.sort_by(f64::total_cmp);
+    let mid = v.len() / 2;
+    match v.len() {
+        0 => None,
+        n if n % 2 == 1 => Some(v[mid]),
+        _ => Some((v[mid - 1] + v[mid]) / 2.0),
+    }
+}
+
+/// (max minus min) over median.
+fn relative_spread(values: &[f64]) -> Option<f64> {
+    let max = values.iter().copied().max_by(f64::total_cmp)?;
+    let min = values.iter().copied().min_by(f64::total_cmp)?;
+    median(values).filter(|m| *m > 0.0).map(|m| (max - min) / m)
+}
+
+/// The figure at `pointer` of every run, `None` when any run lacks it.
+fn arm_figures(runs: &[&Value], pointer: &str) -> Option<Vec<f64>> {
+    runs.iter()
+        .map(|r| r.pointer(pointer).and_then(Value::as_f64))
+        .collect()
+}
+
+fn arm_median(runs: &[&Value], pointer: &str) -> Option<f64> {
+    median(&arm_figures(runs, pointer)?)
+}
+
+fn m2_figure(value: Value, predicted: Value, band: Option<(f64, f64)>, source: &str) -> Value {
+    let in_band = band.map(|(lo, hi)| value.as_f64().is_some_and(|v| (lo..=hi).contains(&v)));
+    json!({
+        "value": value,
+        "predicted": predicted,
+        "band": band.map(|(lo, hi)| [json!(lo), if hi.is_finite() { json!(hi) } else { Value::Null }]),
+        "source": source,
+        "in_band": in_band,
+    })
+}
+
+/// The figures as emitted, serialized one by one so that a name emitted twice
+/// is in the text twice.
+fn m2_figures_text(figures: &[(String, Value)]) -> String {
+    let fields: Vec<String> = figures
+        .iter()
+        .map(|(key, figure)| format!("{}:{figure}", json!(key)))
+        .collect();
+    format!("{{{}}}", fields.join(","))
+}
+
+/// Every figure of `fixture` must be emitted exactly once with a non-null
+/// value. A figure that is absent or null fails rather than reading as zero.
+fn check_m2_figures(figures: &[(String, Value)], fixture: M2Fixture) -> Vec<String> {
+    let text = m2_figures_text(figures);
+    let mut failures = Vec::new();
+    for key in fixture.figures() {
+        let count = text.matches(&format!("\"{key}\":")).count();
+        let value = figures
+            .iter()
+            .find(|(k, _)| k == key)
+            .map_or(Value::Null, |(_, f)| f["value"].clone());
+        if count != 1 || value.is_null() {
+            failures.push(format!(
+                "figure {key}: reported {count} times, value {value}"
+            ));
+        }
+    }
+    failures
+}
+
+/// The cluster fixture's figures whose band or bar turns a HIT on `r` into
+/// HIT_PENDING_SURPRISE.
+const M2_HELD_FIGURES: [&str; 5] = [
+    "single_cpu_us_per_row_median",
+    "scatter_cpu_us_per_row_median",
+    "scratch_over_stored_median",
+    "peak_rss_delta_bytes",
+    "block_get_ratio",
+];
+
+/// Arm B was refused for scratch need at the pre-registered need percent.
+fn refused_for_scratch(d: &Value) -> bool {
+    d["run"]["scatter"]["fallback_reason"] == "scratch_need"
+        && d["run"]["config"]["rlog_scatter_scratch_need_percent"] == M2_SCRATCH_NEED_PERCENT
+}
+
+/// Whether a run document's own checks failed nothing but the realism band and
+/// `allowed`.
+fn run_checks_passed(d: &Value, allowed: Option<&str>) -> bool {
+    d["checks"]["failures"].as_array().is_some_and(|f| {
+        f.iter().all(|x| {
+            x.as_str()
+                .is_some_and(|s| s.starts_with("realism band missed") || Some(s) == allowed)
+        })
+    })
+}
+
+/// A refused arm B run with nothing wrong beyond what the refusal itself
+/// causes: the single-level route built every record, and no check of the run
+/// failed other than the route check and the realism band.
+fn clean_refusal(d: &Value) -> bool {
+    let run = &d["run"];
+    refused_for_scratch(d)
+        && run["route"] == "single_level"
+        && run["records_in"].is_u64()
+        && run["scatter"]["scatter_rows"] == 0
+        && run["scatter"]["fallback_rows"] == run["records_in"]
+        && run["read_mode_event_fields"]["scatter_widened"] == "true"
+        && run_checks_passed(d, Some(&route_failure(run)))
+}
+
+/// Parses a saved document, refusing one that names a key twice in one object:
+/// `Value` would keep the last and drop the others silently.
+fn m2_document(text: &str) -> Result<Value, String> {
+    serde_json::from_str::<UniqueKeys>(text).map_err(|e| e.to_string())?;
+    serde_json::from_str(text).map_err(|e| e.to_string())
+}
+
+/// Deserializes any JSON in which every object's keys are distinct.
+struct UniqueKeys;
+
+impl<'de> serde::Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(UniqueKeys)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for UniqueKeys {
+    type Value = UniqueKeys;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<UniqueKeys>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        let mut seen = BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if seen.contains(&key) {
+                return Err(serde::de::Error::custom(format!(
+                    "key {key:?} appears twice in one object"
+                )));
+            }
+            seen.insert(key);
+            map.next_value::<UniqueKeys>()?;
+        }
+        Ok(self)
+    }
+}
+
+/// The `m2` document over the two arms' saved run documents, each with the
+/// name it is reported under, paired in order.
+fn m2_report(
+    fixture: M2Fixture,
+    single: &[(String, Value)],
+    scatter: &[(String, Value)],
+    reference: Option<&Value>,
+) -> Value {
+    let a: Vec<&Value> = single.iter().map(|(_, d)| &d["run"]).collect();
+    let b: Vec<&Value> = scatter.iter().map(|(_, d)| &d["run"]).collect();
+    let all: Vec<&Value> = a.iter().chain(&b).copied().collect();
+    let docs: Vec<&(String, Value)> = single.iter().chain(scatter).collect();
+    let mut preconditions = Vec::new();
+    let mut hold = |name: &str, failing: Vec<String>| {
+        preconditions.push(json!({"name": name, "ok": failing.is_empty(), "failing": failing}));
+    };
+    // The names of the documents `ok` refuses.
+    let refused = |arm: &[(String, Value)], ok: &dyn Fn(&Value) -> bool| -> Vec<String> {
+        arm.iter()
+            .filter(|(_, d)| !ok(d))
+            .map(|(name, _)| name.clone())
+            .collect()
+    };
+    let every = |ok: &dyn Fn(&Value) -> bool| -> Vec<String> {
+        let mut failing = refused(single, ok);
+        failing.extend(refused(scatter, ok));
+        failing
+    };
+    let say = |ok: bool, what: String| if ok { Vec::new() } else { vec![what] };
+
+    hold(
+        "pair_count",
+        say(
+            a.len() == fixture.pairs() && b.len() == fixture.pairs(),
+            format!(
+                "{} single and {} scatter runs, want {} of each",
+                a.len(),
+                b.len(),
+                fixture.pairs()
+            ),
+        ),
+    );
+    hold(
+        "build_profile_release",
+        every(&|d| d["run"]["build"]["profile"] == "release"),
+    );
+    let first_binary = docs
+        .first()
+        .map(|(_, d)| d["run"]["build"]["binary_blake3"].clone())
+        .unwrap_or_default();
+    let mut other_binary =
+        every(&|d| first_binary.is_string() && d["run"]["build"]["binary_blake3"] == first_binary);
+    if reference.is_some_and(|r| r["m2"]["binary_blake3"] != first_binary) {
+        other_binary.push("reference".to_string());
+    }
+    hold("one_binary", other_binary);
+    // The realism band is a sanity band on the default bucket, not one of the
+    // pre-registered preconditions, so missing it is reported as a surprise.
+    hold(
+        "runs_passed_their_checks",
+        every(&|d| run_checks_passed(d, None)),
+    );
+    let (shape, fields, objects) = fixture.bucket();
+    hold(
+        "fixture_bucket",
+        every(&|d| {
+            d["workload"]["shape"] == shape
+                && d["run"]["config"]["attribute_fields"] == fields
+                && d["run"]["l0_objects"] == objects
+                && d["run"]["count_index"].is_null() != (fixture == M2Fixture::ClusterIndex)
+        }),
+    );
+    hold(
+        "merge_resident_ceiling_null",
+        every(&|d| {
+            d["run"]["config"]
+                .get("merge_resident_ceiling_bytes")
+                .is_some_and(Value::is_null)
+        }),
+    );
+    hold(
+        "merge_cursor_budget",
+        every(&|d| d["run"]["config"]["merge_cursor_budget_bytes"] == M2_CURSOR_BUDGET_BYTES),
+    );
+    for key in ["records_in", "l0_bytes"] {
+        let first = a.first().map(|r| r[key].clone()).unwrap_or_default();
+        hold(
+            &format!("{key}_equal"),
+            every(&|d| first.is_u64() && d["run"][key] == first),
+        );
+    }
+    hold(
+        "single_route",
+        refused(single, &|d| d["run"]["route"] == "single_level"),
+    );
+    hold(
+        "scatter_route",
+        refused(scatter, &|d| {
+            let run = &d["run"];
+            run["route"] == "scatter"
+                && run["records_in"].is_u64()
+                && run["scatter"]["scatter_rows"] == run["records_in"]
+                && run["scatter"]["fallback_rows"] == 0
+                && run["read_mode_event_fields"]["scatter_widened"] == "true"
+                && run["config"]["rlog_scatter_scratch_need_percent"] == M2_SCRATCH_NEED_PERCENT
+        }),
+    );
+    let mode = a
+        .first()
+        .map(|r| r["merge_read_mode"].clone())
+        .unwrap_or_default();
+    hold(
+        "merge_read_mode",
+        every(&|d| {
+            matches!(mode.as_str(), Some("resident" | "fetch-per-pass"))
+                && d["run"]["merge_read_mode"] == mode
+        }),
+    );
+
+    let cpu = "/cpu_us_per_input_row";
+    let spread_of = |runs: &[&Value]| arm_figures(runs, cpu).and_then(|v| relative_spread(&v));
+    let (spread_a, spread_b) = (spread_of(&a), spread_of(&b));
+    for (name, got) in [("single_spread", spread_a), ("scatter_spread", spread_b)] {
+        hold(
+            name,
+            say(
+                got.is_some_and(|s| s <= M2_MAX_SPREAD),
+                format!("spread {got:?}, at most {M2_MAX_SPREAD}"),
+            ),
+        );
+    }
+
+    let pairs: Vec<(&Value, &Value)> = a.iter().copied().zip(b.iter().copied()).collect();
+    let mismatches: Vec<Value> = pairs
+        .iter()
+        .enumerate()
+        .filter(|(_, (x, y))| {
+            !x["output_identity"].is_object() || x["output_identity"] != y["output_identity"]
+        })
+        .map(|(i, (x, y))| json!({"pair": i + 1, "single": x["output_identity"], "scatter": y["output_identity"]}))
+        .collect();
+    let identity_equal = (!pairs.is_empty()).then_some(mismatches.is_empty());
+    let puts = "/request_ledger/part_put/requests";
+    let part_put_equal = pairs
+        .iter()
+        .map(|(x, y)| Some(x.pointer(puts)?.as_u64()? == y.pointer(puts)?.as_u64()?))
+        .collect::<Option<Vec<bool>>>()
+        .filter(|v| !v.is_empty())
+        .map(|v| v.iter().all(|equal| *equal));
+
+    let (cpu_a, cpu_b) = (arm_median(&a, cpu), arm_median(&b, cpu));
+    let r = cpu_a
+        .zip(cpu_b)
+        .filter(|(a, _)| *a > 0.0)
+        .map(|(a, b)| b / a);
+    let rss = "/peak_rss_bytes";
+    let rss_delta = arm_median(&b, rss)
+        .zip(arm_median(&a, rss))
+        .map(|(b, a)| b - a);
+    let gets = "/request_ledger/block_read/requests";
+    let get_ratio = arm_median(&b, gets)
+        .zip(arm_median(&a, gets))
+        .filter(|(_, a)| *a > 0.0)
+        .map(|(b, a)| b / a);
+    let cluster = fixture == M2Fixture::Cluster;
+    let predicted_r = match fixture {
+        M2Fixture::Cluster => json!(0.49),
+        M2Fixture::Profile => json!(0.66),
+        M2Fixture::Fields8 => json!(0.83),
+        _ => Value::Null,
+    };
+    hold(
+        "part_put_equal",
+        say(
+            part_put_equal == Some(true),
+            format!("part_put_equal {}, want true", json!(part_put_equal)),
+        ),
+    );
+    let cores = |d: &Value| d["host"]["available_parallelism"].as_u64();
+    let first_cores = docs.first().and_then(|(_, d)| cores(d));
+    let other_cores = every(&|d| first_cores.is_some() && cores(d) == first_cores);
+    let rss_bar_reason = if !other_cores.is_empty() {
+        Some("available_parallelism is absent or differs between documents".to_string())
+    } else if first_cores != Some(16) {
+        Some(format!(
+            "available_parallelism is {}, the bar assumes 16",
+            json!(first_cores)
+        ))
+    } else {
+        None
+    };
+    hold("one_core_count", other_cores);
+    let refused_runs = scatter
+        .iter()
+        .filter(|(_, d)| refused_for_scratch(d))
+        .count();
+    hold(
+        "scratch_refusal_all_or_none",
+        say(
+            refused_runs == 0 || refused_runs == scatter.len(),
+            format!(
+                "{refused_runs} of {} scatter runs refused with scratch_need",
+                scatter.len()
+            ),
+        ),
+    );
+
+    let mut figures: Vec<(String, Value)> = Vec::new();
+    let mut put = |key: &str, figure: Value| {
+        figures.push((key.to_string(), figure));
+    };
+    put(
+        "single_cpu_us_per_row_median",
+        m2_figure(
+            json!(cpu_a),
+            if cluster { json!(25.0) } else { Value::Null },
+            cluster.then_some((20.0, 30.0)),
+            "M1 measured 25.017; plus or minus 20 percent for box and commit",
+        ),
+    );
+    put(
+        "scatter_cpu_us_per_row_median",
+        m2_figure(
+            json!(cpu_b),
+            if cluster { json!(12.4) } else { Value::Null },
+            cluster.then_some((9.9, 14.9)),
+            "M1 measured 12.358 at a 4 GiB ceiling",
+        ),
+    );
+    put(
+        "r",
+        m2_figure(
+            json!(r),
+            predicted_r,
+            None,
+            "cluster M1 0.4921, profile M0 0.658, fields8 M0 0.830; bars in m2_ratio_verdict",
+        ),
+    );
+    for (key, got) in [
+        ("single_cpu_spread", spread_a),
+        ("scatter_cpu_spread", spread_b),
+    ] {
+        put(
+            key,
+            m2_figure(
+                json!(got),
+                Value::Null,
+                Some((0.0, M2_MAX_SPREAD)),
+                "proposed in issue 5201, no earlier source",
+            ),
+        );
+    }
+    put(
+        "scratch_over_stored_median",
+        m2_figure(
+            json!(arm_median(&b, "/scatter/scratch_over_stored")),
+            if cluster { json!(1.64) } else { Value::Null },
+            cluster.then_some((1.30, 2.20)),
+            "M1 measured 1.64; upper end ADR-3853 real shard-hour scratch amendment",
+        ),
+    );
+    // The RSS bar is derived for 16 cores; on another count it is report only.
+    put(
+        "peak_rss_delta_bytes",
+        m2_figure(
+            json!(rss_delta),
+            Value::Null,
+            rss_bar_reason
+                .is_none()
+                .then_some((f64::NEG_INFINITY, 4_294_967_296.0)),
+            "16 spill workers times the 256 MiB group memory default; assumes 16 cores",
+        ),
+    );
+    put(
+        "block_get_ratio",
+        m2_figure(
+            json!(get_ratio),
+            json!(1.00),
+            Some((0.50, 1.10)),
+            "commit 6f24b71b5 pinned equal counts; read-ahead may merge ranges, assumed",
+        ),
+    );
+    for (key, got, source) in [
+        ("part_put_equal", part_put_equal, "derived from identity"),
+        (
+            "identity_equal",
+            identity_equal,
+            "the route's output identity",
+        ),
+    ] {
+        let mut figure = m2_figure(json!(got), json!(true), None, source);
+        figure["in_band"] = json!(got == Some(true));
+        put(key, figure);
+    }
+
+    let all_built = !all.is_empty() && all.iter().all(|run| count_index_built(&run["count_index"]));
+    if fixture == M2Fixture::ClusterIndex {
+        put(
+            "count_index_all_built",
+            m2_figure(
+                json!(all_built),
+                json!(true),
+                None,
+                "built and abandoned null on every run of both arms",
+            ),
+        );
+        for (arm, runs, cpu_median) in [("single", &a, cpu_a), ("scatter", &b, cpu_b)] {
+            put(
+                &format!("{arm}_count_index_terms"),
+                m2_figure(
+                    json!(arm_median(runs, "/count_index/terms")),
+                    Value::Null,
+                    None,
+                    "report only",
+                ),
+            );
+            let base = reference.and_then(|r| {
+                r["m2"]["figures"][format!("{arm}_cpu_us_per_row_median")]["value"].as_f64()
+            });
+            put(
+                &format!("{arm}_index_added_cpu_us_per_row"),
+                m2_figure(
+                    json!(cpu_median.zip(base).map(|(with, base)| with - base)),
+                    Value::Null,
+                    None,
+                    "report only, against the cluster fixture; reference bar 2.5 (ADR-5255 decision 11)",
+                ),
+            );
+        }
+    }
+    if fixture == M2Fixture::Cluster4x {
+        let base = reference.and_then(|r| r["m2"]["figures"]["r"]["value"].as_f64());
+        put(
+            "r_minus_cluster_r",
+            m2_figure(
+                json!(r.zip(base).map(|(r, base)| r - base)),
+                Value::Null,
+                Some((-0.10, 0.10)),
+                "assumed: the cost is per row",
+            ),
+        );
+    }
+
+    let failures = check_m2_figures(&figures, fixture);
+    let figures: serde_json::Map<String, Value> = figures.into_iter().collect();
+    let out_of_band: Vec<Value> = figures
+        .iter()
+        .filter(|(_, f)| f["in_band"] == false)
+        .map(|(k, f)| json!({"figure": k, "value": f["value"], "band": f["band"]}))
+        .collect();
+    let held = fixture == M2Fixture::Cluster
+        && M2_HELD_FIGURES
+            .iter()
+            .any(|key| figures.get(*key).is_some_and(|f| f["in_band"] == false));
+    let mut surprises: Vec<String> = figures
+        .iter()
+        .filter(|(_, f)| f["in_band"] == false)
+        .map(|(k, f)| format!("{k} is {}, outside its band", f["value"]))
+        .collect();
+    for (name, d) in &docs {
+        for failure in d["checks"]["failures"].as_array().into_iter().flatten() {
+            surprises.push(format!("{name}: {}", failure.as_str().unwrap_or_default()));
+        }
+    }
+    let per_run = |arm: &[(String, Value)]| -> Vec<Value> {
+        arm.iter()
+            .map(|(name, d)| {
+                let run = &d["run"];
+                json!({
+                    "file": name,
+                    "cpu_us_per_input_row": run["cpu_us_per_input_row"],
+                    "route": run["route"],
+                    "merge_read_mode": run["merge_read_mode"],
+                    "records_in": run["records_in"],
+                    "l0_bytes": run["l0_bytes"],
+                    "peak_rss_bytes": run["peak_rss_bytes"],
+                    "block_read_requests": run["request_ledger"]["block_read"]["requests"],
+                    "part_put_requests": run["request_ledger"]["part_put"]["requests"],
+                    "scratch_over_stored_of_run": run["scatter"]["scratch_over_stored"],
+                    "fallback_reason": run["scatter"]["fallback_reason"],
+                    "count_index": run["count_index"],
+                })
+            })
+            .collect()
+    };
+    let preconditions_hold = preconditions.iter().all(|p| p["ok"] == true);
+    // A refusal of every arm B run breaks the route and run checks and leaves
+    // arm B no scratch figure; everything else must still hold.
+    let refused = fixture == M2Fixture::Profile
+        && !scatter.is_empty()
+        && scatter.iter().all(|(_, d)| clean_refusal(d))
+        && single.iter().all(|(_, d)| run_checks_passed(d, None))
+        && preconditions.iter().all(|p| {
+            p["ok"] == true
+                || p["name"] == "scatter_route"
+                || p["name"] == "runs_passed_their_checks"
+        })
+        && failures
+            .iter()
+            .all(|f| f.starts_with("figure scratch_over_stored_median: reported 1 times"));
+    let mut m2 = json!({
+        "fixture": fixture.name(),
+        "binary_blake3": first_binary,
+        "figures": Value::Object(figures),
+        "preconditions": preconditions,
+        "runs": {"single": per_run(single), "scatter": per_run(scatter)},
+        "identity_mismatches": mismatches,
+        "surprises": surprises,
+        "out_of_band": out_of_band,
+        "rss_bar_applied": rss_bar_reason.is_none(),
+    });
+    if let Some(reason) = rss_bar_reason {
+        m2["rss_bar_reason"] = json!(reason);
+    }
+    let verdict = if identity_equal == Some(false) {
+        "IDENTITY_MISMATCH"
+    } else if refused {
+        "REFUSED"
+    } else if !preconditions_hold || !failures.is_empty() {
+        "INVALID"
+    } else {
+        match fixture {
+            M2Fixture::ClusterIndex => {
+                if all_built {
+                    "HIT"
+                } else {
+                    "NOT_HIT"
+                }
+            }
+            M2Fixture::Cluster4x => "REPORT_ONLY_OK",
+            _ => match r.map_or("INVALID", |r| m2_ratio_verdict(fixture, r)) {
+                "HIT" if held => "HIT_PENDING_SURPRISE",
+                verdict => verdict,
+            },
+        }
+    };
+    m2["failures"] = json!(failures);
+    m2["verdict"] = json!(verdict);
+    json!({"m2": m2})
+}
+
+fn m2_exit_code(verdict: &str) -> i32 {
+    i32::from(!matches!(verdict, "HIT" | "REPORT_ONLY_OK"))
+}
+
+/// Exit 0 for HIT or REPORT_ONLY_OK, 1 for any other verdict, 2 when a
+/// document cannot be read.
+fn m2_main(args: &Args) -> i32 {
+    let read = |path: &PathBuf| -> Result<(String, Value), String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let doc = m2_document(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        Ok((name.unwrap_or_default(), doc))
+    };
+    let loaded = (|| {
+        let single = args
+            .m2_single
+            .iter()
+            .map(read)
+            .collect::<Result<Vec<_>, _>>()?;
+        let scatter = args
+            .m2_scatter
+            .iter()
+            .map(read)
+            .collect::<Result<Vec<_>, _>>()?;
+        let reference = args.m2_reference.as_ref().map(read).transpose()?;
+        Ok::<_, String>((single, scatter, reference))
+    })();
+    let (single, scatter, reference) = match loaded {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            eprintln!("rlog_compaction_profile: {e}");
+            return 2;
+        }
+    };
+    let Some(fixture) = args.m2_fixture else {
+        eprintln!("rlog_compaction_profile: --m2-verdict needs --m2-fixture");
+        return 2;
+    };
+    let reference = reference.map(|(_, doc)| doc);
+    if reference
+        .as_ref()
+        .is_some_and(|r| r["m2"]["fixture"] != "cluster")
+    {
+        eprintln!("rlog_compaction_profile: --m2-reference is not a cluster verdict");
+        return 2;
+    }
+    let doc = m2_report(fixture, &single, &scatter, reference.as_ref());
+    println!("{}", serde_json::to_string_pretty(&doc).expect("json"));
+    let verdict = doc["m2"]["verdict"].as_str().unwrap_or_default();
+    eprintln!("m2 {}: {verdict}", fixture.name());
+    m2_exit_code(verdict)
 }
 
 #[cfg(test)]
@@ -6573,5 +7566,881 @@ mod tests {
                 census["a_at_m4"]
             )
         );
+    }
+
+    /// A saved run document that satisfies every precondition of `fixture`.
+    fn m2_run(fixture: M2Fixture, scatter: bool, cpu: f64) -> Value {
+        let (shape, fields, objects) = fixture.bucket();
+        let count_index = (fixture == M2Fixture::ClusterIndex)
+            .then(|| json!({"outputs": 1, "result": "built", "abandoned": null, "terms": 40}));
+        json!({
+            "host": {"available_parallelism": 16},
+            "workload": {"shape": shape},
+            "checks": {"failures": []},
+            "run": {
+                "build": {"profile": "release", "binary_blake3": "abc"},
+                "config": {
+                    "attribute_fields": fields,
+                    "merge_resident_ceiling_bytes": null,
+                    "merge_cursor_budget_bytes": M2_CURSOR_BUDGET_BYTES,
+                    "rlog_scatter_scratch_need_percent": if scatter { 300 } else { 130 },
+                },
+                "l0_objects": objects,
+                "l0_bytes": 5_000,
+                "records_in": 1_000,
+                "route": if scatter { "scatter" } else { "single_level" },
+                "merge_read_mode": "resident",
+                "read_mode_event_fields": {"scatter_widened": scatter.to_string()},
+                "scatter": {
+                    "scatter_rows": if scatter { 1_000 } else { 0 },
+                    "fallback_rows": 0,
+                    "fallback_reason": null,
+                    "scratch_over_stored": if scatter { json!(1.64) } else { Value::Null },
+                },
+                "cpu_us_per_input_row": cpu,
+                "peak_rss_bytes": if scatter { 3_000_000_000u64 } else { 2_000_000_000 },
+                "request_ledger": {
+                    "block_read": {"requests": 230},
+                    "part_put": {"requests": 2},
+                },
+                "output_identity": {"l1_segments_blake3": "s", "compaction_record_blake3": "c"},
+                "count_index": count_index,
+            },
+        })
+    }
+
+    type Arm = Vec<(String, Value)>;
+
+    fn m2_arms(fixture: M2Fixture, single_cpu: f64, scatter_cpu: f64) -> (Arm, Arm) {
+        let arm = |name: &str, scatter: bool, cpu: f64| -> Arm {
+            (1..=fixture.pairs())
+                .map(|i| (format!("{name}-{i}"), m2_run(fixture, scatter, cpu)))
+                .collect()
+        };
+        (arm("a", false, single_cpu), arm("b", true, scatter_cpu))
+    }
+
+    fn verdict_of(fixture: M2Fixture, single: &Arm, scatter: &Arm) -> Value {
+        m2_report(fixture, single, scatter, None)["m2"].clone()
+    }
+
+    fn failed_preconditions(m2: &Value) -> Vec<&str> {
+        m2["preconditions"]
+            .as_array()
+            .expect("preconditions")
+            .iter()
+            .filter(|p| p["ok"] != true)
+            .filter_map(|p| p["name"].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn m2_verdict_refuses_a_missing_or_duplicated_figure() {
+        let fixture = M2Fixture::Cluster;
+        let (single, scatter) = m2_arms(fixture, 25.0, 12.4);
+        let m2 = verdict_of(fixture, &single, &scatter);
+        assert_eq!(m2["verdict"], "HIT", "{m2}");
+        let figures: Vec<(String, Value)> = m2["figures"]
+            .as_object()
+            .expect("figures")
+            .clone()
+            .into_iter()
+            .collect();
+        assert_eq!(check_m2_figures(&figures, fixture), Vec::<String>::new());
+
+        // The spread's band starts at zero, so a missing figure read as zero
+        // would pass it.
+        let mut missing = figures.clone();
+        missing.retain(|(k, _)| k != "single_cpu_spread");
+        assert_eq!(
+            check_m2_figures(&missing, fixture),
+            ["figure single_cpu_spread: reported 0 times, value null"]
+        );
+        let mut null = figures.clone();
+        for (key, figure) in &mut null {
+            if key == "single_cpu_spread" {
+                figure["value"] = Value::Null;
+            }
+        }
+        assert_eq!(
+            check_m2_figures(&null, fixture),
+            ["figure single_cpu_spread: reported 1 times, value null"]
+        );
+        let mut twice = figures.clone();
+        twice.push(("r".to_string(), json!({"value": 0.5})));
+        let got = check_m2_figures(&twice, fixture);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].starts_with("figure r: reported 2 times"), "{got:?}");
+
+        // A duplicate key in an input document, which `Value` would drop.
+        let text = m2_run(fixture, false, 25.0).to_string();
+        assert!(m2_document(&text).is_ok());
+        let doubled = text.replacen(
+            "\"cpu_us_per_input_row\":",
+            "\"cpu_us_per_input_row\":1.0,\"cpu_us_per_input_row\":",
+            1,
+        );
+        assert!(serde_json::from_str::<Value>(&doubled).is_ok());
+        let error = m2_document(&doubled).expect_err("duplicate key");
+        assert!(
+            error.starts_with("key \"cpu_us_per_input_row\" appears twice in one object"),
+            "{error}"
+        );
+
+        // Through `m2_main`: the same documents exit 0, and 2 once one of
+        // them names a key twice.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut flags = vec![
+            "--m2-verdict".to_string(),
+            "--m2-fixture".to_string(),
+            "cluster".to_string(),
+        ];
+        for (flag, arm) in [("--m2-single", &single), ("--m2-scatter", &scatter)] {
+            for (name, doc) in arm {
+                let path = dir.path().join(name);
+                std::fs::write(&path, doc.to_string()).expect("write run");
+                flags.push(flag.to_string());
+                flags.push(path.to_str().expect("utf-8 path").to_string());
+            }
+        }
+        let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+        assert_eq!(m2_main(&parse(&flags)), 0);
+        std::fs::write(dir.path().join("a-1"), &doubled).expect("write run");
+        assert_eq!(m2_main(&parse(&flags)), 2);
+
+        // Through the whole report: an arm without a peak RSS has no delta.
+        let mut single = single;
+        single[2].1["run"]["peak_rss_bytes"] = Value::Null;
+        let m2 = verdict_of(fixture, &single, &scatter);
+        assert_eq!(m2["verdict"], "INVALID");
+        assert_eq!(
+            m2["failures"],
+            json!(["figure peak_rss_delta_bytes: reported 1 times, value null"])
+        );
+    }
+
+    #[test]
+    fn m2_verdict_reads_the_bars_at_their_edges() {
+        let cases = [
+            (M2Fixture::Cluster, 0.70_f64, "HIT"),
+            (M2Fixture::Cluster, 0.70_f64.next_up(), "INCONCLUSIVE"),
+            (M2Fixture::Cluster, 0.85, "INCONCLUSIVE"),
+            (M2Fixture::Cluster, 0.85_f64.next_up(), "MISS"),
+            (M2Fixture::Fields8, 1.00, "HIT"),
+            (M2Fixture::Fields8, 1.00_f64.next_up(), "INCONCLUSIVE"),
+            (M2Fixture::Fields8, 1.10, "INCONCLUSIVE"),
+            (M2Fixture::Fields8, 1.10_f64.next_up(), "MISS"),
+            (M2Fixture::Profile, 0.90, "HIT"),
+            (M2Fixture::Profile, 0.90_f64.next_up(), "INCONCLUSIVE"),
+        ];
+        for (fixture, r, want) in cases {
+            assert_eq!(m2_ratio_verdict(fixture, r), want, "{fixture:?} {r}");
+            // A single-level median of 1 makes r the scatter median's bits.
+            // On the cluster fixture both medians are then out of band, which
+            // holds a HIT and leaves the other verdicts standing.
+            let (single, scatter) = m2_arms(fixture, 1.0, r);
+            let m2 = verdict_of(fixture, &single, &scatter);
+            let want = if fixture == M2Fixture::Cluster && want == "HIT" {
+                "HIT_PENDING_SURPRISE"
+            } else {
+                want
+            };
+            assert_eq!(m2["verdict"], want, "{fixture:?} {r}: {m2}");
+            let got = m2["figures"]["r"]["value"].as_f64().expect("r");
+            assert_eq!(got.to_bits(), r.to_bits());
+        }
+
+        // Each cluster band, inclusive at both edges.
+        type Set = fn(&mut Arm, &mut Arm, f64);
+        fn nothing(_: &mut Arm, _: &mut Arm, _: f64) {}
+        fn scratch(_: &mut Arm, b: &mut Arm, v: f64) {
+            for (_, d) in b {
+                d["run"]["scatter"]["scratch_over_stored"] = json!(v);
+            }
+        }
+        // The single arm makes one request, so the ratio is the scatter count.
+        fn gets(a: &mut Arm, b: &mut Arm, v: f64) {
+            for (arm, v) in [(a, 1.0), (b, v)] {
+                for (_, d) in arm {
+                    d["run"]["request_ledger"]["block_read"]["requests"] = json!(v);
+                }
+            }
+        }
+        fn rss(_: &mut Arm, b: &mut Arm, delta: f64) {
+            for (_, d) in b {
+                d["run"]["peak_rss_bytes"] = json!(2_000_000_000u64 + delta as u64);
+            }
+        }
+        // (single CPU, scatter CPU, setter, value, inside the band)
+        let edges: [(f64, f64, Set, f64, bool); 18] = [
+            (20.0, 12.4, nothing, 0.0, true),
+            (20.0_f64.next_down(), 12.4, nothing, 0.0, false),
+            (30.0, 12.4, nothing, 0.0, true),
+            (30.0_f64.next_up(), 12.4, nothing, 0.0, false),
+            (25.0, 9.9, nothing, 0.0, true),
+            (25.0, 9.9_f64.next_down(), nothing, 0.0, false),
+            (25.0, 14.9, nothing, 0.0, true),
+            (25.0, 14.9_f64.next_up(), nothing, 0.0, false),
+            (25.0, 12.4, scratch, 1.30, true),
+            (25.0, 12.4, scratch, 1.30_f64.next_down(), false),
+            (25.0, 12.4, scratch, 2.20, true),
+            (25.0, 12.4, scratch, 2.20_f64.next_up(), false),
+            (25.0, 12.4, gets, 0.50, true),
+            (25.0, 12.4, gets, 0.50_f64.next_down(), false),
+            (25.0, 12.4, gets, 1.10, true),
+            (25.0, 12.4, gets, 1.10_f64.next_up(), false),
+            (25.0, 12.4, rss, 4_294_967_296.0, true),
+            (25.0, 12.4, rss, 4_294_967_297.0, false),
+        ];
+        let fixture = M2Fixture::Cluster;
+        for (i, (cpu_a, cpu_b, set, value, inside)) in edges.into_iter().enumerate() {
+            let (mut single, mut scatter) = m2_arms(fixture, cpu_a, cpu_b);
+            set(&mut single, &mut scatter, value);
+            let m2 = verdict_of(fixture, &single, &scatter);
+            let want = if inside {
+                "HIT"
+            } else {
+                "HIT_PENDING_SURPRISE"
+            };
+            assert_eq!(m2["verdict"], want, "edge {i}: {m2}");
+            let out = m2["out_of_band"].as_array().expect("out_of_band");
+            assert_eq!(out.len(), usize::from(!inside), "edge {i}: {out:?}");
+        }
+
+        // A spread of exactly 0.10 passes, the next one up does not.
+        for (arm, median, lo, hi) in [(0, 20.0, 19.0, 21.0_f64), (1, 10.0, 9.5, 10.5_f64)] {
+            for (hi, ok) in [(hi, true), (hi.next_up(), false)] {
+                let mut arms = m2_arms(fixture, 20.0, 10.0);
+                let runs = if arm == 0 { &mut arms.0 } else { &mut arms.1 };
+                for (i, cpu) in [lo, median, median, median, hi].into_iter().enumerate() {
+                    runs[i].1["run"]["cpu_us_per_input_row"] = json!(cpu);
+                }
+                let m2 = verdict_of(fixture, &arms.0, &arms.1);
+                let want = if ok { "HIT" } else { "INVALID" };
+                assert_eq!(m2["verdict"], want, "arm {arm} high {hi}: {m2}");
+                if ok {
+                    let key = ["single_cpu_spread", "scatter_cpu_spread"][arm];
+                    let got = m2["figures"][key]["value"].as_f64().expect(key);
+                    assert_eq!(got.to_bits(), 0.10_f64.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m2_verdict_holds_a_hit_with_a_band_miss() {
+        let fixture = M2Fixture::Cluster;
+        // r is 0.60 in every case.
+        type Break = fn(&mut Arm);
+        fn keep(_: &mut Arm) {}
+        let cases: [(&str, f64, f64, Break); 5] = [
+            ("single_cpu_us_per_row_median", 18.0, 10.8, keep),
+            ("scatter_cpu_us_per_row_median", 25.0, 15.0, keep),
+            ("scratch_over_stored_median", 22.0, 13.2, |b| {
+                for (_, d) in b {
+                    d["run"]["scatter"]["scratch_over_stored"] = json!(2.5);
+                }
+            }),
+            ("peak_rss_delta_bytes", 22.0, 13.2, |b| {
+                for (_, d) in b {
+                    d["run"]["peak_rss_bytes"] = json!(8_000_000_000u64);
+                }
+            }),
+            ("block_get_ratio", 22.0, 13.2, |b| {
+                for (_, d) in b {
+                    d["run"]["request_ledger"]["block_read"]["requests"] = json!(460);
+                }
+            }),
+        ];
+        for (key, cpu_a, cpu_b, break_it) in cases {
+            let (single, mut scatter) = m2_arms(fixture, cpu_a, cpu_b);
+            break_it(&mut scatter);
+            let m2 = verdict_of(fixture, &single, &scatter);
+            let r = m2["figures"]["r"]["value"].as_f64().expect("r");
+            assert!((r - 0.60).abs() < 1e-12, "{key}: r {r}");
+            assert_eq!(m2["verdict"], "HIT_PENDING_SURPRISE", "{key}: {m2}");
+            assert_eq!(m2_exit_code("HIT_PENDING_SURPRISE"), 1);
+            let figure = &m2["figures"][key];
+            assert_eq!(
+                m2["out_of_band"],
+                json!([{"figure": key, "value": figure["value"], "band": figure["band"]}])
+            );
+        }
+
+        // INCONCLUSIVE and MISS stand, with the figure still listed.
+        for (cpu_b, want) in [(18.75, "INCONCLUSIVE"), (23.0, "MISS")] {
+            let (single, scatter) = m2_arms(fixture, 25.0, cpu_b);
+            let m2 = verdict_of(fixture, &single, &scatter);
+            assert_eq!(m2["verdict"], want, "{m2}");
+            assert_eq!(
+                m2["out_of_band"][0]["figure"],
+                "scatter_cpu_us_per_row_median"
+            );
+            assert_eq!(m2["out_of_band"][0]["band"], json!([9.9, 14.9]));
+        }
+
+        // Only the cluster fixture is held.
+        let fixture = M2Fixture::Fields8;
+        let (single, mut scatter) = m2_arms(fixture, 8.0, 8.0);
+        for (_, d) in &mut scatter {
+            d["run"]["request_ledger"]["block_read"]["requests"] = json!(460);
+        }
+        let m2 = verdict_of(fixture, &single, &scatter);
+        assert_eq!(m2["verdict"], "HIT", "{m2}");
+        assert_eq!(m2["out_of_band"][0]["figure"], "block_get_ratio");
+    }
+
+    #[test]
+    fn m2_verdict_applies_the_rss_bar_only_on_16_cores() {
+        let fixture = M2Fixture::Cluster;
+        let (mut single, mut scatter) = m2_arms(fixture, 25.0, 12.4);
+        let m2 = verdict_of(fixture, &single, &scatter);
+        assert_eq!(m2["rss_bar_applied"], true);
+        assert_eq!(m2.get("rss_bar_reason"), None);
+
+        for (_, d) in single.iter_mut().chain(&mut scatter) {
+            d["host"]["available_parallelism"] = json!(8);
+        }
+        for (_, d) in &mut scatter {
+            d["run"]["peak_rss_bytes"] = json!(8_000_000_000u64);
+        }
+        let m2 = verdict_of(fixture, &single, &scatter);
+        assert_eq!(m2["verdict"], "HIT", "{m2}");
+        assert_eq!(m2["rss_bar_applied"], false);
+        assert_eq!(
+            m2["rss_bar_reason"],
+            "available_parallelism is 8, the bar assumes 16"
+        );
+        assert_eq!(m2["figures"]["peak_rss_delta_bytes"]["band"], Value::Null);
+    }
+
+    /// A committed verdict document's per-run figures, laid over [`m2_run`].
+    /// The document carries no per-run output identity, build profile, config,
+    /// host, workload, object count or widening fields, so those come from the
+    /// template and the replay does not check them. The scatter and fallback
+    /// row counts are inferred from the fallback reason, and the run checks
+    /// from the surprises list.
+    fn replayed_arm(fixture: M2Fixture, committed: &Value, scatter: bool) -> Arm {
+        let m2 = &committed["m2"];
+        let surprises = m2["surprises"].as_array().expect("surprises");
+        m2["runs"][if scatter { "scatter" } else { "single" }]
+            .as_array()
+            .expect("runs")
+            .iter()
+            .map(|kept| {
+                let name = kept["file"].as_str().expect("file").to_string();
+                let mut d = m2_run(fixture, scatter, 0.0);
+                for key in [
+                    "cpu_us_per_input_row",
+                    "route",
+                    "merge_read_mode",
+                    "records_in",
+                    "l0_bytes",
+                    "peak_rss_bytes",
+                    "count_index",
+                ] {
+                    d["run"][key] = kept[key].clone();
+                }
+                for key in ["block_read", "part_put"] {
+                    d["run"]["request_ledger"][key]["requests"] =
+                        kept[format!("{key}_requests")].clone();
+                }
+                d["run"]["build"]["binary_blake3"] = m2["binary_blake3"].clone();
+                let sc = &mut d["run"]["scatter"];
+                sc["scratch_over_stored"] = kept["scratch_over_stored_of_run"].clone();
+                sc["fallback_reason"] = kept["fallback_reason"].clone();
+                if kept["fallback_reason"] == "scratch_need" {
+                    sc["scatter_rows"] = json!(0);
+                    sc["fallback_rows"] = kept["records_in"].clone();
+                } else if scatter {
+                    sc["scatter_rows"] = kept["records_in"].clone();
+                }
+                let prefix = format!("{name}: ");
+                let failures: Vec<&str> = surprises
+                    .iter()
+                    .filter_map(|s| s.as_str()?.strip_prefix(&prefix))
+                    .collect();
+                d["checks"]["failures"] = json!(failures);
+                (name, d)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn m2_verdict_gives_every_committed_verdict_on_its_per_run_figures() {
+        macro_rules! committed {
+            ($name:literal) => {
+                serde_json::from_str::<Value>(include_str!(concat!(
+                    "../../fixtures/rlog_m2/run_2026-12-24/",
+                    $name,
+                    "-verdict.json"
+                )))
+                .expect($name)
+            };
+        }
+        let cluster = committed!("cluster");
+        for (fixture, document, want) in [
+            (M2Fixture::Cluster, cluster.clone(), "INCONCLUSIVE"),
+            (M2Fixture::ClusterIndex, committed!("cluster-index"), "HIT"),
+            (M2Fixture::Profile, committed!("profile"), "REFUSED"),
+            (M2Fixture::Fields8, committed!("fields8"), "INCONCLUSIVE"),
+        ] {
+            let single = replayed_arm(fixture, &document, false);
+            let scatter = replayed_arm(fixture, &document, true);
+            let reference = fixture.needs_reference().then_some(&cluster);
+            let report = m2_report(fixture, &single, &scatter, reference);
+            let (got, kept) = (&report["m2"], &document["m2"]);
+            assert_eq!(kept["verdict"], want);
+            assert_eq!(got["verdict"], want, "{fixture:?}: {got}");
+            assert_eq!(got["failures"], kept["failures"], "{fixture:?}");
+            for key in fixture.figures() {
+                let (got, kept) = (
+                    &got["figures"][key]["value"],
+                    &kept["figures"][key]["value"],
+                );
+                match (got.as_f64(), kept.as_f64()) {
+                    // Parsing a printed float can move its last bit.
+                    (Some(got), Some(kept)) => assert!(
+                        (got - kept).abs() <= kept.abs() * 1e-12,
+                        "{fixture:?} {key}: {got} against {kept}"
+                    ),
+                    _ => assert_eq!(got, kept, "{fixture:?} {key}"),
+                }
+            }
+            let kept_failed: Vec<&str> = failed_preconditions(kept);
+            assert_eq!(failed_preconditions(got), kept_failed, "{fixture:?}");
+        }
+    }
+
+    #[test]
+    fn m2_verdict_refuses_an_identity_difference() {
+        let fixture = M2Fixture::Cluster;
+        let (single, mut scatter) = m2_arms(fixture, 25.0, 12.4);
+        scatter[3].1["run"]["output_identity"]["l1_segments_blake3"] = json!("t");
+        let m2 = verdict_of(fixture, &single, &scatter);
+        assert_eq!(m2["verdict"], "IDENTITY_MISMATCH");
+        assert_eq!(m2["figures"]["identity_equal"]["value"], false);
+        assert_eq!(m2["identity_mismatches"].as_array().map(Vec::len), Some(1));
+        assert_eq!(m2["identity_mismatches"][0]["pair"], 4);
+        assert_eq!(
+            m2["identity_mismatches"][0]["scatter"]["l1_segments_blake3"],
+            "t"
+        );
+    }
+
+    #[test]
+    fn m2_verdict_refuses_each_broken_precondition() {
+        let fixture = M2Fixture::Cluster;
+        type Break = fn(&mut Arm, &mut Arm);
+        let cases: [(&str, Break); 21] = [
+            ("scatter_route", |_, b| {
+                b[0].1["run"]["read_mode_event_fields"]["scatter_widened"] = json!("false")
+            }),
+            ("scatter_route", |_, b| {
+                b[0].1["run"]["config"]["rlog_scatter_scratch_need_percent"] = json!(130)
+            }),
+            ("scatter_route", |_, b| {
+                b[0].1["run"]["scatter"]["scatter_rows"] = json!(999)
+            }),
+            ("fixture_bucket", |a, _| {
+                a[0].1["run"]["l0_objects"] = json!(231)
+            }),
+            ("merge_read_mode", |a, b| {
+                for (_, d) in a.iter_mut().chain(b) {
+                    d["run"]["merge_read_mode"] = json!("cursor");
+                }
+            }),
+            ("part_put_equal", |_, b| {
+                b[0].1["run"]["request_ledger"]["part_put"]["requests"] = json!(3)
+            }),
+            ("one_core_count", |_, b| {
+                b[4].1["host"]["available_parallelism"] = json!(8)
+            }),
+            ("records_in_equal", |a, _| {
+                a[1].1["run"]["records_in"] = json!(999)
+            }),
+            ("l0_bytes_equal", |a, _| {
+                a[1].1["run"]["l0_bytes"] = json!(4_999)
+            }),
+            ("single_spread", |a, _| {
+                a[0].1["run"]["cpu_us_per_input_row"] = json!(28.0)
+            }),
+            ("scatter_spread", |_, b| {
+                b[0].1["run"]["cpu_us_per_input_row"] = json!(11.0)
+            }),
+            ("single_route", |a, _| {
+                a[0].1["run"]["route"] = json!("two_level")
+            }),
+            ("scatter_route", |_, b| {
+                b[0].1["run"]["route"] = json!("single_level")
+            }),
+            ("scatter_route", |_, b| {
+                b[0].1["run"]["scatter"]["fallback_rows"] = json!(1)
+            }),
+            ("merge_resident_ceiling_null", |a, _| {
+                a[0].1["run"]["config"]["merge_resident_ceiling_bytes"] = json!(1u64 << 32)
+            }),
+            ("merge_cursor_budget", |_, b| {
+                b[0].1["run"]["config"]["merge_cursor_budget_bytes"] = json!(1u64 << 32)
+            }),
+            ("merge_read_mode", |_, b| {
+                b[0].1["run"]["merge_read_mode"] = json!("fetch-per-pass")
+            }),
+            ("build_profile_release", |a, _| {
+                a[0].1["run"]["build"]["profile"] = json!("debug")
+            }),
+            ("one_binary", |_, b| {
+                b[0].1["run"]["build"]["binary_blake3"] = json!("abd")
+            }),
+            ("runs_passed_their_checks", |_, b| {
+                b[0].1["checks"]["failures"] = json!(["records_in 1 != records_out 2"])
+            }),
+            ("pair_count", |a, b| {
+                a.pop();
+                b.pop();
+            }),
+        ];
+        for (name, break_it) in cases {
+            let (mut single, mut scatter) = m2_arms(fixture, 25.0, 12.4);
+            break_it(&mut single, &mut scatter);
+            let m2 = verdict_of(fixture, &single, &scatter);
+            assert_eq!(m2["verdict"], "INVALID", "{name}: {m2}");
+            assert_eq!(failed_preconditions(&m2), [name]);
+        }
+        // A missed realism band is a surprise, not a broken precondition.
+        let (mut single, scatter) = m2_arms(fixture, 25.0, 12.4);
+        single[0].1["checks"]["failures"] = json!(["realism band missed: 7 records/s"]);
+        let m2 = verdict_of(fixture, &single, &scatter);
+        assert_eq!(m2["verdict"], "HIT", "{m2}");
+        assert_eq!(
+            m2["surprises"],
+            json!(["a-1: realism band missed: 7 records/s"])
+        );
+    }
+
+    #[test]
+    fn m2_verdict_judges_the_index_refusal_and_report_only_fixtures() {
+        let fixture = M2Fixture::Cluster;
+        let (single, scatter) = m2_arms(fixture, 25.0, 12.5);
+        let cluster = m2_report(fixture, &single, &scatter, None);
+
+        let fixture = M2Fixture::ClusterIndex;
+        let (single, mut scatter) = m2_arms(fixture, 27.0, 15.0);
+        let report = m2_report(fixture, &single, &scatter, Some(&cluster));
+        let m2 = &report["m2"];
+        assert_eq!(m2["verdict"], "HIT", "{m2}");
+        for (key, want) in [
+            ("single_index_added_cpu_us_per_row", 2.0_f64),
+            ("scatter_index_added_cpu_us_per_row", 2.5),
+        ] {
+            let got = m2["figures"][key]["value"].as_f64().expect(key);
+            assert_eq!(got.to_bits(), want.to_bits(), "{key}");
+        }
+        scatter[1].1["run"]["count_index"]["abandoned"] = json!("staging_overflow");
+        let report = m2_report(fixture, &single, &scatter, Some(&cluster));
+        assert_eq!(report["m2"]["verdict"], "NOT_HIT");
+
+        let fixture = M2Fixture::Cluster4x;
+        let (single, scatter) = m2_arms(fixture, 20.0, 10.0);
+        let report = m2_report(fixture, &single, &scatter, Some(&cluster));
+        assert_eq!(report["m2"]["verdict"], "REPORT_ONLY_OK", "{report}");
+        assert_eq!(report["m2"]["figures"]["r_minus_cluster_r"]["value"], 0.0);
+    }
+
+    /// Turns an arm B document into the one a scratch-need refusal leaves.
+    fn refuse(d: &mut Value) {
+        let run = &mut d["run"];
+        run["route"] = json!("single_level");
+        run["scatter"] = json!({
+            "scatter_rows": 0, "fallback_rows": 1_000, "fallback_reason": "scratch_need",
+            "scratch_over_stored": null,
+        });
+        let failure = route_failure(run);
+        d["checks"]["failures"] = json!([failure]);
+    }
+
+    #[test]
+    fn m2_verdict_refused_needs_every_arm_b_run_and_every_other_precondition() {
+        let fixture = M2Fixture::Profile;
+        let (single, mut scatter) = m2_arms(fixture, 25.0, 12.0);
+        refuse(&mut scatter[0].1);
+        let m2 = verdict_of(fixture, &single, &scatter);
+        assert_eq!(m2["verdict"], "INVALID", "{m2}");
+        let all_or_none = m2["preconditions"]
+            .as_array()
+            .expect("preconditions")
+            .iter()
+            .find(|p| p["name"] == "scratch_refusal_all_or_none")
+            .expect("precondition");
+        assert_eq!(
+            all_or_none["failing"],
+            json!(["1 of 3 scatter runs refused with scratch_need"])
+        );
+
+        for (_, d) in &mut scatter {
+            refuse(d);
+        }
+        let m2 = verdict_of(fixture, &single, &scatter);
+        assert_eq!(m2["verdict"], "REFUSED", "{m2}");
+
+        let mut debug = single.clone();
+        debug[0].1["run"]["build"]["profile"] = json!("debug");
+        assert_eq!(verdict_of(fixture, &debug, &scatter)["verdict"], "INVALID");
+
+        // A refused run with a second fault is not excused by the refusal.
+        let mut unwidened = scatter.clone();
+        unwidened[1].1["run"]["read_mode_event_fields"]["scatter_widened"] = json!("false");
+        assert_eq!(
+            verdict_of(fixture, &single, &unwidened)["verdict"],
+            "INVALID"
+        );
+        let mut failed_check = scatter.clone();
+        failed_check[2].1["checks"]["failures"]
+            .as_array_mut()
+            .expect("failures")
+            .push(json!("records_in 1 != records_out 2"));
+        assert_eq!(
+            verdict_of(fixture, &single, &failed_check)["verdict"],
+            "INVALID"
+        );
+        let mut no_rss = scatter;
+        no_rss[0].1["run"]["peak_rss_bytes"] = Value::Null;
+        assert_eq!(verdict_of(fixture, &single, &no_rss)["verdict"], "INVALID");
+    }
+
+    #[test]
+    fn encode_sections_are_nulled_only_for_a_built_and_kept_count_index() {
+        let fields = section_names()
+            .iter()
+            .map(|name| (format!("encode_sections_{name}"), "7".to_string()))
+            .collect();
+        let event = CapturedEvent {
+            at: Instant::now(),
+            cpu_s: 0.0,
+            level: tracing::Level::INFO,
+            message: BUILT_EVENT.to_string(),
+            fields,
+        };
+        let recorded = [Some(7); 9];
+        for (count_index, want) in [
+            (None, recorded),
+            (
+                Some(json!({"result": "built", "abandoned": null})),
+                [None; 9],
+            ),
+            (
+                Some(json!({"result": "built", "abandoned": "staging_overflow"})),
+                recorded,
+            ),
+            (
+                Some(json!({"result": "not_built", "abandoned": null})),
+                recorded,
+            ),
+        ] {
+            let timers = BuildTimers::for_report(Some(&event), count_index.as_ref());
+            assert_eq!(timers.sections, want, "{count_index:?}");
+        }
+
+        // An abandoned index leaves a partial split, which the attribution
+        // bound does not apply to; a run that built none has a whole one.
+        let mut doc = complete_scatter_doc();
+        doc["run"]["scatter"]["stages"][UNATTRIBUTED_KEY] = json!(40.0);
+        doc["run"]["count_index"] = json!({"result": "built", "abandoned": "staging_overflow"});
+        assert_eq!(check_scatter_stages(&doc, 5.0), Vec::<String>::new());
+        doc["run"]["count_index"] = json!({"result": "not_built", "abandoned": null});
+        assert_eq!(check_scatter_stages(&doc, 5.0).len(), 1);
+    }
+
+    #[test]
+    fn validate_knobs_refuses_min_unit_rows_without_scatter_or_at_zero() {
+        assert_eq!(
+            parse(&["--scratch-dir", "s", "--scatter-min-unit-rows", "1"]).validate_knobs(),
+            Err("--scatter-min-unit-rows needs --scatter".to_string())
+        );
+        let zero = [
+            "--scratch-dir",
+            "s",
+            "--scatter",
+            "--scatter-min-unit-rows",
+            "0",
+        ];
+        assert_eq!(
+            parse(&zero).validate_knobs(),
+            Err("--scatter-min-unit-rows must be at least 1, got 0".to_string())
+        );
+        for name in [
+            "cluster",
+            "cluster-index",
+            "profile",
+            "fields8",
+            "cluster4x",
+        ] {
+            let args = parse(&["--m2-verdict", "--m2-fixture", name]);
+            assert_eq!(args.m2_fixture.map(M2Fixture::name), Some(name));
+        }
+        assert_eq!(
+            parse(&["--m2-single", "a.json"]).validate_knobs(),
+            Err("the --m2- flags need --m2-verdict".to_string())
+        );
+    }
+
+    #[test]
+    fn compactor_config_sets_the_widened_knob_and_the_count_index_switches() {
+        let (config, resolved) = compactor_config(&parse(&[]), RequestLedger::new());
+        assert_eq!(config.rlog_scatter_min_unit_rows, None);
+        assert!(!config.count_index_build);
+        assert!(!config.count_index_scatter_build);
+        assert!(config.count_index_report.is_none());
+        assert_eq!(resolved["rlog_scatter_min_unit_rows"], Value::Null);
+
+        let args = parse(&[
+            "--scratch-dir",
+            "s",
+            "--scatter",
+            "--scatter-min-unit-rows",
+            "7",
+            "--count-index-build",
+        ]);
+        assert_eq!(args.validate_knobs(), Ok(()));
+        let (config, resolved) = compactor_config(&args, RequestLedger::new());
+        assert_eq!(config.rlog_scatter_min_unit_rows, Some(7));
+        assert!(config.count_index_build);
+        assert!(config.count_index_scatter_build);
+        assert!(config.count_index_report.is_some());
+        assert_eq!(resolved["rlog_scatter_min_unit_rows"], 7);
+    }
+
+    #[test]
+    fn check_route_refuses_a_widened_run_under_a_cursor_plan() {
+        let mut args = scatter_args();
+        args.scatter_min_unit_rows = Some(1);
+        let mut doc = scatter_doc();
+        doc["run"]["config"]["rlog_scatter_min_unit_rows"] = json!(1);
+        doc["run"]["merge_read_mode"] = json!("resident");
+        doc["run"]["read_mode_event_fields"] = json!({"scatter_widened": "true"});
+        assert_eq!(check_route(&doc, &args), Vec::<String>::new());
+        doc["run"]["merge_read_mode"] = json!("cursor");
+        doc["run"]["read_mode_event_fields"] = json!({"scatter_widened": "false"});
+        assert_eq!(
+            check_route(&doc, &args),
+            [
+                "merge_read_mode \"cursor\", want resident or fetch-per-pass with --scatter-min-unit-rows",
+                "read mode event scatter_widened \"false\", want true",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_realism_band_is_not_applied_to_a_widened_run() {
+        let widened = parse(&[
+            "--scratch-dir",
+            "s",
+            "--scatter",
+            "--scatter-min-unit-rows",
+            "1",
+        ]);
+        assert_eq!(
+            realism_verdict(&widened, REALISM_INPUTS, 80_000.0),
+            (
+                "not applied: the band was calibrated on the single-level route".to_string(),
+                None
+            )
+        );
+        let (_, failure) = realism_verdict(&parse(&[]), REALISM_INPUTS, 80_000.0);
+        assert!(failure.is_some_and(|f| f.starts_with("realism band missed")));
+    }
+
+    #[test]
+    fn check_count_index_wants_exactly_one_output() {
+        let args = parse(&["--count-index-build"]);
+        for (outputs, failures) in [(0, 1), (1, 0), (2, 1)] {
+            let doc = json!({"run": {"count_index": {"outputs": outputs}}});
+            assert_eq!(check_count_index(&doc, &args).len(), failures, "{outputs}");
+            assert_eq!(check_count_index(&doc, &parse(&[])), Vec::<String>::new());
+        }
+        assert_eq!(check_count_index(&json!({"run": {}}), &args).len(), 1);
+    }
+
+    /// The small bucket of `small_bucket` at the default resident ceiling,
+    /// which the single-level merge builds.
+    fn resident_bucket(extra: &[&str]) -> Args {
+        let mut flags = vec![
+            "--inputs",
+            "6",
+            "--median-records",
+            "3000",
+            "--min-records",
+            "2000",
+            "--max-records",
+            "4000",
+            "--streams",
+            "300",
+            "--min-streams-per-object",
+            "250",
+            "--max-streams-per-object",
+            "300",
+        ];
+        flags.extend_from_slice(extra);
+        let args = parse(&flags);
+        assert_eq!(args.validate_knobs(), Ok(()));
+        args
+    }
+
+    fn compact_logged(args: &Args) -> Value {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry()
+            .with(EventCapture {
+                events: Arc::clone(&events),
+            })
+            .with(tracing_subscriber::filter::LevelFilter::INFO);
+        let guard = tracing::subscriber::set_default(subscriber);
+        let compacted = compact_small_with(args, events);
+        drop(guard);
+        compacted.report
+    }
+
+    #[test]
+    fn widened_run_builds_a_small_bucket_on_the_scatter_route() {
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let dir = scratch.path().to_str().expect("utf-8 scratch path");
+        let single = compact_logged(&resident_bucket(&[]));
+        assert_eq!(single["route"], "single_level", "{}", single["two_level"]);
+        assert_eq!(single["count_index"], Value::Null);
+        assert_eq!(single["config"]["rlog_scatter_min_unit_rows"], Value::Null);
+
+        let args = resident_bucket(&[
+            "--scratch-dir",
+            dir,
+            "--scatter",
+            "--scatter-min-unit-rows",
+            "1",
+            "--scatter-scratch-need-percent",
+            "1000",
+            "--count-index-build",
+        ]);
+        let run = compact_logged(&args);
+        assert_eq!(run["route"], "scatter", "{}", run["scatter"]);
+        assert_eq!(run["merge_read_mode"], "resident");
+        assert_eq!(run["config"]["rlog_scatter_min_unit_rows"], 1);
+        assert_eq!(run["output_identity"], single["output_identity"]);
+        assert_eq!(run["count_index"]["outputs"], 1, "{}", run["count_index"]);
+        assert_eq!(run["count_index"]["result"], "built");
+        assert_eq!(run["count_index"]["abandoned"], Value::Null);
+        if cfg!(target_os = "linux") {
+            // The generated bucket alone is past a MiB, so a figure left in
+            // KiB would fall below this.
+            let rss = run["peak_rss_bytes"].as_u64().expect("peak_rss_bytes");
+            assert!(
+                rss > run["l0_bytes"].as_u64().expect("l0_bytes") + (8 << 20),
+                "{rss}"
+            );
+        }
+        let doc = json!({"run": run});
+        assert_eq!(check_route(&doc, &args), Vec::<String>::new());
+        assert_eq!(check_count_index(&doc, &args), Vec::<String>::new());
+        assert_eq!(check_scatter_stages(&doc, 50.0), Vec::<String>::new());
+        let stages = &doc["run"]["scatter"]["stages"];
+        assert_eq!(stages[UNATTRIBUTED_KEY], Value::Null);
+        assert_eq!(stages[section_key(section_names()[0])], Value::Null);
     }
 }

@@ -1,0 +1,260 @@
+{
+  "m2": {
+    "binary_blake3": "af6b7e29bc9fa6098ff463b53f13b2526b772ef186e07d9e1ab621d3caec7323",
+    "failures": [],
+    "figures": {
+      "block_get_ratio": {
+        "band": [
+          0.5,
+          1.1
+        ],
+        "in_band": true,
+        "predicted": 1.0,
+        "source": "commit 6f24b71b5 pinned equal counts; read-ahead may merge ranges, assumed",
+        "value": 1.0
+      },
+      "identity_equal": {
+        "band": null,
+        "in_band": true,
+        "predicted": true,
+        "source": "the route's output identity",
+        "value": true
+      },
+      "part_put_equal": {
+        "band": null,
+        "in_band": true,
+        "predicted": true,
+        "source": "derived from identity",
+        "value": true
+      },
+      "peak_rss_delta_bytes": {
+        "band": [
+          null,
+          4294967296.0
+        ],
+        "in_band": true,
+        "predicted": null,
+        "source": "16 spill workers times the 256 MiB group memory default; assumes 16 cores",
+        "value": -10952704.0
+      },
+      "r": {
+        "band": null,
+        "in_band": null,
+        "predicted": 0.83,
+        "source": "cluster M1 0.4921, profile M0 0.658, fields8 M0 0.830; bars in m2_ratio_verdict",
+        "value": 1.0207316446550538
+      },
+      "scatter_cpu_spread": {
+        "band": [
+          0.0,
+          0.1
+        ],
+        "in_band": true,
+        "predicted": null,
+        "source": "proposed in issue 5201, no earlier source",
+        "value": 0.04000466446044303
+      },
+      "scatter_cpu_us_per_row_median": {
+        "band": null,
+        "in_band": null,
+        "predicted": null,
+        "source": "M1 measured 12.358 at a 4 GiB ceiling",
+        "value": 8.209252473328638
+      },
+      "scratch_over_stored_median": {
+        "band": null,
+        "in_band": null,
+        "predicted": null,
+        "source": "M1 measured 1.64; upper end ADR-3853 real shard-hour scratch amendment",
+        "value": 1.8782715633534388
+      },
+      "single_cpu_spread": {
+        "band": [
+          0.0,
+          0.1
+        ],
+        "in_band": true,
+        "predicted": null,
+        "source": "proposed in issue 5201, no earlier source",
+        "value": 0.02764872380782643
+      },
+      "single_cpu_us_per_row_median": {
+        "band": null,
+        "in_band": null,
+        "predicted": null,
+        "source": "M1 measured 25.017; plus or minus 20 percent for box and commit",
+        "value": 8.042517851107549
+      }
+    },
+    "fixture": "fields8",
+    "identity_mismatches": [],
+    "preconditions": [
+      {
+        "failing": [],
+        "name": "pair_count",
+        "ok": true
+      },
+      {
+        "failing": [],
+        "name": "build_profile_release",
+        "ok": true
+      },
+      {
+        "failing": [],
+        "name": "one_binary",
+        "ok": true
+      },
+      {
+        "failing": [],
+        "name": "runs_passed_their_checks",
+        "ok": true
+      },
+      {
+        "failing": [],
+        "name": "fixture_bucket",
+        "ok": true
+      },
+      {
+        "failing": [],
+        "name": "merge_resident_ceiling_null",
+        "ok": true
+      },
+      {
+        "failing": [],
+        "name": "merge_cursor_budget",
+        "ok": true
+      },
+      {
+        "failing": [],
+        "name": "records_in_equal",
+        "ok": true
+      },
+      {
+        "failing": [],
+        "name": "l0_bytes_equal",
+        "ok": true
+      },
+      {
+        "failing": [],
+        "name": "single_route",
+        "ok": true
+      },
+      {
+        "failing": [],
+        "name": "scatter_route",
+        "ok": true
+      },
+      {
+        "failing": [],
+        "name": "merge_read_mode",
+        "ok": true
+      },
+      {
+        "failing": [],
+        "name": "single_spread",
+        "ok": true
+      },
+      {
+        "failing": [],
+        "name": "scatter_spread",
+        "ok": true
+      }
+    ],
+    "runs": {
+      "scatter": [
+        {
+          "block_read_requests": 230,
+          "count_index": null,
+          "cpu_us_per_input_row": 8.065673781220003,
+          "fallback_reason": null,
+          "file": "fields8-B-1.json",
+          "l0_bytes": 211775931,
+          "merge_read_mode": "resident",
+          "part_put_requests": 3,
+          "peak_rss_bytes": 4158746624,
+          "records_in": 2739830,
+          "route": "scatter",
+          "scratch_over_stored_of_run": 1.8782715633534388
+        },
+        {
+          "block_read_requests": 230,
+          "count_index": null,
+          "cpu_us_per_input_row": 8.394082171886577,
+          "fallback_reason": null,
+          "file": "fields8-B-2.json",
+          "l0_bytes": 211775931,
+          "merge_read_mode": "resident",
+          "part_put_requests": 3,
+          "peak_rss_bytes": 4170969088,
+          "records_in": 2739830,
+          "route": "scatter",
+          "scratch_over_stored_of_run": 1.8782715633534388
+        },
+        {
+          "block_read_requests": 230,
+          "count_index": null,
+          "cpu_us_per_input_row": 8.209252473328638,
+          "fallback_reason": null,
+          "file": "fields8-B-3.json",
+          "l0_bytes": 211775931,
+          "merge_read_mode": "resident",
+          "part_put_requests": 3,
+          "peak_rss_bytes": 4127100928,
+          "records_in": 2739830,
+          "route": "scatter",
+          "scratch_over_stored_of_run": 1.8782715633534388
+        }
+      ],
+      "single": [
+        {
+          "block_read_requests": 230,
+          "count_index": null,
+          "cpu_us_per_input_row": 8.042517851107549,
+          "fallback_reason": null,
+          "file": "fields8-A-1.json",
+          "l0_bytes": 211775931,
+          "merge_read_mode": "resident",
+          "part_put_requests": 3,
+          "peak_rss_bytes": 4181037056,
+          "records_in": 2739830,
+          "route": "single_level",
+          "scratch_over_stored_of_run": null
+        },
+        {
+          "block_read_requests": 230,
+          "count_index": null,
+          "cpu_us_per_input_row": 8.00979322950694,
+          "fallback_reason": null,
+          "file": "fields8-A-2.json",
+          "l0_bytes": 211775931,
+          "merge_read_mode": "resident",
+          "part_put_requests": 3,
+          "peak_rss_bytes": 4113047552,
+          "records_in": 2739830,
+          "route": "single_level",
+          "scratch_over_stored_of_run": null
+        },
+        {
+          "block_read_requests": 230,
+          "count_index": null,
+          "cpu_us_per_input_row": 8.232158584291726,
+          "fallback_reason": null,
+          "file": "fields8-A-3.json",
+          "l0_bytes": 211775931,
+          "merge_read_mode": "resident",
+          "part_put_requests": 3,
+          "peak_rss_bytes": 4169699328,
+          "records_in": 2739830,
+          "route": "single_level",
+          "scratch_over_stored_of_run": null
+        }
+      ]
+    },
+    "surprises": [
+      "fields8-A-1.json: realism band missed: 124339 records/s per core, band [8000, 70000]",
+      "fields8-A-2.json: realism band missed: 124847 records/s per core, band [8000, 70000]",
+      "fields8-A-3.json: realism band missed: 121475 records/s per core, band [8000, 70000]"
+    ],
+    "verdict": "INCONCLUSIVE"
+  }
+}
