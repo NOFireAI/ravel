@@ -1,0 +1,866 @@
+{
+  "checks": {
+    "failures": [],
+    "realism": "not applied: the band was calibrated on the single-level route",
+    "realism_band_records_per_s_per_core": [
+      8000.0,
+      70000.0
+    ]
+  },
+  "copy_census": null,
+  "generate_wall_s": 7.716494431,
+  "host": {
+    "arch": "x86_64",
+    "available_parallelism": 16,
+    "kernel": "7.0.0-1014-aws",
+    "mem_total_kib": 32132556
+  },
+  "l0_source": null,
+  "page_choice_ab": null,
+  "run": {
+    "args": "Args { inputs: 230, streams: 2477, min_streams_per_object: 2200, max_streams_per_object: 2480, median_records: 10900, min_records: 5000, max_records: 29000, records_sigma: 0.35, seed: 3819, zstd_level: None, page_choice_ab: false, scratch_dir: Some(\".gate-logs/pin/scratch/B16w4-3\"), merge_resident_ceiling_bytes: None, level1_workers: None, level2_workers: Some(4), run_block_records: None, range_records: None, copy_census: false, census_min_rows: 1024, scatter: true, scatter_scratch_need_percent: Some(300), scatter_group_memory_bytes: None, scatter_spill_workers: Some(4), scatter_encode_tasks: None, fields: None, shape: Cluster, drop_constant_fields: false, expect_rows_per_stream_per_object: None, l0_dir: None, l0_reencode: false, census: false, l1_part_memory_target_bytes: None, run_memory_target_bytes: None, geometry_floor_decoded_rows: None, scatter_min_unit_rows: Some(1), count_index_build: false, m2_verdict: false, m2_fixture: None, m2_single: [], m2_scatter: [], m2_reference: None }",
+    "build": {
+      "binary_blake3": "055e3bc6bec75628086f84b9e1c4387f24fb9dab3302e5587ca9bf0b78a92ac0",
+      "jemalloc": false,
+      "profile": "release",
+      "profiling_feature": false
+    },
+    "busiest_thread_cpu_s": 7.35,
+    "config": {
+      "attribute_fields": 57,
+      "count_index_build": false,
+      "count_index_scatter_build": false,
+      "geometry_floor_decoded_rows": 10000000,
+      "host_memory_total_bytes": 32903737344,
+      "input_read_concurrency": 32,
+      "l1_part_memory_target_bytes": 1160177152,
+      "l1_part_memory_target_source": "Derived { memory_budget_bytes: 9281417216, concurrent_merges: 1, claim_lease_duration: 300s, bound: MemoryShare }",
+      "level1_workers": null,
+      "level2_workers": 4,
+      "max_l1_part_bytes": 268435456,
+      "merge_cursor_budget_bytes": 21474836480,
+      "merge_memory_budget_bytes": 9281417216,
+      "merge_resident_ceiling_bytes": null,
+      "page_choice": "Exhaustive (RlogConfig::default(); CompactorConfig has no page_choice)",
+      "rlog_l1_part_memory_target_bytes": 1160177152,
+      "rlog_max_l1_part_bytes": 1160177152,
+      "rlog_memory_target_bytes": 1160177152,
+      "rlog_range_records": 2500000,
+      "rlog_run_block_target_records": 1024,
+      "rlog_run_memory_target_bytes": 268435456,
+      "rlog_scatter_encode_tasks": null,
+      "rlog_scatter_group_memory_bytes": null,
+      "rlog_scatter_min_unit_rows": 1,
+      "rlog_scatter_route": true,
+      "rlog_scatter_scratch_need_percent": 300,
+      "rlog_scatter_spill_workers": 4,
+      "rlog_stored_target_bytes": 1160177152,
+      "rlog_zstd_level": 3,
+      "scratch_dir": ".gate-logs/pin/scratch/B16w4-3",
+      "unit_concurrency": 1
+    },
+    "cores_busy (cpu/wall)": 2.5017837500668323,
+    "count_index": null,
+    "cpu_us_per_input_row": 16.84098232189588,
+    "issue": 3819,
+    "l0_bytes": 309052490,
+    "l0_objects": 230,
+    "l1_bytes": 269817376,
+    "l1_l0_ratio": 0.8730470865968432,
+    "l1_part_bytes": [
+      31059804,
+      31812401,
+      31114387,
+      31441743,
+      31108800,
+      31532422,
+      31392164,
+      26571882,
+      23783773
+    ],
+    "l1_parts": 9,
+    "l1_parts_reported_by_outcome": 9,
+    "memory_target_flushes": 7,
+    "merge_read_mode": "resident",
+    "output_identity": {
+      "compaction_record_blake3": "500896a6dd0f1330ebc9807d04efa83efac4dbcdc74ae3a83d16c75b60830bbf",
+      "compaction_record_key": "t/5285437a08185f43071e985929793555/l/c/0000/20260621T00/l1.b3bf18c29171742a.cmt",
+      "l1_segment_keys": [
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/b3bf18c29171742a.0000.402a69c0b4d307dc.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/b3bf18c29171742a.0001.d1a627391af00e9c.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/b3bf18c29171742a.0002.964d85358a2ecd88.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/b3bf18c29171742a.0003.5470eb0b957126f9.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/b3bf18c29171742a.0004.84bd8189a04cca7e.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/b3bf18c29171742a.0005.24f95a4fb61bda41.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/b3bf18c29171742a.0006.c765640d0f5c0549.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/b3bf18c29171742a.0007.d50522bf9644a115.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/b3bf18c29171742a.9126.361501e10004d8b6.rseg"
+      ],
+      "l1_segments_blake3": "ee17e1ab2c63157970f59fdc6ffc6b09c6e48f2ff53f318b56b31d5086a98f0a"
+    },
+    "pass_count": null,
+    "pass_count_note": "not exposed: compact_bucket emits no per-pass event and the ledger has no per-pass counter",
+    "peak_rss_bytes": 4266262528,
+    "peaks": {
+      "catalog_directory_bytes": 41751364,
+      "resident_bytes": 4366658525,
+      "retained_part_bytes": 0,
+      "total_bytes": 4366658525,
+      "writer_bytes": 4366658525
+    },
+    "probes_run": 0,
+    "process_cpu_s": 46.141428594999994,
+    "profile": null,
+    "publish_outcome": "Published",
+    "read_mode_event_fields": {
+      "ceiling_bytes": "21474836480",
+      "compared_bytes": "1421943865",
+      "hot_streams": "0",
+      "ingest_hour_bucket": "495000",
+      "input_records": "2739830",
+      "inputs": "230",
+      "largest_stream_pass_bytes": "7213719422",
+      "mode": "resident",
+      "pass_budget_bytes": "21213069767",
+      "plan_stream_workers": "16",
+      "predicted_decoded_rows": "3889153987",
+      "raw_bytes": "261766713",
+      "scatter_widened": "true",
+      "shard": "0",
+      "signal": "Logs",
+      "streams": "2477"
+    },
+    "records_in": 2739830,
+    "records_out": 2739830,
+    "records_per_s_per_core (records / process cpu)": 59378.95907056712,
+    "records_per_s_wall": 148553.31489862836,
+    "request_ledger": {
+      "block_read": {
+        "requests": 230,
+        "wire_bytes_received": 261766713,
+        "wire_bytes_sent": 0
+      },
+      "catalog_read": {
+        "requests": 231,
+        "wire_bytes_received": 30146918,
+        "wire_bytes_sent": 0
+      },
+      "coordinate": {
+        "requests": 0,
+        "wire_bytes_received": 0,
+        "wire_bytes_sent": 0
+      },
+      "floor_read": {
+        "requests": 1,
+        "wire_bytes_received": 0,
+        "wire_bytes_sent": 0
+      },
+      "list": {
+        "requests": 2,
+        "wire_bytes_received": 0,
+        "wire_bytes_sent": 0
+      },
+      "part_put": {
+        "requests": 9,
+        "wire_bytes_received": 0,
+        "wire_bytes_sent": 269817376
+      },
+      "publish": {
+        "requests": 1,
+        "wire_bytes_received": 0,
+        "wire_bytes_sent": 11247
+      },
+      "record_read": {
+        "requests": 230,
+        "wire_bytes_received": 67082,
+        "wire_bytes_sent": 0
+      }
+    },
+    "route": "scatter",
+    "scatter": {
+      "built_events": 1,
+      "encode_tasks": 3,
+      "fallback_reason": null,
+      "fallback_rows": 0,
+      "group_memory_bytes": 268435456,
+      "inputs_per_group": 5.0,
+      "inputs_stored_bytes": 309052490,
+      "range_workers": 4,
+      "refusal_detail": null,
+      "refusal_rows_read": null,
+      "refused_events": 0,
+      "scatter_rows": 2739830,
+      "scratch_need_bytes": 927157470,
+      "scratch_over_stored": 1.925019850187908,
+      "spill_cell_form_cells": 24734797,
+      "spill_events": 1,
+      "spill_fragment_rows_mean": 24.050051789821104,
+      "spill_fragments": 113922,
+      "spill_groups": 46,
+      "spill_peak_tracked_bytes": 236620914,
+      "spill_rows": 2739830,
+      "spill_run_form_cells": 57536210,
+      "spill_run_sets": 113457,
+      "spill_runs": 302631,
+      "spill_scratch_bytes": 594932178,
+      "spill_shape": {
+        "decoded_heap_bytes": null,
+        "decoded_heap_per_row": null,
+        "estimate_bytes": null,
+        "estimate_per_row": null,
+        "fragment_heap_bytes": null,
+        "fragment_heap_per_row": null,
+        "fragment_len_bytes": null,
+        "fragment_len_per_row": null,
+        "fragment_pieces_max": null,
+        "fragment_pieces_median": null,
+        "fragment_pieces_min": null,
+        "fragment_rows_max": null,
+        "fragment_rows_median": null,
+        "fragment_rows_min": null,
+        "gathered_heap_bytes": null,
+        "gathered_heap_per_row": null,
+        "gathered_len_bytes": null,
+        "gathered_len_per_row": null,
+        "group_estimate_max_bytes": null,
+        "group_memory_bytes": null,
+        "peak_group_held_bytes": null,
+        "pieces_written": null,
+        "scratch_per_row": 217.14200443093185
+      },
+      "spill_workers": 4,
+      "stages": {
+        "after_build_cpu_us_per_record": 0.011781561264748443,
+        "build_append_wall_us_per_record": 0.9084720197968488,
+        "build_cpu_us_per_record": 9.949371823069313,
+        "build_cut_wall_us_per_record": 0.08293720705299235,
+        "build_encode_bloom_wall_us_per_record": 2.272874580904655,
+        "build_encode_column_build_wall_us_per_record": 0.7057324359540555,
+        "build_encode_framing_wall_us_per_record": 0.10362314486665232,
+        "build_encode_group_layout_wall_us_per_record": 0.15609420985973582,
+        "build_encode_page_encode_wall_us_per_record": 1.7246507005909126,
+        "build_encode_postings_wall_us_per_record": 0.002464487212710278,
+        "build_encode_section_zstd_wall_us_per_record": 0.0014621268472861458,
+        "build_encode_sections_sum_wall_us_per_record": 5.002433630188735,
+        "build_encode_skip_key_idx_wall_us_per_record": 0.0006829660964366403,
+        "build_encode_sort_group_wall_us_per_record": 0.034848977856290354,
+        "build_encode_unattributed_pct": 0.9708564845330873,
+        "build_encode_wall_us_per_record": 5.051476214582657,
+        "build_order_wall_us_per_record": 0.06051440162345839,
+        "build_read_wall_us_per_record": 1.8830205377705918,
+        "build_wall_s": 13.012355350000002,
+        "cpu_us_per_record": 16.84098232189588,
+        "merge_ended_to_end_wall_s": 0.00003133099999885758,
+        "part_put_wall_us_per_record": 0.8746641455856751,
+        "pre_route_cpu_us_per_record": 0.1619198030534759,
+        "route_share_of_process_cpu": 0.9896857937976465,
+        "spill_cpu_us_per_record": 6.717909134508345,
+        "spill_wall_s": 4.996287966
+      },
+      "window_budget_bytes": 1888177664,
+      "window_fragments_past_recorded": 0,
+      "window_largest_fragment_bytes": 54974,
+      "window_peak_held_bytes": 1800947,
+      "window_peak_tracked_bytes": 1800947,
+      "windows": 2477
+    },
+    "seed_wall_s": 1.467325341,
+    "stored_target_flushes": 0,
+    "sys_s (proc ticks)": 2.94,
+    "threads_cpu_s": [
+      {
+        "comm": "tokio-rt-worker",
+        "cpu_s": 7.35,
+        "tid": "93287"
+      },
+      {
+        "comm": "tokio-rt-worker",
+        "cpu_s": 6.73,
+        "tid": "93281"
+      },
+      {
+        "comm": "rlog_compaction",
+        "cpu_s": 3.12,
+        "tid": "93255"
+      },
+      {
+        "comm": "tokio-rt-worker",
+        "cpu_s": 2.93,
+        "tid": "93286"
+      },
+      {
+        "comm": "tokio-rt-worker",
+        "cpu_s": 2.21,
+        "tid": "93305"
+      },
+      {
+        "comm": "tokio-rt-worker",
+        "cpu_s": 1.91,
+        "tid": "93291"
+      },
+      {
+        "comm": "tokio-rt-worker",
+        "cpu_s": 1.9,
+        "tid": "93299"
+      },
+      {
+        "comm": "tokio-rt-worker",
+        "cpu_s": 1.88,
+        "tid": "93300"
+      }
+    ],
+    "timeline": {
+      "call_end_s": 18.443412063,
+      "call_start_s": 0.0,
+      "catalog_load_plus_plan_s (merge-started to read-mode event)": 0.401380412,
+      "last_part_put_to_call_end_s": 0.03291771199999971,
+      "merge_ended_event_s": 18.443380732,
+      "merge_started_event_s": 0.001108607,
+      "pre_merge_s (call start to merge-started event: listing, record reads, admission)": 0.001108607,
+      "read_mode_event_s": 0.402489019,
+      "read_mode_to_last_part_put_s": 18.008005332,
+      "store_ops": {
+        "catalog_gets (between merge-started and read-mode)": {
+          "bytes": 30146918,
+          "first_start_s": 0.001189547,
+          "last_end_s": 0.203002836,
+          "ops": 231,
+          "union_wall_s": 0.00031234299999994284
+        },
+        "other_ops_after_merge_started": {
+          "bytes": 0,
+          "first_start_s": 18.442829659,
+          "last_end_s": 18.44303527,
+          "ops": 1,
+          "union_wall_s": 0.00020561099999838461
+        },
+        "part_puts": {
+          "bytes": 269817376,
+          "first_start_s": 7.6294185070000005,
+          "last_end_s": 18.410494351,
+          "ops": 9,
+          "union_wall_s": 2.396431066000005
+        },
+        "pre_merge": {
+          "bytes": 67082,
+          "first_start_s": 0.00002087,
+          "last_end_s": 0.001099227,
+          "ops": 232,
+          "union_wall_s": 0.0005240339999999994
+        },
+        "record_puts": {
+          "bytes": 11247,
+          "first_start_s": 18.443197541,
+          "last_end_s": 18.443297712,
+          "ops": 1,
+          "union_wall_s": 0.00010017099999970469
+        },
+        "row_group_gets (after read-mode)": {
+          "bytes": 261766713,
+          "first_start_s": 0.723302283,
+          "last_end_s": 5.05922638,
+          "ops": 230,
+          "union_wall_s": 0.0005100059999986195
+        }
+      }
+    },
+    "two_level": {
+      "event_fields": null,
+      "ledger": {
+        "encode_builders": 0,
+        "level1_groups": 0,
+        "level1_workers": 0,
+        "level2_ranges": 0,
+        "level2_workers": 0,
+        "scratch_read_bytes": 0,
+        "scratch_write_bytes": 594932178
+      },
+      "split": {
+        "level1_cpu_s": null,
+        "level1_cpu_us_per_record": null,
+        "level1_wall_s": null,
+        "level2_cpu_s": null,
+        "level2_cpu_us_per_record": null,
+        "level2_wall_s": null,
+        "levels_share_of_process_cpu": null,
+        "plan_cpu_s": 0.44252256300001136,
+        "plan_wall_s": 0.401380412,
+        "publish_cpu_s": 0.00003130999999712003,
+        "publish_wall_s": 0.00003133099999885758
+      },
+      "two_level_events": 0
+    },
+    "user_s (proc ticks)": 43.2,
+    "wall_s": 18.443412063,
+    "warnings": []
+  },
+  "shape": {
+    "blocks_per_object": {
+      "max": 4,
+      "mean": 1.9739130434782608,
+      "median": 2,
+      "min": 1,
+      "sum": 454
+    },
+    "bytes_per_object": {
+      "max": 3030181,
+      "mean": 1343706.4782608696,
+      "median": 1253081,
+      "min": 620924,
+      "sum": 309052490
+    },
+    "distinct_streams_in_bucket": 2477,
+    "first_object_fields": {
+      "body_bytes": {
+        "max": 200,
+        "mean": 150.4863474475663,
+        "median": 151,
+        "min": 100,
+        "sum": 1521116
+      },
+      "fields": [
+        {
+          "distinct": 5,
+          "field": "alert_channel",
+          "null_share": 0.5625247328848437,
+          "type": "str"
+        },
+        {
+          "distinct": 2,
+          "field": "app_version",
+          "null_share": 0.555203798971112,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "auth_method",
+          "null_share": 0.5357142857142857,
+          "type": "str"
+        },
+        {
+          "distinct": 8,
+          "field": "autoscaler",
+          "null_share": 0.5410565888405223,
+          "type": "str"
+        },
+        {
+          "distinct": 9,
+          "field": "base_image",
+          "null_share": 0.5595567867036011,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "build_id",
+          "null_share": 0.548377522754254,
+          "type": "str"
+        },
+        {
+          "distinct": 8,
+          "field": "cache_backend",
+          "null_share": 0.5344281757024139,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "cache_result",
+          "null_share": 0.545607439651761,
+          "type": "str"
+        },
+        {
+          "distinct": 9,
+          "field": "cluster",
+          "null_share": 0.5578749505342303,
+          "type": "str"
+        },
+        {
+          "distinct": 2,
+          "field": "compliance",
+          "null_share": 0.5709339137316977,
+          "type": "str"
+        },
+        {
+          "distinct": 4,
+          "field": "component",
+          "null_share": 0.5475860704392561,
+          "type": "str"
+        },
+        {
+          "distinct": 6,
+          "field": "config_source",
+          "null_share": 0.5531262366442422,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "cost_center",
+          "null_share": 0.5497625643055006,
+          "type": "str"
+        },
+        {
+          "distinct": 2,
+          "field": "cpu_limit",
+          "null_share": 0.5625247328848437,
+          "type": "str"
+        },
+        {
+          "distinct": 6,
+          "field": "cpu_request",
+          "null_share": 0.5458053027305105,
+          "type": "str"
+        },
+        {
+          "distinct": 2,
+          "field": "data_class",
+          "null_share": 0.5423426988523942,
+          "type": "str"
+        },
+        {
+          "distinct": 9,
+          "field": "db_engine",
+          "null_share": 0.5444202611792639,
+          "type": "str"
+        },
+        {
+          "distinct": 2,
+          "field": "deploy_strategy",
+          "null_share": 0.5573802928373566,
+          "type": "str"
+        },
+        {
+          "distinct": 4342,
+          "field": "duration_ms",
+          "null_share": 0.5361100118717848,
+          "type": "i64"
+        },
+        {
+          "distinct": 7,
+          "field": "env",
+          "null_share": 0.5444202611792639,
+          "type": "str"
+        },
+        {
+          "distinct": 9,
+          "field": "feature_set",
+          "null_share": 0.5514444004748713,
+          "type": "str"
+        },
+        {
+          "distinct": 5,
+          "field": "framework",
+          "null_share": 0.5406608626830234,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "git_branch",
+          "null_share": 0.538385437277404,
+          "type": "str"
+        },
+        {
+          "distinct": 5,
+          "field": "http_method",
+          "null_share": 0.5347249703205381,
+          "type": "str"
+        },
+        {
+          "distinct": 10,
+          "field": "ingress_class",
+          "null_share": 0.5680648990898298,
+          "type": "str"
+        },
+        {
+          "distinct": 6,
+          "field": "instance_type",
+          "null_share": 0.0,
+          "type": "str"
+        },
+        {
+          "distinct": 7,
+          "field": "language",
+          "null_share": 0.546794618124258,
+          "type": "str"
+        },
+        {
+          "distinct": 4,
+          "field": "locale",
+          "null_share": 0.5451127819548872,
+          "type": "str"
+        },
+        {
+          "distinct": 7,
+          "field": "log_format",
+          "null_share": 0.5510486743173724,
+          "type": "str"
+        },
+        {
+          "distinct": 9,
+          "field": "memory_limit",
+          "null_share": 0.5522358527898694,
+          "type": "str"
+        },
+        {
+          "distinct": 6,
+          "field": "memory_request",
+          "null_share": 0.5430352196280175,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "metrics_backend",
+          "null_share": 0.5478828650573804,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "namespace",
+          "null_share": 0.5632172536604669,
+          "type": "str"
+        },
+        {
+          "distinct": 8,
+          "field": "network_policy",
+          "null_share": 0.5494657696873764,
+          "type": "str"
+        },
+        {
+          "distinct": 8,
+          "field": "oncall_rotation",
+          "null_share": 0.5500593589236249,
+          "type": "str"
+        },
+        {
+          "distinct": 4,
+          "field": "os_image",
+          "null_share": 0.0,
+          "type": "str"
+        },
+        {
+          "distinct": 4,
+          "field": "outcome",
+          "null_share": 0.5476850019786308,
+          "type": "str"
+        },
+        {
+          "distinct": 8,
+          "field": "owner",
+          "null_share": 0.5505540166204986,
+          "type": "str"
+        },
+        {
+          "distinct": 6,
+          "field": "partner",
+          "null_share": 0.546794618124258,
+          "type": "str"
+        },
+        {
+          "distinct": 4603,
+          "field": "path",
+          "null_share": 0.5444202611792639,
+          "type": "str"
+        },
+        {
+          "distinct": 8,
+          "field": "product",
+          "null_share": 0.5544123466561139,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "protocol",
+          "null_share": 0.5643055005935893,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "queue_name",
+          "null_share": 0.5509497427779977,
+          "type": "str"
+        },
+        {
+          "distinct": 7,
+          "field": "region",
+          "null_share": 0.5386822318955282,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "release_channel",
+          "null_share": 0.5370993272655322,
+          "type": "str"
+        },
+        {
+          "distinct": 5,
+          "field": "replicas",
+          "null_share": 0.5620300751879699,
+          "type": "i64"
+        },
+        {
+          "distinct": 4807,
+          "field": "request_id",
+          "null_share": 0.5244360902255639,
+          "type": "str"
+        },
+        {
+          "distinct": 4382,
+          "field": "response_bytes",
+          "null_share": 0.56598733676296,
+          "type": "i64"
+        },
+        {
+          "distinct": 9,
+          "field": "rollout_group",
+          "null_share": 0.5616343490304709,
+          "type": "str"
+        },
+        {
+          "distinct": 5,
+          "field": "runtime",
+          "null_share": 0.5572813612979818,
+          "type": "str"
+        },
+        {
+          "distinct": 10,
+          "field": "scheduler",
+          "null_share": 0.5648001582904629,
+          "type": "str"
+        },
+        {
+          "distinct": 7,
+          "field": "secret_backend",
+          "null_share": 0.5397704788286506,
+          "type": "str"
+        },
+        {
+          "distinct": 4,
+          "field": "service_mesh",
+          "null_share": 0.5543134151167393,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "slo_tier",
+          "null_share": 0.5392758211317767,
+          "type": "str"
+        },
+        {
+          "distinct": 4,
+          "field": "status_class",
+          "null_share": 0.5573802928373566,
+          "type": "str"
+        },
+        {
+          "distinct": 2,
+          "field": "storage_class",
+          "null_share": 0.5813217253660468,
+          "type": "str"
+        },
+        {
+          "distinct": 4,
+          "field": "team",
+          "null_share": 0.5513454689354966,
+          "type": "str"
+        },
+        {
+          "distinct": 2,
+          "field": "tier",
+          "null_share": 0.5373961218836565,
+          "type": "str"
+        },
+        {
+          "distinct": 9,
+          "field": "timezone",
+          "null_share": 0.5381875741986546,
+          "type": "str"
+        },
+        {
+          "distinct": 4345,
+          "field": "trace_id",
+          "null_share": 0.5701424614166997,
+          "type": "str"
+        },
+        {
+          "distinct": 5,
+          "field": "tracing_backend",
+          "null_share": 0.5323506133755441,
+          "type": "str"
+        },
+        {
+          "distinct": 4601,
+          "field": "user_id",
+          "null_share": 0.5443213296398892,
+          "type": "str"
+        },
+        {
+          "distinct": 10,
+          "field": "zone",
+          "null_share": 0.0,
+          "type": "str"
+        }
+      ],
+      "fields_present": 63,
+      "i64_fields": 3,
+      "null_share_permille": {
+        "max": 581,
+        "mean": 523.6507936507936,
+        "median": 548,
+        "min": 0,
+        "sum": 32990
+      },
+      "object_index": 0,
+      "records": 10108,
+      "string_fields": 60
+    },
+    "objects": 230,
+    "objects_consecutive_in_time": true,
+    "records_per_object": {
+      "max": 28713,
+      "mean": 11912.304347826086,
+      "median": 10928,
+      "min": 5000,
+      "sum": 2739830
+    },
+    "records_per_stream_per_object_x100": {
+      "max": 1264,
+      "mean": 510.4913043478261,
+      "median": 477,
+      "min": 208,
+      "sum": 117413
+    },
+    "row_groups_per_object": {
+      "max": 1,
+      "mean": 1.0,
+      "median": 1,
+      "min": 1,
+      "sum": 230
+    },
+    "streams_per_object": {
+      "max": 2477,
+      "mean": 2339.282608695652,
+      "median": 2342,
+      "min": 2200,
+      "sum": 538035
+    },
+    "ts_span_ms_per_object": {
+      "max": 699,
+      "mean": 699.0,
+      "median": 699,
+      "min": 699,
+      "sum": 160770
+    }
+  },
+  "workload": {
+    "cells": 82271007,
+    "constant_cell_share": 0.8190162908787539,
+    "constant_cell_share_before_drop": 0.8190162908787539,
+    "constant_cells": 67381295,
+    "constant_fields_dropped": false,
+    "drop_arm_empty": false,
+    "fields_per_record": 30.027778000824867,
+    "fields_per_record_before_drop": 30.027778000824867,
+    "omitted_constant_cells": 0,
+    "records_counted": 2739830,
+    "rows_per_stream_per_object": 5.0922895350674215,
+    "shape": "cluster"
+  }
+}

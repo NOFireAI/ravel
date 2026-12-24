@@ -1,0 +1,18 @@
+A16-1:  .gate-logs/pin/rlog_compaction_profile-0c9f6fb --shape cluster
+A4-1: taskset -c 2,4,5,7 .gate-logs/pin/rlog_compaction_profile-0c9f6fb --shape cluster
+B16-1:  .gate-logs/pin/rlog_compaction_profile-0c9f6fb --shape cluster --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/pin/scratch/B16-1
+B4-1: taskset -c 2,4,5,7 .gate-logs/pin/rlog_compaction_profile-0c9f6fb --shape cluster --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/pin/scratch/B4-1
+B16w4-1:  .gate-logs/pin/rlog_compaction_profile-0c9f6fb --shape cluster --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/pin/scratch/B16w4-1 --scatter-spill-workers 4 --level2-workers 4
+B4m1-1: taskset -c 2,4,5,7 .gate-logs/pin/rlog_compaction_profile-0c9f6fb --inputs 600 --median-records 9400 --min-records 6000 --max-records 14000 --streams 1250 --min-streams-per-object 1200 --max-streams-per-object 1250 --shape cluster --merge-resident-ceiling-bytes 4294967296 --scatter --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/pin/scratch/B4m1-1
+A16-2:  .gate-logs/pin/rlog_compaction_profile-0c9f6fb --shape cluster
+A4-2: taskset -c 2,4,5,7 .gate-logs/pin/rlog_compaction_profile-0c9f6fb --shape cluster
+B16-2:  .gate-logs/pin/rlog_compaction_profile-0c9f6fb --shape cluster --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/pin/scratch/B16-2
+B4-2: taskset -c 2,4,5,7 .gate-logs/pin/rlog_compaction_profile-0c9f6fb --shape cluster --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/pin/scratch/B4-2
+B16w4-2:  .gate-logs/pin/rlog_compaction_profile-0c9f6fb --shape cluster --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/pin/scratch/B16w4-2 --scatter-spill-workers 4 --level2-workers 4
+B4m1-2: taskset -c 2,4,5,7 .gate-logs/pin/rlog_compaction_profile-0c9f6fb --inputs 600 --median-records 9400 --min-records 6000 --max-records 14000 --streams 1250 --min-streams-per-object 1200 --max-streams-per-object 1250 --shape cluster --merge-resident-ceiling-bytes 4294967296 --scatter --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/pin/scratch/B4m1-2
+A16-3:  .gate-logs/pin/rlog_compaction_profile-0c9f6fb --shape cluster
+A4-3: taskset -c 2,4,5,7 .gate-logs/pin/rlog_compaction_profile-0c9f6fb --shape cluster
+B16-3:  .gate-logs/pin/rlog_compaction_profile-0c9f6fb --shape cluster --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/pin/scratch/B16-3
+B4-3: taskset -c 2,4,5,7 .gate-logs/pin/rlog_compaction_profile-0c9f6fb --shape cluster --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/pin/scratch/B4-3
+B16w4-3:  .gate-logs/pin/rlog_compaction_profile-0c9f6fb --shape cluster --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/pin/scratch/B16w4-3 --scatter-spill-workers 4 --level2-workers 4
+B4m1-3: taskset -c 2,4,5,7 .gate-logs/pin/rlog_compaction_profile-0c9f6fb --inputs 600 --median-records 9400 --min-records 6000 --max-records 14000 --streams 1250 --min-streams-per-object 1200 --max-streams-per-object 1250 --shape cluster --merge-resident-ceiling-bytes 4294967296 --scatter --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/pin/scratch/B4m1-3
