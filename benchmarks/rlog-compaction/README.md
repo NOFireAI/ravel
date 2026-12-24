@@ -187,8 +187,9 @@ amendment): without `--scatter` the route is off and the call takes the
 two-level or single-level merge. With `--scatter` and without
 `--scatter-scratch-need-percent`, the route's scratch need is 130 percent,
 the two-level merge's figure and the compactor's default before that
-amendment, not its default of 300 since. Every recorded scatter run in this
-directory gives `--scatter-scratch-need-percent 600`. To bring a bucket of a few dozen objects
+amendment, not its default of 300 since. The recorded scatter runs in this
+directory give `--scatter-scratch-need-percent 600`, except those of
+`pinning-cores-5454.md`, which give 300. To bring a bucket of a few dozen objects
 onto the route, lower the part and run targets (see "Objects from a
 directory and the run census"):
 
@@ -686,3 +687,10 @@ census of one log bucket").
   of main's CPU per input row on the real objects (registered 0.78 to 0.90,
   a miss below) and 0.728 on the synthetic cluster fixture (registered 0.72
   to 0.84), with identical output on both.
+- [pinning-cores-5454.md](pinning-cores-5454.md): compaction CPU on pinned
+  cores and capped scatter workers (issue #5454), cluster shape, 16 vCPU.
+  Pinning the widened scatter route to 4 cores took 0.914 of its CPU per
+  input row (INCONCLUSIVE against the 0.80 bar) at the same wall time;
+  capping it at 4 spill and 4 range workers took 0.957 (MISS) and 1.108 of
+  the wall time. Single-level did not move when pinned. M1's command read
+  12.027 us per row against M1's 12.358.
