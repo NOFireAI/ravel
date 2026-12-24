@@ -1994,9 +1994,9 @@ The role table of section 1 gains it as follows (issue #5464):
 
 - **Maintain** reads, writes (CreateIfAbsent) and deletes it, and lists its
   prefix. Compaction, the erasure rewrite and the force-2 re-encode publish
-  an index. The unreferenced-part sweep and retention delete one with its
-  output, and both list the logs signal's `cidx/` prefix whether or not the
-  index build is on. An index is a derived object, not durable data, so this
+  an index. The superseded-input sweep, the unreferenced-part sweep and
+  retention delete one with its output; the last two list the logs signal's
+  `cidx/` prefix whether or not the index build is on. An index is a derived object, not durable data, so this
   delete adds nothing to section 2's rule that only Maintain deletes durable
   data.
 - **Query** reads it and lists its prefix. The reader only GETs by key; the
