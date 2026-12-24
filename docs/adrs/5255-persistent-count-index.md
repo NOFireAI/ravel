@@ -537,7 +537,8 @@ index is built from the same encode. No path builds an index for parts it
 does not write (decision 8). Nothing on the ingest or acknowledgement path
 builds or reads an index. (Since amended for the scatter route and the
 writer's block check: see the writer-scope amendment below. The scatter
-builder's budget split is in the S3-setup amendment below.)
+builder's budget split is in the S3-setup amendment below, and how that budget
+reaches the route's sizing is in the scatter-budget amendment below.)
 
 **S1c gates the builder.** S1b's GO does not cover this builder (Context).
 S1c measures it in the census, on all six cells, against S1b's bands,
@@ -1869,7 +1870,7 @@ memory budget stays the budget times the concurrent merges (since amended: a sca
 
 ## Amendment (2026-12-24): the scatter builder's budget and routing (scatter-budget amendment)
 
-<!-- amendment-applies: sections="Amendment (2026-12-19): the writer's scope (writer-scope amendment)|Amendment (2026-12-21): S3's setup, the scatter builder's budget and the flip conditions (S3-setup amendment)" pointer="scatter-budget amendment" -->
+<!-- amendment-applies: sections="7. The builder inside compaction|Amendment (2026-12-19): the writer's scope (writer-scope amendment)|Amendment (2026-12-21): S3's setup, the scatter builder's budget and the flip conditions (S3-setup amendment)" pointer="scatter-budget amendment" -->
 <!-- amendment-supersedes: phrase="takes no unit off the route" pointer="scatter-budget amendment" -->
 <!-- amendment-supersedes: phrase="stays the budget times the concurrent merges" pointer="scatter-budget amendment" -->
 
@@ -1886,21 +1887,33 @@ change.
   (`scatter_index_budget`, `crates/ravel-maintain/src/rlog/scatter.rs`).
   So the flag can change how many range workers a unit runs.
 - A unit whose ceiling cannot hold the budget and one range worker is refused
-  to the two-level merge as `worker_memory`. That merge then builds and
-  publishes the unit's own index. The writer-scope amendment's "takes no
+  as `worker_memory` to the merge it would otherwise run: the two-level merge,
+  or the single-level merge for a widened unit (`rlog_scatter_min_unit_rows`
+  set, which no shipped binary does). That merge then builds and publishes the
+  unit's own index. The writer-scope amendment's "takes no
   unit off the route" no longer holds when the scatter builder is on.
 
-**Decision 7, the memory budget.** A scatter unit reserves the builder budget
-twice:
+**Decision 7, the memory budget.** The builder budget reaches a scatter unit
+in two places:
 
-- in the merge memory budget, through the part-target deduction of budget
-  times concurrent merges, as the S3-setup amendment says;
-- again inside the unit's own resident ceiling, as above.
+- **The part-target deduction:** budget times concurrent merges, as the
+  S3-setup amendment says. It reserves the full amount only where the memory
+  share sets the part target. At the 256 MiB floor it lowers the target only
+  down to the floor, and the builders' memory adds to the process (decision
+  7, "Memory budget"). It deducts nothing when the target comes from its flag
+  or the fallback (`count_index_deduction_bytes`,
+  `services/ravel-server/src/config.rs`).
+- **The unit's own resident ceiling:** the full budget is taken out again,
+  as above.
 
-Neither reservation changes an answer. The cost is headroom: the route
-sizes its range workers as if the deduction had not been made. The S3-setup
-amendment's "stays the budget times the concurrent merges" is true of the
-part-target deduction only.
+Neither reservation changes an answer. The cost is headroom. The resident
+ceiling is not raised to account for the part-target deduction, so the route
+takes the full budget out of it again. The deduction reaches the route's
+sizing only through a smaller part target, which lowers each range worker's
+need (`range_worker_need`, `ceil(4 x parts x part_target / 3)`). So the two
+push the worker count in opposite directions. The S3-setup amendment's
+"stays the budget times the concurrent merges" is true of the part-target
+deduction only.
 
 **What S5 measured** (#5255 comment 8036753824):
 
@@ -1910,8 +1923,14 @@ part-target deduction only.
   index.
 - Peak resident bytes rose by 116.9 MiB at one unit building at a time.
 
-So the double reservation did not change the route's sizing at the rate S5
-holds, on one n2d-standard-8.
+- S5's part target: 274,787,840 B with the writer off (bound by the memory
+  share) and 268,435,456 B with it on (at the floor). So the part-target
+  deduction took about 6 MB off the target there, not the full budget.
+
+So, on one n2d-standard-8 at the rate S5 holds, with the part target at the
+floor, the budget did not change the route's sizing. S5 exercised the
+part-target deduction only partly. A host where the memory share sets the
+target with the writer on is not measured.
 
 **The owner's decision.** The double reservation stays. Removing one
 reservation is a separate optimisation:
