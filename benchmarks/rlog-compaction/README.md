@@ -211,6 +211,8 @@ $B ... --scatter --scatter-encode-tasks 2 --level2-workers 1
 | `--scatter-group-memory-bytes` | `rlog_scatter_group_memory_bytes` | `--scatter` |
 | `--scatter-spill-workers` | `rlog_scatter_spill_workers` | `--scatter` |
 | `--scatter-encode-tasks` | `rlog_scatter_encode_tasks` | `--scatter` |
+| `--scatter-min-unit-rows` | `rlog_scatter_min_unit_rows` | `--scatter` |
+| `--count-index-build` | `count_index_build` and `count_index_scatter_build`, both true | |
 | `--l1-part-memory-target-bytes` | `rlog_l1_part_memory_target_bytes` and `rlog_max_l1_part_bytes` | |
 | `--run-memory-target-bytes` | `rlog_run_memory_target_bytes` | |
 | `--geometry-floor-decoded-rows` | `geometry_floor_decoded_rows` | |
@@ -225,6 +227,16 @@ runs as given, even above the unit's core share; the route refuses the unit
 as `worker_memory` when those workers do not fit the resident ceiling
 together.
 
+`--scatter-min-unit-rows N` sends a unit that the single-level merge would
+build, with at least N input records, to the scatter route first (issue
+#5201). Such a run must report a resident or fetch-per-pass read mode and
+`scatter_widened` true, and the realism band is reported as not applied to
+it, because the band was calibrated on the single-level route.
+`--count-index-build` builds the count index on every route and reports it
+under `run.count_index`. The bin installs no compat policy, so the index is
+built in memory and never published: the CPU it adds covers the build, not
+the publication.
+
 The bin refuses (exit 2, before it builds or reads the bucket) any of
 these:
 
@@ -232,8 +244,13 @@ these:
 - `--level1-workers`, `--level2-workers`, `--run-block-records`,
   `--range-records`, `--scatter-scratch-need-percent`,
   `--scatter-group-memory-bytes`, `--scatter-spill-workers`,
-  `--scatter-encode-tasks`, `--l1-part-memory-target-bytes`,
-  `--run-memory-target-bytes` or `--fields` at 0;
+  `--scatter-encode-tasks`, `--scatter-min-unit-rows`,
+  `--l1-part-memory-target-bytes`, `--run-memory-target-bytes` or
+  `--fields` at 0;
+- `--m2-verdict` without `--m2-fixture` or without both `--m2-single` and
+  `--m2-scatter`; `--m2-reference` with a fixture other than
+  `cluster-index` or `cluster4x`, or missing for one of those two; any
+  other `--m2-` flag without `--m2-verdict`;
 - `--fields` above 57, or with `--shape cluster`;
 - `--drop-constant-fields` without `--shape cluster` or `--l0-dir`;
 - `--l0-dir` with `--shape cluster` or `--fields`; `--l0-reencode` without
@@ -316,7 +333,10 @@ The other flags:
   their whole stream.
 - `run`:
   - `config`: the resolved compactor settings, including
-    `rlog_zstd_level` and `rlog_l1_part_memory_target_bytes`.
+    `rlog_zstd_level`, `rlog_l1_part_memory_target_bytes`,
+    `rlog_scatter_min_unit_rows` and `count_index_build`.
+  - `build`: the build profile and `binary_blake3`, the BLAKE3 of the
+    running binary, so runs can be checked to come from one binary.
   - Counts and sizes: `records_in`, `records_out`, `l0_objects`,
     `l0_bytes`, `l1_bytes`, `l1_l0_ratio`, `l1_parts`, `l1_part_bytes`,
     `l1_parts_reported_by_outcome`, `publish_outcome`, `merge_read_mode`.
@@ -324,7 +344,12 @@ The other flags:
     `cores_busy (cpu/wall)`,
     `records_per_s_wall`, `records_per_s_per_core (records / process cpu)`,
     `busiest_thread_cpu_s`, `threads_cpu_s`.
-  - Memory: `peaks`, `memory_target_flushes`.
+  - Memory: `peaks`, `memory_target_flushes`, and `peak_rss_bytes`, the
+    process VmHWM in bytes (null off Linux). VmHWM is not reset before the
+    compaction, so it includes the generated inputs and the in-memory store.
+  - `count_index`: with `--count-index-build`, `outputs` (the number of
+    outputs that reported a result), `result` (`built` or `not_built`),
+    `not_built_reason`, `abandoned`, `terms` and `share_bytes`.
   - `timeline`: event times and store-operation unions per phase.
   - `request_ledger`: requests and wire bytes per phase.
   - `route`: `scatter`, `two_level` or `single_level`, from the request
@@ -437,7 +462,11 @@ The bin exits 1, after printing the document, when any of these is true:
   `run`; or `build_encode_unattributed_pct` is below 0 (the sections sum to
   more than `encode_ns`) or above **5.0** (`MAX_ENCODE_UNATTRIBUTED_PCT`, the
   band `rlog_writer_path_ab` holds the same window to). The other routes are
-  not checked.
+  not checked. When `run.count_index.result` is `built`, only the five build
+  timer keys are checked and the 5.0 upper bound is skipped, because the
+  route's build records no encode sections for a part it indexes (#5456);
+  a negative unattributed share still fails.
+- With `--count-index-build`, `run.count_index.outputs` is not exactly 1.
 - `workload.records_counted` differs from `records_in`.
 - Under `--shape cluster`, fields per record falls outside **25 to 35** or
   the constant-cell share outside **0.78 to 0.86** (the `_before_drop`
@@ -467,7 +496,11 @@ The bin exits 1, after printing the document, when any of these is true:
   - when the built event fired, a given `--scatter-group-memory-bytes`,
     `--scatter-spill-workers`, `--scatter-encode-tasks` or
     `--level2-workers` differs from the event's `group_memory_bytes`,
-    `spill_workers`, `encode_tasks` or `range_workers`.
+    `spill_workers`, `encode_tasks` or `range_workers`;
+  - with `--scatter-min-unit-rows`: `run.config.rlog_scatter_min_unit_rows`
+    differs from the flag, `run.merge_read_mode` is not `resident` or
+    `fetch-per-pass`, or the read mode event's `scatter_widened` is not
+    true. The realism band is not applied to such a run.
 - With `--scratch-dir` and `--merge-resident-ceiling-bytes` and without
   `--scatter` (`check_route`): the ledger's `level1_groups` is 0 or
   missing.
@@ -498,6 +531,37 @@ The bin exits 1, after printing the document, when any of these is true:
   (`check_census_workload`: the cluster bands and
   `--expect-rows-per-stream-per-object`, whose figure must then be
   present).
+
+### The M2 verdict mode
+
+`--m2-verdict --m2-fixture NAME` compacts nothing. It reads the saved stdout
+documents of earlier runs, `--m2-single FILE` and `--m2-scatter FILE`
+(repeatable, paired in the order given), and prints one JSON object `m2`
+judging the fixture against the bands pre-registered on issue #5201
+(comment 8008654469). `--m2-reference FILE`, the cluster fixture's saved
+verdict document, is required for `cluster-index` and `cluster4x` and
+refused for the others.
+
+It checks every precondition first: one release binary, the fixture's
+bucket and pair count, the default resident ceiling and cursor budget,
+equal `records_in`, `l0_bytes` and core count across runs, each arm on its
+route (arm B on the scatter route for every row, widened, at a 300 percent
+scratch need), equal part PUTs in each pair, and a per-arm spread of at
+most 0.10. A failed precondition gives INVALID, and a pair whose output
+identities differ gives IDENTITY_MISMATCH. Only then is the fixture REFUSED, when
+every arm B run fell back on its scratch need; a fallback on some runs only
+is INVALID. A figure missing, null or present more than once in the
+serialized output fails the run, and an input document with a key named
+twice is refused. A cluster HIT on the ratio with a CPU, scratch, peak RSS
+or block GET figure outside its band is HIT_PENDING_SURPRISE, and the
+out-of-band figures are listed under `out_of_band`. The peak RSS bar applies
+only when every document reports 16 cores; `rss_bar_applied` and
+`rss_bar_reason` say when it did not.
+
+The mode exits 0 for HIT or REPORT_ONLY_OK, 1 for any other verdict and 2
+when a document cannot be read or parsed. It judges one fixture per call;
+the overall M2 rule, which needs every gating fixture at HIT, is applied by
+the reader. The 2026-12-24 run is in `crates/ravel-bench/fixtures/rlog_m2/`.
 
 `realism_band_refuses_outside_8k_to_70k` checks the band's edges,
 `check_copy_census_refuses_totals_off_by_one` the copy census checks, the

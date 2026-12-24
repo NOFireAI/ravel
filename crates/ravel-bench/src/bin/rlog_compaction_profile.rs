@@ -418,7 +418,8 @@ struct Args {
     scatter_min_unit_rows: Option<u64>,
     /// Sets `CompactorConfig::count_index_build` and
     /// `count_index_scatter_build` and reports the result. The run exits
-    /// non-zero unless exactly one output reported one.
+    /// non-zero unless exactly one output reported one. This binary installs
+    /// no compat policy, so the index is built but never published.
     #[arg(long)]
     count_index_build: bool,
     /// Judge saved run documents instead of compacting. Needs --m2-fixture.
