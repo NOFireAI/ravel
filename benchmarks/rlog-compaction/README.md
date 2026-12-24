@@ -757,5 +757,6 @@ census of one log bucket").
   Pinning the widened scatter route to 4 cores took 0.914 of its CPU per
   input row (INCONCLUSIVE against the 0.80 bar) at the same wall time;
   capping it at 4 spill and 4 range workers took 0.957 (MISS) and 1.108 of
-  the wall time. Single-level did not move when pinned. M1's command read
-  12.027 us per row against M1's 12.358.
+  the wall time. Single-level did not move when pinned. The command of M1,
+  the 2026-12-16 scatter measurement of issue #5201, read 12.027 us per row
+  against its original 12.358.

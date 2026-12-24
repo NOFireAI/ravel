@@ -5,6 +5,12 @@ bar for CPU per input row on the widened scatter route. Pinning to 4 cores is
 INCONCLUSIVE and capping the workers at 4 is a MISS. The per-run JSON
 documents and the commands are in `pinning-cores-5454/`.
 
+M1 and M2 are the two earlier scatter measurements of issue #5201. M1
+(2026-12-16) ran the scatter route on a cursor plan at a 4 GiB ceiling,
+pinned to 4 cores, on a 600-input fixture; arm C-sc is its scatter arm. M2
+(2026-12-24) compared single-level with the widened scatter route on 16
+cores, with its run notes in `crates/ravel-bench/fixtures/rlog_m2/`.
+
 ## Stamp
 
 | Item | Value |
