@@ -101,6 +101,7 @@ use crate::rewrite::{
     MigrateOutcome, ReencodeOutcome, current_part_version, migrate_bucket_format,
     reencode_compaction_parts_toward,
 };
+use crate::rlog::count_index::{CountIndexPublication, CountIndexReport, CountIndexResult};
 use crate::sweep::superseded_input_commit_keys;
 
 /// One-byte version tag on the advisory migrate-cursor payload. As with
@@ -390,6 +391,27 @@ pub struct NotMigratedBucket {
     pub ingest_hour: u32,
     pub path: MigrationPath,
     pub reason: NotMigratedReason,
+}
+
+/// One logs bucket the walk re-encoded, with what its output's count index
+/// came to (ADR-5255 decision 8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReencodedLogsOutput {
+    pub shard: u32,
+    pub ingest_hour: u32,
+    pub count_index: ReencodedCountIndex,
+}
+
+/// The count index of a [`ReencodedLogsOutput`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReencodedCountIndex {
+    /// The re-encode left no index result, because it ran with
+    /// [`CompactorConfig::count_index_build`] off.
+    BuildOff,
+    /// The build was on and no builder ran, for a `NOT_BUILT_*` reason.
+    NotBuilt { reason: &'static str },
+    /// The builder ran, and the publish step did this with its index.
+    Resolved(CountIndexPublication),
 }
 
 /// One bucket the walk skipped because `object_key`, a live L0 input in it, is
@@ -719,6 +741,11 @@ pub struct FamilyMigrateReport {
     /// run resumes past them, and they are retried by the first run after the
     /// walk drains.
     pub not_migrated: Vec<NotMigratedBucket>,
+    /// Every logs bucket the walk re-encoded whose superseding record this
+    /// run published, or found already published, in walk order, with what
+    /// the output's count index came to. A re-encode that published nothing
+    /// is on [`Self::not_migrated`] instead.
+    pub reencoded_logs: Vec<ReencodedLogsOutput>,
     /// Every bucket the walk skipped because a live L0 input in it is an
     /// object the writer refuses to rewrite ([`MaintainError::UnwritableInput`],
     /// issue #2580), in walk order, one entry per bucket naming the first such
@@ -2011,6 +2038,67 @@ fn record_reencode(
     }
 }
 
+/// `config` with the refusing [`ravel_ingest::FormatFloorPolicy`] default when
+/// it carries none.
+fn with_floor_check(config: &CompactorConfig) -> std::borrow::Cow<'_, CompactorConfig> {
+    if config.format_floor.is_some() {
+        return std::borrow::Cow::Borrowed(config);
+    }
+    std::borrow::Cow::Owned(CompactorConfig {
+        format_floor: Some(ravel_ingest::FormatFloorPolicy::default()),
+        ..config.clone()
+    })
+}
+
+/// One bucket's re-encode toward `target_version` under `config`, with what its
+/// count index came to: `None` unless the output is a logs one whose
+/// superseding record is in the bucket.
+async fn reencode_reporting_index(
+    store: &dyn ObjectStoreBackend,
+    clock: &dyn Clock,
+    config: &CompactorConfig,
+    bucket: &Bucket,
+    target_version: u32,
+) -> Result<(ReencodeOutcome, Option<ReencodedCountIndex>)> {
+    let with_report;
+    let (config, index_report) = if config.count_index_build && bucket.signal == Signal::Logs {
+        let report = config.count_index_report.clone().unwrap_or_default();
+        with_report = CompactorConfig {
+            count_index_report: Some(report.clone()),
+            ..config.clone()
+        };
+        (&with_report, Some(report))
+    } else {
+        (config, None)
+    };
+    let mark = index_report.as_ref().map(CountIndexReport::mark);
+    let outcome =
+        reencode_compaction_parts_toward(store, clock, config, bucket, Some(target_version))
+            .await?;
+    let in_bucket = matches!(
+        outcome,
+        ReencodeOutcome::Reencoded {
+            publish: PublishOutcome::Published | PublishOutcome::Converged { .. },
+            ..
+        }
+    );
+    if bucket.signal != Signal::Logs || !in_bucket {
+        return Ok((outcome, None));
+    }
+    let (result, publication) = index_report
+        .zip(mark)
+        .map(|(report, mark)| report.last_since(mark))
+        .unwrap_or_default();
+    let count_index = match (publication, result) {
+        (Some(publication), _) => ReencodedCountIndex::Resolved(publication),
+        (None, Some(CountIndexResult::NotBuilt { reason })) => {
+            ReencodedCountIndex::NotBuilt { reason }
+        }
+        (None, _) => ReencodedCountIndex::BuildOff,
+    };
+    Ok((outcome, Some(count_index)))
+}
+
 /// Migrate one `(tenant, signal, family)` toward `target_version`, resuming from
 /// the durable cursor, bounded by `budget`, and -- once the walk drains --
 /// verifying fresh and raising the format floor.
@@ -2053,11 +2141,11 @@ fn record_reencode(
 /// [`Verification::FloorRaised`] with the existing floor rather than surfacing
 /// that refusal as an error.
 ///
-/// This is the entry point `ravel-cli maintain migrate` calls, and the walk
-/// [`background_migrate_unit`] runs for the server maintain loop under
-/// `--background-migrate`; it takes only a store, an injected clock, and plain
-/// parameters, matching the per-`(tenant, signal)` shape of
-/// the crate's other maintenance drivers ([`crate::scan::scan_and_maintain`]).
+/// `ravel-cli maintain migrate` runs this walk through
+/// [`migrate_family_with_reencode_config`], and [`background_migrate_unit`]
+/// runs it for the server maintain loop under `--background-migrate`; it takes
+/// only a store, an injected clock, and plain parameters, matching the
+/// per-`(tenant, signal)` shape of the crate's other maintenance drivers ([`crate::scan::scan_and_maintain`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn migrate_family(
     store: &dyn ObjectStoreBackend,
@@ -2071,20 +2159,118 @@ pub async fn migrate_family(
     budget: MigrateBudget,
     raised_by: &str,
 ) -> Result<FamilyMigrateReport> {
-    crate::compat_policy::require_active_target(config, family, target_version)?;
+    migrate_family_with_reencode_config(
+        store,
+        clock,
+        config,
+        config,
+        tenant_hash,
+        signal,
+        family,
+        target_version,
+        configured_shards,
+        budget,
+        raised_by,
+    )
+    .await
+    .map_err(|failure| failure.error)
+}
+
+/// Why [`migrate_family_with_reencode_config`] failed, with what its walk had
+/// done when a compat refusal stopped it.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct MigrateFailure {
+    pub error: MaintainError,
+    /// `Some` exactly when `error` is a [`MaintainError::CompatRefused`] that
+    /// one bucket's run raised. A target refused before the walk has none.
+    pub stopped: Option<Box<MigrateStop>>,
+}
+
+impl From<MaintainError> for MigrateFailure {
+    fn from(error: MaintainError) -> Self {
+        MigrateFailure {
+            error,
+            stopped: None,
+        }
+    }
+}
+
+/// The walk as a compat refusal of the bucket at `(shard, ingest_hour)` left
+/// it. What `report` lists is published; the floor was not raised, and the
+/// stored cursor is the one the run started from.
+#[derive(Debug)]
+pub struct MigrateStop {
+    pub shard: u32,
+    pub ingest_hour: u32,
+    pub report: FamilyMigrateReport,
+    /// The buckets held before the stop.
+    pub held: Vec<MigrateHeldBucket>,
+}
+
+/// The failure of a walk that `error`, a compat refusal of the bucket at
+/// `(shard, ingest_hour)`, stopped.
+fn compat_stop(
+    error: MaintainError,
+    shard: u32,
+    ingest_hour: u32,
+    mut report: FamilyMigrateReport,
+    held: Vec<MigrateHeldBucket>,
+) -> MigrateFailure {
+    // This run persists no position, so the report names none.
+    report.cursor_advanced_to = None;
+    MigrateFailure {
+        error,
+        stopped: Some(Box::new(MigrateStop {
+            shard,
+            ingest_hour,
+            report,
+            held,
+        })),
+    }
+}
+
+/// The refusal [`migrate_family_with_reencode_config`] makes before its walk:
+/// `target_version` must be `family`'s active write version under `config`'s
+/// compat policy. `Ok` with no policy installed. Reads only the policy's view.
+pub fn check_migrate_target(
+    config: &CompactorConfig,
+    family: &str,
+    target_version: u32,
+) -> Result<()> {
+    crate::compat_policy::require_active_target(config, family, target_version)
+}
+
+/// [`migrate_family`] with the force 2 re-encodes run under `reencode_config`
+/// and everything else under `config`, so a caller can install a compat policy
+/// and turn the count-index build on for the re-encodes without changing how
+/// the walk's L0 migrations write. Each config's compat policy, if any, must
+/// name `target_version` as `family`'s active write version, or the walk is
+/// refused before it lists anything. A compat refusal of one bucket's run ends
+/// the walk there, and [`MigrateFailure::stopped`] carries the report so far.
+#[allow(clippy::too_many_arguments)]
+pub async fn migrate_family_with_reencode_config(
+    store: &dyn ObjectStoreBackend,
+    clock: &dyn Clock,
+    config: &CompactorConfig,
+    reencode_config: &CompactorConfig,
+    tenant_hash: TenantHash,
+    signal: Signal,
+    family: &str,
+    target_version: u32,
+    configured_shards: u32,
+    budget: MigrateBudget,
+    raised_by: &str,
+) -> std::result::Result<FamilyMigrateReport, MigrateFailure> {
+    check_migrate_target(config, family, target_version)?;
+    if !std::ptr::eq(config, reencode_config) {
+        check_migrate_target(reencode_config, family, target_version)?;
+    }
     // ADR-1746 decision 4: every bucket this walk rewrites is checked against
     // the format floor before its claim, with the refusing default when the
     // caller installed no policy.
-    let with_floor_check;
-    let config = if config.format_floor.is_some() {
-        config
-    } else {
-        with_floor_check = CompactorConfig {
-            format_floor: Some(ravel_ingest::FormatFloorPolicy::default()),
-            ..config.clone()
-        };
-        &with_floor_check
-    };
+    let config = &with_floor_check(config);
+    let reencode_config = &with_floor_check(reencode_config);
     let now = clock.now_ns();
     let scan_shards = scan_shard_count(store, &tenant_hash, signal, configured_shards).await?;
 
@@ -2215,7 +2401,7 @@ pub async fn migrate_family(
                             // reach later buckets rather than abort (issue #4127).
                             Err(err) if err.is_part_index_refusal() => {
                                 let Some(refusal) = err.part_index_refusal_kind() else {
-                                    return Err(err);
+                                    return Err(err.into());
                                 };
                                 tracing::warn!(
                                     tenant = %tenant_hash.to_hex(),
@@ -2235,6 +2421,9 @@ pub async fn migrate_family(
                                 None
                             }
                             Ok(migrated) => Some(migrated),
+                            Err(err) if err.is_compat_refusal() => {
+                                return Err(compat_stop(err, shard, hour, report, held));
+                            }
                             // An input the migration cannot carry forward holds
                             // the bucket (ADR-4233 decision 6): the walk goes
                             // on, and the run fails at its end without raising
@@ -2244,7 +2433,7 @@ pub async fn migrate_family(
                             // at the same bucket.
                             Err(err) => {
                                 let Some(reason) = MigrateHoldReason::from_refusal(&err) else {
-                                    return Err(err);
+                                    return Err(err.into());
                                 };
                                 tracing::warn!(
                                     tenant = %tenant_hash.to_hex(),
@@ -2367,7 +2556,7 @@ pub async fn migrate_family(
                     // target raw, so what can hold it there is the parts of
                     // its compaction records. A bucket with a rewrite record
                     // is the re-audit's `RewriteParts` (ADR-1331).
-                    let case = match force2_writable(config, bucket.signal) {
+                    let case = match force2_writable(reencode_config, bucket.signal) {
                         Some(writable) => {
                             force2_case(&served.compaction_records, target_version, writable)?
                         }
@@ -2386,16 +2575,23 @@ pub async fn migrate_family(
                             below_target,
                             inputs,
                         }) => {
-                            match reencode_compaction_parts_toward(
+                            match reencode_reporting_index(
                                 store,
                                 clock,
-                                config,
+                                reencode_config,
                                 &bucket,
-                                Some(target_version),
+                                target_version,
                             )
                             .await
                             {
-                                Ok(outcome) => {
+                                Ok((outcome, count_index)) => {
+                                    if let Some(count_index) = count_index {
+                                        report.reencoded_logs.push(ReencodedLogsOutput {
+                                            shard,
+                                            ingest_hour: hour,
+                                            count_index,
+                                        });
+                                    }
                                     spent += record_reencode(
                                         &mut report,
                                         shard,
@@ -2405,6 +2601,9 @@ pub async fn migrate_family(
                                         outcome,
                                     );
                                 }
+                                Err(err) if err.is_compat_refusal() => {
+                                    return Err(compat_stop(err, shard, hour, report, held));
+                                }
                                 // A part the re-encode cannot carry forward
                                 // (newer than the run writes, outside the
                                 // reader window, undecodable, or with section
@@ -2413,7 +2612,7 @@ pub async fn migrate_family(
                                 // decision 6).
                                 Err(err) => {
                                     let Some(reason) = MigrateHoldReason::from_refusal(&err) else {
-                                        return Err(err);
+                                        return Err(err.into());
                                     };
                                     tracing::warn!(
                                         tenant = %tenant_hash.to_hex(),
@@ -2477,7 +2676,7 @@ pub async fn migrate_family(
             let nonce = CursorNonce::new(now);
             write_cursor(store, &cursor_key, shard, hour, cursor_version, nonce).await?;
         }
-        return held_or(report, held);
+        return Ok(held_or(report, held)?);
     }
 
     // The walk drained, so there is nothing left to resume: clear the cursor.
@@ -2490,13 +2689,16 @@ pub async fn migrate_family(
     // advisory, so losing it only ever costs a rescan.
     report.cursor_advanced_to = None;
     if cursor_writable {
-        store.delete(&cursor_key).await?;
+        store
+            .delete(&cursor_key)
+            .await
+            .map_err(MaintainError::from)?;
     }
 
     // A held bucket blocks the raise whatever the re-audit would find, so the
     // re-audit is not run.
     if !held.is_empty() {
-        return held_or(report, held);
+        return Ok(held_or(report, held)?);
     }
 
     // The walk drained within budget. Re-audit FRESH before raising the floor:

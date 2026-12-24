@@ -1454,11 +1454,13 @@ maintain pods ([Kubernetes guide](../kubernetes.md#withholding-stamp-sums)).
 ## Count index switches
 
 The logs count index has one switch for its writer and one for its
-reader. Both are on by default in `ravel-server`.
+reader. Both are on by default in `ravel-server`. `ravel-cli` has a writer
+switch of its own for the parts it re-encodes, off by default
+([below](#the-ravel-cli-switch-for-re-encoded-parts)).
 
 | Flag | Env | Default | What it does |
 |---|---|---|---|
-| `--count-index-build` | `RAVEL_COUNT_INDEX_BUILD` | on | The maintenance loop builds a count index while it compacts a logs bucket and publishes it with the output, in a store where an index can be published (below). This server flag is the only writer switch: `ravel-cli maintain` has none and builds no index. |
+| `--count-index-build` | `RAVEL_COUNT_INDEX_BUILD` | on | The maintenance loop builds a count index while it compacts a logs bucket and publishes it with the output, in a store where an index can be published (below). It does not act on `ravel-cli`. |
 | `--count-index-reads` | `RAVEL_COUNT_INDEX_READS` | on | `SELECT count(*) FROM logs WHERE has_word(body, '<word>')` is answered from the index for the outputs it covers ([query engine](../../query-engine.md#the-sql-shortcut---count-index-reads)). |
 
 To turn one off, pass `--count-index-build=false` or
@@ -1513,11 +1515,30 @@ builders' memory adds to the process's. The startup line `performance
 default resolved` carries `count_index_build`, as resolved against
 `sys/compat`, and `count_index_deduction_bytes`.
 
-**A force-2 re-encode publishes without its index.** `ravel-cli maintain
-migrate --reencode-compaction-parts` is the only command that runs one, and
-`ravel-cli` installs no compat policy and keeps the build off. A logs output
-it re-encodes therefore loses its index, and counts over it are scanned
-until a later rewrite builds one. The answers do not change.
+#### The `ravel-cli` switch for re-encoded parts
+
+A force-2 re-encode writes a logs output again, and the old output's index
+does not cover the new one. `ravel-cli maintain migrate
+--reencode-compaction-parts` is the only command that runs one.
+
+| Flag | Env | Default | What it does |
+|---|---|---|---|
+| `--count-index-build` on `ravel-cli maintain migrate` | none | off | Builds the count index of each logs output the run re-encodes, and publishes it with the output. |
+
+It takes `--count-index-build`, `--count-index-build=true` or
+`--count-index-build=false`. It is refused without
+`--reencode-compaction-parts`, and without `--tenant-hash-key-file`: an
+unkeyed store has no `sys/compat` to activate the index in. The run reads
+`sys/compat` when it starts and builds on the server's condition, `didx`
+active at 1 and `compaction-record` active at 3. Otherwise it prints `count
+index build off: <reason>`, with a reason from the table above, and
+re-encodes without an index. A `sys/compat` that cannot be read is the
+exception: it refuses the run before the walk, after up to about 15 s of
+retries when the error is transient. With the switch off the run reads no
+`sys/compat`, and counts over the outputs it re-encodes are scanned. The
+answers are the same either way. [Keeping the count index of re-encoded
+parts](maintenance.md#keeping-the-count-index-of-re-encoded-parts) has the
+command, its report and the grants it needs.
 
 ## Retention and garbage-collection configuration
 

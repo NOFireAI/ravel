@@ -3012,9 +3012,10 @@ on the catalog. An empty list encodes byte for byte what the pre-field
 writer wrote (a checked-in part written by the pre-field encoder,
 `crates/ravel-catalog/tests/fixtures/pre_count_index_part_v1.csnap`, pins
 it), so no existing part changes its content address. A record carries field 12
-only when its run had `count_index_build` on, which only `ravel-server` sets
-(`--count-index-build`, on by default where `didx` is active; `ravel-cli`
-never sets it), so on a store no server compacted with the build on every
+only when its run had `count_index_build` on, which `ravel-server` sets
+(`--count-index-build`, on by default where `didx` is active) and `ravel-cli`
+sets only for `maintain migrate --reencode-compaction-parts
+--count-index-build`, so on a store where neither ran with the build on every
 part's list is empty.
 
 Config discipline: `max_flush_lifetime` and `clock_skew_allowance` may only

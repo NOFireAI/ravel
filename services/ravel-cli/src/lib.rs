@@ -29,6 +29,7 @@ pub mod parquet_grant;
 pub mod provision;
 pub mod qualify;
 pub mod reconstruct;
+pub mod reencode_index;
 pub mod rlog_footprint;
 #[cfg(feature = "sql-explain")]
 pub mod sql_explain;
