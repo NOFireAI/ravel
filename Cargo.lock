@@ -4860,6 +4860,7 @@ dependencies = [
  "prost",
  "rand 0.10.2",
  "ravel-agents-core",
+ "ravel-codec",
  "ravel-fleet",
  "ravel-invariant",
  "ravel-object-store",

@@ -108,7 +108,8 @@ grants below are what remains deletable after that deny applies.
   scratch: the qualification run's objects, and the one object the Parquet
   bucket probe writes and deletes before it returns.
 - **Maintain** (`maintain.json`): `MaintainDelete` grants delete on
-  `t/*/*/l0/*`, `t/*/*/c/*`, `t/*/*/l1/*`, `t/*/*/idem/*`, `t/*/*/maint/*`,
+  `t/*/*/l0/*`, `t/*/*/c/*`, `t/*/*/l1/*`, `t/*/l/cidx/*` (logs count
+  indexes, see "Count indexes" below), `t/*/*/idem/*`, `t/*/*/maint/*`,
   `t/*/u/*/0001/*`, `t/*/*/del/*.dreq`, `t/*/catalog/*/snap/*`,
   `t/*/catalog/*/idx/*`, `sys/maintain/workers/*`, `sys/query/workers/*`,
   `quarantine/t/*/*/l0/*`, and `t/*/pq/t/*`. These are the objects the
@@ -343,6 +344,52 @@ moves on while the anchor is present (`reap_listed`,
 shard-0 anchor, one per gated hour bucket in the common case, stays for good.
 `maintain_template_covers_every_unnamed_marker_call` in
 `crates/ravel-commit/tests/iam_templates.rs` witnesses all four grants.
+
+## Count indexes: `t/*/l/cidx/*`
+
+A count index (`.cidx`, ADR-5255) is a derived object of a logs compaction
+output, at
+`t/<tenant_hash>/l/cidx/<shard>/<ingest_hour>/<input_set_hash16>.<blake3_16>.cidx`.
+`ravel-server` builds and reads them by default (`--count-index-build`,
+`--count-index-reads`). Maintain writes and deletes them, Query reads them,
+and Gateway never touches one.
+
+| Call | Role | S3 operation | Grant |
+|---|---|---|---|
+| `put_index` (`crates/ravel-maintain/src/publish.rs`), `CreateIfAbsent` | Maintain | `s3:PutObject` | `MaintainWrite` `t/*/l/cidx/*` |
+| `confirm_existing_index` and `check_winner_index` (same file) HEAD an index | Maintain | `s3:GetObject`; the 404 for an absent index needs `s3:ListBucket` | `MaintainRead` and `MaintainList` `t/*/l/cidx/*` |
+| `list_cidx_scoped` (unreferenced-part sweep, `sweep.rs`), `physical_sweep` and `bucket_is_empty_but_tombstone` (`retention.rs`) list a shard's or an hour bucket's `cidx/` prefix | Maintain | `s3:ListBucket` | `MaintainList` `s3:prefix` `t/*/l/cidx/*` |
+| The unreferenced-part sweep, the superseded-input sweep and retention delete an index | Maintain | `s3:DeleteObject` | `MaintainDelete` `t/*/l/cidx/*` |
+| `get_range` (`crates/ravel-query/src/count_index_read.rs`) GETs ranges of an index at the key it derives from the catalog's reference; the reader lists nothing | Query | `s3:GetObject`; the 404 for an index a sweep deleted needs `s3:ListBucket` | `QueryRead` and `QueryList` `t/*/l/cidx/*` |
+| `ravel-cli maintain verify-custody` lists and reads them, `ravel-cli inspect cidx` reads one | Admin | `s3:ListBucket`, `s3:GetObject` | `AdminList` and `AdminRead` `t/*` |
+
+The signal segment is the literal `l`, where the `l1/` grants have a `*`.
+Count indexes exist for logs only (`signal_carries_count_indexes`,
+`crates/ravel-maintain/src/count_index_gc.rs`). IAM's `*` matches across `/`,
+so `t/*/*/cidx/*` would also reach `t/<tenant_hash>/pq/t/cidx/v/<version>.pqm`,
+the manifests of a Parquet table named `cidx`, a name `validate_table`
+accepts. `t/*/l/cidx/*` reaches none of them.
+
+**A deployment that copied `maintain.json` or `query.json` before these grants
+must add them.** Query answers stay correct without them, but:
+
+- Without the Maintain write, where `sys/compat` lets the build run, each
+  index is built, at its full CPU and memory cost, and its PUT is refused. The
+  output is published without an index.
+- Without the Query read, each index read is refused, counted as `corrupt` on
+  `ravel_logs_count_index_outputs_total`, and its output is scanned.
+- Without the Maintain list, the sweeps of logs shards fail, whether or not the
+  index build is on, because they list `cidx/` on the logs signal either way. The
+  unreferenced-part sweep ends the shard's pass at the refused list, so the
+  orphan sweep and the quarantine reaper after it do not run. Retention stops
+  before its first delete, so a tombstoned logs bucket keeps its objects.
+
+`maintain_template_covers_every_count_index_call`,
+`query_template_reads_count_indexes_and_writes_none`,
+`gateway_reaches_no_count_index_and_admin_only_reads_them` and
+`count_index_grants_reach_no_parquet_manifest` in
+`crates/ravel-commit/tests/iam_templates.rs` check these grants against a key
+built by `ravel_codec::didx::cidx_key`.
 
 ## Catalog objects: the scheduled fold runs under Maintain
 
@@ -968,8 +1015,8 @@ Some keys are deliberately left out. `sys/t/<tenant_hash>`, the alert lease
 and the compaction claims are written with a create-if-absent PUT first and
 read only once that PUT reports the object exists. A data object that a
 concurrent compaction deleted is a race, not a bootstrap state, so it is not
-named here: `QueryList` names the `l0/` and `l1/` prefixes with a `*` for it
-(see the next section).
+named here: `QueryList` names the `l0/`, `l1/` and logs `cidx/` prefixes with a
+`*` for it (see the next section).
 
 ## Data objects a query reads: a list grant so a deleted one reads as missing
 
@@ -988,9 +1035,13 @@ re-resolve and retry once, and only on `NotFound`:
 |---|---|---|---|
 | The PromQL engine's segment fetch (`crates/ravel-query/src/engine.rs`) and the SQL executor's (`crates/ravel-sql/src/executor.rs`, `SqlError::is_segment_not_found`) GET each pinned L0 and L1 segment, and re-resolve once when a GET reports `NotFound` | `query`, `all` | `s3:GetObject`; the 404 needs `s3:ListBucket` | `QueryRead` `t/*/*/l0/*` and `t/*/*/l1/*`; `QueryList` `s3:prefix` `t/*/*/l0/*` and `t/*/*/l1/*` |
 
-Without that list grant, on AWS S3 a query whose read raced such a delete is
-refused with `AccessDenied` and fails instead of retrying. The list grant lets Query list the data prefixes,
-including objects no commit record names (an L0 object from an ingest that
+A count index a sweep deleted is the same race with a milder outcome: the
+reader does not retry, it scans the output, and the `QueryList` value
+`t/*/l/cidx/*` makes it count the index as `missing` and not `corrupt`.
+
+Without the `l0/` and `l1/` list grant, on AWS S3 a query whose read raced
+such a delete is refused with `AccessDenied` and fails instead of retrying.
+The list grant lets Query list the data prefixes, including objects no commit record names (an L0 object from an ingest that
 died before its commit, an L1 part from a crashed compaction, a legal-hold
 audit object). Query could already enumerate those through the bare `t/`
 value in `QueryList`, which carries no delimiter condition, and read them
