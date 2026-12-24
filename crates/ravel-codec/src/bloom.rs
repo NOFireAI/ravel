@@ -542,6 +542,17 @@ fn arena_entry(bytes: &[u8], at: usize) -> (u32, &[u8], usize) {
     )
 }
 
+/// True when the entry at `at` in `bytes` is exactly `(column_id, token)`: its
+/// column id, its length and every token byte are compared, never less.
+///
+/// Inlined by force: as a call it cost feed time on the staging bench
+/// (benchmarks/logs-ingest-cpu/staged-key-compare-2026-12-24.md).
+#[inline(always)]
+fn key_eq(bytes: &[u8], at: usize, column_id: u32, token: &[u8]) -> bool {
+    let (c, t, _) = arena_entry(bytes, at);
+    c == column_id && t == token
+}
+
 impl StagedKeys {
     fn new() -> Self {
         StagedKeys {
@@ -572,11 +583,8 @@ impl StagedKeys {
             if slot.at == 0 {
                 break;
             }
-            if slot.tag == tag {
-                let (c, t, _) = arena_entry(&self.bytes, slot.at as usize - 1);
-                if c == column_id && t == token {
-                    return (u64::from(slot.at), false);
-                }
+            if slot.tag == tag && key_eq(&self.bytes, slot.at as usize - 1, column_id, token) {
+                return (u64::from(slot.at), false);
             }
             i = (i + 1) & mask;
         }
@@ -645,8 +653,7 @@ impl StagedKeys {
         let Some(at) = pos.checked_sub(1) else {
             return false;
         };
-        let (c, t, _) = arena_entry(&self.bytes, at as usize);
-        c == column_id && t == token
+        key_eq(&self.bytes, at as usize, column_id, token)
     }
 
     /// Doubles the slot table (16 slots at first), placing each key by its
@@ -2494,6 +2501,104 @@ mod staged_keys_tests {
             at = next;
         }
         assert_eq!(at, staged.bytes.len());
+    }
+
+    /// The token of `n` bytes the near-miss tests start from.
+    fn plain_token(n: usize) -> Vec<u8> {
+        (0..n).map(|i| b'a' + (i % 26) as u8).collect()
+    }
+
+    /// Every key that differs from `(column_id, token)` in one bit of one
+    /// token byte or of the column id, or by one trailing byte.
+    fn near_misses(column_id: u32, token: &[u8]) -> Vec<(u32, Vec<u8>)> {
+        let mut keys = Vec::new();
+        for i in 0..token.len() {
+            for bit in 0..8 {
+                let mut t = token.to_vec();
+                t[i] ^= 1 << bit;
+                keys.push((column_id, t));
+            }
+        }
+        for bit in 0..32 {
+            keys.push((column_id ^ (1 << bit), token.to_vec()));
+        }
+        keys.push((column_id, [token, b"!"].concat()));
+        if let Some((_, shorter)) = token.split_last() {
+            keys.push((column_id, shorter.to_vec()));
+        }
+        keys
+    }
+
+    /// [`key_eq`], and [`StagedKeys::holds`] over it, accept a staged key and
+    /// refuse every near miss of it at every token length to 64, both when
+    /// the entry ends the arena and when another follows it.
+    #[test]
+    fn key_eq_refuses_every_near_miss() {
+        const COLUMN: u32 = 0x0403_0201;
+        for n in 0..=64usize {
+            let token = plain_token(n);
+            let mut staged = StagedKeys::new();
+            staged.insert(9, b"before");
+            let (pos, new) = staged.insert(COLUMN, &token);
+            assert!(new, "length {n}");
+            let at = pos as usize - 1;
+            for followed in [false, true] {
+                if followed {
+                    // The next entry starts with the trailing byte of the
+                    // longer near miss, so only the length refuses it.
+                    let (_, new) = staged.insert(u32::from(b'!'), b"after");
+                    assert!(new, "length {n}");
+                    assert_eq!(staged.bytes[at + 5 + n], b'!', "length {n}");
+                }
+                assert!(
+                    key_eq(&staged.bytes, at, COLUMN, &token),
+                    "length {n}, followed {followed}: the identical key"
+                );
+                assert!(staged.holds(pos, COLUMN, &token), "length {n}");
+                for (c, t) in near_misses(COLUMN, &token) {
+                    assert!(
+                        !key_eq(&staged.bytes, at, c, &t),
+                        "length {n}, followed {followed}: accepted column {c:#x} token {:?}",
+                        String::from_utf8_lossy(&t)
+                    );
+                    assert!(!staged.holds(pos, c, &t), "length {n}, column {c:#x}");
+                }
+            }
+        }
+    }
+
+    /// The same pairs through the builder with every tag equal, in both
+    /// orders: each distinct key is staged once, a repeat is not, and the
+    /// filter holds both.
+    #[test]
+    fn near_misses_with_equal_tags_are_both_staged() {
+        const COLUMN: u32 = 0x0403_0201;
+        for n in 0..=64usize {
+            let plain = (COLUMN, plain_token(n));
+            for miss in near_misses(COLUMN, &plain.1) {
+                for pair in [[&plain, &miss], [&miss, &plain]] {
+                    let mut b = BloomBuilder::with_staging(21, ARENA_LIMIT, true);
+                    for (i, (c, t)) in pair.into_iter().enumerate() {
+                        b.insert(*c, t);
+                        assert_eq!(
+                            b.staging_counts().staged,
+                            i as u64 + 1,
+                            "length {n}: key {i} of {pair:?}"
+                        );
+                    }
+                    for (c, t) in pair {
+                        // Past the key cache, so the table answers.
+                        b.stage(*c, t);
+                    }
+                    assert_eq!(b.staging_counts().staged, 2, "length {n}: {pair:?}");
+                    let entry = b.finish_exact();
+                    let view = BloomView::parse_exact(&entry).expect("parse_exact");
+                    for (c, t) in pair {
+                        assert!(view.may_contain(*c, t), "length {n}: {pair:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// The struct doc's slot width.
