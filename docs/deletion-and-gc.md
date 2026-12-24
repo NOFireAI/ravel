@@ -689,10 +689,25 @@ metrics, profiles and spans issue the requests they did before.
   before the tombstone. The verifying LIST before the tombstone delete
   includes that prefix, so a crash after the record delete leaves the index
   for the next pass to find by LIST rather than by a record.
+- **Refused LIST.** A `cidx/` LIST the store refuses with access denied
+  (`StoreError::AccessDenied`) does not fail the pass. The unreferenced rule
+  deletes the parts it finds and no index. Retention deletes the bucket's
+  records, data objects and L1 segments, and keeps the tombstone when either
+  its first `cidx/` LIST or the verifying one was refused. The pass logs one
+  warning and adds one to `ravel_maintain_count_index_list_refused_total` per
+  (tenant, signal, shard). Every other error fails the pass as before. The
+  kept tombstone hides the bucket from queries and keeps it in reach of the
+  next retention pass, which lists `cidx/` again. Once the LIST is allowed,
+  that pass deletes every index there and then the tombstone, so a refusal
+  strands no index past its bucket's tombstone.
 - **Legal hold.** Index deletes go in the same delete batches the hold gate
   checks: the retention bucket, the superseded chain group and the shard's
   unreferenced-part batch. A hold over the bucket's `cidx/` prefix holds the
-  whole retention bucket and the whole chain group. The prefixes
+  whole retention bucket and the whole chain group, as long as the `cidx/`
+  LIST is allowed: when it is refused, retention judges only the keys it
+  listed, so a hold scoped to `cidx/` alone does not stop the bucket's record
+  and data deletes. Held index keys are still never deleted then, since the
+  refused LIST names none, and the tombstone stays. The prefixes
   `shard_hold_scopes` returns (and `ravel-cli hold` writes for a shard) are
   `l0/`, `c/` and `l1/` only, and holds already written keep that form. A
   shard hold protects that shard's count indexes through the `l1/` prefix
@@ -749,9 +764,9 @@ LISTs find nothing and no delete outcome changes.
   then the tombstone last. The marker and the tombstone go only after a
   verifying LIST of `c/<shard>/<hour>/` (must contain only the
   tombstone by then), `l1/<shard>/<hour>/` and `cidx/<shard>/<hour>/` (both
-  must be empty). Any
-  residue found by that LIST: leave the marker and the tombstone in place
-  and retry on the next pass. The marker sits under `maint/`, outside the
+  must be empty). Any residue found by that LIST, or a `cidx/` LIST refused
+  with access denied (see "Count indexes" above): leave the marker and the
+  tombstone in place and retry on the next pass. The marker sits under `maint/`, outside the
   bucket's commit prefix, so that LIST never sees it. Expiry evaluation reuses the bucket's already-decoded
   commit and compaction records (no footer reads needed), taking
   max(max_event_ts) across both.
