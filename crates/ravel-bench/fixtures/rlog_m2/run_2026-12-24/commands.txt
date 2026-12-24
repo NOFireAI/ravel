@@ -85,6 +85,18 @@ loadavg 2.79 2.88 2.41 1/440 1081838
 # Verdicts: cluster INCONCLUSIVE, cluster-index HIT, profile REFUSED (not a
 # hit), fields8 INCONCLUSIVE. Overall INCONCLUSIVE.
 #
+# The cluster-index HIT is M2's own bar only: the index was built and not
+# abandoned on every run of both arms. It says nothing about the index's
+# cost. Against the cluster fixture's medians, the index added 8.08 us per
+# input row on the single-level arm (33.37 against 25.29) and 5.84 on the
+# scatter arm (24.70 against 18.85). Both are above the STOP line of 4 us
+# per row in ADR-5255 decision 11 (S5, build CPU). They are not that gate's
+# statistic: S5 took the median of 5 paired process CPU differences over
+# scatter outputs of real ingested logs (token_census --s1c) and read 0.671
+# us per row (issue 5255, comment 8036753824). These runs are unpaired (5
+# and 3), on the synthetic cluster shape, and the binary publishes no index.
+# The gap is tracked on issue 5455.
+#
 # cluster4x has no verdict document. Its arm A cannot run: at 920 inputs the
 # plan is a cursor merge and compact_bucket refuses the bucket
 # (GeometryUnsupported, predicted_decoded_rows 15528349081). Arm B ran once:
