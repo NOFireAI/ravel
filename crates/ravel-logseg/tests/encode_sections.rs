@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use ravel_logseg::footer::open;
-use ravel_logseg::writer::{BloomStaging, EncodeStats};
+use ravel_logseg::writer::{BloomStages, BloomStaging, EncodeStats};
 use ravel_logseg::{AttrValue, ColumnarLogBatch, LogRecord, RlogConfig, RlogWriter};
 use ravel_types::logstream::log_stream_id;
 
@@ -76,6 +76,18 @@ fn a_compacted_part_reports_every_section_within_its_encode_time() {
         let ns = fields.iter().find(|(n, _)| *n == name).expect(name).1;
         assert!(ns > 0, "{name} in {fields:?}");
     }
+
+    // Every bloom lap is charged to the section and to one stage of it.
+    let stages = stats.bloom_stages;
+    assert!(open(&bytes).expect("open").block_count > 1);
+    assert_eq!(
+        stages.bloom_gather_ns
+            + stages.bloom_feed_ns
+            + stages.bloom_finish_ns
+            + stages.bloom_section_encode_ns,
+        sections.bloom_ns,
+        "{stages:?}"
+    );
 }
 
 /// Asking for the encode stats changes no byte of the part, on either
@@ -105,6 +117,7 @@ fn encode_stats_leave_the_parts_bytes_alone() {
     let (row_bytes, row_stats) = compacted(rows());
     assert!(row_bytes == plain(rows()), "row bytes");
     assert_eq!(row_stats.sections.total_ns(), 0);
+    assert_eq!(row_stats.bloom_stages, BloomStages::default());
 }
 
 const ROWS: usize = 30;
@@ -152,7 +165,8 @@ fn token_records() -> Vec<LogRecord> {
 /// exact bytes, 15 keys: `tok` hits the key front cache for 4 of the 5, the
 /// other 11 probe and are staged. The second 5 rows of `c` offer no key.
 /// That is 19 keys, 6 cached, 13 probes and 13 staged in a block, and
-/// 3 times that in the part.
+/// 3 times that in the part. All 3 texts of a row are short and none is
+/// skipped before the builder, so a block feeds 30 of them.
 #[test]
 fn bloom_staging_counts_are_exact_sums_over_the_parts_blocks() {
     let cfg = RlogConfig {
@@ -182,12 +196,14 @@ fn bloom_staging_counts_are_exact_sums_over_the_parts_blocks() {
         (19, 6, 13)
     );
     let expected = BloomStaging {
+        short_texts: 90,
         keys: 57,
         keys_cached: 18,
         probes: 39,
         staged: 39,
         hashed: 39,
     };
+    assert_eq!(expected.short_texts, 3 * ROWS as u64);
     assert_eq!(expected.keys, BLOCKS as u64 * per_block_keys);
     assert_eq!(expected.keys_cached, BLOCKS as u64 * per_block_cached);
     assert_eq!(expected.staged, BLOCKS as u64 * per_block_staged);
@@ -217,6 +233,7 @@ fn bloom_staging_maps_each_staging_count_on_the_cluster_fixture() {
     assert_eq!(
         stats.bloom,
         BloomStaging {
+            short_texts: 93_901,
             keys: 410_111,
             keys_cached: 330_270,
             probes: 79_841,

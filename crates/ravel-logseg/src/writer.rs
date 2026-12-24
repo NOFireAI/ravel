@@ -266,6 +266,10 @@ pub struct EncodeStats {
     /// Wall time (`Instant`) of the encode split by section. A row-major
     /// writer leaves it at zero.
     pub sections: EncodeSections,
+    /// [`EncodeSections::bloom_ns`] of [`Self::sections`] split by stage. It
+    /// divides that section and is in no sum with the others. A row-major
+    /// writer leaves it at zero.
+    pub bloom_stages: BloomStages,
     /// What the object's block blooms staged, summed over its blocks.
     pub bloom: BloomStaging,
     /// The writer thread's CPU time (`ClockId::ThreadCPUTime`) split by the
@@ -294,6 +298,7 @@ impl EncodeStats {
     /// Adds another encode to this sum.
     pub fn add(&mut self, o: &EncodeStats) {
         self.sections.add(&o.sections);
+        self.bloom_stages.add(&o.bloom_stages);
         self.bloom.add(&o.bloom);
         #[cfg(feature = "stage-timing")]
         {
@@ -314,6 +319,11 @@ impl EncodeStats {
 /// `b` blocks is staged, and hashed, `b` times.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BloomStaging {
+    /// Text values of at most 64 bytes fed to the builders, those a value
+    /// front cache answered included (`StagingCounts::texts`). A longer value
+    /// is tokenized outside the builder's text insert and is not counted
+    /// here, only by its tokens in [`Self::keys`].
+    pub short_texts: u64,
     /// Keys offered to the builders (`StagingCounts::keys`): one per word
     /// token of each text value a builder tokenized, plus one per such value
     /// short enough to be inserted whole. A value the builder's value front
@@ -334,6 +344,7 @@ pub struct BloomStaging {
 impl BloomStaging {
     /// Adds one block's builder, read as its `finish` is about to run.
     fn add_block(&mut self, c: crate::bloom::StagingCounts) {
+        self.short_texts += c.texts;
         self.keys += c.keys;
         self.keys_cached += c.keys_cached;
         self.probes += c.probes;
@@ -343,6 +354,7 @@ impl BloomStaging {
 
     /// Adds another object's counts to this sum.
     pub fn add(&mut self, o: &BloomStaging) {
+        self.short_texts = self.short_texts.saturating_add(o.short_texts);
         self.keys = self.keys.saturating_add(o.keys);
         self.keys_cached = self.keys_cached.saturating_add(o.keys_cached);
         self.probes = self.probes.saturating_add(o.probes);
@@ -360,9 +372,10 @@ impl BloomStaging {
 /// row path fills nothing.
 ///
 /// The clock is read once when the build starts and once at each section
-/// boundary. Six boundaries fall inside every block's iteration, because a
+/// boundary. Nine boundaries fall inside every block's iteration, because a
 /// block's column build, page encode, POSTINGS term pass and bloom run one
-/// after another; none falls inside a row.
+/// after another, and three of them divide the bloom into its stages
+/// ([`BloomStages`]); none falls inside a row.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EncodeSections {
     /// Stream directory merge, the per-row gather of the fixed columns out of
@@ -383,6 +396,7 @@ pub struct EncodeSections {
     /// PAGE_DIR.
     pub section_zstd_ns: u64,
     /// Each block's bloom build and the BLOOM section encode.
+    /// [`EncodeStats::bloom_stages`] divides the wall figure by stage.
     pub bloom_ns: u64,
     /// The POSTINGS term pass, its field table, and the section encode with
     /// its own zstd.
@@ -442,6 +456,76 @@ impl EncodeSections {
     }
 }
 
+/// The bloom section's wall time split by stage. Each lap that is charged to
+/// [`EncodeSections::bloom_ns`] is charged to exactly one stage as well, so
+/// the four sum to it (short of saturation). They are a struct of their own,
+/// outside [`EncodeSections::fields`] and [`EncodeSections::total_ns`], so no
+/// sum over the sections counts the bloom twice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BloomStages {
+    /// Collecting each block's string cells per column, from the per-row
+    /// cells and from the runs, ahead of their feed. It leaves out what the
+    /// feed reads in place: bodies, severity texts and dictionary columns are
+    /// not collected first. The dictionary columns' id lookup and marking
+    /// share a loop with the feed, so they are in [`Self::bloom_feed_ns`].
+    pub bloom_gather_ns: u64,
+    /// Feeding each block's texts to its builder: the `insert_text` calls,
+    /// which tokenize and stage. It also holds what surrounds them: creating
+    /// the block's builder, the row loop over bodies and severity texts, the
+    /// skip of a cell equal to the previous one of its column, the dictionary
+    /// columns' id lookup and marking, and, for a write that has a
+    /// [`BodyTokenSink`], the sink's calls up to the block's last token. It
+    /// leaves out hashing the staged keys, which is in
+    /// [`Self::bloom_finish_ns`].
+    pub bloom_feed_ns: u64,
+    /// `BloomBuilder::finish_exact` for each block, which hashes the staged
+    /// keys and sizes and fills the filter, with the bookkeeping beside it:
+    /// reading the staging counts, storing the entry, a sink's `end_block`
+    /// and, with the `stage-timing` feature, the walk that counts
+    /// `EncodeStats::bloom_keys`. It leaves out the BLOOM section encode.
+    pub bloom_finish_ns: u64,
+    /// `encode_rlog_bloom_section` over the object's finished filters and
+    /// their release, once per object. It leaves out placing the section,
+    /// which is in [`EncodeSections::framing_ns`].
+    pub bloom_section_encode_ns: u64,
+}
+
+impl BloomStages {
+    /// Adds another encode's stages to this sum.
+    pub fn add(&mut self, o: &BloomStages) {
+        let BloomStages {
+            bloom_gather_ns,
+            bloom_feed_ns,
+            bloom_finish_ns,
+            bloom_section_encode_ns,
+        } = *o;
+        self.bloom_gather_ns = self.bloom_gather_ns.saturating_add(bloom_gather_ns);
+        self.bloom_feed_ns = self.bloom_feed_ns.saturating_add(bloom_feed_ns);
+        self.bloom_finish_ns = self.bloom_finish_ns.saturating_add(bloom_finish_ns);
+        self.bloom_section_encode_ns = self
+            .bloom_section_encode_ns
+            .saturating_add(bloom_section_encode_ns);
+    }
+
+    fn slot(&mut self, stage: BloomStage) -> &mut u64 {
+        match stage {
+            BloomStage::Gather => &mut self.bloom_gather_ns,
+            BloomStage::Feed => &mut self.bloom_feed_ns,
+            BloomStage::Finish => &mut self.bloom_finish_ns,
+            BloomStage::SectionEncode => &mut self.bloom_section_encode_ns,
+        }
+    }
+}
+
+/// The [`BloomStages`] field a [`Section::Bloom`] lap is charged to.
+#[derive(Clone, Copy, Debug)]
+enum BloomStage {
+    Gather,
+    Feed,
+    Finish,
+    SectionEncode,
+}
+
 /// The section a [`SectionClock`] lap is charged to.
 #[derive(Clone, Copy, Debug)]
 enum Section {
@@ -450,7 +534,7 @@ enum Section {
     PageEncode,
     GroupLayout,
     Zstd,
-    Bloom,
+    Bloom(BloomStage),
     Postings,
     SkipKeyIdx,
     Framing,
@@ -476,8 +560,9 @@ impl SectionTiming {
 }
 
 /// A running clock that charges the time since its previous lap to the named
-/// section, so no instant is charged twice. A clock that is off reads no
-/// time and charges nothing.
+/// section, so no instant is charged twice. A bloom lap is charged to its
+/// [`BloomStages`] field too, which divides the section. A clock that is off
+/// reads no time and charges nothing.
 ///
 /// With the `stage-timing` feature a clock that is on also reads the
 /// writer thread's CPU clock at each lap and charges it to the same section
@@ -485,6 +570,7 @@ impl SectionTiming {
 struct SectionClock {
     last: Option<std::time::Instant>,
     sections: EncodeSections,
+    bloom_stages: BloomStages,
     #[cfg(feature = "stage-timing")]
     last_cpu: u64,
     #[cfg(feature = "stage-timing")]
@@ -503,6 +589,7 @@ impl SectionClock {
             },
             last,
             sections: EncodeSections::default(),
+            bloom_stages: BloomStages::default(),
             #[cfg(feature = "stage-timing")]
             sections_cpu: EncodeSections::default(),
         }
@@ -510,7 +597,9 @@ impl SectionClock {
 
     fn now() -> std::time::Instant {
         #[cfg(test)]
-        clock_reads::count();
+        if let Some(fake) = clock_reads::count() {
+            return fake;
+        }
         std::time::Instant::now()
     }
 
@@ -523,6 +612,10 @@ impl SectionClock {
         self.last = Some(now);
         let slot = Self::slot(&mut self.sections, section);
         *slot = slot.saturating_add(ns);
+        if let Section::Bloom(stage) = section {
+            let slot = self.bloom_stages.slot(stage);
+            *slot = slot.saturating_add(ns);
+        }
         #[cfg(feature = "stage-timing")]
         {
             let cpu = crate::stage_cpu::thread_cpu_ns();
@@ -540,7 +633,7 @@ impl SectionClock {
             Section::PageEncode => &mut s.page_encode_ns,
             Section::GroupLayout => &mut s.group_layout_ns,
             Section::Zstd => &mut s.section_zstd_ns,
-            Section::Bloom => &mut s.bloom_ns,
+            Section::Bloom(_) => &mut s.bloom_ns,
             Section::Postings => &mut s.postings_ns,
             Section::SkipKeyIdx => &mut s.skip_key_idx_ns,
             Section::Framing => &mut s.framing_ns,
@@ -573,18 +666,41 @@ impl PageEncodeExecutor for OffThreadPages<'_> {
     }
 }
 
-/// The section clock's reads on this thread, for the test that pins how
-/// many one encode makes.
+/// The section clock's reads on this thread, for the tests that pin how
+/// many one encode makes, and a fake time for those that pin where each lap
+/// is charged.
 #[cfg(test)]
 mod clock_reads {
     use std::cell::Cell;
+    use std::time::{Duration, Instant};
 
     thread_local! {
         static READS: Cell<u64> = const { Cell::new(0) };
+        static FAKE: Cell<Option<Instant>> = const { Cell::new(None) };
     }
 
-    pub(super) fn count() {
+    /// Fake time each `insert_text` call takes.
+    pub(super) const INSERT_TEXT_NS: u64 = 1_000_000;
+
+    /// Counts one read. With a fake time installed, moves it on by 1 ns and
+    /// returns it.
+    pub(super) fn count() -> Option<Instant> {
         READS.with(|c| c.set(c.get() + 1));
+        advance(1);
+        FAKE.with(Cell::get)
+    }
+
+    /// Runs `f` with a fake time in place of the clock on this thread.
+    pub(super) fn with_fake_time<T>(f: impl FnOnce() -> T) -> T {
+        FAKE.with(|c| c.set(Some(Instant::now())));
+        let out = f();
+        FAKE.with(|c| c.set(None));
+        out
+    }
+
+    /// Moves an installed fake time on by `ns`.
+    pub(super) fn advance(ns: u64) {
+        FAKE.with(|c| c.set(c.get().map(|t| t + Duration::from_nanos(ns))));
     }
 
     pub(super) fn take() -> u64 {
@@ -1763,6 +1879,7 @@ impl RlogWriter {
             },
             EncodeStats {
                 sections: EncodeSections::default(),
+                bloom_stages: BloomStages::default(),
                 bloom: bloom_staging,
                 #[cfg(feature = "stage-timing")]
                 sections_cpu: EncodeSections::default(),
@@ -2922,6 +3039,7 @@ impl RlogWriter {
                     }
                 }
             }
+            clock.lap(Section::Bloom(BloomStage::Feed));
             if self.token_blooms {
                 // String-column bloom from the block's borrowed cells, fed
                 // column by column in block row order. The builder stages a
@@ -2951,6 +3069,9 @@ impl RlogWriter {
                         vals.push(bytes);
                     }
                 }
+            }
+            clock.lap(Section::Bloom(BloomStage::Gather));
+            if self.token_blooms {
                 for ((_, _, cid), vals) in columns.iter().zip(bloom_cells.iter_mut()) {
                     let mut prev: Option<&[u8]> = None;
                     for bytes in vals.drain(..) {
@@ -2988,6 +3109,7 @@ impl RlogWriter {
                     }
                 }
             }
+            clock.lap(Section::Bloom(BloomStage::Feed));
             if let Some(s) = sink.as_deref_mut() {
                 s.end_block();
             }
@@ -3002,7 +3124,7 @@ impl RlogWriter {
                     u64::try_from(bloom_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 bloom_blocks += 1;
             }
-            clock.lap(Section::Bloom);
+            clock.lap(Section::Bloom(BloomStage::Finish));
 
             for &g in block_rows {
                 min_ts = min_ts.min(g_ts[g]);
@@ -3189,7 +3311,7 @@ impl RlogWriter {
         }
         let bloom_bytes = encode_rlog_bloom_section(&bloom_covered, &bloom_entries);
         drop(bloom_entries);
-        clock.lap(Section::Bloom);
+        clock.lap(Section::Bloom(BloomStage::SectionEncode));
         push_section(
             &mut object,
             &mut sections,
@@ -3271,6 +3393,7 @@ impl RlogWriter {
             },
             EncodeStats {
                 sections: clock.sections,
+                bloom_stages: clock.bloom_stages,
                 bloom: bloom_staging,
                 #[cfg(feature = "stage-timing")]
                 sections_cpu: clock.sections_cpu,
@@ -4598,6 +4721,8 @@ fn row_estimate(row: &ResolvedRow) -> usize {
 /// same keys in the same order, tokenized from its bytes so an ASCII value is
 /// not validated as UTF-8 first.
 fn insert_text(builder: &mut BloomBuilder, column_id: u32, bytes: &[u8]) {
+    #[cfg(test)]
+    clock_reads::advance(clock_reads::INSERT_TEXT_NS);
     if bytes.len() <= EXACT_BLOOM_MAX {
         builder.insert_text(column_id, bytes, EXACT_BLOOM_MAX);
     } else {
@@ -7442,14 +7567,172 @@ mod tests {
         assert_eq!(stats.dynamic_columns_overflowed, 0);
     }
 
+    /// Fake time a [`TimedSink`] charges as each row's body is fed.
+    const ROW_NS: u64 = 1_000_000_000;
+    /// Fake time a [`TimedSink`] charges as each block ends, ahead of the
+    /// builder's finish.
+    const END_BLOCK_NS: u64 = 1_000;
+
+    /// A token sink that moves the section clock's fake time on.
+    struct TimedSink;
+
+    impl TokenSink for TimedSink {
+        fn token(&mut self, _: &[u8]) {}
+    }
+
+    impl BodyTokenSink for TimedSink {
+        fn begin_block(&mut self) {}
+        fn begin_row(&mut self) {
+            clock_reads::advance(ROW_NS);
+        }
+        fn end_block(&mut self) {
+            clock_reads::advance(END_BLOCK_NS);
+        }
+    }
+
+    /// 30 records in ten blocks of 3, each with a string column `c` whose
+    /// value differs in every row of a block, encoded with [`TimedSink`]
+    /// under a fake section clock.
+    fn encode_on_fake_time(dictionaries: bool, token_blooms: bool) -> EncodeStats {
+        let recs: Vec<LogRecord> = (0..30)
+            .map(|i| LogRecord {
+                attrs: vec![("c".into(), AttrValue::Str(format!("v{}", i % 3)))],
+                ..base_record(0, i)
+            })
+            .collect();
+        let mut batch = ColumnarLogBatch::from_records(&recs);
+        if dictionaries {
+            batch = batch.with_dictionaries();
+            assert!(!batch.dyn_col_dicts.is_empty(), "`c` has a dictionary");
+        }
+        let cfg = RlogConfig {
+            block_target_records: 3,
+            ..RlogConfig::default()
+        };
+        let mut w = RlogWriter::new(cfg, identity());
+        if !token_blooms {
+            w = w.without_token_blooms();
+        }
+        w.push_columnar(batch).expect("push_columnar");
+        let layout = w.layout();
+        let (bytes, _, encode) = clock_reads::with_fake_time(|| {
+            w.build_with_sink(
+                1,
+                vec![0u8; 32],
+                0,
+                layout,
+                BlockEncoder::Inline,
+                SectionTiming::On,
+                Some(&mut TimedSink),
+            )
+        })
+        .expect("build");
+        let blocks = crate::footer::open(&bytes).expect("open").block_count;
+        assert_eq!(blocks, 10);
+        encode
+    }
+
+    /// The bloom stages divide `bloom_ns` exactly and are in no section sum.
+    /// The fake clock moves 1 ns at each read, [`INSERT_TEXT_NS`] at each
+    /// [`insert_text`] call, [`ROW_NS`] at each row's body and
+    /// [`END_BLOCK_NS`] at each block's end, so each stage's figure says
+    /// which work ran inside it, over all ten blocks: 2 feed laps, 1 gather
+    /// lap and 1 finish lap a block, and 1 lap for the section encode. The 60
+    /// `insert_text` calls are the 30 severity texts and the 30 values of
+    /// `c`, whether `c` is fed from its cells or from its dictionary.
+    ///
+    /// [`INSERT_TEXT_NS`]: clock_reads::INSERT_TEXT_NS
+    #[test]
+    fn bloom_stages_divide_the_bloom_section_over_every_block() {
+        for dictionaries in [false, true] {
+            let encode = encode_on_fake_time(dictionaries, true);
+            let feed = 2 * 10 + 60 * clock_reads::INSERT_TEXT_NS + 30 * ROW_NS;
+            let finish = 10 + 10 * END_BLOCK_NS;
+            assert_eq!(
+                encode.bloom_stages,
+                BloomStages {
+                    bloom_gather_ns: 10,
+                    bloom_feed_ns: feed,
+                    bloom_finish_ns: finish,
+                    bloom_section_encode_ns: 1,
+                },
+                "dictionaries: {dictionaries}"
+            );
+            let s = encode.sections;
+            assert_eq!(s.bloom_ns, 10 + feed + finish + 1);
+            // 21 laps an object and 9 a block, of which 41 are the bloom's.
+            assert_eq!(s.total_ns(), 21 + 9 * 10 - 41 + s.bloom_ns);
+            assert_eq!(
+                s.total_ns(),
+                s.sort_group_ns
+                    + s.column_build_ns
+                    + s.page_encode_ns
+                    + s.group_layout_ns
+                    + s.section_zstd_ns
+                    + s.bloom_ns
+                    + s.postings_ns
+                    + s.skip_key_idx_ns
+                    + s.framing_ns
+            );
+        }
+    }
+
+    /// With token blooms off no text is fed: the feed stage holds its two
+    /// laps a block and the sink's rows, no `insert_text` call, and the
+    /// section encode is still timed.
+    #[test]
+    fn bloom_stages_without_token_blooms_time_no_text() {
+        for dictionaries in [false, true] {
+            let encode = encode_on_fake_time(dictionaries, false);
+            assert_eq!(
+                encode.bloom_stages,
+                BloomStages {
+                    bloom_gather_ns: 10,
+                    bloom_feed_ns: 2 * 10 + 30 * ROW_NS,
+                    bloom_finish_ns: 10 + 10 * END_BLOCK_NS,
+                    bloom_section_encode_ns: 1,
+                },
+                "dictionaries: {dictionaries}"
+            );
+            assert_eq!(encode.bloom, BloomStaging::default());
+        }
+    }
+
+    /// [`EncodeStats::add`] sums each bloom stage into its own field and
+    /// leaves the sections alone.
+    #[test]
+    fn encode_stats_add_sums_the_bloom_stages() {
+        let one = EncodeStats {
+            bloom_stages: BloomStages {
+                bloom_gather_ns: 3,
+                bloom_feed_ns: 5,
+                bloom_finish_ns: 7,
+                bloom_section_encode_ns: 11,
+            },
+            ..EncodeStats::default()
+        };
+        let mut sum = one;
+        sum.add(&one);
+        assert_eq!(
+            sum.bloom_stages,
+            BloomStages {
+                bloom_gather_ns: 6,
+                bloom_feed_ns: 10,
+                bloom_finish_ns: 14,
+                bloom_section_encode_ns: 22,
+            }
+        );
+        assert_eq!(sum.sections, EncodeSections::default());
+    }
+
     /// A columnar encode asked for its [`EncodeStats`] reads the section
     /// clock once at its start, 21 times at boundaries outside the block
-    /// loop and 6 times in each block, and twice more when the writer has
+    /// loop and 9 times in each block, and twice more when the writer has
     /// indexed fields (the POSTINGS encode and its placement). A row-major
     /// encode reads it not at all, and an entry point that returns no
     /// `EncodeStats` only with the `stage-timing` feature.
     #[test]
-    fn section_clock_reads_are_fixed_per_object_plus_six_per_block() {
+    fn section_clock_reads_are_fixed_per_object_plus_nine_per_block() {
         #[derive(Clone, Copy)]
         enum Finish {
             EncodeStats,
@@ -7485,18 +7768,18 @@ mod tests {
         };
         assert_eq!(
             reads(columnar(3, false), Finish::EncodeStats),
-            (10, 22 + 6 * 10)
+            (10, 22 + 9 * 10)
         );
         assert_eq!(
             reads(columnar(5, false), Finish::EncodeStats),
-            (6, 22 + 6 * 6)
+            (6, 22 + 9 * 6)
         );
         assert_eq!(
             reads(columnar(3, true), Finish::EncodeStats),
-            (10, 24 + 6 * 10)
+            (10, 24 + 9 * 10)
         );
         let unread = if cfg!(feature = "stage-timing") {
-            22 + 6 * 10
+            22 + 9 * 10
         } else {
             0
         };

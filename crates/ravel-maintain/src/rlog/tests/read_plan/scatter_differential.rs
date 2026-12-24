@@ -870,8 +870,16 @@ async fn f1_scatter_reads_a_whole_group_ahead_and_publishes_the_two_level_bytes(
         section_sum > 0 && section_sum <= encode_ns,
         "{section_sum} ns of sections in {encode_ns} ns: {built}"
     );
-    let [keys, cached, probes, staged, hashed] =
+    // The bloom section's stages, each once, add to exactly that section.
+    let stages = BLOOM_STAGE_FIELDS.map(|field| log_field_once(&built, field));
+    assert_eq!(
+        stages.iter().sum::<u64>(),
+        log_field_once(&built, "encode_sections_bloom_ns"),
+        "{built}"
+    );
+    let [short_texts, keys, cached, probes, staged, hashed] =
         BLOOM_STAGING_FIELDS.map(|field| log_field_once(&built, field));
+    assert!(short_texts > 0, "{built}");
     assert_eq!(keys, cached + probes, "a key is cached or probed: {built}");
     assert!(staged > 0 && staged <= probes, "{built}");
     assert_eq!(hashed, staged, "every staged key is hashed once: {built}");
@@ -991,8 +999,18 @@ const ENCODE_SECTION_FIELDS: [&str; 9] = [
     "encode_sections_framing_ns",
 ];
 
+/// The route line's split of `encode_sections_bloom_ns`, one per
+/// `BloomStages` field.
+const BLOOM_STAGE_FIELDS: [&str; 4] = [
+    "encode_sections_bloom_gather_ns",
+    "encode_sections_bloom_feed_ns",
+    "encode_sections_bloom_finish_ns",
+    "encode_sections_bloom_section_encode_ns",
+];
+
 /// The route line's bloom staging fields, in `BloomStaging` field order.
-const BLOOM_STAGING_FIELDS: [&str; 5] = [
+const BLOOM_STAGING_FIELDS: [&str; 6] = [
+    "bloom_short_texts",
     "bloom_keys",
     "bloom_keys_cached",
     "bloom_probes",
@@ -2201,10 +2219,11 @@ fn cpu_fields(line: &str) -> [u64; 4] {
 }
 
 /// The encode's bloom staging counts of a route line, after checking that
-/// the line carries each of them, each encode section field and
-/// `spill_carry_inputs` exactly once, and that the sections ran and lie
-/// inside the encode tasks' time.
-fn encode_fields(line: &str) -> [u64; 5] {
+/// the line carries each of them, each encode section and bloom stage field
+/// and `spill_carry_inputs` exactly once, that the sections ran and lie
+/// inside the encode tasks' time, and that the stages add to the bloom
+/// section.
+fn encode_fields(line: &str) -> [u64; 6] {
     let section_sum: u64 = ENCODE_SECTION_FIELDS
         .map(|field| log_field_once(line, field))
         .iter()
@@ -2213,6 +2232,14 @@ fn encode_fields(line: &str) -> [u64; 5] {
     assert!(
         section_sum > 0 && section_sum <= encode_ns,
         "{section_sum} ns of sections in {encode_ns} ns: {line}"
+    );
+    assert_eq!(
+        BLOOM_STAGE_FIELDS
+            .map(|field| log_field_once(line, field))
+            .iter()
+            .sum::<u64>(),
+        log_field_once(line, "encode_sections_bloom_ns"),
+        "{line}"
     );
     log_field_once(line, "spill_carry_inputs");
     BLOOM_STAGING_FIELDS.map(|field| log_field_once(line, field))
