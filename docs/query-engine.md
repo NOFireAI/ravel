@@ -466,13 +466,14 @@ metric on the HTTP response and on `/metrics`.
 
 The indexes this reader reads are written by compaction when its writer
 switch is on. ravel-server's `--count-index-build`
-(`RAVEL_COUNT_INDEX_BUILD`, on by default) is the only such switch, and
-it acts in the server's maintenance loop; `ravel-cli maintain` has none
-and keeps the build off. The server builds only where `sys/compat`, read
-once at startup, has `didx` active at 1 and `compaction-record` at 3;
-elsewhere it runs with the build off. An output published without an index,
-a force-2 re-encode through `ravel-cli` included, reads
-`missing` here, so its rows are scanned.
+(`RAVEL_COUNT_INDEX_BUILD`, on by default) acts in the server's
+maintenance loop. `ravel-cli maintain migrate --reencode-compaction-parts`
+has its own `--count-index-build`, off by default, for the outputs it
+re-encodes; no other `ravel-cli` command builds an index of the outputs it
+writes to a store. Both build only where `sys/compat`, read once at
+startup, has `didx` active at 1 and `compaction-record` at 3; elsewhere they
+run with the build off. An output published without an index, a re-encode
+without that switch included, reads `missing` here, so its rows are scanned.
 An output the scatter route writes builds and publishes its index the same
 way, its range workers sharing one builder budget. With the build on, the builders'
 budget, 160 MiB per concurrent merge, is deducted from the merge memory

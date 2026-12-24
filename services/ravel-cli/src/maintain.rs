@@ -12,6 +12,7 @@ use std::time::Duration;
 use clap::ValueEnum;
 use ravel_commit::keys;
 use ravel_ingest::Clock as _;
+use ravel_maintain::migrate::{MigrateFailure, MigrateStop, check_migrate_target};
 use ravel_maintain::{
     BlockedBucket, BlockedReason, Bucket, ClaimParticipant, ClaimSkip, ClaimedCompaction,
     CompactionOutcome, CompactorConfig, FamilyMigrateReport, FixedClock, GcConfigValues,
@@ -20,7 +21,7 @@ use ravel_maintain::{
     NotMigratedReason, PartIndexRefusalKind, PublishOutcome, ReencodeBlockedBucket,
     ReencodeBlockedReason, RequestLedger, ResolvedL1PartMemoryTarget, SweepReport,
     UnwritableBucket, Verification, census_family, compact_bucket_claimed, count_below_target,
-    migrate_family, sweep_shard,
+    migrate_family_with_reencode_config, sweep_shard,
 };
 use ravel_object_store::conformance::NoncurrentVersionSource;
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError, list_all};
@@ -31,6 +32,7 @@ use uuid::Uuid;
 
 use crate::compact_cost::CostMeter;
 pub use crate::load::DeclaredStatAggregates;
+use crate::reencode_index::{CountIndexSwitch, CountIndexSwitchError, ReencodeIndex};
 use crate::store::{DefaultedMemoryEmptyWalk, StoreSelection, require_tenant_data_present};
 
 /// CLI signal selector for the `--signal` flag.
@@ -583,9 +585,9 @@ pub fn build_compactor_config(
         // No `ravel-cli maintain` flag turns the scatter route on, and its
         // cost report splits a two-level merge's levels.
         rlog_scatter_route: false,
-        // No `ravel-cli maintain` flag turns the count-index writer on: this
-        // config installs no compat policy, so every record would publish
-        // without its index (ADR-5255, reason `no_policy`).
+        // No `compact-bucket` or `compact-tenant` flag turns the count-index
+        // writer on: this config installs no compat policy, so every record
+        // would publish without its index (ADR-5255, reason `no_policy`).
         count_index_build: false,
         ..CompactorConfig::default()
     };
@@ -3265,8 +3267,7 @@ fn migrate_report_text(
 
 /// `maintain migrate`: raise a `(tenant, signal, format family)`'s recorded
 /// format floor to `target_version`, migrating every live record still below it
-/// first, via [`migrate_family`]. This command is that function's only
-/// caller; the server maintain loop does not run migrations.
+/// first, via [`migrate_family_with_reencode_config`].
 ///
 /// Resumable and bounded: one invocation migrates at most `--budget-records` L0
 /// records (0 = unlimited) before persisting its durable cursor and returning,
@@ -3325,6 +3326,17 @@ fn migrate_report_text(
 /// ([`signal_current_version`]); `family` defaults to the signal's canonical
 /// family ([`signal_family`]).
 ///
+/// With [`MigrateSwitches::count_index_build`] set, a logs run reads
+/// `sys/compat` and re-encodes under a compat policy with the count-index
+/// build on, where an index can be published, and prints a
+/// `reencoded_logs_output:` line per re-encoded output
+/// ([`crate::reencode_index`]). Its L0 migrations run as without it. A run
+/// whose `sys/compat` cannot be read is refused before the walk
+/// ([`crate::reencode_index::CompatReadRefused`]). One the compat policy
+/// refuses fails with [`MigrateCompatRefused`]; when that happens at a bucket
+/// of the walk, the report of what was done before it is printed first, with a
+/// `compat_refused:` line naming the bucket and the reason.
+///
 /// Each bucket's migration publishes a compaction record, so it takes the
 /// bucket's claim under `claims` exactly as `compact-bucket` does, and backs
 /// off a bucket whose claim another process holds; the floor then stays
@@ -3365,8 +3377,8 @@ pub async fn migrate(
     .await
 }
 
-/// The operator switches of `maintain migrate`, both off by default.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The operator switches of `maintain migrate`, all off by default.
+#[derive(Debug, Clone, Default)]
 pub struct MigrateSwitches {
     /// Run the read-only re-audit instead of the walk; write nothing.
     pub dry_run: bool,
@@ -3378,6 +3390,59 @@ pub struct MigrateSwitches {
     /// carry the declared-column stamp's sum and zero count, set on
     /// [`CompactorConfig::emit_declared_stat_aggregates`]. The default emits.
     pub declared_stat_aggregates: DeclaredStatAggregates,
+    /// `--count-index-build`, with the keys it reads `sys/compat` with
+    /// ([`crate::reencode_index::switch_keys`]): build and publish the count
+    /// index of each logs output the run re-encodes. Refused without
+    /// [`Self::reencode_compaction_parts`]. `None` reads no `sys/compat`.
+    pub count_index_build: Option<CountIndexSwitch>,
+}
+
+/// The compat policy `--count-index-build` installs refused a `maintain
+/// migrate` run, before its walk or at one bucket of it. `ravel-cli` exits
+/// with [`crate::compat::EXIT_REFUSED`] on it.
+#[derive(Debug, thiserror::Error)]
+#[error("migrate {}: {error}", self.when())]
+pub struct MigrateCompatRefused {
+    /// The bucket the walk stopped at, `(shard, ingest hour)`, or `None` when
+    /// the run was refused before its walk.
+    pub stopped_at: Option<(u32, u32)>,
+    /// The refusal, as [`ravel_maintain::compat_policy::CompatRunRefusal`]
+    /// names it.
+    pub reason: &'static str,
+    error: MaintainError,
+}
+
+impl MigrateCompatRefused {
+    /// `error` as a compat refusal of the run, or back when it is not one.
+    fn new(error: MaintainError, stop: Option<&MigrateStop>) -> Result<Self, MaintainError> {
+        let MaintainError::CompatRefused { refusal, .. } = &error else {
+            return Err(error);
+        };
+        Ok(MigrateCompatRefused {
+            stopped_at: stop.map(|stop| (stop.shard, stop.ingest_hour)),
+            reason: refusal.reason(),
+            error,
+        })
+    }
+
+    fn when(&self) -> String {
+        match self.stopped_at {
+            Some((shard, hour)) => format!(
+                "stopped at shard {shard} hour {hour} on a compat refusal ({}); what the report \
+                 lists as published stays, and the next run starts where this one did",
+                self.reason
+            ),
+            None => format!("refused before the walk ({})", self.reason),
+        }
+    }
+}
+
+/// The error of a failed walk: [`MigrateCompatRefused`] for a compat refusal.
+fn migrate_error(error: MaintainError, stop: Option<&MigrateStop>) -> anyhow::Error {
+    match MigrateCompatRefused::new(error, stop) {
+        Ok(refused) => refused.into(),
+        Err(err) => anyhow::anyhow!("migrate failed: {err}"),
+    }
 }
 
 /// [`migrate`], with the report written to `out` instead of stdout. The
@@ -3396,6 +3461,9 @@ pub async fn migrate_to(
     switches: MigrateSwitches,
     claims: &ClaimOptions,
 ) -> anyhow::Result<()> {
+    if switches.count_index_build.is_some() && !switches.reencode_compaction_parts {
+        return Err(CountIndexSwitchError::WithoutReencode.into());
+    }
     let tenant_hash = TenantId::new(tenant).hash();
     if let Some(warning) = unused_declared_stat_aggregates_warning(
         switches.declared_stat_aggregates,
@@ -3436,10 +3504,32 @@ pub async fn migrate_to(
         "reencode_compaction_parts: {}",
         switches.reencode_compaction_parts
     )?;
+    let count_index = match switches.count_index_build.as_ref() {
+        Some(switch) if sig == Signal::Logs => {
+            let resolved = ReencodeIndex::resolve(Arc::clone(&store), switch).await?;
+            writeln!(out, "{}", resolved.line())?;
+            Some(resolved)
+        }
+        Some(_) => {
+            eprintln!(
+                "warning: --count-index-build is ignored for this signal. Only logs compaction \
+                 parts carry a count index."
+            );
+            None
+        }
+        None => None,
+    };
     if let Some(line) = declared_stat_aggregates_line(&config, signal) {
         writeln!(out, "{line}")?;
     }
+    let indexing_config = count_index
+        .as_ref()
+        .and_then(|index| index.reencode_config(&config));
     if switches.dry_run {
+        if let Some(config) = &indexing_config {
+            check_migrate_target(config, &family, target)
+                .map_err(|err| migrate_error(err, None))?;
+        }
         return migrate_dry_run(
             out,
             store.as_ref(),
@@ -3456,10 +3546,19 @@ pub async fn migrate_to(
         max_records: budget_records,
     };
 
-    let report: FamilyMigrateReport = match migrate_family(
+    let _refresh = count_index.as_ref().and_then(ReencodeIndex::refresh);
+    let index_lines = |report: &FamilyMigrateReport| {
+        count_index
+            .as_ref()
+            .map(|index| index.report(&report.reencoded_logs))
+            .unwrap_or_default()
+    };
+
+    let report: FamilyMigrateReport = match migrate_family_with_reencode_config(
         store.as_ref(),
         &clock,
         &config,
+        indexing_config.as_ref().unwrap_or(&config),
         tenant_hash,
         sig,
         &family,
@@ -3471,22 +3570,59 @@ pub async fn migrate_to(
     .await
     {
         Ok(report) => report,
-        Err(err) => {
-            // A held run still carries the walk's report; print it and each
-            // held bucket before failing.
-            if let MaintainError::MigrateHeld { held, report } = &err {
-                write!(
-                    out,
+        Err(failure) => {
+            return Err(failed_walk(out, failure, |report| {
+                format!(
                     "{}{}",
                     migrate_report_text(tenant, sig, &family, target, budget_records, report),
-                    held_bucket_report(held)
-                )?;
-            }
-            anyhow::bail!("migrate failed: {err}")
+                    index_lines(report)
+                )
+            })?);
         }
     };
 
-    migrate_verdict(out, tenant, sig, &family, target, budget_records, &report)
+    migrate_verdict(
+        out,
+        tenant,
+        sig,
+        &family,
+        target,
+        budget_records,
+        &report,
+        &index_lines(&report),
+    )
+}
+
+/// The error a failed walk ends the run with, after what it did is printed:
+/// a held or a compat-refused run still carries its walk's report, which
+/// `report_text` renders, and its held buckets.
+fn failed_walk(
+    out: &mut dyn Write,
+    failure: MigrateFailure,
+    report_text: impl Fn(&FamilyMigrateReport) -> String,
+) -> anyhow::Result<anyhow::Error> {
+    let stop = failure.stopped.as_deref();
+    let partial = match (&failure.error, stop) {
+        (_, Some(stop)) => Some((&stop.held, &stop.report)),
+        (MaintainError::MigrateHeld { held, report }, None) => Some((held, &**report)),
+        _ => None,
+    };
+    if let Some((held, report)) = partial {
+        write!(out, "{}{}", report_text(report), held_bucket_report(held))?;
+    }
+    let err = migrate_error(failure.error, stop);
+    if let Some(MigrateCompatRefused {
+        stopped_at: Some((shard, hour)),
+        reason,
+        ..
+    }) = err.downcast_ref()
+    {
+        writeln!(
+            out,
+            "compat_refused: shard={shard} hour={hour} reason={reason}"
+        )?;
+    }
+    Ok(err)
 }
 
 /// ` section=<name>` when an out-of-window `version` is an RLOG section's
@@ -3532,13 +3668,15 @@ fn held_bucket_report(held: &[MigrateHeldBucket]) -> String {
     out
 }
 
-/// Print a finished migrate run's report and return its exit verdict. A budget
+/// Print a finished migrate run's report, then `index_lines`, and return its
+/// exit verdict. A budget
 /// stop exits zero whatever `reencode_blocked` and `not_migrated` buckets it
 /// listed: each still holds parts or records below the target, so the run that
 /// drains the walk fails on them through its fresh re-audit's stragglers. Any
 /// `unwritable_skipped` bucket fails the run however it ended
 /// ([`unwritable_verdict`]): a run past it resumes beyond it and would not name
 /// it again.
+#[allow(clippy::too_many_arguments)]
 fn migrate_verdict(
     out: &mut dyn Write,
     tenant: &str,
@@ -3547,10 +3685,11 @@ fn migrate_verdict(
     target: u32,
     budget_records: u64,
     report: &FamilyMigrateReport,
+    index_lines: &str,
 ) -> anyhow::Result<()> {
     write!(
         out,
-        "{}",
+        "{}{index_lines}",
         migrate_report_text(tenant, sig, family, target, budget_records, report)
     )?;
 
@@ -5050,6 +5189,7 @@ mod tests {
             ],
             reencode_blocked: Vec::new(),
             not_migrated: Vec::new(),
+            reencoded_logs: Vec::new(),
             unwritable_skipped: Vec::new(),
             cursor_advanced_to: None,
             walk_complete: true,
@@ -5203,6 +5343,58 @@ mod tests {
             blocked_bucket_report(&[]),
             "",
             "nothing blocked prints nothing, not a blank line"
+        );
+    }
+
+    /// A walk stopped on a target that is no longer the active version prints
+    /// its report, the buckets it held and the refusal, and fails with the
+    /// typed refusal. RLOG has one writable version, so no `sys/compat` makes
+    /// a run of this build reach this reason after its walk began.
+    #[test]
+    fn a_walk_stopped_on_a_moved_target_prints_its_report() {
+        use ravel_maintain::compat_policy::CompatRunRefusal;
+
+        let failure = MigrateFailure {
+            error: MaintainError::CompatRefused {
+                run: "re-encode",
+                family: "rlog".to_string(),
+                refusal: CompatRunRefusal::TargetNotActive {
+                    target: 5,
+                    active: 6,
+                },
+            },
+            stopped: Some(Box::new(MigrateStop {
+                shard: 2,
+                ingest_hour: 101,
+                report: FamilyMigrateReport {
+                    buckets_examined: 7,
+                    ..FamilyMigrateReport::default()
+                },
+                held: vec![MigrateHeldBucket {
+                    shard: 1,
+                    ingest_hour: 9,
+                    reason: MigrateHoldReason::CorruptInput {
+                        detail: "bad magic".to_string(),
+                    },
+                }],
+            })),
+        };
+        let mut out = Vec::new();
+        let err = failed_walk(&mut out, failure, |report| {
+            format!("examined {}\n", report.buckets_examined)
+        })
+        .expect("print")
+        .downcast::<MigrateCompatRefused>()
+        .expect("typed");
+        assert_eq!(
+            String::from_utf8(out).expect("utf-8"),
+            "examined 7\n\
+             held: shard 1 hour 9 reason=corrupt_input detail=\"bad magic\"\n\
+             compat_refused: shard=2 hour=101 reason=target_not_active\n"
+        );
+        assert_eq!(
+            (err.stopped_at, err.reason),
+            (Some((2, 101)), "target_not_active")
         );
     }
 
@@ -5460,7 +5652,7 @@ mod tests {
             report.budget_exhausted = true;
             report.walk_complete = false;
             let mut out: Vec<u8> = Vec::new();
-            migrate_verdict(&mut out, "acme", Signal::Logs, "rlog", 2, 1, &report)
+            migrate_verdict(&mut out, "acme", Signal::Logs, "rlog", 2, 1, &report, "")
                 .unwrap_or_else(|err| panic!("a budget stop exits zero for {line}: {err}"));
             let text = String::from_utf8(out).expect("utf-8 output");
             assert!(text.contains(line), "{line} missing from:\n{text}");
@@ -5505,7 +5697,7 @@ mod tests {
                 blocked: Vec::new(),
             });
             let mut out: Vec<u8> = Vec::new();
-            let err = migrate_verdict(&mut out, "acme", Signal::Logs, "rlog", 2, 0, &report)
+            let err = migrate_verdict(&mut out, "acme", Signal::Logs, "rlog", 2, 0, &report, "")
                 .expect_err("the draining run fails while a bucket is below target")
                 .to_string();
             assert!(err.contains("refused to raise the rlog floor"), "{err}");
@@ -5549,7 +5741,7 @@ mod tests {
                 ..FamilyMigrateReport::default()
             };
             let mut out: Vec<u8> = Vec::new();
-            migrate_verdict(&mut out, "acme", Signal::Logs, "rlog", 2, 0, &report)
+            migrate_verdict(&mut out, "acme", Signal::Logs, "rlog", 2, 0, &report, "")
                 .expect_err("stragglers fail the run")
                 .to_string()
         };
@@ -5651,7 +5843,7 @@ mod tests {
         };
         for report in [budget_stop, stragglers, raised] {
             let mut out: Vec<u8> = Vec::new();
-            let err = migrate_verdict(&mut out, "acme", Signal::Logs, "rlog", 2, 0, &report)
+            let err = migrate_verdict(&mut out, "acme", Signal::Logs, "rlog", 2, 0, &report, "")
                 .expect_err("a run that skipped an unwritable bucket fails")
                 .to_string();
             let text = String::from_utf8(out).expect("utf-8 output");

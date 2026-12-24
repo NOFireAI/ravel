@@ -6,13 +6,9 @@
 //! The answer is fixed at startup, because the part memory target is derived
 //! from it: a family activated later takes effect at the next restart.
 
-use ravel_catalog::compat::{
-    CompatKeys, DIDX_CONTAINER_VERSIONS, FAMILY_COMPACTION_RECORD, FAMILY_DIDX,
-};
-use ravel_commit::record::{COMPACTION_COUNT_INDEX_FORMAT_VERSION, COMPACTION_FORMAT_VERSION};
-use ravel_maintain::FamilyVersions;
+use ravel_catalog::compat::CompatKeys;
+use ravel_maintain::count_index_publishable;
 use ravel_object_store::ObjectStoreBackend;
-use ravel_proto::sys::v1::CompatRecord;
 
 use crate::config::Cli;
 use crate::startup_retry::{StartupRetry, read_compat_record};
@@ -24,21 +20,12 @@ pub enum CountIndexBuildOff {
     NoMaintenanceLoop,
     #[error("no compat policy: no deployment key (--tenant-hash-key-file) to read sys/compat with")]
     NoDeploymentKey,
-    #[error("no compat policy: sys/compat is absent")]
-    NoCompatRecord,
     #[error("sys/compat could not be read: {0}")]
     CompatUnreadable(String),
-    #[error("didx is not active in sys/compat")]
-    DidxInactive,
-    #[error("didx is active at version {0}, which this build does not write")]
-    DidxNotWritable(u32),
-    #[error(
-        "compaction-record is active at {active} in sys/compat, and a record naming an index \
-         needs {COMPACTION_COUNT_INDEX_FORMAT_VERSION}"
-    )]
-    CompactionRecordBelow { active: u32 },
-    #[error("compaction-record is active at version {0}, which this build does not write")]
-    CompactionRecordNotWritable(u32),
+    /// What `sys/compat` says, by the check `ravel-cli maintain migrate
+    /// --count-index-build` makes too.
+    #[error(transparent)]
+    NotPublishable(#[from] ravel_maintain::CountIndexBuildOff),
 }
 
 /// Turns `cli.maintenance.count_index_build` off when nothing built could be
@@ -84,55 +71,11 @@ async fn read_publishable(
     let keys = CompatKeys::from_file_keys(&[*key]).map_err(|err| unreadable(&err))?;
     let record = read_compat_record(retry, store, &keys)
         .await
-        .map_err(|err| unreadable(&err))?
-        .ok_or(CountIndexBuildOff::NoCompatRecord)?;
-    publishable(&record)
-}
-
-/// Whether a compaction under `record` may name an index: the check the
-/// publish step makes per compaction output (`count_index_gate` in
-/// ravel-maintain), and that this build writes the active compaction record
-/// version, without which every compaction run is refused.
-///
-/// An erasure rewrite's index also needs `rewrite-record` at 2, which is not
-/// checked here: activation refuses `didx` 1 unless `compaction-record` is at
-/// 3 and `rewrite-record` at 2 (`activation_prerequisites` in ravel-catalog's
-/// compat.rs).
-fn publishable(record: &CompatRecord) -> Result<(), CountIndexBuildOff> {
-    let active = |family: &str, baseline: u32| {
-        record
-            .families
-            .iter()
-            .find(|entry| entry.family == family)
-            .map_or(baseline, |entry| entry.active_write_version)
-    };
-    match active(FAMILY_DIDX, 0) {
-        0 => return Err(CountIndexBuildOff::DidxInactive),
-        v if !DIDX_CONTAINER_VERSIONS
-            .into_iter()
-            .any(|w| u32::from(w) == v) =>
-        {
-            return Err(CountIndexBuildOff::DidxNotWritable(v));
-        }
-        _ => {}
-    }
-    let compaction_record = active(FAMILY_COMPACTION_RECORD, COMPACTION_FORMAT_VERSION);
-    if compaction_record < COMPACTION_COUNT_INDEX_FORMAT_VERSION {
-        return Err(CountIndexBuildOff::CompactionRecordBelow {
-            active: compaction_record,
-        });
-    }
-    if !FamilyVersions::for_family(FAMILY_COMPACTION_RECORD).is_some_and(|versions| {
-        versions
-            .writable
-            .iter()
-            .any(|w| u32::from(*w) == compaction_record)
-    }) {
-        return Err(CountIndexBuildOff::CompactionRecordNotWritable(
-            compaction_record,
-        ));
-    }
-    Ok(())
+        .map_err(|err| unreadable(&err))?;
+    // An erasure rewrite's index also needs `rewrite-record` at 2, which this
+    // does not check: activation refuses `didx` 1 without it
+    // (`activation_prerequisites` in ravel-catalog's compat.rs).
+    Ok(count_index_publishable(record.as_ref())?)
 }
 
 #[cfg(test)]
@@ -142,10 +85,12 @@ mod tests {
     use std::time::Duration;
 
     use clap::Parser;
-    use ravel_catalog::compat::{COMPAT_FORMAT_VERSION, COMPAT_KEY, create_compat};
+    use ravel_catalog::compat::{
+        COMPAT_FORMAT_VERSION, COMPAT_KEY, FAMILY_COMPACTION_RECORD, FAMILY_DIDX, create_compat,
+    };
     use ravel_object_store::fault::{FaultKind, FaultPlan, FaultStore, Op};
     use ravel_object_store::memory::MemoryStore;
-    use ravel_proto::sys::v1::CompatFamily;
+    use ravel_proto::sys::v1::{CompatFamily, CompatRecord};
 
     use super::*;
     use crate::startup_retry::test_support::{
@@ -194,35 +139,46 @@ mod tests {
         cli.maintenance.count_index_build
     }
 
-    #[test]
-    fn publishable_needs_didx_1_and_compaction_record_3() {
-        let below = |active| Err(CountIndexBuildOff::CompactionRecordBelow { active });
-        for (families, want) in [
-            (&[][..], Err(CountIndexBuildOff::DidxInactive)),
-            (
-                &[(FAMILY_COMPACTION_RECORD, 3)][..],
-                Err(CountIndexBuildOff::DidxInactive),
-            ),
-            (&[(FAMILY_DIDX, 1)][..], below(1)),
-            (
-                &[(FAMILY_DIDX, 1), (FAMILY_COMPACTION_RECORD, 2)][..],
-                below(2),
-            ),
-            (
-                &[(FAMILY_DIDX, 2), (FAMILY_COMPACTION_RECORD, 3)][..],
-                Err(CountIndexBuildOff::DidxNotWritable(2)),
-            ),
-            (
-                &[(FAMILY_DIDX, 1), (FAMILY_COMPACTION_RECORD, 4)][..],
-                Err(CountIndexBuildOff::CompactionRecordNotWritable(4)),
-            ),
-            (
-                &[(FAMILY_DIDX, 1), (FAMILY_COMPACTION_RECORD, 3)][..],
-                Ok(()),
-            ),
+    /// Over every record shape the gate distinguishes, the server's answer is
+    /// ravel-maintain's own, reason included.
+    #[tokio::test]
+    async fn the_gate_answers_with_ravel_maintains_check() {
+        let keys = CompatKeys::from_file_keys(&[KEY]).expect("key");
+        let mut answers = std::collections::BTreeSet::new();
+        for families in [
+            None,
+            Some(&[][..]),
+            Some(&[(FAMILY_DIDX, 1)][..]),
+            Some(&[(FAMILY_DIDX, 1), (FAMILY_COMPACTION_RECORD, 2)][..]),
+            Some(&[(FAMILY_DIDX, 2), (FAMILY_COMPACTION_RECORD, 3)][..]),
+            Some(&[(FAMILY_DIDX, 1), (FAMILY_COMPACTION_RECORD, 4)][..]),
+            Some(&[(FAMILY_DIDX, 1), (FAMILY_COMPACTION_RECORD, 3)][..]),
         ] {
-            assert_eq!(publishable(&record(families)), want, "{families:?}");
+            let store = MemoryStore::new();
+            let stored = match families {
+                Some(families) => Some(
+                    create_compat(&store, &keys, record(families))
+                        .await
+                        .expect("create sys/compat")
+                        .0,
+                ),
+                None => None,
+            };
+            let retry = retry_on(Arc::new(ManualClock::default()));
+            let ours = read_publishable(&store, Some(&KEY), &retry).await;
+            let shared = ravel_maintain::count_index_publishable(stored.as_ref());
+            answers.insert(format!("{shared:?}"));
+            assert_eq!(
+                ours,
+                shared.map_err(CountIndexBuildOff::NotPublishable),
+                "{families:?}"
+            );
         }
+        assert_eq!(
+            answers.len(),
+            7,
+            "each shape has its own answer: {answers:?}"
+        );
     }
 
     /// A blip on the read is retried and the build stays on. A store that

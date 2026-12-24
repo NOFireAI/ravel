@@ -715,19 +715,20 @@ Deletion bounds (ADR-5255 decision 8, amending ADR-4747 decision (e)):
 
 Compaction, `migrate`, the erasure rewrite and the force-2 re-encode
 (`--reencode-compaction-parts`) of a logs output write an index, and a
-record naming it, only with `count_index_build` on, which `ravel-server`
-sets for the maintenance loop by default (`--count-index-build`) and no
-`ravel-cli` command sets, and with `didx` active (ADR-5255 decisions 6, 8
-and 12). Compaction, `migrate` and the force-2 re-encode also need
+record naming it, only with `count_index_build` on and with `didx` active
+(ADR-5255 decisions 6, 8 and 12). `ravel-server` sets `count_index_build`
+for the maintenance loop by default (`--count-index-build`). In `ravel-cli`
+only `maintain migrate --reencode-compaction-parts --count-index-build` sets
+it, for the re-encode alone and off by default. Compaction, `migrate` and the force-2 re-encode also need
 `compaction-record` active at 3, and the erasure rewrite a `rewrite-record`
 ceiling of 2. The erasure rewrite builds its index over the rows it keeps,
 so an erased row is not counted, and its record names it at version 2. The
 force-2 re-encode builds its index over its re-encoded parts, and its
 superseding compaction record names it at version 3; without the index that
 record is version 2. The only command that runs it is `ravel-cli maintain
-migrate --reencode-compaction-parts`, which installs no compat policy and
-leaves `count_index_build` off, so it publishes no index there; the
-server's maintenance loop does not run the re-encode. For both rewrites the superseded output's
+migrate --reencode-compaction-parts`, which publishes the index only with
+`--count-index-build`; the server's maintenance loop does not run the
+re-encode. For both rewrites the superseded output's
 index leaves with that output's parts under the superseded-input rule. The
 writer PUTs the index `CreateIfAbsent` before the record. When that PUT
 answers that the key exists, it HEADs the key once the record is published

@@ -2533,8 +2533,10 @@ pub struct CompactorConfig {
     /// `compaction-record` as a written family, so it is bounded by that
     /// family's active version. With it off no builder, sink or staging exists.
     /// Default `false`. `ravel-server --count-index-build` sets it for the
-    /// maintenance loop. `ravel-cli maintain` keeps it off, and the
-    /// `ravel-bench` S1c census sets it and installs no compat policy.
+    /// maintenance loop, and `ravel-cli maintain migrate
+    /// --reencode-compaction-parts --count-index-build` for its re-encodes;
+    /// every other `ravel-cli maintain` run keeps it off. The `ravel-bench`
+    /// S1c census sets it and installs no compat policy.
     pub count_index_build: bool,
     /// Whether the scatter route ([`Self::rlog_scatter_route`]) also builds
     /// the count index of a logs output, one builder per range worker, merged

@@ -3800,8 +3800,12 @@ Enabling the scrubber requires no storage-policy change:
 `CompactorConfig::compat_policy`. A `ravel-server` that runs the maintenance
 loop (`--mode maintain`, and `--mode all` without `--disable-maintenance`)
 installs one on a keyed bucket (one started with `--tenant-hash-key-file`) and
-renders the counters below on `/metrics`. `ravel-cli maintain migrate` and
-the other `ravel-cli` maintenance commands install none. With no policy,
+renders the counters below on `/metrics`. Of the `ravel-cli` maintenance
+commands only `maintain migrate --reencode-compaction-parts
+--count-index-build` installs one, for the buckets it re-encodes and only
+where it builds their count index
+([Keeping the count index of re-encoded parts](#keeping-the-count-index-of-re-encoded-parts)).
+With no policy,
 every maintenance writer writes exactly the bytes it wrote before the policy
 existed, except that an input with unknown section kinds is held (see
 [An input with section kinds this build does not know](#an-input-with-section-kinds-this-build-does-not-know)).
@@ -3952,7 +3956,8 @@ and without `--tenant-hash-key-file`. It is off by default.
 ```sh
 ravel-cli maintain migrate --tenant <t> --signal <metrics|logs|spans> \
   [--shards <n>] [--target-version <n>] [--family <name>] [--budget-records <n>] \
-  [--no-claim] [--dry-run] [--reencode-compaction-parts]
+  [--no-claim] [--dry-run] \
+  [--reencode-compaction-parts [--count-index-build]]
 ```
 
 `migrate` raises a `(tenant, signal, format family)`'s recorded format floor to a
@@ -4367,6 +4372,115 @@ buckets_blocked: 0
 # Dry run: the walk did not run and nothing was written. ...
 ```
 
+#### Keeping the count index of re-encoded parts
+
+A re-encoded logs output is a new output, so the index of the output it
+replaces does not cover it. By default the re-encode writes no index, and
+counts over that output are scanned. On a store with `didx` active, add
+`--count-index-build`:
+
+```sh
+ravel-cli --tenant-hash-key-file <key> maintain migrate \
+  --tenant <t> --signal logs --shards <n> \
+  --reencode-compaction-parts --count-index-build
+```
+
+The switch is refused without `--reencode-compaction-parts`, and without
+`--tenant-hash-key-file`: an index is published only under `sys/compat`,
+which is signed under the deployment key. The run reads `sys/compat` when it
+starts and prints one line. `count_index_build: on` means that `didx` is
+active at 1 and `compaction-record` at 3, so the re-encodes build. `count
+index build off: <reason>` means that they run as they do without the switch;
+[Count index switches](configuration.md#count-index-switches) lists the
+reasons.
+
+A `sys/compat` that cannot be read refuses the run instead, before it
+migrates anything, and the command exits 1 with the store's error. A run that
+went on would re-encode the outputs without an index, and nothing re-encodes
+them again until the next version bump. A transient store error or a
+clock-skew refusal is retried first, with no attempt started more than 15 s
+after the first. Any other error, such as access denied or a record that does
+not verify, is refused at once.
+
+Where the re-encodes build, they run under the store's compat policy (see
+[Writer versions under `sys/compat`](#writer-versions-under-syscompat)):
+
+- The whole run is refused, before it lists a bucket to rewrite, unless its
+  target version is the family's active version in `sys/compat`. It exits 5.
+- Each re-encode raises the bucket's fence as that section describes, so the
+  credential must be able to write `t/<tenant>/l/prov`.
+- The run re-reads `sys/compat` every 60 s while it walks. A read that fails
+  keeps the last good one, which is good for 10 minutes.
+- The policy can refuse a bucket after the walk began. The run then stops at
+  that bucket (below).
+
+`--dry-run` reads `sys/compat`, prints the same line and makes the same
+target check, with the same exits, and writes nothing.
+
+The credential also needs `s3:PutObject` and `s3:GetObject` on
+`t/*/l/cidx/*`. The Maintain and Admin roles in `deploy/iam/` do not grant
+that PUT, so add it to the role that runs this command. When the PUT is
+denied, the re-encode still publishes its output, without an index, and the
+report says `put_failed`.
+
+The index builder may use up to 160 MiB beside the memory of the merge.
+
+After the rest of the report, a run given the switch prints one line per logs
+output that it re-encoded:
+
+```
+reencoded_logs_outputs: 2
+reencoded_logs_output: shard=0 hour=100 count_index=published key="t/.../l/cidx/0000/19700105T04/....cidx" bytes=1234
+reencoded_logs_output: shard=0 hour=101 count_index=not_published reason=put_failed
+```
+
+- `published`: the output's compaction record names the index at `key`.
+- `not_published reason=<reason>`: the output has no index of this run's.
+  With the build off, the reason is the short form of the printed line:
+  `compat_absent`, `didx_inactive`, `didx_refused`, `record_ceiling` or
+  `compaction_record_not_writable`. `build_off` means that the build was on
+  and the re-encode left no index result to report. With `lost_race`,
+  another process published the bucket's record first; the line adds
+  `winner_key` and `winner_present` for the index that record names, or
+  `winner_key=none`.
+- `not_confirmed reason=<reason>`: the record names the index at `key`, and
+  the check after the publish that the object is still there failed. If it is
+  gone, counts over the output are scanned.
+
+A bucket that the walk migrates from L0 gets no index from this switch, and
+no line. A metrics or spans run prints a warning that it ignores the switch.
+
+When the compat policy refuses a bucket during the walk, the run stops there.
+It prints the report of what it did up to that bucket, the
+`reencoded_logs_output` lines included, then one line, and exits 5:
+
+```
+compat_refused: shard=0 hour=101 reason=view_stale
+```
+
+The outputs already re-encoded stay published. The refused bucket got no new
+record and serves what it served before. The floor is not raised, and the
+stored cursor is the one the run started from, so the next run passes over
+the finished buckets and retries this one.
+
+| `reason` | What happened | What to do |
+|---|---|---|
+| `view_stale` | `sys/compat` was last read 10 minutes ago or more, as when every refresh since then failed. | Fix the read, then rerun. |
+| `fence_failed` | The bucket's fence on `t/<tenant>/l/prov` was not raised: the write was denied, or lost to another writer's. | Check the grant, then rerun. |
+| `target_not_active` | The part family was activated at another version during the run. | Rerun with that version as the target. |
+| `active_version_not_writable` | A family was activated at a version this build does not write. | Run a release that writes it. |
+| `publish_lifetime_above_compat` | `sys/compat` records a `max_publish_lifetime` below the run's compaction lifetime, 1 h. | No `ravel-cli` command changes the recorded value. A run without `--count-index-build` re-encodes without an index. |
+| `compat_record_missing` | `sys/compat` was deleted during the run. | Restore it, then rerun. |
+
+A `fence_failed` refusal, or a `view_stale` one raised when the index is put,
+comes after the bucket's compaction claim is taken, and the claim is kept
+until its lease runs out. A rerun before then reports that bucket as
+`claim_skipped` and retries it on a later run. The other refusals come
+before the claim.
+
+These refusals need `--count-index-build`: without it `ravel-cli maintain
+migrate` installs no compat policy, so none of them can happen.
+
 ### Auditing live versions
 
 ```sh
@@ -4679,8 +4793,14 @@ The procedure, for family F from version N to N+1:
    --tenant <t>` (see [Auditing live versions](#auditing-live-versions)).
    Alternatively run `ravel-cli maintain migrate` under the Maintain
    credential; see [Format migration](#format-migration) for its holds and
-   exit codes. That command installs no `sys/compat` policy and writes this
-   build's current version.
+   exit codes. Without `--count-index-build` that command installs no
+   `sys/compat` policy and writes this build's current version.
+
+   A bucket already compacted at version N needs a `--reencode-compaction-parts`
+   run, which the background walk never does. On a store with `didx` active,
+   give a logs run `--count-index-build` as well, so that the outputs it
+   re-encodes keep a count index (see
+   [Keeping the count index of re-encoded parts](#keeping-the-count-index-of-re-encoded-parts)).
 8. **Certify**, for `rseg`, `rlog` or `rspan` only, once migration is
    done:
 
@@ -4821,9 +4941,10 @@ re-encode write an index only when `didx` is active at 1 and their
 `--count-index-build` (`RAVEL_COUNT_INDEX_BUILD`), is on by default;
 `--count-index-build=false` turns it off. It
 acts only in a process that runs the maintenance loop (`--mode maintain`,
-or `--mode all` without `--disable-maintenance`). `ravel-cli maintain`
-has no such switch and keeps the build off: `compact-bucket`,
-`compact-tenant` and `migrate` write no index.
+or `--mode all` without `--disable-maintenance`). In `ravel-cli` only
+`maintain migrate --reencode-compaction-parts` has the switch, off by
+default, and it acts on the re-encoded outputs alone: `compact-bucket`,
+`compact-tenant` and `migrate`'s L0 migrations write no index.
 
 The server decides at startup whether the build runs. It reads `sys/compat`
 once and builds only when `didx` is active at 1 and `compaction-record` is
@@ -4870,7 +4991,7 @@ step.
 | `compat activate --family compaction-record --version 2`, if it is at 1 | unchanged: a plain compaction writes version 1, a `--reencode-compaction-parts` run version 2 |
 | `compat activate --family compaction-record --version 3` | unchanged: no record carries an index yet |
 | `compat activate --family rewrite-record --version 2` | unchanged: an erasure rewrite still writes version 1 |
-| `compat activate --family didx --version 1` | unchanged until a restart, from a server run with `--count-index-build=false`, and from any `ravel-cli` run |
+| `compat activate --family didx --version 1` | unchanged until a restart, from a server run with `--count-index-build=false`, and from any `ravel-cli` run but `maintain migrate --reencode-compaction-parts --count-index-build`, whose re-encodes write version 3 records with an index |
 | Restart every `ravel-server` that runs the maintenance loop | its compaction writes version 3 compaction records with an index |
 
 The first `didx` activation inserts the family's entry at version 1.
@@ -4900,8 +5021,10 @@ in `--json`. So:
 A force 2 re-encode (`--reencode-compaction-parts`) runs with
 `compaction-record` active at 2 or 3, so this activation order does not
 stop the RLOG migration it exists for. It runs only through `ravel-cli
-maintain migrate`, which installs no compat policy, so a logs output it
-re-encodes publishes without its index and counts over it are scanned.
+maintain migrate`. Once `didx` is active, run it with `--count-index-build`:
+without that switch a logs output it re-encodes publishes without an index
+and counts over it are scanned
+([Keeping the count index of re-encoded parts](#keeping-the-count-index-of-re-encoded-parts)).
 
 ### A writer below a recorded format floor
 

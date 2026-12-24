@@ -412,6 +412,35 @@ impl CountIndexReport {
         std::mem::take(&mut *lock(&self.inner.publications))
     }
 
+    /// How many results and publications the report holds, for
+    /// [`Self::last_since`].
+    pub(crate) fn mark(&self) -> (usize, usize) {
+        (
+            lock(&self.inner.outputs).len(),
+            lock(&self.inner.publications).len(),
+        )
+    }
+
+    /// The newest result and publication recorded after `mark` was taken,
+    /// each `None` when there is none, leaving both on the report.
+    pub(crate) fn last_since(
+        &self,
+        mark: (usize, usize),
+    ) -> (Option<CountIndexResult>, Option<CountIndexPublication>) {
+        (
+            lock(&self.inner.outputs)
+                .iter()
+                .skip(mark.0)
+                .last()
+                .cloned(),
+            lock(&self.inner.publications)
+                .iter()
+                .skip(mark.1)
+                .last()
+                .cloned(),
+        )
+    }
+
     /// Records `publication`; an index abandoned at the encode counts in
     /// [`Self::count_index_abandoned`].
     pub(crate) fn note_publication(&self, publication: CountIndexPublication) {

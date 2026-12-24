@@ -2343,8 +2343,9 @@ pub struct MaintenanceArgs {
     /// too, until the next restart. An activation made while the server runs
     /// takes effect at its next restart. The switch has effect
     /// only in a process that runs the maintenance loop (`--mode maintain`, or
-    /// `--mode all` without `--disable-maintenance`), the one place a compat
-    /// policy is installed; ravel-cli has no such switch. With the build on, 160 MiB
+    /// `--mode all` without `--disable-maintenance`). It does not act on
+    /// ravel-cli, whose `maintain migrate --reencode-compaction-parts` has its
+    /// own `--count-index-build`, off by default. With the build on, 160 MiB
     /// (the builder budget) per concurrent merge, times
     /// --maintain-unit-concurrency, is deducted from the merge memory budget
     /// before the log part memory target is derived; an explicit

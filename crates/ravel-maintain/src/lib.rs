@@ -49,6 +49,7 @@ pub mod compat_certify;
 pub mod compat_init;
 pub mod compat_policy;
 pub mod config;
+mod count_index_build;
 pub(crate) mod count_index_gc;
 pub mod cpu_share;
 pub mod discover;
@@ -127,6 +128,7 @@ pub use config::{
     validate_rlog_level2_settings, validate_rlog_run_block_target_records,
     validate_rlog_zstd_level,
 };
+pub use count_index_build::{CountIndexBuildOff, count_index_publishable};
 pub use count_index_gc::{
     cidx_shard_prefix, parse_cidx_hour, record_count_index_key, signal_carries_count_indexes,
 };
@@ -165,8 +167,9 @@ pub use migrate::{
     BACKGROUND_MIGRATE_RAISED_BY, BackgroundMigrateOutcome, BelowTargetReport, BlockedBucket,
     BlockedReason, FamilyCensus, FamilyMigrateReport, MigrateBudget, MigrateHeldBucket,
     MigrateHoldReason, MigrationPath, NotMigratedBucket, NotMigratedReason, ReencodeBlockedBucket,
-    ReencodeBlockedReason, UnwritableBucket, Verification, background_migrate_unit, census_family,
-    count_below_target, migrate_family,
+    ReencodeBlockedReason, ReencodedCountIndex, ReencodedLogsOutput, UnwritableBucket,
+    Verification, background_migrate_unit, census_family, count_below_target, migrate_family,
+    migrate_family_with_reencode_config,
 };
 pub use provision_audit::{write_reshard_audit, write_reshard_audit_with_compat};
 pub use publish::{

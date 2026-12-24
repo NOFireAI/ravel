@@ -1860,7 +1860,7 @@ memory budget stays the budget times the concurrent merges (since amended: a sca
 - *Force-2.* The force-2 builder on main (#5395) satisfies the "force-2
   builder" condition. In the shipped binaries it runs only through
   `ravel-cli maintain migrate --reencode-compaction-parts`. ravel-cli
-  installs no compat policy, so it publishes no index there (#5396).
+  installs no compat policy, so it publishes no index there (#5396) (since amended: it publishes one with `--count-index-build`; see the CLI-switch amendment below).
   - The re-encode touches only a bucket whose parts are below the target
     version, which happens after an RLOG part-version bump, and no indexed
     output exists before the flip.
@@ -1942,3 +1942,25 @@ reservation is a separate optimisation:
   `worker_memory` refusals compared across arms;
 - it does not gate the default flip (#5269).
 
+## Amendment (2026-12-24): ravel-cli publishes the index of a force-2 re-encode (CLI-switch amendment)
+
+<!-- amendment-applies: sections="Amendment (2026-12-21): S3's setup, the scatter builder's budget and the flip conditions (S3-setup amendment)" pointer="CLI-switch amendment" -->
+<!-- amendment-supersedes: phrase="installs no compat policy, so it publishes no index there" pointer="CLI-switch amendment" -->
+
+This records the CLI compat-policy fix that the S3-setup amendment's force-2
+condition names (#5396).
+
+**Decision 8, the force-2 re-encode in `ravel-cli`.** `ravel-cli maintain
+migrate --reencode-compaction-parts --count-index-build` installs a compat
+policy over the store's `sys/compat` for its re-encodes, and builds and
+publishes the index of the logs outputs it re-encodes, on a store where
+`didx` is active at 1 and `compaction-record` at 3. An output whose index is
+abandoned or cannot be PUT is still published, without it. The check is
+`ravel_maintain::count_index_publishable`, which `ravel-server` asks at
+startup too. A `sys/compat` that cannot be read refuses the run before its
+walk.
+
+**Decision 12, the interim cost.** The switch is off by default. A run
+without it installs no policy and still publishes a re-encoded logs output
+without its index, and counts over that output are scanned. So the interim
+cost the flip pull request states holds for a run without the switch.

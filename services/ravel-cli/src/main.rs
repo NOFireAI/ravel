@@ -3112,6 +3112,35 @@ enum MaintainCommand {
         /// default: such a bucket is then reported as reencode_blocked.
         #[arg(long)]
         reencode_compaction_parts: bool,
+        /// Build and publish the logs count index of each output
+        /// `--reencode-compaction-parts` re-encodes (ADR-5255 decision 8).
+        /// Off by default: a re-encoded output then has no index and counts
+        /// over it are scanned. Needs `--reencode-compaction-parts` and the
+        /// global `--tenant-hash-key-file`, and is refused without either.
+        /// The run reads `sys/compat` and builds only when `didx` is active
+        /// at 1 and `compaction-record` is active at 3; otherwise it prints
+        /// `count index build off: <reason>` and re-encodes without an index.
+        /// A `sys/compat` it cannot read refuses the run before it migrates
+        /// anything: a transient error is retried, with no attempt started more
+        /// than 15 s after the first; any other is not. Where it builds, the re-encodes run under the store's compat
+        /// policy, so the run is refused, with exit 5, unless the target
+        /// version is the family's active write version, `--dry-run` included.
+        /// A refusal at a bucket of the walk prints the report so far, then a
+        /// `compat_refused:` line, and exits 5. A bucket the walk migrates from L0
+        /// gets no index from this switch. The report has one
+        /// `reencoded_logs_output:` line per re-encoded output, saying whether
+        /// its index was published or why not. The builder takes up to
+        /// 160 MiB on top of the merge's memory. A metrics or spans run warns
+        /// on stderr that it ignores the switch.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_value_t = false,
+            default_missing_value = "true",
+            action = clap::ArgAction::Set,
+        )]
+        count_index_build: bool,
         /// Withhold the declared-column stamp's sum and zero count (fields 6
         /// to 8, ADR-4628 decision 8) from the logs parts this run writes, a
         /// migration's or a re-encode's. The min, max and null count are still
@@ -4471,11 +4500,18 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     late_commit_fence,
                     dry_run,
                     reencode_compaction_parts,
+                    count_index_build,
                     emit_declared_stat_aggregates,
                     tenant_kms,
                 },
         } => {
-            maintain::migrate(
+            let count_index_build = ravel_cli::reencode_index::switch_keys(
+                count_index_build,
+                reencode_compaction_parts,
+                cli.tenancy.tenant_hash_key_file.as_deref(),
+            )?
+            .map(ravel_cli::reencode_index::CountIndexSwitch::new);
+            let result = maintain::migrate(
                 store::build_tenant_data_store(
                     &cli.store,
                     &tenant_kms,
@@ -4498,11 +4534,19 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     declared_stat_aggregates: maintain::DeclaredStatAggregates::from_emit(
                         emit_declared_stat_aggregates,
                     ),
+                    count_index_build,
                 },
                 &maintain::ClaimOptions::for_invocation(no_claim)
                     .with_late_commit_fence(late_commit_fence.mode()),
             )
-            .await
+            .await;
+            if let Err(err) = &result
+                && err.is::<maintain::MigrateCompatRefused>()
+            {
+                eprintln!("Error: {err}");
+                std::process::exit(ravel_cli::compat::EXIT_REFUSED);
+            }
+            result
         }
         Command::Compat { command } => {
             use ravel_cli::compat;
@@ -9309,9 +9353,9 @@ mod tests {
         }
     }
 
-    /// `--count-index-build` is a ravel-server flag only: `maintain
-    /// compact-bucket` and `compact-tenant` refuse it as an unknown argument,
-    /// since the CLI installs no compat policy and its compactions would
+    /// Of the `maintain` commands only `migrate` takes `--count-index-build`:
+    /// `compact-bucket` and `compact-tenant` refuse it as an unknown argument,
+    /// since they install no compat policy and their compactions would
     /// publish every record without an index (reason `no_policy`). The same
     /// argument vectors parse without the flag, so the refusal is the flag's.
     #[test]
@@ -9351,7 +9395,8 @@ mod tests {
         }
     }
 
-    /// The CLI's compactor config leaves the count-index writer off.
+    /// The compactor config of `compact-bucket` and `compact-tenant` leaves the
+    /// count-index writer off.
     #[test]
     fn cli_compactor_config_keeps_count_index_build_off() {
         let (config, _) = maintain::build_compactor_config(
@@ -9579,6 +9624,35 @@ mod tests {
                 "{argv_tail:?}"
             );
         }
+    }
+
+    /// `migrate --count-index-build` is off by default, and takes no value,
+    /// `=true` or `=false`; a value after a space is not taken as its own.
+    #[test]
+    fn migrate_count_index_build_flag_forms() {
+        let base = [
+            "ravel", "maintain", "migrate", "--tenant", "acme", "--signal", "logs",
+        ];
+        for (tail, want) in [
+            (None, false),
+            (Some("--count-index-build"), true),
+            (Some("--count-index-build=true"), true),
+            (Some("--count-index-build=false"), false),
+        ] {
+            let cli = Cli::try_parse_from(base.iter().copied().chain(tail)).expect("parses");
+            let Command::Maintain {
+                command:
+                    super::MaintainCommand::Migrate {
+                        count_index_build, ..
+                    },
+            } = cli.command
+            else {
+                panic!("expected the maintain migrate subcommand");
+            };
+            assert_eq!(count_index_build, want, "{tail:?}");
+        }
+        Cli::try_parse_from(base.iter().copied().chain(["--count-index-build", "false"]))
+            .expect_err("a value needs `=`");
     }
 
     /// A zero part-split byte target is refused with its typed error, per each
