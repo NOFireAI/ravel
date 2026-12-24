@@ -1929,8 +1929,9 @@ deduction only.
 
 So, on one n2d-standard-8 at the rate S5 holds, with the part target at the
 floor, the budget did not change the route's range-worker or encode-task
-counts. Each worker's share and window budget is smaller, by about 53 MiB
-at 3 workers and the default 160 MiB budget. S5 exercised the
+counts. Each worker's share is smaller by about 53 MiB, and its window
+budget by about 35 MiB (the lower part target gives 3 x 6 MB of held parts
+back), at 3 workers and the default 160 MiB budget. S5 exercised the
 part-target deduction only partly. A host where the memory share sets the
 target with the writer on is not measured.
 
