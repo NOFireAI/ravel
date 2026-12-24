@@ -84,6 +84,34 @@ fn native_histogram_quantile_over_a_selector() {
 }
 
 #[test]
+fn native_histogram_quantile_and_fraction_hold_past_the_i32_scale_width() {
+    // Two adjacent buckets meet at 2^(2^30 / 2^scale). At these scales they are
+    // so narrow that every quantile is that bound to within 1e-8.
+    for (scale, near) in [(30, 2.0), (31, 2.0f64.sqrt()), (32, 2.0f64.powf(0.25))] {
+        let h = hist_scale(scale, 1 << 30, &[1.0, 1.0], 0.0);
+        let src = TestSource::new()
+            .with_histogram_series(&[("__name__", "h")], &[(0, h)])
+            .expect("valid series");
+        let eval = |query: &str| {
+            let got = Evaluator::new().instant(&src, query, 0).expect("evaluates");
+            floats(&got)
+        };
+        for phi in ["0", "0.5", "1"] {
+            let got = eval(&format!("histogram_quantile({phi}, h)"));
+            assert_eq!(got.len(), 1);
+            assert!(
+                (got[0] - near).abs() < 1e-8,
+                "quantile {phi} at scale {scale}: got {}, want about {near}",
+                got[0]
+            );
+        }
+        let around = format!("histogram_fraction({}, {}, h)", near - 0.1, near + 0.1);
+        assert_eq!(eval(&around), vec![1.0], "scale {scale}");
+        assert_eq!(eval("histogram_fraction(2.1, 3, h)"), vec![0.0]);
+    }
+}
+
+#[test]
 fn histogram_count_of_rate_is_a_float() {
     // A counter native histogram observed at 150s and 300s, no reset. The
     // query window at t=5m over [5m] is the left-open (0, 300s]; both samples

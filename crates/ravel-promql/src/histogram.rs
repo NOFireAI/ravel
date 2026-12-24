@@ -920,8 +920,10 @@ fn two_pow_scaled(idx: i32, scale: i32) -> f64 {
         let exp = i64::from(idx) << (-scale);
         two_pow_int(exp)
     } else {
-        let exponent = f64::from(idx) / f64::from(1i32 << scale);
-        exp2(exponent)
+        // 2^-scale is taken in f64 because ingest does not bound scale from
+        // above: an i32 shift changes sign at 31 and overflows at 32. Once
+        // 2^-scale underflows to 0 the bound is 1, also the rounded true value.
+        exp2(f64::from(idx) * exp2(-f64::from(scale)))
     }
 }
 
@@ -1285,6 +1287,50 @@ mod tests {
         let h = positive(-1, 1, &[1.0], 0.0);
         assert_eq!(h.bucket_bound(1), 4.0);
         assert_eq!(h.bucket_bound(2), 16.0);
+    }
+
+    #[test]
+    fn positive_scale_bounds_do_not_wrap_past_the_i32_width() {
+        // (scale, index, index / 2^scale). Ingest admits any scale above -53,
+        // so 2^scale can exceed an i32, and an f64 at i32::MAX.
+        let cases = [
+            (30, 1 << 30, 1.0),
+            (30, i32::MIN, -2.0),
+            (31, 1 << 30, 0.5),
+            (31, i32::MIN, -1.0),
+            (32, 1 << 30, 0.25),
+            (32, i32::MIN, -0.5),
+            (64, 1 << 30, 2.0f64.powi(-34)),
+            (i32::MAX, i32::MAX, 0.0),
+        ];
+        for (scale, idx, exponent) in cases {
+            let h = positive(scale, idx, &[1.0], 0.0);
+            assert_eq!(
+                h.bucket_bound(idx),
+                2.0f64.powf(exponent),
+                "scale {scale}, index {idx}"
+            );
+        }
+        for scale in [30, 31, 32] {
+            let h = positive(scale, 0, &[1.0], 0.0);
+            assert!(
+                h.bucket_bound(-1) < h.bucket_bound(0) && h.bucket_bound(0) < h.bucket_bound(1),
+                "bounds must ascend with the index at scale {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn positive_scale_bounds_match_an_integer_divisor_bit_for_bit() {
+        // Up to scale 30 the divisor 2^scale fits an i32 and dividing by it is
+        // exact, so the bound must have the same bits either way.
+        for scale in 1..=30 {
+            for idx in [i32::MIN, -1_000_003, -1, 0, 1, 7, 1_000_003, i32::MAX] {
+                let want = 2.0f64.powf(f64::from(idx) / f64::from(1i32 << scale));
+                let got = positive(scale, idx, &[1.0], 0.0).bucket_bound(idx);
+                assert_eq!(got.to_bits(), want.to_bits(), "scale {scale}, index {idx}");
+            }
+        }
     }
 
     #[test]
