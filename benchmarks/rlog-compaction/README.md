@@ -548,9 +548,10 @@ equal `records_in`, `l0_bytes` and core count across runs, each arm on its
 route (arm B on the scatter route for every row, widened, at a 300 percent
 scratch need), equal part PUTs in each pair, and a per-arm spread of at
 most 0.10. A failed precondition gives INVALID, and a pair whose output
-identities differ gives IDENTITY_MISMATCH. Only then is the fixture REFUSED, when
-every arm B run fell back on its scratch need; a fallback on some runs only
-is INVALID. A figure missing, null or present more than once in the
+identities differ gives IDENTITY_MISMATCH. The `profile` fixture, and no
+other, is REFUSED when every arm B run fell back on its scratch need and
+every other precondition holds; a fallback on some runs only is INVALID, and
+on any other fixture a fallback fails its route precondition. A figure missing, null or present more than once in the
 serialized output fails the run, and an input document with a key named
 twice is refused. A cluster HIT on the ratio with a CPU, scratch, peak RSS
 or block GET figure outside its band is HIT_PENDING_SURPRISE, and the
