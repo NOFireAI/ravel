@@ -12,7 +12,9 @@
 //!
 //! Exits 1 when the builders' filter bytes, keys or novel keys differ, new
 //! probes more than base, a block's novel keys per row are outside 1 to 12, a
-//! peak was not measured, or the new builder's peak is outside a band.
+//! peak was not measured, the new builder's peak is outside a band, the
+//! crate's tokenizer and the reference copy yield different tokens, or a phase
+//! row is missing, repeated or outside its band.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::alloc::System;
