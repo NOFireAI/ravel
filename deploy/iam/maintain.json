@@ -8,7 +8,7 @@
       "Resource": "arn:aws:s3:::my-ravel-bucket",
       "Condition": {
         "StringLike": {
-          "s3:prefix": ["t/", "t/*/*/l0/*", "t/*/*/c/*", "t/*/*/l1/*", "t/*/*/idem/*", "t/*/*/del/*", "t/*/*/maint/*", "t/*/catalog/*/snap/*", "t/*/catalog/*/idx/*", "sys/maintain/workers/*", "sys/maintain/memo/*", "sys/maintain/certify/*", "sys/query/workers/*", "quarantine/t/*/*/l0/*", "t/*/a/", "quarantine/t/*/a/", "t/*/pq/t/*", "t/*/ag/*"]
+          "s3:prefix": ["t/", "t/*/*/l0/*", "t/*/*/c/*", "t/*/*/l1/*", "t/*/l/cidx/*", "t/*/*/idem/*", "t/*/*/del/*", "t/*/*/maint/*", "t/*/catalog/*/snap/*", "t/*/catalog/*/idx/*", "sys/maintain/workers/*", "sys/maintain/memo/*", "sys/maintain/certify/*", "sys/query/workers/*", "quarantine/t/*/*/l0/*", "t/*/a/", "quarantine/t/*/a/", "t/*/pq/t/*", "t/*/ag/*"]
         }
       }
     },
@@ -42,6 +42,7 @@
         "arn:aws:s3:::my-ravel-bucket/t/*/*/l0/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/*/c/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/*/l1/*",
+        "arn:aws:s3:::my-ravel-bucket/t/*/l/cidx/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/*/maint/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/u/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/*/prov",
@@ -66,6 +67,7 @@
       "Action": "s3:PutObject",
       "Resource": [
         "arn:aws:s3:::my-ravel-bucket/t/*/*/l1/*",
+        "arn:aws:s3:::my-ravel-bucket/t/*/l/cidx/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/*/c/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/*/maint/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/*/del/*.done",
@@ -139,6 +141,7 @@
         "arn:aws:s3:::my-ravel-bucket/t/*/*/l0/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/*/c/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/*/l1/*",
+        "arn:aws:s3:::my-ravel-bucket/t/*/l/cidx/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/*/idem/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/*/maint/*",
         "arn:aws:s3:::my-ravel-bucket/t/*/u/*/0001/*",

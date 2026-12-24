@@ -45,6 +45,10 @@ ravel-fleet = { workspace = true }
 # The same, for the Ravel Agents key constructors (ADR-3331 decision 2);
 # ravel-agents-core does not depend on ravel-commit either.
 ravel-agents-core = { workspace = true }
+# The same, for the count-index key constructor (ADR-5255 decision 4).
+# ravel-codec depends on this crate only as a dev-dependency, so the two
+# libraries stay acyclic.
+ravel-codec = { workspace = true }
 
 [lints]
 workspace = true
