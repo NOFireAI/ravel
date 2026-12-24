@@ -12,8 +12,10 @@
 //! ```
 //!
 //! Exits 1 when the builders' filter bytes, keys or novel keys differ, new
-//! probes more than base, a block's novel keys per row are outside 1 to 12, or
-//! a CPU figure is outside its band.
+//! probes more than base, a block's novel keys per row are outside 1 to 12, a
+//! CPU figure is outside its band, the crate's tokenizer and the reference copy
+//! yield different tokens, or a phase row is missing, repeated or outside its
+//! band.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 #[cfg(not(target_env = "msvc"))]

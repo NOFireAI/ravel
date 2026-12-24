@@ -17,13 +17,23 @@
 //! probes, novel keys, thread CPU per build, nanoseconds per novel key and
 //! microseconds per row, and with a counting allocator the allocations,
 //! bytes allocated and peak bytes held per build. It then prints the change
-//! of new against base per shape, the median of the rounds' differences.
+//! of new against base per shape, the median of the rounds' differences, and
+//! the length and BLAKE3 digest of the filter.
+//!
+//! Then come the phases of the crate builder's build, one row each per shape:
+//! tokenizing alone with a private copy of the earlier ASCII loop and with the
+//! crate's tokenizer, the staging calls (feed), and `finish_exact` (finish).
+//! Feed and finish are read inside the builds the span covers, and must add to
+//! the build span within 3%.
 //!
 //! The copies are compiled into the bench and `new` into the crate: with
 //! `new` still the code `base` copies, it read about 2.5% slower than `base`
-//! (benchmarks/logs-ingest-cpu/bloom-front-cache-5421.md).
+//! (benchmarks/logs-ingest-cpu/bloom-front-cache-5421.md). All three builders
+//! call the crate's tokenizer, so a change to it moves all three.
 
 use std::alloc::System;
+use std::hint::black_box;
+use std::ops::{ControlFlow, RangeInclusive};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -47,6 +57,19 @@ const REPS: usize = 20;
 const L0_CPU_BAND_PCT: f64 = 2.0;
 const L1_CPU_BAND_PCT: f64 = -15.0;
 const PEAK_BASE_BAND_PCT: f64 = 10.0;
+
+const TOKENIZE_REFERENCE: &str = "tokenize-only, reference copy";
+const TOKENIZE_CRATE: &str = "tokenize-only, crate tokenizer";
+const FEED: &str = "feed";
+const FINISH: &str = "finish";
+/// The phase bands, in percent: the reference tokenizer of finish, which no
+/// tokenizer change moves; the crate's tokenizer of the reference (at least 25%
+/// lower, issue #5421); and feed, finish and their sum of the build span.
+const TOKENIZE_REFERENCE_BAND_PCT: RangeInclusive<f64> = 50.0..=200.0;
+const TOKENIZE_CRATE_BAND_PCT: RangeInclusive<f64> = 0.0..=75.0;
+const FEED_BAND_PCT: RangeInclusive<f64> = 50.0..=90.0;
+const FINISH_BAND_PCT: RangeInclusive<f64> = 10.0..=50.0;
+const SUM_BAND_PCT: RangeInclusive<f64> = 97.0..=103.0;
 
 /// The builder before one-lookup staging, copied from
 /// crates/ravel-codec/src/bloom.rs at the dispatch commit: a SipHash
@@ -779,15 +802,35 @@ impl Imp {
     }
 }
 
-/// One build: the filter bytes and the staging counts.
-fn build(imp: Imp, block: &Block) -> (Vec<u8>, Counts) {
+/// Thread CPU of the two phases of a build: its staging calls, builder
+/// construction included, and its `finish_exact`.
+#[derive(Clone, Copy, Default)]
+struct Split {
+    feed_ns: u64,
+    finish_ns: u64,
+}
+
+impl Split {
+    fn add(&mut self, start: u64, staged: u64, finished: u64) {
+        self.feed_ns += staged - start;
+        self.finish_ns += finished - staged;
+    }
+}
+
+/// One build: the filter bytes and the staging counts, with its phases added
+/// to `split`.
+fn build(imp: Imp, block: &Block, split: &mut Split) -> (Vec<u8>, Counts) {
+    let t0 = thread_cpu_ns();
     match imp {
         Imp::Old => {
             let mut b = old::OldBuilder::new(SEED);
             stage_block(&mut b, block);
+            let t1 = thread_cpu_ns();
             let c = b.counts;
+            let bytes = b.finish_exact();
+            split.add(t0, t1, thread_cpu_ns());
             (
-                b.finish_exact(),
+                bytes,
                 Counts {
                     keys: c.keys,
                     keys_cached: c.keys_cached,
@@ -799,9 +842,12 @@ fn build(imp: Imp, block: &Block) -> (Vec<u8>, Counts) {
         Imp::Base => {
             let mut b = base::BaseBuilder::new(SEED);
             stage_block(&mut b, block);
+            let t1 = thread_cpu_ns();
             let c = b.counts;
+            let bytes = b.finish_exact();
+            split.add(t0, t1, thread_cpu_ns());
             (
-                b.finish_exact(),
+                bytes,
                 Counts {
                     keys: c.keys,
                     keys_cached: c.keys_cached,
@@ -813,9 +859,12 @@ fn build(imp: Imp, block: &Block) -> (Vec<u8>, Counts) {
         Imp::New => {
             let mut b = BloomBuilder::new(SEED);
             stage_block(&mut b, block);
+            let t1 = thread_cpu_ns();
             let c = b.staging_counts();
+            let bytes = b.finish_exact();
+            split.add(t0, t1, thread_cpu_ns());
             (
-                b.finish_exact(),
+                bytes,
                 Counts {
                     keys: c.keys,
                     keys_cached: c.keys_cached,
@@ -829,6 +878,7 @@ fn build(imp: Imp, block: &Block) -> (Vec<u8>, Counts) {
 
 struct Timed {
     cpu_ns: u64,
+    split: Split,
     allocations: u64,
     bytes_allocated: u64,
 }
@@ -836,10 +886,11 @@ struct Timed {
 /// `REPS` builds, timed as one span of thread CPU, with their allocations
 /// when a counter is installed.
 fn timed(imp: Imp, block: &Block, want: &[u8], counter: Counter) -> Timed {
+    let mut split = Split::default();
     let region = counter.map(Region::new);
     let t0 = thread_cpu_ns();
     for _ in 0..REPS {
-        let (bytes, _) = build(imp, block);
+        let (bytes, _) = build(imp, block, &mut split);
         if bytes != want {
             eprintln!(
                 "FAIL: {} filter bytes differ from the old builder's",
@@ -859,6 +910,7 @@ fn timed(imp: Imp, block: &Block, want: &[u8], counter: Counter) -> Timed {
     });
     Timed {
         cpu_ns,
+        split,
         allocations: (s.allocations + s.reallocations) as u64,
         bytes_allocated: s.bytes_allocated as u64,
     }
@@ -954,6 +1006,208 @@ fn median(v: &mut [f64]) -> f64 {
     }
 }
 
+/// The crate's ASCII tokenizer loop before the word-at-a-time one (issue
+/// #5421), copied from crates/ravel-codec/src/tokenizer.rs at 5b7e11f.
+fn reference_ascii_tokens<B>(
+    text: &[u8],
+    f: &mut impl FnMut(&[u8]) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    const TOKEN_MAX_BYTES: usize = 64;
+    let mut buf = [0u8; TOKEN_MAX_BYTES];
+    let mut len = 0;
+    for &b in text {
+        if b.is_ascii_alphanumeric() {
+            if len < TOKEN_MAX_BYTES {
+                buf[len] = b.to_ascii_lowercase();
+                len += 1;
+            }
+        } else if len > 0 {
+            f(&buf[..len])?;
+            len = 0;
+        }
+    }
+    if len > 0 {
+        f(&buf[..len])?;
+    }
+    ControlFlow::Continue(())
+}
+
+/// [`reference_ascii_tokens`] behind the scan for a non-ASCII byte that
+/// `for_each_token_bytes` makes. The fixture holds only ASCII values, which
+/// [`tokenized_texts`] checks.
+fn reference_tokens(bytes: &[u8], mut f: impl FnMut(&[u8])) {
+    if bytes.is_ascii() {
+        let _ = reference_ascii_tokens::<()>(bytes, &mut |t| {
+            f(t);
+            ControlFlow::Continue(())
+        });
+    }
+}
+
+/// The values one build with the crate's builder tokenizes: every staging call
+/// of `block` but the ones its value cache answers. An error when a value is
+/// not ASCII, or when the crate's tokenizer and the reference copy yield
+/// different tokens for one.
+fn tokenized_texts(block: &Block) -> Result<Vec<&[u8]>, String> {
+    let mut b = BloomBuilder::new(SEED);
+    let mut texts: Vec<&[u8]> = Vec::new();
+    let mut bad = None;
+    block.for_each_text(|column_id, value| {
+        let skipped = b.staging_counts().texts_skipped;
+        writer_insert_text(&mut b, column_id, value);
+        if b.staging_counts().texts_skipped != skipped {
+            return;
+        }
+        texts.push(value);
+        let (mut want, mut got) = (Vec::new(), Vec::new());
+        reference_tokens(value, |t| want.push(t.to_vec()));
+        for_each_token_bytes(value, |t| got.push(t.to_vec()));
+        if !value.is_ascii() || got != want {
+            bad.get_or_insert_with(|| String::from_utf8_lossy(value).into_owned());
+        }
+    });
+    match bad {
+        None => Ok(texts),
+        Some(v) => Err(format!("tokens differ from the reference copy's: {v:?}")),
+    }
+}
+
+/// Thread CPU of `REPS` passes of `tokenize` over `texts`, per pass.
+fn timed_tokenize(texts: &[&[u8]], tokenize: impl Fn(&[u8])) -> f64 {
+    let t0 = thread_cpu_ns();
+    for _ in 0..REPS {
+        for text in texts {
+            tokenize(black_box(text));
+        }
+    }
+    (thread_cpu_ns() - t0) as f64 / REPS as f64
+}
+
+/// The phases of the crate builder's build, per round, thread CPU nanoseconds
+/// per build. The tokenize figures are passes over [`tokenized_texts`] with a
+/// closure that only takes the token.
+#[derive(Default)]
+struct Phases {
+    tokenize_reference: Vec<f64>,
+    tokenize_crate: Vec<f64>,
+    feed: Vec<f64>,
+    finish: Vec<f64>,
+}
+
+impl Phases {
+    fn tokenize(&mut self, round: usize, texts: &[&[u8]]) {
+        let reference = || timed_tokenize(texts, |t| reference_tokens(t, take));
+        let current = || timed_tokenize(texts, |t| for_each_token_bytes(t, take));
+        if round.is_multiple_of(2) {
+            self.tokenize_reference.push(reference());
+            self.tokenize_crate.push(current());
+        } else {
+            self.tokenize_crate.push(current());
+            self.tokenize_reference.push(reference());
+        }
+    }
+}
+
+fn take(token: &[u8]) {
+    black_box(token);
+}
+
+/// The median over the rounds of `a` as a percentage of `b`.
+fn median_pct(a: &[f64], b: &[f64]) -> f64 {
+    let mut pct: Vec<f64> = a.iter().zip(b).map(|(a, b)| a * 100.0 / b).collect();
+    median(&mut pct)
+}
+
+/// The phase rows printed so far, by name, so a missing or repeated one is
+/// caught.
+#[derive(Default)]
+struct PhaseRows {
+    printed: Vec<String>,
+    failed: bool,
+}
+
+impl PhaseRows {
+    /// Prints the row `shape phase`: its median thread CPU per build, and
+    /// `pct`, described by `of`, against its band.
+    fn row(
+        &mut self,
+        shape: &str,
+        phase: &str,
+        ns: &[f64],
+        (pct, of): (f64, &str),
+        band: RangeInclusive<f64>,
+    ) {
+        let mut ns = ns.to_vec();
+        let med = median(&mut ns);
+        println!(
+            "phase {shape} {phase}: thread CPU per build median {:.1} us (rounds {:.1}..{:.1}), \
+             {pct:.2}% of {of} (band {:.0}%..{:.0}%)",
+            med / 1_000.0,
+            ns[0] / 1_000.0,
+            ns[ns.len() - 1] / 1_000.0,
+            band.start(),
+            band.end(),
+        );
+        self.printed.push(format!("{shape} {phase}"));
+        if !band.contains(&pct) {
+            eprintln!("MISS: phase {shape} {phase}: {pct:.2}% of {of} outside {band:?}");
+            self.failed = true;
+        }
+    }
+
+    /// Prints one shape's rows, and fails when feed plus finish is more than
+    /// 3% from the build span of the same rounds.
+    fn shape(&mut self, shape: &str, p: &Phases, build_ns: &[f64]) {
+        let reference_pct = median_pct(&p.tokenize_reference, &p.finish);
+        self.row(
+            shape,
+            TOKENIZE_REFERENCE,
+            &p.tokenize_reference,
+            (reference_pct, FINISH),
+            TOKENIZE_REFERENCE_BAND_PCT,
+        );
+        let crate_pct = median_pct(&p.tokenize_crate, &p.tokenize_reference);
+        self.row(
+            shape,
+            TOKENIZE_CRATE,
+            &p.tokenize_crate,
+            (crate_pct, TOKENIZE_REFERENCE),
+            TOKENIZE_CRATE_BAND_PCT,
+        );
+        for (phase, ns, band) in [
+            (FEED, &p.feed, FEED_BAND_PCT),
+            (FINISH, &p.finish, FINISH_BAND_PCT),
+        ] {
+            let pct = median_pct(ns, build_ns);
+            self.row(shape, phase, ns, (pct, "the build span"), band);
+        }
+        let sum: Vec<f64> = p.feed.iter().zip(&p.finish).map(|(a, b)| a + b).collect();
+        let sum_pct = median_pct(&sum, build_ns);
+        println!("{shape} feed plus finish: {sum_pct:.2}% of the build span (band 97%..103%)");
+        if !SUM_BAND_PCT.contains(&sum_pct) {
+            eprintln!("FAIL: {shape} feed plus finish is {sum_pct:.2}% of the build span");
+            self.failed = true;
+        }
+    }
+
+    /// True when a row missed its band, or was not printed exactly once for
+    /// each of `shapes`.
+    fn finish(self, shapes: &[&str]) -> bool {
+        let mut failed = self.failed;
+        for shape in shapes {
+            for phase in [TOKENIZE_REFERENCE, TOKENIZE_CRATE, FEED, FINISH] {
+                let name = format!("{shape} {phase}");
+                let n = self.printed.iter().filter(|p| **p == name).count();
+                if n != 1 {
+                    eprintln!("FAIL: phase row {name} printed {n} times");
+                    failed = true;
+                }
+            }
+        }
+        failed
+    }
+}
+
 /// One shape's figures; each array is indexed by `Imp as usize`.
 struct ShapeReport {
     name: &'static str,
@@ -965,6 +1219,9 @@ struct ShapeReport {
     ns: [Vec<f64>; 3],
     allocs: [(u64, u64); 3],
     peak: [i64; 3],
+    /// The filter's length and the first 16 hex digits of its BLAKE3 digest.
+    filter: (usize, String),
+    phases: Phases,
 }
 
 /// Runs the comparison and prints the report; true when a check failed.
@@ -972,7 +1229,8 @@ struct ShapeReport {
 /// With a `counter`, it also counts allocations and samples the peak bytes
 /// each build holds, and applies the peak bands; its CPU figures then
 /// include the counter's own cost on every allocation. Without one, it
-/// applies the CPU bands.
+/// applies the CPU bands of new against the earlier builders. The phase bands
+/// apply either way.
 pub fn run(counter: Counter, allocator: &str) -> bool {
     let mut failed = false;
     let (l0, l1) = l0_and_l1();
@@ -980,9 +1238,17 @@ pub fn run(counter: Counter, allocator: &str) -> bool {
         [("L0", &l0, L0_CPU_BAND_PCT), ("L1", &l1, L1_CPU_BAND_PCT)];
 
     let mut reports: Vec<ShapeReport> = Vec::new();
+    let mut texts: Vec<Vec<&[u8]>> = Vec::new();
     for (name, block, cpu_band_pct) in shapes {
+        match tokenized_texts(block) {
+            Ok(t) => texts.push(t),
+            Err(e) => {
+                eprintln!("FAIL: {name}: {e}");
+                return true;
+            }
+        }
         let [(want, old), (base_bytes, base), (new_bytes, new)] =
-            Imp::ALL.map(|imp| build(imp, block));
+            Imp::ALL.map(|imp| build(imp, block, &mut Split::default()));
         if base_bytes != want || new_bytes != want {
             eprintln!("FAIL: {name}: filter bytes differ");
             failed = true;
@@ -1006,26 +1272,37 @@ pub fn run(counter: Counter, allocator: &str) -> bool {
             ns: [const { Vec::new() }; 3],
             allocs: [(0, 0); 3],
             peak: [0; 3],
+            filter: (
+                new_bytes.len(),
+                blake3::hash(&new_bytes).to_hex()[..16].to_string(),
+            ),
+            phases: Phases::default(),
         });
     }
     // Warm up every path once per shape.
-    for (_, block, _) in shapes {
-        let (want, _) = build(Imp::Old, block);
+    for ((_, block, _), texts) in shapes.iter().zip(&texts) {
+        let (want, _) = build(Imp::Old, block, &mut Split::default());
         for imp in Imp::ALL {
             timed(imp, block, &want, counter);
         }
+        Phases::default().tokenize(0, texts);
     }
     for round in 0..ROUNDS {
-        for (r, (_, block, _)) in reports.iter_mut().zip(&shapes) {
-            let (want, _) = build(Imp::Old, block);
+        for ((r, (_, block, _)), texts) in reports.iter_mut().zip(&shapes).zip(&texts) {
+            let (want, _) = build(Imp::Old, block, &mut Split::default());
             let mut order = Imp::ALL;
             order.rotate_left(round % Imp::ALL.len());
             for imp in order {
                 let t = timed(imp, block, &want, counter);
                 r.ns[imp as usize].push(t.cpu_ns as f64 / REPS as f64);
+                if imp == Imp::New {
+                    r.phases.feed.push(t.split.feed_ns as f64 / REPS as f64);
+                    r.phases.finish.push(t.split.finish_ns as f64 / REPS as f64);
+                }
                 r.allocs[imp as usize] =
                     (t.allocations / REPS as u64, t.bytes_allocated / REPS as u64);
             }
+            r.phases.tokenize(round, texts);
         }
     }
     if let Some(global) = counter {
@@ -1035,6 +1312,7 @@ pub fn run(counter: Counter, allocator: &str) -> bool {
     }
 
     let mut saved_per_row_sum = 0.0;
+    let mut phase_rows = PhaseRows::default();
     println!(
         "allocator: {allocator}; rounds {ROUNDS}, builds per round per implementation {REPS}, \
          old, base and new interleaved"
@@ -1058,6 +1336,7 @@ pub fn run(counter: Counter, allocator: &str) -> bool {
                 c.novel as f64 / rows
             );
         }
+        println!("filter: {} bytes, blake3 {}", r.filter.0, r.filter.1);
         let novel = r.counts[Imp::New as usize].novel as f64;
         for imp in Imp::ALL {
             let mut ns = r.ns[imp as usize].clone();
@@ -1144,7 +1423,9 @@ pub fn run(counter: Counter, allocator: &str) -> bool {
             );
             failed = true;
         }
+        phase_rows.shape(r.name, &r.phases, new_ns);
     }
+    failed |= phase_rows.finish(&["L0", "L1"]);
     println!(
         "saved against old per L0 line plus per L1 row: {saved_per_row_sum:.3} us (kill below 0.5)"
     );
