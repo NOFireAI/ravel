@@ -5,10 +5,15 @@
 //! No rule here is new: the unreferenced-part sweep, the superseded-input
 //! sweep, retention and the HEAD-reachability gate each extend to this one
 //! more key, and these helpers are the one place that key is derived from a
-//! record or a catalog reference.
+//! record or a catalog reference. [`list_count_indexes`] is the one place a
+//! maintenance pass LISTs under `cidx/`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use ravel_codec::didx::{CIDX_KEY_DIR, CIDX_KEY_SUFFIX, cidx_key};
 use ravel_commit::keys;
+use ravel_object_store::{Listing, ObjectStoreBackend, StoreError, list_all_reporting};
 use ravel_proto::catalog::v1::{CountIndexCatalogRef, SnapshotPartRef};
 use ravel_proto::commit::v1::{CompactionRecord, CountIndexRef, RewriteRecord};
 use ravel_types::{Signal, TenantHash};
@@ -180,6 +185,128 @@ pub(crate) fn cidx_bucket_prefix(
         cidx_shard_prefix(tenant, signal, shard)?,
         keys::ingest_hour_string(ingest_hour_bucket)
     ))
+}
+
+/// The pass that issued a `cidx/` LIST: the `site` label of
+/// `ravel_maintain_count_index_list_refused_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CountIndexListSite {
+    /// Retention's physical sweep of a tombstoned bucket.
+    Retention,
+    /// The unreferenced-part sweep of a shard.
+    Sweep,
+    /// This module's own passes. It issues no LIST outside the two sites
+    /// above, so this site's count is 0.
+    Gc,
+}
+
+impl CountIndexListSite {
+    pub const ALL: [Self; 3] = [Self::Retention, Self::Sweep, Self::Gc];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Retention => "retention",
+            Self::Sweep => "sweep",
+            Self::Gc => "gc",
+        }
+    }
+
+    /// What the pass does about a refused LIST, for the warning.
+    fn refusal_effect(self) -> &'static str {
+        match self {
+            Self::Retention => {
+                "the pass deletes everything else in the bucket; tombstone kept until the \
+                 count-index grant allows the list"
+            }
+            Self::Sweep | Self::Gc => {
+                "the pass leaves the count indexes there and sweeps everything else"
+            }
+        }
+    }
+}
+
+/// The signals whose passes LIST `cidx/`: those
+/// [`signal_carries_count_indexes`] accepts.
+pub const COUNT_INDEX_LIST_SIGNALS: [Signal; 1] = [Signal::Logs];
+
+static LISTS_REFUSED: LazyLock<Mutex<HashMap<(Signal, CountIndexListSite), u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lists_refused() -> MutexGuard<'static, HashMap<(Signal, CountIndexListSite), u64>> {
+    LISTS_REFUSED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Passes of `signal` at `site` in this process whose `cidx/` LIST the store
+/// refused, counted once per pass per (tenant, signal, shard). Backs
+/// `ravel_maintain_count_index_list_refused_total`.
+pub fn count_index_list_refused_total(signal: Signal, site: CountIndexListSite) -> u64 {
+    lists_refused().get(&(signal, site)).copied().unwrap_or(0)
+}
+
+/// The shards one pass has already reported a refused `cidx/` LIST for, so
+/// the pass warns and counts once per (tenant, signal, shard) however many
+/// LISTs it issues there.
+#[derive(Debug, Default)]
+pub(crate) struct RefusedCountIndexLists {
+    reported: HashSet<(TenantHash, Signal, u32)>,
+}
+
+impl RefusedCountIndexLists {
+    fn note(
+        &mut self,
+        site: CountIndexListSite,
+        (tenant, signal, shard): (&TenantHash, Signal, u32),
+        prefix: &str,
+        detail: &str,
+    ) {
+        if !self.reported.insert((*tenant, signal, shard)) {
+            return;
+        }
+        *lists_refused().entry((signal, site)).or_insert(0) += 1;
+        tracing::warn!(
+            tenant_hash = %tenant.to_hex(),
+            signal = signal.key_prefix(),
+            shard,
+            site = site.name(),
+            prefix,
+            error = detail,
+            "the store refused the LIST of a count-index prefix: the count-index grant on cidx/ \
+             is missing from this process's role (see deploy/iam/maintain.json); {}",
+            site.refusal_effect()
+        );
+    }
+}
+
+/// What a `cidx/` LIST of a maintenance pass answered.
+pub(crate) enum CountIndexListing {
+    Listed(Listing),
+    /// The store refused the LIST, so whether the prefix holds an index is
+    /// unknown: a caller that concludes from absence must not read this as
+    /// empty.
+    Refused,
+}
+
+/// LIST the count indexes under `prefix`, a `cidx/` prefix of `shard`
+/// (`(tenant, signal, shard)`). Every `cidx/` LIST of a maintenance pass goes
+/// through here.
+///
+/// A LIST the store refuses as [`StoreError::AccessDenied`] answers
+/// [`CountIndexListing::Refused`], not an error, so the pass still deletes the
+/// data the indexes were derived from. Every other error is returned.
+pub(crate) async fn list_count_indexes(
+    store: &dyn ObjectStoreBackend,
+    refused: &mut RefusedCountIndexLists,
+    site: CountIndexListSite,
+    shard: (&TenantHash, Signal, u32),
+    prefix: &str,
+) -> Result<CountIndexListing> {
+    match list_all_reporting(store, prefix).await {
+        Err(StoreError::AccessDenied(detail)) => {
+            refused.note(site, shard, prefix, &detail);
+            Ok(CountIndexListing::Refused)
+        }
+        listed => Ok(CountIndexListing::Listed(listed?)),
+    }
 }
 
 /// The ingest hour of a key listed under `shard_prefix` (a

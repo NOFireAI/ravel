@@ -47,7 +47,7 @@ use ravel_types::{Signal, TenantHash};
 use crate::bucket::Bucket;
 use crate::clock::Clock;
 use crate::config::CompactorConfig;
-use crate::count_index_gc::{catalog_ref_object, live_index_refs};
+use crate::count_index_gc::{RefusedCountIndexLists, catalog_ref_object, live_index_refs};
 use crate::error::{MaintainError, Result};
 use crate::read_gate::MaintainReadGate;
 use crate::unnamed_marker::{
@@ -226,6 +226,10 @@ pub struct SnapshotReachability {
     /// this is `None` (HEAD loaded anywhere else), the read is neither a first
     /// sight nor a completing read.
     pub(crate) head_stamp: Option<(u64, u64)>,
+    /// The shards this pass has reported a refused `cidx/` LIST for. Held here
+    /// because this cache is the one value a retention pass carries across
+    /// its buckets.
+    pub(crate) refused_cidx_lists: RefusedCountIndexLists,
 }
 
 /// One HEAD read as the erasure completion check's first-sight condition sees

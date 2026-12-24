@@ -1426,7 +1426,8 @@ bucket expires before its sweep runs.
   replicas, take the maximum across them, not the sum.
 - The maintain pass log names why the physical sweep of a bucket was blocked:
   a HEAD-reachability block from a lagging or unreadable fold snapshot, an
-  out-of-window format version, or a legal hold.
+  out-of-window format version, a legal hold, or a refused count-index
+  listing.
 - Cross-read `ravel_maintain_units_stalled` and the age of
   `ravel_catalog_fold_last_success_timestamp_seconds`.
 - `ravel-cli maintain status --tenant <t> --signal <s> --shard <n> --hour <n>`
@@ -1439,6 +1440,7 @@ bucket expires before its sweep runs.
 | HEAD-reachability block | It clears when the fold's retention-frontier reconcile drops the bucket from the live snapshot. If the fold is stalled, fix that first: see [catalog fold stalled](#catalog-fold-stalled). |
 | Out-of-window format version | Use a reader build that covers it. |
 | Legal hold, or a version hold that you set | The hold keeps its bucket past the deadline by design, so this alert fires for as long as the hold stands. Accept the alert for that tenant, or exclude the held tenant from the alert. Do not release a hold to silence a page. |
+| Refused count-index listing (`ravel_maintain_count_index_list_refused_total{site="retention"}` rises) | The bucket's data is deleted; its tombstone, and any count index, stay until the maintain role may list `cidx/`. Add the grant: see [a refused count-index listing](maintenance.md#a-refused-count-index-listing). |
 | None of these, and the lag still climbs | The sweep does not reach the shard. Check that a maintain process runs, and check for a stalled unit. |
 
 ### No bytes reclaimed

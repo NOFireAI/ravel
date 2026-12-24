@@ -137,7 +137,8 @@ use crate::bucket::Bucket;
 use crate::clock::Clock;
 use crate::config::{CompactorConfig, NS_PER_HOUR};
 use crate::count_index_gc::{
-    cidx_bucket_prefix, cidx_shard_prefix, compaction_index, parse_cidx_hour, rewrite_index,
+    CountIndexListSite, CountIndexListing, RefusedCountIndexLists, cidx_bucket_prefix,
+    cidx_shard_prefix, compaction_index, list_count_indexes, parse_cidx_hour, rewrite_index,
     signal_carries_count_indexes,
 };
 use crate::error::{MaintainError, Result};
@@ -5218,7 +5219,8 @@ async fn list_l1_scoped(
 
 /// List a shard's count-index objects (ADR-5255 decision 8), scoped exactly
 /// as [`list_l1_scoped`] scopes the parts beside them. A signal that carries
-/// no count indexes issues no LIST.
+/// no count indexes issues no LIST. A refused LIST ([`list_count_indexes`])
+/// contributes no index, so the parts beside it are still swept.
 async fn list_cidx_scoped(
     store: &dyn ObjectStoreBackend,
     tenant: &TenantHash,
@@ -5229,17 +5231,29 @@ async fn list_cidx_scoped(
     if !signal_carries_count_indexes(signal) {
         return Ok(Vec::new());
     }
-    match hours {
-        None => Ok(list_all(store, &cidx_shard_prefix(tenant, signal, shard)?).await?),
-        Some(hs) => {
-            let mut metas = Vec::new();
-            for hour in hs {
-                let prefix = cidx_bucket_prefix(tenant, signal, shard, *hour)?;
-                metas.extend(list_all(store, &prefix).await?);
-            }
-            Ok(metas)
+    let prefixes = match hours {
+        None => vec![cidx_shard_prefix(tenant, signal, shard)?],
+        Some(hs) => hs
+            .iter()
+            .map(|hour| cidx_bucket_prefix(tenant, signal, shard, *hour))
+            .collect::<Result<Vec<_>>>()?,
+    };
+    let mut refused = RefusedCountIndexLists::default();
+    let mut metas = Vec::new();
+    for prefix in &prefixes {
+        let answer = list_count_indexes(
+            store,
+            &mut refused,
+            CountIndexListSite::Sweep,
+            (tenant, signal, shard),
+            prefix,
+        )
+        .await?;
+        if let CountIndexListing::Listed(listing) = answer {
+            metas.extend(listing.objects);
         }
     }
+    Ok(metas)
 }
 
 /// GET, decode, and key-verify a compaction record (ADR-0010 §7).
