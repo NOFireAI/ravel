@@ -1744,7 +1744,7 @@ index: S1c ran with the route off, so no gate covers a builder there. Its
 output is published without field 12, at the record version its content
 needs, and reported as not built with reason `scatter`
 (`count_index::NOT_BUILT_SCATTER`). Turning `count_index_build` on adds no
-routing rule and takes no unit off the route. Queries read such an output as
+routing rule and takes no unit off the route (since amended: with the scatter builder on it can; see the scatter-budget amendment below). Queries read such an output as
 `missing` and scan it, so the answer is unchanged and only coverage is lost.
 A scatter builder is wired only after its own census cell, with the route on
 and a tenant ingested in real order, reads GO on decision 11's S1c rows.
@@ -1849,7 +1849,7 @@ the scatter route gets a builder (#5340), wired only after its own census
 cell reads GO, as the writer-scope amendment requires. A scatter unit's
 range workers share one `count_index_builder_budget_bytes` equally, as a
 two-level merge's level-2 workers do, so the deduction from the merge
-memory budget stays the budget times the concurrent merges.
+memory budget stays the budget times the concurrent merges (since amended: a scatter unit also reserves the budget in its own ceiling; see the scatter-budget amendment below).
 
 **Decision 12, the flip conditions.**
 
@@ -1866,3 +1866,57 @@ memory budget stays the budget times the concurrent merges.
   - The CLI compat-policy fix lands before the next RLOG part-version bump.
   - The flip pull request states the interim cost: a force-2 re-encoded
     logs output publishes without its index and is scanned.
+
+## Amendment (2026-12-24): the scatter builder's budget and routing (scatter-budget amendment)
+
+<!-- amendment-applies: sections="Amendment (2026-12-19): the writer's scope (writer-scope amendment)|Amendment (2026-12-21): S3's setup, the scatter builder's budget and the flip conditions (S3-setup amendment)" pointer="scatter-budget amendment" -->
+<!-- amendment-supersedes: phrase="takes no unit off the route" pointer="scatter-budget amendment" -->
+<!-- amendment-supersedes: phrase="stays the budget times the concurrent merges" pointer="scatter-budget amendment" -->
+
+Owner decision of 2026-12-24 (#5438). It records how the scatter builder
+wired in #5437 spends its budget, as S5 measured it. The code does not
+change.
+
+**Decision 7, the scatter route's routing.** `ravel-server
+--count-index-build` also turns on the scatter route's builders
+(`CompactorConfig::count_index_scatter_build`).
+
+- With them on, the route takes one `count_index_builder_budget_bytes` out of
+  the unit's resident ceiling before it sizes its range workers
+  (`scatter_index_budget`, `crates/ravel-maintain/src/rlog/scatter.rs`).
+  So the flag can change how many range workers a unit runs.
+- A unit whose ceiling cannot hold the budget and one range worker is refused
+  to the two-level merge as `worker_memory`. That merge then builds and
+  publishes the unit's own index. The writer-scope amendment's "takes no
+  unit off the route" no longer holds when the scatter builder is on.
+
+**Decision 7, the memory budget.** A scatter unit reserves the builder budget
+twice:
+
+- in the merge memory budget, through the part-target deduction of budget
+  times concurrent merges, as the S3-setup amendment says;
+- again inside the unit's own resident ceiling, as above.
+
+Neither reservation changes an answer. The cost is headroom: the route
+sizes its range workers as if the deduction had not been made. The S3-setup
+amendment's "stays the budget times the concurrent merges" is true of the
+part-target deduction only.
+
+**What S5 measured** (#5255 comment 8036753824):
+
+- Under load, every full-hour unit ran 3 range workers and 3 encode tasks
+  with the index on, as with it off (16 units each), with 0 route refusals.
+- After the load, units ran 8 range workers, and every one published its
+  index.
+- Peak resident bytes rose by 116.9 MiB at one unit building at a time.
+
+So the double reservation did not change the route's sizing at the rate S5
+holds, on one n2d-standard-8.
+
+**The owner's decision.** The double reservation stays. Removing one
+reservation is a separate optimisation:
+
+- a code change, measured on its own, with range-worker counts and
+  `worker_memory` refusals compared across arms;
+- it does not gate the default flip (#5269).
+
