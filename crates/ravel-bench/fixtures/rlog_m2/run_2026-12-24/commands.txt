@@ -1,0 +1,119 @@
+# M2 of issue 5201, run 2026-12-24. Binary built from 49aa60e:
+# CARGO_BUILD_JOBS=4 cargo build --release --locked -p ravel-bench --bin rlog_compaction_profile
+# sha256 cb1d71141443fa94ae1798e7123898d52a9288a3e9d03d649f2842fbfaee9fb8
+Linux ravel-fleet-amd64-3 7.0.0-1014-aws #14~24.04.1-Ubuntu SMP PREEMPT Fri Sep 18 21:24:59 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+nproc 16
+MemTotal:       32132564 kB
+loadavg 2.79 2.88 2.41 1/440 1081838
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster > .gate-logs/m2/cluster-A-1.json 2> .gate-logs/m2/cluster-A-1.log   # loadavg 0.61 2.06 2.16
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/m2/scratch-cluster-1 > .gate-logs/m2/cluster-B-1.json 2> .gate-logs/m2/cluster-B-1.log   # loadavg 1.29 2.02 2.14
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster > .gate-logs/m2/cluster-A-2.json 2> .gate-logs/m2/cluster-A-2.log   # loadavg 2.92 2.41 2.27
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/m2/scratch-cluster-2 > .gate-logs/m2/cluster-B-2.json 2> .gate-logs/m2/cluster-B-2.log   # loadavg 1.85 2.27 2.24
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster > .gate-logs/m2/cluster-A-3.json 2> .gate-logs/m2/cluster-A-3.log   # loadavg 3.33 2.64 2.36
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/m2/scratch-cluster-3 > .gate-logs/m2/cluster-B-3.json 2> .gate-logs/m2/cluster-B-3.log   # loadavg 2.13 2.54 2.36
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster > .gate-logs/m2/cluster-A-4.json 2> .gate-logs/m2/cluster-A-4.log   # loadavg 4.35 3.11 2.56
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/m2/scratch-cluster-4 > .gate-logs/m2/cluster-B-4.json 2> .gate-logs/m2/cluster-B-4.log   # loadavg 2.27 2.83 2.51
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster > .gate-logs/m2/cluster-A-5.json 2> .gate-logs/m2/cluster-A-5.log   # loadavg 3.40 3.10 2.61
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/m2/scratch-cluster-5 > .gate-logs/m2/cluster-B-5.json 2> .gate-logs/m2/cluster-B-5.log   # loadavg 1.97 2.80 2.55
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --m2-verdict --m2-fixture cluster --m2-single .gate-logs/m2/cluster-A-1.json --m2-scatter .gate-logs/m2/cluster-B-1.json --m2-single .gate-logs/m2/cluster-A-2.json --m2-scatter .gate-logs/m2/cluster-B-2.json --m2-single .gate-logs/m2/cluster-A-3.json --m2-scatter .gate-logs/m2/cluster-B-3.json --m2-single .gate-logs/m2/cluster-A-4.json --m2-scatter .gate-logs/m2/cluster-B-4.json --m2-single .gate-logs/m2/cluster-A-5.json --m2-scatter .gate-logs/m2/cluster-B-5.json > .gate-logs/m2/cluster-verdict.json
+# exit 1
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster --count-index-build > .gate-logs/m2/cluster-index-A-1.json 2> .gate-logs/m2/cluster-index-A-1.log   # loadavg 3.34 3.11 2.67
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster --count-index-build --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/m2/scratch-cluster-index-1 > .gate-logs/m2/cluster-index-B-1.json 2> .gate-logs/m2/cluster-index-B-1.log   # loadavg 1.69 2.68 2.56
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster --count-index-build > .gate-logs/m2/cluster-index-A-2.json 2> .gate-logs/m2/cluster-index-A-2.log   # loadavg 2.72 2.91 2.65
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster --count-index-build --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/m2/scratch-cluster-index-2 > .gate-logs/m2/cluster-index-B-2.json 2> .gate-logs/m2/cluster-index-B-2.log   # loadavg 1.75 2.68 2.61
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster --count-index-build > .gate-logs/m2/cluster-index-A-3.json 2> .gate-logs/m2/cluster-index-A-3.log   # loadavg 2.33 2.77 2.65
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster --count-index-build --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/m2/scratch-cluster-index-3 > .gate-logs/m2/cluster-index-B-3.json 2> .gate-logs/m2/cluster-index-B-3.log   # loadavg 1.49 2.44 2.55
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --m2-verdict --m2-fixture cluster-index --m2-single .gate-logs/m2/cluster-index-A-1.json --m2-scatter .gate-logs/m2/cluster-index-B-1.json --m2-single .gate-logs/m2/cluster-index-A-2.json --m2-scatter .gate-logs/m2/cluster-index-B-2.json --m2-single .gate-logs/m2/cluster-index-A-3.json --m2-scatter .gate-logs/m2/cluster-index-B-3.json --m2-reference .gate-logs/m2/cluster-verdict.json > .gate-logs/m2/cluster-index-verdict.json
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e  > .gate-logs/m2/profile-A-1.json 2> .gate-logs/m2/profile-A-1.log   # loadavg 2.16 2.55 2.58
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/m2/scratch-profile-1 > .gate-logs/m2/profile-B-1.json 2> .gate-logs/m2/profile-B-1.log   # loadavg 1.60 2.41 2.54
+# exit 1
+.gate-logs/m2/rlog_compaction_profile-49aa60e  > .gate-logs/m2/profile-A-2.json 2> .gate-logs/m2/profile-A-2.log   # loadavg 1.22 2.13 2.43
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/m2/scratch-profile-2 > .gate-logs/m2/profile-B-2.json 2> .gate-logs/m2/profile-B-2.log   # loadavg 1.49 2.14 2.41
+# exit 1
+.gate-logs/m2/rlog_compaction_profile-49aa60e  > .gate-logs/m2/profile-A-3.json 2> .gate-logs/m2/profile-A-3.log   # loadavg 1.50 2.12 2.39
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/m2/scratch-profile-3 > .gate-logs/m2/profile-B-3.json 2> .gate-logs/m2/profile-B-3.log   # loadavg 1.51 2.11 2.37
+# exit 1
+.gate-logs/m2/rlog_compaction_profile-49aa60e --m2-verdict --m2-fixture profile --m2-single .gate-logs/m2/profile-A-1.json --m2-scatter .gate-logs/m2/profile-B-1.json --m2-single .gate-logs/m2/profile-A-2.json --m2-scatter .gate-logs/m2/profile-B-2.json --m2-single .gate-logs/m2/profile-A-3.json --m2-scatter .gate-logs/m2/profile-B-3.json > .gate-logs/m2/profile-verdict.json
+# exit 1
+.gate-logs/m2/rlog_compaction_profile-49aa60e --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 600 --scratch-dir .gate-logs/m2/scratch-profile-B600-1 > .gate-logs/m2/profile-B600-1.json 2> .gate-logs/m2/profile-B600-1.log   # loadavg 1.73 2.28 2.42
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 600 --scratch-dir .gate-logs/m2/scratch-profile-B600-2 > .gate-logs/m2/profile-B600-2.json 2> .gate-logs/m2/profile-B600-2.log   # loadavg 2.84 2.59 2.52
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 600 --scratch-dir .gate-logs/m2/scratch-profile-B600-3 > .gate-logs/m2/profile-B600-3.json 2> .gate-logs/m2/profile-B600-3.log   # loadavg 3.70 2.94 2.65
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --fields 8 > .gate-logs/m2/fields8-A-1.json 2> .gate-logs/m2/fields8-A-1.log   # loadavg 3.86 3.18 2.75
+# exit 1
+.gate-logs/m2/rlog_compaction_profile-49aa60e --fields 8 --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/m2/scratch-fields8-B-1 > .gate-logs/m2/fields8-B-1.json 2> .gate-logs/m2/fields8-B-1.log   # loadavg 2.88 3.00 2.70
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --fields 8 > .gate-logs/m2/fields8-A-2.json 2> .gate-logs/m2/fields8-A-2.log   # loadavg 2.34 2.87 2.66
+# exit 1
+.gate-logs/m2/rlog_compaction_profile-49aa60e --fields 8 --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/m2/scratch-fields8-B-2 > .gate-logs/m2/fields8-B-2.json 2> .gate-logs/m2/fields8-B-2.log   # loadavg 1.88 2.72 2.62
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --fields 8 > .gate-logs/m2/fields8-A-3.json 2> .gate-logs/m2/fields8-A-3.log   # loadavg 2.78 2.89 2.68
+# exit 1
+.gate-logs/m2/rlog_compaction_profile-49aa60e --fields 8 --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/m2/scratch-fields8-B-3 > .gate-logs/m2/fields8-B-3.json 2> .gate-logs/m2/fields8-B-3.log   # loadavg 2.61 2.86 2.68
+# exit 0
+.gate-logs/m2/rlog_compaction_profile-49aa60e --m2-verdict --m2-fixture fields8 --m2-single .gate-logs/m2/fields8-A-1.json --m2-scatter .gate-logs/m2/fields8-B-1.json --m2-single .gate-logs/m2/fields8-A-2.json --m2-scatter .gate-logs/m2/fields8-B-2.json --m2-single .gate-logs/m2/fields8-A-3.json --m2-scatter .gate-logs/m2/fields8-B-3.json > .gate-logs/m2/fields8-verdict.json
+# exit 1
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster --inputs 920 > .gate-logs/m2/cluster4x-A-1.json 2> .gate-logs/m2/cluster4x-A-1.log   # loadavg 2.51 2.83 2.67
+# exit 101
+.gate-logs/m2/rlog_compaction_profile-49aa60e --shape cluster --inputs 920 --scatter --scatter-min-unit-rows 1 --scatter-scratch-need-percent 300 --scratch-dir .gate-logs/m2/scratch-cluster4x-B-1 > .gate-logs/m2/cluster4x-B-1.json 2> .gate-logs/m2/cluster4x-B-1.log   # loadavg 5.56 3.81 3.02
+# exit 1
+
+# Notes on this run.
+#
+# Verdicts: cluster INCONCLUSIVE, cluster-index HIT, profile REFUSED (not a
+# hit), fields8 INCONCLUSIVE. Overall INCONCLUSIVE.
+#
+# cluster4x has no verdict document. Its arm A cannot run: at 920 inputs the
+# plan is a cursor merge and compact_bucket refuses the bucket
+# (GeometryUnsupported, predicted_decoded_rows 15528349081). Arm B ran once:
+# 18.716 us per row, merge_read_mode cursor, scatter_widened false.
+#
+# The B600 runs are profile arm B at 600 percent scratch need, report only:
+# cpu_us_per_input_row 36.185, 35.586, 35.715 (median 35.715, r 1.063 against
+# the profile single-level median 33.594); scratch over stored 5.006; output
+# identity equal to arm A.
+#
+# A first set of cluster runs used a binary built from 8c217ee: single
+# 25.574 25.507 25.431 25.469 25.182, scatter 18.698 18.383 19.047 18.681
+# 18.861, r 0.7341, INCONCLUSIVE. Its cluster-index B-1 then failed the
+# encode section check, which did not allow for the count index. The binary
+# was fixed and each fixture above was run from 49aa60e.
+#
+# Exploratory, not part of any verdict, cluster fixture, one run each
+# (cpu_us_per_input_row):
+#   scatter, --merge-resident-ceiling-bytes 4294967296 (cursor plan) 16.725
+#   --features compaction-jemalloc, single-level                     20.728
+#   --features compaction-jemalloc, scatter                          16.139
+#   --features compaction-jemalloc, scatter, 4 GiB ceiling           16.213
+#
+# The four verdict documents were produced by the verdict mode of commit
+# 49aa60e; the later fix round changed the verdict mode and its tests, and
+# which encode sections a run with a count index reports and checks. It ran
+# no measurement. Recomputation of every committed verdict from its per-run
+# values gives the same verdicts; the fields the documents do not carry per
+# run (output identity, build profile, config, host, workload, widening,
+# object count) are taken as passing in that recomputation, and the scatter
+# and fallback row counts and the run checks are inferred from each run's
+# fallback_reason and surprises.
