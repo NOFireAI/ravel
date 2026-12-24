@@ -4472,8 +4472,8 @@ the finished buckets and retries this one.
 | `publish_lifetime_above_compat` | `sys/compat` records a `max_publish_lifetime` below the run's compaction lifetime, 1 h. | No `ravel-cli` command changes the recorded value. A run without `--count-index-build` re-encodes without an index. |
 | `compat_record_missing` | `sys/compat` was deleted during the run. | Restore it, then rerun. |
 
-A `fence_failed` refusal, or a `view_stale` one raised when the index is put,
-comes after the bucket's compaction claim is taken, and the claim is kept
+A `fence_failed` refusal, or a `view_stale` one raised at a part, index or
+record PUT, comes after the bucket's compaction claim is taken, and the claim is kept
 until its lease runs out. A rerun before then reports that bucket as
 `claim_skipped` and retries it on a later run. The other refusals come
 before the claim.

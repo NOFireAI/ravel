@@ -3122,8 +3122,9 @@ enum MaintainCommand {
         /// `count index build off: <reason>` and re-encodes without an index.
         /// A `sys/compat` it cannot read refuses the run before it migrates
         /// anything: a transient error is retried, with no attempt started more
-        /// than 15 s after the first; any other is not. Where it builds, the re-encodes run under the store's compat
-        /// policy, so the run is refused, with exit 5, unless the target
+        /// than 15 s after the first; any other is not. Where it builds, the
+        /// re-encodes run under the store's compat policy, so the run is
+        /// refused, with exit 5, unless the target
         /// version is the family's active write version, `--dry-run` included.
         /// A refusal at a bucket of the walk prints the report so far, then a
         /// `compat_refused:` line, and exits 5. A bucket the walk migrates from L0
