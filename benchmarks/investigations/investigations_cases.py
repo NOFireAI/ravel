@@ -8138,6 +8138,29 @@ FINISHED=1
         self.assertNotIn("STEP ", text2)
         self.assertIn("'--has space' is not a single --flag token", text2)
 
+    def test_extra_flags_naming_count_index_reads_refused_before_anything_runs(self):
+        # run.sh passes --count-index-reads=false itself; the flag in extra_flags,
+        # bare or with a value, ends the run before any step.
+        for i, flag in enumerate(("--count-index-reads", "--count-index-reads=true")):
+            toml = self.local_smoke_toml_with(f'extra_flags = ["{flag}"]\n', suffix=f"cir{i}")
+            code, text = run_sh("local", toml, self.path(f"out-cir{i}"))
+            self.assertEqual(code, 1, text)
+            self.assertNotIn("STEP ", text)
+            self.assertIn(f"run.toml server.extra_flags names {flag}", text)
+
+    def test_a_server_refusing_count_index_reads_false_ends_the_run_after_the_build(self):
+        # The probe after the build: a server that refuses
+        # --count-index-reads=false (one from before the count-index default
+        # flip) ends the run there, before any state, naming box.sha.
+        out = self.path("out-cir-probe")
+        p = subprocess.run([BASH, os.path.join(BOX, "run.sh"), "--dry-run", "--lane", "s3", "--run-toml",
+                            os.path.join(BOX, "run.example.toml"), "--out", out], capture_output=True, text=True,
+                           env=dict(os.environ, INV_DRY_RUN_FAIL="--count-index-reads=false --help"))
+        text = p.stdout + p.stderr
+        self.assertEqual(p.returncode, 1, text)
+        self.assertIn("ravel-server refuses --count-index-reads=false", text)
+        self.assertNotIn("state:", " ".join(self.steps(text)))
+
     # Two statements for the death cases: a_fetch with a warm repeat after its
     # cold tries, b_fetch cold only, so a death can land on the last cold try,
     # on the warm call, or before another statement's cold calls.

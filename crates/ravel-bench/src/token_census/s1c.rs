@@ -501,12 +501,12 @@ fn resolve_server(host: &ServerHost, flags: &[&str]) -> Result<ServerResolution,
 
 /// The part settings `ravel-server` derives at startup with default flags on
 /// `host`, with the count-index writer on ([`resolve_server`]). A parse of
-/// no flags gives the writer-off memory target; a parse of
+/// `--count-index-build=false` gives the writer-off memory target; a parse of
 /// `--count-index-build` alone gives the writer-on target and the config, the
 /// server having deducted the builder budget over the unit concurrency from
 /// the merge memory budget itself (ADR-5255 decision 7).
 pub fn derive_default_server_parts(host: ServerHost) -> Result<DefaultServerParts, String> {
-    let writer_off = resolve_server(&host, &[])?.target;
+    let writer_off = resolve_server(&host, &["--count-index-build=false"])?.target;
     let ServerResolution {
         cli,
         performance,

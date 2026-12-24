@@ -1434,36 +1434,55 @@ maintain pods ([Kubernetes guide](../kubernetes.md#withholding-stamp-sums)).
 ## Count index switches
 
 The logs count index has one switch for its writer and one for its
-reader. Both are off by default.
+reader. Both are on by default in `ravel-server`.
 
 | Flag | Env | Default | What it does |
 |---|---|---|---|
-| `--count-index-build` | `RAVEL_COUNT_INDEX_BUILD` | off | The maintenance loop builds a count index while it compacts a logs bucket and publishes it with the output. This server flag is the only writer switch: `ravel-cli maintain` has none. |
-| `--count-index-reads` | `RAVEL_COUNT_INDEX_READS` | off | `SELECT count(*) FROM logs WHERE has_word(body, '<word>')` is answered from the index for the outputs it covers ([query engine](../../query-engine.md#the-sql-shortcut---count-index-reads)). |
+| `--count-index-build` | `RAVEL_COUNT_INDEX_BUILD` | on | The maintenance loop builds a count index while it compacts a logs bucket and publishes it with the output, in a store where an index can be published (below). This server flag is the only writer switch: `ravel-cli maintain` has none and builds no index. |
+| `--count-index-reads` | `RAVEL_COUNT_INDEX_READS` | on | `SELECT count(*) FROM logs WHERE has_word(body, '<word>')` is answered from the index for the outputs it covers ([query engine](../../query-engine.md#the-sql-shortcut---count-index-reads)). |
 
-`RAVEL_COUNT_INDEX_BUILD` takes `true` or `false`; any other value, `1`
-included, is refused at startup.
+To turn one off, pass `--count-index-build=false` or
+`--count-index-reads=false`, or set its variable to `false`. A flag with no
+value means `true`. Each variable takes `true` or `false`; any other value,
+`1` included, is refused at startup. With the build off, new outputs get no
+index, and the indexes already published stay valid and leave with their
+outputs. With the reads off, every such count scans.
 
-An index is published only when the `didx` family is activated in
+**The build runs only where it can publish.** An index is published only
+when `didx` is active at 1 and `compaction-record` is active at 3 in
 `sys/compat` ([Activating the count
-index](maintenance.md#activating-the-count-index-didx)). With
-`--count-index-build` on and `didx` not activated, each output publishes
-without its index and the compaction completes.
+index](maintenance.md#activating-the-count-index-didx)). The server reads
+`sys/compat` once at startup, and otherwise runs with the build off: no
+builder runs, no memory is deducted, and each output publishes without an
+index. One line then names the reason, `count index build off: <reason>`,
+at WARN when `sys/compat` could not be read and at INFO otherwise:
 
-The flag has effect only in a process that runs the maintenance loop
-(`--mode maintain`, or `--mode all` without `--disable-maintenance`),
-because that loop is where the compat policy a publication checks is
-installed. A compaction without an installed compat policy publishes no
-index and reports reason `no_policy`. The scatter route
+| Reason | What to do |
+|---|---|
+| `didx is not active in sys/compat` | Activate `didx`, then restart the server. |
+| `didx is active at version N, which this build does not write` | Run a release that writes that version. |
+| `compaction-record is active at N in sys/compat, and a record naming an index needs 3` | Activate `compaction-record` up to 3, then restart the server. |
+| `compaction-record is active at version N, which this build does not write` | Run a release that writes that version: this one's compactions are refused on that store. |
+| `no compat policy: sys/compat is absent` | Run `compat init` and the activations, then restart the server. |
+| `no compat policy: no deployment key (--tenant-hash-key-file) to read sys/compat with` | None on an unkeyed bucket: it has no compat policy, so it publishes no index. |
+| `sys/compat could not be read: <error>` | The build stays off until the next restart, even where an index could be published. A transient store error or a clock-skew refusal is retried only while the startup deadline (`--startup-store-deadline`) has time left. That deadline runs from process start and the earlier startup checks share it, so a failure late in it gets no retry. Any other error ends the read at once, without a retry: access denied, a permanent store error, a record that does not verify, or one newer than this build reads. Fix the cause, then restart the server. |
+| `this process does not run the maintenance loop` | None: `--mode gateway`, `--mode query` and `--disable-maintenance` compact nothing. |
+
+The server decides this at startup only, because the part memory target is
+derived from it. An activation made while the server runs starts
+the build at the next restart. With `--count-index-build=false` the server
+does not read `sys/compat` for this and logs no such line.
+
+The scatter route
 (`--maintain-rlog-scatter`, on by default in the maintenance loop) builds
 and publishes the index of the outputs it writes on the same conditions. Its
 range workers share one 160 MiB builder budget, which the route takes out of
-the unit's memory ceiling before it sizes them, so with the switch on a unit
+the unit's memory ceiling before it sizes them, so with the build on a unit
 can run fewer range workers, or fall back to the two-level merge as
 `worker_memory`
 ([One-pass scatter route](maintenance.md#one-pass-scatter-route-on-by-default-in-ravel-server)).
 
-`--count-index-build` takes memory from the part size. With it on, 160 MiB
+The build takes memory from the part size. While it is on, 160 MiB
 per concurrent merge (times `--maintain-unit-concurrency`, 640 MiB at the
 default 4) is deducted from the merge memory budget before the log part
 memory target is derived. Where the memory share binds (budget / 8 /
@@ -1471,8 +1490,14 @@ merges), the target drops by 20 MiB at any concurrency. An explicit
 `--maintain-l1-part-memory-target-bytes` is not changed, and a derived
 target already at its 256 MiB floor stays there, so on such a host the
 builders' memory adds to the process's. The startup line `performance
-default resolved` carries `count_index_build` and
-`count_index_deduction_bytes`.
+default resolved` carries `count_index_build`, as resolved against
+`sys/compat`, and `count_index_deduction_bytes`.
+
+**A force-2 re-encode publishes without its index.** `ravel-cli maintain
+migrate --reencode-compaction-parts` is the only command that runs one, and
+`ravel-cli` installs no compat policy and keeps the build off. A logs output
+it re-encodes therefore loses its index, and counts over it are scanned
+until a later rewrite builds one. The answers do not change.
 
 ## Retention and garbage-collection configuration
 

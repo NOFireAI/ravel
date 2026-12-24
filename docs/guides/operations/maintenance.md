@@ -1306,7 +1306,7 @@ inputs' footers is such an error, not a refusal.
 | `column_overflow` | A gathered row carries a residual attribute with no column in its input object. |
 | `column_pairs` | The unit holds more distinct dynamic column `(name, type)` pairs than the writer's column cap. |
 | `carry_over_budget` | A stream would carry more than the window budget into its next window. |
-| `worker_memory` | One worker of the spill or the build does not fit the merge's resident ceiling, or a configured `level2_workers` count does not. With `--count-index-build` on, the count-index builder budget (160 MiB) is taken out of that ceiling before the build's workers are sized. `detail` names the stage, the workers and the bytes they need. |
+| `worker_memory` | One worker of the spill or the build does not fit the merge's resident ceiling, or a configured `level2_workers` count does not. With the [count-index build](#activating-the-count-index-didx) on, the count-index builder budget (160 MiB) is taken out of that ceiling before the build's workers are sized. `detail` names the stage, the workers and the bytes they need. |
 | `estimate_over_lifetime` | With unit admission on, the elapsed time plus the route's own estimate (`rows * 13.1 / min(spill workers, share) + rows * 7.6 / min(range workers, share)` microseconds, the route model of the deadline section below), at the route's spill and range worker counts, passes `max_compaction_lifetime`. Under `--maintain-unit-cpu-budget` the estimate is that section's budgeted model, `rows * 13.1 / min(spill workers, share) + rows * 20.1 / share` microseconds. `detail` names the worker counts and both times in milliseconds. |
 
 The spill writes one fragment per stream per group of inputs, so a unit whose
@@ -1340,7 +1340,7 @@ between them. For a unit on the low-priority pool
 (`--maintain-unit-cpu-low-priority`, below) the limit is one more than the
 physical cores under the process's affinity mask, counted up to the usable
 cores, where that is above the core share. The build gives each range worker an equal share `U / W`.
-With `--count-index-build` on, the count-index builder budget (160 MiB) is
+With the count-index build on, the count-index builder budget (160 MiB) is
 taken out of `U` before that division, and the range workers' index builders
 share it equally.
 A quarter of that share is kept for the ordering window, and the rest must
@@ -4817,23 +4817,27 @@ so `compat status` lists no `didx` family on a store until it is
 activated, and an existing store's `init` sees no difference. In this
 release compaction, `maintain migrate`, the erasure rewrite and the force-2
 re-encode write an index only when `didx` is active at 1 and their
-`count_index_build` switch is on. The switch is
-off by default. `ravel-server --count-index-build`
-(`RAVEL_COUNT_INDEX_BUILD=true`) is the only way to turn it on, and it
+`count_index_build` switch is on. In `ravel-server` the switch,
+`--count-index-build` (`RAVEL_COUNT_INDEX_BUILD`), is on by default;
+`--count-index-build=false` turns it off. It
 acts only in a process that runs the maintenance loop (`--mode maintain`,
 or `--mode all` without `--disable-maintenance`). `ravel-cli maintain`
-has no such switch: `compact-bucket`, `compact-tenant` and `migrate`
-write no index. A compaction also needs the compat policy the maintenance
-loop installs: one without an installed policy publishes no index and
-reports reason `no_policy`. With the switch on and `didx` not active,
-each output publishes without its index and the compaction completes. The
+has no such switch and keeps the build off: `compact-bucket`,
+`compact-tenant` and `migrate` write no index.
+
+The server decides at startup whether the build runs. It reads `sys/compat`
+once and builds only when `didx` is active at 1 and `compaction-record` is
+active at 3. Otherwise it logs one line, `count index build off: <reason>`,
+runs no builder and deducts no memory
+([Count index switches](configuration.md#count-index-switches) lists the
+reasons). **So activating `didx` starts no index on a running server:
+restart every process that runs the maintenance loop after the last step
+below, and its compactions then publish indexes.** The
 switch and these conditions are the same on every compaction route: an
 output the [scatter route](#one-pass-scatter-route-on-by-default-in-ravel-server)
 writes publishes its index as a single-level or two-level output does.
-So activating `didx` changes nothing a server or CLI run emits until a
-server with the switch on compacts.
 
-The switch reserves memory for the index builders. With it on, the
+The build reserves memory for the index builders. While it is on, the
 builder budget, 160 MiB per concurrent merge, is deducted from the merge
 memory budget before the log part memory target is derived: 160 MiB times
 `--maintain-unit-concurrency` (640 MiB at the default 4), also for the
@@ -4841,7 +4845,7 @@ units the scatter route writes. An explicit
 `--maintain-l1-part-memory-target-bytes` is not changed. Where the derived target
 sits at its 256 MiB floor, the deduction does not lower it, so the builders'
 memory adds to the process's there. The server's
-startup line `performance default resolved` names the switch as
+startup line `performance default resolved` names the resolved switch as
 `count_index_build` and the bytes taken from the budget as
 `count_index_deduction_bytes`, 0 when the target is the flag's or the
 fallback.
@@ -4866,7 +4870,8 @@ step.
 | `compat activate --family compaction-record --version 2`, if it is at 1 | unchanged: a plain compaction writes version 1, a `--reencode-compaction-parts` run version 2 |
 | `compat activate --family compaction-record --version 3` | unchanged: no record carries an index yet |
 | `compat activate --family rewrite-record --version 2` | unchanged: an erasure rewrite still writes version 1 |
-| `compat activate --family didx --version 1` | unchanged from a server run with `--count-index-build` off, the default, and from any `ravel-cli` run; with the server's `--count-index-build`, its maintenance loop's compaction writes version 3 compaction records with an index |
+| `compat activate --family didx --version 1` | unchanged until a restart, from a server run with `--count-index-build=false`, and from any `ravel-cli` run |
+| Restart every `ravel-server` that runs the maintenance loop | its compaction writes version 3 compaction records with an index |
 
 The first `didx` activation inserts the family's entry at version 1.
 `compat activate` refuses `--version 0` for any family (`ZeroTarget`), and
@@ -4887,13 +4892,16 @@ in `--json`. So:
    build reads.
 2. From that activation on, roll forward only. In a release with the
    writer wired, turn its `count_index_reads` and `count_index_build`
-   switches off first, which returns every statement to the scan and stops
+   switches off first (`--count-index-reads=false` and
+   `--count-index-build=false`), which returns every statement to the scan and stops
    new indexes, then ship a release at or above this one that carries the
    fix.
 
 A force 2 re-encode (`--reencode-compaction-parts`) runs with
 `compaction-record` active at 2 or 3, so this activation order does not
-stop the RLOG migration it exists for.
+stop the RLOG migration it exists for. It runs only through `ravel-cli
+maintain migrate`, which installs no compat policy, so a logs output it
+re-encodes publishes without its index and counts over it are scanned.
 
 ### A writer below a recorded format floor
 

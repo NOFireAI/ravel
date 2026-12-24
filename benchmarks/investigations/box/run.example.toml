@@ -55,7 +55,9 @@ baseline = false
 mixed_wait_max_minutes = 70
 
 [box]
-# The commit to build and measure, a full 40-character SHA.
+# The commit to build and measure, a full 40-character SHA, at or after the
+# count-index default flip: run.sh starts every server with
+# --count-index-reads=false and ends the run after the build if it refuses.
 sha = "FILL-IN-COMMIT"
 repo_url = "https://github.com/NOFireAI/ravel.git"
 region = "us-east-1"
@@ -103,7 +105,9 @@ shards = 8
 # evaluation, no word splitting and no globbing, so a flag that takes a
 # value is one "--flag=value" element, not two. An element that contains
 # whitespace or does not start with "--" ends the run before any step
-# (FAILED naming run.toml server.extra_flags, exit 1).
+# (FAILED naming run.toml server.extra_flags, exit 1). run.sh adds
+# --count-index-reads=false after these itself, so naming that flag here
+# ends the run before any step.
 # extra_flags = ["--sql-max-query-bytes=1048576"]
 
 [hits]

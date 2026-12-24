@@ -715,8 +715,8 @@ Deletion bounds (ADR-5255 decision 8, amending ADR-4747 decision (e)):
 
 Compaction, `migrate`, the erasure rewrite and the force-2 re-encode
 (`--reencode-compaction-parts`) of a logs output write an index, and a
-record naming it, only with `count_index_build` on, which
-`ravel-server --count-index-build` sets for the maintenance loop and no
+record naming it, only with `count_index_build` on, which `ravel-server`
+sets for the maintenance loop by default (`--count-index-build`) and no
 `ravel-cli` command sets, and with `didx` active (ADR-5255 decisions 6, 8
 and 12). Compaction, `migrate` and the force-2 re-encode also need
 `compaction-record` active at 3, and the erasure rewrite a `rewrite-record`

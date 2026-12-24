@@ -1,10 +1,11 @@
-//! `RAVEL_COUNT_INDEX_BUILD`, the environment spelling of
-//! `--count-index-build` (ADR-5255 decision 7), reaches the
-//! `CompactorConfig` `resolve_compactor_config` builds. clap reads the
-//! variable from the process environment, and setting it in this process
+//! `RAVEL_COUNT_INDEX_BUILD` and `RAVEL_COUNT_INDEX_READS`, the environment
+//! spellings of `--count-index-build` and `--count-index-reads` (ADR-5255
+//! decisions 7 and 12), reach the `CompactorConfig` `resolve_compactor_config`
+//! builds and the `QueryBudgets` `query_budgets` builds. clap reads the
+//! variables from the process environment, and setting one in this process
 //! would leak into every other test, so the resolution runs in a child
 //! process (this same test binary, re-run with [`CHILD_ENV`] set) and the
-//! parent reads the value the child printed.
+//! parent reads the values the child printed.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -15,24 +16,27 @@ use ravel_server::config::{Cli, HostProfile};
 
 /// Set in the child's environment: the child resolves and prints instead of
 /// spawning another child.
-const CHILD_ENV: &str = "RAVEL_COUNT_INDEX_BUILD_FLAG_CHILD";
+const CHILD_ENV: &str = "RAVEL_COUNT_INDEX_FLAG_CHILD";
 
-/// The child's output line, followed by the resolved value.
-const MARKER: &str = "resolved count_index_build=";
+/// The child's output line, followed by the resolved values.
+const MARKER: &str = "resolved count index switches: ";
 
 /// The child test's name, which the parent passes to `--exact`.
-const CHILD_TEST: &str = "child_prints_the_resolved_switch";
+const CHILD_TEST: &str = "child_prints_the_resolved_switches";
 
-/// In the child, resolves the compactor config of a `ravel-server` started
-/// with no flags under this process's environment and prints its
-/// `count_index_build`, or `refused` when the parse refuses the environment;
+const BUILD: &str = "RAVEL_COUNT_INDEX_BUILD";
+const READS: &str = "RAVEL_COUNT_INDEX_READS";
+
+/// In the child, resolves the compactor config and the query budgets of a
+/// `ravel-server` started with no flags under this process's environment and
+/// prints both switches, or `refused` when the parse refuses the environment;
 /// outside the child it does nothing.
 #[test]
-fn child_prints_the_resolved_switch() {
+fn child_prints_the_resolved_switches() {
     if std::env::var_os(CHILD_ENV).is_none() {
         return;
     }
-    let cli = match Cli::try_parse_from(["ravel-server", "--mode", "maintain"]) {
+    let cli = match Cli::try_parse_from(["ravel-server"]) {
         Ok(cli) => cli,
         Err(e) => {
             println!("{MARKER}refused");
@@ -48,21 +52,26 @@ fn child_prints_the_resolved_switch() {
     let config = cli
         .resolve_compactor_config(&gc_runtime, &performance)
         .expect("compactor config");
-    println!("{MARKER}{}", config.count_index_build);
+    let budgets = cli.query_budgets(&performance).expect("query budgets");
+    println!(
+        "{MARKER}build={} reads={}",
+        config.count_index_build, budgets.count_index_reads
+    );
 }
 
-/// What the child resolved with `RAVEL_COUNT_INDEX_BUILD` set to `value`, or
-/// removed for `None`: `true`, `false` or `refused`.
-fn resolved_with(value: Option<&str>) -> String {
+/// What the child resolved with `variable` set to `value`, or with neither
+/// variable set for `None`.
+fn resolved_with(setting: Option<(&str, &str)>) -> String {
     let exe = std::env::current_exe().expect("test binary path");
     let mut command = Command::new(exe);
     command
         .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads", "1"])
-        .env(CHILD_ENV, "1");
-    match value {
-        Some(v) => command.env("RAVEL_COUNT_INDEX_BUILD", v),
-        None => command.env_remove("RAVEL_COUNT_INDEX_BUILD"),
-    };
+        .env(CHILD_ENV, "1")
+        .env_remove(BUILD)
+        .env_remove(READS);
+    if let Some((variable, value)) = setting {
+        command.env(variable, value);
+    }
     let output = command.output().expect("child runs");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -80,15 +89,23 @@ fn resolved_with(value: Option<&str>) -> String {
     values[0].to_string()
 }
 
-/// Unset gives false, `true` gives true and `false` gives false; any other
-/// value, `1` included, is refused at the parse.
+/// With neither variable set both switches are on; each variable moves its
+/// own switch alone, and any value but `true` and `false`, `1` included, is
+/// refused at the parse.
 #[test]
-fn count_index_build_env_reaches_the_compactor() {
+fn count_index_env_reaches_the_compactor_and_the_query_budgets() {
     if std::env::var_os(CHILD_ENV).is_some() {
         return;
     }
-    assert_eq!(resolved_with(None), "false");
-    assert_eq!(resolved_with(Some("true")), "true");
-    assert_eq!(resolved_with(Some("false")), "false");
-    assert_eq!(resolved_with(Some("1")), "refused");
+    assert_eq!(resolved_with(None), "build=true reads=true");
+    for (setting, want) in [
+        ((BUILD, "true"), "build=true reads=true"),
+        ((BUILD, "false"), "build=false reads=true"),
+        ((BUILD, "1"), "refused"),
+        ((READS, "true"), "build=true reads=true"),
+        ((READS, "false"), "build=true reads=false"),
+        ((READS, "1"), "refused"),
+    ] {
+        assert_eq!(resolved_with(Some(setting)), want, "{setting:?}");
+    }
 }

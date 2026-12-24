@@ -445,10 +445,18 @@ load_config() {
   # "--flag=*" reaches the server as written.
   local flag
   while IFS= read -r flag; do
+    case "$flag" in
+      --count-index-reads | --count-index-reads=*)
+        fail "run.toml server.extra_flags names $flag; run.sh passes --count-index-reads=false itself" ;;
+    esac
     [ -z "$flag" ] || SERVER_EXTRA+=("$flag")
   done <<EOF
 $extra_flags
 EOF
+  # The has_word count statements measure the scan; the server's default
+  # answers them from the count index. On every server start_server launches,
+  # and in the stamped server_flags.
+  SERVER_EXTRA+=(--count-index-reads=false)
   RQ_STATS="${RQ_STATS:-1}"
   if [ "$LANE" = s3 ]; then
     SHA="$(cfg box.sha)" || fail "run.toml box.sha"
@@ -614,6 +622,11 @@ step_bootstrap() {
       build="prebuilt binaries from --bin-dir; README.md \"Local lane\" gives the build" \
       ravel_cli_sha256="$(sha256 "$BIN")" ravel_server_sha256="$(sha256 "$SERVER_BIN")"
   fi
+  # Every server start passes --count-index-reads=false. A server from before
+  # the count-index default flip takes no value there and would refuse its
+  # command line only at the first measurement, so ask it here.
+  run "$SERVER_BIN" --count-index-reads=false --help >/dev/null 2>&1 \
+    || fail "ravel-server refuses --count-index-reads=false: box.sha (or --bin-dir) must be at or after the count-index default flip"
 }
 
 sha256() {

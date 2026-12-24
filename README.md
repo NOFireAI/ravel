@@ -195,6 +195,15 @@ is also in the 0.39.0 image the quickstart pins. Query surfaces serve in
 
 - SQL tables: `samples` (metrics, without native histograms, which PromQL
   serves), `logs`, `spans`, `alerts`, and `audit`.
+- `SELECT count(*) FROM logs WHERE has_word(body, '<word>')`, alone or with a
+  `ts` range, is answered from a count index in place of a scan, for the
+  compacted hours an index covers. The word is one token; any other filter,
+  aggregate or phrase scans, and so does an hour with no index. The answer is
+  the scan's either way. `ravel-server` reads and builds the index by default,
+  and builds it only once an operator has activated the `didx` format family
+  and restarted the server
+  ([Count index switches](docs/guides/operations/configuration.md#count-index-switches),
+  [the shapes it serves](docs/query-engine.md#the-sql-shortcut---count-index-reads)).
 - PromQL reads logs through the reserved `ravel_log_lines` and
   `ravel_log_bytes` names
   ([PromQL over logs](docs/guides/query.md#promql-over-logs)).

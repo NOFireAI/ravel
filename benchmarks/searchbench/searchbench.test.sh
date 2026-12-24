@@ -440,7 +440,7 @@ check "start: with no cache mode the tail-only flags are each set once in the ar
   tail_cache_argv "$TMP/argv-start"
 check "start: with no cache mode stamps the tail-only flags as its own, and no extra flags" \
   eq "$(grep ' start n=' "$STATE/stamps.log" | tail -n 1 | sed 's/\\ / /g; s/.* 127\.0\.0\.1:[0-9]* //')" \
-  "$TAIL_FLAGS --mode query cache_mode=tail count_index_reads=false extra=''"
+  "$TAIL_FLAGS --count-index-reads=false --mode query cache_mode=tail count_index_reads=false extra=''"
 check "README: gives the tail mode's flags as start passes them" \
   eval 'grep "^| .RAVEL_SB_CACHE_MODE. |" "$ADAPTER/README.md" | grep -qF -- "\`tail\` (the default): \`$TAIL_FLAGS\`"'
 "$ADAPTER/stop"
@@ -610,13 +610,13 @@ mode_case() {
 }
 # Catches: a default that is warm, whose hot tries the kit's judge would count
 # as leaks (ADR-5087 decision 2).
-mode_case "with neither variable set" "" "" "$TAIL_FLAGS" "cache_mode=tail count_index_reads=false"
-mode_case "tail with reads false" tail false "$TAIL_FLAGS" "cache_mode=tail count_index_reads=false"
+mode_case "with neither variable set" "" "" "$TAIL_FLAGS --count-index-reads=false" "cache_mode=tail count_index_reads=false"
+mode_case "tail with reads false" tail false "$TAIL_FLAGS --count-index-reads=false" "cache_mode=tail count_index_reads=false"
 mode_case "tail with reads true" tail true "$TAIL_FLAGS --count-index-reads" "cache_mode=tail count_index_reads=true"
 # Catches: a warm mode that still passes any cache flag of the adapter's.
-mode_case "warm with reads false" warm false "" "cache_mode=warm count_index_reads=false"
+mode_case "warm with reads false" warm false "--count-index-reads=false" "cache_mode=warm count_index_reads=false"
 mode_case "warm with reads true" warm true "--count-index-reads" "cache_mode=warm count_index_reads=true"
-mode_case "cold with reads false" cold false "$COLD_FLAGS" "cache_mode=cold count_index_reads=false"
+mode_case "cold with reads false" cold false "$COLD_FLAGS --count-index-reads=false" "cache_mode=cold count_index_reads=false"
 mode_case "cold with reads true" cold true "$COLD_FLAGS --count-index-reads" "cache_mode=cold count_index_reads=true"
 refuse_case "a cache mode that is not tail, warm or cold" "" RAVEL_SB_CACHE_MODE=hot "RAVEL_SB_CACHE_MODE"
 refuse_case "a reads value that is neither true nor false" "" RAVEL_SB_COUNT_INDEX_READS=on "RAVEL_SB_COUNT_INDEX_READS"

@@ -33,6 +33,9 @@
 //! retry bound come from a [`StartupClock`], so tests drive the deadline
 //! without waiting.
 //!
+//! One read retried here does not refuse startup when it fails for good:
+//! [`read_compat_record`], whose caller runs without the count-index build.
+//!
 //! `/readyz` cannot report ready during a retry: the main HTTP listener binds
 //! only after every site here has passed, and the `--listen-health` listener,
 //! which binds after [`run_startup_store_checks`] returns, answers 503 until
@@ -45,9 +48,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use ravel_catalog::compat::{CompatError, CompatKeys, read_compat};
 use ravel_maintain::GcConfigValues;
 use ravel_object_store::s3::S3Store;
 use ravel_object_store::{GetRange, KmsRoutingStore, ObjectStoreBackend, StoreError};
+use ravel_proto::sys::v1::CompatRecord;
 use ravel_types::{ConfiguredScheme, TenantHash};
 
 use crate::compat_gate::{CompatGateError, GateOutcome, GateRequest, RetiredReader};
@@ -84,6 +89,7 @@ pub const SITE_TENANT_KMS: &str = "tenant key-epoch records (t/<tenant_hash>/enc
 pub const SITE_PROVISIONING: &str = "shard_count provisioning records";
 pub const SITE_GC_CONFIG: &str = "sys/gc";
 pub const SITE_IPCRYPT_MARKER: &str = "sys/ipcrypt/policy";
+pub const SITE_COMPAT: &str = "sys/compat";
 
 /// Elapsed time since process start, the wait between attempts and the bound
 /// on one retry, injected so a test drives the deadline without waiting.
@@ -579,6 +585,28 @@ impl Display for GateAttemptError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.error.fmt(f)
     }
+}
+
+/// `sys/compat` as [`crate::count_index_build::gate`] reads it, retried;
+/// `None` when the record is absent. The error is the last attempt's.
+pub async fn read_compat_record(
+    retry: &StartupRetry,
+    store: &dyn ObjectStoreBackend,
+    keys: &CompatKeys,
+) -> Result<Option<CompatRecord>, CompatError> {
+    retry
+        .run(
+            SITE_COMPAT,
+            || read_compat(store, keys),
+            |err| chain_retry_cause(err),
+        )
+        .await
+        .map(|read| read.map(|(record, _)| record))
+        .map_err(|failure| match failure {
+            StartupReadFailure::Refused(err)
+            | StartupReadFailure::DeadlinePassed { last: err, .. }
+            | StartupReadFailure::CutOff { last: err, .. } => err,
+        })
 }
 
 /// Tenant-hash scheme resolution and marker bootstrap (ADR-0050 section 3),

@@ -33,6 +33,7 @@ pub mod compat;
 pub mod compat_gate;
 pub mod compat_maintain;
 pub mod config;
+pub mod count_index_build;
 pub mod count_index_metrics;
 pub mod cpu_gates;
 #[cfg(feature = "sql")]
@@ -4127,7 +4128,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             )?;
             let mut state = state;
             // ADR-5255 decision 12: `--count-index-reads` plans eligible
-            // `has_word` counts over the count index. Off by default.
+            // `has_word` counts over the count index. On by default.
             let count_index_reads = config.query_budgets.count_index_reads;
             if count_index_reads {
                 let Some(executor) = Arc::get_mut(&mut state.executor) else {

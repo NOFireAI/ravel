@@ -50,7 +50,7 @@ async fn main() -> anyhow::Result<()> {
     // never schedule a fold (ADR-1693), which needs the `ArgMatches` to tell a
     // passed `--fold-interval-secs` from its generated default. `exit` gives a
     // refusal the same shape as clap's own, and keeps `--help` on stdout.
-    let cli = Cli::parse_validated_from(std::env::args_os()).unwrap_or_else(|err| err.exit());
+    let mut cli = Cli::parse_validated_from(std::env::args_os()).unwrap_or_else(|err| err.exit());
 
     // Trace subscriber (ADR-0060). The filter is exactly today's:
     // RUST_LOG when set, else `info`. With --otlp-trace-endpoint absent,
@@ -434,6 +434,15 @@ async fn main() -> anyhow::Result<()> {
     let gc_runtime = cli
         .resolve_gc_runtime(performance.query_deadline)
         .context("failed to parse the --gc-* GC-config flags")?;
+    // Before the compactor config, whose part memory target gives up the
+    // count-index builders' budget only when the build stays on.
+    ravel_server::count_index_build::gate(
+        &mut cli,
+        store.as_ref(),
+        deployment_key.as_deref(),
+        &startup_retry,
+    )
+    .await;
     let mut compactor = cli.resolve_compactor_config(&gc_runtime, &performance)?;
     // Held until main returns, and by the maintenance loop, which recovers it
     // before each pass: the default scratch directory's owner lock is what
