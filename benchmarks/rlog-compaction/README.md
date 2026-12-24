@@ -762,6 +762,9 @@ census of one log bucket").
   against its original 12.358.
 - [run-gather-5422.md](run-gather-5422.md): the run gather that walks only
   the entries a stream run can use (issue #5422), cluster shape at 600 inputs,
-  4 pinned cores and 3 spill workers. The gather fell from 1.463 to 1.184 us
-  per input row (HIT against a fall of 0.17), page decode stayed within 0.05
-  and the output was identical.
+  4 pinned cores and 3 spill workers. Total spill CPU fell 0.243 us per input
+  row (4.351 to 4.108), a figure that needs no sampling and the one to carry
+  forward. The gather part fell 0.278 as a share of spill samples times timed
+  spill CPU (HIT against the 0.17 bar) and 0.095 as samples / 997 (MISS
+  against the 0.10 floor). Page decode stayed within 0.05 and the output was
+  identical.
