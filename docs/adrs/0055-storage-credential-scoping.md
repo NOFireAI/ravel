@@ -167,6 +167,8 @@ to reject an in-process authorization side channel.
 | **Maintain** | `Mode::Maintain`, or the maintenance loop of `Mode::All` (see the default-mode maintenance amendment below) | `l0/**`, `c/**` (compaction input read, footer-first ranged reads); `l1/**` (HEAD, the lost-CAS-race convergence path re-verifies a part's existence before retrying publish); `maint/<shard>/cursor` (read before its own CAS mutation); `t/<hash>/u/<AUDIT>/**` (legal-hold refresh); `sys/tenancy`, `sys/qualification`, `sys/gc`, `prov` | `l1/**` (CreateIfAbsent); `c/**l1.cmt` (CreateIfAbsent, compaction records); `c/**retire.tmb` (Put, tombstones); `maint/<shard>/cursor` (mutable CAS); `sys/gc` (CreateIfAbsent bootstrap only — see §4 for the CasVersion mutation, which stays Admin); `sys/tenancy` (CreateIfAbsent, first-boot race); `catalog/<sig>/snap/**` (CreateIfAbsent), `catalog/<sig>/HEAD` (CasVersion, or CreateIfAbsent on the first fold), `catalog/<sig>/idx/**` (CreateIfAbsent) — the scheduled fold, see the maintain-tier fold amendment below | `l0/**`, `c/**` (records and tombstones, superseded/retention/orphan sweep), `l1/**` (unreferenced-part sweep), `idem/**` (marker sweep), `t/<hash>/u/<QUERY_AUDIT_SHARD>/**` (query-audit compaction + 90-day retention sweep — see the query-audit shard amendment below), `sys/maintain/workers/*` (dead-worker heartbeat reap, see the worker-heartbeat amendment below), `sys/query/workers/*` (dead query-worker record reap, see the query-worker reap amendment below), `t/<hash>/<sig>/del/*.dreq` (see the selective-erasure `del/` amendment below), `t/<hash>/pq/t/**` (superseded Parquet table manifests, `ravel-cli parquet sweep`, see the 2026-10-02 amendment below) — **the only role with durable-data deletion** |
 | **Admin** (`ravel-cli`, operator/CI use only, never a long-running server) | n/a — invoked out of band | everything the roles above read, plus `idem/<key>` single-key inspect | `sys/tenancy` (CreateIfAbsent bootstrap), `sys/qualification` (CreateIfAbsent, `store qualify`), `sys/qualify/<run-id>/**` (CreateIfAbsent, the same command's transient scratch prefix — `store qualify` exercises PUT/GET/LIST/CAS under this prefix as part of running the conformance suite, not just the final record write), `sys/gc` (CasVersion, `gc-config set`), `prov` (CasVersion, `provision reshard` / `provision adopt`; CAS-only and create-only grants per the prov write conditions amendment below), `t/<hash>/u/<AUDIT>/**` (legal hold set/clear, append-only), `c/**cmt` (CreateIfAbsent, reconstructed L0 commit records only, `commit reconstruct`, ADR-0058 — see the `c/**cmt` write amendment below) | the qualification scratch prefix `sys/qualify/*`, so `store qualify` can exercise the delete probe (see the qualification scratch delete amendment below), and the Parquet bucket probe prefix `sys/pq-probe/*` (see the 2026-10-02 amendment below); Admin still never deletes tenant data or any protected key |
 
+The logs count index's `cidx/` keyspace is granted to Maintain (read, write, delete) and Query (read); see the count-index amendment below.
+
 **Correction:**
 the table above was missing four read/write grants in its first accepted
 version, each a genuine gap that would have made the role split unshippable
@@ -1981,3 +1983,31 @@ runs the same loop in both.
    processes reaps when the rendezvous hash picks it. A deployment reaps
    nothing only when no process in it runs the maintenance loop: one made
    of `gateway`, `query` and `all --disable-maintenance` processes.
+
+## Amendment (2026-12-24): the logs count index's `cidx/` keyspace (count-index amendment)
+
+<!-- amendment-applies: sections="1. Four roles, mapped to existing process boundaries" pointer="count-index amendment" -->
+
+ADR-5255 adds a derived object per logs compaction output, the count index,
+at `t/<hash>/l/cidx/<shard>/<hour>/<name>.cidx` (`ravel_codec::didx::cidx_key`).
+The role table of section 1 gains it as follows (issue #5464):
+
+- **Maintain** reads, writes (CreateIfAbsent) and deletes it, and lists its
+  prefix. Compaction, the erasure rewrite and the force-2 re-encode publish
+  an index. The unreferenced-part sweep and retention delete one with its
+  output, and both list the logs signal's `cidx/` prefix whether or not the
+  index build is on. An index is a derived object, not durable data, so this
+  delete adds nothing to section 2's rule that only Maintain deletes durable
+  data.
+- **Query** reads it and lists its prefix. The reader only GETs by key; the
+  list grant makes S3 answer a GET of a deleted index with 404 and not 403,
+  as for `l0/` and `l1/` (the data-prefix list amendment above).
+- **Gateway** has no access: no ingest path touches an index.
+- **Admin** reads it through `t/*`, for `verify-custody` and `inspect cidx`.
+
+The grant uses the literal signal segment `l`, not `*`: IAM's `*` crosses
+`/`, so `t/*/*/cidx/*` would also reach the manifests of a Parquet table
+named `cidx`. `deploy/iam/maintain.json` and `deploy/iam/query.json` carry
+these grants, and `crates/ravel-commit/tests/iam_templates.rs` pins them
+against the real key constructor.
+
