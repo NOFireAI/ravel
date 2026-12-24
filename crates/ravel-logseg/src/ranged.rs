@@ -29,7 +29,7 @@ use crate::columnar_batch::ColumnarLogBatch;
 use crate::error::LogSegError;
 use crate::field_dir::FieldDir;
 use crate::footer::{LogFooter, kind};
-use crate::gather::BlockPlan;
+use crate::gather::{BlockPlan, GatheredRuns};
 use crate::page_dir::PageDir;
 use crate::reader::{
     DictCache, MAX_BLOCKS, MAX_FIELDS, MAX_STREAMS, column_plans, decode_v4_block, i64_at,
@@ -948,12 +948,7 @@ impl RangedGatherer<'_> {
     /// Refused with [`LogSegError::LimitExceeded`] for a range past
     /// [`StreamBlockRows::row_count`].
     pub fn gather(&self, range: Range<usize>) -> Result<GatheredRows, LogSegError> {
-        let rows = self.rows.get(range.clone()).ok_or_else(|| {
-            LogSegError::LimitExceeded(format!(
-                "gather range {range:?} past {} view rows",
-                self.rows.len()
-            ))
-        })?;
+        let rows = self.view_rows(&range)?;
         let gathered = self.plan.gather(rows)?;
         Ok(GatheredRows {
             batch: gathered.batch,
@@ -988,20 +983,57 @@ impl RangedGatherer<'_> {
         range: Range<usize>,
         config: &RunGatherConfig,
     ) -> Result<GatheredRunRows, LogSegError> {
-        let rows = self.rows.get(range.clone()).ok_or_else(|| {
+        let rows = self.view_rows(&range)?;
+        Ok(run_rows(rows, self.plan.gather_runs(rows, config)?))
+    }
+
+    /// [`Self::gather_runs`] by the general row loop whatever the block
+    /// holds, the oracle the tests compare it against. Test-only.
+    #[doc(hidden)]
+    pub fn gather_runs_general(
+        &self,
+        range: Range<usize>,
+        config: &RunGatherConfig,
+    ) -> Result<GatheredRunRows, LogSegError> {
+        let rows = self.view_rows(&range)?;
+        Ok(run_rows(rows, self.plan.gather_runs_general(rows, config)?))
+    }
+
+    /// The run gathers this gatherer has made, by the row loop each took.
+    /// Test-only.
+    #[doc(hidden)]
+    pub fn run_gather_paths(&self) -> RunGatherPaths {
+        self.plan.run_paths()
+    }
+
+    fn view_rows(&self, range: &Range<usize>) -> Result<&[u32], LogSegError> {
+        self.rows.get(range.clone()).ok_or_else(|| {
             LogSegError::LimitExceeded(format!(
                 "gather range {range:?} past {} view rows",
                 self.rows.len()
             ))
-        })?;
-        let gathered = self.plan.gather_runs(rows, config)?;
-        Ok(GatheredRunRows {
-            batch: gathered.batch,
-            block_rows: rows.to_vec(),
-            batch_stream_refs: gathered.stream_refs,
-            overflow_rows: gathered.overflow_rows,
         })
     }
+}
+
+fn run_rows(rows: &[u32], gathered: GatheredRuns) -> GatheredRunRows {
+    GatheredRunRows {
+        batch: gathered.batch,
+        block_rows: rows.to_vec(),
+        batch_stream_refs: gathered.stream_refs,
+        overflow_rows: gathered.overflow_rows,
+    }
+}
+
+/// Run gathers over one block by the row loop they took
+/// ([`RangedGatherer::run_gather_paths`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunGatherPaths {
+    /// Each run walked only the entries that can give it a cell.
+    pub listed: u64,
+    /// Every row walked every entry.
+    pub general: u64,
 }
 
 /// Which columns [`RangedGatherer::gather_runs`] lets join a qualifying
