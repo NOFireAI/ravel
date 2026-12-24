@@ -105,9 +105,10 @@ pub fn tokens(text: &str) -> Vec<Vec<u8>> {
 }
 
 /// Calls `f` with each of [`tokens`]`(text)`, in order, as a byte slice
-/// borrowed from a stack buffer. Allocates nothing.
+/// borrowed from a stack buffer or, for an ASCII word with no uppercase
+/// letter, from `text`. Allocates nothing.
 ///
-/// All-ASCII `text` takes a byte-wise path, where `char::is_alphanumeric`
+/// All-ASCII `text` takes an ASCII path, where `char::is_alphanumeric`
 /// and `char::to_lowercase` agree with their ASCII forms; any byte at or
 /// above 0x80 sends the whole text through the Unicode path.
 pub fn for_each_token(text: &str, mut f: impl FnMut(&[u8])) {
@@ -135,7 +136,7 @@ pub fn try_for_each_token<B>(
 /// nothing.
 ///
 /// All-ASCII `bytes` is tokenized without UTF-8 validation: a scan for a
-/// byte at or above 0x80, then the byte-wise path. Any such byte sends
+/// byte at or above 0x80, then the ASCII path. Any such byte sends
 /// the whole value through `std::str::from_utf8` and the Unicode path, so an
 /// invalid value yields no token, not even from an all-ASCII prefix.
 pub fn for_each_token_bytes(bytes: &[u8], mut f: impl FnMut(&[u8])) {
@@ -161,26 +162,115 @@ pub fn try_for_each_token_bytes<B>(
     }
 }
 
+/// Bytes [`ascii_tokens`] classifies into one pair of 64-bit masks.
+const ASCII_BLOCK: usize = 64;
+
+/// The tokens of `text`, which must be all ASCII: a byte at or above 0x80
+/// breaks the byte-lane arithmetic of [`ascii_classes`].
 fn ascii_tokens<B>(text: &[u8], f: &mut impl FnMut(&[u8]) -> ControlFlow<B>) -> ControlFlow<B> {
-    let mut buf = [0u8; TOKEN_MAX_BYTES];
-    let mut len = 0;
-    for &b in text {
-        if b.is_ascii_alphanumeric() {
-            // Every character is one byte here, so a word past the cap just
-            // stops appending.
-            if len < TOKEN_MAX_BYTES {
-                buf[len] = b.to_ascii_lowercase();
-                len += 1;
+    // The token the previous block ended inside: where it starts, and whether
+    // it holds an uppercase letter so far.
+    let mut open: Option<(usize, bool)> = None;
+    let mut base = 0;
+    // `<=`: when the text ends at a block boundary, the empty block after it
+    // closes an open token.
+    while base <= text.len() {
+        let (mut word, upper) = ascii_masks(&text[base..text.len().min(base + ASCII_BLOCK)]);
+        if let Some((start, had_upper)) = open {
+            let run = word.trailing_ones();
+            if run == u64::BITS {
+                open = Some((start, had_upper || upper != 0));
+                base += ASCII_BLOCK;
+                continue;
             }
-        } else if len > 0 {
-            f(&buf[..len])?;
-            len = 0;
+            let in_run = (1u64 << run) - 1;
+            let end = base + run as usize;
+            ascii_token(&text[start..end], had_upper || upper & in_run != 0, f)?;
+            open = None;
+            word &= !in_run;
         }
-    }
-    if len > 0 {
-        f(&buf[..len])?;
+        while word != 0 {
+            let start = word.trailing_zeros();
+            let end = start + (word >> start).trailing_ones();
+            if end == u64::BITS {
+                open = Some((base + start as usize, upper >> start != 0));
+                break;
+            }
+            let after = u64::MAX << end;
+            ascii_token(
+                &text[base + start as usize..base + end as usize],
+                upper & word & !after != 0,
+                f,
+            )?;
+            word &= after;
+        }
+        base += ASCII_BLOCK;
     }
     ControlFlow::Continue(())
+}
+
+/// Hands `f` the token of the ASCII word `word`: its first 64 bytes, borrowed
+/// when the word has no uppercase letter, else lowercased in a stack buffer.
+#[inline(always)]
+fn ascii_token<B>(
+    word: &[u8],
+    has_upper: bool,
+    f: &mut impl FnMut(&[u8]) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    let token = &word[..word.len().min(TOKEN_MAX_BYTES)];
+    if !has_upper {
+        return f(token);
+    }
+    let mut buf = [0u8; TOKEN_MAX_BYTES];
+    let folded = &mut buf[..token.len()];
+    folded.copy_from_slice(token);
+    folded.make_ascii_lowercase();
+    f(folded)
+}
+
+/// For at most [`ASCII_BLOCK`] ASCII bytes, the mask of the word bytes and the
+/// mask of the uppercase letters, bit `i` for byte `i`. Bits past the end are
+/// clear.
+#[inline(always)]
+fn ascii_masks(block: &[u8]) -> (u64, u64) {
+    let (mut word, mut upper) = (0u64, 0u64);
+    let mut shift = 0;
+    let mut add = |bytes: [u8; 8]| {
+        let (w, u) = ascii_classes(u64::from_le_bytes(bytes));
+        word |= w << shift;
+        upper |= u << shift;
+        shift += 8;
+    };
+    let (chunks, rest) = block.as_chunks::<8>();
+    for chunk in chunks {
+        add(*chunk);
+    }
+    if !rest.is_empty() {
+        // NUL is not a word byte, so the padding ends the last word.
+        let mut bytes = [0u8; 8];
+        bytes[..rest.len()].copy_from_slice(rest);
+        add(bytes);
+    }
+    (word, upper)
+}
+
+/// Of the eight ASCII bytes of `x`, the word bytes and the uppercase letters,
+/// bit `i` for byte `i` counted from the least significant.
+#[inline(always)]
+fn ascii_classes(x: u64) -> (u64, u64) {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const TOP: u64 = 0x8080_8080_8080_8080;
+    // The top bit of each byte that is at least `c`. Bytes and addend are at
+    // most 0x7F and 0x80, so no lane carries into the next.
+    let at_least = |x: u64, c: u8| x + ONES * u64::from(0x80 - c);
+    let digit = at_least(x, b'0') & !at_least(x, b'9' + 1);
+    let lower = x | (ONES * 0x20);
+    let letter = at_least(lower, b'a') & !at_least(lower, b'z' + 1);
+    // Bit 5 is clear in an uppercase letter; the shift moves it to the top.
+    let upper = letter & !(x << 2);
+    // Gathers the eight top bits into the low byte.
+    let pack = |m: u64| ((m & TOP) >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+    (pack(digit | letter), pack(upper))
 }
 
 /// The byte-at-a-time ASCII loop: the oracle `ascii_tokens` is tested
