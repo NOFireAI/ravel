@@ -6,12 +6,19 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use ravel_object_store::StoreMetrics;
+use ravel_commit::{keys, record};
+use ravel_object_store::fault::{FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault};
 use ravel_object_store::memory::MemoryStore;
+use ravel_object_store::{
+    Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, ObjectMeta, ObjectStoreBackend,
+    PageToken, PutOptions, PutOutcome, StoreError, StoreMetrics, list_all,
+};
+use ravel_proto::commit::v1::{CompactionPart, CompactionRecord, RetentionTombstone};
 use ravel_server::health_listener::{HEARTBEAT_INTERVAL, HealthListener, Heartbeat};
 use ravel_server::{FoldTaskConfig, Mode, ServerConfig};
-use ravel_types::TenantId;
+use ravel_types::{Signal, TenantHash, TenantId};
 
 const TOKEN: &str = "testtoken";
 
@@ -724,6 +731,306 @@ async fn metrics_render_the_all_inputs_late_bucket_counter_per_signal() {
         3,
         "{family} renders one series per maintained signal:\n{body}"
     );
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// Refuses LISTs under `cidx/` the way a role without the count-index grant
+/// does. `FaultStore` scripts no access-denied fault, so this reports its
+/// `Permanent` one as [`StoreError::AccessDenied`], the class the S3 backend
+/// maps a 403 to. Once `granted` is set, LISTs go to `mem`, the store under it.
+struct RefusesCountIndexLists {
+    refusing: FaultStore<Arc<MemoryStore>>,
+    mem: Arc<MemoryStore>,
+    granted: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl ObjectStoreBackend for RefusesCountIndexLists {
+    async fn put(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        opts: PutOptions,
+    ) -> Result<PutOutcome, StoreError> {
+        self.refusing.put(key, data, opts).await
+    }
+
+    async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+        self.refusing.get(key, range).await
+    }
+
+    async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+        self.refusing.head(key).await
+    }
+
+    async fn list(&self, prefix: &str, page: Option<PageToken>) -> Result<ListPage, StoreError> {
+        if self.granted.load(Ordering::SeqCst) {
+            return self.mem.list(prefix, page).await;
+        }
+        self.refusing
+            .list(prefix, page)
+            .await
+            .map_err(|err| match err {
+                StoreError::Permanent(msg) => StoreError::AccessDenied(msg),
+                other => other,
+            })
+    }
+
+    async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
+        self.refusing.list_delimited(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.refusing.delete(key).await
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.refusing.capabilities()
+    }
+}
+
+/// PUT a logs compaction record of `hour` with one part, and that part's
+/// object. Returns both keys.
+async fn put_logs_compaction(
+    store: &MemoryStore,
+    tenant: &TenantHash,
+    hour: u32,
+    max_event_ts_ns: i64,
+) -> [String; 2] {
+    let record = CompactionRecord {
+        format_version: 1,
+        tenant_hash: tenant.0.to_vec(),
+        signal: ravel_commit::signal::to_proto(Signal::Logs).into(),
+        shard: 0,
+        ingest_hour_bucket: hour,
+        input_set_hash: vec![0x54; 32],
+        parts: vec![CompactionPart {
+            part_index: 0,
+            content_hash: vec![0x64; 32],
+            object_size: 6,
+            min_event_ts_ns: max_event_ts_ns,
+            max_event_ts_ns,
+            ..Default::default()
+        }],
+        created_unix_ns: max_event_ts_ns,
+        ..Default::default()
+    };
+    let record_key = keys::compaction_record_key_for(&record).expect("record key");
+    let part_key = keys::reconstruct_l1_part_key(&record, &record.parts[0]).expect("part key");
+    for (key, body) in [
+        (&record_key, record::encode_compaction(&record)),
+        (&part_key, bytes::Bytes::from_static(b"object")),
+    ] {
+        store
+            .put(key, body, PutOptions::default())
+            .await
+            .expect("seed object");
+    }
+    [record_key, part_key]
+}
+
+/// The keys of `wanted` still in `store` once none is left, or after 30 s.
+async fn left_after_wait(store: &MemoryStore, wanted: &[String]) -> Vec<String> {
+    let mut left = wanted.to_vec();
+    for _ in 0..300 {
+        let present: Vec<String> = list_all(store, "t/")
+            .await
+            .expect("list tenant objects")
+            .into_iter()
+            .map(|meta| meta.key)
+            .collect();
+        left.retain(|key| present.contains(key));
+        if left.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    left
+}
+
+/// Issue #5464: a maintain server whose store refuses every `cidx/` LIST still
+/// deletes a tombstoned logs bucket's data and sweeps an unreferenced L1 part
+/// from its own maintenance loop, and its `/metrics` counts the refusals by
+/// site. It keeps the bucket's tombstone and stray count index until the LIST
+/// is allowed, then deletes both without a restart.
+///
+/// Every tick visits the kept bucket and sweeps the shard, so both sites only
+/// have a floor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_maintain_server_deletes_logs_and_counts_refused_count_index_lists() {
+    const NS_PER_HOUR: i64 = 3_600_000_000_000;
+    let tenant = TenantId::new("acme").hash();
+    let mem = Arc::new(MemoryStore::new());
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos() as i64;
+    let now_hour = (now_ns / NS_PER_HOUR) as u32;
+
+    // A bucket tombstoned 200 h ago, past its protection horizon, whose
+    // unnamed-since marker is past the pinned-query window.
+    let retired_hour = now_hour - 400;
+    let retired_at_ns = now_ns - 200 * NS_PER_HOUR;
+    let mut doomed = put_logs_compaction(
+        &mem,
+        &tenant,
+        retired_hour,
+        i64::from(retired_hour) * NS_PER_HOUR,
+    )
+    .await
+    .to_vec();
+    let tombstone = RetentionTombstone {
+        format_version: 1,
+        tenant_hash: tenant.0.to_vec(),
+        signal: ravel_commit::signal::to_proto(Signal::Logs) as i32,
+        shard: 0,
+        ingest_hour_bucket: retired_hour,
+        retired_at_ns,
+        retention_window_ns: 1,
+        record_count_observed: 1,
+    };
+    let tombstone_key = keys::retention_tombstone_key_for(&tombstone).expect("tombstone key");
+    let put = mem
+        .put(
+            &tombstone_key,
+            record::encode_tombstone(&tombstone),
+            PutOptions::default(),
+        )
+        .await
+        .expect("seed tombstone");
+    let marker = ravel_maintain::UnnamedMarker {
+        observed_unix_ns: retired_at_ns,
+        anchor: ravel_maintain::MarkerAnchor {
+            kind: ravel_maintain::MarkerKind::Retention,
+            key: tombstone_key.clone(),
+            anchor_unix_ns: retired_at_ns,
+            version: put.version.0,
+        },
+        head_version: String::new(),
+    };
+    let marker_key =
+        keys::retention_unnamed_marker_key(&tenant, Signal::Logs, 0, retired_hour).expect("key");
+    mem.put(&marker_key, marker.encode().into(), PutOptions::default())
+        .await
+        .expect("seed marker");
+    let stray = format!(
+        "t/{}/l/cidx/0000/{}/{}.{}.cidx",
+        tenant.to_hex(),
+        keys::ingest_hour_string(retired_hour),
+        "54".repeat(8),
+        "74".repeat(8),
+    );
+    mem.put(
+        &stray,
+        bytes::Bytes::from_static(b"index"),
+        PutOptions::default(),
+    )
+    .await
+    .expect("seed stray index");
+    let kept = [tombstone_key, stray];
+
+    // A live compacted bucket beside a part no record names, past the age
+    // gate by the memory store's own zero clock.
+    let live_hour = now_hour - 5;
+    let live =
+        put_logs_compaction(&mem, &tenant, live_hour, i64::from(live_hour) * NS_PER_HOUR).await;
+    let orphan = live[1].replace(&"64".repeat(8), &"65".repeat(8));
+    assert_ne!(orphan, live[1], "the orphan is another part key");
+    mem.put(
+        &orphan,
+        bytes::Bytes::from_static(b"object"),
+        PutOptions::default(),
+    )
+    .await
+    .expect("seed orphan part");
+    doomed.push(orphan);
+
+    let store = Arc::new(RefusesCountIndexLists {
+        refusing: FaultStore::new(
+            Arc::clone(&mem),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::List, ScriptedFault::Permanent("no cidx/ grant".into()))
+                    .with_key_contains("/cidx/"),
+            ),
+        ),
+        mem: Arc::clone(&mem),
+        granted: AtomicBool::new(false),
+    });
+    let mut config = test_server_config(Mode::Maintain, u64::MAX, false);
+    config.maintain.enabled = true;
+    config.maintain.interval = std::time::Duration::from_secs(1);
+    config.maintain.shard_count = 1;
+    config.maintain.retention = ravel_maintain::RetentionConfig::from_policy(
+        ravel_maintain::RetentionPolicy {
+            default: Some(100 * NS_PER_HOUR),
+            tenants: Vec::new(),
+        },
+        &ravel_maintain::CompactorConfig::default(),
+        ravel_maintain::config::DEFAULT_MAX_INGEST_LAG_NS,
+    )
+    .expect("valid retention policy");
+    let running = ravel_server::start(
+        config,
+        store.clone(),
+        store.clone(),
+        Arc::new(StoreMetrics::default()),
+        None,
+    )
+    .await
+    .expect("server starts");
+
+    assert_eq!(
+        left_after_wait(&mem, &doomed).await,
+        Vec::<String>::new(),
+        "the maintenance loop deletes these"
+    );
+    for key in live.iter().chain(&kept) {
+        mem.head(key)
+            .await
+            .expect("the live output, the tombstone and the stray index stay");
+    }
+    assert!(
+        store.refusing.fault_count(Op::List, FaultKind::Permanent) >= 3,
+        "retention's two cidx/ LISTs and the sweep's were refused"
+    );
+
+    let body = scrape(&running).await;
+    let family = "ravel_maintain_count_index_list_refused_total";
+    for line in [
+        format!("# HELP {family} "),
+        format!("# TYPE {family} counter\n"),
+    ] {
+        assert_eq!(body.matches(&line).count(), 1, "{line}:\n{body}");
+    }
+    let samples: Vec<(&str, u64)> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix(family)?.split_once(' '))
+        .map(|(labels, value)| (labels, value.parse().expect("integer sample")))
+        .collect();
+    let [(retention, retired), (sweep, swept), (gc_label, gc)] = samples[..] else {
+        panic!("one sample per site: {samples:?}");
+    };
+    assert_eq!(
+        [retention, sweep, gc_label],
+        [
+            "{mode=\"maintain\",signal=\"logs\",site=\"retention\"}",
+            "{mode=\"maintain\",signal=\"logs\",site=\"sweep\"}",
+            "{mode=\"maintain\",signal=\"logs\",site=\"gc\"}",
+        ]
+    );
+    assert!(retired >= 1 && swept >= 1, "{samples:?}");
+    assert_eq!(gc, 0, "{samples:?}");
+
+    store.granted.store(true, Ordering::SeqCst);
+    assert_eq!(
+        left_after_wait(&mem, &kept).await,
+        Vec::<String>::new(),
+        "the grant lets the loop delete the stray index and the tombstone"
+    );
+    for key in &live {
+        mem.head(key).await.expect("the live output stays");
+    }
+
     running.shutdown().await.expect("graceful shutdown");
 }
 

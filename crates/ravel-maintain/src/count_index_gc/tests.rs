@@ -1091,6 +1091,11 @@ async fn only_the_logs_signal_lists_cidx() {
         .expect("zoned sweep");
         let zoned = store.take_lists();
 
+        assert_eq!(
+            COUNT_INDEX_LIST_SIGNALS.contains(&signal),
+            signal_carries_count_indexes(signal),
+            "{signal:?}"
+        );
         let want = if signal == Signal::Logs {
             (2, 1, 1)
         } else {
@@ -1105,6 +1110,526 @@ async fn only_the_logs_signal_lists_cidx() {
             want,
             "{signal:?}"
         );
+    }
+}
+
+// --- A refused `cidx/` LIST (issue #5464) -----------------------------------
+
+/// `FaultStore` scripts no access-denied fault, so the refusal is a
+/// `Permanent` fault with this message, which [`Denying`] reports as
+/// [`StoreError::AccessDenied`], the class the S3 backend maps a 403 to.
+const DENIED: &str = "denied by test policy";
+
+/// Reports a LIST's scripted [`DENIED`] fault as [`StoreError::AccessDenied`].
+struct Denying<S>(S);
+
+#[async_trait]
+impl<S: ObjectStoreBackend> ObjectStoreBackend for Denying<S> {
+    async fn put(
+        &self,
+        key: &str,
+        data: Bytes,
+        opts: PutOptions,
+    ) -> std::result::Result<PutOutcome, StoreError> {
+        self.0.put(key, data, opts).await
+    }
+
+    async fn get(&self, key: &str, range: GetRange) -> std::result::Result<GetOutcome, StoreError> {
+        self.0.get(key, range).await
+    }
+
+    async fn head(&self, key: &str) -> std::result::Result<ObjectMeta, StoreError> {
+        self.0.head(key).await
+    }
+
+    async fn list(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> std::result::Result<ListPage, StoreError> {
+        self.0.list(prefix, page).await.map_err(|err| match err {
+            StoreError::Permanent(msg) if msg == DENIED => StoreError::AccessDenied(msg),
+            other => other,
+        })
+    }
+
+    async fn list_delimited(&self, prefix: &str) -> std::result::Result<DelimitedList, StoreError> {
+        self.0.list_delimited(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> std::result::Result<(), StoreError> {
+        self.0.delete(key).await
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+}
+
+type FaultedStore = DeleteLog<Denying<FaultStore<Arc<MemoryStore>>>>;
+
+/// `mem` behind a store that fails LISTs under `cidx/` with `fault`.
+fn cidx_list_fails(
+    mem: &Arc<MemoryStore>,
+    fault: ScriptedFault,
+    occurrence: Occurrence,
+) -> FaultedStore {
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(Op::List, fault)
+            .with_key_contains("/cidx/")
+            .with_occurrence(occurrence),
+    );
+    DeleteLog::new(Denying(FaultStore::new(Arc::clone(mem), plan)))
+}
+
+/// `mem` behind a store that refuses every LIST under `cidx/`.
+fn cidx_list_denied(mem: &Arc<MemoryStore>) -> FaultedStore {
+    cidx_list_fails(
+        mem,
+        ScriptedFault::Permanent(DENIED.into()),
+        Occurrence::Always,
+    )
+}
+
+fn refused_lists(store: &FaultedStore) -> u64 {
+    store.inner.0.fault_count(Op::List, FaultKind::Permanent)
+}
+
+/// `(retention, sweep, gc)` of the logs refusal counter.
+fn refused_counts() -> [u64; 3] {
+    CountIndexListSite::ALL.map(|site| count_index_list_refused_total(SIGNAL, site))
+}
+
+fn refused_since(before: [u64; 3]) -> [u64; 3] {
+    let after = refused_counts();
+    std::array::from_fn(|i| after[i] - before[i])
+}
+
+#[derive(Clone, Default)]
+struct WarnLog(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for WarnLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl WarnLog {
+    /// Capture this thread's warnings until the guard drops.
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        // With one dispatcher registered, a callsite's interest is cached from
+        // whichever thread reaches it first; a second, process-wide one keeps
+        // interest computed across every live dispatcher instead.
+        static KEEP_TWO_DISPATCHERS: std::sync::OnceLock<tracing::Dispatch> =
+            std::sync::OnceLock::new();
+        KEEP_TWO_DISPATCHERS
+            .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+        let log = Self::default();
+        let writer = log.clone();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+        (log, guard)
+    }
+
+    /// The refusal warnings captured so far.
+    fn refusals(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .filter(|l| l.contains("refused the LIST of a count-index prefix"))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// One warning, naming `site`, `prefix` and the policy file to fix.
+fn assert_one_refusal_warning(log: &WarnLog, site: &str, prefix: &str) {
+    let lines = log.refusals();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    for want in [
+        " WARN ",
+        &format!("site=\"{site}\""),
+        &format!("prefix=\"{prefix}\""),
+        "count-index grant",
+        "deploy/iam/maintain.json",
+    ] {
+        assert!(lines[0].contains(want), "{want} on {}", lines[0]);
+    }
+}
+
+/// PUT an L0 commit record in `hour` and an object at its data key. Returns
+/// both keys.
+async fn put_l0(store: &dyn ObjectStoreBackend, hour: u32) -> (String, String) {
+    let rec = record::build(record::NewCommitRecord {
+        tenant_hash: tenant(),
+        signal: SIGNAL,
+        shard: SHARD,
+        writer_id: Uuid::from_u128(0x5464),
+        writer_epoch: 1,
+        writer_seq: u64::from(hour),
+        object_size: OBJECT.len() as u64,
+        content_hash: [0x54; 32],
+        sample_count: 1,
+        series_count: 1,
+        min_event_ts_ns: 1,
+        max_event_ts_ns: 2,
+        min_ingest_ts_ns: 1,
+        max_ingest_ts_ns: 2,
+        segment_format_version: 1,
+        created_unix_ns: i64::from(hour) * NS_PER_HOUR,
+        ingest_hour_bucket: hour,
+    })
+    .expect("commit record");
+    let data_key = keys::reconstruct_data_key(&rec).expect("data key");
+    put_bytes(store, &data_key).await;
+    let commit_key = keys::commit_key_for_record(&rec).expect("commit key");
+    store
+        .put(&commit_key, record::encode(&rec), PutOptions::default())
+        .await
+        .expect("seed commit record");
+    (commit_key, data_key)
+}
+
+async fn unreferenced_pass(store: &dyn ObjectStoreBackend) -> crate::error::Result<usize> {
+    sweep_unreferenced_parts(
+        store,
+        &FixedClock::new(past_unreferenced_gate()),
+        &cfg(),
+        &NoLeases,
+        &tenant(),
+        SIGNAL,
+        SHARD,
+    )
+    .await
+}
+
+/// Every key left of the logs `hour` bucket whose key names the hour: under
+/// its commit prefix, `l1/` and `cidx/`, and its unnamed-since marker.
+async fn bucket_keys(store: &dyn ObjectStoreBackend, hour: u32) -> Vec<String> {
+    let hour = keys::ingest_hour_string(hour);
+    list_all(store, &format!("t/{}/l/", tenant().to_hex()))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.key)
+        .filter(|k| k.contains(&hour))
+        .collect()
+}
+
+/// Retention of a tombstoned bucket whose `cidx/` LIST is refused deletes the
+/// commit record, compaction record, L0 object and L1 part, and keeps the
+/// tombstone and its marker beside the index it could not see. Both LISTs, before the deletes
+/// and at the verifying check, are refused; the pass counts and warns once.
+/// The next pass whose LIST is allowed deletes the index, then the tombstone,
+/// and leaves nothing in the bucket.
+///
+/// Rules out a pass that stops on the refusal (an error, nothing deleted), one
+/// that deletes the tombstone and strands the index, and one that keeps the
+/// tombstone but never lists `cidx/` again.
+#[tokio::test]
+async fn a_refused_cidx_list_keeps_the_tombstone_until_the_index_is_deleted() {
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+    let mem = Arc::new(MemoryStore::new());
+    let (bucket, tombstone) = put_tombstone(&mem, HOUR).await;
+    let (commit, data) = put_l0(&mem, HOUR).await;
+    let c1 = put_compaction(&mem, &compaction(0x91, &[0], Some(0xA1))).await;
+    let index = c1.index_key.clone().unwrap();
+    assert_eq!(
+        BTreeSet::from_iter(bucket_keys(&mem, HOUR).await),
+        set(&[
+            &tombstone,
+            &commit,
+            &c1.record_key,
+            &c1.part_keys[0],
+            &index
+        ])
+    );
+    let store = cidx_list_denied(&mem);
+    let before = refused_counts();
+    let (log, _guard) = WarnLog::capture();
+
+    let outcome = retention_pass(&mut SnapshotReachability::new(), &store, &NoLeases, &bucket)
+        .await
+        .expect("a refused cidx/ LIST does not fail retention");
+
+    assert_eq!(outcome, RetentionOutcome::SweptPartial);
+    assert_eq!(
+        store.take(),
+        set(&[&commit, &data, &c1.record_key, &c1.part_keys[0]])
+    );
+    let marker = keys::retention_unnamed_marker_key(&tenant(), SIGNAL, SHARD, HOUR).unwrap();
+    assert_eq!(
+        BTreeSet::from_iter(bucket_keys(&mem, HOUR).await),
+        set(&[&tombstone, &marker, &index])
+    );
+    assert_eq!(refused_lists(&store), 2, "both cidx/ LISTs were refused");
+    assert_eq!(refused_since(before), [1, 0, 0]);
+    let prefix = cidx_bucket_prefix(&tenant(), SIGNAL, SHARD, HOUR).unwrap();
+    assert_one_refusal_warning(&log, "retention", &prefix);
+    let kept = "tombstone kept until the count-index grant allows the list";
+    assert!(log.refusals()[0].contains(kept), "{:?}", log.refusals());
+
+    let lifted = DeleteLog::new(Arc::clone(&mem));
+    let outcome = retention_pass(
+        &mut SnapshotReachability::new(),
+        &lifted,
+        &NoLeases,
+        &bucket,
+    )
+    .await
+    .expect("next pass");
+    assert_eq!(outcome, RetentionOutcome::Swept);
+    assert_eq!(lifted.take(), set(&[&index, &tombstone]));
+    assert_eq!(bucket_keys(&mem, HOUR).await, Vec::<String>::new());
+    assert_eq!(refused_since(before), [1, 0, 0]);
+}
+
+/// Either of a pass's two `cidx/` LISTs refused on its own keeps the
+/// tombstone, in a bucket that holds no index; the next pass, with neither
+/// refused, deletes it.
+///
+/// Rules out a pass that judges the refusal at only one of the two LISTs.
+#[tokio::test]
+async fn one_refused_cidx_list_of_the_two_keeps_the_tombstone() {
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+    for nth in [1, 2] {
+        let mem = Arc::new(MemoryStore::new());
+        let (bucket, tombstone) = put_tombstone(&mem, HOUR).await;
+        let store = cidx_list_fails(
+            &mem,
+            ScriptedFault::Permanent(DENIED.into()),
+            Occurrence::Nth(nth),
+        );
+        for (want, deleted) in [
+            (RetentionOutcome::SweptPartial, BTreeSet::new()),
+            (RetentionOutcome::Swept, set(&[&tombstone])),
+        ] {
+            let outcome =
+                retention_pass(&mut SnapshotReachability::new(), &store, &NoLeases, &bucket)
+                    .await
+                    .expect("retention");
+            assert_eq!(outcome, want, "LIST {nth} refused");
+            assert_eq!(store.take(), deleted, "LIST {nth} refused");
+            assert_eq!(refused_lists(&store), 1, "LIST {nth} refused");
+        }
+    }
+}
+
+/// Two tombstoned buckets of one shard in one pass, the first's `cidx/` prefix
+/// refused and the second's allowed: the second is retired in that pass,
+/// index and tombstone included.
+///
+/// Rules out a pass that keeps a tombstone whose own LIST succeeded, whether
+/// for every logs bucket or for every bucket of a shard with one refusal.
+#[tokio::test]
+async fn an_allowed_cidx_list_retires_its_bucket_beside_a_refused_one() {
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+    let mem = Arc::new(MemoryStore::new());
+    let (refused, kept) = put_tombstone(&mem, HOUR).await;
+    let (allowed, tombstone) = put_tombstone(&mem, HOUR + 1).await;
+    let (commit, data) = put_l0(&mem, HOUR + 1).await;
+    let index = index_key_at(HOUR + 1, &[0x98; 32], 0xA8);
+    put_bytes(&mem, &index).await;
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(Op::List, ScriptedFault::Permanent(DENIED.into()))
+            .with_key_contains(cidx_bucket_prefix(&tenant(), SIGNAL, SHARD, HOUR).unwrap())
+            .with_occurrence(Occurrence::Always),
+    );
+    let store = DeleteLog::new(Denying(FaultStore::new(Arc::clone(&mem), plan)));
+
+    let mut pass = SnapshotReachability::new();
+    let outcome = retention_pass(&mut pass, &store, &NoLeases, &refused)
+        .await
+        .expect("retention");
+    assert_eq!(outcome, RetentionOutcome::SweptPartial);
+    assert_eq!(refused_lists(&store), 2);
+    assert_eq!(store.take(), BTreeSet::new());
+    assert!(present(&mem, &kept).await);
+
+    let outcome = retention_pass(&mut pass, &store, &NoLeases, &allowed)
+        .await
+        .expect("retention");
+    assert_eq!(outcome, RetentionOutcome::Swept);
+    assert_eq!(store.take(), set(&[&commit, &data, &index, &tombstone]));
+    assert_eq!(bucket_keys(&mem, HOUR + 1).await, Vec::<String>::new());
+}
+
+/// Two tombstoned buckets of one shard in one retention pass: four refused
+/// LISTs, one count and one warning. The next pass counts again.
+///
+/// Rules out counting per LIST (4) or per bucket (2).
+#[tokio::test]
+async fn a_retention_pass_reports_a_refused_shard_once() {
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+    let mem = Arc::new(MemoryStore::new());
+    let mut buckets = Vec::new();
+    for hour in [HOUR, HOUR + 1, HOUR + 2] {
+        buckets.push(put_tombstone(&mem, hour).await.0);
+    }
+    let store = cidx_list_denied(&mem);
+    let before = refused_counts();
+    let (log, _guard) = WarnLog::capture();
+
+    let mut pass = SnapshotReachability::new();
+    for bucket in &buckets[..2] {
+        let outcome = retention_pass(&mut pass, &store, &NoLeases, bucket)
+            .await
+            .expect("retention");
+        assert_eq!(outcome, RetentionOutcome::SweptPartial);
+    }
+    assert_eq!(refused_lists(&store), 4);
+    assert_eq!(refused_since(before), [1, 0, 0]);
+    let first = cidx_bucket_prefix(&tenant(), SIGNAL, SHARD, HOUR).unwrap();
+    assert_one_refusal_warning(&log, "retention", &first);
+
+    retention_pass(
+        &mut SnapshotReachability::new(),
+        &store,
+        &NoLeases,
+        &buckets[2],
+    )
+    .await
+    .expect("next pass");
+    assert_eq!(refused_since(before), [2, 0, 0]);
+    assert_eq!(log.refusals().len(), 2);
+}
+
+/// The unreferenced-part sweep whose `cidx/` LIST is refused deletes the
+/// unreferenced part and leaves the named part and both indexes. Once the LIST
+/// is allowed, the next sweep deletes exactly the strays: one in a bucket with
+/// a record, one in a tombstoned bucket.
+#[tokio::test]
+async fn the_sweep_deletes_parts_when_the_cidx_list_is_refused_and_strays_later() {
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+    let mem = Arc::new(MemoryStore::new());
+    let c1 = put_compaction(&mem, &compaction(0x92, &[0], Some(0xA2))).await;
+    let losing = compaction(0x93, &[7], None);
+    let orphan_part = keys::reconstruct_l1_part_key(&losing, &losing.parts[0]).expect("part key");
+    put_bytes(&mem, &orphan_part).await;
+    let stray = index_key(&[0x94; 32], 0xA4);
+    put_bytes(&mem, &stray).await;
+    put_tombstone(&mem, HOUR + 1).await;
+    let tombstoned_stray = index_key_at(HOUR + 1, &[0x95; 32], 0xA5);
+    put_bytes(&mem, &tombstoned_stray).await;
+    let store = cidx_list_denied(&mem);
+    let before = refused_counts();
+    let (log, guard) = WarnLog::capture();
+
+    let deleted = unreferenced_pass(&store)
+        .await
+        .expect("a refused cidx/ LIST does not fail the sweep");
+
+    assert_eq!(deleted, 1);
+    assert_eq!(store.take(), set(&[&orphan_part]));
+    assert_eq!(refused_lists(&store), 1);
+    assert_eq!(refused_since(before), [0, 1, 0]);
+    let prefix = cidx_shard_prefix(&tenant(), SIGNAL, SHARD).unwrap();
+    assert_one_refusal_warning(&log, "sweep", &prefix);
+    drop(guard);
+
+    let lifted = DeleteLog::new(Arc::clone(&mem));
+    assert_eq!(unreferenced_pass(&lifted).await.expect("next sweep"), 2);
+    assert_eq!(lifted.take(), set(&[&stray, &tombstoned_stray]));
+    assert!(present(&mem, c1.index_key.as_ref().unwrap()).await);
+    assert!(present(&mem, &c1.part_keys[0]).await);
+    assert_eq!(refused_since(before), [0, 1, 0]);
+}
+
+/// A zoned sweep LISTs `cidx/` once per hour; refused on both of its hours, it
+/// counts and warns once.
+#[tokio::test]
+async fn a_zoned_sweep_reports_a_refused_shard_once() {
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+    let mem = Arc::new(MemoryStore::new());
+    let store = cidx_list_denied(&mem);
+    let before = refused_counts();
+    let (log, _guard) = WarnLog::capture();
+
+    crate::sweep::sweep_shard_zoned(
+        &store,
+        &FixedClock::new(past_unreferenced_gate()),
+        &cfg(),
+        &NoLeases,
+        &tenant(),
+        SIGNAL,
+        SHARD,
+        &[HOUR, HOUR + 1],
+    )
+    .await
+    .expect("zoned sweep");
+
+    assert_eq!(refused_lists(&store), 2);
+    assert_eq!(refused_since(before), [0, 1, 0]);
+    assert_eq!(log.refusals().len(), 1);
+}
+
+/// Every other error on the same LISTs fails the pass and counts nothing: a
+/// retryable failure never reads as an empty prefix. Retention's first LIST
+/// fails before any delete; its verifying LIST fails with the tombstone still
+/// in place.
+///
+/// Rules out a tolerance of any LIST error.
+#[tokio::test]
+async fn any_other_cidx_list_error_still_fails_the_pass() {
+    let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
+    for fault in [
+        ScriptedFault::Transient("blip".into()),
+        ScriptedFault::Throttled { retry_after_ms: 1 },
+        ScriptedFault::Timeout,
+        ScriptedFault::Permanent("not a refusal".into()),
+    ] {
+        let kind = fault.kind();
+        let mem = Arc::new(MemoryStore::new());
+        let (bucket, tombstone) = put_tombstone(&mem, HOUR).await;
+        let c1 = put_compaction(&mem, &compaction(0x96, &[0], Some(0xA6))).await;
+        let losing = compaction(0x97, &[7], None);
+        let orphan = keys::reconstruct_l1_part_key(&losing, &losing.parts[0]).expect("part key");
+        put_bytes(&mem, &orphan).await;
+        let before = refused_counts();
+
+        let store = cidx_list_fails(&mem, fault.clone(), Occurrence::Always);
+        let sweep = unreferenced_pass(&store).await;
+        assert!(
+            matches!(sweep, Err(MaintainError::Store(_))),
+            "{kind:?}: {sweep:?}"
+        );
+        let retention =
+            retention_pass(&mut SnapshotReachability::new(), &store, &NoLeases, &bucket).await;
+        assert!(
+            matches!(retention, Err(MaintainError::Store(_))),
+            "{kind:?}: {retention:?}"
+        );
+        assert_eq!(store.inner.0.fault_count(Op::List, kind), 2);
+        assert_eq!(store.take(), BTreeSet::new(), "{kind:?}");
+
+        let store = cidx_list_fails(&mem, fault, Occurrence::Nth(2));
+        let verifying =
+            retention_pass(&mut SnapshotReachability::new(), &store, &NoLeases, &bucket).await;
+        assert!(
+            matches!(verifying, Err(MaintainError::Store(_))),
+            "{kind:?}: {verifying:?}"
+        );
+        assert_eq!(store.inner.0.fault_count(Op::List, kind), 1);
+        assert_eq!(
+            store.take(),
+            set(&[
+                &c1.record_key,
+                &c1.part_keys[0],
+                &orphan,
+                c1.index_key.as_ref().unwrap()
+            ])
+        );
+        assert!(present(&mem, &tombstone).await, "{kind:?}");
+        assert_eq!(refused_since(before), [0, 0, 0], "{kind:?}");
     }
 }
 

@@ -338,6 +338,10 @@ pub enum Label {
     /// `unwritable_stream_attrs`. Shares the `reason` key with the other
     /// reason variants.
     CompactionInputSkipReason(ravel_maintain::CompactionInputSkipReason),
+    /// Which maintenance pass had a count-index LIST refused (issue #5464):
+    /// `retention`, `sweep` or `gc`. Shares the `site` key with the gate and
+    /// memory-refusal sites.
+    CountIndexListSite(ravel_maintain::retention::CountIndexListSite),
     /// Why compaction refused a bucket before fetching any block (issue
     /// #3870): `geometry`. Shares the `reason` key with the other reason
     /// variants.
@@ -822,6 +826,7 @@ impl Label {
             Label::AlertRetentionSkipReason(_) => "reason",
             Label::SupersededHeldReason(_) => "reason",
             Label::CompactionInputSkipReason(_) => "reason",
+            Label::CountIndexListSite(_) => "site",
             Label::CompactionRefusedReason(_) => "reason",
             Label::DeadlineAbandonReason(_) => "reason",
             Label::AdmissionDeferReason(_) => "reason",
@@ -904,6 +909,7 @@ impl Label {
             Label::AlertRetentionSkipReason(reason) => reason.name().to_string(),
             Label::SupersededHeldReason(reason) => reason.name().to_string(),
             Label::CompactionInputSkipReason(reason) => reason.name().to_string(),
+            Label::CountIndexListSite(site) => site.name().to_string(),
             Label::CompactionRefusedReason(reason) => reason.name().to_string(),
             Label::DeadlineAbandonReason(reason) => reason.name().to_string(),
             Label::AdmissionDeferReason(reason) => reason.name().to_string(),
@@ -6651,6 +6657,11 @@ pub struct MaintenanceSafetySnapshot {
     /// [`ravel_maintain::CompactionInputSkipReason::ALL`] member, signals
     /// outermost, in those orders.
     pub erasure_unwritable_objects: Vec<(Signal, ravel_maintain::CompactionInputSkipReason, u64)>,
+    /// [`ravel_maintain::retention::count_index_list_refused_total`] for every
+    /// [`ravel_maintain::retention::COUNT_INDEX_LIST_SIGNALS`] signal and
+    /// [`ravel_maintain::retention::CountIndexListSite::ALL`] site, signals outermost,
+    /// in those orders (issue #5464).
+    pub count_index_list_refused: Vec<(Signal, ravel_maintain::retention::CountIndexListSite, u64)>,
     /// [`ravel_maintain::late_commit_records_total`] for every maintained
     /// signal, in [`crate::maintain::MAINTAINED_SIGNALS`] order (ADR-4561 R8).
     pub late_commit_records: Vec<(Signal, u64)>,
@@ -6743,6 +6754,7 @@ impl MaintenanceSafetySnapshot {
                 .collect(),
             compaction_inputs_skipped: compaction_inputs_skipped(),
             erasure_unwritable_objects: erasure_unwritable_objects(),
+            count_index_list_refused: count_index_list_refused(),
             late_commit_records: crate::maintain::MAINTAINED_SIGNALS
                 .iter()
                 .map(|&signal| (signal, ravel_maintain::late_commit_records_total(signal)))
@@ -6888,6 +6900,25 @@ fn erasure_unwritable_objects() -> Vec<(Signal, ravel_maintain::CompactionInputS
                         signal,
                         reason,
                         ravel_maintain::erasure_unwritable_objects_total(signal, reason),
+                    )
+                })
+        })
+        .collect()
+}
+
+/// [`MaintenanceSafetySnapshot::count_index_list_refused`], read from the
+/// process-wide counter ravel-maintain's retention and sweep passes keep.
+fn count_index_list_refused() -> Vec<(Signal, ravel_maintain::retention::CountIndexListSite, u64)> {
+    ravel_maintain::retention::COUNT_INDEX_LIST_SIGNALS
+        .iter()
+        .flat_map(|&signal| {
+            ravel_maintain::retention::CountIndexListSite::ALL
+                .iter()
+                .map(move |&site| {
+                    (
+                        signal,
+                        site,
+                        ravel_maintain::retention::count_index_list_refused_total(signal, site),
                     )
                 })
         })
@@ -7209,6 +7240,31 @@ fn render_maintain_safety_family(
                 Label::Mode(mode),
                 Label::Signal(signal),
                 Label::CompactionInputSkipReason(reason),
+            ],
+            value,
+        );
+    }
+
+    write_header(
+        out,
+        "ravel_maintain_count_index_list_refused_total",
+        "Maintenance passes whose LIST of a count-index (cidx/) prefix the store refused with \
+         access denied, by signal and site, counted once per pass per tenant, signal and shard \
+         since process start (issue #5464). site=\"retention\" is the retention sweep, \
+         site=\"sweep\" the unreferenced-part sweep; site=\"gc\" issues no LIST of its own and \
+         reads 0. The pass deletes everything else; retention keeps the bucket's tombstone and \
+         lists again on its next pass. Rising means this process's role lacks the count-index \
+         grant: add it as in deploy/iam/maintain.json. A warn log line names the prefix.",
+        "counter",
+    );
+    for &(signal, site, value) in &snapshot.count_index_list_refused {
+        write_sample(
+            out,
+            "ravel_maintain_count_index_list_refused_total",
+            &[
+                Label::Mode(mode),
+                Label::Signal(signal),
+                Label::CountIndexListSite(site),
             ],
             value,
         );
@@ -12663,6 +12719,7 @@ mod tests {
             Label::CompactionInputSkipReason(
                 ravel_maintain::CompactionInputSkipReason::UnwritableStreamAttrs,
             ),
+            Label::CountIndexListSite(ravel_maintain::retention::CountIndexListSite::Retention),
             Label::CompactionRefusedReason(ravel_maintain::CompactionRefusedReason::Geometry),
             Label::DeadlineAbandonReason(ravel_maintain::compact::DeadlineAbandonReason::AfterPlan),
             Label::AdmissionDeferReason(ravel_maintain::compact::AdmissionDeferReason::NoSlots),
@@ -12732,6 +12789,7 @@ mod tests {
                 Label::AlertRetentionSkipReason(_) => "reason",
                 Label::SupersededHeldReason(_) => "reason",
                 Label::CompactionInputSkipReason(_) => "reason",
+                Label::CountIndexListSite(_) => "site",
                 Label::CompactionRefusedReason(_) => "reason",
                 Label::DeadlineAbandonReason(_) => "reason",
                 Label::AdmissionDeferReason(_) => "reason",
@@ -12834,6 +12892,8 @@ mod tests {
                 // CompactionInputSkipReason (issue #2554) reuses the `reason`
                 // key.
                 "reason",
+                // CountIndexListSite (issue #5464) reuses the `site` key.
+                "site",
                 // CompactionRefusedReason (issue #3870) reuses the `reason`
                 // key.
                 "reason",
@@ -12945,8 +13005,8 @@ mod tests {
         );
         assert_eq!(
             one_of_each.len(),
-            61,
-            "exactly 61 label variants every build has, 28 distinct keys (sql adds DdlKind, \
+            62,
+            "exactly 62 label variants every build has, 28 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(
@@ -17899,6 +17959,11 @@ mod tests {
             unmaintained_superseded: Vec::new(),
             compaction_inputs_skipped: Vec::new(),
             erasure_unwritable_objects: Vec::new(),
+            count_index_list_refused: vec![(
+                Signal::Logs,
+                ravel_maintain::retention::CountIndexListSite::Sweep,
+                44,
+            )],
             late_commit_records: vec![(Signal::Metrics, 37)],
             store_clock_unobserved: vec![(Signal::Logs, 38)],
             all_inputs_late_buckets: vec![(Signal::Spans, 39)],
@@ -18070,6 +18135,12 @@ mod tests {
                 "ravel_maintain_retention_unaddressable_held_buckets_total{mode=\"maintain\"} 36\n"
             ),
             "missing retention_unaddressable_held_buckets sample:\n{body}"
+        );
+        assert!(
+            body.contains(
+                "ravel_maintain_count_index_list_refused_total{mode=\"maintain\",signal=\"logs\",site=\"sweep\"} 44\n"
+            ),
+            "missing count_index_list_refused sample:\n{body}"
         );
         assert!(
             body.contains(
@@ -19836,6 +19907,11 @@ mod tests {
                 ravel_maintain::CompactionInputSkipReason::UnwritableStreamAttrs,
                 1,
             )],
+            count_index_list_refused: vec![(
+                Signal::Logs,
+                ravel_maintain::retention::CountIndexListSite::Retention,
+                1,
+            )],
             late_commit_records: vec![(Signal::Logs, 1)],
             store_clock_unobserved: vec![(Signal::Logs, 1)],
             all_inputs_late_buckets: vec![(Signal::Logs, 1)],
@@ -19969,6 +20045,8 @@ mod tests {
                 || line.starts_with("ravel_maintain_erasure_unwritable_objects_total")
             {
                 vec!["mode", "signal", "reason"]
+            } else if line.starts_with("ravel_maintain_count_index_list_refused_total") {
+                vec!["mode", "signal", "site"]
             } else if line.starts_with("ravel_maintain_objects_deleted_total")
                 || line.starts_with("ravel_maintain_catalog_objects_deleted_total")
             {

@@ -58,7 +58,10 @@
 //!    commit prefix holds only the tombstone and its `l1/` and `cidx/`
 //!    prefixes are empty. Count indexes exist for logs only (ADR-5255
 //!    decision 1), so only a logs bucket lists `cidx/`. Any residue leaves the
-//!    tombstone in place for the next pass (ADR-0019 decision 4). The rewrite
+//!    tombstone in place for the next pass (ADR-0019 decision 4). So does a
+//!    `cidx/` LIST the store refuses with access denied: the pass deletes
+//!    everything else, and the kept tombstone is what lets a later pass find
+//!    and delete an index left there (issue #5464). The rewrite
 //!    record is deleted with the other records for the same reason it is read
 //!    during expiry evaluation: without it the verifying LIST always found
 //!    residue and the sweep never got past `SweptPartial` (issue #1321).
@@ -93,7 +96,10 @@ use crate::compact::{
     ClaimAcquisition, ClaimedCompaction, compact_bucket_claimed_with_acquisition,
 };
 use crate::config::{CompactorConfig, RetentionConfig};
-use crate::count_index_gc::{cidx_bucket_prefix, signal_carries_count_indexes};
+use crate::count_index_gc::{
+    CountIndexListing, RefusedCountIndexLists, cidx_bucket_prefix, list_count_indexes,
+    signal_carries_count_indexes,
+};
 use crate::error::{MaintainError, Result};
 use crate::legal_hold::{Admit, DeleteBatch};
 use crate::reachability::{MarkerContext, MarkerPolicy, SnapshotGate};
@@ -106,6 +112,12 @@ use crate::unnamed_marker::{MarkerAnchor, MarkerKind};
 /// retention was its first caller and the maintain crate's public surface
 /// names it here.
 pub use crate::reachability::{SnapshotBlock, SnapshotReachability};
+
+/// The refused count-index LIST counter, shared with the unreferenced-part
+/// sweep, for the server's `/metrics`.
+pub use crate::count_index_gc::{
+    COUNT_INDEX_LIST_SIGNALS, CountIndexListSite, count_index_list_refused_total,
+};
 
 /// Counter seam for `ravel_maintain_retention_held_out_of_window_objects_total`
 /// (ADR-0066 decisions 1 and 2): data objects the physical sweep declined to
@@ -190,15 +202,18 @@ pub enum RetentionOutcome {
     /// and the protection horizon has not elapsed, so no bytes were deleted.
     Tombstoned,
     /// Tombstone present and horizon elapsed, but the bucket was not emptied,
-    /// for one of three reasons: a verifying LIST still found residue (a delete
+    /// for one of four reasons: a verifying LIST still found residue (a delete
     /// lost to a concurrent write); the sweep declined to delete anything
     /// because at least one data object's format version is outside this
     /// build's reader window (ADR-0066, see
-    /// [`held_out_of_window_objects_total`]); or the sweep declined to delete
+    /// [`held_out_of_window_objects_total`]); the sweep declined to delete
     /// anything because a [`LeaseCheck`], in production a legal hold, protects
     /// at least one key the pass would have deleted (ADR-0042 decision 2, see
-    /// [`held_by_lease_buckets_total`]). In all three the tombstone was left in
-    /// place for the next pass to finish.
+    /// [`held_by_lease_buckets_total`]); or the store refused a LIST of the
+    /// bucket's `cidx/` prefix, so the sweep deleted everything else without
+    /// knowing whether a count index remains (see
+    /// [`count_index_list_refused_total`]). In all four the tombstone was left
+    /// in place for the next pass to finish.
     SweptPartial,
     /// Tombstone present, horizon elapsed, bucket verified empty, tombstone
     /// deleted last: the bucket is fully retired.
@@ -728,7 +743,9 @@ async fn write_tombstone(
 /// objects, L1 parts, count indexes, then the tombstone last, and only after a
 /// verifying LIST shows the bucket's commit prefix holds only the tombstone
 /// and its `l1/` and `cidx/` prefixes are empty. Any residue leaves the
-/// tombstone in place.
+/// tombstone in place, and so does a refused `cidx/` LIST, before the deletes
+/// or at the verifying check: an index under it is collected only while the
+/// bucket holds a record or a tombstone.
 ///
 /// The record deletes cover every non-tombstone shape
 /// `keys::partition_bucket_entry` classifies in the commit prefix, which is
@@ -839,14 +856,20 @@ async fn physical_sweep(
     // way, by a LIST of its `cidx/` prefix, so an index no record names, or
     // whose record a crashed pass already deleted, goes too. An index is a
     // derived object, not data, so the version hold below does not probe it.
-    let cidx_keys: Vec<String> = match cidx_bucket_prefix_of(bucket)? {
-        Some(prefix) => list_all(store, &prefix)
-            .await?
-            .into_iter()
-            .map(|meta| meta.key)
-            .collect(),
-        None => Vec::new(),
-    };
+    // A refused LIST stops no delete below but the tombstone's, so a role
+    // without the `cidx/` grant still deletes the bucket's data.
+    let mut cidx_refused = false;
+    let cidx_keys: Vec<String> =
+        match list_bucket_count_indexes(store, &mut reach.refused_cidx_lists, bucket).await? {
+            Some((_, CountIndexListing::Listed(listing))) => {
+                listing.objects.into_iter().map(|meta| meta.key).collect()
+            }
+            Some((_, CountIndexListing::Refused)) => {
+                cidx_refused = true;
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
 
     // Legal-hold gate (ADR-0042 decision 2), all-or-nothing over the bucket and
     // ahead of every delete. `delete_all` below skips a protected key one key at
@@ -998,7 +1021,9 @@ async fn physical_sweep(
     // "the bucket is empty". No CLI path dry-runs retention (the service
     // always runs with dry_run == false); this guard exists so config.dry_run
     // is honored everywhere it is threaded.
-    if !bucket_is_empty_but_tombstone(store, bucket).await? {
+    if !bucket_is_empty_but_tombstone(store, &mut reach.refused_cidx_lists, bucket).await?
+        || cidx_refused
+    {
         return Ok(RetentionOutcome::SweptPartial);
     }
     if batch.is_held(tombstone_key) {
@@ -1259,8 +1284,13 @@ async fn delete_all(
 /// concludes from absence, so a key the listing could not see is residue, not
 /// nothing. Such a bucket is counted into
 /// [`unaddressable_held_buckets_total`] once per call.
+///
+/// A `cidx/` LIST the store refuses answers "not empty" for the same reason:
+/// it shows nothing about what the prefix holds. It is reported by
+/// [`list_count_indexes`], not as an unaddressable key.
 async fn bucket_is_empty_but_tombstone(
     store: &dyn ObjectStoreBackend,
+    refused: &mut RefusedCountIndexLists,
     bucket: &Bucket,
 ) -> Result<bool> {
     let commit_prefix = keys::commit_shard_hour_prefix(
@@ -1291,14 +1321,37 @@ async fn bucket_is_empty_but_tombstone(
     if !l1_listing.objects.is_empty() {
         return Ok(false);
     }
-    let Some(cidx_prefix) = cidx_bucket_prefix_of(bucket)? else {
-        return Ok(true);
-    };
-    let cidx_listing = list_all_reporting(store, &cidx_prefix).await?;
+    let (cidx_prefix, cidx_listing) =
+        match list_bucket_count_indexes(store, refused, bucket).await? {
+            Some((prefix, CountIndexListing::Listed(listing))) => (prefix, listing),
+            Some((_, CountIndexListing::Refused)) => return Ok(false),
+            None => return Ok(true),
+        };
     if hold_unaddressable(bucket, &cidx_prefix, &cidx_listing.unaddressable) {
         return Ok(false);
     }
     Ok(cidx_listing.objects.is_empty())
+}
+
+/// The bucket's `cidx/` prefix and the answer of [`list_count_indexes`] for it,
+/// or `None`, with no LIST issued, for a signal that carries no count indexes.
+async fn list_bucket_count_indexes(
+    store: &dyn ObjectStoreBackend,
+    refused: &mut RefusedCountIndexLists,
+    bucket: &Bucket,
+) -> Result<Option<(String, CountIndexListing)>> {
+    let Some(prefix) = cidx_bucket_prefix_of(bucket)? else {
+        return Ok(None);
+    };
+    let listing = list_count_indexes(
+        store,
+        refused,
+        CountIndexListSite::Retention,
+        (&bucket.tenant_hash, bucket.signal, bucket.shard),
+        &prefix,
+    )
+    .await?;
+    Ok(Some((prefix, listing)))
 }
 
 /// `t/<tenant_hash_hex>/<signal>/cidx/<shard>/<ingest_hour>/`, the bucket's

@@ -13,7 +13,8 @@
 /// - the compaction refused counter of the `geometry` reason;
 /// - the compat publish refused counter of the `(family, reason)` pairs that
 ///   more than one unit test moves: `commit-record` and `rlog` with
-///   `active_version_not_writable`, and `rseg` with `view_stale`.
+///   `active_version_not_writable`, and `rseg` with `view_stale`;
+/// - the refused count-index LIST counter of the logs signal.
 ///
 /// A test that moves one of them takes the lock as well as a test that reads
 /// it, before anything else it runs: an async test with `lock().await` and a

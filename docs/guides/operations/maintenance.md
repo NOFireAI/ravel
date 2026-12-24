@@ -3471,6 +3471,53 @@ records, compaction records, L0 data, L1 segments, and the tombstone last. It
 does so once `now >= retired_at_ns + protection_horizon`, and only after a
 verifying listing shows the bucket empty but for its tombstone.
 
+On the logs signal, rule 3 and retention's physical sweep also list and
+delete the count indexes under `cidx/`.
+
+### A refused count-index listing
+
+If the store refuses the LIST of a `cidx/` prefix with access denied,
+retention and the unreferenced-part sweep delete everything else as usual.
+Retention also keeps the bucket's tombstone until the grant is fixed, because
+it cannot tell whether an index is left. Queries do not read a bucket that
+holds a tombstone. In v0.39.0 the same refusal stopped both passes: every logs
+retention pass failed before its first delete, so expired logs data stayed
+past its window. Any other error on that LIST, such as a timeout
+or a throttle, still fails the pass, and the next pass retries it.
+
+The refusal is reported in two places:
+
+- One `WARN` line per pass for each tenant, signal and shard, starting `the
+  store refused the LIST of a count-index prefix`. Its `prefix` field is the
+  first prefix refused and its `site` field is `retention` or `sweep`.
+- `ravel_maintain_count_index_list_refused_total`, by `signal` and `site`, on
+  `/metrics`. It rises by one for each such line.
+
+An access-denied answer can also come from a bad credential or an explicit
+deny in a bucket or organisation policy; the line's `error` field carries the
+store's error code. Each bucket held this way is revisited on every
+retention pass until the LIST is allowed, so the requests a pass makes grow
+by one bucket per logs shard-hour that expires meanwhile.
+
+To fix it, give the maintain role list, read, write and delete on
+`t/*/l/cidx/*`, beside the `l1/` entries of
+[`deploy/iam/maintain.json`](../../../deploy/iam/maintain.json). No restart is
+needed: the next pass lists again, and the counter stops rising.
+
+An index left behind while the LIST was refused is collected once the grant is
+in place:
+
+- In a bucket whose tombstone retention kept, the next retention pass over the
+  bucket deletes the index and then the tombstone.
+- In a bucket that is not retired, the next sweep that covers the hour deletes
+  an unreferenced index under rule 3's conditions.
+
+Until then, a bucket with a kept tombstone counts as retired, not as an error
+or as compaction backlog. It still counts in
+`ravel_maintain_retention_lag_seconds`, which keeps climbing until the grant
+is fixed: a count index holds words taken from the log bodies, so an index in
+that bucket is derived data past its retention window.
+
 ### The format-version hold
 
 Before its first delete, the retention sweep reads the trailer of every data
