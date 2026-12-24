@@ -17,15 +17,20 @@
 //! FIELD_DIR column it admits for a stream run (one value on every row of a
 //! long enough run, under the set cap, and by default consistent over every
 //! long enough run of the call) is held once in that run's constant set, and
-//! its cells there stay out of the cell tier.
+//! its cells there stay out of the cell tier. When the block has no
+//! `attrs_raw` column and no two of its FIELD_DIR columns share a
+//! `(name, type)`, each run's rows walk only the columns present on some row
+//! of the run and not run-form on it; any other block walks every column on
+//! every row.
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use ravel_types::logstream::AttrValue;
 
-use crate::block::{DecodedBlock, I64Column, StrColumn};
+use crate::block::{DecodedBlock, I64Column, StrColumn, any_cell_in};
 use crate::columnar_batch::{
     Bitmap, ColumnarLogBatch, DynCells, DynColumn, StrColumnDict, attr_field_type,
 };
@@ -329,6 +334,27 @@ enum EntryCells<'b> {
     Bool(&'b [Option<bool>]),
 }
 
+impl EntryCells<'_> {
+    /// Whether some block row in `rows` is present in the column.
+    fn any_in(&self, rows: &Range<usize>) -> bool {
+        match self {
+            EntryCells::Str(c) => c.any_present_in(rows),
+            EntryCells::I64(c) => c.any_valid_in(rows),
+            EntryCells::F64(c) => any_cell_in(c, rows),
+            EntryCells::Bool(c) => any_cell_in(c, rows),
+        }
+    }
+}
+
+/// The block rows from the lowest of `rows` to the highest: exactly `rows`
+/// when they are consecutive, and a range holding them all otherwise.
+fn row_span<R: BlockRow>(rows: &[R]) -> Range<usize> {
+    let (lo, hi) = rows.iter().fold((usize::MAX, 0), |(lo, hi), r| {
+        (lo.min(r.at()), hi.max(r.at() + 1))
+    });
+    lo.min(hi)..hi
+}
+
 /// A FIELD_DIR entry the block holds a column for.
 struct EntryPlan<'b> {
     name: &'b str,
@@ -361,6 +387,10 @@ pub(crate) struct BlockPlan<'b> {
     by_name: HashMap<&'b str, [Option<usize>; 5]>,
     /// The FIELD_DIR entries `block` holds a column for, in directory order.
     entries: Vec<EntryPlan<'b>>,
+    /// Whether a run gather may walk a per-run entry list: the block has no
+    /// `attrs_raw` column and no two `entries` share a `(name, type)`, so no
+    /// row can give an output column a second value.
+    listed_runs: bool,
     /// Run gathers over this block by the row loop they took, for tests.
     paths: Cell<RunGatherPaths>,
 }
@@ -430,6 +460,14 @@ struct CallColumns {
 }
 
 impl CallColumns {
+    fn new(template: usize) -> Self {
+        CallColumns {
+            slot: vec![usize::MAX; template],
+            extra: HashMap::new(),
+            cols: Vec::new(),
+        }
+    }
+
     fn template_col(&mut self, template: &[(&str, FieldType)], t: usize, rows: usize) -> usize {
         if self.slot[t] == usize::MAX {
             let (name, ty) = template[t];
@@ -455,6 +493,36 @@ impl CallColumns {
         let i = self.slot[t];
         i != usize::MAX && self.cols[i].taken == row + 1
     }
+
+    /// Moves the columns into `out`, a batch of `n` rows, in `(name, type)`
+    /// order, as `from_records` lists them. A column no kept row has a cell in
+    /// is left out, since the writer would give it a FIELD_DIR entry, unless
+    /// some row carries it run-form.
+    fn finish(self, n: usize, out: &mut ColumnarLogBatch) {
+        let mut cols = self.cols;
+        cols.retain(|c| !c.cells.is_empty() || c.run_form);
+        cols.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.ty.to_u8().cmp(&b.ty.to_u8()))
+        });
+        let any_dict = cols.iter().any(|c| c.dict.is_some());
+        for mut c in cols {
+            c.validity.pad_to(n);
+            if any_dict {
+                out.dyn_col_dicts.push(c.dict.map(|d| StrColumnDict {
+                    distinct: d.distinct,
+                    ids: d.ids,
+                }));
+            }
+            out.dyn_columns.push(DynColumn {
+                name: c.name,
+                field_type: c.ty,
+                cells: c.cells,
+                validity: c.validity,
+            });
+        }
+    }
 }
 
 impl<'b> BlockPlan<'b> {
@@ -468,7 +536,9 @@ impl<'b> BlockPlan<'b> {
     ) -> Self {
         let mut template = Vec::new();
         let mut by_name: HashMap<&'b str, [Option<usize>; 5]> = HashMap::new();
-        let mut entries = Vec::new();
+        let mut entries: Vec<EntryPlan<'b>> = Vec::new();
+        let mut held: Vec<bool> = Vec::new();
+        let mut shared_column = false;
         for e in field_dir.entries() {
             let slots = by_name.entry(e.name.as_str()).or_insert([None; 5]);
             let col = *slots[type_slot(e.ty)].get_or_insert_with(|| {
@@ -484,6 +554,8 @@ impl<'b> BlockPlan<'b> {
                 FieldType::Bool => block.bool_col(e.column_id).map(EntryCells::Bool),
             };
             if let Some(cells) = cells {
+                held.resize(template.len(), false);
+                shared_column |= std::mem::replace(&mut held[col], true);
                 entries.push(EntryPlan {
                     name: e.name.as_str(),
                     ty: e.ty,
@@ -492,6 +564,7 @@ impl<'b> BlockPlan<'b> {
                 });
             }
         }
+        let attrs_raw = block.str_column(COL_ATTRS_RAW);
         BlockPlan {
             stream_dir,
             stream_ref: block.i64_column(COL_STREAM_REF),
@@ -503,10 +576,11 @@ impl<'b> BlockPlan<'b> {
             body: block.str_column(COL_BODY),
             trace: block.fixed_col(COL_TRACE_ID),
             span: block.fixed_col(COL_SPAN_ID),
-            attrs_raw: block.str_column(COL_ATTRS_RAW),
+            attrs_raw,
             template,
             by_name,
             entries,
+            listed_runs: attrs_raw.is_none() && !shared_column,
             paths: Cell::default(),
         }
     }
@@ -556,16 +630,36 @@ impl<'b> BlockPlan<'b> {
         rows: &[R],
         config: &RunGatherConfig,
     ) -> Result<GatheredRuns, LogSegError> {
+        self.gather_runs_by(rows, config, self.listed_runs)
+    }
+
+    /// [`Self::gather_runs`] by the per-run entry list when `listed`, else by
+    /// the general row loop.
+    fn gather_runs_by<R: BlockRow>(
+        &self,
+        rows: &[R],
+        config: &RunGatherConfig,
+        listed: bool,
+    ) -> Result<GatheredRuns, LogSegError> {
+        let mut paths = self.paths.get();
+        if listed {
+            paths.listed += 1;
+        } else {
+            paths.general += 1;
+        }
+        self.paths.set(paths);
         let n = rows.len();
         let mut out = ColumnarLogBatch::new();
         out.num_rows = n;
         let stream_refs = self.gather_streams(rows, &mut out)?;
         self.gather_fixed(rows, &mut out)?;
-        let plan = self.plan_runs(rows, &out.stream_refs, config)?;
-        let mut paths = self.paths.get();
-        paths.general += 1;
-        self.paths.set(paths);
-        let overflow_rows = self.gather_dynamic(rows, &mut out, Some(&plan))?;
+        let plan = self.plan_runs(rows, &out.stream_refs, config, listed)?;
+        let overflow_rows = if listed {
+            self.gather_listed(rows, &mut out, &plan)?;
+            0
+        } else {
+            self.gather_dynamic(rows, &mut out, Some(&plan))?
+        };
         let batch = RunLogBatch::new(
             out,
             plan.columns,
@@ -588,16 +682,18 @@ impl<'b> BlockPlan<'b> {
         rows: &[R],
         config: &RunGatherConfig,
     ) -> Result<GatheredRuns, LogSegError> {
-        self.gather_runs(rows, config)
+        self.gather_runs_by(rows, config, false)
     }
 
     /// The run tier of [`Self::gather_runs`] over `rows`, whose batch-local
-    /// stream refs are `local_refs`.
+    /// stream refs are `local_refs`. Under `listed` an entry absent over a
+    /// whole run is found so by its presence bits, not row by row.
     fn plan_runs<R: BlockRow>(
         &self,
         rows: &[R],
         local_refs: &[u32],
         config: &RunGatherConfig,
+        listed: bool,
     ) -> Result<RunPlan, LogSegError> {
         let n = rows.len();
         let to_u32 = |v: usize| {
@@ -631,11 +727,16 @@ impl<'b> BlockPlan<'b> {
                     .take_while(|&&r| r == sref)
                     .count();
             if end - start >= min_rows {
+                let run_rows = &rows[start..end];
+                let span = row_span(run_rows);
                 for (ei, e) in self.entries.iter().enumerate() {
                     if !first[ei] || excluded[ei] {
                         continue;
                     }
-                    match run_class(e, &rows[start..end]) {
+                    if listed && !e.cells.any_in(&span) {
+                        continue;
+                    }
+                    match run_class(e, run_rows) {
                         RunClass::Constant(v) => constants.push((ei, v)),
                         RunClass::Absent => {}
                         RunClass::Mixed => excluded[ei] = consistent,
@@ -857,11 +958,7 @@ impl<'b> BlockPlan<'b> {
         runs: Option<&RunPlan>,
     ) -> Result<usize, LogSegError> {
         let n = rows.len();
-        let mut columns = CallColumns {
-            slot: vec![usize::MAX; self.template.len()],
-            extra: HashMap::new(),
-            cols: Vec::new(),
-        };
+        let mut columns = CallColumns::new(self.template.len());
         let template = self.template.as_slice();
         out.residual_attrs = vec![Vec::new(); n];
         let mut raw_pairs: Vec<(String, AttrValue)> = Vec::new();
@@ -975,33 +1072,102 @@ impl<'b> BlockPlan<'b> {
             overflow_rows += usize::from(overflowed);
         }
 
-        // Columns in `(name, type)` order, as `from_records` lists them; a
-        // column no kept row has a cell in is left out, since the writer would
-        // give it a FIELD_DIR entry, unless some row carries it run-form.
-        let mut cols = columns.cols;
-        cols.retain(|c| !c.cells.is_empty() || c.run_form);
-        cols.sort_by(|a, b| {
-            a.name
-                .cmp(&b.name)
-                .then_with(|| a.ty.to_u8().cmp(&b.ty.to_u8()))
-        });
-        let any_dict = cols.iter().any(|c| c.dict.is_some());
-        for mut c in cols {
-            c.validity.pad_to(n);
-            if any_dict {
-                out.dyn_col_dicts.push(c.dict.map(|d| StrColumnDict {
-                    distinct: d.distinct,
-                    ids: d.ids,
-                }));
-            }
-            out.dyn_columns.push(DynColumn {
-                name: c.name,
-                field_type: c.ty,
-                cells: c.cells,
-                validity: c.validity,
-            });
-        }
+        columns.finish(n, out);
         Ok(overflow_rows)
+    }
+
+    /// [`Self::gather_dynamic`] under the plan `plan` for a block whose
+    /// `listed_runs` holds: each run's rows walk only the entries that can
+    /// give the run a cell ([`Self::list_entries`]), and a run-form entry
+    /// marks its column once per run. No row has an `attrs_raw` pair, so none
+    /// overflows.
+    fn gather_listed<R: BlockRow>(
+        &self,
+        rows: &[R],
+        out: &mut ColumnarLogBatch,
+        plan: &RunPlan,
+    ) -> Result<(), LogSegError> {
+        let n = rows.len();
+        let mut columns = CallColumns::new(self.template.len());
+        out.residual_attrs = vec![Vec::new(); n];
+        let mut run_form = vec![false; self.entries.len()];
+        let mut listed: Vec<usize> = Vec::with_capacity(self.entries.len());
+        // The output column and decoded column of each listed entry.
+        let mut cells: Vec<(usize, EntryCells<'b>)> = Vec::with_capacity(self.entries.len());
+        let mut start = 0usize;
+        for (&end, &set) in plan.run_ends.iter().zip(&plan.run_sets) {
+            let end = end as usize;
+            let set = plan
+                .set_entries
+                .get(set as usize)
+                .map_or(&[][..], Vec::as_slice);
+            for &ei in set {
+                run_form[ei] = true;
+                let ci = columns.template_col(&self.template, self.entries[ei].col, n);
+                columns.cols[ci].run_form = true;
+            }
+            let run_rows = &rows[start..end];
+            self.list_entries(run_rows, &run_form, &mut listed);
+            cells.clear();
+            for &ei in &listed {
+                let e = &self.entries[ei];
+                cells.push((columns.template_col(&self.template, e.col, n), e.cells));
+            }
+            for (out_row, &row) in (start..end).zip(run_rows) {
+                let row = row.at();
+                for &(ci, cells) in &cells {
+                    let col = &mut columns.cols[ci];
+                    match cells {
+                        EntryCells::Str(StrColumn::Dict(d)) => {
+                            if let Some(key) = d.key(row) {
+                                col.push_key(out_row, d.values(), key as usize)?;
+                            }
+                        }
+                        EntryCells::Str(StrColumn::Plain(p)) => {
+                            if let Some(bytes) = p.cell(row) {
+                                col.push_bytes(out_row, bytes)?;
+                            }
+                        }
+                        EntryCells::I64(c) => {
+                            if let Some(v) = c.get(row) {
+                                col.push_value(out_row, &AttrValue::I64(v))?;
+                            }
+                        }
+                        EntryCells::F64(c) => {
+                            if let Some(bits) = c.get(row).copied().flatten() {
+                                col.push_value(out_row, &AttrValue::F64(f64::from_bits(bits)))?;
+                            }
+                        }
+                        EntryCells::Bool(c) => {
+                            if let Some(v) = c.get(row).copied().flatten() {
+                                col.push_value(out_row, &AttrValue::Bool(v))?;
+                            }
+                        }
+                    }
+                }
+            }
+            for &ei in set {
+                run_form[ei] = false;
+            }
+            start = end;
+        }
+        columns.finish(n, out);
+        Ok(())
+    }
+
+    /// Fills `listed` with the indexes into `entries` that can give a row of
+    /// `rows` a cell, in directory order: every entry not in `run_form` that
+    /// is present on some row of their span.
+    fn list_entries<R: BlockRow>(&self, rows: &[R], run_form: &[bool], listed: &mut Vec<usize>) {
+        let span = row_span(rows);
+        listed.clear();
+        listed.extend(
+            self.entries
+                .iter()
+                .enumerate()
+                .filter(|&(ei, e)| !run_form[ei] && e.cells.any_in(&span))
+                .map(|(ei, _)| ei),
+        );
     }
 }
 
@@ -1132,5 +1298,283 @@ fn byte_value(ty: FieldType, bytes: &[u8]) -> Option<AttrValue> {
     match ty {
         FieldType::Str => String::from_utf8(bytes.to_vec()).ok().map(AttrValue::Str),
         _ => Some(AttrValue::Bytes(bytes.to_vec())),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::block::PlainColumn;
+    use crate::dict_values::Validity;
+    use crate::field_dir::FieldEntry;
+    use crate::run_batch_builder::SetCap;
+    use crate::stream_dir::StreamEntry;
+    use ravel_types::logstream::LogStreamId;
+
+    /// Two streams; the blocks below take their rows' stream refs from it.
+    fn streams() -> StreamDir {
+        StreamDir::new(
+            (0..2u8)
+                .map(|n| StreamEntry {
+                    stream_id: LogStreamId([n; 16]),
+                    blob: vec![n],
+                    first_blk: 0,
+                    last_blk: 0,
+                })
+                .collect(),
+        )
+    }
+
+    fn fields(columns: &[(&str, FieldType, u32)]) -> FieldDir {
+        FieldDir::new(
+            columns
+                .iter()
+                .map(|&(name, ty, column_id)| FieldEntry {
+                    name: name.to_string(),
+                    ty,
+                    column_id,
+                    present_blocks: 1,
+                    null_count: 0,
+                })
+                .collect(),
+        )
+    }
+
+    /// A block whose rows belong to the streams `refs`, with the integer
+    /// columns `ints` beside the fixed ones.
+    fn block(refs: &[i64], ints: Vec<(u32, Vec<Option<i64>>)>) -> DecodedBlock {
+        let n = refs.len();
+        let refs: Vec<Option<i64>> = refs.iter().copied().map(Some).collect();
+        let mut cols = vec![(COL_STREAM_REF, I64Column::from_options(&refs))];
+        for id in [COL_TS, COL_OBSERVED_TS, COL_SEVERITY_NUM, COL_FLAGS] {
+            cols.push((id, I64Column::from_options(&vec![Some(1); n])));
+        }
+        cols.extend(
+            ints.iter()
+                .map(|(id, cells)| (*id, I64Column::from_options(cells))),
+        );
+        DecodedBlock::with_i64_columns(n, cols)
+    }
+
+    const EVERY_RUN: RunGatherConfig = RunGatherConfig {
+        min_run_rows: 4,
+        set_cap: SetCap::DEFAULT,
+        admit: RunAdmit::EveryRun,
+    };
+
+    /// Gathers `rows` of `block` both ways, asserts the two equal field for
+    /// field, and returns the first with the paths it took.
+    fn both(
+        fd: &FieldDir,
+        block: &DecodedBlock,
+        rows: &[u32],
+        config: &RunGatherConfig,
+    ) -> (GatheredRuns, RunGatherPaths) {
+        let sd = streams();
+        let plan = BlockPlan::new(&sd, fd, block);
+        let got = plan.gather_runs(rows, config).expect("gather_runs");
+        let paths = plan.run_paths();
+        let want = plan
+            .gather_runs_general(rows, config)
+            .expect("general gather");
+        assert_eq!(got.batch.cells(), want.batch.cells());
+        assert_eq!(got.batch.run_columns(), want.batch.run_columns());
+        assert_eq!(got.batch.num_sets(), want.batch.num_sets());
+        for s in 0..got.batch.num_sets() {
+            assert_eq!(got.batch.set(s), want.batch.set(s), "set {s}");
+        }
+        assert_eq!(got.batch.num_runs(), want.batch.num_runs());
+        for k in 0..got.batch.num_runs() {
+            assert_eq!(got.batch.run(k), want.batch.run(k), "run {k}");
+        }
+        assert_eq!(got.stream_refs, want.stream_refs);
+        assert_eq!(got.overflow_rows, want.overflow_rows);
+        (got, paths)
+    }
+
+    /// Two FIELD_DIR columns of one `(name, type)`, which `FieldDir::decode`
+    /// refuses and only a built directory holds: the second one's cells are
+    /// residuals where the first has one, so the block takes the general row
+    /// loop.
+    #[test]
+    fn a_repeated_name_and_type_takes_the_general_path() {
+        let fd = fields(&[("k", FieldType::I64, 10), ("k", FieldType::I64, 11)]);
+        let b = block(
+            &[0; 4],
+            vec![
+                (10, vec![Some(1), Some(1), None, Some(2)]),
+                (11, vec![Some(5), None, Some(6), Some(7)]),
+            ],
+        );
+        let (got, paths) = both(&fd, &b, &[0, 1, 2, 3], &EVERY_RUN);
+        assert_eq!((paths.listed, paths.general), (0, 1));
+        let k = |v| vec![("k".to_string(), AttrValue::I64(v))];
+        assert_eq!(
+            got.batch.cells().residual_attrs,
+            vec![k(5), Vec::new(), Vec::new(), k(7)]
+        );
+    }
+
+    /// One name under two types is two columns, and a repeated `(name, type)`
+    /// the block holds one column for is one: both blocks take the list.
+    #[test]
+    fn a_name_of_two_types_takes_the_listed_path() {
+        let fd = fields(&[("k", FieldType::Str, 12), ("k", FieldType::I64, 10)]);
+        let mut b = block(&[0; 4], vec![(10, vec![Some(1), None, Some(2), None])]);
+        b.insert_str_column(
+            12,
+            StrColumn::dict_for_test(&[b"x".to_vec()], &[0; 4]).expect("dict"),
+        );
+        let (_, paths) = both(&fd, &b, &[0, 1, 2, 3], &EVERY_RUN);
+        assert_eq!((paths.listed, paths.general), (1, 0));
+
+        let fd = fields(&[("k", FieldType::I64, 10), ("k", FieldType::I64, 99)]);
+        let (_, paths) = both(&fd, &b, &[0, 1, 2, 3], &EVERY_RUN);
+        assert_eq!((paths.listed, paths.general), (1, 0));
+    }
+
+    /// A `Str` entry that is not UTF-8 is present to the presence test and an
+    /// absent cell to the gather, in dictionary and plain form: on some rows
+    /// of a run, and on every row of one, where the column is dropped.
+    #[test]
+    fn a_non_utf8_entry_is_listed_and_gives_no_cell() {
+        let bad = vec![0xff, 0xfe];
+        let fd = fields(&[("k", FieldType::Str, 12), ("only_bad", FieldType::Str, 13)]);
+        let mut b = block(&[0, 0, 0, 0, 1, 1, 1, 1], Vec::new());
+        let ids = [0u32, 1, 0, 1, 1, 1, 1, 1];
+        let values = [b"a".to_vec(), bad.clone()];
+        let cells: Vec<Option<Vec<u8>>> = ids
+            .iter()
+            .map(|&i| Some(values[i as usize].clone()))
+            .collect();
+        for col in [
+            StrColumn::dict_for_test(&values, &ids).expect("dict"),
+            StrColumn::Plain(Arc::new(PlainColumn::from_cells(&cells).expect("plain"))),
+        ] {
+            b.insert_str_column(12, col);
+            b.insert_str_column(
+                13,
+                StrColumn::dict_for_test(std::slice::from_ref(&bad), &[0; 8]).expect("dict"),
+            );
+            for admit in [RunAdmit::EveryRun, RunAdmit::ConsistentColumns] {
+                let config = RunGatherConfig { admit, ..EVERY_RUN };
+                let (got, paths) = both(&fd, &b, &[0, 1, 2, 3, 4, 5, 6, 7], &config);
+                assert_eq!((paths.listed, paths.general), (1, 0));
+                let cols = &got.batch.cells().dyn_columns;
+                assert_eq!(cols.len(), 1);
+                assert_eq!(cols[0].name, "k");
+                assert_eq!(cols[0].cells.len(), 2);
+                assert!(got.batch.run_columns().is_empty());
+            }
+        }
+    }
+
+    /// The list a run's rows walk: directory order, though `late` is present
+    /// before `early` in the run, with the run-form entry and the entry
+    /// absent on the run's rows left out. The batch does not depend on the
+    /// order, since each listed entry fills a column of its own, so the list
+    /// is pinned here.
+    #[test]
+    fn a_runs_entries_are_listed_in_directory_order() {
+        let fd = fields(&[
+            ("absent", FieldType::I64, 10),
+            ("early", FieldType::I64, 11),
+            ("late", FieldType::I64, 12),
+            ("run_form", FieldType::I64, 13),
+        ]);
+        let b = block(
+            &[0, 1, 1, 1, 1, 0],
+            vec![
+                (10, vec![Some(1), None, None, None, None, Some(1)]),
+                (11, vec![None, None, None, None, Some(1), None]),
+                (12, vec![None, Some(1), Some(2), None, None, None]),
+                (13, vec![Some(9); 6]),
+            ],
+        );
+        let sd = streams();
+        let plan = BlockPlan::new(&sd, &fd, &b);
+        let mut listed = vec![7];
+        plan.list_entries(&[1u32, 2, 3, 4], &[false, false, false, true], &mut listed);
+        assert_eq!(listed, vec![1, 2]);
+        both(&fd, &b, &[0, 1, 2, 3, 4, 5], &EVERY_RUN);
+    }
+
+    /// A gather of rows that are not consecutive in the block: the span also
+    /// covers rows left out, so an entry present only on those is listed and
+    /// gives no cell.
+    #[test]
+    fn a_run_over_scattered_rows_equals_the_general_gather() {
+        let fd = fields(&[("a", FieldType::I64, 10), ("b", FieldType::I64, 11)]);
+        let b = block(
+            &[0; 8],
+            vec![
+                (
+                    10,
+                    vec![None, Some(1), None, Some(1), None, None, None, None],
+                ),
+                (
+                    11,
+                    vec![Some(3), None, Some(4), None, None, Some(5), None, Some(6)],
+                ),
+            ],
+        );
+        for rows in [&[0u32, 2, 5, 7][..], &[7, 5, 2, 0], &[4, 6], &[]] {
+            let (got, paths) = both(&fd, &b, rows, &EVERY_RUN);
+            assert_eq!((paths.listed, paths.general), (1, 0));
+            assert!(got.batch.cells().dyn_columns.iter().all(|c| c.name == "b"));
+        }
+    }
+
+    /// Every column shape's range test against a look at each row, over every
+    /// range of a block past two presence words, ranges past its end included.
+    #[test]
+    fn a_presence_range_test_reads_exactly_its_rows() {
+        let n = 131usize;
+        for present in [
+            &[][..],
+            &[0],
+            &[7, 8],
+            &[63],
+            &[64],
+            &[127, 128],
+            &[130],
+            &[5, 70, 129],
+        ] {
+            let on: Vec<bool> = (0..n).map(|r| present.contains(&r)).collect();
+            let ints: Vec<Option<i64>> = on.iter().map(|&p| p.then_some(0)).collect();
+            let int_col = I64Column::from_options(&ints);
+            let full = I64Column::from_options(&vec![Some(0); n]);
+            let floats: Vec<Option<u64>> = on.iter().map(|&p| p.then_some(0)).collect();
+            let bools: Vec<Option<bool>> = on.iter().map(|&p| p.then_some(false)).collect();
+            let ids: Vec<Option<u32>> = on.iter().map(|&p| p.then_some(0)).collect();
+            let dict = StrColumn::dict_with_absent_for_test(&[Vec::new()], &ids).expect("dict");
+            let cells: Vec<Option<Vec<u8>>> = on.iter().map(|&p| p.then(Vec::new)).collect();
+            let plain = StrColumn::Plain(Arc::new(PlainColumn::from_cells(&cells).expect("plain")));
+            let mut bits = Validity::unset(n);
+            present.iter().for_each(|&r| bits.set(r));
+            for start in 0..n + 2 {
+                for end in start..n + 3 {
+                    let range = start..end;
+                    let want = range.clone().any(|r| on.get(r) == Some(&true));
+                    let what = format!("{present:?} {range:?}");
+                    assert_eq!(bits.any_set_in(&range), want, "{what}");
+                    for cells in [
+                        EntryCells::I64(&int_col),
+                        EntryCells::F64(&floats),
+                        EntryCells::Bool(&bools),
+                        EntryCells::Str(&dict),
+                        EntryCells::Str(&plain),
+                    ] {
+                        assert_eq!(cells.any_in(&range), want, "{what}");
+                    }
+                    assert_eq!(
+                        EntryCells::I64(&full).any_in(&range),
+                        start < end && start < n,
+                        "{what}"
+                    );
+                }
+            }
+        }
     }
 }

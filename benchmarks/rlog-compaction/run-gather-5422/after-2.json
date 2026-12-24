@@ -1,0 +1,2957 @@
+{
+  "checks": {
+    "failures": [],
+    "realism": "not applied: the band is calibrated at --inputs 230, this run has 600",
+    "realism_band_records_per_s_per_core": [
+      8000.0,
+      70000.0
+    ]
+  },
+  "copy_census": null,
+  "generate_wall_s": 38.743129301,
+  "host": {
+    "arch": "x86_64",
+    "available_parallelism": 4,
+    "kernel": "7.0.0-1011-aws",
+    "mem_total_kib": 32132612
+  },
+  "l0_source": null,
+  "page_choice_ab": null,
+  "run": {
+    "args": "Args { inputs: 600, streams: 1250, min_streams_per_object: 1200, max_streams_per_object: 1250, median_records: 9400, min_records: 6000, max_records: 14000, records_sigma: 0.35, seed: 3819, zstd_level: None, page_choice_ab: false, scratch_dir: Some(\".gate-logs/scratch/after-2\"), merge_resident_ceiling_bytes: Some(4294967296), level1_workers: None, level2_workers: None, run_block_records: None, range_records: None, copy_census: false, census_min_rows: 1024, scatter: true, scatter_scratch_need_percent: Some(300), scatter_group_memory_bytes: None, scatter_spill_workers: Some(3), scatter_encode_tasks: None, fields: None, shape: Cluster, drop_constant_fields: false, expect_rows_per_stream_per_object: None, l0_dir: None, l0_reencode: false, census: false, l1_part_memory_target_bytes: None, run_memory_target_bytes: None, geometry_floor_decoded_rows: None, scatter_min_unit_rows: None, count_index_build: false, m2_verdict: false, m2_fixture: None, m2_single: [], m2_scatter: [], m2_reference: None }",
+    "build": {
+      "binary_blake3": "75c6c939c84d8e1a9313c0c6083e1c09d7b8be52921d8df09cd4fe3ad71cf8e9",
+      "jemalloc": true,
+      "profile": "release",
+      "profiling_feature": true
+    },
+    "busiest_thread_cpu_s": 16.21,
+    "config": {
+      "attribute_fields": 57,
+      "count_index_build": false,
+      "count_index_scatter_build": false,
+      "geometry_floor_decoded_rows": 10000000,
+      "host_memory_total_bytes": 32903794688,
+      "input_read_concurrency": 32,
+      "l1_part_memory_target_bytes": 1160184320,
+      "l1_part_memory_target_source": "Derived { memory_budget_bytes: 9281474560, concurrent_merges: 1, claim_lease_duration: 300s, bound: MemoryShare }",
+      "level1_workers": null,
+      "level2_workers": null,
+      "max_l1_part_bytes": 268435456,
+      "merge_cursor_budget_bytes": 21474836480,
+      "merge_memory_budget_bytes": 9281474560,
+      "merge_resident_ceiling_bytes": 4294967296,
+      "page_choice": "Exhaustive (RlogConfig::default(); CompactorConfig has no page_choice)",
+      "rlog_l1_part_memory_target_bytes": 1160184320,
+      "rlog_max_l1_part_bytes": 1160184320,
+      "rlog_memory_target_bytes": 1160184320,
+      "rlog_range_records": 2500000,
+      "rlog_run_block_target_records": 1024,
+      "rlog_run_memory_target_bytes": 268435456,
+      "rlog_scatter_encode_tasks": null,
+      "rlog_scatter_group_memory_bytes": null,
+      "rlog_scatter_min_unit_rows": null,
+      "rlog_scatter_route": true,
+      "rlog_scatter_scratch_need_percent": 300,
+      "rlog_scatter_spill_workers": 3,
+      "rlog_stored_target_bytes": 1160184320,
+      "rlog_zstd_level": 3,
+      "scratch_dir": ".gate-logs/scratch/after-2",
+      "unit_concurrency": 1
+    },
+    "cores_busy (cpu/wall)": 2.1054146996549874,
+    "count_index": null,
+    "cpu_us_per_input_row": 12.1562910976076,
+    "issue": 3819,
+    "l0_bytes": 652352658,
+    "l0_objects": 600,
+    "l1_bytes": 582298460,
+    "l1_l0_ratio": 0.8926129952244327,
+    "l1_part_bytes": [
+      31036959,
+      30580457,
+      31477888,
+      31335705,
+      31174089,
+      30662422,
+      30973255,
+      27065804,
+      30260286,
+      31418148,
+      31308239,
+      31342739,
+      30730926,
+      31304649,
+      31209514,
+      24670796,
+      31959865,
+      31062586,
+      31284813,
+      1439320
+    ],
+    "l1_parts": 20,
+    "l1_parts_reported_by_outcome": 20,
+    "memory_target_flushes": 17,
+    "merge_read_mode": "cursor",
+    "output_identity": {
+      "compaction_record_blake3": "fbb5cb2ce8748ca2f845705e1b0e02be0c36e11531f19d0b8e51d4121194b21f",
+      "compaction_record_key": "t/5285437a08185f43071e985929793555/l/c/0000/20260621T00/l1.bdd503d6a2678779.cmt",
+      "l1_segment_keys": [
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0000.0fcb3c240392777d.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0001.27ef5fa8d2288790.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0002.8a2b0690fd4c9a06.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0003.80151cb9f10c5ab4.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0004.ad2b41dab98ce3d7.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0005.630e1aba0727b0d6.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0006.02e82c7661880ecc.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0007.77210f7623c46c17.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4185.c244b7d967e290f6.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4186.58f7a4574700eca5.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4187.de81b1bf2d8d9130.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4188.3ca3d37af9fe077a.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4189.f411d5e34a110518.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4190.536a6fa1ebdc8ed3.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4191.bf09effb629addf9.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4192.593ea41291a68e5a.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8368.e6ff1fa7f28d2802.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8369.ba4244fd63a06cae.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8370.d8961afde468a41e.rseg",
+        "t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8371.74dc9a951d08e7f7.rseg"
+      ],
+      "l1_segments_blake3": "39899ab641eb2678a37c6f7ff0cf2ca8aff259ffc518cc8dad69420ec905b297"
+    },
+    "pass_count": null,
+    "pass_count_note": "not exposed: compact_bucket emits no per-pass event and the ledger has no per-pass counter",
+    "peak_rss_bytes": 2758381568,
+    "peaks": {
+      "catalog_directory_bytes": 59250001,
+      "resident_bytes": 2337162497,
+      "retained_part_bytes": 0,
+      "total_bytes": 2337162497,
+      "writer_bytes": 2337162497
+    },
+    "probes_run": 0,
+    "process_cpu_s": 72.68273191099999,
+    "profile": {
+      "attribution_error": null,
+      "cpu_s_est": 37.779338014042125,
+      "frequency_hz": 997,
+      "inclusive_top100": [
+        {
+          "function": "<alloc::boxed::Box<dyn core::ops::function::FnOnce<(), Output = ()> + core::marker::Send> as core::ops::function::FnOnce<()>>::call_once",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1}::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "<std::sys::thread::unix::Thread>::new::thread_start",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "<tokio::runtime::blocking::pool::Inner>::run",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "std::panic::catch_unwind::<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1}::{closure#0}>, ()>",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "std::panicking::catch_unwind::<(), core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1}::{closure#0}>>",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "std::panicking::catch_unwind::do_call::<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1}::{closure#0}>, ()>",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "std::sys::backtrace::__rust_begin_short_backtrace::<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "std::thread::lifecycle::spawn_unchecked::<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1}",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "std::thread::lifecycle::spawn_unchecked::<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1}::{closure#0}",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "<tokio::runtime::blocking::pool::Task>::run",
+          "samples": 28972,
+          "share_pct": 76.91817554292996
+        },
+        {
+          "function": "<tokio::runtime::task::UnownedTask<tokio::runtime::blocking::schedule::BlockingSchedule>>::run",
+          "samples": 28972,
+          "share_pct": 76.91817554292996
+        },
+        {
+          "function": "<tokio::runtime::task::raw::RawTask>::poll",
+          "samples": 28972,
+          "share_pct": 76.91817554292996
+        },
+        {
+          "function": "<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<ravel_maintain::unit_cpu::UnitCpu>::run_gated::<core::result::Result<(alloc::vec::Vec<u8>, ravel_logseg::writer::WriteStats), ravel_maintain::error::MaintainError>, <ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}::{closure#0}>::{closure#0}",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<std::thread::local::LocalKey<tokio::runtime::context::Context>>::try_with::<tokio::runtime::context::set_scheduler<(), tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure#0}>::{closure#0}, ()>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<std::thread::local::LocalKey<tokio::runtime::context::Context>>::with::<tokio::runtime::context::set_scheduler<(), tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure#0}>::{closure#0}, ()>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::loom::std::unsafe_cell::UnsafeCell<tokio::runtime::task::core::Stage<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>>>>::with_mut::<core::task::poll::Poll<()>, <tokio::runtime::task::core::Core<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>::poll::{closure#0}>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::loom::std::unsafe_cell::UnsafeCell<tokio::runtime::task::core::Stage<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>>>>::with_mut::<core::task::poll::Poll<core::result::Result<(alloc::vec::Vec<u8>, ravel_logseg::writer::WriteStats), ravel_maintain::error::MaintainError>>, <tokio::runtime::task::core::Core<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll::{closure#0}>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}> as core::future::future::Future>::poll",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::runtime::context::scoped::Scoped<tokio::runtime::scheduler::Context>>::set::<tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure#0}, ()>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::runtime::scheduler::multi_thread::worker::Context>::run",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::runtime::scheduler::multi_thread::worker::Context>::run_task",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::runtime::scheduler::multi_thread::worker::Context>::run_task::{closure#0}",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::runtime::task::LocalNotified<alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::run",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::runtime::task::core::Core<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>::poll",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::runtime::task::core::Core<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>::poll::{closure#0}",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::runtime::task::core::Core<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::runtime::task::core::Core<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll::{closure#0}",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::runtime::task::harness::Harness<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>::poll",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::runtime::task::harness::Harness<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>::poll_inner",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::runtime::task::harness::Harness<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tokio::runtime::task::harness::Harness<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll_inner",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}> as core::future::future::Future>::poll",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "std::panic::catch_unwind::<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>::{closure#0}>, core::task::poll::Poll<()>>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "std::panic::catch_unwind::<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>::{closure#0}>, core::task::poll::Poll<core::result::Result<(alloc::vec::Vec<u8>, ravel_logseg::writer::WriteStats), ravel_maintain::error::MaintainError>>>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "std::panicking::catch_unwind::<core::task::poll::Poll<()>, core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>::{closure#0}>>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "std::panicking::catch_unwind::<core::task::poll::Poll<core::result::Result<(alloc::vec::Vec<u8>, ravel_logseg::writer::WriteStats), ravel_maintain::error::MaintainError>>, core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>::{closure#0}>>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "std::panicking::catch_unwind::do_call::<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>::{closure#0}>, core::task::poll::Poll<()>>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "std::panicking::catch_unwind::do_call::<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>::{closure#0}>, core::task::poll::Poll<core::result::Result<(alloc::vec::Vec<u8>, ravel_logseg::writer::WriteStats), ravel_maintain::error::MaintainError>>>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "tokio::runtime::context::runtime::enter_runtime::<tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}, ()>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "tokio::runtime::context::set_scheduler::<(), tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure#0}>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "tokio::runtime::context::set_scheduler::<(), tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure#0}>::{closure#0}",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "tokio::runtime::scheduler::multi_thread::worker::run",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure#0}",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "tokio::runtime::task::harness::poll_future::<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "tokio::runtime::task::harness::poll_future::<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>::{closure#0}",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "tokio::runtime::task::harness::poll_future::<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "tokio::runtime::task::harness::poll_future::<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>::{closure#0}",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "tokio::runtime::task::raw::poll::<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "tokio::runtime::task::raw::poll::<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "tokio::task::coop::budget::<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core>, ()>, <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task::{closure#0}>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "tokio::task::coop::with_budget::<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core>, ()>, <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task::{closure#0}>",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "function": "<ravel_logseg::writer::RlogWriter>::build",
+          "samples": 15943,
+          "share_pct": 42.327297828280145
+        },
+        {
+          "function": "<ravel_logseg::writer::RlogWriter>::build_object_columnar",
+          "samples": 15943,
+          "share_pct": 42.327297828280145
+        },
+        {
+          "function": "<ravel_logseg::writer::RlogWriter>::build_with_sink",
+          "samples": 15943,
+          "share_pct": 42.327297828280145
+        },
+        {
+          "function": "<ravel_logseg::writer::RlogWriter>::finish_compacted_with_encode_stats",
+          "samples": 15943,
+          "share_pct": 42.327297828280145
+        },
+        {
+          "function": "<ravel_maintain::read_gate::MaintainReadGate>::run::<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}::{closure#0}, core::result::Result<(alloc::vec::Vec<u8>, ravel_logseg::writer::WriteStats), ravel_maintain::error::MaintainError>>::{closure#0}",
+          "samples": 15943,
+          "share_pct": 42.327297828280145
+        },
+        {
+          "function": "<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}::{closure#0}",
+          "samples": 15943,
+          "share_pct": 42.327297828280145
+        },
+        {
+          "function": "<ravel_logseg::block::BlockEncoder>::borrowed_runs",
+          "samples": 6632,
+          "share_pct": 17.607391281261616
+        },
+        {
+          "function": "<ravel_logseg::block::BlockEncoder>::encode::<<ravel_logseg::block::BlockEncoder>::borrowed_runs::{closure#0}>",
+          "samples": 6632,
+          "share_pct": 17.607391281261616
+        },
+        {
+          "function": "<ravel_logseg::block::BlockEncoder>::borrowed_runs::{closure#0}",
+          "samples": 6614,
+          "share_pct": 17.559602824828758
+        },
+        {
+          "function": "ravel_logseg::block::stage_borrowed",
+          "samples": 6614,
+          "share_pct": 17.559602824828758
+        },
+        {
+          "function": "<&dyn core::ops::function::Fn<(), Output = i32> + core::panic::unwind_safe::RefUnwindSafe + core::marker::Sync as core::ops::function::FnOnce<()>>::call_once",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "<fn() as core::ops::function::FnOnce<()>>::call_once",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "<tokio::runtime::context::blocking::BlockingRegionGuard>::block_on::<rlog_compaction_profile::run::{closure#0}>",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "<tokio::runtime::park::CachedParkThread>::block_on::<rlog_compaction_profile::run::{closure#0}>",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "<tokio::runtime::runtime::Runtime>::block_on::<rlog_compaction_profile::run::{closure#0}>",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "<tokio::runtime::runtime::Runtime>::block_on_inner::<rlog_compaction_profile::run::{closure#0}>",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "<tokio::runtime::scheduler::multi_thread::MultiThread>::block_on::<rlog_compaction_profile::run::{closure#0}>",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "<tokio::runtime::scheduler::multi_thread::MultiThread>::block_on::<rlog_compaction_profile::run::{closure#0}>::{closure#0}",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "__libc_start_main",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "_start",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "main",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "rlog_compaction_profile::main",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "std::panic::catch_unwind::<&dyn core::ops::function::Fn<(), Output = i32> + core::panic::unwind_safe::RefUnwindSafe + core::marker::Sync, i32>",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "std::panic::catch_unwind::<std::rt::lang_start_internal::{closure#0}, isize>",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "std::panicking::catch_unwind::<i32, &dyn core::ops::function::Fn<(), Output = i32> + core::panic::unwind_safe::RefUnwindSafe + core::marker::Sync>",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "std::panicking::catch_unwind::<isize, std::rt::lang_start_internal::{closure#0}>",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "std::panicking::catch_unwind::do_call::<&dyn core::ops::function::Fn<(), Output = i32> + core::panic::unwind_safe::RefUnwindSafe + core::marker::Sync, i32>",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "std::panicking::catch_unwind::do_call::<std::rt::lang_start_internal::{closure#0}, isize>",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "std::rt::lang_start::<()>::{closure#0}",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "std::rt::lang_start_internal",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "std::rt::lang_start_internal::{closure#0}",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "std::sys::backtrace::__rust_begin_short_backtrace::<fn(), ()>",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "tokio::runtime::context::runtime::enter_runtime::<<tokio::runtime::scheduler::multi_thread::MultiThread>::block_on<rlog_compaction_profile::run::{closure#0}>::{closure#0}, rlog_compaction_profile::Compacted>",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "function": "<tokio::runtime::park::CachedParkThread>::block_on::<rlog_compaction_profile::run::{closure#0}>::{closure#0}",
+          "samples": 6200,
+          "share_pct": 16.46046832687304
+        },
+        {
+          "function": "rlog_compaction_profile::run::{closure#0}",
+          "samples": 6200,
+          "share_pct": 16.46046832687304
+        },
+        {
+          "function": "rlog_compaction_profile::run_tuned::<rlog_compaction_profile::run::{closure#0}::{closure#0}>::{closure#0}",
+          "samples": 6200,
+          "share_pct": 16.46046832687304
+        },
+        {
+          "function": "tokio::task::coop::budget::<core::task::poll::Poll<rlog_compaction_profile::Compacted>, <tokio::runtime::park::CachedParkThread>::block_on<rlog_compaction_profile::run::{closure#0}>::{closure#0}>",
+          "samples": 6200,
+          "share_pct": 16.46046832687304
+        },
+        {
+          "function": "tokio::task::coop::with_budget::<core::task::poll::Poll<rlog_compaction_profile::Compacted>, <tokio::runtime::park::CachedParkThread>::block_on<rlog_compaction_profile::run::{closure#0}>::{closure#0}>",
+          "samples": 6200,
+          "share_pct": 16.46046832687304
+        },
+        {
+          "function": "ravel_maintain::compact::compact_bucket::{closure#0}",
+          "samples": 6199,
+          "share_pct": 16.457813412626773
+        },
+        {
+          "function": "ravel_maintain::compact::compact_bucket_scoped::{closure#0}",
+          "samples": 6199,
+          "share_pct": 16.457813412626773
+        },
+        {
+          "function": "ravel_maintain::compact::drive::{closure#0}",
+          "samples": 6199,
+          "share_pct": 16.457813412626773
+        }
+      ],
+      "inclusive_top10_below_95pct": [
+        {
+          "function": "<alloc::boxed::Box<dyn core::ops::function::FnOnce<(), Output = ()> + core::marker::Send> as core::ops::function::FnOnce<()>>::call_once",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1}::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "<std::sys::thread::unix::Thread>::new::thread_start",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "<tokio::runtime::blocking::pool::Inner>::run",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "std::panic::catch_unwind::<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1}::{closure#0}>, ()>",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "std::panicking::catch_unwind::<(), core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1}::{closure#0}>>",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "std::panicking::catch_unwind::do_call::<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1}::{closure#0}>, ()>",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "function": "std::sys::backtrace::__rust_begin_short_backtrace::<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        }
+      ],
+      "inclusive_top10_distinct_below_95pct": [
+        {
+          "folded_same_count": [
+            "<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1}::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
+            "<std::sys::thread::unix::Thread>::new::thread_start",
+            "<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}",
+            "<tokio::runtime::blocking::pool::Inner>::run",
+            "<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}",
+            "std::panic::catch_unwind::<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1}::{closure#0}>, ()>",
+            "std::panicking::catch_unwind::<(), core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1}::{closure#0}>>",
+            "std::panicking::catch_unwind::do_call::<core::panic::unwind_safe::AssertUnwindSafe<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1}::{closure#0}>, ()>",
+            "std::sys::backtrace::__rust_begin_short_backtrace::<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>",
+            "std::thread::lifecycle::spawn_unchecked::<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1}",
+            "std::thread::lifecycle::spawn_unchecked::<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1}::{closure#0}"
+          ],
+          "function": "<alloc::boxed::Box<dyn core::ops::function::FnOnce<(), Output = ()> + core::marker::Send> as core::ops::function::FnOnce<()>>::call_once",
+          "samples": 28984,
+          "share_pct": 76.9500345138852
+        },
+        {
+          "folded_same_count": [
+            "<tokio::runtime::task::UnownedTask<tokio::runtime::blocking::schedule::BlockingSchedule>>::run",
+            "<tokio::runtime::task::raw::RawTask>::poll"
+          ],
+          "function": "<tokio::runtime::blocking::pool::Task>::run",
+          "samples": 28972,
+          "share_pct": 76.91817554292996
+        },
+        {
+          "folded_same_count": [
+            "<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
+            "<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}",
+            "<ravel_maintain::unit_cpu::UnitCpu>::run_gated::<core::result::Result<(alloc::vec::Vec<u8>, ravel_logseg::writer::WriteStats), ravel_maintain::error::MaintainError>, <ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}::{closure#0}>::{closure#0}",
+            "<std::thread::local::LocalKey<tokio::runtime::context::Context>>::try_with::<tokio::runtime::context::set_scheduler<(), tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure#0}>::{closure#0}, ()>",
+            "<std::thread::local::LocalKey<tokio::runtime::context::Context>>::with::<tokio::runtime::context::set_scheduler<(), tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure#0}>::{closure#0}, ()>",
+            "<tokio::loom::std::unsafe_cell::UnsafeCell<tokio::runtime::task::core::Stage<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>>>>::with_mut::<core::task::poll::Poll<()>, <tokio::runtime::task::core::Core<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>::poll::{closure#0}>",
+            "<tokio::loom::std::unsafe_cell::UnsafeCell<tokio::runtime::task::core::Stage<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>>>>::with_mut::<core::task::poll::Poll<core::result::Result<(alloc::vec::Vec<u8>, ravel_logseg::writer::WriteStats), ravel_maintain::error::MaintainError>>, <tokio::runtime::task::core::Core<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll::{closure#0}>",
+            "<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}> as core::future::future::Future>::poll",
+            "<tokio::runtime::context::scoped::Scoped<tokio::runtime::scheduler::Context>>::set::<tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure#0}, ()>",
+            "<tokio::runtime::scheduler::multi_thread::worker::Context>::run",
+            "<tokio::runtime::scheduler::multi_thread::worker::Context>::run_task",
+            "<tokio::runtime::scheduler::multi_thread::worker::Context>::run_task::{closure#0}",
+            "<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}",
+            "<tokio::runtime::task::LocalNotified<alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::run",
+            "<tokio::runtime::task::core::Core<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>::poll",
+            "<tokio::runtime::task::core::Core<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>::poll::{closure#0}",
+            "<tokio::runtime::task::core::Core<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll",
+            "<tokio::runtime::task::core::Core<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll::{closure#0}",
+            "<tokio::runtime::task::harness::Harness<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>::poll",
+            "<tokio::runtime::task::harness::Harness<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>::poll_inner",
+            "<tokio::runtime::task::harness::Harness<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll",
+            "<tokio::runtime::task::harness::Harness<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>>::poll_inner",
+            "<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}> as core::future::future::Future>::poll",
+            "std::panic::catch_unwind::<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>::{closure#0}>, core::task::poll::Poll<()>>",
+            "std::panic::catch_unwind::<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>::{closure#0}>, core::task::poll::Poll<core::result::Result<(alloc::vec::Vec<u8>, ravel_logseg::writer::WriteStats), ravel_maintain::error::MaintainError>>>",
+            "std::panicking::catch_unwind::<core::task::poll::Poll<()>, core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>::{closure#0}>>",
+            "std::panicking::catch_unwind::<core::task::poll::Poll<core::result::Result<(alloc::vec::Vec<u8>, ravel_logseg::writer::WriteStats), ravel_maintain::error::MaintainError>>, core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>::{closure#0}>>",
+            "std::panicking::catch_unwind::do_call::<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>::{closure#0}>, core::task::poll::Poll<()>>",
+            "std::panicking::catch_unwind::do_call::<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>::{closure#0}>, core::task::poll::Poll<core::result::Result<(alloc::vec::Vec<u8>, ravel_logseg::writer::WriteStats), ravel_maintain::error::MaintainError>>>",
+            "tokio::runtime::context::runtime::enter_runtime::<tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}, ()>",
+            "tokio::runtime::context::set_scheduler::<(), tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure#0}>",
+            "tokio::runtime::context::set_scheduler::<(), tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure#0}>::{closure#0}",
+            "tokio::runtime::scheduler::multi_thread::worker::run",
+            "tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}",
+            "tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}::{closure#0}",
+            "tokio::runtime::task::harness::poll_future::<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>",
+            "tokio::runtime::task::harness::poll_future::<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>::{closure#0}",
+            "tokio::runtime::task::harness::poll_future::<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>",
+            "tokio::runtime::task::harness::poll_future::<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>::{closure#0}",
+            "tokio::runtime::task::raw::poll::<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>",
+            "tokio::runtime::task::raw::poll::<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>",
+            "tokio::task::coop::budget::<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core>, ()>, <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task::{closure#0}>",
+            "tokio::task::coop::with_budget::<core::result::Result<alloc::boxed::Box<tokio::runtime::scheduler::multi_thread::worker::Core>, ()>, <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task::{closure#0}>"
+          ],
+          "function": "<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>::{closure#0}> as core::ops::function::FnOnce<()>>::call_once",
+          "samples": 15944,
+          "share_pct": 42.329952742526416
+        },
+        {
+          "folded_same_count": [
+            "<ravel_logseg::writer::RlogWriter>::build_object_columnar",
+            "<ravel_logseg::writer::RlogWriter>::build_with_sink",
+            "<ravel_logseg::writer::RlogWriter>::finish_compacted_with_encode_stats",
+            "<ravel_maintain::read_gate::MaintainReadGate>::run::<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}::{closure#0}, core::result::Result<(alloc::vec::Vec<u8>, ravel_logseg::writer::WriteStats), ravel_maintain::error::MaintainError>>::{closure#0}",
+            "<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}::{closure#0}"
+          ],
+          "function": "<ravel_logseg::writer::RlogWriter>::build",
+          "samples": 15943,
+          "share_pct": 42.327297828280145
+        },
+        {
+          "folded_same_count": [
+            "<ravel_logseg::block::BlockEncoder>::encode::<<ravel_logseg::block::BlockEncoder>::borrowed_runs::{closure#0}>"
+          ],
+          "function": "<ravel_logseg::block::BlockEncoder>::borrowed_runs",
+          "samples": 6632,
+          "share_pct": 17.607391281261616
+        },
+        {
+          "folded_same_count": [
+            "ravel_logseg::block::stage_borrowed"
+          ],
+          "function": "<ravel_logseg::block::BlockEncoder>::borrowed_runs::{closure#0}",
+          "samples": 6614,
+          "share_pct": 17.559602824828758
+        },
+        {
+          "folded_same_count": [
+            "<fn() as core::ops::function::FnOnce<()>>::call_once",
+            "<tokio::runtime::context::blocking::BlockingRegionGuard>::block_on::<rlog_compaction_profile::run::{closure#0}>",
+            "<tokio::runtime::park::CachedParkThread>::block_on::<rlog_compaction_profile::run::{closure#0}>",
+            "<tokio::runtime::runtime::Runtime>::block_on::<rlog_compaction_profile::run::{closure#0}>",
+            "<tokio::runtime::runtime::Runtime>::block_on_inner::<rlog_compaction_profile::run::{closure#0}>",
+            "<tokio::runtime::scheduler::multi_thread::MultiThread>::block_on::<rlog_compaction_profile::run::{closure#0}>",
+            "<tokio::runtime::scheduler::multi_thread::MultiThread>::block_on::<rlog_compaction_profile::run::{closure#0}>::{closure#0}",
+            "__libc_start_main",
+            "_start",
+            "main",
+            "rlog_compaction_profile::main",
+            "std::panic::catch_unwind::<&dyn core::ops::function::Fn<(), Output = i32> + core::panic::unwind_safe::RefUnwindSafe + core::marker::Sync, i32>",
+            "std::panic::catch_unwind::<std::rt::lang_start_internal::{closure#0}, isize>",
+            "std::panicking::catch_unwind::<i32, &dyn core::ops::function::Fn<(), Output = i32> + core::panic::unwind_safe::RefUnwindSafe + core::marker::Sync>",
+            "std::panicking::catch_unwind::<isize, std::rt::lang_start_internal::{closure#0}>",
+            "std::panicking::catch_unwind::do_call::<&dyn core::ops::function::Fn<(), Output = i32> + core::panic::unwind_safe::RefUnwindSafe + core::marker::Sync, i32>",
+            "std::panicking::catch_unwind::do_call::<std::rt::lang_start_internal::{closure#0}, isize>",
+            "std::rt::lang_start::<()>::{closure#0}",
+            "std::rt::lang_start_internal",
+            "std::rt::lang_start_internal::{closure#0}",
+            "std::sys::backtrace::__rust_begin_short_backtrace::<fn(), ()>",
+            "tokio::runtime::context::runtime::enter_runtime::<<tokio::runtime::scheduler::multi_thread::MultiThread>::block_on<rlog_compaction_profile::run::{closure#0}>::{closure#0}, rlog_compaction_profile::Compacted>"
+          ],
+          "function": "<&dyn core::ops::function::Fn<(), Output = i32> + core::panic::unwind_safe::RefUnwindSafe + core::marker::Sync as core::ops::function::FnOnce<()>>::call_once",
+          "samples": 6209,
+          "share_pct": 16.484362555089472
+        },
+        {
+          "folded_same_count": [
+            "rlog_compaction_profile::run::{closure#0}",
+            "rlog_compaction_profile::run_tuned::<rlog_compaction_profile::run::{closure#0}::{closure#0}>::{closure#0}",
+            "tokio::task::coop::budget::<core::task::poll::Poll<rlog_compaction_profile::Compacted>, <tokio::runtime::park::CachedParkThread>::block_on<rlog_compaction_profile::run::{closure#0}>::{closure#0}>",
+            "tokio::task::coop::with_budget::<core::task::poll::Poll<rlog_compaction_profile::Compacted>, <tokio::runtime::park::CachedParkThread>::block_on<rlog_compaction_profile::run::{closure#0}>::{closure#0}>"
+          ],
+          "function": "<tokio::runtime::park::CachedParkThread>::block_on::<rlog_compaction_profile::run::{closure#0}>::{closure#0}",
+          "samples": 6200,
+          "share_pct": 16.46046832687304
+        },
+        {
+          "folded_same_count": [
+            "ravel_maintain::compact::compact_bucket_scoped::{closure#0}",
+            "ravel_maintain::compact::drive::{closure#0}"
+          ],
+          "function": "ravel_maintain::compact::compact_bucket::{closure#0}",
+          "samples": 6199,
+          "share_pct": 16.457813412626773
+        },
+        {
+          "folded_same_count": [
+            "ravel_maintain::rewrite::rewrite_and_publish_loaded::<ravel_maintain::rlog::RlogCodec, ravel_maintain::publish::conserve_exact::{closure#0}>::{closure#0}"
+          ],
+          "function": "ravel_maintain::compact::run_pipeline::<ravel_maintain::rlog::RlogCodec>::{closure#0}",
+          "samples": 6197,
+          "share_pct": 16.45250358413423
+        }
+      ],
+      "leaf_exclusive_top15": [
+        {
+          "function": "ravel_object_store::memory::crc32c",
+          "samples": 3684,
+          "share_pct": 9.780704083258112
+        },
+        {
+          "function": "rustix::backend::arch::asm::syscall4_readonly",
+          "samples": 2443,
+          "share_pct": 6.485955503637233
+        },
+        {
+          "function": "ZSTD_count",
+          "samples": 1594,
+          "share_pct": 4.231933308554134
+        },
+        {
+          "function": "ZSTD_compressBlock_doubleFast_noDict_generic",
+          "samples": 1537,
+          "share_pct": 4.080603196516752
+        },
+        {
+          "function": "core::ptr::copy_nonoverlapping::<u8>",
+          "samples": 1471,
+          "share_pct": 3.9053788562629426
+        },
+        {
+          "function": "asm blake3_sse41_x86-64_unix.S:1859 [addr2line]",
+          "samples": 1298,
+          "share_pct": 3.4460786916582595
+        },
+        {
+          "function": "asm blake3_sse41_x86-64_unix.S:1855 [addr2line]",
+          "samples": 995,
+          "share_pct": 2.6416396750384963
+        },
+        {
+          "function": "<*mut core::option::Option<&[u8]>>::add",
+          "samples": 775,
+          "share_pct": 2.05755854085913
+        },
+        {
+          "function": "memcpy",
+          "samples": 717,
+          "share_pct": 1.9035735145754793
+        },
+        {
+          "function": "<ravel_codec::bloom::StagedKeys>::insert",
+          "samples": 671,
+          "share_pct": 1.7814474592470664
+        },
+        {
+          "function": "<ravel_codec::bloom::StagedKeys>::grow",
+          "samples": 648,
+          "share_pct": 1.7203844315828598
+        },
+        {
+          "function": "ravel_codec::bloom::arena_entry",
+          "samples": 616,
+          "share_pct": 1.6354271757022247
+        },
+        {
+          "function": "<core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write",
+          "samples": 563,
+          "share_pct": 1.494716720649923
+        },
+        {
+          "function": "<ravel_codec::bloom::BloomBuilder>::insert",
+          "samples": 548,
+          "share_pct": 1.4548930069558754
+        },
+        {
+          "function": "<ravel_logseg::writer::RlogWriter>::build_object_columnar",
+          "samples": 530,
+          "share_pct": 1.4071045505230182
+        }
+      ],
+      "leaf_samples_named_by_addr2line": 2473,
+      "levels": [
+        {
+          "cpu_s_est": 0.0,
+          "leaf_exclusive_top15": [],
+          "level": "level 1 (rlog::level1_worker on the stack)",
+          "samples": 0,
+          "share_pct": 0.0
+        },
+        {
+          "cpu_s_est": 0.0,
+          "leaf_exclusive_top15": [],
+          "level": "level 2 (rlog::level2_worker* on the stack)",
+          "samples": 0,
+          "share_pct": 0.0
+        },
+        {
+          "cpu_s_est": 37.779338014042125,
+          "leaf_exclusive_top15": [
+            {
+              "function": "ravel_object_store::memory::crc32c",
+              "samples": 3684,
+              "share_of_level_pct": 9.780704083258112
+            },
+            {
+              "function": "rustix::backend::arch::asm::syscall4_readonly",
+              "samples": 2443,
+              "share_of_level_pct": 6.485955503637233
+            },
+            {
+              "function": "ZSTD_count",
+              "samples": 1594,
+              "share_of_level_pct": 4.231933308554134
+            },
+            {
+              "function": "ZSTD_compressBlock_doubleFast_noDict_generic",
+              "samples": 1537,
+              "share_of_level_pct": 4.080603196516752
+            },
+            {
+              "function": "core::ptr::copy_nonoverlapping::<u8>",
+              "samples": 1471,
+              "share_of_level_pct": 3.9053788562629426
+            },
+            {
+              "function": "asm blake3_sse41_x86-64_unix.S:1859 [addr2line]",
+              "samples": 1298,
+              "share_of_level_pct": 3.4460786916582595
+            },
+            {
+              "function": "asm blake3_sse41_x86-64_unix.S:1855 [addr2line]",
+              "samples": 995,
+              "share_of_level_pct": 2.6416396750384963
+            },
+            {
+              "function": "<*mut core::option::Option<&[u8]>>::add",
+              "samples": 775,
+              "share_of_level_pct": 2.05755854085913
+            },
+            {
+              "function": "memcpy",
+              "samples": 717,
+              "share_of_level_pct": 1.9035735145754793
+            },
+            {
+              "function": "<ravel_codec::bloom::StagedKeys>::insert",
+              "samples": 671,
+              "share_of_level_pct": 1.7814474592470664
+            },
+            {
+              "function": "<ravel_codec::bloom::StagedKeys>::grow",
+              "samples": 648,
+              "share_of_level_pct": 1.7203844315828598
+            },
+            {
+              "function": "ravel_codec::bloom::arena_entry",
+              "samples": 616,
+              "share_of_level_pct": 1.6354271757022247
+            },
+            {
+              "function": "<core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write",
+              "samples": 563,
+              "share_of_level_pct": 1.494716720649923
+            },
+            {
+              "function": "<ravel_codec::bloom::BloomBuilder>::insert",
+              "samples": 548,
+              "share_of_level_pct": 1.4548930069558754
+            },
+            {
+              "function": "<ravel_logseg::writer::RlogWriter>::build_object_columnar",
+              "samples": 530,
+              "share_of_level_pct": 1.4071045505230182
+            }
+          ],
+          "level": "neither worker on the stack",
+          "samples": 37666,
+          "share_pct": 100.0
+        }
+      ],
+      "libc_sampled": true,
+      "phases": [
+        {
+          "cpu_s_est": 0.13841524573721165,
+          "phase": "catalog load",
+          "samples": 138,
+          "share_pct": 0.3663781659852387
+        },
+        {
+          "cpu_s_est": 0.21263791374122368,
+          "phase": "plan",
+          "samples": 212,
+          "share_pct": 0.5628418202092073
+        },
+        {
+          "cpu_s_est": 4.533600802407221,
+          "phase": "zstd compression",
+          "samples": 4520,
+          "share_pct": 12.000212393139702
+        },
+        {
+          "cpu_s_est": 11.45937813440321,
+          "phase": "part encode (excl. zstd)",
+          "samples": 11425,
+          "share_pct": 30.332395263632986
+        },
+        {
+          "cpu_s_est": 3.749247743229689,
+          "phase": "part PUT",
+          "samples": 3738,
+          "share_pct": 9.924069452556683
+        },
+        {
+          "cpu_s_est": 7.855566700100301,
+          "phase": "block decode (incl. zstd decompress)",
+          "samples": 7832,
+          "share_pct": 20.79328837678543
+        },
+        {
+          "cpu_s_est": 0.003009027081243731,
+          "phase": "row group fetch",
+          "samples": 3,
+          "share_pct": 0.007964742738809536
+        },
+        {
+          "cpu_s_est": 0.5536609829488466,
+          "phase": "merge (k-way + reservation batching)",
+          "samples": 552,
+          "share_pct": 1.4655126639409548
+        },
+        {
+          "cpu_s_est": 6.950852557673019,
+          "phase": "compaction other (pre-merge, publish, runtime)",
+          "samples": 6930,
+          "share_pct": 18.39855572665003
+        },
+        {
+          "cpu_s_est": 2.3229689067201607,
+          "phase": "outside compaction stack",
+          "samples": 2316,
+          "share_pct": 6.148781394360962
+        }
+      ],
+      "samples": 37666,
+      "samples_by_thread": [
+        {
+          "samples": 31343,
+          "share_pct": 83.21297722083577,
+          "thread": "tokio-rt-worker"
+        },
+        {
+          "samples": 6323,
+          "share_pct": 16.787022779164232,
+          "thread": "prof-after"
+        }
+      ],
+      "scatter_stages": [
+        {
+          "cpu_s_est": 3.021063189568706,
+          "leaf_exclusive_top12": [
+            {
+              "function": "core::ptr::copy_nonoverlapping::<u8>",
+              "samples": 246,
+              "share_of_stage_pct": 8.167330677290837
+            },
+            {
+              "function": "<u8 as core::slice::cmp::SlicePartialEq<u8>>::equal_same_length",
+              "samples": 191,
+              "share_of_stage_pct": 6.341301460823373
+            },
+            {
+              "function": "<core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write",
+              "samples": 102,
+              "share_of_stage_pct": 3.3864541832669324
+            },
+            {
+              "function": "<alloc::raw_vec::RawVecInner>::non_null::<u32>",
+              "samples": 87,
+              "share_of_stage_pct": 2.8884462151394423
+            },
+            {
+              "function": "core::ptr::write::<alloc::vec::Vec<u8>>",
+              "samples": 84,
+              "share_of_stage_pct": 2.7888446215139444
+            },
+            {
+              "function": "ravel_logseg::columnar_batch::rank_before",
+              "samples": 84,
+              "share_of_stage_pct": 2.7888446215139444
+            },
+            {
+              "function": "<ravel_logseg::columnar_batch::ColumnarLogBatch>::check",
+              "samples": 65,
+              "share_of_stage_pct": 2.1580345285524567
+            },
+            {
+              "function": "cache_bin_alloc_impl",
+              "samples": 63,
+              "share_of_stage_pct": 2.091633466135458
+            },
+            {
+              "function": "memcpy",
+              "samples": 62,
+              "share_of_stage_pct": 2.058432934926959
+            },
+            {
+              "function": "<alloc::vec::Vec<ravel_logseg::run_batch_builder::FallbackSet>>::as_mut_slice",
+              "samples": 61,
+              "share_of_stage_pct": 2.0252324037184595
+            },
+            {
+              "function": "core::ptr::write::<(u32, u32)>",
+              "samples": 55,
+              "share_of_stage_pct": 1.8260292164674634
+            },
+            {
+              "function": "cache_bin_dalloc_easy",
+              "samples": 52,
+              "share_of_stage_pct": 1.7264276228419655
+            }
+          ],
+          "samples": 3012,
+          "share_pct": 7.996601709764775,
+          "stage": "spill: partition (scatter_spill::partition_group)"
+        },
+        {
+          "cpu_s_est": 1.8455366098294885,
+          "leaf_exclusive_top12": [
+            {
+              "function": "lz4_flex::block::compress::compress_internal::<lz4_flex::block::hashtable::HashTable4KU16, false, lz4_flex::sink::SliceSink>",
+              "samples": 309,
+              "share_of_stage_pct": 16.793478260869566
+            },
+            {
+              "function": "<lz4_flex::block::hashtable::HashTable4KU16 as lz4_flex::block::hashtable::HashTable>::put_at",
+              "samples": 301,
+              "share_of_stage_pct": 16.358695652173914
+            },
+            {
+              "function": "<lz4_flex::block::hashtable::HashTable4KU16 as lz4_flex::block::hashtable::HashTable>::get_at",
+              "samples": 296,
+              "share_of_stage_pct": 16.08695652173913
+            },
+            {
+              "function": "lz4_flex::block::compress::count_same_bytes",
+              "samples": 259,
+              "share_of_stage_pct": 14.076086956521738
+            },
+            {
+              "function": "write",
+              "samples": 129,
+              "share_of_stage_pct": 7.010869565217392
+            },
+            {
+              "function": "core::ptr::copy_nonoverlapping::<u8>",
+              "samples": 95,
+              "share_of_stage_pct": 5.163043478260869
+            },
+            {
+              "function": "core::str::validations::run_utf8_validation",
+              "samples": 34,
+              "share_of_stage_pct": 1.8478260869565217
+            },
+            {
+              "function": "crc32c::hw_x86_64::crc_u64_parallel3::{closure#0}",
+              "samples": 27,
+              "share_of_stage_pct": 1.4673913043478262
+            },
+            {
+              "function": "crc32c::hw_x86_64::crc_u64_append",
+              "samples": 26,
+              "share_of_stage_pct": 1.4130434782608696
+            },
+            {
+              "function": "ravel_maintain::rlog_scratch_extent::encode_payload",
+              "samples": 24,
+              "share_of_stage_pct": 1.3043478260869565
+            },
+            {
+              "function": "ravel_maintain::rlog_scratch_extent::put_bitmap",
+              "samples": 24,
+              "share_of_stage_pct": 1.3043478260869565
+            },
+            {
+              "function": "ravel_maintain::rlog_scratch_extent::put_var_bytes",
+              "samples": 24,
+              "share_of_stage_pct": 1.3043478260869565
+            }
+          ],
+          "samples": 1840,
+          "share_pct": 4.885042213136516,
+          "stage": "spill: push (ExtentWriter::push_pieces)"
+        },
+        {
+          "cpu_s_est": 3.6429287863590774,
+          "leaf_exclusive_top12": [
+            {
+              "function": "core::str::validations::run_utf8_validation",
+              "samples": 226,
+              "share_of_stage_pct": 6.222466960352423
+            },
+            {
+              "function": "<core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write",
+              "samples": 212,
+              "share_of_stage_pct": 5.8370044052863435
+            },
+            {
+              "function": "<ravel_logseg::dict_values::Validity>::get",
+              "samples": 183,
+              "share_of_stage_pct": 5.038546255506608
+            },
+            {
+              "function": "core::core_arch::x86::sse2::_mm_movemask_epi8",
+              "samples": 133,
+              "share_of_stage_pct": 3.6618942731277535
+            },
+            {
+              "function": "<u64 as core::cmp::Ord>::max",
+              "samples": 125,
+              "share_of_stage_pct": 3.4416299559471364
+            },
+            {
+              "function": "_mm_storeu_si128",
+              "samples": 123,
+              "share_of_stage_pct": 3.3865638766519823
+            },
+            {
+              "function": "<core::ptr::non_null::NonNull<alloc::sync::ArcInner<ravel_logseg::block::PlainColumn>>>::as_ref",
+              "samples": 118,
+              "share_of_stage_pct": 3.248898678414097
+            },
+            {
+              "function": "<usize as core::slice::index::SliceIndex<[i32]>>::get",
+              "samples": 117,
+              "share_of_stage_pct": 3.2213656387665197
+            },
+            {
+              "function": "core::ptr::copy_nonoverlapping::<u8>",
+              "samples": 116,
+              "share_of_stage_pct": 3.193832599118943
+            },
+            {
+              "function": "core::ptr::write::<bool>",
+              "samples": 105,
+              "share_of_stage_pct": 2.890969162995595
+            },
+            {
+              "function": "<core::ptr::non_null::NonNull<alloc::sync::ArcInner<alloc::vec::Vec<i32>>>>::as_ref",
+              "samples": 104,
+              "share_of_stage_pct": 2.8634361233480177
+            },
+            {
+              "function": "<*mut (ravel_logseg::gather::RunValue, u32)>::sub",
+              "samples": 103,
+              "share_of_stage_pct": 2.8359030837004404
+            }
+          ],
+          "samples": 3632,
+          "share_pct": 9.64264854245208,
+          "stage": "spill: read + decode + gather (other scatter_spill)"
+        },
+        {
+          "cpu_s_est": 3.749247743229689,
+          "leaf_exclusive_top12": [
+            {
+              "function": "ravel_object_store::memory::crc32c",
+              "samples": 3683,
+              "share_of_stage_pct": 98.52862493311932
+            },
+            {
+              "function": "crc32c::hw_x86_64::crc_u64_append",
+              "samples": 28,
+              "share_of_stage_pct": 0.7490636704119851
+            },
+            {
+              "function": "<usize as core::cmp::PartialOrd>::lt",
+              "samples": 19,
+              "share_of_stage_pct": 0.5082932049224184
+            },
+            {
+              "function": "crc32c::hw_x86_64::crc_u64_parallel3::{closure#0}",
+              "samples": 8,
+              "share_of_stage_pct": 0.21401819154628143
+            }
+          ],
+          "samples": 3738,
+          "share_pct": 9.924069452556683,
+          "stage": "build: part PUT"
+        },
+        {
+          "cpu_s_est": 15.992978936810431,
+          "leaf_exclusive_top12": [
+            {
+              "function": "ZSTD_count",
+              "samples": 1594,
+              "share_of_stage_pct": 9.996864220758859
+            },
+            {
+              "function": "ZSTD_compressBlock_doubleFast_noDict_generic",
+              "samples": 1537,
+              "share_of_stage_pct": 9.639385387268737
+            },
+            {
+              "function": "core::ptr::copy_nonoverlapping::<u8>",
+              "samples": 819,
+              "share_of_stage_pct": 5.136406396989652
+            },
+            {
+              "function": "<*mut core::option::Option<&[u8]>>::add",
+              "samples": 775,
+              "share_of_stage_pct": 4.860457823769207
+            },
+            {
+              "function": "<ravel_codec::bloom::StagedKeys>::insert",
+              "samples": 671,
+              "share_of_stage_pct": 4.208215741611791
+            },
+            {
+              "function": "<ravel_codec::bloom::StagedKeys>::grow",
+              "samples": 648,
+              "share_of_stage_pct": 4.063969896519285
+            },
+            {
+              "function": "ravel_codec::bloom::arena_entry",
+              "samples": 616,
+              "share_of_stage_pct": 3.863280025086234
+            },
+            {
+              "function": "<ravel_codec::bloom::BloomBuilder>::insert",
+              "samples": 548,
+              "share_of_stage_pct": 3.436814048291
+            },
+            {
+              "function": "<ravel_logseg::writer::RlogWriter>::build_object_columnar",
+              "samples": 530,
+              "share_of_stage_pct": 3.323925995609909
+            },
+            {
+              "function": "memcpy",
+              "samples": 472,
+              "share_of_stage_pct": 2.960175603637504
+            },
+            {
+              "function": "BIT_getLowerBits",
+              "samples": 440,
+              "share_of_stage_pct": 2.759485732204453
+            },
+            {
+              "function": "ZSTD_hash5",
+              "samples": 372,
+              "share_of_stage_pct": 2.3330197554092194
+            }
+          ],
+          "samples": 15945,
+          "share_pct": 42.33260765677269,
+          "stage": "build: part build + encode (writer, zstd)"
+        },
+        {
+          "cpu_s_est": 4.764292878635907,
+          "leaf_exclusive_top12": [
+            {
+              "function": "rustix::backend::arch::asm::syscall4_readonly",
+              "samples": 2443,
+              "share_of_stage_pct": 51.43157894736842
+            },
+            {
+              "function": "core::ptr::copy::<u8>",
+              "samples": 261,
+              "share_of_stage_pct": 5.494736842105263
+            },
+            {
+              "function": "<ravel_logseg::run_batch::RunLogBatch>::build",
+              "samples": 127,
+              "share_of_stage_pct": 2.6736842105263157
+            },
+            {
+              "function": "cache_bin_alloc_impl",
+              "samples": 101,
+              "share_of_stage_pct": 2.126315789473684
+            },
+            {
+              "function": "core::ptr::copy_nonoverlapping::<u8>",
+              "samples": 90,
+              "share_of_stage_pct": 1.894736842105263
+            },
+            {
+              "function": "<alloc::vec::Vec<u32>>::push_mut",
+              "samples": 86,
+              "share_of_stage_pct": 1.8105263157894738
+            },
+            {
+              "function": "pread",
+              "samples": 79,
+              "share_of_stage_pct": 1.6631578947368422
+            },
+            {
+              "function": "<ravel_logseg::columnar_batch::Bitmap>::push",
+              "samples": 76,
+              "share_of_stage_pct": 1.6
+            },
+            {
+              "function": "<ravel_maintain::rlog_scratch_extent::Dec>::take",
+              "samples": 72,
+              "share_of_stage_pct": 1.5157894736842106
+            },
+            {
+              "function": "<hashbrown::raw::RawTable<(ravel_types::logstream::LogStreamId, ())>>::reserve::<hashbrown::map::make_hasher<ravel_types::logstream::LogStreamId, (), std::hash::random::RandomState>::{closure#0}>",
+              "samples": 62,
+              "share_of_stage_pct": 1.305263157894737
+            },
+            {
+              "function": "<ravel_maintain::rlog_scratch_extent::Dec>::u8",
+              "samples": 62,
+              "share_of_stage_pct": 1.305263157894737
+            },
+            {
+              "function": "<ravel_maintain::rlog_scratch_extent::Dec>::uvar",
+              "samples": 59,
+              "share_of_stage_pct": 1.2421052631578948
+            }
+          ],
+          "samples": 4750,
+          "share_pct": 12.610842669781766,
+          "stage": "build: read back (load_window, ExtentReader)"
+        },
+        {
+          "cpu_s_est": 0.04714142427281846,
+          "leaf_exclusive_top12": [
+            {
+              "function": "<ravel_maintain::rlog_scatter_order::ScatterOrderIter<ravel_maintain::rlog::scatter_build::RunView>>::open_fragment",
+              "samples": 33,
+              "share_of_stage_pct": 70.2127659574468
+            },
+            {
+              "function": "atomic_load_p",
+              "samples": 3,
+              "share_of_stage_pct": 6.382978723404255
+            },
+            {
+              "function": "core::ptr::write::<core::cmp::Reverse<(ravel_maintain::rlog_scatter_order::OrderKey, usize, usize)>>",
+              "samples": 3,
+              "share_of_stage_pct": 6.382978723404255
+            },
+            {
+              "function": "memcpy",
+              "samples": 3,
+              "share_of_stage_pct": 6.382978723404255
+            },
+            {
+              "function": "__pthread_mutex_trylock",
+              "samples": 1,
+              "share_of_stage_pct": 2.127659574468085
+            },
+            {
+              "function": "cache_bin_alloc_impl",
+              "samples": 1,
+              "share_of_stage_pct": 2.127659574468085
+            },
+            {
+              "function": "imalloc_fastpath",
+              "samples": 1,
+              "share_of_stage_pct": 2.127659574468085
+            },
+            {
+              "function": "phn_prev_set",
+              "samples": 1,
+              "share_of_stage_pct": 2.127659574468085
+            },
+            {
+              "function": "te_ctx_get",
+              "samples": 1,
+              "share_of_stage_pct": 2.127659574468085
+            }
+          ],
+          "samples": 47,
+          "share_pct": 0.12478096957468274,
+          "stage": "build: order (order_window)"
+        },
+        {
+          "cpu_s_est": 0.5777331995987964,
+          "leaf_exclusive_top12": [
+            {
+              "function": "memcpy",
+              "samples": 108,
+              "share_of_stage_pct": 18.75
+            },
+            {
+              "function": "core::ptr::copy_nonoverlapping::<u8>",
+              "samples": 73,
+              "share_of_stage_pct": 12.67361111111111
+            },
+            {
+              "function": "<alloc::vec::Vec<u8>>::resize",
+              "samples": 70,
+              "share_of_stage_pct": 12.152777777777779
+            },
+            {
+              "function": "<u8 as core::slice::cmp::SlicePartialEq<u8>>::equal_same_length",
+              "samples": 50,
+              "share_of_stage_pct": 8.680555555555555
+            },
+            {
+              "function": "<u64>::wrapping_add",
+              "samples": 34,
+              "share_of_stage_pct": 5.902777777777778
+            },
+            {
+              "function": "<ravel_logseg::columnar_batch::Bitmap>::append_bits",
+              "samples": 26,
+              "share_of_stage_pct": 4.513888888888889
+            },
+            {
+              "function": "<alloc::vec::Vec<u32>>::push_mut",
+              "samples": 22,
+              "share_of_stage_pct": 3.8194444444444446
+            },
+            {
+              "function": "<ravel_logseg::columnar_batch::ColumnarBatchBuilder>::resolve_streams",
+              "samples": 21,
+              "share_of_stage_pct": 3.6458333333333335
+            },
+            {
+              "function": "<ravel_logseg::run_batch_builder::RunBatchBuilder>::push_run",
+              "samples": 15,
+              "share_of_stage_pct": 2.6041666666666665
+            },
+            {
+              "function": "<*mut alloc::vec::Vec<(alloc::string::String, ravel_types::logstream::AttrValue)>>::add",
+              "samples": 14,
+              "share_of_stage_pct": 2.4305555555555554
+            },
+            {
+              "function": "<[u8] as core::cmp::PartialEq>::eq",
+              "samples": 14,
+              "share_of_stage_pct": 2.4305555555555554
+            },
+            {
+              "function": "<[(u32, u32)]>::binary_search_by::<<[(u32, u32)]>::binary_search_by_key<u32, <ravel_logseg::run_batch_builder::RunBatchBuilder>::same_content::{closure#0}>::{closure#0}>",
+              "samples": 12,
+              "share_of_stage_pct": 2.0833333333333335
+            }
+          ],
+          "samples": 576,
+          "share_pct": 1.529230605851431,
+          "stage": "build: append (append_row_runs, batch take)"
+        },
+        {
+          "cpu_s_est": 0.8665997993981945,
+          "leaf_exclusive_top12": [
+            {
+              "function": "<core::ops::range::Range<usize> as core::iter::range::RangeIteratorImpl>::spec_next",
+              "samples": 190,
+              "share_of_stage_pct": 21.99074074074074
+            },
+            {
+              "function": "core::str::converts::from_utf8",
+              "samples": 66,
+              "share_of_stage_pct": 7.638888888888889
+            },
+            {
+              "function": "<ravel_logseg::columnar_batch::AppendSource>::new",
+              "samples": 40,
+              "share_of_stage_pct": 4.62962962962963
+            },
+            {
+              "function": "<ravel_logseg::columnar_batch::Bitmap>::get",
+              "samples": 39,
+              "share_of_stage_pct": 4.513888888888889
+            },
+            {
+              "function": "<usize as core::slice::index::SliceIndex<[u32]>>::index",
+              "samples": 34,
+              "share_of_stage_pct": 3.935185185185185
+            },
+            {
+              "function": "<alloc::raw_vec::RawVecInner>::non_null::<alloc::vec::Vec<u8>>",
+              "samples": 29,
+              "share_of_stage_pct": 3.3564814814814814
+            },
+            {
+              "function": "cache_bin_dalloc_easy",
+              "samples": 29,
+              "share_of_stage_pct": 3.3564814814814814
+            },
+            {
+              "function": "<core::ops::range::Range<usize> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::find::check<usize, <ravel_logseg::columnar_batch::ColumnarLogBatch>::check::{closure#2}>::{closure#0}, core::ops::control_flow::ControlFlow<usize>>",
+              "samples": 28,
+              "share_of_stage_pct": 3.240740740740741
+            },
+            {
+              "function": "<usize as core::iter::traits::accum::Sum>::sum::<core::iter::adapters::map::Map<core::slice::iter::Iter<u8>, <ravel_logseg::columnar_batch::Bitmap>::count_present::{closure#0}>>::{closure#0}",
+              "samples": 28,
+              "share_of_stage_pct": 3.240740740740741
+            },
+            {
+              "function": "util_prefetch_write",
+              "samples": 28,
+              "share_of_stage_pct": 3.240740740740741
+            },
+            {
+              "function": "arena_ptr_array_flush_impl_small",
+              "samples": 25,
+              "share_of_stage_pct": 2.8935185185185186
+            },
+            {
+              "function": "<u8 as core::slice::cmp::SlicePartialEq<u8>>::equal_same_length",
+              "samples": 22,
+              "share_of_stage_pct": 2.5462962962962963
+            }
+          ],
+          "samples": 864,
+          "share_pct": 2.2938459087771466,
+          "stage": "build: cut and other (other scatter_build)"
+        },
+        {
+          "cpu_s_est": 0.21664994984954863,
+          "leaf_exclusive_top12": [
+            {
+              "function": "<u64>::checked_add",
+              "samples": 109,
+              "share_of_stage_pct": 50.46296296296296
+            },
+            {
+              "function": "<u8 as core::slice::cmp::SliceOrd>::compare",
+              "samples": 85,
+              "share_of_stage_pct": 39.351851851851855
+            },
+            {
+              "function": "<ravel_logseg::skip_index::SkipIndex>::candidate_blocks",
+              "samples": 7,
+              "share_of_stage_pct": 3.240740740740741
+            },
+            {
+              "function": "cache_bin_alloc_impl",
+              "samples": 3,
+              "share_of_stage_pct": 1.3888888888888888
+            },
+            {
+              "function": "imalloc_fastpath",
+              "samples": 3,
+              "share_of_stage_pct": 1.3888888888888888
+            },
+            {
+              "function": "<alloc::raw_vec::RawVec<alloc::sync::Arc<tokio::runtime::io::scheduled_io::ScheduledIo>>>::grow_one",
+              "samples": 2,
+              "share_of_stage_pct": 0.9259259259259259
+            },
+            {
+              "function": "<alloc::raw_vec::RawVecInner>::current_memory",
+              "samples": 1,
+              "share_of_stage_pct": 0.46296296296296297
+            },
+            {
+              "function": "<alloc::vec::Vec<alloc::vec::Vec<usize>>>::push_mut",
+              "samples": 1,
+              "share_of_stage_pct": 0.46296296296296297
+            },
+            {
+              "function": "_rjem_je_te_event_trigger",
+              "samples": 1,
+              "share_of_stage_pct": 0.46296296296296297
+            },
+            {
+              "function": "_rjem_malloc",
+              "samples": 1,
+              "share_of_stage_pct": 0.46296296296296297
+            },
+            {
+              "function": "cache_bin_full",
+              "samples": 1,
+              "share_of_stage_pct": 0.46296296296296297
+            },
+            {
+              "function": "ravel_maintain::rlog::scatter::scatter_merge::{closure#0}",
+              "samples": 1,
+              "share_of_stage_pct": 0.46296296296296297
+            }
+          ],
+          "samples": 216,
+          "share_pct": 0.5734614771942866,
+          "stage": "route other (rlog::scatter)"
+        },
+        {
+          "cpu_s_est": 3.0551654964894683,
+          "leaf_exclusive_top12": [
+            {
+              "function": "asm blake3_sse41_x86-64_unix.S:1859 [addr2line]",
+              "samples": 1298,
+              "share_of_stage_pct": 42.613263296126064
+            },
+            {
+              "function": "asm blake3_sse41_x86-64_unix.S:1855 [addr2line]",
+              "samples": 995,
+              "share_of_stage_pct": 32.665791201575836
+            },
+            {
+              "function": "asm huf_decompress_amd64.S:313 [addr2line]",
+              "samples": 114,
+              "share_of_stage_pct": 3.742613263296126
+            },
+            {
+              "function": "<core::slice::iter::Iter<ravel_logseg::page_dir::PageEntry> as core::iter::traits::iterator::Iterator>::next",
+              "samples": 113,
+              "share_of_stage_pct": 3.70978332239002
+            },
+            {
+              "function": "<core::cmp::Ordering as core::cmp::PartialEq>::eq",
+              "samples": 53,
+              "share_of_stage_pct": 1.7399868680236377
+            },
+            {
+              "function": "BIT_lookBits",
+              "samples": 45,
+              "share_of_stage_pct": 1.4773473407747866
+            },
+            {
+              "function": "core::ptr::copy_nonoverlapping::<u8>",
+              "samples": 31,
+              "share_of_stage_pct": 1.0177281680892973
+            },
+            {
+              "function": "core::ptr::write::<(alloc::string::String, ravel_types::logstream::AttrValue)>",
+              "samples": 30,
+              "share_of_stage_pct": 0.9848982271831911
+            },
+            {
+              "function": "cache_bin_alloc_impl",
+              "samples": 23,
+              "share_of_stage_pct": 0.7550886408404465
+            },
+            {
+              "function": "syscall",
+              "samples": 21,
+              "share_of_stage_pct": 0.6894287590282338
+            },
+            {
+              "function": "asm huf_decompress_amd64.S:170 [addr2line]",
+              "samples": 18,
+              "share_of_stage_pct": 0.5909389363099147
+            },
+            {
+              "function": "<u8 as core::slice::cmp::SliceOrd>::compare",
+              "samples": 17,
+              "share_of_stage_pct": 0.5581089954038083
+            }
+          ],
+          "samples": 3046,
+          "share_pct": 8.08686879413795,
+          "stage": "not on a scatter stack"
+        }
+      ],
+      "spill_leaf_exclusive_top15": [
+        {
+          "function": "core::ptr::copy_nonoverlapping::<u8>",
+          "samples": 457,
+          "share_of_spill_pct": 5.386610089580387
+        },
+        {
+          "function": "<core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write",
+          "samples": 318,
+          "share_of_spill_pct": 3.748231966053748
+        },
+        {
+          "function": "lz4_flex::block::compress::compress_internal::<lz4_flex::block::hashtable::HashTable4KU16, false, lz4_flex::sink::SliceSink>",
+          "samples": 309,
+          "share_of_spill_pct": 3.6421499292786423
+        },
+        {
+          "function": "core::str::validations::run_utf8_validation",
+          "samples": 305,
+          "share_of_spill_pct": 3.595002357378595
+        },
+        {
+          "function": "<lz4_flex::block::hashtable::HashTable4KU16 as lz4_flex::block::hashtable::HashTable>::put_at",
+          "samples": 301,
+          "share_of_spill_pct": 3.547854785478548
+        },
+        {
+          "function": "<lz4_flex::block::hashtable::HashTable4KU16 as lz4_flex::block::hashtable::HashTable>::get_at",
+          "samples": 296,
+          "share_of_spill_pct": 3.488920320603489
+        },
+        {
+          "function": "lz4_flex::block::compress::count_same_bytes",
+          "samples": 259,
+          "share_of_spill_pct": 3.052805280528053
+        },
+        {
+          "function": "<u8 as core::slice::cmp::SlicePartialEq<u8>>::equal_same_length",
+          "samples": 223,
+          "share_of_spill_pct": 2.6284771334276287
+        },
+        {
+          "function": "<ravel_logseg::dict_values::Validity>::get",
+          "samples": 183,
+          "share_of_spill_pct": 2.157001414427157
+        },
+        {
+          "function": "core::core_arch::x86::sse2::_mm_movemask_epi8",
+          "samples": 135,
+          "share_of_spill_pct": 1.5912305516265912
+        },
+        {
+          "function": "write",
+          "samples": 129,
+          "share_of_spill_pct": 1.5205091937765205
+        },
+        {
+          "function": "memcpy",
+          "samples": 127,
+          "share_of_spill_pct": 1.496935407826497
+        },
+        {
+          "function": "<u64 as core::cmp::Ord>::max",
+          "samples": 125,
+          "share_of_spill_pct": 1.4733616218764733
+        },
+        {
+          "function": "_mm_storeu_si128",
+          "samples": 123,
+          "share_of_spill_pct": 1.4497878359264498
+        },
+        {
+          "function": "<core::ptr::non_null::NonNull<alloc::sync::ArcInner<ravel_logseg::block::PlainColumn>>>::as_ref",
+          "samples": 118,
+          "share_of_spill_pct": 1.3908533710513908
+        }
+      ],
+      "spill_parts": [
+        {
+          "innermost_ravel_frames_top6": [
+            {
+              "function": "<ravel_maintain::rlog_scratch_extent::ExtentWriter>::push_checked",
+              "samples": 1181
+            }
+          ],
+          "part": "compression (zstd, lz4)",
+          "samples": 1181,
+          "share_of_spill_pct": 13.92032060348892
+        },
+        {
+          "innermost_ravel_frames_top6": [
+            {
+              "function": "<ravel_maintain::rlog_scratch_extent::ExtentWriter>::flush",
+              "samples": 129
+            }
+          ],
+          "part": "file write (ExtentWriter::flush, std::fs)",
+          "samples": 129,
+          "share_of_spill_pct": 1.5205091937765205
+        },
+        {
+          "innermost_ravel_frames_top6": [
+            {
+              "function": "ravel_maintain::rlog_scratch_extent::encode_run_tier",
+              "samples": 8
+            },
+            {
+              "function": "ravel_maintain::rlog_scratch_extent::put_cells",
+              "samples": 6
+            },
+            {
+              "function": "ravel_maintain::rlog_scratch_extent::put_var_bytes",
+              "samples": 6
+            },
+            {
+              "function": "ravel_maintain::rlog_scratch_extent::put_bytes",
+              "samples": 4
+            },
+            {
+              "function": "<ravel_logseg::columnar_batch::DynCells>::len",
+              "samples": 3
+            }
+          ],
+          "part": "payload encode: run tier (encode_run_tier)",
+          "samples": 27,
+          "share_of_spill_pct": 0.31824611032531824
+        },
+        {
+          "innermost_ravel_frames_top6": [
+            {
+              "function": "ravel_maintain::rlog_scratch_extent::put_var_bytes",
+              "samples": 39
+            },
+            {
+              "function": "ravel_maintain::rlog_scratch_extent::put_uvar",
+              "samples": 31
+            },
+            {
+              "function": "ravel_maintain::rlog_scratch_extent::put_bitmap",
+              "samples": 29
+            },
+            {
+              "function": "ravel_maintain::rlog_scratch_extent::encode_payload",
+              "samples": 25
+            },
+            {
+              "function": "ravel_maintain::rlog_scratch_extent::put_bytes",
+              "samples": 17
+            },
+            {
+              "function": "<ravel_logseg::columnar_batch::Bitmap>::get",
+              "samples": 7
+            }
+          ],
+          "part": "payload encode: cell tier (encode_payload)",
+          "samples": 148,
+          "share_of_spill_pct": 1.7444601603017444
+        },
+        {
+          "innermost_ravel_frames_top6": [
+            {
+              "function": "<ravel_maintain::rlog_scratch_extent::ExtentWriter>::push_checked",
+              "samples": 104
+            },
+            {
+              "function": "<ravel_logseg::columnar_batch::ColumnarLogBatch>::check",
+              "samples": 57
+            },
+            {
+              "function": "<ravel_logseg::columnar_batch::ColumnarLogBatch>::check::{closure#2}",
+              "samples": 51
+            },
+            {
+              "function": "<ravel_maintain::rlog_scratch_extent::ExtentWriter>::flush",
+              "samples": 37
+            },
+            {
+              "function": "<core::ops::range::Range<usize> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::find::check<usize, <ravel_logseg::columnar_batch::ColumnarLogBatch>::check::{closure#2}>::{closure#0}, core::ops::control_flow::ControlFlow<usize>>",
+              "samples": 15
+            },
+            {
+              "function": "<core::slice::iter::Iter<u8> as core::iter::traits::iterator::Iterator>::fold::<usize, core::iter::adapters::map::map_fold<&u8, usize, usize, <ravel_logseg::columnar_batch::Bitmap>::count_present::{closure#0}, <usize as core::iter::traits::accum::Sum>::sum<core::iter::adapters::map::Map<core::slice::iter::Iter<u8>, <ravel_logseg::columnar_batch::Bitmap>::count_present::{closure#0}>>::{closure#0}>::{closure#0}>",
+              "samples": 13
+            }
+          ],
+          "part": "push: validate, key checks, crc, other",
+          "samples": 355,
+          "share_of_spill_pct": 4.184347006129184
+        },
+        {
+          "innermost_ravel_frames_top6": [
+            {
+              "function": "<ravel_logseg::columnar_batch::VarBytes>::extend_from",
+              "samples": 336
+            },
+            {
+              "function": "<ravel_logseg::columnar_batch::ColumnarLogBatch>::check",
+              "samples": 233
+            },
+            {
+              "function": "<ravel_logseg::columnar_batch::DestDict>::intern",
+              "samples": 116
+            },
+            {
+              "function": "<ravel_logseg::columnar_batch::ColumnarBatchBuilder>::resolve_columns",
+              "samples": 115
+            },
+            {
+              "function": "<ravel_logseg::columnar_batch::ColumnarLogBatch>::check::{closure#2}",
+              "samples": 102
+            },
+            {
+              "function": "ravel_logseg::columnar_batch::rank_before",
+              "samples": 95
+            }
+          ],
+          "part": "partition: cell tier (ColumnarBatchBuilder)",
+          "samples": 1815,
+          "share_of_spill_pct": 21.393210749646393
+        },
+        {
+          "innermost_ravel_frames_top6": [
+            {
+              "function": "<ravel_logseg::run_batch_builder::RunBatchBuilder>::lookup_column",
+              "samples": 197
+            },
+            {
+              "function": "ravel_logseg::run_batch::check_run_column",
+              "samples": 148
+            },
+            {
+              "function": "<ravel_logseg::run_batch_builder::RunAppendSource>::entry_slot",
+              "samples": 89
+            },
+            {
+              "function": "ravel_logseg::run_batch_builder::same_value",
+              "samples": 80
+            },
+            {
+              "function": "<ravel_logseg::run_batch::RunLogBatch>::set",
+              "samples": 68
+            },
+            {
+              "function": "<alloc::vec::Vec<ravel_logseg::run_batch_builder::FallbackSet>>::as_mut_slice",
+              "samples": 61
+            }
+          ],
+          "part": "partition: run tier (set mapping, interning)",
+          "samples": 1146,
+          "share_of_spill_pct": 13.507779349363508
+        },
+        {
+          "innermost_ravel_frames_top6": [
+            {
+              "function": "ravel_maintain::rlog::scatter_spill::partition_group",
+              "samples": 25
+            },
+            {
+              "function": "ravel_maintain::rlog::scatter_build::fragment_first_key",
+              "samples": 10
+            },
+            {
+              "function": "core::ptr::drop_glue::<ravel_logseg::run_batch::RunLogBatch>",
+              "samples": 7
+            },
+            {
+              "function": "<ravel_maintain::rlog::scatter_spill::Lap>::split",
+              "samples": 3
+            },
+            {
+              "function": "<ravel_maintain::rlog_scratch_extent::FullKey as core::hash::Hash>::hash::<std::hash::random::DefaultHasher>",
+              "samples": 3
+            },
+            {
+              "function": "<hashbrown::raw::RawTable<((u32, ravel_maintain::rlog_scratch_extent::FullKey), u64)>>::reserve_rehash::<hashbrown::map::make_hasher<(u32, ravel_maintain::rlog_scratch_extent::FullKey), u64, std::hash::random::RandomState>::{closure#0}>",
+              "samples": 2
+            }
+          ],
+          "part": "partition: other (run index, sort)",
+          "samples": 51,
+          "share_of_spill_pct": 0.6011315417256011
+        },
+        {
+          "innermost_ravel_frames_top6": [
+            {
+              "function": "<ravel_logseg::gather::RunValue as core::hash::Hash>::hash::<std::hash::random::DefaultHasher>",
+              "samples": 196
+            },
+            {
+              "function": "<ravel_logseg::dict_values::Validity>::get",
+              "samples": 194
+            },
+            {
+              "function": "<ravel_logseg::columnar_batch::VarBytes>::try_push",
+              "samples": 155
+            },
+            {
+              "function": "<hashbrown::raw::RawTable<(ravel_logseg::gather::RunValue, u32)>>::find::<hashbrown::map::equivalent_key<ravel_logseg::gather::RunValue, ravel_logseg::gather::RunValue, u32>::{closure#0}>",
+              "samples": 133
+            },
+            {
+              "function": "<core::ptr::non_null::NonNull<alloc::sync::ArcInner<ravel_logseg::block::PlainColumn>>>::as_ref",
+              "samples": 118
+            },
+            {
+              "function": "<ravel_logseg::block::DictColumn>::key",
+              "samples": 117
+            }
+          ],
+          "part": "run detection and gather",
+          "samples": 2307,
+          "share_of_spill_pct": 27.19236209335219
+        },
+        {
+          "innermost_ravel_frames_top6": [
+            {
+              "function": "ravel_logseg::page::read_page",
+              "samples": 342
+            },
+            {
+              "function": "ravel_logseg::block::present_rows",
+              "samples": 146
+            },
+            {
+              "function": "<ravel_logseg::block::DictColumn>::new",
+              "samples": 130
+            },
+            {
+              "function": "ravel_logseg::ranged::group_extent",
+              "samples": 125
+            },
+            {
+              "function": "<ravel_logseg::dict_values::DictValues>::len",
+              "samples": 109
+            },
+            {
+              "function": "ravel_logseg::rlog_codec::decode_dict_ids",
+              "samples": 74
+            }
+          ],
+          "part": "page decode (decompression, column decode)",
+          "samples": 1264,
+          "share_of_spill_pct": 14.898632720414899
+        },
+        {
+          "innermost_ravel_frames_top6": [
+            {
+              "function": "ravel_maintain::rlog::scatter_spill::plan_input",
+              "samples": 3
+            },
+            {
+              "function": "<ravel_maintain::rlog::scatter_spill::WorkerState>::decode_input",
+              "samples": 2
+            },
+            {
+              "function": "<tokio::runtime::task::core::Core<tokio::runtime::blocking::task::BlockingTask<ravel_maintain::rlog::scratch_blocking<(ravel_maintain::rlog::scatter_spill::WorkerState, core::result::Result<alloc::vec::Vec<ravel_maintain::rlog::scatter_spill::GatheredBlock>, ravel_maintain::rlog::scatter_spill::SpillError>), ravel_maintain::rlog::scatter_spill::blocking<(ravel_maintain::rlog::scatter_spill::WorkerState, core::result::Result<alloc::vec::Vec<ravel_maintain::rlog::scatter_spill::GatheredBlock>, ravel_maintain::rlog::scatter_spill::SpillError>), ravel_maintain::rlog::scatter_spill::drive_group::{closure#0}::{closure#1}>::{closure#0}::{closure#0}>::{closure#0}::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>::set_stage::{closure#0}",
+              "samples": 1
+            },
+            {
+              "function": "core::ptr::drop_glue::<ravel_logseg::run_batch::RunLogBatch>",
+              "samples": 1
+            }
+          ],
+          "part": "allocation and memcpy, not attributable",
+          "samples": 7,
+          "share_of_spill_pct": 0.08250825082508251
+        },
+        {
+          "innermost_ravel_frames_top6": [
+            {
+              "function": "ravel_maintain::rlog::scatter_spill::plan_input",
+              "samples": 20
+            },
+            {
+              "function": "<hashbrown::raw::RawTable<((u32, ravel_maintain::rlog_scratch_extent::FullKey), u64)>>::reserve_rehash::<hashbrown::map::make_hasher<(u32, ravel_maintain::rlog_scratch_extent::FullKey), u64, std::hash::random::RandomState>::{closure#0}>",
+              "samples": 9
+            },
+            {
+              "function": "<ravel_maintain::rlog::scatter_spill::ColumnPairs>::note",
+              "samples": 6
+            },
+            {
+              "function": "<ravel_maintain::rlog_scratch_extent::FullKey as core::hash::Hash>::hash::<std::hash::random::DefaultHasher>",
+              "samples": 6
+            },
+            {
+              "function": "ravel_maintain::rlog::fetch_range::{closure#0}",
+              "samples": 3
+            },
+            {
+              "function": "<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&(u32, ravel_maintain::rlog_scratch_extent::FullKey)>",
+              "samples": 2
+            }
+          ],
+          "part": "spill other (fetch, plan, runtime)",
+          "samples": 54,
+          "share_of_spill_pct": 0.6364922206506365
+        }
+      ],
+      "spill_samples": 8484,
+      "svg": ".gate-logs/run/after-2.svg",
+      "unattributed_by_thread_depth_caller": [],
+      "unattributed_share_pct": 0.0,
+      "zstd_decompress_samples_in_block_decode": 521
+    },
+    "publish_outcome": "Published",
+    "read_mode_event_fields": {
+      "ceiling_bytes": "4294967296",
+      "compared_bytes": "20805364468",
+      "hot_streams": "1250",
+      "ingest_hour_bucket": "495000",
+      "input_records": "5979022",
+      "inputs": "600",
+      "largest_stream_pass_bytes": "18637093931",
+      "mode": "cursor",
+      "pass_budget_bytes": "0",
+      "plan_stream_workers": "4",
+      "predicted_decoded_rows": "5196466356",
+      "raw_bytes": "562895871",
+      "scatter_widened": "false",
+      "shard": "0",
+      "signal": "Logs",
+      "streams": "1250"
+    },
+    "records_in": 5979022,
+    "records_out": 5979022,
+    "records_per_s_per_core (records / process cpu)": 82261.93268741347,
+    "records_per_s_wall": 173195.48230210942,
+    "request_ledger": {
+      "block_read": {
+        "requests": 600,
+        "wire_bytes_received": 562895871,
+        "wire_bytes_sent": 0
+      },
+      "catalog_read": {
+        "requests": 601,
+        "wire_bytes_received": 78643558,
+        "wire_bytes_sent": 0
+      },
+      "coordinate": {
+        "requests": 0,
+        "wire_bytes_received": 0,
+        "wire_bytes_sent": 0
+      },
+      "floor_read": {
+        "requests": 1,
+        "wire_bytes_received": 0,
+        "wire_bytes_sent": 0
+      },
+      "list": {
+        "requests": 2,
+        "wire_bytes_received": 0,
+        "wire_bytes_sent": 0
+      },
+      "part_put": {
+        "requests": 20,
+        "wire_bytes_received": 0,
+        "wire_bytes_sent": 582298460
+      },
+      "publish": {
+        "requests": 1,
+        "wire_bytes_received": 0,
+        "wire_bytes_sent": 29052
+      },
+      "record_read": {
+        "requests": 600,
+        "wire_bytes_received": 175073,
+        "wire_bytes_sent": 0
+      }
+    },
+    "route": "scatter",
+    "scatter": {
+      "built_events": 1,
+      "encode_tasks": 2,
+      "fallback_reason": null,
+      "fallback_rows": 0,
+      "group_memory_bytes": 268435456,
+      "inputs_per_group": 6.122448979591836,
+      "inputs_stored_bytes": 652352658,
+      "range_workers": 1,
+      "refusal_detail": null,
+      "refusal_rows_read": null,
+      "refused_events": 0,
+      "scatter_rows": 5979022,
+      "scratch_need_bytes": 1957057974,
+      "scratch_over_stored": 1.6418001319770816,
+      "spill_cell_form_cells": 35512525,
+      "spill_events": 1,
+      "spill_fragment_rows_mean": 48.81910298596425,
+      "spill_fragments": 122473,
+      "spill_groups": 98,
+      "spill_peak_tracked_bytes": 172346186,
+      "spill_rows": 5979022,
+      "spill_run_form_cells": 143207054,
+      "spill_run_sets": 122409,
+      "spill_runs": 202066,
+      "spill_scratch_bytes": 1071032680,
+      "spill_shape": {
+        "decoded_heap_bytes": null,
+        "decoded_heap_per_row": null,
+        "estimate_bytes": null,
+        "estimate_per_row": null,
+        "fragment_heap_bytes": null,
+        "fragment_heap_per_row": null,
+        "fragment_len_bytes": null,
+        "fragment_len_per_row": null,
+        "fragment_pieces_max": null,
+        "fragment_pieces_median": null,
+        "fragment_pieces_min": null,
+        "fragment_rows_max": null,
+        "fragment_rows_median": null,
+        "fragment_rows_min": null,
+        "gathered_heap_bytes": null,
+        "gathered_heap_per_row": null,
+        "gathered_len_bytes": null,
+        "gathered_len_per_row": null,
+        "group_estimate_max_bytes": null,
+        "group_memory_bytes": null,
+        "peak_group_held_bytes": null,
+        "pieces_written": null,
+        "scratch_per_row": 179.13175097867176
+      },
+      "spill_workers": 3,
+      "stages": {
+        "after_build_cpu_us_per_record": 0.0031912923217199394,
+        "build_append_wall_us_per_record": 0.39274343094907493,
+        "build_cpu_us_per_record": 7.970268075949549,
+        "build_cut_wall_us_per_record": 0.07643702297800545,
+        "build_encode_bloom_wall_us_per_record": 2.2530157136066737,
+        "build_encode_column_build_wall_us_per_record": 0.5384875648559246,
+        "build_encode_framing_wall_us_per_record": 0.1468235201342293,
+        "build_encode_group_layout_wall_us_per_record": 0.18696918526140233,
+        "build_encode_page_encode_wall_us_per_record": 1.9153651262698148,
+        "build_encode_postings_wall_us_per_record": 0.0023677445910050172,
+        "build_encode_section_zstd_wall_us_per_record": 0.0010559079729092818,
+        "build_encode_sections_sum_wall_us_per_record": 5.0765328266060905,
+        "build_encode_skip_key_idx_wall_us_per_record": 0.00005127611171191543,
+        "build_encode_sort_group_wall_us_per_record": 0.03239678780241986,
+        "build_encode_unattributed_pct": 0.19030730264686896,
+        "build_encode_wall_us_per_record": 5.086212259964924,
+        "build_order_wall_us_per_record": 0.02831245009635355,
+        "build_read_wall_us_per_record": 0.7844839778144319,
+        "build_wall_s": 25.448069612999998,
+        "cpu_us_per_record": 12.1562910976076,
+        "merge_ended_to_end_wall_s": 0.00004216199999973469,
+        "part_put_wall_us_per_record": 0.8849844439441769,
+        "pre_route_cpu_us_per_record": 0.09427591034118651,
+        "route_share_of_process_cpu": 0.9919821595353135,
+        "spill_cpu_us_per_record": 4.088555818995146,
+        "spill_wall_s": 8.508221756
+      },
+      "window_budget_bytes": 1974598656,
+      "window_fragments_past_recorded": 0,
+      "window_largest_fragment_bytes": 73043,
+      "window_peak_held_bytes": 4039119,
+      "window_peak_tracked_bytes": 4039119,
+      "windows": 1250
+    },
+    "seed_wall_s": 3.25198226,
+    "stored_target_flushes": 0,
+    "sys_s (proc ticks)": 5.91,
+    "threads_cpu_s": [
+      {
+        "comm": "tokio-rt-worker",
+        "cpu_s": 16.21,
+        "tid": "3158672"
+      },
+      {
+        "comm": "tokio-rt-worker",
+        "cpu_s": 14.19,
+        "tid": "3158673"
+      },
+      {
+        "comm": "tokio-rt-worker",
+        "cpu_s": 10.26,
+        "tid": "3158674"
+      },
+      {
+        "comm": "prof-after",
+        "cpu_s": 10.02,
+        "tid": "3158662"
+      },
+      {
+        "comm": "tokio-rt-worker",
+        "cpu_s": 7.79,
+        "tid": "3158676"
+      },
+      {
+        "comm": "tokio-rt-worker",
+        "cpu_s": 7.15,
+        "tid": "3158675"
+      },
+      {
+        "comm": "tokio-rt-worker",
+        "cpu_s": 7.03,
+        "tid": "3158677"
+      }
+    ],
+    "timeline": {
+      "call_end_s": 34.521812697,
+      "call_start_s": 0.0,
+      "catalog_load_plus_plan_s (merge-started to read-mode event)": 0.5423168439999999,
+      "last_part_put_to_call_end_s": 0.021301557000001026,
+      "merge_ended_event_s": 34.521770535,
+      "merge_started_event_s": 0.003323971,
+      "pre_merge_s (call start to merge-started event: listing, record reads, admission)": 0.003323971,
+      "read_mode_event_s": 0.545640815,
+      "read_mode_to_last_part_put_s": 33.954870325,
+      "store_ops": {
+        "catalog_gets (between merge-started and read-mode)": {
+          "bytes": 78643558,
+          "first_start_s": 0.003470034,
+          "last_end_s": 0.334064153,
+          "ops": 601,
+          "union_wall_s": 0.0008956800000000011
+        },
+        "other_ops_after_merge_started": {
+          "bytes": 0,
+          "first_start_s": 34.52072119,
+          "last_end_s": 34.521034367,
+          "ops": 1,
+          "union_wall_s": 0.0003131769999953349
+        },
+        "part_puts": {
+          "bytes": 582298460,
+          "first_start_s": 11.320445085,
+          "last_end_s": 34.50051114,
+          "ops": 20,
+          "union_wall_s": 5.291341459999996
+        },
+        "pre_merge": {
+          "bytes": 175073,
+          "first_start_s": 0.000032971,
+          "last_end_s": 0.003319241,
+          "ops": 602,
+          "union_wall_s": 0.0015112120000000018
+        },
+        "record_puts": {
+          "bytes": 29052,
+          "first_start_s": 34.521446108,
+          "last_end_s": 34.521706634,
+          "ops": 1,
+          "union_wall_s": 0.0002605259999981513
+        },
+        "row_group_gets (after read-mode)": {
+          "bytes": 562895871,
+          "first_start_s": 0.982623215,
+          "last_end_s": 8.849086112,
+          "ops": 600,
+          "union_wall_s": 0.0014762580000103886
+        }
+      }
+    },
+    "two_level": {
+      "event_fields": null,
+      "ledger": {
+        "encode_builders": 0,
+        "level1_groups": 0,
+        "level1_workers": 0,
+        "level2_ranges": 0,
+        "level2_workers": 0,
+        "scratch_read_bytes": 0,
+        "scratch_write_bytes": 1071032680
+      },
+      "split": {
+        "level1_cpu_s": null,
+        "level1_cpu_us_per_record": null,
+        "level1_wall_s": null,
+        "level2_cpu_s": null,
+        "level2_cpu_us_per_record": null,
+        "level2_wall_s": null,
+        "levels_share_of_process_cpu": null,
+        "plan_cpu_s": 0.5606793609999841,
+        "plan_wall_s": 0.5423168439999999,
+        "publish_cpu_s": 0.0,
+        "publish_wall_s": 0.00004216199999973469
+      },
+      "two_level_events": 0
+    },
+    "user_s (proc ticks)": 66.78,
+    "wall_s": 34.521812697,
+    "warnings": []
+  },
+  "shape": {
+    "blocks_per_object": {
+      "max": 2,
+      "mean": 1.685,
+      "median": 2,
+      "min": 1,
+      "sum": 1011
+    },
+    "bytes_per_object": {
+      "max": 1496140,
+      "mean": 1087254.43,
+      "median": 1067402,
+      "min": 678411,
+      "sum": 652352658
+    },
+    "distinct_streams_in_bucket": 1250,
+    "first_object_fields": {
+      "body_bytes": {
+        "max": 200,
+        "mean": 149.98279224503844,
+        "median": 150,
+        "min": 100,
+        "sum": 1307400
+      },
+      "fields": [
+        {
+          "distinct": 5,
+          "field": "alert_channel",
+          "null_share": 0.5568429505563841,
+          "type": "str"
+        },
+        {
+          "distinct": 2,
+          "field": "app_version",
+          "null_share": 0.5590225995181828,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "auth_method",
+          "null_share": 0.5298841344499254,
+          "type": "str"
+        },
+        {
+          "distinct": 8,
+          "field": "autoscaler",
+          "null_share": 0.5562693587243317,
+          "type": "str"
+        },
+        {
+          "distinct": 9,
+          "field": "base_image",
+          "null_share": 0.5817368360674544,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "build_id",
+          "null_share": 0.5421589996558449,
+          "type": "str"
+        },
+        {
+          "distinct": 8,
+          "field": "cache_backend",
+          "null_share": 0.5427325914878972,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "cache_result",
+          "null_share": 0.5747390157164163,
+          "type": "str"
+        },
+        {
+          "distinct": 9,
+          "field": "cluster",
+          "null_share": 0.5781805667087301,
+          "type": "str"
+        },
+        {
+          "distinct": 2,
+          "field": "compliance",
+          "null_share": 0.567970632098199,
+          "type": "str"
+        },
+        {
+          "distinct": 4,
+          "field": "component",
+          "null_share": 0.5428473098543076,
+          "type": "str"
+        },
+        {
+          "distinct": 6,
+          "field": "config_source",
+          "null_share": 0.5381438568314787,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "cost_center",
+          "null_share": 0.5544338648617644,
+          "type": "str"
+        },
+        {
+          "distinct": 2,
+          "field": "cpu_limit",
+          "null_share": 0.5827693013651485,
+          "type": "str"
+        },
+        {
+          "distinct": 6,
+          "field": "cpu_request",
+          "null_share": 0.5388321670299414,
+          "type": "str"
+        },
+        {
+          "distinct": 2,
+          "field": "data_class",
+          "null_share": 0.5673970402661466,
+          "type": "str"
+        },
+        {
+          "distinct": 9,
+          "field": "db_engine",
+          "null_share": 0.5301135711827464,
+          "type": "str"
+        },
+        {
+          "distinct": 2,
+          "field": "deploy_strategy",
+          "null_share": 0.5391763221291729,
+          "type": "str"
+        },
+        {
+          "distinct": 3635,
+          "field": "duration_ms",
+          "null_share": 0.5528278077320179,
+          "type": "i64"
+        },
+        {
+          "distinct": 7,
+          "field": "env",
+          "null_share": 0.5568429505563841,
+          "type": "str"
+        },
+        {
+          "distinct": 9,
+          "field": "feature_set",
+          "null_share": 0.5519100608007341,
+          "type": "str"
+        },
+        {
+          "distinct": 5,
+          "field": "framework",
+          "null_share": 0.5651026729379374,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "git_branch",
+          "null_share": 0.5369966731673741,
+          "type": "str"
+        },
+        {
+          "distinct": 5,
+          "field": "http_method",
+          "null_share": 0.5275897671217162,
+          "type": "str"
+        },
+        {
+          "distinct": 10,
+          "field": "ingress_class",
+          "null_share": 0.5637260525410118,
+          "type": "str"
+        },
+        {
+          "distinct": 6,
+          "field": "instance_type",
+          "null_share": 0.0,
+          "type": "str"
+        },
+        {
+          "distinct": 7,
+          "field": "language",
+          "null_share": 0.5314901915796719,
+          "type": "str"
+        },
+        {
+          "distinct": 4,
+          "field": "locale",
+          "null_share": 0.5567282321899736,
+          "type": "str"
+        },
+        {
+          "distinct": 7,
+          "field": "log_format",
+          "null_share": 0.5698061259607663,
+          "type": "str"
+        },
+        {
+          "distinct": 9,
+          "field": "memory_limit",
+          "null_share": 0.5426178731214868,
+          "type": "str"
+        },
+        {
+          "distinct": 6,
+          "field": "memory_request",
+          "null_share": 0.5194447631065733,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "metrics_backend",
+          "null_share": 0.5402087874268671,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "namespace",
+          "null_share": 0.5364230813353218,
+          "type": "str"
+        },
+        {
+          "distinct": 8,
+          "field": "network_policy",
+          "null_share": 0.5486979465412413,
+          "type": "str"
+        },
+        {
+          "distinct": 8,
+          "field": "oncall_rotation",
+          "null_share": 0.5465182975794425,
+          "type": "str"
+        },
+        {
+          "distinct": 4,
+          "field": "os_image",
+          "null_share": 0.0,
+          "type": "str"
+        },
+        {
+          "distinct": 4,
+          "field": "outcome",
+          "null_share": 0.5641849260066536,
+          "type": "str"
+        },
+        {
+          "distinct": 8,
+          "field": "owner",
+          "null_share": 0.5474360445107262,
+          "type": "str"
+        },
+        {
+          "distinct": 6,
+          "field": "partner",
+          "null_share": 0.5371113915337846,
+          "type": "str"
+        },
+        {
+          "distinct": 3884,
+          "field": "path",
+          "null_share": 0.5543191464953539,
+          "type": "str"
+        },
+        {
+          "distinct": 8,
+          "field": "product",
+          "null_share": 0.5703797177928187,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "protocol",
+          "null_share": 0.5729035218538487,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "queue_name",
+          "null_share": 0.5693472524951244,
+          "type": "str"
+        },
+        {
+          "distinct": 7,
+          "field": "region",
+          "null_share": 0.5607433750143398,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "release_channel",
+          "null_share": 0.5528278077320179,
+          "type": "str"
+        },
+        {
+          "distinct": 5,
+          "field": "replicas",
+          "null_share": 0.5912584604795228,
+          "type": "i64"
+        },
+        {
+          "distinct": 4182,
+          "field": "request_id",
+          "null_share": 0.5202477916714465,
+          "type": "str"
+        },
+        {
+          "distinct": 3944,
+          "field": "response_bytes",
+          "null_share": 0.5472066077779052,
+          "type": "i64"
+        },
+        {
+          "distinct": 9,
+          "field": "rollout_group",
+          "null_share": 0.5498451302053459,
+          "type": "str"
+        },
+        {
+          "distinct": 5,
+          "field": "runtime",
+          "null_share": 0.5677411953653779,
+          "type": "str"
+        },
+        {
+          "distinct": 10,
+          "field": "scheduler",
+          "null_share": 0.5641849260066536,
+          "type": "str"
+        },
+        {
+          "distinct": 7,
+          "field": "secret_backend",
+          "null_share": 0.5247218079614546,
+          "type": "str"
+        },
+        {
+          "distinct": 4,
+          "field": "service_mesh",
+          "null_share": 0.5558104852586899,
+          "type": "str"
+        },
+        {
+          "distinct": 3,
+          "field": "slo_tier",
+          "null_share": 0.5673970402661466,
+          "type": "str"
+        },
+        {
+          "distinct": 4,
+          "field": "status_class",
+          "null_share": 0.5366525180681427,
+          "type": "str"
+        },
+        {
+          "distinct": 2,
+          "field": "storage_class",
+          "null_share": 0.5895376849833658,
+          "type": "str"
+        },
+        {
+          "distinct": 4,
+          "field": "team",
+          "null_share": 0.534472869106344,
+          "type": "str"
+        },
+        {
+          "distinct": 2,
+          "field": "tier",
+          "null_share": 0.526786738556843,
+          "type": "str"
+        },
+        {
+          "distinct": 9,
+          "field": "timezone",
+          "null_share": 0.5313754732132614,
+          "type": "str"
+        },
+        {
+          "distinct": 3742,
+          "field": "trace_id",
+          "null_share": 0.5707238728920501,
+          "type": "str"
+        },
+        {
+          "distinct": 5,
+          "field": "tracing_backend",
+          "null_share": 0.5278192038545371,
+          "type": "str"
+        },
+        {
+          "distinct": 3825,
+          "field": "user_id",
+          "null_share": 0.5606286566479293,
+          "type": "str"
+        },
+        {
+          "distinct": 10,
+          "field": "zone",
+          "null_share": 0.0,
+          "type": "str"
+        }
+      ],
+      "fields_present": 63,
+      "i64_fields": 3,
+      "null_share_permille": {
+        "max": 591,
+        "mean": 525.8095238095239,
+        "median": 552,
+        "min": 0,
+        "sum": 33126
+      },
+      "object_index": 0,
+      "records": 8717,
+      "string_fields": 60
+    },
+    "objects": 600,
+    "objects_consecutive_in_time": true,
+    "records_per_object": {
+      "max": 14000,
+      "mean": 9965.036666666667,
+      "median": 9696,
+      "min": 6000,
+      "sum": 5979022
+    },
+    "records_per_stream_per_object_x100": {
+      "max": 1167,
+      "mean": 813.3733333333333,
+      "median": 797,
+      "min": 480,
+      "sum": 488024
+    },
+    "row_groups_per_object": {
+      "max": 1,
+      "mean": 1.0,
+      "median": 1,
+      "min": 1,
+      "sum": 600
+    },
+    "streams_per_object": {
+      "max": 1250,
+      "mean": 1225.3983333333333,
+      "median": 1226,
+      "min": 1200,
+      "sum": 735239
+    },
+    "ts_span_ms_per_object": {
+      "max": 699,
+      "mean": 699.0,
+      "median": 699,
+      "min": 699,
+      "sum": 419400
+    }
+  },
+  "workload": {
+    "cells": 178719579,
+    "constant_cell_share": 0.8194728513768489,
+    "constant_cell_share_before_drop": 0.8194728513768489,
+    "constant_cells": 146455843,
+    "constant_fields_dropped": false,
+    "drop_arm_empty": false,
+    "fields_per_record": 29.891105769472,
+    "fields_per_record_before_drop": 29.891105769472,
+    "omitted_constant_cells": 0,
+    "records_counted": 5979022,
+    "rows_per_stream_per_object": 8.132079500679371,
+    "shape": "cluster"
+  }
+}
