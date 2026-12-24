@@ -172,7 +172,7 @@ fn recent_hash(column_id: u32, bytes: &[u8]) -> u64 {
 /// overlapping fixed-size pieces: a copy of a length known only at run time
 /// is a `memcpy` call, whose cost on every key
 /// benchmarks/logs-ingest-cpu/bloom-front-cache-5421.md measures.
-fn padded_word(bytes: &[u8]) -> u64 {
+pub(crate) fn padded_word(bytes: &[u8]) -> u64 {
     let n = bytes.len();
     if let (Some(a), Some(b)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
         let (a, b) = (u32::from_le_bytes(*a), u32::from_le_bytes(*b));

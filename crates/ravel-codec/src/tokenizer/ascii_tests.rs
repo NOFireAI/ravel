@@ -1,6 +1,6 @@
 //! `ascii_tokens` against `ascii_tokens_reference`, the byte-at-a-time loop:
-//! the same tokens, in the same order, repeats included, through every public
-//! entry point, and the same bloom bytes and sink stream over the bench's
+//! the same tokens, in the same order, repeats included, through the public
+//! entry points, and the same bloom bytes and sink stream over the bench's
 //! cluster blocks.
 
 use std::collections::HashSet;
