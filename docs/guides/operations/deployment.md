@@ -728,7 +728,11 @@ At the shipped defaults, the worst case from SIGTERM to exit is `32.5s`:
 
 - the `25s` drain,
 - up to `2.5s` for the pre-drain heartbeat stop and readiness settle,
-- a `5s` hard cap on the final OTLP trace-exporter flush.
+- a `5s` hard cap on the final OTLP trace-exporter flush. The server writes out
+  its [log queue](../observability.md#diagnostic-log-ravel_log_lines_dropped_total)
+  at the same time. When the shutdown used all of its time, a slow stdout holds
+  that for at most `1s`, so it adds nothing to the total. Without a trace
+  endpoint the `1s` takes the place of the `5s`, and the worst case is `28.5s`.
 
 The operator sizes the pod's shutdown lifecycle against that budget:
 

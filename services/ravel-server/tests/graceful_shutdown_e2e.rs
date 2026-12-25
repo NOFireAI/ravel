@@ -503,6 +503,97 @@ async fn drain_overrun_counter_increments_exactly_once_on_a_real_overrun() {
     }
 }
 
+/// A gateway with one buffered row, for the two tests that measure how long
+/// the drain waits for the flush of that row. The gate holds the first l0 PUT,
+/// which is the drain's.
+async fn gateway_with_a_held_flush(
+    shutdown_timeout: Duration,
+) -> (
+    ravel_server::Running,
+    Arc<dyn ObjectStoreBackend>,
+    ravel_object_store::fault::GateHandle,
+) {
+    let faults = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+    let store: Arc<dyn ObjectStoreBackend> = faults.clone();
+    let running = start_server_configured(store.clone(), Mode::Gateway, None, |config| {
+        config.shutdown_timeout = shutdown_timeout;
+    })
+    .await;
+    let request = export_request("held_metric", "demo", 3.0, now_ns());
+    let response = reqwest::Client::new()
+        .post(format!("http://{}/v1/metrics", running.http_addr))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/x-protobuf")
+        .header("x-ravel-ingest-mode", "buffered")
+        .body(request.encode_to_vec())
+        .send()
+        .await
+        .expect("buffered export request succeeds");
+    assert_eq!(response.status(), 200, "buffered export should be accepted");
+    let gate = faults.hold(Op::Put, Some(metrics_l0_prefix()), Occurrence::Nth(1));
+    (running, store, gate)
+}
+
+/// The ingest drain has the whole of `--shutdown-timeout`: a flush that takes
+/// all but the last 30 s of a 1,500 s timeout is still stored. The clock is
+/// real while the server does work, and jumps only while the PUT is held.
+#[tokio::test]
+async fn a_flush_that_ends_just_inside_the_shutdown_timeout_is_stored() {
+    let _overrun_guard = DRAIN_OVERRUN_TEST_LOCK.lock().await;
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1_500);
+    const LEFT_AT_RELEASE: Duration = Duration::from_secs(30);
+
+    let (running, store, gate) = gateway_with_a_held_flush(SHUTDOWN_TIMEOUT).await;
+    let shutdown = tokio::spawn(running.shutdown());
+    gate.wait_until_held(1).await;
+
+    tokio::time::pause();
+    tokio::time::advance(SHUTDOWN_TIMEOUT - LEFT_AT_RELEASE).await;
+    tokio::time::resume();
+    for id in gate.held() {
+        assert!(gate.release(id), "releasing a held call must succeed");
+    }
+
+    shutdown
+        .await
+        .expect("the shutdown task runs to its end")
+        .expect("a drain inside --shutdown-timeout is a clean shutdown");
+    let stored = list_all(store.as_ref(), &metrics_l0_prefix())
+        .await
+        .expect("list after shutdown");
+    assert_eq!(
+        stored.len(),
+        1,
+        "the buffered row must be stored: {stored:?}"
+    );
+}
+
+/// The other side of the same bound: a flush that never returns is cut off at
+/// `--shutdown-timeout` and no earlier. The paused clock moves only when every
+/// task waits, straight to the next timer.
+#[tokio::test]
+async fn the_drain_is_not_cut_off_before_the_shutdown_timeout() {
+    let _overrun_guard = DRAIN_OVERRUN_TEST_LOCK.lock().await;
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1_500);
+
+    let (running, _store, gate) = gateway_with_a_held_flush(SHUTDOWN_TIMEOUT).await;
+    let started = tokio::time::Instant::now();
+    let shutdown = tokio::spawn(running.shutdown());
+    gate.wait_until_held(1).await;
+
+    tokio::time::pause();
+    let err = shutdown
+        .await
+        .expect("the shutdown task runs to its end")
+        .expect_err("a drain cut off by the timeout is an error");
+    let waited = started.elapsed();
+    assert!(
+        err.to_string().contains("exceeded --shutdown-timeout"),
+        "this must be the overrun branch, got: {err}"
+    );
+    assert!(waited >= SHUTDOWN_TIMEOUT, "cut off after {waited:?}");
+}
+
 /// The counterpart to `drain_overrun_counter_increments_exactly_once_on_a_real_overrun`:
 /// a clean drain (nothing held, well within `--shutdown-timeout`) must leave
 /// `ravel_server::drain_overrun_total()` unchanged. Pinned separately, and at

@@ -1674,9 +1674,8 @@ impl Running {
     /// sub-budget, and join the shard actors and background tasks.
     ///
     /// Every step carries a bound. The drain from the listener close signal
-    /// onwards is bounded by `--shutdown-timeout` less
-    /// [`diagnostic_log::drain_reserve`], with the listener join carved into
-    /// its own sub-budget inside it; the heartbeat stop runs ahead of that
+    /// onwards is bounded by `--shutdown-timeout`, with the listener join carved
+    /// into its own sub-budget inside it; the heartbeat stop runs ahead of that
     /// close signal and so carries a tenth of `--shutdown-timeout` as its own
     /// bound instead. Nothing on the path awaits an object-store operation
     /// without a bound above it.
@@ -1805,8 +1804,7 @@ impl Running {
         let flush_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flush_completed_writer = flush_completed.clone();
 
-        // The drain, bounded as a whole by `--shutdown-timeout` less the slice
-        // kept for the diagnostic log drain `main` runs afterwards, with the
+        // The drain, bounded as a whole by `--shutdown-timeout`, with the
         // listener join carved out its OWN inner sub-budget so a connection held
         // open to its wall deadline cannot starve the remaining steps.
         let drain = async move {
@@ -1942,11 +1940,7 @@ impl Running {
         };
 
         let outcome: Result<anyhow::Result<()>, tokio::time::error::Elapsed> =
-            tokio::time::timeout(
-                shutdown_timeout.saturating_sub(diagnostic_log::drain_reserve(shutdown_timeout)),
-                drain,
-            )
-            .await;
+            tokio::time::timeout(shutdown_timeout, drain).await;
         let timed_out = outcome.is_err();
         if timed_out {
             record_drain_overrun();
@@ -6068,6 +6062,12 @@ mod shutdown_drain_tests {
              got {:?}",
             worst_case + TRACE_EXPORTER_FLUSH_CAP,
         );
+        // `main` drains the diagnostic log queue beside that flush, and gives
+        // the drain less than the flush's cap, so it adds nothing to 32.5s.
+        // Without a trace endpoint it is the last step: 28.5s.
+        let log_drain = diagnostic_log::exit_drain_budget(DEFAULT_SHUTDOWN_TIMEOUT);
+        assert!(log_drain < TRACE_EXPORTER_FLUSH_CAP);
+        assert_eq!(worst_case + log_drain, Duration::from_millis(28_500));
     }
 }
 

@@ -70,7 +70,8 @@ its own CLI surface, so each gets its own flag rather than a shared config
 file -- consistent with how `--metrics-tenant-labels` (ADR-0051 section 6)
 is per-binary today. When the flag is absent, `init()` is called with
 `otlp: None` and the binary's behavior, dependency footprint at runtime, and
-log output are byte-identical to before this ADR.
+log output are byte-identical to before this ADR (for `ravel-server`, see the
+queued log writer amendment below).
 
 ### 4. No new span fields, no new disclosure
 
@@ -165,7 +166,8 @@ stdout.
 - Default behavior (flag absent) is provably unchanged: `init()` with
   `otlp: None` builds exactly the subscriber both binaries build today, so
   every existing test and every operator relying on today's log output sees
-  no difference.
+  no difference (for `ravel-server`, see the queued log writer amendment
+  below).
 - Known pre-existing doc gap surfaced during this ADR's research, not fixed
   here: `crates/ravel-query/src/log_fetcher.rs` emits `page_fetch` and
   `decode` spans with a `signal = "logs"` field instead of the metric path's
@@ -175,7 +177,7 @@ stdout.
 
 ## Amendment (2026-12-25): the queued log writer in `ravel-server` (issue #5383)
 
-<!-- amendment-applies: sections="1. A small shared crate, not per-binary duplication" pointer="queued log writer amendment" -->
+<!-- amendment-applies: sections="1. A small shared crate, not per-binary duplication|3. Off by default, one flag, per binary|Consequences" pointer="queued log writer amendment" -->
 
 ADR-3853 F2 decides that a diagnostic log write from `ravel-server` cannot
 block the thread that makes it. Decision 1 says that with `otlp: None` the
