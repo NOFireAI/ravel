@@ -1749,7 +1749,9 @@ to the stage B decision.
    Predicted at most `2 x P` = 64. Measurement: `thresholdUnitsFetched -
    thresholdUnitsDecoded` per statement at `--sql-partition-count` 1, 8
    and 32. At one partition the excess isolates the delay between the
-   scan and the heap; the growth with `P` is the interleaving.
+   scan and the heap; the growth with `P` is the interleaving. (It does
+   not: at one partition the counter cannot see that delay. See the open
+   question 2 amendment below.)
 3. **Does a filter above the scan hold the bound back for Q68, Q69, Q72
    and Q73?** A `FilterExec` hands on rows only when it has a batch.
    Predicted: no more than a unit per partition, because one row-group
@@ -1785,9 +1787,12 @@ to the stage B decision.
    bytes against 100 rows' blocks. A figure in megabytes per block is
    the same cost in another phase and gets its own issue.
 
-## Amendment (2026-12-25): open questions 2 and 3 answered, and no TopK partition cap (issue #5463)
+## Amendment (2026-12-25): open question 2 answered, and no TopK partition cap yet (issue #5463)
 
-<!-- amendment-applies: none reason="records measured answers to open questions 2 and 3 and rejects a proposed cap; the stage A decision and every earlier sentence stand as written" -->
+<!-- amendment-applies: sections="Open questions" pointer="open question 2 amendment" -->
+
+This is the open question 2 amendment. It corrects one sentence of open
+question 2 and leaves the stage A decision as written.
 
 Issue #5463 asked whether a scan under a confirmed TopK should cap its
 units in flight, because the `ORDER BY ts DESC LIMIT 100` statements read
@@ -1806,28 +1811,46 @@ with the partition count.
 `thresholdUnitsFetched - thresholdUnitsDecoded` per statement at the cold
 median:
 
-| statement | P = 1 | P = 8 | P = 32 | P = 64 | source |
-|---|---|---|---|---|---|
-| Q68 | 0 | 2 | 12 | 20 | issue #5463, comment 8048289044 |
-| Q69 | 0 | 3 | 20 | 38 | issue #5463, comment 8048289044 |
-| Q70 | 0 | 0 | 0 | 1 | issue #5463, comment 8048289044 |
-| Q72 | 0 | 2 | 12 | 25 | issue #5463, comment 8048289044 |
-| Q73 | 0 | 2 | 7 | 26 | issue #5463, comment 8048289044 |
-| Q74 | 0 | 2 | 6 | 7 | issue #5463, comment 8048289044 |
+| statement | P = 1 | P = 8 | P = 16 | P = 32 | P = 64 | source |
+|---|---|---|---|---|---|---|
+| Q68 | 0 | 2 | 8 | 12 | 20 | issue #5463, comment 8051890084 |
+| Q69 | 0 | 3 | 10 | 20 | 38 | issue #5463, comment 8051890084 |
+| Q70 | 0 | 0 | 0 | 0 | 1 | issue #5463, comment 8051890084 |
+| Q71 | 0 | 0 | 0 | 1 | 5 | issue #5463, comment 8051890084 |
+| Q72 | 0 | 2 | 7 | 12 | 25 | issue #5463, comment 8051890084 |
+| Q73 | 0 | 2 | 2 | 7 | 26 | issue #5463, comment 8051890084 |
+| Q74 | 0 | 2 | 4 | 6 | 7 | issue #5463, comment 8051890084 |
+| Q75 | 0 | 0 | 2 | 2 | 14 | issue #5463, comment 8051890084 |
 
-Every statement of Q68 to Q75 stays inside `2 x P` at every count. The
-largest is 38, Q69 at 64 partitions.
+Every statement stays inside `2 x P` at every count, and the run's band
+check found no cold try above it (comment 8048289044). The largest is 38,
+Q69 at 64 partitions.
 
-**Open question 3.** Predicted no more than a unit per partition. Measured:
-at one partition Q68, Q69, Q72 and Q73 fetch no unit that the bound then
-excludes, the same as Q70, which has no filter above the scan. The filter
-does not hold the bound back by a unit.
+**Open question 3 stays open.** Question 2 assumed the one-partition excess
+isolates the delay between the scan and the heap; it does not. The bound is
+tested at the take and again before each block decode, so a unit counts as
+fetched and not decoded only when the bound tightens between those two
+points. At one partition no other partition feeds the heap while the
+unit's GET is pending, so the counter reads 0 whether or not the filter
+delays the bound. The zeros above are measured, and they do not show that
+the filter leaves the bound alone. A figure that sees the delay, such as
+the units decoded at one partition against the number the final threshold
+needs, answers it.
 
-**No cap.** Below 32 partitions these statements are bound by decode
-parallelism. Summed over Q68 to Q75, 16 partitions took 1.32 times as long
-as 32 for 4% fewer GETs and 6% fewer wire bytes, so a cap below today's
-derived count costs more time than it saves in reads. A cap at 32 would
-change only a deployment that sets `--sql-partition-count` above 32 for
-every statement. Under ADR-1195's aggregate partition amendment these
-statements keep `sql_partition_count`, so no cap is added and #5463 is
-closed.
+**No cap on this evidence.** Below 32 partitions these statements are bound
+by decode parallelism. Summed over Q68 to Q75 on the 16-core host, 16
+partitions took 1.32 times as long as 32 for 4% fewer GETs and 6% fewer
+wire bytes, so a cap below 32 costs more time than it saves in reads.
+
+A cap at 32 would change two kinds of deployment. One sets
+`--sql-partition-count` above 32. The other is a host with more than 16
+cores on a real object store, whose derived count is `max(8, 2 x cores)`
+for every statement (64 on 32 cores). On the measured host, 64 partitions
+against 32 took 1.041 of the time, inside the run's noise threshold of
+0.0775, for 85 more GETs (3%) and 332 MB more wire (5%) over the eight;
+Q73 alone went from 58 to 80 GETs and from 233 to 301 MB. A host with more
+cores has more decode parallelism, and a 16-core run does not say whether
+64 partitions gain there. So no cap is added now. ADR-1195's aggregate
+partition amendment calls for a run on a second host size. That run
+measures Q68 to Q83 at 32 and at the host's derived count, and a cap is
+proposed again if they read more there without running faster.
