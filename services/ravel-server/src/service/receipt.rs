@@ -11,7 +11,7 @@ use ravel_maintain::receipt::{
     RequestFigures, ResultInstability, ResultState, TableObjects, TenantReceiptKeys, WindowBasis,
 };
 use ravel_query::io_shape::{IoBudget, IoShapeReport};
-use ravel_query::{ByteLimit, EngineConfig, QueryPhase, RequestBudgets, RequestLimit};
+use ravel_query::{ByteLimit, EffectiveBudgets, QueryPhase, RequestBudgets, RequestLimit};
 use ravel_sql::result_digest::RESULT_DIGEST_ROW_CAP;
 use ravel_sql::{ErrorClass, SqlError, SqlOutcome};
 use ravel_types::accounting::{AccountedOp, QueryAccountingSnapshot};
@@ -22,8 +22,8 @@ pub(super) struct SqlRun<'a> {
     pub(super) keys: Option<TenantReceiptKeys>,
     /// The budgets the caller named, before any clamp.
     pub(super) requested: Option<&'a RequestBudgets>,
-    /// The configured ceilings.
-    pub(super) engine: &'a EngineConfig,
+    /// The budgets the statement ran under.
+    pub(super) enforced: EffectiveBudgets,
     pub(super) max_rows: Option<usize>,
     /// The most rows the result digest covers.
     digest_row_cap: usize,
@@ -33,13 +33,13 @@ impl<'a> SqlRun<'a> {
     pub(super) fn new(
         keys: Option<TenantReceiptKeys>,
         requested: Option<&'a RequestBudgets>,
-        engine: &'a EngineConfig,
+        enforced: EffectiveBudgets,
         max_rows: Option<usize>,
     ) -> Self {
         SqlRun {
             keys,
             requested,
-            engine,
+            enforced,
             max_rows,
             digest_row_cap: RESULT_DIGEST_ROW_CAP,
         }
@@ -132,7 +132,6 @@ impl<'a> SqlRun<'a> {
     }
 
     fn either_way(&self, outcome: ReceiptOutcome) -> QueryReceipt {
-        let enforced = RequestBudgets::clamp_optional(self.requested, self.engine);
         QueryReceipt {
             window_basis: Some(WindowBasis::Request),
             budgets_requested: Some(self.requested.map_or_else(BudgetFigures::default, |asked| {
@@ -143,9 +142,9 @@ impl<'a> SqlRun<'a> {
                 }
             })),
             budgets_enforced: Some(BudgetFigures {
-                bytes: Some(bytes_limit(enforced.max_bytes_scanned)),
-                requests: Some(requests_limit(enforced.max_store_requests)),
-                segments: Some(segments_limit(enforced.max_segments)),
+                bytes: Some(bytes_limit(self.enforced.max_bytes_scanned)),
+                requests: Some(requests_limit(self.enforced.max_store_requests)),
+                segments: Some(segments_limit(self.enforced.max_segments)),
             }),
             outcome: Some(outcome),
             ..QueryReceipt::default()
@@ -297,9 +296,14 @@ mod tests {
     use ravel_catalog::{Catalog, CatalogConfig};
     use ravel_object_store::ObjectStoreBackend;
     use ravel_object_store::memory::MemoryStore;
+    use ravel_query::EngineConfig;
     use ravel_query::count_index_read::CountIndexOutcome;
 
     use super::*;
+
+    fn ceilings() -> EffectiveBudgets {
+        EffectiveBudgets::from_ceiling(&EngineConfig::default())
+    }
 
     #[test]
     fn an_error_is_a_refusal_only_when_a_budget_made_it() {
@@ -376,8 +380,7 @@ mod tests {
     /// not recorded as the whole; an empty set that was looked for is.
     #[tokio::test]
     async fn a_statement_reading_parquet_names_its_objects_unknown() {
-        let engine = EngineConfig::default();
-        let run = SqlRun::new(None, None, &engine, None);
+        let run = SqlRun::new(None, None, ceilings(), None);
         let mut outcome = outcome().await;
         let signals_only = run.finished(&outcome).await;
         assert_eq!(signals_only.objects.map(|set| set.count), Some(0));
@@ -388,8 +391,7 @@ mod tests {
     /// A count-index plan reports every outcome, most of them zero.
     #[tokio::test]
     async fn only_the_count_index_outcomes_that_happened_are_recorded() {
-        let engine = EngineConfig::default();
-        let run = SqlRun::new(None, None, &engine, None);
+        let run = SqlRun::new(None, None, ceilings(), None);
         let mut outcome = outcome().await;
         assert_eq!(run.finished(&outcome).await.count_index, Some(Vec::new()));
         outcome.stats.count_index = Some(ravel_sql::CountIndexStats {
@@ -411,14 +413,13 @@ mod tests {
     #[tokio::test]
     async fn a_result_past_the_digest_cap_records_the_rows_it_covers() {
         const CAP: usize = 4;
-        let engine = EngineConfig::default();
         let keys = || {
             ravel_maintain::ReceiptKeys::derive(&[1; 32])
                 .for_tenant(&ravel_types::TenantHash([1; 16]))
         };
         let run = SqlRun {
             digest_row_cap: CAP,
-            ..SqlRun::new(Some(keys()), None, &engine, None)
+            ..SqlRun::new(Some(keys()), None, ceilings(), None)
         };
         let result = async |sql: &str| {
             let outcome = outcome_of_sql(sql).await;
@@ -458,9 +459,8 @@ mod tests {
 
     #[test]
     fn a_run_digests_up_to_the_documented_cap() {
-        let engine = EngineConfig::default();
         assert_eq!(
-            SqlRun::new(None, None, &engine, None).digest_row_cap,
+            SqlRun::new(None, None, ceilings(), None).digest_row_cap,
             1_000_000
         );
     }

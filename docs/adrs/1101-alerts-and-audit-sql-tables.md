@@ -341,6 +341,7 @@ in `crates/ravel-maintain/src/audit_retention.rs`).
    and `erasure.digest` is named in `query.receipt.unknown`, as for any other
    statement.
 
-SQL queries over HTTP and those an MCP tool call runs fill the receipt in. The
-other surfaces, and DDL, write one that names its fields unknown, until each is
+SQL queries over HTTP, the trace lookup `GET /api/traces/{trace_id}`, which
+runs as one, and the SQL an MCP tool call runs fill the receipt in. The other
+surfaces, and DDL, write one that names its fields unknown, until each is
 wired. Alert evaluation writes no query record and gets its own record later.

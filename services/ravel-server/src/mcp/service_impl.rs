@@ -93,12 +93,15 @@ const PROGRESS_PHASES: [QueryPhase; 3] = [QueryPhase::Resolve, QueryPhase::Plan,
 
 /// The MCP tool layer's view of one query surface.
 ///
-/// Built per request, because two of the three things it holds are
-/// per-request: the budgets the call clamped to, and the progress reporter
-/// the client's `progressToken` (if any) named.
+/// Built per request, because what it holds beside the service is
+/// per-request: the budgets the call clamped to, the ones its caller named,
+/// and the progress reporter the client's `progressToken` (if any) named.
 pub struct ServiceBackend {
     service: QueryService,
     budgets: McpEffectiveBudgets,
+    /// The query budgets the caller named, before the clamp
+    /// ([`Self::with_requested_budgets`]).
+    requested: Option<RequestBudgets>,
     progress: Option<ProgressReporter>,
     call_deadline: Option<tokio::time::Instant>,
     audit_call: Option<(String, String)>,
@@ -116,11 +119,21 @@ impl ServiceBackend {
         ServiceBackend {
             service,
             budgets,
+            requested: None,
             progress: None,
             call_deadline: None,
             audit_call: None,
             held_audit: None,
         }
+    }
+
+    /// Record `requested`, the caller's own query budgets, as
+    /// `query.budgets.requested` on every SQL statement this backend runs.
+    /// The tools fill their requests in from the clamped budgets, so without
+    /// this the record says the caller asked for the ceilings.
+    pub fn with_requested_budgets(mut self, requested: RequestBudgets) -> Self {
+        self.requested = Some(requested);
+        self
     }
 
     /// Keep the audit record of [`QueryBackend::sql_execute`] back until
@@ -141,7 +154,9 @@ impl ServiceBackend {
         let Some(mut audit) = self.held_audit.as_ref().and_then(|slot| lock(slot).take()) else {
             return envelope;
         };
-        if envelope.failure.is_none() && envelope.presentation.rows_omitted > 0 {
+        if envelope.failure.is_some() {
+            audit.response_cut_to(0);
+        } else if envelope.presentation.rows_omitted > 0 {
             audit.response_cut_to(envelope.data.rows.len() as u64);
         }
         match audit.submit().await {
@@ -181,20 +196,21 @@ impl ServiceBackend {
         self
     }
 
-    /// The service the next call runs on, with this backend's audit call
-    /// stamped on it, and `text` replacing the engine's audit text when set.
+    /// The service the next call runs on, with the caller's own budgets and
+    /// this backend's audit call stamped on it, and `text` replacing the
+    /// engine's audit text when set.
     fn audited(&self, text: Option<String>) -> QueryService {
+        let mut service = self.service.clone();
+        if let Some(requested) = self.requested {
+            service = service.with_requested_budgets(requested);
+        }
         match &self.audit_call {
-            Some((language, query_id)) => {
-                self.service
-                    .clone()
-                    .with_audit_call(ravel_maintain::AuditCall {
-                        language: language.clone(),
-                        query_id: query_id.clone(),
-                        text,
-                    })
-            }
-            None => self.service.clone(),
+            Some((language, query_id)) => service.with_audit_call(ravel_maintain::AuditCall {
+                language: language.clone(),
+                query_id: query_id.clone(),
+                text,
+            }),
+            None => service,
         }
     }
 
