@@ -81,8 +81,10 @@ upstream schemas, and a field under `proto/` is a frozen-format change.
 One counter records the same fact for an operator:
 `ravel_ingest_acknowledgements_total`, by `signal`, `ack_mode`
 (`buffered`, `strict`) and `source`. The key is `ack_mode` because every
-sample already carries `mode` for the process mode. `ack_mode` and
-`source` join the label allowlist in docs/guides/observability.md.
+sample already carries `mode` for the process mode. `ack_mode` joins the
+label allowlist in docs/guides/observability.md. `source` is a key that
+list already has, and it gains a second family with its own closed value
+set.
 `source` says which rule chose the mode: `header`, `default`,
 `idempotency_key`, `unknown_value` or `required`. `required` marks a
 request that would have been buffered and was made strict by decision 3. A
@@ -154,7 +156,10 @@ shows only in `ravel_shutdown_drain_overrun_total`.
 - The five `ravel_ingest_abandoned_*_total` counters stay. They count
   flushes of either mode and remain the signal for a stuck backend.
 - The `RavelIngestAcknowledgedRowsDropped` alert moves to the row counter,
-  so it also fires for the five cases it misses today.
+  so it also fires for `gate_fault`, `format_floor` and `compat_refused`,
+  which it misses today. The two shutdown causes are found through their
+  ERROR line: a scrape that connects after the drain starts does not see
+  those counters move.
 - A crash cannot be counted by the process that crashed. The window stays
   as ADR-5361 states it, and decision 6 checks it from outside.
 
