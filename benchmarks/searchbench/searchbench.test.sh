@@ -350,6 +350,24 @@ run_query "$q01"
 check "query count: no pruning object writes no blocksScanned key" \
   eq "$(last_stats | jq -c 'has("blocksScanned")')" false
 
+# Issue #5496: the plan route counters of a logs scan (stats.pruning, issue
+# #5489). Catches: a copy that drops one, one that writes 0 for a counter the
+# response lacks, and one that swaps two of them (every value is distinct).
+ROUTE_KEYS='[.subBoundSegments, .subBoundNeeded, .subBoundPlansSkipped, .subBoundPlansKept, .scansWithFetch, .scansWithLimitHint, .thresholdRouteScans, .fastPathScans]'
+ROUTE_HAS='[has("subBoundSegments"), has("subBoundNeeded"), has("subBoundPlansSkipped"), has("subBoundPlansKept"), has("scansWithFetch"), has("scansWithLimitHint"), has("thresholdRouteScans"), has("fastPathScans")]'
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}],"pruning":{"subBoundSegments":29,"subBoundNeeded":32,"subBoundPlansSkipped":0,"subBoundPlansKept":1,"scansWithFetch":3,"scansWithLimitHint":5,"thresholdRouteScans":7,"fastPathScans":11}}}'
+run_query "$q01"
+check "query count: stats line carries the plan route counters" \
+  eq "$(last_stats | jq -c "$ROUTE_KEYS")" '[29,32,0,1,3,5,7,11]'
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}],"pruning":{"subBoundSegments":29,"scansWithLimitHint":"5","fastPathScans":null}}}'
+run_query "$q01"
+check "query count: only a route counter the response carries as a number gets a key" \
+  eq "$(last_stats | jq -c "$ROUTE_HAS")" '[true,false,false,false,false,false,false,false]'
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}]}}'
+run_query "$q01"
+check "query count: no pruning object writes no route counter" \
+  eq "$(last_stats | jq -c "$ROUTE_HAS")" '[false,false,false,false,false,false,false,false]'
+
 # ADR-5255 decision 9: the count index's own figures. Catches: a copy that
 # drops or renames a field, or keeps only some of them.
 COUNT_INDEX='{"outputs":{"covered":3,"erasure_pending":1,"no_index":0},"coveredRows":41,"rowsTotalOutputs":2,"reads":{"probe":{"getRequests":5,"wireBytes":6007},"plan":{"getRequests":8,"wireBytes":909}},"verifyBlocksDecoded":10,"edgeBlocksDecoded":11,"voidedOutputs":0,"scanSegments":12}'

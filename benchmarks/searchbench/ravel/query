@@ -92,11 +92,14 @@ stats_line() {
       # count index fully covers leaves at 0, ADR-5255 decision 11);
       # the scan entry gives its own GET wire bytes and the split of them by
       # kind of open, the plan entry its whole-object bytes.
-      # The per-phase GET request counts (issue #5405) follow it too.
+      # The per-phase GET request counts (issue #5405) follow it too, and so
+      # do the plan route counters of a logs scan (issue #5496).
       + (($s.pruning // {}) as $pr
          | [("segmentsSkippedByThreshold", "blocksSkippedByThreshold", "blocksSkippedBeforeFetch",
              "thresholdUnitsFetched", "thresholdUnitsDecoded", "unplannedSegmentsOpened",
-             "blocksScanned")
+             "blocksScanned",
+             "subBoundSegments", "subBoundNeeded", "subBoundPlansSkipped", "subBoundPlansKept",
+             "scansWithFetch", "scansWithLimitHint", "thresholdRouteScans", "fastPathScans")
             | select(($pr | type) == "object" and ($pr[.] | type) == "number") | {(.): $pr[.]}]
          | add // {})
       + ([{phase: "scan", from: "s3GetWireBytes", to: "scanS3GetWireBytes"},
