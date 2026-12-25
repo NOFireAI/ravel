@@ -1,0 +1,5 @@
+[WARN] compaction refused a bucket: its two-level merge does not fit; nothing published, the L0 inputs stay live (ADR-3853) {"check": "level 2 over 18 runs at 2 blocks per run needs the larger of 18 x 2 x 3921014 and the largest stream estimate 136551835, + 5988807 in flight + 1160184320 part target, above the ceiling of 1431655765 bytes (constraint b)", "ingest_hour_bucket": "495000", "inputs": "600", "shard": "0", "signal": "Logs"}
+thread 'main' (3834799) panicked at crates/ravel-bench/src/bin/rlog_compaction_profile.rs:3368:18:
+compaction did not compact: TwoLevelUnsupported { inputs: 600, check: LevelTwoFit { runs: 18, blocks_per_run: 2, run_block_bytes: 3921014, stream_estimate_bytes: 136551835, in_flight_bytes: 5988807, part_target_bytes: 1160184320, ceiling_bytes: 1431655765 } }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+EXIT=101
