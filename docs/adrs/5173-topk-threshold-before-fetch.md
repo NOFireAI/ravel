@@ -1784,3 +1784,50 @@ to the stage B decision.
    (crates/ravel-sql/src/config.rs:38-48); read the `fetch` entry's wire
    bytes against 100 rows' blocks. A figure in megabytes per block is
    the same cost in another phase and gets its own issue.
+
+## Amendment (2026-12-25): open questions 2 and 3 answered, and no TopK partition cap (issue #5463)
+
+<!-- amendment-applies: none reason="records measured answers to open questions 2 and 3 and rejects a proposed cap; the stage A decision and every earlier sentence stand as written" -->
+
+Issue #5463 asked whether a scan under a confirmed TopK should cap its
+units in flight, because the `ORDER BY ts DESC LIMIT 100` statements read
+more at 64 partitions than at 32 in the #5194 suite runs. A sweep of
+`--sql-partition-count` at 1, 8, 16, 32 and 64 answered it (issue #5463,
+comment 8048289044). The run used one m8gd.4xlarge, main `b220cccf0`, 32
+GET permits and the 1B searchbench tenant, against the pre-registration in
+comment 8047360408.
+
+**The queue.** Fetched, unplanned and skipped units add up to the same
+count for each statement at every partition count and cold try. The scan
+opens a prefix of one shared queue, and the prefix grows about linearly
+with the partition count.
+
+**Open question 2.** Predicted at most `2 x P`. Measured, as
+`thresholdUnitsFetched - thresholdUnitsDecoded` per statement at the cold
+median:
+
+| statement | P = 1 | P = 8 | P = 32 | P = 64 | source |
+|---|---|---|---|---|---|
+| Q68 | 0 | 2 | 12 | 20 | issue #5463, comment 8048289044 |
+| Q69 | 0 | 3 | 20 | 38 | issue #5463, comment 8048289044 |
+| Q70 | 0 | 0 | 0 | 1 | issue #5463, comment 8048289044 |
+| Q72 | 0 | 2 | 12 | 25 | issue #5463, comment 8048289044 |
+| Q73 | 0 | 2 | 7 | 26 | issue #5463, comment 8048289044 |
+| Q74 | 0 | 2 | 6 | 7 | issue #5463, comment 8048289044 |
+
+Every statement of Q68 to Q75 stays inside `2 x P` at every count. The
+largest is 38, Q69 at 64 partitions.
+
+**Open question 3.** Predicted no more than a unit per partition. Measured:
+at one partition Q68, Q69, Q72 and Q73 fetch no unit that the bound then
+excludes, the same as Q70, which has no filter above the scan. The filter
+does not hold the bound back by a unit.
+
+**No cap.** Below 32 partitions these statements are bound by decode
+parallelism. Summed over Q68 to Q75, 16 partitions took 1.32 times as long
+as 32 for 4% fewer GETs and 6% fewer wire bytes, so a cap below today's
+derived count costs more time than it saves in reads. A cap at 32 would
+change only a deployment that sets `--sql-partition-count` above 32 for
+every statement. Under ADR-1195's aggregate partition amendment these
+statements keep `sql_partition_count`, so no cap is added and #5463 is
+closed.
