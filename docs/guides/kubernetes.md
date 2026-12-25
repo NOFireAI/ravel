@@ -647,7 +647,7 @@ it:
 
 - The scatter route needs 300 percent of the unit's stored input bytes.
   Real logs shard-hours spilled 1.985 to 2.015 times their stored bytes
-  with lz4 pieces at the default 256 MiB group memory (measured
+  with lz4 pieces at 256 MiB group memory, the default then (measured
   2026-12-14,
   `benchmarks/rlog-compaction/scatter-scratch-def6-2026-12-14.md`). A
   unit the route refuses, at admission or by writing past that need, falls

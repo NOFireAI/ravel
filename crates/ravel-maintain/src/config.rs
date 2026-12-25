@@ -2594,7 +2594,7 @@ pub struct CompactorConfig {
     pub rlog_scatter_scratch_need_percent: u32,
     /// The scatter route's spill group share in bytes: the inputs' summed
     /// decode ceilings one group may hold. `None` derives it as
-    /// `min(256 MiB, resident ceiling / spill workers)`. A set value is used
+    /// `min(512 MiB, resident ceiling / spill workers)`. A set value is used
     /// as given: a derived spill worker count falls until its workers fit
     /// the resident ceiling together, and the unit refuses the route with
     /// `worker_memory` when one worker does not, or when a configured count
