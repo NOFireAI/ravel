@@ -432,8 +432,8 @@ async fn a_response_that_drops_rows_is_recorded_as_truncated() {
 /// its own resolve returned and not the one page one's cursor pins. The caller
 /// got no rows, so `query.result.rows` is `0` and the state `truncated`, while
 /// `query.result.digest.rows` keeps the two rows the statement returned.
-/// `query.status` stays `ok`, because the statement itself ran, and the cost
-/// stays by phase. The walk requires the pin because its order is a count.
+/// `query.status` is `error`, as the caller's answer is, and the cost stays by
+/// phase. The walk requires the pin because its order is a count.
 ///
 /// FLIP: only cutting the rows in `ServiceBackend::submit_held_audit`
 /// (`src/mcp/service_impl.rs`) when the envelope carries a failure leaves the
@@ -477,7 +477,7 @@ async fn a_page_whose_required_set_moved_is_recorded_as_refused() {
     let moved = object_set(store.as_ref(), "m").await;
     assert_eq!(moved.0, "2");
     for (name, want) in [
-        ("query.status", Some("ok")),
+        ("query.status", Some("error")),
         ("query.outcome", Some("refused")),
         ("query.refusal", Some("cursor_pin")),
         ("query.objects.count", Some("2")),
@@ -531,7 +531,8 @@ async fn request_metrics_erasure(store: &dyn ObjectStoreBackend) {
 /// The other two ways a finished statement's answer becomes a failure. A later
 /// page whose cursor an erasure expired is refused for `cursor_pin`, whatever
 /// the walk's order. A result with a column JSON has no form for is a fault and
-/// not a refusal, so it is an `error` with no code. Neither is `ok`.
+/// not a refusal, so it is an `error` with no code. Neither is `ok`: the status
+/// of both is `error`.
 ///
 /// FLIP: one outcome for every failure class records the encoding fault as a
 /// refusal, or the expired cursor as an error.
@@ -568,7 +569,7 @@ async fn an_answer_that_fails_after_its_statement_ran_is_not_recorded_as_ok() {
         let new = new_records(&before, query_audit_records(store.as_ref()).await);
         assert_eq!(new.len(), 1, "{new:?}");
         for (name, want) in [
-            ("query.status", Some("ok")),
+            ("query.status", Some("error")),
             ("query.outcome", Some(outcome)),
             ("query.refusal", refusal),
             ("query.cost.basis", Some("phases")),

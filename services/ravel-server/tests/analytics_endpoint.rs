@@ -963,15 +963,17 @@ async fn partial_coverage_without_consent_is_refused() {
 }
 
 /// The record of a partial answer says what the caller got. Refused, its
-/// outcome is `refused` for `partial_coverage` and its result state `none`,
-/// with no other result field named unknown; accepted, it is `ok`. On both,
-/// `query.status` is the evaluation's own `ok`, the coverage is partial with
-/// the one skipped cluster counted, and the cost is by phase.
+/// status is `error`, its outcome `refused` for `partial_coverage` and its
+/// result state `none`, with no other result field named unknown; accepted,
+/// its status and outcome are `ok`. On both, the coverage is partial with the
+/// one skipped cluster counted, and the cost is by phase. An answer with
+/// complete coverage, which needs no consent, is `ok` too.
 ///
-/// FLIP: applying the gate after the record, as a second check, records the
-/// refused outcome as `ok`. FLIP: `QueryStatus::Error` for the refusal fails
-/// the status. FLIP: a refusal recorded through `without_result` has a pooled
-/// cost. FLIP: `result: None` from `Run::evaluated` names the result fields.
+/// FLIP: the evaluation's own status on the record leaves the refusal `ok`.
+/// FLIP: `QueryStatus::Error` on every record, or on every partial one, fails
+/// the served rows. FLIP: a refusal recorded through `without_result` has a
+/// pooled cost. FLIP: `result: None` from `Run::evaluated` names the result
+/// fields.
 #[tokio::test]
 async fn a_partial_answer_is_recorded_as_refused_or_served() {
     let (samples, end_sec) = gate_samples();
@@ -979,11 +981,29 @@ async fn a_partial_answer_is_recorded_as_refused_or_served() {
     let sink = Arc::new(RecordingSink {
         events: Arc::clone(&events),
     });
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let tenant = TenantId::new("acme".to_string());
+    let series = one_series(&tenant, "gate_metric", &samples);
+    publish(store.as_ref(), &tenant, 0, vec![series]).await;
+    let app = build_router_with_sink(store, tokens(&[("acme-token", "acme")]), sink);
+    let body = gate_body("gate_metric", end_sec, None);
+    let (got, value) = post_json(&app, "acme-token", body).await;
+    assert_eq!(got, StatusCode::OK, "{value}");
+    let events = std::mem::take(&mut *events.lock().expect("lock"));
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(audit_attr(&events[0], "query.coverage"), Some("complete"));
+    assert_eq!(audit_attr(&events[0], "query.status"), Some("ok"));
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::new(RecordingSink {
+        events: Arc::clone(&events),
+    });
     let app = federated_app_with_sink("gate_metric", &samples, sink).await;
-    for (consent, http, outcome, refusal, state, unknown) in [
+    for (consent, http, status, outcome, refusal, state, unknown) in [
         (
             None,
             StatusCode::SERVICE_UNAVAILABLE,
+            "error",
             "refused",
             Some("partial_coverage"),
             Some("none"),
@@ -993,6 +1013,7 @@ async fn a_partial_answer_is_recorded_as_refused_or_served() {
         (
             Some(true),
             StatusCode::OK,
+            "ok",
             "ok",
             None,
             None,
@@ -1007,7 +1028,7 @@ async fn a_partial_answer_is_recorded_as_refused_or_served() {
         let events = std::mem::take(&mut *events.lock().expect("lock"));
         assert_eq!(events.len(), 1, "{events:?}");
         let attr = |name: &str| audit_attr(&events[0], name);
-        assert_eq!(attr("query.status"), Some("ok"));
+        assert_eq!(attr("query.status"), Some(status));
         assert_eq!(attr("query.outcome"), Some(outcome));
         assert_eq!(attr("query.result.state"), state);
         assert_eq!(attr("query.receipt.unknown"), Some(unknown));

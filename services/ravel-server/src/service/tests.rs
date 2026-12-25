@@ -3127,7 +3127,8 @@ async fn the_audit_object_set_digest_equals_the_mcp_cursor_pin() {
 
 /// Every failure class an MCP envelope can carry once its statement ran has an
 /// outcome that is not `ok`: a cap or a cursor refused the finished result, a
-/// deadline is a timeout, and any other class is an error. No tool answers a
+/// deadline is a timeout, and any other class is an error. The status of every
+/// one is `error`, because the caller got a failure. No tool answers a
 /// cap with a failure today (it cuts rows), so this is the one test that
 /// reaches `row_cap`.
 ///
@@ -3193,7 +3194,7 @@ async fn an_envelope_failure_after_the_run_is_recorded_as_its_outcome() {
         let attr = |name: &str| event.get(name).map(String::as_str);
         assert_eq!(attr("query.outcome"), Some(outcome), "{class:?}");
         assert_eq!(attr("query.refusal"), refusal, "{class:?}");
-        assert_eq!(attr("query.status"), Some("ok"), "{class:?}");
+        assert_eq!(attr("query.status"), Some("error"), "{class:?}");
         assert_eq!(attr("query.result.rows"), Some("0"), "{class:?}");
         let unknown = attr("query.receipt.unknown").expect("unknown fields");
         assert!(!unknown.contains("refusal"), "{class:?}: {unknown}");
