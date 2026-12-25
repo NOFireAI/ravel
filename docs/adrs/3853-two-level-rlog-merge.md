@@ -5279,11 +5279,17 @@ run, the low-priority pool has no pd-balanced run, and the `h4` loss at
   on issue #5385 (comment 7931124235) found that admission does not need
   the space back during a build. The need is reserved before the first
   GET and no release credits it, so what the punch buys is free space for
-  a second unit's admission, and unit concurrency is 1 by default. With
-  `off` the scratch stays at its spill peak until the build ends, inside
-  the reservation: 19.5 GB of 30 GB in the measured unit (same comment). A
-  unit admitted beside a running one can then be refused as
-  `scratch_headroom` and take the two-level merge.
+  a second unit's admission. With `off` the scratch stays at its spill
+  peak until the build ends, inside the reservation: 19.5 GB of 30 GB in
+  the measured unit (same comment).
+- `off` has a cost at default settings. `--maintain-unit-concurrency`
+  defaults to 4, and on 8 cores a process that also ingests runs up to
+  three units at once on one core each, or one alone on three
+  (docs/guides/operations/maintenance.md). A unit that takes the whole
+  share runs alone and has no second unit to admit. Smaller units can run
+  together, and with `off` one of them can be refused as
+  `scratch_headroom` and take the two-level merge where the punch would
+  have let it through.
 - A coalesced, rate-limited punch is not a value. Every flush holds every
   range, so a released run is about one fragment, 7.5 KB (issue #5385
   body), and a contiguous released region large enough to be worth one
@@ -5352,10 +5358,8 @@ its pass rule and its tie-break are fixed here, before it runs.
 
 A to D are the two CPU modes against the two punch values, so the CPU
 change and the disk change are each seen alone and together, on both
-disks. Every arm's units must report the `scratch_punch` value of its row,
-and arms A and D at least 2 million punch calls per full-hour unit
-(`h4` measured 2.2 to 2.4 million, comment 8054462421); otherwise the arm
-is void.
+disks. Arms A and D must show at least 2 million punch calls per full-hour
+unit (`h4` measured 2.2 to 2.4 million, comment 8054462421).
 
 - 140,000 lines/s, one image, one dataset. Each arm runs on pd-balanced
   and on local SSD, on two nodes per disk, for a 7 h hold with four scored
@@ -5374,10 +5378,13 @@ is void.
 - If arm A also passes, the result comment says that the control did not
   reproduce the loss. The selection still stands: the evidence for drops
   is then `h4` and `h5`, and R2 adds only the lag.
-- The run is void, not a miss, if two arms differ in image or dataset, if
-  a node's disk is not the type the run plan names for it, or if an arm's
-  `scratch_punch` and CPU fields in the `scatter route built the unit`
-  line do not read as its row above says.
+- The run is void, not a miss, if two arms differ in image or dataset.
+- An arm is void, not a miss, if a node's disk is not the type the run
+  plan names for it, if its `scratch_punch` and CPU fields in the `scatter
+  route built the unit` line do not read as its row above says, or if arm
+  A or D shows fewer punch calls than the minimum above. A void arm is run
+  again alone, on the same image and dataset. No default is selected while
+  any of the five arms is void.
 - The idle tier (`--maintain-unit-cpu-idle-cores`) is not an arm. Five
   arms is what two nodes per disk allows, and the low-priority pool is the
   later design for the same purpose.
