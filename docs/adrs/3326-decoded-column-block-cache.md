@@ -1660,7 +1660,8 @@ estimate and pins its error with a test.
   plan pass never reads its directories. Whether the scan actually leaves
   any segment unplanned is the scan-level `skips_sub_bound_plans`
   (`plan.rs:253-268`): with fewer such segments than partitions, every
-  segment is planned. A scan for which `skips_sub_bound_plans` is true does
+  segment is planned (except under a small limit: see the limited-scan
+  amendment below). A scan for which `skips_sub_bound_plans` is true does
   not fit; one for which it is false is estimated normally. The q21 and
   q24 lookup bands below miss if this withholds them.
 - **TopK.** The plan keeps blocks a TopK filter later skips (q24's restart
@@ -2536,3 +2537,16 @@ No metric family is added. The tests that pin this are, in
 `services/ravel-server/tests/catalog_memory_budget_e2e.rs`,
 `the_fetch_gauge_counts_the_catalogs_held_decodes`, which pins the
 counter's HELP text.
+
+## Amendment (2026-12-25): a limited scan that skips its plans is not served either
+
+<!-- amendment-applies: sections="Amendment (2026-10-31): LIKE-deferred columns are served only when the scan fits the cache" pointer="limited-scan amendment" -->
+
+Refs: #5467.
+
+This is the limited-scan amendment: a scan whose limit is below the rows of
+its sub-bound segments leaves them unplanned with fewer of them than
+partitions (ADR-2677, limited-scan amendment), and serve-if-fits is withheld
+from it as from any other scan for which `skips_sub_bound_plans` is true
+(`a_limited_scan_that_skips_sub_bound_plans_is_withheld` in
+`crates/ravel-sql/src/logs_scan/plan.rs`).

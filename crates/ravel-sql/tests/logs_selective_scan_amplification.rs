@@ -2239,8 +2239,9 @@ async fn run_published(sql: &str, partitions: usize) -> (Vec<(i64, i64)>, serde_
 ///
 /// With no `ORDER BY`, an I64 key equality leaves no `FilterExec` above the
 /// scan, so the `LIMIT` reaches it as a pushed fetch; a Str key equality keeps
-/// its `FilterExec`, so the scan carries the limit hint instead. At one more
-/// partition than objects either one keeps its plans. `ORDER BY ts DESC LIMIT`
+/// its `FilterExec`, so the scan carries the limit hint instead. The limit is
+/// below the objects' 48 rows, so one sub-bound object is enough for either one
+/// at every partition count (ADR-2677, limited-scan amendment). `ORDER BY ts DESC LIMIT`
 /// carries neither: its scan is on the threshold route, where one sub-bound
 /// object is enough, or on the fast path once there is an object per
 /// partition.
@@ -2266,10 +2267,10 @@ async fn limit_statements_report_the_limit_and_route_their_scan_carried() {
             8,
             [0, 0, 0, 0, 1, 0, 0, 1],
         ),
-        (I64_KEY, 8, [8, 8, 1, 0, 1, 0, 0, 0]),
-        (I64_KEY, 9, [8, 9, 0, 1, 1, 0, 0, 0]),
-        (STR_KEY, 8, [8, 8, 1, 0, 0, 1, 0, 0]),
-        (STR_KEY, 9, [8, 9, 0, 1, 0, 1, 0, 0]),
+        (I64_KEY, 8, [8, 1, 1, 0, 1, 0, 0, 0]),
+        (I64_KEY, 9, [8, 1, 1, 0, 1, 0, 0, 0]),
+        (STR_KEY, 8, [8, 1, 1, 0, 0, 1, 0, 0]),
+        (STR_KEY, 9, [8, 1, 1, 0, 0, 1, 0, 0]),
         (TOPK, 8, [0, 0, 0, 0, 0, 0, 0, 1]),
         (TOPK, 9, [8, 1, 1, 0, 0, 0, 1, 0]),
         (KEYED_TOPK, 9, [8, 1, 1, 0, 0, 0, 1, 0]),

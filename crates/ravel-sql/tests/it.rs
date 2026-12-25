@@ -120,6 +120,8 @@ mod logs_i64_equality_row_filter;
 mod logs_key_idx_reader_rule;
 #[path = "logs_limit_hint.rs"]
 mod logs_limit_hint;
+#[path = "logs_limit_route.rs"]
+mod logs_limit_route;
 #[path = "logs_metadata_agg.rs"]
 mod logs_metadata_agg;
 #[path = "logs_metadata_agg_multi.rs"]
