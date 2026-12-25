@@ -1,0 +1,68 @@
+== rlog compaction profile (issue #3819) ==
+host: {"arch":"x86_64","available_parallelism":4,"kernel":"7.0.0-1014-aws","mem_total_kib":32132556}
+shape: objects 600 streams 1250 records/object {"max":14000,"mean":9965.036666666667,"median":9696,"min":6000,"sum":5979022} streams/object {"max":1250,"mean":1225.3983333333333,"median":1226,"min":1200,"sum":735239} blocks/object {"max":2,"mean":1.685,"median":2,"min":1,"sum":1011} row groups/object {"max":1,"mean":1.0,"median":1,"min":1,"sum":600}
+workload: shape profile constant fields dropped false | fields/record 25.516 (before drop 25.516) | constant-cell share 0 (before drop 0) | rows/stream/object 8.132
+records 5979022 | L0 bytes 854089716 | L1 bytes 802460671 | L1/L0 0.940 | L1 parts 43 | mode cursor
+wall 47.158 s | process CPU 152.727 s (25.544 us/input row) | busiest thread 21.610 s | records/s/core 39148.376
+peak RSS 7025172480 bytes | count index null
+route scatter | level 1 wall - s cpu - s (- us/record) | level 2 wall - s cpu - s (- us/record) | levels share of CPU -
+route proof: scatter_rows 5979022 fallback_rows 0 fallback_reason - | level-1 groups 0 | spill groups 21 inputs/group 28.571 spill workers 3 | range workers 3 (two-level 0) encode tasks 2 | scratch written 3688692093 (ledger 3688692093) over stored input 854089716 = 4.319 | peak tracked 3066760247 (spill 1341738611)
+spill tally: fragments 26250 rows/fragment mean 227.772 | run-form cells 0 cell-form cells 152559253 runs 26250 sets 0
+scatter stages (us/record): process CPU 25.544 | spill CPU 11.580 (wall 23.721 s) | build CPU 13.869 (wall 22.884 s) | after build CPU 0.006 | build wall timers: read 2.509 order 0.044 append 1.974 cut 0.425 encode 8.284 | part PUT wall 1.243
+scatter encode sections (wall us/record): sort_group_ns 0.028 column_build_ns 1.773 page_encode_ns 2.879 group_layout_ns 0.368 section_zstd_ns 0.002 bloom_ns 3.031 postings_ns 0.002 skip_key_idx_ns 0.000 framing_ns 0.089 | sum 8.173 | unattributed 1.348 %
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0000.9ba033ee2896355a.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0001.6c5c8d6c29deeb09.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0002.7a6537471abd967f.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0003.94e959c3cb6e7dd6.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0004.a3228bf366a0c195.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0005.f25038efb9f8ed81.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0006.a28b56f78dcc0118.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0007.6a07042b6038cf1a.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0008.d0a31df463fa4b6e.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0009.ccc1406758561462.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0010.518243fc69388fe9.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0011.98604ef1dd76cca4.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0012.4c208aea4b6bd043.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0013.f66bf89ebf9143bd.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0014.d2931b7f70724ca9.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0015.6e7f3260db9a069f.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0016.7391274f4a08bdd7.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0017.59e260760fa25099.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4185.37e5d11b540d4692.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4186.c32c9c0b62e7f36f.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4187.ddbcc844da0d8828.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4188.078c35e1886206d2.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4189.a79cf212c4e2a5c3.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4190.5ba317700669da2e.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4191.1a9e211b56e0c179.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4192.e7d0036d3b7b6100.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4193.c73a36997967c7bd.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4194.d2e50a305f698c0a.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4195.b2adfbaaf6e08b9a.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4196.0fd2ff57f198cc8f.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4197.cd10fccfe45015ec.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4198.e13013abd1c4ba17.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4199.052b8d1b766a744a.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4200.5055f22e85f22915.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4201.bb021d49654394e1.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4202.9e19ae57b5b30f1f.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8368.9fadabd971f83180.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8369.337fd1e6ac5080e9.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8370.df8ccf705b3a3661.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8371.8a19386d31a1440a.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8372.4b803ef999a31cc3.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8373.1ee98a09908f193d.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8374.45fa27fcb1580e8a.rseg
+identity: segments blake3 1d1c5deda41ab5ad9337e23a9b6e03d809d8b5db8c6540fdff5970b9585354c6
+identity: record t/5285437a08185f43071e985929793555/l/c/0000/20260621T00/l1.bdd503d6a2678779.cmt blake3 ef7c63ac8f136b3c519bf4680d979e6bf8ffa0434d52bcf4ba6c2a61b722f796
+timeline (s from call start):
+  merge_started_event_s        0.003
+  read_mode_event_s            0.519
+  merge_ended_event_s          47.158
+  call_end_s                   47.158
+  catalog_gets (between merge-started and read-mode) ops    601 union wall 0.001 s
+  other_ops_after_merge_started                      ops      1 union wall 0.000 s
+  part_puts                                          ops     43 union wall 7.430 s
+  pre_merge                                          ops    602 union wall 0.001 s
+  record_puts                                        ops      1 union wall 0.000 s
+  row_group_gets (after read-mode)                   ops    600 union wall 0.001 s

@@ -3,6 +3,9 @@
 file and line, and checks the bands pre-registered in
 ../scatter-group-memory-2026-12-25.md.
 
+Judges runs c and d of each size, and e where a third run was made. Runs a
+and b shared the host with another task's build and are not read.
+
 Exit 0: every figure present exactly once and every band held. Exit 1: a
 figure missing, duplicated or outside its band.
 """
@@ -102,6 +105,7 @@ def load(build, mib, arm):
         ("run", "scatter", "range_workers"): 3,
         ("run", "scatter", "encode_tasks"): 2,
         ("run", "build", "profiling_feature"): build == "prof",
+        ("host", "available_parallelism"): 4,
         ("checks", "failures"): [],
     }
     for path, expected in want.items():
@@ -110,8 +114,11 @@ def load(build, mib, arm):
             fail(f"{name}: {'.'.join(path)} {got}, want {expected}")
     if m.get("exit") != "0":
         fail(f"{name}: exit {m.get('exit')}")
-    if not float(m["load_1m_before"]) <= 6:
-        fail(f"{name}: load before {m['load_1m_before']}, want at most 6")
+    if not float(m["load_1m_before"]) < 2:
+        fail(f"{name}: load before {m['load_1m_before']}, want under 2")
+    for key in ("build_processes_before", "build_processes_after"):
+        if m.get(key) != "0":
+            fail(f"{name}: {key} {m.get(key)}, want 0")
     f = {"name": name, "meta": m}
     for key, path in {
         "groups": ("run", "scatter", "spill_groups"),
@@ -126,6 +133,7 @@ def load(build, mib, arm):
         "build_cpu": ("run", "scatter", "stages", "build_cpu_us_per_record"),
         "read": ("run", "scatter", "stages", "build_read_wall_us_per_record"),
         "append": ("run", "scatter", "stages", "build_append_wall_us_per_record"),
+        "binary": ("run", "build", "binary_blake3"),
         "segments": ("run", "output_identity", "l1_segments_blake3"),
         "record": ("run", "output_identity", "compaction_record_blake3"),
     }.items():
@@ -140,8 +148,11 @@ def load(build, mib, arm):
         f["spill_samples"] = sum(f["samples"][s] for s in SPILL)
         f["build_samples"] = sum(r["samples"] for r in rows if r["stage"].startswith("build:"))
         print(f"  {name}.json sums: spill samples {f['spill_samples']} build samples {f['build_samples']}")
-    if not f["tracked_peak"] < 3 * (mib << 20):
-        fail(f"{name}: tracked peak {f['tracked_peak']} not under {3 * (mib << 20)}")
+    limit = 3 * (mib << 20)
+    held = f["tracked_peak"] < limit
+    print(f"{'HIT' if held else 'OUT, above'}: d. {name} tracked peak = {f['tracked_peak']}, band under {limit}")
+    if not held:
+        failures.append(f"d. {name} tracked peak {f['tracked_peak']} not under {limit}")
     if not 0 < f["fragments"] <= f["groups"] * 1250:
         fail(f"{name}: {f['fragments']} fragments from {f['groups']} groups of 1250 streams")
     band(f"{name} scratch over stored", f["scratch_over_stored"], 3.0, 6.0)
@@ -156,8 +167,23 @@ def mean(xs):
 
 def main():
     runs = {}
+    arms_of = {
+        mib: ["c", "d"] + (["e"] if (HERE / f"rel-{mib}-e.json").exists() else [])
+        for mib in SIZES
+    }
+    absent = [
+        f"{build}-{mib}-{arm}.{ext}"
+        for mib in SIZES
+        for arm in arms_of[mib]
+        for build in ("rel", "prof")
+        for ext in ("json", "meta")
+        if not (HERE / f"{build}-{mib}-{arm}.{ext}").exists()
+    ]
+    if absent:
+        print(f"FAIL missing run files: {', '.join(absent)}")
+        return 1
     for mib in SIZES:
-        arms = ["a", "b"] + (["c"] if (HERE / f"rel-{mib}-c.json").exists() else [])
+        arms = arms_of[mib]
         for arm in arms:
             for build in ("rel", "prof"):
                 runs[build, mib, arm] = load(build, mib, arm)
@@ -215,18 +241,27 @@ def main():
     band("a. fragments 1024/256", size[1024]["fragments"] / size[256]["fragments"], 0.20, 0.30)
     band("b. four stages 512/256", size[512]["four"] / size[256]["four"], 0.80, 0.95)
     band("c. four stages 1024/512", size[1024]["four"] / size[512]["four"], 0.92, 1.08)
-    print("d. tracked peak under group memory times 3: checked per run above")
+    pair = {mib: mean([r["four"] for r in rel[mib][:2]]) for mib in SIZES}
+    if any(len(rel[mib]) == 3 for mib in SIZES):
+        print(f"b and c on runs c and d alone, not judged: 512/256 {pair[512] / pair[256]:.4f}, 1024/512 {pair[1024] / pair[512]:.4f}")
+    print("d. tracked peak under group memory times 3: judged per run above")
     ids = {(r["segments"], r["record"]) for r in runs.values()}
     print(f"e. output identities over {len(runs)} runs: {len(ids)}")
+    for segments, record in sorted(ids):
+        print(f"   segments {segments} record {record}")
     if len(ids) != 1:
         fail("output identity differs between runs")
+    for build in ("rel", "prof"):
+        binaries = {r["binary"] for (b, _, _), r in runs.items() if b == build}
+        if len(binaries) != 1:
+            fail(f"{build} runs used {len(binaries)} binaries, want 1")
     for mib in SIZES:
         four = [r["four"] for r in rel[mib]]
         spread = abs(four[0] - four[1]) / min(four[:2])
-        if spread > 0.05 and len(four) == 3:
-            print(f"f. {mib} MiB: a and b differ by {spread:.4f}, over 0.05; third run made: {four}")
-        else:
-            band(f"f. {mib} MiB spread of a and b", spread, 0, 0.05)
+        print(f"   {mib} MiB four stages per run: {', '.join(f'{x:.4f}' for x in four)}")
+        band(f"f. {mib} MiB spread of c and d", spread, 0, 0.05)
+        if spread > 0.05 and len(four) != 3:
+            fail(f"f. {mib} MiB needs a third run, e")
     print("\nsecond and third basis, reported, no band")
     for key in ("four_cpu", "unsampled"):
         print(f"{key} 512/256 {size[512][key] / size[256][key]:.4f}, 1024/512 {size[1024][key] / size[512][key]:.4f}, "
