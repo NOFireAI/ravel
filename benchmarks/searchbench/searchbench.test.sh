@@ -209,6 +209,19 @@ check "query count: stats line carries the probe phase's tail-section bytes" \
 # phase's (the scan's 50, the plan's 70) taken as the keyIndex phase's.
 check "query count: stats line carries the keyIndex phase's wire bytes" \
   eq "$(last_stats | jq -c '.keyIndexS3GetWireBytes')" '30'
+# Issue #5405: the GET requests of each phase. Catches: the statement's sum
+# (10) under a phase's key, another phase's count, and no key for the probe
+# entry's 0, which the response does carry.
+PHASE_GETS='[.resolveS3GetRequests, .planS3GetRequests, .probeS3GetRequests, .keyIndexS3GetRequests, .scanS3GetRequests]'
+SPLIT_GETS='[.planTailSectionGetRequests, .planWholeObjectGetRequests, .probeTailSectionGetRequests]'
+check "query count: stats line carries each phase's GET requests" \
+  eq "$(last_stats | jq -c "$PHASE_GETS")" '[2,4,0,1,3]'
+check "query count: stats line carries the plan's and the probe's GET request split" \
+  eq "$(last_stats | jq -c "$SPLIT_GETS")" '[3,1,2]'
+check "query count: the per-phase GET requests sum to s3GetRequests" \
+  eq "$(last_stats | jq -c "[($PHASE_GETS | add), .s3GetRequests]")" '[10,10]'
+check "query count: a response with no fetch phase writes no fetchS3GetRequests" \
+  eq "$(last_stats | jq -c 'has("fetchS3GetRequests")')" false
 check "query count: stats elapsed equals the timing line" \
   eq "$(awk -v a="$(last_stats | jq -r .elapsed)" -v b="$(last_err)" 'BEGIN { print ((a + 0 == b + 0) ? "same" : a " vs " b) }')" same
 
@@ -287,6 +300,39 @@ respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"I
 run_query "$q01"
 check "query count: a null or string figure and a missing scan entry write no key; the one numeric counter is written" \
   eq "$(last_stats | jq -c "[$TOPK_HAS, .thresholdUnitsDecoded]")" '[[false,false,false,false,true,false,false,false,false,false,false,false],7]'
+
+# Issue #5405, with the six phases the server renders and no two figures
+# equal. Catches: a key that reads a neighbour's figure, which the counts
+# above can hide where two of them are equal, and a dropped fetch phase.
+SIX_PHASES='{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"resolve","s3GetRequests":2,"s3GetWireBytes":1},{"phase":"plan","s3GetRequests":31,"s3GetWireBytes":1,"tailSectionGetRequests":17,"wholeObjectGetRequests":11,"bridgedGetRequests":3},{"phase":"probe","s3GetRequests":5,"s3GetWireBytes":1,"tailSectionGetRequests":19,"wholeObjectGetRequests":23,"otherGetRequests":29},{"phase":"scan","s3GetRequests":83,"s3GetWireBytes":1},{"phase":"keyIndex","s3GetRequests":7,"s3GetWireBytes":1},{"phase":"fetch","s3GetRequests":13,"s3GetWireBytes":1}]}}'
+SIX_GETS='[.resolveS3GetRequests, .planS3GetRequests, .probeS3GetRequests, .keyIndexS3GetRequests, .scanS3GetRequests, .fetchS3GetRequests]'
+SIX_HAS='[has("resolveS3GetRequests"), has("planS3GetRequests"), has("probeS3GetRequests"), has("keyIndexS3GetRequests"), has("scanS3GetRequests"), has("fetchS3GetRequests"), has("planTailSectionGetRequests"), has("planWholeObjectGetRequests"), has("probeTailSectionGetRequests")]'
+respond 200 "$SIX_PHASES"
+run_query "$q01"
+check "query count: six phases, each key holds its own entry's GET requests" \
+  eq "$(last_stats | jq -c "$SIX_GETS + $SPLIT_GETS")" '[2,31,5,7,83,13,17,11,19]'
+check "query count: six phases, the per-phase GET requests sum to s3GetRequests" \
+  eq "$(last_stats | jq -c "[($SIX_GETS | add), .s3GetRequests]")" '[141,141]'
+# Catches: 0 or null written for a figure the entry lacks or carries as null
+# or a string, which reads as a phase that sent no request. The entries stay,
+# and the figures left in place keep their keys.
+respond 200 "$(printf '%s' "$SIX_PHASES" | jq -c '.stats.phases |= map(
+  if .phase == "plan" then del(.tailSectionGetRequests) | .wholeObjectGetRequests = null
+  elif .phase == "probe" then .tailSectionGetRequests = "19"
+  elif .phase == "keyIndex" or .phase == "fetch" then del(.s3GetRequests) else . end)')"
+run_query "$q01"
+check "query count: a phase entry without a GET request figure writes no key for it, not 0" \
+  eq "$(last_stats | jq -c "[$SIX_HAS, .planS3GetRequests, .scanS3GetRequests]")" '[[true,true,true,false,true,false,false,false,false],31,83]'
+# Catches: 0 written for each phase the response has no entry for.
+respond 200 "$(printf '%s' "$SIX_PHASES" | jq -c '.stats.phases |= map(select(.phase == "scan"))')"
+run_query "$q01"
+check "query count: a response with a scan entry only writes scanS3GetRequests and no other phase's key" \
+  eq "$(last_stats | jq -c "[$SIX_HAS, .scanS3GetRequests]")" '[[false,false,false,false,true,false,false,false,false],83]'
+# Catches: every phase's figure missing, and any of the nine keys written.
+respond 200 "$(printf '%s' "$SIX_PHASES" | jq -c '.stats.phases |= map({phase, s3GetWireBytes})')"
+run_query "$q01"
+check "query count: phase entries with no GET request figure at all write none of the nine keys" \
+  eq "$(last_stats | jq -c "$SIX_HAS")" '[false,false,false,false,false,false,false,false,false]'
 
 # ADR-5255 decision 11: S3's body-page figure is stats.pruning.blocksScanned.
 # Catches: a copy that drops it, and one that writes 0 when it is absent (which
