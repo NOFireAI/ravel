@@ -381,7 +381,13 @@ the safe one.
    confirms it there. `SELECT DISTINCT ts FROM logs ORDER BY ts DESC LIMIT
    100` does the same once the optimizer turns the `DISTINCT` into a grouped
    aggregate. In the analyzed plan an `ORDER BY ... LIMIT` is a `Limit` above
-   a `Sort` whose own fetch is unset, so the condition reads either form. So
+   a `Sort` whose own fetch is unset, so the condition reads either form.
+   DataFusion drops a sort key that holds one value, so the condition skips
+   the leading keys that may hold one: a literal, and a key whose columns are
+   all named by a filter or join predicate below the sort. It does not read
+   the predicate's form, because DataFusion also pins a column from `BETWEEN 9
+   AND 9` or `severity_num + 1 = 10`. A key named by a predicate that does not
+   pin it is skipped too, which only keeps today's count. So
    a statement with any scan that could carry a confirmed TopK, a pushed
    fetch or a limit hint keeps today's count, and ADR-5173's threshold route
    and ADR-3326's limit hint run as they do today. The change carries a test

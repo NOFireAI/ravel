@@ -3249,6 +3249,9 @@ reads the statement's analyzed logical plan and answers one of three outcomes:
   exact-typed (ADR-0094); it reads only `logs`; every `logs` scan, subquery
   plans included, is under an aggregate or `DISTINCT` with no `LIMIT` between
   the two; and no sort under a `LIMIT` leads with a bare `ts` grouping key.
+  DataFusion drops a sort key that holds one value, so leading keys that may
+  hold one are skipped first: a literal, and a key whose columns are all named
+  by a filter or join predicate below the sort.
 - `held`: one of those does not hold. The count is one per session, so a
   single scan that could carry a TopK threshold or a limit hint holds the
   whole statement.

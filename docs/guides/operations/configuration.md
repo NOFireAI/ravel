@@ -2722,7 +2722,8 @@ it reads only `logs`, its aggregates are all exact-typed, and every scan feeds
 an aggregate or a `DISTINCT` with no `LIMIT` in between, as in `SELECT body,
 count(*) FROM logs GROUP BY body`. `SELECT ts, body FROM logs ORDER BY ts DESC
 LIMIT 100` keeps the SQL partition count, and so does an aggregate grouped by
-`ts` under an `ORDER BY ts LIMIT`, and every statement on Flight SQL, ES|QL and
+`ts` under an `ORDER BY ts LIMIT` (counting a sort led by keys a filter pins
+to one value, or by literals, before `ts`), and every statement on Flight SQL, ES|QL and
 MCP. The exact rule is in
 [the query engine reference](../../query-engine.md#the-aggregate-partition-count).
 The `stats.partitions` object of each `/api/v1/sql` JSON response gives the

@@ -298,6 +298,29 @@ async fn a_raised_statement_plans_its_scan_and_its_exchange_at_the_aggregate_cou
     assert_eq!(held, explain(&executor, TOPK_SQL, None).await);
 }
 
+/// A constant key ahead of a grouped `ts` leaves the scan confirming a TopK on
+/// `ts`, so each of these statements plans at `sql_partition_count`.
+#[tokio::test]
+async fn a_topk_behind_a_constant_sort_key_keeps_the_base_count() {
+    let executor = executor().await;
+    for sql in [
+        "SELECT severity_num, ts, count(*) FROM logs WHERE severity_num = 9 \
+         GROUP BY severity_num, ts ORDER BY severity_num, ts DESC LIMIT 100",
+        "SELECT 'x' AS s, ts, count(*) FROM logs WHERE severity_num = 9 \
+         GROUP BY s, ts ORDER BY s, ts DESC LIMIT 100",
+        "SELECT severity_num, ts, count(*) FROM logs WHERE severity_num BETWEEN 9 AND 9 \
+         GROUP BY severity_num, ts ORDER BY severity_num, ts DESC LIMIT 100",
+        "SELECT severity_num, ts, count(*) FROM logs WHERE severity_num + 1 = 10 \
+         GROUP BY severity_num, ts ORDER BY severity_num, ts DESC LIMIT 100",
+        "SELECT ts, count(*) FROM logs GROUP BY ts HAVING count(*) = 1 \
+         ORDER BY count(*), ts DESC LIMIT 100",
+    ] {
+        let plan = explain(&executor, sql, Some(AGGREGATE)).await;
+        assert!(plan.contains("topk_threshold=ts DESC"), "{sql}\n{plan}");
+        assert_eq!(counts_in(&plan).0, vec![BASE], "{sql}\n{plan}");
+    }
+}
+
 /// The stats of an answered statement carry the count it planned at and the
 /// rule's outcome. Equal counts change no plan and still report the outcome,
 /// and the entry point that passes no count ignores the configured one.
