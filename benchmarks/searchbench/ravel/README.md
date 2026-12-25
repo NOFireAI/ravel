@@ -462,6 +462,20 @@ A `stats.jsonl` line carries these fields:
     `unplannedGetRequests`.
   - From the `plan` entry: `planWholeObjectWireBytes`, its
     `wholeObjectWireBytes`.
+- The store GET calls of each phase (issue #5405). Each key is written only
+  when the response has an entry for that phase and the entry carries the
+  figure as a number; otherwise there is no key, not a 0.
+  - Each entry's `s3GetRequests`: `resolveS3GetRequests`, `planS3GetRequests`,
+    `probeS3GetRequests`, `keyIndexS3GetRequests`, `scanS3GetRequests` and
+    `fetchS3GetRequests`. When every entry carries the figure, they sum to
+    `s3GetRequests` above.
+  - From the `plan` entry: `planTailSectionGetRequests`, its
+    `tailSectionGetRequests`, and `planWholeObjectGetRequests`, its
+    `wholeObjectGetRequests`.
+  - From the `probe` entry: `probeTailSectionGetRequests`, its
+    `tailSectionGetRequests`. On the SQL logs scan the server counts these
+    GETs in the `scan` entry's `s3GetRequests`, so this key can be above
+    `probeS3GetRequests`.
 - `blocksScanned`: the response's `stats.pruning.blocksScanned`, the body
   blocks the scan decoded, when the response carries it as a number. A count
   the count index fully covers leaves it at 0; S3 reads its body-page figure
