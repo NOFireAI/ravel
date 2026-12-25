@@ -414,7 +414,9 @@ at the core-derived permit count.
 - **Raise the plan carry to hold every planned object.** Holds the corpus in
   memory. **A tail probe for objects at or under the bound** instead of no plan
   phase: fixes the bytes but adds a request per object, which ADR-2023
-  measured as a loss on loopback under cost-based fetch.
+  measured as a loss on loopback under cost-based fetch. (A probe is now
+  issued for a segment the scan wants only part of, once the scan has
+  measured that it pays: see the wanted-bytes amendment below.)
 - **Bypass the read cache for one-pass scans, or refuse whole objects.** The
   hot run is a repeated scan; refusing it is the 0.01 GB result. **Plain
   LRU** serves nothing on a loop larger than itself either. (Decision 3 is deferred, so the
@@ -817,7 +819,7 @@ cache each plan all eight).
 
 ## Amendment (2026-12-25): a segment at or under the bound is range-read when the scan's wanted bytes pay for it
 
-<!-- amendment-applies: sections="2. A segment is read once: no plan phase for an object the scan reads whole anyway|8. Measurement protocol and targets|Consequences" pointer="wanted-bytes amendment" -->
+<!-- amendment-applies: sections="2. A segment is read once: no plan phase for an object the scan reads whole anyway|8. Measurement protocol and targets|Rejected alternatives|Consequences" pointer="wanted-bytes amendment" -->
 
 Refs: #5466.
 
@@ -847,8 +849,19 @@ bound skips the rest.
 
 ### The rule
 
-A segment at or under the bound is still opened unplanned and read whole
-first, as decision 2 says. Each such read also records, from the directory
+The rule covers only the segments a scan already leaves unplanned under
+decision 2 and the partition-count rule. It never plans a segment up front
+that those rules would not plan, and it adds no planning of its own: a scan
+whose sub-bound segments keep the planned route under the partition-count
+rule is unchanged.
+
+It applies only where `cost-based` derives a projection break-even (a
+price or time rate term, with no explicit `--logs-request-cost-bytes`), and
+only to segments above the 512 KiB block-range threshold. Every other
+policy and segment keeps its current route (see "What stays as it was").
+
+Such a segment is still opened unplanned and read whole first, as decision
+2 says. Each such read also records, from the directory
 it has in hand, the bytes the scan wanted from it: the projected chunks of
 the blocks that survive pruning. It records them alongside the segment's
 size, at no extra request.
@@ -860,10 +873,17 @@ when the estimated time and price of the probe and the ranges are below
 those of the whole read:
 
 - the bytes the scan expects to want from it (the running fraction times its
-  size), plus the probe and the bridged gaps, at the store's throughput;
-- the requests that adds, each priced by its share of wall time with
-  requests in flight (latency over the store GET concurrency), and by the
-  profile's request price where bytes are billed.
+  size), plus the probe and the bridged gaps, at one connection's throughput;
+- the requests that adds, each at one connection's time to first byte, and
+  at the profile's request price where bytes are billed.
+
+Both times are per connection, so neither is divided by the GET
+concurrency. Both come from the scan's own completed GETs (time to first
+byte, and bytes per second after it). The cost profile's
+`request_latency_micros` and `per_connection_throughput_bytes_per_s` serve
+only until the scan has measured its own. The global `cost-based` rate of
+ADR-0996 and ADR-2414 is unchanged; these figures are local to this
+decision.
 
 The decision follows the running fraction in both directions: a scan whose
 segments turn out to be wanted whole goes back to whole reads. A full-body
@@ -877,20 +897,29 @@ below.
 - **The threshold route of ADR-5173.** A confirmed `ts` TopK with a read
   cache wired keeps the threshold-route text above unchanged: no plan read
   of a segment precedes the TopK's bound.
-- **Up-front planning.** No scan plans its segments at or under the bound up
-  front. The decision is made when a segment is opened, after any bound
-  check, never in the plan phase.
+- **Up-front planning.** The rule plans nothing up front. Its decision is
+  made when a segment is opened, after any bound check, never in the plan
+  phase. Where the partition-count rule plans sub-bound segments, they keep
+  that route.
 
 ### Charging the requests
 
 The probe and every range are counted as requests in the phase that issues
-them, beside the whole-object reads they replace. The scan budget is checked
-before a probe is issued. A probe the budget would not admit leaves the
-segment on its whole read and is counted, so an exhausted budget costs
-bytes, never an answer.
+them, beside the whole-object reads they replace. A probe is admitted only
+when the statement's remaining request budget covers the probe, the ranges
+the estimate expects, and one whole read for every segment the scan has
+still to open. Otherwise the segment stays on its whole read, and the
+declined probe is counted. A statement the request budget admitted with
+whole reads is therefore never refused because of this rule. A wrong
+estimate of the ranges can still use the margin, and a test pins the case
+where that margin is exactly zero.
 
 ### What stays as it was
 
+- `request-minimal`, `byte-minimal` and `latency-first`, and `cost-based`
+  under an explicit `--logs-request-cost-bytes`. None of them derives a
+  projection break-even, so the rule does not apply.
+- Segments at or under the 512 KiB block-range threshold.
 - The commit protocol, the part size and the block layout.
 - The bound itself.
 - Decision 2 for segments the scan wants whole.
