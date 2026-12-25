@@ -3137,6 +3137,7 @@ impl Catalog {
         // key's (part, ordinal), recorded by the same insertion gate.
         let mut part_handles = Vec::new();
         let mut count_indexes = CountIndexCarriage::default();
+        let mut head_identity = None;
         let mut part_origin_by_key: Option<HashMap<String, SegmentPartOrigin>> =
             want_parts.then(HashMap::new);
 
@@ -3165,7 +3166,7 @@ impl Catalog {
             // the postings object is only ever consulted for an equality
             // `__name__` filter, so a query without one never fetches or
             // decodes it.
-            let (window, revalidated_generations) = self
+            let (window, head, revalidated_generations) = self
                 .resolve_snapshot_window(
                     tenant,
                     signal,
@@ -3179,6 +3180,9 @@ impl Catalog {
                     &mut timings.list_wave,
                 )
                 .await?;
+            if want_parts {
+                head_identity = head.map(|head| head.identity()).transpose()?;
+            }
             // When head validation performed a one-shot record
             // re-read, its fresher generation history (never staler than the
             // one that validated the head) must drive the Phase 1 scan-set
@@ -3462,7 +3466,9 @@ impl Catalog {
                     SegmentOrigin::Recent | SegmentOrigin::TokenResolved => None,
                 })
                 .collect();
-            SnapshotParts::new(part_handles, origin).with_count_indexes(count_indexes)
+            SnapshotParts::new(part_handles, origin)
+                .with_count_indexes(count_indexes)
+                .with_head(head_identity)
         });
         Ok((
             Snapshot {
@@ -8161,7 +8167,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&disk_dir);
     }
 
-    fn synthetic_head(tenant_hash: TenantHash) -> ravel_proto::catalog::v1::SnapshotHead {
+    fn synthetic_head(tenant_hash: TenantHash) -> crate::head_identity::DecodedHead {
         ravel_proto::catalog::v1::SnapshotHead {
             format_version: 1,
             tenant_hash: tenant_hash.0.to_vec(),
@@ -8174,6 +8180,7 @@ mod tests {
             created_unix_ns: 0,
             shard_generation_count: 1,
         }
+        .into()
     }
 
     /// ADR-0069 decision 2: a tenant idle past the TTL has its

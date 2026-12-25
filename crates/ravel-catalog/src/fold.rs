@@ -42,6 +42,7 @@ use crate::compat;
 use crate::config::CatalogConfig;
 use crate::declared_stats;
 use crate::error::CatalogError;
+use crate::head_identity::canonical_head_digest;
 use crate::provisioning::{DEFAULT_SCAN_SLACK_HOURS, ShardGeneration, scan_count};
 use crate::snapshot_format::{
     self, CatalogPartKind, EncodedKeyIndexLeaf, HEAD_FORMAT_VERSION_1, HEAD_FORMAT_VERSIONS,
@@ -6694,7 +6695,7 @@ impl Catalog {
             new_head.format_version = snapshot_format::head_format_version_for(&new_head);
             let head_bytes = snapshot_format::encode_head(&new_head)?;
             let head_crc = crc32c::crc32c(&head_bytes);
-            let head_digest = canonical_head_digest(&new_head)?;
+            let head_digest = canonical_head_digest(&new_head)?.to_hex().to_string();
             let put_mode = match &head_state {
                 HeadState::Valid { version, .. } | HeadState::Corrupt { version } => {
                     PutMode::CasVersion(version.clone())
@@ -6788,8 +6789,9 @@ impl Catalog {
                                 },
                                 Ok(got) => {
                                     snapshot_format::decode_head(&got.data).ok().map(|stored| {
-                                        canonical_head_digest(&stored)
-                                            .is_ok_and(|digest| digest == head_digest)
+                                        canonical_head_digest(&stored).is_ok_and(|digest| {
+                                            digest.to_hex().as_str() == head_digest
+                                        })
                                     })
                                 }
                                 Err(StoreError::NotFound) if cas_acked => match &put_mode {
@@ -8483,7 +8485,7 @@ fn no_op_report(
     let (retired_hours, head_digest) = match head_state {
         HeadState::Valid { head, .. } => (
             parts_retired_hours(&head.parts),
-            canonical_head_digest(head)?,
+            canonical_head_digest(head)?.to_hex().to_string(),
         ),
         _ => (Vec::new(), String::new()),
     };
@@ -8550,20 +8552,6 @@ fn no_op_report(
         head_digest,
         retired_hours,
     })
-}
-
-/// Lowercase hex blake3 of `head` encoded with `folder_id` set to sixteen
-/// zero bytes and `created_unix_ns` to zero: two folds that publish the same
-/// parts, postings and watermark give the same digest whichever process ran
-/// them and when.
-fn canonical_head_digest(head: &SnapshotHead) -> Result<String, SnapshotFormatError> {
-    let canonical = SnapshotHead {
-        folder_id: vec![0; 16],
-        created_unix_ns: 0,
-        ..head.clone()
-    };
-    let bytes = snapshot_format::encode_head(&canonical)?;
-    Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
 /// The sorted union of `parts`' `retired_hours`.
@@ -14933,7 +14921,10 @@ pub(crate) mod tests {
         assert!(reread.no_op, "{reread:?}");
         assert_eq!(
             reread.head_digest,
-            canonical_head_digest(&landed).expect("digest")
+            canonical_head_digest(&landed)
+                .expect("digest")
+                .to_hex()
+                .to_string()
         );
 
         let seg_11 = publish_segment(
@@ -25697,6 +25688,8 @@ pub(crate) mod tests {
     mod count_index_resolve;
     mod cstat_opt_out;
     mod erasure_refold_carriers;
+    mod head_identity;
+    mod head_identity_requests;
     mod kidx_head_bounds;
     mod kidx_slice_sweep;
     mod refold_without_advance;

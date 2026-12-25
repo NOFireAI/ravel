@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::count_index_groups::{CountIndexCarriage, CountIndexGroup, count_index_groups};
 use crate::declared_stats::DeclaredColumnStats;
+use crate::head_identity::HeadIdentity;
 
 /// Which storage level a [`SegmentRef`] names
 /// (docs/catalog-and-mvcc.md "Snapshot resolution").
@@ -241,20 +242,23 @@ pub struct SnapshotParts {
     /// value built with [`SnapshotParts::new`] or returned by a resolve of
     /// another signal. Shared by clones, as the charge is.
     count_indexes: Arc<CountIndexCarriage>,
+    head: Option<HeadIdentity>,
     charge: Option<Arc<ravel_memory::Reservation>>,
 }
 
 impl SnapshotParts {
-    /// Handles and origins with no count-index carriage: every group
-    /// [`Self::count_index_groups`] returns for this value is
-    /// [`CountIndexClaim::NotCollected`](crate::CountIndexClaim::NotCollected).
-    /// A caller that reads count-index claims uses the value the resolve
-    /// returned, not one rebuilt with this, even over the same handles.
+    /// Handles and origins with no count-index carriage and no HEAD: every
+    /// group [`Self::count_index_groups`] returns for this value is
+    /// [`CountIndexClaim::NotCollected`](crate::CountIndexClaim::NotCollected),
+    /// and [`Self::head`] is `None`. A caller that reads count-index claims or
+    /// the HEAD's identity uses the value the resolve returned, not one
+    /// rebuilt with this, even over the same handles.
     pub fn new(parts: Vec<SnapshotPartHandle>, origin: Vec<Option<SegmentPartOrigin>>) -> Self {
         SnapshotParts {
             parts,
             origin,
             count_indexes: Arc::default(),
+            head: None,
             charge: None,
         }
     }
@@ -263,6 +267,24 @@ impl SnapshotParts {
     pub(crate) fn with_count_indexes(mut self, carriage: CountIndexCarriage) -> Self {
         self.count_indexes = Arc::new(carriage);
         self
+    }
+
+    pub(crate) fn with_head(mut self, head: Option<HeadIdentity>) -> Self {
+        self.head = head;
+        self
+    }
+
+    /// The identity of the last catalog HEAD the resolve read and accepted,
+    /// the cached one when the HEAD cache answered. A resolve reads HEAD a
+    /// second time when a part of the first is gone; if that read gives no
+    /// usable HEAD, the first is reported. `Some` says the HEAD was read, not
+    /// that a segment came from it: a HEAD whose parts could not be loaded, or
+    /// whose watermark is below the window, is reported too. `None` when the
+    /// first read gave no usable HEAD (the signal has none, its GET failed, or
+    /// it did not decode or names another signal), when the resolve had no
+    /// hour to resolve, and for a value built with [`SnapshotParts::new`].
+    pub fn head(&self) -> Option<&HeadIdentity> {
+        self.head.as_ref()
     }
 
     /// The count-index references of the loaded parts for the hours the
@@ -315,12 +337,13 @@ impl SnapshotParts {
 }
 
 impl PartialEq for SnapshotParts {
-    /// Compares the handles, origins and count-index carriage; the charge
-    /// is bookkeeping.
+    /// Compares the handles, origins, count-index carriage and HEAD
+    /// identity; the charge is bookkeeping.
     fn eq(&self, other: &Self) -> bool {
         self.parts == other.parts
             && self.origin == other.origin
             && self.count_indexes == other.count_indexes
+            && self.head == other.head
     }
 }
 

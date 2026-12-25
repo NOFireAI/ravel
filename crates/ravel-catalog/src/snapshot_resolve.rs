@@ -34,6 +34,7 @@ use crate::count_index_groups::{CountIndexCarriage, CountIndexCarriageBuilder};
 use crate::declared_stats::{self, DeclaredColumnStats};
 use crate::error::CatalogError;
 use crate::fold::head_object_key;
+use crate::head_identity::DecodedHead;
 use crate::provisioning::{ShardGeneration, shard_ceiling};
 use crate::read_gate::run_snapshot_decode;
 use crate::resolve_timings::between;
@@ -420,6 +421,14 @@ impl SnapshotWindow {
     }
 }
 
+/// What [`Catalog::resolve_snapshot_window`] returns: the window, the HEAD
+/// read, and the generation history re-read to validate it.
+type SnapshotWindowRead = (
+    Option<SnapshotWindow>,
+    Option<Arc<DecodedHead>>,
+    Option<Vec<ShardGeneration>>,
+);
+
 /// Outcome of loading every part a HEAD names.
 enum PartLoadOutcome {
     Loaded(Vec<Arc<ChargedPart>>),
@@ -452,16 +461,17 @@ impl Catalog {
     /// fetches or decodes it. Passing `false` is equivalent to postings being
     /// absent, which `extract_into` already handles by considering every
     /// entry.
-    /// Returns the resolved window (or `None` when no snapshot is usable) plus
-    /// the generation history the head was ultimately validated against when a
-    /// one-shot record re-read was performed (`Some(fresh)`), or `None` when
-    /// the head validated under the caller's passed-in `generations`. The
-    /// caller (`resolve_fanout`) must build its Phase 1 scan set from `fresh`
-    /// whenever it is present, so the listing suffix is never scanned over a
-    /// staler generation view than the one that validated the head.
-    /// The re-read's fresher view is propagated even when the window itself
-    /// turns out unusable, so a fall-back-to-listing pass still scans the
-    /// correct range.
+    /// Returns the resolved window (or `None` when no snapshot is usable), the
+    /// last HEAD this call read and accepted (`Some` also when its parts then
+    /// turned out unusable), and the generation history the head was ultimately
+    /// validated against when a one-shot record re-read was performed
+    /// (`Some(fresh)`), or `None` when the head validated under the caller's
+    /// passed-in `generations`. The caller (`resolve_fanout`) must build its
+    /// Phase 1 scan set from `fresh` whenever it is present, so the listing
+    /// suffix is never scanned over a staler generation view than the one that
+    /// validated the head. The re-read's fresher view is propagated even when
+    /// the window itself turns out unusable, so a fall-back-to-listing pass
+    /// still scans the correct range.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn resolve_snapshot_window(
         &self,
@@ -473,7 +483,7 @@ impl Catalog {
         generations: &[ShardGeneration],
         accounting: &QueryAccounting,
         head_wait: &mut Duration,
-    ) -> Result<(Option<SnapshotWindow>, Option<Vec<ShardGeneration>>), CatalogError> {
+    ) -> Result<SnapshotWindowRead, CatalogError> {
         let head_key = head_object_key(tenant, signal);
         let Some((head, revalidated)) = self
             .timed_read_head(
@@ -487,7 +497,7 @@ impl Catalog {
             )
             .await?
         else {
-            return Ok((None, None));
+            return Ok((None, None, None));
         };
         // Range-scoped part fetch (ADR-0063 consequences, "Queries"): fetch
         // only the parts whose [min_hour, watermark_hour] range intersects the
@@ -514,10 +524,11 @@ impl Catalog {
                         part_refs: refs,
                         postings,
                     }),
+                    Some(head),
                     revalidated,
                 ))
             }
-            PartLoadOutcome::Unusable => Ok((None, revalidated)),
+            PartLoadOutcome::Unusable => Ok((None, Some(head), revalidated)),
             PartLoadOutcome::IsolationBreach(err) => Err(err),
             PartLoadOutcome::MemoryExhausted(err) => Err(err.into()),
             PartLoadOutcome::NotFoundRace => {
@@ -535,7 +546,7 @@ impl Catalog {
                     )
                     .await?
                 else {
-                    return Ok((None, revalidated));
+                    return Ok((None, Some(head), revalidated));
                 };
                 // Prefer the re-read HEAD's own re-validated generations; fall
                 // back to the first read's if the re-read validated under the
@@ -559,13 +570,14 @@ impl Catalog {
                                 part_refs: refs,
                                 postings,
                             }),
+                            Some(fresh_head),
                             revalidated,
                         ))
                     }
                     PartLoadOutcome::IsolationBreach(err) => Err(err),
                     PartLoadOutcome::MemoryExhausted(err) => Err(err.into()),
                     PartLoadOutcome::Unusable | PartLoadOutcome::NotFoundRace => {
-                        Ok((None, revalidated))
+                        Ok((None, Some(fresh_head), revalidated))
                     }
                 }
             }
@@ -715,7 +727,7 @@ impl Catalog {
         generations: &[ShardGeneration],
         accounting: &QueryAccounting,
         head_wait: &mut Duration,
-    ) -> Result<Option<(Arc<SnapshotHead>, Option<Vec<ShardGeneration>>)>, CatalogError> {
+    ) -> Result<Option<(Arc<DecodedHead>, Option<Vec<ShardGeneration>>)>, CatalogError> {
         let requests_before = accounting.snapshot().total_s3_requests();
         let started = self.monotonic_clock().now_nanos();
         let head = self
@@ -764,7 +776,7 @@ impl Catalog {
         bypass_cache: bool,
         generations: &[ShardGeneration],
         accounting: &QueryAccounting,
-    ) -> Result<Option<(Arc<SnapshotHead>, Option<Vec<ShardGeneration>>)>, CatalogError> {
+    ) -> Result<Option<(Arc<DecodedHead>, Option<Vec<ShardGeneration>>)>, CatalogError> {
         // The cache stamp for a HEAD this call reads, taken before the GET is
         // issued (ADR-1133, clock-reading amendment): an earlier stamp only
         // expires the entry sooner. The cache check below reads the clock
@@ -841,7 +853,7 @@ impl Catalog {
             .await?;
 
         let bytes = got.data.len() as u64;
-        let head = Arc::new(head);
+        let head = Arc::new(DecodedHead::from(head));
         self.head_cache().insert(
             *tenant,
             signal,
