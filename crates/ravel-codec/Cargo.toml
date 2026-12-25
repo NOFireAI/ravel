@@ -19,7 +19,8 @@ hex = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 # Pins `didx::cidx_key`'s shared components against the commit crate's key
-# builders. Neither depends on this crate, so the edge is acyclic.
+# builders. Neither library depends on this crate outside its dev-dependencies,
+# so the edge is acyclic.
 ravel-commit = { workspace = true }
 ravel-types = { workspace = true }
 # The tokenizer allocation pin (tests/tokenizer_alloc_pin.rs). Pinned to the

@@ -553,8 +553,10 @@ document for the key layout that the policies reference.
 
 ### Count-index grants
 
-The [logs count index](#count-index-switches) is on by default and lives under
-`t/<hash>/l/cidx/`.
+The logs count index lives under `t/<hash>/l/cidx/`. This release writes no
+index and reads one only with `--count-index-reads`; the write and delete
+grants are for the later release that builds one
+([Activating the count index](maintenance.md#activating-the-count-index-didx)).
 
 | Role | Grants on `t/*/l/cidx/*` |
 |---|---|
@@ -564,10 +566,9 @@ The [logs count index](#count-index-switches) is on by default and lives under
 | Admin | `ListBucket` and `GetObject`, through its `t/*` grants. |
 
 If you copied `query.json` or `maintain.json` before these grants were added,
-add them. Query answers stay correct without them, but the index is built and
-never stored, or stored and never read. Without the Maintain `ListBucket`
+add them. Query answers stay correct without them. Without the Maintain `ListBucket`
 grant on it, the sweeps and retention of logs shards are refused that list,
-with the index build on or off. Since 0.39.1 they still delete everything else,
+though this release builds no index. Since 0.39.1 they still delete everything else,
 keep each tombstone until the list is allowed, warn and count the refusal in
 `ravel_maintain_count_index_list_refused_total` (in 0.39.0 the refusal stopped
 retention, so storage was not reclaimed). [A refused count-index

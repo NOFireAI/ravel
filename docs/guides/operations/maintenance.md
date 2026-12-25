@@ -3279,7 +3279,9 @@ To fix it, give the maintain role list, read, write and delete on
 [`deploy/iam/maintain.json`](../../../deploy/iam/maintain.json). No restart is
 needed: the next pass lists again, and the counter stops rising.
 
-An index left behind while the LIST was refused is collected once the grant is
+This release writes no count index, so on a store only it has written the
+refusal leaves none behind. A store a later release wrote can hold some; an
+index left behind while the LIST was refused is collected once the grant is
 in place:
 
 - In a bucket whose tombstone retention kept, the next retention pass over the

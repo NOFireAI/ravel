@@ -350,14 +350,15 @@ shard-0 anchor, one per gated hour bucket in the common case, stays for good.
 A count index (`.cidx`, ADR-5255) is a derived object of a logs compaction
 output, at
 `t/<tenant_hash>/l/cidx/<shard>/<ingest_hour>/<input_set_hash16>.<blake3_16>.cidx`.
-`ravel-server` builds and reads them by default (`--count-index-build`,
-`--count-index-reads`). Maintain writes and deletes them, Query reads them,
-and Gateway never touches one.
+This release builds none: the writer ships in a later release, and these
+grants are in place ahead of it. `ravel-server` reads them only with
+`--count-index-reads`. Maintain lists and deletes them (and will write them),
+Query reads them, and Gateway never touches one.
 
 | Call | Role | S3 operation | Grant |
 |---|---|---|---|
-| `put_index` (`crates/ravel-maintain/src/publish.rs`), `CreateIfAbsent` | Maintain | `s3:PutObject` | `MaintainWrite` `t/*/l/cidx/*` |
-| `confirm_existing_index` and `check_winner_index` (same file) HEAD an index | Maintain | `s3:GetObject`; the 404 for an absent index needs `s3:ListBucket` | `MaintainRead` and `MaintainList` `t/*/l/cidx/*` |
+| The index writer of a later release PUTs one, `CreateIfAbsent` | Maintain | `s3:PutObject` | `MaintainWrite` `t/*/l/cidx/*` |
+| The same writer HEADs an index it raced | Maintain | `s3:GetObject`; the 404 for an absent index needs `s3:ListBucket` | `MaintainRead` and `MaintainList` `t/*/l/cidx/*` |
 | `list_cidx_scoped` (unreferenced-part sweep, `sweep.rs`), `physical_sweep` and `bucket_is_empty_but_tombstone` (`retention.rs`) list a shard's or an hour bucket's `cidx/` prefix | Maintain | `s3:ListBucket` | `MaintainList` `s3:prefix` `t/*/l/cidx/*` |
 | The unreferenced-part sweep, the superseded-input sweep and retention delete an index | Maintain | `s3:DeleteObject` | `MaintainDelete` `t/*/l/cidx/*` |
 | `get_range` (`crates/ravel-query/src/count_index_read.rs`) GETs ranges of an index at the key it derives from the catalog's reference; the reader lists nothing | Query | `s3:GetObject`; the 404 for an index a sweep deleted needs `s3:ListBucket` | `QueryRead` and `QueryList` `t/*/l/cidx/*` |
@@ -373,14 +374,15 @@ accepts. `t/*/l/cidx/*` reaches none of them.
 **A deployment that copied `maintain.json` or `query.json` before these grants
 must add them.** Query answers stay correct without them, but:
 
-- Without the Maintain write, where `sys/compat` lets the build run, each
-  index is built, at its full CPU and memory cost, and its PUT is refused. The
-  output is published without an index.
-- Without the Query read, each index read is refused, counted as `corrupt` on
-  `ravel_logs_count_index_outputs_total`, and its output is scanned.
+- Without the Maintain write, nothing changes in this release, which builds no
+  index. The later release that builds one needs it.
+- Without the Query read, where `--count-index-reads` is set, each index read
+  is refused, counted as `corrupt` on `ravel_logs_count_index_outputs_total`,
+  and its output is scanned. A store this release wrote holds no index to
+  read.
 - Without the Maintain list, the sweeps and retention of logs shards list
-  `cidx/` on the logs signal and are refused, whether or not the index build is
-  on. Since 0.39.1 that no longer stops them: they delete everything else, log
+  `cidx/` on the logs signal and are refused, though this release builds no
+  index. Since 0.39.1 that no longer stops them: they delete everything else, log
   a warning per pass and count it in
   `ravel_maintain_count_index_list_refused_total`. Retention keeps each
   tombstone until the list is allowed, so no count index outlives it, and the

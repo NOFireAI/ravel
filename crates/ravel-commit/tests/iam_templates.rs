@@ -11934,12 +11934,12 @@ fn maintain_template_covers_every_unnamed_marker_call() {
 }
 
 /// The maintain role's calls on count indexes (ADR-5255), each against the
-/// real key: `put_index` PUTs one create-if-absent, `confirm_existing_index`
-/// and `check_winner_index` HEAD one (all in
-/// `crates/ravel-maintain/src/publish.rs`), and the unreferenced-part sweep,
+/// real key: the index writer of a later release PUTs one create-if-absent
+/// and HEADs one it raced (this release builds none, and the grants are in
+/// place ahead of it), and the unreferenced-part sweep,
 /// the superseded-input sweep and retention DELETE one. The unreferenced-part
 /// sweep LISTs the shard's or the hour bucket's `cidx/` prefix and retention
-/// the hour bucket's, on the logs signal, whether or not the index build is on.
+/// the hour bucket's, on the logs signal, even where no index is built.
 #[test]
 fn maintain_template_covers_every_count_index_call() {
     let maintain = load_policy("maintain");
