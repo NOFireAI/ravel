@@ -361,6 +361,45 @@ fn assert_not_admitted(err: &SqlError, needle: &str) {
     assert_eq!(err.client_message(), MSG_INTERNAL);
 }
 
+/// A lowered statement, as ES|QL sends, plans at `sql_partition_count` on an
+/// executor that carries an aggregate count, where the equivalent SQL statement
+/// whose caller passes that count is raised.
+#[tokio::test]
+async fn a_lowered_aggregate_keeps_sql_partition_count() {
+    let tenant = tenant_id("acme-logs");
+    let mut config = SqlConfig {
+        aggregate_partition_count: Some(12),
+        ..SqlConfig::default()
+    };
+    config.engine.sql_partition_count = Some(4);
+    let (_store, fixture) = logs_fixture(FaultPlan::empty(), &tenant, config).await;
+
+    let lowered = run_statement(
+        &fixture,
+        &tenant,
+        &unordered_grouped_statement(),
+        &statement_request(),
+    )
+    .await
+    .expect("the programmatic statement runs");
+    assert_eq!(lowered.stats.partitions.planned, 4);
+
+    let req = request(UNORDERED_GROUPED_SQL);
+    let sql = fixture
+        .executor
+        .execute_accounted_aggregate(
+            tenant.hash(),
+            crate::SqlCapabilities::default(),
+            &req,
+            req.now_ns,
+            Some(12),
+            &LiveAccounting::new(),
+        )
+        .await
+        .expect("the SQL equivalent runs");
+    assert_eq!(sql.stats.partitions.planned, 12);
+}
+
 /// The programmatic grouped count returns the rows worked out by hand from
 /// [`RECORDS`], reports the same per-phase accounting as the SQL statement it
 /// is the equivalent of on an identical fixture, and is refused by a request

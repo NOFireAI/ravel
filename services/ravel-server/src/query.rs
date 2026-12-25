@@ -728,6 +728,7 @@ pub fn build_sql_state(
         ravel_sql::IpcryptDeployment::default(),
         None,
         ravel_sql::DEFAULT_FIRST_ATTEMPT_MIN_PARTITIONS,
+        None,
     )
 }
 
@@ -831,16 +832,17 @@ impl ResolvedBulkScanMinBytes {
     }
 }
 
-/// `source` of a `sql_first_attempt_partitions` line whose derived partition
+/// `source` of a `sql_first_attempt_partitions` line whose wider partition
 /// count is below the floor, so the in-memory attempt's final hash exchange is
 /// widened to the floor.
 pub const FIRST_ATTEMPT_SOURCE_DERIVED_FLOOR: &str = "derived-floor";
-/// `source` of a `sql_first_attempt_partitions` line whose derived partition
-/// count is already at or above the floor, so that exchange keeps that count.
+/// `source` of a `sql_first_attempt_partitions` line whose value is a derived
+/// `sql_partition_count` or `sql_aggregate_partition_count` at or above the
+/// floor.
 pub const FIRST_ATTEMPT_SOURCE_DERIVED: &str = "derived";
-/// `source` of a `sql_first_attempt_partitions` line whose partition count was
-/// set by `--sql-partition-count` or the legacy `--fetch-concurrency`, which
-/// turns the floor off.
+/// `source` of a `sql_first_attempt_partitions` line whose value is a count the
+/// operator set, through `--sql-partition-count`,
+/// `--sql-aggregate-partition-count` or the legacy `--fetch-concurrency`.
 pub const FIRST_ATTEMPT_SOURCE_FLAG: &str = "flag";
 
 /// The partition count of the hash exchange under a final grouped aggregate
@@ -853,44 +855,68 @@ pub struct ResolvedFirstAttemptPartitions {
     /// `SqlConfig::first_attempt_min_partitions`: the default floor for a
     /// derived count, `0` (off) for an explicit one.
     pub min_partitions: usize,
-    /// That exchange's partition count: `max(sql_partition_count,
-    /// min_partitions)`.
+    /// The widest that exchange plans: `max(sql_partition_count,
+    /// sql_aggregate_partition_count, min_partitions)`. Only aggregate
+    /// statements have the exchange, and one the aggregate partition rule
+    /// raises plans it at the aggregate count (ADR-1195, issue #5398).
     pub value: usize,
     /// One of the `FIRST_ATTEMPT_SOURCE_*` constants.
     pub source: &'static str,
 }
 
 /// Resolve the in-memory attempt's floor from the resolved
-/// `sql_partition_count` and its `PERF_SOURCE_*` source. A derived count,
-/// including one the loopback cap lowered (`derived-loopback-cap`), keeps
-/// `SqlConfig`'s default floor; a count the operator set, through
-/// `--sql-partition-count` or `--fetch-concurrency`, is planned as given. A
-/// sort-merge spill retry has no hash exchange to widen, so it plans
-/// `sql_partition_count` either way; a bucketed spill retry plans its hash
+/// `sql_partition_count` and its `PERF_SOURCE_*` source, and the exchange's
+/// widest count from it and the resolved `sql_aggregate_partition_count`. A
+/// derived `sql_partition_count`, including one the loopback cap lowered
+/// (`derived-loopback-cap`), keeps `SqlConfig`'s default floor; a count the
+/// operator set, through `--sql-partition-count` or `--fetch-concurrency`, is
+/// planned as given. The aggregate count and its source never move the floor. A
+/// sort-merge spill retry has no hash exchange to widen, so it plans the
+/// statement's own count (the aggregate count for a raised statement,
+/// `sql_partition_count` otherwise) either way; a bucketed spill retry plans its hash
 /// exchange with the first attempt's repartition settings (issue #4075).
 #[cfg(feature = "sql")]
 pub fn resolve_sql_first_attempt_partitions(
     sql_partition_count: usize,
     sql_partition_count_source: &str,
+    sql_aggregate_partition_count: usize,
+    sql_aggregate_partition_count_source: &str,
 ) -> ResolvedFirstAttemptPartitions {
-    let derived = sql_partition_count_source == crate::config::PERF_SOURCE_DERIVED
-        || sql_partition_count_source == crate::config::PERF_SOURCE_DERIVED_LOOPBACK_CAP;
-    if !derived {
-        return ResolvedFirstAttemptPartitions {
-            min_partitions: 0,
-            value: sql_partition_count,
-            source: FIRST_ATTEMPT_SOURCE_FLAG,
-        };
-    }
-    let min_partitions = ravel_sql::DEFAULT_FIRST_ATTEMPT_MIN_PARTITIONS;
-    let source = if sql_partition_count < min_partitions {
+    use crate::config::{
+        PERF_SOURCE_FLAG, PERF_SOURCE_LEGACY_FLAG, PERF_SOURCE_SQL_PARTITION_COUNT,
+    };
+
+    let set_by_operator = |source: &str| {
+        [
+            PERF_SOURCE_FLAG,
+            PERF_SOURCE_LEGACY_FLAG,
+            PERF_SOURCE_SQL_PARTITION_COUNT,
+        ]
+        .contains(&source)
+    };
+    let min_partitions = if set_by_operator(sql_partition_count_source) {
+        0
+    } else {
+        ravel_sql::DEFAULT_FIRST_ATTEMPT_MIN_PARTITIONS
+    };
+    let (widest, widest_source) = if sql_aggregate_partition_count > sql_partition_count {
+        (
+            sql_aggregate_partition_count,
+            sql_aggregate_partition_count_source,
+        )
+    } else {
+        (sql_partition_count, sql_partition_count_source)
+    };
+    let source = if widest < min_partitions {
         FIRST_ATTEMPT_SOURCE_DERIVED_FLOOR
+    } else if set_by_operator(widest_source) {
+        FIRST_ATTEMPT_SOURCE_FLAG
     } else {
         FIRST_ATTEMPT_SOURCE_DERIVED
     };
     ResolvedFirstAttemptPartitions {
         min_partitions,
-        value: sql_partition_count.max(min_partitions),
+        value: widest.max(min_partitions),
         source,
     }
 }
@@ -1796,6 +1822,10 @@ fn sweep_spill_roots(cache_dir: &std::path::Path) -> Vec<LeftSpillRoot> {
 /// from `--cache-bulk-scan-min-bytes` and the read cache's size, installed
 /// via `SqlExecutor::with_cache_bulk_scan_min_bytes`. [`build_sql_state`]
 /// installs `None`, the predicate-free bulk-scan rule alone.
+///
+/// `aggregate_partition_count` is `QueryBudgets::sql_aggregate_partition_count`
+/// (ADR-1195, aggregate partition amendment), set on
+/// `SqlConfig::aggregate_partition_count`. [`build_sql_state`] sets `None`.
 #[cfg(feature = "sql")]
 #[allow(clippy::too_many_arguments)]
 pub fn build_sql_state_with_parquet(
@@ -1821,6 +1851,7 @@ pub fn build_sql_state_with_parquet(
     ipcrypt: ravel_sql::IpcryptDeployment,
     cache_bulk_scan_min_bytes: Option<u64>,
     first_attempt_min_partitions: usize,
+    aggregate_partition_count: Option<usize>,
 ) -> anyhow::Result<crate::sql::SqlState> {
     let external = parquet_profiles.map(|config| {
         let stores = ravel_sql::ProfileStores::new(config.profiles);
@@ -1874,6 +1905,7 @@ pub fn build_sql_state_with_parquet(
         ipcrypt,
         cache_bulk_scan_min_bytes,
         first_attempt_min_partitions,
+        aggregate_partition_count,
     )
 }
 
@@ -1902,6 +1934,7 @@ fn build_sql_state_inner(
     ipcrypt: ravel_sql::IpcryptDeployment,
     cache_bulk_scan_min_bytes: Option<u64>,
     first_attempt_min_partitions: usize,
+    aggregate_partition_count: Option<usize>,
 ) -> anyhow::Result<crate::sql::SqlState> {
     use ravel_query::{LogSegmentFetcher, SegmentFetcher};
     use ravel_sql::{SpanSegmentFetcher, SqlConfig, SqlExecutor};
@@ -1940,6 +1973,10 @@ fn build_sql_state_inner(
         // Issue #4014: the in-memory attempt's partition floor, from
         // `resolve_sql_first_attempt_partitions`; no flag of its own.
         first_attempt_min_partitions,
+        // Issue #5398: from `--sql-aggregate-partition-count`. The one executor
+        // serves every SQL surface, and the HTTP SQL endpoint is the only
+        // reader of this field.
+        aggregate_partition_count,
         // The per-partition TopK's limit ceiling: the shipped default, with
         // no flag, for the same reason as the line above.
         partition_topk_max_limit: SqlConfig::default().partition_topk_max_limit,
@@ -3529,6 +3566,7 @@ mod tests {
             ravel_sql::IpcryptDeployment::default(),
             None,
             ravel_sql::DEFAULT_FIRST_ATTEMPT_MIN_PARTITIONS,
+            None,
         )
         .expect("sql state builds");
         assert_eq!(state.executor.ddl_min_grace_ms(), 7_000);
@@ -3588,6 +3626,7 @@ mod tests {
             ravel_sql::IpcryptDeployment::default(),
             None,
             ravel_sql::DEFAULT_FIRST_ATTEMPT_MIN_PARTITIONS,
+            None,
         )
         .expect("sql state builds");
         assert_eq!(state.executor.ddl_min_grace_ms(), expected_ms);
@@ -3722,6 +3761,7 @@ mod tests {
                 ravel_sql::IpcryptDeployment::default(),
                 None,
                 ravel_sql::DEFAULT_FIRST_ATTEMPT_MIN_PARTITIONS,
+                None,
             )
             .expect("sql state builds")
         };
@@ -4001,6 +4041,7 @@ mod tests {
                 None,
                 // An explicit count, so the floor is off as `start` sets it.
                 0,
+                None,
             )
             .expect("sql state builds");
             let request = ravel_sql::SqlRequest {
@@ -4336,7 +4377,9 @@ mod tests {
     /// Issue #4014: the `sql_first_attempt_partitions` startup line names the
     /// in-memory attempt's partition count and why. The derived count is
     /// `max(8, 2 x cores)`: its 8 on 2 or 4 cores is floored to 16,
-    /// `derived-floor`; its 16 on 8 cores or 32 on 16 cores stands, `derived`;
+    /// `derived-floor`; its 16 on 8 cores stands, `derived`; on 16 cores the
+    /// derived aggregate count of 64 is the wider one, `derived`, and an
+    /// explicit aggregate count above both is `flag` and leaves the floor;
     /// on a loopback store the 384 of 192 cores is capped at 32 (source
     /// `derived-loopback-cap`) and still counts as derived, floor 16, value
     /// 32, `derived`;
@@ -4377,13 +4420,52 @@ mod tests {
                 " setting=\"sql_first_attempt_partitions\" value=16 source=\"derived\"",
             ),
             (
-                "derived 32 on 16 cores",
-                &["ravel-server"][..],
+                "derived 32, and 64 for aggregates, on 16 cores",
+                &[
+                    "ravel-server",
+                    "--store",
+                    "s3",
+                    "--s3-endpoint",
+                    "https://s3.us-east-1.amazonaws.com",
+                ][..],
                 16,
                 16,
-                32,
+                64,
                 FIRST_ATTEMPT_SOURCE_DERIVED,
-                " setting=\"sql_first_attempt_partitions\" value=32 source=\"derived\"",
+                " setting=\"sql_first_attempt_partitions\" value=64 source=\"derived\"",
+            ),
+            (
+                "--sql-aggregate-partition-count 48 over a derived 16",
+                &["ravel-server", "--sql-aggregate-partition-count", "48"][..],
+                8,
+                16,
+                48,
+                FIRST_ATTEMPT_SOURCE_FLAG,
+                " setting=\"sql_first_attempt_partitions\" value=48 source=\"flag\"",
+            ),
+            (
+                "--sql-aggregate-partition-count 4 under the floor",
+                &["ravel-server", "--sql-aggregate-partition-count", "4"][..],
+                2,
+                16,
+                16,
+                FIRST_ATTEMPT_SOURCE_DERIVED_FLOOR,
+                " setting=\"sql_first_attempt_partitions\" value=16 source=\"derived-floor\"",
+            ),
+            (
+                "--sql-partition-count 8 with --sql-aggregate-partition-count 12",
+                &[
+                    "ravel-server",
+                    "--sql-partition-count",
+                    "8",
+                    "--sql-aggregate-partition-count",
+                    "12",
+                ][..],
+                2,
+                0,
+                12,
+                FIRST_ATTEMPT_SOURCE_FLAG,
+                " setting=\"sql_first_attempt_partitions\" value=12 source=\"flag\"",
             ),
             (
                 "loopback derived 384 capped at 32 on 192 cores",
@@ -4423,6 +4505,8 @@ mod tests {
             let resolved = resolve_sql_first_attempt_partitions(
                 budgets.sql_partition_count,
                 budgets.sql_partition_count_source,
+                budgets.sql_aggregate_partition_count,
+                budgets.sql_aggregate_partition_count_source,
             );
             assert_eq!(
                 resolved,
@@ -4470,6 +4554,8 @@ mod tests {
             let first_attempt = resolve_sql_first_attempt_partitions(
                 budgets.sql_partition_count,
                 budgets.sql_partition_count_source,
+                budgets.sql_aggregate_partition_count,
+                budgets.sql_aggregate_partition_count_source,
             );
             let engine = budgets
                 .apply_to_engine(EngineConfig::default())
@@ -4517,6 +4603,7 @@ mod tests {
                 ravel_sql::IpcryptDeployment::default(),
                 None,
                 first_attempt.min_partitions,
+                None,
             )
             .expect("sql state builds");
             let request = ravel_sql::SqlRequest {
@@ -5113,6 +5200,7 @@ mod tests {
             ravel_sql::IpcryptDeployment::default(),
             None,
             ravel_sql::DEFAULT_FIRST_ATTEMPT_MIN_PARTITIONS,
+            None,
         )
         .expect("sql state builds");
         state.executor.config().clone()
@@ -5187,6 +5275,7 @@ mod tests {
             ravel_sql::IpcryptDeployment::default(),
             None,
             first_attempt_min_partitions,
+            None,
         )
         .expect("sql state builds");
         state.executor
@@ -5446,6 +5535,8 @@ mod tests {
         let first_attempt = resolve_sql_first_attempt_partitions(
             budgets.sql_partition_count,
             budgets.sql_partition_count_source,
+            budgets.sql_aggregate_partition_count,
+            budgets.sql_aggregate_partition_count_source,
         );
         let (capture, guard) = capture_info();
         let startup = prepare(

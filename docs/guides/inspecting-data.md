@@ -942,7 +942,13 @@ differ from the HTTP endpoint's plan for data at the edges of the window.
   per-query memory ceiling, so the plan can differ from the server's. Pass
   `--sql-partitions` with the server's `--sql-partition-count` to get the same
   partitioning. `--sql-partitions 0` is refused before any store request, as
-  the server refuses a zero `--sql-partition-count`. A tenant's durable typed attribute columns
+  the server refuses a zero `--sql-partition-count`. A server can plan an
+  aggregate statement at a second, larger count. Pass
+  `--sql-aggregate-partitions` with the `value` of its
+  `setting="sql_aggregate_partition_count"` startup line to plan such a statement
+  at the count `/api/v1/sql` gives it. Other statements keep the
+  `--sql-partitions` count, and `--sql-aggregate-partitions 0` is refused before
+  any store request. A tenant's durable typed attribute columns
   (`typed-attr-column set`) are read from its config record; columns declared
   only by a server's `--typed-attr-column` or `--typed-attr-column-tenant`
   flags are not visible to this command.

@@ -604,6 +604,17 @@ pub struct SqlConfig {
     /// one with `--sql-partition-count` or `--fetch-concurrency`, and has no
     /// flag for it.
     pub first_attempt_min_partitions: usize,
+    /// The partition count of a statement whose aggregates are all exact-typed
+    /// and whose every `logs` scan feeds one (ADR-1195, aggregate partition
+    /// amendment, issue #5398). Default `None`.
+    ///
+    /// Nothing in this crate applies it on its own: a caller passes it to
+    /// [`crate::SqlExecutor::execute_accounted_aggregate`], and a statement run
+    /// through any other entry point plans at `engine.sql_partition_count()`.
+    /// `None`, or a count equal to `sql_partition_count()`, changes no plan.
+    /// ravel-server sets it from `--sql-aggregate-partition-count` and only its
+    /// HTTP SQL endpoint passes it on.
+    pub aggregate_partition_count: Option<usize>,
     /// `LIMIT` ceiling for the per-partition TopK under a row-filtered `logs`
     /// scan (ADR-0093, exact not-equal amendment). `Some(k)` installs
     /// `crate::logs_scan::LogsPartitionTopK` and lets it fire on a global
@@ -698,6 +709,7 @@ impl Default for SqlConfig {
             bounded_groups_max_limit: DEFAULT_BOUNDED_GROUPS_MAX_LIMIT,
             bounded_top_keys_max_limit: DEFAULT_BOUNDED_TOP_KEYS_MAX_LIMIT,
             first_attempt_min_partitions: DEFAULT_FIRST_ATTEMPT_MIN_PARTITIONS,
+            aggregate_partition_count: None,
             partition_topk_max_limit: Some(DEFAULT_PARTITION_TOPK_MAX_LIMIT),
             bucketed_final_aggregation: None,
             // Spill off. See the field doc: this is requirement 9 of #954 (a
