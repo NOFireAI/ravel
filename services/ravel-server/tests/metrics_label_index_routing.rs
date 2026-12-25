@@ -372,10 +372,10 @@ fn catalog_from_flags(store: Arc<dyn ObjectStoreBackend>, flags: &[&str]) -> Arc
             CatalogConfig {
                 shard_count: 1,
                 build_key_index_leaves: cli.fold_key_index_leaves,
-                metrics_label_index: !cli.maintenance.no_fold_metrics_label_index,
-                metrics_series_index: cli.maintenance.fold_metrics_series_index,
+                metrics_label_index: !cli.maintain_fold.no_fold_metrics_label_index,
+                metrics_series_index: cli.maintain_fold.fold_metrics_series_index,
                 metrics_series_index_max_ratio_ppm: cli
-                    .maintenance
+                    .maintain_fold
                     .fold_metrics_series_index_max_ratio_ppm,
                 ..server_catalog_config_base()
             },

@@ -1196,6 +1196,12 @@ struct SqlSpillMergeFlag {
 /// and in an unoptimized build that frame grows by about 8 KB per flag: one
 /// struct holding every flag took about 1.5 MiB of stack to parse. The
 /// `cli_parse_small_stack` test parses on a 512 KiB thread.
+//
+// A plain comment, because the doc comment above is printed by `--help`.
+// A group's frame sits on top of this struct's own, so the parse needs the
+// flags declared here plus the largest group, `ObjectStoreArgs`: a flag added
+// to either raises the peak, and one added to a small group does not. The
+// same test file asserts a floor below 512 KiB.
 #[derive(Debug, Parser)]
 #[command(
     name = "ravel-server",
@@ -1250,8 +1256,8 @@ pub struct Cli {
     #[command(flatten)]
     pub tenant_config: TenantConfigArgs,
 
-    // The fold, maintenance and ingest flags between the groups below stay on
-    // `Cli` itself because ravel-bench's `mcp_walk_expiry` reads them by name.
+    // ravel-bench's `mcp_walk_expiry` and `token_census` read most of the fold,
+    // maintenance and ingest flags declared on `Cli` itself by name.
     /// Disables the per-(tenant, signal) background catalog fold task, which
     /// runs in `--mode maintain` and `--mode all` and nowhere else. The other
     /// two modes refuse this flag at startup rather than ignore it.
@@ -1410,156 +1416,8 @@ pub struct Cli {
     )]
     pub maintain_unit_admission_fraction: f64,
 
-    /// The share of the usable cores the maintenance loop's compaction units
-    /// may use together while this process ingests (`--mode all`; issue
-    /// #3853), rounded up to whole cores: the default 0.375 gives 3 of 8, 2
-    /// of 4 and 6 of 16, and was measured on 8 cores only; 0.25 gives the 2
-    /// of 8 that was the default before. A unit derives its spill, range,
-    /// encode and level worker counts from its part of the share, and at most
-    /// as many units as the share has cores run at once. A logs or audit unit
-    /// whose estimate fits its limit at no grant on the share stays alone on
-    /// the share's cores where the scatter route can take it (the default).
-    /// Where it cannot (`--no-maintain-rlog-scatter`, no scratch directory,
-    /// a stored-size segment target below the memory split target, or a
-    /// bucket for which admission remembers a route refusal, a lifetime
-    /// abandon of a `share_route` run or a lifetime abandon of a run admitted
-    /// on the route price), it runs alone on the least
-    /// core count above the share at which it fits, or on the whole machine
-    /// when it fits at none. The share
-    /// needs unit admission: with
-    /// `--no-maintain-unit-admission` it is off, and a value below 1.0 given
-    /// with that flag is refused at startup. 1.0 gives the units the whole
-    /// machine, as before. `--mode maintain` ignores it and always uses the
-    /// whole machine.
-    #[arg(
-        long,
-        value_name = "FRACTION",
-        default_value_t = ravel_maintain::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
-        value_parser = parse_maintain_cpu_share
-    )]
-    pub maintain_cpu_share: f64,
-
-    /// Bound the CPU-bound steps of a logs or audit compaction unit that the
-    /// scatter route builds to the unit's cores (issue #3853). The spill's
-    /// input decodes and group pushes, and the build's entry listings,
-    /// scratch reads, window steps, part encodes and part read-backs, each
-    /// hold one permit of as many as the unit has cores, and the window step
-    /// runs on the blocking pool, not on an async worker thread. Off by
-    /// default: with the budget on, the build of the unit it was sized on is
-    /// predicted, not measured, to take 393 to 459 s where it took 263 s.
-    /// With the budget on, unit admission prices the k = 1 grant of a unit
-    /// that can take the route under the CPU share with the budgeted route
-    /// model, and every other grant with the two-level model, which does
-    /// not price the budget. The unit's "scatter route
-    /// built the unit" line reports `cpu_budget_cores` (0 when off),
-    /// `cpu_peak_running`, `cpu_wait_ns`, `cpu_busy_ns` (the steps' wall
-    /// time) and `cpu_busy_oncpu_ns` (their threads' on-CPU time over the
-    /// same intervals; 0 off Linux and with the budget off). A unit the
-    /// scatter route builds under the budget alone, without
-    /// `--maintain-unit-cpu-idle-cores`, does not punch holes in the scratch
-    /// it releases, so up to its spill peak can stay on disk until the build
-    /// ends, inside the scratch need admission already reserved. The same
-    /// line reports `scratch_punch` (whether the unit punches),
-    /// `scratch_punch_calls` and `scratch_punch_bytes`. A unit the
-    /// two-level merge builds takes no budget. Refused at startup in a
-    /// process that runs no maintenance loop (`--mode query`, `--mode
-    /// gateway`, or `--mode all --disable-maintenance`).
-    #[arg(long)]
-    pub maintain_unit_cpu_budget: bool,
-
-    /// Let a compaction unit under `--maintain-unit-cpu-budget` also run its
-    /// steps on the cores above its share, at low priority (issue #3853).
-    /// A step that finds every permit of the unit's cores taken may take an
-    /// idle permit, which the process hands out only while both of these
-    /// hold. The steps running under every budgeted unit, on their own
-    /// cores and on idle ones, are fewer than the usable cores. And the
-    /// process's measured CPU leaves at least one idle core beyond the idle
-    /// permits held: the process's CPU from /proc/self/stat over a 250 ms
-    /// window, less the ravel-maint-cpu-N threads' own CPU, is taken from
-    /// the capacity, and a further core is taken off for each share step
-    /// more running now than when that window began. A share step counts
-    /// from its first instruction on its thread to its return, not from when
-    /// its permit was handed out. The capacity is the physical cores that
-    /// the CPUs of the process's affinity mask sit on, capped by the usable
-    /// cores (so by a cgroup CPU quota, floored to whole cores). A window
-    /// whose reads are more than two windows apart gives no measurement,
-    /// and until the first window ends no idle permit is handed out. Off
-    /// Linux the CPU is not measured: units run on their own cores alone,
-    /// as with this flag off, and no pool is started. An idle step runs on
-    /// a pool of `ravel-maint-cpu-N` threads that set themselves to the idle
-    /// scheduling policy (SCHED_IDLE) where the kernel allows it, and to
-    /// nice 19. A part encode or read-back that does so takes no read gate
-    /// permit.
-    /// Nothing reserves the idle cores, so a unit is still planned and
-    /// priced on its own cores alone. The unit's "scatter route built the
-    /// unit" line reports `cpu_idle_cores`, the usable cores less the unit's
-    /// cores (0 when off or off Linux): an upper bound on the idle permits
-    /// the unit could hold, shared with the units beside it. The measured
-    /// capacity, at most the owned physical cores, caps the tier below it.
-    /// The line also reports `cpu_idle_peak_running`,
-    /// `cpu_idle_busy_ns` and `cpu_idle_busy_oncpu_ns`. Requires
-    /// `--maintain-unit-cpu-budget`: without it the process is refused at
-    /// startup. Refused at startup in a process that runs no maintenance
-    /// loop (`--mode query`, `--mode gateway`, or `--mode all
-    /// --disable-maintenance`). Off by default.
-    #[arg(long)]
-    pub maintain_unit_cpu_idle_cores: bool,
-
-    /// Run the CPU-bound steps of a compaction unit held on its CPU share on
-    /// the maintenance CPU pool's low-priority threads (issue #5350). It acts
-    /// on a logs or audit unit that the scatter route builds while this
-    /// process ingests and holds the unit on its CPU share, so on nothing in
-    /// --mode maintain, with a share of 1.0, or for a unit widened for its
-    /// deadline. Such a unit has one permit per usable core, its own. The
-    /// spill's input decodes and group pushes, and the build's entry
-    /// listings, scratch reads, window steps, part encodes and part
-    /// read-backs, each hold one and run on a `ravel-maint-cpu-N` thread at
-    /// low priority; a part encode or read-back takes no read gate permit. The
-    /// pool has one thread per usable core, so a step that holds a permit
-    /// can still wait for a thread. The unit's spill runs up to one worker
-    /// more than the physical cores of the process's affinity mask (counted
-    /// up to the usable cores) where that is above its share and the
-    /// workers fit the unit's memory: 5 on a node of 8 vCPUs on 4 physical
-    /// cores at a share of 3. Its range workers and encode tasks follow the
-    /// share, and its price and admission do not change. Each pool thread
-    /// sets the idle scheduling policy (SCHED_IDLE) and nice 19 on itself;
-    /// when the kernel refuses the policy the thread stays at nice 19 and
-    /// the process logs one warning. Off Linux, and when no pool thread
-    /// could lower its priority, the unit runs as with the flag off and the
-    /// process logs a warning. Refused with --maintain-unit-cpu-budget.
-    /// Neither the idle policy nor a nice value arbitrates the two threads
-    /// of one physical core, so a low-priority step beside ingest on an SMT
-    /// node can slow it. The
-    /// unit's "scatter route built the unit" line reports
-    /// `cpu_low_priority` (true for a unit that ran this way) and
-    /// `cpu_sched_policy` (`sched_idle` when the pool's threads read back
-    /// the idle policy, `nice19` when they read back nice 19 without it, and
-    /// `none` for any other unit), and
-    /// `spill_worker_bound` `physical_cores` for a spill at that count; for
-    /// such a unit `cpu_idle_cores` is its permits,
-    /// `cpu_idle_peak_running` the most held at once, `cpu_idle_busy_ns` and
-    /// `cpu_idle_busy_oncpu_ns` its steps' wall and on-CPU time,
-    /// `cpu_wait_ns` the wait for a permit, and `cpu_budget_cores`,
-    /// `cpu_peak_running`, `cpu_busy_ns` and `cpu_busy_oncpu_ns` are 0.
-    /// Refused at startup in a process that runs no maintenance loop
-    /// (`--mode query`, `--mode gateway`, or `--mode all
-    /// --disable-maintenance`). Off by default.
-    #[arg(long)]
-    pub maintain_unit_cpu_low_priority: bool,
-
-    /// Seconds without an ingest request after which compaction units
-    /// started later may use the whole machine (`--mode all`; issue #3853).
-    /// Every request that asks the in-flight ingest limit for a permit
-    /// counts, admitted or shed. A unit already running keeps the share it
-    /// started with. 0 is refused at startup, since it would widen every
-    /// unit; `--maintain-cpu-share 1.0` turns the share off.
-    #[arg(
-        long,
-        value_name = "SECONDS",
-        default_value_t = 60,
-        value_parser = parse_maintain_ingest_idle_secs
-    )]
-    pub maintain_ingest_idle_secs: u64,
+    #[command(flatten)]
+    pub maintain_cpu: MaintainCpuArgs,
 
     /// Consecutive failed ticks an owned `(tenant, signal, shard)` unit must
     /// accrue, with no intervening success, before it counts toward
@@ -1585,7 +1443,16 @@ pub struct Cli {
     pub background_migrate: bool,
 
     #[command(flatten)]
+    pub maintain_fold: MaintainFoldArgs,
+
+    #[command(flatten)]
     pub maintenance: MaintenanceArgs,
+
+    #[command(flatten)]
+    pub maintain_scratch: MaintainScratchArgs,
+
+    #[command(flatten)]
+    pub maintain_fence: MaintainFenceArgs,
 
     #[command(flatten)]
     pub maintain_scatter: MaintainScatterArgs,
@@ -2260,10 +2127,166 @@ pub struct TenantConfigArgs {
     pub parquet_profiles: Option<PathBuf>,
 }
 
-/// The fold and the maintenance loop (`--mode maintain` and `--mode all`),
-/// apart from the fold and maintenance flags kept on [`Cli`] itself.
+/// The CPU a compaction unit may use: its share of the cores beside ingest,
+/// and the pool its steps run on.
 #[derive(Debug, clap::Args)]
-pub struct MaintenanceArgs {
+pub struct MaintainCpuArgs {
+    /// The share of the usable cores the maintenance loop's compaction units
+    /// may use together while this process ingests (`--mode all`; issue
+    /// #3853), rounded up to whole cores: the default 0.375 gives 3 of 8, 2
+    /// of 4 and 6 of 16, and was measured on 8 cores only; 0.25 gives the 2
+    /// of 8 that was the default before. A unit derives its spill, range,
+    /// encode and level worker counts from its part of the share, and at most
+    /// as many units as the share has cores run at once. A logs or audit unit
+    /// whose estimate fits its limit at no grant on the share stays alone on
+    /// the share's cores where the scatter route can take it (the default).
+    /// Where it cannot (`--no-maintain-rlog-scatter`, no scratch directory,
+    /// a stored-size segment target below the memory split target, or a
+    /// bucket for which admission remembers a route refusal, a lifetime
+    /// abandon of a `share_route` run or a lifetime abandon of a run admitted
+    /// on the route price), it runs alone on the least
+    /// core count above the share at which it fits, or on the whole machine
+    /// when it fits at none. The share
+    /// needs unit admission: with
+    /// `--no-maintain-unit-admission` it is off, and a value below 1.0 given
+    /// with that flag is refused at startup. 1.0 gives the units the whole
+    /// machine, as before. `--mode maintain` ignores it and always uses the
+    /// whole machine.
+    #[arg(
+        long,
+        value_name = "FRACTION",
+        default_value_t = ravel_maintain::cpu_share::DEFAULT_MAINTAIN_CPU_SHARE,
+        value_parser = parse_maintain_cpu_share
+    )]
+    pub maintain_cpu_share: f64,
+
+    /// Bound the CPU-bound steps of a logs or audit compaction unit that the
+    /// scatter route builds to the unit's cores (issue #3853). The spill's
+    /// input decodes and group pushes, and the build's entry listings,
+    /// scratch reads, window steps, part encodes and part read-backs, each
+    /// hold one permit of as many as the unit has cores, and the window step
+    /// runs on the blocking pool, not on an async worker thread. Off by
+    /// default: with the budget on, the build of the unit it was sized on is
+    /// predicted, not measured, to take 393 to 459 s where it took 263 s.
+    /// With the budget on, unit admission prices the k = 1 grant of a unit
+    /// that can take the route under the CPU share with the budgeted route
+    /// model, and every other grant with the two-level model, which does
+    /// not price the budget. The unit's "scatter route
+    /// built the unit" line reports `cpu_budget_cores` (0 when off),
+    /// `cpu_peak_running`, `cpu_wait_ns`, `cpu_busy_ns` (the steps' wall
+    /// time) and `cpu_busy_oncpu_ns` (their threads' on-CPU time over the
+    /// same intervals; 0 off Linux and with the budget off). A unit the
+    /// scatter route builds under the budget alone, without
+    /// `--maintain-unit-cpu-idle-cores`, does not punch holes in the scratch
+    /// it releases, so up to its spill peak can stay on disk until the build
+    /// ends, inside the scratch need admission already reserved. The same
+    /// line reports `scratch_punch` (whether the unit punches),
+    /// `scratch_punch_calls` and `scratch_punch_bytes`. A unit the
+    /// two-level merge builds takes no budget. Refused at startup in a
+    /// process that runs no maintenance loop (`--mode query`, `--mode
+    /// gateway`, or `--mode all --disable-maintenance`).
+    #[arg(long)]
+    pub maintain_unit_cpu_budget: bool,
+
+    /// Let a compaction unit under `--maintain-unit-cpu-budget` also run its
+    /// steps on the cores above its share, at low priority (issue #3853).
+    /// A step that finds every permit of the unit's cores taken may take an
+    /// idle permit, which the process hands out only while both of these
+    /// hold. The steps running under every budgeted unit, on their own
+    /// cores and on idle ones, are fewer than the usable cores. And the
+    /// process's measured CPU leaves at least one idle core beyond the idle
+    /// permits held: the process's CPU from /proc/self/stat over a 250 ms
+    /// window, less the ravel-maint-cpu-N threads' own CPU, is taken from
+    /// the capacity, and a further core is taken off for each share step
+    /// more running now than when that window began. A share step counts
+    /// from its first instruction on its thread to its return, not from when
+    /// its permit was handed out. The capacity is the physical cores that
+    /// the CPUs of the process's affinity mask sit on, capped by the usable
+    /// cores (so by a cgroup CPU quota, floored to whole cores). A window
+    /// whose reads are more than two windows apart gives no measurement,
+    /// and until the first window ends no idle permit is handed out. Off
+    /// Linux the CPU is not measured: units run on their own cores alone,
+    /// as with this flag off, and no pool is started. An idle step runs on
+    /// a pool of `ravel-maint-cpu-N` threads that set themselves to the idle
+    /// scheduling policy (SCHED_IDLE) where the kernel allows it, and to
+    /// nice 19. A part encode or read-back that does so takes no read gate
+    /// permit.
+    /// Nothing reserves the idle cores, so a unit is still planned and
+    /// priced on its own cores alone. The unit's "scatter route built the
+    /// unit" line reports `cpu_idle_cores`, the usable cores less the unit's
+    /// cores (0 when off or off Linux): an upper bound on the idle permits
+    /// the unit could hold, shared with the units beside it. The measured
+    /// capacity, at most the owned physical cores, caps the tier below it.
+    /// The line also reports `cpu_idle_peak_running`,
+    /// `cpu_idle_busy_ns` and `cpu_idle_busy_oncpu_ns`. Requires
+    /// `--maintain-unit-cpu-budget`: without it the process is refused at
+    /// startup. Refused at startup in a process that runs no maintenance
+    /// loop (`--mode query`, `--mode gateway`, or `--mode all
+    /// --disable-maintenance`). Off by default.
+    #[arg(long)]
+    pub maintain_unit_cpu_idle_cores: bool,
+
+    /// Run the CPU-bound steps of a compaction unit held on its CPU share on
+    /// the maintenance CPU pool's low-priority threads (issue #5350). It acts
+    /// on a logs or audit unit that the scatter route builds while this
+    /// process ingests and holds the unit on its CPU share, so on nothing in
+    /// --mode maintain, with a share of 1.0, or for a unit widened for its
+    /// deadline. Such a unit has one permit per usable core, its own. The
+    /// spill's input decodes and group pushes, and the build's entry
+    /// listings, scratch reads, window steps, part encodes and part
+    /// read-backs, each hold one and run on a `ravel-maint-cpu-N` thread at
+    /// low priority; a part encode or read-back takes no read gate permit. The
+    /// pool has one thread per usable core, so a step that holds a permit
+    /// can still wait for a thread. The unit's spill runs up to one worker
+    /// more than the physical cores of the process's affinity mask (counted
+    /// up to the usable cores) where that is above its share and the
+    /// workers fit the unit's memory: 5 on a node of 8 vCPUs on 4 physical
+    /// cores at a share of 3. Its range workers and encode tasks follow the
+    /// share, and its price and admission do not change. Each pool thread
+    /// sets the idle scheduling policy (SCHED_IDLE) and nice 19 on itself;
+    /// when the kernel refuses the policy the thread stays at nice 19 and
+    /// the process logs one warning. Off Linux, and when no pool thread
+    /// could lower its priority, the unit runs as with the flag off and the
+    /// process logs a warning. Refused with --maintain-unit-cpu-budget.
+    /// Neither the idle policy nor a nice value arbitrates the two threads
+    /// of one physical core, so a low-priority step beside ingest on an SMT
+    /// node can slow it. The
+    /// unit's "scatter route built the unit" line reports
+    /// `cpu_low_priority` (true for a unit that ran this way) and
+    /// `cpu_sched_policy` (`sched_idle` when the pool's threads read back
+    /// the idle policy, `nice19` when they read back nice 19 without it, and
+    /// `none` for any other unit), and
+    /// `spill_worker_bound` `physical_cores` for a spill at that count; for
+    /// such a unit `cpu_idle_cores` is its permits,
+    /// `cpu_idle_peak_running` the most held at once, `cpu_idle_busy_ns` and
+    /// `cpu_idle_busy_oncpu_ns` its steps' wall and on-CPU time,
+    /// `cpu_wait_ns` the wait for a permit, and `cpu_budget_cores`,
+    /// `cpu_peak_running`, `cpu_busy_ns` and `cpu_busy_oncpu_ns` are 0.
+    /// Refused at startup in a process that runs no maintenance loop
+    /// (`--mode query`, `--mode gateway`, or `--mode all
+    /// --disable-maintenance`). Off by default.
+    #[arg(long)]
+    pub maintain_unit_cpu_low_priority: bool,
+
+    /// Seconds without an ingest request after which compaction units
+    /// started later may use the whole machine (`--mode all`; issue #3853).
+    /// Every request that asks the in-flight ingest limit for a permit
+    /// counts, admitted or shed. A unit already running keeps the share it
+    /// started with. 0 is refused at startup, since it would widen every
+    /// unit; `--maintain-cpu-share 1.0` turns the share off.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 60,
+        value_parser = parse_maintain_ingest_idle_secs
+    )]
+    pub maintain_ingest_idle_secs: u64,
+}
+
+/// The metrics leaves a fold builds, and the fold cadence a query process
+/// assumes. The other fold flags are on [`Cli`] itself.
+#[derive(Debug, clap::Args)]
+pub struct MaintainFoldArgs {
     /// Turns off the metrics `label_value` leaf. By default, every fold this
     /// process runs with the key-index leaf build on (the default; see
     /// `--no-fold-key-index-leaves`), scheduled and on-demand, also builds
@@ -2327,7 +2350,12 @@ pub struct MaintenanceArgs {
     /// `--fold-interval-secs`'s default. Zero is refused at startup.
     #[arg(long, value_name = "SECS")]
     pub fold_lag_interval_secs: Option<u64>,
+}
 
+/// The maintenance loop's re-verify cadence, its bucket claim lease, and what
+/// a compaction writes.
+#[derive(Debug, clap::Args)]
+pub struct MaintenanceArgs {
     /// Slow safety-net re-verify cadence for the maintenance loop's interior
     /// zone (ADR-0065 decision 3), as a humantime duration (e.g. `6h`). A
     /// terminal interior-zone bucket -- below the frontier, outside the
@@ -2424,7 +2452,13 @@ pub struct MaintenanceArgs {
         action = clap::ArgAction::Set,
     )]
     pub count_index_build: bool,
+}
 
+/// The scratch directory, the two-level RLOG merge that works in it, and the
+/// switch of the scatter route that spills to it. The scatter route's sizing
+/// is in [`MaintainScatterArgs`].
+#[derive(Debug, clap::Args)]
+pub struct MaintainScratchArgs {
     /// The local directory the scatter route and the two-level RLOG merge
     /// (the maintenance loop of `--mode maintain`, and of `--mode all`
     /// without `--disable-maintenance`; ADR-3853) write their scratch under.
@@ -2536,7 +2570,12 @@ pub struct MaintenanceArgs {
         overrides_with = "maintain_rlog_scatter"
     )]
     pub no_maintain_rlog_scatter: bool,
+}
 
+/// The switches of what fences a maintenance write: bucket claims, the format
+/// floor (which an ingest write checks too) and the late-commit cutoff.
+#[derive(Debug, clap::Args)]
+pub struct MaintainFenceArgs {
     /// Whether this process takes bucket claims at all (ADR-1029 decision 5's
     /// escape hatch). `off` is the fleet-wide
     /// fallback for a store whose qualification record predates the CAS
@@ -8600,7 +8639,7 @@ impl Cli {
             ));
         }
         if passed("fold_metrics_series_index_max_ratio_ppm")
-            && !cli.maintenance.fold_metrics_series_index
+            && !cli.maintain_fold.fold_metrics_series_index
         {
             return Err(Self::command().error(
                 clap::error::ErrorKind::ArgumentConflict,
@@ -8643,7 +8682,7 @@ impl Cli {
         // may need, and only admission prices a unit and widens it past the
         // share, so a share without admission is refused, not ignored.
         if passed("maintain_cpu_share")
-            && cli.maintain_cpu_share < 1.0
+            && cli.maintain_cpu.maintain_cpu_share < 1.0
             && !cli.maintain_unit_admission
         {
             return Err(Self::command().error(
@@ -8654,7 +8693,7 @@ impl Cli {
                      prices a compaction unit or widens one the share would hold past \
                      max_compaction_lifetime. Drop --no-maintain-unit-admission, or drop \
                      --maintain-cpu-share (the share is then off) or set it to 1.0.",
-                    cli.maintain_cpu_share
+                    cli.maintain_cpu.maintain_cpu_share
                 ),
             ));
         }
@@ -9374,8 +9413,8 @@ impl Cli {
             return None;
         }
         Some(ravel_maintain::cpu_share::CpuSharePolicy::new(
-            self.maintain_cpu_share,
-            Duration::from_secs(self.maintain_ingest_idle_secs),
+            self.maintain_cpu.maintain_cpu_share,
+            Duration::from_secs(self.maintain_cpu.maintain_ingest_idle_secs),
             Arc::new(ravel_maintain::cpu_share::IngestActivity::new(Arc::new(
                 crate::maintain::WallClock,
             ))),
@@ -9396,7 +9435,7 @@ impl Cli {
     pub fn maintain_cpu_share_off_without_admission(&self) -> bool {
         self.maintain_cpu_share_applies()
             && !self.maintain_unit_admission
-            && self.maintain_cpu_share < 1.0
+            && self.maintain_cpu.maintain_cpu_share < 1.0
     }
 
     /// Whether this process runs the maintenance loop (compaction, retention,
@@ -9593,10 +9632,10 @@ impl Cli {
             fold_interval: std::time::Duration::from_secs(self.fold_interval_secs),
             build_key_index_leaves: self.fold_key_index_leaves,
             key_index_build_max_pairs: self.fold_key_index_build_max_pairs,
-            metrics_label_index: !self.maintenance.no_fold_metrics_label_index,
-            metrics_series_index: self.maintenance.fold_metrics_series_index,
+            metrics_label_index: !self.maintain_fold.no_fold_metrics_label_index,
+            metrics_series_index: self.maintain_fold.fold_metrics_series_index,
             metrics_series_index_max_ratio_ppm: self
-                .maintenance
+                .maintain_fold
                 .fold_metrics_series_index_max_ratio_ppm,
         }
     }
@@ -9855,7 +9894,7 @@ impl Cli {
                 },
             },
             fold_lag_interval: self
-                .maintenance
+                .maintain_fold
                 .fold_lag_interval_secs
                 .map(Duration::from_secs),
             sql_spill: SqlSpillSettings {
@@ -10371,7 +10410,7 @@ impl Cli {
         let Some(bytes) = self.maintain_scatter.maintain_scatter_group_memory_bytes else {
             return Ok(None);
         };
-        if self.maintenance.no_maintain_rlog_scatter {
+        if self.maintain_scratch.no_maintain_rlog_scatter {
             anyhow::bail!(
                 "--maintain-scatter-group-memory-bytes has no effect with \
                  --no-maintain-rlog-scatter: only the scatter route's spill reads it. Drop one \
@@ -10628,15 +10667,15 @@ impl Cli {
             interior_reverify_ns,
             audit_retention_window_ns,
             alert_retention_window_ns,
-            coordination: self.maintenance.maintain_claims.mode(),
+            coordination: self.maintain_fence.maintain_claims.mode(),
             claim_lease_duration,
             claim_min_input_bytes,
             rlog_zstd_level,
             format_floor: Some(ravel_ingest::FormatFloorPolicy::new(
-                self.maintenance.write_below_format_floor,
+                self.maintain_fence.write_below_format_floor,
                 ravel_ingest::format_floor_metrics(),
             )),
-            late_commit_fence: self.maintenance.late_commit_fence.mode(),
+            late_commit_fence: self.maintain_fence.late_commit_fence.mode(),
             emit_declared_stat_aggregates: self.emit_declared_stat_aggregates,
             // Each compaction unit whose merge started logs its own store
             // requests, wire bytes and request latency by phase (issue #3853).
@@ -10682,29 +10721,33 @@ impl Cli {
         }));
         if self.maintain_cpu_share_off_without_admission() {
             tracing::warn!(
-                maintain_cpu_share = self.maintain_cpu_share,
+                maintain_cpu_share = self.maintain_cpu.maintain_cpu_share,
                 "maintenance CPU share is off because unit admission is off \
                  (--no-maintain-unit-admission): compaction units derive their \
                  workers from the whole machine while this process ingests"
             );
         }
-        if self.maintain_unit_cpu_idle_cores && !self.maintain_unit_cpu_budget {
+        if self.maintain_cpu.maintain_unit_cpu_idle_cores
+            && !self.maintain_cpu.maintain_unit_cpu_budget
+        {
             anyhow::bail!(
                 "--maintain-unit-cpu-idle-cores requires --maintain-unit-cpu-budget: the idle \
                  cores are a second tier of the unit CPU budget, and without the budget a \
                  compaction unit's steps are not bounded at all"
             );
         }
-        if self.maintain_unit_cpu_low_priority && self.maintain_unit_cpu_budget {
+        if self.maintain_cpu.maintain_unit_cpu_low_priority
+            && self.maintain_cpu.maintain_unit_cpu_budget
+        {
             anyhow::bail!(
                 "--maintain-unit-cpu-low-priority cannot be given with --maintain-unit-cpu-budget: \
                  the budget holds a compaction unit's steps to its cores on the default threads, \
                  and the low-priority pool runs them with no such cap"
             );
         }
-        config.rlog_unit_cpu_budget = self.maintain_unit_cpu_budget;
-        config.rlog_unit_cpu_idle_cores = self.maintain_unit_cpu_idle_cores;
-        config.rlog_unit_cpu_low_priority = self.maintain_unit_cpu_low_priority;
+        config.rlog_unit_cpu_budget = self.maintain_cpu.maintain_unit_cpu_budget;
+        config.rlog_unit_cpu_idle_cores = self.maintain_cpu.maintain_unit_cpu_idle_cores;
+        config.rlog_unit_cpu_low_priority = self.maintain_cpu.maintain_unit_cpu_low_priority;
         self.apply_maintain_scratch(&mut config)?;
         tracing::info!(
             setting = "rlog_l1_part_memory_target_bytes",
@@ -10789,10 +10832,10 @@ impl Cli {
         if !self.runs_maintenance() {
             return None;
         }
-        if let Some(dir) = &self.maintenance.maintain_scratch_dir {
+        if let Some(dir) = &self.maintain_scratch.maintain_scratch_dir {
             return Some((dir.clone(), MaintainScratchDirSource::Configured));
         }
-        (!self.maintenance.no_maintain_scratch_dir).then(|| {
+        (!self.maintain_scratch.no_maintain_scratch_dir).then(|| {
             (
                 default_maintain_scratch_dir(temp_dir, pid, suffix),
                 MaintainScratchDirSource::Default,
@@ -10814,7 +10857,7 @@ impl Cli {
         &self,
         config: &mut ravel_maintain::CompactorConfig,
     ) -> anyhow::Result<()> {
-        let m = &self.maintenance;
+        let m = &self.maintain_scratch;
         let scratch_dir = self.resolve_maintain_scratch_dir().map(|(dir, _)| dir);
         if scratch_dir.is_none() {
             for (set, flag) in [
@@ -11083,7 +11126,7 @@ impl Cli {
             }
         }
 
-        if self.maintenance.fold_lag_interval_secs == Some(0) {
+        if self.maintain_fold.fold_lag_interval_secs == Some(0) {
             anyhow::bail!(
                 "--fold-lag-interval-secs '0' names a fold that runs back to back with no \
                  pause, which --fold-interval-secs refuses, so no maintain tier runs one. Set \
@@ -11517,7 +11560,7 @@ impl Cli {
             );
         }
         if !self.runs_maintenance() {
-            let m = &self.maintenance;
+            let m = &self.maintain_scratch;
             for (set, flag) in [
                 (m.maintain_scratch_dir.is_some(), "--maintain-scratch-dir"),
                 (m.no_maintain_scratch_dir, "--no-maintain-scratch-dir"),
@@ -11539,13 +11582,16 @@ impl Cli {
                         .is_some(),
                     "--maintain-metadata-read-concurrency",
                 ),
-                (self.maintain_unit_cpu_budget, "--maintain-unit-cpu-budget"),
                 (
-                    self.maintain_unit_cpu_idle_cores,
+                    self.maintain_cpu.maintain_unit_cpu_budget,
+                    "--maintain-unit-cpu-budget",
+                ),
+                (
+                    self.maintain_cpu.maintain_unit_cpu_idle_cores,
                     "--maintain-unit-cpu-idle-cores",
                 ),
                 (
-                    self.maintain_unit_cpu_low_priority,
+                    self.maintain_cpu.maintain_unit_cpu_low_priority,
                     "--maintain-unit-cpu-low-priority",
                 ),
             ] {
@@ -12012,7 +12058,7 @@ impl Cli {
         check_gc_max_flush_lifetime_floor(self.gc.gc_max_flush_lifetime.as_deref(), configured_ns)?;
         check_fenced_gc_max_flush_lifetime(
             self.runs_maintenance(),
-            self.maintenance.late_commit_fence,
+            self.maintain_fence.late_commit_fence,
             self.gc.gc_max_flush_lifetime.as_deref(),
             configured_ns,
         )?;
@@ -14835,7 +14881,7 @@ mod tests {
                     panic!("--mode {mode} (leaves {leaves}) starts without the flag: {err}")
                 });
                 assert!(
-                    !cli.maintenance.no_fold_metrics_label_index,
+                    !cli.maintain_fold.no_fold_metrics_label_index,
                     "--mode {mode}: the metrics label index is on by default"
                 );
                 assert_eq!(cli.fold_key_index_leaves, leaves);
@@ -14843,12 +14889,12 @@ mod tests {
                 let cli = Cli::parse_validated_from(args).unwrap_or_else(|err| {
                     panic!("--mode {mode} (leaves {leaves}) must accept the opt-out: {err}")
                 });
-                assert!(cli.maintenance.no_fold_metrics_label_index);
+                assert!(cli.maintain_fold.no_fold_metrics_label_index);
             }
         }
         let cli = Cli::parse_validated_from(["ravel-server", "--mode", "gateway"])
             .expect("a gateway starts without the opt-out");
-        assert!(!cli.maintenance.no_fold_metrics_label_index);
+        assert!(!cli.maintain_fold.no_fold_metrics_label_index);
         let err = Cli::parse_validated_from([
             "ravel-server",
             "--mode",
@@ -14873,12 +14919,12 @@ mod tests {
             let mut args = vec!["ravel-server", "--mode", mode];
             let cli = Cli::parse_validated_from(args.clone())
                 .unwrap_or_else(|err| panic!("--mode {mode} starts without the flag: {err}"));
-            assert!(!cli.maintenance.fold_metrics_series_index);
+            assert!(!cli.maintain_fold.fold_metrics_series_index);
             assert!(!cli.fold_task_config().metrics_series_index);
             args.push("--fold-metrics-series-index");
             let cli = Cli::parse_validated_from(args)
                 .unwrap_or_else(|err| panic!("--mode {mode} must accept the opt-in: {err}"));
-            assert!(cli.maintenance.fold_metrics_series_index);
+            assert!(cli.maintain_fold.fold_metrics_series_index);
             assert!(cli.fold_task_config().metrics_series_index);
         }
         let err = Cli::parse_validated_from([
@@ -14907,7 +14953,7 @@ mod tests {
             let cli = Cli::parse_validated_from(["ravel-server", "--mode", mode])
                 .unwrap_or_else(|err| panic!("--mode {mode} starts without the flag: {err}"));
             assert_eq!(
-                cli.maintenance.fold_metrics_series_index_max_ratio_ppm,
+                cli.maintain_fold.fold_metrics_series_index_max_ratio_ppm,
                 10_000
             );
             assert_eq!(
@@ -14925,7 +14971,7 @@ mod tests {
                 ])
                 .unwrap_or_else(|err| panic!("--mode {mode} must accept {FLAG} {value}: {err}"));
                 assert_eq!(
-                    cli.maintenance.fold_metrics_series_index_max_ratio_ppm,
+                    cli.maintain_fold.fold_metrics_series_index_max_ratio_ppm,
                     expected
                 );
                 assert_eq!(
@@ -15028,7 +15074,7 @@ mod tests {
             "900",
         ])
         .expect("--mode query accepts --fold-lag-interval-secs");
-        assert_eq!(cli.maintenance.fold_lag_interval_secs, Some(900));
+        assert_eq!(cli.maintain_fold.fold_lag_interval_secs, Some(900));
         cli.validate().expect("a positive interval validates");
 
         let err = Cli::parse_validated_from([
@@ -15048,7 +15094,7 @@ mod tests {
 
         let cli = Cli::parse_validated_from(["ravel-server", "--mode", "query"])
             .expect("a query process that names no fold-lag interval starts");
-        assert_eq!(cli.maintenance.fold_lag_interval_secs, None);
+        assert_eq!(cli.maintain_fold.fold_lag_interval_secs, None);
     }
 
     /// A zero (or negative) `--gc-*` duration must be rejected at parse time,
@@ -20977,9 +21023,11 @@ mod tests {
         assert_eq!(share(&["--mode", "gateway"]), None);
 
         let parsed = cli(&[]);
-        assert_eq!(parsed.maintain_ingest_idle_secs, 60);
+        assert_eq!(parsed.maintain_cpu.maintain_ingest_idle_secs, 60);
         assert_eq!(
-            cli(&["--maintain-ingest-idle-secs", "1"]).maintain_ingest_idle_secs,
+            cli(&["--maintain-ingest-idle-secs", "1"])
+                .maintain_cpu
+                .maintain_ingest_idle_secs,
             1
         );
         let err = Cli::try_parse_from(["ravel-server", "--maintain-ingest-idle-secs", "0"])
@@ -21003,7 +21051,7 @@ mod tests {
     #[test]
     fn maintain_cpu_share_defaults_to_three_of_eight() {
         assert_eq!(
-            cli(&[]).maintain_cpu_share.to_bits(),
+            cli(&[]).maintain_cpu.maintain_cpu_share.to_bits(),
             0.375_f64.to_bits(),
             "the parsed default --maintain-cpu-share is 0.375"
         );
@@ -21034,7 +21082,7 @@ mod tests {
             let on = compactor(&["--mode", mode, "--maintain-unit-cpu-budget"]).expect("resolve");
             assert!(on.rlog_unit_cpu_budget, "--mode {mode}");
         }
-        assert!(!cli(&[]).maintain_unit_cpu_budget);
+        assert!(!cli(&[]).maintain_cpu.maintain_unit_cpu_budget);
         let err = Cli::try_parse_from(["ravel-server", "--maintain-unit-cpu-budget", "true"])
             .expect_err("the flag takes no value");
         assert!(err.to_string().contains("unexpected argument"), "{err}");
@@ -21082,7 +21130,10 @@ mod tests {
             );
         }
         let defaults = cli(&[]);
-        assert!(!defaults.maintain_unit_cpu_budget && !defaults.maintain_unit_cpu_idle_cores);
+        assert!(
+            !defaults.maintain_cpu.maintain_unit_cpu_budget
+                && !defaults.maintain_cpu.maintain_unit_cpu_idle_cores
+        );
         let err = Cli::try_parse_from(["ravel-server", "--maintain-unit-cpu-idle-cores", "true"])
             .expect_err("the flag takes no value");
         assert!(err.to_string().contains("unexpected argument"), "{err}");
@@ -21130,7 +21181,7 @@ mod tests {
             let refused = compactor(&with_idle).expect_err("refused with the budget");
             assert_eq!(refused.to_string(), REFUSED, "--mode {mode}, idle cores");
         }
-        assert!(!cli(&[]).maintain_unit_cpu_low_priority);
+        assert!(!cli(&[]).maintain_cpu.maintain_unit_cpu_low_priority);
         let err = Cli::try_parse_from(["ravel-server", "--maintain-unit-cpu-low-priority", "true"])
             .expect_err("the flag takes no value");
         assert!(err.to_string().contains("unexpected argument"), "{err}");
@@ -22968,19 +23019,19 @@ mod tests {
     #[test]
     fn maintain_claims_flag_defaults_on_and_maps_to_coordination() {
         assert_eq!(
-            cli(&[]).maintenance.maintain_claims.mode(),
+            cli(&[]).maintain_fence.maintain_claims.mode(),
             ravel_maintain::config::Coordination::On
         );
         assert_eq!(
             cli(&["--maintain-claims", "off"])
-                .maintenance
+                .maintain_fence
                 .maintain_claims
                 .mode(),
             ravel_maintain::config::Coordination::Off
         );
         assert_eq!(
             cli(&["--maintain-claims", "on"])
-                .maintenance
+                .maintain_fence
                 .maintain_claims
                 .mode(),
             ravel_maintain::config::Coordination::On
