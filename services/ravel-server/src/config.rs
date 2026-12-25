@@ -465,6 +465,12 @@ impl StrictFlushPolicy {
 /// carries no non-empty `x-ravel-idempotency-key`.
 /// `ingest_mode::resolve_write_mode` is the one place that applies it.
 /// Prometheus Remote Write ignores it.
+///
+/// It also carries `--required-ingest-mode strict` (ADR-5479 decision 3), as
+/// [`Self::RequiredStrict`]: a requirement leaves the default nothing to
+/// decide, so one value holds both flags and every reader of the default gets
+/// the requirement with it. Match on it exhaustively: a comparison with
+/// [`Self::Strict`] reads a requirement as buffered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum DefaultIngestMode {
     /// Acknowledge once the write is admitted to memory. A crash can lose
@@ -475,14 +481,44 @@ pub enum DefaultIngestMode {
     /// Acknowledge once the data object and its commit record are in object
     /// storage, under `--strict-flush-policy`.
     Strict,
+    /// `--required-ingest-mode strict`: as [`Self::Strict`], and a request
+    /// that names `buffered` is strict too. Set by
+    /// [`RequiredIngestMode::over`]; `--default-ingest-mode` does not accept
+    /// it.
+    #[value(skip)]
+    RequiredStrict,
 }
 
 impl DefaultIngestMode {
-    /// The flag value as an operator spells it.
+    /// The `default_ingest_mode` field of the startup line: the flag value as
+    /// an operator spells it, or `required-strict` under a requirement.
     pub fn as_str(self) -> &'static str {
         match self {
             DefaultIngestMode::Buffered => "buffered",
             DefaultIngestMode::Strict => "strict",
+            DefaultIngestMode::RequiredStrict => "required-strict",
+        }
+    }
+}
+
+/// The `--required-ingest-mode` values (ADR-5479 decision 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum RequiredIngestMode {
+    /// The request's header, its idempotency key and `--default-ingest-mode`
+    /// decide.
+    #[default]
+    None,
+    /// Every OTLP and OTAP request is strict.
+    Strict,
+}
+
+impl RequiredIngestMode {
+    /// The one value the process resolves modes under: `default`, or
+    /// [`DefaultIngestMode::RequiredStrict`] whatever `default` is.
+    pub fn over(self, default: DefaultIngestMode) -> DefaultIngestMode {
+        match self {
+            RequiredIngestMode::None => default,
+            RequiredIngestMode::Strict => DefaultIngestMode::RequiredStrict,
         }
     }
 }
@@ -1592,9 +1628,11 @@ pub struct Cli {
     /// gRPC and OTAP, the `x-ravel-ingest-mode` header values
     /// `strict-arrival` and `strict-aged` override this flag for one
     /// request (on OTAP, for one stream); every other request resolved to
-    /// strict uses it (`strict`, an unknown, empty or unreadable value, and a
+    /// strict uses it (`strict`, an unknown, empty or unreadable value, a
     /// request without the header that `--default-ingest-mode strict` or an
-    /// idempotency key makes strict), and `buffered` is unaffected. Prometheus Remote Write
+    /// idempotency key makes strict, and a request that
+    /// `--required-ingest-mode strict` makes strict), and a buffered write is
+    /// unaffected. Prometheus Remote Write
     /// reads no header and always uses this flag.
     #[arg(
         long = "strict-flush-policy",
@@ -1619,7 +1657,8 @@ pub struct Cli {
     /// storage, as every request without a header was answered before
     /// ADR-5361; it is the setting for no acknowledged loss in a crash. A
     /// request's `x-ravel-ingest-mode` header overrides this flag in both
-    /// directions, a header value Ravel does not know (an empty or unreadable
+    /// directions unless `--required-ingest-mode strict` is set, which
+    /// overrides both, a header value Ravel does not know (an empty or unreadable
     /// one included) or the header repeated with different values is strict,
     /// and a request with a non-empty `x-ravel-idempotency-key` and no mode
     /// header is strict. Prometheus Remote Write ignores this flag and is
@@ -4022,6 +4061,33 @@ pub struct IngestArgs {
         action = clap::ArgAction::Set,
     )]
     pub logs_direct_decode: bool,
+
+    #[command(flatten)]
+    pub required_mode: RequiredIngestModeArgs,
+}
+
+/// The acknowledgement mode the process requires, flattened into
+/// [`IngestArgs`] so that `Cli`'s own parse frame does not grow.
+#[derive(Debug, clap::Args)]
+pub struct RequiredIngestModeArgs {
+    /// The acknowledgement mode every OTLP and OTAP request gets, whatever it
+    /// asks for (ADR-5479 decision 3). `none` (the default) requires nothing:
+    /// the request's `x-ravel-ingest-mode` header, its idempotency key and
+    /// `--default-ingest-mode` decide. `strict` overrides
+    /// `--default-ingest-mode` and a request's `buffered` header: such a
+    /// request is accepted, not refused, answers once the data object and its
+    /// commit record are in object storage under `--strict-flush-policy`, and
+    /// counts on `ravel_ingest_acknowledgements_total` with
+    /// `source="required"`. Any other value, an empty one included, refuses
+    /// startup. Prometheus Remote Write is always strict and ignores this
+    /// flag
+    #[arg(
+        long = "required-ingest-mode",
+        value_enum,
+        env = "RAVEL_REQUIRED_INGEST_MODE",
+        default_value_t = RequiredIngestMode::None
+    )]
+    pub required_ingest_mode: RequiredIngestMode,
 }
 
 /// The MCP endpoint.
@@ -9653,6 +9719,15 @@ impl Cli {
         }
     }
 
+    /// The one mode value the process resolves requests under:
+    /// `--default-ingest-mode`, overridden by `--required-ingest-mode strict`.
+    pub fn process_ingest_mode(&self) -> DefaultIngestMode {
+        self.ingest
+            .required_mode
+            .required_ingest_mode
+            .over(self.default_ingest_mode)
+    }
+
     /// Resolve `--audit-mode`, `--audit-max-batch`, and `--audit-max-age` into
     /// a pipeline config (ADR-0062 decision 2b), or `None` under
     /// `--audit-mode off`, which spawns no pipeline. `--audit-max-batch`/
@@ -13576,9 +13651,66 @@ mod tests {
                 .expect("known value parses");
             assert_eq!(cli.default_ingest_mode, want, "{raw}");
         }
-        for refused in ["strict-aged", "strict-arrival", "Strict", "bogus", ""] {
+        for refused in [
+            "strict-aged",
+            "strict-arrival",
+            "Strict",
+            "bogus",
+            "",
+            // Set by `--required-ingest-mode` alone.
+            "required-strict",
+            "strict-required",
+            "RequiredStrict",
+        ] {
             assert!(
                 Cli::try_parse_from(["ravel-server", "--default-ingest-mode", refused]).is_err(),
+                "{refused:?} must be refused"
+            );
+        }
+        let values: Vec<_> = DefaultIngestMode::value_variants()
+            .iter()
+            .map(|value| value.as_str())
+            .collect();
+        assert_eq!(values, ["buffered", "strict"], "the values the flag offers");
+        assert_eq!(DefaultIngestMode::RequiredStrict.to_possible_value(), None);
+    }
+
+    #[test]
+    fn required_ingest_mode_defaults_to_none_and_overrides_the_default_mode() {
+        use DefaultIngestMode as D;
+        use RequiredIngestMode as R;
+        use clap::CommandFactory;
+
+        let cli = Cli::try_parse_from(["ravel-server"]).expect("defaults parse");
+        assert_eq!(cli.ingest.required_mode.required_ingest_mode, R::None);
+        let env = Cli::command()
+            .get_arguments()
+            .find(|a| a.get_id() == "required_ingest_mode")
+            .map(|a| a.get_env().map(|env| env.to_os_string()))
+            .expect("flag is defined");
+        assert_eq!(
+            env,
+            Some(std::ffi::OsString::from("RAVEL_REQUIRED_INGEST_MODE"))
+        );
+        for (required, default, want) in [
+            ("none", "buffered", D::Buffered),
+            ("none", "strict", D::Strict),
+            ("strict", "buffered", D::RequiredStrict),
+            ("strict", "strict", D::RequiredStrict),
+        ] {
+            let cli = Cli::try_parse_from([
+                "ravel-server",
+                "--required-ingest-mode",
+                required,
+                "--default-ingest-mode",
+                default,
+            ])
+            .expect("known values parse");
+            assert_eq!(cli.process_ingest_mode(), want, "{required} over {default}");
+        }
+        for refused in ["buffered", "strict-aged", "None", "Strict", "bogus", ""] {
+            assert!(
+                Cli::try_parse_from(["ravel-server", "--required-ingest-mode", refused]).is_err(),
                 "{refused:?} must be refused"
             );
         }
