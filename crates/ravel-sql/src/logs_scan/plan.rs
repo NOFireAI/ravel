@@ -46,6 +46,41 @@ pub(super) struct PlanCounts {
     /// The tier-2 router's figures (ADR-3692 decision 4), published once by
     /// partition 0; `None` for a scan that did not route.
     pub(super) route_figures: Option<RoutedFigures>,
+    /// What [`skips_sub_bound_plans`] compared for this plan and what it
+    /// answered.
+    sub_bound: SubBoundPlans,
+}
+
+/// The comparison behind [`skips_sub_bound_plans`] and its answer, reported
+/// in [`crate::executor::LogsPlanRoute`] (ADR-5480 decision 7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SubBoundPlans {
+    /// The scan's sub-bound segments.
+    segments: usize,
+    /// How many of them the scan needs to open them unplanned.
+    needed: usize,
+    /// Whether it opens them unplanned.
+    skipped: bool,
+}
+
+impl SubBoundPlans {
+    /// Add this scan's comparison to `metrics`. A scan with no sub-bound
+    /// segment had nothing to route and adds nothing.
+    fn record(self, metrics: &ExecutionPlanMetricsSet) {
+        if self.segments == 0 {
+            return;
+        }
+        let add = |name: &'static str, n: usize| {
+            MetricBuilder::new(metrics).global_counter(name).add(n);
+        };
+        add(METRIC_SUB_BOUND_SEGMENTS, self.segments);
+        add(METRIC_SUB_BOUND_NEEDED, self.needed);
+        if self.skipped {
+            add(METRIC_SUB_BOUND_PLANS_SKIPPED, 1);
+        } else {
+            add(METRIC_SUB_BOUND_PLANS_KEPT, 1);
+        }
+    }
 }
 
 /// What a routed logs scan reports in `stats.keyIndex`.
@@ -391,7 +426,8 @@ pub(super) type CountsFuture = Pin<Box<dyn Future<Output = DFResult<Arc<PlanCoun
 /// route again and the statement's routing figures and process totals move
 /// once. `topk` is the direction of the confirmed `ts` TopK the scan feeds
 /// ([`LogsScanExec::active_topk`]), if any; with `stripe_blocks` it selects
-/// [`global_order`] in that direction.
+/// [`global_order`] in that direction. The pass that fills `cell` records its
+/// [`SubBoundPlans`] in `metrics`; a failed or cancelled one records nothing.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_counts_future(
     cell: Arc<OnceCell<Arc<PlanCounts>>>,
@@ -402,6 +438,7 @@ pub(super) fn plan_counts_future(
     stripe_blocks: bool,
     topk: Option<TopKDirection>,
     plan_init_elapsed: Time,
+    metrics: ExecutionPlanMetricsSet,
 ) -> CountsFuture {
     Box::pin(async move {
         let counts = cell
@@ -419,6 +456,9 @@ pub(super) fn plan_counts_future(
                 )
                 .await;
                 plan_init_elapsed.add_elapsed(started);
+                if let Ok(counts) = &counts {
+                    counts.sub_bound.record(&metrics);
+                }
                 counts
             })
             .await?;
@@ -648,7 +688,7 @@ fn skips_sub_bound_plans(
     routes: &[Option<SegmentRoute>],
     target_partitions: usize,
     threshold_route: bool,
-) -> bool {
+) -> SubBoundPlans {
     let sub_bound = segments
         .iter()
         .zip(routes)
@@ -667,7 +707,11 @@ fn skips_sub_bound_plans(
     } else {
         target_partitions.max(1)
     };
-    sub_bound >= needed
+    SubBoundPlans {
+        segments: sub_bound,
+        needed,
+        skipped: sub_bound >= needed,
+    }
 }
 
 /// Whether the tier-2 router's answer for `seg` takes it off the unplanned
@@ -903,13 +947,14 @@ async fn compute_plan_counts(
     let mut unplanned = vec![false; segments.len()];
     let mut probed = vec![false; segments.len()];
     let mut key_index = KeyIndexPruning::default();
-    let skip_sub_bound = skips_sub_bound_plans(
+    let sub_bound = skips_sub_bound_plans(
         ctx,
         segments,
         routes,
         plan_concurrency,
         threshold_route(stripe_blocks, topk).is_some(),
     );
+    let skip_sub_bound = sub_bound.skipped;
     for (idx, seg) in segments.iter().enumerate() {
         // Refuse an unreadable version BEFORE the plan probe, not after. This
         // is a second entry point into the fetch layer alongside the three
@@ -1154,6 +1199,7 @@ async fn compute_plan_counts(
         stripe_blocks,
         topk,
     );
+    counts.sub_bound = sub_bound;
     counts.deferred = deferred;
     counts.probed = probed;
     counts.route_figures = figures.map(|route| RoutedFigures {
@@ -1212,6 +1258,7 @@ impl PlanCounts {
             key_index,
             deferred: None,
             route_figures: None,
+            sub_bound: SubBoundPlans::default(),
         }
     }
 
@@ -4998,6 +5045,7 @@ mod carried_directory_reservation_tests {
                 true,
                 None,
                 Time::new(),
+                ExecutionPlanMetricsSet::new(),
             )
         };
 
@@ -5349,6 +5397,7 @@ mod carried_directory_reservation_tests {
             global: None,
             key_index: KeyIndexPruning::default(),
             route_figures: None,
+            sub_bound: SubBoundPlans::default(),
             deferred: None,
         };
         assert!(exec.counts.set(Arc::new(counts)).is_ok());

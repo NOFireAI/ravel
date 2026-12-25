@@ -785,15 +785,17 @@ pub struct RunAccounting {
     /// that did not late materialize.
     #[serde(default)]
     pub fetch_amplification_phase2: f64,
-    /// Logs-scan fast-path segment opens this run resolved to the WHOLE-OBJECT
-    /// read: `QueryAccountingSnapshot::logs_whole_object_opens` (ADR-0904).
+    /// Logs-scan segment opens this run resolved to the WHOLE-OBJECT read, on
+    /// the fast path and on the unplanned route:
+    /// `QueryAccountingSnapshot::logs_whole_object_opens` (ADR-0904).
     ///
     /// The unit is a SEGMENT OPEN, not a statement and not a request. One
     /// statement spanning several segments contributes one open per segment and
     /// can take both routes within the single query, so this and
     /// [`Self::logs_ranged_opens`] each count segments, and their sum is the
-    /// fast-path segment count. An open is NOT one GET: a whole-object open
-    /// issues a single GET, but a ranged open issues several, so neither figure
+    /// count of segments opened on the fast path or unplanned. An open is NOT
+    /// one GET: a whole-object open issues a single GET, but a ranged open
+    /// issues several, so neither figure
     /// is comparable with [`Self::object_store_get_requests`] beside it. Read it
     /// as "which read shape the router chose for this run's segments", never as
     /// a request count.

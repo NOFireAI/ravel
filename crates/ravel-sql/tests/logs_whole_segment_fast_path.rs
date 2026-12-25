@@ -785,8 +785,8 @@ async fn fast_path_records_one_data_object_touched_per_segment() {
         "the denominator matches the scan-phase data GETs, so range amplification \
          is exactly 1 for a whole-object fast-path read"
     );
-    // The counter is fast-path-only, so it equals the fast path's own open
-    // count; the planned route's recorder lives elsewhere (see
+    // This fixture opens nothing unplanned, so the counter equals the fast
+    // path's own open count; the planned route's recorder lives elsewhere (see
     // `one_statement_takes_exactly_one_route`).
     assert_eq!(
         snap.data_objects_touched,
@@ -921,7 +921,8 @@ struct RouteObservation {
     /// `data_objects_touched`: one per object whose blocks the statement
     /// reads, from whichever route it took.
     touched: u64,
-    /// Fast-path opens by either read shape, recorded only by the fast path.
+    /// Opens by either read shape. The fast path and the unplanned route
+    /// record them, and this fixture opens nothing unplanned.
     fast_opens: u64,
     /// `fast_path_rejected_*` increments summed over every reason and partition.
     rejected: usize,
