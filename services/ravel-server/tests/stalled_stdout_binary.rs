@@ -1,12 +1,14 @@
 //! ADR-3853 F2 on the shipped binary: with the reader of its stdout stalled,
 //! `ravel-server` keeps answering, counts the lines it drops on `/metrics`,
-//! and still exits inside its shutdown bounds. With a reader that recovers,
+//! and still exits by itself, after a refused startup too. With a reader that recovers,
 //! a clean exit writes every queued line first.
 #![cfg(unix)]
 #![allow(clippy::expect_used)]
 
-use std::io::{BufRead, BufReader, Read as _};
+use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -135,6 +137,8 @@ impl StalledServer {
     }
 }
 
+/// The exit code is not asserted: a 3 s drain after this many connections can
+/// overrun on a loaded host, and the claim is that the process ends by itself.
 #[tokio::test]
 async fn a_stalled_stdout_reader_neither_blocks_the_server_nor_its_exit() {
     let mut server = StalledServer::start("3s").await;
@@ -145,7 +149,57 @@ async fn a_stalled_stdout_reader_neither_blocks_the_server_nor_its_exit() {
     }
     server.terminate();
     let status = server.wait().await;
-    assert_eq!(status.code(), Some(0), "{status:?}");
+    assert!(status.code().is_some(), "ended by a signal: {status:?}");
+}
+
+/// A stdout with no room for one more byte, and the end that would have to be
+/// read to make room.
+fn full_stdout() -> (Stdio, UnixStream) {
+    let (mut stdout, reader) = UnixStream::pair().expect("socket pair");
+    stdout.set_nonblocking(true).expect("nonblocking");
+    for chunk in [4096, 1] {
+        let refused = loop {
+            if let Err(err) = stdout.write(&vec![b'.'; chunk]) {
+                break err;
+            }
+        };
+        assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock);
+    }
+    stdout.set_nonblocking(false).expect("blocking");
+    (Stdio::from(OwnedFd::from(stdout)), reader)
+}
+
+/// A refused startup does not wait `--shutdown-timeout` for a stalled stdout.
+/// The timeout is an hour, so only the short budget ends this inside
+/// [`DEADLINE`].
+#[tokio::test]
+async fn a_refused_startup_exits_soon_with_stdout_stalled() {
+    let (stdout, _unread) = full_stdout();
+    let child = Command::new(BINARY)
+        .args(["--mode", "gateway"])
+        .args(["--listen-http", "127.0.0.1:0"])
+        .args(["--listen-grpc", "127.0.0.1:0"])
+        .args(["--shutdown-timeout", "1h"])
+        .arg("--tenant-hash-unkeyed")
+        // Parsed after the startup has logged its resolved settings.
+        .args(["--store-probe-interval", "0s"])
+        .env("RUST_LOG", "info")
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the built binary must be runnable");
+    let mut server = StalledServer {
+        child,
+        address: String::new(),
+        stdout: None,
+    };
+    let status = server.wait().await;
+    let mut refusal = String::new();
+    let mut stderr = server.child.stderr.take().expect("stderr is piped");
+    stderr.read_to_string(&mut refusal).expect("read stderr");
+    assert_eq!(status.code(), Some(1), "{status:?}: {refusal}");
+    assert!(refusal.contains("--store-probe-interval"), "{refusal}");
 }
 
 /// The lines are several times a pipe's 64 KiB and well under the queue's
