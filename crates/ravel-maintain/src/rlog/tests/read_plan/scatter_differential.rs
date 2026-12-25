@@ -986,6 +986,105 @@ async fn f1_scatter_at_two_configured_group_memories_publishes_the_same_parts() 
     assert!(small == large, "the two runs published different objects");
 }
 
+/// 32 inputs of one block of 400 rows over 8 streams, each row with 2 of 800
+/// string attributes. The group price counts every column for every row, so
+/// one input prices at 18 to 19 MB and the unit at more than 512 MiB.
+fn priced_past_a_group() -> Vec<Seeded> {
+    let inputs = (0..32u32)
+        .map(|i| {
+            (0..400u32)
+                .map(|row| {
+                    let attrs = (0..2)
+                        .map(|a| {
+                            let key = format!("a{:03}", (row * 2 + a) % 800);
+                            (key, AttrValue::Str(format!("v{}", (i + row) % 7)))
+                        })
+                        .collect();
+                    record(
+                        row / 50,
+                        1_000 + i64::from(i / 3 * 3) * 100 + i64::from(row % 50) * 10,
+                        &format!("in{i} r{row}"),
+                        attrs,
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    plain(blocked(inputs, 400))
+}
+
+/// One unit spilled at the default group memory and at 256 MiB
+/// ([`CompactorConfig::rlog_scatter_group_memory_bytes`] at 268,435,456),
+/// under a ceiling that holds either: the default is 512 MiB with bound
+/// `default` and cuts fewer groups and fragments, 256 MiB is `configured`,
+/// both run the same spill workers, and both publish the same objects, byte
+/// for byte.
+#[tokio::test]
+async fn the_default_group_memory_publishes_the_same_parts_as_256_mib() {
+    let fixture = priced_past_a_group();
+    let base = CompactorConfig {
+        rlog_l1_part_memory_target_bytes: Some(1 << 20),
+        ..widened(&CompactorConfig::default(), 8 << 30, Some(1))
+    };
+    let mut runs = Vec::new();
+    for (name, set, bytes, bound) in [
+        ("scatter-group-default", None, 512u64 << 20, "default"),
+        (
+            "scatter-group-256",
+            Some(268_435_456),
+            256 << 20,
+            "configured",
+        ),
+    ] {
+        let config = CompactorConfig {
+            rlog_scatter_group_memory_bytes: set,
+            ..base.clone()
+        };
+        let leg = leg(&fixture, &config, fresh_scratch(name), Knobs::default()).await;
+        assert_eq!(
+            route_figures(&leg.run),
+            (unit_rows(&fixture), 0, None, 0),
+            "{name}: the route built every row"
+        );
+        let built = leg.run.line("scatter route built the unit");
+        assert_eq!(
+            log_field_once(&built, "group_memory_bytes"),
+            bytes,
+            "{name}: {built}"
+        );
+        assert!(
+            built.contains(&format!(" group_memory_bound={bound:?}")),
+            "{name}: {built}"
+        );
+        let spill = leg.run.line("scatter spill wrote the unit's rows");
+        let [groups, fragments] = ["groups", "fragments"].map(|field| log_field(&spill, field));
+        assert_eq!(
+            log_field_once(&built, "spill_workers"),
+            CORES as u64,
+            "{name}: {built}"
+        );
+        runs.push((groups, fragments, leg));
+    }
+    let [
+        (groups, fragments, at_512),
+        (small_groups, small_fragments, at_256),
+    ] = &runs[..]
+    else {
+        panic!("two runs");
+    };
+    assert_eq!(
+        (*groups, *small_groups),
+        (2, 3),
+        "groups at 512 and 256 MiB"
+    );
+    assert!(
+        fragments < small_fragments,
+        "{fragments} fragments at 512 MiB, {small_fragments} at 256 MiB"
+    );
+    let parts = same_objects("scatter-group-memory", &at_256.store, &at_512.store).await;
+    assert!(parts > 1, "{parts} parts");
+}
+
 /// The route line's encode section fields, one per `EncodeSections` field.
 const ENCODE_SECTION_FIELDS: [&str; 9] = [
     "encode_sections_sort_group_ns",
