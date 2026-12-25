@@ -1436,7 +1436,7 @@ Labels: `mode`.
 
 ### Maintenance safety
 
-Labels: `mode` and `signal`, with twelve exceptions. No series carries a
+Labels: `mode` and `signal`, with seventeen exceptions. No series carries a
 `tenant_hash` label.
 
 | Series | Labels |
@@ -1453,6 +1453,11 @@ Labels: `mode` and `signal`, with twelve exceptions. No series carries a
 | `ravel_maintain_compaction_inputs_skipped_total` | `mode`, `signal`, and `reason`. |
 | `ravel_maintain_erasure_unwritable_objects_total` | `mode`, `signal`, and `reason`. |
 | `ravel_maintain_count_index_list_refused_total` | `mode`, `signal`, and `site`. |
+| `ravel_maintain_scratch_allocated_bytes` | `mode` only. |
+| `ravel_maintain_scratch_punch_calls_total` | `mode` only. |
+| `ravel_maintain_scratch_peak_bytes` | `mode` only. |
+| `ravel_maintain_scratch_reserved_bytes` | `mode` only. |
+| `ravel_maintain_unit_cpu_permit_wait_seconds` | `mode` only, plus `le` on its buckets. |
 
 | Metric | Meaning |
 |---|---|
@@ -1492,6 +1497,15 @@ Labels: `mode` and `signal`, with twelve exceptions. No series carries a
 | `ravel_maintain_late_commit_records_total` | Commit records that a compaction, migration or raw-L0 erasure rewrite plan left out because the store stamped them at or after their bucket's late-commit cutoff (the hour's end plus `max_flush_lifetime` plus `clock_skew_allowance`), by signal. Each plan that leaves records out counts each once and logs one warn line for the bucket with their count, except a compaction plan of a bucket whose every record is late and that holds fewer than `min_compaction_inputs` of them (the minimum applies to the compaction pass only: a migration or erasure-rewrite plan of such a bucket still logs its warn line); a debug line names each key. A record left out is still served and kept, so it is counted again by every pass that plans its bucket. Nonzero means a commit PUT reached the store after the seal margin, or a bucket's records were rebuilt or re-stamped. See [troubleshooting](operations/troubleshooting.md#late-commit-records). |
 | `ravel_maintain_all_inputs_late_buckets_total` | Buckets a maintenance pass did not compact because every commit record in them, at least `min_compaction_inputs` of them, is stamped at or after the bucket's late-commit cutoff (outcome `AllInputsLate`), by signal, counted each time a pass plans such a bucket. The maintain loop remembers the bucket, so an hour outside the newest hours and the retention tail is counted on the first pass and then again once `--maintain-interior-reverify` (6 h by default) has passed, or sooner after a restart or an erasure on it. The records are still served. The shipped alert `RavelMaintainAllInputsLateBuckets` fires on it. See [maintenance](operations/maintenance.md#a-bucket-whose-every-commit-record-is-late). |
 | `ravel_maintain_store_clock_unobserved_total` | Compaction, migration and erasure rewrite plans that found no reading of the object store's clock, so they judged the late-commit cutoff on this process's clock alone, by signal. It stays at zero against a store adapter that reports the response `Date`. A rise means the fence relies on this process's clock not running ahead of the store's. |
+| `ravel_maintain_hour_publish_lag_seconds` | Histogram. Seconds from the instant an ingest hour bucket became eligible for compaction to the publication of its compaction record, by signal, one observation per bucket whose record this process's compaction pass published. The start is the end of the ingest hour plus `max_flush_lifetime` plus `clock_skew_allowance`; under the late-commit fence that sum is truncated to a whole second and the 60 s settle constant is added. The first plan plays no part. Bounds: 300, 600, 900, 1,800, 2,700, 3,600, 5,400, 7,200, 10,800, 14,400, 21,600 and 43,200 s. |
+| `ravel_maintain_scratch_allocated_bytes` | Gauge. Scratch bytes this process's scatter route units hold on disk now: bytes written less bytes punched, truncated and deleted. Frame bytes, not file-system blocks. The two-level merge's scratch is not in it. 0 when no route unit holds scratch. |
+| `ravel_maintain_scratch_punch_calls_total` | Hole punches of released scratch that succeeded, one `fallocate` call each, summed over the route's units. |
+| `ravel_maintain_scratch_peak_bytes` | Gauge. The peak live scratch bytes of the last unit the route built, each spill worker's peak summed. It equals the bytes the unit spilled. |
+| `ravel_maintain_scratch_reserved_bytes` | Gauge. The scratch need that same unit reserved. |
+| `ravel_maintain_unit_cpu_permit_wait_seconds` | Histogram. Seconds a CPU step of a compaction unit (merge planning, scatter spill or build) waited for its permit, one observation per permit taken, without the step's own run time. Units with neither `--maintain-unit-cpu-budget` nor `--maintain-unit-cpu-low-priority` record nothing. Bounds: 0.0001, 0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 and 60 s. |
+
+[What a unit did to the node](operations/maintenance.md#what-a-unit-did-to-the-node)
+says how to read the last six.
 
 [Troubleshooting](operations/troubleshooting.md) gives the alert rules and the
 breaker runbook.

@@ -2433,8 +2433,22 @@ fn punch_fields(line: &str) -> (bool, u64, u64) {
 /// `scratch_allocated_peak_bytes` is the bytes the spill wrote: nothing is
 /// released before the spill's last write. All legs spill the same bytes and
 /// publish the same objects.
+///
+/// Issue #5488: after each leg the process figures hold that unit's: no
+/// scratch allocated, the line's punch calls, the spilled bytes as the peak
+/// and the line's need as the reservation, and permit waits only under the
+/// budget. The clock moves 1 ms at every read, so the line's byte-seconds
+/// are above 0.
 #[tokio::test]
 async fn f2_scatter_under_the_cpu_budget_punches_no_scratch_and_publishes_the_same_bytes() {
+    #[derive(Default)]
+    struct Ticking(std::sync::atomic::AtomicU64);
+    impl ravel_cpu_gate::MonotonicClock for Ticking {
+        fn now_nanos(&self) -> u64 {
+            self.0
+                .fetch_add(1_000_000, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
     let fixture = f2();
     let base = CompactorConfig {
         rlog_scatter_route: true,
@@ -2457,12 +2471,33 @@ async fn f2_scatter_under_the_cpu_budget_punches_no_scratch_and_publishes_the_sa
             cores: Some(3),
             ..Knobs::default()
         };
+        let (impact, _impact) =
+            crate::unit_impact::UnitImpact::scoped(Arc::new(Ticking::default()));
         let leg = leg(&fixture, &config, fresh_scratch(name), knobs).await;
         assert_eq!(leg.run.report.scatter_rows, unit_rows(&fixture), "{name}");
         let line = leg.run.line("scatter route built the unit");
         let spill = leg.run.line("scatter spill wrote the unit's rows");
         let spilled = log_field(&spill, "scratch_bytes");
         let fields = punch_fields(&line);
+        let figures = impact.snapshot();
+        assert_eq!(
+            (
+                figures.scratch_allocated_bytes,
+                figures.scratch_punch_calls,
+                figures.scratch_peak_bytes,
+                figures.scratch_reserved_bytes,
+            ),
+            (0, fields.1, spilled, log_field(&line, "scratch_need_bytes")),
+            "{name}: {line}"
+        );
+        assert_eq!(figures.cpu_permit_wait.count() > 0, budget, "{name}");
+        let held: f64 = line
+            .split(" scratch_allocated_byte_seconds=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse().ok())
+            .expect("scratch_allocated_byte_seconds");
+        assert!(held > 0.0, "{name}: {line}");
         println!("{name}: {fields:?} of {spilled}");
         if punches && cfg!(target_os = "linux") {
             let (chosen, calls, bytes) = fields;

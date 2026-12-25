@@ -98,8 +98,8 @@ use crate::codec::{BuiltOutput, RsegCodec, SegmentCodec};
 use crate::config::CompactorConfig;
 use crate::error::{MaintainError, Result};
 use crate::publish::{
-    ConservationPredicate, PublishOutcome, conserve_exact, publish_identities_with_conservation,
-    publish_superseding_record,
+    ConservationPredicate, PublishOutcome, RecordPublisher, conserve_exact,
+    publish_identities_with_conservation, publish_superseding_record,
 };
 use crate::read::{
     BucketListing, input_set_hash, list_bucket_strict_with_ledger, list_bucket_with_ledger,
@@ -774,6 +774,10 @@ async fn rewrite_and_publish_guarded<C: SegmentCodec>(
         count_index.as_ref(),
         start_ns,
         conservation,
+        match unwritable {
+            UnwritableInputs::Skip => RecordPublisher::Compaction,
+            UnwritableInputs::Fail => RecordPublisher::Other,
+        },
     )
     .await?;
     drop(count_index);

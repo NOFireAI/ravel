@@ -532,6 +532,17 @@ async fn run_until_compacted_and_revisited(
     prefixes: &[String],
     later_lists: usize,
 ) -> Vec<u64> {
+    run_and_scrape(store, config, prefixes, later_lists).await.0
+}
+
+/// [`run_until_compacted_and_revisited`], and the server's `/metrics` body
+/// just before it stops.
+async fn run_and_scrape(
+    store: &Arc<WatchedStore>,
+    config: ServerConfig,
+    prefixes: &[String],
+    later_lists: usize,
+) -> (Vec<u64>, String) {
     let backend: Arc<dyn ObjectStoreBackend> = store.clone();
     let server = ravel_server::start(
         config,
@@ -565,13 +576,20 @@ async fn run_until_compacted_and_revisited(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let body = reqwest::get(format!("http://{}/metrics", server.http_addr))
+        .await
+        .expect("metrics request completes")
+        .text()
+        .await
+        .expect("metrics body is text");
     server.shutdown().await.expect("server shuts down");
     assert!(
         done,
         "timed out after 120 s waiting for a compaction record under each of {prefixes:?} \
          and {later_lists} later LISTs of each: parts {parts:?}"
     );
-    parts.into_iter().map(|p| p.expect("published")).collect()
+    let parts = parts.into_iter().map(|p| p.expect("published")).collect();
+    (parts, body)
 }
 
 /// Assert `prefix` logged each line exactly once and that the two agree:
@@ -864,4 +882,158 @@ async fn a_unit_spills_at_the_default_group_memory_and_at_the_flags() {
         assert_eq!(spill.len(), 1, "{name}: {spill:#?}");
         assert_eq!(num(&spill[0], "groups"), groups, "{name}: {}", spill[0]);
     }
+}
+
+/// The value of the one sample line `series` in `body`.
+fn sample(body: &str, series: &str) -> f64 {
+    let values: Vec<&str> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix(series)?.strip_prefix(' '))
+        .collect();
+    let [value] = values[..] else {
+        panic!("{series} renders {} times in:\n{body}", values.len());
+    };
+    value.parse().expect("a number")
+}
+
+/// The number after ` {name}=` on `line`.
+fn float(line: &str, name: &str) -> f64 {
+    line.split(&format!(" {name}="))
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("no number {name}= on {line}"))
+}
+
+/// Issue #5488: what a running server's own maintenance loop did to the node
+/// is on its `/metrics`. It builds two buckets on the scatter route, one unit
+/// at a time, under the unit CPU budget and `--maintain-scratch-punch
+/// release`, in ranges of 2,000 records so a release leaves other ranges in
+/// its extent. The process counters outlive a test, so the counts are read
+/// as the change over this run.
+///
+/// - The punch counter moved by the two units' `scratch_punch_calls`, above 0
+///   on Linux.
+/// - The peak and reserved gauges are the last unit's
+///   `scratch_allocated_peak_bytes` and `scratch_need_bytes`, and no scratch
+///   is allocated once both ended.
+/// - The logs lag histogram holds one observation per bucket, two, though
+///   later passes list both again, and its sum moved by the two
+///   `publish_lag_seconds` logged, each inside the wall-clock time that has
+///   passed since the bucket became eligible.
+/// - The permit wait histogram grew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scratch_peak_is_rendered() {
+    use ravel_maintain::unit_impact;
+
+    let _serial = SERIAL.lock().await;
+    capture();
+    let hour = sealed_hour();
+    let tenant = TenantId::new("maintain-unit-impact-e2e");
+    let inner = MemoryStore::new();
+    publish_inputs(&inner, &tenant, 0, hour, INPUTS).await;
+    publish_inputs(&inner, &tenant, 1, hour, SMALL_INPUTS).await;
+    let store = Arc::new(WatchedStore::new(inner, None));
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let resolved = compactor_at(
+        "1",
+        &[
+            "--maintain-scratch-dir",
+            scratch.path().to_str().expect("utf-8 path"),
+            "--maintain-interior-reverify",
+            REVERIFY_EVERY_PASS,
+            "--maintain-unit-cpu-budget",
+            "--maintain-scratch-punch",
+            "release",
+        ],
+    );
+    let compactor = ravel_maintain::CompactorConfig {
+        rlog_scatter_spill_workers: Some(2),
+        rlog_scatter_min_unit_rows: Some(1),
+        rlog_range_records: 2_000,
+        ..resolved
+    };
+    let eligible_ns = ravel_maintain::late_commit::plannable_from_ns(
+        &ravel_maintain::Bucket::new(tenant.hash(), Signal::Logs, 0, hour),
+        &compactor,
+    );
+    let mut config = maintain_config(&tenant, 2, compactor);
+    config.maintain.unit_concurrency = 1;
+    let mark = capture().0.lock().expect("log buffer lock").len();
+    let before = unit_impact::snapshot();
+    let lag_before = unit_impact::hour_publish_lag(Signal::Logs);
+    let since_eligible = || {
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_nanos() as i64;
+        (now_ns - eligible_ns) as f64 / 1e9
+    };
+    let earliest = since_eligible();
+    let prefixes = [
+        bucket_prefix(&tenant, 0, hour),
+        bucket_prefix(&tenant, 1, hour),
+    ];
+    let (_, body) = run_and_scrape(&store, config, &prefixes, 2).await;
+    let latest = since_eligible();
+
+    let built = lines_since(mark, "scatter route built the unit");
+    assert_eq!(built.len(), 2, "{built:#?}");
+    let calls: u64 = built.iter().map(|l| num(l, "scratch_punch_calls")).sum();
+    println!("unit impact e2e: {built:#?}");
+    assert_eq!(calls > 0, cfg!(target_os = "linux"), "{built:#?}");
+    for line in &built {
+        assert!(
+            float(line, "scratch_allocated_byte_seconds") > 0.0,
+            "{line}"
+        );
+    }
+    let of = |family: &str| sample(&body, &format!("{family}{{mode=\"maintain\"}}"));
+    assert_eq!(
+        of("ravel_maintain_scratch_punch_calls_total"),
+        (before.scratch_punch_calls + calls) as f64
+    );
+    let last = &built[1];
+    let peak = num(last, "scratch_allocated_peak_bytes");
+    assert!(peak > 0, "{last}");
+    assert_eq!(of("ravel_maintain_scratch_peak_bytes"), peak as f64);
+    assert_eq!(
+        of("ravel_maintain_scratch_reserved_bytes"),
+        num(last, "scratch_need_bytes") as f64
+    );
+    assert_eq!(of("ravel_maintain_scratch_allocated_bytes"), 0.0);
+
+    let published = lines_since(mark, "ingest hour compaction published");
+    assert_eq!(published.len(), 2, "{published:#?}");
+    let mut shards = Vec::new();
+    let mut lags = 0.0;
+    for line in &published {
+        assert!(line.contains(" signal=Logs "), "{line}");
+        assert_eq!(num(line, "ingest_hour_bucket"), u64::from(hour), "{line}");
+        shards.push(num(line, "shard"));
+        let lag = float(line, "publish_lag_seconds");
+        assert!(
+            (earliest..=latest).contains(&lag),
+            "{earliest} {latest}: {line}"
+        );
+        lags += lag;
+    }
+    shards.sort_unstable();
+    assert_eq!(shards, [0, 1]);
+    let lag = "ravel_maintain_hour_publish_lag_seconds";
+    let logs = "{mode=\"maintain\",signal=\"logs\"}";
+    assert_eq!(
+        sample(&body, &format!("{lag}_count{logs}")),
+        (lag_before.count() + 2) as f64
+    );
+    let sum = sample(&body, &format!("{lag}_sum{logs}")) - lag_before.sum_ns as f64 / 1e9;
+    assert!((sum - lags).abs() < 1e-3, "{sum} against {lags}");
+    for signal in ["metrics", "spans"] {
+        let series = format!("{lag}_count{{mode=\"maintain\",signal=\"{signal}\"}}");
+        assert_eq!(sample(&body, &series), 0.0);
+    }
+    assert!(
+        of("ravel_maintain_unit_cpu_permit_wait_seconds_count")
+            > before.cpu_permit_wait.count() as f64
+    );
 }

@@ -1498,6 +1498,8 @@ written less bytes punched, truncated and deleted, each spill worker's peak
 summed). The route releases no scratch before its spill has written its last
 byte, so that peak is the bytes the unit spilled under all three values; the
 punch changes how soon after the peak the space goes back.
+`scratch_allocated_byte_seconds` on the same line measures that: see
+[What a unit did to the node](#what-a-unit-did-to-the-node).
 
 `--maintain-unit-cpu-budget` is off by default because a budgeted build takes
 longer. The build of the unit above was predicted at 393 to 459 s under a
@@ -3031,6 +3033,64 @@ Limits:
 
 `ravel-cli maintain backlog`, below, reads the store instead and reports
 rows for one tenant.
+
+### What a unit did to the node
+
+The backlog gauges say what is waiting. These figures say how late each hour
+was published and what its unit cost the node.
+
+**Publish lag.** `ravel_maintain_hour_publish_lag_seconds{signal}` is a
+histogram of the time from a bucket's plannable instant, as defined above, to
+the publication of its compaction record. That instant comes from the hour and
+the configuration, not from a pass, so the wait before the first plan is in
+the figure. The share of hours published within an hour is the `le="3600"`
+bucket over the count. Each observation also writes one INFO line, `ingest
+hour compaction published`, which a histogram cannot replace when you need the
+worst hour:
+
+| Field | Meaning |
+|---|---|
+| `signal`, `shard`, `ingest_hour_bucket` | The bucket. The hour is in whole hours since the Unix epoch. |
+| `publish_lag_seconds` | The bucket's lag. 0 when the record was published before the plannable instant. |
+
+A bucket is recorded once, by the process whose record PUT won. An attempt that
+was deferred or abandoned records nothing, and the attempt that publishes
+records the whole time. These record nothing either: a run that converged on a
+record already in the store, which includes a run whose own PUT landed but
+whose reply was lost, and a format migration. An hour still waiting is not in
+the histogram; the backlog's oldest age covers it.
+
+**Scratch.** Read these for units the scatter route builds:
+
+- The peak does not depend on `--maintain-scratch-punch`. A unit releases no
+  scratch before its last spill write, so `ravel_maintain_scratch_peak_bytes`
+  and the line's `scratch_allocated_peak_bytes` equal the spill under `auto`,
+  `release` and `off`. Compare the peak with
+  `ravel_maintain_scratch_reserved_bytes` to see how much of the reservation
+  the unit used.
+- What differs between `release` and `off` is how long the space stays
+  allocated. `ravel_maintain_scratch_allocated_bytes` shows it over time:
+  under `release` it falls through the build, and under `off` it falls only
+  when an extent file is truncated or deleted.
+- `scratch_allocated_byte_seconds` on the `scatter route built the unit` line
+  is that gauge for one unit, integrated from its first spill write to the end
+  of its build. Two units of the same spill compare directly; a slower build
+  raises it too, so read it beside the build's duration. Divided by
+  `scratch_allocated_peak_bytes` it is the number of seconds the unit held the
+  equivalent of its peak.
+- `ravel_maintain_scratch_punch_calls_total` counts the punches as they
+  succeed, so its rate shows a unit's punching while it runs.
+  `scratch_punch_calls` gives the figure of one built unit.
+
+The peak and reserved gauges describe the last unit the route built, and are
+set when its build ends. The allocated gauge and the punch counter cover every
+route unit of the process, failed ones included.
+
+**CPU permit wait.** `ravel_maintain_unit_cpu_permit_wait_seconds` is the
+distribution behind the line's `cpu_wait_ns`: one observation per permit, over
+every unit, in planning, spill and build. Under `--maintain-unit-cpu-budget`
+long waits mean the unit has more ready steps than permits. A process whose
+units take no permits leaves it at 0.
 
 ### Measuring the compaction backlog
 

@@ -173,6 +173,7 @@ use crate::rlog_scratch_extent::{
     StreamKey,
 };
 use crate::unit_cpu::UnitCpu;
+use crate::unit_impact::UnitScratch;
 
 /// [`SpillParams::group_memory_bytes`] by default.
 pub(super) const DEFAULT_GROUP_MEMORY_BYTES: u64 = 512 << 20;
@@ -204,6 +205,9 @@ pub(super) struct SpillParams {
     pub(super) cpu: UnitCpu,
     /// What the stage timers read.
     pub(super) clock: StageClock,
+    /// Told of every change of the scratch the spill's extents hold, or
+    /// none.
+    pub(super) unit_scratch: Option<Arc<UnitScratch>>,
 }
 
 impl SpillParams {
@@ -220,6 +224,7 @@ impl SpillParams {
             runs: spill_gather_config(),
             cpu: UnitCpu::off(),
             clock: StageClock::default(),
+            unit_scratch: None,
         }
     }
 }
@@ -1380,6 +1385,7 @@ async fn spill_planned(
         let unit_dir = unit_dir.to_path_buf();
         let ranges = ranges.to_vec();
         let extent = params.extent.clone();
+        let unit_scratch = params.unit_scratch.clone();
         blocking(move || {
             (0..workers)
                 .map(|_| {
@@ -1389,6 +1395,7 @@ async fn spill_planned(
                         extent.clone(),
                         Arc::clone(&allowance),
                     )
+                    .map(|writer| writer.for_unit(unit_scratch.clone()))
                 })
                 .collect::<Result<Vec<_>, ExtentError>>()
         })
@@ -2898,6 +2905,7 @@ mod tests {
             runs: RunGatherConfig::default(),
             cpu: UnitCpu::off(),
             clock: StageClock::default(),
+            unit_scratch: None,
         }
     }
 
