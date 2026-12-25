@@ -1697,13 +1697,13 @@ mod metrics_leaves {
     fn leaf_catalog(store: Arc<dyn ObjectStoreBackend>) -> Catalog {
         let cli = Cli::parse_validated_from(["ravel-server", "--fold-key-index-leaves"])
             .expect("flags parse");
-        assert!(cli.fold_key_index_leaves && !cli.maintenance.no_fold_metrics_label_index);
+        assert!(cli.fold_key_index_leaves && !cli.maintain_fold.no_fold_metrics_label_index);
         Catalog::new(
             store,
             CatalogConfig {
                 shard_count: SHARD_COUNT,
                 build_key_index_leaves: cli.fold_key_index_leaves,
-                metrics_label_index: !cli.maintenance.no_fold_metrics_label_index,
+                metrics_label_index: !cli.maintain_fold.no_fold_metrics_label_index,
                 ..crate::query::server_catalog_config_base()
             },
         )
