@@ -274,9 +274,9 @@ impl SpanTenantBuf {
     }
 
     /// Appends one write's `spans` to this buffer, `buffered` when the write
-    /// carried no ack, and returns the estimated byte cost
-    /// added (per [`est_span_bytes`]). Like the log buffer and unlike the
-    /// metrics one this never fails: there is no identity check to reject on.
+    /// carried no ack, and returns the estimated byte cost added (per
+    /// [`est_span_bytes`]). Like the log buffer and unlike the metrics one
+    /// this never fails: there is no identity check to reject on.
     fn merge(&mut self, spans: Vec<NormalizedSpan>, buffered: bool, arrival_ns: i64) -> usize {
         self.note_arrival(arrival_ns);
         self.acked.push(spans.len() as u64, buffered);
@@ -643,7 +643,8 @@ impl SpanFlushCtx {
 
     /// Fails a flush the activation policy refused (ADR-4233), with nothing
     /// of it committed: counted under its reason, its `buffered_rows` counted
-    /// as lost, and its waiters acked with the refusal. The caller drops the flush's byte charges.
+    /// as lost, and its waiters acked with the refusal. The caller drops the
+    /// flush's byte charges.
     fn refuse_compat(
         &self,
         tenant_hash: TenantHash,
@@ -2444,6 +2445,7 @@ mod tests {
     use crate::acked_rows::AckedRowsSnapshot;
     use crate::budget::{IngestByteBudget, IngestByteBudgetLimit};
     use crate::compat::IngestCompatPolicy;
+    use crate::compat_signal_tests::{CompatTestClock, above_baseline};
     use crate::format_floor::{FormatFloorMetrics, FormatFloorPolicy};
     use crate::generation::ScriptedRead;
     use crate::generation::WarnCapture;
@@ -4940,12 +4942,15 @@ mod tests {
         hour_bound_counts_acked_rows().await;
         stale_provisioning_counts_acked_rows().await;
         input_rejected_counts_acked_rows().await;
+        inverted_spans_count_acked_rows().await;
         gate_fault_counts_acked_rows(ravel_cpu_gate::CpuGateError::Panicked).await;
         gate_fault_counts_acked_rows(ravel_cpu_gate::CpuGateError::Cancelled).await;
         format_floor_at_open_counts_acked_rows().await;
         format_floor_at_grant_counts_acked_rows().await;
-        compat_refused_counts_acked_rows(false).await;
-        compat_refused_counts_acked_rows(true).await;
+        compat_refused_counts_acked_rows(CompatStage::Grant).await;
+        compat_refused_counts_acked_rows(CompatStage::DataPut).await;
+        compat_refused_counts_acked_rows(CompatStage::CommitPut).await;
+        compat_fence_failure_counts_acked_rows().await;
         shutdown_residue_counts_acked_rows().await;
     }
 
@@ -5175,6 +5180,55 @@ mod tests {
         );
     }
 
+    /// Spans that all end before they start leave the commit record's event
+    /// range inverted, so the record does not build once the data object is
+    /// stored.
+    async fn inverted_spans_count_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let store = Arc::new(MemoryStore::new());
+        let router = span_router(drained_config(), store.clone(), TestClock::new(BASE_NS));
+        let mut strict = Vec::new();
+        for (rows, mode) in [(4, WriteMode::Buffered), (3, WriteMode::Strict)] {
+            let mut spans = rows_of(rows);
+            for span in &mut spans {
+                span.end_ts_ns = span.start_ts_ns - 1;
+            }
+            let submitted = router
+                .submit(TenantId::new("acme"), spans, mode, Duration::from_secs(60))
+                .await
+                .expect("submitted");
+            if mode == WriteMode::Strict {
+                strict.push(submitted);
+            }
+        }
+        router.flush_all().await;
+        for submitted in strict {
+            assert!(matches!(
+                submitted.acks().await,
+                Err(SpanWriteError::SegmentBuild(_))
+            ));
+        }
+        assert_eq!(router.metrics_snapshot().abandoned_input_rejected, 1);
+        assert_eq!(data_objects(store.as_ref()).await, 1, "the encode passed");
+        assert_lost(
+            "inverted spans",
+            router.metrics(),
+            &capture,
+            AckedLossCause::InputRejected,
+            &[("acme", 4)],
+        );
+    }
+
+    async fn data_objects(store: &dyn ObjectStoreBackend) -> usize {
+        list_all(store, "t/")
+            .await
+            .expect("list")
+            .iter()
+            .filter(|o| o.key.contains("/l0/"))
+            .count()
+    }
+
     async fn gate_fault_counts_acked_rows(injected: ravel_cpu_gate::CpuGateError) {
         let label = format!("gate fault {injected:?}");
         let capture = WarnCapture::default();
@@ -5301,22 +5355,32 @@ mod tests {
         );
     }
 
-    struct CompatTestClock(AtomicI64);
-
-    impl ravel_catalog::CompatClock for CompatTestClock {
-        fn now_unix_ns(&self) -> i64 {
-            self.0.load(Ordering::SeqCst)
-        }
+    /// What the flush is about to do when its `sys/compat` view goes stale.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CompatStage {
+        /// Take its permit.
+        Grant,
+        /// Retry its data PUT, whose first attempt failed.
+        DataPut,
+        /// Attempt its commit PUT, the data object being stored.
+        CommitPut,
     }
 
-    /// The `sys/compat` view goes stale and stays stale for the flush's whole
-    /// lifetime: before the permit grant, or with `after_data_put`, once the
-    /// data object is stored and before the commit PUT.
-    async fn compat_refused_counts_acked_rows(after_data_put: bool) {
-        let label = format!("compat refused, after data put: {after_data_put}");
+    /// The `sys/compat` view goes stale at `stage` and stays stale for the
+    /// rest of the flush's lifetime.
+    async fn compat_refused_counts_acked_rows(stage: CompatStage) {
+        let label = format!("compat refused at {stage:?}");
         let capture = WarnCapture::default();
         let _guard = capture.install();
-        let fault = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+        let plan = if stage == CompatStage::DataPut {
+            let mut rule = Rule::new(Op::Put, ScriptedFault::Transient("down".into()))
+                .with_key_contains("/l0/");
+            rule.occurrence = Occurrence::Nth(1);
+            FaultPlan::empty().with_rule(rule)
+        } else {
+            FaultPlan::empty()
+        };
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
         let store: Arc<dyn ObjectStoreBackend> = fault.clone();
         ravel_catalog::validate_or_adopt(
             store.as_ref(),
@@ -5349,8 +5413,8 @@ mod tests {
                 Ordering::SeqCst,
             )
         };
-        let gate =
-            after_data_put.then(|| fault.hold(Op::Put, Some("/l0/".into()), Occurrence::Nth(1)));
+        let gate = (stage != CompatStage::Grant)
+            .then(|| fault.hold(Op::Put, Some("/l0/".into()), Occurrence::Nth(1)));
         if gate.is_none() {
             go_stale();
         }
@@ -5367,19 +5431,56 @@ mod tests {
             matches!(err, SpanWriteError::CompatRefused(_))
         })
         .await;
-        let data_objects = list_all(store.as_ref(), "t/")
-            .await
-            .expect("list")
-            .iter()
-            .filter(|o| o.key.contains("/l0/"))
-            .count();
-        assert_eq!(data_objects, usize::from(after_data_put), "{label}");
+        assert_eq!(
+            (
+                data_objects(store.as_ref()).await,
+                fault.fault_count(Op::Put, FaultKind::Transient)
+            ),
+            match stage {
+                CompatStage::Grant => (0, 0),
+                CompatStage::DataPut => (0, 1),
+                CompatStage::CommitPut => (1, 0),
+            },
+            "{label}"
+        );
         assert_eq!(
             router.metrics_snapshot().compat_publish_refused.view_stale,
             1
         );
         assert_lost(
             &label,
+            router.metrics(),
+            &capture,
+            AckedLossCause::CompatRefused,
+            ACME_LOST,
+        );
+    }
+
+    /// The flush's version needs the bucket fenced first, and the fence's PUT
+    /// does not return inside the flush's lifetime.
+    async fn compat_fence_failure_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let (fault, _compat_clock, policy) =
+            above_baseline(&TenantId::new("acme"), Signal::Spans, FormatFamily::Rspan).await;
+        let clock = TestClock::new(BASE_NS);
+        let router = span_router(drained_config(), fault.clone(), clock.clone())
+            .with_compat_policy(Some(policy))
+            .expect("no publish bound");
+        let strict = interleaved_writes(&router).await;
+        let gate = fault.hold(Op::Put, Some("/prov".into()), Occurrence::Nth(1));
+        tokio::join!(router.flush_all(), async {
+            gate.wait_until_held(1).await;
+            clock.advance_ns(PAST_EVERY_BOUND_NS);
+        });
+        assert_strict_errors("compat fence", strict, |err| {
+            matches!(err, SpanWriteError::CompatRefused(_))
+        })
+        .await;
+        let refused = router.metrics_snapshot().compat_publish_refused;
+        assert_eq!((refused.fence_failed, refused.total()), (1, 1));
+        assert_lost(
+            "compat fence",
             router.metrics(),
             &capture,
             AckedLossCause::CompatRefused,
