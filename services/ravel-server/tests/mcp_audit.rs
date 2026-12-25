@@ -55,6 +55,18 @@ fn new_records(before: &[LogRecord], after: Vec<LogRecord>) -> Vec<LogRecord> {
         .collect()
 }
 
+/// A redacting policy that holds a token key, which a digest needs.
+fn keyed_audit_text() -> ravel_maintain::AuditTextPolicy {
+    ravel_server::config::resolve_audit_policy(
+        ravel_server::Mode::All,
+        ravel_server::config::AuditModeArg::Required,
+        ravel_server::config::AuditTextArg::Redacted,
+        Some(&"01".repeat(32)),
+        None,
+    )
+    .expect("a redacting policy with receipt keys")
+}
+
 /// The engine language (`query.engine_language`) and `query.text` each tool's
 /// fixture call is audited under, or `None` for a tool that writes no audit
 /// record.
@@ -360,16 +372,8 @@ async fn a_response_that_drops_rows_is_recorded_as_truncated() {
     lines.extend([(50 * NS_PER_SEC, "one"), (51 * NS_PER_SEC, "two")]);
     lines.push((51 * NS_PER_SEC, "three"));
     publish_logs(store.as_ref(), &lines).await;
-    // A digest needs a key.
     let mut config = server_config();
-    config.audit_text = ravel_server::config::resolve_audit_policy(
-        ravel_server::Mode::All,
-        ravel_server::config::AuditModeArg::Required,
-        ravel_server::config::AuditTextArg::Redacted,
-        Some(&"01".repeat(32)),
-        None,
-    )
-    .expect("a redacting policy with receipt keys");
+    config.audit_text = keyed_audit_text();
     let running = start_with(config, Arc::clone(&store), metrics).await;
     let client = connect(&running).await;
 
@@ -419,6 +423,206 @@ async fn a_response_that_drops_rows_is_recorded_as_truncated() {
             want(3, "complete", "3"),
         ]
     );
+
+    client.cancel().await.expect("client stops");
+    running.shutdown().await.expect("server stops");
+}
+
+/// A later page the tool refuses after its statement ran is recorded as a
+/// result cut to no rows: `query.result.rows` is `0` and the state is
+/// `truncated`, while `query.result.digest.rows` keeps the two rows the
+/// statement returned. The page is refused because the walk's order is a
+/// count, and a segment published between the pages moved the set page one
+/// read.
+///
+/// FLIP: skipping the cut in `ServiceBackend::submit_held_audit`
+/// (`src/mcp/service_impl.rs`) when the envelope carries a failure records
+/// `complete` with 2 rows.
+#[tokio::test]
+async fn a_page_refused_after_its_statement_ran_is_recorded_with_no_rows() {
+    let (store, metrics) = instrumented_memory();
+    seed_fixture(store.as_ref()).await;
+    let mut config = server_config();
+    config.audit_text = keyed_audit_text();
+    let running = start_with(config, Arc::clone(&store), metrics).await;
+    let client = connect(&running).await;
+
+    let mut arguments = json!({
+        "query": "SELECT ts, count(*) AS n FROM samples GROUP BY ts ORDER BY count(*) DESC, ts",
+        "time_range": window(),
+        "max_rows": 3,
+    });
+    let (is_error, one) = call(&client, "ravel_query_sql", arguments.clone()).await;
+    assert_eq!(is_error, Some(false), "{one}");
+    assert_eq!(one["data"]["rows"].as_array().map(Vec::len), Some(3));
+    arguments["cursor"] = one["presentation"]["cursor"].clone();
+    assert!(arguments["cursor"].is_string(), "{one}");
+
+    publish_series(
+        store.as_ref(),
+        0,
+        2,
+        &[(Some("late"), &[(50 * NS_PER_SEC, 1.0)])],
+    )
+    .await;
+    let before = query_audit_records(store.as_ref()).await;
+    let (is_error, two) = call(&client, "ravel_query_sql", arguments).await;
+    assert_eq!(is_error, Some(true), "{two}");
+    assert_eq!(two["failure"]["class"], json!("cursor_expired"), "{two}");
+    assert_eq!(two["data"]["rows"], json!([]), "{two}");
+
+    let new = new_records(&before, query_audit_records(store.as_ref()).await);
+    assert_eq!(new.len(), 1, "{new:?}");
+    let attr = |name: &str| audit_attr(&new[0], name);
+    assert_eq!(
+        (
+            attr("query.outcome"),
+            attr("query.result.state"),
+            attr("query.result.rows"),
+            attr("query.result.digest.rows"),
+        ),
+        (Some("ok"), Some("truncated"), Some("0"), Some("2"))
+    );
+
+    client.cancel().await.expect("client stops");
+    running.shutdown().await.expect("server stops");
+}
+
+/// The three ceilings of [`with_ceilings`], as `query.budgets.enforced`
+/// renders them.
+const CEILINGS: &str = "bytes=1000000,requests=400,segments=50";
+
+/// [`server_config`] with a ceiling on each of the three query budgets.
+fn with_ceilings() -> ravel_server::ServerConfig {
+    let mut config = server_config();
+    config.limits.query_defaults.max_bytes_scanned = ravel_query::ByteLimit::Bounded(1_000_000);
+    config.max_s3_requests = ravel_query::RequestLimit::Bounded(400);
+    config.query_budgets.max_segments = 50;
+    config
+}
+
+/// `query.budgets.requested` is what the caller named, before any clamp, and
+/// `query.budgets.enforced` what the statement ran under: a caller that names
+/// no budget records no `requested`, one over a ceiling records its own figure
+/// beside the ceiling, one under it the same figure in both, and one that
+/// names a single budget records that one alone.
+///
+/// FLIP: a receipt that reads the clamped request the tool sends records all
+/// three clamped budgets as `requested`, which is wrong in the first, second
+/// and fourth calls. One that drops `requested` unless the caller named all
+/// three fails the fourth.
+#[tokio::test]
+async fn a_sql_tool_call_records_the_budgets_its_caller_named() {
+    let (store, metrics) = instrumented_memory();
+    seed_fixture(store.as_ref()).await;
+    let running = start_with(with_ceilings(), Arc::clone(&store), metrics).await;
+    let client = connect(&running).await;
+
+    let cases = [
+        (json!({}), None, CEILINGS),
+        (
+            json!({
+                "max_bytes_scanned": 2_000_000,
+                "max_store_requests": 800,
+                "max_segments": 90,
+            }),
+            Some("bytes=2000000,requests=800,segments=90"),
+            CEILINGS,
+        ),
+        (
+            json!({
+                "max_bytes_scanned": 900_000,
+                "max_store_requests": 300,
+                "max_segments": 40,
+            }),
+            Some("bytes=900000,requests=300,segments=40"),
+            "bytes=900000,requests=300,segments=40",
+        ),
+        (
+            json!({"max_segments": 40}),
+            Some("segments=40"),
+            "bytes=1000000,requests=400,segments=40",
+        ),
+    ];
+    for (budgets, requested, enforced) in cases {
+        let mut arguments = budgets.clone();
+        arguments["query"] = json!("SELECT value FROM samples");
+        arguments["time_range"] = window();
+        let before = query_audit_records(store.as_ref()).await;
+        let (is_error, envelope) = call(&client, "ravel_query_sql", arguments).await;
+        assert_eq!(is_error, Some(false), "{envelope}");
+        let new = new_records(&before, query_audit_records(store.as_ref()).await);
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert_eq!(
+            audit_attr(&new[0], "query.budgets.requested"),
+            requested,
+            "{budgets}"
+        );
+        assert_eq!(
+            audit_attr(&new[0], "query.budgets.enforced"),
+            Some(enforced),
+            "{budgets}"
+        );
+        let unknown = audit_attr(&new[0], "query.receipt.unknown").unwrap_or_default();
+        assert!(!unknown.contains("budgets"), "{budgets}: {unknown}");
+    }
+
+    client.cancel().await.expect("client stops");
+    running.shutdown().await.expect("server stops");
+}
+
+/// The other two tools that run SQL record the caller's figure as well, on
+/// each statement. `ravel_get_trace`'s logs statement runs under what its span
+/// lookup left of the budgets, so its record's `enforced` is lower than the
+/// first record's and its `requested` is the same.
+///
+/// FLIP: the clamped request as `requested` records all three budgets on every
+/// record. `enforced` computed from the caller's figures, not from the request
+/// that ran, records the ceilings on the logs statement too.
+#[tokio::test]
+async fn every_sql_statement_of_a_tool_records_the_callers_budgets() {
+    let (store, metrics) = instrumented_memory();
+    seed_fixture(store.as_ref()).await;
+    let running = start_with(with_ceilings(), Arc::clone(&store), metrics).await;
+    let client = connect(&running).await;
+
+    let before = query_audit_records(store.as_ref()).await;
+    let search = json!({"time_range": window(), "max_segments": 90});
+    let (is_error, envelope) = call(&client, "ravel_search_logs", search).await;
+    assert_eq!(is_error, Some(false), "{envelope}");
+    let new = new_records(&before, query_audit_records(store.as_ref()).await);
+    let budgets = |record| {
+        (
+            audit_attr(record, "query.budgets.requested"),
+            audit_attr(record, "query.budgets.enforced"),
+        )
+    };
+    let seen: Vec<_> = new.iter().map(budgets).collect();
+    assert_eq!(seen, [(Some("segments=90"), Some(CEILINGS))]);
+
+    let before = query_audit_records(store.as_ref()).await;
+    let trace = json!({
+        "trace_id": ABSENT_TRACE_HEX,
+        "time_range": window(),
+        "include_logs": true,
+        "max_segments": 90,
+    });
+    let (is_error, envelope) = call(&client, "ravel_get_trace", trace).await;
+    assert_eq!(is_error, Some(false), "{envelope}");
+    let spent = envelope["logs"]["span_lookup_budget"]["actual"]["store_requests"]
+        .as_u64()
+        .expect("the span lookup's requests");
+    assert!(spent > 0, "{envelope}");
+    let new = new_records(&before, query_audit_records(store.as_ref()).await);
+    let mut seen: Vec<_> = new.iter().map(budgets).collect();
+    seen.sort_unstable();
+    let left = format!("bytes=1000000,requests={},segments=50", 400 - spent);
+    let mut want = [
+        (Some("segments=90"), Some(CEILINGS)),
+        (Some("segments=90"), Some(left.as_str())),
+    ];
+    want.sort_unstable();
+    assert_eq!(seen, want);
 
     client.cancel().await.expect("client stops");
     running.shutdown().await.expect("server stops");

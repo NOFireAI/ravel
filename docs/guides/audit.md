@@ -21,6 +21,7 @@ required` (or `RAVEL_AUDIT_MODE=required`) to enable it, or `best-effort`
 `kind = query` record. This applies to every query surface:
 
 - `POST /api/v1/sql` and Flight SQL
+- `GET /api/traces/{trace_id}`
 - `POST /api/v1/esql`, in a build with the `esql` feature
 - `/api/v1/query` and `/api/v1/query_range`
 - `/api/v1/labels`, `/api/v1/label_values`, and `/api/v1/series`
@@ -292,10 +293,12 @@ could not tell":
 - A field that does not apply to the statement is left off and not named.
 - Neither is ever written as a zero or as an empty digest. A `0` was counted.
 
-A SQL query through `POST /api/v1/sql`, or one that an MCP tool call runs,
-fills the receipt in. Every other record, that of a SQL `CREATE` or `DROP` or
-of `ravel_explain_query` included, has a receipt that names its fields unknown,
-apart from the fingerprint and the key id. The table lists the whole format.
+A SQL query through `POST /api/v1/sql`, a trace lookup through
+`GET /api/traces/{trace_id}`, which runs as a SQL statement, and a SQL query
+that an MCP tool call runs fill the receipt in. Every other record, that of a
+SQL `CREATE` or `DROP` or of `ravel_explain_query` included, has a receipt that
+names its fields unknown, apart from the fingerprint and the key id. The table
+lists the whole format.
 These values have no writer yet: every window basis but `request`, coverage
 `partial`, outcome `canceled`, result state `incomplete`, and every refusal but
 the three `budget_` ones.
@@ -314,8 +317,8 @@ the three `budget_` ones.
 | `query.coverage`, `query.coverage.skipped` | `complete` or `partial`, and for `partial` how many clusters did not answer. SQL reads one cluster and records `complete`. |
 | `query.strategy` | How the scan was narrowed: `metadata_only`, `selective_indexed`, `exhaustive_scan` or `unclassified`, the value of `stats.io.planClass`. |
 | `query.strategy.count_index` | `outcome=n` pairs for the outputs of a count-index plan, zeros left out. Absent when no such plan ran. |
-| `query.budgets.requested` | The budgets that the caller named, before any clamp: `bytes=..,requests=..,segments=..`, with only the named ones present. Absent when the caller named none, which is every `POST /api/v1/sql` request. |
-| `query.budgets.enforced` | The three budgets that the statement ran under. A limit is a number or `unlimited`. |
+| `query.budgets.requested` | The budgets that the caller named, before any clamp: `bytes=..,requests=..,segments=..`, with only the named ones present. On an MCP tool call these are the call's own arguments, not the ceilings that the server put in for the ones it left out. Absent when the caller named none, which is every `POST /api/v1/sql` and `GET /api/traces/{trace_id}` request. |
+| `query.budgets.enforced` | The three budgets that the statement ran under. A limit is a number or `unlimited`. The logs statement of `ravel_get_trace` runs under what the span lookup left of the call's budgets. |
 | `query.budgets.report` | The report-only I/O budgets that have a limit, as `name=limit` pairs. They refuse nothing. |
 | `query.budgets.exceeded` | The report-only budgets that the statement went past. An empty value says that all were checked and none was passed. |
 | `query.cost.basis` | `phases`, or `pooled` for a statement that failed. |
@@ -323,9 +326,9 @@ the three `budget_` ones.
 | `query.cost.total` | Under `pooled` only: `get=..,list=..,head=..,wire_bytes=..` over all phases and attempts. |
 | `query.outcome` | `ok`, `error`, `refused`, `timeout` or `canceled`. `query.status` keeps its meaning: it is `error` for each of the last four. |
 | `query.refusal` | With `refused`: `partial_coverage`, `budget_bytes`, `budget_requests`, `budget_segments`, `row_cap`, `capability` or `admission`. A statement refused over a budget with no code here, such as memory, records `refused` and names `refusal` unknown. |
-| `query.result.state` | `complete`: the caller got every row and the digest covers them. `truncated`: a row cap cut the result, or an MCP response dropped rows. `truncated_digest`: the digest stops at its own cap of 1,000,000 rows, before the last row that the caller got; it is recorded in place of `truncated` when both apply. `incomplete`: a stream ended early. `no_key`: the server holds no key. `none`: the statement failed. |
+| `query.result.state` | `complete`: the caller got every row and the digest covers them. `truncated`: a row cap cut the result, an MCP response dropped rows, or `ravel_query_sql` or `ravel_search_logs` refused the call after its statement ran. `truncated_digest`: the digest stops at its own cap of 1,000,000 rows, before the last row that the caller got; it is recorded in place of `truncated` when both apply. `incomplete`: a stream ended early. `no_key`: the server holds no key. `none`: the statement failed. |
 | `query.result.rows` | The rows that the caller got. |
-| `query.result.digest.rows` | The rows that the digest covers. Fewer than `query.result.rows` under `truncated_digest`, and more when an MCP response dropped rows. |
+| `query.result.digest.rows` | The rows that the digest covers. Fewer than `query.result.rows` under `truncated_digest`, and more when an MCP response dropped rows or was refused after the statement returned some. |
 | `query.result.digest` | `v1:` and 64 hex characters. See [The result digest](#the-result-digest). |
 | `query.result.unstable` | Why a repeat run over the same objects may give another digest, joined by `,`: `float_aggregate`, `order_dependent_aggregate`, `order_dependent_window`, `unordered_limit`. Absent when no rule applies. See [The result digest](#the-result-digest). |
 | `query.result.key_id` | 8 hex characters that name the receipt keys. |
@@ -383,8 +386,12 @@ byte limit, or to hold back a group of rows equal under its order that one page
 does not hold whole. The digest still covers the rows that the statement
 returned, which `query.result.digest.rows` counts. For `ravel_query_sql` and
 `ravel_search_logs` the state is then `truncated` and `query.result.rows` is
-what the response carries. `ravel_get_trace` submits each of its records as the
-statement ends, so its logs record describes the rows before the tool cuts them.
+what the response carries. When one of the two refuses the call after its
+statement ran, such as a later page whose cursor no longer matches the data,
+the caller gets no rows, and the record says `truncated` with
+`query.result.rows` at `0`. `ravel_get_trace` submits each of its records as
+the statement ends, so its logs record describes the rows before the tool cuts
+them.
 
 The record is submitted before the response is encoded, because the response
 reports the time that took. A result that the server then cannot encode, such

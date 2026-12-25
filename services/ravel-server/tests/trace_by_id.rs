@@ -619,6 +619,62 @@ async fn a_lookup_writes_one_query_audit_record() {
     running.shutdown().await.expect("graceful shutdown");
 }
 
+/// A lookup runs through the SQL path, so its record carries a full receipt:
+/// a keyed digest of the three spans it returned, equal to the one the same
+/// statement over `POST /api/v1/sql` records, and no budget the caller named.
+///
+/// FLIP: auditing the lookup without its receipt leaves every attribute here
+/// absent.
+#[tokio::test]
+async fn a_lookups_audit_record_carries_a_result_digest() {
+    let (store, now) = seeded().await;
+    let mut config = server_config(false);
+    config.audit_text = ravel_server::config::resolve_audit_policy(
+        Mode::All,
+        ravel_server::config::AuditModeArg::Required,
+        ravel_server::config::AuditTextArg::Redacted,
+        Some(&"01".repeat(32)),
+        None,
+    )
+    .expect("a redacting policy with receipt keys");
+    let running = ravel_server::start(
+        config,
+        store.clone(),
+        store.clone(),
+        Arc::new(ravel_object_store::StoreMetrics::default()),
+        None,
+    )
+    .await
+    .expect("server starts");
+    let base = format!("http://{}", running.http_addr);
+
+    let (status, body) = get_trace(&base, TOKEN, TRACE_HEX, &[]).await;
+    assert_eq!(status, 200, "{body}");
+    let window = Some(("0".to_string(), secs(now)));
+    let sql = ravel_server::traces::trace_statement(&TRACE);
+    let (status, body) = post_sql(&base, &sql, window).await;
+    assert_eq!(status, 200, "{body}");
+
+    let records = query_audit_records(store.as_ref(), &TenantId::new(TENANT)).await;
+    assert_eq!(records.len(), 2, "one record a request: {records:?}");
+    let digests: Vec<&str> = records
+        .iter()
+        .map(|row| attr(row, "query.result.digest").expect("a result digest"))
+        .collect();
+    assert_eq!(digests[0], digests[1], "the same rows");
+    let hex = digests[0].strip_prefix("v1:").expect("a versioned digest");
+    assert_eq!(hex.len(), 64, "{hex}");
+    for row in &records {
+        assert_eq!(attr(row, "query.result.state"), Some("complete"));
+        assert_eq!(attr(row, "query.result.rows"), Some("3"));
+        assert_eq!(attr(row, "query.result.digest.rows"), Some("3"));
+        assert_eq!(attr(row, "query.objects.spans.count"), Some("2"));
+        assert_eq!(attr(row, "query.budgets.requested"), None);
+    }
+
+    running.shutdown().await.expect("graceful shutdown");
+}
+
 /// Both tenants hold spans under [`TRACE`]; each lookup returns only the
 /// asking tenant's.
 #[tokio::test]

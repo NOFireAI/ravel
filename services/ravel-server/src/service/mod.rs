@@ -261,6 +261,11 @@ pub struct QueryService {
     /// service submits (ADR-3541). Set per request by
     /// [`Self::with_audit_subject`]; `None` writes no subject attributes.
     audit_subject: Option<AuditSubject>,
+    /// The budgets a SQL receipt records as requested, for a transport whose
+    /// requests carry budgets it filled in itself
+    /// (`with_requested_budgets`). `None` records the request's own.
+    #[cfg(feature = "sql")]
+    requested_budgets: Option<ravel_query::RequestBudgets>,
 }
 
 impl QueryService {
@@ -292,6 +297,8 @@ impl QueryService {
             #[cfg(feature = "sql")]
             describe: None,
             audit_subject: None,
+            #[cfg(feature = "sql")]
+            requested_budgets: None,
         }
     }
 
@@ -373,6 +380,17 @@ impl QueryService {
             self.controls.audit_sink,
             call,
         ));
+        self
+    }
+
+    /// This service, recording `budgets` as what the caller asked for on the
+    /// receipt of every SQL statement it runs. A transport that clamps before
+    /// it builds a `SqlRequest` sets it, with every field `None` for a caller
+    /// that named no budget. It changes the record only: a statement still
+    /// runs under its own request's budgets.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn with_requested_budgets(mut self, budgets: ravel_query::RequestBudgets) -> Self {
+        self.requested_budgets = Some(budgets);
         self
     }
 
@@ -795,7 +813,7 @@ impl QueryService {
             .ok_or_else(|| ServiceError::unsupported_surface("SQL"))?;
 
         let permit = self.controls.admit()?;
-        let requested_budgets = request.budgets;
+        let requested_budgets = self.requested_budgets.or(request.budgets);
         let request = &self.clamped_sql_request(state, request);
         let live = ravel_sql::LiveAccounting::new();
         let guard = self
@@ -824,7 +842,10 @@ impl QueryService {
                 sink.receipt_keys()
                     .map(|keys| keys.for_tenant(&tenant_hash)),
                 requested_budgets.as_ref(),
-                &state.executor.config().engine,
+                ravel_query::RequestBudgets::clamp_optional(
+                    request.budgets.as_ref(),
+                    &state.executor.config().engine,
+                ),
                 request.max_rows,
             );
             match &result {
@@ -1033,7 +1054,8 @@ impl QueryService {
 }
 
 /// What [`QueryService::sql_execute_timed`] returns: the executor's outcome
-/// and the wall time of the audit wait that preceded releasing it.
+/// and the wall time of building its audit receipt and submitting the record,
+/// both of which preceded releasing it.
 #[cfg(feature = "sql")]
 pub struct SqlExecution {
     pub outcome: ravel_sql::SqlOutcome,

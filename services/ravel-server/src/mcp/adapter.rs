@@ -247,8 +247,11 @@ impl ServerHandler for RavelMcp {
             }
         };
         let args = Value::Object(request.arguments.unwrap_or_default());
-        let budgets = match requested_budgets(&args) {
-            Ok(requested) => requested.clamp(&self.engine_config, &self.budget_config),
+        let (requested, budgets) = match requested_budgets(&args) {
+            Ok(requested) => (
+                requested.query,
+                requested.clamp(&self.engine_config, &self.budget_config),
+            ),
             // Nothing runs on a budget block this layer could not read. The
             // refusal is serialized under the deployment's own default
             // response cap, since the caller's cap is part of what failed.
@@ -276,6 +279,7 @@ impl ServerHandler for RavelMcp {
             .map(|token| ProgressReporter::new(context.peer.clone(), token));
         let mut backend =
             ServiceBackend::new(self.service.clone().with_audit_subject(subject), budgets)
+                .with_requested_budgets(requested)
                 .with_call_start(started)
                 .with_progress(progress)
                 .with_audit_call(&request.name, &query_id);

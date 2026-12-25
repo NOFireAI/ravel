@@ -5438,10 +5438,12 @@ buckets `stats.phases` names, and they live in their own object so the
   statement returned no batch.
 - `drainMs`: from the first batch (or the stream starting, when there was
   none) to the end of the stream.
-- `auditMs`: the wait on the query's audit submission, which runs after the
-  executor returns and before the response is released. Always present: a
-  query-serving server always installs its audit pipeline, and a SQL router
-  built over the no-op sink reports that sink's immediate accept.
+- `auditMs`: building the query's audit receipt, which digests up to the
+  first 1,000,000 rows of the result, plus the wait on the audit submission.
+  Both run after the executor returns and before the response is released. An
+  ES|QL statement's record has no result digest, so its figure is the wait
+  alone. Always present: with the query audit off the server runs over the
+  no-op sink, builds no receipt and reports that sink's immediate accept.
 - `scans`: the number of logs scans (`LogsScanExec` nodes) in the executed
   plan. Always present. 0 means no `LogsScanExec` ran: the statement names
   no `logs` table, or its answer came from segment statistics (a
