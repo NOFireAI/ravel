@@ -53,8 +53,8 @@
 //!   which a DDL statement writes before it touches storage and follows with
 //!   its own `ok` or `error` record;
 //! - `query.window_start_ns` / `query.window_end_ns` = the time range the
-//!   record's `query.window.basis` names: the request's resolved range, or for
-//!   a PromQL query with the basis `read` the window its selectors read
+//!   record's window basis names: the request's resolved range, or for a
+//!   PromQL query with the basis `read` the window its selectors read
 //!   (ADR-0042 decision 4 names time range as part of the record, alongside
 //!   tenant, query text, and result status). A record whose receipt has the
 //!   window basis `pinned` or `none` carries neither;
