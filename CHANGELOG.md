@@ -6,6 +6,36 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.39.1] - 2026-12-25
+
+### Fixed
+
+- **Logs retention no longer stops on a maintain role without the count-index
+  grant, and the shipped IAM templates now allow the count index.** Since
+  v0.39.0, retention and the unreferenced-part sweep list the logs `cidx/`
+  prefix, and the shipped maintain IAM template granted nothing there. On such a
+  deployment the store refused the LIST, every logs retention pass failed before
+  its first delete and the shard's unreferenced-part sweep stopped, so expired
+  logs data was kept past its retention window, whether or not a count index had
+  ever been built.
+  - A `cidx/` LIST refused with access denied no longer fails the pass: it
+    deletes everything else, logs one warning per pass per tenant, signal and
+    shard that names the prefix, and counts the refusal in the new
+    `ravel_maintain_count_index_list_refused_total{signal, site}`. Every other
+    LIST error still fails the pass. An access-denied answer can also come from
+    a bad credential or an explicit deny, so the warning names the prefix and
+    the store's error code.
+  - Retention keeps the bucket's tombstone until the LIST is allowed, then
+    deletes any count index left in the bucket and the tombstone. Until then the
+    bucket stays in `ravel_maintain_retention_lag_seconds`, and each such bucket
+    is revisited on every retention pass.
+  - `deploy/iam/maintain.json` now grants list, get, put and delete, and
+    `deploy/iam/query.json` list and get, on `t/*/l/cidx/*`. A deployment that
+    copied the old templates should add these grants: without the list grant
+    the warning repeats on every pass. 0.39.1 writes no count index, and reads
+    are off unless `--count-index-reads` is set; the write and delete grants
+    are in place for the later release that builds one (issue #5464).
+
 ## [0.39.0] - 2026-12-20
 
 **Upgrade: an OTLP or OTAP write that names no acknowledgement mode is now
