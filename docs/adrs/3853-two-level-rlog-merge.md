@@ -4078,7 +4078,9 @@ to watch).
 `--maintain-unit-cpu-idle-cores` both stay off, and with both off the
 route's lifetime check prices a unit as it did before this amendment (I8).
 A benchmark of ingest beside compaction with both on decides whether either
-default changes; this amendment changes neither.
+default changes; this amendment changes neither. (The foreground protection
+amendment below names the run that decides the budget's default. The idle
+tier is not an arm of it.)
 
 **Tests.** In `crates/ravel-maintain/src/unit_cpu.rs`, on Linux,
 `an_idle_step_runs_at_nice_19_on_a_pool_thread_and_a_share_step_does_not`
@@ -5206,3 +5208,203 @@ unless named otherwise:
 - `widened_unit_reports_its_count_index` and
   `widened_refusal_reports_one_built_index`, in `scatter_count_index.rs` beside
   it.
+
+## Amendment (2026-12-25): the foreground protection amendment, the scratch punch is its own setting, diagnostic logs cannot block, and a stated rule picks the default (#5329)
+
+<!-- amendment-applies: sections="Amendment (2026-12-14): the idle cores amendment, a route unit may run above its share on idle low-priority cores (#3853)" pointer="foreground protection amendment" -->
+
+This is the foreground protection amendment. It answers finding 2 of the
+engineering review of 2026-12-25 ("maintenance competes with ingest by
+default") under epic #5329. It adds one setting and five metrics, and it
+fixes, before the run, the rule by which one run decides the default. It
+changes no default on its own and no persistent format.
+
+**What the review asks for, and what exists.**
+
+| The review asks for | State at `c8ae7488a` |
+|---|---|
+| Reserve capacity for ingest | `--maintain-unit-cpu-budget` bounds a route unit's CPU steps to its share (the unit CPU budget amendment). Off by default |
+| Let maintenance borrow idle capacity | `--maintain-unit-cpu-low-priority` (the low-priority amendment and the idle policy amendment). Off by default, refused together with the budget |
+| Bound the rate of scratch reclamation | missing. A unit punches one hole per released fragment run, or none (issue #5385) |
+| Cap scratch high-water use | built: a route unit reserves 300 percent of its stored bytes. The peak is computed (`peak_live_bytes`, crates/ravel-maintain/src/rlog_scratch_extent.rs) and not exported |
+| Test CPU and disk changes apart | not possible: whether a unit punches is derived from its CPU mode (`punches_released_scratch`, crates/ravel-maintain/src/rlog/scatter.rs) |
+| Keep diagnostic logging from blocking ingest | missing: the stdout layer writes synchronously (crates/ravel-tracing-export/src/lib.rs), issue #5383 |
+
+**What the runs say.** All on one n2d-standard-8 per arm, buffered writers.
+
+| Run | Rate, lines/s | Disk | Setting | Lines dropped | Full-hour span, s | Source |
+|---|---|---|---|---|---|---|
+| `def10a`, `def11a` | 150,000 | local SSD | defaults | 0 | 3,518 to 3,633 | issue #5326 |
+| `def10b` | 150,000 | local SSD | budget, punch on | 0 | 3,910 to 3,967 | issue #5326 |
+| `h4` arm `f` | 130,000 | pd-balanced | defaults | 1,079,380 | 2,916 to 3,053 | issue #5326, comment 8045254453 |
+| `h4` arm `e` | 140,000 | pd-balanced | defaults | 634,272 | 3,280, 3,314 | issue #5326, comment 8045254453 |
+| `h3` arm `d` | 160,000 | pd-balanced | defaults | 0 | 4,065 | issue #5326, comment 8015831319 |
+| `h5` arm `p` | 140,000 | pd-balanced | budget, punch off | 0 | 2,944, 2,983 | issue #5326, comment 8054462421 |
+| `h5` arm `q` | 160,000 | pd-balanced | budget, punch off | 0 | 3,553, 3,508 | issue #5326, comment 8054462421 |
+
+Three things follow. The `h5` readout counts every hold so far, not only
+the rows above: default settings lost lines in three of five node-runs
+between 130,000 and 160,000 lines/s, and budgeted arms in none of five
+(comment 8054462421). The two `h4` losses at 140,000 fall on the two
+largest I/O stalls, and with the punch off (`h5`) the largest stall reading
+falls from 31.7 percent to 3.0 percent, so the punch is the supported cause
+of those stalls. And the comparison is not clean: no rate has been run on
+both disks with one image, the budget with the punch off has no local SSD
+run, the low-priority pool has no pd-balanced run, and the `h4` loss at
+130,000 came with CPU pressure and is unexplained.
+
+**F1. The punch is a setting of its own** (issue #5385).
+`CompactorConfig::rlog_scatter_scratch_punch` and
+`ravel-server --maintain-scratch-punch auto|release|bounded|off`, default
+`auto`.
+
+| Value | A route unit's released scratch |
+|---|---|
+| `auto` | today's rule: no punch under the budget alone, a punch per released run otherwise |
+| `release` | a punch per released fragment run, in every CPU mode |
+| `bounded` | released ranges are coalesced, a range is punched once it reaches 64 MiB, and a unit issues at most 20 punches a second. What is released and not yet punched goes when the extent file is truncated or deleted, as with `off` |
+| `off` | no punch, in every CPU mode |
+
+- `auto` keeps every default as it is, so this setting lands without a
+  behaviour change.
+- With `bounded`, a unit at the measured shape issues at most about 9,000
+  punches in a 450 s build, against 2.2 to 2.8 million today (predicted).
+  The 64 MiB and the 20 a second are constants of `CompactorConfig`, not
+  flags. Run R2 below reports the punch count per unit, and a miss of that
+  figure voids the arm.
+- No value changes the scratch need a unit reserves, and no release lowers
+  it, so the peak stays inside the reservation under every value. A test
+  pins that for `bounded`.
+- `release` and `off` exist so a run can change the disk behaviour and the
+  CPU mode one at a time.
+
+**F2. A diagnostic log write cannot block its caller** (issue #5383). The
+stdout layer hands each formatted line to a bounded in-process queue, and
+one writer thread drains it. When the queue is full the line is dropped
+and `ravel_log_lines_dropped_total` counts it. The process drains the queue
+at shutdown, inside `--shutdown-timeout`. The writer is local code: the
+workspace has no `tracing-appender`, and this adds no dependency.
+
+Query audit does not use this path. It stays a durable write that fails
+closed, and the task's test asserts that a blocked diagnostic sink leaves
+an audit write untouched.
+
+A dropped line can be an ERROR line. That is the price of a writer that
+cannot stall a thread that holds ingest state, and the counter is the
+signal that it happened.
+
+**F3. What a unit did to the node is exported.** Rendered by
+`ravel-server` from a real compaction:
+
+- `ravel_maintain_scratch_peak_bytes`, the unit's `peak_live_bytes`, beside
+  the bytes it reserved;
+- `ravel_maintain_scratch_punch_calls_total`;
+- `ravel_maintain_unit_cpu_permit_wait_seconds`, the wait of a CPU step for
+  its permit;
+- `ravel_maintain_hour_publish_lag_seconds`, from the moment an ingest hour
+  becomes eligible for compaction to the publication of its last unit.
+
+The last one is the clock the rule below reads. A span from first plan to
+last publish, which the table above reports, leaves out the wait before
+the first plan.
+
+**F4. The rule that picks the default.** One run, R2, decides. Its arms,
+its pass rule and its tie-break are fixed here, before it runs.
+
+| Arm | CPU mode | Punch | Why it is an arm |
+|---|---|---|---|
+| A | none (today's default) | `release` | control: `h4` lost lines here |
+| B | none | `bounded` | isolates the disk change |
+| C | budget | `off` | the `h5` configuration |
+| D | budget | `bounded` | the budget without the scratch held to the end of the build |
+| E | low-priority pool | `bounded` | the built path for borrowing idle cores |
+
+- 140,000 lines/s, one image, one dataset. Each arm runs on pd-balanced
+  and on local SSD, on two nodes per disk, for a 7 h hold with four scored
+  hours. Nodes of one type differed by about 11 percent in `h3`, which is
+  more than the gap between close arms, so one node per arm cannot rank
+  them.
+- **An arm passes** when, on both disks and both nodes, no line is dropped
+  and every scored hour's publish lag (F3) is at most 3,600 s.
+- **Arm A is the control and is never selected.** A hold with no dropped
+  line does not clear the defaults: `h3` arm `d` went five hours without
+  one, and `h4` lost lines on both of its nodes.
+- **The default becomes** the passing arm among B to E with the lowest
+  worst-hour lag, taken over its nodes, disks and hours. If none of them
+  passes on both disks, no default changes and the result is reported on
+  issue #5329.
+- If arm A also passes, the result comment says that the control did not
+  reproduce the loss. The selection still stands: the evidence for drops
+  is then `h4` and `h5`, and R2 adds only the lag.
+- The run is void, not a miss, if two arms differ in image or dataset, if
+  a node's disk is not the type the run plan names for it, or if an arm's
+  `scratch_punch` and CPU fields in the `scatter route built the unit`
+  line do not read as its row above says.
+- The idle tier (`--maintain-unit-cpu-idle-cores`) is not an arm. Five
+  arms is what two nodes per disk allows, and the low-priority pool is the
+  later design for the same purpose.
+
+After R2 selects an arm, three steps follow in this order. The default
+changes in the last one.
+
+1. If arm C or D is selected, the budgeted route model is recalibrated.
+   Its build constant is 20.1 core-microseconds per row and budgeted builds
+   measured 10.1 to 11.2 (issue #5417, comment 7963640826). Plan-to-built
+   over the new estimate lands between 0.85 and 1.00 on the R2 units. This
+   lands with no default change.
+2. A ladder, R3, runs on that image with the selected arm's flags set by
+   hand, at 120,000, 140,000, 150,000 and 160,000 lines/s on both disks,
+   one node per rate. The pass rule is the one above, written on issue
+   #5329 before launch. The 150,000 rungs use the ramp hour of the #5316
+   setup, which is the acceptance epic #5329 states. The 150,000
+   pd-balanced rung holds for 26 h, so that one hold covers 24 full hours:
+   no hold so far is longer than five.
+3. If the 120,000, 140,000 and 150,000 rungs pass on both disks, the
+   default changes to the selected arm, and its mode gets a negating flag
+   so the other mode stays reachable: startup refuses the budget together
+   with the low-priority pool.
+
+The 160,000 rungs are reported and do not gate the change. `h5` arm `q`
+kept up there with no slack, and by the pass rule's clock it sits on the
+line: its hours started 70.2 to 71.6 minutes after the hour opened,
+against 67.7 to 69.0 on arm `p`, which had idle time before each start,
+and its spans were 3,508 and 3,553 s. That puts its last publish about
+3,580 to 3,790 s after eligibility (computed from comment 8054462421, not
+read from a lag metric). The ladder exists to say where the rule stops
+holding.
+
+This replaces the gate issue #5417 set for itself in comment 7963640826.
+Its recalibration is step 1. Its unit replay on 2 and 4 vCPU nodes stays
+owed there and does not block the default on 8 vCPU. Its three-arm run at
+120,000 is replaced by R2, which runs the same three modes at the rate
+where the default is known to lose lines, on both disks.
+
+**Not decided here.** Nodes smaller or slower than n2d-standard-8 are not
+in a run. The cause of the `h4` loss at 130,000 is not explained; arm A
+on two pd-balanced nodes is the next chance to see it again with the F3
+metrics in place.
+
+**Rejected.**
+
+- *Turn the budget on now.* `h5` supports it. It is one pair of nodes on
+  one disk for five hours, the only budgeted local SSD run fell behind
+  (`def10b`, with the punch on), and the budgeted model's build constant is
+  about twice the measured cost. Arm C tests it with a second node and the
+  other disk.
+- *Go with the low-priority pool.* It is the closest match to the
+  review's wording and it has no pd-balanced run. Arm E gives it one.
+- *Block briefly, then drop a log line.* It keeps more lines through a
+  short stall and puts a bounded pause on a thread that may hold ingest
+  state.
+- *Leave the log write synchronous.* Both unexplained losses stay open to
+  that mechanism.
+
+**Tasks.** Each edits `services/ravel-server`, so they land one at a time
+and share that queue with ADR-5479's tasks.
+
+| ID | Title | Crates | Acceptance test | Risk |
+|---|---|---|---|---|
+| B1 | F1, issue #5385 | ravel-maintain, ravel-server | `rlog_scratch_extent::punches_stay_under_the_rate_bound`, `rlog_scratch_extent::bounded_punching_keeps_peak_within_reservation`, `rlog::scatter::punch_setting_is_independent_of_cpu_mode` | medium |
+| B2 | F2, issue #5383 | ravel-tracing-export, ravel-server | `ravel_tracing_export::tests::a_blocked_sink_does_not_stall_the_caller`, and the audit assertion above | medium |
+| B3 | F3. The reachability test: rendered from a real compaction | ravel-maintain, ravel-server | `ravel_server::metrics::scratch_peak_is_rendered` | low |
+| B4 | Issue #5417, in two landings: the recalibrated model after R2, then the selected default and its negating flag after R3 | ravel-maintain, ravel-server | `ravel_server::config::selected_default_holds_in_mode_all` | medium |
