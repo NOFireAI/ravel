@@ -45,6 +45,17 @@ default to on.
   earlier size where that share is at least 256 MiB; below that, leave the
   flag unset.
 
+**Upgrade: on a host with exactly 16 cores, an aggregate SQL statement over
+`logs` plans at 64 partitions, where it planned at 32 (#5398, ADR-1195).**
+This applies to `POST /api/v1/sql` when the store is not on a loopback
+endpoint and neither `--sql-partition-count` nor `--fetch-concurrency` is
+set, and only to statements whose aggregates are all exact-typed; the entry
+for #5398 has the full rule. Answers stay correct. An unordered
+`GROUP BY ... LIMIT`, or an `ORDER BY ... LIMIT` cut through tied keys, can
+return different, equally valid rows. `--sql-aggregate-partition-count 32`
+restores the earlier count, and `stats.partitions` in the response reports
+the count a statement planned at.
+
 **Known issue: on a network disk, a server that ingests and compacts can
 block its own writes for seconds while a compaction unit releases its
 scratch (#5385, #5417).** A logs unit built by the scatter route punches a
@@ -69,11 +80,15 @@ journal for every writer on the node.
   runs were on 8 vCPU; the flag is not measured on a smaller node or on a
   local SSD with the punch off. Without the punch a unit's scratch stays on
   disk until its build ends, inside what admission reserved for it.
+- **Do not set `--maintain-scratch-punch off` on its own.** The punch also
+  slows the build, which leaves CPU to ingest. With the punch off and no
+  budget, one run at 160,000 log lines per second dropped 2.18 percent of
+  its lines (measured 2026-12-21, issue #5385).
 - **What happens next.** The flag is not the default in this release. Which
   mode becomes the default is decided by the rule in ADR-3853's foreground
   protection amendment, on a run that has not been made.
 
-See the entries for #5269, #5464, #5420, #5419 and #5385.
+See the entries for #5269, #5464, #5420, #5419, #5398 and #5385.
 
 ### Fixed
 
