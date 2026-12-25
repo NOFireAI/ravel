@@ -4,7 +4,9 @@ file and line, and checks the bands pre-registered in
 ../scatter-group-memory-2026-12-25.md.
 
 Judges runs c and d of each size, and e where a third run was made. Runs a
-and b shared the host with another task's build and are not read.
+and b shared the host with another task's build and are not read, unless the
+two letters are given as arguments: `check.py a b` judges those runs by the
+same rules, and its output is kept as check-ab.out.
 
 Exit 0: every figure present exactly once and every band held. Exit 1: a
 figure missing, duplicated or outside its band.
@@ -171,8 +173,9 @@ def mean(xs):
 
 def main():
     runs = {}
+    letters = sys.argv[1:3] if len(sys.argv) == 3 else ["c", "d"]
     arms_of = {
-        mib: ["c", "d"] + (["e"] if (HERE / f"rel-{mib}-e.json").exists() else [])
+        mib: letters + (["e"] if (HERE / f"rel-{mib}-e.json").exists() else [])
         for mib in SIZES
     }
     absent = [
@@ -269,7 +272,7 @@ def main():
         four = [r["four"] for r in rel[mib]]
         spread = abs(four[0] - four[1]) / min(four[:2])
         print(f"   {mib} MiB four stages per run: {', '.join(f'{x:.4f}' for x in four)}")
-        band(f"f. {mib} MiB spread of c and d", spread, 0, 0.05)
+        band(f"f. {mib} MiB spread of {letters[0]} and {letters[1]}", spread, 0, 0.05)
         if spread > 0.05 and len(four) != 3:
             fail(f"f. {mib} MiB needs a third run, e")
     print("\nsecond and third basis, reported, no band")

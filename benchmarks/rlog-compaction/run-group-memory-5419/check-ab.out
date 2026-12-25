@@ -1,0 +1,391 @@
+FAIL rel-256-a: load before 5.46, want under 2
+FAIL rel-256-a: build_processes_before None, want 0
+FAIL rel-256-a: build_processes_after None, want 0
+  rel-256-a.json:267 groups 87
+  rel-256-a.json:266 fragments 108750
+  rel-256-a.json:265 rows_per_fragment 54.97951264367816
+  rel-256-a.json:268 tracked_peak 347919905
+  rel-256-a.json:176 process_peak 3066760247
+  rel-256-a.json:262 scratch_over_stored 5.213048210968038
+  rel-256-a.json:64 cpu 32.45913719417656
+  rel-256-a.json:462 wall_s 91.567328214
+  rel-256-a.json:325 spill_cpu 14.28242749182057
+  rel-256-a.json:303 build_cpu 18.07322356749983
+  rel-256-a.json:318 read 14.806818174109413
+  rel-256-a.json:302 append 3.0224210656859936
+  rel-256-a.json:23 binary 6ccbb1f86c39fc75ef6fdfbbe4189cb05917f699b553f2d280bc3a84ccaa69b7
+  rel-256-a.json:167 segments 1d1c5deda41ab5ad9337e23a9b6e03d809d8b5db8c6540fdff5970b9585354c6
+  rel-256-a.json:120 record ef7c63ac8f136b3c519bf4680d979e6bf8ffa0434d52bcf4ba6c2a61b722f796
+HIT: d. rel-256-a tracked peak = 347919905, band under 805306368
+HIT: rel-256-a scratch over stored = 5.2130, band 3.0 to 6.0
+HIT: rel-256-a process CPU us/record = 32.4591, band 25 to 50
+HIT: rel-256-a wall s = 91.5673, band 40 to 160
+FAIL prof-256-a: load before 5.93, want under 2
+FAIL prof-256-a: build_processes_before None, want 0
+FAIL prof-256-a: build_processes_after None, want 0
+  prof-256-a.json:2350 groups 87
+  prof-256-a.json:2349 fragments 108750
+  prof-256-a.json:2348 rows_per_fragment 54.97951264367816
+  prof-256-a.json:2351 tracked_peak 358527617
+  prof-256-a.json:176 process_peak 3066760247
+  prof-256-a.json:2345 scratch_over_stored 5.213048210968038
+  prof-256-a.json:64 cpu 36.71063706137894
+  prof-256-a.json:2545 wall_s 100.819626863
+  prof-256-a.json:2408 spill_cpu 15.59953728151527
+  prof-256-a.json:2386 build_cpu 21.00697790424588
+  prof-256-a.json:2401 read 17.62074081647467
+  prof-256-a.json:2385 append 4.181009039939977
+  prof-256-a.json:23 binary 569e447da3bf535c623d15e43a4b7e0c9fbe3d24e90684c5ff1f38f2dd8c03eb
+  prof-256-a.json:167 segments 1d1c5deda41ab5ad9337e23a9b6e03d809d8b5db8c6540fdff5970b9585354c6
+  prof-256-a.json:120 record ef7c63ac8f136b3c519bf4680d979e6bf8ffa0434d52bcf4ba6c2a61b722f796
+  prof-256-a.json:1201 samples 16239 spill: partition (scatter_spill::partition_group)
+  prof-256-a.json:1269 samples 7922 spill: push (ExtentWriter::push_pieces)
+  prof-256-a.json:1337 samples 10436 spill: read + decode + gather (other scatter_spill)
+  prof-256-a.json:1541 samples 13330 build: read back (load_window, ExtentReader)
+  prof-256-a.json:1667 samples 6194 build: append (append_row_runs, batch take)
+  prof-256-a.json sums: spill samples 34597 build samples 65727
+HIT: d. prof-256-a tracked peak = 358527617, band under 805306368
+HIT: prof-256-a scratch over stored = 5.2130, band 3.0 to 6.0
+HIT: prof-256-a process CPU us/record = 36.7106, band 25 to 50
+HIT: prof-256-a wall s = 100.8196, band 40 to 160
+FAIL rel-256-b: load before 5.08, want under 2
+FAIL rel-256-b: build_processes_before None, want 0
+FAIL rel-256-b: build_processes_after None, want 0
+  rel-256-b.json:267 groups 87
+  rel-256-b.json:266 fragments 108750
+  rel-256-b.json:265 rows_per_fragment 54.97951264367816
+  rel-256-b.json:268 tracked_peak 346205497
+  rel-256-b.json:176 process_peak 3066760247
+  rel-256-b.json:262 scratch_over_stored 5.213048210968038
+  rel-256-b.json:64 cpu 32.73184976422565
+  rel-256-b.json:462 wall_s 76.075382966
+  rel-256-b.json:325 spill_cpu 14.66015679336855
+  rel-256-b.json:303 build_cpu 17.96840829938408
+  rel-256-b.json:318 read 10.847590731059361
+  rel-256-b.json:302 append 2.9602001599927212
+  rel-256-b.json:23 binary 6ccbb1f86c39fc75ef6fdfbbe4189cb05917f699b553f2d280bc3a84ccaa69b7
+  rel-256-b.json:167 segments 1d1c5deda41ab5ad9337e23a9b6e03d809d8b5db8c6540fdff5970b9585354c6
+  rel-256-b.json:120 record ef7c63ac8f136b3c519bf4680d979e6bf8ffa0434d52bcf4ba6c2a61b722f796
+HIT: d. rel-256-b tracked peak = 346205497, band under 805306368
+HIT: rel-256-b scratch over stored = 5.2130, band 3.0 to 6.0
+HIT: rel-256-b process CPU us/record = 32.7318, band 25 to 50
+HIT: rel-256-b wall s = 76.0754, band 40 to 160
+FAIL prof-256-b: load before 5.95, want under 2
+FAIL prof-256-b: build_processes_before None, want 0
+FAIL prof-256-b: build_processes_after None, want 0
+  prof-256-b.json:2322 groups 87
+  prof-256-b.json:2321 fragments 108750
+  prof-256-b.json:2320 rows_per_fragment 54.97951264367816
+  prof-256-b.json:2323 tracked_peak 343442295
+  prof-256-b.json:176 process_peak 3066760247
+  prof-256-b.json:2317 scratch_over_stored 5.213048210968038
+  prof-256-b.json:64 cpu 32.20364546509446
+  prof-256-b.json:2517 wall_s 80.039149549
+  prof-256-b.json:2380 spill_cpu 14.24834801845519
+  prof-256-b.json:2358 build_cpu 17.853454329320076
+  prof-256-b.json:2373 read 9.82350386668589
+  prof-256-b.json:2357 append 2.963760624563683
+  prof-256-b.json:23 binary 569e447da3bf535c623d15e43a4b7e0c9fbe3d24e90684c5ff1f38f2dd8c03eb
+  prof-256-b.json:167 segments 1d1c5deda41ab5ad9337e23a9b6e03d809d8b5db8c6540fdff5970b9585354c6
+  prof-256-b.json:120 record ef7c63ac8f136b3c519bf4680d979e6bf8ffa0434d52bcf4ba6c2a61b722f796
+  prof-256-b.json:1203 samples 14217 spill: partition (scatter_spill::partition_group)
+  prof-256-b.json:1271 samples 7339 spill: push (ExtentWriter::push_pieces)
+  prof-256-b.json:1339 samples 8157 spill: read + decode + gather (other scatter_spill)
+  prof-256-b.json:1503 samples 10092 build: read back (load_window, ExtentReader)
+  prof-256-b.json:1629 samples 3610 build: append (append_row_runs, batch take)
+  prof-256-b.json sums: spill samples 29713 build samples 45046
+HIT: d. prof-256-b tracked peak = 343442295, band under 805306368
+HIT: prof-256-b scratch over stored = 5.2130, band 3.0 to 6.0
+HIT: prof-256-b process CPU us/record = 32.2036, band 25 to 50
+HIT: prof-256-b wall s = 80.0391, band 40 to 160
+FAIL rel-512-a: load before 5.84, want under 2
+FAIL rel-512-a: build_processes_before None, want 0
+FAIL rel-512-a: build_processes_after None, want 0
+  rel-512-a.json:267 groups 43
+  rel-512-a.json:266 fragments 53750
+  rel-512-a.json:265 rows_per_fragment 111.23761860465116
+  rel-512-a.json:268 tracked_peak 671557866
+  rel-512-a.json:176 process_peak 3066760247
+  rel-512-a.json:262 scratch_over_stored 4.974081633831545
+  rel-512-a.json:64 cpu 30.2047728884423
+  rel-512-a.json:462 wall_s 66.196895024
+  rel-512-a.json:325 spill_cpu 13.511174117941028
+  rel-512-a.json:303 build_cpu 16.588677601955645
+  rel-512-a.json:318 read 7.863122104584997
+  rel-512-a.json:302 append 2.6505883952258413
+  rel-512-a.json:23 binary 6ccbb1f86c39fc75ef6fdfbbe4189cb05917f699b553f2d280bc3a84ccaa69b7
+  rel-512-a.json:167 segments 1d1c5deda41ab5ad9337e23a9b6e03d809d8b5db8c6540fdff5970b9585354c6
+  rel-512-a.json:120 record ef7c63ac8f136b3c519bf4680d979e6bf8ffa0434d52bcf4ba6c2a61b722f796
+HIT: d. rel-512-a tracked peak = 671557866, band under 1610612736
+HIT: rel-512-a scratch over stored = 4.9741, band 3.0 to 6.0
+HIT: rel-512-a process CPU us/record = 30.2048, band 25 to 50
+HIT: rel-512-a wall s = 66.1969, band 40 to 160
+FAIL prof-512-a: load before 5.62, want under 2
+FAIL prof-512-a: build_processes_before None, want 0
+FAIL prof-512-a: build_processes_after None, want 0
+  prof-512-a.json:2295 groups 43
+  prof-512-a.json:2294 fragments 53750
+  prof-512-a.json:2293 rows_per_fragment 111.23761860465116
+  prof-512-a.json:2296 tracked_peak 672701410
+  prof-512-a.json:176 process_peak 3066760247
+  prof-512-a.json:2290 scratch_over_stored 4.974081633831545
+  prof-512-a.json:64 cpu 30.77495226041985
+  prof-512-a.json:2490 wall_s 68.663252384
+  prof-512-a.json:2353 spill_cpu 13.868748466722485
+  prof-512-a.json:2331 build_cpu 16.800842065809423
+  prof-512-a.json:2346 read 8.560396887484275
+  prof-512-a.json:2330 append 2.569108290954608
+  prof-512-a.json:23 binary 569e447da3bf535c623d15e43a4b7e0c9fbe3d24e90684c5ff1f38f2dd8c03eb
+  prof-512-a.json:167 segments 1d1c5deda41ab5ad9337e23a9b6e03d809d8b5db8c6540fdff5970b9585354c6
+  prof-512-a.json:120 record ef7c63ac8f136b3c519bf4680d979e6bf8ffa0434d52bcf4ba6c2a61b722f796
+  prof-512-a.json:1201 samples 13273 spill: partition (scatter_spill::partition_group)
+  prof-512-a.json:1269 samples 6646 spill: push (ExtentWriter::push_pieces)
+  prof-512-a.json:1337 samples 8819 spill: read + decode + gather (other scatter_spill)
+  prof-512-a.json:1491 samples 7234 build: read back (load_window, ExtentReader)
+  prof-512-a.json:1612 samples 2897 build: append (append_row_runs, batch take)
+  prof-512-a.json sums: spill samples 28738 build samples 40198
+HIT: d. prof-512-a tracked peak = 672701410, band under 1610612736
+HIT: prof-512-a scratch over stored = 4.9741, band 3.0 to 6.0
+HIT: prof-512-a process CPU us/record = 30.7750, band 25 to 50
+HIT: prof-512-a wall s = 68.6633, band 40 to 160
+FAIL rel-512-b: load before 5.12, want under 2
+FAIL rel-512-b: build_processes_before None, want 0
+FAIL rel-512-b: build_processes_after None, want 0
+  rel-512-b.json:267 groups 43
+  rel-512-b.json:266 fragments 53750
+  rel-512-b.json:265 rows_per_fragment 111.23761860465116
+  rel-512-b.json:268 tracked_peak 676358180
+  rel-512-b.json:176 process_peak 3066760247
+  rel-512-b.json:262 scratch_over_stored 4.974081633831545
+  rel-512-b.json:64 cpu 30.331110327909816
+  rel-512-b.json:462 wall_s 56.435563965
+  rel-512-b.json:325 spill_cpu 14.023481795350476
+  rel-512-b.json:303 build_cpu 16.205747714760037
+  rel-512-b.json:318 read 3.018148711946536
+  rel-512-b.json:302 append 2.62885787759269
+  rel-512-b.json:23 binary 6ccbb1f86c39fc75ef6fdfbbe4189cb05917f699b553f2d280bc3a84ccaa69b7
+  rel-512-b.json:167 segments 1d1c5deda41ab5ad9337e23a9b6e03d809d8b5db8c6540fdff5970b9585354c6
+  rel-512-b.json:120 record ef7c63ac8f136b3c519bf4680d979e6bf8ffa0434d52bcf4ba6c2a61b722f796
+HIT: d. rel-512-b tracked peak = 676358180, band under 1610612736
+HIT: rel-512-b scratch over stored = 4.9741, band 3.0 to 6.0
+HIT: rel-512-b process CPU us/record = 30.3311, band 25 to 50
+HIT: rel-512-b wall s = 56.4356, band 40 to 160
+FAIL prof-512-b: load before 5.88, want under 2
+FAIL prof-512-b: build_processes_before None, want 0
+FAIL prof-512-b: build_processes_after None, want 0
+  prof-512-b.json:2332 groups 43
+  prof-512-b.json:2331 fragments 53750
+  prof-512-b.json:2330 rows_per_fragment 111.23761860465116
+  prof-512-b.json:2333 tracked_peak 673391567
+  prof-512-b.json:176 process_peak 3066760247
+  prof-512-b.json:2327 scratch_over_stored 4.974081633831545
+  prof-512-b.json:64 cpu 38.03173734232789
+  prof-512-b.json:2527 wall_s 98.917296772
+  prof-512-b.json:2390 spill_cpu 18.530500872383474
+  prof-512-b.json:2368 build_cpu 19.367168534586433
+  prof-512-b.json:2383 read 15.032039909871548
+  prof-512-b.json:2367 append 3.2490110735501556
+  prof-512-b.json:23 binary 569e447da3bf535c623d15e43a4b7e0c9fbe3d24e90684c5ff1f38f2dd8c03eb
+  prof-512-b.json:167 segments 1d1c5deda41ab5ad9337e23a9b6e03d809d8b5db8c6540fdff5970b9585354c6
+  prof-512-b.json:120 record ef7c63ac8f136b3c519bf4680d979e6bf8ffa0434d52bcf4ba6c2a61b722f796
+  prof-512-b.json:1203 samples 19115 spill: partition (scatter_spill::partition_group)
+  prof-512-b.json:1271 samples 9301 spill: push (ExtentWriter::push_pieces)
+  prof-512-b.json:1339 samples 13379 spill: read + decode + gather (other scatter_spill)
+  prof-512-b.json:1518 samples 9525 build: read back (load_window, ExtentReader)
+  prof-512-b.json:1639 samples 3724 build: append (append_row_runs, batch take)
+  prof-512-b.json sums: spill samples 41795 build samples 55476
+HIT: d. prof-512-b tracked peak = 673391567, band under 1610612736
+HIT: prof-512-b scratch over stored = 4.9741, band 3.0 to 6.0
+HIT: prof-512-b process CPU us/record = 38.0317, band 25 to 50
+HIT: prof-512-b wall s = 98.9173, band 40 to 160
+FAIL rel-1024-a: load before 4.97, want under 2
+FAIL rel-1024-a: build_processes_before None, want 0
+FAIL rel-1024-a: build_processes_after None, want 0
+  rel-1024-a.json:267 groups 21
+  rel-1024-a.json:266 fragments 26250
+  rel-1024-a.json:265 rows_per_fragment 227.77226666666667
+  rel-1024-a.json:268 tracked_peak 1336892199
+  rel-1024-a.json:176 process_peak 3066760247
+  rel-1024-a.json:262 scratch_over_stored 4.318857871600927
+  rel-1024-a.json:64 cpu 29.90011827603243
+  rel-1024-a.json:462 wall_s 56.341173384
+  rel-1024-a.json:325 spill_cpu 14.2329129339213
+  rel-1024-a.json:303 build_cpu 15.560469677147868
+  rel-1024-a.json:318 read 4.11742594708633
+  rel-1024-a.json:302 append 2.1034301650002294
+  rel-1024-a.json:23 binary 6ccbb1f86c39fc75ef6fdfbbe4189cb05917f699b553f2d280bc3a84ccaa69b7
+  rel-1024-a.json:167 segments 1d1c5deda41ab5ad9337e23a9b6e03d809d8b5db8c6540fdff5970b9585354c6
+  rel-1024-a.json:120 record ef7c63ac8f136b3c519bf4680d979e6bf8ffa0434d52bcf4ba6c2a61b722f796
+HIT: d. rel-1024-a tracked peak = 1336892199, band under 3221225472
+HIT: rel-1024-a scratch over stored = 4.3189, band 3.0 to 6.0
+HIT: rel-1024-a process CPU us/record = 29.9001, band 25 to 50
+HIT: rel-1024-a wall s = 56.3412, band 40 to 160
+FAIL prof-1024-a: load before 4.53, want under 2
+FAIL prof-1024-a: build_processes_before None, want 0
+FAIL prof-1024-a: build_processes_after None, want 0
+  prof-1024-a.json:2345 groups 21
+  prof-1024-a.json:2344 fragments 26250
+  prof-1024-a.json:2343 rows_per_fragment 227.77226666666667
+  prof-1024-a.json:2346 tracked_peak 1336820628
+  prof-1024-a.json:176 process_peak 3066760247
+  prof-1024-a.json:2340 scratch_over_stored 4.318857871600927
+  prof-1024-a.json:64 cpu 34.745028717907374
+  prof-1024-a.json:2540 wall_s 139.596168133
+  prof-1024-a.json:2403 spill_cpu 16.788065486629755
+  prof-1024-a.json:2381 build_cpu 17.84038565370724
+  prof-1024-a.json:2396 read 28.128873294997074
+  prof-1024-a.json:2380 append 2.478042146190464
+  prof-1024-a.json:23 binary 569e447da3bf535c623d15e43a4b7e0c9fbe3d24e90684c5ff1f38f2dd8c03eb
+  prof-1024-a.json:167 segments 1d1c5deda41ab5ad9337e23a9b6e03d809d8b5db8c6540fdff5970b9585354c6
+  prof-1024-a.json:120 record ef7c63ac8f136b3c519bf4680d979e6bf8ffa0434d52bcf4ba6c2a61b722f796
+  prof-1024-a.json:1198 samples 26121 spill: partition (scatter_spill::partition_group)
+  prof-1024-a.json:1266 samples 9802 spill: push (ExtentWriter::push_pieces)
+  prof-1024-a.json:1334 samples 10506 spill: read + decode + gather (other scatter_spill)
+  prof-1024-a.json:1518 samples 11213 build: read back (load_window, ExtentReader)
+  prof-1024-a.json:1644 samples 4373 build: append (append_row_runs, batch take)
+  prof-1024-a.json sums: spill samples 46429 build samples 62560
+HIT: d. prof-1024-a tracked peak = 1336820628, band under 3221225472
+HIT: prof-1024-a scratch over stored = 4.3189, band 3.0 to 6.0
+HIT: prof-1024-a process CPU us/record = 34.7450, band 25 to 50
+HIT: prof-1024-a wall s = 139.5962, band 40 to 160
+FAIL rel-1024-b: load before 4.51, want under 2
+FAIL rel-1024-b: build_processes_before None, want 0
+FAIL rel-1024-b: build_processes_after None, want 0
+  rel-1024-b.json:267 groups 21
+  rel-1024-b.json:266 fragments 26250
+  rel-1024-b.json:265 rows_per_fragment 227.77226666666667
+  rel-1024-b.json:268 tracked_peak 1336349334
+  rel-1024-b.json:176 process_peak 3066760247
+  rel-1024-b.json:262 scratch_over_stored 4.318857871600927
+  rel-1024-b.json:64 cpu 29.029017857770054
+  rel-1024-b.json:462 wall_s 53.884868224
+  rel-1024-b.json:325 spill_cpu 13.208558223569003
+  rel-1024-b.json:303 build_cpu 15.72189752822452
+  rel-1024-b.json:318 read 2.9010418926372914
+  rel-1024-b.json:302 append 2.2989404638417454
+  rel-1024-b.json:23 binary 6ccbb1f86c39fc75ef6fdfbbe4189cb05917f699b553f2d280bc3a84ccaa69b7
+  rel-1024-b.json:167 segments 1d1c5deda41ab5ad9337e23a9b6e03d809d8b5db8c6540fdff5970b9585354c6
+  rel-1024-b.json:120 record ef7c63ac8f136b3c519bf4680d979e6bf8ffa0434d52bcf4ba6c2a61b722f796
+HIT: d. rel-1024-b tracked peak = 1336349334, band under 3221225472
+HIT: rel-1024-b scratch over stored = 4.3189, band 3.0 to 6.0
+HIT: rel-1024-b process CPU us/record = 29.0290, band 25 to 50
+HIT: rel-1024-b wall s = 53.8849, band 40 to 160
+FAIL prof-1024-b: load before 5.64, want under 2
+FAIL prof-1024-b: build_processes_before None, want 0
+FAIL prof-1024-b: build_processes_after None, want 0
+  prof-1024-b.json:2299 groups 21
+  prof-1024-b.json:2298 fragments 26250
+  prof-1024-b.json:2297 rows_per_fragment 227.77226666666667
+  prof-1024-b.json:2300 tracked_peak 1330666606
+  prof-1024-b.json:176 process_peak 3066760247
+  prof-1024-b.json:2294 scratch_over_stored 4.318857871600927
+  prof-1024-b.json:64 cpu 29.35773889994049
+  prof-1024-b.json:2494 wall_s 56.493619114
+  prof-1024-b.json:2357 spill_cpu 13.55777182070914
+  prof-1024-b.json:2335 build_cpu 15.694281869175258
+  prof-1024-b.json:2350 read 4.341991907372143
+  prof-1024-b.json:2334 append 2.0788446759352954
+  prof-1024-b.json:23 binary 569e447da3bf535c623d15e43a4b7e0c9fbe3d24e90684c5ff1f38f2dd8c03eb
+  prof-1024-b.json:167 segments 1d1c5deda41ab5ad9337e23a9b6e03d809d8b5db8c6540fdff5970b9585354c6
+  prof-1024-b.json:120 record ef7c63ac8f136b3c519bf4680d979e6bf8ffa0434d52bcf4ba6c2a61b722f796
+  prof-1024-b.json:1201 samples 13524 spill: partition (scatter_spill::partition_group)
+  prof-1024-b.json:1269 samples 6392 spill: push (ExtentWriter::push_pieces)
+  prof-1024-b.json:1337 samples 8682 spill: read + decode + gather (other scatter_spill)
+  prof-1024-b.json:1506 samples 4562 build: read back (load_window, ExtentReader)
+  prof-1024-b.json:1627 samples 1536 build: append (append_row_runs, batch take)
+  prof-1024-b.json sums: spill samples 28598 build samples 31884
+HIT: d. prof-1024-b tracked peak = 1330666606, band under 3221225472
+HIT: prof-1024-b scratch over stored = 4.3189, band 3.0 to 6.0
+HIT: prof-1024-b process CPU us/record = 29.3577, band 25 to 50
+HIT: prof-1024-b wall s = 56.4936, band 40 to 160
+
+per release run (us/record)
+prof-256-a: load 5.93/8.30 waited 0 s cpu 36.711 wall 100.82 
+prof-256-b: load 5.95/3.81 waited 150 s cpu 32.204 wall 80.04 
+prof-512-a: load 5.62/4.53 waited 40 s cpu 30.775 wall 68.66 
+prof-512-b: load 5.88/18.23 waited 160 s cpu 38.032 wall 98.92 
+prof-1024-a: load 4.53/11.85 waited 0 s cpu 34.745 wall 139.60 
+prof-1024-b: load 5.64/8.47 waited 140 s cpu 29.358 wall 56.49 
+rel-256-a: load 5.46/6.17 waited 140 s cpu 32.459 wall 91.57 partition 6.704 push 3.270 read 14.807 append 3.022 four 27.803 four_cpu 15.343 unsampled 32.112
+rel-256-b: load 5.08/5.93 waited 0 s cpu 32.732 wall 76.08 partition 7.015 push 3.621 read 10.848 append 2.960 four 24.443 four_cpu 16.101 unsampled 28.468
+rel-512-a: load 5.84/4.97 waited 10 s cpu 30.205 wall 66.20 partition 6.240 push 3.125 read 7.863 append 2.651 four 19.879 four_cpu 13.546 unsampled 24.025
+rel-512-b: load 5.12/5.08 waited 0 s cpu 30.331 wall 56.44 partition 6.414 push 3.121 read 3.018 append 2.629 four 15.181 four_cpu 13.405 unsampled 19.670
+rel-1024-a: load 4.97/4.82 waited 0 s cpu 29.900 wall 56.34 partition 8.007 push 3.005 read 4.117 append 2.103 four 17.233 four_cpu 14.889 unsampled 20.454
+rel-1024-b: load 4.51/5.12 waited 0 s cpu 29.029 wall 53.88 partition 6.246 push 2.952 read 2.901 append 2.299 four 14.399 four_cpu 12.206 unsampled 18.409
+
+per size (means of the release runs; times in us/record)
+| Group memory | Groups | Fragments | Rows per fragment | Partition | Push | Read back | Append | Four stages | Process CPU | Wall s | Tracked peak bytes (max) | Scratch / stored |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 256 MiB | 87 | 108750 | 54.98 | 6.859 | 3.446 | 12.827 | 2.991 | 26.123 | 32.595 | 83.82 | 347919905 | 5.213 |
+| 512 MiB | 43 | 53750 | 111.24 | 6.327 | 3.123 | 5.441 | 2.640 | 17.530 | 30.268 | 61.32 | 676358180 | 4.974 |
+| 1024 MiB | 21 | 26250 | 227.77 | 7.127 | 2.979 | 3.509 | 2.201 | 15.816 | 29.465 | 55.11 | 1336892199 | 4.319 |
+four_cpu: 256 MiB 15.722, 512 MiB 13.475, 1024 MiB 13.547
+unsampled: 256 MiB 30.290, 512 MiB 21.848, 1024 MiB 19.431
+
+bands
+HIT: a. fragments 512/256 = 0.4943, band 0.45 to 0.55
+HIT: a. fragments 1024/256 = 0.2414, band 0.2 to 0.3
+OUT, below: b. four stages 512/256 = 0.6710, band 0.8 to 0.95
+OUT, below: c. four stages 1024/512 = 0.9022, band 0.92 to 1.08
+d. tracked peak under group memory times 3: judged per run above
+e. output identities over 12 runs: 1
+   segments 1d1c5deda41ab5ad9337e23a9b6e03d809d8b5db8c6540fdff5970b9585354c6 record ef7c63ac8f136b3c519bf4680d979e6bf8ffa0434d52bcf4ba6c2a61b722f796
+   256 MiB four stages per run: 27.8034, 24.4433
+OUT, above: f. 256 MiB spread of a and b = 0.1375, band 0 to 0.05
+FAIL f. 256 MiB needs a third run, e
+   512 MiB four stages per run: 19.8786, 15.1814
+OUT, above: f. 512 MiB spread of a and b = 0.3094, band 0 to 0.05
+FAIL f. 512 MiB needs a third run, e
+   1024 MiB four stages per run: 17.2331, 14.3986
+OUT, above: f. 1024 MiB spread of a and b = 0.1969, band 0 to 0.05
+FAIL f. 1024 MiB needs a third run, e
+
+second and third basis, reported, no band
+four_cpu 512/256 0.8571, 1024/512 1.0053, 512 less 256 -2.247 us/record
+unsampled 512/256 0.7213, 1024/512 0.8894, 512 less 256 -8.442 us/record
+
+44 failure(s)
+  rel-256-a: load before 5.46, want under 2
+  rel-256-a: build_processes_before None, want 0
+  rel-256-a: build_processes_after None, want 0
+  prof-256-a: load before 5.93, want under 2
+  prof-256-a: build_processes_before None, want 0
+  prof-256-a: build_processes_after None, want 0
+  rel-256-b: load before 5.08, want under 2
+  rel-256-b: build_processes_before None, want 0
+  rel-256-b: build_processes_after None, want 0
+  prof-256-b: load before 5.95, want under 2
+  prof-256-b: build_processes_before None, want 0
+  prof-256-b: build_processes_after None, want 0
+  rel-512-a: load before 5.84, want under 2
+  rel-512-a: build_processes_before None, want 0
+  rel-512-a: build_processes_after None, want 0
+  prof-512-a: load before 5.62, want under 2
+  prof-512-a: build_processes_before None, want 0
+  prof-512-a: build_processes_after None, want 0
+  rel-512-b: load before 5.12, want under 2
+  rel-512-b: build_processes_before None, want 0
+  rel-512-b: build_processes_after None, want 0
+  prof-512-b: load before 5.88, want under 2
+  prof-512-b: build_processes_before None, want 0
+  prof-512-b: build_processes_after None, want 0
+  rel-1024-a: load before 4.97, want under 2
+  rel-1024-a: build_processes_before None, want 0
+  rel-1024-a: build_processes_after None, want 0
+  prof-1024-a: load before 4.53, want under 2
+  prof-1024-a: build_processes_before None, want 0
+  prof-1024-a: build_processes_after None, want 0
+  rel-1024-b: load before 4.51, want under 2
+  rel-1024-b: build_processes_before None, want 0
+  rel-1024-b: build_processes_after None, want 0
+  prof-1024-b: load before 5.64, want under 2
+  prof-1024-b: build_processes_before None, want 0
+  prof-1024-b: build_processes_after None, want 0
+  b. four stages 512/256 0.6710 outside 0.8 to 0.95
+  c. four stages 1024/512 0.9022 outside 0.92 to 1.08
+  f. 256 MiB spread of a and b 0.1375 outside 0 to 0.05
+  f. 256 MiB needs a third run, e
+  f. 512 MiB spread of a and b 0.3094 outside 0 to 0.05
+  f. 512 MiB needs a third run, e
+  f. 1024 MiB spread of a and b 0.1969 outside 0 to 0.05
+  f. 1024 MiB needs a third run, e

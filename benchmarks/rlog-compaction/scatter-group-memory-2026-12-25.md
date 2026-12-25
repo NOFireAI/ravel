@@ -5,9 +5,16 @@ fragments to 49.43% (`check.out:290`), and 1 GiB cut them to 24.14%
 (`check.out:291`). Band b is a HIT: the four per-fragment stages at 512 MiB
 cost 92.89% of the 256 MiB figure (`check.out:292`).
 
+These figures are from the second set of runs, c and d. The first set, a and
+b, was made under the pre-registered wait rule on a host another task was
+building on, and missed bands b, c and f: the four stages at 512 MiB came to
+67.10% of the 256 MiB figure, at 1 GiB to 90.22% of the 512 MiB figure, and
+the two runs of a size differed by 13.75% to 30.94% (`check-ab.out:328`, 329,
+334, 337, 340). The rule that a run waits for a quiet host was added after
+that set. Disturbed runs has the detail.
+
 Every file named here is in `run-group-memory-5419/`, and `name:N` is line N
-of it. The result uses runs c and d. Runs a and b were disturbed and are
-listed under Disturbed runs.
+of it.
 
 ## Result
 
@@ -154,12 +161,32 @@ A profile run uses `prof-eb4c482baa37` with
 
 Runs c and d differ from the pre-registered procedure in one way: a run
 waited for a 1-minute load under 2, no build process and 60 GB free, where
-the pre-registration waits only while the load is above 6 (`run.sh`). The
-bands and the run order are the pre-registered ones.
+the pre-registration waits only while the load is above 6 (`run.sh`). That
+rule was written after runs a and b had missed bands under the registered
+one. The bands and the run order are the pre-registered ones. Runs c and d
+also differ from runs a and b in binary and kernel, which Disturbed runs
+gives: the pre-registration's "this binary" is the build of e87b6bcd97df that
+made runs a and b, not the build of eb4c482baa37 that made the result.
 
 ## Disturbed runs
 
 The first twelve runs, letters a and b, are kept and not used for any band.
+Judged by the same rules they miss three of them. `check.py a b` applies the
+checker to them, and its output is `check-ab.out`:
+
+| Size | Four stages, run a | Run b | Mean | Spread, band f (limit 5%) | Source |
+|---|---|---|---|---|---|
+| 256 MiB | 27.803 | 24.443 | 26.123 | 13.75% | `check-ab.out:309`, 310, 334 |
+| 512 MiB | 19.879 | 15.181 | 17.530 | 30.94% | `check-ab.out:311`, 312, 337 |
+| 1 GiB | 17.233 | 14.399 | 15.816 | 19.69% | `check-ab.out:313`, 314, 340 |
+
+On these runs band b is 0.6710 against 0.80 to 0.95 and band c is 0.9022
+against 0.92 to 1.08 (`check-ab.out:328`, 329). Band f asks for a third run
+of a size whose two runs differ by more than 5%; none was made for this set.
+The set was run again as c and d under the quiet-host rule, and that rule
+was added after these outcomes were known. Excluding the set rests on the
+load and the spread below, not on which way its figures point.
+
 Another task was building on their host from about 09:32 to about 10:30 UTC,
 with up to 8 cargo jobs and free disk down to 3.6 GB. That account is from
 the issue's follow-up task; no run file records it. What the run files do
