@@ -25,7 +25,8 @@
 //! 4. finalize usage through a drop guard on every exit path, the dropped one
 //!    included;
 //! 5. submit the audit event and await its durability;
-//! 6. apply the partial-coverage consent gate;
+//! 6. apply the partial-coverage consent gate, which analytics decides before
+//!    step 5 so that its record says `error` for a refusal;
 //! 7. map the failure through the existing redaction.
 //!
 //! Step 4 precedes every way an operation can turn into an error, so an audit
@@ -567,14 +568,18 @@ impl QueryService {
             self.requested_budgets.as_ref(),
             receipt::enforced(&EffectiveBudgets::from_ceiling(state.engine.config())),
         );
-        // The gate is decided before the record so the receipt can say it
-        // refused, and takes effect after it. `query.status` stays the
-        // evaluation's own.
+        // The gate is decided before the record, so the record says what the
+        // caller received (ADR-5479 decision 7), and takes effect after it.
         let gated = match &eval {
             Ok((_, stats)) => self
                 .controls
                 .gate_partial(&Coverage::from_stats(stats), request.allow_partial),
             Err(_) => Ok(()),
+        };
+        let status = if gated.is_err() {
+            QueryStatus::Error
+        } else {
+            status
         };
         let receipt = match (&eval, &gated) {
             (Err(err), _) => run.without_result(
@@ -1198,9 +1203,10 @@ impl SqlAudit {
     }
 
     /// Records that the call was answered with a failure of `class` in place
-    /// of the statement's rows.
+    /// of the statement's rows: the status is the caller's, not the run's.
     #[cfg(feature = "mcp")]
     pub(crate) fn answer_failed(&mut self, class: ravel_mcp::envelope::FailureClass) {
+        self.status = QueryStatus::Error;
         receipt::answer_failed(&mut self.receipt, class);
     }
 
@@ -1284,7 +1290,8 @@ fn enforced_sql_budgets(
 }
 
 /// Step 4 for one operation: fold the usage record before the outcome becomes
-/// anything else, and report the audit status the same outcome implies.
+/// anything else, and report the audit status the same outcome implies. A
+/// caller that then refuses the answer records `error` in its place.
 ///
 /// `cost_of` reads the success value's counters; a failure has none, so its
 /// spend comes from the guard's live handle instead. Every operation runs this

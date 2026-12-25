@@ -204,9 +204,7 @@ same key.
   [MCP reference](../reference/mcp.md) for which tools are audited.
 - `query.tenant`: the hex hash of the resolved tenant. The record names the
   tenant that Ravel authenticated, whatever identity the client claimed.
-- `query.status`: `ok` or `error`, the outcome of the run, or `attempted`. A
-  statement that ran and whose answer was then refused has `ok` here, and
-  `query.outcome` says that it was refused.
+- `query.status`: `ok` or `error`, the outcome of the request, or `attempted`.
 - `query.text`: the query text as that surface understands it, in the form
   that `--audit-text` selected. Under `redacted`, Ravel stores a text that it
   cannot parse as a single token over the whole text. The record then shows
@@ -339,7 +337,7 @@ row or byte cap cuts the result today and refuses nothing.
 | `query.cost.basis` | `phases` when the server has the cost of each phase. `pooled`, one total, only when it has no split by phase. An answer refused after its run keeps `phases`. The table above has the value that each record takes. |
 | `query.cost.<phase>` | `get=..,list=..,head=..,wire_bytes=..,retried=..,retried_wire_bytes=..` for each of `resolve`, `plan`, `probe`, `scan`, `keyIndex` and `fetch`. The first three count store requests. `wire_bytes` counts GET response bytes as transferred. Every attempt is included, and the two `retried` figures are the share of discarded attempts. |
 | `query.cost.total` | Under `pooled` only: `get=..,list=..,head=..,wire_bytes=..` over all phases and attempts. For a `CREATE` or `DROP` this leaves out the PUT requests, and the DELETE of the probe object that a `CREATE` writes: a receipt has a figure for neither. The read of the tenant's configuration that finds its typed attribute columns is in neither this nor a phase. |
-| `query.outcome` | `ok`, `error`, `refused`, `timeout` or `canceled`. `query.status` keeps its meaning and says whether the run itself failed. It is `error` for each of the last four, except when the statement ran and its answer then failed: an analytics query refused for partial coverage, and a `ravel_query_sql` or `ravel_search_logs` call that failed after its statement ran, have `query.status` `ok`. |
+| `query.outcome` | `ok`, `error`, `refused`, `timeout` or `canceled`. `query.status` keeps its meaning: it is `error` for each of the last four. |
 | `query.refusal` | With `refused`: `partial_coverage`, `budget_bytes`, `budget_requests`, `budget_segments`, `row_cap`, `cursor_pin`, `capability` or `admission`. `partial_coverage` is an analytics query with a skipped cluster whose request did not set `allow_partial`. `row_cap` is an answer refused over a row or byte cap. `cursor_pin` is a later page of `ravel_query_sql` or `ravel_search_logs` refused after its statement ran, because its cursor no longer holds: the object set moved under a walk that needs it unchanged, an erasure or a change to the typed attribute columns came after page one, or the cursor expired while the statement ran. `capability` and `admission` are recorded for a `CREATE` or `DROP`; any other query that the admission limit refuses writes no record. A statement refused over a budget with no code here, such as memory, records `refused` and names `refusal` unknown. |
 | `query.result.state` | `complete`: the caller got every row and the digest covers them. `truncated`: a row cap cut the result, an MCP response dropped rows, or a `ravel_query_sql` or `ravel_search_logs` call failed after its statement ran. `truncated_digest`: the digest stops at its own cap of 1,000,000 rows, before the last row that the caller got; it is recorded in place of `truncated` when both apply. `incomplete`: a stream ended early. `no_key`: the server holds no key. `none`: the statement failed, an analytics query was refused for partial coverage, or `ravel_explain_query` only explained the statement. |
 | `query.result.rows` | The rows that the caller got. |

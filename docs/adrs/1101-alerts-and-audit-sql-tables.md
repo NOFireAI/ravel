@@ -331,7 +331,7 @@ in `crates/ravel-maintain/src/audit_retention.rs`).
    the record is submitted before the response is encoded, so a result that
    then fails to encode has a record that says `ok`. `ravel_query_sql` and
    `ravel_search_logs` submit theirs after the answer is built, so there its
-   `query.outcome` says `error` (`query.status` keeps its value).
+   `query.status` and `query.outcome` say `error`.
 6. **The digest has a row cap.** It is made after the request deadline stops
    applying, so it covers at most the first 1,000,000 rows in output order.
    Past that, `query.result.state` is `truncated_digest` and
@@ -345,10 +345,10 @@ in `crates/ravel-maintain/src/audit_retention.rs`).
    statement.
 
 8. **An answer refused after its run says so in `query.outcome`.**
-   `query.status` keeps the value it had before receipts, which is `ok` when
-   the statement itself ran, and the cost keeps its split by phase. This holds
-   for an analytics query refused for `partial_coverage` and for a later page
-   of `ravel_query_sql` or `ravel_search_logs` whose cursor no longer holds,
+   `query.status` is `error`, the status the caller received (ADR-5479
+   decision 7), and the cost keeps its split by phase. This holds for an
+   analytics query refused for `partial_coverage` and for a later page of
+   `ravel_query_sql` or `ravel_search_logs` whose cursor no longer holds,
    refused for `cursor_pin`. `row_cap` is the code of an answer refused over a
    row or byte cap. No cap refuses one today: each cuts the result.
    The PromQL engine's own endpoints name every field unknown until they are
