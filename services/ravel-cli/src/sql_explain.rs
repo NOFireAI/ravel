@@ -58,6 +58,9 @@ pub struct ExplainOptions {
     pub max_rows: Option<usize>,
     /// The engine's partition count; `None` keeps the `SqlConfig` default.
     pub sql_partitions: Option<usize>,
+    /// The partition count of a statement the server's aggregate partition
+    /// rule raises (ADR-1195, issue #5398); `None` raises no statement.
+    pub sql_aggregate_partitions: Option<usize>,
 }
 
 /// Refuse unless the operator passed `--unaudited`. Runs before anything
@@ -113,13 +116,21 @@ pub async fn run(
     };
 
     if !opts.analyze {
-        let report = executor.explain(tenant_hash, &req).await?;
+        let report = executor
+            .explain_accounted_aggregate(
+                tenant_hash,
+                &req,
+                opts.sql_aggregate_partitions,
+                &QueryAccounting::new(),
+            )
+            .await?;
         writeln!(out, "{}", report.plan_text.trim_end())?;
         return Ok(());
     }
 
     let millis = u64::try_from(req.deadline.as_millis()).unwrap_or(u64::MAX);
-    let run = tokio::time::timeout(req.deadline, analyze(&executor, tenant_hash, &req))
+    let analyzed = analyze(&executor, tenant_hash, &req, opts.sql_aggregate_partitions);
+    let run = tokio::time::timeout(req.deadline, analyzed)
         .await
         .unwrap_or(Err(SqlError::DeadlineExceeded { millis }))?;
     writeln!(out, "{}", run.plan_with_metrics.trim_end())?;
@@ -130,13 +141,16 @@ pub async fn run(
     Ok(())
 }
 
-/// Resolve, plan and run `req` through the pinned path, the same resolve and
-/// plan a Flight SQL query takes, keeping the executed plan. A statement over
-/// several signal tables pins one snapshot per table, as Flight SQL does.
+/// Resolve, plan and run `req` through the pinned path, the same resolve a
+/// Flight SQL query takes, keeping the executed plan. A statement over several
+/// signal tables pins one snapshot per table, as Flight SQL does.
+/// `aggregate_partitions` applies the HTTP SQL endpoint's aggregate partition
+/// rule, which Flight SQL does not have.
 async fn analyze(
     executor: &SqlExecutor,
     tenant_hash: TenantHash,
     req: &SqlRequest,
+    aggregate_partitions: Option<usize>,
 ) -> Result<ravel_sql::AnalyzedRun, SqlError> {
     let accounting = QueryAccounting::new();
     let PinnedLanes { lanes, parquet, .. } = executor
@@ -146,7 +160,7 @@ async fn analyze(
         .resolve_declared_columns(tenant_hash, req.now_ns)
         .await;
     executor
-        .plan_pinned_lanes(
+        .plan_pinned_lanes_aggregate(
             tenant_hash,
             lanes,
             &req.sql,
@@ -156,6 +170,7 @@ async fn analyze(
                 parquet: ParquetPlan::Resolved(parquet),
                 budgets: None,
             },
+            aggregate_partitions,
         )
         .await?
         .with_row_cap(req.max_rows)
@@ -164,8 +179,12 @@ async fn analyze(
 }
 
 /// The engine configuration with `--sql-partitions` applied, refused by the
-/// same `EngineConfig::validate` the server applies to its own.
+/// same `EngineConfig::validate` the server applies to its own. A zero
+/// `--sql-aggregate-partitions` is refused here too, before any store request.
 fn sql_config(opts: &ExplainOptions) -> anyhow::Result<SqlConfig> {
+    if opts.sql_aggregate_partitions == Some(0) {
+        anyhow::bail!("--sql-aggregate-partitions must be at least 1");
+    }
     let mut config = SqlConfig::default();
     if let Some(partitions) = opts.sql_partitions {
         config.engine.sql_partition_count = Some(partitions);

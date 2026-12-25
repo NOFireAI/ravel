@@ -43,6 +43,7 @@
 //! Flight to reuse it.
 
 mod access_intent;
+mod aggregate_partitions;
 mod alerts_provider;
 mod alerts_pushdown;
 mod alerts_scan;
@@ -137,6 +138,7 @@ mod validate;
 mod value_typed_results;
 
 pub use access_intent::{IntentCacheCounts, StatementCacheStats, effective_bulk_scan_min_bytes};
+pub use aggregate_partitions::{PartitionOutcome, StatementPartitions};
 pub use alerts_provider::AlertsTableProvider;
 pub use alerts_pushdown::{AlertsPushdown, extract_alerts};
 pub use alerts_schema::{

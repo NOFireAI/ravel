@@ -118,6 +118,7 @@ fn options(sql: &str, analyze: bool) -> ExplainOptions {
         deadline: Duration::from_secs(30),
         max_rows: None,
         sql_partitions: None,
+        sql_aggregate_partitions: None,
     }
 }
 
@@ -430,6 +431,54 @@ async fn zero_sql_partitions_is_refused_before_any_store_request() {
         .await
         .expect_err("every request is throttled");
     assert!(requests(&store) > 0);
+}
+
+/// `--sql-aggregate-partitions` raises an exact-typed aggregate statement's
+/// hash exchange, printed and analyzed alike, and leaves a TopK statement's
+/// plan as it is without the flag.
+#[tokio::test]
+async fn sql_aggregate_partitions_raises_only_an_aggregate_statement() {
+    let store = loaded_store().await;
+    for (analyze, aggregate, exchange) in [
+        (false, None, "], 3)"),
+        (false, Some(6), "], 6)"),
+        (true, None, "], 3)"),
+        (true, Some(6), "], 6)"),
+    ] {
+        let mut opts = options(GROUPED, analyze);
+        opts.sql_partitions = Some(3);
+        opts.sql_aggregate_partitions = aggregate;
+        let output = explain(Arc::clone(&store), &opts)
+            .await
+            .expect("sql explain");
+        let line = operator_line(&output, "RepartitionExec: partitioning=Hash(");
+        assert!(line.contains(exchange), "{aggregate:?}:\n{output}");
+    }
+
+    let mut opts = options("SELECT ts, body FROM logs ORDER BY ts DESC LIMIT 5", false);
+    opts.sql_partitions = Some(3);
+    let base = explain(Arc::clone(&store), &opts)
+        .await
+        .expect("sql explain");
+    opts.sql_aggregate_partitions = Some(6);
+    let held = explain(store, &opts).await.expect("sql explain");
+    assert_eq!(held, base);
+}
+
+/// `--sql-aggregate-partitions 0` is refused before the first store request.
+#[tokio::test]
+async fn zero_sql_aggregate_partitions_is_refused_before_any_store_request() {
+    let store = throttling_store();
+    let mut opts = options(GROUPED, false);
+    opts.sql_aggregate_partitions = Some(0);
+    let err = explain(store.clone(), &opts)
+        .await
+        .expect_err("--sql-aggregate-partitions 0 is refused");
+    assert!(
+        format!("{err:#}").contains("--sql-aggregate-partitions"),
+        "{err:#}"
+    );
+    assert_eq!(requests(&store), 0);
 }
 
 /// A capped `--analyze` run reports the cap it stopped at, not the probe row

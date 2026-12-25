@@ -319,6 +319,16 @@ pub fn timings_json(stats: &SqlStats, audit: Duration) -> Json {
     rendered
 }
 
+/// The partition count the statement planned at and the aggregate partition
+/// rule's outcome for it (ADR-1195, issue #5398), rendered under
+/// `stats.partitions`.
+pub fn partitions_json(stats: &SqlStats) -> Json {
+    json!({
+        "planned": stats.partitions.planned,
+        "outcome": stats.partitions.outcome.as_str(),
+    })
+}
+
 /// The successful attempt's object- and block-level pruning counts, rendered
 /// under `stats.pruning`. See [`SqlStats`] for what each counter means.
 pub fn pruning_json(stats: &SqlStats) -> Json {
@@ -508,6 +518,8 @@ mod tests {
     use ravel_maintain::receipt::ObjectSet;
     use ravel_query::PhaseAccounting;
     use ravel_query::io_shape::PlanClass;
+
+    use crate::{PartitionOutcome, StatementPartitions};
 
     use super::*;
 
@@ -1331,6 +1343,27 @@ mod tests {
                     assert_eq!(rendered[key].as_f64(), Some(value), "{key}: {rendered}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn partitions_json_names_the_count_and_each_outcome() {
+        for (outcome, name) in [
+            (PartitionOutcome::Aggregate, "aggregate"),
+            (PartitionOutcome::Held, "held"),
+            (PartitionOutcome::Unclassified, "unclassified"),
+        ] {
+            let stats = SqlStats {
+                partitions: StatementPartitions {
+                    planned: 64,
+                    outcome,
+                },
+                ..SqlStats::default()
+            };
+            assert_eq!(
+                partitions_json(&stats),
+                json!({"planned": 64, "outcome": name})
+            );
         }
     }
 

@@ -317,9 +317,8 @@ process budget at the floor and from 32,445,360 at 8 partitions.
 
 <!-- amendment-applies: sections="Decision|Amendment (2026-11-09): the hash exchange under a final aggregate has at least 16 partitions (issue #4014)" pointer="aggregate partition amendment" -->
 
-Status: Accepted (2026-12-25). Not built: the code lands in a later change,
-and a server run measures the expected figures below before this amendment is
-called built.
+Status: Accepted (2026-12-25). Code landed (this change); not built until the
+server run measures the expected figures.
 
 This is the aggregate partition amendment. It adds a second SQL partition
 count, used only by a statement whose aggregates are all exact-typed. On a

@@ -1204,6 +1204,7 @@ fn server_config(
         audit_text: Default::default(),
         query_budgets: ravel_server::QueryBudgets {
             sql_partition_count: partitions,
+            sql_aggregate_partition_count: partitions,
             logs_block_range_threshold: Some(BLOCK_RANGE_THRESHOLD),
             logs_request_cost_bytes: Some(REQUEST_COST_BYTES),
             ..Default::default()
