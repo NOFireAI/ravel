@@ -916,6 +916,32 @@ The `logs` table columns are `ts`, `observed_ts` (both `Timestamp(ns)`),
 per-record attributes of each record. See docs/query-engine.md for the full
 schema and semantics.
 
+Under the default `cost-based` fetch policy a logs scan reads small objects
+whole, in one request each. `ravel-server --logs-wanted-bytes-reads`
+(`RAVEL_LOGS_WANTED_BYTES_READS`) changes that. It is off by default until its
+effect is measured. With it on, an object over 512 KiB is probed and read in
+ranges instead once the last eight objects the scan opened show that it wants
+few enough of their bytes for the extra requests to pay. The response reports
+what the scan did under `stats.pruning`. With the flag off the counts are 0
+and the figures `null`:
+
+- `wantedBytesSegments.ranged` and `wantedBytesSegments.whole` count the
+  objects decided this way.
+- `probesDeclined` counts the objects read whole because the query's request
+  or byte budget had no room for the probe.
+- `wantedFraction` is the share of the last objects' bytes the scan wanted.
+- `measuredFirstByteMicros` and `measuredThroughputBytesPerSecond` are the
+  figures the scan measured from its own requests. They are `null` when it
+  measured none, as with `--store memory`, and the decision then uses the
+  store cost profile's latency and throughput.
+
+The `scan` entry of `stats.phases` counts the requests and bytes:
+`wantedProbeGetRequests` and `wantedProbeWireBytes` for the probes,
+`wantedRangeGetRequests` and `wantedRangeWireBytes` for the ranges, and
+`wantedBridgedWireBytes` for the unwanted bytes read between two ranges that
+were joined. See the
+[query engine spec](../query-engine.md) for the rule.
+
 ### The `alerts` table
 
 The `alerts` table columns are:

@@ -168,6 +168,8 @@ mod logs_topk_threshold_skip;
 mod logs_trace_id_hex_literal;
 #[path = "logs_uncached_assignment.rs"]
 mod logs_uncached_assignment;
+#[path = "logs_wanted_bytes.rs"]
+mod logs_wanted_bytes;
 #[path = "logs_whole_object_phase_wire_bytes.rs"]
 mod logs_whole_object_phase_wire_bytes;
 #[path = "logs_whole_segment_fast_path.rs"]

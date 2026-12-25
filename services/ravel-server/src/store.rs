@@ -485,16 +485,31 @@ type BackendChain = (
     Option<Arc<S3Store>>,
 );
 
+/// `backend` instrumented as `--store memory`'s is, with a metrics block of its
+/// own.
+fn instrumented(backend: Arc<dyn ObjectStoreBackend>) -> BackendChain {
+    let instrumented = InstrumentedStore::new(backend);
+    let metrics = instrumented.metrics();
+    (Arc::new(instrumented), metrics, None, None)
+}
+
+/// [`build_store`] for `--store memory` with `backend` in place of the empty
+/// in-process store: the same decorators in the same order, for a test that has
+/// to control or observe the store beneath them.
+pub fn build_store_over(
+    cli: &Cli,
+    cache_max_bytes: u64,
+    backend: Arc<dyn ObjectStoreBackend>,
+) -> anyhow::Result<BuiltStore> {
+    layer_store(cli, cache_max_bytes, instrumented(backend))
+}
+
 /// `cache_max_bytes` is the RESOLVED `--cache-max-bytes` (issue #1141), handed
 /// straight to [`build_cache`]; see that function for why it is a parameter
 /// rather than a field read.
 pub async fn build_store(cli: &Cli, cache_max_bytes: u64) -> anyhow::Result<BuiltStore> {
-    let (store, metrics, kms, s3): BackendChain = match cli.store {
-        StoreKind::Memory => {
-            let instrumented = InstrumentedStore::new(MemoryStore::new());
-            let metrics = instrumented.metrics();
-            (Arc::new(instrumented), metrics, None, None)
-        }
+    let chain: BackendChain = match cli.store {
+        StoreKind::Memory => instrumented(Arc::new(MemoryStore::new())),
         StoreKind::S3 => {
             let bucket = cli
                 .object_store
@@ -652,7 +667,16 @@ pub async fn build_store(cli: &Cli, cache_max_bytes: u64) -> anyhow::Result<Buil
             (Arc::new(instrumented), metrics, None, None)
         }
     };
+    layer_store(cli, cache_max_bytes, chain)
+}
 
+/// The capability gate, the request classes and the read cache over an
+/// instrumented backend: what [`build_store`] adds whatever the store kind.
+fn layer_store(
+    cli: &Cli,
+    cache_max_bytes: u64,
+    (store, metrics, kms, s3): BackendChain,
+) -> anyhow::Result<BuiltStore> {
     // Runs against the decorator, which passes `capabilities()` straight
     // through, so this still gates on the wrapped backend's own declaration.
     // Checked here, before `store` is moved into the `ClassedStore`; the

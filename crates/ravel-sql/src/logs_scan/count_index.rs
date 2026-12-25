@@ -133,8 +133,11 @@ impl LogsScanExec {
         })
     }
 
-    /// This scan over `segments` alone, sharing its metric set so the
-    /// statement's figures read the restricted scan's work.
+    /// This scan over `segments` alone, sharing its metric set and its
+    /// wanted-bytes rule so the statement's figures read the restricted scan's
+    /// work. The rule carries what the plan owes after this scan
+    /// ([`note_reads_owed_after_scan`]), and that is what it owes after the
+    /// restricted one: the index, verify and edge reads finish before it starts.
     fn restricted_to(&self, segments: &[SegmentRef]) -> DFResult<Self> {
         let mut scan = Self::build(
             self.tenant_hash,
@@ -161,6 +164,7 @@ impl LogsScanExec {
         scan.segments_pruned_by_stats = self.segments_pruned_by_stats;
         scan.metrics = self.metrics.clone();
         scan.unit_tallies = Arc::clone(&self.unit_tallies);
+        scan.wanted = Arc::clone(&self.wanted);
         Ok(scan)
     }
 

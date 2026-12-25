@@ -1507,6 +1507,7 @@ holds at least as many such segments relevant to the query window as it has
 target partitions, none of them is planned. The plan pass issues no read for
 them and they are not counted in `plan_full_reads`, `PlanCounts::units`
 publishes each as one unit, the one partition that takes it opens it with one whole-object GET
+(or a probe and ranges, under the wanted-bytes rule below, off by default)
 and prunes blocks from the directory it already holds
 (`RlogReader::scan_pruned`), taking the survivor list for row refs from that
 open. `LogsScanExec` publishes `segments_unplanned` with the count, which
@@ -1529,6 +1530,81 @@ equalities (the KEY_IDX probe below) such a segment above the block-range
 threshold is not planned either: the plan pass probes its KEY_IDX
 (`probe_segment_keyed`), drops it when a key is absent, and otherwise leaves
 it to the one whole-object read.
+
+**The wanted-bytes rule** (ADR-2677, wanted-bytes amendment). An unplanned
+segment above the block-range threshold is read whole unless the scan's own
+segments show that it wants few enough of their bytes.
+
+The rule is off by default, and stays so until the bands of that amendment
+are measured. `ravel-server --logs-wanted-bytes-reads`
+(`RAVEL_LOGS_WANTED_BYTES_READS`) turns it on for the process, through
+`EngineConfig::logs_wanted_bytes_reads` and
+`LogSegmentFetcher::with_wanted_bytes_reads`. `ravel-cli` has no such flag and
+keeps it off. With it off, every such segment is read whole and the rule
+measures and reports nothing. With it on, the rule covers a scan off the
+threshold route whose fetcher has a projection break-even, so `cost-based`
+without an explicit `--logs-request-cost-bytes` (`WantedRule::covers`, `crates/ravel-sql/src/logs_scan/wanted.rs`). It changes
+how such a segment is opened, not whether it is planned.
+
+- **The estimate.** Each such open records, from the directory it decodes
+  anyway, the bytes the scan wanted: the projected chunks of the blocks that
+  survive pruning, with the gaps the rule would bridge. The estimate covers
+  the last eight segments opened (`ESTIMATE_SEGMENTS`), over all partitions,
+  and decides nothing before it holds eight. Because older segments leave it,
+  the decision changes in both directions during a scan, a few segments after
+  the data does.
+- **The decision.** It is made when the segment is opened. The scan probes the
+  segment's tail and range-reads the chunks when the requests that adds, each
+  at one connection's time to first byte, take less time than the bytes it
+  leaves out at one connection's throughput. Where the cost profile bills
+  bytes (a transfer price above zero) the ranges must also save more than the
+  added requests cost at the profile's request price. An object the read cache
+  holds whole is read from there.
+- **The measurement.** Time to first byte and throughput after it are means
+  over the scan's own completed GETs whose store adapter reports the first
+  byte (`mark_first_byte`): S3, GCS, Azure and an external adapter do, and the
+  in-process store does not. The report reaches every decorator that times the
+  GET, so the decorators a server wraps around its store do not hide it
+  (`a_mark_reaches_every_enclosing_timer`,
+  `crates/ravel-object-store/src/get_latency.rs`). The time starts when the
+  fetcher calls the store, after its own GET permit, so it includes a wait for
+  a `--store-scheduling` permit. Until a GET is measured, the cost of a request
+  is the cost profile's latency times its throughput (6,300,000 bytes on the
+  reference profile), or the fetcher's request cost when the profile has no
+  timings.
+- **The ranges** are coalesced at the time to first byte times the throughput
+  that the decision uses, and at 64 KiB when that is less, not at the policy's
+  coalescing gap. The bridged bytes count as wanted.
+- **The budgets.** Under a bounded `max_store_requests` or `max_bytes_scanned`
+  a probe is issued only when what is left of both holds the probe, the ranges
+  the estimate expects, one whole read for each segment still to open including
+  this one, one more whole read for each segment a partition has not finished,
+  and the late-materialized row fetch at its bound. The one more is the reopen
+  described below: whether a block needs it is known only once it is decoded.
+  An opened segment keeps that part until it is reopened or finished. Every
+  partition reserves from one count. A probe with no room is declined, and its
+  segment is read whole. When the directory asks for more than was reserved,
+  the rest is reserved on the same terms, and the segment is read whole when it
+  cannot be. A statement with a second scan, a recursive term, or a row fetch
+  with no known bound declines every probe under such a budget
+  (`two_counts_in_one_statement_decline_every_probe`).
+- **A count-index statement.** The scan a `CountIndexExec` runs over the
+  segments the index does not count shares the planned scan's rule: its
+  reservations, the reads the statement owes after it, and its counters
+  (`the_outputs_the_count_index_leaves_are_range_read`).
+- **A reopened segment.** A block with attributes outside the object's columns
+  sends its segment to the row path, which reads the segment again, whole.
+  After a range-read segment is reopened the scan reads its later segments
+  whole. A segment can be reopened more than once. Under a bounded budget, once
+  the scan has admitted a probe, a reopened segment goes back to the columnar
+  path only if the budget holds another reopen, and otherwise decodes its
+  remaining blocks as rows from the bytes it has.
+
+`crates/ravel-sql/tests/logs_wanted_bytes.rs` pins the GETs, bytes and
+decisions of each case against the store's own record, and
+`services/ravel-server/tests/sql_wanted_bytes.rs` pins them through
+`POST /api/v1/sql` over the server's own store decorators, with the flag and
+without it.
 
 On the threshold route of ADR-5173, a scan that feeds a confirmed `ts` TopK
 with a read cache wired, the count does not apply: when the scan holds one
@@ -5242,6 +5318,17 @@ issued it. The PromQL rendering does not carry them.
   `stats.pruning.unplannedSegmentsOpened` counts, under a TopK or not. A
   reopen is counted here as well.
 
+It also carries five fields for the opens in the unplanned pair that the
+wanted-bytes rule probed (`ravel_query::WantedReads`), all zero while the rule
+is off, its default. They are inside that pair, not added to it. When such an
+open then reads the object whole, that read is in the unplanned pair alone.
+
+- `wantedProbeWireBytes` and `wantedProbeGetRequests`: the suffix probes and
+  the section reads after them.
+- `wantedRangeWireBytes` and `wantedRangeGetRequests`: the chunk ranges.
+- `wantedBridgedWireBytes`: the part of `wantedRangeWireBytes` that no
+  projected chunk asked for, the gaps coalescing bridged.
+
 Each byte figure is wire bytes as those GETs transferred them: the bytes a
 coalesced range read between two wanted extents are in it, and bytes served
 from a cache are not. Each GET figure counts store GET calls. Both pairs
@@ -5598,6 +5685,19 @@ and block-level reported independently:
   threshold skipped was not opened and is not counted. The `scan` entry's
   `unplannedWireBytes` and `unplannedGetRequests` are the GETs of these
   opens.
+- `wantedBytesSegments`: an object of two counts, `ranged` and `whole`: the
+  segments the wanted-bytes rule decided, by how it read them. The segments
+  opened before the estimate held eight are in neither. Both are zero while
+  the rule is off, its default (`--logs-wanted-bytes-reads`).
+- `probesDeclined`: segments the rule would have probed but for the request
+  or byte budget. Each is in `wantedBytesSegments.whole` too.
+- `wantedFraction`: the wanted bytes of the segments the estimate covered
+  when the scan ended, over their sizes. `null` when the rule measured no
+  segment.
+- `measuredFirstByteMicros` and `measuredThroughputBytesPerSecond`: the mean
+  time to first byte of the scan's own GETs and one connection's throughput
+  after it. `null` when the store reported no first byte to the scan, in
+  which case the rule used the configured request cost.
 - `subBoundSegments`: per statement, the segments its logs scans could open
   without a plan and compared with `subBoundNeeded`: at or under the plan
   bound, relevant to the query window and not pruned by the tier-2 router.

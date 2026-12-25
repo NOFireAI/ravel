@@ -82,6 +82,12 @@ use crate::{
 /// count it. The entry's bytes in neither pair are those of its other reads,
 /// among them the opens of a whole-segment fast-path scan and of planned
 /// units in a scan with no confirmed TopK.
+///
+/// The `wanted*` fields are the share of the unplanned pair that the
+/// wanted-bytes rule's ranged opens read ([`ravel_query::WantedReads`]):
+/// suffix probe and section GETs, then chunk range GETs.
+/// `wantedBridgedWireBytes` is the part of `wantedRangeWireBytes` no
+/// projected chunk asked for.
 pub fn phase_costs_json(costs: &PhaseCosts) -> Vec<Json> {
     let snapshot = &costs.phases;
     QueryPhase::ALL
@@ -147,6 +153,11 @@ pub fn phase_costs_json(costs: &PhaseCosts) -> Vec<Json> {
                     ("thresholdUnitGetRequests", split.threshold_unit_gets),
                     ("unplannedWireBytes", split.unplanned_bytes),
                     ("unplannedGetRequests", split.unplanned_gets),
+                    ("wantedProbeWireBytes", split.wanted.probe_bytes),
+                    ("wantedProbeGetRequests", split.wanted.probe_gets),
+                    ("wantedRangeWireBytes", split.wanted.range_bytes),
+                    ("wantedRangeGetRequests", split.wanted.range_gets),
+                    ("wantedBridgedWireBytes", split.wanted.bridged_bytes),
                 ] {
                     fields.insert(key.into(), value.into());
                 }
@@ -331,7 +342,11 @@ pub fn partitions_json(stats: &SqlStats) -> Json {
 
 /// The successful attempt's object- and block-level pruning counts, rendered
 /// under `stats.pruning`. See [`SqlStats`] for what each counter means.
+/// `wantedFraction`, `measuredFirstByteMicros` and
+/// `measuredThroughputBytesPerSecond` are null when the wanted-bytes rule
+/// measured nothing.
 pub fn pruning_json(stats: &SqlStats) -> Json {
+    let wanted = &stats.wanted_bytes;
     json!({
         "segments": stats.segments,
         "segmentsPrunedByStats": stats.segments_pruned_by_stats,
@@ -348,6 +363,14 @@ pub fn pruning_json(stats: &SqlStats) -> Json {
         "thresholdUnitsFetched": stats.threshold_units_fetched,
         "thresholdUnitsDecoded": stats.threshold_units_decoded,
         "unplannedSegmentsOpened": stats.unplanned_segments_opened,
+        "wantedBytesSegments": {
+            "ranged": wanted.segments_ranged,
+            "whole": wanted.segments_whole,
+        },
+        "probesDeclined": wanted.probes_declined,
+        "wantedFraction": wanted.wanted_fraction(),
+        "measuredFirstByteMicros": wanted.measured.first_byte_micros(),
+        "measuredThroughputBytesPerSecond": wanted.measured.bytes_per_second(),
         "subBoundSegments": stats.plan_route.sub_bound_segments,
         "subBoundNeeded": stats.plan_route.sub_bound_needed,
         "subBoundPlansSkipped": stats.plan_route.sub_bound_plans_skipped,
@@ -718,8 +741,9 @@ mod tests {
     /// the same way a missing one does. The `plan` entry alone adds the six
     /// plan wire split keys, for the same reason, the `probe` entry alone
     /// the six probe wire split keys (issue #5121), and the `scan` entry
-    /// alone the four unit split keys (ADR-5173 decision 6), each carrying
-    /// its own [`crate::ScanWireSplit`] field.
+    /// alone the four unit split keys (ADR-5173 decision 6) and the five
+    /// wanted-bytes keys (ADR-2677), each carrying its own
+    /// [`crate::ScanWireSplit`] field.
     #[test]
     fn phase_costs_json_names_every_field_exactly_once() {
         let phases = PhaseAccounting::new();
@@ -730,6 +754,13 @@ mod tests {
                 threshold_unit_gets: 73,
                 unplanned_bytes: 79,
                 unplanned_gets: 83,
+                wanted: ravel_query::WantedReads {
+                    probe_gets: 97,
+                    probe_bytes: 101,
+                    range_gets: 103,
+                    range_bytes: 107,
+                    bridged_bytes: 109,
+                },
             },
         };
         let entries = phase_costs_json(&costs);
@@ -776,6 +807,11 @@ mod tests {
             ("thresholdUnitGetRequests", 73),
             ("unplannedWireBytes", 79),
             ("unplannedGetRequests", 83),
+            ("wantedProbeGetRequests", 97),
+            ("wantedProbeWireBytes", 101),
+            ("wantedRangeGetRequests", 103),
+            ("wantedRangeWireBytes", 107),
+            ("wantedBridgedWireBytes", 109),
         ];
         let mut scan_expected = expected.clone();
         scan_expected.extend(scan_split.map(|(key, _)| key));
@@ -1234,6 +1270,20 @@ mod tests {
             threshold_units_fetched: 61,
             threshold_units_decoded: 67,
             unplanned_segments_opened: 89,
+            // A quarter wanted; 250 us to first byte; 3,000 bytes in 1 ms.
+            wanted_bytes: crate::WantedBytesStats {
+                segments_ranged: 137,
+                segments_whole: 139,
+                probes_declined: 149,
+                estimate_wanted_bytes: 1,
+                estimate_object_bytes: 4,
+                measured: ravel_query::MeasuredGets {
+                    gets: 2,
+                    first_byte_ns: 500_000,
+                    body_bytes: 3_000,
+                    body_ns: 1_000_000,
+                },
+            },
             plan_route: crate::LogsPlanRoute {
                 sub_bound_segments: 97,
                 sub_bound_needed: 101,
@@ -1367,8 +1417,8 @@ mod tests {
         }
     }
 
-    /// `pruning_json`'s key set is exactly the twenty-nine counters below,
-    /// each carrying its own `SqlStats` field.
+    /// `pruning_json`'s key set is exactly the thirty-four keys below, each
+    /// carrying its own `SqlStats` field.
     #[test]
     fn pruning_json_names_every_field_exactly_once() {
         let rendered = pruning_json(&distinct_stats());
@@ -1388,6 +1438,11 @@ mod tests {
             "thresholdUnitsFetched",
             "thresholdUnitsDecoded",
             "unplannedSegmentsOpened",
+            "wantedBytesSegments",
+            "probesDeclined",
+            "wantedFraction",
+            "measuredFirstByteMicros",
+            "measuredThroughputBytesPerSecond",
             "subBoundSegments",
             "subBoundNeeded",
             "subBoundPlansSkipped",
@@ -1422,6 +1477,9 @@ mod tests {
             ("thresholdUnitsFetched", 61),
             ("thresholdUnitsDecoded", 67),
             ("unplannedSegmentsOpened", 89),
+            ("probesDeclined", 149),
+            ("measuredFirstByteMicros", 250),
+            ("measuredThroughputBytesPerSecond", 3_000_000),
             ("subBoundSegments", 97),
             ("subBoundNeeded", 101),
             ("subBoundPlansSkipped", 103),
@@ -1438,6 +1496,19 @@ mod tests {
             ("columnarBatches", 43),
         ] {
             assert_eq!(rendered[key].as_u64(), Some(value), "{key}: {rendered}");
+        }
+        assert_eq!(
+            rendered["wantedBytesSegments"],
+            json!({"ranged": 137, "whole": 139})
+        );
+        assert_eq!(rendered["wantedFraction"], 0.25);
+        let unmeasured = pruning_json(&SqlStats::default());
+        for key in [
+            "wantedFraction",
+            "measuredFirstByteMicros",
+            "measuredThroughputBytesPerSecond",
+        ] {
+            assert_eq!(unmeasured.get(key), Some(&Json::Null), "{key}");
         }
     }
 

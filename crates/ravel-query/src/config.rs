@@ -928,6 +928,20 @@ pub struct EngineConfig {
     /// the default, keeps [`Self::logs_block_range_threshold`] as the
     /// break-even.
     pub logs_projection_break_even_bytes: Option<u64>,
+    /// Whether a SQL logs scan may probe and range-read a segment it left
+    /// unplanned (the wanted-bytes rule, ADR-2677, wanted-bytes amendment;
+    /// ravel-server's `--logs-wanted-bytes-reads`), handed to the logs
+    /// fetcher by [`crate::LogSegmentFetcher::with_wanted_bytes_reads`].
+    /// `false`, the default, reads every such segment whole; `true` has an
+    /// effect only where [`Self::logs_projection_break_even_bytes`] is `Some`.
+    pub logs_wanted_bytes_reads: bool,
+    /// The store cost profile's request latency, throughput and price as the
+    /// wanted-bytes rule weighs them ([`crate::RequestCost::of_profile`]),
+    /// handed to the logs fetcher by
+    /// [`crate::LogSegmentFetcher::with_wanted_request_cost`]. `None`, the
+    /// default, starts the rule from [`Self::logs_request_cost_bytes`] with no
+    /// price.
+    pub logs_wanted_request_cost: Option<crate::RequestCost>,
     /// The fetch bound (ADR-0996 decision 2): one covering GET's maximum length.
     /// An object at or under it is one covering GET; a larger one is read as
     /// `ceil(size / bound)` sequential covering sub-range GETs, so no single
@@ -1040,6 +1054,8 @@ impl Default for EngineConfig {
             logs_request_cost_bytes: crate::DEFAULT_LOG_REQUEST_COST_BYTES,
             logs_fetch_policy: LogsFetchPolicy::default(),
             logs_projection_break_even_bytes: None,
+            logs_wanted_bytes_reads: false,
+            logs_wanted_request_cost: None,
             logs_max_fetch_run_bytes: DEFAULT_LOG_MAX_FETCH_RUN_BYTES,
             logs_cache_admission: CacheAdmission::All,
             store_get_concurrency: None,

@@ -20,7 +20,8 @@
 //!   adapter mark it right after `object_store`'s request future resolves to a
 //!   `GetResult` and before they read the body, for whole-object and ranged
 //!   reads alike. A whole-object read the S3 adapter splits into several
-//!   requests keeps the first mark. A backend that never marks (the in-process
+//!   requests keeps the first mark. Of several nested decorators each takes
+//!   the mark on its own clock. A backend that never marks (the in-process
 //!   [`MemoryStore`](crate::memory::MemoryStore), whose answer is the complete
 //!   body) records first byte equal to total.
 //!
@@ -71,7 +72,6 @@
 //! The histograms are allocated once, on the first recorded GET; after that,
 //! recording a GET is a few relaxed atomic operations and allocates nothing.
 
-use std::cell::Cell;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -442,12 +442,27 @@ tokio::task_local! {
 
     /// Where [`mark_first_byte`] leaves the first-byte instant of the GET an
     /// [`InstrumentedStore`](crate::InstrumentedStore) is timing.
-    static FIRST_BYTE: FirstByteSlot;
+    static FIRST_BYTE: Arc<FirstByteSlot>;
 }
 
 struct FirstByteSlot {
     clock: Arc<dyn MonotonicClock>,
-    at_nanos: Cell<Option<u64>>,
+    at_nanos: OnceLock<u64>,
+    /// The slot of the decorator this one is nested in, which times the same
+    /// GET on its own clock.
+    outer: Option<Arc<FirstByteSlot>>,
+}
+
+impl FirstByteSlot {
+    fn mark(&self) {
+        let mut slot = Some(self);
+        while let Some(this) = slot {
+            if this.at_nanos.get().is_none() {
+                let _ = this.at_nanos.set(this.clock.now_nanos());
+            }
+            slot = this.outer.as_deref();
+        }
+    }
 }
 
 /// Attribute every GET a future issues to a read phase.
@@ -469,15 +484,12 @@ pub fn current_phase() -> GetPhase {
 }
 
 /// Report that the GET being timed has received its response headers. A
-/// backend calls this once it holds the response and before it reads the body;
-/// only the first call inside one timed GET counts, and a call outside one is a
-/// no-op.
+/// backend calls this once it holds the response and before it reads the body.
+/// Every decorator timing the GET takes the mark, each on its own clock, however
+/// many are nested. Only the first call inside one timed GET counts, and a call
+/// outside one is a no-op.
 pub fn mark_first_byte() {
-    let _ = FIRST_BYTE.try_with(|slot| {
-        if slot.at_nanos.get().is_none() {
-            slot.at_nanos.set(Some(slot.clock.now_nanos()));
-        }
-    });
+    let _ = FIRST_BYTE.try_with(|slot| slot.mark());
 }
 
 /// Run `fut` with a fresh first-byte slot installed, returning its output and
@@ -486,17 +498,13 @@ pub(crate) async fn observe_first_byte<F: Future>(
     clock: Arc<dyn MonotonicClock>,
     fut: F,
 ) -> (F::Output, Option<u64>) {
-    let slot = FirstByteSlot {
+    let slot = Arc::new(FirstByteSlot {
         clock,
-        at_nanos: Cell::new(None),
-    };
-    FIRST_BYTE
-        .scope(slot, async move {
-            let output = fut.await;
-            let at = FIRST_BYTE.with(|slot| slot.at_nanos.get());
-            (output, at)
-        })
-        .await
+        at_nanos: OnceLock::new(),
+        outer: FIRST_BYTE.try_with(Arc::clone).ok(),
+    });
+    let output = FIRST_BYTE.scope(Arc::clone(&slot), fut).await;
+    (output, slot.at_nanos.get().copied())
 }
 
 #[cfg(test)]
@@ -633,6 +641,32 @@ mod tests {
             10,
             "the second mark took no reading"
         );
+    }
+
+    /// Two nested timers of one GET each take the mark, on their own clocks,
+    /// and the inner one's scope ends with it: a mark made after it reaches
+    /// the outer timer alone.
+    #[tokio::test]
+    async fn a_mark_reaches_every_enclosing_timer() {
+        let (outer, inner) = (
+            Arc::new(SteppingClock::default()),
+            Arc::new(SteppingClock::default()),
+        );
+        inner.now_nanos();
+        let (inner_at, outer_at) = observe_first_byte(outer.clone(), async {
+            let ((), at) = observe_first_byte(inner.clone(), async { mark_first_byte() }).await;
+            at
+        })
+        .await;
+        assert_eq!((inner_at, outer_at), (Some(20), Some(10)));
+
+        let (inner_at, outer_at) = observe_first_byte(outer, async {
+            let ((), at) = observe_first_byte(inner, async {}).await;
+            mark_first_byte();
+            at
+        })
+        .await;
+        assert_eq!((inner_at, outer_at), (None, Some(20)));
     }
 
     #[tokio::test]

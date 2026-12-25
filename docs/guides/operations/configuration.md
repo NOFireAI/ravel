@@ -2233,6 +2233,24 @@ The coalescing gap is the largest hole between two wanted ranges that one
 request reads through. It stays one request cost (at least 64 KiB) under
 every policy, so at the reference profile it is 6,300,000 bytes.
 
+### Range reads of small objects
+
+`--logs-wanted-bytes-reads` (`RAVEL_LOGS_WANTED_BYTES_READS`) lets a SQL
+`logs` scan range-read an object that `cost-based` would otherwise read whole.
+It is off by default until its effect is measured.
+
+- With it on, a scan measures how much of each object it wants. After eight
+  objects it reads a later one in ranges when that takes less time than
+  reading it whole.
+- It acts only under `cost-based` with no explicit
+  `--logs-request-cost-bytes`, and only on objects above
+  `--logs-block-range-threshold`.
+- The variable takes `true` or `false`. A flag with no value means `true`.
+- The startup line reports it as `wanted_bytes_reads`.
+
+The [query guide](../query.md) lists the response fields that show what a scan
+did, and the [query engine spec](../../query-engine.md) has the rule.
+
 ### Covering-read bound and precedence
 
 `--logs-max-fetch-run-bytes` caps the length of one covering request.

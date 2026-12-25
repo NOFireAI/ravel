@@ -146,7 +146,7 @@ use ravel_query::io_shape::{
 };
 use ravel_query::{
     EngineConfig, LogSegmentFetcher, PhaseAccounting, PhaseAccountingSnapshot, QueryError,
-    RequestBudget, RequestBudgets, SegmentAdmission, SegmentFetcher, admit,
+    RequestBudget, RequestBudgets, SegmentAdmission, SegmentFetcher, WantedReads, admit,
     request_budget_exceeded, resolved_fold_lag,
 };
 use ravel_types::accounting::{
@@ -1051,6 +1051,10 @@ pub struct SqlStats {
     /// scan in the plan. Counted with or without a TopK; zero for a
     /// statement on the whole-segment fast path, which publishes no unit.
     pub unplanned_segments_opened: u64,
+    /// What the wanted-bytes rule decided and measured over the successful
+    /// attempt's logs scans (ADR-2677, wanted-bytes amendment). The GETs it
+    /// issued are in [`ScanWireSplit::wanted`].
+    pub wanted_bytes: crate::WantedBytesStats,
     /// The plan route the logs scans took and what decided it (ADR-5480
     /// decision 7), summed over every logs scan in the plan.
     pub plan_route: LogsPlanRoute,
@@ -1510,6 +1514,7 @@ struct BlockCounts {
     threshold_units_fetched: u64,
     threshold_units_decoded: u64,
     unplanned_segments_opened: u64,
+    wanted_bytes: crate::WantedBytesStats,
     plan_route: LogsPlanRoute,
     scan_wire: ScanWireSplit,
     int_values_buffers: u64,
@@ -1613,7 +1618,15 @@ fn accumulate_block_counts(plan: &Arc<dyn ExecutionPlan>, counts: &mut BlockCoun
             threshold_unit_gets: sum(crate::logs_scan::METRIC_THRESHOLD_UNIT_GET_REQUESTS),
             unplanned_bytes: sum(crate::logs_scan::METRIC_UNPLANNED_WIRE_BYTES),
             unplanned_gets: sum(crate::logs_scan::METRIC_UNPLANNED_GET_REQUESTS),
+            wanted: WantedReads {
+                probe_gets: sum(crate::logs_scan::METRIC_WANTED_PROBE_GETS),
+                probe_bytes: sum(crate::logs_scan::METRIC_WANTED_PROBE_BYTES),
+                range_gets: sum(crate::logs_scan::METRIC_WANTED_RANGE_GETS),
+                range_bytes: sum(crate::logs_scan::METRIC_WANTED_RANGE_BYTES),
+                bridged_bytes: sum(crate::logs_scan::METRIC_WANTED_BRIDGED_BYTES),
+            },
         });
+        counts.wanted_bytes.add_metrics(&metrics);
         counts.int_values_buffers += sum("int_values_buffers");
         counts.blocks_predicate_dropped += sum("blocks_predicate_dropped");
         counts.rows_predicate_evaluated += sum("rows_predicate_evaluated");
@@ -1904,6 +1917,9 @@ pub struct LogsPlanRoute {
 /// - `unplanned_*`: the opens of unplanned units, the units
 ///   [`SqlStats::unplanned_segments_opened`] counts, with or without a TopK,
 ///   a reopen included.
+/// - `wanted`: the share of `unplanned_*` the wanted-bytes rule's suffix
+///   probes and chunk ranges read ([`SqlStats::wanted_bytes`]). A whole read
+///   of a segment the rule probed first is in `unplanned_*` alone.
 ///
 /// The scan entry's GET bytes in neither pair are those of its other reads,
 /// among them the opens of a whole-segment fast-path scan, the opens of
@@ -1915,6 +1931,7 @@ pub struct ScanWireSplit {
     pub threshold_unit_gets: u64,
     pub unplanned_bytes: u64,
     pub unplanned_gets: u64,
+    pub wanted: WantedReads,
 }
 
 impl ScanWireSplit {
@@ -1930,6 +1947,7 @@ impl ScanWireSplit {
                 .saturating_add(other.threshold_unit_gets),
             unplanned_bytes: self.unplanned_bytes.saturating_add(other.unplanned_bytes),
             unplanned_gets: self.unplanned_gets.saturating_add(other.unplanned_gets),
+            wanted: self.wanted.saturating_add(&other.wanted),
         }
     }
 }
@@ -2683,6 +2701,18 @@ impl SqlExecutor {
         self.log_fetcher = self.log_fetcher.clone().with_decoded_cache(cache);
     }
 
+    /// Replaces the clock the logs fetcher times its GETs on
+    /// ([`LogSegmentFetcher::with_get_clock`]), for a test that drives time
+    /// itself.
+    #[must_use]
+    pub fn with_logs_get_clock(
+        mut self,
+        clock: Arc<dyn ravel_object_store::instrument::MonotonicClock>,
+    ) -> Self {
+        self.log_fetcher = self.log_fetcher.with_get_clock(clock);
+        self
+    }
+
     /// Sets [`SqlConfig::count_index_reads`], the server's
     /// `--count-index-reads` switch (ADR-5255 decision 12), on an executor
     /// already built.
@@ -3421,6 +3451,7 @@ impl SqlExecutor {
                     stats.threshold_units_fetched = blocks.threshold_units_fetched;
                     stats.threshold_units_decoded = blocks.threshold_units_decoded;
                     stats.unplanned_segments_opened = blocks.unplanned_segments_opened;
+                    stats.wanted_bytes = blocks.wanted_bytes;
                     stats.plan_route = blocks.plan_route;
                     stats.int_values_buffers = blocks.int_values_buffers;
                     stats.blocks_predicate_dropped = blocks.blocks_predicate_dropped;
@@ -4782,6 +4813,7 @@ impl SqlExecutor {
             physical,
             retry_plan,
             retry_derivation,
+            wanted_bytes_reads: self.log_fetcher.wanted_bytes_reads(),
         })
     }
 
@@ -7145,6 +7177,25 @@ pub struct PinnedQuery {
     /// What a spill retry with spill enabled derived; `None` on every other
     /// plan.
     retry_derivation: Option<RetryDerivation>,
+    /// Whether the logs fetcher takes the wanted-bytes rule, whose scan has to
+    /// know what the plan reads after it.
+    wanted_bytes_reads: bool,
+}
+
+/// Executes `plan` as a [`PinnedStream`], first telling its logs scan what the
+/// statement reads after it when the wanted-bytes rule can ask.
+fn start_pinned(
+    wanted_bytes_reads: bool,
+    ctx: SessionContext,
+    plan: Arc<dyn ExecutionPlan>,
+    schema: SchemaRef,
+    breach: Arc<CeilingBreach>,
+    scratch: Option<SpillScratch>,
+) -> Result<PinnedStream, SqlError> {
+    if wanted_bytes_reads {
+        crate::logs_scan::note_reads_owed_after_scan(&plan);
+    }
+    PinnedStream::start_with_scratch(ctx, plan, schema, breach, scratch)
 }
 
 impl PinnedQuery {
@@ -7240,6 +7291,7 @@ impl PinnedQuery {
             physical,
             retry_plan: _,
             retry_derivation: _,
+            wanted_bytes_reads,
             partitions: _,
         } = self;
         // Build the physical plan explicitly rather than through
@@ -7253,7 +7305,7 @@ impl PinnedQuery {
             None => frame.create_physical_plan().await.map_err(plan_error)?,
         };
         Ok(
-            PinnedStream::start_with_scratch(ctx, plan, schema, breach, scratch)?
+            start_pinned(wanted_bytes_reads, ctx, plan, schema, breach, scratch)?
                 .with_row_cap(row_cap),
         )
     }
@@ -7283,15 +7335,22 @@ impl PinnedQuery {
             physical,
             retry_plan: _,
             retry_derivation: _,
+            wanted_bytes_reads,
             partitions: _,
         } = self;
         let plan = match physical {
             Some(plan) => plan,
             None => frame.create_physical_plan().await.map_err(plan_error)?,
         };
-        let mut stream =
-            PinnedStream::start_with_scratch(ctx, Arc::clone(&plan), schema, breach, scratch)?
-                .with_row_cap(row_cap);
+        let mut stream = start_pinned(
+            wanted_bytes_reads,
+            ctx,
+            Arc::clone(&plan),
+            schema,
+            breach,
+            scratch,
+        )?
+        .with_row_cap(row_cap);
         let mut rows = 0usize;
         while let Some(batch) = stream.next().await {
             rows += batch?.num_rows();

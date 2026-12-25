@@ -617,6 +617,12 @@ impl LogsRowFetchExec {
             metrics: ExecutionPlanMetricsSet::new(),
         })
     }
+
+    /// At most what this phase reads for the rows phase 1's `fetch` admits;
+    /// `None` when nothing bounds it ([`RowFetchSource::reads_bound`]).
+    pub(crate) fn reads_bound(&self) -> Option<ravel_query::ReadBound> {
+        self.source.reads_bound(self.input.fetch()?)
+    }
 }
 
 impl fmt::Debug for LogsRowFetchExec {

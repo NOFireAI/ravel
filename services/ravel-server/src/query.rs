@@ -2046,6 +2046,8 @@ fn build_sql_state_inner(
         .with_get_limiter(get_limiter.clone())
         .with_request_cost_bytes(config.engine.logs_request_cost_bytes)
         .with_projection_break_even_bytes(config.engine.logs_projection_break_even_bytes)
+        .with_wanted_bytes_reads(config.engine.logs_wanted_bytes_reads)
+        .with_wanted_request_cost(config.engine.logs_wanted_request_cost)
         .with_max_fetch_run_bytes(config.engine.logs_max_fetch_run_bytes)
         .map_err(|err| anyhow::anyhow!("invalid logs fetch bound: {err}"))?
         .with_memory_budget(process_memory_budget.clone())

@@ -642,6 +642,8 @@ impl QueryEngine {
             .with_memory_budget(memory_budget.clone())
             .with_request_cost_bytes(config.logs_request_cost_bytes)
             .with_projection_break_even_bytes(config.logs_projection_break_even_bytes)
+            .with_wanted_bytes_reads(config.logs_wanted_bytes_reads)
+            .with_wanted_request_cost(config.logs_wanted_request_cost)
             .with_max_fetch_run_bytes(fetch_run_bytes)
             .unwrap_or_else(|err| {
                 tracing::warn!(
@@ -655,6 +657,8 @@ impl QueryEngine {
                     .with_memory_budget(memory_budget.clone())
                     .with_request_cost_bytes(config.logs_request_cost_bytes)
                     .with_projection_break_even_bytes(config.logs_projection_break_even_bytes)
+                    .with_wanted_bytes_reads(config.logs_wanted_bytes_reads)
+                    .with_wanted_request_cost(config.logs_wanted_request_cost)
             })
             .with_cache_admission(config.logs_cache_admission);
         QueryEngine {

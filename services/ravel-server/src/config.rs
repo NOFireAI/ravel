@@ -3326,6 +3326,25 @@ pub struct QueryArgs {
     #[arg(long = "logs-fetch-policy", value_enum)]
     pub logs_fetch_policy: Option<LogsFetchPolicyArg>,
 
+    /// Let a SQL `logs` scan range-read an object it would otherwise read
+    /// whole, once the objects it has opened show that it wants few enough of
+    /// their bytes (the wanted-bytes rule, ADR-2677). Off by default until the
+    /// bands on issue #5466 are measured; the bare flag means `true`. Off,
+    /// every such object is read whole. On, it acts only under
+    /// `--logs-fetch-policy cost-based` with no explicit
+    /// `--logs-request-cost-bytes`, and only on objects above
+    /// `--logs-block-range-threshold`. Read at startup only. Meaningful only
+    /// in a build with the `sql` feature; inert otherwise.
+    #[arg(
+        long = "logs-wanted-bytes-reads",
+        env = "RAVEL_LOGS_WANTED_BYTES_READS",
+        num_args = 0..=1,
+        default_value_t = false,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+    )]
+    pub logs_wanted_bytes_reads: bool,
+
     /// Path to a TOML `StoreCostProfile` (ADR-0996 decision 1): this
     /// deployment's object-store prices, in integer nanodollars per request
     /// class and per GiB, and optionally its measured request latency and
@@ -5635,9 +5654,14 @@ pub struct QueryBudgets {
     /// [`Cli::resolve_logs_fetch_policy`]. Carried only for
     /// [`Self::logs_fetch_stamp`]; it plays no part in the resolution itself.
     pub logs_fetch_policy_source: &'static str,
+    /// `--logs-wanted-bytes-reads` (ADR-2677, wanted-bytes amendment).
+    /// Reaches `EngineConfig::logs_wanted_bytes_reads` and from there
+    /// `LogSegmentFetcher::with_wanted_bytes_reads`.
+    pub logs_wanted_bytes_reads: bool,
     /// The active store cost profile (ADR-0996 decision 1), from
-    /// `--store-cost-profile` or the reference profile. Read only by the
-    /// cost-based rate derivation; no price reaches the fetch layer.
+    /// `--store-cost-profile` or the reference profile. Read by the cost-based
+    /// rate derivation and, as `EngineConfig::logs_wanted_request_cost`, by the
+    /// wanted-bytes rule.
     pub store_cost_profile: StoreCostProfile,
     /// The fetch bound: one covering GET's maximum length, from
     /// `--logs-max-fetch-run-bytes`. Reaches
@@ -5741,6 +5765,7 @@ impl Default for QueryBudgets {
             logs_request_cost_bytes: None,
             logs_fetch_policy: ravel_query::LogsFetchPolicy::default(),
             logs_fetch_policy_source: LOGS_FETCH_POLICY_SOURCE_DEFAULT,
+            logs_wanted_bytes_reads: false,
             store_cost_profile: StoreCostProfile::reference(),
             logs_max_fetch_run_bytes: ravel_query::DEFAULT_LOG_MAX_FETCH_RUN_BYTES,
             cache_admission: ravel_query::CacheAdmission::All,
@@ -5803,6 +5828,7 @@ impl QueryBudgets {
             overridden_block_range_threshold: resolved.overridden_block_range_threshold,
             saturated_profile: resolved.saturated_profile,
             max_fetch_run_bytes: self.logs_max_fetch_run_bytes,
+            wanted_bytes_reads: self.logs_wanted_bytes_reads,
             latency_first_measured_concurrency: match self.logs_fetch_policy {
                 ravel_query::LogsFetchPolicy::LatencyFirst => {
                     Some(ravel_query::LATENCY_FIRST_MEASURED_CONCURRENCY)
@@ -5849,6 +5875,11 @@ impl QueryBudgets {
             logs_request_cost_bytes: resolved.request_cost_bytes,
             logs_projection_break_even_bytes: resolved.projection_break_even_bytes,
             logs_fetch_policy: self.logs_fetch_policy,
+            logs_wanted_bytes_reads: self.logs_wanted_bytes_reads,
+            logs_wanted_request_cost: Some(ravel_query::RequestCost::of_profile(
+                &self.store_cost_profile,
+                resolved.request_cost_bytes,
+            )),
             logs_max_fetch_run_bytes: self.logs_max_fetch_run_bytes,
             logs_cache_admission: self.cache_admission,
             ..base
@@ -5937,6 +5968,9 @@ pub struct LogsFetchStamp {
     pub saturated_profile: Option<String>,
     /// The resolved fetch bound (`--logs-max-fetch-run-bytes`).
     pub max_fetch_run_bytes: u64,
+    /// `--logs-wanted-bytes-reads`, as given: `true` under a policy that
+    /// derives no projection break-even has no effect.
+    pub wanted_bytes_reads: bool,
     /// The resolved `store_get_concurrency` (ADR-1195), carried here only so
     /// [`Self::emit`] can name it on the `latency-first` memory-precondition
     /// line below; this policy resolves the same value every other policy
@@ -6003,6 +6037,7 @@ impl LogsFetchStamp {
             projection_break_even_bytes = break_even,
             break_even_source,
             max_fetch_run_bytes = self.max_fetch_run_bytes,
+            wanted_bytes_reads = self.wanted_bytes_reads,
             saturated_profile = self.saturated_profile.as_deref().unwrap_or(""),
             "logs fetch policy resolved"
         );
@@ -9975,6 +10010,7 @@ impl Cli {
             logs_request_cost_bytes: self.query.logs_request_cost_bytes,
             logs_fetch_policy: logs_fetch_policy.policy(),
             logs_fetch_policy_source,
+            logs_wanted_bytes_reads: self.query.logs_wanted_bytes_reads,
             store_cost_profile: self.resolve_store_cost_profile()?,
             logs_max_fetch_run_bytes: self.query.logs_max_fetch_run_bytes,
             cache_admission: self.cache.cache_admit.admission(),
@@ -17104,6 +17140,12 @@ mod tests {
                 logs_request_cost_bytes: 6_300_000,
                 logs_block_range_threshold: 524_288,
                 logs_projection_break_even_bytes: Some(18_900_000),
+                // The same profile's timings for the wanted-bytes rule, with no
+                // price: the reference profile bills no transfer.
+                logs_wanted_request_cost: Some(ravel_query::RequestCost {
+                    time_bytes: 6_300_000,
+                    price_bytes: None,
+                }),
                 fetch_concurrency: REFERENCE_FETCH_CONCURRENCY,
                 max_segments: DERIVED_MAX_SEGMENTS,
                 // ADR-1195: `apply_to_engine` always sets the three unbundled
@@ -17116,8 +17158,8 @@ mod tests {
                 ..EngineConfig::default()
             },
             "unset flags must perturb only the derived budgets, the ADR-1195 unbundled knobs, \
-             and the two quantities the default cost-based policy resolves at the reference \
-             profile"
+             and what the default cost-based policy and the wanted-bytes rule resolve at the \
+             reference profile"
         );
     }
 
@@ -19629,6 +19671,7 @@ mod tests {
             line.contains(" projection_break_even_bytes=18900000 break_even_source=\"profile\""),
             "{line}"
         );
+        assert!(line.contains(" wanted_bytes_reads=false"), "{line}");
 
         let cli = Cli::try_parse_from(["ravel-server", "--logs-fetch-policy", "byte-minimal"])
             .expect("flag parses");
@@ -20014,6 +20057,24 @@ mod tests {
             "{}",
             met[0]
         );
+    }
+
+    /// `--logs-wanted-bytes-reads` is off unless given, takes a bare flag or
+    /// a value, and reaches the engine config `build_sql_state` reads and the
+    /// startup stamp alike.
+    #[test]
+    fn logs_wanted_bytes_reads_is_off_until_asked_for() {
+        for (args, on) in [
+            (&["ravel-server"][..], false),
+            (&["ravel-server", "--logs-wanted-bytes-reads"], true),
+            (&["ravel-server", "--logs-wanted-bytes-reads=true"], true),
+            (&["ravel-server", "--logs-wanted-bytes-reads=false"], false),
+        ] {
+            let cli = Cli::try_parse_from(args).expect("flag parses");
+            assert_eq!(engine_from(&cli).logs_wanted_bytes_reads, on, "{args:?}");
+            assert_eq!(stamp_from(&cli).wanted_bytes_reads, on, "{args:?}");
+        }
+        assert!(!QueryBudgets::default().logs_wanted_bytes_reads);
     }
 
     /// ADR-0996 decision 2: a zero fetch bound is refused AT SERVER CONFIG

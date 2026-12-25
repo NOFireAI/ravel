@@ -71,7 +71,8 @@
 //! [`PlanCounts::publish`] publishes it as one unit, and the partition that
 //! takes that unit opens it with one
 //! whole-object read and prunes blocks from the directory that read already
-//! holds. With fewer such segments, every segment takes the plan-then-stripe
+//! holds, unless the wanted-bytes rule ([`wanted`]) range-reads it. With
+//! fewer such segments, every segment takes the plan-then-stripe
 //! route described here, except on the threshold route of ADR-5173 (a
 //! confirmed `ts` TopK with a read cache wired), where such a segment is
 //! unplanned at every partition count: its unit is tested on its catalog span
@@ -485,8 +486,8 @@ use ravel_query::key_index_route::{
 use ravel_query::{
     BlockRangeStats, CarriedWholeObject, ColumnarBlockOutcome, CoverageVerdictSink, KeyEquals,
     KeyIn, KeyIndexPruning, LogFetchError, LogLeafRangeReader, LogQuery, LogSegmentFetcher,
-    LogSegmentScan, PhaseAccounting, ProbePhase, QueryPhase, RefetchPartition, RowBlockOutcome,
-    log_key_in_set, log_key_set,
+    LogSegmentScan, PhaseAccounting, ProbePhase, QueryPhase, ReadBound, RefetchPartition,
+    RowBlockOutcome, log_key_in_set, log_key_set,
 };
 use ravel_types::TenantHash;
 use ravel_types::accounting::{AccountedOp, QueryAccounting};
@@ -504,7 +505,7 @@ use crate::logs_schema::{
     SPAN_ID_WIDTH, TRACE_ID_WIDTH, attr_key_field_name,
 };
 use crate::rlog_attrs::{attr_value_to_string, decode_stream_attrs, find_attr, merged_attrs};
-use crate::scan_budget::ScanBudget;
+use crate::scan_budget::{ReadHold, ScanBudget};
 use ravel_logseg::record::canonical_value_bytes;
 
 mod batch;
@@ -516,6 +517,7 @@ mod plan;
 mod row_filter;
 mod scan;
 mod threshold;
+mod wanted;
 
 use batch::*;
 use drain_route::{DrainDecision, DrainRoute, SampleOpen};
@@ -525,6 +527,12 @@ pub(crate) use row_filter::RowFilters;
 use row_filter::{BoundRowFilters, filter_batches};
 use scan::*;
 use threshold::*;
+pub use wanted::WantedBytesStats;
+pub(crate) use wanted::{
+    METRIC_WANTED_BRIDGED_BYTES, METRIC_WANTED_PROBE_BYTES, METRIC_WANTED_PROBE_GETS,
+    METRIC_WANTED_RANGE_BYTES, METRIC_WANTED_RANGE_GETS, note_reads_owed_after_scan,
+};
+use wanted::{WantedRule, open_segment_by_wanted_bytes};
 
 #[doc(hidden)]
 pub use batch::values_memo_build;
@@ -1722,6 +1730,12 @@ pub struct LogsScanExec {
     /// [`ExecutionPlan::metrics`] publishes beside [`Self::metrics`]. Shared
     /// wherever that set is.
     unit_tallies: Arc<std::sync::Mutex<Vec<scan::UnitTallies>>>,
+    /// The wanted-bytes rule's estimate, reservations and counters
+    /// ([`wanted`]), one per plan node and shared by its partitions. A scan
+    /// built from this one shares it wherever it shares [`Self::metrics`]; one
+    /// with its own metric set replaces this one while the statement is still
+    /// being planned, before the rule holds anything.
+    wanted: Arc<WantedRule>,
     /// The one monotonic origin every partition's timeline offsets
     /// (`seg_*_offset`, `first_batch_elapsed`, `stream_elapsed`) are measured
     /// from, so events from different partitions can be ordered against each
@@ -2085,7 +2099,7 @@ struct BlockMetrics {
     threshold_units_decoded: Count,
     /// Segments this partition opened without a plan read
     /// ([`PlanCounts::unplanned`], ADR-2677 decision 2): one whole-object GET
-    /// each, pruned in the scan.
+    /// each, or the wanted-bytes rule's probe and ranges, pruned in the scan.
     unplanned_segments: Count,
     /// The fast path's ranged-open prefetch depth this partition ran with
     /// (`1` is no prefetch), added once at execute, so the plan-wide sum is
@@ -2747,6 +2761,7 @@ impl LogsScanExec {
             phase_accounting: self.phase_accounting.clone(),
             metrics: self.metrics.clone(),
             unit_tallies: Arc::clone(&self.unit_tallies),
+            wanted: Arc::clone(&self.wanted),
             created_at: self.created_at,
             scan_executions: self.scan_executions.clone(),
             reversed: Arc::clone(&self.reversed),
@@ -2896,6 +2911,7 @@ impl LogsScanExec {
         let bound_row_filters = row_filters.bind(&build_schema, keep, Arc::clone(&schema))?;
         let columnar_eligible = columnar_static_eligible(&build_projection, &erasure);
         let properties = Arc::new(Self::compute_properties(&schema, declared_partitions));
+        let wanted = Arc::new(WantedRule::new(&fetcher));
         Ok(LogsScanExec {
             tenant_hash,
             fetcher,
@@ -2937,6 +2953,7 @@ impl LogsScanExec {
             phase_accounting,
             metrics: ExecutionPlanMetricsSet::new(),
             unit_tallies: Arc::default(),
+            wanted,
             created_at: Instant::now(),
             scan_executions: None,
             reversed: Arc::new(std::sync::OnceLock::new()),
@@ -3639,6 +3656,27 @@ impl RowFetchSource {
         self.concurrency
     }
 
+    /// At most what fetching `rows` rows reads: each segment is opened once
+    /// and one at or under the plan bound is read whole, so this is a whole
+    /// read of each of the `rows` largest. `None` when a segment is above the
+    /// bound, where the ranges depend on the winning blocks.
+    pub(crate) fn reads_bound(&self, rows: usize) -> Option<ReadBound> {
+        let mut whole_reads = Vec::new();
+        for seg in self.segments.iter() {
+            if !LogSegmentFetcher::ts_range_relevant(seg, self.ts_min, self.ts_max) {
+                continue;
+            }
+            if self.fetcher.plans_segment(seg) {
+                return None;
+            }
+            whole_reads.push(self.fetcher.whole_read_bound(seg.object_size));
+        }
+        // More bytes never take fewer requests, so one order serves both.
+        whole_reads.sort_unstable_by_key(|read| std::cmp::Reverse(read.bytes));
+        let largest = whole_reads.into_iter().take(rows);
+        Some(largest.fold(ReadBound::default(), ReadBound::saturating_add))
+    }
+
     /// The [`LogQuery`] the originating scan ran. Rebuilt from the same fields
     /// in the same order as [`LogsScanExec::execute`], so the pruning is
     /// identical and a row-ref's surviving-block position means the same thing
@@ -3862,6 +3900,7 @@ impl ExecutionPlan for LogsScanExec {
         {
             tallies.publish(&mut set);
         }
+        self.wanted.publish(&mut set);
         Some(set)
     }
 
@@ -4067,17 +4106,29 @@ impl ExecutionPlan for LogsScanExec {
         let reservation = MemoryConsumer::new(format!("LogsScanExec[{partition}]"))
             .register(context.memory_pool());
 
+        let fast_path = self.whole_segment_fast_path(&query);
+        let fetcher = self
+            .fetcher
+            .clone()
+            .with_refetch_scope(self.phase_accounting.refetch_scope(
+                QueryPhase::Scan,
+                Some(RefetchPartition {
+                    scan: self.refetch_scan,
+                    partition,
+                }),
+            ));
+        let wanted = (fast_path.is_err()
+            && WantedRule::covers(
+                &fetcher,
+                threshold_route(self.stripe_blocks, self.topk_direction()),
+            ))
+        .then(|| Arc::clone(&self.wanted));
         let ctx = Arc::new(PartitionCtx {
-            fetcher: self
-                .fetcher
-                .clone()
-                .with_refetch_scope(self.phase_accounting.refetch_scope(
-                    QueryPhase::Scan,
-                    Some(RefetchPartition {
-                        scan: self.refetch_scan,
-                        partition,
-                    }),
-                )),
+            fetcher: match &wanted {
+                Some(rule) => rule.measuring(fetcher),
+                None => fetcher,
+            },
+            wanted,
             tenant_hash: self.tenant_hash,
             query,
             columns: self.columns.clone(),
@@ -4107,113 +4158,112 @@ impl ExecutionPlan for LogsScanExec {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(unit_tallies.clone());
-        let (work, round, alternation, fast_whole_segment, state) =
-            match self.whole_segment_fast_path(&ctx.query) {
-                Ok(relevant) => {
-                    self.record_scan_route(true);
-                    // Issue #5335: a full drain (no fetch, no limit hint, no
-                    // confirmed TopK) joins the round's shared queue, which
-                    // its first taker publishes largest object first
-                    // ([`full_drain_units`]). The other shapes keep the
-                    // static deal: they need a fixed per-partition order, or
-                    // must not open a segment early.
-                    let full_drain = self.fetch.is_none()
-                        && self.limit_hint.is_none()
-                        && self.active_topk().is_none();
-                    let (work, round) = if full_drain {
-                        (VecDeque::new(), Some(self.units.join(partition)))
-                    } else {
-                        let n = self.target_partitions.max(1).min(relevant.max(1));
-                        let order = topk_visit_order(&self.segments, self.topk_direction());
-                        let work = owned_whole_segments(
-                            &self.segments,
-                            &order,
-                            self.ts_min,
-                            self.ts_max,
-                            partition,
-                            n,
-                        );
-                        (work, None)
-                    };
-                    // No partition owns a segment outside the ts range, so
-                    // partition 0 counts its rows consumed up front.
-                    if partition == 0 {
-                        let outside = self
-                            .segments
-                            .iter()
-                            .filter(|seg| {
-                                !LogSegmentFetcher::ts_range_relevant(seg, self.ts_min, self.ts_max)
-                            })
-                            .try_fold(0u64, |acc, seg| acc.checked_add(seg.sample_count))
-                            .unwrap_or(u64::MAX);
-                        blocks.rows_consumed.add(rows_usize(outside));
-                    }
-                    // ADR-3326, serve-if-fits amendment: a `Contains` scan with
-                    // a decoded cache awaits the one shared verdict before its
-                    // first open, unless it carries a limit hint and no
-                    // confirmed TopK; the opens themselves are unchanged.
-                    let state = match fast_path_verdict_future(
-                        self.limit_hint.is_some() && self.active_topk().is_none(),
-                        Arc::clone(&self.counts),
-                        Arc::clone(&ctx),
-                        Arc::clone(&self.segments),
-                        self.target_partitions,
-                        blocks.plan_init_elapsed.clone(),
-                    ) {
-                        Some(verdict) => LogScanState::Planning(verdict),
-                        None => LogScanState::NextSegment,
-                    };
-                    (work, round, None, true, state)
-                }
-                Err(reason) => {
-                    self.record_scan_route(false);
-                    BlockMetrics::record_fast_path_rejection(&self.metrics, partition, reason);
-                    // The block-level assignment needs each segment's surviving-block
-                    // count, which a prune must produce (async). The first partition
-                    // to poll runs that prune for every segment through the shared
-                    // `counts` cell, with as many prunes in flight as the scan has
-                    // partitions; the rest await its result. Building the future here
-                    // (not awaiting it) keeps `execute` synchronous, as DataFusion
-                    // requires.
-                    let counts_fut = plan_counts_future(
-                        Arc::clone(&self.counts),
-                        Arc::clone(&self.routes),
-                        Arc::clone(&ctx),
-                        Arc::clone(&self.segments),
-                        self.target_partitions,
-                        self.stripe_blocks,
-                        self.topk_direction(),
-                        blocks.plan_init_elapsed.clone(),
-                        self.metrics.clone(),
+        let (work, round, alternation, fast_whole_segment, state) = match fast_path {
+            Ok(relevant) => {
+                self.record_scan_route(true);
+                // Issue #5335: a full drain (no fetch, no limit hint, no
+                // confirmed TopK) joins the round's shared queue, which
+                // its first taker publishes largest object first
+                // ([`full_drain_units`]). The other shapes keep the
+                // static deal: they need a fixed per-partition order, or
+                // must not open a segment early.
+                let full_drain = self.fetch.is_none()
+                    && self.limit_hint.is_none()
+                    && self.active_topk().is_none();
+                let (work, round) = if full_drain {
+                    (VecDeque::new(), Some(self.units.join(partition)))
+                } else {
+                    let n = self.target_partitions.max(1).min(relevant.max(1));
+                    let order = topk_visit_order(&self.segments, self.topk_direction());
+                    let work = owned_whole_segments(
+                        &self.segments,
+                        &order,
+                        self.ts_min,
+                        self.ts_max,
+                        partition,
+                        n,
                     );
-                    let alternation = Alternation::for_scan(
-                        self.scan_executions.as_ref(),
-                        self.stripe_blocks,
-                        self.active_topk().is_some(),
-                        self.fetch,
-                        || {
-                            ScanExecutions::key(
-                                self.tenant_hash,
-                                &self.projection,
-                                &self.attr_keys,
-                                self.row_refs,
-                                &self.content,
-                                &self.prune,
-                                &self.key_equals,
-                                self.key_in.as_deref(),
-                            )
-                        },
-                        &self.reversed,
-                    );
-                    (
-                        VecDeque::new(),
-                        Some(self.units.join(partition)),
-                        alternation,
-                        false,
-                        LogScanState::Planning(counts_fut),
-                    )
+                    (work, None)
+                };
+                // No partition owns a segment outside the ts range, so
+                // partition 0 counts its rows consumed up front.
+                if partition == 0 {
+                    let outside = self
+                        .segments
+                        .iter()
+                        .filter(|seg| {
+                            !LogSegmentFetcher::ts_range_relevant(seg, self.ts_min, self.ts_max)
+                        })
+                        .try_fold(0u64, |acc, seg| acc.checked_add(seg.sample_count))
+                        .unwrap_or(u64::MAX);
+                    blocks.rows_consumed.add(rows_usize(outside));
                 }
-            };
+                // ADR-3326, serve-if-fits amendment: a `Contains` scan with
+                // a decoded cache awaits the one shared verdict before its
+                // first open, unless it carries a limit hint and no
+                // confirmed TopK; the opens themselves are unchanged.
+                let state = match fast_path_verdict_future(
+                    self.limit_hint.is_some() && self.active_topk().is_none(),
+                    Arc::clone(&self.counts),
+                    Arc::clone(&ctx),
+                    Arc::clone(&self.segments),
+                    self.target_partitions,
+                    blocks.plan_init_elapsed.clone(),
+                ) {
+                    Some(verdict) => LogScanState::Planning(verdict),
+                    None => LogScanState::NextSegment,
+                };
+                (work, round, None, true, state)
+            }
+            Err(reason) => {
+                self.record_scan_route(false);
+                BlockMetrics::record_fast_path_rejection(&self.metrics, partition, reason);
+                // The block-level assignment needs each segment's surviving-block
+                // count, which a prune must produce (async). The first partition
+                // to poll runs that prune for every segment through the shared
+                // `counts` cell, with as many prunes in flight as the scan has
+                // partitions; the rest await its result. Building the future here
+                // (not awaiting it) keeps `execute` synchronous, as DataFusion
+                // requires.
+                let counts_fut = plan_counts_future(
+                    Arc::clone(&self.counts),
+                    Arc::clone(&self.routes),
+                    Arc::clone(&ctx),
+                    Arc::clone(&self.segments),
+                    self.target_partitions,
+                    self.stripe_blocks,
+                    self.topk_direction(),
+                    blocks.plan_init_elapsed.clone(),
+                    self.metrics.clone(),
+                );
+                let alternation = Alternation::for_scan(
+                    self.scan_executions.as_ref(),
+                    self.stripe_blocks,
+                    self.active_topk().is_some(),
+                    self.fetch,
+                    || {
+                        ScanExecutions::key(
+                            self.tenant_hash,
+                            &self.projection,
+                            &self.attr_keys,
+                            self.row_refs,
+                            &self.content,
+                            &self.prune,
+                            &self.key_equals,
+                            self.key_in.as_deref(),
+                        )
+                    },
+                    &self.reversed,
+                );
+                (
+                    VecDeque::new(),
+                    Some(self.units.join(partition)),
+                    alternation,
+                    false,
+                    LogScanState::Planning(counts_fut),
+                )
+            }
+        };
         // ADR-2414 decision A2: the fast path pipelines its ranged opens at
         // its share of the GET permits, which `get_limiter_permits` reads off
         // the process-shared limiter the server wires into the fetcher. Not
@@ -4284,6 +4334,8 @@ impl ExecutionPlan for LogsScanExec {
             current_whole_object: None,
             current_dirs: None,
             current_unplanned: false,
+            current_hold: None,
+            current_ranged: Arc::default(),
             unit_rows: 0,
             unit_rows_base: 0,
             threshold_unit_undecoded: false,
@@ -4544,6 +4596,13 @@ struct LogScanStream {
     /// recorded by this owner at exhaustion as on the fast path, since the
     /// plan produced none for partition 0 to publish.
     current_unplanned: bool,
+    /// [`OwnedSeg::hold`] for [`Self::current_seg`], given back when this
+    /// partition finishes the unit ([`Self::finish_segment`]).
+    current_hold: Option<Arc<ReadHold>>,
+    /// Set by the current unit's open when it range-read an unplanned
+    /// segment, whose reopen then costs a whole read
+    /// ([`WantedRule::ranges_reread`]).
+    current_ranged: Arc<AtomicBool>,
     /// [`OwnedSeg::rows`] for [`Self::current_seg`], and this partition's
     /// [`METRIC_ROWS_CONSUMED`] when it took that unit: finishing the unit
     /// ([`Self::finish_segment`]) tops the counter up to the unit's rows.

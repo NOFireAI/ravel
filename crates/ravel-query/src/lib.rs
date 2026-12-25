@@ -75,11 +75,12 @@ pub use log_fetcher::{
     CarriedPlanSections, CarriedWholeObject, ColumnarBlockOutcome, CoverageVerdict,
     CoverageVerdictSink, DEFAULT_LOG_COALESCE_GAP, DEFAULT_LOG_COVERAGE_THRESHOLD,
     DEFAULT_LOG_MAX_CONCURRENT_GETS, DEFAULT_LOG_REQUEST_COST_BYTES, DEFAULT_LOG_SUFFIX_LEN,
-    DEFAULT_LOG_WHOLE_OBJECT_THRESHOLD, KeyEquals, KeyIn, KeyedSegmentPlan, LOG_SUFFIX_FLOOR_BYTES,
-    LOG_SUFFIX_SIZE_DIVISOR, LogFetchError, LogFetchOutput, LogLeafRangeReader, LogObjectBytes,
-    LogQuery, LogSegmentFetcher, LogSegmentScan, PlanSections, ProbeMissCounter, ProbeMissCounts,
-    ProbePhase, ReadPhases, RowBlockOutcome, SegmentPlan, StreamAttrEquals,
-    WHOLE_OBJECT_REQUEST_MULTIPLE, derive_suffix_len, log_key_in_set, log_key_set,
+    DEFAULT_LOG_WHOLE_OBJECT_THRESHOLD, GetTimings, KeyEquals, KeyIn, KeyedSegmentPlan,
+    LOG_SUFFIX_FLOOR_BYTES, LOG_SUFFIX_SIZE_DIVISOR, LogFetchError, LogFetchOutput,
+    LogLeafRangeReader, LogObjectBytes, LogQuery, LogSegmentFetcher, LogSegmentScan, MeasuredGets,
+    PlanSections, ProbeMissCounter, ProbeMissCounts, ProbePhase, ReadBound, ReadPhases,
+    RequestCost, RowBlockOutcome, SegmentPlan, StreamAttrEquals, WHOLE_OBJECT_REQUEST_MULTIPLE,
+    WantedBytes, WantedOpen, WantedReads, derive_suffix_len, log_key_in_set, log_key_set,
 };
 pub use phase_accounting::{
     PhaseAccounting, PhaseAccountingSnapshot, PhaseWireByteCounter, PhaseWireByteCounts,

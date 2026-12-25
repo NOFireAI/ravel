@@ -238,7 +238,7 @@ pub use logs_provider::LogsTableProvider;
 pub use logs_pushdown::{LogsPushdown, extract_logs};
 #[doc(hidden)]
 pub use logs_scan::values_memo_build;
-pub use logs_scan::{LogsScanExec, METRIC_ROWS_CONSUMED};
+pub use logs_scan::{LogsScanExec, METRIC_ROWS_CONSUMED, WantedBytesStats};
 #[doc(hidden)]
 pub use logs_scan::{TsBound, topk_filter_bound};
 pub use logs_schema::{
