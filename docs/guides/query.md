@@ -573,6 +573,7 @@ host resolves to.
 | `--fetch-concurrency <N>` | legacy: sets the three rows below together (source `legacy-flag`) | derived: `max(8, 2 x cores)` | 32 |
 | `--store-get-concurrency <N>` | the process-wide object-store GET ceiling, one `GetLimiter` that every fetcher and engine in the process shares | derived: `max(8, 2 x cores)`, capped at 64 on a loopback store endpoint | 32 |
 | `--sql-partition-count <N>` | the SQL scan partition count, DataFusion `target_partitions` | derived: `max(8, 2 x cores)`, capped at 32 on a loopback store endpoint | 32 |
+| `--sql-aggregate-partition-count <N>` | the partition count of an exact-typed aggregate statement over `logs` sent to `/api/v1/sql` | derived: 64 on exactly 16 cores, capped at 32 on a loopback store endpoint; the `--sql-partition-count` value on any other core count, or when that flag or `--fetch-concurrency` is set | 64 |
 | `--promql-fetch-fanout <N>` | the PromQL/analytics per-query segment fetch fan-out, per selector | derived: `max(8, 2 x cores)` | 32 |
 | `--max-segments <N>` | segments one query fans out over | fixed: 1,000,000 (host-independent) | 1,000,000 |
 | `--max-series <N>` | distinct series per query | fixed: 10,000 (host-independent) | 10,000 |
@@ -584,8 +585,8 @@ Two combinations fail startup:
 
 - `--fetch-concurrency` together with any of `--store-get-concurrency`,
   `--sql-partition-count`, or `--promql-fetch-fanout`. The error names both
-  flags.
-- A value of `0` in any of these four flags. The error names that flag.
+  flags. `--sql-aggregate-partition-count` combines with any of them.
+- A value of `0` in any of these five flags. The error names that flag.
   Configuration resolution raises it before any fetcher, engine, or SQL
   session exists.
 
@@ -600,14 +601,16 @@ depends on what the operator set:
 
 Startup logs both adjustments, `clamped` and `raised` on the resolved lines,
 plus a WARN. It logs every resolved value, one line per setting with its
-source (`derived`, `derived-loopback-cap` for a `store_get_concurrency` or
-`sql_partition_count` capped on a loopback store, `flag`, `fallback`, or
-`legacy-flag`):
+source (`derived`, `derived-loopback-cap` for a `store_get_concurrency`,
+`sql_partition_count` or `sql_aggregate_partition_count` capped on a loopback
+store, `flag`, `fallback`, or `legacy-flag`; `sql_aggregate_partition_count`
+also has `derived-16-cores` and `sql-partition-count`):
 
 ```
 INFO performance default resolved setting="fetch_concurrency" value=32 source="derived"
 INFO performance default resolved setting="store_get_concurrency" value=32 source="derived"
 INFO performance default resolved setting="sql_partition_count" value=32 source="derived"
+INFO performance default resolved setting="sql_aggregate_partition_count" value=64 source="derived-16-cores"
 INFO performance default resolved setting="promql_fetch_fanout" value=32 source="derived"
 INFO performance default resolved setting="cache_max_bytes" value=8053063680 source="derived"
 ```

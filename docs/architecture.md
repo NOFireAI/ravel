@@ -565,7 +565,9 @@ derived value is capped at 64 (ADR-4203 decision 3). The startup line
 loopback store, with neither `--sql-partition-count` nor `--fetch-concurrency`
 set, the derived SQL partition count is capped at 32 instead (ADR-4203,
 amendment 2026-11-16), with the same two sources on its
-`setting="sql_partition_count"` line. `--promql-fetch-fanout` keeps the
+`setting="sql_partition_count"` line. The cap of 32 also holds the derived
+aggregate partition count there (ADR-1195, aggregate partition amendment).
+`--promql-fetch-fanout` keeps the
 uncapped derivation, and a flag value is used as given.
 
 ## Where the trust and failure boundaries are

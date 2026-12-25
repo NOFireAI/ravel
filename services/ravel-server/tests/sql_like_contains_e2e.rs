@@ -299,6 +299,7 @@ fn server_config(tokens: HashMap<String, TenantId>) -> ServerConfig {
         audit_text: Default::default(),
         query_budgets: ravel_server::QueryBudgets {
             sql_partition_count: 2,
+            sql_aggregate_partition_count: 2,
             ..Default::default()
         },
         max_inflight_flushes: 1,

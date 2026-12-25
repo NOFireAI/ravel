@@ -1194,7 +1194,7 @@ same `setting=... value=... source=...` layout as `sql_max_query_bytes`:
 | `sql_spill_compression` | `lz4_frame`, the codec every spill file is written with, or `none` | `built-in` (no flag sets it), or the `sql_spill_dir` line's source when spill is off |
 | `sql_spill_merge_fan_in` | the most spill files one merge pass reads (`--sql-spill-merge-fan-in`, `0` for unbounded), or `none` | `flag` when the flag was passed, whatever its value, `default` otherwise, or the `sql_spill_dir` line's source when spill is off |
 | `sql_spill_retry_descriptor_budget` | the open files one spill retry may hold, the soft open-file limit divided by twice the spill share count and rounded down, or `none` | `nofile_soft`, or the `sql_spill_dir` line's source when spill is off |
-| `sql_spill_retry_modes` | `bucket,sort_merge` when that budget is at least `3 x P`, the smallest bucketed retry's files at `P` exchange partitions (the `sql_first_attempt_partitions` value, 16 or more unless `--sql-partition-count` or `--fetch-concurrency` set it), `sort_merge` when it is not, or `none` | `descriptor_budget`, or the `sql_spill_dir` line's source when spill is off |
+| `sql_spill_retry_modes` | `bucket,sort_merge` when that budget is at least `3 x P`, the smallest bucketed retry's files at `P` exchange partitions (the `sql_first_attempt_partitions` value, which covers the aggregate partition count too, 16 or more unless `--sql-partition-count` or `--fetch-concurrency` set it), `sort_merge` when it is not, or `none` | `descriptor_budget`, or the `sql_spill_dir` line's source when spill is off |
 
 Under `derived`, `cache-dir-insufficient-space`, `cwd-default` and
 `cwd-insufficient-space`, the `sql_spill_max_bytes` line also carries
@@ -2677,11 +2677,12 @@ states the routing rules.
 
 ## Per-query budgets
 
-Eight flags bound what one query can spend. Unset, each resolves at startup:
+These flags bound what one query can spend. Unset, each resolves at startup:
 
 | Flags | Unset, resolves from |
 |---|---|
 | `--store-get-concurrency`, `--sql-partition-count`, and `--promql-fetch-fanout` (or the legacy `--fetch-concurrency`, which sets all three) | The core count. |
+| `--sql-aggregate-partition-count` | The core count and the store, or the SQL partition count when an operator set that. |
 | The two SQL ceilings | Memory: shares of `MemTotal`, capped by the cgroup memory limit when the process runs in a container. |
 | `--max-segments` | No host resource. It is a fixed 1,000,000 on every host. |
 | `--max-series` and `--max-samples` | No host resource. They are a fixed 10,000 and 10,000,000 on every host. |
@@ -2698,6 +2699,7 @@ published ClickBench run used.
 | `--fetch-concurrency` | derived: `max(8, 2 x cores)` | 32 | Legacy combined knob: sets `--store-get-concurrency`, `--sql-partition-count`, and `--promql-fetch-fanout` together (source `legacy-flag`). Combining it with any of the three is a startup error naming both flags. |
 | `--store-get-concurrency` | derived: `max(8, 2 x cores)`, capped at 64 on a loopback store endpoint (source `derived-loopback-cap` when the cap lowers it) | 32 | Permit count for the one process-wide `GetLimiter` every fetcher (RSEG, RLOG, RSPAN) shares. Host cores and the store's request budget. |
 | `--sql-partition-count` | derived: `max(8, 2 x cores)`, capped at 32 on a loopback store endpoint (source `derived-loopback-cap` when the cap lowers it) | 32 | DataFusion `target_partitions` for every SQL session the server builds. While it is derived, the hash exchange under a final grouped aggregate has at least 16 partitions (see below). Host cores and query parallelism vs. per-partition overhead. |
+| `--sql-aggregate-partition-count` | derived: 64 on exactly 16 cores (source `derived-16-cores`), capped at 32 on a loopback store endpoint; the SQL partition count on any other core count | 64 | Partition count of an exact-typed aggregate statement over `logs` on `/api/v1/sql` (see below). An explicit `--sql-partition-count` or `--fetch-concurrency` sets it to the same value (source `sql-partition-count`). Memory per statement grows with it. |
 | `--promql-fetch-fanout` | derived: `max(8, 2 x cores)` | 32 | PromQL/analytics per-query segment fetch fan-out. Host cores and the store's request budget. |
 | `--max-segments` | fixed: 1,000,000 (host-independent) | 1,000,000 | How many sealed objects a wide scan touches. Only the recent set, roughly the last two hours, is exempt, so a tenant with a lot of sealed history hits this before you expect. Lower it to bound plan width on a host you share with something else. |
 | `--max-series` | fixed: 10,000 (host-independent) | 10,000 | Distinct series one PromQL query may materialize. A count that bounds plan width; the bytes behind it are bounded by the memory budget. Process-wide, with no limits-file key. |
@@ -2711,9 +2713,21 @@ build with the `sql` feature. See
 worked sizing.
 
 A value of `0` in any of `--fetch-concurrency`, `--store-get-concurrency`,
-`--sql-partition-count`, or `--promql-fetch-fanout` is a startup error that
-names that flag. Startup raises it before any fetcher, engine, or SQL session
+`--sql-partition-count`, `--sql-aggregate-partition-count`, or
+`--promql-fetch-fanout` is a startup error that names that flag. Startup raises it before any fetcher, engine, or SQL session
 exists.
+
+A statement sent to `/api/v1/sql` plans at the aggregate partition count when
+it reads only `logs`, its aggregates are all exact-typed, and every scan feeds
+an aggregate or a `DISTINCT` with no `LIMIT` in between, as in `SELECT body,
+count(*) FROM logs GROUP BY body`. A statement such as `SELECT ts, body FROM
+logs ORDER BY ts DESC LIMIT 100` keeps the SQL partition count, and so does
+every statement on Flight SQL, ES|QL and MCP. The exact rule is in
+[the query engine reference](../../query-engine.md#the-aggregate-partition-count-issue-5398).
+The `stats.partitions` object of each `/api/v1/sql` JSON response gives the
+count the statement planned at (`planned`) and the rule's outcome (`outcome`:
+`aggregate`, `held` or `unclassified`). To plan every statement at one count,
+set `--sql-partition-count`.
 
 While the SQL partition count is derived, the hash exchange that feeds a
 final grouped aggregate has at least 16 partitions. A high-cardinality
@@ -2725,15 +2739,17 @@ exchange is unchanged: one whose aggregates are not exact-typed, and the spill
 retry, which plans without exchanges. So is a statement whose plan pairs the
 partitions of two inputs, such as a `UNION` that DataFusion interleaves. `--sql-partition-count` or
 `--fetch-concurrency` turns the floor off, so the exchange has the count you
-set. There is no flag for the floor itself. Startup logs the exchange's count:
+set. There is no flag for the floor itself. Startup logs the widest that
+exchange plans, the largest of the SQL partition count, the aggregate partition
+count and the floor:
 
 ```
 INFO performance default resolved setting="sql_first_attempt_partitions" value=16 source="derived-floor"
 ```
 
-`source` is `derived-floor` when a derived count under 16 was raised to 16,
-`derived` when the derived count was already 16 or more, and `flag` when you
-set the count.
+`source` is `derived-floor` when both counts were under 16 and the floor raised
+the exchange to 16, `derived` when the larger count is derived, and `flag` when
+you set the larger count.
 
 `--sql-bucketed-final-aggregation` (off by default) runs one bucketed stream
 per partition of that exchange, and each holds about 17 to 19 MB. On a host
@@ -3001,7 +3017,9 @@ from:
 | `flag` | The operator set it, and it is used verbatim. On `memory_budget_bytes`, it means that `--memory-budget-bytes` won over every derivation branch. A `flag` or `fallback` budget subtracts no overhead reserve, so the `memory_overhead_reserve_bytes` line is printed only on a derived source. |
 | `legacy-flag` | No flag for this setting, but the legacy `--fetch-concurrency` was set and its value is used. |
 | `derived` | Computed from the host profile, or from a host-independent rule. |
-| `derived-loopback-cap` | The store is a loopback endpoint and neither the knob's own flag nor `--fetch-concurrency` was set, so a derived `max(8, 2 x cores)` above the cap is lowered to it. On `store_get_concurrency` the cap is 64; on `sql_partition_count` it is 32. |
+| `derived-loopback-cap` | The store is a loopback endpoint and neither the knob's own flag nor `--fetch-concurrency` was set, so a derived value above the cap is lowered to it. On `store_get_concurrency` the cap is 64; on `sql_partition_count` and `sql_aggregate_partition_count` it is 32. |
+| `derived-16-cores` | `sql_aggregate_partition_count` only: the host has exactly 16 cores and the SQL partition count is derived, so the value is 64. |
+| `sql-partition-count` | `sql_aggregate_partition_count` only: `--sql-partition-count` or `--fetch-concurrency` was set, and this count has the same value. |
 | `derived-available` | `memory_budget_bytes` only: no cgroup limit, derived from `MemAvailable`. |
 | `derived-cgroup` | `memory_budget_bytes` only: a cgroup memory limit is present, so the budget is that limit minus the reserve, ignoring `MemAvailable`. |
 | `budget-carve` | A fixed share of `memory_budget_bytes` and not of raw `MemTotal`. The three cache ceilings resolve to this on a host whose memory could be read or whose budget was set with `--memory-budget-bytes`; the record-cache budget, a share of the same budget that is charged rather than carved, resolves to `derived` there. |
@@ -3015,6 +3033,7 @@ To see what a process runs with, without reading the unit file, run
 INFO performance default resolved setting="fetch_concurrency" value=32 source="derived"
 INFO performance default resolved setting="store_get_concurrency" value=32 source="derived"
 INFO performance default resolved setting="sql_partition_count" value=32 source="derived"
+INFO performance default resolved setting="sql_aggregate_partition_count" value=64 source="derived-16-cores"
 INFO performance default resolved setting="promql_fetch_fanout" value=32 source="derived"
 INFO performance default resolved setting="max_segments" value=1000000 source="derived"
 INFO performance default resolved setting="cache_max_bytes" value=7516192768 source="budget-carve"

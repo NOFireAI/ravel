@@ -702,22 +702,37 @@ impl QueryService {
         tenant_hash: TenantHash,
         request: &ravel_sql::SqlRequest,
     ) -> Result<SqlExecution, ServiceError> {
-        self.sql_execute_timed_with(tenant_hash, ravel_sql::SqlCapabilities::default(), request)
-            .await
+        self.sql_execute_timed_with(
+            tenant_hash,
+            ravel_sql::SqlCapabilities::default(),
+            request,
+            None,
+        )
+        .await
     }
 
     /// [`Self::sql_execute_timed`] for a principal holding `capabilities`,
     /// which decide the functions its session registers (ADR-2993 decision 6:
-    /// `ipcrypt` registers the IPCrypt functions).
+    /// `ipcrypt` registers the IPCrypt functions). `aggregate_partitions` is
+    /// the count a statement the aggregate partition rule raises plans at
+    /// ([`ravel_sql::SqlExecutor::execute_accounted_aggregate`]); the HTTP SQL
+    /// endpoint alone passes one, and `None` raises no statement.
     #[cfg(feature = "sql")]
     pub async fn sql_execute_timed_with(
         &self,
         tenant_hash: TenantHash,
         capabilities: ravel_sql::SqlCapabilities,
         request: &ravel_sql::SqlRequest,
+        aggregate_partitions: Option<usize>,
     ) -> Result<SqlExecution, ServiceError> {
-        self.sql_execute_resolved_at(tenant_hash, capabilities, request, request.now_ns)
-            .await
+        self.sql_execute_resolved_at(
+            tenant_hash,
+            capabilities,
+            request,
+            request.now_ns,
+            aggregate_partitions,
+        )
+        .await
     }
 
     /// [`Self::sql_execute`] with the catalog resolve at `resolve_at_ns`
@@ -738,6 +753,7 @@ impl QueryService {
             ravel_sql::SqlCapabilities::default(),
             request,
             resolve_at_ns,
+            None,
         )
         .await
         .map(|timed| timed.outcome)
@@ -752,9 +768,16 @@ impl QueryService {
         capabilities: ravel_sql::SqlCapabilities,
         request: &ravel_sql::SqlRequest,
         resolve_at_ns: i64,
+        aggregate_partitions: Option<usize>,
     ) -> Result<SqlExecution, ServiceError> {
-        let (result, audit) =
-            Box::pin(self.sql_run(tenant_hash, capabilities, request, resolve_at_ns)).await?;
+        let (result, audit) = Box::pin(self.sql_run(
+            tenant_hash,
+            capabilities,
+            request,
+            resolve_at_ns,
+            aggregate_partitions,
+        ))
+        .await?;
         let receipt_elapsed = audit.receipt_elapsed;
         let audit_started = std::time::Instant::now();
         audit.submit().await?;
@@ -782,6 +805,7 @@ impl QueryService {
             ravel_sql::SqlCapabilities::default(),
             request,
             resolve_at_ns,
+            None,
         ))
         .await?;
         match result {
@@ -806,6 +830,7 @@ impl QueryService {
         capabilities: ravel_sql::SqlCapabilities,
         request: &ravel_sql::SqlRequest,
         resolve_at_ns: i64,
+        aggregate_partitions: Option<usize>,
     ) -> Result<(Result<ravel_sql::SqlOutcome, ServiceError>, SqlAudit), ServiceError> {
         let state = self
             .sql
@@ -823,7 +848,14 @@ impl QueryService {
         let span = query_span("sql_query", tenant_hash);
         let result = state
             .executor
-            .execute_accounted_at(tenant_hash, capabilities, request, resolve_at_ns, &live)
+            .execute_accounted_aggregate(
+                tenant_hash,
+                capabilities,
+                request,
+                resolve_at_ns,
+                aggregate_partitions,
+                &live,
+            )
             .instrument(span.clone())
             .await;
         let ended = result

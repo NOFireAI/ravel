@@ -254,6 +254,8 @@ fn server_config(
     let query_budgets = ravel_server::config::QueryBudgets {
         sql_partition_count: PARTITIONS,
         sql_partition_count_source: ravel_server::config::PERF_SOURCE_FLAG,
+        sql_aggregate_partition_count: PARTITIONS,
+        sql_aggregate_partition_count_source: ravel_server::config::PERF_SOURCE_SQL_PARTITION_COUNT,
         sql_max_query_bytes: QUERY_BYTES,
         sql_tenant_max_bytes: QUERY_BYTES,
         sql_spill: ravel_server::config::SqlSpillSettings {

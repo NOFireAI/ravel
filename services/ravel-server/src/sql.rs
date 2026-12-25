@@ -265,7 +265,12 @@ async fn run(state: &SqlState, req: Request<Body>) -> Result<Response, ServiceEr
     let execution = state
         .service()
         .with_audit_subject(ravel_query::http::audit_subject(&principal))
-        .sql_execute_timed_with(tenant_hash, capabilities, &request)
+        .sql_execute_timed_with(
+            tenant_hash,
+            capabilities,
+            &request,
+            state.executor.config().aggregate_partition_count,
+        )
         .await?;
     respond(&headers, execution, tenant_hash)
 }
@@ -311,7 +316,8 @@ pub(crate) fn record_postings(outcome: &ravel_sql::SqlOutcome) {
 /// The JSON `stats` object of a statement run through POST /api/v1/sql: its
 /// cost accounting and estimate, per-phase costs, per-signal-table costs, I/O
 /// shape, timings and pruning counters, the report-only I/O budgets
-/// (`ioShape`, ADR-5060 decision 7), plus the read cache's per-intent
+/// (`ioShape`, ADR-5060 decision 7), the partition count it planned at
+/// (`partitions`, ADR-1195), plus the read cache's per-intent
 /// counters (`cache`) when the server runs a fetcher cache.
 pub(crate) fn stats_json(
     outcome: &ravel_sql::SqlOutcome,
@@ -322,6 +328,10 @@ pub(crate) fn stats_json(
         map.insert(
             "ioShape".to_string(),
             ravel_sql::stats_json::io_report_json(&outcome.io_report),
+        );
+        map.insert(
+            "partitions".to_string(),
+            ravel_sql::stats_json::partitions_json(&outcome.stats),
         );
     }
     if let (serde_json::Value::Object(map), Some(cache)) = (&mut stats, &outcome.stats.cache) {

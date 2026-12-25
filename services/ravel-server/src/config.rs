@@ -3376,6 +3376,24 @@ pub struct QueryArgs {
     #[arg(long = "sql-partition-count", value_name = "COUNT")]
     pub sql_partition_count: Option<usize>,
 
+    /// Partition count of an exact-typed aggregate statement sent to
+    /// `POST /api/v1/sql` (ADR-1195, aggregate partition amendment, issue
+    /// #5398). It applies to a statement that reads only `logs`, whose
+    /// aggregates are all exact-typed, and whose every `logs` scan feeds an
+    /// aggregate or a `DISTINCT` with no row limit between them. Every other
+    /// statement, and every other surface, keeps `--sql-partition-count`.
+    ///
+    /// Default when unset: 64 on a host of exactly 16 cores, logged at source
+    /// `derived-16-cores`, and the resolved `--sql-partition-count` on every
+    /// other core count. The derived value is capped at
+    /// `LOOPBACK_SQL_PARTITION_COUNT_CAP` (32) on a loopback store endpoint.
+    /// An explicit `--sql-partition-count` or `--fetch-concurrency` sets this
+    /// count to the same value, logged at source `sql-partition-count`. This
+    /// flag overrides all of them, is not capped, and can be combined with
+    /// either.
+    #[arg(long = "sql-aggregate-partition-count", value_name = "COUNT")]
+    pub sql_aggregate_partition_count: Option<usize>,
+
     /// Count of in-flight futures in the PromQL/analytics `buffer_unordered`
     /// segment fetch fan-out (`crates/ravel-query/src/engine.rs`), threaded
     /// into `ravel_query::EngineConfig::promql_fetch_fanout` (ADR-1195).
@@ -5499,6 +5517,13 @@ pub struct QueryBudgets {
     /// final-exchange partition floor (issue #4014) off an operator's explicit
     /// count.
     pub sql_partition_count_source: &'static str,
+    /// The resolved partition count of an exact-typed aggregate statement on
+    /// the HTTP SQL endpoint (ADR-1195, aggregate partition amendment).
+    /// Reaches `SqlConfig::aggregate_partition_count`.
+    pub sql_aggregate_partition_count: usize,
+    /// Where [`Self::sql_aggregate_partition_count`] came from, one of the
+    /// `PERF_SOURCE_*` constants.
+    pub sql_aggregate_partition_count_source: &'static str,
     /// The resolved PromQL fetch fan-out width (ADR-1195), same resolution
     /// shape as [`Self::store_get_concurrency`]. Reaches
     /// `EngineConfig::promql_fetch_fanout`.
@@ -5653,6 +5678,8 @@ impl Default for QueryBudgets {
             store_get_concurrency: ravel_query::DEFAULT_FETCH_CONCURRENCY,
             sql_partition_count: ravel_query::DEFAULT_FETCH_CONCURRENCY,
             sql_partition_count_source: PERF_SOURCE_DERIVED,
+            sql_aggregate_partition_count: ravel_query::DEFAULT_FETCH_CONCURRENCY,
+            sql_aggregate_partition_count_source: PERF_SOURCE_DERIVED,
             promql_fetch_fanout: ravel_query::DEFAULT_FETCH_CONCURRENCY,
             max_segments: ravel_query::DEFAULT_MAX_SEGMENTS,
             max_series: ravel_query::DEFAULT_MAX_SERIES,
@@ -6563,13 +6590,30 @@ pub const PERF_SOURCE_DERIVED_AVAILABLE: &str = "derived-available";
 pub const PERF_SOURCE_DERIVED_CGROUP: &str = "derived-cgroup";
 /// [`ResolvedPerformanceDefaults`] source: a derived knob was lowered because
 /// the store is a loopback endpoint (`PerformanceFlags::store_is_loopback`) and
-/// neither its own flag nor `--fetch-concurrency` was set. Two knobs carry it:
-/// `store_get_concurrency` when the derived value was above
+/// neither its own flag nor `--fetch-concurrency` was set. Three knobs carry
+/// it: `store_get_concurrency` when the derived value was above
 /// [`LOOPBACK_STORE_GET_CONCURRENCY_CAP`] (ADR-4203 decision 3), and
-/// `sql_partition_count` when it was above [`LOOPBACK_SQL_PARTITION_COUNT_CAP`]
-/// (ADR-4203, amendment 2026-11-16). A value already at or under its cap keeps
-/// source `derived`.
+/// `sql_partition_count` (ADR-4203, amendment 2026-11-16) and
+/// `sql_aggregate_partition_count` (ADR-1195, aggregate partition amendment)
+/// when theirs was above [`LOOPBACK_SQL_PARTITION_COUNT_CAP`]. A value already
+/// at or under its cap keeps its derived source.
 pub const PERF_SOURCE_DERIVED_LOOPBACK_CAP: &str = "derived-loopback-cap";
+/// [`ResolvedPerformanceDefaults`] source of `sql_aggregate_partition_count`
+/// alone: the host has exactly [`AGGREGATE_PARTITION_DERIVATION_CORES`] cores,
+/// so the count is [`DERIVED_AGGREGATE_PARTITION_COUNT_16_CORES`].
+pub const PERF_SOURCE_DERIVED_16_CORES: &str = "derived-16-cores";
+/// [`ResolvedPerformanceDefaults`] source of `sql_aggregate_partition_count`
+/// alone: the operator set `sql_partition_count`, through
+/// `--sql-partition-count` or `--fetch-concurrency`, and this count follows it.
+pub const PERF_SOURCE_SQL_PARTITION_COUNT: &str = "sql-partition-count";
+
+/// The one core count the aggregate partition derivation raises, the shape its
+/// evidence was measured on (ADR-1195, aggregate partition amendment).
+pub const AGGREGATE_PARTITION_DERIVATION_CORES: usize = 16;
+
+/// The derived `sql_aggregate_partition_count` of a host with
+/// [`AGGREGATE_PARTITION_DERIVATION_CORES`] cores, before the loopback cap.
+pub const DERIVED_AGGREGATE_PARTITION_COUNT_16_CORES: usize = 64;
 
 /// Ceiling on the derived `store_get_concurrency` when the store is a loopback
 /// endpoint (ADR-4203 decision 3). On a 16 vCPU loopback box, 384 GET permits
@@ -6607,6 +6651,9 @@ pub struct PerformanceFlags {
     pub store_get_concurrency: Option<usize>,
     /// `--sql-partition-count` (ADR-1195).
     pub sql_partition_count: Option<usize>,
+    /// `--sql-aggregate-partition-count` (ADR-1195, aggregate partition
+    /// amendment).
+    pub sql_aggregate_partition_count: Option<usize>,
     /// `--promql-fetch-fanout` (ADR-1195).
     pub promql_fetch_fanout: Option<usize>,
     /// `--catalog-resolve-concurrency` (ADR-1733 decision 2): the catalog's
@@ -6724,6 +6771,9 @@ pub struct ResolvedPerformanceDefaults {
     /// Reaches `EngineConfig::sql_partition_count` and, from there,
     /// `target_partitions` in `crates/ravel-sql/src/session.rs` (ADR-1195).
     pub sql_partition_count: usize,
+    /// Reaches `SqlConfig::aggregate_partition_count`, which only the HTTP SQL
+    /// endpoint applies (ADR-1195, aggregate partition amendment).
+    pub sql_aggregate_partition_count: usize,
     /// Reaches `EngineConfig::promql_fetch_fanout` and, from there, the
     /// PromQL/analytics `buffer_unordered` fan-out width (ADR-1195).
     pub promql_fetch_fanout: usize,
@@ -6916,6 +6966,7 @@ pub struct PerformanceSources {
     pub fetch_concurrency: &'static str,
     pub store_get_concurrency: &'static str,
     pub sql_partition_count: &'static str,
+    pub sql_aggregate_partition_count: &'static str,
     pub promql_fetch_fanout: &'static str,
     pub catalog_resolve_concurrency: &'static str,
     pub max_segments: &'static str,
@@ -6975,6 +7026,40 @@ fn resolve_knob(
     }
 }
 
+/// Resolve `sql_aggregate_partition_count` (ADR-1195, aggregate partition
+/// amendment, decision 3) from its own flag, the host's cores and the already
+/// resolved `sql_partition_count`. Only a count derived on both sides is raised
+/// or capped here: a `sql_partition_count` the operator set carries over as it
+/// is.
+fn resolve_aggregate_partition_count(
+    cores: usize,
+    flags: &PerformanceFlags,
+    sql_partition_count: usize,
+    sql_partition_count_source: &'static str,
+) -> (usize, &'static str) {
+    if let Some(count) = flags.sql_aggregate_partition_count {
+        return (count, PERF_SOURCE_FLAG);
+    }
+    if flags.sql_partition_count.is_some() || flags.fetch_concurrency.is_some() {
+        return (sql_partition_count, PERF_SOURCE_SQL_PARTITION_COUNT);
+    }
+    if cores != AGGREGATE_PARTITION_DERIVATION_CORES {
+        return (sql_partition_count, sql_partition_count_source);
+    }
+    if flags.store_is_loopback
+        && DERIVED_AGGREGATE_PARTITION_COUNT_16_CORES > LOOPBACK_SQL_PARTITION_COUNT_CAP
+    {
+        return (
+            LOOPBACK_SQL_PARTITION_COUNT_CAP,
+            PERF_SOURCE_DERIVED_LOOPBACK_CAP,
+        );
+    }
+    (
+        DERIVED_AGGREGATE_PARTITION_COUNT_16_CORES,
+        PERF_SOURCE_DERIVED_16_CORES,
+    )
+}
+
 /// Resolve the six performance settings from the host and the operator's flags
 /// (ADR-0088 as amended by issue #1141).
 ///
@@ -6992,6 +7077,8 @@ fn resolve_knob(
 ///   [`LOOPBACK_SQL_PARTITION_COUNT_CAP`] (ADR-4203, amendment 2026-11-16),
 ///   each sourced [`PERF_SOURCE_DERIVED_LOOPBACK_CAP`] when the cap lowered it.
 ///   `promql_fetch_fanout` is never capped.
+/// - `sql_aggregate_partition_count` (ADR-1195, aggregate partition amendment):
+///   [`resolve_aggregate_partition_count`].
 /// - `catalog_resolve_concurrency` (ADR-1733 decision 2):
 ///   `clamp(Q * RESOLVE_CONCURRENCY_PER_QUERY, RESOLVE_CONCURRENCY_PER_QUERY,
 ///   ravel_catalog::MAX_RESOLVE_GET_CONCURRENCY)`, then held at
@@ -7123,6 +7210,13 @@ pub fn resolve_performance_defaults(
         }
         resolved => resolved,
     };
+    let (sql_aggregate_partition_count, sql_aggregate_partition_count_source) =
+        resolve_aggregate_partition_count(
+            cores,
+            &flags,
+            sql_partition_count,
+            sql_partition_count_source,
+        );
     let (promql_fetch_fanout, promql_fetch_fanout_source) = resolve_knob(
         flags.promql_fetch_fanout,
         flags.fetch_concurrency,
@@ -7454,6 +7548,7 @@ pub fn resolve_performance_defaults(
         fetch_concurrency,
         store_get_concurrency,
         sql_partition_count,
+        sql_aggregate_partition_count,
         promql_fetch_fanout,
         catalog_resolve_concurrency,
         catalog_resolve_query_concurrency: query_concurrency,
@@ -7480,6 +7575,7 @@ pub fn resolve_performance_defaults(
             fetch_concurrency: fetch_source,
             store_get_concurrency: store_get_concurrency_source,
             sql_partition_count: sql_partition_count_source,
+            sql_aggregate_partition_count: sql_aggregate_partition_count_source,
             promql_fetch_fanout: promql_fetch_fanout_source,
             catalog_resolve_concurrency: catalog_resolve_source,
             max_segments: segments_source,
@@ -7815,6 +7911,12 @@ impl ResolvedPerformanceDefaults {
             setting = "sql_partition_count",
             value = self.sql_partition_count,
             source = self.sources.sql_partition_count,
+            "performance default resolved"
+        );
+        tracing::info!(
+            setting = "sql_aggregate_partition_count",
+            value = self.sql_aggregate_partition_count,
+            source = self.sources.sql_aggregate_partition_count,
             "performance default resolved"
         );
         tracing::info!(
@@ -9804,6 +9906,8 @@ impl Cli {
             store_get_concurrency: resolved.store_get_concurrency,
             sql_partition_count: resolved.sql_partition_count,
             sql_partition_count_source: resolved.sources.sql_partition_count,
+            sql_aggregate_partition_count: resolved.sql_aggregate_partition_count,
+            sql_aggregate_partition_count_source: resolved.sources.sql_aggregate_partition_count,
             promql_fetch_fanout: resolved.promql_fetch_fanout,
             max_segments: resolved.max_segments,
             max_series: resolved.max_series,
@@ -11805,7 +11909,7 @@ impl Cli {
             );
         }
 
-        // ADR-1195: a zero value in any of the four fetch-concurrency-family
+        // ADR-1195: a zero value in any of the five fetch-concurrency-family
         // flags is refused here, before configuration resolution builds any
         // fetcher, engine, or SQL session, with the flag named in the error.
         if self.query.fetch_concurrency == Some(0) {
@@ -11824,6 +11928,13 @@ impl Cli {
             anyhow::bail!(
                 "--sql-partition-count '0' would give DataFusion zero scan partitions; omit the \
                  flag to derive the default from host cores, or set a positive count"
+            );
+        }
+        if self.query.sql_aggregate_partition_count == Some(0) {
+            anyhow::bail!(
+                "--sql-aggregate-partition-count '0' would give an aggregate statement zero scan \
+                 partitions; omit the flag to derive the default from host cores, or set a \
+                 positive count"
             );
         }
         if self.query.promql_fetch_fanout == Some(0) {
@@ -11902,6 +12013,7 @@ impl Cli {
             fetch_concurrency: self.query.fetch_concurrency,
             store_get_concurrency: self.query.store_get_concurrency,
             sql_partition_count: self.query.sql_partition_count,
+            sql_aggregate_partition_count: self.query.sql_aggregate_partition_count,
             promql_fetch_fanout: self.query.promql_fetch_fanout,
             catalog_resolve_concurrency: self.cache.catalog_resolve_concurrency,
             max_concurrent_queries: self.limits.max_concurrent_queries,
@@ -16136,6 +16248,143 @@ mod tests {
         assert_eq!(engine.promql_fetch_fanout(), REFERENCE_FETCH_CONCURRENCY);
     }
 
+    /// ADR-1195, aggregate partition amendment, decision 3: the aggregate
+    /// count and its source for each way it is resolved, through the budgets
+    /// `start` reads. Only 16 cores with a derived `sql_partition_count` are
+    /// raised, the loopback cap lowers a derived count alone, and an operator's
+    /// `sql_partition_count` carries over.
+    #[test]
+    fn the_aggregate_partition_count_follows_cores_store_and_flags() {
+        const REMOTE_S3: [&str; 4] = [
+            "--store",
+            "s3",
+            "--s3-endpoint",
+            "https://s3.us-east-1.amazonaws.com",
+        ];
+        for (store, flags, cores, sql, aggregate, source) in [
+            (&REMOTE_S3, &[][..], 16, 32, 64, "derived-16-cores"),
+            (&REMOTE_S3, &[], 8, 16, 16, "derived"),
+            (&REMOTE_S3, &[], 2, 8, 8, "derived"),
+            (&REMOTE_S3, &[], 15, 30, 30, "derived"),
+            (&REMOTE_S3, &[], 17, 34, 34, "derived"),
+            (&REMOTE_S3, &[], 192, 384, 384, "derived"),
+            (&LOOPBACK_S3, &[], 16, 32, 32, "derived-loopback-cap"),
+            (&LOOPBACK_S3, &[], 8, 16, 16, "derived"),
+            (&LOOPBACK_S3, &[], 192, 32, 32, "derived-loopback-cap"),
+            (
+                &REMOTE_S3,
+                &["--sql-partition-count", "24"],
+                16,
+                24,
+                24,
+                "sql-partition-count",
+            ),
+            (
+                &REMOTE_S3,
+                &["--fetch-concurrency", "24"],
+                16,
+                24,
+                24,
+                "sql-partition-count",
+            ),
+            (
+                &LOOPBACK_S3,
+                &["--sql-partition-count", "48"],
+                16,
+                48,
+                48,
+                "sql-partition-count",
+            ),
+            (
+                &REMOTE_S3,
+                &["--sql-aggregate-partition-count", "48"],
+                16,
+                32,
+                48,
+                "flag",
+            ),
+            (
+                &LOOPBACK_S3,
+                &["--sql-aggregate-partition-count", "48"],
+                16,
+                32,
+                48,
+                "flag",
+            ),
+            (
+                &REMOTE_S3,
+                &[
+                    "--fetch-concurrency",
+                    "24",
+                    "--sql-aggregate-partition-count",
+                    "48",
+                ],
+                16,
+                24,
+                48,
+                "flag",
+            ),
+        ] {
+            let mut args = store.to_vec();
+            args.extend_from_slice(flags);
+            let cli = cli(&args);
+            cli.validate().expect("the flags combine");
+            let resolved = cli
+                .resolve_performance(host_with_cores(cores))
+                .expect("performance defaults resolve");
+            let budgets = cli.query_budgets(&resolved).expect("budgets resolve");
+            assert_eq!(
+                (
+                    budgets.sql_partition_count,
+                    budgets.sql_aggregate_partition_count,
+                    budgets.sql_aggregate_partition_count_source
+                ),
+                (sql, aggregate, source),
+                "{args:?} on {cores} cores"
+            );
+        }
+    }
+
+    /// The startup stamp writes the aggregate count and its source exactly
+    /// once, beside an unchanged `sql_partition_count` line.
+    #[test]
+    fn the_aggregate_partition_count_is_named_once_on_the_startup_stamp() {
+        for (args, cores, expected) in [
+            (
+                &[][..],
+                16,
+                " setting=\"sql_aggregate_partition_count\" value=64 source=\"derived-16-cores\"",
+            ),
+            (
+                &LOOPBACK_S3[..],
+                16,
+                " setting=\"sql_aggregate_partition_count\" value=32 \
+                 source=\"derived-loopback-cap\"",
+            ),
+            (
+                &["--sql-aggregate-partition-count", "48"],
+                8,
+                " setting=\"sql_aggregate_partition_count\" value=48 source=\"flag\"",
+            ),
+        ] {
+            let host = host_with_cores(cores);
+            let resolved = cli(args)
+                .resolve_performance(host)
+                .expect("performance defaults resolve");
+            let (captured, guard) = capture_events(tracing::Level::INFO);
+            resolved.emit(host);
+            drop(guard);
+            let lines = captured.lock();
+            let matching: Vec<&String> = lines
+                .iter()
+                .filter(|l| l.contains("message=performance default resolved"))
+                .filter(|l| l.contains("setting=\"sql_aggregate_partition_count\""))
+                .collect();
+            assert_eq!(matching.len(), 1, "{args:?}: {lines:?}");
+            assert!(matching[0].contains(expected), "{args:?}: {}", matching[0]);
+        }
+    }
+
     /// ADR-1195 reachability: `--promql-fetch-fanout` must reach the
     /// `EngineConfig` the running engine enforces. Same wiring trace as
     /// [`fetch_concurrency_is_reachable_from_cli`].
@@ -16307,7 +16556,7 @@ mod tests {
         }
     }
 
-    /// ADR-1195: a `0` value in any of the four fetch-concurrency-family
+    /// ADR-1195: a `0` value in any of the five fetch-concurrency-family
     /// flags is refused at validation, before configuration resolution builds
     /// any fetcher, engine, or SQL session, with the flag named in the error.
     #[test]
@@ -16316,6 +16565,7 @@ mod tests {
             "--fetch-concurrency",
             "--store-get-concurrency",
             "--sql-partition-count",
+            "--sql-aggregate-partition-count",
             "--promql-fetch-fanout",
         ] {
             let cli = Cli::try_parse_from(["ravel-server", flag, "0"])

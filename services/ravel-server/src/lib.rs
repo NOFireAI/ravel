@@ -4044,6 +4044,8 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             let first_attempt_partitions = query::resolve_sql_first_attempt_partitions(
                 config.query_budgets.sql_partition_count,
                 config.query_budgets.sql_partition_count_source,
+                config.query_budgets.sql_aggregate_partition_count,
+                config.query_budgets.sql_aggregate_partition_count_source,
             );
             let sql_spill = query::prepare_sql_spill(
                 config.cache_dir.as_deref(),
@@ -4123,6 +4125,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                 ),
                 bulk_scan_min_bytes.value,
                 first_attempt_partitions.min_partitions,
+                Some(config.query_budgets.sql_aggregate_partition_count),
             )?;
             let mut state = state;
             // ADR-5255 decision 12: `--count-index-reads` plans eligible
