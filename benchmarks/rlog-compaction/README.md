@@ -768,3 +768,10 @@ census of one log bucket").
   spill CPU (HIT against the 0.17 bar) and 0.095 as samples / 997 (MISS
   against the 0.10 floor). Page decode stayed within 0.05 and the output was
   identical.
+- [scatter-group-memory-2026-12-25.md](scatter-group-memory-2026-12-25.md):
+  the spill group memory on the synthetic bucket (issue #5419), 600 inputs,
+  1,250 streams, 3 spill workers and 3 range workers. At 512 MiB the
+  fragments were 0.494 of the 256 MiB count and the four per-fragment stages
+  0.929 of its time (registered 0.80 to 0.95, a HIT); at 1 GiB the stages
+  were 0.929 of the 512 MiB time (registered 0.92 to 1.08). A first set of
+  runs on a loaded host missed three bands and is kept and listed, not used.
