@@ -2003,7 +2003,7 @@ The role table of section 1 gains it as follows (issue #5464):
   list grant makes S3 answer a GET of a deleted index with 404 and not 403,
   as for `l0/` and `l1/` (the data-prefix list amendment above).
 - **Gateway** has no access: no ingest path touches an index.
-- **Admin** reads it through `t/*`, for `verify-custody` and `inspect cidx`.
+- **Admin** reads it through `t/*`, for `inspect cidx`.
 
 The grant uses the literal signal segment `l`, not `*`: IAM's `*` crosses
 `/`, so `t/*/*/cidx/*` would also reach the manifests of a Parquet table

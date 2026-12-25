@@ -361,7 +361,7 @@ and Gateway never touches one.
 | `list_cidx_scoped` (unreferenced-part sweep, `sweep.rs`), `physical_sweep` and `bucket_is_empty_but_tombstone` (`retention.rs`) list a shard's or an hour bucket's `cidx/` prefix | Maintain | `s3:ListBucket` | `MaintainList` `s3:prefix` `t/*/l/cidx/*` |
 | The unreferenced-part sweep, the superseded-input sweep and retention delete an index | Maintain | `s3:DeleteObject` | `MaintainDelete` `t/*/l/cidx/*` |
 | `get_range` (`crates/ravel-query/src/count_index_read.rs`) GETs ranges of an index at the key it derives from the catalog's reference; the reader lists nothing | Query | `s3:GetObject`; the 404 for an index a sweep deleted needs `s3:ListBucket` | `QueryRead` and `QueryList` `t/*/l/cidx/*` |
-| `ravel-cli maintain verify-custody` lists and reads them, `ravel-cli inspect cidx` reads one | Admin | `s3:ListBucket`, `s3:GetObject` | `AdminList` and `AdminRead` `t/*` |
+| `ravel-cli inspect cidx` reads one | Admin | `s3:ListBucket`, `s3:GetObject` | `AdminList` and `AdminRead` `t/*` |
 
 The signal segment is the literal `l`, where the `l1/` grants have a `*`.
 Count indexes exist for logs only (`signal_carries_count_indexes`,

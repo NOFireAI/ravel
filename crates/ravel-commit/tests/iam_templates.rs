@@ -12016,8 +12016,7 @@ fn query_template_reads_count_indexes_and_writes_none() {
 
 /// No gateway path touches a count index, so `gateway.json` grants no
 /// operation on one. Admin reads and lists them through its `t/*` grants
-/// (`ravel-cli maintain verify-custody`, `ravel-cli inspect cidx`) and writes
-/// and deletes none.
+/// (`ravel-cli inspect cidx`) and writes and deletes none.
 #[test]
 fn gateway_reaches_no_count_index_and_admin_only_reads_them() {
     let key = count_index_key(COUNT_INDEX_SIGNAL);
