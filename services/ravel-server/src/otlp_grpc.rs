@@ -14,8 +14,8 @@ use tonic::{Request, Response, Status};
 
 use crate::ingest::IngestRequestError;
 use crate::ingest_admission::{admission_rejection_status, pending_ack_shed_status};
-use crate::ingest_mode::resolve_write_mode;
-use crate::otlp_http::{COMMIT_TOKEN_HEADER, GatewayState, now_ns};
+use crate::ingest_mode::{Acknowledgement, resolve_write_mode};
+use crate::otlp_http::{COMMIT_TOKEN_HEADER, EFFECTIVE_INGEST_MODE_HEADER, GatewayState, now_ns};
 use crate::wire_byte_count::wire_request_bytes;
 
 pub struct GrpcMetricsService {
@@ -63,6 +63,14 @@ pub(crate) fn metadata_to_headers(metadata: &MetadataMap) -> HeaderMap {
     headers
 }
 
+/// Names `ack`'s mode in a success response's metadata.
+pub(crate) fn insert_effective_mode(metadata: &mut MetadataMap, ack: Acknowledgement) {
+    metadata.insert(
+        EFFECTIVE_INGEST_MODE_HEADER,
+        MetadataValue::from_static(ack.mode.as_str()),
+    );
+}
+
 #[tonic::async_trait]
 impl MetricsService for GrpcMetricsService {
     async fn export(
@@ -85,7 +93,7 @@ impl MetricsService for GrpcMetricsService {
             &request,
             &headers,
         )?;
-        let mode = resolve_write_mode(
+        let resolved = resolve_write_mode(
             &headers,
             self.state.default_ingest_mode,
             self.state.strict_flush_policy,
@@ -95,7 +103,7 @@ impl MetricsService for GrpcMetricsService {
         // anything normalizes or submits the message (issue #2805).
         let pending_ack = crate::ingest_admission::admit_grpc_pending_ack(
             self.state.ingest.router.pending_ack_budget(),
-            mode,
+            resolved.mode,
             &request,
             &permit,
         )?;
@@ -123,7 +131,7 @@ impl MetricsService for GrpcMetricsService {
         let outcome = crate::ingest::handle_export_releasing(
             &self.state.ingest,
             tenant,
-            mode,
+            resolved.mode,
             request.into_inner(),
             now_ns(),
             &permit,
@@ -160,7 +168,10 @@ impl MetricsService for GrpcMetricsService {
             IngestRequestError::Write(write_err) => Status::internal(write_err.to_string()),
         })?;
 
+        let ack = resolved.acknowledgement();
+        self.state.record_acknowledgement(Signal::Metrics, ack);
         let mut response = Response::new(outcome.response);
+        insert_effective_mode(response.metadata_mut(), ack);
         if !outcome.tokens.is_empty() {
             let encoded = outcome
                 .tokens
@@ -217,7 +228,8 @@ mod tests {
                 &headers,
                 DefaultIngestMode::Buffered,
                 StrictFlushPolicy::Aged
-            ),
+            )
+            .mode,
             WriteMode::Strict
         );
     }
@@ -245,7 +257,8 @@ mod tests {
                 &headers,
                 DefaultIngestMode::Buffered,
                 StrictFlushPolicy::Aged
-            ),
+            )
+            .mode,
             WriteMode::Strict
         );
     }

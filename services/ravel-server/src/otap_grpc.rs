@@ -40,9 +40,9 @@ use ravel_types::{CommitToken, ExemplarCap, SeriesId, Signal, TenantId};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::ingest::{IngestRequestError, IngestState};
-use crate::ingest_mode::resolve_write_mode;
+use crate::ingest_mode::{ResolvedMode, resolve_write_mode};
 use crate::normalize_reject_metrics::NormalizeRejectMetrics;
-use crate::otlp_grpc::metadata_to_headers;
+use crate::otlp_grpc::{insert_effective_mode, metadata_to_headers};
 use crate::otlp_http::{GatewayState, now_ns};
 use crate::wire_byte_count::{WireByteCounter, wire_byte_counter};
 
@@ -81,7 +81,7 @@ struct StreamCtx {
     decoder: StreamState,
     state: Arc<GatewayState>,
     tenant: TenantId,
-    mode: WriteMode,
+    resolved: ResolvedMode,
     finished: bool,
     /// Queue of completed gRPC message-frame byte lengths `WireByteCountLayer`
     /// has parsed off this stream's request body, in wire order.
@@ -114,7 +114,7 @@ impl ArrowMetricsService for GrpcArrowMetricsService {
             &request,
             &headers,
         )?;
-        let mode = resolve_write_mode(
+        let resolved = resolve_write_mode(
             &headers,
             self.state.default_ingest_mode,
             self.state.strict_flush_policy,
@@ -126,7 +126,7 @@ impl ArrowMetricsService for GrpcArrowMetricsService {
             decoder: self.stream_decoder(),
             state: self.state.clone(),
             tenant,
-            mode,
+            resolved,
             finished: false,
             wire_bytes,
         };
@@ -152,7 +152,11 @@ impl ArrowMetricsService for GrpcArrowMetricsService {
             }
         });
 
-        Ok(Response::new(Box::pin(stream)))
+        // One value covers every batch this stream acknowledges, so it goes on
+        // the stream's own metadata, before the first batch is read.
+        let mut response: Response<Self::ArrowMetricsStream> = Response::new(Box::pin(stream));
+        insert_effective_mode(response.metadata_mut(), resolved.acknowledgement());
+        Ok(response)
     }
 }
 
@@ -269,7 +273,7 @@ async fn process_batch(ctx: &mut StreamCtx, batch: BatchArrowRecords) -> (BatchS
     match ctx.decoder.decode_gated(batch).await {
         Ok(decoded) => {
             let ingest = &ctx.state.ingest;
-            let (tenant, mode) = (&ctx.tenant, ctx.mode);
+            let (tenant, mode) = (&ctx.tenant, ctx.resolved.mode);
             let submitted = submit_and_release(decoded, permit, |decoded| {
                 submit_batch(ingest, tenant, mode, decoded, now_ns())
             })
@@ -278,6 +282,10 @@ async fn process_batch(ctx: &mut StreamCtx, batch: BatchArrowRecords) -> (BatchS
                 Ok(pending) => pending.acks(tenant).await,
                 Err(err) => Err(err),
             };
+            if written.is_ok() {
+                ctx.state
+                    .record_acknowledgement(Signal::Metrics, ctx.resolved.acknowledgement());
+            }
             write_reply(batch_id, written)
         }
         Err(err) => decode_error_reply(batch_id, err, ctx.decoder.is_poisoned()),

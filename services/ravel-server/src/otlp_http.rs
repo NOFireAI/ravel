@@ -33,12 +33,16 @@ use crate::ingest_concurrency::{IngestConcurrencyController, IngestPermitHandle}
 use crate::ingest_decode::{
     MAX_REQUEST_BODY_BYTES, OtlpBody, admit_and_decode_body, redecode_body,
 };
-use crate::ingest_mode::resolve_write_mode;
+use crate::ingest_mode::{Acknowledgement, ResolvedMode, resolve_write_mode};
 use crate::logs_direct::{FallbackReason, Walk, WalkedRequest};
 use crate::logs_ingest::{DirectWrite, LogIngestOutcome, LogIngestRequestError, LogIngestState};
 use crate::traces_ingest::{SpanIngestRequestError, SpanIngestState};
 
 pub const INGEST_MODE_HEADER: &str = "x-ravel-ingest-mode";
+/// Names the mode an acknowledged write got, `buffered` or `strict`, on an
+/// OTLP success response and on an OTAP stream's response metadata (ADR-5479
+/// decision 2).
+pub const EFFECTIVE_INGEST_MODE_HEADER: &str = "x-ravel-effective-ingest-mode";
 pub const COMMIT_TOKEN_HEADER: &str = "x-ravel-commit-token";
 /// Opaque, caller-supplied idempotency key for logs and spans (ADR-0051
 /// section 5). The same string is the HTTP header name and the gRPC metadata
@@ -114,6 +118,16 @@ pub struct GatewayState {
     pub default_ingest_mode: crate::config::DefaultIngestMode,
 }
 
+impl GatewayState {
+    /// Counts one acknowledged write on `ravel_ingest_acknowledgements_total`.
+    pub(crate) fn record_acknowledgement(&self, signal: Signal, ack: Acknowledgement) {
+        self.ingest
+            .normalize_metrics
+            .acknowledgements()
+            .record(signal, ack);
+    }
+}
+
 impl crate::ingest_admission::IngestAdmissionState for GatewayState {
     fn ingest_concurrency(&self) -> &Arc<IngestConcurrencyController> {
         &self.ingest_concurrency
@@ -132,7 +146,7 @@ impl crate::ingest_admission::IngestAdmissionState for GatewayState {
 
     /// The handlers resolve the mode the same way from the same headers.
     fn strict_write(&self, headers: &HeaderMap) -> bool {
-        resolve_write_mode(headers, self.default_ingest_mode, self.strict_flush_policy)
+        resolve_write_mode(headers, self.default_ingest_mode, self.strict_flush_policy).mode
             != ravel_ingest::WriteMode::Buffered
     }
 }
@@ -153,17 +167,29 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .with_state(state)
 }
 
-/// Attaches the encoded protobuf `body` as an OTLP response, plus the
+/// Attaches the encoded protobuf `body` as an OTLP success response, plus the
+/// effective-mode header for `ack`, which it counts under `signal`, and the
 /// commit-token header `commit_token` when present. Shared by all three
-/// endpoints: the header name is the same for either signal, and a client
+/// endpoints: the header names are the same for each signal, and a client
 /// distinguishes them by which endpoint it called.
 ///
 /// `commit_token` is the already-built header value, not the token list: a
 /// normal write passes [`encode_commit_tokens`] of its receipt, and an
 /// idempotency replay passes the receipt's stored value verbatim, so a
 /// replayed response carries the byte-identical header the original did.
-fn otlp_response(body: Vec<u8>, commit_token: Option<&str>) -> Response {
+fn otlp_response(
+    state: &GatewayState,
+    signal: Signal,
+    ack: Acknowledgement,
+    body: Vec<u8>,
+    commit_token: Option<&str>,
+) -> Response {
+    state.record_acknowledgement(signal, ack);
     let mut response = Bytes::from(body).into_response();
+    response.headers_mut().insert(
+        EFFECTIVE_INGEST_MODE_HEADER,
+        HeaderValue::from_static(ack.mode.as_str()),
+    );
     response.headers_mut().insert(
         "content-type",
         HeaderValue::from_static("application/x-protobuf"),
@@ -249,7 +275,7 @@ async fn export_metrics(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let mode = resolve_write_mode(
+    let resolved = resolve_write_mode(
         &headers,
         state.default_ingest_mode,
         state.strict_flush_policy,
@@ -289,7 +315,7 @@ async fn export_metrics(
     match crate::ingest::handle_export_releasing(
         &state.ingest,
         tenant,
-        mode,
+        resolved.mode,
         request,
         now_ns(),
         &permit,
@@ -298,6 +324,9 @@ async fn export_metrics(
     .await
     {
         Ok(outcome) => otlp_response(
+            &state,
+            Signal::Metrics,
+            resolved.acknowledgement(),
             outcome.response.encode_to_vec(),
             encode_commit_tokens(&outcome.tokens).as_deref(),
         ),
@@ -353,7 +382,7 @@ async fn export_logs(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let mode = resolve_write_mode(
+    let resolved = resolve_write_mode(
         &headers,
         state.default_ingest_mode,
         state.strict_flush_policy,
@@ -395,7 +424,7 @@ async fn export_logs(
                     &headers,
                     wire,
                     tenant,
-                    mode,
+                    resolved,
                     *walked,
                     ingest_ts_ns,
                     idempotency_key,
@@ -427,10 +456,12 @@ async fn export_logs(
     drop(decode_charge);
 
     logs_response(
+        &state,
+        resolved,
         crate::logs_ingest::handle_export_logs_releasing(
             &state.logs_ingest,
             tenant,
-            mode,
+            resolved.mode,
             request,
             ingest_ts_ns,
             idempotency_key,
@@ -467,7 +498,7 @@ async fn export_logs_walked(
     headers: &HeaderMap,
     wire: Bytes,
     tenant: TenantId,
-    mode: ravel_ingest::WriteMode,
+    resolved: ResolvedMode,
     walked: WalkedRequest,
     ingest_ts_ns: i64,
     idempotency_key: Option<Vec<u8>>,
@@ -477,7 +508,7 @@ async fn export_logs_walked(
     let mut resume = match crate::logs_ingest::handle_export_logs_walked(
         &state.logs_ingest,
         tenant,
-        mode,
+        resolved.mode,
         walked,
         wire,
         ingest_ts_ns,
@@ -487,7 +518,7 @@ async fn export_logs_walked(
     )
     .await
     {
-        DirectWrite::Done(result) => return logs_response(result),
+        DirectWrite::Done(result) => return logs_response(state, resolved, result),
         DirectWrite::RowPath(resume) => resume,
     };
     let (body, decode_charge) = match redecode_body(state, headers, resume.take_wire()).await {
@@ -500,14 +531,23 @@ async fn export_logs_walked(
     };
     drop(decode_charge);
     logs_response(
+        state,
+        resolved,
         crate::logs_ingest::resume_row_path(&state.logs_ingest, *resume, request, permit).await,
     )
 }
 
 /// The HTTP answer to a log write's outcome.
-fn logs_response(result: Result<LogIngestOutcome, LogIngestRequestError>) -> Response {
+fn logs_response(
+    state: &GatewayState,
+    resolved: ResolvedMode,
+    result: Result<LogIngestOutcome, LogIngestRequestError>,
+) -> Response {
     match result {
         Ok(outcome) => otlp_response(
+            state,
+            Signal::Logs,
+            resolved.acknowledgement_or_replay(outcome.replayed_commit_token.is_some()),
             outcome.response.encode_to_vec(),
             outcome.commit_token_header().as_deref(),
         ),
@@ -608,7 +648,7 @@ async fn export_traces(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let mode = resolve_write_mode(
+    let resolved = resolve_write_mode(
         &headers,
         state.default_ingest_mode,
         state.strict_flush_policy,
@@ -645,7 +685,7 @@ async fn export_traces(
     match crate::traces_ingest::handle_export_traces_releasing(
         &state.traces_ingest,
         tenant,
-        mode,
+        resolved.mode,
         request,
         now_ns(),
         idempotency_key,
@@ -655,6 +695,9 @@ async fn export_traces(
     .await
     {
         Ok(outcome) => otlp_response(
+            &state,
+            Signal::Spans,
+            resolved.acknowledgement_or_replay(outcome.replayed_commit_token.is_some()),
             outcome.response.encode_to_vec(),
             outcome.commit_token_header().as_deref(),
         ),
