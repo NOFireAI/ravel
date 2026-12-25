@@ -378,11 +378,15 @@ must add them.** Query answers stay correct without them, but:
   output is published without an index.
 - Without the Query read, each index read is refused, counted as `corrupt` on
   `ravel_logs_count_index_outputs_total`, and its output is scanned.
-- Without the Maintain list, the sweeps of logs shards fail, whether or not the
-  index build is on, because they list `cidx/` on the logs signal either way. The
-  unreferenced-part sweep ends the shard's pass at the refused list, so the
-  orphan sweep and the quarantine reaper after it do not run. Retention stops
-  before its first delete, so a tombstoned logs bucket keeps its objects.
+- Without the Maintain list, the sweeps and retention of logs shards list
+  `cidx/` on the logs signal and are refused, whether or not the index build is
+  on. Since 0.39.1 that no longer stops them: they delete everything else, log
+  a warning per pass and count it in
+  `ravel_maintain_count_index_list_refused_total`. Retention keeps each
+  tombstone until the list is allowed, so no count index outlives it, and the
+  bucket stays in the retention lag meanwhile (in 0.39.0 the refusal stopped
+  retention before its first delete). See [A refused count-index
+  listing](../../docs/guides/operations/maintenance.md#a-refused-count-index-listing).
 
 `maintain_template_covers_every_count_index_call`,
 `query_template_reads_count_indexes_and_writes_none`,
