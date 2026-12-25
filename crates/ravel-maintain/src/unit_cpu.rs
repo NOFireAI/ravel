@@ -2718,6 +2718,62 @@ mod tests {
         assert_eq!((budget.running(), budget.free_permits()), (0, 1));
     }
 
+    /// Issue #5488: under a budget of one the first step gets its permit at
+    /// once and runs for 40 s; the second, asking 1 s in, gets it 2.5 s after
+    /// asking and runs for 7 s. The process's histogram holds a wait of 0 and
+    /// one of 2.5 s, and no run time. A low-priority budget's permit records
+    /// too, and a step with no budget records nothing.
+    #[tokio::test]
+    async fn the_wait_histogram_holds_each_permits_wait_and_no_run_time() {
+        let sec = 1_000_000_000u64;
+        let (impact, _scope) = UnitImpact::scoped(Arc::new(InstantClock::new()));
+        let seen = || {
+            let wait = impact.snapshot().cpu_permit_wait;
+            (wait.count(), wait.sum_ns)
+        };
+        assert!(UnitCpu::off().permit().await.expect("off").is_none());
+        assert_eq!(seen(), (0, 0));
+
+        let (budget, clock) = budget(1);
+        clock.set(100 * sec);
+        let first = budget.permit().await.expect("permit");
+        assert_eq!(seen(), (1, 0));
+        clock.set(101 * sec);
+        let second = budget.permit();
+        tokio::pin!(second);
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        // The first step runs on past the second's request; its run ends as
+        // the clock reads 103.5 s.
+        let stepped = Arc::clone(&clock);
+        first
+            .run(move || stepped.set(103 * sec + sec / 2))
+            .await
+            .expect("first");
+        let second = second.await.expect("permit");
+        assert_eq!(seen(), (2, 2_500_000_000));
+        let stepped = Arc::clone(&clock);
+        second
+            .run(move || stepped.set(110 * sec + sec / 2))
+            .await
+            .expect("second");
+        assert_eq!(seen(), (2, 2_500_000_000), "run time is not a wait");
+        let wait = impact.snapshot().cpu_permit_wait;
+        let at = wait
+            .bounds_ns
+            .iter()
+            .position(|b| *b == 2_500_000_000)
+            .expect("2.5 s is a bound");
+        assert_eq!((wait.buckets[0], wait.buckets[at]), (1, 1), "{wait:?}");
+
+        let low = UnitCpuBudget::low_priority(
+            1,
+            MaintainCpuPool::start(1).expect("pool"),
+            Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+        );
+        drop(low.permit().await.expect("permit"));
+        assert_eq!(seen(), (3, 2_500_000_000));
+    }
+
     /// Five steps under two permits: two enter and hold both permits, no
     /// third enters while they do, and the peak is 2 once all five ran.
     #[tokio::test]

@@ -4899,6 +4899,179 @@ mod tests {
         }
     }
 
+    /// Issue #5488: the process gauge, exact after each write, punch,
+    /// truncation and delete, with two units alive. Both hold eight ranges of
+    /// `f` bytes end to end in one extent, released in the order
+    /// [`allocated_peak_stays_within_reservation_with_punch_off`] uses; the
+    /// first unit then holds the frames that test pins, in units of `f`, and
+    /// the second, which releases nothing, its 8. A figure taken from the
+    /// live bytes falls at the first release with the punch off and fails.
+    ///
+    /// Each state is held for 10 s, the full extent from its write included,
+    /// so the unit's byte-seconds are 10 s times the sum of its states: 53
+    /// `f` with the punch off (8 six times over, 7, 5, 1 and 0 below) and,
+    /// on Linux, 36 `f` with it on.
+    #[test]
+    fn the_gauge_and_the_byte_seconds_follow_every_change_of_allocated_bytes() {
+        use crate::unit_impact::{ManualClock, UnitImpact};
+        use ravel_cpu_gate::MonotonicClock;
+
+        const RANGES: u32 = 8;
+        const STEP_NS: u64 = 10_000_000_000;
+        let src: Vec<u64> = (0..8).collect();
+        let mut byte_ns = Vec::new();
+        for punch in [false, true] {
+            let clock = Arc::new(ManualClock::default());
+            let (impact, _scope) =
+                UnitImpact::scoped(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
+            let gauge = || impact.snapshot().scratch_allocated_bytes;
+            let dir = unit_dir();
+            let open = |unit: &Arc<UnitScratch>| {
+                let cfg = ExtentConfig {
+                    punch_released: punch,
+                    ..config(None, 1 << 30)
+                };
+                let mut w = writer(&dir, (0..RANGES).map(|r| r..r + 1).collect(), cfg)
+                    .for_unit(Some(Arc::clone(unit)));
+                w.compressor = None;
+                for r in 0..RANGES {
+                    let b = batch_of(&mixed_records(stream(r), 8, 1_000));
+                    w.push_pieces(stream(r), &one(0, &b), &src, &b)
+                        .expect("push");
+                }
+                w
+            };
+            let (first, second) = (UnitScratch::new(), UnitScratch::new());
+            let w = open(&first);
+            assert_eq!(gauge(), 0, "nothing is on disk before the first flush");
+            clock.set(STEP_NS);
+            let r = w.finish().expect("finish");
+            let total = r.counters().bytes_written;
+            let f = total / u64::from(RANGES);
+            assert_eq!(gauge(), 8 * f);
+            let other = open(&second).finish().expect("finish");
+            assert_eq!(gauge(), 16 * f);
+
+            let punches = punch && cfg!(target_os = "linux");
+            let mut now = STEP_NS;
+            let mut held = 8;
+            let mut held_sum = 0;
+            for (range, unpunched, punched) in [
+                (1, 8, 7),
+                (3, 8, 6),
+                (2, 8, 5),
+                (5, 8, 4),
+                (7, 7, 3),
+                (6, 5, 2),
+                (4, 1, 1),
+                (0, 0, 0),
+            ] {
+                held_sum += held;
+                now += STEP_NS;
+                clock.set(now);
+                r.release_range(range).expect("release");
+                held = if punches { punched } else { unpunched };
+                assert_eq!(gauge(), (held + 8) * f, "punch {punch}, after {range}");
+                assert_eq!(r.counters().allocated_bytes, held * f);
+            }
+            assert_eq!(held_sum, if punches { 36 } else { 53 });
+            assert_eq!(
+                first.byte_ns(),
+                u128::from(held_sum * f) * u128::from(STEP_NS),
+                "punch {punch}"
+            );
+            byte_ns.push(first.byte_ns());
+            let calls = impact.snapshot().scratch_punch_calls;
+            assert_eq!(calls, r.counters().punch_calls);
+            assert_eq!(calls > 0, punches);
+            drop(r);
+            assert_eq!(gauge(), 8 * f, "a drained reader's drop frees nothing more");
+            // The second unit ends with every range unreleased.
+            drop(other);
+            assert_eq!(gauge(), 0);
+            std::fs::remove_dir_all(&dir).expect("cleanup");
+        }
+        if cfg!(target_os = "linux") {
+            assert!(byte_ns[1] < byte_ns[0], "release holds less: {byte_ns:?}");
+        }
+    }
+
+    /// Issue #5488: a unit whose second flush the allowance refuses, and one
+    /// whose extent cannot be created, leave the gauge at 0 once their
+    /// writers are dropped, as does the directory spill file once its last
+    /// range is listed.
+    #[test]
+    fn a_refused_or_failed_unit_and_a_spilled_directory_leave_the_gauge_at_zero() {
+        use crate::unit_impact::{ManualClock, UnitImpact};
+
+        let (impact, _scope) = UnitImpact::scoped(Arc::new(ManualClock::default()));
+        let gauge = || impact.snapshot().scratch_allocated_bytes;
+        let dir = unit_dir();
+        let (src, b) = eight_row_fragment(stream(0));
+        let open = |cfg: ExtentConfig, limit: u64| {
+            ExtentWriter::create(
+                &dir,
+                one_range(0..1),
+                cfg,
+                Arc::new(ByteAllowance::new(limit)),
+            )
+            .expect("writer")
+            .for_unit(Some(UnitScratch::new()))
+        };
+
+        // A one-byte buffer flushes at every push.
+        let mut w = open(config(None, 1), u64::MAX);
+        w.push(stream(0), 0, &src, &b).expect("push");
+        let frame = w.counters().bytes_written;
+        assert_eq!(gauge(), frame);
+        drop(w);
+        assert_eq!(gauge(), 0);
+
+        let mut w = open(config(None, 1), frame);
+        w.push(stream(0), 0, &src, &b).expect("push");
+        assert!(matches!(
+            w.push(stream(0), 1, &src, &b),
+            Err(ExtentError::ReservationExhausted { .. })
+        ));
+        assert_eq!(gauge(), frame, "the refused bytes were not written");
+        drop(w);
+        assert_eq!(gauge(), 0, "refused");
+
+        let rolling = ExtentConfig {
+            extent_target_bytes: 1,
+            ..config(None, 1)
+        };
+        let mut w = open(rolling, u64::MAX);
+        w.push(stream(0), 0, &src, &b).expect("push");
+        std::fs::write(extent_path(w.dir().expect("dir"), 1), b"").expect("squat");
+        assert!(matches!(
+            w.push(stream(0), 1, &src, &b),
+            Err(ExtentError::Io { .. })
+        ));
+        assert_eq!(gauge(), frame);
+        drop(w);
+        assert_eq!(gauge(), 0, "failed");
+
+        let spilling = ExtentConfig {
+            directory_memory_budget_bytes: 0,
+            ..config(None, 1)
+        };
+        let mut w = open(spilling, u64::MAX);
+        w.push(stream(0), 0, &src, &b).expect("push");
+        let c = w.counters();
+        assert_eq!(c.directory_spills, 1);
+        assert!(c.bytes_written > frame);
+        assert_eq!(gauge(), c.bytes_written);
+        let r = w.finish().expect("finish");
+        r.entries(0).expect("entries");
+        assert_eq!(gauge(), frame, "the listed spill file is deleted");
+        r.release_range(0).expect("release");
+        assert_eq!(gauge(), 0);
+        drop(r);
+        assert_eq!(gauge(), 0);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
     /// Two ranges whose frames alternate in one extent, a flush per
     /// fragment: a release of range 0 punches each of its frames on its own,
     /// and the counters hold those calls and their bytes. The release of

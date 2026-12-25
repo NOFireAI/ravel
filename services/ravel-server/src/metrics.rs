@@ -2906,11 +2906,7 @@ fn render_logs_latency_families(
 
 /// What this process's compaction units did to the node (issue #5488,
 /// ADR-3853 F3).
-fn render_unit_impact_families(
-    out: &mut String,
-    mode: Mode,
-    snapshot: &MaintenanceSafetySnapshot,
-) {
+fn render_unit_impact_families(out: &mut String, mode: Mode, snapshot: &MaintenanceSafetySnapshot) {
     write_header(
         out,
         "ravel_maintain_hour_publish_lag_seconds",
@@ -18145,6 +18141,118 @@ mod tests {
         );
     }
 
+    /// Two lags: 3,600 s, at a bound, and 5,000.5 s, in the bucket above it.
+    fn lag_fixture() -> ravel_maintain::unit_impact::DurationHistogram {
+        use ravel_maintain::unit_impact::{DurationHistogram, HOUR_PUBLISH_LAG_BOUNDS_NS};
+        let mut lag = DurationHistogram::empty(HOUR_PUBLISH_LAG_BOUNDS_NS);
+        lag.buckets[5] = 1;
+        lag.buckets[6] = 1;
+        lag.sum_ns = 8_600_500_000_000;
+        lag
+    }
+
+    /// Five distinct scratch figures, and three permit waits, one of them
+    /// past every bound.
+    fn unit_impact_fixture() -> ravel_maintain::unit_impact::UnitImpactSnapshot {
+        use ravel_maintain::unit_impact::{
+            CPU_PERMIT_WAIT_BOUNDS_NS, DurationHistogram, UnitImpactSnapshot,
+        };
+        let mut wait = DurationHistogram::empty(CPU_PERMIT_WAIT_BOUNDS_NS);
+        wait.buckets[0] = 2;
+        wait.buckets[CPU_PERMIT_WAIT_BOUNDS_NS.len()] = 1;
+        wait.sum_ns = 61_500_000_000;
+        UnitImpactSnapshot {
+            scratch_allocated_bytes: 5_001,
+            scratch_punch_calls: 5_002,
+            scratch_peak_bytes: 5_003,
+            scratch_reserved_bytes: 5_004,
+            cpu_permit_wait: wait,
+        }
+    }
+
+    /// Every line of [`lag_fixture`] under `signal="metrics"` and of
+    /// [`unit_impact_fixture`], with one HELP and one TYPE line per family.
+    fn assert_unit_impact_families(body: &str) {
+        let lag = "ravel_maintain_hour_publish_lag_seconds";
+        let wait = "ravel_maintain_unit_cpu_permit_wait_seconds";
+        let mut lines = Vec::new();
+        for (le, count) in [
+            ("300", 0),
+            ("600", 0),
+            ("900", 0),
+            ("1800", 0),
+            ("2700", 0),
+            ("3600", 1),
+            ("5400", 2),
+            ("7200", 2),
+            ("10800", 2),
+            ("14400", 2),
+            ("21600", 2),
+            ("43200", 2),
+            ("+Inf", 2),
+        ] {
+            lines.push(format!(
+                "{lag}_bucket{{mode=\"maintain\",signal=\"metrics\",le=\"{le}\"}} {count}"
+            ));
+        }
+        lines.push(format!(
+            "{lag}_sum{{mode=\"maintain\",signal=\"metrics\"}} 8600.5"
+        ));
+        lines.push(format!(
+            "{lag}_count{{mode=\"maintain\",signal=\"metrics\"}} 2"
+        ));
+        for (le, count) in [
+            ("0.0001", 2),
+            ("0.001", 2),
+            ("0.005", 2),
+            ("0.01", 2),
+            ("0.05", 2),
+            ("0.1", 2),
+            ("0.25", 2),
+            ("0.5", 2),
+            ("1", 2),
+            ("2.5", 2),
+            ("5", 2),
+            ("10", 2),
+            ("30", 2),
+            ("60", 2),
+            ("+Inf", 3),
+        ] {
+            lines.push(format!(
+                "{wait}_bucket{{mode=\"maintain\",le=\"{le}\"}} {count}"
+            ));
+        }
+        lines.push(format!("{wait}_sum{{mode=\"maintain\"}} 61.5"));
+        lines.push(format!("{wait}_count{{mode=\"maintain\"}} 3"));
+        for (family, kind, value) in [
+            ("ravel_maintain_scratch_allocated_bytes", "gauge", 5_001),
+            ("ravel_maintain_scratch_punch_calls_total", "counter", 5_002),
+            ("ravel_maintain_scratch_peak_bytes", "gauge", 5_003),
+            ("ravel_maintain_scratch_reserved_bytes", "gauge", 5_004),
+        ] {
+            lines.push(format!("# TYPE {family} {kind}"));
+            lines.push(format!("{family}{{mode=\"maintain\"}} {value}"));
+        }
+        lines.push(format!("# TYPE {lag} histogram"));
+        lines.push(format!("# TYPE {wait} histogram"));
+        for line in lines {
+            assert_eq!(
+                body.lines().filter(|l| *l == line).count(),
+                1,
+                "{line} once in:\n{body}"
+            );
+        }
+        for help in [
+            format!(
+                "# HELP {lag} Seconds from the instant an ingest hour bucket (tenant, signal, \
+                 shard, hour) became eligible for compaction"
+            ),
+            format!("# HELP {wait} Seconds a CPU-bound step"),
+        ] {
+            assert_eq!(body.matches(&help).count(), 1, "{help} once in:\n{body}");
+        }
+    }
+
     /// the three maintenance safety controls (ADR-0048 decisions
     /// 1, 4, 6) render on this same closed-label endpoint, no second
     /// registry, exactly like every other family here.
@@ -18217,6 +18325,8 @@ mod tests {
             compaction_admission_granted_ceiling_bytes: 10_737_418_240,
             compaction_admission_granted_bytes: 21_474_836_480,
             compaction_deadline_widened: 47,
+            hour_publish_lag: vec![(Signal::Metrics, lag_fixture())],
+            unit_impact: unit_impact_fixture(),
             signals: vec![
                 MaintenanceSafetySignalSnapshot {
                     signal: Signal::Metrics,
@@ -18461,6 +18571,7 @@ mod tests {
             let sample = format!("{family}{{mode=\"maintain\"}} {value}\n");
             assert!(body.contains(&sample), "missing {sample}in:\n{body}");
         }
+        assert_unit_impact_families(&body);
         // Issue #3853: units planned past the CPU share for their deadline.
         assert!(body.contains(
             "# HELP ravel_maintain_compaction_deadline_widened_total RLOG compaction units planned \
@@ -20145,6 +20256,8 @@ mod tests {
             compaction_admission_granted_ceiling_bytes: 1,
             compaction_admission_granted_bytes: 1,
             compaction_deadline_widened: 1,
+            hour_publish_lag: vec![(Signal::Logs, lag_fixture())],
+            unit_impact: unit_impact_fixture(),
             signals: vec![MaintenanceSafetySignalSnapshot {
                 signal: Signal::Metrics,
                 conservation_aborts: 1,

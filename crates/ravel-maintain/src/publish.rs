@@ -1649,6 +1649,60 @@ pub(crate) mod tests {
         .await
     }
 
+    /// Issue #5488: the compaction pass's record PUTs over one bucket. A run
+    /// past its lifetime at the PUT publishes nothing and records nothing. The
+    /// run that wins records once, and 0 when its clock reads an instant
+    /// before the bucket became eligible. A run that converges on that record
+    /// records nothing.
+    #[tokio::test]
+    async fn only_the_winning_record_put_records_a_lag_and_a_skewed_one_records_zero() {
+        let clock = Arc::new(ravel_cpu_gate::InstantClock::new());
+        let (impact, _scope) = UnitImpact::scoped(clock);
+        let config = CompactorConfig::default();
+        let (bucket, inputs, parts) = one_input();
+        let store = MemoryStore::new();
+        let before = crate::late_commit::plannable_from_ns(&bucket, &config) - 1;
+        let publish = |start_ns: i64| {
+            let (store, config, bucket, inputs, parts) =
+                (&store, &config, &bucket, &inputs, &parts);
+            async move {
+                publish_identities_with_conservation(
+                    store,
+                    config,
+                    &FixedClock::new(before),
+                    bucket,
+                    inputs,
+                    input_identities(inputs),
+                    &[7u8; 32],
+                    parts,
+                    None,
+                    start_ns,
+                    conserve_exact(),
+                    RecordPublisher::Compaction,
+                )
+                .await
+            }
+        };
+        let seen = || {
+            let lag = impact.hour_publish_lag(bucket.signal);
+            (lag.count(), lag.sum_ns)
+        };
+        let late_start = before - config.max_compaction_lifetime_ns - 1;
+        assert_eq!(
+            publish(late_start).await.expect("abandon"),
+            PublishOutcome::Abandoned
+        );
+        assert_eq!(seen(), (0, 0));
+        assert_eq!(
+            publish(before).await.expect("publish"),
+            PublishOutcome::Published
+        );
+        assert_eq!(seen(), (1, 0));
+        // Whether the loser's part check passes is not this test's subject.
+        let _ = publish(before).await;
+        assert_eq!(seen(), (1, 0));
+    }
+
     /// Publishes a record superseding a record over [`one_input`], under
     /// `clock`, with `count_index`, from a run that started at 0: version 2,
     /// or version 3 when the gate lets `count_index` through.
