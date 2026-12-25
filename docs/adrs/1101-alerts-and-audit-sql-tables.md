@@ -301,8 +301,9 @@ in `crates/ravel-maintain/src/audit_retention.rs`).
    and never caller data.
 2. **Unknown is written, never implied.** A field the writer could not supply
    is absent and named in `query.receipt.unknown`. A field that does not apply
-   is absent and not named. No unknown is written as a zero or an empty
-   digest.
+   is absent and not named: `budgets.enforced` on an ES|QL `ROW` statement and
+   on a failed `CREATE` or `DROP`, which run under none of the three query
+   budgets. No unknown is written as a zero or an empty digest.
 3. **The digests that could be guessed are keyed.** The result digest, the
    statement fingerprint and the erasure digest use subkeys of the audit token
    key (`RAVEL_AUDIT_TOKEN_KEY`, or the key derived from the deployment key),
@@ -326,9 +327,11 @@ in `crates/ravel-maintain/src/audit_retention.rs`).
    (`--audit-retention`, 90 days by default).
 5. **A receipt changes no outcome.** Building one resolves and fetches
    nothing and cannot fail. The submission, the durability wait and the 503
-   of a failed `required` flush are the same with one as without. The record
-   is submitted before the response is encoded, so a result that then fails to
-   encode has a record that says `ok`.
+   of a failed `required` flush are the same with one as without. Over HTTP
+   the record is submitted before the response is encoded, so a result that
+   then fails to encode has a record that says `ok`. `ravel_query_sql` and
+   `ravel_search_logs` submit theirs after the answer is built, so there its
+   `query.outcome` says `error` (`query.status` keeps its value).
 6. **The digest has a row cap.** It is made after the request deadline stops
    applying, so it covers at most the first 1,000,000 rows in output order.
    Past that, `query.result.state` is `truncated_digest` and
@@ -341,7 +344,21 @@ in `crates/ravel-maintain/src/audit_retention.rs`).
    and `erasure.digest` is named in `query.receipt.unknown`, as for any other
    statement.
 
+8. **An answer refused after its run says so in `query.outcome`.**
+   `query.status` keeps the value it had before receipts, which is `ok` when
+   the statement itself ran, and the cost keeps its split by phase. This holds
+   for an analytics query refused for `partial_coverage` and for a later page
+   of `ravel_query_sql` or `ravel_search_logs` whose cursor no longer holds,
+   refused for `cursor_pin`. `row_cap` is the code of an answer refused over a
+   row or byte cap. No cap refuses one today: each cuts the result.
+   The PromQL engine's own endpoints name every field unknown until they are
+   wired.
+
 SQL queries over HTTP, the trace lookup `GET /api/traces/{trace_id}`, which
-runs as one, and the SQL an MCP tool call runs fill the receipt in. The other
-surfaces, and DDL, write one that names its fields unknown, until each is
-wired. Alert evaluation writes no query record and gets its own record later.
+runs as one, ES|QL statements and the SQL an MCP tool call runs fill the
+receipt in. Analytics, exemplars, `ravel_explain_query`, a failed `CREATE` or
+`DROP`, and a SQL, trace lookup, ES|QL or MCP SQL statement that failed as it
+ran record the outcome, the window basis and the cost, and name unknown each
+field they cannot supply. PromQL, labels, series, Flight SQL and the other DDL
+records write a receipt that names its fields unknown, until each is wired.
+Alert evaluation writes no query record and gets its own record later.

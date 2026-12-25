@@ -2053,6 +2053,137 @@ async fn an_admission_refusal_counts_one_ddl_error_and_no_query() {
     );
 }
 
+/// A DDL statement that failed records how it ended, the refusal when it was
+/// refused, and what it read as one total: nothing for one refused
+/// before it ran. It carries no window, and none of the three query budgets
+/// applies to it, so `budgets.enforced` is absent and not named unknown. The
+/// `attempted` record before it says none of that.
+///
+/// FLIP: `None` for the budgets in `failed_ddl_receipt` names them unknown; a
+/// window basis with a window puts the statement's clock on the record.
+/// FLIP: a default receipt in `run_ddl` (`src/sql.rs`), for the capability
+/// refusal or for the outcome record of the spawned task, leaves that
+/// statement's record with no outcome.
+#[tokio::test]
+async fn a_failed_ddl_statement_records_why() {
+    use ravel_object_store::instrument::{InstrumentedStore, StoreOp};
+
+    let store = Arc::new(InstrumentedStore::new(MemoryStore::new()));
+    let tenant = TenantId::new("acme".to_string());
+    let lake = ddl_grant_and_lake_fixture(store.as_ref(), &tenant.hash()).await;
+    let principal = |ddl| Principal {
+        tenant: tenant.clone(),
+        ddl,
+        ipcrypt: false,
+        agents: false,
+        agents_worker: false,
+        agents_admin: false,
+        subject: None,
+    };
+    let sink = Arc::new(RecordingAuditSink::default());
+    let app = |limit| {
+        let ravel_store: Arc<dyn ObjectStoreBackend> = store.clone();
+        let sources = ravel_sql::ParquetSources::new(
+            Arc::clone(&ravel_store),
+            Some(Arc::new(ravel_sql::ExternalStoreMap::new(HashMap::from([(
+                "lake".to_string(),
+                Arc::clone(&lake),
+            )]))) as Arc<dyn ravel_sql::ExternalStores>),
+            Arc::new(ravel_query::GetLimiter::new(8).expect("limiter")),
+            None,
+            ravel_sql::DEFAULT_PARQUET_METADATA_CACHE_BYTES,
+        );
+        build_router_admitted(
+            ravel_store,
+            HashMap::from([
+                ("plain-token".to_string(), principal(false)),
+                ("ddl-token".to_string(), principal(true)),
+            ]),
+            sink.clone(),
+            Some(sources),
+            Arc::new(ravel_server::metrics::QueryAccountingMetrics::new(
+                std::collections::HashSet::new(),
+            )),
+            limit,
+        )
+    };
+    let open = ravel_query::QueryConcurrencyLimit::Unlimited;
+    let full = ravel_query::QueryConcurrencyLimit::Bounded(0);
+    const NOTHING: &str = "get=0,list=0,head=0,wire_bytes=0";
+    const GRANTS_READ: &str = "get=1,list=1,head=0,wire_bytes=58";
+
+    for (token, limit, statement, outcome, refusal, total) in [
+        (
+            "plain-token",
+            open,
+            CREATE_CLICKS,
+            "refused",
+            Some("capability"),
+            NOTHING,
+        ),
+        (
+            "ddl-token",
+            full,
+            CREATE_CLICKS,
+            "refused",
+            Some("admission"),
+            NOTHING,
+        ),
+        (
+            "ddl-token",
+            open,
+            CREATE_OUTSIDE_GRANT,
+            "error",
+            None,
+            GRANTS_READ,
+        ),
+    ] {
+        let gets = || store.metrics().snapshot().op(StoreOp::Get).calls;
+        let gets_before = gets();
+        let (status, value) = post_json(&app(limit), token, statement).await;
+        assert!(status.as_u16() >= 400, "{value}");
+
+        let events = std::mem::take(&mut *sink.events.lock().expect("lock"));
+        let attr = |event: &ravel_maintain::AuditEvent, key: &str| -> Option<String> {
+            event.attrs.iter().find_map(|(k, v)| match v {
+                AttrValue::Str(s) if k == key => Some(s.clone()),
+                _ => None,
+            })
+        };
+        let (last, earlier) = events.split_last().expect("a record");
+        for event in earlier {
+            assert_eq!(attr(event, "query.status").as_deref(), Some("attempted"));
+            assert_eq!(attr(event, "query.outcome"), None);
+        }
+        assert_eq!(attr(last, "query.status").as_deref(), Some("error"));
+        assert_eq!(attr(last, "query.outcome").as_deref(), Some(outcome));
+        assert_eq!(attr(last, "query.refusal").as_deref(), refusal);
+        assert_eq!(attr(last, "query.result.state").as_deref(), Some("none"));
+        assert_eq!(attr(last, "query.cost.basis").as_deref(), Some("pooled"));
+        assert_eq!(attr(last, "query.cost.total").as_deref(), Some(total));
+        let recorded_gets = total
+            .strip_prefix("get=")
+            .and_then(|rest| rest.split(',').next())
+            .expect("a GET figure");
+        assert_eq!(recorded_gets, (gets() - gets_before).to_string());
+        for absent in [
+            "query.window_start_ns",
+            "query.window_end_ns",
+            "query.budgets.enforced",
+        ] {
+            assert_eq!(attr(last, absent), None, "{absent}");
+        }
+        assert_eq!(
+            attr(last, "query.receipt.unknown").as_deref(),
+            Some(
+                "budgets.exceeded,budgets.report,coverage,erasure.count,\
+                 erasure.digest,fingerprint,objects.count,objects.digest,objects.tables,\
+                 result.key_id,strategy,strategy.count_index"
+            )
+        );
+    }
+}
+
 /// A submission failure on the outcome record, after the statement already
 /// committed, never fails the response: the statement is already on record.
 /// The client instead sees a `warnings` entry naming the gap.

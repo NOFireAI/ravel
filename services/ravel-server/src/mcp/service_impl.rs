@@ -128,7 +128,8 @@ impl ServiceBackend {
     }
 
     /// Record `requested`, the caller's own query budgets, as
-    /// `query.budgets.requested` on every SQL statement this backend runs.
+    /// `query.budgets.requested` on the receipt of every statement this backend
+    /// runs that has one.
     /// The tools fill their requests in from the clamped budgets, so without
     /// this the record says the caller asked for the ceilings.
     pub fn with_requested_budgets(mut self, requested: RequestBudgets) -> Self {
@@ -154,8 +155,8 @@ impl ServiceBackend {
         let Some(mut audit) = self.held_audit.as_ref().and_then(|slot| lock(slot).take()) else {
             return envelope;
         };
-        if envelope.failure.is_some() {
-            audit.response_cut_to(0);
+        if let Some(failure) = &envelope.failure {
+            audit.answer_failed(failure.class);
         } else if envelope.presentation.rows_omitted > 0 {
             audit.response_cut_to(envelope.data.rows.len() as u64);
         }

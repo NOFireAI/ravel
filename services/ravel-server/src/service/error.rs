@@ -14,6 +14,7 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use ravel_cpu_gate::CpuGateError;
+use ravel_maintain::receipt::{ReceiptOutcome, Refusal};
 use ravel_query::QueryError;
 use ravel_query::http::{QueryErrorResponse, UsageStatus};
 use serde_json::json;
@@ -116,6 +117,9 @@ pub struct ServiceError {
     pub message: String,
     pub status: StatusCode,
     pub error_type: &'static str,
+    /// Which budget a [`ServiceErrorKind::BudgetExceeded`] is about, when a
+    /// receipt has a code for it.
+    refusal: Option<Refusal>,
 }
 
 impl ServiceError {
@@ -127,6 +131,7 @@ impl ServiceError {
             message: api.message,
             status: api.status,
             error_type: api.error_type,
+            refusal: None,
         }
     }
 
@@ -185,6 +190,24 @@ impl ServiceError {
         }
     }
 
+    /// How an audit receipt says a statement that failed this way ended. A
+    /// budget with no code of its own is still a refusal, with the code
+    /// unknown.
+    pub(crate) fn receipt_outcome(&self) -> ReceiptOutcome {
+        match self.kind {
+            ServiceErrorKind::Deadline => ReceiptOutcome::Timeout,
+            ServiceErrorKind::BudgetExceeded => ReceiptOutcome::Refused(self.refusal),
+            ServiceErrorKind::Forbidden => ReceiptOutcome::Refused(Some(Refusal::Capability)),
+            ServiceErrorKind::Unauthorized
+            | ServiceErrorKind::InvalidArgument
+            | ServiceErrorKind::Validation
+            | ServiceErrorKind::Unsupported
+            | ServiceErrorKind::Unavailable
+            | ServiceErrorKind::SnapshotInvalidated
+            | ServiceErrorKind::Internal => ReceiptOutcome::Error,
+        }
+    }
+
     /// Classify and redact a `SqlError`, and log the unredacted form once at
     /// the level its class deserves.
     ///
@@ -193,8 +216,14 @@ impl ServiceError {
     /// keeps warn, because it is either a storage fault or a bug.
     #[cfg(feature = "sql")]
     pub fn from_sql(err: ravel_sql::SqlError, tenant_hash: ravel_types::TenantHash) -> Self {
-        use ravel_sql::ErrorClass;
+        use ravel_sql::{ErrorClass, SqlError};
 
+        let refusal = match &err {
+            SqlError::TooManyBytesScanned { .. } => Some(Refusal::BudgetBytes),
+            SqlError::RequestBudgetExceeded { .. } => Some(Refusal::BudgetRequests),
+            SqlError::TooManySegments { .. } => Some(Refusal::BudgetSegments),
+            _ => None,
+        };
         let message = err.client_message();
         let (kind, status, error_type) = match err.class() {
             ErrorClass::BadRequest => (
@@ -252,6 +281,7 @@ impl ServiceError {
             message,
             status,
             error_type,
+            refusal,
         }
     }
 
@@ -320,6 +350,7 @@ impl ServiceError {
             message,
             status,
             error_type,
+            refusal: None,
         }
     }
 
@@ -355,6 +386,7 @@ impl ServiceError {
             message,
             status,
             error_type,
+            refusal: None,
         }
     }
 
@@ -364,6 +396,12 @@ impl ServiceError {
     /// mapping, so a caller learns the class of a storage fault without
     /// learning the object key.
     pub fn from_query(err: QueryError) -> Self {
+        let refusal = match &err {
+            QueryError::TooManyBytesScanned { .. } => Some(Refusal::BudgetBytes),
+            QueryError::RequestBudgetExceeded { .. } => Some(Refusal::BudgetRequests),
+            QueryError::TooManySegments { .. } => Some(Refusal::BudgetSegments),
+            _ => None,
+        };
         let kind = match &err {
             QueryError::Parse(_)
             | QueryError::NonPositiveStep { .. }
@@ -417,7 +455,10 @@ impl ServiceError {
         } else {
             kind
         };
-        ServiceError::new(kind, api)
+        ServiceError {
+            refusal,
+            ..ServiceError::new(kind, api)
+        }
     }
 }
 
@@ -559,6 +600,7 @@ impl From<ravel_query::http::ApiError> for ServiceError {
             message,
             status,
             error_type,
+            refusal: None,
         }
     }
 }
@@ -583,6 +625,88 @@ pub(crate) mod tests {
     use ravel_query::{FetchError, FoldLag};
 
     use super::*;
+
+    /// FLIP: a `from_sql` that leaves the code out records every budget
+    /// refusal with its code unknown.
+    #[cfg(feature = "sql")]
+    #[test]
+    fn a_sql_error_is_a_refusal_only_when_a_budget_made_it() {
+        use ravel_sql::{ErrorClass, SqlError};
+
+        let refused = |code| ReceiptOutcome::Refused(code);
+        for (err, want) in [
+            (
+                SqlError::TooManyBytesScanned { scanned: 2, max: 1 },
+                refused(Some(Refusal::BudgetBytes)),
+            ),
+            (
+                SqlError::TooManySegments { count: 2, max: 1 },
+                refused(Some(Refusal::BudgetSegments)),
+            ),
+            (SqlError::TooManySeries { count: 2, max: 1 }, refused(None)),
+            (
+                SqlError::ResourcesExhausted("pool".to_string()),
+                refused(None),
+            ),
+            (
+                SqlError::Shared {
+                    class: ErrorClass::BudgetExceeded,
+                    message: String::new(),
+                    detail: String::new(),
+                },
+                refused(None),
+            ),
+            (
+                SqlError::DeadlineExceeded { millis: 1 },
+                ReceiptOutcome::Timeout,
+            ),
+            (SqlError::Plan("no".to_string()), ReceiptOutcome::Error),
+            (SqlError::SnapshotInvalidated, ReceiptOutcome::Error),
+        ] {
+            let shown = err.to_string();
+            let failed = ServiceError::from_sql(err, ravel_types::TenantHash([1; 16]));
+            assert_eq!(failed.receipt_outcome(), want, "{shown}");
+        }
+    }
+
+    /// The PromQL twin of the case above, for analytics and exemplars.
+    #[test]
+    fn a_query_error_is_a_refusal_only_when_a_budget_made_it() {
+        let refused = |code| ReceiptOutcome::Refused(code);
+        for (err, want) in [
+            (
+                QueryError::TooManyBytesScanned { scanned: 2, max: 1 },
+                refused(Some(Refusal::BudgetBytes)),
+            ),
+            (
+                QueryError::RequestBudgetExceeded {
+                    requests: 2,
+                    max: 1,
+                    fold_lag: FoldLag::default(),
+                },
+                refused(Some(Refusal::BudgetRequests)),
+            ),
+            (
+                QueryError::TooManySegments { count: 2, max: 1 },
+                refused(Some(Refusal::BudgetSegments)),
+            ),
+            (
+                QueryError::TooManySeries { count: 2, max: 1 },
+                refused(None),
+            ),
+            (
+                QueryError::DeadlineExceeded {
+                    deadline: std::time::Duration::from_millis(1),
+                },
+                ReceiptOutcome::Timeout,
+            ),
+            (QueryError::SnapshotInvalidated, ReceiptOutcome::Error),
+        ] {
+            let shown = err.to_string();
+            let failed = ServiceError::from_query(err);
+            assert_eq!(failed.receipt_outcome(), want, "{shown}");
+        }
+    }
 
     /// The memory refusals, one per variant that carries one: a fetch the
     /// budget refused, a catalog decode it refused, and an allocation the

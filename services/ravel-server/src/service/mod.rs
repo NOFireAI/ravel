@@ -47,8 +47,7 @@
 #[cfg(feature = "sql")]
 pub mod describe;
 pub mod error;
-#[cfg(feature = "sql")]
-mod receipt;
+pub(crate) mod receipt;
 #[cfg(test)]
 mod tests;
 
@@ -58,9 +57,12 @@ use std::time::Duration;
 
 use axum::http::HeaderMap;
 use ravel_ingest::Clock;
-use ravel_maintain::{AuditSubject, QueryAuditSink, QueryStatus};
 #[cfg(feature = "sql")]
-use ravel_maintain::{QueryReceipt, receipt::ReceiptOutcome};
+use ravel_maintain::QueryReceipt;
+#[cfg(feature = "esql")]
+use ravel_maintain::receipt::WindowBasis;
+use ravel_maintain::receipt::{BudgetFigures, ReceiptOutcome, Refusal};
+use ravel_maintain::{AuditSubject, QueryAuditSink, QueryStatus};
 use ravel_promql::Value;
 use ravel_query::http::service as core;
 use ravel_query::http::{
@@ -68,7 +70,7 @@ use ravel_query::http::{
     MetadataRequest, QueryControls, QueryUsageSink, RangeOutcome, RangeRequest, TenantResolver,
     UsageStatus,
 };
-use ravel_query::{Coverage, QueryAdmissionController, QueryEngine, QueryStats};
+use ravel_query::{Coverage, EffectiveBudgets, QueryAdmissionController, QueryEngine, QueryStats};
 use ravel_tenant_resolve::Principal;
 use ravel_types::accounting::{
     CostEstimate, QueryAccounting, QueryAccountingSnapshot, QueryCostRecorder,
@@ -261,10 +263,9 @@ pub struct QueryService {
     /// service submits (ADR-3541). Set per request by
     /// [`Self::with_audit_subject`]; `None` writes no subject attributes.
     audit_subject: Option<AuditSubject>,
-    /// The budgets a SQL receipt records as requested, for a transport whose
+    /// The budgets a receipt records as requested, for a transport whose
     /// requests carry budgets it filled in itself
     /// (`with_requested_budgets`). `None` records the request's own.
-    #[cfg(feature = "sql")]
     requested_budgets: Option<ravel_query::RequestBudgets>,
 }
 
@@ -297,7 +298,6 @@ impl QueryService {
             #[cfg(feature = "sql")]
             describe: None,
             audit_subject: None,
-            #[cfg(feature = "sql")]
             requested_budgets: None,
         }
     }
@@ -384,8 +384,8 @@ impl QueryService {
     }
 
     /// This service, recording `budgets` as what the caller asked for on the
-    /// receipt of every SQL statement it runs. A transport that clamps before
-    /// it builds a `SqlRequest` sets it, with every field `None` for a caller
+    /// receipt of every statement this layer builds one for. A transport that
+    /// clamps before it builds its request sets it, with every field `None` for a caller
     /// that named no budget. It changes the record only: a statement still
     /// runs under its own request's budgets.
     #[cfg(feature = "mcp")]
@@ -563,8 +563,36 @@ impl QueryService {
             (stats.accounting, stats.estimate)
         });
 
+        let run = receipt::Run::over_request(
+            self.requested_budgets.as_ref(),
+            receipt::enforced(&EffectiveBudgets::from_ceiling(state.engine.config())),
+        );
+        // The gate is decided before the record so the receipt can say it
+        // refused, and takes effect after it. `query.status` stays the
+        // evaluation's own.
+        let gated = match &eval {
+            Ok((_, stats)) => self
+                .controls
+                .gate_partial(&Coverage::from_stats(stats), request.allow_partial),
+            Err(_) => Ok(()),
+        };
+        let receipt = match (&eval, &gated) {
+            (Err(err), _) => run.without_result(
+                err.receipt_outcome(),
+                Some(receipt::figures(&live.snapshot())),
+            ),
+            (Ok((_, stats)), Ok(())) => {
+                run.evaluated(ReceiptOutcome::Ok, stats, &live.phase_snapshot())
+            }
+            (Ok((_, stats)), Err(_)) => run.evaluated(
+                ReceiptOutcome::Refused(Some(Refusal::PartialCoverage)),
+                stats,
+                &live.phase_snapshot(),
+            ),
+        };
+
         self.controls
-            .audit(
+            .audit_with_receipt(
                 tenant_hash,
                 now_ns,
                 &request.query,
@@ -572,13 +600,13 @@ impl QueryService {
                 (ms_to_ns(request.start_ms), ms_to_ns(request.end_ms)),
                 status,
                 self.audit_subject.as_ref(),
+                &receipt,
             )
             .await?;
         let (value, stats) = eval?;
+        gated?;
 
         let coverage = Coverage::from_stats(&stats);
-        self.controls
-            .gate_partial(&coverage, request.allow_partial)?;
         record_span_cost(&span, &stats.accounting);
         self.controls
             .record_cost(tenant_hash, &stats.accounting, &stats.estimate);
@@ -630,8 +658,25 @@ impl QueryService {
             (stats.spend(), core::zero_estimate())
         });
 
+        let ceilings = receipt::enforced(&EffectiveBudgets::from_ceiling(&state.engine_config));
+        let run = receipt::Run::over_request(
+            self.requested_budgets.as_ref(),
+            BudgetFigures {
+                // An exemplar read never checks the scanned-bytes budget.
+                bytes: None,
+                ..ceilings
+            },
+        );
+        let receipt = match &collected {
+            Ok(_) => run.answered(&live.snapshot()),
+            Err(err) => run.without_result(
+                err.receipt_outcome(),
+                Some(receipt::figures(&live.snapshot())),
+            ),
+        };
+
         self.controls
-            .audit(
+            .audit_with_receipt(
                 tenant_hash,
                 now_ns,
                 &request.query,
@@ -639,6 +684,7 @@ impl QueryService {
                 (request.start_ns, request.end_ns),
                 status,
                 self.audit_subject.as_ref(),
+                &receipt,
             )
             .await?;
         let (series, stats) = collected?;
@@ -857,32 +903,32 @@ impl QueryService {
                 &live,
             )
             .instrument(span.clone())
-            .await;
-        let ended = result
-            .as_ref()
-            .map_or_else(receipt::outcome_of, |_| ReceiptOutcome::Ok);
-        let result = result.map_err(|err| ServiceError::from_sql(err, tenant_hash));
+            .await
+            .map_err(|err| ServiceError::from_sql(err, tenant_hash));
 
         let status = finish_usage(guard, &result, |outcome: &ravel_sql::SqlOutcome| {
             (outcome.accounting, outcome.estimate)
         });
 
         let receipt_started = std::time::Instant::now();
-        let sink = &self.controls.audit_sink;
-        let receipt = if sink.records() {
-            let run = receipt::SqlRun::new(
-                sink.receipt_keys()
-                    .map(|keys| keys.for_tenant(&tenant_hash)),
+        let receipt = if self.controls.audit_sink.records() {
+            let run = receipt::Run::over_request(
                 requested_budgets.as_ref(),
-                ravel_query::RequestBudgets::clamp_optional(
-                    request.budgets.as_ref(),
-                    &state.executor.config().engine,
-                ),
-                request.max_rows,
+                enforced_sql_budgets(state, request.budgets.as_ref()),
             );
             match &result {
-                Ok(outcome) => Box::pin(run.finished(outcome)).await,
-                Err(_) => run.failed(ended, &live.snapshot()),
+                Ok(outcome) => {
+                    let run = receipt::SqlRun::new(
+                        run,
+                        self.tenant_receipt_keys(tenant_hash),
+                        request.max_rows,
+                    );
+                    Box::pin(run.finished(outcome)).await
+                }
+                Err(err) => run.without_result(
+                    err.receipt_outcome(),
+                    Some(receipt::figures(&live.snapshot())),
+                ),
             }
         } else {
             QueryReceipt::default()
@@ -906,6 +952,18 @@ impl QueryService {
             _permit: permit,
         };
         Ok((result, audit))
+    }
+
+    /// `tenant_hash`'s receipt keys, or `None` when the process holds none.
+    #[cfg(feature = "sql")]
+    fn tenant_receipt_keys(
+        &self,
+        tenant_hash: TenantHash,
+    ) -> Option<ravel_maintain::receipt::TenantReceiptKeys> {
+        self.controls
+            .audit_sink
+            .receipt_keys()
+            .map(|keys| keys.for_tenant(&tenant_hash))
     }
 
     /// `POST /api/v1/esql`: one ES|QL statement over the `logs` table
@@ -999,21 +1057,59 @@ impl QueryService {
         };
         let status = finish_usage(guard, &result, cost_of);
 
-        // A `ROW` statement, and one refused before binding finished, has no
-        // window; its record carries the query clock as both bounds.
-        let window = window.map_or((query.now_ns, query.now_ns), |window| {
-            (window.start_ns, window.end_ns)
-        });
         let audit_started = std::time::Instant::now();
+        let receipt = if self.controls.audit_sink.records() {
+            let requested = self.requested_budgets.or(query.request.budgets);
+            let run = receipt::Run {
+                // A `ROW` statement, and one that ended before binding fixed
+                // its window, has none.
+                basis: Some(window.map_or(WindowBasis::None, |_| WindowBasis::Statement)),
+                ..receipt::Run::over_request(
+                    requested.as_ref(),
+                    // A `ROW` statement scans nothing, so no budget bounds it.
+                    if reads_logs {
+                        enforced_sql_budgets(state, request.budgets.as_ref())
+                    } else {
+                        BudgetFigures::default()
+                    },
+                )
+            };
+            match &result {
+                Ok(outcome) => {
+                    let run = receipt::SqlRun::new(
+                        run,
+                        self.tenant_receipt_keys(tenant_hash),
+                        request.max_rows,
+                    );
+                    match &outcome.run {
+                        ravel_sql::esql::EsqlRun::Catalog(outcome) => {
+                            Box::pin(run.finished(outcome)).await
+                        }
+                        ravel_sql::esql::EsqlRun::Row(output) => {
+                            Box::pin(run.tableless(output, &live.snapshot())).await
+                        }
+                    }
+                }
+                Err(err) => run.without_result(
+                    err.receipt_outcome(),
+                    Some(receipt::figures(&live.snapshot())),
+                ),
+            }
+        } else {
+            QueryReceipt::default()
+        };
         self.controls
-            .audit(
+            .audit_with_receipt(
                 tenant_hash,
                 query.now_ns,
                 text,
                 "esql",
-                window,
+                // With no window the basis is `none`, which leaves both
+                // bounds off the record.
+                window.map_or((0, 0), |window| (window.start_ns, window.end_ns)),
                 status,
                 self.audit_subject.as_ref(),
+                &receipt,
             )
             .await?;
         let audit_elapsed = audit_started.elapsed();
@@ -1046,6 +1142,7 @@ impl QueryService {
             .ok_or_else(|| ServiceError::unsupported_surface("SQL"))?;
 
         let _permit = self.controls.admit()?;
+        let requested_budgets = self.requested_budgets.or(request.budgets);
         let request = &self.clamped_sql_request(state, request);
         // An explain resolves a snapshot, so it spends store requests and is
         // accounted like any other read.
@@ -1066,8 +1163,16 @@ impl QueryService {
 
         let status = finish_usage(guard, &result, |_| (live.snapshot(), core::zero_estimate()));
 
+        let receipt = receipt::Run::over_request(
+            requested_budgets.as_ref(),
+            enforced_sql_budgets(state, request.budgets.as_ref()),
+        )
+        .without_result(
+            receipt::ended(&result),
+            Some(receipt::figures(&live.snapshot())),
+        );
         self.controls
-            .audit(
+            .audit_with_receipt(
                 tenant_hash,
                 request.now_ns,
                 &request.sql,
@@ -1075,6 +1180,7 @@ impl QueryService {
                 (request.window.start_ns, request.window.end_ns),
                 status,
                 self.audit_subject.as_ref(),
+                &receipt,
             )
             .await?;
         let report = result?;
@@ -1121,6 +1227,13 @@ impl SqlAudit {
     #[cfg(feature = "mcp")]
     pub(crate) fn response_cut_to(&mut self, rows: u64) {
         receipt::response_cut_to(&mut self.receipt, rows);
+    }
+
+    /// Records that the call was answered with a failure of `class` in place
+    /// of the statement's rows.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn answer_failed(&mut self, class: ravel_mcp::envelope::FailureClass) {
+        receipt::answer_failed(&mut self.receipt, class);
     }
 
     /// Submit the record and wait for it to be durable, then record the
@@ -1188,6 +1301,18 @@ impl LiveUsage for SqlLiveUsage {
     fn snapshot(&self) -> QueryAccountingSnapshot {
         self.0.snapshot()
     }
+}
+
+/// The budgets a statement naming `budgets` runs under on the SQL executor.
+#[cfg(feature = "sql")]
+fn enforced_sql_budgets(
+    state: &crate::sql::SqlState,
+    budgets: Option<&ravel_query::RequestBudgets>,
+) -> BudgetFigures {
+    receipt::enforced(&ravel_query::RequestBudgets::clamp_optional(
+        budgets,
+        &state.executor.config().engine,
+    ))
 }
 
 /// Step 4 for one operation: fold the usage record before the outcome becomes

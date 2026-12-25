@@ -108,8 +108,12 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use ravel_ingest::Clock;
-use ravel_maintain::{QueryAuditSink, QueryStatus};
+use ravel_maintain::receipt::{
+    BudgetFigures, ReceiptOutcome, Refusal, RequestFigures, WindowBasis,
+};
+use ravel_maintain::{QueryAuditSink, QueryReceipt, QueryStatus};
 use ravel_object_store::ObjectStoreBackend;
+use ravel_object_store::instrument::StoreOp;
 use ravel_query::QueryAdmissionController;
 use ravel_query::http::TenantResolver;
 use ravel_sql::{DdlCost, DdlOutcome, MinCommitToken, SqlExecutor, SqlRequest};
@@ -119,6 +123,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::metrics::DdlStatementOutcome;
+use crate::service::receipt::Run;
 use crate::service::{ApiError, QueryService, ServiceError, ServiceErrorKind};
 
 /// The Arrow IPC stream media type, as registered by the Arrow project.
@@ -511,7 +516,7 @@ async fn run_ddl(
     if !principal.ddl {
         refused();
         controls
-            .audit(
+            .audit_with_receipt(
                 tenant_hash,
                 now_ns,
                 &body.query,
@@ -519,6 +524,10 @@ async fn run_ddl(
                 (now_ns, now_ns),
                 QueryStatus::Error,
                 subject.as_ref(),
+                &failed_ddl_receipt(
+                    ReceiptOutcome::Refused(Some(Refusal::Capability)),
+                    Some(&DdlCost::default()),
+                ),
             )
             .await?;
         return Err(ServiceError::forbidden(
@@ -557,7 +566,7 @@ async fn run_ddl(
     let tenant_str = principal.tenant.as_str().to_string();
 
     let handle = tokio::spawn(async move {
-        let ddl_result: Result<DdlOutcome, ServiceError> = async {
+        let (ddl_result, receipt): (Result<DdlOutcome, ServiceError>, _) = async {
             let _permit = match task_controls.admit() {
                 Ok(permit) => permit,
                 Err(err) => {
@@ -567,7 +576,11 @@ async fn run_ddl(
                         DdlStatementOutcome::Error,
                         &DdlCost::default(),
                     );
-                    return Err(err.into());
+                    let receipt = failed_ddl_receipt(
+                        ReceiptOutcome::Refused(Some(Refusal::Admission)),
+                        Some(&DdlCost::default()),
+                    );
+                    return (Err(err.into()), receipt);
                 }
             };
             let execution = executor
@@ -578,9 +591,14 @@ async fn run_ddl(
                 Err(_) => DdlStatementOutcome::Error,
             };
             accounting.record_ddl(tenant_hash, kind, outcome, &execution.cost);
-            execution
+            let result = execution
                 .result
-                .map_err(|err| ServiceError::from_ddl(err, tenant_hash))
+                .map_err(|err| ServiceError::from_ddl(err, tenant_hash));
+            let receipt = match &result {
+                Ok(_) => QueryReceipt::default(),
+                Err(err) => failed_ddl_receipt(err.receipt_outcome(), Some(&execution.cost)),
+            };
+            (result, receipt)
         }
         .await;
 
@@ -590,7 +608,7 @@ async fn run_ddl(
             Err(_) => QueryStatus::Error,
         };
         let audit_result = task_controls
-            .audit(
+            .audit_with_receipt(
                 tenant_hash,
                 outcome_now_ns,
                 &sql,
@@ -598,6 +616,7 @@ async fn run_ddl(
                 (outcome_now_ns, outcome_now_ns),
                 status,
                 task_subject.as_ref(),
+                &receipt,
             )
             .await;
         (ddl_result, audit_result)
@@ -611,7 +630,7 @@ async fn run_ddl(
             // a 500 either way; a failed submission here changes nothing.
             let failed_now_ns = state.clock.now_ns();
             let _ = controls
-                .audit(
+                .audit_with_receipt(
                     tenant_hash,
                     failed_now_ns,
                     &body.query,
@@ -619,6 +638,7 @@ async fn run_ddl(
                     (failed_now_ns, failed_now_ns),
                     QueryStatus::Error,
                     subject.as_ref(),
+                    &failed_ddl_receipt(ReceiptOutcome::Error, None),
                 )
                 .await;
             return Err(ServiceError::new(
@@ -658,6 +678,33 @@ async fn run_ddl(
             Err(err)
         }
     }
+}
+
+/// The receipt of a DDL statement that failed as `ended`.
+/// `cost` is `None` when the task that counted it is gone. A receipt counts
+/// GET, LIST and HEAD, so the statement's PUTs and DELETEs are not on it. DDL
+/// runs under none of the three query budgets and has no window.
+fn failed_ddl_receipt(ended: ReceiptOutcome, cost: Option<&DdlCost>) -> QueryReceipt {
+    let spent = cost.map(|cost| {
+        let requests = |op| {
+            ravel_sql::DdlPhase::ALL
+                .iter()
+                .map(|phase| cost.phase(*phase).requests(op))
+                .sum::<u64>()
+        };
+        RequestFigures {
+            get: requests(StoreOp::Get),
+            list: requests(StoreOp::List) + requests(StoreOp::ListDelimited),
+            head: requests(StoreOp::Head),
+            wire_bytes: cost.total_bytes(),
+        }
+    });
+    Run {
+        basis: Some(WindowBasis::None),
+        requested: BudgetFigures::default(),
+        enforced: BudgetFigures::default(),
+    }
+    .without_result(ended, spent)
 }
 
 /// The JSON success body of a DDL statement, whatever the `Accept` header

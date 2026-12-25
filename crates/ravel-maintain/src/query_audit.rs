@@ -40,6 +40,8 @@
 //! record rides is a write-side layout choice no reader sees, and it is
 //! unfixable later, once records are immutable and keyed.
 //!
+//! Each entry below that can be absent says when.
+//!
 //! Every record carries:
 //!
 //! - `kind` = `query` (distinguishes it from a `legal_hold` record; the audit
@@ -52,7 +54,8 @@
 //!   its own `ok` or `error` record;
 //! - `query.window_start_ns` / `query.window_end_ns` = the request's resolved
 //!   time range (ADR-0042 decision 4 names time range as part of the record,
-//!   alongside tenant, query text, and result status);
+//!   alongside tenant, query text, and result status). A record whose receipt
+//!   has the window basis `pinned` or `none` carries neither;
 //! - `query.text` = the query text, in the posture the deployment configured
 //!   (see [`AuditTextPolicy`]): the structure-preserving keyed tokenization of
 //!   ADR-0062 decision 2e by default, or verbatim under an explicit opt-in. It

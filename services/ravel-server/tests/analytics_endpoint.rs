@@ -857,6 +857,19 @@ fn dead_federation(name: &str, endpoint: &str) -> ravel_query::distrib::Federati
 /// attached over one dead, skippable remote, so every evaluation this router
 /// runs has partial coverage.
 async fn federated_app(metric: &str, samples: &[(i64, f64)]) -> Router {
+    federated_app_with_sink(
+        metric,
+        samples,
+        Arc::new(ravel_maintain::NoopQueryAuditSink),
+    )
+    .await
+}
+
+async fn federated_app_with_sink(
+    metric: &str,
+    samples: &[(i64, f64)],
+    audit_sink: Arc<dyn ravel_maintain::QueryAuditSink>,
+) -> Router {
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
     let tenant = TenantId::new("acme".to_string());
     publish(
@@ -881,7 +894,7 @@ async fn federated_app(metric: &str, samples: &[(i64, f64)]) -> Router {
         query_accounting: Arc::new(ravel_server::metrics::QueryAccountingMetrics::new(
             std::collections::HashSet::new(),
         )),
-        audit_sink: Arc::new(ravel_maintain::NoopQueryAuditSink),
+        audit_sink,
         query_admission: AnalyticsState::unlimited_admission(),
     })
 }
@@ -947,6 +960,64 @@ async fn partial_coverage_without_consent_is_refused() {
         message.contains("allow_partial"),
         "the refusal must name the remedy: {message:?}"
     );
+}
+
+/// The record of a partial answer says what the caller got. Refused, its
+/// outcome is `refused` for `partial_coverage` and its result state `none`,
+/// with no other result field named unknown; accepted, it is `ok`. On both,
+/// `query.status` is the evaluation's own `ok`, the coverage is partial with
+/// the one skipped cluster counted, and the cost is by phase.
+///
+/// FLIP: applying the gate after the record, as a second check, records the
+/// refused outcome as `ok`. FLIP: `QueryStatus::Error` for the refusal fails
+/// the status. FLIP: a refusal recorded through `without_result` has a pooled
+/// cost. FLIP: `result: None` from `Run::evaluated` names the result fields.
+#[tokio::test]
+async fn a_partial_answer_is_recorded_as_refused_or_served() {
+    let (samples, end_sec) = gate_samples();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::new(RecordingSink {
+        events: Arc::clone(&events),
+    });
+    let app = federated_app_with_sink("gate_metric", &samples, sink).await;
+    for (consent, http, outcome, refusal, state, unknown) in [
+        (
+            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "refused",
+            Some("partial_coverage"),
+            Some("none"),
+            "budgets.exceeded,budgets.report,erasure.count,erasure.digest,fingerprint,\
+             objects.count,objects.digest,objects.tables,result.key_id",
+        ),
+        (
+            Some(true),
+            StatusCode::OK,
+            "ok",
+            None,
+            None,
+            "budgets.exceeded,budgets.report,erasure.count,erasure.digest,fingerprint,\
+             objects.count,objects.digest,objects.tables,result.digest,result.digest.rows,\
+             result.key_id,result.rows,result.state,result.unstable",
+        ),
+    ] {
+        let body = gate_body("gate_metric", end_sec, consent);
+        let (got, value) = post_json(&app, "acme-token", body).await;
+        assert_eq!(got, http, "{value}");
+        let events = std::mem::take(&mut *events.lock().expect("lock"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        let attr = |name: &str| audit_attr(&events[0], name);
+        assert_eq!(attr("query.status"), Some("ok"));
+        assert_eq!(attr("query.outcome"), Some(outcome));
+        assert_eq!(attr("query.result.state"), state);
+        assert_eq!(attr("query.receipt.unknown"), Some(unknown));
+        assert_eq!(attr("query.refusal"), refusal);
+        assert_eq!(attr("query.coverage"), Some("partial"));
+        assert_eq!(attr("query.coverage.skipped"), Some("1"));
+        assert_eq!(attr("query.cost.basis"), Some("phases"));
+        assert!(attr("query.cost.resolve").is_some(), "{events:?}");
+        assert_eq!(attr("query.cost.total"), None);
+    }
 }
 
 /// Acceptance 2: the same partial evaluation with `allow_partial: true` is a
