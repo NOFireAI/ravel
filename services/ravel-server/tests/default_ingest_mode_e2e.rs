@@ -1524,8 +1524,9 @@ mod otap {
         grpc_addr: std::net::SocketAddr,
         metadata: &[(&'static str, &[u8])],
     ) -> BatchStatus {
-        let mut encoder = MetricsStreamEncoder::new("default-mode-test").expect("new encoder");
-        let batch = encoder
+        // The encoder is not `Send`, so it goes before the first await.
+        let batch = MetricsStreamEncoder::new("default-mode-test")
+            .expect("new encoder")
             .encode_batch(0, &[gauge_row()])
             .expect("encode batch");
         let (effective, statuses) = send(grpc_addr, metadata, vec![batch]).await;
