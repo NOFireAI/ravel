@@ -796,6 +796,12 @@ const SPEND_OF_THE_INVALIDATED_FETCH: u64 = 1;
 /// Against an empty tenant nothing is ever fetched, and the snapshot
 /// invalidation the engine retries on cannot happen at all.
 async fn publish_up_segment(store: &dyn ObjectStoreBackend) {
+    publish_up_segment_as(store, 0, 1).await;
+}
+
+/// [`publish_up_segment`] on `shard` as writer sequence `seq`, returning the
+/// data-object key.
+async fn publish_up_segment_as(store: &dyn ObjectStoreBackend, shard: u32, seq: u64) -> String {
     use ravel_commit::publish::RetryPolicy;
     use ravel_commit::record::NewCommitRecord;
     use ravel_commit::{keys, publish, record};
@@ -827,10 +833,10 @@ async fn publish_up_segment(store: &dyn ObjectStoreBackend) {
         series,
         SegmentIdentity {
             tenant_hash: tenant_hash.0,
-            shard: 0,
+            shard,
             writer_id: writer_id.to_string(),
             writer_epoch: 1,
-            writer_seq: 1,
+            writer_seq: seq,
         },
         IngestBounds {
             min_ingest_ts_ns: SAMPLE_TS_NS,
@@ -842,10 +848,10 @@ async fn publish_up_segment(store: &dyn ObjectStoreBackend) {
     let rec = record::build(NewCommitRecord {
         tenant_hash,
         signal: Signal::Metrics,
-        shard: 0,
+        shard,
         writer_id,
         writer_epoch: 1,
-        writer_seq: 1,
+        writer_seq: seq,
         object_size: written.bytes.len() as u64,
         content_hash: written.summary.blake3,
         sample_count: written.summary.sample_count,
@@ -868,6 +874,7 @@ async fn publish_up_segment(store: &dyn ObjectStoreBackend) {
     publish::publish(store, &rec, &RetryPolicy::default())
         .await
         .expect("publish");
+    data_key
 }
 
 /// A query naming only the log signal (ADR-1103). Its metrics lane has no plans
@@ -2931,4 +2938,189 @@ mod describe_data {
             }
         );
     }
+}
+
+/// Keeps every submitted event's attributes, hands out receipt keys the way
+/// the deployment's sink does, and then fails when told to.
+#[cfg(feature = "sql")]
+struct ReceiptRecordingSink {
+    keys: Arc<ravel_maintain::ReceiptKeys>,
+    events: Mutex<Vec<std::collections::BTreeMap<String, String>>>,
+    fail: bool,
+}
+
+#[cfg(feature = "sql")]
+impl ReceiptRecordingSink {
+    fn new(fail: bool) -> Arc<Self> {
+        Arc::new(ReceiptRecordingSink {
+            keys: Arc::new(ravel_maintain::ReceiptKeys::derive(&[1; 32])),
+            events: Mutex::new(Vec::new()),
+            fail,
+        })
+    }
+
+    fn only_event(&self) -> std::collections::BTreeMap<String, String> {
+        let mut events = self.events.lock().expect("lock");
+        assert_eq!(events.len(), 1);
+        events.remove(0)
+    }
+}
+
+#[cfg(feature = "sql")]
+#[async_trait::async_trait]
+impl QueryAuditSink for ReceiptRecordingSink {
+    async fn submit(&self, event: AuditEvent) -> Result<(), MaintainError> {
+        let attrs = event
+            .attrs
+            .into_iter()
+            .map(|(key, value)| match value {
+                ravel_logseg::AttrValue::Str(text) => (key, text),
+                other => panic!("{key} is not a string: {other:?}"),
+            })
+            .collect();
+        self.events.lock().expect("lock").push(attrs);
+        if self.fail {
+            return Err(MaintainError::Write("audit pipeline stopped".to_string()));
+        }
+        Ok(())
+    }
+
+    fn receipt_keys(&self) -> Option<Arc<ravel_maintain::ReceiptKeys>> {
+        Some(Arc::clone(&self.keys))
+    }
+}
+
+/// The event a failed submission refuses the answer over is the one carrying
+/// the finished receipt, and the refusal and the usage record are those of any
+/// other failed submission.
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn a_submission_that_fails_with_a_receipt_refuses_the_answer() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    publish_up_segment(store.as_ref()).await;
+    let run = async |sink: Arc<dyn QueryAuditSink>| {
+        let h = harness(
+            Arc::clone(&store),
+            QueryConcurrencyLimit::Unlimited,
+            sink,
+            None,
+        );
+        let request = sql_request("SELECT value FROM samples");
+        let err = err_of(h.service.sql_execute(h.tenant_hash, &request).await);
+        let usage = h.usage.records().len();
+        (err.kind, err.status, err.message, usage)
+    };
+    let sink = ReceiptRecordingSink::new(true);
+    let with_receipt = run(sink.clone()).await;
+    assert_eq!(with_receipt.0, ServiceErrorKind::Unavailable);
+    assert_eq!(with_receipt, run(Arc::new(FailingAuditSink)).await);
+
+    let event = sink.only_event();
+    assert_eq!(event["query.receipt.version"], "1");
+    assert_eq!(event["query.objects.count"], "1");
+    assert_eq!(event["query.result.state"], "complete");
+}
+
+/// A row cap hands the service one row past the cap. The digest covers the
+/// rows the caller is shown and the record says the result was cut.
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn a_capped_result_is_digested_up_to_the_cap() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    publish_up_segment(store.as_ref()).await;
+    let twice = "SELECT value FROM samples UNION ALL SELECT value FROM samples";
+    let record = async |sql: &str, max_rows| {
+        let sink = ReceiptRecordingSink::new(false);
+        let h = harness(
+            Arc::clone(&store),
+            QueryConcurrencyLimit::Unlimited,
+            sink.clone(),
+            None,
+        );
+        let request = ravel_sql::SqlRequest {
+            max_rows,
+            budgets: Some(ravel_query::RequestBudgets {
+                max_bytes_scanned: Some(ravel_query::ByteLimit::Unlimited),
+                max_store_requests: None,
+                max_segments: Some(3),
+            }),
+            ..sql_request(sql)
+        };
+        h.service
+            .sql_execute(h.tenant_hash, &request)
+            .await
+            .expect("the statement runs");
+        sink.only_event()
+    };
+    let one = record("SELECT value FROM samples", None).await;
+    let both = record(twice, None).await;
+    let capped = record(twice, Some(1)).await;
+
+    assert_eq!(capped["query.result.state"], "truncated");
+    assert_eq!(capped["query.result.rows"], "1");
+    assert_eq!(capped["query.result.unstable"], "unordered_limit");
+    assert_eq!(capped["query.result.digest"], one["query.result.digest"]);
+    assert_eq!(both["query.result.state"], "complete");
+    assert_eq!(both["query.result.rows"], "2");
+    assert!(!both.contains_key("query.result.unstable"));
+    assert_ne!(both["query.result.digest"], one["query.result.digest"]);
+
+    // What the caller asked for, and what the configured ceilings made of it.
+    assert_eq!(one["query.budgets.requested"], "bytes=unlimited,segments=3");
+    assert_eq!(
+        one["query.budgets.enforced"],
+        format!("bytes={},requests=4096,segments=3", 64 << 20)
+    );
+}
+
+/// The object set an audit record names is the one a paging cursor over the
+/// same statement pins, so a record can be matched to a cursor. The executor
+/// hands both the same sorted set, so the two constructions are also compared
+/// over the keys as published, out of order and with one repeated.
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn the_audit_object_set_digest_equals_the_mcp_cursor_pin() {
+    use ravel_mcp::budget::{McpBudgetConfig, McpRequestBudgets};
+    use ravel_mcp::service::QueryBackend as _;
+
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let mut published = Vec::new();
+    for (shard, seq) in [(1, 1), (0, 3), (0, 2)] {
+        published.push(publish_up_segment_as(store.as_ref(), shard, seq).await);
+    }
+    let sink = ReceiptRecordingSink::new(false);
+    let catalog = Catalog::new(
+        Arc::clone(&store),
+        CatalogConfig {
+            shard_count: 2,
+            ..CatalogConfig::default()
+        },
+    )
+    .expect("catalog");
+    let h = harness_over_catalog(
+        catalog,
+        store,
+        QueryConcurrencyLimit::Unlimited,
+        sink.clone(),
+        None,
+        Duration::from_secs(30),
+    );
+    let budgets =
+        McpRequestBudgets::default().clamp(&sql_config().engine, &McpBudgetConfig::default());
+    let backend = crate::mcp::ServiceBackend::new(h.service.clone(), budgets);
+    // Two scans of the table, so its objects are named twice.
+    let sql = "SELECT value FROM samples UNION ALL SELECT value FROM samples";
+    let draft = backend
+        .sql_execute(h.tenant_hash, &sql_request(sql), NOW_NS, &[])
+        .await
+        .expect("the adapter executes");
+    let pin = draft.segment_set_digest.expect("the draft pins a set");
+    let event = sink.only_event();
+    assert_eq!(event["query.objects.count"], "3");
+    assert_eq!(event["query.objects.digest"], hex::encode(pin));
+    published.push(published[0].clone());
+    assert!(!published.is_sorted(), "{published:?}");
+    let keys = || published.iter().map(String::as_str);
+    assert_eq!(ravel_maintain::receipt::object_set_digest(keys()), pin);
+    assert_eq!(ravel_mcp::cursor::segment_set_digest(keys()), pin);
 }

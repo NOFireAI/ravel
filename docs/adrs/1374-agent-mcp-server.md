@@ -2276,3 +2276,18 @@ amendment adds the proof.
     `-i64::MAX`, returns the same rows at one and at eight partitions and
     matches the unpaged statement
     (`integer_avg_walk_is_identical_at_one_and_eight_partitions`).
+
+## Amendment (2026-12-25, #5070): the pinned segment set digest is on the audit record
+
+<!-- amendment-applies: none reason="the cursor's digest, its construction and its checks stand as written; this records that the same value is also reported on the audit record" -->
+
+ADR-5060 decision 8 puts a digest of the statement's resolved segment set on
+its audit record, as `query.objects.digest`. It is the construction a paging
+cursor pins, over the same set, so an operator can match an audited statement
+to the cursor that a page of it minted
+(`the_audit_object_set_digest_equals_the_mcp_cursor_pin` in
+`services/ravel-server/src/service/tests.rs`). The two are computed in two
+crates, so a change to one has to change the other with it, and that test
+fails when they differ. The cursor's encoding and `CURSOR_VERSION` do not
+change, and the audit record grants nothing: it holds neither a cursor nor
+the object list.

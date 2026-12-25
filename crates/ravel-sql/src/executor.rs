@@ -133,6 +133,7 @@ use ravel_catalog::{
     SnapshotParts,
 };
 use ravel_logseg::decoded_cache::{DecodedCacheSnapshot, PressureSnapshot};
+use ravel_maintain::receipt::{ObjectSet, ResultInstability};
 use ravel_memory::MemoryBudget;
 use ravel_parquet::ReadLimits;
 use ravel_pqtable::clock::Clock;
@@ -187,6 +188,7 @@ use crate::parquet::{
 };
 use crate::provider::RavelTableProvider;
 use crate::pushdown::extract;
+use crate::result_digest::PlanStability;
 use crate::scan_budget::EnforcedBudgets;
 use crate::session::{
     LOGS_TABLE, REWRITE_ONLY_AGGREGATES, SAMPLES_TABLE, SessionTable, SpillDecision,
@@ -647,6 +649,12 @@ impl Resolved {
                     signal: lane.signal,
                     table,
                     segments: lane.snapshot.segments.len(),
+                    objects: ObjectSet::of(
+                        lane.snapshot
+                            .segments
+                            .iter()
+                            .map(|segment| segment.data_object_key.as_str()),
+                    ),
                     segments_pruned: lane.snapshot.segments_pruned,
                 })
             })
@@ -1905,6 +1913,9 @@ pub struct SignalStats {
     /// Segments this table's resolve returned, of every origin. The entries
     /// sum to [`SqlStats::segments`].
     pub segments: usize,
+    /// The distinct data objects behind [`Self::segments`], as an
+    /// investigation receipt records them (ADR-5060 decision 8).
+    pub objects: ObjectSet,
     /// Segments this table's catalog resolve pruned by postings
     /// ([`Snapshot::segments_pruned`]). Per table only: the statement has no
     /// total of it.
@@ -1944,6 +1955,7 @@ struct LaneCounts {
     signal: TargetSignal,
     table: &'static str,
     segments: usize,
+    objects: ObjectSet,
     segments_pruned: u64,
 }
 
@@ -1962,6 +1974,7 @@ fn signal_stats(
         .map(|lane| SignalStats {
             table: lane.table,
             segments: lane.segments,
+            objects: lane.objects,
             segments_pruned: lane.segments_pruned,
             phases: PhaseCosts {
                 phases: view.lane(lane.signal).snapshot(),
@@ -2139,6 +2152,13 @@ pub struct SqlOutcome {
     /// default `samples` lane it resolved: that lane is not a table the
     /// statement read, so no cursor pin may rest on it.
     pub signal_tables_named: usize,
+    /// Why running this statement again over the same segments may return
+    /// other values or other rows (ADR-5060 decision 8), read from the plan
+    /// that ran. Empty when no rule in [`crate::result_digest`] applies.
+    pub result_unstable: Vec<ResultInstability>,
+    /// Whether the rows come out in one order every run, up to equal rows, so
+    /// that the first n of them are the same rows each time.
+    pub result_ordered: bool,
 }
 
 /// A resolved segment set in canonical form: its data-object keys, sorted
@@ -3367,6 +3387,8 @@ impl SqlExecutor {
                         reads_parquet,
                         unbounded_components,
                         signal_tables_named,
+                        result_unstable: caps.stability.reasons(caps.row_cap_hit),
+                        result_ordered: caps.stability.is_ordered(),
                     });
                 }
                 Err(err) => {
@@ -6241,6 +6263,8 @@ impl SqlExecutor {
         // which can come before a stream exists to read it from.
         let pool = Arc::clone(&planned.ctx.runtime_env().memory_pool);
 
+        let stability = PlanStability::of(planned.frame.logical_plan());
+
         let start_started = Instant::now();
         let mut stream = match planned.with_row_cap(req.max_rows).execute().await {
             Ok(stream) => stream,
@@ -6254,6 +6278,7 @@ impl SqlExecutor {
                     AttemptCaps {
                         window_predicate,
                         row_cap_hit: false,
+                        stability,
                         wall,
                         peak_asked_bytes: 0,
                         pool: PoolReport::of(&pool),
@@ -6299,6 +6324,7 @@ impl SqlExecutor {
                         AttemptCaps {
                             window_predicate,
                             row_cap_hit: stream.row_cap_hit(),
+                            stability,
                             wall,
                             peak_asked_bytes: stream.peak_asked_bytes(),
                             pool: PoolReport::of(&pool),
@@ -6334,6 +6360,7 @@ impl SqlExecutor {
             AttemptCaps {
                 window_predicate,
                 row_cap_hit: stream.row_cap_hit(),
+                stability,
                 wall,
                 peak_asked_bytes: stream.peak_asked_bytes(),
                 pool: PoolReport::of(&pool),
@@ -6549,6 +6576,8 @@ impl PoolReport {
 struct AttemptCaps {
     window_predicate: Option<String>,
     row_cap_hit: bool,
+    /// Read off the logical plan before the row cap was applied.
+    stability: PlanStability,
     wall: PhaseWallTiming,
     peak_asked_bytes: u64,
     /// The session pool's refusal record; default when planning failed
@@ -8338,7 +8367,7 @@ fn plan_nodes_are_spill_classifiable_with(
 /// included. Two rows the order then ties on agree in every output column, so
 /// the input order a spill changes cannot change the answer. No `ORDER BY` at
 /// all is never total.
-fn distinct_on_order_is_total(distinct_on: &DistinctOn) -> bool {
+pub(crate) fn distinct_on_order_is_total(distinct_on: &DistinctOn) -> bool {
     let Some(sort_expr) = &distinct_on.sort_expr else {
         return false;
     };

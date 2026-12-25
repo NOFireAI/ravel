@@ -940,7 +940,7 @@ pub struct ServerConfig {
     pub audit_pipeline: Option<ravel_maintain::AuditPipelineConfig>,
     /// How a query-audit record's `query.text` is recorded (ADR-0062 decision
     /// 2e), resolved from `--audit-text` and the audit token key by
-    /// [`crate::config::resolve_audit_text_policy`]. [`start`] wraps the
+    /// [`crate::config::resolve_audit_policy`]. [`start`] wraps the
     /// pipeline's sink with it, so the posture applies to every query surface
     /// at once and the pipeline itself only ever sees text this policy
     /// allowed. Defaults to
@@ -3897,8 +3897,10 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                 // here, once, by wrapping the sink every surface below
                 // installs. Under `redacted` the pipeline receives
                 // already-tokenized text, so no plaintext query text reaches
-                // the RLOG object or its commit record; under `plaintext` this
-                // hands back the pipeline itself unwrapped.
+                // the RLOG object or its commit record; under `plaintext` the
+                // text reaches it verbatim. Either posture may also carry the
+                // receipt keys (ADR-5060 decision 8), which the surfaces read
+                // back off the sink this returns.
                 config.audit_text.wrap(audit_pipeline_handle)
             }
             None => Arc::new(ravel_maintain::NoopQueryAuditSink),
@@ -4117,11 +4119,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                 // plaintext query audit would record the address argument.
                 ravel_sql::IpcryptDeployment::new(
                     config.deployment_key.as_ref().map(|key| Arc::new(**key)),
-                    config.audit_pipeline.is_some()
-                        && matches!(
-                            config.audit_text,
-                            ravel_maintain::AuditTextPolicy::Plaintext
-                        ),
+                    config.audit_pipeline.is_some() && config.audit_text.records_plaintext(),
                 ),
                 bulk_scan_min_bytes.value,
                 first_attempt_partitions.min_partitions,

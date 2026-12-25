@@ -378,3 +378,16 @@ flowchart LR
   (format change), a CRD surface for per-token capabilities and labels,
   and an optional "subject required" posture for OIDC if a deployment asks
   for one.
+
+## Amendment (2026-12-25, #5070): the receipt entry points take the subject too
+
+<!-- amendment-applies: none reason="query_audit_event and QueryControls::audit keep the signatures the Consequences describe; this names the two receipt entry points beside them" -->
+
+ADR-5060 decision 8 adds `query_audit_event_with_receipt` and
+`QueryControls::audit_with_receipt`. Both take the subject in the same
+argument, and the two functions the Consequences name now call them with an
+empty receipt. `query.principal.subject` and `query.principal.subject_source`
+keep their names, their presence rule and their source. No receipt attribute
+carries the subject, and neither the fingerprint nor any digest covers it: two
+callers running one statement over one snapshot get equal digests, and are
+told apart by the subject attributes alone.

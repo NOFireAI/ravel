@@ -610,3 +610,21 @@ frozen boundaries and changes three things in decisions 3 and 4.
   time.
 
 Refs: #5255
+
+## Amendment (2026-12-25, #5070): receipt digests are keyed from the audit token key
+
+<!-- amendment-applies: none reason="decision 8 stands as written; this records where the digest keys come from" -->
+
+The result digest, the statement fingerprint and the erasure digest of
+decision 8 are keyed with subkeys of the audit token key. No new secret is
+configured. The BLAKE3 derive-key contexts are
+`ravel audit receipt result digest v1`, `ravel audit receipt fingerprint v1`
+and `ravel audit receipt erasure digest v1`; each subkey is then keyed by the
+tenant hash. The key id on the record uses `ravel audit receipt key id v1`.
+The keys resolve whatever `--audit-text` says. A `plaintext` process with no
+usable key starts and records `no_key`. There is no unkeyed fallback, because
+a plain hash of a small result can be recovered by guessing. The keying does
+not stop the tenant: a principal that can run SQL and read its own `audit`
+table can confirm a guessed result against an old record, a value erased since
+included, for the query-audit retention (90 days by default), because an
+erasure does not rewrite past audit records.
