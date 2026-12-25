@@ -468,7 +468,9 @@ the query ceiling defaults to unlimited (ADR-0061 decision 2). The capped
 value is what the SQL
 engine's `target_partitions` is built from and what the startup
 `performance default resolved` line reports, at source
-`derived-loopback-cap` when the cap lowered it.
+`derived-loopback-cap` when the cap lowered it. The same cap of 32 holds the
+aggregate partition count that ADR-1195's aggregate partition amendment
+(issue #5398) adds, so a loopback store plans every statement at 32.
 
 This narrows the rejected "Change the derived partition count" alternative
 to a loopback-only ceiling, applied on the one deployment where the trade

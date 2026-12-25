@@ -6,6 +6,8 @@
   and `services/ravel-server/src/lib.rs`.
 - Date: 2026-09-03
 - Refs: #1195, #1191, #1170, #1185, ADR-0087, ADR-0088, ADR-0107
+- Amended: the aggregate partition amendment (2026-12-25, issue #5398),
+  accepted and not built.
 
 ## Context
 
@@ -94,7 +96,9 @@ No default moves. The SQL partition default in particular stays where it is:
 above `with_repartition_aggregations`, which ADR-0094 and ADR-0954 depend on, and
 moving it silently would put those in scope. (While the count is derived, the
 hash exchange under a final aggregate has at least 16 partitions: see the
-first-attempt floor amendment below.)
+first-attempt floor amendment below. On a 16-core host with a real object
+store, a statement whose aggregates are all exact-typed plans at its own
+count of 64: see the aggregate partition amendment below.)
 
 **GET concurrency becomes one process-owned limiter**, an `Arc` constructed once
 and shared by every query-side fetcher, replacing the per-fetcher semaphore. The
@@ -260,7 +264,9 @@ process budget at the floor and from 32,445,360 at 8 partitions.
    below 8 cores, where both counts exceed the core count. A test sets the
    host side of the cap with `SqlExecutor::with_envelope_parallelism`, a
    test seam production never calls, so a figure that moves with the width
-   does not move with the test host's cores.
+   does not move with the test host's cores. For a statement the aggregate
+   partition amendment below raises, every one of these reads the
+   statement's aggregate count instead.
 6. **A plan that co-partitions its inputs is left as it is.** An
    `InterleaveExec`, a `Partitioned` `HashJoinExec` or `SymmetricHashJoinExec`,
    or a `SortMergeJoinExec` pairs partition `i` of one input with partition
@@ -306,3 +312,161 @@ process budget at the floor and from 32,445,360 at 8 partitions.
 - A spill-enabled attempt whose executed plan fails the spill re-check is
   rebuilt without spill (`SqlExecutor::plan_pinned_with`), and that session's
   exchange is widened like a first attempt's.
+
+## Amendment (2026-12-25): an exact-typed aggregate statement plans at its own partition count (issue #5398)
+
+<!-- amendment-applies: sections="Decision|Amendment (2026-11-09): the hash exchange under a final aggregate has at least 16 partitions (issue #4014)" pointer="aggregate partition amendment" -->
+
+Status: Accepted (2026-12-25). Not built: the code lands in a later change,
+and a server run measures the expected figures below before this amendment is
+called built.
+
+This is the aggregate partition amendment. It adds a second SQL partition
+count, used only by a statement whose aggregates are all exact-typed. On a
+16-core host with a real object store it derives that count as 64, where
+today's count is 32. Every other statement plans at `--sql-partition-count`
+exactly as today. GET permits stay one process-wide limit (decision above),
+because the limiter has no per-statement form.
+
+### Aggregate partition context
+
+On #5194, three whole-suite sessions on one 16-core m8gd.4xlarge measured a
+raised partition count against today's 32. The last one, suite5 (comment
+8045737412), ran a build that carries ADR-2414's coverage-verdict amendment:
+
+- 64 partitions with 32 permits made the 66-statement suite 0.934 of 32/32
+  cold. The ten aggregation statements that gain most ran at 0.805, and the
+  ten full scans at 1.008.
+- The `ORDER BY ts DESC LIMIT 100` statements read more at 64 partitions.
+  Q73 read 301 MB against 232 MB, and Q69 ran 1.46 s against 1.24 s (issue
+  #5463). Those misses kept the default at 32 under the session's
+  pre-registered rules.
+
+No single process-wide count gives the aggregate gain without that TopK
+cost. The statements that gain are aggregates, and the ones that lose are
+scans with a TopK threshold. Those two classes can be told apart before the
+session exists. The executor already classifies the analyzed logical plan
+for ADR-0094 (`plan_is_exact_typed`, `crates/ravel-sql/src/executor.rs`).
+
+The #5463 sweep (comment 8048289044) measured the TopK statements Q68 to
+Q75 at 1, 8, 16, 32 and 64 partitions. Below 32 they are decode-bound: at 16
+they ran 1.32 times as long as at 32 for 4% fewer GETs. Keeping them at
+today's count is therefore the right count for them on this host, not only
+the safe one.
+
+### Aggregate partition decision
+
+1. **The rule.** A statement plans at the aggregate count when all four of
+   these hold. Otherwise it plans at `sql_partition_count`, as today.
+   - Its analyzed logical plan exists.
+   - The plan holds at least one aggregate or `DISTINCT`, and
+     `plan_is_exact_typed` is true for it.
+   - Every table it reads is a logs table.
+   - No `Limit`, and no `Sort` with a fetch, sits below any aggregate or
+     `DISTINCT`.
+
+   A plan the executor cannot classify keeps today's count. The fourth
+   condition keeps every scan that could carry a confirmed TopK, a pushed
+   fetch or a limit hint at today's count, so ADR-5173's threshold route and
+   ADR-3326's limit hint run as they do today.
+2. **Everything in the statement moves together.** For a raised statement,
+   the session's `target_partitions`, the logs scan's declared count and its
+   queue, the hash exchanges and round-robin, the plan-pass concurrency and
+   the SQL I/O shape's scan fan-out all read the aggregate count. The spill
+   retry re-derives the same rule from the same analyzed plan, so a retry
+   plans at its first attempt's count. The aggregate envelope width reads the
+   statement's count, capped at the host's parallelism as decision 5 of the
+   first-attempt floor amendment says. On 16 cores the cap leaves it at 16
+   for both counts.
+3. **The count.** `--sql-aggregate-partition-count` sets it. Without the
+   flag:
+   - On a host with exactly 16 cores and a derived `sql_partition_count`, it
+     is 64: four times the cores, the one shape measured.
+   - On every other core count it equals `sql_partition_count`, so the rule
+     changes nothing there until another host size is measured. That
+     measurement amends this decision.
+   - An explicit `--sql-partition-count`, or the legacy
+     `--fetch-concurrency`, sets the aggregate count to the same value. An
+     operator who chose a count gets that count, as decision 3 of the
+     first-attempt floor amendment already holds for the floor.
+   - Zero is refused at startup, as for every count in this ADR.
+   - ADR-4203's loopback cap caps the aggregate count at 32 as it caps
+     `sql_partition_count`, so a loopback store plans every statement at 32.
+4. **Which surfaces.** The rule applies to statements planned by the SQL
+   executor for the HTTP SQL endpoint. Flight SQL and ES|QL statements keep
+   `sql_partition_count`: the distributed fragment plans and the ES|QL
+   lowering were not measured, and their classification is left to the
+   change that measures them. PromQL never reads either count.
+5. **Startup and statements say which count ran.**
+   - ravel-server logs `setting="sql_aggregate_partition_count"` with
+     `value` and a `source`: `derived-16-cores`, `derived` (equal to
+     `sql_partition_count`), `flag`, `sql-partition-count` (set from an
+     explicit `--sql-partition-count`) or `derived-loopback-cap`.
+   - `sql_first_attempt_partitions` and `sql_spill_retry_modes` are sized
+     from the larger of the two counts. Only aggregate statements have the
+     hash exchange the bucketed retry keeps, and today's sizing would give
+     those statements descriptors for 32 partitions while they run 64.
+   - Every SQL statement's stats carry the partition count it planned at and
+     the rule's outcome: `aggregate`, `held` or `unclassified`. HTTP SQL
+     refuses EXPLAIN, so the stats are the only place a caller can see which
+     count ran.
+   - `ravel-cli sql explain` gains `--sql-aggregate-partitions`, so its plan
+     for a raised statement matches the server's.
+6. **What does not change.**
+   - Exact answers. An exact-typed aggregate returns the same answer at any
+     partition count: ADR-0094, pinned by
+     `exact_typed_group_by_is_bit_identical_across_partition_counts`
+     (`crates/ravel-sql/tests/parallel_final_aggregation.rs`).
+   - GET permits, `--store-get-concurrency` and the process-wide limiter.
+   - The first-attempt floor's own rule.
+   - Every statement the rule holds, whose plan is today's plan.
+
+### Aggregate partition consequences
+
+- **A `LIMIT` above a raised aggregate can return other valid rows.** An
+  unordered `GROUP BY ... LIMIT n` may return any n groups, and keys that tie
+  at an `ORDER BY ... LIMIT` cut come back in no specified order. Which ones
+  come back can follow the partition count, so a raised statement of either
+  shape can return a different set of rows than today. Both sets are correct
+  by SQL. In suite5, Q57, Q58 and Q67 (`ORDER BY cnt DESC LIMIT 20`) returned
+  the same rows at 32 and 64 partitions in every try.
+- **ADR-2414's coverage-verdict sample follows the statement's count.** A
+  raised full drain samples S = min(64, ranged segments), the cell srv3
+  counted and srv4 and suite5 timed. A held full drain samples S = 32. The
+  same statement still routes the same way every time; that amendment's
+  sentence that a statement can route its later segments differently at 32
+  and at 64 partitions now reads as differing by shape and host, not by run.
+- **Memory.** A raised statement's fast-path hold ceiling doubles (`n x
+  share` opens, ADR-2414 decision A2), and so do the plan pass's carried
+  objects. The fetch budget stays process-wide, and within a statement the
+  fan-out narrowing amendment narrows on a refusal. In suite5 the largest
+  peak `VmHWM` of any statement at 32/64 was 6.21 GiB (Q87), on a 64 GiB
+  host. Concurrent raised statements and smaller hosts are not measured.
+  That is one reason the derived raise is limited to 16 cores.
+- **The ClickBench reference box keeps 32.** It has 16 vCPU and reads a
+  loopback store (ADR-4203), so the loopback cap of decision 3 holds its
+  aggregate count at 32 and its plans do not change. On that box's class
+  ADR-4203's M4 run measured 64 partitions at 102.2 s cold against 100.8 s
+  at 32 (comment 6904276040).
+- **ADR-1196's `latency-first` precondition** keeps reading
+  `sql_partition_count`, the count a held statement runs at.
+- **No persistent format changes.**
+
+### Aggregate partition expected figures
+
+Predicted from suite5's per-statement cold medians (comment 8045737412). The
+aggregate count is the 32/64 cell for the 50 statements the rule raises on
+this suite. The other 16 are scored at 1.0, since they keep the 32/32 plan.
+A server run on the built change measures every row against a
+pre-registration on #5398 before this is called built.
+
+| figure | expected | miss | basis |
+|---|---|---|---|
+| suite cold geomean, 66 statements, over a 32/32 run of the same build | about 0.924 | above 0.95, or a gain inside the session's reading threshold | predicted: the 50 raised statements' 32/64 ratios (geomean 0.901) over 66 statements, comment 8045737412 |
+| aggregation ten (Q01, Q06, Q07, Q14, Q28, Q29, Q54, Q55, Q64, Q65) | 0.75 to 0.88 | outside | 0.805 measured at 32/64, comment 8045737412 |
+| ten full scans | at most 1.02 | above | 1.008 measured at 32/64, comment 8045737412 |
+| statements the rule holds (Q68 to Q83): cold GETs and wire bytes | the 32/32 run's, within its own try-to-try spread | outside | predicted from the rule: they plan at 32 |
+| G1 to G3 of #5194 on Q68 to Q83 | all hit | any miss | predicted: held statements; in suite5 every miss came from 64 partitions on those statements |
+| rule outcome in the stats | `aggregate` for exactly the 50 raised statements, `held` for the other 16, present once per statement | any other count or a missing field | predicted from the classification of `queries.sql` at `b220cccf0`, by statement text; the server's classifier decides |
+| largest peak `VmHWM` of any statement | under 8 GiB | at or above | 6.21 GiB at 32/64, comment 8045737412 |
+| startup line on a 16-core loopback store | `sql_aggregate_partition_count` 32 at source `derived-loopback-cap` | any other value or source | predicted from decision 3 and ADR-4203's loopback cap |

@@ -578,7 +578,10 @@ size where the ranged read would have moved its projected pages, and pays one
 request where the ranged read would have paid several. When most of the
 sample reads ranged, later covered segments keep today's probe. Because S is
 the partition count, the same statement on the same tenant can route its
-later segments differently at 32 and at 64 partitions.
+later segments differently at 32 and at 64 partitions. Under ADR-1195's
+aggregate partition amendment (issue #5398) the count follows the
+statement's shape and host, so a statement still routes the same way on
+every run.
 
 The hold costs every full drain that does read ranged, the statements A2
 exists for. A partition's read-ahead starts at the wake after the decision
