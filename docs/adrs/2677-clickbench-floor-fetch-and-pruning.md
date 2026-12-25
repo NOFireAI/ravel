@@ -892,6 +892,17 @@ ranges cost more. How many segments make up the estimate, and the exact
 form of the time estimate, are the implementing task's, under the bands
 below.
 
+With one range, the probe and range win when latency times throughput is
+below S(1 - f) - p, where S is the segment's size, f the wanted fraction
+and p the probe's bytes. For Q10's parts (S = 7.16 MB, f about 0.26,
+p = 256 KiB) that bound is about 5.0 MB. The profile's per-connection
+figures (70 ms at 90 MB/s, 6.3 MB) are above it, so on the profile alone
+Q10 stays on whole reads. The rule fires only where the scan's own measured
+first-byte time and per-connection throughput multiply to less. The tenant B
+run did not record per-GET first-byte times, so this is unmeasured. The
+implementing task records both figures in the scan's stats, and the Q03 and
+Q10 bands decide whether it fires often enough to matter.
+
 ### Where the rule does not apply
 
 - **The threshold route of ADR-5173.** A confirmed `ts` TopK with a read
@@ -906,13 +917,27 @@ below.
 
 The probe and every range are counted as requests in the phase that issues
 them, beside the whole-object reads they replace. A probe is admitted only
-when the statement's remaining request budget covers the probe, the ranges
-the estimate expects, and one whole read for every segment the scan has
-still to open. Otherwise the segment stays on its whole read, and the
-declined probe is counted. A statement the request budget admitted with
-whole reads is therefore never refused because of this rule. A wrong
-estimate of the ranges can still use the margin, and a test pins the case
-where that margin is exactly zero.
+when it can reserve, from the statement's remaining request budget, all of
+the following:
+
+- the probe;
+- the ranges the estimate expects;
+- one whole read for every segment the scan has still to open, this one
+  included;
+- the requests the statement still owes after the scan, such as a
+  late-materialized row fetch at its bound.
+
+Partitions reserve from one shared count, so two cannot spend the same
+margin. A probe that cannot reserve is declined and counted, and its
+segment stays on its whole read.
+
+Once the probe returns the directory, the actual range count is compared
+with the count reserved. If it is larger, the segment is read whole, which
+the reservation for this segment's whole read covers. The statement
+therefore spends no request that its whole-read plan did not already need,
+plus the probes the reservation admitted. A test pins the case where the
+directory shows more ranges than estimated, and the case where the margin
+is exactly zero.
 
 ### What stays as it was
 
