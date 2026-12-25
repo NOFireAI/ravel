@@ -5339,7 +5339,8 @@ signal that it happened.
 - `ravel_maintain_scratch_allocated_peak_bytes`, the most scratch a unit
   held on disk: bytes written less bytes punched, truncated and deleted.
   This is the figure that differs between `release` and `off`, and the one
-  an operator sizes the volume by;
+  an operator sizes the volume by (it does not differ: see the allocated
+  scratch correction below, which names the figures that do);
 - `ravel_maintain_scratch_peak_bytes`, the unit's `peak_live_bytes`, beside
   the bytes it reserved. It is a logical count: a released range leaves it
   whether or not its space went back, so it reads the same under every
@@ -5598,3 +5599,43 @@ has measured it.
 - `a_unit_spills_at_the_default_group_memory_and_at_the_flags`
   (`services/ravel-server/tests/maintain_unit_cost_e2e.rs`): a running server
   builds a unit at 512 MiB with no flag and at 256 MiB with the flag.
+
+## Correction (2026-12-25): the allocated scratch correction, the peak is the same under every punch value (#5385)
+
+<!-- amendment-applies: sections="Amendment (2026-12-25): the foreground protection amendment, the scratch punch is its own setting, diagnostic logs cannot block, and a stated rule picks the default (#5329)" pointer="allocated scratch correction" -->
+
+This is the allocated scratch correction. It corrects one claim in F3 of
+the foreground protection amendment and one phrase in its task table. F1
+is built as written (issue #5385).
+
+F3 says the allocated scratch peak "is the figure that differs between
+`release` and `off`". It does not. A route unit releases no scratch until
+every spill writer has finished: the spill returns only after its last
+write, and releases happen in the build that follows
+(`spill_inputs`, crates/ravel-maintain/src/rlog/scatter_spill.rs). So the
+most scratch a unit holds on disk is the bytes it spilled, under `auto`,
+`release` and `off` alike, and it equals the logical peak
+(`peak_live_bytes`). The built-unit line reports it as
+`scratch_allocated_peak_bytes`, and an operator still sizes the volume by
+it.
+
+What differs between the punch values is how long that space stays
+allocated during the build. F3's exported figures are therefore:
+
+- `ravel_maintain_scratch_allocated_bytes`, a gauge of the scratch the
+  process's route units hold on disk now: bytes written less bytes
+  punched, truncated and deleted. Under `release` it falls through the
+  build; under `off` it falls only when an extent file is truncated or
+  deleted;
+- per unit, on the `scatter route built the unit` line, the allocated
+  byte-seconds of its build, `scratch_allocated_byte_seconds`.
+
+Task B3 (issue #5488) renders the gauge and logs the byte-seconds. The
+counter behind them exists since issue #5385
+(`ExtentCounters::allocated_bytes`); nothing samples it during a build
+yet. Run R2 reports both per arm, with no pass or fail.
+
+In the task table, B1's test is said to fail "when the figure is the
+logical peak". The peak cannot tell the two apart. The test that landed
+pins allocated bytes after each release, truncation and delete, with the
+punch off and on, and those steps do differ from the live bytes.

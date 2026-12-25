@@ -99,7 +99,7 @@ use super::{
 };
 use crate::bucket::Bucket;
 use crate::compact::DeadlineAbandonReason;
-use crate::config::CompactorConfig;
+use crate::config::{CompactorConfig, ScratchPunch};
 use crate::error::{MaintainError, Result};
 use crate::rlog_scratch_extent::{
     ExtentConfig, ExtentCounters, ExtentError, ExtentReader, ScratchAllowance,
@@ -681,13 +681,28 @@ fn low_priority_unit(config: &CompactorConfig) -> bool {
 
 /// Whether a unit of `config` punches holes in the scratch it releases
 /// ([`ExtentConfig::punch_released`]), `low_priority` being whether it runs
-/// on the low-priority pool. It does except under the plain unit CPU budget,
-/// the arm of [`RoutePlan::new`] that takes [`UnitCpu::for_unit`], on any
-/// core count. The punches throttle the build, so the punch stays wherever
-/// no measured run shows ingest keeps its cores without it: with the budget
-/// off, with idle cores, and at low priority (issue #5385).
+/// on the low-priority pool. [`CompactorConfig::rlog_scatter_scratch_punch`]
+/// decides it. Under [`ScratchPunch::Auto`] a unit punches except under the
+/// plain unit CPU budget, the arm of [`RoutePlan::new`] that takes
+/// [`UnitCpu::for_unit`], on any core count. The punches throttle the build,
+/// so there the punch stays wherever no measured run shows ingest keeps its
+/// cores without it: with the budget off, with idle cores, and at low
+/// priority (issue #5385).
 fn punches_released_scratch(config: &CompactorConfig, low_priority: bool) -> bool {
-    low_priority || !config.rlog_unit_cpu_budget || config.rlog_unit_cpu_idle_cores
+    match config.rlog_scatter_scratch_punch {
+        ScratchPunch::Auto => {
+            low_priority || !config.rlog_unit_cpu_budget || config.rlog_unit_cpu_idle_cores
+        }
+        ScratchPunch::Release => true,
+        ScratchPunch::Off => false,
+    }
+}
+
+/// The `scratch_punch` value of the route's log line: the
+/// [`crate::config::ScratchPunch`] name of what the unit does, `release` when
+/// it punches and `off` when it does not.
+fn scratch_punch_label(punch_released: bool) -> &'static str {
+    if punch_released { "release" } else { "off" }
 }
 
 /// The low-priority budget of a unit of [`low_priority_unit`], when the
@@ -1241,9 +1256,10 @@ pub(super) async fn scatter_merge(
                 peak_window_tracked_bytes = stats.peak_window_tracked_bytes,
                 scratch_need_bytes = need,
                 stored_bytes = stored,
-                scratch_punch = plan.spill.extent.punch_released,
+                scratch_punch = scratch_punch_label(plan.spill.extent.punch_released),
                 scratch_punch_calls = extents.punch_calls,
                 scratch_punch_bytes = extents.punch_bytes,
+                scratch_allocated_peak_bytes = extents.peak_allocated_bytes,
                 spill_workers = plan.spill.decode_workers,
                 cpu_share_reason = config.unit_cpu.map_or("none", |c| c.reason.label()),
                 cpu_share_cores = config.unit_cpu.map(|c| c.cores),
@@ -2041,6 +2057,54 @@ mod tests {
             let (plan, _) = plan_on(&c, 8, Some(4), Some(Arc::clone(&pool)));
             assert_eq!(plan.cpu.is_low_priority(), runs_low, "{what}");
             assert_eq!(plan.spill.extent.punch_released, punch, "{what}");
+        }
+    }
+
+    /// Issue #5385: [`CompactorConfig::rlog_scatter_scratch_punch`] over
+    /// every CPU mode, on 8 usable cores with a low-priority pool to be had:
+    /// what the setting resolves to, what [`RoutePlan::new`] hands the
+    /// spill's extent writers, and the value the route's line logs. `auto`
+    /// follows the CPU mode; `release` and `off` hold in all four.
+    #[test]
+    fn punch_setting_is_independent_of_cpu_mode() {
+        use ScratchPunch::{Auto, Off, Release};
+        let gib = 1u64 << 30;
+        let (_process, _own_process) = crate::unit_cpu::ProcessCpu::scoped();
+        let pool = Pool::start_reporting(8, Priority::Nice19).expect("pool");
+        assert_eq!(config().rlog_scatter_scratch_punch, Auto, "the default");
+        // (CPU mode, budget, idle cores, low priority, setting, punch, logged)
+        let rows = [
+            ("no budget", false, false, false, Auto, true, "release"),
+            ("no budget", false, false, false, Release, true, "release"),
+            ("no budget", false, false, false, Off, false, "off"),
+            ("budget", true, false, false, Auto, false, "off"),
+            ("budget", true, false, false, Release, true, "release"),
+            ("budget", true, false, false, Off, false, "off"),
+            ("idle cores", true, true, false, Auto, true, "release"),
+            ("idle cores", true, true, false, Release, true, "release"),
+            ("idle cores", true, true, false, Off, false, "off"),
+            ("low priority", false, false, true, Auto, true, "release"),
+            ("low priority", false, false, true, Release, true, "release"),
+            ("low priority", false, false, true, Off, false, "off"),
+        ];
+        for (mode, budget, idle, low, setting, punch, logged) in rows {
+            let what = format!("{mode}, {setting:?}");
+            let c = CompactorConfig {
+                merge_cursor_budget_bytes: 1024 * gib,
+                merge_resident_ceiling_bytes: Some(1024 * gib),
+                rlog_unit_cpu_budget: budget,
+                rlog_unit_cpu_idle_cores: idle,
+                rlog_unit_cpu_low_priority: low,
+                rlog_scatter_scratch_punch: setting,
+                unit_cpu: Some(cpu_plan(3, 8, Reason::Share)),
+                ..config()
+            };
+            assert_eq!(punches_released_scratch(&c, low), punch, "{what}");
+            let (plan, _) = plan_on(&c, 8, Some(4), Some(Arc::clone(&pool)));
+            assert_eq!(plan.cpu.is_low_priority(), low, "{what}");
+            let handed = plan.spill.extent.punch_released;
+            assert_eq!(handed, punch, "{what}");
+            assert_eq!(scratch_punch_label(handed), logged, "{what}");
         }
     }
 

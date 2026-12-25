@@ -320,7 +320,8 @@ pub(super) struct Spilled {
     /// The high-water mark of the bytes the workers held charged at once.
     pub(super) peak_tracked_bytes: u64,
     /// The readers' counters summed field by field; the summed
-    /// `peak_live_bytes` bounds the writers' joint peak from above.
+    /// `peak_live_bytes` and `peak_allocated_bytes` bound the writers' joint
+    /// peaks from above.
     pub(super) counters: ExtentCounters,
     /// Groups the inputs were cut into.
     pub(super) groups: usize,
@@ -1543,7 +1544,9 @@ async fn spill_planned(
     Ok(spilled)
 }
 
-/// `into += from`, field by field.
+/// `into += from`, field by field. The writers' peaks are summed too, and
+/// they need not fall at the same moment, so a summed `peak_live_bytes` or
+/// `peak_allocated_bytes` is an upper bound on the writers' joint peak.
 pub(super) fn add_counters(into: &mut ExtentCounters, from: &ExtentCounters) {
     into.fragments_written += from.fragments_written;
     into.pieces_written += from.pieces_written;
@@ -1559,6 +1562,8 @@ pub(super) fn add_counters(into: &mut ExtentCounters, from: &ExtentCounters) {
     into.bytes_read += from.bytes_read;
     into.live_bytes += from.live_bytes;
     into.peak_live_bytes += from.peak_live_bytes;
+    into.allocated_bytes += from.allocated_bytes;
+    into.peak_allocated_bytes += from.peak_allocated_bytes;
     into.punch_calls += from.punch_calls;
     into.punch_bytes += from.punch_bytes;
 }
