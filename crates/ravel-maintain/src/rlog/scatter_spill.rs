@@ -175,7 +175,7 @@ use crate::rlog_scratch_extent::{
 use crate::unit_cpu::UnitCpu;
 
 /// [`SpillParams::group_memory_bytes`] by default.
-pub(super) const DEFAULT_GROUP_MEMORY_BYTES: u64 = 256 << 20;
+pub(super) const DEFAULT_GROUP_MEMORY_BYTES: u64 = 512 << 20;
 
 /// [`SpillParams::column_pair_cap`] by default.
 pub(super) const DEFAULT_COLUMN_PAIR_CAP: usize = 4096;
@@ -3909,7 +3909,7 @@ mod tests {
         }
     }
 
-    /// A unit's defaults: the 256 MiB share, and one decode worker per core
+    /// A unit's defaults: the 512 MiB share, and one decode worker per core
     /// of the unit's share.
     #[test]
     fn unit_defaults_follow_the_core_share() {
@@ -3921,7 +3921,7 @@ mod tests {
         let p = SpillParams::for_unit(&config);
         super::super::USABLE_CORES_OVERRIDE.with(|c| c.set(None));
         assert_eq!(p.decode_workers, 4);
-        assert_eq!(p.group_memory_bytes, 256 << 20);
+        assert_eq!(p.group_memory_bytes, 512 << 20);
         assert_eq!(p.column_pair_cap, DEFAULT_COLUMN_PAIR_CAP);
     }
 
@@ -5416,8 +5416,9 @@ mod tests {
     /// repetition. The hand-rolled phases run under the route's own gather
     /// configuration ([`spill_gather_config`] for the gather and the
     /// partition's builder), the one `spill_inputs` takes through
-    /// [`SpillParams::for_unit`]. Each median is checked against a band set
-    /// around what this fixture measured on a 16-vCPU x86_64 executor, and
+    /// [`SpillParams::for_unit`]. The group memory is pinned at 256 MiB, the
+    /// value the bands were measured at. Each median is checked against a band
+    /// set around what this fixture measured on a 16-vCPU x86_64 executor, and
     /// the median of each stage sum the `spill_inputs` runs report is within
     /// 25 percent of the hand-rolled phase it names. Run in release:
     /// `cargo test --release -p ravel-maintain --lib
@@ -5430,6 +5431,7 @@ mod tests {
         const ROWS_PER_INPUT: usize = 9_400;
         const ROWS: u64 = (INPUTS * ROWS_PER_INPUT) as u64;
         const REPS: usize = 5;
+        const GROUP_MEMORY_BYTES: u64 = 256 << 20;
         let idents: Vec<_> = (0..STREAMS).map(stream_ident).collect();
         let input = |i: usize| -> Vec<LogRecord> {
             let mut out = Vec::with_capacity(ROWS_PER_INPUT);
@@ -5496,8 +5498,8 @@ mod tests {
             .map(|c| plan_input(c, &stream_ids).expect("plan"))
             .collect();
         let estimates: Vec<u64> = plans.iter().map(|p| p.estimate).collect();
-        let groups = plan_groups(&estimates, DEFAULT_GROUP_MEMORY_BYTES);
-        assert_eq!(groups.len(), 3, "groups at the default share");
+        let groups = plan_groups(&estimates, GROUP_MEMORY_BYTES);
+        assert_eq!(groups.len(), 3, "groups at the pinned share");
         let ranges = ranges_of(stream_ids.len(), 64);
         let loadavg = || {
             std::fs::read_to_string("/proc/loadavg")
@@ -5617,6 +5619,7 @@ mod tests {
                     &ranges,
                     Arc::new(ByteAllowance::new(u64::MAX)),
                     &SpillParams {
+                        group_memory_bytes: GROUP_MEMORY_BYTES,
                         decode_workers: 1,
                         ..SpillParams::for_unit(&CompactorConfig::default())
                     },
@@ -5630,10 +5633,7 @@ mod tests {
             assert!(sums.iter().sum::<u64>() <= whole.spill_wall_ns, "{sums:?}");
             let stages = sums.map(|ns| ns as f64 / ROWS as f64);
             let peak = whole.peak_tracked_bytes;
-            assert!(
-                peak <= DEFAULT_GROUP_MEMORY_BYTES,
-                "{peak} bytes tracked at peak"
-            );
+            assert!(peak <= GROUP_MEMORY_BYTES, "{peak} bytes tracked at peak");
             drop(whole);
             std::fs::remove_dir_all(&unit).expect("cleanup");
 

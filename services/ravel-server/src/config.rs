@@ -2629,9 +2629,12 @@ pub struct MaintainScatterArgs {
     /// The group memory of the scatter route's spill, in bytes: what the
     /// decode estimates of the inputs one spill worker reads as one group may
     /// sum to, a group holding at least one input whatever its estimate.
-    /// Omitted, each unit derives it as the smaller of 256 MiB and the unit's
-    /// resident ceiling divided by its spill workers. This is a measurement
-    /// setting: leave it unset outside a sweep. A set value is used as given:
+    /// Omitted, each unit derives it as the smaller of 512 MiB and the unit's
+    /// resident ceiling divided by its spill workers;
+    /// `--maintain-scatter-group-memory-bytes 268435456` restores the earlier
+    /// default, 256 MiB, for a unit whose ceiling over its workers is at least
+    /// that. Otherwise this is a measurement setting: leave it unset outside a
+    /// sweep. A set value is used as given:
     /// a unit's spill worker count falls until its workers fit the ceiling
     /// together, and a unit whose ceiling one worker does not fit is refused
     /// by the scatter route (`worker_memory`) and built by the two-level
@@ -23062,8 +23065,8 @@ mod tests {
     /// `--maintain-scatter-group-memory-bytes` unset leaves
     /// `CompactorConfig::rlog_scatter_group_memory_bytes` at `None`, and a set
     /// value reaches it as given in both modes that run the maintenance loop,
-    /// from the 1 MiB floor to the 20 GiB merge cursor budget inclusive. The
-    /// startup log names it once: the value under `flag`, no value under
+    /// from the 1 MiB floor to the 20 GiB merge cursor budget inclusive, the
+    /// earlier 256 MiB default among them. The startup log names it once: the value under `flag`, no value under
     /// `derived`, and no line where the route is off.
     #[test]
     fn maintain_scatter_group_memory_reaches_the_compactor() {
@@ -23087,7 +23090,7 @@ mod tests {
             assert!(lines[0].contains("source=\"derived\""), "{lines:?}");
             assert!(!lines[0].contains("value="), "{lines:?}");
 
-            for bytes in [1u64 << 20, 1 << 30, 20 << 30] {
+            for bytes in [1u64 << 20, 268_435_456, 1 << 30, 20 << 30] {
                 let value = bytes.to_string();
                 let (set, lines) = resolve(&["--mode", mode, FLAG, &value]);
                 assert_eq!(set, Some(bytes), "{mode}");
