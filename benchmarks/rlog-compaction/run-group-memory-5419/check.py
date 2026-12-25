@@ -145,9 +145,13 @@ def load(build, mib, arm):
         for stage in SPILL + [BUILD_READ, BUILD_APPEND]:
             f["samples"][stage], line = d.samples(stage)
             print(f"  {name}.json:{line} samples {f['samples'][stage]} {stage}")
+        if None in f["samples"].values():
+            return f
         f["spill_samples"] = sum(f["samples"][s] for s in SPILL)
         f["build_samples"] = sum(r["samples"] for r in rows if r["stage"].startswith("build:"))
         print(f"  {name}.json sums: spill samples {f['spill_samples']} build samples {f['build_samples']}")
+    if None in f.values():
+        return f
     limit = 3 * (mib << 20)
     held = f["tracked_peak"] < limit
     print(f"{'HIT' if held else 'OUT, above'}: d. {name} tracked peak = {f['tracked_peak']}, band under {limit}")
@@ -187,6 +191,12 @@ def main():
         for arm in arms:
             for build in ("rel", "prof"):
                 runs[build, mib, arm] = load(build, mib, arm)
+        if any(v is None for r in runs.values() for v in r.values()) or any(
+            n is None for r in runs.values() for n in r.get("samples", {}).values()
+        ):
+            print("\na figure is missing or given twice, no band judged")
+            print(f"{len(failures)} failure(s)")
+            return 1
         for arm in arms:
             r, p = runs["rel", mib, arm], runs["prof", mib, arm]
             share = lambda s, whole: p["samples"][s] / p[whole]

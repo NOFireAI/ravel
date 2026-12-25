@@ -1,0 +1,19 @@
+Host and build facts for runs c and d, taken on the host of the runs after the last one.
+date_utc: 2026-12-25T11:36:36Z
+uname_m: x86_64
+nproc: 16
+kernel: 7.0.0-1014-aws
+MemTotal:       32132556 kB
+Model name:                              AMD EPYC 9R14
+Thread(s) per core:                      1
+Core(s) per socket:                      16
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+scratch_filesystem: /dev/root      ext4
+source_commit: eb4c482baa379f04b096df712c7c9b190ddb2f1f
+source_crates_tree: 405c7ce3375987b6dacdb4f53d16d00fa65e5234
+source_cargo_lock_blob: dd101022f775a1e268a3deca7256a4a797c8ae47
+3174d0bd516e1fa6ef8f1cb9218287c3f3c6e9c554e82d5767f3c437ea823460  .gate-logs/bin/prof-eb4c482baa37
+aa9e5a6abb0933789e54f716278977f4e09010d16088ef7b124b722ec35edc87  .gate-logs/bin/rel-eb4c482baa37
+release_build_load_1m_before_after: 0.04 2.57
+profile_build_load_1m_before_after: 1.69 2.64
+cargo_build_jobs: 4
