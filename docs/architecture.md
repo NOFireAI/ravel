@@ -307,7 +307,9 @@ order:
    before it waits on those sockets.
 4. It stops the background tasks.
 5. With `--listen-health` set, it stops that listener.
-6. After the drain returns, `main` flushes the OTLP trace exporter.
+6. After the drain returns, `main` flushes the OTLP trace exporter and writes
+   out the [diagnostic log queue](guides/observability.md#diagnostic-log-ravel_log_lines_dropped_total),
+   both at once.
 
 Each step has a bound:
 
@@ -317,6 +319,7 @@ Each step has a bound:
 | Drain, from the close signal onwards | `--shutdown-timeout` (default 25s) |
 | Stop of the `--listen-health` listener, when that flag is set | Up to 6s (a 5s shutdown deadline plus a 1s join margin) |
 | Trace exporter flush | Provider shutdown is hard-capped at 5s |
+| Write-out of the diagnostic log queue | Ends when the queue is empty, and at the latest at the later of two instants: `--shutdown-timeout` after the shutdown started, or the smaller of 1s and a twenty-fifth of `--shutdown-timeout` (1s at the default) after steps 1 to 5 ended |
 
 So neither a wedged flush nor an unreachable object store can hold the
 *drain* past 27.5s at the defaults. That is not the whole SIGTERM-to-exit
@@ -327,6 +330,11 @@ flush runs the full 5s.
 |---|---|---|
 | `--listen-health` unset (the server's own default) | 27.5s + 5s = 32.5s (25s drain + 2.5s heartbeat stop + 5s trace flush) | 45s on the pods of a cluster with `spec.probes.dedicatedHealthPort: false` |
 | `--listen-health` set | 27.5s + 6s + 5s = 38.5s | 51s on the pods of a cluster with `spec.probes.dedicatedHealthPort: true`, the CRD's default for a new cluster |
+
+The log queue adds nothing to these totals: its 1s runs at the same time as
+the 5s trace flush. Without a trace endpoint, a shutdown that used all of its
+time still waits up to that 1s for a slow stdout, so the worst case is 28.5s,
+or 34.5s with `--listen-health` set.
 
 An operator must size `terminationGracePeriodSeconds` against the worst case.
 The default worst case, 32.5s, is above the 30s Kubernetes default. So an

@@ -175,8 +175,11 @@ fn wait_until(mut f: impl FnMut() -> bool, timeout: Duration) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn some_exports_the_emitted_span_to_the_collector() {
     let mock = start_mock_collector();
-    let (dispatch, guard, degraded) =
-        build(EnvFilter::new("info"), Some(config_for(mock.endpoint())));
+    let (dispatch, guard, degraded) = build(
+        EnvFilter::new("info"),
+        Some(config_for(mock.endpoint())),
+        std::io::stdout,
+    );
     assert!(
         degraded.is_none(),
         "building the exporter against a live endpoint must not degrade: {degraded:?}"
@@ -261,7 +264,7 @@ async fn some_exports_the_emitted_span_to_the_collector() {
 #[tokio::test]
 async fn none_constructs_no_exporter_and_sends_nothing() {
     let mock = start_mock_collector();
-    let (dispatch, guard, degraded) = build(EnvFilter::new("info"), None);
+    let (dispatch, guard, degraded) = build(EnvFilter::new("info"), None, std::io::stdout);
     assert!(degraded.is_none(), "the fmt-only path never degrades");
     assert!(
         guard.provider.is_none(),
@@ -301,7 +304,11 @@ async fn an_unreachable_collector_never_blocks_or_errors_the_caller() {
     };
     let endpoint = format!("http://{refused_addr}");
 
-    let (dispatch, guard, degraded) = build(EnvFilter::new("info"), Some(config_for(endpoint)));
+    let (dispatch, guard, degraded) = build(
+        EnvFilter::new("info"),
+        Some(config_for(endpoint)),
+        std::io::stdout,
+    );
     assert!(
         degraded.is_none(),
         "the exporter builds lazily; a refused endpoint is not a build failure: {degraded:?}"

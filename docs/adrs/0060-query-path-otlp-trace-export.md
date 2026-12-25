@@ -43,7 +43,8 @@ otherwise exist. The crate exposes one entry point,
 called once at process start in place of each binary's current
 `tracing_subscriber::fmt()...init()`. With `otlp: None` it builds exactly
 today's bare `fmt` subscriber -- same output, same behavior, zero new
-objects constructed, zero new dependency code executed. With `otlp: Some(_)`
+objects constructed, zero new dependency code executed (for `ravel-server`,
+see the queued log writer amendment below). With `otlp: Some(_)`
 it builds a `Registry` with two layers: the existing `fmt` layer, and a
 `tracing-opentelemetry` `OpenTelemetryLayer` wired to a
 `BatchSpanProcessor` over an OTLP/gRPC exporter (`opentelemetry-otlp`,
@@ -69,7 +70,8 @@ its own CLI surface, so each gets its own flag rather than a shared config
 file -- consistent with how `--metrics-tenant-labels` (ADR-0051 section 6)
 is per-binary today. When the flag is absent, `init()` is called with
 `otlp: None` and the binary's behavior, dependency footprint at runtime, and
-log output are byte-identical to before this ADR.
+log output are byte-identical to before this ADR (for `ravel-server`, see the
+queued log writer amendment below).
 
 ### 4. No new span fields, no new disclosure
 
@@ -164,10 +166,30 @@ stdout.
 - Default behavior (flag absent) is provably unchanged: `init()` with
   `otlp: None` builds exactly the subscriber both binaries build today, so
   every existing test and every operator relying on today's log output sees
-  no difference.
+  no difference (for `ravel-server`, see the queued log writer amendment
+  below).
 - Known pre-existing doc gap surfaced during this ADR's research, not fixed
   here: `crates/ravel-query/src/log_fetcher.rs` emits `page_fetch` and
   `decode` spans with a `signal = "logs"` field instead of the metric path's
   `page_kind`/`series_count` fields, and `docs/guides/tracing.md`'s span
   table does not mention this divergence. Reported separately; not part of
   this ADR's scope.
+
+## Amendment (2026-12-25): the queued log writer in `ravel-server` (issue #5383)
+
+<!-- amendment-applies: sections="1. A small shared crate, not per-binary duplication|3. Off by default, one flag, per binary|Consequences" pointer="queued log writer amendment" -->
+
+ADR-3853 F2 decides that a diagnostic log write from `ravel-server` cannot
+block the thread that makes it. Decision 1 says that with `otlp: None` the
+crate builds exactly today's bare `fmt` subscriber. That stays true of
+`init`, and so of `ravel-operator`, which keeps calling it. It no longer
+describes `ravel-server`.
+
+`ravel-server` calls a second entry point, `init_queued_to`, with or without
+an OTLP endpoint. The subscriber is the same except for where its `fmt` layer
+writes: to a bounded in-process queue that one thread drains to stdout. A
+line that does not fit is dropped and counted in
+`ravel_log_lines_dropped_total`. The same holds for decision 3's statement
+that the behavior without the flag is identical to before this ADR, and for
+the matching line under Consequences: both describe `ravel-operator` only.
+The other decisions stand, and the exporter is built and flushed as before.

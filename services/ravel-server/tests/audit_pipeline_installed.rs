@@ -1419,6 +1419,97 @@ async fn metrics_render_the_audit_family_only_when_the_audit_is_enabled() {
     }
 }
 
+/// A diagnostic sink that holds every write until its sender is dropped, as a
+/// stalled reader of stdout does.
+struct BlockedSink(std::sync::mpsc::Receiver<()>);
+
+impl std::io::Write for BlockedSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let _ = self.0.recv();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// ADR-3853 F2: with the diagnostic sink blocked and its queue full, a query
+/// under `--audit-mode required` still succeeds with its audit record in the
+/// store, and `/metrics` renders the dropped lines the queue handle counts.
+///
+/// Installs the process-global subscriber, so no other test in this file may.
+#[tokio::test]
+async fn a_blocked_diagnostic_sink_leaves_a_required_audit_write_untouched() {
+    const PAST_THE_BOUND: usize = 5;
+    let (unblock, blocked) = std::sync::mpsc::channel();
+    let (_guard, queue) = ravel_server::diagnostic_log::init_to(
+        tracing_subscriber::EnvFilter::new("info"),
+        None,
+        BlockedSink(blocked),
+    )
+    .expect("writer thread");
+    let (flooded_tx, flooded) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        for n in 0..ravel_tracing_export::QUEUE_MAX_LINES + PAST_THE_BOUND {
+            tracing::info!("flood {n}");
+        }
+        let _ = flooded_tx.send(());
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(60), flooded)
+        .await
+        .expect("logging must not wait for the blocked sink")
+        .expect("the flood ran to its end");
+    assert!(queue.dropped_lines() >= PAST_THE_BOUND as u64);
+
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    publish_segment(store.as_ref(), "m", &[(100, 1.0)]).await;
+    let running = start_server(store.clone(), Mode::All, required()).await;
+    let base = format!("http://{}", running.http_addr);
+    let client = reqwest::Client::new();
+
+    assert_eq!(run_promql(&client, &base, "m").await, 200);
+    let records = query_audit_records(store.as_ref(), &TenantId::new(TENANT)).await;
+    assert_eq!(records.len(), 1, "exactly one query-audit record");
+    assert_eq!(attr(&records[0], "query.status"), Some("ok"));
+
+    // The server logs on its own, so the count can move under a scrape. Take a
+    // scrape it did not move under, and compare that one exactly.
+    let mut compared = false;
+    for _ in 0..50 {
+        let before = queue.dropped_lines();
+        let body = client
+            .get(format!("{base}/metrics"))
+            .send()
+            .await
+            .expect("metrics request sent")
+            .text()
+            .await
+            .expect("metrics body readable");
+        if queue.dropped_lines() != before {
+            continue;
+        }
+        let samples: Vec<&str> = body
+            .lines()
+            .filter(|line| line.starts_with("ravel_log_lines_dropped_total"))
+            .collect();
+        assert_eq!(
+            samples,
+            [format!(
+                "ravel_log_lines_dropped_total{{mode=\"all\"}} {before}"
+            )]
+        );
+        assert!(body.contains("# TYPE ravel_log_lines_dropped_total counter"));
+        compared = true;
+        break;
+    }
+    assert!(compared, "the dropped count moved under every scrape");
+
+    // The sink was blocked for all of the above.
+    drop(unblock);
+    running.shutdown().await.expect("graceful shutdown");
+}
+
 /// The shared body of the two per-tenant routing tests: two tenants each run
 /// one SQL statement through one real server, and each reads its own
 /// query-audit trail back and only its own.
