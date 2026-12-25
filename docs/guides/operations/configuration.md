@@ -566,8 +566,12 @@ The [logs count index](#count-index-switches) is on by default and lives under
 If you copied `query.json` or `maintain.json` before these grants were added,
 add them. Query answers stay correct without them, but the index is built and
 never stored, or stored and never read. Without the Maintain `ListBucket`
-grant, the sweeps and retention of logs shards also fail, with the index build
-on or off, so storage is not reclaimed.
+grant on it, the sweeps and retention of logs shards are refused that list,
+with the index build on or off. Since 0.39.1 they still delete everything else,
+keep each tombstone until the list is allowed, warn and count the refusal in
+`ravel_maintain_count_index_list_refused_total` (in 0.39.0 the refusal stopped
+retention, so storage was not reclaimed). [A refused count-index
+listing](maintenance.md#a-refused-count-index-listing) says how to clear it.
 [`deploy/iam/README.md`](../../../deploy/iam/README.md) lists each call and its
 grant.
 
