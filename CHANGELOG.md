@@ -6,6 +6,614 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-12-25
+
+**Upgrade: `ravel-server` builds and reads the logs count index by default
+(#5269, ADR-5255).** `--count-index-build` and `--count-index-reads` now
+default to on.
+
+- **On a store with no active compat policy nothing changes.** The server
+  reads `sys/compat` once at startup and, unless `didx` is active at 1 and
+  `compaction-record` at 3, logs `count index build off: <reason>` and builds
+  nothing.
+- **Where the build runs, it takes memory from compaction:** 160 MiB per
+  concurrent merge, 640 MiB at the default `--maintain-unit-concurrency` 4,
+  comes out of the merge memory budget. On a host whose log part memory
+  target is already at its 256 MiB floor that memory is added to the
+  process's instead.
+- **A deployment on IAM templates copied before 0.39.1 should add the
+  `t/*/l/cidx/*` grants** (`deploy/iam/README.md`). Query answers stay
+  correct without them, but the build pays its CPU and memory and every
+  index PUT or read is refused.
+- **To keep the earlier behaviour,** pass `--count-index-build=false` and
+  `--count-index-reads=false`, or set `RAVEL_COUNT_INDEX_BUILD=false` and
+  `RAVEL_COUNT_INDEX_READS=false`.
+
+**Upgrade: two defaults of logs compaction changed in `ravel-server`
+(#5420, #5419, ADR-3853).**
+
+- **A compaction unit reads its small metadata 128 wide, where it read it 32
+  wide.** A unit holds up to 128 footer reads (16 MiB for logs) and up to 512
+  loaded catalogs while its catalogs load. Measured on Google Cloud Storage
+  only. `--maintain-metadata-read-concurrency 32` restores the earlier
+  width.
+- **The scatter route spills in 512 MiB groups, where it spilled in 256 MiB
+  groups.** A unit tracks more spill memory: about 100 MB more with 3 spill
+  workers on one measured corpus and 326 MB more on a second. A unit whose
+  memory ceiling over its spill workers is under 512 MiB uses that share, as
+  before. `--maintain-scatter-group-memory-bytes 268435456` restores the
+  earlier size where that share is at least 256 MiB; below that, leave the
+  flag unset.
+
+**Known issue: on a network disk, a server that ingests and compacts can
+block its own writes for seconds while a compaction unit releases its
+scratch (#5385, #5417).** A logs unit built by the scatter route punches a
+hole for each run of scratch it releases, about a million calls per unit of
+100 million rows, and on a network disk those calls hold up the filesystem
+journal for every writer on the node.
+
+- **What was measured on this release's settings.** At 120,000 log lines per
+  second on one 8 vCPU node with a pd-balanced disk, over six hours of rows,
+  no line was shed, and threads of the server were blocked for a second or
+  more 87 times, the longest for 12.5 s (measured 2026-12-25, issue #5417).
+- **What was measured before it.** On builds before this release, at 130,000
+  to 160,000 log lines per second on the same node and disk, a load generator
+  that sheds a batch when its buffer fills shed 0.01 to 0.05 percent of its
+  lines in three of five runs of five hours. Rates above 120,000 are not
+  measured on this release's defaults.
+- **What avoids it.** `--maintain-unit-cpu-budget` holds a unit's CPU steps to
+  its core share and, from this release, turns the punch off. With it no
+  line was shed and no thread was seen blocked in six runs at 120,000 to
+  160,000 log lines per second on that node and disk. At 120,000 an hour of
+  rows compacted in 1.01 times the time it took without the flag. All six
+  runs were on 8 vCPU; the flag is not measured on a smaller node or on a
+  local SSD with the punch off. Without the punch a unit's scratch stays on
+  disk until its build ends, inside what admission reserved for it.
+- **What happens next.** The flag is not the default in this release. Which
+  mode becomes the default is decided by the rule in ADR-3853's foreground
+  protection amendment, on a run that has not been made.
+
+See the entries for #5269, #5464, #5420, #5419 and #5385.
+
+### Fixed
+
+- **`ravel-server` refuses `--maintain-unit-cpu-*` on a process that runs no
+  maintenance loop (#5318).** `--maintain-unit-cpu-budget`,
+  `--maintain-unit-cpu-idle-cores`, and `--maintain-unit-cpu-low-priority` now
+  fail startup with `--mode query`, `--mode gateway`, and
+  `--mode all --disable-maintenance` instead of being accepted silently,
+  matching the refusal of the scratch and scatter route flags.
+- **`maintain verify-custody` counts count indexes apart and lists `cidx/`
+  for logs only.** The key-epoch summary now prints live data objects and
+  count indexes located in a recorded epoch on two lines, where it used to
+  count both as live objects. The `cidx/` prefix is listed only for logs
+  shards, the one signal count indexes are built for. A key under `cidx/` that
+  is not a count-index key is printed and counted on its own line, not as an
+  unreferenced index, since the sweep never deletes it. The command now
+  derives each index key through `ravel_maintain::record_count_index_key`,
+  the function compaction, the erasure rewrite and the sweeps use (issue
+  #5390).
+- **An erasure rewrite fails closed on a part its rewrite record names but
+  the store does not hold.** A rewrite that lost the record race used to log
+  a warning and report convergence when the winning record named an absent
+  part it had not built, so the erasure request could complete while a live
+  rewrite record named a missing part and the bucket's kept rows were
+  unreadable. It now returns `RewriteConvergedWinnerPartMissing`, and the
+  maintenance pass writes no completion that tick. After publishing its own
+  record, a rewrite now HEAD-checks every part whose PUT answered
+  `AlreadyExists`. A part that is gone is re-PUT from the bytes the run still
+  holds, under the same content-addressed key, and HEAD-checked again; the
+  run returns `RewriteAlreadyExistsPartVanished` only when that re-PUT fails
+  or the part is still absent after it. Both messages name the bucket, the
+  record and the part, and tell the operator to place a legal hold on the
+  shard, which keeps the request pending and the superseded inputs in
+  storage (issue #5394).
+- **An erasure pass now fails when a live rewrite record that names a pending
+  erasure request also names an absent part.** The pass reported such a bucket
+  as applied, or as out of scope, without looking at the record's parts, so the
+  request could complete while a part was missing and the bucket's kept rows
+  were unreadable. The out-of-scope case is a request with a time window whose
+  matching rows were all dropped and whose window lies outside the event times
+  the kept parts span.
+  The pass now sends one HEAD per part the record names, whenever the bucket's
+  live record is a rewrite that names at least one pending request, whether or
+  not that request still overlaps the kept parts. It sends none when the live
+  record names no pending request, and such a bucket is not checked. An absent
+  part fails the pass with `RewriteLiveRecordPartMissing`, which names the
+  bucket, the record and the part and tells the operator to place a legal hold
+  on the shard to keep the superseded inputs stored. The request stays pending,
+  so `RavelMaintainErasureRequestPastDeadline` fires once it is past the 72 h
+  deadline. While the pass fails this way, no other pending erasure request of
+  the same tenant and signal completes either, as for any other failed erasure
+  rewrite (issue #5403).
+
+### Added
+
+- **SQL audit records carry an investigation receipt.** With the query audit
+  on, the record of a `POST /api/v1/sql` query, of a
+  `GET /api/traces/{trace_id}` lookup, and of the SQL an MCP tool call runs,
+  now says which data objects it read (a digest and a count, in total and per
+  table), the pending erasures, the scan strategy, the budgets requested and
+  enforced, the store requests and wire bytes by phase, how it ended, and a
+  keyed digest of the first 1,000,000 rows it returned. A
+  statement that names no table records an empty object set. They are
+  attributes under `query.` on the existing record. A field the server could
+  not supply is named in `query.receipt.unknown` and is never written as a
+  zero. Records of DDL and of the other query surfaces gain a receipt too,
+  which names its fields unknown apart from the statement fingerprint and the
+  key id. The digests are keyed with subkeys of the audit token key; under
+  `--audit-text plaintext` with no key the server still starts and records
+  `no_key`. The key does not stop a principal of the tenant that can read its
+  own `audit` table from confirming a guessed result; the guide says how and
+  for how long. Audit modes and `required` semantics do not change. See the
+  audit guide, "Receipt attributes" (ADR-5060 decision 8, issue #5070).
+- **A catalog resolve reports which HEAD it read.** `SnapshotParts::head`
+  returns the HEAD's identity, `v<format_version>:<32 hex>`, and its watermark
+  hour, for the resolves that return their parts. The hex is the start of the
+  digest a fold reports as `head_digest`. It costs no store request, and no
+  receipt records it yet (ADR-5060 decision 8, issue #5070).
+- **Bench only: `rlog_compaction_profile` can measure the widened scatter
+  route.** New flags `--scatter-min-unit-rows` and `--count-index-build`, a
+  `peak_rss_bytes` run figure, and an `--m2-verdict` mode that judges saved run
+  documents against the bands pre-registered on issue 5201. The first M2 run is
+  committed under `crates/ravel-bench/fixtures/rlog_m2/`.
+- **`ravel-cli maintain verify-custody` checks count indexes.** For every
+  compaction or rewrite record the walk reads, it GETs the count index the
+  record's field 12 names at its `cidx/` key. A present index whose bytes'
+  blake3 or length differ from the reference's `blake3` and `size`, or whose
+  hash prefix differs from the blake3 component of its key, is a
+  content-hash anomaly (`CONTENT MISMATCH (cidx)`). A present index also gets
+  the key-epoch check, with its record's `created_unix_ns` as its write time
+  (`EPOCH INCONSISTENCY (cidx)`). Either fails the command. A named index the
+  store does not hold is printed (`INDEX ABSENT (cidx)`) and counted, not an
+  anomaly: the reader scans that output, so only coverage is lost. The
+  command also lists each walked shard's `cidx/` prefix and counts the
+  objects no record names (the unreferenced-index sweep reclaims those with
+  a parseable index key and logs any other). The
+  summary gains three lines: the indexes verified, the named indexes absent,
+  and the unreferenced indexes (ADR-5255 decision 8, writer-scope amendment,
+  issue #5266).
+- **RLOG compaction checks the count index it builds against the segments it
+  writes, and returns the index from the part build.** With
+  `CompactorConfig::count_index_build` on, each published L1 segment's staged
+  blocks are compared with SKIP_IDX level 0 of the bytes the segment is PUT
+  with, in number and in rows per block, before its counts are committed.
+  Any difference abandons the output's index with reason `block_geometry`
+  (`AbandonCause::BlockGeometry`), logged and counted like the other abandon
+  causes, and the segment is still published. A process whose tokenizer
+  tables digest differs from `TOKENIZER_ID` starts no builder and reports
+  `CountIndexResult::NotBuilt` with reason `tokenizer`. The abandon warning
+  now carries a `reason` field naming the cause. `SegmentCodec::build_parts`
+  returns a `BuiltOutput`: the parts and, for an RLOG output that built an
+  index, that index, which the publish step below PUTs and names in the
+  record. The option stays off by default (ADR-5255 decisions 2 and 7,
+  writer-scope amendment, issue #5268).
+- **Compaction and `maintain migrate` publish the count index they build.**
+  With `CompactorConfig::count_index_build` on, an RLOG output whose index
+  builder finished has the index encoded, PUT `CreateIfAbsent` at its
+  `cidx/` key before the compaction record, and named by the record's field
+  12, which makes the record format version 3. This happens only when
+  `sys/compat` answers 1 for `didx` and the run's `compaction-record`
+  ceiling is 3 or more. An answer of 0, a refusal, no installed policy, a
+  lower ceiling, committed block counts that do not pair with the record's
+  parts, an encoder refusal or an underivable `cidx/` key, or a failed index
+  PUT publishes the record without the index, at version 1, and the run goes
+  on; each case is reported with its reason (`didx_inactive`,
+  `didx_refused`, `no_policy`, `record_ceiling`, `objects_mismatch`,
+  `encode_failed`, `put_failed`) on `CountIndexReport::take_publications`
+  and in a log line. An index the build abandoned publishes the same way,
+  reported under its abandon cause (`staging_overflow`,
+  `merge_over_budget`, `commit_order`, `commit_mismatch`, `builder_error`,
+  `block_geometry`, `encode_budget`). An output whose index was not built
+  (`scatter`, `signal_not_logs`, `share_too_small`, `tokenizer`) has no
+  index to publish.
+  The encode is sized first (`ravel_codec::didx::encoded_count_index_len`),
+  and the sizing pass and then the encode are each charged to the builder
+  budget before they run, the encode with the DICT blocks' zstd context; a
+  charge that would pass the budget left abandons the index with
+  `AbandonCause::EncodeBudget` (`encode_budget`). For an output that had an
+  index, the `max_compaction_lifetime` deadline is checked again after the
+  index step, whether it PUT the index or not: a run past it publishes no
+  record and leaves any index it PUT to the unreferenced sweep, reporting
+  `deadline` only for an index it PUT. The record's `created_unix_ns` is
+  the clock reading of the last deadline check before its PUT. An index key
+  that already existed is HEAD-checked after the record and PUT again if
+  absent, also when a part then fails its own check; a failed HEAD or
+  re-PUT is reported as `NotConfirmed` (`head_failed`, `reput_failed`), and
+  `reput` is set only when the re-PUT wrote the object. The loser of a
+  record race HEADs the
+  winner's index and leaves its own to the unreferenced sweep. The index
+  PUT, its HEAD and re-PUT, and the loser's HEAD are counted under the new
+  request-ledger phase `count_index` (`RequestPhase::CountIndex`), with
+  `count_index_*` fields on the run's request and latency log lines. The
+  option stays off by default; the switch below turns it on (ADR-5255
+  decisions 5 to 7, writer-scope amendment, issue #5268).
+- **`ravel-server --count-index-build` turns the count-index writer on.**
+  `--count-index-build` (`RAVEL_COUNT_INDEX_BUILD`, `true` or `false`) sets
+  `CompactorConfig::count_index_build` for the maintenance loop, and acts
+  only in a process that runs that loop. It is the only switch:
+  `ravel-cli maintain` has none, since a compaction without an installed
+  compat policy publishes no index (reason `no_policy`). Its default is on
+  (issue #5269's entry).
+  An index is published only when `didx` is activated in `sys/compat`;
+  otherwise each output publishes without one. It covers the outputs of
+  every compaction route, the scatter route's included.
+  With the switch on, 160 MiB per concurrent merge is deducted from the
+  merge memory budget before the log part memory target is derived (640
+  MiB at the server's default `--maintain-unit-concurrency` 4); an explicit
+  part memory target is not changed, and a derived one at its 256 MiB
+  floor stays there. The server's `performance default resolved` startup
+  line gains `count_index_build` and `count_index_deduction_bytes`
+  (ADR-5255 decision 7, issue #5268).
+- **The erasure rewrite of a logs output rebuilds its count index.** With
+  `CompactorConfig::count_index_build` on, the rewrite builds the index of
+  its output over the rows it keeps, so an erased row is not counted, PUTs
+  it `CreateIfAbsent` at the rewrite's `cidx/` key after its parts and
+  before its record, and the `RewriteRecord` names it in field 12 at format
+  version 2. This happens only when `sys/compat` answers 1 for `didx` and
+  the run's `rewrite-record` ceiling is 2 or more; every reason that
+  publishes a compaction record without its index publishes the rewrite
+  record at version 1 without it, reported the same way, and the rewrite
+  goes on. The deadline is checked again after the index step, an index key
+  that already existed is HEAD-checked after the record, and the loser of a
+  record race HEADs the winner's index and leaves its own to the
+  unreferenced sweep, as for compaction. The superseded output's index is
+  deleted with that output's parts by the superseded-input sweep. Metrics
+  and spans rewrites build none. Off by default (ADR-5255 decision 8,
+  writer-scope amendment, issue #5268).
+- **The force-2 re-encode of a logs output builds its count index.** With
+  `CompactorConfig::count_index_build` on, `reencode_compaction_parts` builds
+  the index of its re-encoded output, PUTs it `CreateIfAbsent` at its `cidx/`
+  key after the re-encoded parts and before the superseding record, and that
+  `CompactionRecord` names it in field 12 at format version 3. This happens
+  only when `sys/compat` answers 1 for `didx` and `compaction-record` is
+  active at 3; every reason that publishes a compaction record without its
+  index publishes the superseding record at version 2 without it, reported
+  the same way, and the re-encode goes on. The deadline, HEAD and lost-race
+  rules are compaction's. Its eligibility and its `UpToDate` termination do
+  not change. The superseded output's index is deleted with that output's
+  parts by the superseded-input sweep. `ravel-cli maintain migrate
+  --reencode-compaction-parts` leaves the build off unless it is given
+  `--count-index-build` (issue #5396). Metrics and spans re-encodes build
+  none. Off by default (ADR-5255 decisions 6 and 8, issue #5268).
+- **RLOG compaction's scatter route builds and publishes the count index of
+  the output it writes.** With `CompactorConfig::count_index_build` and the
+  new `CompactorConfig::count_index_scatter_build` both on, each range worker
+  of the route runs one builder over the segments it encodes, and the
+  builders merge as a two-level merge's do. The finished index is PUT before
+  the compaction record and named by it on the same conditions as every other
+  route's, and an output without one reports the same reasons. The workers
+  share one `count_index_builder_budget_bytes`, which the route takes out of
+  the unit's resident ceiling before it sizes its range workers, so a unit
+  can run fewer of them or fall back to the two-level merge, which publishes
+  its own index, as `worker_memory`. `ravel-server --count-index-build` turns
+  both settings on, so a server with the flag indexes the outputs of every
+  route. With only `count_index_build` on, a scatter output is published
+  without an index (reason `scatter`). The library option stays off by
+  default; `ravel-server` turns both on by default where `didx` and
+  `compaction-record` 3 are active (see the count-index default entry)
+  (ADR-5255 decision 7, writer-scope and S3-setup amendments, issue #5340).
+- **Bench only: `token_census --s1c --cell S1` measures the scatter route's
+  count-index builder.** The cell compacts each output at the default-server
+  geometry with the scatter route and its builders on, which
+  `--default-server-parts --scatter-route` does without a cell. Each
+  `s1c_output` line names the route that built the output, and a scatter
+  output's line its range workers and the share of the builder budget derived
+  for each. The cell applies ADR-5255's S1c bands. It reports rows, index share
+  and build CPU by route and decides the index share and CPU rows on the
+  scatter outputs alone; the figures pooled over every route are reported only.
+  The index-off runs of a scatter output take the range worker count its first
+  index-on run started, and an output whose pairs still differ in route or
+  worker count is left out of the CPU figure, counted, and keeps the row
+  undecided. An index-off run holds no builder budget back, so each of its
+  workers' share of memory is larger; each output line prints the encode tasks
+  of every run, which can differ for that reason.
+  The cell reads EXPERIMENTAL when no output took the scatter route or when the
+  tenant's totals were not given with `--expect-rows`. A census runs without
+  admission, so the route's lifetime check does not run: the stamp reads
+  `scatter_lifetime_check=not_run`, and outputs a server would refuse on it and
+  merge in two levels are counted as scatter. In every cell, exactness is now
+  checked on each index-on run, not only the first, and an output whose index
+  was abandoned or not built in any index-on run counts in
+  `s1c_abandoned_outputs` or `s1c_not_built_outputs`, with the runs on its
+  output line as `abandoned_runs` and `not_built_runs`; the other cells'
+  figures are otherwise what they were (issue #5340).
+- **Bench only: `token_census` runs chosen compaction outputs and reads a
+  tenant from GCS.** `--output SHARD/HOUR` (repeatable) runs the census passes
+  or `--s1c` over the named outputs only, so one hour of a large tenant can be
+  measured. An output the tenant does not serve is refused by name, and so is
+  one named twice; `--cell A`, `A2` and `A3` refuse the flag because their
+  registered totals are the whole tenant's. `--store gcs --gcs-bucket NAME`
+  reads the tenant from a GCS bucket with Application Default Credentials. The
+  stamp and the JSON report gain `store`, `outputs_selected` and
+  `counts_cover`, which says whether the object, byte, row and group counts are
+  the tenant's or the selected outputs' (issue #5340).
+- **`logs_ingest_cpu` reports the BLAKE3 cost of its three small-input
+  callers.** The stage table gains `blake3_bloom_keys`, `blake3_stream_id` and
+  `blake3_tenant_hash`, each with its calls, input bytes and thread CPU per
+  line, and stage-timing runs check them with `blake3_callers_in_band`. The
+  bloom key counts come from the RLOG writer under the `stage-timing` feature;
+  no hash, hash input or stored byte changes (issue #5364). Measured in
+  `benchmarks/logs-ingest-cpu/blake3-callers.md`.
+- **`ravel-cli maintain migrate --count-index-build` keeps the count index of
+  re-encoded logs parts.** With `--reencode-compaction-parts`, the new switch
+  builds the count index of each logs output the run re-encodes and publishes
+  it with the output. It is off by default, and a run without it still
+  publishes each re-encoded output without its index, so counts over that
+  output are scanned (the interim cost of ADR-5255 decision 12). The switch
+  needs `--reencode-compaction-parts` and a keyed store
+  (`--tenant-hash-key-file`); without either it is refused. The run reads
+  `sys/compat` and builds only where `didx` is active at 1 and
+  `compaction-record` at 3, the server's condition. Otherwise it prints `count
+  index build off: <reason>` and re-encodes without an index. A `sys/compat`
+  that cannot be read refuses the run before its walk; a transient error is
+  retried first, with no attempt started more than 15 s after the first. Where
+  it builds, the target version must be the family's active version, which `--dry-run` checks too. A compat refusal
+  exits 5; one that stops the walk at a bucket prints the report so far and a
+  `compat_refused:` line. The report has one `reencoded_logs_output:` line per
+  re-encoded output with the index's key and size, or the reason there is
+  none. The credential needs `s3:PutObject` and `s3:GetObject` under
+  `t/*/l/cidx/`. With the switch off the run reads no `sys/compat` and writes
+  what it wrote before. (ADR-5255 decisions 8 and 12, issue #5396.)
+- **An aggregate SQL statement can plan at its own partition count.** A
+  statement sent to `POST /api/v1/sql` that reads only `logs`, whose aggregates
+  are all exact-typed and whose every scan feeds an aggregate or a `DISTINCT`
+  with no `LIMIT` in between, plans at `--sql-aggregate-partition-count`, except
+  one that groups by `ts` under an `ORDER BY ts LIMIT`, including a sort whose
+  keys ahead of `ts` are literals or pinned by a filter. Unset, that is 64 on a
+  host with exactly 16 cores and a store that is not on a loopback endpoint, and
+  the `--sql-partition-count` value everywhere else. An
+  explicit `--sql-partition-count` or `--fetch-concurrency` sets both counts, so
+  a deployment that passes either keeps its plans. The JSON response reports
+  the count each statement planned at and why in `stats.partitions`, startup
+  logs `setting="sql_aggregate_partition_count"`, and `ravel-cli sql explain`
+  takes `--sql-aggregate-partitions`. An unordered `GROUP BY ... LIMIT`, or an
+  `ORDER BY ... LIMIT` cut through tied keys, can return different, equally
+  valid rows at the new count (ADR-1195, issue #5398).
+- **An OTLP or OTAP response names the acknowledgement mode the write got.**
+  Every successful OTLP/HTTP and OTLP/gRPC response carries
+  `x-ravel-effective-ingest-mode`, with the value `buffered` or `strict`, and
+  an OTAP stream carries it in the response metadata it opens with. An error
+  response carries none, and Remote Write, which is always strict, is
+  unchanged. The new counter `ravel_ingest_acknowledgements_total` counts
+  acknowledged writes by `signal`, `ack_mode` and `source`, the rule that
+  chose the mode: `header`, `default`, `idempotency_key` or `unknown_value`
+  (ADR-5479 decision 2, issue #5484).
+- **`stats.pruning` reports the plan route a logs scan took.** Eight fields join
+  `unplannedSegmentsOpened`: `subBoundSegments` and `subBoundNeeded`, the two
+  numbers the scan compares to decide whether it plans its small segments;
+  `subBoundPlansSkipped` and `subBoundPlansKept`, the scans each answer applied
+  to; and `scansWithFetch`, `scansWithLimitHint`, `thresholdRouteScans` and
+  `fastPathScans`. Each scan is counted once, whatever its partition count, and
+  the fields are summed per statement. The `logs_whole_object_opens` accounting
+  counter now also counts the whole-object opens of unplanned segments (issue
+  #2826). No routing decision, read or row changes (ADR-5480 decision 7, issue
+  #5489).
+- **More audit records carry an investigation receipt.** With the query audit
+  on, the record of an ES|QL statement now names the data objects it read, the
+  pending erasures, the budgets, the cost by phase and a digest of its result,
+  as a SQL record does. Analytics, exemplars and `ravel_explain_query` records
+  say how the run ended, where its window came from and what it cost, and name
+  what they cannot supply in `query.receipt.unknown`. A failed `CREATE` or
+  `DROP` records why, `capability` and `admission` refusals included. A
+  statement that fails as it runs records its cost as one total. An analytics
+  query refused for partial coverage now records `query.status` `error`, where
+  it recorded `ok`, and `query.outcome` `refused`, and keeps its cost by phase.
+  A `ravel_query_sql` or `ravel_search_logs` call that fails after its
+  statement ran now records `query.status` `error`, where it recorded `ok`. Its
+  `query.outcome` is `refused` with the new refusal `cursor_pin` when its
+  cursor no longer holds, `timeout` when its deadline passed, and `error` for a
+  result that cannot be encoded. Existing values change in one more way. An
+  ES|QL `ROW` statement, an ES|QL statement that fails before its window is
+  resolved, and a failed `CREATE` or `DROP` no longer record the query clock as
+  `query.window_start_ns` and `query.window_end_ns`: they leave both out. PromQL,
+  labels, series and Flight SQL records still name every receipt field unknown
+  apart from the fingerprint and the key id. See the audit guide, "Receipt
+  attributes" (ADR-5060 decision 8, issue #5070).
+
+### Changed
+
+- **`ravel-server` builds and reads the logs count index by default.**
+  `--count-index-build` (`RAVEL_COUNT_INDEX_BUILD`) and `--count-index-reads`
+  (`RAVEL_COUNT_INDEX_READS`) now default to on. `--count-index-build=false`
+  and `--count-index-reads=false`, or the variables set to `false`, turn them
+  off; a flag with no value still means `true`. The build runs only where an
+  index can be published: the server reads `sys/compat` once at startup, and
+  unless `didx` is active at 1 and `compaction-record` is active at 3 it logs
+  `count index build off: <reason>`, runs no builder and deducts no memory. An
+  activation made while the server runs starts the build at its next restart,
+  also for a server that was already started with `--count-index-build`. A
+  read of `sys/compat` that fails for good turns the build off until the next
+  restart and logs that line at WARN. A transient failure is retried only
+  while the startup deadline (`--startup-store-deadline`, shared with the
+  earlier startup checks) has time left, so one late in that deadline gets no
+  retry. While the build is on, 160 MiB per concurrent merge (640 MiB at the
+  default `--maintain-unit-concurrency` 4) is deducted from the merge memory
+  budget before the log part memory target is derived. A derived target
+  already at its 256 MiB floor stays there, so on such a host the builders'
+  memory adds to the process's instead of coming out of the target.
+  The server switch does not act on `ravel-cli`: a logs output re-encoded by
+  `maintain migrate --reencode-compaction-parts` keeps an index when that run
+  is given its own `--count-index-build` (issue #5396), and is scanned
+  otherwise. (ADR-5255 decisions 11 and 12, issue #5269.)
+- **The maintenance CPU pool's threads run under the idle scheduling
+  policy on Linux.** Each `ravel-maint-cpu-N` thread now sets `SCHED_IDLE`
+  on itself and then nice 19. When the kernel refuses the policy the
+  thread runs at nice 19 alone, as before, and the process logs one
+  warning. The `scatter route built the unit` line's `cpu_sched_policy`
+  reports what the threads read back: `sched_idle`, or `nice19` when the
+  policy was refused. `--maintain-unit-cpu-idle-cores` shares the pool, so
+  its steps run under the idle policy too. This changes behaviour only for
+  a process that runs with `--maintain-unit-cpu-low-priority` or
+  `--maintain-unit-cpu-idle-cores`, and both stay off by default
+  (ADR-3853 idle policy amendment, issue #5377).
+- **A scatter route unit under `--maintain-unit-cpu-budget` alone no longer
+  punches holes in the scratch it releases, and whether a unit punches is a
+  setting of its own, `ravel-server --maintain-scratch-punch auto|release|off`
+  (#5385).** The punches, one `fallocate` call per released run of fragments,
+  reached 2.5 million and more per unit and blocked other writers on the node
+  for up to 14 s (measured 2026-12-21 and 2026-12-22). `auto`, the default,
+  punches in every CPU mode but the budget alone: units with the budget off,
+  with `--maintain-unit-cpu-idle-cores` or with
+  `--maintain-unit-cpu-low-priority` punch as before, so default flags change
+  nothing. `release` and `off` hold in every CPU mode, and
+  `RAVEL_MAINTAIN_SCRATCH_PUNCH` sets the value too. Without the punch up to
+  the unit's spill peak can stay on disk until its build ends, inside the
+  scratch need admission already reserved. The `scatter route built the unit`
+  line gains `scratch_punch` (`release` or `off`), `scratch_punch_calls`,
+  `scratch_punch_bytes` and `scratch_allocated_peak_bytes`, the most scratch
+  the unit held on disk.
+- **A full log scan that reads most of each object stops probing for ranges
+  (#5398).** Under `--logs-fetch-policy cost-based` with the store cost
+  profile's rate, a full scan on the whole-segment fast path now decides its
+  read route once, from its first ranged opens, as many as it has partitions.
+  If more than half of them turn out to cover their object, as when a
+  statement reads `body`, every segment taken after the decision is read with
+  one whole-object GET instead of a probe followed by the same read. Otherwise
+  those segments route as before. Read-ahead on such a scan starts once the
+  route is decided. `byte-minimal`, `latency-first`, `request-minimal`, an explicit
+  `--logs-request-cost-bytes`, and scans with a pushed limit or a `ts` TopK
+  route and read ahead as before. Query results do not change.
+- **The per-unit compaction latency line times the catalog load.** The
+  `compaction store request latency by phase` line gains two fields.
+  `catalog_load_wall_ns` is the wall time of the unit's catalog fan-out.
+  `catalog_decode_ns_sum` is the time the logs catalog loads spent outside
+  their store GETs, summed over inputs. The loads decode on the one task that
+  drives the fan-out, so the two compare directly, while
+  `catalog_read_latency_ns_sum` adds up GETs that were in flight together
+  and does not. Metrics and spans units report 0 for `catalog_decode_ns_sum`
+  (issue #5418).
+- **The per-unit compaction latency line accounts for the time before the
+  merge.** The `compaction store request latency by phase` line gains
+  `prespill_wall_ns`, the wall time from the unit's planning LIST to its
+  `rlog merge read mode` line, and thirteen `prespill_<what>_wall_ns` fields
+  that, with `catalog_load_wall_ns`, split it into consecutive intervals: the
+  listing, the commit record reads, admission and the claim, and each step
+  between the catalog load and the read mode. Metrics and spans units report
+  0 for the six intervals only the logs merge has (issue #5418).
+- **Planning a large logs compaction does less work and uses the unit's core
+  share.** The merge plan reads each input's stream directory once, where it
+  looked up every merged stream in every input. From 65,536 pairs of a merged
+  stream and an input that carries it, it prices the streams on up to the
+  unit's core share of threads, off the async worker threads and under the
+  unit's CPU permits when it has a budget. The plan and the published segments
+  are the same. The `rlog merge read mode` line gains `plan_stream_workers`,
+  the workers the pricing was split over, and the plan's directory reads now
+  count in `prespill_plan_row_groups_wall_ns` alone, not in
+  `prespill_plan_streams_wall_ns` as well (issue #5418).
+- **`ravel-server` takes the scatter spill's group memory as a flag.**
+  `--maintain-scatter-group-memory-bytes` bounds the summed decode estimates
+  of the inputs one spill worker reads as one group. It is a measurement
+  setting for sweeps. Omitted, each unit derives the smaller of 512 MiB and its
+  memory ceiling divided by its spill workers. A set value shows on the
+  `scatter route built the unit` line as `group_memory_bytes` with
+  `group_memory_bound="configured"`. A unit whose ceiling cannot hold one
+  spill worker at that value is built by the two-level merge. Startup refuses
+  a value below 1 MiB or above the 20 GiB merge cursor budget, and the flag
+  with `--no-maintain-rlog-scatter`, with no scratch directory, or in a
+  process that does not run the maintenance loop (issue #5419).
+- **The default group memory of the scatter route's spill changed from 256 MiB
+  to 512 MiB, and `ravel-server --maintain-scatter-group-memory-bytes
+  268435456` restores the old one.** A logs compaction unit now spills in fewer,
+  larger groups. A unit whose memory ceiling divided by its spill workers is
+  under 512 MiB uses that share instead, and no unit is sized for a different
+  spill worker count; a small unit that now cuts fewer groups than that count
+  runs one worker per group. Where that share is under 256 MiB the flag would
+  lower the count, so leave it unset there. Measured 2026-12-23 on Google Cloud Storage, on one
+  full-hour logs unit of 140,637,919 rows at 3 spill workers, the spill and
+  build took 752.3 s against 796.2 s, wrote 16.97 GB of scratch against
+  19.52 GB, and held 276 MB of tracked spill memory at its peak against 178 MB.
+  The published segments are the same bytes (issue #5419).
+- **A compaction unit's catalog load no longer waits on its slowest read.**
+  The load of a unit's input catalogs took them in input order, so one slow
+  read held up every finished load behind it and new reads stopped starting.
+  Loads now start as soon as any other finishes, up to the unit's metadata
+  read width in flight, and at most four times that many
+  finished catalogs wait for an earlier input. The logs and spans force 2
+  re-encodes load the same way. The requests, the merge order and the parts
+  written do not change. When several inputs fail to load, the error is that
+  of the lowest input among the failures seen by the time the first one ends
+  the load. The `compaction store request latency by phase` line gains
+  `catalog_load_in_flight_max`, the largest number of catalog loads in flight
+  at once (issue #5420).
+- **The width of a compaction unit's small metadata reads can be set on its
+  own.** `--maintain-metadata-read-concurrency N` sets how many commit record
+  reads, and then how many input catalog loads, a compaction unit keeps in
+  flight, from 1 to 1024. The merge's block reads stay at
+  `input_read_concurrency`, 32, either way. The entry on this flag's default
+  says what an unset flag gives and what was measured. Startup logs the
+  resolved value, and the `compaction store request latency by phase` line
+  gains `record_reads_in_flight_max`, the largest number of commit record reads
+  in flight at once (issue #5420).
+- **The default of `ravel-server --maintain-metadata-read-concurrency` changed
+  from 32 to 128, and `--maintain-metadata-read-concurrency 32` restores the
+  old one.** A process that runs the maintenance loop now keeps up to 128 of a
+  compaction unit's commit record reads, and then up to 128 of its input
+  catalog loads, in flight. Measured 2026-12-23 on Google Cloud Storage, on one
+  replayed full-hour logs unit of 12,491 inputs, the catalog load took 8.7 s at
+  128 against 35.3 s at 32, and the whole unit 763.6 s against 798.1 s. While
+  the catalogs load, each unit holds up to 128 footer reads (16 MiB for logs, 8
+  MiB for metrics and spans) and up to 512 loaded catalogs that wait for an
+  earlier input's. The merge's block reads stay at 32, and `ravel-cli` does not
+  change. Startup logs the width with `source="derived"` for the default and
+  `source="flag"` for a given value (issue #5420).
+- **The RLOG writer stages a block's bloom tokens with fewer hash probes.**
+  Each block's bloom builder now remembers up to 16,384 recently staged keys,
+  not 512, and hashes a short key in one call. Nothing stored changes: a
+  block's bloom holds the same bits. On the
+  `scatter route built the unit` line `bloom_keys_cached` rises and
+  `bloom_probes` falls by the same amount, while `bloom_keys`, `bloom_staged`
+  and `bloom_hashed` stay as they were. A builder holds 94,208 more bytes
+  while it stages (issue #5421).
+- **The scatter route's built line splits its bloom time by stage.** The
+  `scatter route built the unit` line now divides `encode_sections_bloom_ns`
+  into `encode_sections_bloom_gather_ns`, `encode_sections_bloom_feed_ns`,
+  `encode_sections_bloom_finish_ns` and
+  `encode_sections_bloom_section_encode_ns`, which add to it, and reports
+  `bloom_short_texts`, the text values of at most 64 bytes fed to the block
+  blooms. The segments' bytes are unchanged. The encode reads its clock three
+  more times per block (issue #5421).
+- **ASCII text is split into words eight bytes at a time.** The word tokenizer
+  behind the RLOG and RSPAN blooms, the count index and `has_word` classifies
+  ASCII text eight bytes per step and passes a token with no uppercase letter
+  on without copying it. Its tokens are the same, so nothing stored or
+  returned changes and the tokenizer identifier does not move. On the
+  synthetic blocks of the bloom staging bench a block's bloom takes about a
+  fifth less CPU to build; values of a few bytes tokenize slower than before
+  (issue #5421).
+- **The scatter spill's log line splits its workers' time by stage.** The
+  `scatter spill wrote the unit's rows to scratch` line gains
+  `decode_ns_sum`, `partition_ns_sum` and `push_ns_sum`: the time spent
+  decoding inputs, partitioning rows by stream and pushing them to scratch,
+  each summed over the spill's workers. None of them counts the wait for a
+  fetch, which stays in `fetch_wait_ns`, or for a CPU budget permit. The
+  `scatter route built the unit` line repeats them as `spill_decode_ns_sum`,
+  `spill_partition_ns_sum` and `spill_push_ns_sum` (issue #5422).
+- **The scatter spill gathers a decoded log block with less CPU.** Each stream
+  run's rows now visit only the attribute columns that can give the run a cell,
+  and not every column of the object on every row. A block with an `attrs_raw`
+  page is gathered as before, and the published bytes are unchanged. On the
+  synthetic cluster fixture the whole spill stage took 0.243 us less CPU per
+  input row; no production unit has been measured yet (issue #5422).
+- **A compaction unit deferred after reading its commit records no longer
+  reads them again on its next attempt.** When unit admission defers a logs or
+  audit unit that has read its commit records, the process keeps them in
+  memory, for at most 4 units and 64 MiB. The unit's next attempt lists the
+  bucket as before and uses the kept records only when the commit record keys
+  it would read are exactly the ones they were read for; otherwise it reads
+  every record from the store. The `compaction store request latency by phase`
+  line gains `record_reads_reused`, and the warn line of a deferral after the
+  read gains `kept_records`. No time saving has been measured on a live node
+  yet (issue #5446).
+- **With the count index on by default, a deployment on IAM templates copied
+  before 0.39.1 should add the `t/*/l/cidx/*` grants.** Query answers stay
+  correct without them, but the index does nothing. Without the Maintain
+  write, the build pays its CPU and memory and every index PUT is refused.
+  Without the Query read, every index read is refused and its output scanned.
+  Without the Maintain list, retention and the sweeps warn on every pass and
+  keep each logs tombstone until the list is allowed. `deploy/iam/README.md`
+  lists each call and its grant (issue #5464).
+
 ## [0.39.1] - 2026-12-25
 
 ### Fixed
