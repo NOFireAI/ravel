@@ -382,6 +382,18 @@ run_query "$q01"
 check "query count: a response with no stats.countIndex writes no such key" \
   eq "$(last_stats | jq -c '[has("countIndex"), .s3GetRequests]')" '[false,10]'
 
+# ADR-1195's aggregate partition amendment: the planned count and the rule
+# outcome. Catches: a copy that drops or renames either field, or writes a
+# key when the server sent none.
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"partitions":{"planned":64,"outcome":"aggregate"},"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}]}}'
+run_query "$q01"
+check "query count: stats line carries stats.partitions verbatim beside the other fields" \
+  eq "$(last_stats | jq -c '[.partitions, .s3GetRequests]')" '[{"planned":64,"outcome":"aggregate"},2]'
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},'"$PHASES"'}'
+run_query "$q01"
+check "query count: a response with no stats.partitions writes no such key" \
+  eq "$(last_stats | jq -c '[has("partitions"), .s3GetRequests]')" '[false,10]'
+
 # The rows of every answered call, for kit/compare-rows. Catches: the count
 # recorded and the rows dropped, a line keyed by another call than the stats
 # line's, and cells rewritten the way stdout escapes them (a tab, a null).

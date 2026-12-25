@@ -483,6 +483,10 @@ A `stats.jsonl` line carries these fields:
   blocks the scan decoded, when the response carries it as a number. A count
   the count index fully covers leaves it at 0; S3 reads its body-page figure
   from it (ADR-5255 decision 11).
+- `partitions`: the response's `stats.partitions` object, unchanged: `planned`,
+  the SQL partition count the statement planned at, and `outcome`, the
+  aggregate partition rule's verdict (`aggregate`, `held` or `unclassified`,
+  ADR-1195). The key is absent when the response has no such object.
 - `countIndex`: the response's `stats.countIndex` object, unchanged. The key is
   absent when the response has no such object, which is how the server answers
   a statement that planned no count-index read. S3 reads these from it
