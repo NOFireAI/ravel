@@ -5750,7 +5750,7 @@ impl SqlExecutor {
     /// [`Self::analyzed_classification_plan`] for SQL text, with any error
     /// read as `None`, as the unit tests below call it.
     #[cfg(test)]
-    async fn sql_classification_plan(
+    pub(crate) async fn sql_classification_plan(
         &self,
         tenant_hash: TenantHash,
         sql: &str,
@@ -8112,7 +8112,7 @@ fn collect_aggregate_exprs(
 /// aggregate, GROUP BY key, or DISTINCT key anywhere, including inside a
 /// subquery, makes the whole query not exact -- `repartition_aggregations` is
 /// one session-wide knob, not a per-node choice.
-fn plan_is_exact_typed(plan: &LogicalPlan) -> bool {
+pub(crate) fn plan_is_exact_typed(plan: &LogicalPlan) -> bool {
     let mut aggregates = Vec::new();
     let mut distincts = Vec::new();
     collect_aggregate_exprs(plan, &mut aggregates, &mut distincts);
