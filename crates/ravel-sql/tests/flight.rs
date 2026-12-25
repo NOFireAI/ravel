@@ -1450,6 +1450,706 @@ async fn a_successful_flight_statement_records_the_callers_subject() {
 }
 
 // ---------------------------------------------------------------------------
+// The audit record's investigation receipt (ADR-5060 decision 8)
+// ---------------------------------------------------------------------------
+//
+// Every record below is written by the service through a required-mode pipeline
+// and read back off the store.
+
+/// The audit token key the receipt keys of these tests derive from.
+const RECEIPT_TOKEN_KEY: [u8; 32] = [9; 32];
+/// The rows of [`long_specs`], which the plan emits in more than one batch.
+const LONG_ROWS: usize = 20_000;
+/// DataFusion's batch size, which the first batch of [`LONG_QUERY`] fills.
+const FIRST_BATCH_ROWS: usize = 8_192;
+const LONG_QUERY: &str = "SELECT ts, value FROM samples ORDER BY ts";
+
+/// One series of [`LONG_ROWS`] distinct samples.
+fn long_specs() -> Vec<SegSpec> {
+    let samples = (1..=LONG_ROWS as i64).map(|i| (i, i as f64)).collect();
+    vec![SegSpec::new(
+        10,
+        1,
+        1,
+        vec![SeriesSpec::new("cpu", samples)],
+    )]
+}
+
+/// A required-mode pipeline over `store`, behind the sink that holds the
+/// receipt keys, as the server installs one.
+fn receipt_sink(store: &Arc<dyn ObjectStoreBackend>) -> Arc<dyn ravel_maintain::QueryAuditSink> {
+    let config = ravel_maintain::AuditPipelineConfig {
+        max_batch: 1,
+        max_age: Duration::from_millis(5),
+        shard: ravel_maintain::QUERY_AUDIT_SHARD,
+        audit_mode: ravel_maintain::AuditMode::Required,
+        channel_capacity: 64,
+    };
+    Arc::new(ravel_maintain::ReceiptSink::new(
+        Arc::new(ravel_maintain::AuditPipeline::spawn(
+            Arc::clone(store),
+            config,
+        )),
+        Arc::new(ravel_maintain::ReceiptKeys::derive(&RECEIPT_TOKEN_KEY)),
+        None,
+    ))
+}
+
+/// A service over `executor` whose records carry keyed receipts.
+fn receipt_service(
+    executor: &Arc<ravel_sql::SqlExecutor>,
+    clock: &Arc<util::flight_harness::TestClock>,
+    store: &Arc<dyn ObjectStoreBackend>,
+    tenant: &TenantId,
+) -> RavelFlightSqlService {
+    RavelFlightSqlService::new(
+        Arc::clone(executor),
+        TestAuth::new(&[("acme", tenant)]),
+        Arc::clone(clock) as Arc<dyn FlightClock>,
+        FlightSqlConfig {
+            max_deadline: Duration::from_secs(30),
+            ..FlightSqlConfig::default()
+        },
+        Arc::new(NoopQueryCostRecorder),
+        QueryAdmissionController::shared(QueryConcurrencyLimit::Unlimited),
+    )
+    .with_audit_sink(receipt_sink(store))
+}
+
+/// A harness over `store` whose records carry keyed receipts.
+async fn receipt_harness(
+    store: Arc<dyn ObjectStoreBackend>,
+    tenant: &TenantId,
+    seg_specs: &[SegSpec],
+) -> Harness {
+    let mut harness = Harness::build(store, &[(tenant, seg_specs)]).await;
+    harness.service = receipt_service(&harness.executor, &harness.clock, &harness.store, tenant);
+    harness
+}
+
+/// The one audit record of `tenant`, waited for: a cancelled stream submits
+/// its record on a detached task.
+async fn one_audit_record(
+    store: &dyn ObjectStoreBackend,
+    tenant: &TenantId,
+) -> ravel_logseg::LogRecord {
+    for _ in 0..400 {
+        let mut audit = read_query_audit(store, &tenant.hash()).await;
+        if let Some(row) = audit.pop() {
+            assert!(audit.is_empty(), "one statement writes one record");
+            return row;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("no audit record within two seconds");
+}
+
+fn decoded_ticket(service: &RavelFlightSqlService, ticket: &Ticket) -> FlightTicket {
+    FlightTicket::decode(
+        &statement_ticket(ticket).statement_handle,
+        service.ticket_key(),
+    )
+    .expect("the service's own ticket")
+}
+
+/// The object-set digest of `ticket`'s pins, as the record writes it.
+fn pins_digest(ticket: &FlightTicket) -> String {
+    hex::encode(ravel_maintain::receipt::object_set_digest(
+        ticket
+            .segments
+            .iter()
+            .map(|pin| pin.data_object_key.as_str()),
+    ))
+}
+
+/// The result digest of the first `rows` rows of `sql`'s HTTP answer, as the
+/// record writes it.
+async fn http_digest(
+    executor: &ravel_sql::SqlExecutor,
+    tenant: &TenantId,
+    sql: &str,
+    rows: usize,
+) -> String {
+    let http = executor
+        .execute(tenant.hash(), &request(sql))
+        .await
+        .expect("http execute");
+    let keys = ravel_maintain::ReceiptKeys::derive(&RECEIPT_TOKEN_KEY).for_tenant(&tenant.hash());
+    let digest = ravel_sql::result_digest::digest_output(keys.result, &http.output, Some(rows))
+        .await
+        .expect("digest");
+    assert_eq!(digest.rows, rows as u64, "the HTTP answer has the rows");
+    format!("v1:{}", hex::encode(digest.digest))
+}
+
+/// `row`'s attributes under `names`, for one comparison of several values.
+fn attrs<'a, const N: usize>(
+    row: &'a ravel_logseg::LogRecord,
+    names: [&str; N],
+) -> [Option<&'a str>; N] {
+    names.map(|name| str_attr(row, name))
+}
+
+/// How a record says its statement ended.
+const ENDED: [&str; 3] = ["query.status", "query.outcome", "query.refusal"];
+/// What a record says of the result.
+const RESULT: [&str; 4] = [
+    "query.result.state",
+    "query.result.rows",
+    "query.result.digest.rows",
+    "query.result.digest",
+];
+
+/// Pull `stream` until it has yielded one record batch, and return its rows.
+/// The first item is the schema message, which holds none.
+async fn pull_one_batch(stream: &mut util::flight_harness::DoGetRawStream) -> usize {
+    use datafusion::arrow::ipc::root_as_message;
+    loop {
+        let item = stream
+            .next()
+            .await
+            .expect("a batch before the end")
+            .expect("a batch before any error");
+        let message = root_as_message(&item.data_header).expect("data header");
+        if let Some(layout) = record_batch_layout(&message) {
+            return layout.length;
+        }
+    }
+}
+
+/// The window of a Flight statement lives in its pinned ticket: the record
+/// says so and carries neither window key, on a statement that answered and on
+/// one that failed. Everything else the record cannot supply is named, so no
+/// field is silently missing.
+///
+/// FLIP: passing the basis `None` with `0, 0` bounds, or the basis `request`,
+/// writes both window keys and fails here.
+#[tokio::test]
+async fn a_flight_statement_records_no_fabricated_window() {
+    let tenant = tenant_id("acme");
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let harness = receipt_harness(store, &tenant, &specs()).await;
+    let ticket = harness
+        .get_flight_info("acme", QUERY)
+        .await
+        .expect("flight info");
+    harness.do_get("acme", &ticket).await.expect("do get");
+
+    let row = one_audit_record(harness.store.as_ref(), &tenant).await;
+    assert_eq!(str_attr(&row, "query.window.basis"), Some("pinned"));
+    for key in ["query.window_start_ns", "query.window_end_ns"] {
+        assert!(
+            !row.attrs.iter().any(|(name, _)| name == key),
+            "{key} is left off: {:?}",
+            row.attrs
+        );
+    }
+    assert_eq!(
+        str_attr(&row, "query.receipt.unknown"),
+        Some(
+            "budgets.exceeded,budgets.report,cost.basis,objects.samples.head,result.unstable,\
+             strategy,strategy.count_index"
+        ),
+        "every other field is on the record"
+    );
+}
+
+/// The record names the objects the ticket pins, not the ones a resolve at
+/// `DoGet` would return: a commit between the two RPCs changes nothing.
+///
+/// FLIP: a digest over all but the first pin fails here.
+#[tokio::test]
+async fn a_flight_record_carries_the_pinned_object_set_digest() {
+    let tenant = tenant_id("acme");
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let harness = receipt_harness(store, &tenant, &specs()).await;
+    let at_pin = harness
+        .executor
+        .execute(tenant.hash(), &request(QUERY))
+        .await
+        .expect("http execute");
+    let ticket = harness
+        .get_flight_info("acme", QUERY)
+        .await
+        .expect("flight info");
+    let extra = SegSpec::new(30, 1, 3, vec![SeriesSpec::new("cpu", vec![(400, 4.0)])]);
+    util::publish_segment(harness.store.as_ref(), &tenant, 99, &extra).await;
+    harness.do_get("acme", &ticket).await.expect("do get");
+
+    let pins = pins_digest(&decoded_ticket(&harness.service, &ticket));
+    assert_eq!(
+        pins,
+        hex::encode(
+            ravel_maintain::receipt::ObjectSet::of(at_pin.segment_set.iter().map(String::as_str))
+                .digest
+        ),
+        "the SQL receipt of the same snapshot has the same digest"
+    );
+    let row = one_audit_record(harness.store.as_ref(), &tenant).await;
+    assert_eq!(
+        attrs(
+            &row,
+            [
+                "query.objects.digest",
+                "query.objects.count",
+                "query.objects.samples.digest",
+                "query.objects.samples.count",
+                "query.erasure.count",
+                "query.coverage",
+            ]
+        ),
+        [
+            Some(pins.as_str()),
+            Some("2"),
+            Some(pins.as_str()),
+            Some("2"),
+            Some("0"),
+            Some("complete"),
+        ]
+    );
+}
+
+/// A result of several batches is digested whole, and its digest is the one
+/// the HTTP surface records for the same rows.
+///
+/// FLIP: finalising the digest after the first batch covers 8,192 of the
+/// 20,000 rows and fails here; so does digesting the first batch twice.
+#[tokio::test]
+async fn a_completed_flight_stream_digests_every_batch() {
+    let tenant = tenant_id("acme");
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let harness = receipt_harness(store, &tenant, &long_specs()).await;
+    let ticket = harness
+        .get_flight_info("acme", LONG_QUERY)
+        .await
+        .expect("flight info");
+    let batches = harness.do_get("acme", &ticket).await.expect("do get");
+    assert!(batches.len() > 1, "the result spans batches");
+
+    let row = one_audit_record(harness.store.as_ref(), &tenant).await;
+    let digest = http_digest(&harness.executor, &tenant, LONG_QUERY, LONG_ROWS).await;
+    assert_eq!(attrs(&row, ENDED), [Some("ok"), Some("ok"), None]);
+    assert_eq!(
+        attrs(&row, RESULT),
+        [
+            Some("complete"),
+            Some("20000"),
+            Some("20000"),
+            Some(digest.as_str()),
+        ]
+    );
+}
+
+/// A client that drops the stream after its first batch: the record says the
+/// result is incomplete, counts and digests exactly that batch, and still names
+/// the objects the ticket pinned.
+///
+/// FLIP: recording the drop as a finished stream says `complete` and `ok`;
+/// recording it as a failed one says `error`. Both fail here.
+#[tokio::test]
+async fn a_cancelled_flight_stream_records_an_incomplete_result() {
+    let tenant = tenant_id("acme");
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let harness = receipt_harness(store, &tenant, &long_specs()).await;
+    let ticket = harness
+        .get_flight_info("acme", LONG_QUERY)
+        .await
+        .expect("flight info");
+    let mut stream = harness
+        .do_get_stream("acme", &ticket)
+        .await
+        .expect("do get");
+    assert_eq!(pull_one_batch(&mut stream).await, FIRST_BATCH_ROWS);
+    drop(stream);
+
+    let row = one_audit_record(harness.store.as_ref(), &tenant).await;
+    let digest = http_digest(&harness.executor, &tenant, LONG_QUERY, FIRST_BATCH_ROWS).await;
+    let pins = pins_digest(&decoded_ticket(&harness.service, &ticket));
+    assert_eq!(attrs(&row, ENDED), [Some("error"), Some("canceled"), None]);
+    assert_eq!(
+        attrs(&row, RESULT),
+        [
+            Some("incomplete"),
+            Some("8192"),
+            Some("8192"),
+            Some(digest.as_str()),
+        ]
+    );
+    assert_eq!(
+        attrs(&row, ["query.objects.digest", "query.objects.count"]),
+        [Some(pins.as_str()), Some("1")]
+    );
+    assert_eq!(
+        str_attr(&row, "query.receipt.unknown"),
+        Some(
+            "budgets.exceeded,budgets.report,cost.basis,coverage,objects.samples.head,\
+             result.unstable,strategy,strategy.count_index"
+        )
+    );
+}
+
+/// A stream that fails after its first batch, here because the ticket's
+/// deadline passes under it: outcome `error`, and the same incomplete result a
+/// cancelled stream records. The batch the deadline withheld is not counted.
+///
+/// FLIP: digesting a batch before the deadline check counts 16,384 rows.
+#[tokio::test]
+async fn a_flight_stream_failing_midway_records_an_incomplete_result() {
+    let tenant = tenant_id("acme");
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let harness = receipt_harness(store, &tenant, &long_specs()).await;
+    let ticket = harness
+        .get_flight_info("acme", LONG_QUERY)
+        .await
+        .expect("flight info");
+    let mut stream = harness
+        .do_get_stream("acme", &ticket)
+        .await
+        .expect("do get");
+    assert_eq!(pull_one_batch(&mut stream).await, FIRST_BATCH_ROWS);
+    harness.clock.advance(31_000_000_000);
+    let status = stream
+        .next()
+        .await
+        .expect("an item")
+        .expect_err("the deadline passed");
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+
+    let row = one_audit_record(harness.store.as_ref(), &tenant).await;
+    let digest = http_digest(&harness.executor, &tenant, LONG_QUERY, FIRST_BATCH_ROWS).await;
+    assert_eq!(attrs(&row, ENDED), [Some("error"), Some("error"), None]);
+    assert_eq!(
+        attrs(&row, RESULT),
+        [
+            Some("incomplete"),
+            Some("8192"),
+            Some("8192"),
+            Some(digest.as_str()),
+        ]
+    );
+}
+
+/// A statement that fails before it has a stream records why, and what its
+/// ticket pinned: once for a segment that is gone, which is an error, and once
+/// for a budget the ticket carries, which is a refusal with its code. Neither
+/// has a result, and neither carries a window.
+///
+/// FLIP: leaving the receipt off the pre-stream exit loses every asserted
+/// field; classifying every failure as `error` fails the second leg.
+#[tokio::test]
+async fn a_flight_error_before_the_stream_records_its_outcome_and_the_ticket_receipt() {
+    let ceiling = ravel_query::EngineConfig::default();
+    let requests = match ceiling.max_s3_requests {
+        ravel_query::RequestLimit::Bounded(max) => max.to_string(),
+        ravel_query::RequestLimit::Unlimited => "unlimited".to_string(),
+    };
+    let bytes = match ceiling.max_bytes_scanned {
+        ravel_query::ByteLimit::Bounded(max) => max.to_string(),
+        ravel_query::ByteLimit::Unlimited => "unlimited".to_string(),
+    };
+    let segments = ceiling.max_segments;
+    let one_byte = ravel_query::RequestBudgets {
+        max_bytes_scanned: Some(ravel_query::ByteLimit::Bounded(1)),
+        max_store_requests: None,
+        max_segments: None,
+    };
+    for (gone, budgets, code, ended, requested, enforced) in [
+        (
+            true,
+            None,
+            tonic::Code::Unavailable,
+            [Some("error"), Some("error"), None],
+            None,
+            format!("bytes={bytes},requests={requests},segments={segments}"),
+        ),
+        (
+            false,
+            Some(one_byte),
+            tonic::Code::FailedPrecondition,
+            [Some("error"), Some("refused"), Some("budget_bytes")],
+            Some("bytes=1"),
+            format!("bytes=1,requests={requests},segments={segments}"),
+        ),
+    ] {
+        let tenant = tenant_id("acme");
+        let plan = if gone {
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::Get, ScriptedFault::NotFoundBlip)
+                    .with_key_contains("/m/l0/")
+                    .with_occurrence(Occurrence::Always),
+            )
+        } else {
+            FaultPlan::empty()
+        };
+        let faulted = Arc::new(ravel_object_store::fault::FaultStore::new(
+            MemoryStore::new(),
+            plan,
+        ));
+        let store: Arc<dyn ObjectStoreBackend> = Arc::clone(&faulted) as _;
+        let harness = receipt_harness(store, &tenant, &specs()).await;
+        let minted = harness
+            .get_flight_info("acme", QUERY)
+            .await
+            .expect("flight info reads no segment");
+        let mut pinned = decoded_ticket(&harness.service, &minted);
+        pinned.budgets = budgets;
+        let ticket = Ticket::new(
+            TicketStatementQuery {
+                statement_handle: pinned
+                    .encode(harness.service.ticket_key())
+                    .expect("encode")
+                    .into(),
+            }
+            .as_any()
+            .encode_to_vec(),
+        );
+        let Err(status) = harness.do_get_stream("acme", &ticket).await else {
+            panic!("the statement fails before it has a stream");
+        };
+        assert_eq!(status.code(), code);
+        assert_eq!(
+            faulted.fault_count(Op::Get, FaultKind::NotFoundBlip) > 0,
+            gone,
+            "the fault fired on the leg that has one"
+        );
+
+        let row = one_audit_record(harness.store.as_ref(), &tenant).await;
+        let pins = pins_digest(&pinned);
+        assert_eq!(attrs(&row, ENDED), ended);
+        assert_eq!(attrs(&row, RESULT), [Some("none"), None, None, None]);
+        let unknown = "budgets.exceeded,budgets.report,cost.basis,coverage,\
+                           objects.samples.head,strategy,strategy.count_index";
+        assert_eq!(str_attr(&row, "query.receipt.unknown"), Some(unknown));
+        assert_eq!(
+            attrs(
+                &row,
+                [
+                    "query.window.basis",
+                    "query.window_start_ns",
+                    "query.window_end_ns",
+                    "query.objects.digest",
+                    "query.objects.count",
+                    "query.erasure.count",
+                    "query.budgets.requested",
+                    "query.budgets.enforced",
+                ]
+            ),
+            [
+                Some("pinned"),
+                None,
+                None,
+                Some(pins.as_str()),
+                Some("2"),
+                Some("0"),
+                requested,
+                Some(enforced.as_str()),
+            ]
+        );
+    }
+}
+
+/// Write one RSEG segment of `metric` on `shard` and publish its commit record.
+async fn publish_on_shard(
+    store: &dyn ObjectStoreBackend,
+    tenant: &TenantId,
+    shard: u32,
+    samples: &[(i64, f64)],
+) {
+    use ravel_commit::publish::{self, RetryPolicy};
+    use ravel_commit::{keys, record};
+    use ravel_segment::{IngestBounds, SegmentIdentity, SegmentWriter, SeriesInput};
+    use ravel_types::{Sample, SeriesId, Signal};
+
+    let writer_id = uuid::Uuid::from_u128(5_070 + u128::from(shard));
+    let written = SegmentWriter::write(
+        vec![SeriesInput {
+            series_id: SeriesId(util::series_id_for(tenant, "cpu")),
+            labels: util::labels_for("cpu"),
+            samples: samples
+                .iter()
+                .map(|&(ts_ns, value)| Sample { ts_ns, value })
+                .collect(),
+        }],
+        SegmentIdentity {
+            tenant_hash: tenant.hash().0,
+            shard,
+            writer_id: writer_id.to_string(),
+            writer_epoch: 1,
+            writer_seq: 1,
+        },
+        IngestBounds {
+            min_ingest_ts_ns: 0,
+            max_ingest_ts_ns: 0,
+        },
+    )
+    .expect("write segment");
+    let commit = record::build(record::NewCommitRecord {
+        tenant_hash: tenant.hash(),
+        signal: Signal::Metrics,
+        shard,
+        writer_id,
+        writer_epoch: 1,
+        writer_seq: 1,
+        object_size: written.bytes.len() as u64,
+        content_hash: written.summary.blake3,
+        sample_count: written.summary.sample_count,
+        series_count: written.summary.series_count,
+        min_event_ts_ns: written.summary.min_event_ts_ns,
+        max_event_ts_ns: written.summary.max_event_ts_ns,
+        min_ingest_ts_ns: written.summary.min_event_ts_ns,
+        max_ingest_ts_ns: written.summary.max_event_ts_ns,
+        segment_format_version: 1,
+        created_unix_ns: 10 + i64::from(shard),
+        ingest_hour_bucket: 0,
+    })
+    .expect("commit record");
+    store
+        .put(
+            &keys::reconstruct_data_key(&commit).expect("data key"),
+            written.bytes,
+            ravel_object_store::PutOptions::default(),
+        )
+        .await
+        .expect("put data object");
+    publish::publish(store, &commit, &RetryPolicy::default())
+        .await
+        .expect("publish");
+}
+
+/// A statement fanned out to two workers, one shard's slice each: its one
+/// record digests both shards' objects. The worker listener writes no record
+/// and serves two slices, so the fan-out happened.
+///
+/// FLIP: a digest over one slice ticket's pins counts 1 and fails here.
+#[tokio::test]
+async fn a_distributed_statement_digests_the_whole_pinned_set_not_one_slice() {
+    use arrow_flight::flight_service_server::FlightServiceServer;
+    use ravel_sql::{
+        DistributedFlightConfig, FlightListenerRole, SqlConfig, SqlExecutor, SqlTicketKeys,
+        StaticWorkerEndpoints,
+    };
+
+    const SQL: &str = "SELECT ts, value FROM samples ORDER BY ts";
+    let keys = || SqlTicketKeys::from_file_key(b"issue 5070 receipt file key");
+    let tenant = tenant_id("acme");
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    publish_on_shard(store.as_ref(), &tenant, 0, &[(100, 1.0), (200, 2.0)]).await;
+    publish_on_shard(store.as_ref(), &tenant, 1, &[(300, 3.0)]).await;
+    let catalog = ravel_catalog::Catalog::new(
+        Arc::clone(&store),
+        ravel_catalog::CatalogConfig {
+            shard_count: 2,
+            ..ravel_catalog::CatalogConfig::default()
+        },
+    )
+    .expect("catalog");
+    let executor = Arc::new(SqlExecutor::new(
+        Arc::new(catalog),
+        ravel_query::SegmentFetcher::new(Arc::clone(&store)),
+        ravel_query::LogSegmentFetcher::new(Arc::clone(&store)),
+        ravel_sql::SpanSegmentFetcher::new(Arc::clone(&store)),
+        SqlConfig::default(),
+        1 << 30,
+    ));
+    let clock = util::flight_harness::TestClock::at(NOW_NS);
+
+    let slices = Arc::new(CapturingRecorder::default());
+    let worker = RavelFlightSqlService::new(
+        Arc::clone(&executor),
+        TestAuth::new(&[]),
+        Arc::clone(&clock) as Arc<dyn FlightClock>,
+        FlightSqlConfig::default(),
+        Arc::clone(&slices) as Arc<dyn QueryCostRecorder>,
+        QueryAdmissionController::shared(QueryConcurrencyLimit::Unlimited),
+    )
+    .with_ticket_keys(keys())
+    .with_audit_sink(receipt_sink(&store))
+    .with_listener_role(FlightListenerRole::SliceOnly);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let location = format!("http://{}", listener.local_addr().expect("addr"));
+    let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(FlightServiceServer::new(worker))
+            .serve_with_incoming_shutdown(
+                tonic::transport::server::TcpIncoming::from(listener),
+                async {
+                    let _ = stopped.await;
+                },
+            )
+            .await
+            .expect("serve");
+    });
+
+    let service = receipt_service(&executor, &clock, &store, &tenant)
+        .with_ticket_keys(keys())
+        .with_distributed_scan(DistributedFlightConfig {
+            workers: Arc::new(StaticWorkerEndpoints::new([location])),
+            thresholds: ravel_query::distrib::partition::DistribThresholds {
+                min_store_bytes: 0,
+                min_segments: 2,
+                max_parallel_slices: 8,
+            },
+            shared_ticket_key: None,
+        });
+    let harness = Harness {
+        service,
+        executor,
+        clock,
+        store,
+    };
+    let ticket = harness
+        .get_flight_info("acme", SQL)
+        .await
+        .expect("flight info");
+    let batches = harness.do_get("acme", &ticket).await.expect("do get");
+    assert_eq!(
+        batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        3,
+        "both shards' rows"
+    );
+    let _ = shutdown.send(());
+    served.await.expect("worker task");
+    assert_eq!(
+        slices.calls.lock().expect("recorder mutex").len(),
+        2,
+        "the worker served one slice per shard"
+    );
+
+    let row = one_audit_record(harness.store.as_ref(), &tenant).await;
+    let pins = pins_digest(&decoded_ticket(&harness.service, &ticket));
+    let digest = http_digest(&harness.executor, &tenant, SQL, 3).await;
+    assert_eq!(
+        attrs(
+            &row,
+            [
+                "query.objects.digest",
+                "query.objects.count",
+                "query.objects.samples.digest",
+                "query.objects.samples.count",
+            ]
+        ),
+        [
+            Some(pins.as_str()),
+            Some("2"),
+            Some(pins.as_str()),
+            Some("2"),
+        ]
+    );
+    assert_eq!(
+        attrs(&row, RESULT),
+        [
+            Some("complete"),
+            Some("3"),
+            Some("3"),
+            Some(digest.as_str())
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Per-query cost recording (ADR-0044 section 4)
 // ---------------------------------------------------------------------------
 
