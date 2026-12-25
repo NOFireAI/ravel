@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ravel_query::{
-    ByteLimit, EngineConfig, PhaseAccounting, QueryError, RequestLimit, request_budget_exceeded,
+    ByteLimit, EngineConfig, PhaseAccounting, QueryError, ReadBound, RequestLimit,
+    request_budget_exceeded,
 };
 
 use crate::error::SqlError;
@@ -140,6 +141,224 @@ impl ScanBudget {
             });
         }
         Ok(())
+    }
+}
+
+/// What a logs scan's reads not yet issued will still take from the
+/// statement's request and byte budgets, shared by the scan's partitions
+/// (ADR-2677, wanted-bytes amendment). A suffix probe and its ranges are
+/// admitted only out of what this leaves ([`ScanBudget::reserve_probe`]).
+#[derive(Debug, Default)]
+pub(crate) struct ReadReservations {
+    state: Mutex<Reserved>,
+}
+
+#[derive(Debug, Default)]
+struct Reserved {
+    /// The reads every live [`ReadHold`] still promises.
+    promised: ReadBound,
+    /// Live holds whose reads have no known bound.
+    unbounded: u64,
+    /// What the statement issues after the scan, `None` until
+    /// [`ReadReservations::set_owed_after`] and wherever it has no bound.
+    owed_after: Option<ReadBound>,
+    /// Whether a probe was admitted, so the scan may issue more than its
+    /// whole reads would.
+    probed: bool,
+}
+
+impl ReadReservations {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Reserved> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn promised(&self) -> ReadBound {
+        self.lock().promised
+    }
+
+    /// Records the reads the statement can still issue once the scan is done;
+    /// `None` when nothing bounds them.
+    pub(crate) fn set_owed_after(&self, owed: Option<ReadBound>) {
+        self.lock().owed_after = owed;
+    }
+
+    /// Promises one unit's open and one row-path reopen of it, until the hold
+    /// drops. `open` is `None` for a unit whose reads have no known bound, and
+    /// `reopen` is zero for a scan that never reopens.
+    pub(crate) fn hold(
+        self: &Arc<Self>,
+        open: Option<ReadBound>,
+        reopen: ReadBound,
+    ) -> Arc<ReadHold> {
+        let promise = open.map_or(Promise::Unbounded, |open| {
+            Promise::Reads(open.saturating_add(reopen))
+        });
+        self.lock().add(promise);
+        Arc::new(ReadHold {
+            reservations: Arc::clone(self),
+            promise: Mutex::new(promise),
+            reopen,
+        })
+    }
+}
+
+impl Reserved {
+    fn add(&mut self, promise: Promise) {
+        match promise {
+            Promise::Reads(reads) => self.promised = self.promised.saturating_add(reads),
+            Promise::Unbounded => self.unbounded = self.unbounded.saturating_add(1),
+        }
+    }
+
+    fn remove(&mut self, promise: Promise) {
+        match promise {
+            Promise::Reads(reads) => self.promised = self.promised.saturating_sub(reads),
+            Promise::Unbounded => self.unbounded = self.unbounded.saturating_sub(1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Promise {
+    Reads(ReadBound),
+    Unbounded,
+}
+
+/// One unit's promise in a [`ReadReservations`], given back on drop.
+#[derive(Debug)]
+pub(crate) struct ReadHold {
+    reservations: Arc<ReadReservations>,
+    promise: Mutex<Promise>,
+    /// What one row-path reopen of the unit reads.
+    reopen: ReadBound,
+}
+
+impl ReadHold {
+    /// The unit's open is done: its reopen alone stays promised.
+    pub(crate) fn opened(&self) {
+        self.replace(&mut self.reservations.lock(), Promise::Reads(self.reopen));
+    }
+
+    /// The unit issues no further read.
+    pub(crate) fn finished_reading(&self) {
+        let none = Promise::Reads(ReadBound::default());
+        self.replace(&mut self.reservations.lock(), none);
+    }
+
+    fn promise(&self) -> Promise {
+        *self.promise.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn replace(&self, reserved: &mut Reserved, with: Promise) {
+        let mut promise = self.promise.lock().unwrap_or_else(PoisonError::into_inner);
+        reserved.remove(*promise);
+        *promise = with;
+        reserved.add(with);
+    }
+}
+
+impl Drop for ReadHold {
+    fn drop(&mut self) {
+        let promise = self.promise();
+        self.reservations.lock().remove(promise);
+    }
+}
+
+impl ScanBudget {
+    /// A hold for each unit of a scan under a bounded request or byte budget;
+    /// `None` under neither, which refuses no reservation.
+    pub(crate) fn hold(
+        &self,
+        reservations: &Arc<ReadReservations>,
+        open: Option<ReadBound>,
+        reopen: ReadBound,
+    ) -> Option<Arc<ReadHold>> {
+        self.is_bounded().then(|| reservations.hold(open, reopen))
+    }
+
+    fn is_bounded(&self) -> bool {
+        matches!(self.max_s3_requests, RequestLimit::Bounded(_))
+            || matches!(self.max_bytes_scanned, ByteLimit::Bounded(_))
+    }
+
+    /// Whether both budgets have room for `reads` by `hold`'s unit beside every
+    /// other live promise and what the statement owes after the scan. `false`
+    /// when any of those has no bound.
+    ///
+    /// A read another partition has issued out of a promise it has not yet
+    /// settled counts twice here, so an open in flight can only make this
+    /// refuse more.
+    fn fits(&self, reserved: &Reserved, hold: &ReadHold, reads: ReadBound) -> bool {
+        let Promise::Reads(own) = hold.promise() else {
+            return false;
+        };
+        let (0, Some(owed_after)) = (reserved.unbounded, reserved.owed_after) else {
+            return false;
+        };
+        let spent = self.statement.pooled_snapshot();
+        let needed = ReadBound {
+            requests: spent.total_s3_requests(),
+            bytes: spent.total_s3_bytes(),
+        }
+        .saturating_add(reserved.promised.saturating_sub(own))
+        .saturating_add(reads)
+        .saturating_add(owed_after);
+        let requests = match self.max_s3_requests {
+            RequestLimit::Bounded(max) => needed.requests <= max,
+            RequestLimit::Unlimited => true,
+        };
+        let bytes = match self.max_bytes_scanned {
+            ByteLimit::Bounded(max) => needed.bytes <= max,
+            ByteLimit::Unlimited => true,
+        };
+        requests && bytes
+    }
+
+    /// Admits a ranged open that has still to issue `ranged`, if the budgets
+    /// also have room for `whole`, the whole read it falls back to, and for the
+    /// unit's reopen after either. Refuses, changing nothing, when they have
+    /// not.
+    pub(crate) fn reserve_probe(
+        &self,
+        hold: Option<&ReadHold>,
+        ranged: ReadBound,
+        whole: ReadBound,
+    ) -> bool {
+        if !self.is_bounded() {
+            return true;
+        }
+        let Some(hold) = hold else {
+            return false;
+        };
+        let reads = ranged.saturating_add(whole).saturating_add(hold.reopen);
+        let mut reserved = hold.reservations.lock();
+        if !self.fits(&reserved, hold, reads) {
+            return false;
+        }
+        reserved.probed = true;
+        hold.replace(&mut reserved, Promise::Reads(reads));
+        true
+    }
+
+    /// Whether a unit that has just been reopened may go back to the columnar
+    /// path, where a later block can make it reopen again.
+    ///
+    /// It may when the budgets have room for that reopen, which stays promised,
+    /// or when no probe was admitted: the scan then issues what it would
+    /// without the wanted-bytes rule, and no probe is admitted while this unit
+    /// is open. Otherwise the unit stays on the row path and reads no more.
+    pub(crate) fn may_reopen_again(&self, hold: &ReadHold) -> bool {
+        let mut reserved = hold.reservations.lock();
+        let (again, promise) = if self.fits(&reserved, hold, hold.reopen) {
+            (true, Promise::Reads(hold.reopen))
+        } else if reserved.probed {
+            (false, Promise::Reads(ReadBound::default()))
+        } else {
+            (true, Promise::Unbounded)
+        };
+        hold.replace(&mut reserved, promise);
+        again
     }
 }
 
@@ -437,6 +656,131 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    fn reads(requests: u64, bytes: u64) -> ReadBound {
+        ReadBound { requests, bytes }
+    }
+
+    /// A budget over a statement that has issued one 10-byte GET.
+    fn after_one_get(max_bytes: u64, max_requests: u64) -> (ScanBudget, PhaseAccounting) {
+        let statement = StatementAccounting::new();
+        let logs = statement.lane(TargetSignal::Logs).clone();
+        logs.scan().record_s3_request(AccountedOp::Get);
+        logs.scan().add_s3_bytes(AccountedOp::Get, 10);
+        let budget = ScanBudget::new(&engine(max_bytes, max_requests), statement, None);
+        (budget, logs)
+    }
+
+    /// Two units of one scan reserve from one count. Fourteen requests, one
+    /// issued and three owed after the scan, leave ten: each unit promises its
+    /// open and its reopen. The first unit's probe adds its own requests to
+    /// both, so six fit and seven do not; at four, the second unit has room
+    /// for two and not for three. An opened unit keeps its reopen alone.
+    ///
+    /// FLIP: leaving `reserved.promised` out of `needed` admits the second
+    /// unit's three, and leaving `hold.reopen` out of `reads` admits the first
+    /// unit's seven.
+    #[test]
+    fn two_units_cannot_reserve_the_same_requests() {
+        let (budget, logs) = after_one_get(10_000, 14);
+        let reservations = Arc::new(ReadReservations::default());
+        reservations.set_owed_after(Some(reads(3, 30)));
+        let one = reads(1, 100);
+        let first = budget.hold(&reservations, Some(one), one);
+        let second = budget.hold(&reservations, Some(one), one);
+        let probe = |unit: &Option<Arc<ReadHold>>, requests| {
+            budget.reserve_probe(unit.as_deref(), reads(requests, 0), one)
+        };
+        assert!(!probe(&first, 7));
+        assert!(probe(&first, 6));
+        assert!(probe(&first, 4));
+        assert!(!probe(&second, 3));
+        assert!(probe(&second, 2));
+        assert_eq!(reservations.lock().promised, reads(10, 400));
+
+        logs.scan().record_s3_request(AccountedOp::Get);
+        first.as_ref().expect("bounded").opened();
+        assert_eq!(reservations.lock().promised, reads(5, 300));
+        assert!(!probe(&second, 7));
+        assert!(probe(&second, 6));
+        first.as_ref().expect("bounded").finished_reading();
+        assert_eq!(reservations.lock().promised, reads(8, 200));
+        drop(first);
+        drop(second);
+        assert_eq!(reservations.lock().promised, ReadBound::default());
+    }
+
+    /// Bytes are reserved as requests are: of 1,000, 10 are read and 90 owed
+    /// after the scan, the other unit's open and reopen take 200 and this
+    /// one's whole read and reopen 200, so a probe and its ranges fit at 500
+    /// bytes and not at 501.
+    ///
+    /// FLIP: testing requests alone admits 501.
+    #[test]
+    fn a_probe_reserves_its_bytes_and_those_of_its_fallback() {
+        let (budget, _logs) = after_one_get(1_000, 1_000);
+        let reservations = Arc::new(ReadReservations::default());
+        reservations.set_owed_after(Some(reads(1, 90)));
+        let one = reads(1, 100);
+        let unit = budget.hold(&reservations, Some(one), one);
+        let _other = budget.hold(&reservations, Some(one), one);
+        assert!(!budget.reserve_probe(unit.as_deref(), reads(2, 501), one));
+        assert!(budget.reserve_probe(unit.as_deref(), reads(2, 500), one));
+    }
+
+    /// A unit reopened once may reopen again while there is room for it. With
+    /// none it reads no more if a probe was admitted; if none was, it may, and
+    /// no probe is admitted until it drops.
+    ///
+    /// FLIP: answering `true` without room and with a probe admitted lets the
+    /// scan pass a budget its whole reads fit.
+    #[test]
+    fn a_second_reopen_needs_room_once_a_probe_was_admitted() {
+        let one = reads(1, 100);
+        for (max_requests, probed, again, after) in [
+            (3, false, true, Some(reads(1, 100))),
+            (1, false, true, None),
+            (1, true, false, Some(ReadBound::default())),
+        ] {
+            let (budget, _logs) = after_one_get(10_000, max_requests);
+            let reservations = Arc::new(ReadReservations::default());
+            reservations.set_owed_after(Some(ReadBound::default()));
+            reservations.lock().probed = probed;
+            let unit = budget.hold(&reservations, Some(one), one).expect("bounded");
+            assert_eq!(
+                budget.may_reopen_again(&unit),
+                again,
+                "{max_requests} {probed}"
+            );
+            let state = reservations.lock();
+            let promised = (state.unbounded == 0).then_some(state.promised);
+            assert_eq!(promised, after, "{max_requests} {probed}");
+        }
+    }
+
+    /// Nothing is admitted while any read ahead has no known bound: a live
+    /// unit with none, or a statement that never said what it owes after the
+    /// scan. An unlimited budget admits everything.
+    #[test]
+    fn an_unknown_debt_admits_no_probe() {
+        let one = reads(1, 1);
+        let budget = ScanBudget::new(&engine(100, 1_000), StatementAccounting::new(), None);
+        let reservations = Arc::new(ReadReservations::default());
+        let unit = budget.hold(&reservations, Some(one), one);
+        let probe = |unit: &Option<Arc<ReadHold>>| budget.reserve_probe(unit.as_deref(), one, one);
+        assert!(!probe(&unit), "owed after: unknown");
+        reservations.set_owed_after(Some(ReadBound::default()));
+        assert!(probe(&unit));
+        let unbounded = budget.hold(&reservations, None, ReadBound::default());
+        assert!(!probe(&unit), "an unbounded unit");
+        assert!(!probe(&unbounded));
+        drop(unbounded);
+        assert!(probe(&unit));
+
+        let unlimited = ScanBudget::unlimited(&PhaseAccounting::new());
+        assert!(unlimited.hold(&reservations, Some(one), one).is_none());
+        assert!(unlimited.reserve_probe(None, reads(u64::MAX, u64::MAX), one));
     }
 
     /// The ledger reports the installed limits and every check, a refused one

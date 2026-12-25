@@ -2679,14 +2679,21 @@ fn stats_object<'a>(raw: &[u8], value: &'a Value, name: &str, expected: &[&str])
     let keys: std::collections::BTreeSet<&str> = object.keys().map(String::as_str).collect();
     let want: std::collections::BTreeSet<&str> = expected.iter().copied().collect();
     assert_eq!(keys, want, "stats.{name}: {value}");
-    // Both objects are flat, so the object's own text runs from its key to
-    // the first closing brace after it.
+    // No string in either object holds a brace, so the object's own text runs
+    // from its key to the brace that closes it.
     let text = String::from_utf8_lossy(raw);
     let opener = format!("\"{name}\":{{");
     assert_eq!(text.matches(&opener).count(), 1, "one stats.{name}: {text}");
     let start = text.find(&opener).expect("located above");
     let own = &text[start..];
-    let own = &own[..own.find('}').expect("object closes")];
+    let mut depth = 0;
+    let end = own
+        .find(|c| {
+            depth += i32::from(c == '{') - i32::from(c == '}');
+            c == '}' && depth == 0
+        })
+        .expect("object closes");
+    let own = &own[..end];
     for key in expected {
         assert_eq!(
             own.matches(&format!("\"{key}\":")).count(),
@@ -2739,6 +2746,11 @@ const PRUNING_KEYS: &[&str] = &[
     "thresholdUnitsFetched",
     "thresholdUnitsDecoded",
     "unplannedSegmentsOpened",
+    "wantedBytesSegments",
+    "probesDeclined",
+    "wantedFraction",
+    "measuredFirstByteMicros",
+    "measuredThroughputBytesPerSecond",
     "blocksPredicateDropped",
     "rowsPredicateEvaluated",
     "containsCellsTested",
@@ -3881,11 +3893,11 @@ async fn stats_signals_is_rendered_in_the_json_response() {
         // HEAD count and `s3GetHttpRequests` among them; the plan entry also
         // carries the six PlanWireSplit figures, the probe entry the six
         // ProbeWireSplit figures, and the scan entry the four figures of its
-        // unit and unplanned split.
+        // unit and unplanned split and the five of its wanted-bytes reads.
         let expected = if total["phase"] == "plan" || total["phase"] == "probe" {
             22
         } else if total["phase"] == "scan" {
-            20
+            25
         } else {
             16
         };

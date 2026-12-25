@@ -1412,6 +1412,7 @@ impl PlanCounts {
                         dirs: None,
                         unplanned: true,
                         footer_counted: self.footer_opened(seg_idx),
+                        hold: None,
                     });
                 }
                 let unit = self.segs.get(seg_idx)?.as_ref()?;
@@ -1452,6 +1453,7 @@ impl PlanCounts {
                     dirs,
                     unplanned: false,
                     footer_counted: true,
+                    hold: None,
                 })
             })
             .collect()
@@ -1878,7 +1880,8 @@ pub(super) struct OwnedSeg {
     /// fast path (no plan phase ever runs there).
     pub(super) dirs: Option<Arc<CarriedDirs>>,
     /// Never planned ([`PlanCounts::unplanned`]): opened whole through
-    /// [`open_segment_whole`], with `indices`, `survivors`, `footer`,
+    /// [`open_segment_whole`], or as the wanted-bytes rule decides
+    /// ([`open_segment_by_wanted_bytes`]), with `indices`, `survivors`, `footer`,
     /// `whole_object` and `dirs` all empty. The open's own pruning supplies
     /// the survivor list a row-ref resolves against.
     pub(super) unplanned: bool,
@@ -1886,6 +1889,11 @@ pub(super) struct OwnedSeg {
     /// segment, or an unplanned one the KEY_IDX probe read), so the scan's
     /// open of this unit records none (issue #3745).
     pub(super) footer_counted: bool,
+    /// The reads this unit promises against the statement's budgets until it
+    /// is dropped or finished ([`WantedRule::hold_units`]). `None` for a scan
+    /// the wanted-bytes rule does not cover, and when neither the request nor
+    /// the byte budget is bounded.
+    pub(super) hold: Option<Arc<ReadHold>>,
 }
 
 impl OwnedSeg {
@@ -1996,7 +2004,7 @@ pub(super) fn full_drain_units(
 
 /// The fast path's unit for the whole of `seg`, at snapshot index `seg_idx`:
 /// no plan phase ran, so nothing is carried and every block survives.
-fn whole_segment_unit(seg: &SegmentRef, seg_idx: usize) -> OwnedSeg {
+pub(super) fn whole_segment_unit(seg: &SegmentRef, seg_idx: usize) -> OwnedSeg {
     OwnedSeg {
         seg: seg.clone(),
         ordinal: seg_idx,
@@ -2009,6 +2017,7 @@ fn whole_segment_unit(seg: &SegmentRef, seg_idx: usize) -> OwnedSeg {
         dirs: None,
         unplanned: false,
         footer_counted: false,
+        hold: None,
     }
 }
 
@@ -4664,6 +4673,7 @@ mod carried_directory_reservation_tests {
             budget: ScanBudget::unlimited(&PhaseAccounting::new()),
             serve_deferred: Default::default(),
             key_index_route: None,
+            wanted: None,
         };
         assert!(
             segments.iter().all(|seg| !ctx().fetcher.plans_segment(seg)),
@@ -4768,6 +4778,7 @@ mod carried_directory_reservation_tests {
             budget: ScanBudget::unlimited(&PhaseAccounting::new()),
             serve_deferred: Default::default(),
             key_index_route: None,
+            wanted: None,
         };
         let sub_bound = || ctx(LogSegmentFetcher::new(store.clone()));
         assert!(
@@ -4921,6 +4932,7 @@ mod carried_directory_reservation_tests {
             budget: ScanBudget::unlimited(&PhaseAccounting::new()),
             serve_deferred: Default::default(),
             key_index_route: None,
+            wanted: None,
         };
 
         let above = ctx(LogSegmentFetcher::new(store.clone())
@@ -5033,6 +5045,7 @@ mod carried_directory_reservation_tests {
             budget: ScanBudget::unlimited(&PhaseAccounting::new()),
             serve_deferred: Default::default(),
             key_index_route: Some((Arc::new(route), pool)),
+            wanted: None,
         });
         let (cell, routes) = (Arc::new(OnceCell::new()), Arc::new(RoutesCell::new()));
         let pass = || {
@@ -5136,6 +5149,7 @@ mod carried_directory_reservation_tests {
             budget: ScanBudget::unlimited(&PhaseAccounting::new()),
             serve_deferred: Default::default(),
             key_index_route: None,
+            wanted: None,
         };
         assert_eq!(budget.reserved(), 0);
         let counts = compute_plan_counts(&ctx, &RoutesCell::new(), &segments, 4, true, None)
@@ -5200,6 +5214,7 @@ mod carried_directory_reservation_tests {
             budget: ScanBudget::unlimited(&PhaseAccounting::new()),
             serve_deferred: Default::default(),
             key_index_route: None,
+            wanted: None,
         };
         let exact = compute_plan_counts(
             &with_limit(total),
@@ -5285,6 +5300,7 @@ mod carried_directory_reservation_tests {
             budget: ScanBudget::unlimited(&PhaseAccounting::new()),
             serve_deferred: Default::default(),
             key_index_route: None,
+            wanted: None,
         };
         let counts = compute_plan_counts(&ctx, &RoutesCell::new(), &segments, 2, true, None)
             .await

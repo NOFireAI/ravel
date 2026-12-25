@@ -897,7 +897,9 @@ measured latency times per-connection throughput, not the global
 `cost-based` gap. Under `cost-based` that gap is the 6.3 MB request price,
 which on a 7.16 MB part would bridge almost every range back into the whole
 part. Two wanted runs closer than that measured figure are read as one, and
-the bytes between them count as wanted bytes in the estimate below.
+the bytes between them count as wanted bytes in the estimate below. (The gap
+has a 64 KiB floor, and the measured figures come from the store stack: see
+the reopen-and-bytes amendment below.)
 
 With one range, the probe and range win when latency times throughput is
 below S(1 - f) - p, where S is the segment's size, f the wanted fraction
@@ -933,6 +935,9 @@ the following:
   included;
 - the requests the statement still owes after the scan, such as a
   late-materialized row fetch at its bound.
+
+(The reservation also covers row reopens and bytes: see the reopen-and-bytes
+amendment below.)
 
 Partitions reserve from one shared count, so two cannot spend the same
 margin. A probe that cannot reserve is declined and counted, and its
@@ -995,3 +1000,59 @@ and are predicted. On tenant B:
 - Identical rows on every statement.
 
 The default changes only if every band holds.
+
+## Amendment (2026-12-25): the wanted-bytes rule ships behind a switch, off by default
+
+<!-- amendment-applies: none reason="the wanted-bytes amendment says the default changes only if every band holds; this names the switch that keeps the default until they are measured, and retires no earlier wording" -->
+
+Refs: #5466.
+
+The rule of the previous amendment is implemented and off by default. Its
+bands are not measured yet, and the default changes only if every one of them
+holds. Until then the rule runs only in a process started with `ravel-server
+--logs-wanted-bytes-reads` (`RAVEL_LOGS_WANTED_BYTES_READS`), carried by
+`EngineConfig::logs_wanted_bytes_reads`. `ravel-cli` keeps it off.
+
+- With the switch off, a scan opens each unplanned segment with one whole
+  read, as decision 2 says, and measures nothing.
+- With it on, the rule applies where the previous amendment says and nowhere
+  else.
+
+The switch is one setting for the whole process, for measuring the bands. It
+is not the per-tenant fetch policy that amendment rejects.
+
+## Amendment (2026-12-25): the wanted-bytes reservation covers row reopens and bytes, and the figures come from the store stack
+
+<!-- amendment-applies: sections="Amendment (2026-12-25): a segment at or under the bound is range-read when the scan's wanted bytes pay for it" pointer="reopen-and-bytes amendment" -->
+
+Refs: #5466.
+
+This is the reopen-and-bytes amendment. It narrows the wanted-bytes amendment's "The rule" and "Charging the requests": the coalescing gap is the measured latency times per-connection throughput with a 64 KiB floor (`DEFAULT_LOG_COALESCE_GAP`), and the reservation covers the reads below as well.
+
+The wanted-bytes amendment reserves requests for the reads it names. Three
+things were left open.
+
+**Row reopens are reserved.** A block with attributes outside the object's
+columns makes the scan read its segment again, whole, for the row path. The
+whole-read plan pays for that too, so a budget of exactly that plan's requests
+has to hold it. Each segment a partition has not finished therefore keeps one
+whole read reserved beside its open, and an opened segment keeps it until the
+reopen happens or the segment is finished. This applies to every scan whose
+blocks can take the row path, because which blocks do is known only once they
+are decoded. A segment can be reopened more than once, and one reservation does
+not cover that. So once a scan has admitted a probe, a reopened segment
+returns to the columnar path only when the budget holds one more reopen, and
+otherwise decodes the rest of its blocks as rows, which reads nothing more.
+
+**Bytes are reserved as requests are.** A probe is admitted only when both the
+request budget and the byte budget hold it, the ranges the estimate expects,
+and everything the reservation above names. A probe that then falls back to
+the whole read has cost its own bytes, and a request count does not show them.
+
+**The measured figures come through the store's decorators.** The adapter
+reports a GET's first byte, and the report reaches every decorator that times
+that GET, the scan's own timer included. The time to first byte runs from the
+fetcher's call into the store stack, so under `--store-scheduling` it includes
+the wait for a permit, which an extra request pays as well. Until a GET is
+measured the figures are the store cost profile's, whose request price also
+decides wherever that profile bills bytes.

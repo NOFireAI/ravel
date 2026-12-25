@@ -465,6 +465,17 @@ A `stats.jsonl` line carries these fields:
     `unplannedGetRequests`.
   - From the `plan` entry: `planWholeObjectWireBytes`, its
     `wholeObjectWireBytes`.
+- The figures of the wanted-bytes rule (ADR-2677, issue #5466), under the same
+  rule: a key only where the response carries a number, so a server that
+  measured no first byte leaves the two measured keys out.
+  - From `stats.pruning`, under the server's names: `probesDeclined`,
+    `wantedFraction`, `measuredFirstByteMicros` and
+    `measuredThroughputBytesPerSecond`; and from its `wantedBytesSegments`,
+    `wantedSegmentsRanged` (`ranged`) and `wantedSegmentsWhole` (`whole`).
+  - From the `scan` entry, under the server's names: `wantedProbeWireBytes`
+    with `wantedProbeGetRequests`, `wantedRangeWireBytes` with
+    `wantedRangeGetRequests`, and `wantedBridgedWireBytes`. The unplanned
+    figures above also include the probes and ranges.
 - The store GET calls of each phase (issue #5405). Each key is written only
   when the response has an entry for that phase and the entry carries the
   figure as a number; otherwise there is no key, not a 0.

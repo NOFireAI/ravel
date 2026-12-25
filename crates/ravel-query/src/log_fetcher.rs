@@ -87,6 +87,7 @@ use ravel_logseg::{
     open_from_suffix, read_section_accounted_from,
 };
 use ravel_object_store::get_latency::InGetPhase;
+use ravel_object_store::instrument::{InstantClock, MonotonicClock};
 use ravel_object_store::{Etag, GetOutcome, GetRange, ObjectStoreBackend, StoreError};
 use ravel_proto::catalog::v1::SnapshotKeyIndexLeafRef;
 use ravel_types::TenantHash;
@@ -95,6 +96,13 @@ use ravel_types::accounting::{
 };
 use ravel_types::logstream::canonical_attr_bytes;
 use tracing::Instrument;
+
+mod wanted_bytes;
+
+use wanted_bytes::timed_get;
+pub use wanted_bytes::{
+    GetTimings, MeasuredGets, ReadBound, RequestCost, WantedBytes, WantedOpen, WantedReads,
+};
 
 /// Upper bound on STREAM_DIR entries accepted when decoding the directory out
 /// of band (mirrors the reader's own internal cap). A directory claiming more
@@ -1227,6 +1235,17 @@ pub struct LogSegmentFetcher {
     /// tracks nothing; [`Self::with_refetch_scope`] sets it on a statement's
     /// own clone.
     refetch: Option<RefetchScope>,
+    /// Times this fetcher's and its `block_range`'s GETs
+    /// ([`Self::with_get_timings`]). `None`, the default, times nothing.
+    get_timings: Option<Arc<GetTimings>>,
+    /// The clock [`Self::new_get_timings`] hands a scan's timer.
+    get_clock: Arc<dyn MonotonicClock>,
+    /// The cost [`Self::request_cost`] starts from
+    /// ([`Self::with_wanted_request_cost`]).
+    wanted_request_cost: Option<RequestCost>,
+    /// Whether a scan may take the wanted-bytes rule
+    /// ([`Self::with_wanted_bytes_reads`]).
+    wanted_bytes_reads: bool,
 }
 
 impl LogSegmentFetcher {
@@ -1251,6 +1270,10 @@ impl LogSegmentFetcher {
             read_gate: None,
             decoded_cache: None,
             refetch: None,
+            get_timings: None,
+            get_clock: Arc::new(InstantClock::new()),
+            wanted_request_cost: None,
+            wanted_bytes_reads: false,
         }
     }
 
@@ -1962,6 +1985,7 @@ impl LogSegmentFetcher {
             .with_memory_budget(Arc::clone(&self.memory_budget))
             .with_cache_admission(self.admission);
         block_range.refetch = self.refetch.clone();
+        block_range.get_timings = self.get_timings.clone();
         block_range.coverage_verdict = self.block_range.coverage_verdict.take();
         self.block_range = match &self.read_gate {
             Some(gate) => block_range.with_read_gate(Arc::clone(gate)),
@@ -4474,8 +4498,7 @@ impl LogSegmentFetcher {
                 accounting.record_s3_request(AccountedOp::Get);
                 tallied_get(
                     accounting,
-                    self.store
-                        .get(key, GetRange::Full)
+                    timed_get(&self.store, self.get_timings.as_ref(), key, GetRange::Full)
                         .in_get_phase(phase.into()),
                 )
                 .await
@@ -4518,8 +4541,7 @@ impl LogSegmentFetcher {
                     accounting.record_s3_request(AccountedOp::Get);
                     let got = tallied_get(
                         accounting,
-                        self.store
-                            .get(key, GetRange::Full)
+                        timed_get(&self.store, self.get_timings.as_ref(), key, GetRange::Full)
                             .in_get_phase(phase.into()),
                     )
                     .await?;
@@ -6660,6 +6682,9 @@ pub struct BlockRangeFetcher {
     /// [`LogSegmentFetcher::with_coverage_verdict_sink`]; `None` reports
     /// nothing.
     coverage_verdict: Option<CoverageVerdictSink>,
+    /// Set by the owning [`LogSegmentFetcher::with_get_timings`]; `None`
+    /// times nothing.
+    get_timings: Option<Arc<GetTimings>>,
 }
 
 impl BlockRangeFetcher {
@@ -6686,6 +6711,7 @@ impl BlockRangeFetcher {
             read_gate: None,
             refetch: None,
             coverage_verdict: None,
+            get_timings: None,
         }
     }
 
@@ -7213,7 +7239,8 @@ impl BlockRangeFetcher {
         accounting.record_s3_request(AccountedOp::Get);
         let got = tallied_get(
             accounting,
-            self.store.get(key, range).in_get_phase(phase.into()),
+            timed_get(&self.store, self.get_timings.as_ref(), key, range)
+                .in_get_phase(phase.into()),
         )
         .await
         .map_err(|source| LogFetchError::Store {

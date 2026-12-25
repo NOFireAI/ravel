@@ -93,20 +93,35 @@ stats_line() {
       # the scan entry gives its own GET wire bytes and the split of them by
       # kind of open, the plan entry its whole-object bytes.
       # The per-phase GET request counts (issue #5405) follow it too, and so
-      # do the plan route counters of a logs scan (issue #5496).
+      # do the plan route counters of a logs scan (issue #5496) and the figures
+      # of the wanted-bytes rule (issue #5466).
       + (($s.pruning // {}) as $pr
          | [("segmentsSkippedByThreshold", "blocksSkippedByThreshold", "blocksSkippedBeforeFetch",
              "thresholdUnitsFetched", "thresholdUnitsDecoded", "unplannedSegmentsOpened",
              "blocksScanned",
              "subBoundSegments", "subBoundNeeded", "subBoundPlansSkipped", "subBoundPlansKept",
-             "scansWithFetch", "scansWithLimitHint", "thresholdRouteScans", "fastPathScans")
+             "scansWithFetch", "scansWithLimitHint", "thresholdRouteScans", "fastPathScans",
+             "probesDeclined", "wantedFraction", "measuredFirstByteMicros",
+             "measuredThroughputBytesPerSecond")
             | select(($pr | type) == "object" and ($pr[.] | type) == "number") | {(.): $pr[.]}]
+         | add // {})
+      # The decisions of the wanted-bytes rule (ADR-2677) are one object of two
+      # counts, each under a key of its own.
+      + (($s.pruning.wantedBytesSegments? // {}) as $w
+         | [{from: "ranged", to: "wantedSegmentsRanged"}, {from: "whole", to: "wantedSegmentsWhole"}]
+         | map(. as $k | select(($w | type) == "object" and ($w[$k.from] | type) == "number")
+               | {($k.to): $w[$k.from]})
          | add // {})
       + ([{phase: "scan", from: "s3GetWireBytes", to: "scanS3GetWireBytes"},
           {phase: "scan", from: "thresholdUnitWireBytes", to: "thresholdUnitWireBytes"},
           {phase: "scan", from: "thresholdUnitGetRequests", to: "thresholdUnitGetRequests"},
           {phase: "scan", from: "unplannedWireBytes", to: "unplannedWireBytes"},
           {phase: "scan", from: "unplannedGetRequests", to: "unplannedGetRequests"},
+          {phase: "scan", from: "wantedProbeWireBytes", to: "wantedProbeWireBytes"},
+          {phase: "scan", from: "wantedProbeGetRequests", to: "wantedProbeGetRequests"},
+          {phase: "scan", from: "wantedRangeWireBytes", to: "wantedRangeWireBytes"},
+          {phase: "scan", from: "wantedRangeGetRequests", to: "wantedRangeGetRequests"},
+          {phase: "scan", from: "wantedBridgedWireBytes", to: "wantedBridgedWireBytes"},
           {phase: "plan", from: "wholeObjectWireBytes", to: "planWholeObjectWireBytes"},
           {phase: "resolve", from: "s3GetRequests", to: "resolveS3GetRequests"},
           {phase: "plan", from: "s3GetRequests", to: "planS3GetRequests"},

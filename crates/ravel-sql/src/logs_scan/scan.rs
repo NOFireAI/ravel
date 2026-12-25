@@ -4,6 +4,9 @@ use super::*;
 /// future so each can be `'static` without cloning the query per segment.
 pub(super) struct PartitionCtx {
     pub(super) fetcher: LogSegmentFetcher,
+    /// The wanted-bytes rule, when it decides this scan's unplanned opens
+    /// ([`WantedRule::covers`]).
+    pub(super) wanted: Option<Arc<WantedRule>>,
     pub(super) tenant_hash: TenantHash,
     pub(super) query: LogQuery,
     pub(super) columns: ColumnSelection,
@@ -42,7 +45,7 @@ impl PartitionCtx {
     /// a scan this partition opened (ADR-3326). The scan's columnar exit then
     /// reads and fills it under the statement's access intent, and serves its
     /// Contains-deferred columns only under the plan pass's verdict.
-    fn attach_decoded_cache(&self, scan: &mut LogSegmentScan, seg: &SegmentRef) {
+    pub(super) fn attach_decoded_cache(&self, scan: &mut LogSegmentScan, seg: &SegmentRef) {
         if let Some(cache) = self.fetcher.decoded_cache() {
             scan.attach_decoded_cache(ravel_logseg::decoded_cache::DecodedCacheAttach {
                 cache: Arc::clone(cache),
@@ -89,8 +92,10 @@ impl PartitionCtx {
 
     /// Record the read shape of one whole-segment fast-path open, on the route
     /// [`LogScanStream::routes_ranged`] just chose, or of one unplanned
-    /// segment's open, which is a whole-object read (issue #2826), on this
-    /// query's accounting handle (ADR-0904 decision 5).
+    /// segment's open, on this query's accounting handle (ADR-0904 decision
+    /// 5). An unplanned open is a whole-object read (issue #2826) unless the
+    /// wanted-bytes rule decides it: [`open_segment_by_wanted_bytes`] then
+    /// records what the open did, a probe followed by a whole read as whole.
     ///
     /// The plan metrics carry the fast path's split per partition
     /// ([`BlockMetrics::record_fast_path_route`]), but only for a statement whose
@@ -99,12 +104,12 @@ impl PartitionCtx {
     /// request-cost knob's effect on the route provable rather than inferred
     /// from the configured value.
     ///
-    /// Called once per segment, beside the metric and under the same rule: an
+    /// Called once per segment, under the metric's rule: an
     /// `attrs_raw` fallback re-opens the same segment the same way and does not
     /// re-count, so the two counters sum to the fast-path segments opened plus
     /// the unplanned segments opened. The open of a planned segment's subset
     /// is in neither.
-    fn record_open_shape(&self, by_column_chunk: bool) {
+    pub(super) fn record_open_shape(&self, by_column_chunk: bool) {
         if by_column_chunk {
             self.phase_accounting.scan().add_logs_ranged_opens(1);
         } else {
@@ -299,7 +304,7 @@ impl UnitTallies {
     }
 }
 
-type OpenFuture = Pin<Box<dyn Future<Output = DFResult<Option<LogSegmentScan>>> + Send>>;
+pub(super) type OpenFuture = Pin<Box<dyn Future<Output = DFResult<Option<LogSegmentScan>>> + Send>>;
 
 /// Fetch one segment's bytes and open its pruned, column-projected scan
 /// restricted to the whole-object block indices in `indices` (ADR-2414
@@ -874,9 +879,10 @@ pub(super) enum Reopen {
 /// the first fallback still gets a columnar retry (the sparse case, where a
 /// single overflowing block among clean ones is common and worth resuming
 /// columnar for), but a second fallback immediately after it -- with no
-/// clean columnar block in between -- escalates. This bounds a segment to at
-/// most `MAX_CONSECUTIVE_ATTR_RAW_FALLBACKS + 1` reopens regardless of how
-/// many of its blocks overflow.
+/// clean columnar block in between -- escalates. This bounds each run of
+/// consecutive overflowing blocks to `MAX_CONSECUTIVE_ATTR_RAW_FALLBACKS + 1`
+/// reopens; a clean block resets the count, so a segment whose overflowing
+/// blocks are separated by clean ones can reopen once per such run.
 const MAX_CONSECUTIVE_ATTR_RAW_FALLBACKS: usize = 1;
 
 pub(super) enum LogScanState {
@@ -1757,6 +1763,11 @@ impl LogScanStream {
                 reads,
             )
         } else if self.current_unplanned {
+            if self.current_ranged.load(Ordering::Relaxed)
+                && let Some(rule) = &self.ctx.wanted
+            {
+                rule.ranges_reread();
+            }
             open_segment_whole(Arc::clone(&self.ctx), seg, reads)
         } else {
             open_segment_subset(
@@ -1769,6 +1780,23 @@ impl LogScanStream {
                 self.current_dirs.clone(),
                 reads,
             )
+        }
+    }
+
+    /// Whether the current segment, just reopened for one block, goes back to
+    /// the columnar path and so may reopen again: not after more than
+    /// [`MAX_CONSECUTIVE_ATTR_RAW_FALLBACKS`] fallbacks in a row, and not
+    /// without room for the reopen in a budget the wanted-bytes rule has spent
+    /// from ([`ScanBudget::may_reopen_again`]).
+    fn may_fall_back_again(&self) -> bool {
+        let streak = self.consecutive_fallbacks > MAX_CONSECUTIVE_ATTR_RAW_FALLBACKS;
+        match &self.current_hold {
+            Some(hold) if streak => {
+                hold.finished_reading();
+                false
+            }
+            Some(hold) => self.ctx.budget.may_reopen_again(hold),
+            None => !streak,
         }
     }
 
@@ -2139,6 +2167,7 @@ impl LogScanStream {
             .rows_consumed
             .add(rows_usize(std::mem::take(&mut self.unit_rows)).saturating_sub(counted));
         self.current_dirs = None;
+        self.current_hold = None;
         self.sample_open = None;
         // The segment's scan, and with it the open's fetch reservations, is
         // dropped before the turn is given back.
@@ -2183,6 +2212,7 @@ impl LogScanStream {
             | LogScanState::Done => {}
         }
         self.current_dirs = None;
+        self.current_hold = None;
         self.work.clear();
         self.queue = None;
         self.round = None;
@@ -2197,6 +2227,7 @@ impl LogScanStream {
         self.state = LogScanState::Done;
         self.sample_open = None;
         self.current_dirs = None;
+        self.current_hold = None;
         self.work.clear();
         self.queue = None;
         self.round = None;
@@ -2367,12 +2398,20 @@ impl LogScanStream {
                                         this.topk.as_ref().and_then(|topk| topk.confirmed),
                                         this.alternation.as_ref(),
                                     );
-                                    counts.publish(
+                                    let mut units = counts.publish(
                                         &this.segments,
                                         &order,
                                         this.stripe_blocks,
                                         round.partitions(),
-                                    )
+                                    );
+                                    if let Some(rule) = &this.ctx.wanted {
+                                        rule.hold_units(
+                                            &this.ctx,
+                                            this.columnar_eligible,
+                                            &mut units,
+                                        );
+                                    }
+                                    units
                                 })
                             });
                         }
@@ -2518,7 +2557,10 @@ impl LogScanStream {
                                 dirs,
                                 unplanned,
                                 footer_counted,
+                                hold,
                             } = owned;
+                            this.current_hold = hold;
+                            this.current_ranged = Arc::default();
                             this.unit_rows = rows;
                             this.unit_rows_base = this.blocks.rows_consumed.value();
                             // A planned unit is the one opened as a subset,
@@ -2586,18 +2628,30 @@ impl LogScanStream {
                                 ))
                             } else if unplanned {
                                 // ADR-2677 decision 2: one whole-object read,
-                                // pruned in the scan. No plan read touched the
+                                // pruned in the scan, unless the wanted-bytes
+                                // rule range-reads it. No plan read touched the
                                 // object, and this partition is its only owner,
                                 // so the touch is recorded here, once.
                                 this.current_by_chunk = false;
                                 this.blocks.unplanned_segments.add(1);
-                                this.ctx.record_open_shape(false);
                                 this.ctx.record_data_object_touched();
-                                LogScanState::Opening(open_segment_whole(
-                                    Arc::clone(&this.ctx),
-                                    seg,
-                                    reads,
-                                ))
+                                let ruled = this.ctx.wanted.clone().filter(|_| {
+                                    seg.object_size > this.ctx.fetcher.block_range_threshold()
+                                });
+                                LogScanState::Opening(match ruled {
+                                    Some(rule) => open_segment_by_wanted_bytes(
+                                        Arc::clone(&this.ctx),
+                                        rule,
+                                        seg,
+                                        this.current_hold.clone(),
+                                        Arc::clone(&this.current_ranged),
+                                        reads,
+                                    ),
+                                    None => {
+                                        this.ctx.record_open_shape(false);
+                                        open_segment_whole(Arc::clone(&this.ctx), seg, reads)
+                                    }
+                                })
                             } else {
                                 // `take()`, not the moved-in value directly: this
                                 // IS the one consumption of the carried whole
@@ -3002,19 +3056,20 @@ impl LogScanStream {
                             // it already sits right after the block just
                             // emitted, so the remaining blocks drain through
                             // the row path with no further reopen, bounding
-                            // this segment's total reopens to
-                            // `MAX_CONSECUTIVE_ATTR_RAW_FALLBACKS + 1`.
+                            // this run of overflowing blocks to
+                            // `MAX_CONSECUTIVE_ATTR_RAW_FALLBACKS + 1` reopens. A
+                            // budget the wanted-bytes rule has spent from
+                            // commits it too
+                            // ([`LogScanStream::may_fall_back_again`]).
                             let scan = match std::mem::replace(&mut this.state, LogScanState::Done)
                             {
                                 LogScanState::RowFallbackBlock { scan, .. } => scan,
                                 _ => unreachable!("state just matched as RowFallbackBlock"),
                             };
-                            this.state = if this.consecutive_fallbacks
-                                > MAX_CONSECUTIVE_ATTR_RAW_FALLBACKS
-                            {
-                                LogScanState::Rows(scan)
-                            } else {
+                            this.state = if this.may_fall_back_again() {
                                 LogScanState::Columnar(scan)
+                            } else {
+                                LogScanState::Rows(scan)
                             };
                         }
                         // Cannot happen: the columnar cursor that triggered this

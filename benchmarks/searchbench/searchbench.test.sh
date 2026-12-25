@@ -368,6 +368,24 @@ run_query "$q01"
 check "query count: no pruning object writes no route counter" \
   eq "$(last_stats | jq -c "$ROUTE_HAS")" '[false,false,false,false,false,false,false,false]'
 
+# Issue #5466: the figures of the wanted-bytes rule, from stats.pruning and the
+# scan entry. Catches: a copy that drops or swaps one (every value is distinct),
+# one that copies the two decision counts as an object, and one that writes a
+# key for a figure the server left null.
+WANTED_KEYS='["wantedSegmentsRanged","wantedSegmentsWhole","probesDeclined","wantedFraction","measuredFirstByteMicros","measuredThroughputBytesPerSecond","wantedProbeWireBytes","wantedProbeGetRequests","wantedRangeWireBytes","wantedRangeGetRequests","wantedBridgedWireBytes"]'
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9,"wantedProbeWireBytes":13,"wantedProbeGetRequests":17,"wantedRangeWireBytes":19,"wantedRangeGetRequests":23,"wantedBridgedWireBytes":29}],"pruning":{"wantedBytesSegments":{"ranged":31,"whole":37},"probesDeclined":41,"wantedFraction":0.25,"measuredFirstByteMicros":43,"measuredThroughputBytesPerSecond":47}}}'
+run_query "$q01"
+check "query count: stats line carries the wanted-bytes figures" \
+  eq "$(last_stats | jq -c --argjson k "$WANTED_KEYS" '. as $s | $k | map($s[.])')" '[31,37,41,0.25,43,47,13,17,19,23,29]'
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}],"pruning":{"wantedBytesSegments":{"ranged":0,"whole":"1"},"probesDeclined":0,"wantedFraction":null,"measuredFirstByteMicros":null,"measuredThroughputBytesPerSecond":null}}}'
+run_query "$q01"
+check "query count: only a wanted-bytes figure the response carries as a number gets a key" \
+  eq "$(last_stats | jq -c --argjson k "$WANTED_KEYS" '. as $s | $k | map(select(. as $n | $s | has($n)))')" '["wantedSegmentsRanged","probesDeclined"]'
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}]}}'
+run_query "$q01"
+check "query count: no pruning object writes no wanted-bytes key" \
+  eq "$(last_stats | jq -c --argjson k "$WANTED_KEYS" '. as $s | $k | map(select(. as $n | $s | has($n)))')" '[]'
+
 # ADR-5255 decision 9: the count index's own figures. Catches: a copy that
 # drops or renames a field, or keeps only some of them.
 COUNT_INDEX='{"outputs":{"covered":3,"erasure_pending":1,"no_index":0},"coveredRows":41,"rowsTotalOutputs":2,"reads":{"probe":{"getRequests":5,"wireBytes":6007},"plan":{"getRequests":8,"wireBytes":909}},"verifyBlocksDecoded":10,"edgeBlocksDecoded":11,"voidedOutputs":0,"scanSegments":12}'
