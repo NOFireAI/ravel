@@ -2976,8 +2976,9 @@ fn render_unit_impact_families(out: &mut String, mode: Mode, snapshot: &Maintena
     write_header(
         out,
         "ravel_maintain_unit_cpu_permit_wait_seconds",
-        "Seconds a CPU-bound step of a scatter route compaction unit waited for its permit, one \
-         observation per permit taken, a permit that was free at once included. The step's own \
+        "Seconds a CPU-bound step of a compaction unit, one of its merge planning or of its \
+         scatter route spill or build, waited for its permit, one observation per permit taken, a \
+         permit that was free at once included. The step's own \
          run time is not in it. Steps take permits under --maintain-unit-cpu-budget and on the \
          low-priority pool of --maintain-unit-cpu-low-priority; a unit with neither records \
          nothing.",
