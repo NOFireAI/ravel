@@ -5567,10 +5567,11 @@ than half.
 (`crates/ravel-maintain/src/compact.rs`) keep their values, and so does
 `ROUTE_MODEL_BUDGETED_BUILD_CORE_US_PER_ROW`. The measured spill plus build
 wall is 43.9 s shorter at 512 MiB than at 256 MiB in the table above. That
-unit and the live units ran under the unit CPU budget on a 3-core share,
-where the model was already above the measured walls, so there the
-constants now sit further above them, which makes admission more cautious,
-not less. For a unit with no budget the same direction is expected and was
+unit and the 25 live units at 3 workers ran under the unit CPU budget on a
+3-core share, where the model was already above the measured walls, so
+there the constants now sit further above them, which makes admission more
+cautious, not less. The 15 live units at 8 workers were built after the
+load ended and are not on a share. For a unit with no budget the same direction is expected and was
 not measured. A unit on 4 or 8 cores ran 1.20 to
 1.24 and 2.11 times the model at the earlier default
 (`route_estimate_prices_the_ramp_hour_share_route_unit` in the same file has
