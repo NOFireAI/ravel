@@ -221,7 +221,9 @@ and scope clippy and tests to your crate with `-p`. Run the full gate list
 above exactly once, immediately before the commit, not after every edit.
 This is a local development-loop cadence only: it changes nothing about
 what CI enforces on a pull request, which still runs the full fmt, clippy,
-and test gates on every push. Where cargo-nextest is installed, `cargo
+and test gates on every push that changes anything but prose
+(docs/internal/development.md, "When CI skips the cargo lanes"). Where
+cargo-nextest is installed, `cargo
 nextest run` is an accepted equivalent of `cargo test` (CI's check job
 runs it with the `ci-opt` profile, which is `ci` with third-party
 dependencies optimised; use `ci` locally, since a cold build pays for that
