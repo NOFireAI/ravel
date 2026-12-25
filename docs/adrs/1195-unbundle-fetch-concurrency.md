@@ -365,8 +365,9 @@ the safe one.
    - Every logs table scan in the plan, subquery plans included, has an
      aggregate or `DISTINCT` above it, and no `Limit` and no `Sort` with a
      fetch sits between that node and the scan.
-   - No `Sort` with a fetch above an aggregate leads with a bare `ts` group
-     key of that aggregate.
+   - No `Sort` under a row limit (its own fetch, or a `Limit` above it)
+     that sits above an aggregate or `DISTINCT` leads with a bare `ts` key
+     of that node.
 
    A plan the executor cannot classify keeps today's count. The fourth
    condition is stated per scan because the count is session-wide (decision
@@ -378,10 +379,14 @@ the safe one.
    the scan through the aggregate: in `SELECT ts, count(*) FROM logs GROUP
    BY ts ORDER BY ts DESC LIMIT 100` the aggregate passes the sort's filter
    on its `ts` group key down to the scan, and `ConfirmTopKThreshold`
-   confirms it there. So a statement with any scan that could carry a
-   confirmed TopK, a pushed fetch or a limit hint keeps today's count, and
-   ADR-5173's threshold route and ADR-3326's limit hint run as they do
-   today. The change carries a test of both shapes.
+   confirms it there. `SELECT DISTINCT ts FROM logs ORDER BY ts DESC LIMIT
+   100` does the same once the optimizer turns the `DISTINCT` into a grouped
+   aggregate. In the analyzed plan an `ORDER BY ... LIMIT` is a `Limit` above
+   a `Sort` whose own fetch is unset, so the condition reads either form. So
+   a statement with any scan that could carry a confirmed TopK, a pushed
+   fetch or a limit hint keeps today's count, and ADR-5173's threshold route
+   and ADR-3326's limit hint run as they do today. The change carries a test
+   of each of the three shapes.
 2. **Everything in the statement moves together.** For a raised statement,
    the session's `target_partitions`, the logs scan's declared count and its
    queue, the hash exchanges and round-robin, the plan-pass concurrency and
