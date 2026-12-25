@@ -153,7 +153,10 @@ whole-object read whose bytes are then dropped at the barrier. Rule: a
 segment at or under `plan_whole_object_bound()` is not planned (narrowed to
 scans that hold at least as many such segments as target partitions: see the
 partition-count amendment below; under a confirmed `ts` TopK with a read
-cache wired the count does not apply: see the threshold-route text below).
+cache wired the count does not apply: see the threshold-route text below;
+off that route, a later such segment is probed and range-read when the bytes
+the scan wants from it pay for the extra requests: see the wanted-bytes
+amendment below).
 The scan
 opens it once and prunes blocks from the directory it has in hand
 (`RlogReader::scan_pruned`, which the planned route already uses).
@@ -385,6 +388,9 @@ comment 6070942990) is the "large objects, tuned fetch and cache" arm. It
 is reconciled against its own bands before any arm of this epic launches,
 and its result stays separate from stock.
 
+The q20 row's GETs-per-object target is amended by the wanted-bytes
+amendment below.
+
 Since the loopback re-scope amendment below there are no derived permits:
 the "derived permits and loopback policy" row and the concurrent row's
 "derived defaults" mean the loopback policy and the 24% loopback cache share
@@ -446,6 +452,10 @@ at the core-derived permit count.
 - `stats.timings` is a documented field of the JSON SQL response
   (`docs/query-engine.md`, `docs/guides/query.md`). The ADR-2509 after-stamp
   protocol reads it directly from the next measurement on.
+- The wanted-bytes amendment below lets a scan probe and range-read a
+  segment at or under `plan_whole_object_bound()` when it opens it, off the
+  threshold route, once the bytes the scan wants from such segments pay for
+  the requests.
 - Segments at or under `plan_whole_object_bound()` no longer run a plan phase
   when the scan holds at least as many of them as target partitions (see the
   partition-count amendment below); the accounting
@@ -804,3 +814,121 @@ not exclude and none for one it does),
 `without_a_topk_the_count_rule_stands` (a statement with no `ORDER BY`, a
 TopK on another column, an unconfirmed TopK and a `ts` TopK with no read
 cache each plan all eight).
+
+## Amendment (2026-12-25): a segment at or under the bound is range-read when the scan's wanted bytes pay for it
+
+<!-- amendment-applies: sections="2. A segment is read once: no plan phase for an object the scan reads whole anyway|8. Measurement protocol and targets|Consequences" pointer="wanted-bytes amendment" -->
+
+Refs: #5466.
+
+This is the wanted-bytes amendment. Decision 2 assumed that an object at or
+under `plan_whole_object_bound()` is wanted whole, so a plan would only read
+it twice. That held for the corpus decision 2 measured: 3.8 MB ClickBench
+objects under q20. It does not hold for a selective logs scan over the
+parts `ravel-server` compacts by default, which average 7.16 MB and all sit
+under the 18.9 MB bound.
+
+On the kept 1B tenant at server-default part size (1,903 objects; #5072
+comment 8047118481, #5466 comment 8053570045), the default policy read
+every part whole:
+
+- Q10 moved 13.39 GB.
+- Byte-minimal, which plans every part, moved 3.50 GB for the same rows.
+- Both scanned the same 33,119 of 122,959 blocks. The whole read prunes
+  them from the directory in hand, so what it adds is wire for blocks and
+  columns the scan never decodes.
+- The median wall was 7.57 s against 4.75 s.
+
+A global switch to byte-minimal is not the fix. On the same tenant it was
+2.3x slower on Q69 (3.08 s against 1.36 s) and 8 % slower on Q07, because
+it plans every part before the scan starts: 2,435 plan GETs and about 2.1 s
+of plan setup on Q69, where the default opens about 255 parts and the TopK
+bound skips the rest.
+
+### The rule
+
+A segment at or under the bound is still opened unplanned and read whole
+first, as decision 2 says. Each such read also records, from the directory
+it has in hand, the bytes the scan wanted from it: the projected chunks of
+the blocks that survive pruning. It records them alongside the segment's
+size, at no extra request.
+
+Once the scan has read enough segments whole to estimate its wanted
+fraction, it decides each later segment at the moment it opens it. It
+probes that segment's directory and range-reads the surviving chunks only
+when the estimated time and price of the probe and the ranges are below
+those of the whole read:
+
+- the bytes the scan expects to want from it (the running fraction times its
+  size), plus the probe and the bridged gaps, at the store's throughput;
+- the requests that adds, each priced by its share of wall time with
+  requests in flight (latency over the store GET concurrency), and by the
+  profile's request price where bytes are billed.
+
+The decision follows the running fraction in both directions: a scan whose
+segments turn out to be wanted whole goes back to whole reads. A full-body
+scan such as Q01 stays on whole reads wherever its wanted fraction makes the
+ranges cost more. How many segments make up the estimate, and the exact
+form of the time estimate, are the implementing task's, under the bands
+below.
+
+### Where the rule does not apply
+
+- **The threshold route of ADR-5173.** A confirmed `ts` TopK with a read
+  cache wired keeps the threshold-route text above unchanged: no plan read
+  of a segment precedes the TopK's bound.
+- **Up-front planning.** No scan plans its segments at or under the bound up
+  front. The decision is made when a segment is opened, after any bound
+  check, never in the plan phase.
+
+### Charging the requests
+
+The probe and every range are counted as requests in the phase that issues
+them, beside the whole-object reads they replace. The scan budget is checked
+before a probe is issued. A probe the budget would not admit leaves the
+segment on its whole read and is counted, so an exhausted budget costs
+bytes, never an answer.
+
+### What stays as it was
+
+- The commit protocol, the part size and the block layout.
+- The bound itself.
+- Decision 2 for segments the scan wants whole.
+- The partition-count rule.
+- Every route for segments above the bound.
+
+### Decision 8's q20 row
+
+The q20 row's GETs-per-object target of at most 1.0 was set when a plan read
+of such an object meant a second whole read. Under this rule a probe and a
+range are two requests that replace one whole read, and are charged as two.
+So the row becomes:
+
+- GETs per object at most 2.0, miss over 2.2;
+- wire bytes over corpus bytes at most 1.05, unchanged;
+- median wall no more than 5 % slower than the release before this rule.
+
+### Rejected alternatives
+
+- **Lowering the bound or the request price globally.** It moves every
+  segment onto the planned route at once, which is byte-minimal's eager plan
+  and its Q69 loss.
+- **Larger parts.** They change ingest and compaction to buy a read-path
+  saving, and the saving is available from the parts as they are.
+- **A per-tenant fetch policy flag.** It asks the operator to know the
+  wanted fraction of every statement in advance, and one tenant holds both
+  shapes.
+
+### Bands
+
+The bands are pre-registered on #5466 (comments 8053231861 and 8053570045)
+and are predicted. On tenant B:
+
+- Q03 and Q10 scan wire within 1.2x of byte-minimal's, and median wall
+  within 10 % of it.
+- Q01, Q07, Q31, Q66, Q68, Q69, Q72 and Q73 no more than 5 % slower than the
+  release before this rule.
+- At most 2.5 GETs per segment opened on Q03 and Q10.
+- Identical rows on every statement.
+
+The default changes only if every band holds.
