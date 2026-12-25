@@ -81,6 +81,7 @@ use crate::audit_write::{AuditRecord, write_audit_batch_with_compat};
 use crate::compat_policy::MaintainCompatPolicy;
 use crate::config::{AuditMode, AuditPipelineConfig};
 use crate::error::{MaintainError, Result};
+use crate::receipt::ReceiptKeys;
 
 /// The submitter-facing event of the audit pipeline: exactly the record content
 /// a query surface hands over, including the tenant it is attributed to. The
@@ -114,6 +115,18 @@ pub trait QueryAuditSink: Send + Sync {
     /// [`AuditMode::Required`] returns the flush error if the batch failed, and
     /// in [`AuditMode::BestEffort`] returns `Ok(())` even then.
     async fn submit(&self, event: AuditEvent) -> Result<()>;
+
+    /// The keys a surface makes its receipt's keyed digests under
+    /// ([`crate::receipt`]), or `None` when the deployment holds none.
+    fn receipt_keys(&self) -> Option<Arc<ReceiptKeys>> {
+        None
+    }
+
+    /// Whether a submitted event is recorded at all. A surface may skip
+    /// building a receipt when it is not.
+    fn records(&self) -> bool {
+        true
+    }
 }
 
 /// A [`QueryAuditSink`] that durably records nothing and always succeeds. It
@@ -128,6 +141,10 @@ pub struct NoopQueryAuditSink;
 impl QueryAuditSink for NoopQueryAuditSink {
     async fn submit(&self, _event: AuditEvent) -> Result<()> {
         Ok(())
+    }
+
+    fn records(&self) -> bool {
+        false
     }
 }
 

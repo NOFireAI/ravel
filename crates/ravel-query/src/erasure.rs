@@ -121,6 +121,27 @@ impl ErasurePredicate {
         self.window_end_ns
     }
 
+    /// This predicate as self-delimiting bytes, equal for two predicates that
+    /// erase the same records by the same matchers and window: the count of
+    /// distinct matchers, each key and value behind a `u64` little-endian
+    /// length in sorted order, then both window bounds. An investigation
+    /// receipt digests these (`ravel_maintain::receipt::erasure_digest`).
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let matchers: std::collections::BTreeSet<&(String, String)> =
+            self.matchers.iter().collect();
+        let mut out = Vec::new();
+        out.extend_from_slice(&(matchers.len() as u64).to_le_bytes());
+        for (key, value) in matchers {
+            for part in [key, value] {
+                out.extend_from_slice(&(part.len() as u64).to_le_bytes());
+                out.extend_from_slice(part.as_bytes());
+            }
+        }
+        out.extend_from_slice(&self.window_start_ns.to_le_bytes());
+        out.extend_from_slice(&self.window_end_ns.to_le_bytes());
+        out
+    }
+
     /// Whether `ts_ns` falls inside the half-open window `[start, end)`, with
     /// zero-as-unset bounds. Always `true` when the predicate is windowless.
     pub fn ts_in_window(&self, ts_ns: i64) -> bool {
@@ -577,6 +598,26 @@ mod tests {
     use ravel_logseg::LogStreamId;
     use ravel_segment::HistogramValue;
     use ravel_types::{Label, Sample, SeriesId};
+
+    #[test]
+    fn canonical_bytes_ignore_matcher_order_and_repeats_and_nothing_else() {
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let base = ErasurePredicate::new(vec![pair("a", "1"), pair("b", "2")], 5, 9);
+        let same =
+            ErasurePredicate::new(vec![pair("b", "2"), pair("a", "1"), pair("b", "2")], 5, 9);
+        assert_eq!(base.canonical_bytes(), same.canonical_bytes());
+
+        for other in [
+            ErasurePredicate::new(vec![pair("a", "1"), pair("b", "2")], 5, 10),
+            ErasurePredicate::new(vec![pair("a", "1"), pair("b", "2")], 4, 9),
+            ErasurePredicate::new(vec![pair("a", "1")], 5, 9),
+            ErasurePredicate::new(vec![pair("a", "2"), pair("b", "1")], 5, 9),
+            // The same text split between key and value elsewhere.
+            ErasurePredicate::new(vec![pair("a1", ""), pair("b", "2")], 5, 9),
+        ] {
+            assert_ne!(base.canonical_bytes(), other.canonical_bytes(), "{other:?}");
+        }
+    }
 
     /// One SoA series projected to comparable owned data: its label pairs and
     /// its parallel timestamp/value vecs.

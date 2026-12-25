@@ -47,6 +47,8 @@
 #[cfg(feature = "sql")]
 pub mod describe;
 pub mod error;
+#[cfg(feature = "sql")]
+mod receipt;
 #[cfg(test)]
 mod tests;
 
@@ -57,6 +59,8 @@ use std::time::Duration;
 use axum::http::HeaderMap;
 use ravel_ingest::Clock;
 use ravel_maintain::{AuditSubject, QueryAuditSink, QueryStatus};
+#[cfg(feature = "sql")]
+use ravel_maintain::{QueryReceipt, receipt::ReceiptOutcome};
 use ravel_promql::Value;
 use ravel_query::http::service as core;
 use ravel_query::http::{
@@ -672,8 +676,8 @@ impl QueryService {
             .map(|timed| timed.outcome)
     }
 
-    /// [`Self::sql_execute`], plus the wall time spent awaiting the audit
-    /// submission, which the JSON response reports as `stats.timings.auditMs`.
+    /// [`Self::sql_execute`], plus the wall time spent building the audit
+    /// record and awaiting its submission, which the JSON response reports as `stats.timings.auditMs`.
     #[cfg(feature = "sql")]
     pub async fn sql_execute_timed(
         &self,
@@ -731,12 +735,67 @@ impl QueryService {
         request: &ravel_sql::SqlRequest,
         resolve_at_ns: i64,
     ) -> Result<SqlExecution, ServiceError> {
+        let (result, audit) =
+            Box::pin(self.sql_run(tenant_hash, capabilities, request, resolve_at_ns)).await?;
+        let receipt_elapsed = audit.receipt_elapsed;
+        let audit_started = std::time::Instant::now();
+        audit.submit().await?;
+        let audit_elapsed = receipt_elapsed + audit_started.elapsed();
+        Ok(SqlExecution {
+            outcome: result?,
+            audit_elapsed,
+        })
+    }
+
+    /// [`Self::sql_execute_at`] up to the audit submission, which the caller
+    /// makes: for a transport that cuts the result down after the run and
+    /// records that it did. The caller must submit the returned record, and
+    /// must not release the outcome when that fails. `Err` is a statement that
+    /// ended without an answer; its record is already submitted.
+    #[cfg(feature = "mcp")]
+    pub(crate) async fn sql_execute_unsubmitted(
+        &self,
+        tenant_hash: TenantHash,
+        request: &ravel_sql::SqlRequest,
+        resolve_at_ns: i64,
+    ) -> Result<(ravel_sql::SqlOutcome, SqlAudit), ServiceError> {
+        let (result, audit) = Box::pin(self.sql_run(
+            tenant_hash,
+            ravel_sql::SqlCapabilities::default(),
+            request,
+            resolve_at_ns,
+        ))
+        .await?;
+        match result {
+            Ok(outcome) => Ok((outcome, audit)),
+            Err(err) => {
+                audit.submit().await?;
+                Err(err)
+            }
+        }
+    }
+
+    /// Run one statement and build its audit record. `Err` is a statement that
+    /// never reached execution and has no record.
+    ///
+    /// Its callers box it: held inline, its state is copied through every poll
+    /// frame above it, and an unoptimized MCP call then overflows a 2 MiB
+    /// thread stack.
+    #[cfg(feature = "sql")]
+    async fn sql_run(
+        &self,
+        tenant_hash: TenantHash,
+        capabilities: ravel_sql::SqlCapabilities,
+        request: &ravel_sql::SqlRequest,
+        resolve_at_ns: i64,
+    ) -> Result<(Result<ravel_sql::SqlOutcome, ServiceError>, SqlAudit), ServiceError> {
         let state = self
             .sql
             .as_ref()
             .ok_or_else(|| ServiceError::unsupported_surface("SQL"))?;
 
-        let _permit = self.controls.admit()?;
+        let permit = self.controls.admit()?;
+        let requested_budgets = request.budgets;
         let request = &self.clamped_sql_request(state, request);
         let live = ravel_sql::LiveAccounting::new();
         let guard = self
@@ -748,40 +807,52 @@ impl QueryService {
             .executor
             .execute_accounted_at(tenant_hash, capabilities, request, resolve_at_ns, &live)
             .instrument(span.clone())
-            .await
-            .map_err(|err| ServiceError::from_sql(err, tenant_hash));
+            .await;
+        let ended = result
+            .as_ref()
+            .map_or_else(receipt::outcome_of, |_| ReceiptOutcome::Ok);
+        let result = result.map_err(|err| ServiceError::from_sql(err, tenant_hash));
 
         let status = finish_usage(guard, &result, |outcome: &ravel_sql::SqlOutcome| {
             (outcome.accounting, outcome.estimate)
         });
 
-        let audit_started = std::time::Instant::now();
-        // Stamped with the call's own clock, not `resolve_at_ns`: a later page
-        // runs now, whatever instant its snapshot was resolved at.
-        self.controls
-            .audit(
-                tenant_hash,
-                request.now_ns,
-                &request.sql,
-                "sql",
-                (request.window.start_ns, request.window.end_ns),
-                status,
-                self.audit_subject.as_ref(),
-            )
-            .await?;
-        let audit_elapsed = audit_started.elapsed();
-        let outcome = result?;
-
-        // The SQL surface has no federated fan-out and therefore no partial
-        // coverage to consent to; step 6 is vacuous and step 7 already ran in
-        // `ServiceError::from_sql`.
-        record_span_cost(&span, &outcome.accounting);
-        self.controls
-            .record_cost(tenant_hash, &outcome.accounting, &outcome.estimate);
-        Ok(SqlExecution {
-            outcome,
-            audit_elapsed,
-        })
+        let receipt_started = std::time::Instant::now();
+        let sink = &self.controls.audit_sink;
+        let receipt = if sink.records() {
+            let run = receipt::SqlRun::new(
+                sink.receipt_keys()
+                    .map(|keys| keys.for_tenant(&tenant_hash)),
+                requested_budgets.as_ref(),
+                &state.executor.config().engine,
+                request.max_rows,
+            );
+            match &result {
+                Ok(outcome) => Box::pin(run.finished(outcome)).await,
+                Err(_) => run.failed(ended, &live.snapshot()),
+            }
+        } else {
+            QueryReceipt::default()
+        };
+        let audit = SqlAudit {
+            service: self.clone(),
+            tenant_hash,
+            // The call's own clock, not `resolve_at_ns`: a later page runs
+            // now, whatever instant its snapshot was resolved at.
+            now_ns: request.now_ns,
+            sql: request.sql.clone(),
+            window: (request.window.start_ns, request.window.end_ns),
+            status,
+            receipt,
+            receipt_elapsed: receipt_started.elapsed(),
+            cost: result
+                .as_ref()
+                .ok()
+                .map(|outcome| (outcome.accounting, outcome.estimate)),
+            span,
+            _permit: permit,
+        };
+        Ok((result, audit))
     }
 
     /// `POST /api/v1/esql`: one ES|QL statement over the `logs` table
@@ -967,6 +1038,62 @@ impl QueryService {
 pub struct SqlExecution {
     pub outcome: ravel_sql::SqlOutcome,
     pub audit_elapsed: std::time::Duration,
+}
+
+/// The audit record of one SQL statement that ran, not submitted yet. It holds
+/// the statement's admission permit, so a statement counts against the
+/// ceiling until its record is durable.
+#[cfg(feature = "sql")]
+#[must_use = "a statement that ran is audited only when its record is submitted"]
+pub(crate) struct SqlAudit {
+    service: QueryService,
+    tenant_hash: TenantHash,
+    now_ns: i64,
+    sql: String,
+    window: (i64, i64),
+    status: QueryStatus,
+    receipt: QueryReceipt,
+    /// The time building `receipt` took.
+    receipt_elapsed: std::time::Duration,
+    /// What a statement that returned an answer spent.
+    cost: Option<(QueryAccountingSnapshot, CostEstimate)>,
+    span: tracing::Span,
+    _permit: ravel_query::QueryPermit,
+}
+
+#[cfg(feature = "sql")]
+impl SqlAudit {
+    /// Records that the response carries only `rows` of the statement's rows.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn response_cut_to(&mut self, rows: u64) {
+        receipt::response_cut_to(&mut self.receipt, rows);
+    }
+
+    /// Submit the record and wait for it to be durable, then record the
+    /// statement's cost. On an error the answer must not be released.
+    pub(crate) async fn submit(self) -> Result<(), ServiceError> {
+        let controls = &self.service.controls;
+        controls
+            .audit_with_receipt(
+                self.tenant_hash,
+                self.now_ns,
+                &self.sql,
+                "sql",
+                self.window,
+                self.status,
+                self.service.audit_subject.as_ref(),
+                &self.receipt,
+            )
+            .await?;
+        // The SQL surface has no federated fan-out and therefore no partial
+        // coverage to consent to; step 6 is vacuous and step 7 already ran in
+        // `ServiceError::from_sql`.
+        if let Some((accounting, estimate)) = &self.cost {
+            record_span_cost(&self.span, accounting);
+            controls.record_cost(self.tenant_hash, accounting, estimate);
+        }
+        Ok(())
+    }
 }
 
 /// One ES|QL request as [`QueryService::esql_execute`] runs it.

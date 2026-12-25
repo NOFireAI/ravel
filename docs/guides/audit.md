@@ -186,6 +186,9 @@ Keep the key for as long as you keep the records tokenized under it. A
 different key gives different tokens for the same value. Records written
 under a lost key stay readable, but they do not correlate with later records.
 
+The keys of the [receipt](#receipt-attributes) digests are derived from the
+same key.
+
 #### Attributes
 
 - `query.language`: the surface that produced the record: `sql`, `esql`, `promql`,
@@ -216,6 +219,8 @@ under a lost key stay readable, but they do not correlate with later records.
   proxy forwards in the header named by `--mtls-subject-header`, recorded
   verbatim with source `mtls`; no other listener reads that header. It goes to
   audit records only, never to a query response.
+- The [receipt attributes](#receipt-attributes): what the statement read, spent
+  and returned.
 
 `ts_ns` is the request timestamp. `body` is a one-line summary
 (`sql query ok`). `severity_text` is `INFO` for `ok` and `ERROR` for `error`,
@@ -272,6 +277,209 @@ The window attributes hold this range for each surface:
 The Flight path consumes the window earlier, when it pins the snapshot. It
 does not carry the window on the path that runs the statement. Read a `0`/`0`
 window as "not known at audit time". It is not an empty window.
+
+#### Receipt attributes
+
+Every `kind = query` record also carries an investigation receipt: what the
+statement read, spent and returned. It is more attributes on the same record,
+and changes neither when a record is written nor what `required` waits for.
+
+Every value is a string. A reader can always tell "none" from "this server
+could not tell":
+
+- A field that the server could not supply is left off the record, and its
+  name, without the leading `query.`, is in `query.receipt.unknown`.
+- A field that does not apply to the statement is left off and not named.
+- Neither is ever written as a zero or as an empty digest. A `0` was counted.
+
+A SQL query through `POST /api/v1/sql`, or one that an MCP tool call runs,
+fills the receipt in. Every other record, that of a SQL `CREATE` or `DROP` or
+of `ravel_explain_query` included, has a receipt that names its fields unknown,
+apart from the fingerprint and the key id. The table lists the whole format.
+These values have no writer yet: every window basis but `request`, coverage
+`partial`, outcome `canceled`, result state `incomplete`, and every refusal but
+the three `budget_` ones.
+
+| Attribute | Value |
+|---|---|
+| `query.receipt.version` | `1`. |
+| `query.receipt.unknown` | The unknown fields, sorted and joined by `,`. Absent when there are none. |
+| `query.fingerprint` | `v1:` and 32 hex characters: a keyed hash of the statement's redacted text with every literal token replaced by `?`. Two statements that differ only in the literals that redaction tokenizes have one fingerprint, under either `--audit-text`. A statement that redaction cannot parse has none, and the field is unknown. |
+| `query.window.basis` | Where the two window attributes come from: `request`, `instant`, `statement`, `pinned` or `none`. SQL records `request`. A record with `pinned` or `none` carries no window attributes. |
+| `query.objects.digest`, `query.objects.count` | The digest of the set of data objects that the statement's resolve returned, over all tables that it names, and how many. 64 hex characters, no key. A statement that names no table, such as `SELECT 1`, read no object: its count is `0` and its digest is that of the empty set. An MCP paging cursor over the same statement and snapshot pins the same digest. Unknown for a statement that reads a Parquet table, whose files this set does not cover. |
+| `query.objects.<table>.digest`, `query.objects.<table>.count` | The same for one table: `samples`, `logs`, `spans`, `alerts` or `audit`. Present only for the tables that the statement names. When the server cannot tell which tables those are, `query.receipt.unknown` holds `objects.tables`. |
+| `query.objects.<table>.head` | The version of the catalog HEAD that the resolve read. No server supplies it yet, so `query.receipt.unknown` holds it for every table named above. |
+| `query.erasure.count` | How many distinct erasure predicates were pending in the snapshot. `0` for a statement that names no table. |
+| `query.erasure.digest` | `v1:` and 32 hex characters: a keyed hash of those predicates. For a statement that names no table it is the keyed hash of the empty set. Unknown when the server holds no key, whether or not the statement names a table. |
+| `query.coverage`, `query.coverage.skipped` | `complete` or `partial`, and for `partial` how many clusters did not answer. SQL reads one cluster and records `complete`. |
+| `query.strategy` | How the scan was narrowed: `metadata_only`, `selective_indexed`, `exhaustive_scan` or `unclassified`, the value of `stats.io.planClass`. |
+| `query.strategy.count_index` | `outcome=n` pairs for the outputs of a count-index plan, zeros left out. Absent when no such plan ran. |
+| `query.budgets.requested` | The budgets that the caller named, before any clamp: `bytes=..,requests=..,segments=..`, with only the named ones present. Absent when the caller named none, which is every `POST /api/v1/sql` request. |
+| `query.budgets.enforced` | The three budgets that the statement ran under. A limit is a number or `unlimited`. |
+| `query.budgets.report` | The report-only I/O budgets that have a limit, as `name=limit` pairs. They refuse nothing. |
+| `query.budgets.exceeded` | The report-only budgets that the statement went past. An empty value says that all were checked and none was passed. |
+| `query.cost.basis` | `phases`, or `pooled` for a statement that failed. |
+| `query.cost.<phase>` | `get=..,list=..,head=..,wire_bytes=..,retried=..,retried_wire_bytes=..` for each of `resolve`, `plan`, `probe`, `scan`, `keyIndex` and `fetch`. The first three count store requests. `wire_bytes` counts GET response bytes as transferred. Every attempt is included, and the two `retried` figures are the share of discarded attempts. |
+| `query.cost.total` | Under `pooled` only: `get=..,list=..,head=..,wire_bytes=..` over all phases and attempts. |
+| `query.outcome` | `ok`, `error`, `refused`, `timeout` or `canceled`. `query.status` keeps its meaning: it is `error` for each of the last four. |
+| `query.refusal` | With `refused`: `partial_coverage`, `budget_bytes`, `budget_requests`, `budget_segments`, `row_cap`, `capability` or `admission`. A statement refused over a budget with no code here, such as memory, records `refused` and names `refusal` unknown. |
+| `query.result.state` | `complete`: the caller got every row and the digest covers them. `truncated`: a row cap cut the result, or an MCP response dropped rows. `truncated_digest`: the digest stops at its own cap of 1,000,000 rows, before the last row that the caller got; it is recorded in place of `truncated` when both apply. `incomplete`: a stream ended early. `no_key`: the server holds no key. `none`: the statement failed. |
+| `query.result.rows` | The rows that the caller got. |
+| `query.result.digest.rows` | The rows that the digest covers. Fewer than `query.result.rows` under `truncated_digest`, and more when an MCP response dropped rows. |
+| `query.result.digest` | `v1:` and 64 hex characters. See [The result digest](#the-result-digest). |
+| `query.result.unstable` | Why a repeat run over the same objects may give another digest, joined by `,`: `float_aggregate`, `order_dependent_aggregate`, `order_dependent_window`, `unordered_limit`. Absent when no rule applies. See [The result digest](#the-result-digest). |
+| `query.result.key_id` | 8 hex characters that name the receipt keys. |
+
+A failed statement returned neither its snapshot nor its cost by phase, so its
+record names the objects, the erasure state, the coverage and the strategy
+unknown.
+
+The receipt keys are derived from the [token key](#token-key), whatever
+`--audit-text` says, and each tenant has its own. Under `plaintext` with no
+token key, or with a `RAVEL_AUDIT_TOKEN_KEY` that is not 64 hex characters,
+the server logs a warning and starts. Its records say `no_key` and name the
+result digest, the fingerprint, the erasure digest and the key id unknown.
+Ravel writes no unkeyed digest in their place, because a plain hash of a small
+result, such as one count, can be recovered by guessing.
+
+A digest is evidence about a set or a result that you already hold. It holds
+neither the object list, the predicates nor the rows. A small result can still
+be guessed and checked, as the next section says.
+
+#### What the receipt keys protect
+
+The keys protect a small result from someone who can read the bucket and does
+not hold the token key. That reader cannot compute the digest of a guess.
+
+**They do not protect a result from its own tenant.** A principal that can run
+SQL for the tenant and read its `audit` table can test a guess:
+
+1. Run `SELECT 'guess' AS same_name`, with the column name and type of the
+   recorded statement.
+2. Read `query.result.digest` on the record of that statement.
+3. Compare it with the digest on the old record. Both are made under the one
+   key of the tenant, so equal digests confirm the guess.
+
+The `tok_<hex>` tokens in `query.text` have the same property for a literal.
+Ravel does not prevent this.
+
+**An erasure does not close it.** Erasing a subject rewrites metrics, logs and
+spans. It does not rewrite the digests on audit records that exist. A value
+that a statement returned and that was erased later stays confirmable against
+the old record for as long as Ravel keeps that record: the query-audit
+retention, `--audit-retention`, which is 90 days by default and forever at `0`.
+The same holds for a holder of the token key who can read the bucket.
+
+#### The result digest
+
+`query.result.digest` is a keyed BLAKE3 digest of the rows that the statement
+returned, after any row cap. It covers at most the first 1,000,000 rows, in the
+order the statement returned them. Past that cap `query.result.state` is
+`truncated_digest`, and `query.result.digest.rows` says how many rows the
+digest covers.
+
+An MCP tool can drop rows after the statement ran: to fit its response to a
+byte limit, or to hold back a group of rows equal under its order that one page
+does not hold whole. The digest still covers the rows that the statement
+returned, which `query.result.digest.rows` counts. For `ravel_query_sql` and
+`ravel_search_logs` the state is then `truncated` and `query.result.rows` is
+what the response carries. `ravel_get_trace` submits each of its records as the
+statement ends, so its logs record describes the rows before the tool cuts them.
+
+The record is submitted before the response is encoded, because the response
+reports the time that took. A result that the server then cannot encode, such
+as one with a column type that JSON has no form for, or that an MCP tool cannot
+fit in its response at all, has a record that says `ok` with a digest while the
+client gets an error.
+
+What it does and does not say:
+
+- The same rows give the same digest in any order, and whatever batches or
+  Arrow layout they arrived in. **It does not attest row order**: two results
+  that differ only in `ORDER BY` have one digest.
+- A repeated row counts each time. Column names, column order and column types
+  are part of the digest.
+- A mismatch on a record with `query.result.unstable` is not evidence of
+  tampering. The rules read the whole plan, subqueries included, so a function
+  used only in a filter, a cast or a sort counts too. They mark more
+  statements than can really differ. The reasons are:
+  - `float_aggregate`: an aggregate or window function returns a float, whose
+    value can depend on the order partitions merge in. An `avg` over integers
+    is marked because its output type is a float.
+  - `order_dependent_aggregate`: an aggregate such as `array_agg`,
+    `string_agg`, `first_value` or `last_value` has no `ORDER BY` that names
+    each of its arguments. No statement that this server accepts has one
+    today.
+  - `order_dependent_window`: a window function such as `row_number` or `rank`
+    runs over an order that can leave ties. The order leaves none only when
+    `ORDER BY` and `PARTITION BY` together name every column of the rows that
+    the window reads. A `count`, `sum`, `min`, `max` or `avg` over whole
+    partitions reads no order and is not marked by this rule.
+  - `unordered_limit`: the statement has a `LIMIT`, or met a row cap, with no
+    total order. A `LIMIT` is marked whether or not it cut any rows. An order
+    is total only when the `ORDER BY` names every column of the rows it sorts.
+    A digest that stopped at its own cap is marked too when the result has no
+    total order.
+- The absence of `query.result.unstable` says that no rule applied. A mismatch
+  is still not by itself proof of tampering when the statement calls `now()`,
+  `random()` or another function whose value changes between runs. No rule
+  looks for those.
+- A `UNION` or run-end-encoded Arrow column has no encoding. Such a result has
+  its state and row count, and names `result.digest` unknown.
+
+To recompute a digest you need the token key and the result as typed values,
+for example the Arrow IPC form of the response:
+
+1. `K = derive_key("ravel audit receipt result digest v1", token key)`, with
+   BLAKE3 in derive-key mode. The tenant's key is `T = keyed_hash(K, tenant
+   hash)` over the 16 bytes of the tenant hash. `query.result.key_id` is the
+   first 4 bytes of `derive_key("ravel audit receipt key id v1", token key)`.
+2. The header is the column count, then each column's name behind its byte
+   length and its type tag. Counts and lengths here and below are `u32`, and
+   every integer is little-endian.
+3. A row is its cells in column order. A cell is one byte, `0` for NULL and
+   `1` for a value, and then for a value:
+   - an integer, decimal, date, time, timestamp, duration or interval: its
+     bytes at its own width. An interval's parts are in the order months,
+     days, then milliseconds or nanoseconds;
+   - a boolean: one byte, `0` or `1`;
+   - a float: its bit pattern, so `-0.0` and each NaN payload are distinct;
+   - a string or byte string: its byte length, then its bytes;
+   - a list: its element count, then each element as a cell;
+   - a map: its entry count, then a key cell and a value cell per entry, in
+     stored order;
+   - a struct: its fields as cells.
+4. `S` is the sum of `keyed_hash(T, row)` over all rows, each hash read as a
+   256-bit little-endian integer, modulo 2^256.
+5. The digest is `keyed_hash(T, "v1" || keyed_hash(T, header) || row count as
+   u64 || S)`.
+
+A type tag is one byte and its parameters. A dictionary column has the tag of
+its values, and a view or large-offset column the tag of the plain type.
+
+| Tag | Type | Parameters |
+|---|---|---|
+| 0, 1 | null, boolean | |
+| 2 to 5 | signed integers of 8, 16, 32, 64 bits | |
+| 6 to 9 | unsigned integers of 8, 16, 32, 64 bits | |
+| 10 to 12 | floats of 16, 32, 64 bits | |
+| 13 | decimal | width in bytes, precision, scale: one byte each |
+| 14, 15 | `Date32`, `Date64` | |
+| 16, 17 | `Time32`, `Time64` | unit |
+| 18 | timestamp | unit, then `0`, or `1` and the zone behind its length |
+| 19 | duration | unit |
+| 20 to 22 | interval: year-month, day-time, month-day-nano | |
+| 23, 24 | string, byte string | |
+| 25 | list | the element's tag |
+| 26 | map | the key's tag, the value's tag |
+| 27 | struct | the field count, then each field's name behind its length and its tag |
+
+A unit is one byte: `0` second, `1` millisecond, `2` microsecond, `3`
+nanosecond.
+
+The object-set digest is unkeyed: BLAKE3 in derive-key mode, with the context
+`ravel-sql resolved segment set v1`, over the distinct data-object keys in
+byte order, each behind its `u32` byte length.
 
 ### `kind = legal_hold`
 
@@ -489,6 +697,12 @@ The pipeline refuses a batch that mixes tenants. It does not store that batch
 under one of them.
 
 ## Cost
+
+A SQL record's receipt digests the rows the statement returns, once and up to
+1,000,000 of them, before the response is released. It keeps no row in memory
+beyond the result itself. The digest is made after the request deadline stops
+applying, so the row cap is what bounds its time. `stats.timings.auditMs`
+includes that time. The receipt resolves and fetches nothing.
 
 An `audit` query reads through the same fetcher as a `logs` query. The same
 RAM tier and disk tier cache its bytes, and the same funnel accounts for

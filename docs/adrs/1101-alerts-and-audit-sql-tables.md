@@ -281,3 +281,66 @@ SQL table. What a Prometheus-compatible client asks `/api/v1/alerts` for is
 the set of alerts active now, with the value that met each condition and
 each rule's last query error. Neither of those is a field of `AlertRecord`,
 so the `alerts` table cannot answer it. Suppressed alerts are left out.
+
+## Amendment (2026-12-25, #5070): query records carry an investigation receipt
+
+<!-- amendment-applies: none reason="adds attributes to the attrs map the audit table already exposes; the table, its columns and its access rules stand as written" -->
+
+Implements ADR-5060 decision 8 for the `audit` table. Every `kind=query`
+record gains receipt attributes under `query.`: the object set the statement
+read, the pending erasures, the strategy, the budgets, the cost by phase, the
+outcome, and a digest of the result. They are entries of `attrs`, read with
+the same subscript as any other. The `audit` schema does not change, the RLOG
+format does not change, and an older reader sees more keys and nothing else
+(`an_older_shape_record_survives_query_audit_compaction_with_receipt_attrs`
+in `crates/ravel-maintain/src/audit_retention.rs`).
+
+1. **The names and values are a contract**, listed in `docs/guides/audit.md`,
+   "Receipt attributes", and versioned by `query.receipt.version`. The set of
+   key names is closed: a key holds a table or phase name from a fixed list
+   and never caller data.
+2. **Unknown is written, never implied.** A field the writer could not supply
+   is absent and named in `query.receipt.unknown`. A field that does not apply
+   is absent and not named. No unknown is written as a zero or an empty
+   digest.
+3. **The digests that could be guessed are keyed.** The result digest, the
+   statement fingerprint and the erasure digest use subkeys of the audit token
+   key (`RAVEL_AUDIT_TOKEN_KEY`, or the key derived from the deployment key),
+   each under its own BLAKE3 derive-key context, then keyed by the tenant
+   hash. No new secret is configured. A `plaintext` process with no usable
+   token key starts and writes `no_key`; it never falls back to an unkeyed
+   digest, since a plain hash of one row or one count can be found by
+   guessing. The object-set digest is not keyed: it covers object keys the
+   tenant's data is stored under, and it has to equal the digest an MCP
+   cursor pins (ADR-1374).
+4. **The key stops a reader of the bucket, not the tenant.** Someone who reads
+   the audit objects without the token key cannot compute the digest of a
+   guess. A principal that can run SQL for the tenant and read its own `audit`
+   table can: `SELECT 'guess' AS same_name`, with the column name and type of
+   the recorded statement, writes a record whose digest is made under the same
+   tenant key, and equal digests confirm the guess. The redacted tokens of
+   `query.text` already have this property for literals. This is accepted and
+   not mitigated. A subject erasure does not rewrite the digests on past audit
+   records, so a value that a statement returned and that was erased later
+   stays confirmable against the old record for the query-audit retention
+   (`--audit-retention`, 90 days by default).
+5. **A receipt changes no outcome.** Building one resolves and fetches
+   nothing and cannot fail. The submission, the durability wait and the 503
+   of a failed `required` flush are the same with one as without. The record
+   is submitted before the response is encoded, so a result that then fails to
+   encode has a record that says `ok`.
+6. **The digest has a row cap.** It is made after the request deadline stops
+   applying, so it covers at most the first 1,000,000 rows in output order.
+   Past that, `query.result.state` is `truncated_digest` and
+   `query.result.digest.rows` says how many rows it covers.
+7. **A statement that names no table read nothing.** Its object set and its
+   erasure set are recorded as empty, although the executor resolves a default
+   `samples` lane for it. Both counts are 0. The object-set digest, which takes
+   no key, is that of the empty set. The erasure digest is the keyed digest of
+   the empty set when the process holds receipt keys. With no key it is absent
+   and `erasure.digest` is named in `query.receipt.unknown`, as for any other
+   statement.
+
+SQL queries over HTTP and those an MCP tool call runs fill the receipt in. The
+other surfaces, and DDL, write one that names its fields unknown, until each is
+wired. Alert evaluation writes no query record and gets its own record later.

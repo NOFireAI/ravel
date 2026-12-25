@@ -17,7 +17,7 @@
 use ravel_mcp::budget::McpEffectiveBudgets;
 use ravel_mcp::draft::EstimateComponent;
 use ravel_mcp::envelope::{
-    AnyJson, Budget, Cell, Column, Data, Envelope, Failure, FailureClass, Row, TimeRange,
+    AnyJson, Budget, Cell, Column, Data, Envelope, Failure, FailureClass, Row, Status, TimeRange,
 };
 use ravel_promql::{FloatHistogram, HistogramAwareMatrix, InstantVector, RangeMatrix};
 use ravel_query::{PhaseAccountingSnapshot, QueryPhase};
@@ -191,6 +191,28 @@ pub(crate) fn finish(mut envelope: Envelope, budgets: &McpEffectiveBudgets) -> E
     let mut fitted = envelope.fit_row_capped(budgets.max_response_bytes, row_cap_omitted);
     fitted.data.row_count = produced_rows;
     fitted.finish(false)
+}
+
+/// A call that failed after its tool body finished, in the shape a tool gives a
+/// refusal of its own: no rows, and no `max_rows` among the ceilings, because
+/// no rows were cut at it.
+pub(crate) fn refused(failure: Failure, budgets: &McpEffectiveBudgets) -> Envelope {
+    let mut effective = ceilings(budgets);
+    if let Value::Object(map) = &mut effective {
+        map.remove("max_rows");
+    }
+    let envelope = Envelope {
+        status: Status::Error,
+        failure: Some(failure),
+        budget: Budget {
+            effective: AnyJson(effective),
+            actual: AnyJson(Value::Object(Map::new())),
+            estimate: AnyJson(Value::Object(Map::new())),
+            estimate_is_upper_envelope: false,
+        },
+        ..Envelope::default()
+    };
+    envelope.fit(budgets.max_response_bytes).finish(false)
 }
 
 /// The D4 failure class of a service error. Every service kind has one, so

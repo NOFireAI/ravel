@@ -457,6 +457,163 @@ mod tests {
         assert_eq!(rows.len(), 2, "both audit records survive compaction");
     }
 
+    /// The merge copies attributes it knows nothing about: a record with a
+    /// full receipt, one with an empty receipt and one written before receipts
+    /// existed all come out of compaction with every attribute as written.
+    #[tokio::test]
+    async fn an_older_shape_record_survives_query_audit_compaction_with_receipt_attrs() {
+        /// Every attribute of the record with the full receipt, sorted.
+        const FULL_NAMES: [&str; 31] = [
+            "kind",
+            "query.budgets.enforced",
+            "query.budgets.exceeded",
+            "query.budgets.report",
+            "query.budgets.requested",
+            "query.cost.basis",
+            "query.cost.scan",
+            "query.coverage",
+            "query.erasure.count",
+            "query.erasure.digest",
+            "query.language",
+            "query.objects.count",
+            "query.objects.digest",
+            "query.objects.logs.count",
+            "query.objects.logs.digest",
+            "query.outcome",
+            "query.receipt.unknown",
+            "query.receipt.version",
+            "query.result.digest",
+            "query.result.digest.rows",
+            "query.result.rows",
+            "query.result.state",
+            "query.result.unstable",
+            "query.status",
+            "query.strategy",
+            "query.strategy.count_index",
+            "query.tenant",
+            "query.text",
+            "query.window.basis",
+            "query.window_end_ns",
+            "query.window_start_ns",
+        ];
+        use crate::audit_write::{AuditWrite, write_audit_object_with_compat};
+        use crate::receipt::{
+            BudgetFigures, BudgetLimit, ErasureSet, ObjectSet, PhaseCost, QueryReceipt,
+            ReceiptCost, ReceiptCoverage, ReceiptOutcome, ReceiptPhase, ReceiptResult,
+            ReceiptTable, RequestFigures, ResultDigest, ResultInstability, ResultState,
+            TableObjects, WindowBasis,
+        };
+
+        let store = MemoryStore::new();
+        let tenant = tenant();
+        let hour: u32 = 4_000;
+        let base = i64::from(hour) * NS_PER_HOUR;
+        let objects = ObjectSet::of(["a.rlog", "b.rlog"].into_iter());
+        let full = QueryReceipt {
+            window_basis: Some(WindowBasis::Request),
+            objects: Some(objects),
+            tables: Some(vec![TableObjects {
+                table: ReceiptTable::Logs,
+                objects,
+            }]),
+            erasure: Some(ErasureSet::of(Some(&[1; 32]), vec![b"p".to_vec()])),
+            coverage: Some(ReceiptCoverage::Complete),
+            strategy: Some("unclassified"),
+            count_index: Some(vec![("covered", 1)]),
+            budgets_requested: Some(BudgetFigures {
+                bytes: Some(BudgetLimit::Bounded(1)),
+                ..BudgetFigures::default()
+            }),
+            budgets_enforced: Some(BudgetFigures {
+                bytes: Some(BudgetLimit::Bounded(1)),
+                requests: Some(BudgetLimit::Unlimited),
+                segments: Some(BudgetLimit::Bounded(2)),
+            }),
+            budgets_report: Some(vec![("wireBytes", 3)]),
+            budgets_exceeded: Some(Vec::new()),
+            cost: Some(ReceiptCost::Phases(vec![PhaseCost {
+                phase: ReceiptPhase::Scan,
+                figures: RequestFigures::default(),
+                retried: 0,
+                retried_wire_bytes: 0,
+            }])),
+            outcome: Some(ReceiptOutcome::Ok),
+            result: Some(ReceiptResult {
+                state: ResultState::Complete,
+                digest: Some(ResultDigest {
+                    digest: [9; 32],
+                    rows: 4,
+                }),
+                rows: Some(4),
+                unstable: Some(vec![ResultInstability::FloatAggregate]),
+            }),
+        };
+        let mut written = Vec::new();
+        for (offset, receipt) in [(10, full), (20, QueryReceipt::default())] {
+            written.push(crate::query_audit_event_with_receipt(
+                &tenant,
+                base + offset,
+                "SELECT 1",
+                "sql",
+                QueryStatus::Ok,
+                None,
+                base,
+                base + offset,
+                &receipt,
+            ));
+        }
+        let mut older = written[1].clone();
+        older.now_ns = base + 30;
+        older
+            .attrs
+            .retain(|(key, _)| !key.starts_with("query.receipt."));
+        written.push(older);
+        for event in &written {
+            write_audit_object_with_compat(
+                &store,
+                &tenant,
+                AuditWrite {
+                    shard: QUERY_AUDIT_SHARD,
+                    record_id: Uuid::new_v4(),
+                    now_ns: event.now_ns,
+                    stream_id: event.stream_id,
+                    stream_attrs: event.stream_attrs.clone(),
+                    severity_num: event.severity_num,
+                    severity_text: event.severity_text.clone(),
+                    body: event.body.clone(),
+                    attrs: event.attrs.clone(),
+                },
+                None,
+            )
+            .await
+            .expect("write record");
+        }
+        assert_eq!(l0_data_count(&store, &tenant).await, 3);
+
+        let clock = FixedClock::new(base + 5 * NS_PER_HOUR);
+        let bucket = Bucket::new(tenant, Signal::Audit, QUERY_AUDIT_SHARD, hour);
+        let outcome = compact_bucket(&store, &clock, &CompactorConfig::default(), &bucket)
+            .await
+            .expect("audit compaction");
+        assert!(
+            matches!(outcome, CompactionOutcome::Compacted { .. }),
+            "{outcome:?}"
+        );
+        let (record, parts) = read_output(&store, &tenant, hour).await;
+        assert_eq!(record.level, 1);
+        let mut rows: Vec<_> = parts.iter().flat_map(|part| decode_rlog(part)).collect();
+        rows.sort_by_key(|row| row.ts_ns);
+        assert_eq!(rows.len(), written.len());
+        for (row, event) in rows.iter().zip(&written) {
+            let mut want = event.attrs.clone();
+            want.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(row.ts_ns, event.now_ns);
+            assert_eq!(row.attrs, want, "every attribute survives byte for byte");
+        }
+        let names: Vec<&str> = rows[0].attrs.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(names, FULL_NAMES, "the full receipt is what was compacted");
+    }
+
     /// ADR-5255 decision 1, logs only: the query-audit shard compacts through
     /// the RLOG codec, and with `count_index_build` on its output builds no
     /// count index. The report says why, nothing is abandoned, and the

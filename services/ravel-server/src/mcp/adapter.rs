@@ -274,11 +274,14 @@ impl ServerHandler for RavelMcp {
             .meta
             .get_progress_token()
             .map(|token| ProgressReporter::new(context.peer.clone(), token));
-        let backend =
+        let mut backend =
             ServiceBackend::new(self.service.clone().with_audit_subject(subject), budgets)
                 .with_call_start(started)
                 .with_progress(progress)
                 .with_audit_call(&request.name, &query_id);
+        if HELD_AUDIT_TOOLS.contains(&request.name.as_ref()) {
+            backend = backend.holding_sql_audit();
+        }
 
         let agents = match &self.agents {
             Some(router) if is_agents => Some(AgentsRoute::new(router.clone(), &context)),
@@ -292,7 +295,10 @@ impl ServerHandler for RavelMcp {
                 Some(route) => Box::pin(dispatch_agents(&request.name, args, &ctx, route))
                     .await
                     .ok_or_else(|| ToolError::UnknownTool(request.name.to_string())),
-                None => Box::pin(dispatch(&request.name, args, &ctx, &backend)).await,
+                None => {
+                    let envelope = Box::pin(dispatch(&request.name, args, &ctx, &backend)).await?;
+                    Ok(Box::pin(backend.submit_held_audit(envelope)).await)
+                }
             }
         };
         // The cancellation arm is biased first so a token already cancelled
@@ -340,6 +346,12 @@ impl ServerHandler for RavelMcp {
         );
     }
 }
+
+/// The tools whose SQL record waits for the tool's caps, so it says how many
+/// rows the response carries. Each runs one SQL statement and awaits nothing
+/// after it. `ravel_get_trace` runs its logs leg after its span lookup, so its
+/// records are submitted as each statement ends.
+const HELD_AUDIT_TOOLS: [&str; 2] = ["ravel_query_sql", "ravel_search_logs"];
 
 /// The bound on an agents route's answer read back into a tool body. The
 /// route bounds its own bodies (a state is at most `--agents-max-state-bytes`

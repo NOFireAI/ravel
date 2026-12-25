@@ -74,6 +74,11 @@
 //! `query.engine_language`, the engine's language, while its
 //! `query.language` names the call (`mcp:<tool>`). Every other record
 //! carries neither.
+//!
+//! Every record this build writes also carries the attributes of its
+//! investigation receipt ([`crate::receipt`], which lists them), at least
+//! `query.receipt.version`. A receipt whose window basis is `pinned` or `none`
+//! takes the two `query.window_*_ns` attributes off the record.
 
 use std::sync::Arc;
 
@@ -87,6 +92,7 @@ use crate::audit_pipeline::{AuditEvent, QueryAuditSink};
 use crate::audit_write::{AuditWrite, write_audit_object_with_compat};
 use crate::compat_policy::MaintainCompatPolicy;
 use crate::error::Result;
+use crate::receipt::{QueryReceipt, ReceiptKeys, ReceiptPolicy, ReceiptSink};
 
 /// The [`Signal::Audit`] shard query-audit records are written to. Deliberately
 /// distinct from [`crate::legal_hold::AUDIT_HOLD_SHARD`] - see the module doc.
@@ -219,6 +225,12 @@ pub enum AuditTextPolicy {
     /// Record the redactor's structure-preserving keyed tokenization of
     /// `query.text`.
     Redacted(Arc<dyn QueryTextRedactor>),
+    /// Record `query.text` as `text` says, and make each record's receipt
+    /// under `receipts`' keys. Built by [`AuditTextPolicy::with_receipts`].
+    WithReceipts {
+        text: Box<AuditTextPolicy>,
+        receipts: ReceiptPolicy,
+    },
 }
 
 impl std::fmt::Debug for AuditTextPolicy {
@@ -228,20 +240,54 @@ impl std::fmt::Debug for AuditTextPolicy {
         match self {
             AuditTextPolicy::Plaintext => f.write_str("Plaintext"),
             AuditTextPolicy::Redacted(_) => f.write_str("Redacted(<redactor>)"),
+            AuditTextPolicy::WithReceipts { text, receipts } => f
+                .debug_struct("WithReceipts")
+                .field("text", text)
+                .field("receipts", receipts)
+                .finish(),
         }
     }
 }
 
 impl AuditTextPolicy {
-    /// `sink`, wrapped so it can only ever receive redacted text.
+    /// This posture, making each record's receipt under `receipts`' keys.
+    pub fn with_receipts(self, receipts: ReceiptPolicy) -> Self {
+        AuditTextPolicy::WithReceipts {
+            text: Box::new(self),
+            receipts,
+        }
+    }
+
+    /// Whether `query.text` is recorded verbatim.
+    pub fn records_plaintext(&self) -> bool {
+        match self {
+            AuditTextPolicy::Plaintext => true,
+            AuditTextPolicy::Redacted(_) => false,
+            AuditTextPolicy::WithReceipts { text, .. } => text.records_plaintext(),
+        }
+    }
+
+    /// `sink`, wrapped so it can only ever receive redacted text, and
+    /// fingerprinted records when the posture carries receipt keys.
     ///
     /// Returns `sink` unchanged under [`AuditTextPolicy::Plaintext`], so a
-    /// deployment that opted into verbatim text pays for no wrapper.
+    /// deployment that opted into verbatim text and holds no key pays for no
+    /// wrapper.
     pub fn wrap(&self, sink: Arc<dyn QueryAuditSink>) -> Arc<dyn QueryAuditSink> {
         match self {
             AuditTextPolicy::Plaintext => sink,
             AuditTextPolicy::Redacted(redactor) => {
                 Arc::new(RedactingAuditSink::new(sink, Arc::clone(redactor)))
+            }
+            AuditTextPolicy::WithReceipts { text, receipts } => {
+                let redactor = text
+                    .records_plaintext()
+                    .then(|| Arc::clone(&receipts.redactor));
+                text.wrap(Arc::new(ReceiptSink::new(
+                    sink,
+                    Arc::clone(&receipts.keys),
+                    redactor,
+                )))
             }
         }
     }
@@ -274,6 +320,14 @@ impl QueryAuditSink for RedactingAuditSink {
         redact_event_text(&mut event, self.redactor.as_ref());
         self.inner.submit(event).await
     }
+
+    fn receipt_keys(&self) -> Option<Arc<ReceiptKeys>> {
+        self.inner.receipt_keys()
+    }
+
+    fn records(&self) -> bool {
+        self.inner.records()
+    }
 }
 
 /// Replace `event`'s `query.text` attr with `redactor`'s form of it, picking
@@ -285,9 +339,7 @@ impl QueryAuditSink for RedactingAuditSink {
 /// reshard record has no query text to redact, and neither reaches this sink
 /// today.
 fn redact_event_text(event: &mut AuditEvent, redactor: &dyn QueryTextRedactor) {
-    let language = str_attr_of(event, ATTR_ENGINE_LANGUAGE)
-        .or_else(|| str_attr_of(event, ATTR_LANGUAGE))
-        .unwrap_or_default();
+    let language = event_language(event);
     for (key, value) in event.attrs.iter_mut() {
         if key == ATTR_TEXT
             && let AttrValue::Str(text) = value
@@ -295,6 +347,19 @@ fn redact_event_text(event: &mut AuditEvent, redactor: &dyn QueryTextRedactor) {
             *text = redactor.redact(&language, text);
         }
     }
+}
+
+/// The language `event`'s text is written in: `query.engine_language` when it
+/// has one, and `query.language` otherwise.
+pub(crate) fn event_language(event: &AuditEvent) -> String {
+    str_attr_of(event, ATTR_ENGINE_LANGUAGE)
+        .or_else(|| str_attr_of(event, ATTR_LANGUAGE))
+        .unwrap_or_default()
+}
+
+/// `event`'s `query.text`.
+pub(crate) fn event_text(event: &AuditEvent) -> Option<String> {
+    str_attr_of(event, ATTR_TEXT)
 }
 
 fn str_attr_of(event: &AuditEvent, key: &str) -> Option<String> {
@@ -371,6 +436,14 @@ impl QueryAuditSink for AuditCallSink {
         self.call.apply(&mut event);
         self.inner.submit(event).await
     }
+
+    fn receipt_keys(&self) -> Option<Arc<ReceiptKeys>> {
+        self.inner.receipt_keys()
+    }
+
+    fn records(&self) -> bool {
+        self.inner.records()
+    }
 }
 
 /// Build one query-audit [`AuditEvent`] for `tenant` at `now_ns`, recording
@@ -402,6 +475,9 @@ impl QueryAuditSink for AuditCallSink {
 /// `subject` adds `query.principal.subject` and
 /// `query.principal.subject_source` when `Some`, and neither attribute when
 /// `None`.
+///
+/// The record's receipt is empty: it names every receipt field unknown. A
+/// surface that can fill one in calls [`query_audit_event_with_receipt`].
 #[allow(clippy::too_many_arguments)]
 pub fn query_audit_event(
     tenant: &TenantHash,
@@ -413,6 +489,34 @@ pub fn query_audit_event(
     window_start_ns: i64,
     window_end_ns: i64,
 ) -> AuditEvent {
+    query_audit_event_with_receipt(
+        tenant,
+        now_ns,
+        query_text,
+        language,
+        status,
+        subject,
+        window_start_ns,
+        window_end_ns,
+        &QueryReceipt::default(),
+    )
+}
+
+/// [`query_audit_event`] carrying `receipt`'s attributes ([`crate::receipt`]).
+/// The two window attributes are left off when the receipt says the record has
+/// no window of its own ([`crate::receipt::WindowBasis::has_window`]).
+#[allow(clippy::too_many_arguments)]
+pub fn query_audit_event_with_receipt(
+    tenant: &TenantHash,
+    now_ns: i64,
+    query_text: &str,
+    language: &str,
+    status: QueryStatus,
+    subject: Option<&AuditSubject>,
+    window_start_ns: i64,
+    window_end_ns: i64,
+    receipt: &QueryReceipt,
+) -> AuditEvent {
     let (stream_id, stream_attrs) = query_stream();
     let (severity_num, severity_text) = status.severity();
     let mut attrs = vec![
@@ -423,16 +527,18 @@ pub fn query_audit_event(
             ATTR_STATUS.to_string(),
             AttrValue::Str(status.as_str().into()),
         ),
-        (
-            ATTR_WINDOW_START.to_string(),
-            AttrValue::Str(window_start_ns.to_string()),
-        ),
-        (
-            ATTR_WINDOW_END.to_string(),
-            AttrValue::Str(window_end_ns.to_string()),
-        ),
         (ATTR_TEXT.to_string(), AttrValue::Str(query_text.into())),
     ];
+    if receipt.window_basis.is_none_or(|basis| basis.has_window()) {
+        attrs.push((
+            ATTR_WINDOW_START.to_string(),
+            AttrValue::Str(window_start_ns.to_string()),
+        ));
+        attrs.push((
+            ATTR_WINDOW_END.to_string(),
+            AttrValue::Str(window_end_ns.to_string()),
+        ));
+    }
     if let Some(subject) = subject {
         attrs.push((
             ATTR_PRINCIPAL_SUBJECT.to_string(),
@@ -443,6 +549,7 @@ pub fn query_audit_event(
             AttrValue::Str(subject.source.clone()),
         ));
     }
+    attrs.extend(receipt.attrs());
     let body = format!("{language} query {}", status.as_str());
     AuditEvent {
         tenant: *tenant,
@@ -708,7 +815,23 @@ mod tests {
             9,
             "the doc list names nine keys: {documented:?}"
         );
+        // The receipt's attrs have their own list and test (`crate::receipt`):
+        // a record with an empty receipt adds exactly these two.
+        let receipt_keys = [
+            crate::receipt::ATTR_RECEIPT_UNKNOWN,
+            crate::receipt::ATTR_RECEIPT_VERSION,
+        ];
+        let split_receipt = |keys: Vec<&'_ str>| -> Vec<String> {
+            let (receipt, own): (Vec<&str>, Vec<&str>) =
+                keys.into_iter().partition(|key| receipt_keys.contains(key));
+            assert_eq!(sorted(receipt), receipt_keys);
+            own.into_iter().map(str::to_string).collect()
+        };
         let labelled_keys: Vec<&str> = labelled.attrs.iter().map(|(k, _)| k.as_str()).collect();
+        let labelled_keys = split_receipt(labelled_keys);
+        let labelled_keys: Vec<&str> = labelled_keys.iter().map(String::as_str).collect();
+        let plain_keys = split_receipt(plain_keys);
+        let plain_keys: Vec<&str> = plain_keys.iter().map(String::as_str).collect();
         assert_eq!(
             sorted(labelled_keys),
             sorted(documented.clone()),

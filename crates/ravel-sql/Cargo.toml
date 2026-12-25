@@ -38,11 +38,10 @@ ravel-object-store = { workspace = true }
 # statement path writes one `Signal::Audit` record per executed statement
 # through `ravel_maintain::write_query_audit`, the same writer the HTTP
 # `POST /api/v1/sql` endpoint uses, so a tenant's Flight query activity is
-# durably logged and cannot be forged or suppressed. Optional, pulled in only
-# with `flight-sql`: the audit hook lives in the `flight` module, which that
-# feature gates. ravel-maintain does not depend on ravel-sql, so this adds no
-# dependency cycle.
-ravel-maintain = { workspace = true, optional = true }
+# durably logged and cannot be forged or suppressed. Every build also takes the
+# receipt's object-set digest and result digest from it (ADR-5060 decision 8).
+# ravel-maintain does not depend on ravel-sql, so this adds no dependency cycle.
+ravel-maintain = { workspace = true }
 # The `logs` table uses the RLOG record/predicate/tokenizer types
 # directly (Predicate, FieldSel, LogRecord, AttrValue, tokenizer::tokens);
 # ravel-query re-exports the LogSegmentFetcher surface but not these logseg
@@ -211,7 +210,6 @@ flight-sql = [
     "dep:tonic",
     "dep:prost",
     "dep:rand",
-    "dep:ravel-maintain",
 ]
 
 [dev-dependencies]

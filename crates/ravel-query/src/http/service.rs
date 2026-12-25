@@ -36,7 +36,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ravel_maintain::{AuditSubject, QueryAuditSink, QueryStatus, query_audit_event};
+use ravel_maintain::{
+    AuditSubject, QueryAuditSink, QueryReceipt, QueryStatus, query_audit_event_with_receipt,
+};
 use ravel_promql::{Annotations, LabelMatcher, RangeValue, Value};
 use ravel_types::accounting::{
     CostEstimate, QueryAccountingSnapshot, QueryCostRecorder, QueryWorkloadClass,
@@ -281,6 +283,9 @@ impl QueryControls {
     ///
     /// `subject` is the authenticated principal's subject ([`audit_subject`]),
     /// recorded only on the event, never in the failure log line below.
+    ///
+    /// The event carries an empty receipt, which names every field unknown.
+    /// A surface that knows more calls [`Self::audit_with_receipt`].
     #[allow(clippy::too_many_arguments)]
     pub async fn audit(
         &self,
@@ -292,7 +297,35 @@ impl QueryControls {
         status: QueryStatus,
         subject: Option<&AuditSubject>,
     ) -> Result<(), ApiError> {
-        let event = query_audit_event(
+        self.audit_with_receipt(
+            tenant_hash,
+            now_ns,
+            query_text,
+            language,
+            window,
+            status,
+            subject,
+            &QueryReceipt::default(),
+        )
+        .await
+    }
+
+    /// [`Self::audit`], recording `receipt` on the event (ADR-5060 decision
+    /// 8). A receipt changes what the record says and nothing else: the
+    /// submission, its durability wait and its failure are the same.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn audit_with_receipt(
+        &self,
+        tenant_hash: TenantHash,
+        now_ns: i64,
+        query_text: &str,
+        language: &str,
+        window: (i64, i64),
+        status: QueryStatus,
+        subject: Option<&AuditSubject>,
+        receipt: &QueryReceipt,
+    ) -> Result<(), ApiError> {
+        let event = query_audit_event_with_receipt(
             &tenant_hash,
             now_ns,
             query_text,
@@ -301,6 +334,7 @@ impl QueryControls {
             subject,
             window.0,
             window.1,
+            receipt,
         );
         self.audit_sink.submit(event).await.map_err(|err| {
             tracing::warn!(

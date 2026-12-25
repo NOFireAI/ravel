@@ -497,6 +497,7 @@ fn intent_name(intent: AccessIntent) -> &'static str {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    use ravel_maintain::receipt::ObjectSet;
     use ravel_query::PhaseAccounting;
     use ravel_query::io_shape::PlanClass;
 
@@ -925,6 +926,7 @@ mod tests {
             SignalStats {
                 table: "samples",
                 segments: 3,
+                objects: ObjectSet::of(std::iter::empty()),
                 segments_pruned: 2,
                 phases: samples.snapshot().into(),
                 budgets: None,
@@ -933,6 +935,7 @@ mod tests {
             SignalStats {
                 table: "logs",
                 segments: 1,
+                objects: ObjectSet::of(std::iter::empty()),
                 segments_pruned: 0,
                 phases: logs.snapshot().into(),
                 budgets: None,
@@ -1015,6 +1018,7 @@ mod tests {
             SignalStats {
                 table: "spans",
                 segments: 0,
+                objects: ObjectSet::of(std::iter::empty()),
                 segments_pruned: 0,
                 phases: spans.snapshot().into(),
                 budgets: None,
@@ -1023,6 +1027,7 @@ mod tests {
             SignalStats {
                 table: "logs",
                 segments: 0,
+                objects: ObjectSet::of(std::iter::empty()),
                 segments_pruned: 0,
                 phases: logs.snapshot().into(),
                 budgets: None,

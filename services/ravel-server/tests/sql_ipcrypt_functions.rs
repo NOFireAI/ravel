@@ -436,68 +436,101 @@ async fn an_ipcrypt_token_matches_the_ingested_ciphertext() {
 /// call run, and the refusal assertion fails.
 #[tokio::test]
 async fn a_plaintext_query_audit_unregisters_the_functions() {
-    let fx = Fixture::start(
-        Some(ravel_maintain::AuditPipelineConfig {
-            audit_mode: ravel_maintain::AuditMode::Required,
-            ..Default::default()
-        }),
-        ravel_maintain::AuditTextPolicy::Plaintext,
+    // The posture `main` resolves with a deployment key present, which also
+    // carries the receipt keys (ADR-5060 decision 8).
+    let with_receipts = ravel_server::config::resolve_audit_policy(
+        ravel_server::Mode::All,
+        ravel_server::config::AuditModeArg::Required,
+        ravel_server::config::AuditTextArg::Plaintext,
+        None,
+        Some(&DEPLOYMENT_KEY),
     )
-    .await;
-    fx.ingest(ACME_IPCRYPT_TOKEN, "acme-hit").await;
+    .expect("a plaintext policy");
+    assert!(matches!(
+        with_receipts,
+        ravel_maintain::AuditTextPolicy::WithReceipts { .. }
+    ));
+    for audit_text in [ravel_maintain::AuditTextPolicy::Plaintext, with_receipts] {
+        let fx = Fixture::start(
+            Some(ravel_maintain::AuditPipelineConfig {
+                audit_mode: ravel_maintain::AuditMode::Required,
+                ..Default::default()
+            }),
+            audit_text,
+        )
+        .await;
+        fx.ingest(ACME_IPCRYPT_TOKEN, "acme-hit").await;
 
-    for query in [MATCH_DETERMINISTIC, MATCH_PREFIX] {
-        fx.assert_refused_like_unknown(ACME_IPCRYPT_TOKEN, query)
-            .await;
+        for query in [MATCH_DETERMINISTIC, MATCH_PREFIX] {
+            fx.assert_refused_like_unknown(ACME_IPCRYPT_TOKEN, query)
+                .await;
+        }
+
+        fx.running.shutdown().await.expect("graceful shutdown");
     }
-
-    fx.running.shutdown().await.expect("graceful shutdown");
 }
 
 /// With the query audit on but recording redacted statement text, both
-/// functions stay registered: an ipcrypt token's call runs and returns the
-/// ciphertext the ingest rule stored.
+/// functions stay registered, whether or not the policy also carries the
+/// receipt keys: an ipcrypt token's call runs and returns the ciphertext the
+/// ingest rule stored.
 ///
 /// Flipped: withholding the functions whenever the audit is on, whatever its
-/// text policy, refuses the call and the row assertions fail.
+/// text policy, refuses the call and the row assertions fail. So does treating
+/// a policy that carries receipt keys as a plaintext one.
 #[tokio::test]
 async fn a_redacted_query_audit_keeps_the_functions() {
-    let audit_text = ravel_server::config::resolve_audit_text_policy(
+    let without_receipts = ravel_server::config::resolve_audit_text_policy(
         ravel_server::config::AuditTextArg::Redacted,
         None,
         Some(&DEPLOYMENT_KEY),
     )
     .expect("a deployment key yields a redacting policy");
     assert!(matches!(
-        audit_text,
+        without_receipts,
         ravel_maintain::AuditTextPolicy::Redacted(_)
     ));
-    let fx = Fixture::start(
-        Some(ravel_maintain::AuditPipelineConfig {
-            audit_mode: ravel_maintain::AuditMode::Required,
-            ..Default::default()
-        }),
-        audit_text,
+    // The posture `main` resolves, as in the plaintext test above.
+    let with_receipts = ravel_server::config::resolve_audit_policy(
+        ravel_server::Mode::All,
+        ravel_server::config::AuditModeArg::Required,
+        ravel_server::config::AuditTextArg::Redacted,
+        None,
+        Some(&DEPLOYMENT_KEY),
     )
-    .await;
-    fx.ingest(ACME_IPCRYPT_TOKEN, "acme-hit").await;
-    let policy = policy();
-
-    assert_eq!(
-        fx.scalar(
-            ACME_IPCRYPT_TOKEN,
-            "SELECT ipcrypt_encrypt('198.51.100.7', 1) FROM logs"
+    .expect("a redacting policy");
+    assert!(matches!(
+        with_receipts,
+        ravel_maintain::AuditTextPolicy::WithReceipts { .. }
+    ));
+    for audit_text in [without_receipts, with_receipts] {
+        let fx = Fixture::start(
+            Some(ravel_maintain::AuditPipelineConfig {
+                audit_mode: ravel_maintain::AuditMode::Required,
+                ..Default::default()
+            }),
+            audit_text,
         )
-        .await,
-        stored(&policy, ACME, "client.ip")
-    );
-    for query in [MATCH_DETERMINISTIC, MATCH_PREFIX] {
-        assert_eq!(
-            fx.rows(ACME_IPCRYPT_TOKEN, query).await,
-            vec![serde_json::json!(["acme-hit"])],
-            "{query}"
-        );
-    }
+        .await;
+        fx.ingest(ACME_IPCRYPT_TOKEN, "acme-hit").await;
+        let policy = policy();
 
-    fx.running.shutdown().await.expect("graceful shutdown");
+        assert_eq!(
+            fx.scalar(
+                ACME_IPCRYPT_TOKEN,
+                "SELECT ipcrypt_encrypt('198.51.100.7', 1) FROM logs"
+            )
+            .await,
+            stored(&policy, ACME, "client.ip")
+        );
+        for query in [MATCH_DETERMINISTIC, MATCH_PREFIX] {
+            assert_eq!(
+                fx.rows(ACME_IPCRYPT_TOKEN, query).await,
+                vec![serde_json::json!(["acme-hit"])],
+                "{query}"
+            );
+        }
+
+        fx.running.shutdown().await.expect("graceful shutdown");
+    }
 }

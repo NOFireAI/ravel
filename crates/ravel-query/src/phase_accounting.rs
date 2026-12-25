@@ -820,6 +820,16 @@ mod tests {
 
     use super::*;
 
+    /// An investigation receipt names its phases from a closed list of its own
+    /// (`ravel-maintain` cannot depend on this crate), so the two must agree.
+    #[test]
+    fn every_phase_has_a_receipt_phase_of_the_same_name() {
+        use ravel_maintain::receipt::ReceiptPhase;
+        let phases: Vec<&str> = QueryPhase::ALL.iter().map(|phase| phase.name()).collect();
+        let receipt: Vec<&str> = ReceiptPhase::ALL.iter().map(|phase| phase.name()).collect();
+        assert_eq!(phases, receipt);
+    }
+
     #[test]
     fn fresh_handle_is_all_zero() {
         let phase = PhaseAccounting::new();

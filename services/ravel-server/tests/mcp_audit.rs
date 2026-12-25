@@ -26,10 +26,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ravel_logseg::LogRecord;
-use ravel_object_store::ObjectStoreBackend;
-use ravel_object_store::fault::{FaultPlan, FaultStore, Occurrence, Op};
+use ravel_object_store::fault::{
+    FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+};
 use ravel_object_store::memory::MemoryStore;
+use ravel_object_store::{ObjectStoreBackend, StoreMetrics, list_all};
 use ravel_server::metrics::{QueryCostCounters, QueryOutcomeStatus};
+use rmcp::model::CallToolRequestParams;
 use serde_json::json;
 use support::*;
 
@@ -332,6 +335,206 @@ async fn a_two_statement_call_audits_both_under_one_query_id() {
         assert_eq!(audit_attr(record, "query.id"), Some(query_id.as_str()));
     }
 
+    client.cancel().await.expect("client stops");
+    running.shutdown().await.expect("server stops");
+}
+
+/// Rows a tool drops after the statement ran are recorded: the state is
+/// `truncated`, `query.result.rows` is what the response carries, and
+/// `query.result.digest.rows` is what the statement returned and the digest
+/// covers. A response that drops none records `complete` and one count.
+///
+/// The byte cap drops rows in the first call. In the second, `max_rows` lets
+/// two rows through and the search holds back the second, which starts a
+/// group of rows equal under its order that the page does not hold whole.
+///
+/// FLIP: submitting the record as the statement ends, without
+/// `holding_sql_audit`, leaves the first call `complete` with 40 rows and the
+/// second with 2.
+#[tokio::test]
+async fn a_response_that_drops_rows_is_recorded_as_truncated() {
+    let (store, metrics) = instrumented_memory();
+    let long = "x".repeat(10_000);
+    let mut lines: Vec<(i64, &str)> = (1..=40).map(|n| (n * NS_PER_SEC, long.as_str())).collect();
+    // Two rows equal under the search's order.
+    lines.extend([(50 * NS_PER_SEC, "one"), (51 * NS_PER_SEC, "two")]);
+    lines.push((51 * NS_PER_SEC, "three"));
+    publish_logs(store.as_ref(), &lines).await;
+    // A digest needs a key.
+    let mut config = server_config();
+    config.audit_text = ravel_server::config::resolve_audit_policy(
+        ravel_server::Mode::All,
+        ravel_server::config::AuditModeArg::Required,
+        ravel_server::config::AuditTextArg::Redacted,
+        Some(&"01".repeat(32)),
+        None,
+    )
+    .expect("a redacting policy with receipt keys");
+    let running = start_with(config, Arc::clone(&store), metrics).await;
+    let client = connect(&running).await;
+
+    let late = json!({
+        "start_ns": (50 * NS_PER_SEC).to_string(),
+        "end_ns": (100 * NS_PER_SEC).to_string(),
+    });
+    let cut_by_bytes = json!({
+        "query": "SELECT ts, body FROM logs WHERE body LIKE 'x%' ORDER BY ts",
+        "time_range": window(),
+        "max_response_bytes": 1,
+    });
+    let held_back = json!({"time_range": late, "max_rows": 2});
+    let whole = json!({"query": "SELECT ts, body FROM logs", "time_range": late});
+    let mut seen = Vec::new();
+    for (tool, arguments) in [
+        ("ravel_query_sql", cut_by_bytes),
+        ("ravel_search_logs", held_back),
+        ("ravel_query_sql", whole),
+    ] {
+        let before = query_audit_records(store.as_ref()).await;
+        let (is_error, envelope) = call(&client, tool, arguments).await;
+        assert_eq!(is_error, Some(false), "{envelope}");
+        let new = new_records(&before, query_audit_records(store.as_ref()).await);
+        assert_eq!(new.len(), 1, "{new:?}");
+        let shown = envelope["data"]["rows"].as_array().expect("rows").len();
+        assert_eq!(
+            audit_attr(&new[0], "query.result.rows"),
+            Some(shown.to_string().as_str()),
+            "{tool}: the record counts the rows the caller got"
+        );
+        let attr = |name: &str| audit_attr(&new[0], name).expect("recorded").to_string();
+        seen.push((
+            shown,
+            attr("query.result.state"),
+            attr("query.result.digest.rows"),
+        ));
+    }
+    let want = |shown: usize, state: &str, digested: &str| {
+        (shown, state.to_string(), digested.to_string())
+    };
+    assert_eq!(
+        seen,
+        [
+            want(25, "truncated", "40"),
+            want(1, "truncated", "2"),
+            want(3, "complete", "3"),
+        ]
+    );
+
+    client.cancel().await.expect("client stops");
+    running.shutdown().await.expect("server stops");
+}
+
+/// In `required` mode a record the MCP adapter held back and then could not
+/// make durable refuses the call, for each tool that holds one
+/// (`HELD_AUDIT_TOOLS` in `src/mcp/adapter.rs`): the result is an
+/// `unavailable` error, no row is anywhere in it, and the audit prefix stays
+/// empty. The same calls over the same data with the fault gone return their
+/// rows and write one record each.
+///
+/// FLIP: each of these in `ServiceBackend::submit_held_audit`
+/// (`src/mcp/service_impl.rs`) fails here. Answering `Err(_) => envelope`
+/// releases the rows. Returning `envelope` before `audit.submit()` does too,
+/// with no PUT for the fault to hit. Setting `failure` on the envelope that
+/// holds the rows, in place of `d4::refused`, leaves them in the result.
+#[tokio::test]
+async fn a_held_record_that_cannot_be_written_refuses_the_call() {
+    const ROW: &str = "disk timeout on node";
+    let calls = [
+        (
+            "ravel_query_sql",
+            json!({"query": "SELECT ts, body FROM logs ORDER BY ts", "time_range": window()}),
+            2,
+        ),
+        (
+            "ravel_search_logs",
+            json!({"time_range": window(), "has_word": "timeout"}),
+            1,
+        ),
+    ];
+    let memory = Arc::new(MemoryStore::new());
+    seed_fixture(memory.as_ref()).await;
+    let audit_prefix = format!("t/{}/u/", expected_tenant().to_hex());
+    let record_objects = format!("{audit_prefix}l0/{:04}/", ravel_maintain::QUERY_AUDIT_SHARD);
+
+    let faults = Arc::new(FaultStore::new(
+        Arc::clone(&memory),
+        FaultPlan::empty().with_rule(
+            Rule::new(
+                Op::Put,
+                ScriptedFault::Permanent("audit store down".to_string()),
+            )
+            .with_key_contains(record_objects),
+        ),
+    ));
+    let running = start_with(
+        server_config(),
+        faults.clone(),
+        Arc::new(StoreMetrics::default()),
+    )
+    .await;
+    let client = connect(&running).await;
+    for (fired_before, (tool, arguments, _)) in calls.iter().enumerate() {
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new(*tool)
+                    .with_arguments(arguments.as_object().expect("an object").clone()),
+            )
+            .await
+            .expect("the tool answers");
+        assert_eq!(
+            faults.fault_count(Op::Put, FaultKind::Permanent),
+            fired_before as u64 + 1,
+            "{tool}: the call put its record once"
+        );
+        assert_eq!(result.is_error, Some(true), "{tool}: {result:?}");
+        let whole = serde_json::to_string(&result).expect("a JSON result");
+        assert!(!whole.contains(ROW), "{tool}: {whole}");
+        let envelope = result.structured_content.expect("an envelope");
+        assert_eq!(envelope["status"], json!("error"), "{tool}: {envelope}");
+        assert_eq!(envelope["data"]["rows"], json!([]), "{tool}: {envelope}");
+        assert_eq!(
+            envelope["failure"]["class"],
+            json!("unavailable"),
+            "{tool}: {envelope}"
+        );
+        assert_eq!(
+            envelope["failure"]["message"],
+            json!("query audit is temporarily unavailable; retry"),
+            "{tool}: {envelope}"
+        );
+    }
+    client.cancel().await.expect("client stops");
+    running.shutdown().await.expect("server stops");
+    let left = list_all(memory.as_ref(), &audit_prefix)
+        .await
+        .expect("list the audit prefix");
+    assert!(left.is_empty(), "{left:?}");
+
+    let running = start_with(
+        server_config(),
+        memory.clone(),
+        Arc::new(StoreMetrics::default()),
+    )
+    .await;
+    let client = connect(&running).await;
+    for (tool, arguments, rows) in calls {
+        let before = query_audit_records(memory.as_ref()).await;
+        let (is_error, envelope) = call(&client, tool, arguments).await;
+        assert_eq!(is_error, Some(false), "{tool}: {envelope}");
+        assert_eq!(
+            envelope["data"]["rows"].as_array().map(Vec::len),
+            Some(rows),
+            "{tool}: {envelope}"
+        );
+        assert!(envelope.to_string().contains(ROW), "{tool}: {envelope}");
+        let new = new_records(&before, query_audit_records(memory.as_ref()).await);
+        assert_eq!(new.len(), 1, "{tool}: {new:?}");
+        assert_eq!(
+            audit_attr(&new[0], "query.language"),
+            Some(format!("mcp:{tool}").as_str())
+        );
+        assert_eq!(audit_attr(&new[0], "query.status"), Some("ok"), "{tool}");
+    }
     client.cancel().await.expect("client stops");
     running.shutdown().await.expect("server stops");
 }

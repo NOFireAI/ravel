@@ -95,6 +95,11 @@ impl QueryOutput {
         QueryOutput { schema, batches }
     }
 
+    /// The result's schema, present even when no batch came back.
+    pub(crate) fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
     /// Column names in output order.
     pub fn column_names(&self) -> Vec<String> {
         self.schema

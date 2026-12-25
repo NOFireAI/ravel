@@ -69,7 +69,9 @@ pub mod query_audit;
 pub mod reachability;
 pub mod read;
 pub mod read_gate;
+pub mod receipt;
 pub mod request_ledger;
+pub mod result_digest;
 pub mod retention;
 pub mod rewrite;
 pub mod rlog;
@@ -179,11 +181,12 @@ pub use publish::{
 pub use query_audit::{
     ATTR_ENGINE_LANGUAGE, ATTR_PRINCIPAL_SUBJECT, ATTR_PRINCIPAL_SUBJECT_SOURCE, ATTR_QUERY_ID,
     AuditCall, AuditCallSink, AuditSubject, AuditTextPolicy, QUERY_AUDIT_SHARD, QueryStatus,
-    QueryTextRedactor, RedactingAuditSink, query_audit_event, write_query_audit,
-    write_query_audit_with_compat,
+    QueryTextRedactor, RedactingAuditSink, query_audit_event, query_audit_event_with_receipt,
+    write_query_audit, write_query_audit_with_compat,
 };
 pub use ravel_fleet::worker_set::{WorkerSet, owner, owns, run_bounded, unit_key};
 pub use reachability::MarkerStats;
+pub use receipt::{QueryReceipt, ReceiptKeys, ReceiptPolicy, ReceiptSink};
 pub use request_ledger::{
     PhaseLatency, PhaseRequests, PrespillWalls, RequestLedger, RequestPhase, RunLatencyReport,
     RunRequestReport,

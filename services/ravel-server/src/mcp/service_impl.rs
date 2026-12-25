@@ -56,6 +56,7 @@
 //! names each of them in `warnings` instead, and an empty string there is
 //! never a value the caller has to interpret.
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use ravel_analytics::{AnalyticsError, ChangeKind, ChangePointParams, SummaryParams};
@@ -81,7 +82,7 @@ use serde::Deserialize;
 
 use crate::analytics;
 use crate::service::describe::{DescribeColumn, DescribeDataRequest, IndexedKeysSource};
-use crate::service::{AnalyticsRequest, ExemplarsRequest, QueryService, ServiceError};
+use crate::service::{AnalyticsRequest, ExemplarsRequest, QueryService, ServiceError, SqlAudit};
 use crate::traces::TraceLookup;
 
 use super::envelope::{self as d4, Spend};
@@ -101,6 +102,10 @@ pub struct ServiceBackend {
     progress: Option<ProgressReporter>,
     call_deadline: Option<tokio::time::Instant>,
     audit_call: Option<(String, String)>,
+    /// `Some` when the caller submits the SQL record itself
+    /// ([`Self::holding_sql_audit`]): the record of the statement that ran,
+    /// until [`Self::submit_held_audit`] takes it.
+    held_audit: Option<Mutex<Option<SqlAudit>>>,
 }
 
 impl ServiceBackend {
@@ -114,7 +119,57 @@ impl ServiceBackend {
             progress: None,
             call_deadline: None,
             audit_call: None,
+            held_audit: None,
         }
+    }
+
+    /// Keep the audit record of [`QueryBackend::sql_execute`] back until
+    /// [`Self::submit_held_audit`], so it can say what the tool's own caps
+    /// left of the result. The caller must make that call before it releases
+    /// the tool's envelope. For a tool that runs one SQL statement and awaits
+    /// nothing after it: a call dropped at a later await would leave the
+    /// statement unaudited.
+    pub fn holding_sql_audit(mut self) -> Self {
+        self.held_audit = Some(Mutex::new(None));
+        self
+    }
+
+    /// Submit the record [`Self::holding_sql_audit`] kept back, if a statement
+    /// ran, for the call `envelope` answers. A record that cannot be made
+    /// durable refuses the answer, as it does inside the service.
+    pub async fn submit_held_audit(&self, envelope: Envelope) -> Envelope {
+        let Some(mut audit) = self.held_audit.as_ref().and_then(|slot| lock(slot).take()) else {
+            return envelope;
+        };
+        if envelope.failure.is_none() && envelope.presentation.rows_omitted > 0 {
+            audit.response_cut_to(envelope.data.rows.len() as u64);
+        }
+        match audit.submit().await {
+            Ok(()) => envelope,
+            Err(error) => d4::refused(failure(error), &self.budgets),
+        }
+    }
+
+    /// Run one SQL statement, submitting its audit record or holding it back.
+    async fn run_sql(
+        &self,
+        tenant_hash: TenantHash,
+        request: &ravel_sql::SqlRequest,
+        resolve_at_ns: i64,
+    ) -> Result<ravel_sql::SqlOutcome, ServiceError> {
+        let service = self.audited(None);
+        let Some(slot) = &self.held_audit else {
+            return service
+                .sql_execute_at(tenant_hash, request, resolve_at_ns)
+                .await;
+        };
+        let (outcome, audit) =
+            Box::pin(service.sql_execute_unsubmitted(tenant_hash, request, resolve_at_ns)).await?;
+        let earlier = lock(slot).replace(audit);
+        if let Some(earlier) = earlier {
+            earlier.submit().await?;
+        }
+        Ok(outcome)
     }
 
     /// Audit every service call this backend makes as one call of `tool`:
@@ -749,8 +804,7 @@ impl QueryBackend for ServiceBackend {
     ) -> Result<Draft, Failure> {
         let request = &self.bounded(request, |request| &mut request.deadline)?;
         let outcome = self
-            .audited(None)
-            .sql_execute_at(tenant_hash, request, resolve_at_ns)
+            .run_sql(tenant_hash, request, resolve_at_ns)
             .await
             .map_err(failure)?;
         let envelope = self.sql_envelope(tenant_hash, request, &outcome)?;
@@ -1066,6 +1120,10 @@ impl ServiceBackend {
             .collect();
         envelope
     }
+}
+
+fn lock(slot: &Mutex<Option<SqlAudit>>) -> MutexGuard<'_, Option<SqlAudit>> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn failure(error: ServiceError) -> Failure {

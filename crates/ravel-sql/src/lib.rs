@@ -108,6 +108,7 @@ mod pushdown;
 pub mod redact;
 mod regexp_like_udf;
 mod regexp_replace_udf;
+pub mod result_digest;
 mod resume_value;
 mod rlog_attrs;
 mod scan;

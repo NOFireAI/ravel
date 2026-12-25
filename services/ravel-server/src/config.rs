@@ -1005,17 +1005,13 @@ pub fn resolve_audit_text_policy(
     if audit_text == AuditTextArg::Plaintext {
         return Ok(ravel_maintain::AuditTextPolicy::Plaintext);
     }
-    let token_key = match raw_token_key.map(str::trim).filter(|raw| !raw.is_empty()) {
-        Some(raw) => parse_audit_token_key(raw)?,
-        None => match deployment_key {
-            Some(key) => blake3::derive_key(AUDIT_TOKEN_KEY_CONTEXT, key),
-            None => anyhow::bail!(
-                "--audit-text redacted needs a tokenization key and none is configured: set \
-                 {AUDIT_TOKEN_KEY_ENV} to 64 hex characters (32 bytes), or configure \
-                 --tenant-hash-key-file so the key can be derived from the deployment key, or \
-                 pass --audit-text plaintext to record query text verbatim."
-            ),
-        },
+    let Some(token_key) = resolve_audit_token_key(raw_token_key, deployment_key)? else {
+        anyhow::bail!(
+            "--audit-text redacted needs a tokenization key and none is configured: set \
+             {AUDIT_TOKEN_KEY_ENV} to 64 hex characters (32 bytes), or configure \
+             --tenant-hash-key-file so the key can be derived from the deployment key, or \
+             pass --audit-text plaintext to record query text verbatim."
+        );
     };
     Ok(ravel_maintain::AuditTextPolicy::Redacted(
         std::sync::Arc::new(AuditQueryTextRedactor::new(token_key)),
@@ -1045,6 +1041,69 @@ pub fn resolve_audit_text_policy_for_mode(
         return Ok(ravel_maintain::AuditTextPolicy::default());
     }
     resolve_audit_text_policy(audit_text, raw_token_key, deployment_key)
+}
+
+/// [`resolve_audit_text_policy_for_mode`] with the receipt keys added
+/// (ADR-5060 decision 8): what `main` hands to [`crate::start`].
+///
+/// The receipt keys are subkeys of the same token key, and are resolved
+/// whatever `--audit-text` says: under `plaintext` a result digest is as
+/// guessable without a key as under `redacted`. A `plaintext` process with no
+/// usable key still starts, and its records say `no_key`. That includes a
+/// malformed `RAVEL_AUDIT_TOKEN_KEY`, which `plaintext` has never read, and
+/// which is not passed over for the deployment key: the operator meant another
+/// key, and digests under the wrong one match nothing.
+pub fn resolve_audit_policy(
+    mode: Mode,
+    audit_mode: AuditModeArg,
+    audit_text: AuditTextArg,
+    raw_token_key: Option<&str>,
+    deployment_key: Option<&[u8; 32]>,
+) -> anyhow::Result<ravel_maintain::AuditTextPolicy> {
+    let text = resolve_audit_text_policy_for_mode(
+        mode,
+        audit_mode,
+        audit_text,
+        raw_token_key,
+        deployment_key,
+    )?;
+    if !mode.installs_query_audit_pipeline() || audit_mode == AuditModeArg::Off {
+        return Ok(text);
+    }
+    let token_key = match resolve_audit_token_key(raw_token_key, deployment_key) {
+        Ok(Some(token_key)) => token_key,
+        Ok(None) => {
+            tracing::warn!(
+                "query audit receipts carry no result digest or fingerprint: set \
+                 {AUDIT_TOKEN_KEY_ENV} or --tenant-hash-key-file to give them a key"
+            );
+            return Ok(text);
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "query audit receipts carry no result digest or fingerprint: the configured key \
+                 is unusable"
+            );
+            return Ok(text);
+        }
+    };
+    Ok(text.with_receipts(ravel_maintain::ReceiptPolicy {
+        keys: std::sync::Arc::new(ravel_maintain::ReceiptKeys::derive(&token_key)),
+        redactor: std::sync::Arc::new(AuditQueryTextRedactor::new(token_key)),
+    }))
+}
+
+/// The audit token key: `RAVEL_AUDIT_TOKEN_KEY` when set, otherwise a subkey of
+/// the deployment key, otherwise `None`.
+fn resolve_audit_token_key(
+    raw_token_key: Option<&str>,
+    deployment_key: Option<&[u8; 32]>,
+) -> anyhow::Result<Option<[u8; 32]>> {
+    match raw_token_key.map(str::trim).filter(|raw| !raw.is_empty()) {
+        Some(raw) => parse_audit_token_key(raw).map(Some),
+        None => Ok(deployment_key.map(|key| blake3::derive_key(AUDIT_TOKEN_KEY_CONTEXT, key))),
+    }
 }
 
 /// Parse a `RAVEL_AUDIT_TOKEN_KEY` value: exactly 64 hex characters. A
@@ -9408,14 +9467,14 @@ impl Cli {
     /// `deployment_key`. Fails startup under `redacted` when neither is
     /// available and this process installs the pipeline (a query-serving
     /// `self.mode` and `--audit-mode` not `off`); see
-    /// [`resolve_audit_text_policy_for_mode`], which holds that gate and the
-    /// logic and takes every input explicitly.
+    /// [`resolve_audit_policy`], which holds the logic and takes every input
+    /// explicitly.
     pub fn resolve_audit_text_policy(
         &self,
         deployment_key: Option<&[u8; 32]>,
     ) -> anyhow::Result<ravel_maintain::AuditTextPolicy> {
         let raw = std::env::var(AUDIT_TOKEN_KEY_ENV).ok();
-        resolve_audit_text_policy_for_mode(
+        resolve_audit_policy(
             self.mode,
             self.audit.audit_mode,
             self.audit.audit_text,
@@ -15289,6 +15348,55 @@ mod tests {
             redactor.redact("esql", "FROM logs-prod-* | LIMIT 5"),
             "FROM logs-prod-* | LIMIT 5",
         );
+    }
+
+    /// The receipt keys come from the audit token key whatever `--audit-text`
+    /// says, a `plaintext` process with no usable key starts without them, and
+    /// a process that installs no pipeline never resolves them.
+    #[test]
+    fn receipt_keys_resolve_independently_of_the_text_posture() {
+        use ravel_maintain::{AuditTextPolicy, NoopQueryAuditSink, ReceiptKeys};
+
+        const RAW: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+        let deployment = [7u8; 32];
+        let key_id = |mode, audit_mode, audit_text, raw, deployment| {
+            let policy: AuditTextPolicy =
+                resolve_audit_policy(mode, audit_mode, audit_text, raw, deployment)
+                    .expect("starts");
+            assert_eq!(
+                policy.records_plaintext(),
+                audit_text == AuditTextArg::Plaintext || mode == Mode::Gateway
+            );
+            policy
+                .wrap(std::sync::Arc::new(NoopQueryAuditSink))
+                .receipt_keys()
+                .map(|keys| keys.key_id().to_string())
+        };
+        let on = AuditModeArg::Required;
+        let own = ReceiptKeys::derive(&[1; 32]).key_id().to_string();
+        let derived =
+            ReceiptKeys::derive(&blake3::derive_key(AUDIT_TOKEN_KEY_CONTEXT, &deployment))
+                .key_id()
+                .to_string();
+        for text in [AuditTextArg::Plaintext, AuditTextArg::Redacted] {
+            let both = key_id(Mode::Query, on, text, Some(RAW), Some(&deployment));
+            assert_eq!(both, Some(own.clone()), "{text:?}");
+            let deployment_only = key_id(Mode::All, on, text, None, Some(&deployment));
+            assert_eq!(deployment_only, Some(derived.clone()), "{text:?}");
+        }
+        for raw in [None, Some("abcd")] {
+            let deployment = raw.is_some().then_some(&deployment);
+            let keyless = key_id(Mode::All, on, AuditTextArg::Plaintext, raw, deployment);
+            assert_eq!(keyless, None, "{raw:?}");
+        }
+        let unmounted = key_id(
+            Mode::Gateway,
+            on,
+            AuditTextArg::Redacted,
+            Some(RAW),
+            Some(&deployment),
+        );
+        assert_eq!(unmounted, None);
     }
 
     /// With no `RAVEL_AUDIT_TOKEN_KEY`, no deployment key, and the default
