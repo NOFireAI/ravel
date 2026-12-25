@@ -74,6 +74,10 @@ Served in `all` and `gateway` modes.
   age threshold or the size trigger. Every other strict request uses the
   server's `--strict-flush-policy` (default `aged`). Both policies
   acknowledge on the same terms.
+- Every acknowledged OTLP write carries an `x-ravel-effective-ingest-mode`
+  response header, `buffered` or `strict`: the mode the write was
+  acknowledged under. An error response does not carry it, and neither does
+  Remote Write.
 - The request body limit is 16 MiB on the wire and 64 MiB after
   decompression, on every ingest route.
 - OTLP HTTP accepts an absent, identity, or single `gzip` (`x-gzip`)
@@ -84,9 +88,9 @@ Served in `all` and `gateway` modes.
 
 | Method | Path | Request | Response | Status codes | Credential | Modes | Feature |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| POST | `/v1/metrics` | OTLP `ExportMetricsServiceRequest` protobuf, gzip optional | OTLP `ExportMetricsServiceResponse` protobuf; `x-ravel-commit-token` on strict ack | 200, 400, 401, 413, 415, 429, 500, 503 | Yes | `all`, `gateway` | none |
-| POST | `/v1/logs` | OTLP `ExportLogsServiceRequest` protobuf, gzip optional | OTLP `ExportLogsServiceResponse` protobuf; `x-ravel-commit-token` on strict ack | 200, 400, 401, 413, 415, 429, 500, 503 | Yes | `all`, `gateway` | none |
-| POST | `/v1/traces` | OTLP `ExportTraceServiceRequest` protobuf, gzip optional | OTLP `ExportTraceServiceResponse` protobuf; `x-ravel-commit-token` on strict ack | 200, 400, 401, 413, 415, 429, 500, 503 | Yes | `all`, `gateway` | none |
+| POST | `/v1/metrics` | OTLP `ExportMetricsServiceRequest` protobuf, gzip optional | OTLP `ExportMetricsServiceResponse` protobuf; `x-ravel-effective-ingest-mode` on every ack, `x-ravel-commit-token` on strict ack | 200, 400, 401, 413, 415, 429, 500, 503 | Yes | `all`, `gateway` | none |
+| POST | `/v1/logs` | OTLP `ExportLogsServiceRequest` protobuf, gzip optional | OTLP `ExportLogsServiceResponse` protobuf; `x-ravel-effective-ingest-mode` on every ack, `x-ravel-commit-token` on strict ack | 200, 400, 401, 413, 415, 429, 500, 503 | Yes | `all`, `gateway` | none |
+| POST | `/v1/traces` | OTLP `ExportTraceServiceRequest` protobuf, gzip optional | OTLP `ExportTraceServiceResponse` protobuf; `x-ravel-effective-ingest-mode` on every ack, `x-ravel-commit-token` on strict ack | 200, 400, 401, 413, 415, 429, 500, 503 | Yes | `all`, `gateway` | none |
 | POST | `/api/v1/write` | Prometheus Remote Write 1.0 or 2.0 protobuf, Snappy-compressed | Empty body; the `x-prometheus-remote-write-*-written` count headers | 200, 400, 401, 413, 415, 429, 500, 503 | Yes | `all`, `gateway` | none |
 
 - A 429 carries a `Retry-After` header and sheds the request without

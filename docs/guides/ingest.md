@@ -202,6 +202,15 @@ for any tenant. No per-tenant setting enables or refuses buffered mode.
 Prometheus Remote Write ignores both the header and the flag and is always
 strict.
 
+**Check which mode you got.** Every successful OTLP response names it in
+`x-ravel-effective-ingest-mode`, `buffered` or `strict`: a response header
+over HTTP, response metadata over gRPC. An OTAP stream names it once, in the
+response metadata it opens with, for all its batches. An error response does
+not carry it, and neither does a Remote Write response. A retry answered from
+its idempotency key says `strict`. To see the split across all clients, read
+`ravel_ingest_acknowledgements_total`
+([Observability](observability.md#ingest-pipelines-ravel_ingest_)).
+
 **Strict.** The HTTP or gRPC call does not return until every shard that
 your points landed in has flushed. A flush writes the segment object and the
 commit record of the shard durably to the object store. The response carries

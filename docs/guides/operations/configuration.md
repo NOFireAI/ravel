@@ -838,7 +838,9 @@ SSE-KMS does not cover bytes written to the local read cache. See
 acknowledgement mode of an OTLP or OTAP request that sends no
 `x-ravel-ingest-mode` header and no non-empty `x-ravel-idempotency-key`.
 Change it with a restart. Clients override it per request with the header,
-in both directions.
+in both directions. An acknowledged OTLP write names the mode it got in the
+`x-ravel-effective-ingest-mode` response header, and
+`ravel_ingest_acknowledgements_total` counts acknowledgements by `ack_mode`.
 
 - `buffered`, the default, answers once a write is admitted to memory and
   returns no commit token. A crash can lose acknowledged rows, at the

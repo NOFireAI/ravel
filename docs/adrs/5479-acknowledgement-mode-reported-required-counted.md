@@ -1,6 +1,6 @@
 # ADR-5479: The acknowledgement mode is reported, can be required, and its losses are counted
 
-Status: Accepted (2026-12-25); not implemented. Epic #5479. The number is the epic issue
+Status: Accepted (2026-12-25); partly implemented (decision 2). Epic #5479. The number is the epic issue
 number. It changes no persistent format and no flush rule. It amends
 ADR-5361 decisions 1 and 3 and one of its Consequences.
 
@@ -243,7 +243,8 @@ before the audit record is written, and the doc is updated with it.
   its 512 KiB stack limit (issue #5444), so that issue lands first.
 - One more label set on the ingest path. `source` and `ack_mode` are closed
   sets, and seven pairs of them can occur, so the family has at most seven
-  series per signal.
+  series per signal. (As built before decision 3, eight render: see the
+  series count correction below.)
 
 ## Changes to other ADRs
 
@@ -277,3 +278,26 @@ under the requirement, against one that refuses the request, against one
 that writes no idempotency marker for the upgraded request, against one
 that counts a request that named `strict` as `source="required"`, and
 against a flag parser that reads an empty value as `none`.
+
+## Correction (2026-12-25): the series count correction, what decision 2 renders as built (#5484)
+
+<!-- amendment-applies: sections="Consequences" pointer="series count correction" -->
+
+This is the series count correction. Decision 2 is built (issue #5484),
+and two things differ from what Consequences and decision 2 say.
+
+- **Eight series render per signal, not at most seven.** Before decision 3
+  is built, `source` has four values and `ack_mode` two, and the family
+  renders every pair from zero, as its neighbours do. Two of the eight
+  never move: `buffered` with `idempotency_key` and `buffered` with
+  `unknown_value`. Decision 3 adds `required`, which occurs only with
+  `strict`.
+- **A replay is counted under the retry's own source.** An idempotency
+  replay returns a strict receipt, so its response says `strict`. Decision
+  2 says `source` is the rule that chose the mode. For a retry that names
+  `buffered` under a key whose marker exists, the sample is `strict` with
+  `source="header"`: the header is what the retry sent, and the stored
+  receipt is why the mode is strict.
+
+Repeated mode headers that differ are counted as `unknown_value`, and are
+strict, as before.

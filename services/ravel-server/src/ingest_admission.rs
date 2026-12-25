@@ -860,7 +860,9 @@ where
             &headers,
             self.default_ingest_mode,
             self.strict_flush_policy,
-        ) != ravel_ingest::WriteMode::Buffered;
+        )
+        .mode
+            != ravel_ingest::WriteMode::Buffered;
         let pending_ack = if strict {
             match self.pending_ack.try_acquire() {
                 Some(pending_ack) => PendingAckHandle::new(pending_ack),
@@ -1615,7 +1617,9 @@ mod tests {
                 headers,
                 crate::config::DefaultIngestMode::default(),
                 crate::config::StrictFlushPolicy::Aged,
-            ) != ravel_ingest::WriteMode::Buffered
+            )
+            .mode
+                != ravel_ingest::WriteMode::Buffered
         }
     }
 

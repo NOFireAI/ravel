@@ -321,9 +321,10 @@ estimated object bytes flushes 40 s after its oldest row
 acknowledged rows, and so can a flush that cannot complete within its time
 budget.
 
-**Confirm.** The startup log line `default ingest mode is buffered` on the
-process that took the write, and the absence of an `x-ravel-ingest-mode`
-header on the request.
+**Confirm.** The response to the write says
+`x-ravel-effective-ingest-mode: buffered`. On the server, the startup log
+line `default ingest mode is buffered` on the process that took the write,
+and the absence of an `x-ravel-ingest-mode` header on the request.
 
 **Action.** Send `x-ravel-ingest-mode: strict` on a request that needs its
 token or an immediate read-back. Run the server with
