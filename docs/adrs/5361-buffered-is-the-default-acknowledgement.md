@@ -77,7 +77,8 @@ idempotency key"). A buffered request writes no marker. If a keyed request
 became buffered by default, the client's duplicate protection would stop
 without an error. So a key without a mode header selects strict. A request
 that sends the key and asks for `buffered` by name gets buffered and no
-marker, as today. The rule is the same on every surface, metrics included,
+marker, as today. (Not when a process requires strict: see the strict
+floor amendment below.) The rule is the same on every surface, metrics included,
 where the key has no other effect, so one function still decides.
 
 ### 4. Remote Write stays strict
@@ -147,19 +148,24 @@ flag to Remote Write.
 
 ## Amendment (2026-12-25): the strict floor amendment, a process can require strict and a response names its mode (ADR-5479)
 
-<!-- amendment-applies: sections="1. A server flag names the default, and it is buffered|Consequences" pointer="strict floor amendment" -->
+<!-- amendment-applies: sections="1. A server flag names the default, and it is buffered|3. A request with an idempotency key and no mode is strict|Consequences" pointer="strict floor amendment" -->
 
 This is the strict floor amendment. ADR-5479 decides it; this section
-records what it changes here. The default stays buffered, and decisions 2
-to 5 stand as written.
+records what it changes here. The default stays buffered, and decisions 2,
+4 and 5 stand as written.
 
 - **Decision 1.** The header decides per request only while no mode is
   required. `--required-ingest-mode strict` makes every OTLP and OTAP
   request strict, whatever its header says. A request that names `buffered`
   is accepted and acknowledged as strict (ADR-5479 decision 3). The default
   of the new flag is `none`, under which decision 1 reads as written.
-- **Consequences.** The API now reports the mode: every OTLP and OTAP
-  response carries `x-ravel-effective-ingest-mode` (ADR-5479 decision 2).
+- **Decision 3.** A keyed request that names `buffered` gets buffered and
+  no marker only while no mode is required. Under the requirement it is
+  strict, and on logs and traces it writes the marker. Metrics have no
+  marker either way.
+- **Consequences.** The API now reports the mode: every acknowledged OTLP
+  write carries `x-ravel-effective-ingest-mode`, and an OTAP stream carries
+  it from its opening (ADR-5479 decision 2).
   The server still logs the default mode at startup.
 
 Neither is built at the date of this amendment. ADR-5479's tasks A1 and A2

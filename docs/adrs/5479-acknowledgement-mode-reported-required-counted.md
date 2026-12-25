@@ -2,7 +2,7 @@
 
 Status: Accepted (2026-12-25); not implemented. Epic #5479. The number is the epic issue
 number. It changes no persistent format and no flush rule. It amends
-ADR-5361 decision 1 and one of its Consequences.
+ADR-5361 decisions 1 and 3 and one of its Consequences.
 
 ## Context
 
@@ -53,37 +53,43 @@ flowchart TD
 
 ### 1. Buffered stays the default
 
-`--default-ingest-mode` keeps the default `buffered`. ADR-5361 decisions 2
-to 5 stand as written: an unknown value is strict, a keyed request with no
-mode is strict, Remote Write is strict, and buffered is never called
-durable.
+`--default-ingest-mode` keeps the default `buffered`. ADR-5361 decisions
+2, 4 and 5 stand as written: an unknown value is strict, Remote Write is
+strict, and buffered is never called durable. Its decision 3 stands while
+no mode is required: a keyed request with no mode is strict, and a keyed
+request that names `buffered` gets buffered and no marker. Decision 3
+below changes the second half under a requirement.
 
-### 2. Every response names the mode the write got
+### 2. Every acknowledgement names the mode the write got
 
-Each OTLP/HTTP, OTLP/gRPC and OTAP response for which a mode was resolved
-carries `x-ravel-effective-ingest-mode`, with the value `buffered` or
-`strict`. The value is the mode the write was acknowledged under, after
-every rule of `resolve_write_mode` and decision 3 below. The strict flush
-policy is not part of it.
+Each acknowledged OTLP/HTTP and OTLP/gRPC write (a 2xx or an OK) carries
+`x-ravel-effective-ingest-mode`, with the value `buffered` or `strict`.
+The value is the mode the write was acknowledged under, after every rule
+of `resolve_write_mode` and decision 3 below. The strict flush policy is
+not part of it. A refused or failed write carries no such header: it was
+not acknowledged under any mode.
 
 | Surface | Where the value goes |
 |---|---|
-| OTLP/HTTP | a response header, set where `x-ravel-commit-token` is set today |
-| OTLP/gRPC, metrics, logs and traces | response metadata, set where `x-ravel-commit-token` is set today |
-| OTAP | the response metadata of the stream, set once when the stream opens. An OTAP stream resolves its mode once from the stream-open metadata (services/ravel-server/src/otap_grpc.rs), so one value covers every batch. `BatchStatus` is unchanged: its `status_message` keeps carrying the commit tokens |
+| OTLP/HTTP | a response header on the success response, set where `x-ravel-commit-token` is set today |
+| OTLP/gRPC, metrics, logs and traces | response metadata on the OK response, set where `x-ravel-commit-token` is set today |
+| OTAP | the response metadata of the stream, set once when the stream opens, before any batch is acknowledged. An OTAP stream resolves its mode once from the stream-open metadata (services/ravel-server/src/otap_grpc.rs), so one value covers every batch it later acknowledges. `BatchStatus` is unchanged: its `status_message` keeps carrying the commit tokens |
 
 The mode is not added to a response body. The OTLP and OTAP bodies are
 upstream schemas, and a field under `proto/` is a frozen-format change.
 
 One counter records the same fact for an operator:
-`ravel_ingest_acknowledgements_total`, by `signal`, `mode` (`buffered`,
-`strict`) and `source`. `source` says which rule chose the mode: `header`,
-`default`, `idempotency_key`, `unknown_value` or `required`. `required`
-marks a request that would have been buffered and was made strict by
-decision 3. A request that was strict by its own header or key keeps that
-source under a requirement, so `source="required"` counts the overrides
-and nothing else. The label values are a closed set. Remote Write is always strict and takes no header,
-so it gets neither the header nor a `source`.
+`ravel_ingest_acknowledgements_total`, by `signal`, `ack_mode`
+(`buffered`, `strict`) and `source`. The key is `ack_mode` because every
+sample already carries `mode` for the process mode. `ack_mode` and
+`source` join the label allowlist in docs/guides/observability.md.
+`source` says which rule chose the mode: `header`, `default`,
+`idempotency_key`, `unknown_value` or `required`. `required` marks a
+request that would have been buffered and was made strict by decision 3. A
+request that was strict by its own header or key keeps that source under a
+requirement, so `source="required"` counts the overrides and nothing else.
+The label values are a closed set. Remote Write is always strict and takes
+no header, so it gets neither the header nor a `source`.
 
 ### 3. A process can require strict
 
@@ -93,13 +99,15 @@ so it gets neither the header nor a `source`.
 
 With `strict`, every OTLP and OTAP request is strict, whatever its header
 says. A request that would have been buffered, by its header or by the
-default, is accepted and acknowledged as strict. It is not refused: a sender that drops its batch on a 4xx would
-lose the data the setting exists to protect. The response header says
-`strict`, and the acknowledgement counter records `source="required"`.
+default, is accepted and acknowledged as strict. It is not refused: a
+sender that drops its batch on a 4xx would lose the data the setting
+exists to protect. The response header says `strict`, and the
+acknowledgement counter records `source="required"`.
 
 - The upgraded request is a strict request in every respect. It waits under
-  `--strict-flush-policy`, it returns a commit token, and with an
-  idempotency key it writes the marker.
+  `--strict-flush-policy` and it returns a commit token. A logs or traces
+  request with an idempotency key writes the marker, also when it named
+  `buffered`. Metrics have no marker, as today.
 - `--required-ingest-mode strict` with `--default-ingest-mode buffered` is
   valid. The requirement wins and the start line says so.
 - A value that is not `none` or `strict`, an empty one included, refuses
@@ -129,19 +137,24 @@ chosen the mode for this cluster, and say so where a person looks.
 `ravel_ingest_acknowledged_rows_lost_total`, by `signal` and `cause`,
 counts rows that were acknowledged in buffered mode and then dropped
 without reaching object storage, while the process is alive to count them.
-`cause` covers the nine documented cases: `retry_exhausted`,
-`queue_deadline`, `hour_bound`, `stale_provisioning`, `input_rejected`,
-`gate_fault`, `shutdown_residue`, `format_floor` and `compat_refused`.
+`cause` has ten values. Nine are the cases the troubleshooting guide
+lists: `retry_exhausted`, `queue_deadline`, `hour_bound`,
+`stale_provisioning`, `input_rejected`, `gate_fault`, `shutdown_residue`,
+`format_floor` and `compat_refused`. The tenth is `shutdown_overrun`: a
+graceful drain that `--shutdown-timeout` ends with flushes still waiting
+(docs/consistency-model.md, buffered mode). The process is alive when the
+timeout expires, so it counts those rows before it exits. Today that case
+shows only in `ravel_shutdown_drain_overrun_total`.
 
 - Rows of a strict waiter that received an error are not counted. The
   client was told.
 - Each loss also writes one ERROR log line with tenant, signal, cause and
-  the row count. The shutdown case relies on that line, because the process
-  exits before a scrape.
+  the row count. The two shutdown causes rely on that line, because the
+  process exits before a scrape.
 - The five `ravel_ingest_abandoned_*_total` counters stay. They count
   flushes of either mode and remain the signal for a stuck backend.
 - The `RavelIngestAcknowledgedRowsDropped` alert moves to the row counter,
-  so it also fires for the four cases it misses today.
+  so it also fires for the five cases it misses today.
 - A crash cannot be counted by the process that crashed. The window stays
   as ADR-5361 states it, and decision 6 checks it from outside.
 
@@ -167,6 +180,20 @@ A PromQL request refused for partial coverage is audited today with status
 `ok` (issue #5471). The audit record takes the status the caller received.
 This is the same rule as decision 2 applied to the read path: what Ravel
 reports about a request matches what the request got.
+
+Four gates have the audit-before-gate order today, and all four change:
+
+| Gate | Where |
+|---|---|
+| instant query | crates/ravel-query/src/http/service.rs, the `gate_partial` call after the instant handler's audit |
+| range query | same file, the range handler |
+| metadata reads (labels, label values, series) | same file, the shared metadata read |
+| analytics, which evaluates a PromQL range | services/ravel-server/src/service/mod.rs |
+
+This changes the step order the module doc of
+crates/ravel-query/src/http/service.rs fixes, where the audit is step 5
+and the partial-coverage gate is step 6. The gate's outcome is known
+before the audit record is written, and the doc is updated with it.
 
 ## Rejected alternatives
 
@@ -209,7 +236,7 @@ reports about a request matches what the request got.
   cover a crash.
 - `services/ravel-server` gains one flag. Flag parsing sits within 8 KiB of
   its 512 KiB stack limit (issue #5444), so that issue lands first.
-- One more label set on the ingest path. `source` and `mode` are closed
+- One more label set on the ingest path. `source` and `ack_mode` are closed
   sets, and seven pairs of them can occur, so the family has at most seven
   series per signal.
 
@@ -218,6 +245,10 @@ reports about a request matches what the request got.
 - **ADR-5361 decision 1.** "The header still decides per request, in both
   directions" holds only while no mode is required. Amended in place by the
   strict floor amendment.
+- **ADR-5361 decision 3.** A keyed request that names `buffered` "gets
+  buffered and no marker" only while no mode is required. Under a
+  requirement a keyed logs or traces request is strict and writes the
+  marker. Same amendment.
 - **ADR-5361 Consequences.** "Nothing in the API reports it at run time" is
   retired by decision 2. Same amendment.
 
@@ -231,10 +262,10 @@ tasks share `config.rs` and `metrics.rs` with the tasks of epic #5329.
 |---|---|---|---|---|
 | P0 | #5444: flag parsing gets stack room | ravel-server | a parser test reports headroom above a stated floor | low |
 | A1 | Decision 2: the response header and the acknowledgement counter. The epic's reachability test: it drives the real handlers | ravel-server | `default_ingest_mode_e2e::every_surface_reports_effective_mode` | low |
-| A3 | Decision 5: the lost-row counter over nine causes, the log line and the alert | ravel-ingest, ravel-server | `log_shard::tests::abandoned_buffered_flush_counts_acked_rows`, one case per cause, each under a `FaultStore` fault whose counter is asserted | medium |
+| A3 | Decision 5: the lost-row counter over ten causes, the log line and the alert | ravel-ingest, ravel-server | `log_shard::tests::abandoned_buffered_flush_counts_acked_rows`, one case per cause, each under a `FaultStore` fault whose counter is asserted | medium |
 | A2 | Decisions 3 and 4: the required mode, the operator field and the status condition | ravel-server, ravel-operator | `ingest_mode::tests::required_strict_overrides_explicit_buffered` | high: changes the acknowledgement a request gets at admission |
 | A4 | Decision 6: the upgrade drill and its workflow | scripts, workflows | the drill exits non-zero on a strict token without its rows; a green Actions run | low |
-| A5 | Decision 7: #5471 | ravel-query | `http::service::tests::partial_refusal_is_not_audited_ok` | medium |
+| A5 | Decision 7: #5471, at all four gates | ravel-query, ravel-server | `http::service::tests::partial_refusal_is_not_audited_ok`, one case per gate in ravel-query, and the same assertion for the analytics operation in ravel-server | medium |
 
 A2's test must fail against a resolver that lets a `buffered` header win
 under the requirement, against one that refuses the request, against one
