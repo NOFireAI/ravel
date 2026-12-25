@@ -90,6 +90,8 @@ set.
 request that would have been buffered and was made strict by decision 3. A
 request that was strict by its own header or key keeps that source under a
 requirement, so `source="required"` counts the overrides and nothing else.
+(A replay is counted under the retry's own source: see the series count
+correction below.)
 The label values are a closed set. Remote Write is always strict and takes
 no header, so it gets neither the header nor a `source`.
 
@@ -281,7 +283,7 @@ against a flag parser that reads an empty value as `none`.
 
 ## Correction (2026-12-25): the series count correction, what decision 2 renders as built (#5484)
 
-<!-- amendment-applies: sections="Consequences" pointer="series count correction" -->
+<!-- amendment-applies: sections="Consequences|2. Every acknowledgement names the mode the write got" pointer="series count correction" -->
 
 This is the series count correction. Decision 2 is built (issue #5484),
 and two things differ from what Consequences and decision 2 say.
