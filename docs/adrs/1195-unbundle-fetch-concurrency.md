@@ -7,7 +7,7 @@
 - Date: 2026-09-03
 - Refs: #1195, #1191, #1170, #1185, ADR-0087, ADR-0088, ADR-0107
 - Amended: the aggregate partition amendment (2026-12-25, issue #5398),
-  accepted and not built.
+  built (#5503, measured on #5398, comment 8075080173).
 
 ## Context
 
@@ -317,8 +317,9 @@ process budget at the floor and from 32,445,360 at 8 partitions.
 
 <!-- amendment-applies: sections="Decision|Amendment (2026-11-09): the hash exchange under a final aggregate has at least 16 partitions (issue #4014)" pointer="aggregate partition amendment" -->
 
-Status: Accepted (2026-12-25). Code landed (this change); not built until the
-server run measures the expected figures.
+Status: Accepted (2026-12-25). Built: the code landed in #5503, and the
+server run on #5398 measured every expected figure inside its band (comment
+8075080173).
 
 This is the aggregate partition amendment. It adds a second SQL partition
 count, used only by a statement whose aggregates are all exact-typed. On a
@@ -484,16 +485,18 @@ the safe one.
 Predicted from suite5's per-statement cold medians (comment 8045737412). The
 aggregate count is the 32/64 cell for the 50 statements the rule raises on
 this suite. The other 16 are scored at 1.0, since they keep the 32/32 plan.
-A server run on the built change measures every row against a
-pre-registration on #5398 before this is called built.
+The measured column is the server run srv5 on #5398: one m8gd.4xlarge, main
+`e390ed3f6`, the derived default against the same build at
+`--sql-aggregate-partition-count 32`, pre-registered in comment 8073035855 and
+measured in comment 8075080173. Every row hit.
 
-| figure | expected | miss | basis |
-|---|---|---|---|
-| suite cold geomean, 66 statements, over a 32/32 run of the same build | about 0.924 | above 0.95, or a gain inside the session's reading threshold | predicted: the 50 raised statements' 32/64 ratios (geomean 0.901) over 66 statements, comment 8045737412 |
-| aggregation ten (Q01, Q06, Q07, Q14, Q28, Q29, Q54, Q55, Q64, Q65) | 0.75 to 0.88 | outside | 0.805 measured at 32/64, comment 8045737412 |
-| ten full scans | at most 1.02 | above | 1.008 measured at 32/64, comment 8045737412 |
-| statements the rule holds (Q68 to Q83): cold GETs and wire bytes | the 32/32 run's, within its own try-to-try spread | outside | predicted from the rule: they plan at 32 |
-| G1 to G3 of #5194 on Q68 to Q83 | all hit | any miss | predicted: held statements; in suite5 every miss came from 64 partitions on those statements |
-| rule outcome in the stats | `aggregate` for exactly the 50 raised statements, `held` for the other 16, present once per statement | any other count or a missing field | predicted from the classification of `queries.sql` at `b220cccf0`, by statement text; the server's classifier decides |
-| largest peak `VmHWM` of any statement | under 8 GiB | at or above | 6.21 GiB at 32/64, comment 8045737412 |
-| startup line on a 16-core loopback store | `sql_aggregate_partition_count` 32 at source `derived-loopback-cap` | any other value or source | predicted from decision 3 and ADR-4203's loopback cap |
+| figure | expected | miss | basis | measured |
+|---|---|---|---|---|
+| suite cold geomean, 66 statements, over a 32/32 run of the same build | about 0.924 | above 0.95, or a gain inside the session's reading threshold | predicted: the 50 raised statements' 32/64 ratios (geomean 0.901) over 66 statements, comment 8045737412 | 0.9367; the gain of 0.063 is readable above the threshold of 0.030, comment 8075080173 |
+| aggregation ten (Q01, Q06, Q07, Q14, Q28, Q29, Q54, Q55, Q64, Q65) | 0.75 to 0.88 | outside | 0.805 measured at 32/64, comment 8045737412 | 0.8351, comment 8075080173 |
+| ten full scans | at most 1.02 | above | 1.008 measured at 32/64, comment 8045737412 | 0.9820, 425 GETs per cold try at both counts, comment 8075080173 |
+| statements the rule holds (Q68 to Q83): cold GETs and wire bytes | the 32/32 run's, within its own try-to-try spread | outside | predicted from the rule: they plan at 32 | all 16 inside the 32/32 cell's six-try range, comment 8075080173 |
+| G1 to G3 of #5194 on Q68 to Q83 | all hit | any miss | predicted: held statements; in suite5 every miss came from 64 partitions on those statements | all hit; G3 counted 0, comment 8075080173 |
+| rule outcome in the stats | `aggregate` for exactly the 50 raised statements, `held` for the other 16, present once per statement | any other count or a missing field | predicted from the classification of `queries.sql` at `b220cccf0`, by statement text; the server's classifier decides | 50 `aggregate` and 16 `held` in every try, planned at 64 and 32, comment 8075080173 |
+| largest peak `VmHWM` of any statement | under 8 GiB | at or above | 6.21 GiB at 32/64, comment 8045737412 | 6.35 GiB (Q21), comment 8075080173 |
+| startup line on a 16-core loopback store | `sql_aggregate_partition_count` 32 at source `derived-loopback-cap` | any other value or source | predicted from decision 3 and ADR-4203's loopback cap | 32 at `derived-loopback-cap`, comment 8075080173 |
