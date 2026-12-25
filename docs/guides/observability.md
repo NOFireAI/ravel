@@ -1329,7 +1329,7 @@ Labels: `mode`.
 
 | Metric | Meaning |
 |---|---|
-| `ravel_shutdown_drain_overrun_total` | Graceful shutdowns this process ran past `--shutdown-timeout`, monotonic. The same overrun also logs an ERROR, `graceful shutdown did not complete cleanly`. See [Reachability during shutdown](#reachability-during-shutdown) below for when a scrape can see this change. |
+| `ravel_shutdown_drain_overrun_total` | Graceful shutdowns this process ran past `--shutdown-timeout`, monotonic. An overrun is declared a twenty-fifth of the timeout early, to leave time for the [log queue](#diagnostic-log-ravel_log_lines_dropped_total). The same overrun also logs an ERROR, `graceful shutdown did not complete cleanly`. See [Reachability during shutdown](#reachability-during-shutdown) below for when a scrape can see this change. |
 
 #### Reachability during shutdown
 
@@ -1345,10 +1345,65 @@ connection later cannot see either counter change during that shutdown:
 - `ravel_shutdown_drain_overrun_total` is known only when the whole drain, or
   its `--shutdown-timeout` bound, finishes.
 
-The ERROR log lines are the only channel that is guaranteed to carry a single
-event to an operator. `ravel-ingest` logs one line per residual shard, each
-naming the tenant count of that shard. The server logs one line on an
-overrun.
+The ERROR log lines are the only channel that can carry such a single event
+to an operator. `ravel-ingest` logs one line per residual shard, each naming
+the tenant count of that shard. The server logs one line on an overrun. These
+lines go through the [diagnostic log queue](#diagnostic-log-ravel_log_lines_dropped_total),
+so they reach stdout only while its reader keeps up.
+
+### Diagnostic log (`ravel_log_lines_dropped_total`)
+
+Labels: `mode`. Every process renders the family.
+
+| Metric | Meaning |
+|---|---|
+| `ravel_log_lines_dropped_total` | Diagnostic log lines this process did not write to stdout, monotonic. |
+
+`ravel-server` does not write its log on the thread that logs. It puts each
+line in a bounded queue in memory, and one thread writes the queue to stdout.
+A stalled reader of stdout therefore costs log lines, and not a blocked
+ingest or query thread. The queue has two bounds, and neither is a flag:
+
+| Bound | Value | What it caps |
+|---|---|---|
+| Lines | 16,384 | The bookkeeping of the queue, 256 KiB |
+| Bytes of line text | 8 MiB | The text of the queued lines |
+
+Together they cap the queue at about 8.25 MiB, before the allocator rounds up
+each line.
+
+The counter increases by one for each line that:
+
+- does not fit in the queue, because either bound is reached;
+- stdout refuses with an error, such as a closed pipe;
+- is still queued when the process stops waiting for stdout at exit.
+
+What a dropped line can be:
+
+- The queue does not look at the level. A dropped line can be an ERROR line.
+- Under `--audit-mode best-effort`, the line that reports a failed audit write
+  can be dropped. `ravel_audit_write_failures_total` still counts the failure.
+- An audit record is never one of these lines. It is an object-store write,
+  and under `--audit-mode required` a query whose record is not durable still
+  fails.
+
+Any increase means that the log of that process has a gap. Look at the reader
+of its stdout: the container runtime, the log agent, or the disk that they
+write to.
+
+When the server exits, it writes out the queue first:
+
+- After a SIGTERM the wait ends when the queue is empty, and at the latest at
+  `--shutdown-timeout`. The server stops its other shutdown work a twenty-fifth of that timeout early (1 s at the
+  default), so the line that reports an overrun still has time to be written.
+- After a refused startup the wait is at most `--shutdown-timeout`. It ends as
+  soon as the queue is empty.
+- Lines left when the wait ends are lost. The counter includes them, but no
+  scrape can read it by then.
+- A SIGKILL, an abort, or a panic of the main thread writes out nothing. The
+  lines queued at that moment are lost.
+
+`ravel-operator` has no queue. It writes its log on the thread that logs.
 
 ### Bucket protection (`ravel_bucket_protection_*`)
 
@@ -2883,7 +2938,9 @@ How the two counters read:
   always zero on a fail-closed deployment.
 - Under `--audit-mode best-effort`, any increase means that the audit trail
   is incomplete while queries keep succeeding. Alert on the increase, not on
-  a threshold.
+  a threshold. The log line that reports the failure can be
+  [dropped](#diagnostic-log-ravel_log_lines_dropped_total); this counter is
+  not affected.
 
 ### Distributed read fan-out (`ravel_distrib_*`)
 
