@@ -780,7 +780,7 @@ async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::
         drain_settle_interval: ravel_server::DEFAULT_DRAIN_SETTLE_INTERVAL,
         max_ingest_lag,
         strict_flush_policy: cli.strict_flush_policy,
-        default_ingest_mode: cli.default_ingest_mode,
+        default_ingest_mode: cli.process_ingest_mode(),
     };
 
     // The runtime heartbeat (ADR-1702 decision 9) exists in every mode, so
