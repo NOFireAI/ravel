@@ -347,8 +347,8 @@ refused after the 2xx, with no waiter to tell.
 |---|---|
 | a metrics batch refused for a series-id or value-kind collision | no, `ravel_ingest_collisions_total` counts the event |
 | a log flush dropped for a stream-id collision | no, same counter |
-| a hand-back whose merge at the target collides | no, same counter |
-| a buffered log write the buffer refuses to merge | in lines, by `ravel_ingest_lines_refused_without_waiter_total`, which stays |
+| a metrics hand-back whose merge at the target collides | no, same counter |
+| a buffered log write the buffer refuses to merge, at admission or at a hand-back's target | in lines, by `ravel_ingest_lines_refused_without_waiter_total`, which stays |
 
 ### Three causes are upper bounds
 
@@ -372,16 +372,20 @@ also the size of the crash window in rows:
 `ravel_ingest_acknowledged_rows_unwritten`, by `signal`, the rows
 acknowledged in buffered mode that are neither in object storage nor
 counted as lost. It rises before the enqueue that acknowledges the write.
-It falls when the commit that holds the rows is published and when a loss
-is counted. At an overrun the server counts its value under
-`shutdown_overrun` and writes it in the ERROR line.
+It falls in three places: when the commit that holds the rows is
+published, when a loss is counted, and when that enqueue fails, because
+then the client is told and the shard never took the rows. At an overrun
+the server counts its value under `shutdown_overrun` and writes it in the
+ERROR line.
 
 ### Not counted
 
 - A crash, as decision 5 says.
-- A shard actor that dies with its buffers and its mailbox.
-  `ravel_ingest_shard_deaths_total` shows the event, and the rows it held
-  stay in the gauge above until the process restarts. Issue #5525.
+- A shard actor that dies with its buffers and its mailbox, at the time it
+  dies. `ravel_ingest_shard_deaths_total` shows the event. The rows it
+  held stay in the gauge above until the process exits, so a later overrun
+  counts them under `shutdown_overrun`, and a clean drain counts them
+  nowhere. Issue #5525.
 - An ERROR line can be lost when stdout stalls (ADR-3853, F2).
   `ravel_log_lines_dropped_total` shows that it happened. The counters do
   not depend on the line.
@@ -401,8 +405,13 @@ appears on `/metrics` once, complete, with the fourth.
 
 Each of the first three tests admits a known number of buffered rows and a
 known number of strict rows to one buffer and asserts the buffered number
-exactly, for every cause, under a `FaultStore` fault whose counter is
-asserted. Each must fail against a counter that counts every row of a lost
+exactly, once for each cause that signal's shard decides. That is every
+cause but `shutdown_overrun`, which A3d counts, and `merge_refused` for
+traces, which have no such refusal. A cause that a store failure produces
+is driven by a `FaultStore` fault whose counter is asserted. The others
+are driven by what produces them: the injected clock, the input, the
+provisioning view, the format floor or the compat record. Each test must
+fail against a counter that counts every row of a lost
 flush, one that counts flushes, one that treats a flush with no waiter as
 all buffered, and one that counts the rows of a strict waiter that received
 an error.
