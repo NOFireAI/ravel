@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex};
 
 use ravel_types::TenantHash;
 
+use crate::acked_rows::{AckedRowCounters, AckedRowsSnapshot};
 use crate::attribution::TenantPutAttribution;
 use crate::compat::{CompatRefusalCounters, CompatRefusalReason, CompatRefusalSnapshot};
 use crate::generation::HandBackReason;
@@ -262,6 +263,10 @@ pub struct SpanIngestMetrics {
     /// [`SpanIngestMetrics::tenant_put_attribution`] rather than folded into the
     /// `Copy` snapshot. See [`crate::attribution`] for the policy.
     put_attribution: TenantPutAttribution,
+    /// Rows acknowledged in buffered mode: lost, by cause, and not yet
+    /// written (ADR-5479 decision 5). Counts rows, where the `abandoned_*`
+    /// counters count flushes of either mode.
+    acked_rows: AckedRowCounters,
 }
 
 /// Point-in-time copy of [`SpanIngestMetrics`] for scraping. See the
@@ -409,6 +414,10 @@ pub struct SpanIngestMetricsSnapshot {
     /// limit given to `PendingAckBudget::new`). Cumulative. Same populate-only-
     /// through-the-router caveat as `pending_strict_acks`.
     pub pending_ack_shed: u64,
+    /// Spans acknowledged in buffered mode: lost, by cause, and not yet
+    /// written (ADR-5479 decision 5). The span pipeline leaves
+    /// `shutdown_overrun` and `merge_refused` at 0.
+    pub acked_rows: AckedRowsSnapshot,
 }
 
 impl SpanIngestMetrics {
@@ -547,6 +556,12 @@ impl SpanIngestMetrics {
     /// [`crate::SpanIngestRouter::metrics`].
     pub fn tenant_put_attribution(&self) -> &TenantPutAttribution {
         &self.put_attribution
+    }
+
+    /// The counts of rows acknowledged in buffered mode, for the router's
+    /// enqueue and the shard's commit and loss sites.
+    pub(crate) fn acked_rows(&self) -> &AckedRowCounters {
+        &self.acked_rows
     }
 
     pub(crate) fn record_put_retry(&self) {
@@ -858,6 +873,7 @@ impl SpanIngestMetrics {
             // overwrites both with the router's `PendingAckBudget` figures.
             pending_strict_acks: 0,
             pending_ack_shed: 0,
+            acked_rows: self.acked_rows.snapshot(),
         }
     }
 }
