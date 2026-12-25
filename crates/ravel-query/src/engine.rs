@@ -67,6 +67,22 @@ enum EvalWindow {
     },
 }
 
+impl EvalWindow {
+    fn range(start_ms: i64, end_ms: i64, step_ms: i64) -> Result<Self, QueryError> {
+        if step_ms <= 0 {
+            return Err(QueryError::NonPositiveStep { step_ms });
+        }
+        if start_ms > end_ms {
+            return Err(QueryError::InvalidRange { start_ms, end_ms });
+        }
+        Ok(EvalWindow::Range {
+            start_ns: ms_to_ns(start_ms)?,
+            end_ns: ms_to_ns(end_ms)?,
+            step_ns: ms_to_ns(step_ms)?,
+        })
+    }
+}
+
 /// Segment-level counters for one query's snapshot resolution.
 /// `segments_pruned` counts only
 /// snapshot-sourced segments postings-based pruning excluded; it is always
@@ -178,6 +194,86 @@ pub struct QueryStats {
     /// what each figure means, and how it differs from `phase_accounting`'s
     /// request/byte cost split above.
     pub io_shape: QueryIoShape,
+    /// What this cluster's catalog resolved for the attempt that answered,
+    /// one entry per lane: metrics, then logs. Empty for a query with no
+    /// selector, and on an engine not built with
+    /// [`QueryEngine::with_resolved_lanes`]. A remote cluster's objects are in
+    /// none of them.
+    pub resolved: Vec<ResolvedLane>,
+    /// True when the query was also sent to the federated remotes its tenant
+    /// reaches, so `resolved` is not everything it read.
+    pub asked_remotes: bool,
+}
+
+/// One lane's resolved snapshot, as an investigation receipt records it
+/// (ADR-5060 decision 8).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedLane {
+    pub signal: Signal,
+    /// The key of every data object the resolve returned, before the
+    /// key-index routes drop any.
+    pub data_object_keys: Vec<String>,
+    /// The erasure predicates pending in the snapshot. Their matcher values
+    /// are personal data, so `Debug` prints only how many there are.
+    pub pending_erasure: Vec<ErasurePredicate>,
+}
+
+impl std::fmt::Debug for ResolvedLane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ResolvedLane {
+            signal,
+            data_object_keys,
+            pending_erasure,
+        } = self;
+        f.debug_struct("ResolvedLane")
+            .field("signal", signal)
+            .field("data_object_keys", data_object_keys)
+            .field(
+                "pending_erasure",
+                &format_args!("<{} redacted>", pending_erasure.len()),
+            )
+            .finish()
+    }
+}
+
+/// How often this thread did the work that only an audit receipt needs.
+#[cfg(test)]
+pub(crate) mod receipt_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LANES: Cell<usize> = const { Cell::new(0) };
+        static WINDOWS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn lane() {
+        LANES.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(super) fn window() {
+        WINDOWS.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The lanes captured and the read windows planned since the last call.
+    pub(crate) fn take() -> (usize, usize) {
+        (LANES.with(Cell::take), WINDOWS.with(Cell::take))
+    }
+}
+
+impl ResolvedLane {
+    fn of(signal: Signal, snapshot: &Snapshot) -> Self {
+        #[cfg(test)]
+        receipt_work::lane();
+        ResolvedLane {
+            signal,
+            data_object_keys: snapshot
+                .segments
+                .iter()
+                .map(|seg| seg.data_object_key.clone())
+                .collect(),
+            pending_erasure: snapshot_erasure_predicates(snapshot),
+        }
+    }
 }
 
 impl QueryStats {
@@ -190,6 +286,7 @@ impl QueryStats {
         estimate: CostEstimate,
         io_shape: QueryIoShape,
         dictionary_probe: DictionaryProbeStats,
+        resolved: Option<ResolvedLane>,
     ) -> Self {
         QueryStats {
             segments_fetched,
@@ -209,6 +306,8 @@ impl QueryStats {
             partial: false,
             warnings: Vec::new(),
             io_shape,
+            resolved: resolved.into_iter().collect(),
+            asked_remotes: false,
         }
     }
 }
@@ -236,6 +335,8 @@ impl Default for QueryStats {
             partial: false,
             warnings: Vec::new(),
             io_shape: QueryIoShape::default(),
+            resolved: Vec::new(),
+            asked_remotes: false,
         }
     }
 }
@@ -594,6 +695,9 @@ pub struct QueryEngine {
     /// The stage timings of the one request this engine runs, set by
     /// [`QueryEngine::with_timings`]. `None` records nothing.
     timings: Option<Arc<QueryTimings>>,
+    /// Whether [`QueryStats::resolved`] is filled in. See
+    /// [`QueryEngine::with_resolved_lanes`].
+    resolved_lanes: bool,
 }
 
 impl QueryEngine {
@@ -677,7 +781,26 @@ impl QueryEngine {
             series_route: crate::key_index_route::SeriesRouteOptions::default(),
             clock: Arc::new(InstantClock::new()),
             timings: None,
+            resolved_lanes: false,
         }
+    }
+
+    /// Whether this engine fills in [`QueryStats::resolved`], which copies the
+    /// key of every object a resolve returned and the erasures pending in it.
+    /// Off by default: only an audit receipt reads them. Carried through
+    /// [`Self::scoped_to`], [`Self::with_timings`] and
+    /// [`Self::with_live_usage`].
+    #[must_use]
+    pub fn with_resolved_lanes(mut self, on: bool) -> Self {
+        self.resolved_lanes = on;
+        self
+    }
+
+    /// `snapshot` as [`QueryStats::resolved`] has it, or `None` when this
+    /// engine does not fill that in.
+    fn resolved_lane(&self, signal: Signal, snapshot: &Snapshot) -> Option<ResolvedLane> {
+        self.resolved_lanes
+            .then(|| ResolvedLane::of(signal, snapshot))
     }
 
     /// Replaces the monotonic clock request timings read (ADR-4802 decision
@@ -717,6 +840,7 @@ impl QueryEngine {
             series_route: self.series_route,
             clock: Arc::clone(&self.clock),
             timings: Some(Arc::clone(timings)),
+            resolved_lanes: self.resolved_lanes,
         }
     }
 
@@ -914,6 +1038,7 @@ impl QueryEngine {
             series_route: self.series_route,
             clock: Arc::clone(&self.clock),
             timings: self.timings.clone(),
+            resolved_lanes: self.resolved_lanes,
         }
     }
 
@@ -947,6 +1072,7 @@ impl QueryEngine {
             series_route: self.series_route,
             clock: Arc::clone(&self.clock),
             timings: self.timings.clone(),
+            resolved_lanes: self.resolved_lanes,
         }
     }
 
@@ -1303,21 +1429,8 @@ impl QueryEngine {
         now_ns: i64,
         query_deadline: QueryDeadline,
     ) -> Result<(RangeValue, Annotations, QueryStats), QueryError> {
-        if step_ms <= 0 {
-            return Err(QueryError::NonPositiveStep { step_ms });
-        }
-        if start_ms > end_ms {
-            return Err(QueryError::InvalidRange { start_ms, end_ms });
-        }
-        let start_ns = ms_to_ns(start_ms)?;
-        let end_ns = ms_to_ns(end_ms)?;
-        let step_ns = ms_to_ns(step_ms)?;
+        let eval_window = EvalWindow::range(start_ms, end_ms, step_ms)?;
         let plans = plan_selectors(query, start_ms, end_ms)?;
-        let eval_window = EvalWindow::Range {
-            start_ns,
-            end_ns,
-            step_ns,
-        };
         let (source, stats) = self
             .prefetch(
                 tenant_hash,
@@ -1596,6 +1709,7 @@ impl QueryEngine {
         stats.partial = partial;
         stats.warnings = warnings;
         stats.estimate_excludes_spend = excludes_spend;
+        stats.asked_remotes = self.reaches_remotes(tenant_hash);
         Ok((series, stats))
     }
 
@@ -1843,11 +1957,7 @@ impl QueryEngine {
             .iter()
             .map(|plan| selector_fetch_window(plan, eval_window))
             .collect::<Result<_, _>>()?;
-        let mut log_padded = log_windows[0];
-        for w in &log_windows[1..] {
-            log_padded.start_ns = log_padded.start_ns.min(w.start_ns);
-            log_padded.end_ns = log_padded.end_ns.max(w.end_ns);
-        }
+        let log_padded = union_window(log_windows[0], &log_windows[1..]);
 
         // The log lane never retries on `NotFound` the way
         // `resolve_snapshot_with_retry` does for metrics: it runs strictly
@@ -2039,6 +2149,9 @@ impl QueryEngine {
             combine_phase_accounting(&stats.phase_accounting, &log_accounting.snapshot());
         stats.accounting = stats.phase_accounting.pooled();
         stats.estimate_excludes_spend = true;
+        stats
+            .resolved
+            .extend(self.resolved_lane(Signal::Logs, &log_snapshot));
 
         // Fold the log lane's own io_shape contribution into the metrics
         // lane's, mirroring the `combine_phase_accounting` fold above. The
@@ -2200,11 +2313,7 @@ impl QueryEngine {
             .iter()
             .map(|plan| selector_fetch_window(plan, eval_window))
             .collect::<Result<_, _>>()?;
-        let mut padded = windows[0];
-        for w in &windows[1..] {
-            padded.start_ns = padded.start_ns.min(w.start_ns);
-            padded.end_ns = padded.end_ns.max(w.end_ns);
-        }
+        let padded = union_window(windows[0], &windows[1..]);
 
         let name_filter = shared_equality_name_filter(plans);
         // Only a statement whose positive equalities are all names reads the
@@ -2697,6 +2806,7 @@ impl QueryEngine {
         stats.partial = partial;
         stats.warnings = warnings;
         stats.estimate_excludes_spend = excludes_spend;
+        stats.asked_remotes = self.reaches_remotes(tenant_hash);
         stats.segments_pruned_by_label_index = routing.segments_pruned_by_label_index;
         stats.segments_pruned_by_series_index = routing.segments_pruned_by_series_index;
         stats.label_index_values = routing.values;
@@ -2780,6 +2890,13 @@ impl QueryEngine {
                 Ok(MetricRouting::unrouted(plans.len()))
             }
         }
+    }
+
+    /// Whether a metrics read of `tenant_hash` fans out to a remote cluster.
+    fn reaches_remotes(&self, tenant_hash: TenantHash) -> bool {
+        self.federation
+            .as_ref()
+            .is_some_and(|federation| federation.has_remotes_for(tenant_hash))
     }
 
     /// A fresh accounting handle for one PromQL lane or attempt. Every PromQL
@@ -2925,6 +3042,7 @@ impl QueryEngine {
         }
         let first_estimate = estimate_cost(&first, fetch_multiplier, catalog_requests);
         let first_segments = first.segments.len() as u64;
+        let first_resolved = self.resolved_lane(signal, &first);
         let first_pruned = first.segments_pruned;
         let first_io_shape = io_shape_for_resolve(
             &first,
@@ -2988,6 +3106,7 @@ impl QueryEngine {
                 }
                 let second_estimate = estimate_cost(&second, fetch_multiplier, catalog_requests);
                 let second_segments = second.segments.len() as u64;
+                let second_resolved = self.resolved_lane(signal, &second);
                 let second_pruned = second.segments_pruned;
                 let second_io_shape = io_shape_for_resolve(
                     &second,
@@ -3030,6 +3149,7 @@ impl QueryEngine {
                             second_estimate,
                             second_io_shape,
                             second_accounting.dictionary_probe().stats(),
+                            second_resolved,
                         ),
                     )),
                     Err(other) => Err(other),
@@ -3045,6 +3165,7 @@ impl QueryEngine {
                     first_estimate,
                     first_io_shape,
                     first_accounting.dictionary_probe().stats(),
+                    first_resolved,
                 ),
             )),
             Err(other) => Err(other),
@@ -3914,7 +4035,7 @@ pub fn snapshot_erasure_predicates(snapshot: &Snapshot) -> Vec<ErasurePredicate>
 /// [`PhaseAccounting`] handle rather than sharing the metrics lane's live
 /// handle, so the two lanes' costs are combined only once, at snapshot time,
 /// for the query-wide total the caller reports.
-fn combine_phase_accounting(
+pub(crate) fn combine_phase_accounting(
     a: &PhaseAccountingSnapshot,
     b: &PhaseAccountingSnapshot,
 ) -> PhaseAccountingSnapshot {
@@ -4424,6 +4545,51 @@ fn selector_fetch_window(
             .ok_or(QueryError::TimeOverflow)?,
         end_ns: sel_end_ns,
     })
+}
+
+/// The smallest window that holds `first` and every one of `rest`.
+fn union_window(first: TimeRange, rest: &[TimeRange]) -> TimeRange {
+    rest.iter().fold(first, |all, window| TimeRange {
+        start_ns: all.start_ns.min(window.start_ns),
+        end_ns: all.end_ns.max(window.end_ns),
+    })
+}
+
+/// The event-time window an instant query reads: the union of the windows
+/// `prefetch` fetches its selectors over, or `None` for a query with none.
+pub(crate) fn instant_read_window(query: &str, t_ms: i64) -> Result<Option<TimeRange>, QueryError> {
+    #[cfg(test)]
+    receipt_work::window();
+    let eval_window = EvalWindow::Instant {
+        t_ns: ms_to_ns(t_ms)?,
+    };
+    read_window(&plan_selectors(query, t_ms, t_ms)?, &eval_window)
+}
+
+/// [`instant_read_window`] for a range query.
+pub(crate) fn range_read_window(
+    query: &str,
+    start_ms: i64,
+    end_ms: i64,
+    step_ms: i64,
+) -> Result<Option<TimeRange>, QueryError> {
+    #[cfg(test)]
+    receipt_work::window();
+    let eval_window = EvalWindow::range(start_ms, end_ms, step_ms)?;
+    read_window(&plan_selectors(query, start_ms, end_ms)?, &eval_window)
+}
+
+fn read_window(
+    plans: &[SelectorPlan],
+    eval_window: &EvalWindow,
+) -> Result<Option<TimeRange>, QueryError> {
+    let windows = plans
+        .iter()
+        .map(|plan| selector_fetch_window(plan, eval_window))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(windows
+        .split_first()
+        .map(|(first, rest)| union_window(*first, rest)))
 }
 
 /// Leading sentinel marking a `name_filter` as a literal-prefix range key
@@ -6631,6 +6797,30 @@ mod tests {
         )
         .expect("catalog");
         QueryEngine::new(Arc::new(catalog), store, EngineConfig::default())
+    }
+
+    /// A pending erasure's matchers name a person's data, and [`QueryStats`]
+    /// is a value a log line may print whole.
+    #[test]
+    fn the_debug_of_query_stats_holds_no_erasure_matcher() {
+        let stats = QueryStats {
+            resolved: vec![ResolvedLane {
+                signal: Signal::Metrics,
+                data_object_keys: vec!["t/acme/m/l0/object".to_string()],
+                pending_erasure: vec![ErasurePredicate::new(
+                    vec![("user_email".to_string(), "alice@example.com".to_string())],
+                    0,
+                    0,
+                )],
+            }],
+            ..QueryStats::default()
+        };
+        for text in [format!("{stats:?}"), format!("{stats:#?}")] {
+            assert!(text.contains("pending_erasure: <1 redacted>"), "{text}");
+            assert!(text.contains("t/acme/m/l0/object"), "{text}");
+            assert!(!text.contains("user_email"), "{text}");
+            assert!(!text.contains("alice"), "{text}");
+        }
     }
 
     /// The series route runs at the ADR's bounds unless a test overrides

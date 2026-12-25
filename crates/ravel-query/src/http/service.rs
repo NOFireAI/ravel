@@ -15,14 +15,15 @@
 //! 3. run the engine call;
 //! 4. finalize usage through [`UsageGuard`] on every exit path, the dropped
 //!    one included;
-//! 5. submit the audit event and await its durability;
-//! 6. apply the partial-coverage consent gate;
-//! 7. map the outcome through the existing redaction.
+//! 5. decide the partial-coverage consent gate, so the audit record says what
+//!    the caller receives (ADR-5479 decision 7);
+//! 6. submit the audit event and await its durability;
+//! 7. apply the gate, and map the outcome through the existing redaction.
 //!
 //! Usage is finalized at step 4, so an audit failure, a partial refusal, an
 //! evaluation failure, and a deadline all record what the query spent before
 //! the failure becomes a response. A cancellation (the caller's future
-//! dropped) never reaches step 5: it produces no result, and its usage record
+//! dropped) never reaches step 6: it produces no result, and its usage record
 //! is its only trace. Nothing here spawns, so dropping the caller's future
 //! cancels the engine call itself.
 //!
@@ -36,8 +37,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ravel_maintain::receipt::{ReceiptOutcome, Refusal, TenantReceiptKeys, WindowBasis};
 use ravel_maintain::{
-    AuditSubject, QueryAuditSink, QueryReceipt, QueryStatus, query_audit_event_with_receipt,
+    AuditEvent, AuditSubject, QueryAuditSink, QueryReceipt, QueryStatus,
+    query_audit_event_with_receipt,
 };
 use ravel_promql::{Annotations, LabelMatcher, RangeValue, Value};
 use ravel_types::accounting::{
@@ -45,13 +48,17 @@ use ravel_types::accounting::{
 };
 use ravel_types::{CommitToken, LabelSet, SeriesId, TenantHash, TimeRange};
 
-use crate::engine::parse_match_selector;
+use crate::engine::{
+    combine_phase_accounting, instant_read_window, parse_match_selector, range_read_window,
+};
 use crate::http::error::{ApiError, MSG_AUDIT_UNAVAILABLE};
+use crate::http::receipt::{self, Read, ResultRows, Run};
+use crate::io_shape::{PlanClass, merge_plan_class};
 use crate::log_series;
 use crate::request_budgets::RequestBudgets;
 use crate::{
-    Coverage, EngineConfig, LiveQueryAccounting, QueryAdmissionController, QueryEngine,
-    QueryPermit, QueryStage, QueryStats, QueryTrace,
+    Coverage, EngineConfig, LiveQueryAccounting, PhaseAccountingSnapshot, QueryAdmissionController,
+    QueryEngine, QueryError, QueryPermit, QueryStage, QueryStats, QueryTrace, ResolvedLane,
 };
 
 /// Resolve the caller's credentials to a tenant, the one authentication step
@@ -265,7 +272,7 @@ impl QueryControls {
         UsageGuard::new(Arc::clone(&self.usage_sink), tenant_hash, live)
     }
 
-    /// Step 5: submit one evidential audit event for a resolved tenant and
+    /// Step 6: submit one evidential audit event for a resolved tenant and
     /// await its durability (ADR-0062 §2a). Each call submits one event; a
     /// caller may submit more than one per request, and may audit a refusal
     /// that never reached execution. A query submits one event once it
@@ -336,9 +343,14 @@ impl QueryControls {
             window.1,
             receipt,
         );
+        self.submit_audit(event, language).await
+    }
+
+    async fn submit_audit(&self, event: AuditEvent, language: &str) -> Result<(), ApiError> {
+        let tenant = event.tenant;
         self.audit_sink.submit(event).await.map_err(|err| {
             tracing::warn!(
-                tenant = %tenant_hash.to_hex(),
+                tenant = %tenant.to_hex(),
                 error = %err,
                 language,
                 "query audit submission failed; failing the request closed",
@@ -348,7 +360,7 @@ impl QueryControls {
         Ok(())
     }
 
-    /// Step 6: the partial-coverage consent gate (ADR-0071 amendment
+    /// Step 5: the partial-coverage consent gate (ADR-0071 amendment
     /// decision 1). Partial coverage the caller did not opt into is refused
     /// with the typed 503 every query surface uses, so a consumer that never
     /// asked for a partial answer fails safe instead of silently accepting one.
@@ -416,6 +428,138 @@ fn coverage_of(partial: bool, skipped: &[String]) -> Coverage {
         }
     } else {
         Coverage::Complete
+    }
+}
+
+/// How an operation ended, decided before its audit record is written.
+struct Ended {
+    /// The partial-coverage refusal, for the caller to return once the record
+    /// is durable.
+    gated: Result<(), ApiError>,
+    /// `error` whenever the caller receives an error.
+    status: QueryStatus,
+    outcome: ReceiptOutcome,
+}
+
+impl Ended {
+    /// `coverage` is the coverage of the answer in `exec`, and `code` the
+    /// budget its failure tripped.
+    fn decide<T>(
+        controls: &QueryControls,
+        exec: &Result<T, ApiError>,
+        coverage: impl FnOnce(&T) -> Coverage,
+        allow_partial: bool,
+        code: Option<Refusal>,
+    ) -> Self {
+        let (gated, status, outcome) = match exec {
+            Err(err) => (Ok(()), QueryStatus::Error, receipt::failed(err, code)),
+            Ok(answer) => match controls.gate_partial(&coverage(answer), allow_partial) {
+                Ok(()) => (Ok(()), QueryStatus::Ok, ReceiptOutcome::Ok),
+                Err(refused) => (
+                    Err(refused),
+                    QueryStatus::Error,
+                    ReceiptOutcome::Refused(Some(Refusal::PartialCoverage)),
+                ),
+            },
+        };
+        Ended {
+            gated,
+            status,
+            outcome,
+        }
+    }
+}
+
+/// What one operation's audit record is made of beside its receipt.
+struct AuditedCall<'a> {
+    tenant_hash: TenantHash,
+    subject: Option<&'a AuditSubject>,
+    now_ns: i64,
+    text: &'a str,
+    language: &'a str,
+    window: (i64, i64),
+}
+
+impl AuditedCall<'_> {
+    /// Submit the record of a call that ended with `status`. `asked_remotes`
+    /// names the remote clusters' objects unknown, which the receipt's own set
+    /// does not cover.
+    async fn submit(
+        &self,
+        controls: &QueryControls,
+        status: QueryStatus,
+        receipt: &QueryReceipt,
+        asked_remotes: bool,
+    ) -> Result<(), ApiError> {
+        let mut event = query_audit_event_with_receipt(
+            &self.tenant_hash,
+            self.now_ns,
+            self.text,
+            self.language,
+            status,
+            self.subject,
+            self.window.0,
+            self.window.1,
+            receipt,
+        );
+        if asked_remotes {
+            receipt::name_unknown(&mut event, receipt::REMOTE_OBJECTS);
+        }
+        controls.submit_audit(event, self.language).await
+    }
+}
+
+/// The receipt of a PromQL query, or the empty one when no record is kept.
+/// `answer` is `None` for a query that failed.
+async fn promql_receipt(
+    controls: &QueryControls,
+    tenant_hash: TenantHash,
+    query: &str,
+    run: Run,
+    outcome: ReceiptOutcome,
+    answer: Option<(&QueryStats, ResultRows<'_>)>,
+    live: &LiveQueryAccounting,
+) -> QueryReceipt {
+    if !controls.audit_sink.records() {
+        return QueryReceipt::default();
+    }
+    let keys = receipt_keys(controls, tenant_hash);
+    let mut receipt = run.receipt(
+        outcome,
+        answer.as_ref().map(|(stats, _)| Read::of(stats)).as_ref(),
+        &live.phase_snapshot(),
+        keys.as_ref(),
+    );
+    if outcome == ReceiptOutcome::Ok
+        && let Some((_, rows)) = answer
+    {
+        receipt.result = Some(rows.result(query, keys.map(|keys| keys.result)).await);
+    }
+    receipt
+}
+
+/// `tenant_hash`'s receipt keys, or `None` when the process holds none.
+fn receipt_keys(controls: &QueryControls, tenant_hash: TenantHash) -> Option<TenantReceiptKeys> {
+    controls
+        .audit_sink
+        .receipt_keys()
+        .map(|keys| keys.for_tenant(&tenant_hash))
+}
+
+/// The window a PromQL record carries and its basis: what the engine reads, or
+/// `requested` for a query that has no selector or no valid plan. `read` plans
+/// the query again, so it runs only when a record is kept.
+fn promql_window(
+    controls: &QueryControls,
+    read: impl FnOnce() -> Result<Option<TimeRange>, QueryError>,
+    requested: (WindowBasis, (i64, i64)),
+) -> (WindowBasis, (i64, i64)) {
+    if !controls.audit_sink.records() {
+        return requested;
+    }
+    match read() {
+        Ok(Some(window)) => (WindowBasis::Read, (window.start_ns, window.end_ns)),
+        Ok(None) | Err(_) => requested,
     }
 }
 
@@ -544,7 +688,10 @@ pub async fn promql_instant_traced(
     let live = LiveQueryAccounting::new();
     trace.mark_admitted(tenant_hash, &live);
     let guard = controls.usage_guard(tenant_hash, Arc::new(live.clone()));
-    let engine = engine.with_live_usage(&live).with_timings(&trace.timings);
+    let engine = engine
+        .with_live_usage(&live)
+        .with_timings(&trace.timings)
+        .with_resolved_lanes(controls.audit_sink.records());
 
     let exec = engine
         .instant_with_budgets(
@@ -556,13 +703,14 @@ pub async fn promql_instant_traced(
             deadline,
             Some(&budgets),
         )
-        .await
-        .map_err(ApiError::from);
+        .await;
+    let code = exec.as_ref().err().and_then(receipt::budget_code);
+    let exec = exec.map_err(ApiError::from);
     if exec.is_err() {
         trace.note_exit();
     }
 
-    let status = finish_usage(
+    finish_usage(
         guard,
         &exec,
         |(_, _, stats): &(Value, Annotations, QueryStats)| (stats.accounting, stats.estimate),
@@ -570,26 +718,58 @@ pub async fn promql_instant_traced(
 
     let time_ns = ms_to_ns(request.time_ms);
     trace.timings.enter(QueryStage::Audit);
-    let audited = controls
-        .audit(
-            tenant_hash,
-            request.now_ns,
-            &request.query,
-            "promql",
-            (time_ns, time_ns),
-            status,
-            subject,
-        )
-        .await;
+    let ended = Ended::decide(
+        controls,
+        &exec,
+        |(_, _, stats)| Coverage::from_stats(stats),
+        request.allow_partial,
+        code,
+    );
+    let (basis, window) = promql_window(
+        controls,
+        || instant_read_window(&request.query, request.time_ms),
+        (WindowBasis::Instant, (time_ns, time_ns)),
+    );
+    let receipt = promql_receipt(
+        controls,
+        tenant_hash,
+        &request.query,
+        Run::new(
+            basis,
+            request.budgets.as_ref(),
+            &budgets.clamp(engine.config()),
+        ),
+        ended.outcome,
+        exec.as_ref()
+            .ok()
+            .map(|(value, _, stats)| (stats, ResultRows::instant(value, time_ns))),
+        &live,
+    )
+    .await;
+    let audited = AuditedCall {
+        tenant_hash,
+        subject,
+        now_ns: request.now_ns,
+        text: &request.query,
+        language: "promql",
+        window,
+    }
+    .submit(
+        controls,
+        ended.status,
+        &receipt,
+        exec.as_ref().is_ok_and(|(_, _, stats)| stats.asked_remotes),
+    )
+    .await;
     if audited.is_err() {
         trace.note_exit();
     }
     trace.timings.leave();
     audited?;
     let (value, annotations, stats) = exec?;
+    ended.gated?;
 
     let coverage = Coverage::from_stats(&stats);
-    controls.gate_partial(&coverage, request.allow_partial)?;
     let (warnings, infos) = merge_annotations(annotations, &stats);
     controls.record_cost(tenant_hash, &stats.accounting, &stats.estimate);
     Ok(InstantOutcome {
@@ -632,7 +812,10 @@ pub async fn promql_range_traced(
     let live = LiveQueryAccounting::new();
     trace.mark_admitted(tenant_hash, &live);
     let guard = controls.usage_guard(tenant_hash, Arc::new(live.clone()));
-    let engine = engine.with_live_usage(&live).with_timings(&trace.timings);
+    let engine = engine
+        .with_live_usage(&live)
+        .with_timings(&trace.timings)
+        .with_resolved_lanes(controls.audit_sink.records());
 
     let exec = engine
         .range_hist_with_budgets(
@@ -646,39 +829,81 @@ pub async fn promql_range_traced(
             deadline,
             Some(&budgets),
         )
-        .await
-        .map_err(ApiError::from);
+        .await;
+    let code = exec.as_ref().err().and_then(receipt::budget_code);
+    let exec = exec.map_err(ApiError::from);
     if exec.is_err() {
         trace.note_exit();
     }
 
-    let status = finish_usage(
+    finish_usage(
         guard,
         &exec,
         |(_, _, stats): &(RangeValue, Annotations, QueryStats)| (stats.accounting, stats.estimate),
     );
 
+    let (start_ns, end_ns) = (ms_to_ns(request.start_ms), ms_to_ns(request.end_ms));
     trace.timings.enter(QueryStage::Audit);
-    let audited = controls
-        .audit(
-            tenant_hash,
-            request.now_ns,
-            &request.query,
-            "promql",
-            (ms_to_ns(request.start_ms), ms_to_ns(request.end_ms)),
-            status,
-            subject,
-        )
-        .await;
+    let ended = Ended::decide(
+        controls,
+        &exec,
+        |(_, _, stats)| Coverage::from_stats(stats),
+        request.allow_partial,
+        code,
+    );
+    let (basis, window) = promql_window(
+        controls,
+        || {
+            range_read_window(
+                &request.query,
+                request.start_ms,
+                request.end_ms,
+                request.step_ms,
+            )
+        },
+        (WindowBasis::Request, (start_ns, end_ns)),
+    );
+    let receipt = promql_receipt(
+        controls,
+        tenant_hash,
+        &request.query,
+        Run::new(
+            basis,
+            request.budgets.as_ref(),
+            &budgets.clamp(engine.config()),
+        ),
+        ended.outcome,
+        exec.as_ref().ok().map(|(value, _, stats)| {
+            let step_ns = ms_to_ns(request.step_ms);
+            (stats, ResultRows::range(value, start_ns, end_ns, step_ns))
+        }),
+        &live,
+    )
+    .await;
+    let audited = AuditedCall {
+        tenant_hash,
+        subject,
+        now_ns: request.now_ns,
+        text: &request.query,
+        language: "promql",
+        window,
+    }
+    .submit(
+        controls,
+        ended.status,
+        &receipt,
+        exec.as_ref().is_ok_and(|(_, _, stats)| stats.asked_remotes),
+    )
+    .await;
     if audited.is_err() {
         trace.note_exit();
     }
     trace.timings.leave();
     audited?;
     let (value, annotations, stats) = exec?;
+    ended.gated?;
 
     let coverage = Coverage::from_stats(&stats);
-    controls.gate_partial(&coverage, request.allow_partial)?;
     let (warnings, infos) = merge_annotations(annotations, &stats);
     controls.record_cost(tenant_hash, &stats.accounting, &stats.estimate);
     Ok(RangeOutcome {
@@ -780,29 +1005,60 @@ async fn metadata(
     let budgets = controls.clamp_budgets(request.budgets.as_ref(), engine.config());
     let live = LiveQueryAccounting::new();
     let guard = controls.usage_guard(tenant_hash, Arc::new(live.clone()));
-    let engine = engine.with_live_usage(&live);
+    let engine = engine
+        .with_live_usage(&live)
+        .with_resolved_lanes(controls.audit_sink.records());
 
     let resolved = resolve_matched_series(&engine, tenant_hash, request, deadline, &budgets).await;
-    let status = finish_usage(guard, &resolved, |resolved: &ResolvedSeries| {
+    let code = resolved.as_ref().err().and_then(receipt::budget_code);
+    let resolved = resolved.map_err(ApiError::from);
+    finish_usage(guard, &resolved, |resolved: &ResolvedSeries| {
         (resolved.accounting, resolved.estimate)
     });
 
-    let selectors_text = request.selectors.join("; ");
-    controls
-        .audit(
-            tenant_hash,
-            request.now_ns,
-            &selectors_text,
-            language,
-            (request.window.start_ns, request.window.end_ns),
-            status,
-            subject,
+    let ended = Ended::decide(
+        controls,
+        &resolved,
+        ResolvedSeries::coverage,
+        request.allow_partial,
+        code,
+    );
+    let receipt = if controls.audit_sink.records() {
+        Run::new(
+            // The engine reads this window as it is, for every selector.
+            WindowBasis::Request,
+            request.budgets.as_ref(),
+            &budgets.clamp(engine.config()),
         )
-        .await?;
+        .receipt(
+            ended.outcome,
+            resolved.as_ref().ok().map(ResolvedSeries::read).as_ref(),
+            &live.phase_snapshot(),
+            receipt_keys(controls, tenant_hash).as_ref(),
+        )
+    } else {
+        QueryReceipt::default()
+    };
+    AuditedCall {
+        tenant_hash,
+        subject,
+        now_ns: request.now_ns,
+        text: &request.selectors.join("; "),
+        language,
+        window: (request.window.start_ns, request.window.end_ns),
+    }
+    .submit(
+        controls,
+        ended.status,
+        &receipt,
+        resolved
+            .as_ref()
+            .is_ok_and(|resolved| resolved.asked_remotes),
+    )
+    .await?;
     let resolved = resolved?;
+    ended.gated?;
 
-    let coverage = coverage_of(resolved.partial, &resolved.warnings);
-    controls.gate_partial(&coverage, request.allow_partial)?;
     controls.record_cost(tenant_hash, &resolved.accounting, &resolved.estimate);
     Ok(MetadataOutcome {
         series: resolved.series,
@@ -811,15 +1067,66 @@ async fn metadata(
     })
 }
 
-/// One metadata request's matched series and its summed cost.
+/// One metadata request's matched series and what resolving them cost and
+/// read, over every selector: one metadata request is one query.
 struct ResolvedSeries {
     series: Vec<(SeriesId, LabelSet)>,
+    /// Whether any selector's federated resolve skipped a remote.
     partial: bool,
+    /// The federation warnings (ADR-0071), one per skipped cluster however
+    /// many selectors skipped it.
     warnings: Vec<String>,
-    /// The field-wise sum of every selector's snapshot: one metadata request is
-    /// one query, so the whole request folds into the aggregator once.
     accounting: QueryAccountingSnapshot,
+    phases: PhaseAccountingSnapshot,
     estimate: CostEstimate,
+    lanes: Vec<ResolvedLane>,
+    asked_remotes: bool,
+    strategy: PlanClass,
+}
+
+impl ResolvedSeries {
+    fn new() -> Self {
+        ResolvedSeries {
+            series: Vec::new(),
+            partial: false,
+            warnings: Vec::new(),
+            accounting: QueryAccountingSnapshot::default(),
+            phases: PhaseAccountingSnapshot::default(),
+            estimate: zero_estimate(),
+            lanes: Vec::new(),
+            asked_remotes: false,
+            strategy: PlanClass::MetadataOnly,
+        }
+    }
+
+    /// Add one selector's resolve.
+    fn absorb(&mut self, stats: QueryStats) {
+        self.partial |= stats.partial;
+        for warning in stats.warnings {
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
+        self.accounting = self.accounting.saturating_add(&stats.accounting);
+        self.phases = combine_phase_accounting(&self.phases, &stats.phase_accounting);
+        self.estimate = self.estimate.saturating_add(&stats.estimate);
+        self.lanes.extend(stats.resolved);
+        self.asked_remotes |= stats.asked_remotes;
+        self.strategy = merge_plan_class(self.strategy, stats.io_shape.plan_class);
+    }
+
+    fn coverage(&self) -> Coverage {
+        coverage_of(self.partial, &self.warnings)
+    }
+
+    fn read(&self) -> Read<'_> {
+        Read {
+            lanes: &self.lanes,
+            coverage: receipt::coverage(&self.coverage()),
+            strategy: self.strategy,
+            kept: &self.phases,
+        }
+    }
 }
 
 async fn resolve_matched_series(
@@ -828,7 +1135,7 @@ async fn resolve_matched_series(
     request: &MetadataRequest,
     deadline: Duration,
     budgets: &RequestBudgets,
-) -> Result<ResolvedSeries, ApiError> {
+) -> Result<ResolvedSeries, QueryError> {
     // The wall deadline is a per-query budget (docs/query-engine.md
     // "Budgets"), and one metadata request is one query. Convert the duration
     // into a single absolute instant computed once here, then hand each
@@ -841,14 +1148,7 @@ async fn resolve_matched_series(
     // the selector's own start.
     let request_deadline = tokio::time::Instant::now() + deadline;
 
-    let mut combined: Option<(QueryAccountingSnapshot, CostEstimate)> = None;
-    // Cross-cluster federation partial-coverage warnings (ADR-0071),
-    // accumulated across selectors and deduplicated so the client sees one
-    // warning per skipped cluster regardless of how many selectors it sent.
-    let mut warnings: Vec<String> = Vec::new();
-    // The whole request is partial if ANY selector's federated resolve skipped
-    // a remote.
-    let mut partial = false;
+    let mut resolved = ResolvedSeries::new();
 
     if request.selectors.is_empty() {
         let remaining = remaining_budget(request_deadline, deadline)?;
@@ -864,22 +1164,9 @@ async fn resolve_matched_series(
                 Some(budgets),
             )
             .await?;
-        accumulate_cost(&mut combined, &stats);
-        partial |= stats.partial;
-        for w in stats.warnings {
-            if !warnings.contains(&w) {
-                warnings.push(w);
-            }
-        }
-        let (accounting, estimate) =
-            combined.unwrap_or((QueryAccountingSnapshot::default(), zero_estimate()));
-        return Ok(ResolvedSeries {
-            series,
-            partial,
-            warnings,
-            accounting,
-            estimate,
-        });
+        resolved.absorb(stats);
+        resolved.series = series;
+        return Ok(resolved);
     }
 
     // Deliberate deviation: each match[] selector resolves its own snapshot
@@ -908,43 +1195,13 @@ async fn resolve_matched_series(
                 Some(budgets),
             )
             .await?;
-        accumulate_cost(&mut combined, &stats);
-        partial |= stats.partial;
-        for w in stats.warnings {
-            if !warnings.contains(&w) {
-                warnings.push(w);
-            }
-        }
+        resolved.absorb(stats);
         for (id, labels) in series {
             by_id.entry(id).or_insert(labels);
         }
     }
-    let (accounting, estimate) =
-        combined.unwrap_or((QueryAccountingSnapshot::default(), zero_estimate()));
-    Ok(ResolvedSeries {
-        series: by_id.into_iter().collect(),
-        partial,
-        warnings,
-        accounting,
-        estimate,
-    })
-}
-
-/// Fold one sub-query's [`QueryStats`] into the request's running cost total.
-/// The counters sum and the estimate sums; the first call seeds the total
-/// because [`CostEstimate`] has no zero value (an estimate is only ever a real
-/// resolved snapshot's, ADR-0044).
-fn accumulate_cost(
-    combined: &mut Option<(QueryAccountingSnapshot, CostEstimate)>,
-    stats: &QueryStats,
-) {
-    *combined = Some(match combined.take() {
-        None => (stats.accounting, stats.estimate),
-        Some((accounting, estimate)) => (
-            accounting.saturating_add(&stats.accounting),
-            estimate.saturating_add(&stats.estimate),
-        ),
-    });
+    resolved.series = by_id.into_iter().collect();
+    Ok(resolved)
 }
 
 /// Time left in the shared request wall budget, or a `DeadlineExceeded` error
@@ -954,13 +1211,12 @@ fn accumulate_cost(
 fn remaining_budget(
     request_deadline: tokio::time::Instant,
     configured: Duration,
-) -> Result<Duration, ApiError> {
+) -> Result<Duration, QueryError> {
     let remaining = request_deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
-        return Err(crate::QueryError::DeadlineExceeded {
+        return Err(QueryError::DeadlineExceeded {
             deadline: configured,
-        }
-        .into());
+        });
     }
     Ok(remaining)
 }
@@ -982,7 +1238,7 @@ fn merge_annotations(annotations: Annotations, stats: &QueryStats) -> (Vec<Strin
 }
 
 /// Step 4 for one operation: fold the usage record before the outcome is turned
-/// into anything else, and report the audit status the same outcome implies.
+/// into anything else.
 ///
 /// `cost_of` reads the success value's counters; a failure has none, so its
 /// spend comes from the guard's live handle instead. Every caller runs this
@@ -993,17 +1249,13 @@ fn finish_usage<T>(
     guard: UsageGuard,
     result: &Result<T, ApiError>,
     cost_of: impl FnOnce(&T) -> (QueryAccountingSnapshot, CostEstimate),
-) -> QueryStatus {
+) {
     match result {
         Ok(value) => {
             let (accounting, estimate) = cost_of(value);
             guard.finish(UsageStatus::Success, &accounting, &estimate);
-            QueryStatus::Ok
         }
-        Err(err) => {
-            guard.finish_failed(usage_status_of(err));
-            QueryStatus::Error
-        }
+        Err(err) => guard.finish_failed(usage_status_of(err)),
     }
 }
 
@@ -1057,5 +1309,104 @@ mod tests {
     fn audit_subject_is_none_for_a_principal_without_one() {
         let principal = Principal::tenant_only(TenantId::new("acme".to_string()));
         assert_eq!(audit_subject(&principal), None);
+    }
+
+    /// A sink that keeps nothing and says that it records, unlike
+    /// [`ravel_maintain::NoopQueryAuditSink`].
+    struct RecordingSink;
+
+    #[async_trait::async_trait]
+    impl QueryAuditSink for RecordingSink {
+        async fn submit(&self, _event: AuditEvent) -> Result<(), ravel_maintain::MaintainError> {
+            Ok(())
+        }
+    }
+
+    /// The copy of the resolved set and the second plan of the query are made
+    /// for a receipt, so a sink that records nothing pays for neither, on any
+    /// of the three operations.
+    #[tokio::test]
+    async fn a_sink_that_records_nothing_costs_no_receipt_work() {
+        use crate::engine::receipt_work;
+
+        let store: Arc<dyn ravel_object_store::ObjectStoreBackend> =
+            Arc::new(ravel_object_store::memory::MemoryStore::new());
+        let catalog = ravel_catalog::Catalog::new(
+            Arc::clone(&store),
+            ravel_catalog::CatalogConfig::default(),
+        )
+        .expect("catalog");
+        let engine = QueryEngine::new(Arc::new(catalog), store, EngineConfig::default());
+        let tenant_hash = TenantId::new("acme").hash();
+        let deadline = Duration::from_secs(30);
+        let now_ms = 3_600_000;
+        let sinks: [(Arc<dyn QueryAuditSink>, usize); 2] = [
+            (Arc::new(RecordingSink), 1),
+            (Arc::new(ravel_maintain::NoopQueryAuditSink), 0),
+        ];
+        for (audit_sink, each) in sinks {
+            assert_eq!(audit_sink.records(), each == 1);
+            let controls = QueryControls {
+                admission: Arc::new(QueryAdmissionController::new(
+                    crate::QueryConcurrencyLimit::Bounded(4),
+                )),
+                cost_recorder: Arc::new(ravel_types::accounting::NoopQueryCostRecorder),
+                usage_sink: Arc::new(NoopQueryUsageSink),
+                audit_sink,
+            };
+            receipt_work::take();
+
+            // One lane for each signal the query reads.
+            let query = "up or ravel_log_lines".to_string();
+            let request = InstantRequest {
+                query: query.clone(),
+                time_ms: now_ms,
+                min_tokens: Vec::new(),
+                deadline,
+                allow_partial: false,
+                now_ns: ms_to_ns(now_ms),
+                budgets: None,
+            };
+            let answer = promql_instant(&controls, &engine, tenant_hash, None, &request)
+                .await
+                .expect("instant");
+            assert_eq!(answer.stats.resolved.len(), 2 * each);
+            assert_eq!(receipt_work::take(), (2 * each, each), "instant");
+
+            let request = RangeRequest {
+                query,
+                start_ms: now_ms - 60_000,
+                end_ms: now_ms,
+                step_ms: 30_000,
+                min_tokens: Vec::new(),
+                deadline,
+                allow_partial: false,
+                now_ns: ms_to_ns(now_ms),
+                budgets: None,
+            };
+            let answer = promql_range(&controls, &engine, tenant_hash, None, &request)
+                .await
+                .expect("range");
+            assert_eq!(answer.stats.resolved.len(), 2 * each);
+            assert_eq!(receipt_work::take(), (2 * each, each), "range");
+
+            // A metadata call has its window from the request.
+            let request = MetadataRequest {
+                selectors: vec!["up".to_string()],
+                window: TimeRange {
+                    start_ns: 0,
+                    end_ns: ms_to_ns(now_ms),
+                },
+                min_tokens: Vec::new(),
+                deadline,
+                allow_partial: false,
+                now_ns: ms_to_ns(now_ms),
+                budgets: None,
+            };
+            series(&controls, &engine, tenant_hash, None, &request)
+                .await
+                .expect("series");
+            assert_eq!(receipt_work::take(), (each, 0), "series");
+        }
     }
 }

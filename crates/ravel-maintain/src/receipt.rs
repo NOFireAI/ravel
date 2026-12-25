@@ -253,6 +253,10 @@ pub enum WindowBasis {
     Request,
     /// One evaluation instant.
     Instant,
+    /// The window the engine reads for the request: from the earliest start to
+    /// the latest end of its selectors' windows, each widened or moved from
+    /// the request's times by its lookback, range, offset and `@`.
+    Read,
     /// The statement's own text.
     Statement,
     /// A snapshot pinned earlier. The record carries no window.
@@ -266,6 +270,7 @@ impl WindowBasis {
         match self {
             WindowBasis::Request => "request",
             WindowBasis::Instant => "instant",
+            WindowBasis::Read => "read",
             WindowBasis::Statement => "statement",
             WindowBasis::Pinned => "pinned",
             WindowBasis::None => "none",
@@ -1314,6 +1319,7 @@ mod tests {
             None,
             Some(WindowBasis::Request),
             Some(WindowBasis::Instant),
+            Some(WindowBasis::Read),
             Some(WindowBasis::Statement),
         ] {
             let event = event(basis);

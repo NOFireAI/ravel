@@ -139,8 +139,8 @@ async fn range_query_submits_one_promql_ok_event_with_the_resolved_window() {
     let event = one(&events);
     assert_common(&event, "promql", "ok");
     assert_eq!(attr(&event, "query.text"), Some("up"));
-    // start=1s, end=2s expressed in nanoseconds.
-    assert_eq!(attr(&event, "query.window_start_ns"), Some("1000000000"));
+    // start=1s, less the 5 minutes the selector looks back, and end=2s.
+    assert_eq!(attr(&event, "query.window_start_ns"), Some("-299000000000"));
     assert_eq!(attr(&event, "query.window_end_ns"), Some("2000000000"));
 }
 
