@@ -1,0 +1,385 @@
+# ADR-5480: A logs query reads what it needs, not what object size and partition count dictate
+
+Status: Accepted (2026-12-25); partly implemented (decision 7). Epic #5480. The number is the epic issue
+number. It changes no persistent format, no commit protocol and no object
+size. It authorizes ADR-5173's stage B for small objects, under the
+conditions that ADR set.
+
+## Context
+
+The engineering review of 2026-12-25 names this its third design finding:
+the bytes and requests a query spends follow the object's size and the SQL
+partition count, where they should follow the statement. The review asks
+to keep the two-object commit, to let selectivity, the remaining `LIMIT`,
+request prices and latency decide the read, to bound speculative I/O apart
+from decode parallelism, and to charge any extra range GETs. It warns that
+a global policy switch helps one statement and hurts another.
+
+The tree at `c8ae7488a` does this:
+
+- An object at or under 18.9 MB is read whole. The bound is
+  3 x (70 ms x 90 MB/s), two constants of the cost profile
+  (crates/ravel-types/src/cost_profile.rs:169-179). Server parts average
+  7.16 MB, so none is range-read.
+- Off the TopK threshold route, segments under the bound skip planning
+  only when there are at least as many as partitions (ADR-2677's
+  partition-count amendment, `skips_sub_bound_plans`,
+  crates/ravel-sql/src/logs_scan/plan.rs:645-671). Otherwise the plan pass
+  reads each one whole, and every partition waits for the whole pass.
+- On the whole-segment fast path, a scan with no pushed fetch and no
+  active TopK reads ahead `max(permits / partitions, 2)` ranged opens per
+  partition (`fast_path_prefetch_share`,
+  crates/ravel-sql/src/logs_scan/scan.rs:469). Every other scan has a share
+  of 1, which is no read-ahead. Neither has a byte or request budget of its
+  own, and the first wave of a scan opens one unit per partition.
+- A time-ordered TopK reads each candidate L0 object whole (issue #5355).
+  Stage A of ADR-5173 gives compacted objects row-group units. An L0
+  object is usually one row group, so it gets nothing from stage A.
+
+### Measured bottlenecks
+
+Each row is wire bytes the answer did not need.
+
+| Statement | Arm | GETs | Wire | Cold seconds | Source |
+|---|---|---|---|---|---|
+| Q81, `LIMIT 100`, no `ORDER BY` | 16 partitions | 21 | 2 MB | 0.181 | issue #5467 body; sweep in issue #5463, comment 8048289044 |
+| Q81 | 32 partitions, the derived default on 16 cores | 61 | 261 MB | 0.313 | same |
+| Q82, `regexp_like`, `LIMIT 100` | 16 partitions | | 28 MB | 0.22 | issue #5467 body |
+| Q82 | 32 partitions | | 58 MB | 0.33 | same |
+| Q10, selective scan | cost-based, the default | 1,916 | 13.39 GB | 7.57 | issue #5466, comment 8053570045 |
+| Q10 | byte-minimal | 4,246 | 3.50 GB | 4.75 | same |
+| Q69, `ORDER BY ts DESC LIMIT` | cost-based | | | 1.36 | issue #5072, comment 8047118481 |
+| Q69 | byte-minimal | | | 3.08 | same |
+| q27, `ORDER BY ts LIMIT 10`, uncompacted | 8,424 small L0 objects | | 0.33 GB | 0.301 | issue #5355 body; run in issue #5200, comment 7879141815 |
+| q27 | 1,053 large L0 objects | | 1.38 GB | 1.029 | same |
+
+Q81's 260 MB is the plan pass reading 16 to 31 objects whole because the
+scan held fewer of them than its 32 partitions (issue #5467, comment
+8052220070). Q82 has no plan pass: more partitions open more segments
+before the `LIMIT` ends the scan. Q10 moves 9.9 GB of columns and blocks it
+does not want, because every part is under the bound. Q69 shows the other
+side: byte-minimal as a global policy plans about 1,873 parts before the
+TopK bound applies.
+
+### Already decided elsewhere
+
+- **Issue #5466, the per-object read decision.** An amendment to ADR-2677
+  decision 2 is in review as PR #5477, with its bands pre-registered on the
+  issue (comments 8053231861 and 8053570045).
+- **No TopK partition cap** (ADR-5173's open question 2 amendment, issue
+  #5463).
+- **Exact-typed aggregates plan at their own partition count** (ADR-1195's
+  aggregate partition amendment). Decided there; its code is issue #5398.
+
+## Decision
+
+```mermaid
+flowchart TD
+    S[logs statement] --> T{confirmed ts TopK?}
+    T -->|yes| TR[threshold route, ADR-5173 stage A: unchanged, no cap]
+    TR --> L0{candidate at or under the whole-object bound?}
+    L0 -->|no| RG[row-group units]
+    L0 -->|yes, decision 6 on| BL[object entry, expanded to block entries when taken]
+    L0 -->|yes, decision 6 off| WH[one unplanned whole read]
+    T -->|no| LIM{carries a fetch or a limit hint?}
+    LIM -->|yes| D3[decision 3: one sub-bound segment is enough to skip the plan pass, when the limit is under the rows those segments hold]
+    D3 --> D45[decisions 4 and 5: bounded start under the speculative budget, expand on low yield]
+    LIM -->|no| FS[full scan or aggregate: every read is needed, permits bound it as today]
+    D45 --> OBJ
+    FS --> OBJ[per object: whole, or probe and ranges, by ADR-2677 as amended for #5466]
+```
+
+### 1. The reader changes; the format and the commit do not
+
+Blocks of 8,192 records inside row groups of 32 blocks already give a
+reader small prunable units inside a larger object. Nothing here needs a
+larger L0 object, a new section or a second commit object.
+
+### 2. The per-object read is ADR-2677's to decide, inside three limits
+
+Issue #5466 and PR #5477 own the rule that lets a scan probe and
+range-read an object under the bound when the bytes it wants are a small
+part of it. This ADR does not restate that rule. It sets what the rule must
+keep, as the owner decided on 2026-12-25:
+
+- Prices come from the operator's settings and from what the scan itself
+  measured. A tenant cannot set the policy, and no part of it is settable
+  per request. ADR-0904 decision 4 stands.
+- Every probe and every range is charged as a request under the phase that
+  issued it.
+- The default changes only if every pre-registered band holds.
+
+Its implementing task takes a place in the planner queue below.
+
+### 3. A limited scan needs one small segment to skip the plan pass
+
+`skips_sub_bound_plans` uses `needed = 1`, as the threshold route already
+does, for a scan that meets both of these:
+
+- it carries a fetch or a limit hint of `n` rows;
+- `n` is less than the summed row counts of its sub-bound segments, taken
+  from the catalog entries the scan already holds. An entry with no row
+  count counts as zero.
+
+Its sub-bound segments are then never read whole in the plan pass. Every
+other scan keeps `needed = target_partitions`: a full scan, an aggregate,
+and a statement whose limit is at least the rows those segments hold. In
+a scan made only of sub-bound segments, a limit that large cannot end the
+scan before every one of them is read, so skipping their plans would save
+no bytes and would cost the striping the partition-count amendment exists
+for. A scan that also holds larger segments is the accepted exception: its
+limit can fill from those alone, and the plan pass still reads the small
+ones whole, as it does today.
+
+One cost is accepted. An unplanned segment has one owner. A statement with
+a small limit and a rare predicate, over fewer sub-bound segments than
+partitions, reads every segment anyway, and after this change each is
+decoded by one partition where today its blocks are striped over all of
+them. Decision 5's widening does not recover that, because an unplanned
+segment is not split. The segments are at most 18.9 MB each. C3's
+acceptance and its bands include that statement: a rare predicate with
+`LIMIT 100` over 4 sub-bound segments at 32 partitions with a read cache
+wired. Its band is written on issue #5467 from main's figure before the
+run, and a miss sends the rule back here.
+
+One thing is checked first. The code read behind this (issue #5467,
+comment 8052220070) ran no EXPLAIN, so whether Q81's scan carries
+`limit_hint=100` is not known. Run R4 traces Q81 at 16, 24 and 32
+partitions with decision 7's route fields before the task is specified. If
+Q81 carries neither, the task is respecified on that result and this
+decision's text is amended.
+
+Expected: Q81's plan pass reads no whole object at 16, 24 and 32
+partitions (`planWholeObjectWireBytes` is 0). Its total GETs and wire at
+32 partitions are banded on issue #5467 after R4, which shows what the
+skip route's scan phase moves at 24. The reference is the 16-partition
+row, 21 GETs and 2 MB. The first wave of a limited scan can still open
+every unplanned object it holds, and Q81 holds 16 to 31, so the bound on
+that wave is decision 4's, and the 64-partition band belongs to it.
+
+### 4. Speculative I/O has a budget of its own
+
+A read is speculative when the statement has not yet shown that it needs
+it: a read-ahead open, or a first-wave open of an unplanned object, in a
+scan that a `LIMIT` can end early. Such reads draw from a per-statement
+budget in bytes and in requests. The budget does not derive from
+`--sql-partition-count` or from the decode gate.
+
+- It binds a scan that carries a fetch or a limit hint and is not on the
+  threshold route. A full scan or an aggregate needs every read it issues,
+  and the GET permits bound it as today.
+- For a scan with a pushed fetch there is no read-ahead today, so the
+  budget acts on its first wave of opens. Read-ahead is paced only for a
+  scan that carries a limit hint and no fetch.
+- The first wave is the case decision 3 hands over: Q81 holds 16 to 31
+  unplanned objects and would open one per partition. Its band at 32 and
+  at 64 partitions, in unplanned whole-object opens before the limit
+  fills, is written on issue #5490 before the run.
+- It does not bind the threshold route. ADR-5173's amendment of 2026-12-25
+  measured that route across partition counts and decided against a cap.
+- It paces. It never refuses a statement and never truncates a result, so
+  it is not one of ADR-5060 decision 7's budgets, which stay report-only.
+- Starting values are 64 MiB and 8 requests in flight (predicted), set by
+  `ravel-server` flags. Against 32 GET permits, the request figure binds
+  small ranged reads and the byte figure binds whole-object opens: seven
+  of Q81's 9 MB objects at once, not 31. The stats report the bytes and
+  requests drawn and the waits on the budget.
+
+### 5. An unordered LIMIT starts small and widens on low yield
+
+A limited scan off the threshold route opens units up to the speculative
+budget, not one wave per partition. When the rows returned per unit opened
+say the limit will not fill from what is open, it doubles the units in
+flight, up to every partition.
+
+The result is checked against an oracle: the rows are a subset of the full
+scan's rows, there are exactly `min(n, total)` of them, and filters,
+erasure and dedup apply as in a full scan. The acceptance test runs that
+check at 1, 16, 32 and 64 partitions.
+
+Expected, at 32 partitions, cold (predicted): Q82 at most 35 MB of wire,
+against 58 MB.
+
+The plan barrier stays. Streaming the plan pass into the scan (issue
+#3081) would retire it for every shape and is a larger change.
+
+### 6. A time-ordered TopK takes blocks from a small object
+
+This authorizes part of ADR-5173's stage B: block entries for objects at
+or under the whole-object bound, which is the shape of an uncompacted L0
+object. Row-group units of larger objects stay as stage A left them.
+
+ADR-5173 names three inputs to a stage B decision. Two are in.
+
+| Input | Answer | Source |
+|---|---|---|
+| Open question 1, the cost of a small ranged GET | not measured | the stage A re-measure did not run it (issue #5173, comment 7757101863) |
+| Open question 2, how far a 32-partition scan goes past the needed units | inside `2 x P` at every count, 38 at most | ADR-5173, open question 2 amendment |
+| Open question 6, where the bytes go | of 6.96 GB over the eight statements, cold: 2.45 GB unit reads, 2.76 GB small objects read whole, 1.75 GB plan reads | issue #5173, comment 7757101863 |
+
+That re-measure recommended against starting stage B, because a block
+queue over row-group units can shrink only the 2.45 GB. This decision
+agrees for those units and leaves them alone. It goes after the 2.76 GB,
+the small objects read whole, and after the L0 case of issue #5355.
+ADR-5173 says that case needs the read of a small object stated and "no
+block queue". A stated read of a small object recovers the columns the
+statement does not project. Block entries add pruning by time inside the
+object, and how much that gives is not known: rows sort by stream first.
+The owner chose on 2026-12-25 to build the block entries without measuring
+that first.
+
+ADR-5173 lists seven conditions on the ADR that decides stage B. This is
+how each is met.
+
+| ADR-5173 condition | Rule here |
+|---|---|
+| 1. Every queue entry has a stated pair, and a close never passes an entry without one | An object under the bound enters the queue as one entry keyed by its catalog `ts` pair. When it is taken, one tail read expands it into block entries keyed by each block's level-0 `min_ts` and `max_ts`. An entry with an absent or inverted pair, and a KEY_IDX-probed object, have no pair: they sort ahead of every entry that has one, in both directions, and are never excluded. The sort key of every other entry is the value the bound test reads |
+| 2. No latch | A take is one block, every time. Nothing widens after a count of takes |
+| 3. A unit of several blocks is specified and tested | There is none. A block is taken at most once, and the property test models that. The price is requests: an object whose blocks all survive costs up to its block count times `3 x c` ranges where it cost one GET. The ranged GET measurement and the bands decide whether that holds. If it does not, the ADR-5173 amendment specifies a take of several blocks, with this condition's tests, before any code |
+| 4. The read of a block of a small object is stated | The block's projected pages and their dictionary pages, as ranges with a 64 KiB gap. The size crossover does not apply to a block unit. Blocks are admitted to the read cache one by one |
+| 5. Figures use the real column count | `ts` and `stream_ref` are always read: 4 stored columns for the eight TopK statements, 5 for Q69. At most `3 x c` ranges a block, and a bridged-byte budget of `(3 x c - 1) x 65,536` |
+| 6. Each statement's band comes from its own baseline | Written on issue #5355 before the run, for q25 and q27 on both L0 arms and for Q68 to Q75 |
+| 7. Its changes to other ADRs are listed in full | Under "Changes to other ADRs" below |
+
+Five more rules follow from today's evidence and from the queue as it is
+built.
+
+- **No eager plan.** No tail read of an object precedes the bound that
+  could exclude it. An object is expanded when it is taken, not before.
+  Q69 under byte-minimal is what an eager plan costs.
+- **An expansion in flight holds the queue open.** Today's queue has a
+  fixed length once published and only shrinks, so a partition that finds
+  it empty is done (crates/ravel-sql/src/logs_scan/plan.rs, `UnitQueue`).
+  Expansion breaks that: while an object's tail read is in flight, its
+  blocks are in no queue, and some may sort ahead of the current head.
+  So while any expansion is outstanding, no partition closes the queue on
+  an excluded head, and no partition treats an empty queue as the end. A
+  partition in that position waits and is woken when an expansion ends.
+  An expansion ends when its blocks are published, and also when it fails
+  or is dropped, so a waiter cannot hang on one that never publishes. A
+  failed or dropped expansion fails the statement with its error: the
+  object's blocks were never read, so no partition may finish as if they
+  had been. The
+  ADR-5173 amendment states the waiting state against the code, which has
+  none today. The property test models expansions in flight, failed ones
+  included, and compares the top `k` with a full scan's.
+- **The first task is ADR-5173's open question 1**: the wall time of
+  2,000 ranged GETs at 16 KiB, 64 KiB, 512 KiB and 3.4 MB through the
+  server's own adapter at 32 permits. ADR-5173 makes this the first task of
+  whatever decides stage B, and its re-measure (issue #5173, comment
+  7757101863) did not include it. The result sets the smallest object that
+  is expanded. Under it, an object keeps its one whole read.
+- **The second task is the text.** An amendment to ADR-5173 states the
+  queue rules above against the code as it stands, with every file and
+  line, and passes the fleet review before any code task is specified.
+- **Off by default.** It is built behind a setting. The default changes
+  only if every band on issue #5355 holds on both L0 arms, with identical
+  rows, and Q68 to Q75 on compacted data are no more than 5 percent
+  slower.
+
+Order carries correctness here, where it carries none in stage A. This is
+the one high-risk task of the epic. It goes out alone.
+
+### 7. Each scan reports the route it took
+
+The query stats gain, per logs scan: the count of segments at or under the
+bound, the `needed` it was compared with, whether their plans were
+skipped, and the route taken. The unplanned route also records its open
+shape (issue #2826). These fields change no routing input. Runs R4 and R5
+read them.
+
+The searchbench adapter keeps the per-phase GET counts it drops today
+(issue #5405), so a run can check a request budget per phase.
+
+### 8. How a read change is measured
+
+This is run R5. After each read change lands, one paired cold suite runs
+on one m8gd.4xlarge against the kept 1B tenant, old binary and new in
+alternating order. The bands are on the change's issue before the box
+starts. It reads decision 7's route fields and the per-phase GET counts.
+
+- No statement class gets slower to improve the mean. The guard set is
+  Q01, Q07, Q31, Q66, Q68, Q69, Q72 and Q73, each at most 5 percent slower.
+- Rows are identical.
+- Requests stay within the per-phase budget the change's issue states.
+
+## Rejected alternatives
+
+- **Keep one process-wide policy and nothing else.** Selective scans keep
+  reading 7 MB parts whole. Q10's 9.9 GB stays.
+- **Byte-minimal as the global default.** It wins Q10 and loses Q69 (3.08 s
+  against 1.36 s) and Q07 (8 percent slower). This is the switch the review
+  warns against.
+- **The small fix for #5467 and nothing more.** It removes Q81's plan
+  reads and leaves Q82, which has no plan pass.
+- **Go straight to streaming plans (#3081).** It retires the plan barrier
+  for every shape. It is the largest change on the list and gives Q81
+  nothing soon.
+- **Count the larger segments' runs toward the partition count** (candidate
+  B on issue #5467). More general, and it needs a suite run to show it
+  does not move full scans.
+- **Measure L0 block pruning before building decision 6.** This was the
+  recommendation. The owner chose to build. The cost of being wrong is
+  bounded by "off by default" and by the bands.
+- **A cap on a TopK's units in flight.** Decided against on 2026-12-25 in
+  ADR-5173, on a five-point sweep.
+- **Larger L0 objects, or a new index section.** The format already has
+  the units. A format change would be a frozen-contract change for a
+  reader-side problem.
+
+## Consequences
+
+- A limited statement stops paying for its partition count. Q81 at the
+  default reads megabytes where it read 261 MB.
+- Three more settings on `ravel-server`: two for the speculative budget
+  and one for block units. Flag parsing is within 8 KiB of its stack limit
+  (issue #5444), which lands first under epic #5479.
+- An unordered `LIMIT` may return a different valid set of rows than it
+  does today. SQL allows that. Guides that show such a statement's output
+  need a check.
+- Decision 6 may land and prune little. Then it stays off, and issue #5355
+  records the measurement.
+- Every task here edits the logs scan planner in `ravel-sql`, so they land
+  one at a time, and they share that queue with the task for issue #5466.
+
+## Changes to other ADRs
+
+- **ADR-2677, the partition-count amendment (2026-10-11).** Narrowed by
+  decision 3: a scan with a fetch or a limit hint under the rows its
+  sub-bound segments hold needs one such segment. The amendment is written by decision 3's task, after PR #5477
+  lands, because both edit that file. The same task corrects the two stale
+  code pointers issue #5467 reports there.
+- **ADR-3326, the serve-if-fits amendment.** A note: withholding
+  serve-if-fits now also follows the skip of decision 3.
+- **ADR-5173, "Stage B".** Decided for objects at or under the
+  whole-object bound by decision 6. The amendment that states it, written
+  by decision 6's second task, also lists what stage B changes: ADR-5009
+  decision 1 and the first item of its 2026-12-13 text, ADR-2414 A1 to A3,
+  ADR-0904 decision 3 and ADR-0996 decision 2 (a block-exact read is not
+  priced by the request cost), ADR-5087 decision 1, and ADR-2677's
+  threshold-route amendment of 2026-12-15 (a segment under the bound is no
+  longer unplanned on that route when decision 6 is on).
+- **ADR-0904 decision 4, ADR-5060 decision 7, ADR-0102's plan barrier.**
+  Unchanged.
+
+## Task decomposition
+
+Final ids and sub-issues are set after approval. The planner queue is the
+order below. The task for issue #5466 belongs to the session that opened
+PR #5477, and nothing here is dispatched into `ravel-sql` while it is in
+flight.
+
+| ID | Title | Crates | Acceptance test | Risk |
+|---|---|---|---|---|
+| C1 | Decision 7: issue #5405, per-phase GET counts in the searchbench adapter | benchmarks | phase keys sum to the total GET count in `searchbench.test.sh` | low |
+| C2 | Decision 7: the route fields, with issue #2826 | ravel-sql | `stats_json::tests::plan_route_reports_sub_bound_count_and_needed` | low |
+| C3 | Decision 3: issue #5467. The epic's reachability test: it runs through the SQL entry point | ravel-sql | `logs_limit_route::limited_scan_reads_no_whole_object_in_plan`, at 16, 24 and 32 partitions; `logs_limit_route::limit_at_or_above_segment_rows_keeps_the_plan`, where the plan pass still reads the small objects whole; and the accepted-cost statement (a rare predicate with `LIMIT 100` over 4 sub-bound segments at 32 partitions with a read cache), run and reported against its band on issue #5467 | medium |
+| C4 | Decision 4: the speculative budget | ravel-query, ravel-sql, ravel-server | `logs_scan::scan::tests::read_ahead_stays_within_budget_at_any_partition_count`, and `logs_limit_route::first_wave_of_unplanned_opens_stays_within_budget`, over more unplanned segments than the budget admits, at 32 and 64 partitions | medium |
+| C5 | Decision 5: bounded start and expansion | ravel-sql | `logs_limit_route::low_yield_expands_and_matches_oracle` | medium |
+| C8 | The code for ADR-1195's aggregate partition amendment, issue #5398. Decided and built outside this epic; listed for its place in the queue | ravel-sql | as that amendment states | medium |
+| C7 | Decision 6: issue #5355, in three steps: the ranged GET measurement, the ADR-5173 amendment, the build | ravel-sql, ravel-query | `logs_topk_threshold_fetch::small_l0_objects_fetch_only_admissible_blocks`, and a property test, against a full-scan oracle, in which no block is taken twice, no close passes an entry without a pair, and neither a close nor an empty-queue exit happens while an expansion is in flight | high: order carries correctness |
+
+C3's test must fail against a rule that still needs one segment per
+partition, and against one that skips the plans of a scan whose limit is
+at least the rows its sub-bound segments hold. C5's must fail against a
+scan that returns a row the full scan does not.
