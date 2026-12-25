@@ -362,13 +362,20 @@ the safe one.
    - The plan holds at least one aggregate or `DISTINCT`, and
      `plan_is_exact_typed` is true for it.
    - Every table it reads is a logs table.
-   - No `Limit`, and no `Sort` with a fetch, sits below any aggregate or
-     `DISTINCT`.
+   - Every logs table scan in the plan, subquery plans included, has an
+     aggregate or `DISTINCT` above it, and no `Limit` and no `Sort` with a
+     fetch sits between that node and the scan.
 
    A plan the executor cannot classify keeps today's count. The fourth
-   condition keeps every scan that could carry a confirmed TopK, a pushed
-   fetch or a limit hint at today's count, so ADR-5173's threshold route and
-   ADR-3326's limit hint run as they do today.
+   condition is stated per scan because the count is session-wide (decision
+   2): a TopK or `LIMIT` branch beside an aggregate, as in
+   `(SELECT ts FROM logs ORDER BY ts DESC LIMIT 100) UNION ALL (SELECT
+   max(ts) FROM logs)`, would otherwise plan at the raised count.
+   `ConfirmTopKThreshold` and `LogsLimitHint` reach every scan in the plan,
+   whatever its siblings are. So a statement with any scan that could carry
+   a confirmed TopK, a pushed fetch or a limit hint keeps today's count, and
+   ADR-5173's threshold route and ADR-3326's limit hint run as they do
+   today. The change carries a test of that `UNION ALL` shape.
 2. **Everything in the statement moves together.** For a raised statement,
    the session's `target_partitions`, the logs scan's declared count and its
    queue, the hash exchanges and round-robin, the plan-pass concurrency and
@@ -390,8 +397,11 @@ the safe one.
      operator who chose a count gets that count, as decision 3 of the
      first-attempt floor amendment already holds for the floor.
    - Zero is refused at startup, as for every count in this ADR.
-   - ADR-4203's loopback cap caps the aggregate count at 32 as it caps
-     `sql_partition_count`, so a loopback store plans every statement at 32.
+   - ADR-4203's loopback cap caps a derived aggregate count at 32 as it caps
+     a derived `sql_partition_count`. On a loopback store the aggregate count
+     therefore equals `sql_partition_count` unless
+     `--sql-aggregate-partition-count` sets it, and the rule changes no plan
+     there.
 4. **Which surfaces.** The rule applies to statements planned by the SQL
    executor for the HTTP SQL endpoint. Flight SQL and ES|QL statements keep
    `sql_partition_count`: the distributed fragment plans and the ES|QL
@@ -401,7 +411,8 @@ the safe one.
    - ravel-server logs `setting="sql_aggregate_partition_count"` with
      `value` and a `source`: `derived-16-cores`, `derived` (equal to
      `sql_partition_count`), `flag`, `sql-partition-count` (set from an
-     explicit `--sql-partition-count`) or `derived-loopback-cap`.
+     explicit `--sql-partition-count` or the legacy `--fetch-concurrency`)
+     or `derived-loopback-cap`.
    - `sql_first_attempt_partitions` and `sql_spill_retry_modes` are sized
      from the larger of the two counts. Only aggregate statements have the
      hash exchange the bucketed retry keeps, and today's sizing would give
