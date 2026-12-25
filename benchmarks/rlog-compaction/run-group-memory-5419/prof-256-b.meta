@@ -1,0 +1,7 @@
+command: env RAVEL_BENCH_PROFILE_SVG=.gate-logs/prof-256-b.svg RLOG_COMPACTION_PROFILE_SAMPLE_LIBC=1 taskset -c 2,4,5,7 .gate-logs/bin/prof-e87b6bcd97df --inputs 600 --median-records 9400 --min-records 6000 --max-records 14000 --streams 1250 --min-streams-per-object 1200 --max-streams-per-object 1250 --scratch-dir .gate-logs/scratch/prof-256-b --merge-resident-ceiling-bytes 4294967296 --l1-part-memory-target-bytes 503316480 --level2-workers 3 --scatter --scatter-scratch-need-percent 600 --scatter-spill-workers 3 --scatter-group-memory-bytes 268435456
+start_utc: 2026-12-25T10:31:54Z
+end_utc: 2026-12-25T10:34:31Z
+waited_for_load_s: 150
+load_1m_before: 5.95
+load_1m_after: 3.81
+exit: 0
