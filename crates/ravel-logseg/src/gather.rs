@@ -1308,9 +1308,10 @@ mod tests {
     use crate::block::PlainColumn;
     use crate::dict_values::Validity;
     use crate::field_dir::FieldEntry;
+    use crate::reader::rebuild_record;
     use crate::run_batch_builder::SetCap;
     use crate::stream_dir::StreamEntry;
-    use ravel_types::logstream::LogStreamId;
+    use ravel_types::logstream::{LogStreamId, canonical_attr_bytes};
 
     /// Two streams; the blocks below take their rows' stream refs from it.
     fn streams() -> StreamDir {
@@ -1363,8 +1364,9 @@ mod tests {
         admit: RunAdmit::EveryRun,
     };
 
-    /// Gathers `rows` of `block` both ways, asserts the two equal field for
-    /// field, and returns the first with the paths it took.
+    /// Gathers `rows` of `block` both ways, asserts both valid, equal to each
+    /// other field for field and, expanded, to the records `rebuild_record`
+    /// gives, and returns the first with the paths it took.
     fn both(
         fd: &FieldDir,
         block: &DecodedBlock,
@@ -1378,6 +1380,15 @@ mod tests {
         let want = plan
             .gather_runs_general(rows, config)
             .expect("general gather");
+        got.batch.validate().expect("gather_runs content");
+        want.batch.validate().expect("general gather content");
+        let rebuilt: Vec<crate::LogRecord> = rows
+            .iter()
+            .map(|r| rebuild_record(&sd, fd, block, r.at()).expect("rebuild"))
+            .collect();
+        let mut expanded = got.batch.to_columnar().expect("to_columnar");
+        expanded.dyn_col_dicts.clear();
+        assert_eq!(expanded, ColumnarLogBatch::from_records(&rebuilt));
         assert_eq!(got.batch.cells(), want.batch.cells());
         assert_eq!(got.batch.run_columns(), want.batch.run_columns());
         assert_eq!(got.batch.num_sets(), want.batch.num_sets());
@@ -1467,6 +1478,122 @@ mod tests {
                 assert_eq!(cols[0].cells.len(), 2);
                 assert!(got.batch.run_columns().is_empty());
             }
+        }
+    }
+
+    /// The bytes of slot `slot` of the cell-tier column `name`.
+    fn cell<'a>(got: &'a GatheredRuns, name: &str, slot: usize) -> &'a [u8] {
+        let cols = &got.batch.cells().dyn_columns;
+        let col = cols.iter().find(|c| c.name == name).expect("column");
+        col.cells.bytes_at(slot).expect("byte column")
+    }
+
+    /// Stored string bytes no writer produces, in a plain page and in a
+    /// dictionary of four entries, with and without an `attrs_raw` page: the
+    /// row holding them has no cell, or the cell of its `attrs_raw` pair of
+    /// the same name, and every other row its own value. `tier` is run-form
+    /// from an entry other than its dictionary's first.
+    #[test]
+    fn a_non_utf8_string_is_absent_and_the_other_rows_keep_their_values() {
+        let fd = fields(&[("k", FieldType::Str, 12), ("tier", FieldType::Str, 13)]);
+        let values = [
+            b"a".to_vec(),
+            vec![0xff, 0xfe],
+            b"c".to_vec(),
+            b"d".to_vec(),
+        ];
+        let ids = [0u32, 1, 2, 3, 2, 0];
+        let cells: Vec<Option<Vec<u8>>> = ids
+            .iter()
+            .map(|&i| Some(values[i as usize].clone()))
+            .collect();
+        let raw = |v: &str| canonical_attr_bytes(&[("k".into(), AttrValue::Str(v.into()))]);
+        for col in [
+            StrColumn::Plain(Arc::new(PlainColumn::from_cells(&cells).expect("plain"))),
+            StrColumn::dict_for_test(&values, &ids).expect("dict"),
+        ] {
+            let mut b = block(&[0; 6], Vec::new());
+            b.insert_str_column(12, col);
+            let tiers = [b"bronze".to_vec(), b"gold".to_vec()];
+            b.insert_str_column(13, StrColumn::dict_for_test(&tiers, &[1; 6]).expect("dict"));
+            let (got, paths) = both(&fd, &b, &[0, 1, 2, 3, 4, 5], &EVERY_RUN);
+            assert_eq!((paths.listed, paths.general), (1, 0));
+            let k: Vec<&[u8]> = (0..5).map(|slot| cell(&got, "k", slot)).collect();
+            assert_eq!(k, [b"a", b"c", b"d", b"c", b"a"]);
+            assert!(!got.batch.cells().dyn_columns[0].validity.get(1));
+            let tier = &got.batch.run_columns()[0];
+            assert_eq!(tier.name(), "tier");
+            assert_eq!(tier.values().bytes_at(0), Some(&b"gold"[..]));
+
+            let pairs = [None, Some(raw("late")), None, Some(raw("dup")), None, None];
+            let pairs = PlainColumn::from_cells(&pairs).expect("attrs_raw");
+            b.insert_str_column(COL_ATTRS_RAW, StrColumn::Plain(Arc::new(pairs)));
+            let (got, paths) = both(&fd, &b, &[0, 1, 2, 3, 4, 5], &EVERY_RUN);
+            assert_eq!((paths.listed, paths.general), (0, 1));
+            assert_eq!(cell(&got, "k", 1), b"late");
+            let residuals = &got.batch.cells().residual_attrs;
+            assert!(residuals[1].is_empty());
+            assert_eq!(residuals[3], [("k".into(), AttrValue::Str("dup".into()))]);
+        }
+    }
+
+    /// A `Bytes` column that starts in dictionary form and then takes a list
+    /// and a map from `attrs_raw`, on rows its page is absent on: the column
+    /// loses its dictionary and holds both nested originals beside their
+    /// canonical bytes. A list on a row whose page cell is present is a
+    /// residual. The writer gives the first `Bytes` value of a row the page
+    /// cell, so it does not write such a block.
+    #[test]
+    fn a_dictionary_column_takes_nested_cells_from_attrs_raw() {
+        let fd = fields(&[("y", FieldType::Bytes, 12)]);
+        let mut b = block(&[0; 5], Vec::new());
+        let values = [vec![0xff], b"b".to_vec()];
+        let ids = [Some(1), Some(0), None, None, Some(1)];
+        let col = StrColumn::dict_with_absent_for_test(&values, &ids).expect("dict");
+        b.insert_str_column(12, col);
+        let list = |i| AttrValue::List(vec![AttrValue::I64(i), AttrValue::F64(-0.0)]);
+        let map = AttrValue::Map(vec![("a".into(), list(3)), ("b".into(), list(4))]);
+        let raw = |v: &AttrValue| Some(canonical_attr_bytes(&[("y".into(), v.clone())]));
+        let pairs = [None, raw(&list(1)), raw(&list(2)), raw(&map), None];
+        let pairs = PlainColumn::from_cells(&pairs).expect("attrs_raw");
+        b.insert_str_column(COL_ATTRS_RAW, StrColumn::Plain(Arc::new(pairs)));
+
+        let (got, paths) = both(&fd, &b, &[0, 1, 2, 3, 4], &EVERY_RUN);
+        assert_eq!((paths.listed, paths.general), (0, 1));
+        let cells = got.batch.cells();
+        assert!(cells.dyn_col_dicts.is_empty());
+        let y = &cells.dyn_columns[0].cells;
+        let y: Vec<AttrValue> = (0..y.len())
+            .map(|slot| y.value(slot).expect("value"))
+            .collect();
+        let bytes = |v: &[u8]| AttrValue::Bytes(v.to_vec());
+        assert_eq!(y, [bytes(b"b"), bytes(&[0xff]), list(2), map, bytes(b"b")]);
+        assert_eq!(cells.residual_attrs[1], [("y".into(), list(1))]);
+    }
+
+    /// `body` and `severity_text` have no absent form: bytes that are not
+    /// UTF-8 refuse the gather, as they refuse the record rebuild.
+    #[test]
+    fn a_non_utf8_body_or_severity_text_is_refused() {
+        let fd = fields(&[]);
+        let sd = streams();
+        for id in [COL_BODY, COL_SEVERITY_TEXT] {
+            let mut b = block(&[0; 4], Vec::new());
+            let cells = [None, None, Some(vec![0xff]), None];
+            let col = PlainColumn::from_cells(&cells).expect("plain");
+            b.insert_str_column(id, StrColumn::Plain(Arc::new(col)));
+            let plan = BlockPlan::new(&sd, &fd, &b);
+            let refused = plan.gather_runs(&[0u32, 1, 2, 3], &EVERY_RUN).err();
+            let rebuild = rebuild_record(&sd, &fd, &b, 2).err();
+            for e in [refused, rebuild] {
+                let e = e.expect("refused").to_string();
+                assert!(e.contains("value not utf-8"), "column {id}: {e}");
+            }
+            let rest = plan.gather_runs(&[0u32, 1, 3], &EVERY_RUN);
+            rest.expect("the other rows")
+                .batch
+                .validate()
+                .expect("valid");
         }
     }
 

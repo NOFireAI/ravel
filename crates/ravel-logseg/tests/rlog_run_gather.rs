@@ -17,6 +17,10 @@
 //! The gather also equals, field for field, the one the general row loop
 //! gives, for any records and any [`RunGatherConfig`], and fixed cases pin
 //! which of the two row loops a block takes.
+//!
+//! [`RunLogBatch::validate`], the content pass the gather does not run,
+//! accepts every batch these checks compare; the fixed whole-block cases are
+//! also compared with the records the view rebuilds.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 #[path = "support/parity.rs"]
@@ -172,8 +176,15 @@ struct Seen {
     capped_runs: usize,
 }
 
-/// Asserts `got` (the run-form gather of `range` under `config`) against
-/// `want` (the gather of the same range).
+/// Asserts [`RunLogBatch::validate`] accepts a gathered batch.
+fn assert_valid(got: &GatheredRunRows, what: &str) -> Result<(), TestCaseError> {
+    let content = got.batch.validate();
+    prop_assert!(content.is_ok(), "{}: {:?}", what, content);
+    Ok(())
+}
+
+/// Asserts `got` (the run-form gather of `range` under `config`) valid and
+/// against `want` (the gather of the same range).
 fn assert_runs(
     got: &GatheredRunRows,
     want: &GatheredRows,
@@ -182,6 +193,7 @@ fn assert_runs(
     what: &str,
     seen: &mut Seen,
 ) -> Result<(), TestCaseError> {
+    assert_valid(got, what)?;
     let expanded = got.batch.to_columnar().expect("to_columnar");
     expanded.validate().expect("expanded batch valid");
     prop_assert_eq!(
@@ -418,14 +430,16 @@ proptest! {
     }
 }
 
-/// Asserts `got` equals `want` field for field: the cell tier, the run
-/// columns, every set's pairs, every run's end and set, the stream refs, the
-/// block rows and the overflow count.
+/// Asserts both batches valid and `got` equal to `want` field for field: the
+/// cell tier, the run columns, every set's pairs, every run's end and set, the
+/// stream refs, the block rows and the overflow count.
 fn assert_same_batch(
     got: &GatheredRunRows,
     want: &GatheredRunRows,
     what: &str,
 ) -> Result<(), TestCaseError> {
+    assert_valid(got, what)?;
+    assert_valid(want, what)?;
     prop_assert_eq!(got.batch.cells(), want.batch.cells(), "{}: cells", what);
     prop_assert_eq!(
         got.batch.run_columns(),
@@ -580,8 +594,10 @@ fn most_generated_parity_blocks_take_the_listed_path() {
         for (b, loc) in block_locs(&reader) {
             let v = view(&reader, &object, b, &loc);
             let g = v.gatherer();
-            g.gather_runs(0..v.row_count(), &RunGatherConfig::default())
+            let got = g
+                .gather_runs(0..v.row_count(), &RunGatherConfig::default())
                 .expect("gather_runs");
+            assert_valid(&got, "generated").expect("valid");
             let paths = g.run_gather_paths();
             blocks.listed += paths.listed;
             blocks.general += paths.general;
@@ -964,6 +980,7 @@ fn a_range_past_the_view_is_refused() {
     let config = RunGatherConfig::default();
     assert!(g.gather_runs(0..6, &config).is_err());
     let empty = g.gather_runs(5..5, &config).expect("empty range");
+    assert_valid(&empty, "empty range").expect("valid");
     assert_eq!(empty.batch.num_rows(), 0);
     assert_eq!(empty.batch.num_runs(), 0);
 }
@@ -1444,14 +1461,24 @@ fn measure_consistent_admission() {
 }
 
 /// The one block of `records` gathered whole under `config`, checked against
-/// the general row loop and the plain gather, with the paths the first of
-/// those gathers took.
+/// the general row loop, the plain gather and the records the view rebuilds,
+/// with the paths the first of those gathers took.
 fn whole_block(
     records: &[LogRecord],
     page_choice: PageChoice,
     config: &RunGatherConfig,
 ) -> (GatheredRunRows, RunGatherPaths) {
-    let object = write_object(records, (512, 1, page_choice, 1000), WriteVersion::CURRENT);
+    whole_block_capped(records, page_choice, 1000, config)
+}
+
+/// [`whole_block`] of an object written with at most `cap` dynamic columns.
+fn whole_block_capped(
+    records: &[LogRecord],
+    page_choice: PageChoice,
+    cap: usize,
+    config: &RunGatherConfig,
+) -> (GatheredRunRows, RunGatherPaths) {
+    let object = write_object(records, (512, 1, page_choice, cap), WriteVersion::CURRENT);
     let reader = range_reader(&object);
     let v = only_block(&reader, &object);
     let all = 0..v.row_count();
@@ -1465,6 +1492,15 @@ fn whole_block(
     assert_same_batch(&got, &general, &what).expect("general parity");
     let want = g.gather(all.clone()).expect("gather");
     assert_runs(&got, &want, &all, config, &what, &mut Seen::default()).expect("parity");
+    let rebuilt: Vec<LogRecord> = only_block(&reader, &object)
+        .collect::<Result<_, _>>()
+        .expect("rebuild");
+    let expanded = got.batch.to_columnar().expect("to_columnar");
+    assert_eq!(
+        plain(&expanded),
+        ColumnarLogBatch::from_records(&rebuilt),
+        "{what}: rebuilt records"
+    );
     (got, paths)
 }
 
@@ -1732,7 +1768,73 @@ fn a_block_with_an_attrs_raw_page_takes_the_general_path() {
         let g = v.gatherer();
         let config = RunGatherConfig::default();
         let got = g.gather_runs(0..5, &config).expect("gather_runs");
+        assert_valid(&got, "overflow").expect("valid");
         assert_eq!(g.run_gather_paths(), general, "{page_choice:?}");
         assert_eq!(got.overflow_rows, 5, "{page_choice:?}");
+    }
+}
+
+/// Nested and repeated attributes. `y` is bytes on some rows and a list or map
+/// on others. Under a cap of one column `y` is in `attrs_raw` alone, and its
+/// first value of a row there is a cell that keeps its list or map. Under a cap
+/// that holds `y` the writer stores a record's first value as resolved bytes in
+/// its page, and the cell is those bytes. Under both, the row's other `y`
+/// values, and a second `env`, are residuals in `attrs_raw` order.
+#[test]
+fn nested_and_repeated_attributes_are_cells_and_residuals_as_rebuilt() {
+    let list = |i: i64| AttrValue::List(vec![AttrValue::I64(i), str_value("x")]);
+    let map = |i: i64| {
+        AttrValue::Map(vec![
+            ("b".to_string(), list(i)),
+            ("a".to_string(), AttrValue::F64(-0.0)),
+        ])
+    };
+    let records: Vec<LogRecord> = (0..12)
+        .map(|i| {
+            let mut attrs = vec![("env", str_value("prod"))];
+            match i % 4 {
+                0 => attrs.push(("y", AttrValue::Bytes(vec![(i / 8) as u8, 0xFF]))),
+                1 => attrs.push(("y", list(i))),
+                2 => attrs.push(("y", map(i))),
+                _ => attrs.extend([("y", list(i)), ("y", map(i)), ("y", list(i + 1))]),
+            }
+            if i == 5 {
+                attrs.push(("env", str_value("dup")));
+            }
+            rec(1, i, attrs)
+        })
+        .collect();
+    for (page_choice, cap) in CHOICES.into_iter().flat_map(|c| [(c, 1), (c, 1000)]) {
+        for admit in RULES {
+            let (got, paths) = whole_block_capped(&records, page_choice, cap, &admit_config(admit));
+            let what = format!("{page_choice:?} cap {cap} {admit:?}");
+            assert_eq!((paths.listed, paths.general), (0, 1), "{what}");
+            assert_eq!(got.overflow_rows, if cap == 1 { 12 } else { 0 }, "{what}");
+            let cells = got.batch.cells();
+            let y = cells.dyn_columns.iter().find(|c| c.name == "y");
+            let y = &y.expect("y").cells;
+            assert_eq!(y.len(), 12, "{what}");
+            for i in 0..12i64 {
+                let value = y.value(i as usize).expect("value");
+                match i % 4 {
+                    0 => assert_eq!(value, AttrValue::Bytes(vec![(i / 8) as u8, 0xFF])),
+                    _ if cap > 1 => assert!(matches!(value, AttrValue::Bytes(_)), "{what} {i}"),
+                    2 => assert!(matches!(value, AttrValue::Map(_)), "{what} {i}"),
+                    _ => assert_eq!(value, list(i), "{what} {i}"),
+                }
+            }
+            let residuals: Vec<usize> = cells.residual_attrs.iter().map(Vec::len).collect();
+            assert_eq!(residuals, [0, 0, 0, 2, 0, 1, 0, 2, 0, 0, 0, 2], "{what}");
+            assert_eq!(
+                cells.residual_attrs[5],
+                vec![("env".to_string(), str_value("dup"))],
+                "{what}"
+            );
+            assert_eq!(
+                cells.residual_attrs[7][0],
+                ("y".to_string(), list(8)),
+                "{what}"
+            );
+        }
     }
 }
