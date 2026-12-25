@@ -1,0 +1,10 @@
+command: env taskset -c 2,4,5,7 .gate-logs/bin/rel-eb4c482baa37 --inputs 600 --median-records 9400 --min-records 6000 --max-records 14000 --streams 1250 --min-streams-per-object 1200 --max-streams-per-object 1250 --scratch-dir .gate-logs/scratch/rel-256-c --merge-resident-ceiling-bytes 4294967296 --l1-part-memory-target-bytes 503316480 --level2-workers 3 --scatter --scatter-scratch-need-percent 600 --scatter-spill-workers 3 --scatter-group-memory-bytes 268435456
+start_utc: 2026-12-25T11:05:21Z
+end_utc: 2026-12-25T11:07:20Z
+waited_for_load_s: 10
+load_1m_before: 1.89
+load_1m_after: 3.25
+build_processes_before: 0
+build_processes_after: 0
+free_gb_before: 188
+exit: 0

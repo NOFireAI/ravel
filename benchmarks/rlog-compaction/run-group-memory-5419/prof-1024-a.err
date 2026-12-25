@@ -1,0 +1,348 @@
+profiling: sampling at 997 Hz into .gate-logs/prof-1024-a.svg, blocklist ["libgcc", "pthread", "vdso"]
+== rlog compaction profile (issue #3819) ==
+host: {"arch":"x86_64","available_parallelism":4,"kernel":"7.0.0-1011-aws","mem_total_kib":32132612}
+shape: objects 600 streams 1250 records/object {"max":14000,"mean":9965.036666666667,"median":9696,"min":6000,"sum":5979022} streams/object {"max":1250,"mean":1225.3983333333333,"median":1226,"min":1200,"sum":735239} blocks/object {"max":2,"mean":1.685,"median":2,"min":1,"sum":1011} row groups/object {"max":1,"mean":1.0,"median":1,"min":1,"sum":600}
+workload: shape profile constant fields dropped false | fields/record 25.516 (before drop 25.516) | constant-cell share 0 (before drop 0) | rows/stream/object 8.132
+records 5979022 | L0 bytes 854089716 | L1 bytes 802460671 | L1/L0 0.940 | L1 parts 43 | mode cursor
+wall 139.596 s | process CPU 207.741 s (34.745 us/input row) | busiest thread 30.880 s | records/s/core 28781.096
+peak RSS 6487908352 bytes | count index null
+route scatter | level 1 wall - s cpu - s (- us/record) | level 2 wall - s cpu - s (- us/record) | levels share of CPU -
+route proof: scatter_rows 5979022 fallback_rows 0 fallback_reason - | level-1 groups 0 | spill groups 21 inputs/group 28.571 spill workers 3 | range workers 3 (two-level 0) encode tasks 2 | scratch written 3688692093 (ledger 3688692093) over stored input 854089716 = 4.319 | peak tracked 3066760247 (spill 1336820628)
+spill tally: fragments 26250 rows/fragment mean 227.772 | run-form cells 0 cell-form cells 152559253 runs 26250 sets 0
+scatter stages (us/record): process CPU 34.745 | spill CPU 16.788 (wall 51.621 s) | build CPU 17.840 (wall 87.288 s) | after build CPU 0.005 | build wall timers: read 28.129 order 0.069 append 2.478 cut 0.473 encode 10.090 | part PUT wall 1.292
+scatter encode sections (wall us/record): sort_group_ns 0.031 column_build_ns 2.170 page_encode_ns 3.656 group_layout_ns 0.441 section_zstd_ns 0.003 bloom_ns 3.523 postings_ns 0.003 skip_key_idx_ns 0.000 framing_ns 0.131 | sum 9.958 | unattributed 1.300 %
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0000.9ba033ee2896355a.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0001.6c5c8d6c29deeb09.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0002.7a6537471abd967f.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0003.94e959c3cb6e7dd6.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0004.a3228bf366a0c195.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0005.f25038efb9f8ed81.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0006.a28b56f78dcc0118.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0007.6a07042b6038cf1a.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0008.d0a31df463fa4b6e.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0009.ccc1406758561462.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0010.518243fc69388fe9.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0011.98604ef1dd76cca4.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0012.4c208aea4b6bd043.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0013.f66bf89ebf9143bd.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0014.d2931b7f70724ca9.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0015.6e7f3260db9a069f.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0016.7391274f4a08bdd7.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.0017.59e260760fa25099.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4185.37e5d11b540d4692.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4186.c32c9c0b62e7f36f.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4187.ddbcc844da0d8828.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4188.078c35e1886206d2.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4189.a79cf212c4e2a5c3.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4190.5ba317700669da2e.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4191.1a9e211b56e0c179.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4192.e7d0036d3b7b6100.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4193.c73a36997967c7bd.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4194.d2e50a305f698c0a.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4195.b2adfbaaf6e08b9a.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4196.0fd2ff57f198cc8f.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4197.cd10fccfe45015ec.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4198.e13013abd1c4ba17.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4199.052b8d1b766a744a.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4200.5055f22e85f22915.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4201.bb021d49654394e1.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.4202.9e19ae57b5b30f1f.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8368.9fadabd971f83180.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8369.337fd1e6ac5080e9.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8370.df8ccf705b3a3661.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8371.8a19386d31a1440a.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8372.4b803ef999a31cc3.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8373.1ee98a09908f193d.rseg
+identity: segment t/5285437a08185f43071e985929793555/l/l1/0000/20260621T00/bdd503d6a2678779.8374.45fa27fcb1580e8a.rseg
+identity: segments blake3 1d1c5deda41ab5ad9337e23a9b6e03d809d8b5db8c6540fdff5970b9585354c6
+identity: record t/5285437a08185f43071e985929793555/l/c/0000/20260621T00/l1.bdd503d6a2678779.cmt blake3 ef7c63ac8f136b3c519bf4680d979e6bf8ffa0434d52bcf4ba6c2a61b722f796
+timeline (s from call start):
+  merge_started_event_s        0.004
+  read_mode_event_s            0.655
+  merge_ended_event_s          139.596
+  call_end_s                   139.596
+  catalog_gets (between merge-started and read-mode) ops    601 union wall 0.001 s
+  other_ops_after_merge_started                      ops      1 union wall 0.000 s
+  part_puts                                          ops     43 union wall 7.726 s
+  pre_merge                                          ops    602 union wall 0.002 s
+  record_puts                                        ops      1 union wall 0.000 s
+  row_group_gets (after read-mode)                   ops    600 union wall 0.001 s
+profile: 113893 samples (114.236 s est.), unattributed 0%
+phase (profile samples)                         share%   cpu s
+  catalog load                                    0.146   0.166
+  plan                                            0.234   0.268
+  zstd compression                                5.647   6.450
+  part encode (excl. zstd)                       24.404  27.878
+  part PUT                                        0.111   0.126
+  block decode (incl. zstd decompress)           44.314  50.622
+  row group fetch                                 0.001   0.001
+  merge (k-way + reservation batching)            4.711   5.381
+  compaction other (pre-merge, publish, runtime) 17.074  19.505
+  outside compaction stack                        3.360   3.839
+  level 1 (rlog::level1_worker on the stack)          0       0
+  level 2 (rlog::level2_worker* on the stack)         0       0
+  neither worker on the stack                       100 114.236
+  spill: partition (scatter_spill::partition_group) 22.935  26.200
+  spill: push (ExtentWriter::push_pieces)         8.606   9.831
+  spill: read + decode + gather (other scatter_spill)  9.224  10.538
+  build: part PUT                                 0.111   0.126
+  build: part build + encode (writer, zstd)      30.049  34.327
+  build: read back (load_window, ExtentReader)    9.845  11.247
+  build: order (order_window)                     0.072   0.082
+  build: append (append_row_runs, batch take)     3.840   4.386
+  build: cut and other (other scatter_build)     11.012  12.580
+  route other (rlog::scatter)                     0.242   0.277
+  not on a scatter stack                          4.063   4.642
+top leaf functions of spill: partition (scatter_spill::partition_group) (exclusive, % of stage):
+  26.565%  core::ptr::copy_nonoverlapping::<u8>
+  14.096%  <u8 as core::slice::cmp::SlicePartialEq<u8>>::equal_same_length
+   8.767%  ravel_logseg::columnar_batch::span_bytes
+   7.871%  ravel_logseg::columnar_batch::copy_column
+   6.443%  __libc_realloc
+   5.141%  malloc
+   4.766%  <usize as core::slice::index::SliceIndex<[core::option::Option<ravel_logseg::columnar_batch::StrColumnDict>]>>::get
+   4.433%  cfree
+   2.638%  core::str::validations::run_utf8_validation
+   2.446%  <alloc::raw_vec::RawVecInner>::try_allocate_in
+   2.397%  ravel_logseg::columnar_batch::rank_before
+   1.991%  <core::option::Option<ravel_logseg::columnar_batch::StrColumnDict>>::as_ref
+top leaf functions of spill: push (ExtentWriter::push_pieces) (exclusive, % of stage):
+  24.587%  <lz4_flex::sink::SliceSink as lz4_flex::sink::Sink>::extend_from_slice_wild
+  16.272%  <lz4_flex::block::hashtable::HashTable4K as lz4_flex::block::hashtable::HashTable>::get_at
+  15.558%  lz4_flex::block::compress::compress_internal::<lz4_flex::block::hashtable::HashTable4K, false, lz4_flex::sink::SliceSink>
+   7.549%  core::ptr::copy_nonoverlapping::<u8>
+   4.305%  write
+   3.642%  <ravel_logseg::columnar_batch::Bitmap>::get
+   3.601%  <u8 as core::slice::cmp::SlicePartialEq<u8>>::equal_same_length
+   3.560%  core::str::validations::run_utf8_validation
+   2.897%  core::str::converts::from_utf8
+   1.581%  <core::ops::range::Range<usize> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::find::check<usize, <ravel_logseg::columnar_batch::ColumnarLogBatch>::check::{closure#2}>::{closure#0}, core::ops::control_flow::ControlFlow<usize>>
+   1.275%  crc32c::hw_x86_64::crc_u64_parallel3::{closure#0}
+   1.245%  ravel_maintain::rlog_scratch_extent::put_bitmap
+top leaf functions of spill: read + decode + gather (other scatter_spill) (exclusive, % of stage):
+  11.156%  core::ptr::copy_nonoverlapping::<u8>
+   6.758%  <core::option::Option<&u32>>::copied
+   5.483%  __libc_realloc
+   5.245%  core::str::validations::run_utf8_validation
+   5.226%  <alloc::raw_vec::RawVecInner>::non_null::<u8>
+   5.149%  core::ptr::write::<u8>
+   5.102%  <usize as core::slice::index::SliceIndex<[i32]>>::get
+   4.721%  <ravel_logseg::gather::BlockPlan>::gather_listed::<u32>
+   4.255%  <core::option::Option<&i32>>::copied
+   3.646%  core::hint::select_unpredictable::<usize>
+   3.217%  malloc
+   2.846%  <u8 as core::slice::cmp::SlicePartialEq<u8>>::equal_same_length
+top leaf functions of build: part PUT (exclusive, % of stage):
+  46.032%  crc32c::hw_x86_64::crc_u64_parallel3::{closure#0}
+  28.571%  crc32c::hw_x86_64::crc_u64_append
+  16.667%  core::core_arch::x86_64::sse42::_mm_crc32_u64
+   3.175%  blake3::compress_subtree_wide::<blake3::join::SerialJoin>
+   3.175%  crc32c::hw_x86_64::crc_u8_append
+   0.794%  <ravel_logseg::footer::LogFooter>::from_proto
+   0.794%  prost::encoding::varint::decode_varint::<&mut &[u8]>
+   0.794%  ravel_logseg::footer::open_from_suffix
+top leaf functions of build: part build + encode (writer, zstd) (exclusive, % of stage):
+   9.768%  ZSTD_compressBlock_doubleFast_noDict_generic
+   8.517%  <ravel_logseg::writer::RlogWriter>::build_object_columnar
+   6.317%  <*mut core::option::Option<&[u8]>>::add
+   4.582%  core::ptr::copy_nonoverlapping::<u8>
+   3.275%  <ravel_codec::bloom::BloomBuilder>::insert
+   3.004%  <alloc::vec::Vec<(usize, ravel_logseg::block::CellRef)>>::push_mut
+   2.612%  __libc_realloc
+   2.340%  ravel_codec::bloom::recent_hash
+   2.317%  ZSTD_countTrailingZeros64
+   2.159%  <ravel_logseg::columnar_batch::VarBytes>::get
+   2.145%  <u8 as core::slice::cmp::SlicePartialEq<u8>>::equal_same_length
+   1.996%  <ravel_codec::bloom::StagedKeys>::insert
+top leaf functions of build: read back (load_window, ExtentReader) (exclusive, % of stage):
+  18.800%  malloc
+  17.364%  pread
+   8.472%  rustix::backend::arch::asm::syscall4_readonly
+   6.216%  core::ptr::copy_nonoverlapping::<u8>
+   5.663%  core::ptr::copy::<u8>
+   4.174%  <ravel_logseg::columnar_batch::Bitmap>::push
+   3.692%  <ravel_maintain::rlog_scratch_extent::Dec>::uvar
+   2.658%  core::ptr::write::<u32>
+   2.007%  <usize as core::cmp::PartialOrd>::lt
+   1.998%  <lz4_flex::sink::SliceSink as lz4_flex::sink::Sink>::extend_from_within_overlapping
+   1.686%  <ravel_maintain::rlog_scratch_extent::Dec>::bitmap
+   1.686%  lz4_flex::block::decompress_safe::decompress_internal::<false, lz4_flex::sink::SliceSink>
+top leaf functions of build: order (order_window) (exclusive, % of stage):
+  60.976%  __libc_realloc
+  12.195%  ravel_maintain::rlog::scatter_build::order_window
+   9.756%  malloc
+   7.317%  <ravel_maintain::rlog::scatter_build::RunView as ravel_maintain::rlog_scatter_order::StreamFragment>::key_at
+   3.659%  cfree
+   1.220%  <alloc::alloc::Global>::alloc_impl_runtime
+   1.220%  __lll_lock_wake_private
+   1.220%  core::ptr::read::<core::cmp::Reverse<(ravel_maintain::rlog_scatter_order::OrderKey, usize, usize)>>
+   1.220%  core::ptr::write::<core::cmp::Reverse<(ravel_maintain::rlog_scatter_order::OrderKey, usize, usize)>>
+   1.220%  std::sys::alloc::unix::realloc
+top leaf functions of build: append (append_row_runs, batch take) (exclusive, % of stage):
+  31.603%  __libc_realloc
+  17.174%  <u8 as core::slice::cmp::SlicePartialEq<u8>>::equal_same_length
+  11.685%  core::ptr::copy_nonoverlapping::<u8>
+  10.816%  <[u8] as core::cmp::PartialEq>::eq
+   6.334%  malloc
+   4.665%  <alloc::vec::Vec<alloc::vec::Vec<u8>>>::push_mut
+   4.253%  core::core_arch::x86::sse2::_mm_movemask_epi8
+   2.150%  <ravel_logseg::columnar_batch::Bitmap>::append_bits
+   1.395%  core::ptr::write::<u32>
+   1.143%  <alloc::vec::Vec<u32>>::push_mut
+   0.755%  <hashbrown::control::tag::Tag>::is_full
+   0.686%  <ravel_logseg::columnar_batch::VarBytes>::extend_from
+top leaf functions of build: cut and other (other scatter_build) (exclusive, % of stage):
+  41.740%  ravel_object_store::memory::crc32c
+  11.011%  cfree
+   7.806%  ravel_maintain::rlog::scatter_emit::row_terms
+   6.642%  core::ptr::copy_nonoverlapping::<u8>
+   4.696%  core::str::validations::run_utf8_validation
+   3.086%  <u8 as core::slice::cmp::SlicePartialEq<u8>>::equal_same_length
+   2.671%  core::hash::sip::u8to64_le
+   2.567%  <ravel_maintain::rlog::scatter_build::PartCutter>::push
+   2.089%  <ravel_logseg::columnar_batch::ColumnarLogBatch>::check::{closure#3}
+   1.810%  malloc
+   1.627%  core::str::converts::from_utf8
+   1.427%  <core::ops::range::Range<usize> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::find::check<usize, <ravel_logseg::columnar_batch::ColumnarLogBatch>::check::{closure#2}>::{closure#0}, core::ops::control_flow::ControlFlow<usize>>
+top leaf functions of route other (rlog::scatter) (exclusive, % of stage):
+  43.116%  <u64 as core::cmp::Ord>::max
+  23.913%  <core::cmp::Ordering as core::cmp::PartialEq>::eq
+  16.304%  <u8 as core::slice::cmp::SliceOrd>::compare
+   6.159%  cfree
+   3.623%  malloc
+   3.261%  core::ptr::write::<usize>
+   1.087%  core::intrinsics::unlikely
+   0.725%  <core::result::Result<core::ptr::non_null::NonNull<[u8]>, alloc::collections::TryReserveError> as core::ops::try_trait::Try>::branch
+   0.725%  __rustc::__rust_alloc
+   0.362%  <alloc::raw_vec::RawVecInner>::finish_grow
+   0.362%  <ravel_logseg::phrase::WordTreeMatcher>::matches
+   0.362%  std::sys::alloc::unix::dealloc
+top leaf functions of not on a scatter stack (exclusive, % of stage):
+  31.158%  asm blake3_avx2_x86-64_unix.S:89 [addr2line]
+  23.617%  asm blake3_sse41_x86-64_unix.S:1858 [addr2line]
+  15.277%  asm blake3_sse41_x86-64_unix.S:1787 [addr2line]
+  11.041%  asm blake3_sse41_x86-64_unix.S:1833 [addr2line]
+   2.355%  <u64>::checked_add
+   1.707%  malloc
+   1.621%  cfree
+   1.275%  core::hint::select_unpredictable::<usize>
+   1.188%  syscall
+   1.037%  ZSTD_decodeSequence
+   1.016%  ravel_logseg::record::decode_attr_set
+   0.648%  asm huf_decompress_amd64.S:545 [addr2line]
+spill stage by part (46429 samples, % of spill):
+  compression (zstd, lz4)                        11.988    5566
+         5566  <ravel_maintain::rlog_scratch_extent::ExtentWriter>::push_checked
+  file write (ExtentWriter::flush, std::fs)       0.913     424
+          423  <ravel_maintain::rlog_scratch_extent::ExtentWriter>::flush
+            1  ravel_maintain::rlog::usable_cores
+  payload encode: run tier (encode_run_tier)      0.009       4
+            2  ravel_maintain::rlog_scratch_extent::encode_run_tier
+            1  ravel_maintain::rlog_scratch_extent::encode_run_tier::{closure#0}
+            1  ravel_maintain::rlog_scratch_extent::put_uvar
+  payload encode: cell tier (encode_payload)      2.744    1274
+          357  <ravel_logseg::columnar_batch::Bitmap>::get
+          314  ravel_maintain::rlog_scratch_extent::put_bitmap
+          184  ravel_maintain::rlog_scratch_extent::put_bytes
+          155  ravel_maintain::rlog_scratch_extent::put_var_bytes
+          131  ravel_maintain::rlog_scratch_extent::put_uvar
+          124  ravel_maintain::rlog_scratch_extent::encode_payload
+  push: validate, key checks, crc, other          5.460    2535
+          719  <ravel_maintain::rlog_scratch_extent::ExtentWriter>::push_checked
+          701  <ravel_logseg::columnar_batch::ColumnarLogBatch>::check::{closure#2}
+          493  <ravel_logseg::columnar_batch::ColumnarLogBatch>::check
+          223  <ravel_maintain::rlog_scratch_extent::ExtentWriter>::flush
+          155  <core::ops::range::Range<usize> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::find::check<usize, <ravel_logseg::columnar_batch::ColumnarLogBatch>::check::{closure#2}>::{closure#0}, core::ops::control_flow::ControlFlow<usize>>
+           63  <ravel_logseg::columnar_batch::ColumnarLogBatch>::check::{closure#3}
+  partition: cell tier (ColumnarBatchBuilder)    55.338   25693
+         7591  <ravel_logseg::columnar_batch::DestDict>::intern
+         4730  <ravel_logseg::columnar_batch::VarBytes>::extend_from
+         2328  ravel_logseg::columnar_batch::copy_column
+         2290  ravel_logseg::columnar_batch::span_bytes
+         1245  <usize as core::slice::index::SliceIndex<[core::option::Option<ravel_logseg::columnar_batch::StrColumnDict>]>>::get
+         1017  <ravel_logseg::columnar_batch::ColumnarBatchBuilder>::dest_column::{closure#0}
+  partition: run tier (set mapping, interning)    0.758     352
+          148  <[u32]>::binary_search_by::<<[u32]>::partition_point<<ravel_logseg::run_batch_builder::RunBatchBuilder>::append_row_runs::{closure#2}>::{closure#0}>
+          109  <ravel_logseg::run_batch::RunLogBatch>::cell_column_of_run_column
+           84  <ravel_logseg::run_batch_builder::RunBatchBuilder>::append_row_runs
+            4  <ravel_logseg::run_batch::RunLogBatch>::build
+            2  <ravel_logseg::run_batch_builder::RunBatchBuilder>::take
+            1  <alloc::raw_vec::RawVec<ravel_logseg::run_batch_builder::DestColumn> as core::ops::drop::Drop>::drop
+  partition: other (run index, sort)              0.164      76
+           29  core::ptr::drop_glue::<ravel_logseg::run_batch::RunLogBatch>
+           29  ravel_maintain::rlog::scatter_spill::partition_group
+           12  <core::option::Option<ravel_maintain::rlog_scratch_extent::FullKey>>::map_or::<ravel_maintain::rlog_scratch_extent::FullKey, ravel_maintain::rlog::scatter_build::fragment_first_key::{closure#0}>
+            2  <ravel_maintain::config::MergeMemoryTracker>::add_pass_row_bytes
+            1  <core::result::Result<ravel_logseg::run_batch::RunLogBatch, ravel_logseg::error::LogSegError> as core::ops::try_trait::Try>::branch
+            1  <hashbrown::raw::RawTable<((u32, ravel_maintain::rlog_scratch_extent::FullKey), u64)>>::reserve_rehash::<hashbrown::map::make_hasher<(u32, ravel_maintain::rlog_scratch_extent::FullKey), u64, std::hash::random::RandomState>::{closure#0}>
+  run detection and gather                       17.207    7989
+         1532  <ravel_logseg::columnar_batch::VarBytes>::try_push
+          983  <ravel_logseg::block::DictColumn>::key
+          710  <ravel_logseg::gather::Remap>::get
+          628  <ravel_logseg::gather::ColBuild>::push_key
+          578  <ravel_logseg::columnar_batch::ColumnarLogBatch>::check::{closure#2}
+          561  <ravel_logseg::gather::BlockPlan>::gather_fixed::<u32>
+  page decode (decompression, column decode)      5.253    2439
+          581  ravel_logseg::page::read_page
+          342  <ravel_logseg::block::DictColumn>::new
+          180  ravel_logseg::block::present_rows
+          148  ravel_logseg::ranged::group_extent
+          114  ravel_logseg::rlog_codec::decode_dict_ids
+          103  <ravel_logseg::dict_values::DictValues>::len
+  allocation and memcpy, not attributable         0.034      16
+            5  <alloc::raw_vec::RawVec<ravel_maintain::rlog::scatter_spill::GatheredBlock>>::grow_one
+            3  ravel_maintain::rlog::scatter_spill::plan_input
+            2  core::ptr::drop_glue::<ravel_logseg::run_batch::RunLogBatch>
+            1  <alloc::boxed::Box<tokio::runtime::task::core::Cell<tokio::runtime::blocking::task::BlockingTask<ravel_maintain::rlog::scratch_blocking<(ravel_maintain::rlog::scatter_spill::WorkerState, core::result::Result<alloc::vec::Vec<ravel_maintain::rlog::scatter_spill::GatheredBlock>, ravel_maintain::rlog::scatter_spill::SpillError>), ravel_maintain::rlog::scatter_spill::blocking<(ravel_maintain::rlog::scatter_spill::WorkerState, core::result::Result<alloc::vec::Vec<ravel_maintain::rlog::scatter_spill::GatheredBlock>, ravel_maintain::rlog::scatter_spill::SpillError>), ravel_maintain::rlog::scatter_spill::drive_group::{closure#0}::{closure#1}>::{closure#0}::{closure#0}>::{closure#0}::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>>::new
+            1  <alloc::raw_vec::RawVec<ravel_maintain::rlog_copy_census::Blk>>::grow_one
+            1  <ravel_maintain::rlog::scatter_spill::WorkerState>::decode_input
+  spill other (fetch, plan, runtime)              0.131      61
+           44  ravel_maintain::rlog::scatter_spill::plan_input
+            5  <ravel_maintain::rlog::scatter_spill::ColumnPairs>::note
+            4  <ravel_maintain::rlog::scatter_spill::WorkerState>::decode_input
+            1  <alloc::sync::Arc<[ravel_maintain::rlog::RlogInputCatalog]> as core::ops::drop::Drop>::drop
+            1  <ravel_logseg::phrase::WordTreeMatcher>::matches
+            1  <ravel_maintain::rlog_scratch_extent::FullKey as core::hash::Hash>::hash::<std::hash::random::DefaultHasher>
+spill stage top leaf functions (exclusive, % of spill):
+  19.064%    8851  core::ptr::copy_nonoverlapping::<u8>
+   9.335%    4334  <u8 as core::slice::cmp::SlicePartialEq<u8>>::equal_same_length
+   5.191%    2410  <lz4_flex::sink::SliceSink as lz4_flex::sink::Sink>::extend_from_slice_wild
+   5.064%    2351  __libc_realloc
+   4.932%    2290  ravel_logseg::columnar_batch::span_bytes
+   4.428%    2056  ravel_logseg::columnar_batch::copy_column
+   3.634%    1687  malloc
+   3.435%    1595  <lz4_flex::block::hashtable::HashTable4K as lz4_flex::block::hashtable::HashTable>::get_at
+   3.422%    1589  core::str::validations::run_utf8_validation
+   3.285%    1525  lz4_flex::block::compress::compress_internal::<lz4_flex::block::hashtable::HashTable4K, false, lz4_flex::sink::SliceSink>
+   2.822%    1310  cfree
+   2.682%    1245  <usize as core::slice::index::SliceIndex<[core::option::Option<ravel_logseg::columnar_batch::StrColumnDict>]>>::get
+   1.529%     710  <core::option::Option<&u32>>::copied
+   1.385%     643  <alloc::raw_vec::RawVecInner>::try_allocate_in
+   1.361%     632  core::ptr::write::<u8>
+top leaf functions (exclusive):
+  10.942%  core::ptr::copy_nonoverlapping::<u8>
+   5.455%  <u8 as core::slice::cmp::SlicePartialEq<u8>>::equal_same_length
+   4.598%  ravel_object_store::memory::crc32c
+   4.215%  __libc_realloc
+   4.111%  malloc
+   2.935%  ZSTD_compressBlock_doubleFast_noDict_generic
+   2.890%  cfree
+   2.559%  <ravel_logseg::writer::RlogWriter>::build_object_columnar
+   2.116%  <lz4_flex::sink::SliceSink as lz4_flex::sink::Sink>::extend_from_slice_wild
+   2.011%  ravel_logseg::columnar_batch::span_bytes
+   1.971%  core::str::validations::run_utf8_validation
+   1.898%  <*mut core::option::Option<&[u8]>>::add
+   1.805%  ravel_logseg::columnar_batch::copy_column
+   1.709%  pread
+   1.400%  <lz4_flex::block::hashtable::HashTable4K as lz4_flex::block::hashtable::HashTable>::get_at
+top functions (inclusive, frames under 95% of samples, equal-count chains folded):
+  90.899%  <std::sys::thread::unix::Thread>::new::thread_start
+  90.898%  <alloc::boxed::Box<dyn core::ops::function::FnOnce<(), Output = ()> + core::marker::Send> as core::ops::function::FnOnce<()>>::call_once
+  90.877%  <tokio::runtime::blocking::pool::Task>::run
+  40.515%  <core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>::{closure#0}> as core::ops::function::FnOnce<()>>::call_once
+  40.486%  <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task
+  40.475%  <tokio::runtime::scheduler::multi_thread::worker::Context>::run_task::{closure#0}
+  31.623%  <tokio::runtime::task::harness::Harness<tokio::runtime::blocking::task::BlockingTask<ravel_maintain::rlog::scratch_blocking<(ravel_maintain::rlog::scatter_spill::WorkerState, core::result::Result<(), ravel_maintain::rlog::scatter_spill::SpillError>), ravel_maintain::rlog::scatter_spill::blocking<(ravel_maintain::rlog::scatter_spill::WorkerState, core::result::Result<(), ravel_maintain::rlog::scatter_spill::SpillError>), ravel_maintain::rlog::scatter_spill::worker_groups::{closure#0}::{closure#2}>::{closure#0}::{closure#0}>::{closure#0}::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>>::poll
+  31.622%  <core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tokio::runtime::blocking::task::BlockingTask<ravel_maintain::rlog::scratch_blocking<(ravel_maintain::rlog::scatter_spill::WorkerState, core::result::Result<(), ravel_maintain::rlog::scatter_spill::SpillError>), ravel_maintain::rlog::scatter_spill::blocking<(ravel_maintain::rlog::scatter_spill::WorkerState, core::result::Result<(), ravel_maintain::rlog::scatter_spill::SpillError>), ravel_maintain::rlog::scatter_spill::worker_groups::{closure#0}::{closure#2}>::{closure#0}::{closure#0}>::{closure#0}::{closure#0}>, tokio::runtime::blocking::schedule::BlockingSchedule>::{closure#0}> as core::ops::function::FnOnce<()>>::call_once
+  31.529%  ravel_maintain::rlog::scatter_spill::partition_group
+  30.045%  <core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future<tracing::instrument::WithDispatch<<ravel_maintain::rlog::scatter_build::Landing>::spawn_encode::{closure#0}>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle>>::{closure#0}> as core::ops::function::FnOnce<()>>::call_once
