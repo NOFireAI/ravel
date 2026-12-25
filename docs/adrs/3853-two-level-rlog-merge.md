@@ -1858,7 +1858,9 @@ range worker's share `U / W` and `P` the memory split target.
 - **Spill workers.** The spill runs the largest count, up to the core
   share (up to the physical cores plus one for a unit on the low-priority
   pool: see the low-priority amendment below), whose group memory,
-  `min(256 MiB, U / W)`, or the largest input's
+  `min(256 MiB, U / W)`
+  (512 MiB in place of 256 since the group memory amendment below),
+  or the largest input's
   decode estimate when that is larger, fits `U` across the count. When the
   largest input alone passes `U`, the route refuses with `worker_memory`
   for the spill stage. (That count prices decoded bytes only. The fetched
@@ -2332,6 +2334,7 @@ worker count (`rlog_scatter_spill_workers`) and group memory
 default and the fourth defaults to D2's 130 (300 since the scatter
 default amendment below), so the #4982 correction's
 derivation holds as written unless one is set.
+(Its 256 MiB default is 512 MiB since the group memory amendment below.)
 
 - A set spill worker count runs as given, even above the core share, and
   the route refuses the unit as `worker_memory` when those workers do not
@@ -3369,6 +3372,9 @@ it cannot overlap the two, whatever the fetch costs.
 | inputs per group at the measured shape | about 6 | predicted; `inputs` over `groups` on a unit's spill line is the check |
 | spill worker time per row when one input in 6 keeps its wait | 9.3 to 10.0 microseconds | predicted: five sixths of 40 to 50 ms removed, `(145.6 - 41.7) / 11,200` and `(145.6 - 33.3) / 11,200` |
 
+(The group length is at the 256 MiB default of that time; groups are longer
+since the group memory amendment below.)
+
 Both per-row predictions assume the 40 to 50 ms is time a worker waited
 for a fetch. The measurement does not say so. `fetch_wait_ns` on a unit's
 spill line is the figure that would.
@@ -3536,6 +3542,8 @@ waited for over its whole GET, about 78 ms: about 1,600 groups make about
 GET, so a GET issued one decode earlier has landed by the time its input
 is needed. The figures are that comment's. None was measured again for
 this amendment.
+(They are at the 256 MiB default of that time, 512 MiB since the group
+memory amendment below, which makes fewer groups.)
 
 **Decision.** `crates/ravel-maintain/src/rlog/scatter_spill.rs`:
 
@@ -3846,7 +3854,8 @@ measurement and changes no decision.
 Every unit the scatter route built in the def6 ceiling runs wrote 1.985 to
 2.015 times its inputs' stored bytes to scratch. That is 14 units of 65 to
 145 million rows, on one logs-benchmark corpus at 140,000 and 160,000
-lines/s, with the default 256 MiB group memory. The factor is the spill
+lines/s, with the default 256 MiB group memory
+(512 MiB since the group memory amendment below). The factor is the spill
 line's `scratch_bytes` over the route line's `stored_bytes`. Source:
 `benchmarks/rlog-compaction/scatter-scratch-def6-2026-12-14.md`.
 
@@ -5453,3 +5462,88 @@ and share that queue with ADR-5479's tasks.
 | B2 | F2, issue #5383, with the ADR-0060 amendment | ravel-tracing-export, ravel-server | `ravel_tracing_export::tests::a_blocked_sink_does_not_stall_the_caller`, the audit assertion above, and a case in which the operator's `init` still writes synchronously | medium |
 | B3 | F3. The reachability test: rendered from a real compaction | ravel-maintain, ravel-server | `ravel_server::metrics::scratch_peak_is_rendered` | low |
 | B4 | Issue #5417, in two landings: the recalibrated model after R2, then the selected default and its negating flag after R3 | ravel-maintain, ravel-server | `ravel_server::config::selected_default_holds_in_mode_all` | medium |
+
+## Amendment (2026-12-25): the group memory amendment, the spill's default group memory is 512 MiB (#5419)
+
+<!-- amendment-applies: sections="Correction (2026-12-07): the #4982 correction, the scatter route's workers fit the ceiling|Amendment (2026-12-10): the measurement knobs amendment, scatter route knobs for the profile binary (#4976)|Amendment (2026-12-13): the spill read-ahead amendment, a spill worker fetches its group's next inputs while it decodes (#3853)|Amendment (2026-12-14): the spill carry amendment, a spill worker fetches its next group's first input ahead (#3853)|Amendment (2026-12-15): the real shard-hour scratch amendment, a real shard-hour spills about 2 times its stored bytes with lz4 pieces (#4976)" pointer="group memory amendment" -->
+<!-- amendment-supersedes: phrase="min(256 MiB, U / W)" pointer="group memory amendment" -->
+
+**Decision.** The scatter route's spill derives its group memory as
+`min(512 MiB, U / W)`, where the #4982 correction had
+`min(256 MiB, U / W)` (`DEFAULT_GROUP_MEMORY_BYTES` in
+`crates/ravel-maintain/src/rlog/scatter_spill.rs`). Nothing else in the
+sizing changes: a unit whose `U / W` is under 512 MiB spills at `U / W`, and
+every unit runs the spill worker count it ran before
+(`spill_sizing_capped` in `crates/ravel-maintain/src/rlog/scatter.rs`).
+
+`ravel-server --maintain-scatter-group-memory-bytes 268435456` restores
+256 MiB for a unit whose `U / W` is at least that. A set value is not capped
+at `U / W`, so on a unit with less it lowers the spill worker count, which
+the earlier default did not.
+
+**Measured.**
+
+| What | 256 MiB | 512 MiB | 1 GiB | Source |
+|---|---|---|---|---|
+| Fragments in one full-hour logs unit (140,637,919 rows, 12,491 inputs) | 2,544,564 | 1,174,602 | 587,301 | measured 2026-12-23, issue #5419 comment 7977059269 |
+| Worker time in the four stages that pay per fragment (partition, push, scratch read, append) | 808.6 s | 690.9 s | 654.8 s | measured 2026-12-23, issue #5419 comment 7977059269 |
+| Spill plus build wall | 796.2 s | 752.3 s | 755.1 s | measured 2026-12-23, issue #5419 comment 7977059269 |
+| Tracked spill memory peak, 3 workers | 178 MB | 276 MB | 513 MB | measured 2026-12-23, issue #5419 comment 7977059269 |
+| Scratch written | 19.52 GB | 16.97 GB | 15.59 GB | measured 2026-12-23, issue #5419 comment 7977059269 |
+| Live, 3 workers beside 160,000 log lines/s: fragments, tracked peak, scratch | not run | 1.14M to 1.28M, 280 to 295 MB, 16.5 to 17.8 GB | not run | measured 2026-12-23, issue #5326 comment 7999525111 |
+| Live, a unit widened to 8 workers: tracked peak | not run | 705 MB | not run | measured 2026-12-23, issue #5326 comment 7999525111 |
+| Second corpus, a synthetic bucket of 600 inputs and 1,250 streams, 3 spill workers: fragments | 108,750 | 53,750 | 26,250 | measured 2026-12-25, benchmarks/rlog-compaction/scatter-group-memory-2026-12-25.md |
+| Second corpus: the four per-fragment stages, microseconds per record | 14.485 | 13.455 | 12.504 | measured 2026-12-25, benchmarks/rlog-compaction/scatter-group-memory-2026-12-25.md |
+| Second corpus: tracked spill memory peak, 3 workers | 358,527,617 bytes | 684,630,044 bytes | 1,341,738,611 bytes | measured 2026-12-25, benchmarks/rlog-compaction/scatter-group-memory-2026-12-25.md |
+
+On the second corpus the four-stage time at 512 MiB is 0.929 of the 256 MiB
+figure (pre-registered band 0.80 to 0.95) and at 1 GiB 0.929 of the 512 MiB
+figure. One of the four single-run pairings at 512 MiB gives 0.951, above
+the band.
+
+**Not measured.**
+
+- A node whose `U / W` is under 512 MiB.
+- A corpus with far fewer or far more streams than the two measured.
+- A 256 MiB arm in a live hold beside a 512 MiB arm.
+- Any store other than Google Cloud Storage.
+
+**The cost.** More tracked spill memory per unit. With 3 workers it is about
+100 MB more on the first corpus (276 MB against 178 MB) and 326 MB more on
+the second (684,630,044 bytes against 358,527,617). When a unit widens to 8
+workers it is up to about 350 MB more on the first corpus. That figure is
+predicted: half of the 705 MB measured at 512 MiB, the difference if the
+tracked peak halved with the group memory, and at 3 workers it fell by less
+than half.
+
+**The route model is unchanged.** `ROUTE_MODEL_SPILL_WORKER_US_PER_ROW` and
+`ROUTE_MODEL_BUILD_WORKER_US_PER_ROW`
+(`crates/ravel-maintain/src/compact.rs`) keep their values. The measured
+spill plus build wall is 43.9 s shorter at 512 MiB than at 256 MiB in the
+table above, so for a unit on a 3-core share, where the model was already
+above the measured walls, the constants now sit further above them. That
+makes admission more cautious, not less. A unit on 4 or 8 cores ran 1.20 to
+1.24 and 2.11 times the model at the earlier default
+(`route_estimate_prices_the_ramp_hour_share_route_unit` in the same file has
+the table); a shorter wall there is predicted to narrow that gap, and no run
+has measured it.
+
+**What would reverse it.** Either of these, seen at default settings:
+
+- a unit refused as `worker_memory` or `scratch_need` that was not refused
+  before;
+- a unit whose tracked spill peak is above its priced group memory, the
+  spill workers times `group_memory_bytes`.
+
+**Tests.**
+
+- `spill_workers_hold_their_largest_input_under_the_ceiling`
+  (`crates/ravel-maintain/src/rlog/scatter.rs`): the default, `U / W` under
+  it with the worker counts of a 256 MiB default, and a set 256 MiB.
+- `the_default_group_memory_publishes_the_same_parts_as_256_mib`
+  (`crates/ravel-maintain/src/rlog/tests/read_plan/scatter_differential.rs`):
+  one unit at the default and at a set 256 MiB, in 2 and 3 groups, publishes
+  the same objects.
+- `a_unit_spills_at_the_default_group_memory_and_at_the_flags`
+  (`services/ravel-server/tests/maintain_unit_cost_e2e.rs`): a running server
+  builds a unit at 512 MiB with no flag and at 256 MiB with the flag.

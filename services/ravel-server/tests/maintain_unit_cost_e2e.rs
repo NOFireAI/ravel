@@ -273,12 +273,17 @@ impl ObjectStoreBackend for WatchedStore {
 /// `main` does, on a 16-core 32 GiB host, with the ADR-3853 D0 floor off so
 /// the bucket takes the scatter route.
 fn compactor(flags: &[&str]) -> ravel_maintain::CompactorConfig {
+    compactor_at(UNIT_CONCURRENCY, flags)
+}
+
+/// [`compactor`] at `--maintain-unit-concurrency` `unit_concurrency`.
+fn compactor_at(unit_concurrency: &str, flags: &[&str]) -> ravel_maintain::CompactorConfig {
     let mut argv = vec![
         "ravel-server",
         "--mode",
         "maintain",
         "--maintain-unit-concurrency",
-        UNIT_CONCURRENCY,
+        unit_concurrency,
         "--maintain-l1-part-memory-target-bytes",
         "16777216",
         // What `main` resolves on these tests' unkeyed stores.
@@ -771,5 +776,92 @@ async fn the_metadata_read_flag_sets_the_width_of_a_units_small_reads() {
         for field in ["record_reads_in_flight_max", "catalog_load_in_flight_max"] {
             assert_eq!(num(latency, field), width, "{name}: {field}: {latency}");
         }
+    }
+}
+
+/// Everything captured since the log was `mark` bytes long that contains
+/// `message`, oldest first.
+fn lines_since(mark: usize, message: &str) -> Vec<String> {
+    let bytes = capture().0.lock().expect("log buffer lock")[mark..].to_vec();
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter(|l| l.contains(message))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The scatter spill's group memory of a unit a running server builds. With
+/// no `--maintain-scatter-group-memory-bytes` the startup log names the
+/// setting `derived` and the unit spills at 512 MiB, bound `default`; with
+/// the flag at 268435456 the source is `flag` and the unit spills at 256 MiB,
+/// bound `configured`. The bucket's 60 inputs price at about 436 MB, one
+/// group at 512 MiB and two at 256 MiB.
+///
+/// One unit at a time gives the unit the whole 20 GiB budget. No flag sets
+/// two of the config's fields: the 2 spill workers, so the ceiling over them
+/// does not follow the host's cores, and `rlog_scatter_min_unit_rows`, since
+/// the single-level merge holds this bucket under that budget.
+///
+/// Fails against a 256 MiB default and against a flag that is parsed and not
+/// copied into the config.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_unit_spills_at_the_default_group_memory_and_at_the_flags() {
+    let _serial = SERIAL.lock().await;
+    capture();
+    let hour = sealed_hour();
+    let tenant = TenantId::new("maintain-scatter-group-memory-e2e");
+    let prefix = bucket_prefix(&tenant, 0, hour);
+    for (name, flag, source, bytes, bound, groups) in [
+        ("unset", &[][..], "derived", 512u64 << 20, "default", 1),
+        (
+            "256 MiB",
+            &["--maintain-scatter-group-memory-bytes", "268435456"][..],
+            "flag",
+            256 << 20,
+            "configured",
+            2,
+        ),
+    ] {
+        let inner = MemoryStore::new();
+        publish_inputs(&inner, &tenant, 0, hour, INPUTS).await;
+        let store = Arc::new(WatchedStore::new(inner, None));
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let mut flags = vec![
+            "--maintain-scratch-dir",
+            scratch.path().to_str().expect("utf-8 path"),
+        ];
+        flags.extend_from_slice(flag);
+        let mark = capture().0.lock().expect("log buffer lock").len();
+        let resolved = compactor_at("1", &flags);
+        let mut config = maintain_config(
+            &tenant,
+            1,
+            ravel_maintain::CompactorConfig {
+                rlog_scatter_spill_workers: Some(2),
+                rlog_scatter_min_unit_rows: Some(1),
+                ..resolved
+            },
+        );
+        config.maintain.unit_concurrency = 1;
+        run_until_compacted_and_revisited(&store, config, std::slice::from_ref(&prefix), 0).await;
+
+        let setting = lines_since(mark, "setting=\"rlog_scatter_group_memory_bytes\"");
+        assert_eq!(setting.len(), 1, "{name}: {setting:#?}");
+        assert!(
+            setting[0].contains(&format!(" source={source:?}")),
+            "{name}: {}",
+            setting[0]
+        );
+        let built = lines_since(mark, "scatter route built the unit");
+        assert_eq!(built.len(), 1, "{name}: {built:#?}");
+        assert_eq!(num(&built[0], "group_memory_bytes"), bytes, "{}", built[0]);
+        assert!(
+            built[0].contains(&format!(" group_memory_bound={bound:?}")),
+            "{name}: {}",
+            built[0]
+        );
+        let spill = lines_since(mark, "scatter spill wrote the unit's rows to scratch");
+        assert_eq!(spill.len(), 1, "{name}: {spill:#?}");
+        assert_eq!(num(&spill[0], "groups"), groups, "{name}: {}", spill[0]);
     }
 }

@@ -500,7 +500,7 @@ fn spill_sizing(
 ///
 /// A group holds inputs up to its group memory `G`, or one input over it,
 /// so a worker holds up to `max(G, largest_input)`. `G` is the configured
-/// group memory, or else `min(256 MiB, U / W)`. `W` is the configured count
+/// group memory, or else `min(512 MiB, U / W)`. `W` is the configured count
 /// as given, even above `share`, or else the largest count up to
 /// `max(cap, share)` whose workers hold that within `U`, down to 1. The cap
 /// is the share for every unit but one on the low-priority pool, whose cap
@@ -635,7 +635,7 @@ struct RoutePlan {
     spill: SpillParams,
     spill_bound: WorkerBound,
     /// What set the spill's group memory: [`WorkerBound::Configured`],
-    /// [`WorkerBound::Default`] for the 256 MiB cap, or
+    /// [`WorkerBound::Default`] for the 512 MiB cap, or
     /// [`WorkerBound::Memory`] for `U / W` under it.
     group_bound: WorkerBound,
     range_workers: usize,
@@ -1771,19 +1771,38 @@ mod tests {
         let gib = 1u64 << 30;
         let free = RouteTuning::default();
         let none = SpillConfigured::default();
+        let mib = 1u64 << 20;
         let group = DEFAULT_GROUP_MEMORY_BYTES;
         assert_eq!(
-            spill_sizing(4 * gib, 16, 0, none, &free),
+            spill_sizing(8 * gib, 16, 0, none, &free),
             Ok((16, group, Cores))
         );
         assert_eq!(
-            spill_sizing(4 * gib, 16, group, none, &free),
+            spill_sizing(8 * gib, 16, group, none, &free),
             Ok((16, group, Cores))
         );
         assert_eq!(
-            spill_sizing(4 * gib, 16, group + 1, none, &free),
+            spill_sizing(8 * gib, 16, group + 1, none, &free),
             Ok((15, group, Memory))
         );
+        // A ceiling over its workers below the default: the group memory is
+        // that share, and the worker count is the one a 256 MiB default gives.
+        // (U, cores, largest input) -> (W, G, bound).
+        for (ceiling, cores, largest, want) in [
+            (4 * gib, 16, 0, (16, 256 * mib, Cores)),
+            (4 * gib, 16, 256 * mib, (16, 256 * mib, Cores)),
+            (4 * gib, 16, 256 * mib + 1, (15, 4 * gib / 15, Memory)),
+            (gib, 3, 0, (3, gib / 3, Cores)),
+            (5 * gib, 16, 400 * mib, (12, 5 * gib / 12, Memory)),
+            (gib, 8, 0, (8, 128 * mib, Cores)),
+        ] {
+            assert!(want.1 < group, "U = {ceiling}, {cores} cores");
+            assert_eq!(
+                spill_sizing(ceiling, cores, largest, none, &free),
+                Ok(want),
+                "U = {ceiling}, {cores} cores, largest {largest}"
+            );
+        }
         assert_eq!(
             spill_sizing(4 * gib, 16, gib, none, &free),
             Ok((4, group, Memory))
@@ -1817,7 +1836,6 @@ mod tests {
 
         // The configured knobs. (U, cores, largest input, configured W,
         // configured G) -> (W, G, bound) or the refusal's (W, need).
-        let mib = 1u64 << 20;
         type Row = (
             u64,
             usize,
@@ -1826,7 +1844,16 @@ mod tests {
             Option<u64>,
             std::result::Result<(usize, u64, WorkerBound), (usize, u64)>,
         );
-        let table: [Row; 8] = [
+        let table: [Row; 9] = [
+            // The earlier default, given explicitly, is used as given.
+            (
+                16 * gib,
+                16,
+                0,
+                None,
+                Some(268_435_456),
+                Ok((16, 256 * mib, Cores)),
+            ),
             // A configured count above the core share that fits is used as given.
             (16 * gib, 16, 0, Some(32), None, Ok((32, group, Configured))),
             // One whose workers do not fit together refuses.
