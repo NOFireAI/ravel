@@ -2,7 +2,10 @@
 //! and its real listeners: what an OTLP or OTAP request that names no
 //! acknowledgement mode gets under each default, what a header, an
 //! idempotency key and Prometheus Remote Write get regardless, and what a
-//! crash before the flush does to a buffered acknowledgement.
+//! crash before the flush does to a buffered acknowledgement. Also what each
+//! surface reports about the mode it used (ADR-5479 decision 2): the
+//! `x-ravel-effective-ingest-mode` response value and
+//! `ravel_ingest_acknowledgements_total`.
 //!
 //! Strict requests here flush on arrival (`--strict-flush-policy arrival`),
 //! so a strict answer does not wait for the 2 s priority clock. A buffered
@@ -10,7 +13,7 @@
 //! 40 s idle clock, and every "not yet stored" assertion runs well inside it.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -38,6 +41,7 @@ const TOKEN: &str = "testtoken";
 const TENANT: &str = "acme";
 const COMMIT_TOKEN: &str = "x-ravel-commit-token";
 const MODE: &str = "x-ravel-ingest-mode";
+const EFFECTIVE_MODE: &str = "x-ravel-effective-ingest-mode";
 const KEY: &str = "x-ravel-idempotency-key";
 
 fn now_ns() -> i64 {
@@ -156,6 +160,14 @@ async fn log_markers(store: &MemoryStore) -> usize {
 }
 
 async fn start(default: DefaultIngestMode, store: Arc<MemoryStore>) -> ravel_server::Running {
+    start_in(Mode::All, default, store).await
+}
+
+async fn start_in(
+    mode: Mode,
+    default: DefaultIngestMode,
+    store: Arc<MemoryStore>,
+) -> ravel_server::Running {
     let mut tokens = HashMap::new();
     tokens.insert(TOKEN.to_string(), TenantId::new(TENANT));
     let tenant_resolver = ravel_server::tenant::build_resolver(tokens, false);
@@ -175,7 +187,7 @@ async fn start(default: DefaultIngestMode, store: Arc<MemoryStore>) -> ravel_ser
         max_flush_delay_idle: Duration::from_secs(40),
         min_flush_bytes: 256 * 1024,
         idle_flush_byte_floor: 0,
-        mode: Mode::All,
+        mode,
         listen_http: "127.0.0.1:0".parse().expect("valid loopback addr"),
         listen_grpc: "127.0.0.1:0".parse().expect("valid loopback addr"),
         shard_count: 1,
@@ -241,6 +253,8 @@ async fn start(default: DefaultIngestMode, store: Arc<MemoryStore>) -> ravel_ser
 struct Answer {
     status: u16,
     token: Option<String>,
+    /// The `x-ravel-effective-ingest-mode` value.
+    effective: Option<String>,
 }
 
 async fn post(base: &str, sig: Sig, mode: Option<&str>, key: Option<&str>, ts_ns: i64) -> Answer {
@@ -257,11 +271,20 @@ async fn post(base: &str, sig: Sig, mode: Option<&str>, key: Option<&str>, ts_ns
 /// [`post`] with `headers` sent as given, in order: a name may repeat and a
 /// value need not be text.
 async fn post_raw(base: &str, sig: Sig, headers: &[(&'static str, &[u8])], ts_ns: i64) -> Answer {
+    post_body(base, sig, headers, sig.body(ts_ns)).await
+}
+
+async fn post_body(
+    base: &str,
+    sig: Sig,
+    headers: &[(&'static str, &[u8])],
+    body: Vec<u8>,
+) -> Answer {
     let mut request = reqwest::Client::new()
         .post(format!("{base}{}", sig.path()))
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("content-type", "application/x-protobuf")
-        .body(sig.body(ts_ns));
+        .body(body);
     for (name, value) in headers {
         request = request.header(
             *name,
@@ -269,12 +292,16 @@ async fn post_raw(base: &str, sig: Sig, headers: &[(&'static str, &[u8])], ts_ns
         );
     }
     let response = request.send().await.expect("export completes");
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .map(|value| value.to_str().expect("ascii value").to_string())
+    };
     Answer {
         status: response.status().as_u16(),
-        token: response
-            .headers()
-            .get(COMMIT_TOKEN)
-            .map(|value| value.to_str().expect("ascii token").to_string()),
+        token: header(COMMIT_TOKEN),
+        effective: header(EFFECTIVE_MODE),
     }
 }
 
@@ -470,6 +497,23 @@ async fn grpc_export(
     metadata: &[(&'static str, &[u8])],
     ts_ns: i64,
 ) -> Result<Option<String>, tonic::Status> {
+    let response = grpc_export_metadata(grpc_addr, sig, metadata, ts_ns).await?;
+    Ok(metadata_text(&response, COMMIT_TOKEN))
+}
+
+fn metadata_text(metadata: &tonic::metadata::MetadataMap, name: &str) -> Option<String> {
+    metadata
+        .get(name)
+        .map(|value| value.to_str().expect("ascii value").to_string())
+}
+
+/// [`grpc_export`], returning the whole response metadata.
+async fn grpc_export_metadata(
+    grpc_addr: std::net::SocketAddr,
+    sig: Sig,
+    metadata: &[(&'static str, &[u8])],
+    ts_ns: i64,
+) -> Result<tonic::metadata::MetadataMap, tonic::Status> {
     use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
     use opentelemetry_proto::tonic::collector::trace::v1::trace_service_client::TraceServiceClient;
 
@@ -521,9 +565,7 @@ async fn grpc_export(
             .metadata()
             .clone(),
     };
-    Ok(response_metadata
-        .get(COMMIT_TOKEN)
-        .map(|value| value.to_str().expect("ascii token").to_string()))
+    Ok(response_metadata)
 }
 
 /// Reachability on OTLP/gRPC, for each signal: under the default
@@ -766,16 +808,325 @@ async fn remote_write_is_strict_under_either_default() {
             response.headers().get(COMMIT_TOKEN).is_some(),
             "{default:?}: Remote Write is strict"
         );
+        assert!(
+            response.headers().get(EFFECTIVE_MODE).is_none(),
+            "{default:?}: Remote Write takes no mode header and reports none"
+        );
+        assert_eq!(
+            moved(&BTreeMap::new(), &acknowledgements(&running).await),
+            [],
+            "{default:?}: Remote Write is not counted"
+        );
         assert!(data_objects(&store, Sig::Metrics).await >= 1, "{default:?}");
         running.shutdown().await.expect("graceful shutdown");
     }
+}
+
+const ACKNOWLEDGEMENTS: &str = "ravel_ingest_acknowledgements_total";
+
+async fn scrape(running: &ravel_server::Running) -> String {
+    reqwest::get(format!("http://{}/metrics", running.http_addr))
+        .await
+        .expect("metrics request completes")
+        .text()
+        .await
+        .expect("metrics body is text")
+}
+
+/// Every acknowledgement sample on the exposition, by its whole series text.
+async fn acknowledgements(running: &ravel_server::Running) -> BTreeMap<String, u64> {
+    let mut samples = BTreeMap::new();
+    for line in scrape(running).await.lines() {
+        if !line.starts_with(&format!("{ACKNOWLEDGEMENTS}{{")) {
+            continue;
+        }
+        let (series, value) = line.rsplit_once(' ').expect("a sample has a value");
+        let value = value.parse().expect("a counter is an integer");
+        assert_eq!(samples.insert(series.to_string(), value), None, "{line}");
+    }
+    assert_eq!(samples.len(), 3 * 2 * 4, "one sample for each combination");
+    samples
+}
+
+/// The series whose value differs between two scrapes, with its increase.
+fn moved(before: &BTreeMap<String, u64>, after: &BTreeMap<String, u64>) -> Vec<(String, u64)> {
+    after
+        .iter()
+        .map(|(series, value)| {
+            let was = before.get(series).copied().unwrap_or(0);
+            (series.clone(), value - was)
+        })
+        .filter(|(_, increase)| *increase != 0)
+        .collect()
+}
+
+fn series(process_mode: &str, signal: &str, ack_mode: &str, source: &str) -> String {
+    format!(
+        "{ACKNOWLEDGEMENTS}{{mode=\"{process_mode}\",signal=\"{signal}\",\
+         ack_mode=\"{ack_mode}\",source=\"{source}\"}}"
+    )
+}
+
+impl Sig {
+    /// The signal's `signal` label value.
+    fn label(self) -> &'static str {
+        match self {
+            Sig::Metrics => "metrics",
+            Sig::Logs => "logs",
+            Sig::Traces => "spans",
+        }
+    }
+
+    /// The signal's OTLP/gRPC export method.
+    fn grpc_path(self) -> &'static str {
+        match self {
+            Sig::Metrics => "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
+            Sig::Logs => "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
+            Sig::Traces => "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+        }
+    }
+}
+
+/// Sends one export of each signal over OTLP/HTTP and OTLP/gRPC, and one OTAP
+/// stream when built, each with `headers`. Asserts every success names
+/// `ack_mode`, carries a commit token exactly when that is strict, and moves
+/// exactly one series, `(signal, ack_mode, source)`, by one.
+async fn assert_every_surface_reports(
+    running: &ravel_server::Running,
+    headers: &[(&'static str, &[u8])],
+    ack_mode: &str,
+    source: &str,
+) {
+    let base = format!("http://{}", running.http_addr);
+    let grpc_addr = running.grpc_addr.expect("gRPC listener binds");
+    for sig in SIGNALS {
+        let case = format!("{sig:?} {headers:?}");
+        let want = [(series("all", sig.label(), ack_mode, source), 1)];
+
+        let before = acknowledgements(running).await;
+        let answer = post_raw(&base, sig, headers, now_ns()).await;
+        assert_eq!(answer.status, 200, "HTTP {case}");
+        assert_eq!(answer.effective.as_deref(), Some(ack_mode), "HTTP {case}");
+        assert_eq!(answer.token.is_some(), ack_mode == "strict", "HTTP {case}");
+        let between = acknowledgements(running).await;
+        assert_eq!(moved(&before, &between), want, "HTTP {case}");
+
+        // A key marks its (tenant, signal), so the gRPC export takes another.
+        let grpc_headers: Vec<(&'static str, &[u8])> = headers
+            .iter()
+            .map(|&(name, value)| (name, if name == KEY { b"grpc-key" } else { value }))
+            .collect();
+        let metadata = grpc_export_metadata(grpc_addr, sig, &grpc_headers, now_ns())
+            .await
+            .expect("export accepted");
+        assert_eq!(
+            metadata_text(&metadata, EFFECTIVE_MODE).as_deref(),
+            Some(ack_mode),
+            "gRPC {case}"
+        );
+        assert_eq!(
+            metadata.contains_key(COMMIT_TOKEN),
+            ack_mode == "strict",
+            "gRPC {case}"
+        );
+        let after = acknowledgements(running).await;
+        assert_eq!(moved(&between, &after), want, "gRPC {case}");
+    }
+    #[cfg(feature = "otap")]
+    otap::assert_reports_mode(running, headers, ack_mode, source).await;
+}
+
+/// Sends `sig`'s export method a message whose only field is a string where
+/// the request has a submessage, so the server cannot decode it.
+async fn malformed_grpc_export(grpc_addr: std::net::SocketAddr, sig: Sig) -> tonic::Status {
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{grpc_addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect to gRPC listener");
+    let mut client = tonic::client::Grpc::new(channel);
+    client.ready().await.expect("client ready");
+    let mut request = tonic::Request::new(AnyValue {
+        value: Some(AnyValueKind::StringValue("ggg".to_string())),
+    });
+    request.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {TOKEN}").parse().expect("valid metadata"),
+    );
+    client
+        .unary(
+            request,
+            axum::http::uri::PathAndQuery::from_static(sig.grpc_path()),
+            tonic_prost::ProstCodec::<AnyValue, AnyValue>::default(),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("a malformed export is refused")
+}
+
+/// Reachability (ADR-5479 decision 2): each acknowledged OTLP/HTTP,
+/// OTLP/gRPC and OTAP write names the mode it got and counts once under that
+/// mode and the rule that chose it. A refused write names none and is not
+/// counted.
+///
+/// Flip to watch it fail: report `default_ingest_mode` instead of
+/// `resolved.mode` in `ResolvedMode::acknowledgement`'s callers, insert the
+/// header on the 400 of `export_metrics`, or return `ModeSource::Header` from
+/// the last arm of `resolve_write_mode`.
+#[tokio::test]
+async fn every_surface_reports_effective_mode() {
+    let running = start(DefaultIngestMode::default(), Arc::new(MemoryStore::new())).await;
+    type Headers = &'static [(&'static str, &'static [u8])];
+    let rows: [(Headers, &str, &str); 9] = [
+        (&[], "buffered", "default"),
+        (&[(MODE, b"buffered")], "buffered", "header"),
+        (&[(MODE, b"strict")], "strict", "header"),
+        (&[(MODE, b"strict-arrival")], "strict", "header"),
+        (&[(MODE, b"strct")], "strict", "unknown_value"),
+        (&[(MODE, b"")], "strict", "unknown_value"),
+        (&[(MODE, b"str\xffict")], "strict", "unknown_value"),
+        (
+            &[(MODE, b"buffered"), (MODE, b"strict")],
+            "strict",
+            "unknown_value",
+        ),
+        (&[(KEY, b"http-key")], "strict", "idempotency_key"),
+    ];
+    for (headers, ack_mode, source) in rows {
+        assert_every_surface_reports(&running, headers, ack_mode, source).await;
+    }
+
+    let base = format!("http://{}", running.http_addr);
+    let grpc_addr = running.grpc_addr.expect("gRPC listener binds");
+    let before = acknowledgements(&running).await;
+    for sig in SIGNALS {
+        for headers in [&[][..], &[(MODE, &b"strict"[..])][..]] {
+            let answer = post_body(&base, sig, headers, b"ggg".to_vec()).await;
+            assert_eq!(answer.status, 400, "HTTP {sig:?}");
+            assert_eq!(answer.effective, None, "HTTP {sig:?}: a malformed body");
+        }
+        let status = malformed_grpc_export(grpc_addr, sig).await;
+        assert_eq!(
+            metadata_text(status.metadata(), EFFECTIVE_MODE),
+            None,
+            "gRPC {sig:?}: a malformed body"
+        );
+    }
+    // Refused by the handler, past decode.
+    let long_key = [b'k'; 129];
+    for sig in [Sig::Logs, Sig::Traces] {
+        let answer = post_raw(&base, sig, &[(KEY, &long_key)], now_ns()).await;
+        assert_eq!(answer.status, 400, "HTTP {sig:?}");
+        assert_eq!(answer.effective, None, "HTTP {sig:?}: an over-long key");
+        let status = grpc_export_metadata(grpc_addr, sig, &[(KEY, &long_key)], now_ns())
+            .await
+            .expect_err("an over-long key is refused");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            metadata_text(status.metadata(), EFFECTIVE_MODE),
+            None,
+            "gRPC {sig:?}: an over-long key"
+        );
+    }
+    assert_eq!(moved(&before, &acknowledgements(&running).await), []);
+    #[cfg(feature = "otap")]
+    otap::assert_failures_are_not_counted(&running).await;
+    running.shutdown().await.expect("graceful shutdown");
+
+    let running = start(DefaultIngestMode::Strict, Arc::new(MemoryStore::new())).await;
+    assert_every_surface_reports(&running, &[], "strict", "default").await;
+    assert_every_surface_reports(&running, &[(MODE, b"buffered")], "buffered", "header").await;
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// An idempotency replay is a strict acknowledgement, since the marker it
+/// answers from names a durable write, even when the retry asks for buffered:
+/// the response carries the original token, says strict and counts as strict,
+/// under the rule that chose the retry's own mode.
+#[tokio::test]
+async fn an_idempotency_replay_reports_strict() {
+    let running = start(DefaultIngestMode::Buffered, Arc::new(MemoryStore::new())).await;
+    let base = format!("http://{}", running.http_addr);
+    let grpc_addr = running.grpc_addr.expect("gRPC listener binds");
+
+    for sig in [Sig::Logs, Sig::Traces] {
+        let first = post(&base, sig, None, Some("order-9"), now_ns()).await;
+        let token = first.token.expect("a keyed export is strict");
+
+        for (mode, source) in [(None, "idempotency_key"), (Some("buffered"), "header")] {
+            let want = [(series("all", sig.label(), "strict", source), 1)];
+            let before = acknowledgements(&running).await;
+            let http = post(&base, sig, mode, Some("order-9"), now_ns()).await;
+            assert_eq!(http.status, 200, "HTTP {sig:?} {mode:?}");
+            assert_eq!(http.token.as_ref(), Some(&token), "HTTP {sig:?} {mode:?}");
+            assert_eq!(
+                http.effective.as_deref(),
+                Some("strict"),
+                "HTTP {sig:?} {mode:?}"
+            );
+            let between = acknowledgements(&running).await;
+            assert_eq!(moved(&before, &between), want, "HTTP {sig:?} {mode:?}");
+
+            let mut headers: Vec<(&'static str, &[u8])> = vec![(KEY, b"order-9")];
+            headers.extend(mode.map(|mode| (MODE, mode.as_bytes())));
+            let grpc = grpc_export_metadata(grpc_addr, sig, &headers, now_ns())
+                .await
+                .expect("replay accepted");
+            assert_eq!(metadata_text(&grpc, COMMIT_TOKEN).as_ref(), Some(&token));
+            assert_eq!(
+                metadata_text(&grpc, EFFECTIVE_MODE).as_deref(),
+                Some("strict"),
+                "gRPC {sig:?} {mode:?}"
+            );
+            let after = acknowledgements(&running).await;
+            assert_eq!(moved(&between, &after), want, "gRPC {sig:?} {mode:?}");
+        }
+    }
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// The real exposition renders the acknowledgement family with one HELP and
+/// one TYPE line and every combination from 0, and `mode` on its samples is
+/// the process mode, here `gateway`, beside the acknowledgement's `ack_mode`.
+#[tokio::test]
+async fn the_acknowledgement_family_keeps_mode_for_the_process_mode() {
+    let running = start_in(
+        Mode::Gateway,
+        DefaultIngestMode::Buffered,
+        Arc::new(MemoryStore::new()),
+    )
+    .await;
+    let mut want = BTreeMap::new();
+    for signal in ["metrics", "logs", "spans"] {
+        for ack_mode in ["buffered", "strict"] {
+            for source in ["header", "default", "idempotency_key", "unknown_value"] {
+                want.insert(series("gateway", signal, ack_mode, source), 0);
+            }
+        }
+    }
+    assert_eq!(acknowledgements(&running).await, want);
+
+    let base = format!("http://{}", running.http_addr);
+    let answer = post(&base, Sig::Logs, None, None, now_ns()).await;
+    assert_eq!(answer.status, 200);
+    want.insert(series("gateway", "logs", "buffered", "default"), 1);
+    assert_eq!(acknowledgements(&running).await, want);
+
+    let body = scrape(&running).await;
+    for header in [
+        format!("# HELP {ACKNOWLEDGEMENTS} "),
+        format!("# TYPE {ACKNOWLEDGEMENTS} counter\n"),
+    ] {
+        assert_eq!(body.matches(&header).count(), 1, "{header:?}:\n{body}");
+    }
+    running.shutdown().await.expect("graceful shutdown");
 }
 
 #[cfg(feature = "otap")]
 mod otap {
     use ravel_otap::encode::{DataPointRow, MetricKind, MetricRow, MetricsStreamEncoder};
     use ravel_otap::proto::experimental::arrow::v1::arrow_metrics_service_client::ArrowMetricsServiceClient;
-    use ravel_otap::proto::experimental::arrow::v1::{BatchStatus, StatusCode};
+    use ravel_otap::proto::experimental::arrow::v1::{BatchArrowRecords, BatchStatus, StatusCode};
 
     use super::*;
 
@@ -787,25 +1138,25 @@ mod otap {
     ) -> BatchStatus {
         let mut encoder = MetricsStreamEncoder::new("default-mode-test").expect("new encoder");
         let batch = encoder
-            .encode_batch(
-                0,
-                &[MetricRow {
-                    name: "otap_default_mode".to_string(),
-                    kind: MetricKind::Gauge,
-                    data_points: vec![DataPointRow {
-                        time_unix_nano: now_ns(),
-                        value: 3.5,
-                        flags: 0,
-                        exemplars: vec![],
-                        attrs: vec![],
-                    }],
-                }],
-            )
+            .encode_batch(0, &[gauge_row()])
             .expect("encode batch");
+        let (effective, statuses) = send(grpc_addr, metadata, vec![batch]).await;
+        assert!(effective.is_some(), "an opened stream names its mode");
+        statuses.into_iter().next().expect("one batch status")
+    }
+
+    /// Opens one OTAP stream with `metadata` on its head and sends `batches`.
+    /// Returns the effective mode the stream's response metadata names and
+    /// the status of each batch.
+    async fn send(
+        grpc_addr: std::net::SocketAddr,
+        metadata: &[(&'static str, &[u8])],
+        batches: Vec<BatchArrowRecords>,
+    ) -> (Option<String>, Vec<BatchStatus>) {
         let mut client = ArrowMetricsServiceClient::connect(format!("http://{grpc_addr}"))
             .await
             .expect("connect to gRPC listener");
-        let mut request = tonic::Request::new(futures::stream::iter(vec![batch]));
+        let mut request = tonic::Request::new(futures::stream::iter(batches));
         request.metadata_mut().insert(
             "authorization",
             format!("Bearer {TOKEN}").parse().expect("valid metadata"),
@@ -816,16 +1167,87 @@ mod otap {
                 tonic::metadata::MetadataValue::try_from(*value).expect("valid metadata"),
             );
         }
-        let mut inbound = client
-            .arrow_metrics(request)
+        let response = client.arrow_metrics(request).await.expect("stream opens");
+        let effective = metadata_text(response.metadata(), EFFECTIVE_MODE);
+        let mut inbound = response.into_inner();
+        let mut statuses = Vec::new();
+        while let Some(status) = inbound.message().await.expect("read batch status") {
+            statuses.push(status);
+        }
+        (effective, statuses)
+    }
+
+    /// The OTAP rows of `every_surface_reports_effective_mode`: a stream of
+    /// two batches names `want`'s mode once, on its response metadata, and
+    /// counts each batch under it.
+    pub(super) async fn assert_reports_mode(
+        running: &ravel_server::Running,
+        metadata: &[(&'static str, &[u8])],
+        ack_mode: &str,
+        source: &str,
+    ) {
+        let before = acknowledgements(running).await;
+        let mut encoder = MetricsStreamEncoder::new("effective-mode-test").expect("new encoder");
+        let batches = (0..2)
+            .map(|batch_id| {
+                encoder
+                    .encode_batch(batch_id, &[gauge_row()])
+                    .expect("encode batch")
+            })
+            .collect();
+        let grpc_addr = running.grpc_addr.expect("gRPC listener binds");
+        let (effective, statuses) = send(grpc_addr, metadata, batches).await;
+        assert_eq!(effective.as_deref(), Some(ack_mode), "OTAP {metadata:?}");
+        assert_eq!(
+            statuses.iter().map(|s| s.status_code).collect::<Vec<_>>(),
+            [StatusCode::Ok as i32; 2],
+            "OTAP {metadata:?}"
+        );
+        assert_eq!(
+            moved(&before, &acknowledgements(running).await),
+            [(series("all", "metrics", ack_mode, source), 2)],
+            "OTAP {metadata:?}: one count for each batch"
+        );
+    }
+
+    /// A malformed batch is refused and not counted, on a stream that named
+    /// its mode when it opened. A stream refused at open names none.
+    pub(super) async fn assert_failures_are_not_counted(running: &ravel_server::Running) {
+        let before = acknowledgements(running).await;
+        let grpc_addr = running.grpc_addr.expect("gRPC listener binds");
+        let mut encoder = MetricsStreamEncoder::new("malformed-test").expect("new encoder");
+        let mut batch = encoder.encode_batch(0, &[gauge_row()]).expect("encode");
+        for payload in &mut batch.arrow_payloads {
+            payload.record = b"not arrow".to_vec().into();
+        }
+        let (effective, statuses) = send(grpc_addr, &[], vec![batch]).await;
+        assert_eq!(effective.as_deref(), Some("buffered"));
+        assert_eq!(statuses.len(), 1);
+        assert_ne!(statuses[0].status_code, StatusCode::Ok as i32);
+
+        let refused = ArrowMetricsServiceClient::connect(format!("http://{grpc_addr}"))
             .await
-            .expect("stream opens")
-            .into_inner();
-        inbound
-            .message()
+            .expect("connect to gRPC listener")
+            .arrow_metrics(futures::stream::iter(Vec::<BatchArrowRecords>::new()))
             .await
-            .expect("read batch status")
-            .expect("one batch status")
+            .map(|_| ())
+            .expect_err("a stream with no credential is refused");
+        assert_eq!(metadata_text(refused.metadata(), EFFECTIVE_MODE), None);
+        assert_eq!(moved(&before, &acknowledgements(running).await), []);
+    }
+
+    fn gauge_row() -> MetricRow {
+        MetricRow {
+            name: "otap_default_mode".to_string(),
+            kind: MetricKind::Gauge,
+            data_points: vec![DataPointRow {
+                time_unix_nano: now_ns(),
+                value: 3.5,
+                flags: 0,
+                exemplars: vec![],
+                attrs: vec![],
+            }],
+        }
     }
 
     /// Reachability on OTAP: under the default configuration a stream that
