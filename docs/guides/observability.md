@@ -41,8 +41,8 @@ The renderer can attach only these label keys: `tenant_hash`, `signal`,
 `mode`, `op`, `error_kind`, `workload_class`, `level`, `reason`, `shard`,
 `cache`, `tier`, `intent`, `kind`, `outcome`, `allocator`, `stat`,
 `component`, `class`, `carrier`, `gate`, `site`, `worker`, `family`,
-`variant`, `phase`, `source`, `cause`, and `stage`, twenty-eight in all; a
-build with the `agents` feature adds `list` and `cap`, which the
+`variant`, `phase`, `source`, `cause`, `stage`, and `ack_mode`, twenty-nine in
+all; a build with the `agents` feature adds `list` and `cap`, which the
 [Ravel Agents capacity](#ravel-agents-capacity) section names. Some keys
 split more than one family:
 
@@ -52,6 +52,8 @@ split more than one family:
 | `kind` | DDL statements by leading keyword. The maintenance merge-memory gauge into its transient and total high-water marks. |
 | `outcome` | DDL statements by how they ended. The alert-tick counter by how one evaluation tick ended. The IPCrypt values counter by `encrypted` or `unparsed`. The [PromQL stage histogram](#promql-query-stages-ravel_query_stage_seconds) by how the query ended: `ok`, `error`, `timeout` or `canceled`. |
 | `stage` | The [PromQL stage histogram](#promql-query-stages-ravel_query_stage_seconds) only, by stage: `admission`, `resolve`, `fetch`, `fold`, `evaluate`, `audit`, `encode` or `other`. The histogram renders only in `--mode all` and `--mode query` processes. |
+| `ack_mode` | `ravel_ingest_acknowledgements_total` only, by the mode the write was acknowledged under: `buffered` or `strict`. The `mode` label on the same sample is the process mode. |
+| `source` | `ravel_ingest_acknowledgements_total` by the rule that chose the acknowledgement mode: `header`, `default`, `idempotency_key` or `unknown_value`. `ravel_auth_subject_dropped_total` by where the subject came from: `static_token`, `oidc` or `mtls`. |
 | `variant` | The IPCrypt values counter only, by `deterministic` or `prefix`. |
 | `reason` | The admission-rejection counter, the scrub counters, the alert retention-skip counter, the superseded-inputs-held counter, the compaction inputs-skipped counter, the ingest rerouted-flushes counter, the fragment capability reject counter, and the SQL slice capability reject counter. |
 | `cache`, `tier` | The read-cache family across its two caches and, when a disk tier is configured, its two tiers. The [caching guide](caching.md) documents both. `cache` alone also splits `ravel_catalog_decoded_cache_reserved_bytes` into its `part` and `postings` decoded-output caches. |
@@ -182,11 +184,13 @@ carry `phase`; select one phase before summing either, since their `total` and
 `request` phases already contain the others. The two
 `ravel_ingest_logs_direct_decode_*` families carry no `signal`: they count
 OTLP/HTTP log requests process-wide, by `mode`, and the fallbacks family by
-`reason` too.
+`reason` too. `ravel_ingest_acknowledgements_total` also carries `ack_mode`
+and `source`.
 
-No metric reports the acknowledgement mode a request without an
-`x-ravel-ingest-mode` header gets. An ingest process logs it once at startup,
-at `info`, as `default ingest mode is buffered` (with the crash-loss warning
+`ravel_ingest_acknowledgements_total{source="default"}` counts the writes that
+got the process default because they sent no `x-ravel-ingest-mode` header and
+no idempotency key, and its `ack_mode` is that default. An ingest process also
+logs the default once at startup, at `info`, as `default ingest mode is buffered` (with the crash-loss warning
 and the `--default-ingest-mode strict` value that prevents it) or
 `default ingest mode is strict`. A buffered write never counts on
 `ravel_ingest_acks_ok_total`, which counts strict waiters only.
@@ -206,6 +210,7 @@ and the `--default-ingest-mode strict` value that prevents it) or
 | `ravel_ingest_abandoned_input_rejected_total` | Flushes abandoned because the input could not build a durable object. |
 | `ravel_ingest_buffered_bytes_total` | Bytes admitted into shard buffers at enqueue time. |
 | `ravel_ingest_buffered_items_total` | Samples, records, or spans admitted into shard buffers. |
+| `ravel_ingest_acknowledgements_total` | Acknowledged OTLP and OTAP writes: one for each OTLP request answered with success, over HTTP or gRPC, and one for each OTAP batch answered OK. `ack_mode` is the mode the write was acknowledged under, `buffered` or `strict`, the value the response names in `x-ravel-effective-ingest-mode`. `source` is the rule that chose the mode: `header` (a known mode value), `default` (no header and no idempotency key), `idempotency_key` (a key and no header) or `unknown_value` (an unknown, empty or unreadable header value, or repeated headers that differ). An idempotency replay counts as `strict`, under the `source` of the retry's own header or key, so a retry that names `buffered` counts as `strict` with `source="header"`. Every combination renders, from 0: eight series per signal, two of which (`buffered` with `idempotency_key` or `unknown_value`) never move. Remote Write is not counted. |
 | `ravel_ingest_acks_ok_total` | Strict-mode waiters acked with a commit token. |
 | `ravel_ingest_acks_err_total` | Strict-mode waiters acked with a write error. |
 | `ravel_ingest_collisions_total` | Batches rejected for a series or stream identity collision. |

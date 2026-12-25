@@ -2337,6 +2337,11 @@ every batch on that stream:
 Prometheus Remote Write reads no header and always uses the process
 default.
 
+An acknowledged OTLP write names the mode it got in the
+`x-ravel-effective-ingest-mode` response header or gRPC metadata,
+`buffered` or `strict`, and an OTAP stream names it once in its response
+metadata when the stream opens (docs/consistency-model.md).
+
 The arrival policy issues at most one flush per flush duration per (shard,
 tenant), about 60-70 ms on S3, so at most about 16 flushes per second
 against one per 2 s under `aged`: up to 20x the PUTs for a tenant sending

@@ -153,7 +153,9 @@ sets it, so a crash can lose acknowledged rows on a default install.
 `x-ravel-ingest-mode: strict` on each request, is the setting for no
 acknowledged loss in a crash. Any other header value, an empty or unreadable
 one included, is strict, and so is a request with a non-empty
-`x-ravel-idempotency-key` and no mode header.
+`x-ravel-idempotency-key` and no mode header. An acknowledged OTLP write
+names the mode it got in the `x-ravel-effective-ingest-mode` response
+header.
 
 Strict acknowledgement waits for the store. An export is acknowledged only after
 every batch it contributed to has its L0 data object durably stored and its

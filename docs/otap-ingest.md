@@ -292,6 +292,10 @@ classic histogram exploding into several series, not a separate rule.
   file sits beside it. Rejection-class parity has its own suite
   (`otap_otlp_rejection_class_parity.rs`), because a class the OTAP path
   produces and the OTLP path does not is the failure ADR-0011 forbids.
+- **Effective mode.** The stream's response metadata carries
+  `x-ravel-effective-ingest-mode`, `buffered` or `strict`, once, when the
+  stream opens. It names the mode of every batch the stream later
+  acknowledges. `BatchStatus` is unchanged.
 - **Acknowledgement mode.** The stream's mode is resolved once, from the
   stream-open metadata, by the same rule as an OTLP request
   (docs/consistency-model.md, "Acknowledgement semantics"): an

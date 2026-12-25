@@ -37,7 +37,9 @@
 //! [`crate::logs_direct::LogsDirectDecode`]) ride here for the same reason:
 //! the logs handler and the `/metrics` renderer already share this `Arc`, and
 //! the process sets the switch where it builds it
-//! ([`NormalizeRejectMetrics::with_logs_direct_decode`]).
+//! ([`NormalizeRejectMetrics::with_logs_direct_decode`]). So do the
+//! acknowledgement counts (ADR-5479 decision 2,
+//! [`crate::ingest_mode::IngestAcknowledgements`]).
 
 use std::collections::HashMap;
 
@@ -48,6 +50,7 @@ use ravel_ipcrypt::tally::IpcryptTally;
 use ravel_otlp::NormalizeRejectCounts;
 use ravel_types::{Signal, TenantHash, TenantId};
 
+use crate::ingest_mode::IngestAcknowledgements;
 use crate::logs_direct::{DirectDecode, LogsDirectDecode};
 
 const IPCRYPT_VARIANTS: [Variant; 2] = [Variant::Deterministic, Variant::Prefix];
@@ -61,6 +64,7 @@ pub struct NormalizeRejectMetrics {
     rows: Mutex<HashMap<(TenantHash, Signal), Counts>>,
     ipcrypt: Mutex<HashMap<(Signal, Variant, RenderOutcome), u64>>,
     logs_direct: LogsDirectDecode,
+    acknowledgements: IngestAcknowledgements,
 }
 
 /// One `(signal, variant, outcome)` row of `ravel_ingest_ipcrypt_values_total`.
@@ -138,6 +142,11 @@ impl NormalizeRejectMetrics {
     /// The direct-decode switch and its counters.
     pub fn logs_direct(&self) -> &LogsDirectDecode {
         &self.logs_direct
+    }
+
+    /// The acknowledged OTLP and OTAP writes, by mode and source.
+    pub fn acknowledgements(&self) -> &IngestAcknowledgements {
+        &self.acknowledgements
     }
 
     /// Adds one request's normalize-layer rejections to `(tenant, signal)`.

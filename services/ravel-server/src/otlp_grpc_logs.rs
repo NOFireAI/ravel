@@ -16,7 +16,7 @@ use tonic::{Request, Response, Status};
 use crate::ingest_admission::admission_rejection_status;
 use crate::ingest_mode::resolve_write_mode;
 use crate::logs_ingest::LogIngestRequestError;
-use crate::otlp_grpc::metadata_to_headers;
+use crate::otlp_grpc::{insert_effective_mode, metadata_to_headers};
 use crate::otlp_http::{COMMIT_TOKEN_HEADER, GatewayState, idempotency_key_from_headers, now_ns};
 use crate::wire_byte_count::wire_request_bytes;
 
@@ -49,7 +49,7 @@ impl LogsService for GrpcLogsService {
             &request,
             &headers,
         )?;
-        let mode = resolve_write_mode(
+        let resolved = resolve_write_mode(
             &headers,
             self.state.default_ingest_mode,
             self.state.strict_flush_policy,
@@ -58,7 +58,7 @@ impl LogsService for GrpcLogsService {
         // one taken here on the direct-call path (issue #2805).
         let pending_ack = crate::ingest_admission::admit_grpc_pending_ack(
             self.state.logs_ingest.router.pending_ack_budget(),
-            mode,
+            resolved.mode,
             &request,
             &permit,
         )?;
@@ -85,7 +85,7 @@ impl LogsService for GrpcLogsService {
         let outcome = crate::logs_ingest::handle_export_logs_releasing(
             &self.state.logs_ingest,
             tenant,
-            mode,
+            resolved.mode,
             request.into_inner(),
             now_ns(),
             idempotency_key,
@@ -124,7 +124,10 @@ impl LogsService for GrpcLogsService {
         // Verbatim on a replay, encoded-from-tokens otherwise: identical to the
         // HTTP path's header choice. Built before `outcome.response` is moved.
         let commit_token = outcome.commit_token_header();
+        let ack = resolved.acknowledgement_or_replay(outcome.replayed_commit_token.is_some());
+        self.state.record_acknowledgement(Signal::Logs, ack);
         let mut response = Response::new(outcome.response);
+        insert_effective_mode(response.metadata_mut(), ack);
         if let Some(encoded) = commit_token
             && let Ok(value) = MetadataValue::try_from(encoded.as_str())
         {
