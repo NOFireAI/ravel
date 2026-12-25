@@ -159,6 +159,7 @@ use crate::access_intent::{
     plan_has_key_equality, plan_is_predicate_free, reads_whole_lane, size_trigger_applies,
     size_trigger_lane, trigger_read_bytes,
 };
+use crate::aggregate_partitions::{self, StatementPartitions};
 use crate::alerts_provider::AlertsTableProvider;
 use crate::audit_provider::AuditTableProvider;
 use crate::bounded_topk;
@@ -757,6 +758,10 @@ struct PlanExtras {
     /// 4). Empty on the pinned entry points, whose snapshots arrive without
     /// them; their lookups probe each object's KEY_IDX alone.
     lane_parts: LaneParts,
+    /// The partition count a statement the aggregate partition rule raises
+    /// plans at ([`crate::aggregate_partitions`]); `None` plans every
+    /// statement at `sql_partition_count`.
+    aggregate_partitions: Option<usize>,
     /// Which spill decision this plan takes (issue #3899).
     spill: SpillAttempt,
     /// The spill-budget share [`SqlExecutor::run`] reserved before a
@@ -1158,6 +1163,11 @@ pub struct SqlStats {
     /// same DataFusion metric set as the block counters. All zero for a plan
     /// with no logs scan.
     pub scan_timing: ScanTiming,
+    /// The partition count the answering attempt planned at and the aggregate
+    /// partition rule's outcome for the statement (ADR-1195, issue #5398). The
+    /// outcome is the rule's reading of the plan whatever count ran, so it can
+    /// be `Aggregate` for a caller that passed no aggregate count.
+    pub partitions: StatementPartitions,
     /// The successful attempt's wall time per executor stage (ADR-2677
     /// decision 4). A retried statement reports only the attempt that
     /// returned rows; [`Self::attempts`] says whether there was another.
@@ -2817,6 +2827,29 @@ impl SqlExecutor {
         resolve_at_ns: i64,
         live: &LiveAccounting,
     ) -> Result<SqlOutcome, SqlError> {
+        self.execute_accounted_aggregate(tenant_hash, capabilities, req, resolve_at_ns, None, live)
+            .await
+    }
+
+    /// [`Self::execute_accounted_at`] with the aggregate partition rule on
+    /// (ADR-1195, aggregate partition amendment, issue #5398): a statement
+    /// whose aggregates are all exact-typed and whose every `logs` scan feeds
+    /// one plans at `aggregate_partitions` partitions, and every other
+    /// statement at `sql_partition_count`. `None` plans every statement at
+    /// `sql_partition_count`, as [`Self::execute_accounted_at`] does.
+    ///
+    /// The count is an argument because one executor serves every surface and
+    /// the rule applies to the HTTP SQL endpoint alone. The endpoint passes
+    /// [`SqlConfig::aggregate_partition_count`].
+    pub async fn execute_accounted_aggregate(
+        &self,
+        tenant_hash: TenantHash,
+        capabilities: SqlCapabilities,
+        req: &SqlRequest,
+        resolve_at_ns: i64,
+        aggregate_partitions: Option<usize>,
+        live: &LiveAccounting,
+    ) -> Result<SqlOutcome, SqlError> {
         let clocks = Clocks {
             resolve_at_ns,
             caller_now_ns: req.now_ns,
@@ -2835,6 +2868,7 @@ impl SqlExecutor {
                 req,
                 clocks,
                 &tokens,
+                aggregate_partitions,
                 live,
             ),
         )
@@ -2902,6 +2936,9 @@ impl SqlExecutor {
                 &sql_req,
                 Clocks::of(&sql_req),
                 &tokens,
+                // ES|QL statements keep `sql_partition_count` (ADR-1195,
+                // aggregate partition amendment, decision 4).
+                None,
                 live,
             ),
         )
@@ -2953,6 +2990,20 @@ impl SqlExecutor {
         req: &SqlRequest,
         accounting: &QueryAccounting,
     ) -> Result<ExplainReport, SqlError> {
+        self.explain_accounted_aggregate(tenant_hash, req, None, accounting)
+            .await
+    }
+
+    /// [`Self::explain_accounted`] for a statement that
+    /// [`Self::execute_accounted_aggregate`] would run with the same
+    /// `aggregate_partitions`.
+    pub async fn explain_accounted_aggregate(
+        &self,
+        tenant_hash: TenantHash,
+        req: &SqlRequest,
+        aggregate_partitions: Option<usize>,
+        accounting: &QueryAccounting,
+    ) -> Result<ExplainReport, SqlError> {
         // Same order as `execute`: the security gate first, so a rejected
         // statement costs no catalog LIST here either, and it runs outside the
         // timeout because a rejection is not a thing that can time out.
@@ -2969,7 +3020,7 @@ impl SqlExecutor {
         };
         tokio::time::timeout(
             req.deadline,
-            self.explain_inner(tenant_hash, req, &tokens, &view.view),
+            self.explain_inner(tenant_hash, req, &tokens, aggregate_partitions, &view.view),
         )
         .await
         .unwrap_or(Err(SqlError::DeadlineExceeded { millis }))
@@ -2984,6 +3035,7 @@ impl SqlExecutor {
         tenant_hash: TenantHash,
         req: &SqlRequest,
         tokens: &LaneTokens,
+        aggregate_partitions: Option<usize>,
         phase_accounting: &StatementAccounting,
     ) -> Result<ExplainReport, SqlError> {
         let statement = Statement::Sql(&req.sql);
@@ -3044,6 +3096,7 @@ impl SqlExecutor {
                     // parts reach the count-index shortcut alone, which
                     // reads nothing until it runs.
                     lane_parts,
+                    aggregate_partitions,
                     // The plan an execution runs first; a spill retry runs
                     // only after that plan's memory refusal.
                     spill: SpillAttempt::First,
@@ -3098,9 +3151,11 @@ impl SqlExecutor {
         req: &SqlRequest,
         clocks: Clocks,
         tokens: &LaneTokens,
+        aggregate_partitions: Option<usize>,
         live: &LiveAccounting,
     ) -> Result<SqlOutcome, SqlError> {
         let mut stats = SqlStats::default();
+        let base_partitions = self.config.engine.sql_partition_count();
 
         // Resolve the tenant's declared typed attribute columns once for the
         // whole request (ADR-0090 decision 2), before the retry loop, so the
@@ -3233,22 +3288,27 @@ impl SqlExecutor {
                 &lane_refs,
                 parquet.is_some(),
             );
-            // Whether a logs scan probes KEY_IDX is known only once the plan
-            // has pushed its filters down, so both shapes are taken here and
-            // the attempt's plan picks one.
-            let io_shape = self.sql_io_shape(
-                &lane_refs,
-                &phase_accounting,
-                unfolded_segments_resolved,
-                false,
-            );
-            let keyed_io_shape = self.sql_io_shape(
-                &lane_refs,
-                &phase_accounting,
-                unfolded_segments_resolved,
-                true,
-            );
-            let io_permits = self.io_shape_permits(&lane_refs);
+            // Whether a logs scan probes KEY_IDX, and which partition count
+            // the statement plans at, are known only once it is planned, so
+            // every shape is taken here and the attempt's plan picks one.
+            let io_shapes_at = |partitions: usize| {
+                let shape = |keyed| {
+                    self.sql_io_shape(
+                        &lane_refs,
+                        &phase_accounting,
+                        unfolded_segments_resolved,
+                        keyed,
+                        partitions,
+                    )
+                };
+                StatementIoShapes {
+                    unkeyed: shape(false),
+                    keyed: shape(true),
+                    permits: self.io_shape_permits(&lane_refs, partitions),
+                }
+            };
+            let base_io_shapes = io_shapes_at(base_partitions);
+            let aggregate_io_shapes = aggregate_partitions.map(io_shapes_at);
 
             let (result, emitted, blocks, spill, spill_by_operator, caps) = self
                 .attempt(
@@ -3265,9 +3325,11 @@ impl SqlExecutor {
                     spill_attempt,
                     spill_share,
                     spill_retry.map(|first| first.figures),
+                    aggregate_partitions,
                 )
                 .await;
             stats.batches_emitted += emitted;
+            stats.partitions = caps.partitions;
             // Overwritten per attempt, like `spill` below: these describe the
             // attempt that just ran, and a retry's values replace the
             // discarded attempt's rather than accumulating with them.
@@ -3281,6 +3343,12 @@ impl SqlExecutor {
 
             match result {
                 Ok(output) => {
+                    let io_shapes = match aggregate_io_shapes {
+                        Some(shapes) if Some(caps.partitions.planned) == aggregate_partitions => {
+                            shapes
+                        }
+                        _ => base_io_shapes,
+                    };
                     stats.blocks_total = blocks.total;
                     stats.blocks_scanned = blocks.scanned;
                     stats.blocks_pruned_by_postings = blocks.pruned_by_postings;
@@ -3325,7 +3393,7 @@ impl SqlExecutor {
                         statement_io_shape(
                             &phase_snapshot,
                             &live.discarded_phase_snapshot(),
-                            io_permits,
+                            io_shapes.permits,
                         ),
                         IoBudgets::derive(
                             &self.io_budgets,
@@ -3372,9 +3440,9 @@ impl SqlExecutor {
                             blocks.scan_wire,
                         ),
                         io_shape: if blocks.keyed_logs_scan {
-                            keyed_io_shape
+                            io_shapes.keyed
                         } else {
-                            io_shape
+                            io_shapes.unkeyed
                         },
                         io_report,
                         estimate,
@@ -3718,6 +3786,7 @@ impl SqlExecutor {
             #[cfg(feature = "flight-sql")]
             None,
             inputs,
+            None,
         )
         .await
     }
@@ -3749,6 +3818,34 @@ impl SqlExecutor {
             #[cfg(feature = "flight-sql")]
             None,
             inputs,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::plan_pinned_lanes`] with the aggregate partition rule on, for a
+    /// tool that plans a statement as [`Self::execute_accounted_aggregate`]
+    /// would run it with the same `aggregate_partitions`. The Flight SQL paths
+    /// call the entry points without it.
+    pub async fn plan_pinned_lanes_aggregate(
+        &self,
+        tenant_hash: TenantHash,
+        lanes: Vec<(TargetSignal, Snapshot)>,
+        sql: &str,
+        accounting: &QueryAccounting,
+        inputs: PinnedPlanInputs,
+        aggregate_partitions: Option<usize>,
+    ) -> Result<PinnedQuery, SqlError> {
+        let lanes = Self::checked_lanes(sql, lanes)?;
+        self.plan_checked_lanes(
+            tenant_hash,
+            lanes,
+            sql,
+            accounting,
+            #[cfg(feature = "flight-sql")]
+            None,
+            inputs,
+            aggregate_partitions,
         )
         .await
     }
@@ -3774,8 +3871,16 @@ impl SqlExecutor {
         inputs: PinnedPlanInputs,
     ) -> Result<PinnedQuery, SqlError> {
         let lanes = Self::pinned_lane(sql, snapshot)?;
-        self.plan_checked_lanes(tenant_hash, lanes, sql, accounting, distributed, inputs)
-            .await
+        self.plan_checked_lanes(
+            tenant_hash,
+            lanes,
+            sql,
+            accounting,
+            distributed,
+            inputs,
+            None,
+        )
+        .await
     }
 
     /// [`Self::plan_pinned_lanes`] with [`Self::plan_pinned_distributed`]'s
@@ -3792,8 +3897,16 @@ impl SqlExecutor {
         inputs: PinnedPlanInputs,
     ) -> Result<PinnedQuery, SqlError> {
         let lanes = Self::checked_lanes(sql, lanes)?;
-        self.plan_checked_lanes(tenant_hash, lanes, sql, accounting, distributed, inputs)
-            .await
+        self.plan_checked_lanes(
+            tenant_hash,
+            lanes,
+            sql,
+            accounting,
+            distributed,
+            inputs,
+            None,
+        )
+        .await
     }
 
     /// The one lane a single pinned `snapshot` plans `sql` over: one snapshot
@@ -3842,6 +3955,7 @@ impl SqlExecutor {
     /// `GetFlightInfo` and `DoGet` among them, decide spill at plan time as
     /// ADR-0954 does, because they have no spill retry of their own. Giving
     /// Flight SQL the execute path's retry is follow-up task T6 of issue #3899.
+    #[allow(clippy::too_many_arguments)]
     async fn plan_checked_lanes(
         &self,
         tenant_hash: TenantHash,
@@ -3850,6 +3964,7 @@ impl SqlExecutor {
         accounting: &QueryAccounting,
         #[cfg(feature = "flight-sql")] distributed: Option<DistributedScan>,
         inputs: PinnedPlanInputs,
+        aggregate_partitions: Option<usize>,
     ) -> Result<PinnedQuery, SqlError> {
         let (window, now_ns) = lanes_covering_window(&lanes);
         self.plan_pinned_with(
@@ -3871,6 +3986,7 @@ impl SqlExecutor {
                 // principal's capabilities; it authenticates a tenant only.
                 capabilities: SqlCapabilities::default(),
                 lane_parts: LaneParts::default(),
+                aggregate_partitions,
                 // Flight SQL keeps the plan-time spill decision: a DoGet has
                 // no second attempt to spill on, so `SqlExecutor::run`'s spill
                 // retry does not apply here (issue #3899 follow-up T6).
@@ -4033,7 +4149,13 @@ impl SqlExecutor {
         // plan, so a configured-spill deployment is a third consumer of it
         // rather than a second analyze pass.
         let wants_spill_gate = spill_config.is_some();
-        let analyzed = if config.parallel_final_aggregation || wants_stats_gate || wants_spill_gate
+        // The aggregate partition rule reads it too, on every attempt, so a
+        // spill retry sees the plan its first attempt was classified from.
+        let wants_partition_rule = extras.aggregate_partitions.is_some();
+        let analyzed = if config.parallel_final_aggregation
+            || wants_stats_gate
+            || wants_spill_gate
+            || wants_partition_rule
         {
             self.analyzed_classification_plan(
                 tenant_hash,
@@ -4046,6 +4168,24 @@ impl SqlExecutor {
             .await?
         } else {
             None
+        };
+        // ADR-1195, aggregate partition amendment: classified before the
+        // tie-order edit below, which only a spill attempt applies. From here
+        // on `config` carries the statement's own count, so the session, the
+        // scans and the envelope width all read it.
+        let partitions = StatementPartitions::choose(
+            aggregate_partitions::classify(analyzed.as_ref()),
+            config.engine.sql_partition_count(),
+            extras.aggregate_partitions,
+        );
+        let statement_config;
+        let config: &SqlConfig = if partitions.planned == config.engine.sql_partition_count() {
+            config
+        } else {
+            let mut raised = config.clone();
+            raised.engine.sql_partition_count = Some(partitions.planned);
+            statement_config = raised;
+            &statement_config
         };
         // ADR-0954 (issue #2416): make a `Sort` over a spill-exact aggregate
         // spill-eligible before the scratch/decision below reads the plan, by
@@ -4573,6 +4713,7 @@ impl SqlExecutor {
         };
         Ok(PinnedQuery {
             ctx,
+            partitions,
             frame,
             schema,
             breach,
@@ -5238,15 +5379,17 @@ impl SqlExecutor {
     ///
     /// `keyed` is whether a logs scan of the statement carries KEY_IDX
     /// equalities (ADR-2707 decision 5); see [`Self::io_shape_bounds`].
+    /// `partitions` is the count the statement plans at.
     fn sql_io_shape(
         &self,
         lanes: &[(TargetSignal, &Snapshot)],
         phase_accounting: &StatementAccounting,
         unfolded_segments_resolved: u64,
         keyed: bool,
+        partitions: usize,
     ) -> QueryIoShape {
         let mut counts = IoShapeCounts::default();
-        let concurrency = self.config.engine.sql_partition_count().max(1) as u64;
+        let concurrency = partitions.max(1) as u64;
         let mut depth = 0;
         let mut service_batches = 0u32;
         for (target, snapshot) in lanes {
@@ -5270,7 +5413,7 @@ impl SqlExecutor {
             // The two bounds `service_batches` divides by, mirroring
             // `ravel_query::engine::io_shape_for_resolve`: the fan-out this
             // crate's own scan partitions the segments into
-            // (`sql_partition_count`) and `target`'s own fetcher's permit
+            // (`partitions`) and `target`'s own fetcher's permit
             // count. The three fetchers this executor holds are not guaranteed
             // to share one `GetLimiter` (ADR-1195 lets a caller wire each to
             // its own private limiter, which
@@ -5324,11 +5467,15 @@ impl SqlExecutor {
 
     /// The permits `stats.ioShape`'s service batches divide by: the catalog's
     /// per-prefix resolve concurrency under its process ceiling, and the
-    /// scan's partition fan-out under the smallest GET limiter of the lanes
-    /// the statement read.
-    fn io_shape_permits(&self, lanes: &[(TargetSignal, &Snapshot)]) -> IoShapePermits {
+    /// scan's fan-out of `partitions` under the smallest GET limiter of the
+    /// lanes the statement read.
+    fn io_shape_permits(
+        &self,
+        lanes: &[(TargetSignal, &Snapshot)],
+        partitions: usize,
+    ) -> IoShapePermits {
         let catalog = self.catalog.config();
-        let partitions = self.config.engine.sql_partition_count().max(1) as u64;
+        let partitions = partitions.max(1) as u64;
         let fetch = lanes
             .iter()
             .map(|(target, _)| partitions.min(self.io_shape_bounds(*target, false).2))
@@ -6201,6 +6348,7 @@ impl SqlExecutor {
         spill_attempt: SpillAttempt,
         spill_share: Option<SpillReservation>,
         retry_figures: Option<RetryFigures>,
+        aggregate_partitions: Option<usize>,
     ) -> (
         Result<QueryOutput, SqlError>,
         usize,
@@ -6229,6 +6377,7 @@ impl SqlExecutor {
                     parquet: ParquetPlan::Resolved(parquet),
                     capabilities,
                     lane_parts,
+                    aggregate_partitions,
                     spill: spill_attempt,
                     spill_share,
                     retry_figures,
@@ -6264,6 +6413,7 @@ impl SqlExecutor {
         let pool = Arc::clone(&planned.ctx.runtime_env().memory_pool);
 
         let stability = PlanStability::of(planned.frame.logical_plan());
+        let partitions = planned.partitions;
 
         let start_started = Instant::now();
         let mut stream = match planned.with_row_cap(req.max_rows).execute().await {
@@ -6276,6 +6426,7 @@ impl SqlExecutor {
                     SpillCounts::default(),
                     Vec::new(),
                     AttemptCaps {
+                        partitions,
                         window_predicate,
                         row_cap_hit: false,
                         stability,
@@ -6322,6 +6473,7 @@ impl SqlExecutor {
                         spill,
                         by_operator,
                         AttemptCaps {
+                            partitions,
                             window_predicate,
                             row_cap_hit: stream.row_cap_hit(),
                             stability,
@@ -6358,6 +6510,7 @@ impl SqlExecutor {
             spill,
             by_operator,
             AttemptCaps {
+                partitions,
                 window_predicate,
                 row_cap_hit: stream.row_cap_hit(),
                 stability,
@@ -6574,6 +6727,8 @@ impl PoolReport {
 /// by the retry must not leave its values behind.
 #[derive(Debug, Clone, Default)]
 struct AttemptCaps {
+    /// [`PinnedQuery::partitions`]; default when planning failed.
+    partitions: StatementPartitions,
     window_predicate: Option<String>,
     row_cap_hit: bool,
     /// Read off the logical plan before the row cap was applied.
@@ -6610,6 +6765,14 @@ struct RetryDerivation {
     effective_limit: usize,
     /// What the derivation read from the bucket candidate.
     shape: BucketRetryShape,
+}
+
+/// The I/O shape figures of a statement at one partition count.
+struct StatementIoShapes {
+    unkeyed: QueryIoShape,
+    /// The shape when a logs scan of the plan probes KEY_IDX.
+    keyed: QueryIoShape,
+    permits: IoShapePermits,
 }
 
 /// The refusal that earned a statement its spill retry.
@@ -6892,6 +7055,8 @@ impl SpillRetryReport {
 /// schema without reading a single segment.
 pub struct PinnedQuery {
     ctx: SessionContext,
+    /// The count this plan's session was built at, and the rule's outcome.
+    partitions: StatementPartitions,
     frame: DataFrame,
     schema: SchemaRef,
     /// The best-effort memory ceiling's abort flag, tripped by the pool's
@@ -6926,6 +7091,12 @@ pub struct PinnedQuery {
 }
 
 impl PinnedQuery {
+    /// The partition count this plan's session was built at, and the aggregate
+    /// partition rule's outcome for the statement.
+    pub fn partitions(&self) -> StatementPartitions {
+        self.partitions
+    }
+
     /// The planned result schema.
     pub fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
@@ -7012,6 +7183,7 @@ impl PinnedQuery {
             physical,
             retry_plan: _,
             retry_derivation: _,
+            partitions: _,
         } = self;
         // Build the physical plan explicitly rather than through
         // `frame.execute_stream()` (which does the same two steps internally)
@@ -7054,6 +7226,7 @@ impl PinnedQuery {
             physical,
             retry_plan: _,
             retry_derivation: _,
+            partitions: _,
         } = self;
         let plan = match physical {
             Some(plan) => plan,
@@ -14212,6 +14385,7 @@ pub(crate) mod tests {
             &StatementAccounting::new(),
             0,
             false,
+            8,
         );
         assert_eq!(shape.dependency_depth, 1);
     }
@@ -14232,6 +14406,7 @@ pub(crate) mod tests {
             &StatementAccounting::new(),
             0,
             true,
+            8,
         );
         assert_eq!(shape.dependency_depth, 6);
 
@@ -14241,6 +14416,7 @@ pub(crate) mod tests {
             &StatementAccounting::new(),
             0,
             true,
+            8,
         );
         assert_eq!(shape.dependency_depth, 1);
     }

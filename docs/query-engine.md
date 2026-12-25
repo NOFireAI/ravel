@@ -981,12 +981,13 @@ first (a ranged open reserves in stages, and its later stages can still follow
 a prefetch's) and the next segments' round trips still overlap it, up to
 
 ```text
-share = max(2, store_get_concurrency / sql_partition_count)
+share = max(2, store_get_concurrency / partitions)
 ```
 
-opens held at once, counting the current segment. A pushed `fetch` turns the
-pipeline off (share 1), since the partition may stop before the segments it
-would have prefetched.
+opens held at once, counting the current segment, where `partitions` is the
+count the statement planned at. A pushed `fetch` turns the pipeline off
+(share 1), since the partition may stop before the segments it would have
+prefetched.
 
 A full drain that samples its route (above) issues none of these opens until
 the route is decided. A partition that would have issued one registers its
@@ -3199,7 +3200,10 @@ method:
 - `store_get_concurrency` / `store_get_concurrency()` -- the resolved
   permit count for the one shared `GetLimiter` described above.
 - `sql_partition_count` / `sql_partition_count()` -- DataFusion
-  `target_partitions`, read at `crates/ravel-sql/src/session.rs`.
+  `target_partitions`, read at `crates/ravel-sql/src/session.rs`. A statement
+  the aggregate partition rule raises reads the aggregate count instead (see
+  [the aggregate partition count](#the-aggregate-partition-count-issue-5398)
+  below).
 - `promql_fetch_fanout` / `promql_fetch_fanout()` -- the `buffer_unordered`
   fan-out width PromQL's per-selector fetch streams use.
 
@@ -3228,6 +3232,39 @@ concurrency trades store pressure for memory, not for nothing.
 `EngineConfig::validate` rejects zero on `fetch_concurrency` and on each
 knob's resolved value (an explicit override of `0`, not just an unset one),
 naming the specific knob in the returned `EngineConfigError`.
+
+### The aggregate partition count (issue #5398)
+
+A statement on `/api/v1/sql` whose aggregates are all exact-typed plans at a
+second partition count (ADR-1195, aggregate partition amendment).
+`--sql-aggregate-partition-count` sets it. Without the flag it is 64 on a host
+with exactly 16 cores and a derived `sql_partition_count`, capped at 32 on a
+loopback store, and equal to `sql_partition_count` everywhere else, where the
+rule changes no plan.
+
+`aggregate_partitions::classify` (`crates/ravel-sql/src/aggregate_partitions.rs`)
+reads the statement's analyzed logical plan and answers one of three outcomes:
+
+- `aggregate`: the plan holds an aggregate or `DISTINCT` and every one is
+  exact-typed (ADR-0094); it reads only `logs`; every `logs` scan, subquery
+  plans included, is under an aggregate or `DISTINCT` with no `LIMIT` between
+  the two; and no sort under a `LIMIT` leads with a bare `ts` grouping key.
+- `held`: one of those does not hold. The count is one per session, so a
+  single scan that could carry a TopK threshold or a limit hint holds the
+  whole statement.
+- `unclassified`: the statement has no analyzed plan, or the plan has a node
+  the rule does not know.
+
+Only an `aggregate` statement takes the aggregate count. Its session's
+`target_partitions`, logs scan, hash exchanges, plan-pass concurrency,
+aggregate envelope width and `stats.io` fan-out all read that count, and a
+spill retry plans at its first attempt's count. Flight SQL, ES|QL, MCP and
+alert statements plan at `sql_partition_count`.
+
+Each `/api/v1/sql` JSON response reports what ran in `stats.partitions`:
+`planned`, the partition count the statement planned at, and `outcome`, one of
+the three names above. `outcome` is the rule's reading of the statement, so it
+is `aggregate` for such a statement even where the two counts are equal.
 
 ### Segment admission (ADR-0073)
 
@@ -6343,7 +6380,8 @@ leftover request, so the model is one round too many. The same sliding
   ravel-server/src/query.rs` wires one `Arc<GetLimiter>` into all of them).
   A SQL query resolves exactly one target signal per statement, so there is
   no `distinct_plans`/wave concept to sum over here, only the single-plan
-  case above with `sql_partition_count` in place of `promql_fetch_fanout`.
+  case above with `sql_partition_count` in place of `promql_fetch_fanout`, or
+  the aggregate partition count for a statement planned at it.
 - `unfoldedSegmentsResolved`: the EXACT (never estimated) count of segments
   this query's resolve took from the recent (unfolded) listing path rather
   than a folded snapshot part (`SegmentOrigin::Recent`, ADR-0073 decision 1).
@@ -6541,9 +6579,9 @@ The figures, per phase and in `totals`:
   a model figure. Each LIST page is one round, and the phase's GETs and HEADs
   take `ceil(count / permits)` more. The permits are the catalog's
   `resolve_prefix_concurrency` under its `resolve_get_concurrency` ceiling
-  for `resolve` (128 by default), and the smaller of `sql_partition_count`
-  and the GET limiter's permits of the statement's lanes for the other
-  phases. `totals` sums the phases.
+  for `resolve` (128 by default), and the smaller of the partition count the
+  statement planned at and the GET limiter's permits of the statement's lanes
+  for the other phases. `totals` sums the phases.
 
 The structural figures in `stats.io` above are a different model of the
 segment fetch chain and are unchanged.
