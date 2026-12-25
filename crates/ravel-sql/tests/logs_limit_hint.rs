@@ -11,6 +11,10 @@
 //! so each scan takes the fast path, and a decoded cache, so a `Contains`
 //! scan without the hint makes the verdict, cold, with one plan-phase
 //! directory read per segment.
+//!
+//! The searchbench `LIMIT 100` shapes at the end of the file pin, from plans
+//! alone, which of them reach the scan as a limit hint and which as a pushed
+//! fetch.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -20,6 +24,7 @@ use std::time::Duration;
 use datafusion::arrow::array::{Array, StringArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::DataType;
+use datafusion::physical_plan::{ExecutionPlan, displayable};
 use ravel_cache::{Cache, CacheLimits};
 use ravel_catalog::{Catalog, CatalogConfig};
 use ravel_commit::publish::RetryPolicy;
@@ -33,10 +38,10 @@ use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{ObjectStoreBackend, PutOptions};
 use ravel_query::{CacheFetchError, LogSegmentFetcher, SegmentFetcher};
 use ravel_sql::{
-    DeclaredColumn, DeclaredType, SpanSegmentFetcher, SqlConfig, SqlExecutor, SqlOutcome,
-    SqlRequest, StaticDeclaredColumns,
+    DeclaredColumn, DeclaredType, LogsScanExec, SpanSegmentFetcher, SqlConfig, SqlExecutor,
+    SqlOutcome, SqlRequest, StaticDeclaredColumns,
 };
-use ravel_types::accounting::QueryAccountingSnapshot;
+use ravel_types::accounting::{QueryAccounting, QueryAccountingSnapshot};
 use ravel_types::{Signal, TenantId, TimeRange};
 use uuid::Uuid;
 
@@ -216,6 +221,15 @@ async fn store_with(rows: fn(u64, usize) -> Row) -> Arc<dyn ObjectStoreBackend> 
 /// default 8 partitions and take the fast path over [`OBJECTS`] segments) and
 /// a fresh 1 GiB decoded cache (so a `Contains` scan makes the verdict).
 fn executor(store: &Arc<dyn ObjectStoreBackend>) -> SqlExecutor {
+    executor_with(store, SqlConfig::default(), declared())
+}
+
+/// [`executor`] with its own config and declared columns.
+fn executor_with(
+    store: &Arc<dyn ObjectStoreBackend>,
+    config: SqlConfig,
+    declared: Vec<DeclaredColumn>,
+) -> SqlExecutor {
     let catalog =
         Arc::new(Catalog::new(Arc::clone(store), CatalogConfig::default()).expect("catalog"));
     let bytes = 64 << 20;
@@ -232,10 +246,10 @@ fn executor(store: &Arc<dyn ObjectStoreBackend>) -> SqlExecutor {
         SegmentFetcher::new(Arc::clone(store)),
         logs,
         SpanSegmentFetcher::new(Arc::clone(store)),
-        SqlConfig::default(),
+        config,
         1 << 30,
     )
-    .with_declared_column_source(Arc::new(StaticDeclaredColumns::new(declared())))
+    .with_declared_column_source(Arc::new(StaticDeclaredColumns::new(declared)))
 }
 
 fn request(sql: &str) -> SqlRequest {
@@ -416,4 +430,211 @@ async fn a_topk_or_an_aggregate_above_the_scan_keeps_the_verdict() {
     let aggregate = run(&store, AGGREGATE_SQL).await;
     assert_eq!(plan_directory_reads(&aggregate), OBJECTS, "{AGGREGATE_SQL}");
     assert_eq!(aggregate.output.num_rows(), 1, "{AGGREGATE_SQL}");
+}
+
+/// The partition counts the searchbench shapes are planned at: the default,
+/// then 32 and 16.
+const PARTITION_COUNTS: [Option<usize>; 3] = [None, Some(32), Some(16)];
+
+/// How a shape reads `service.name`: as a declared `Str` column, or, on a
+/// tenant that does not declare it, out of the `attrs` map.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ServiceName {
+    Declared,
+    Undeclared,
+}
+
+impl ServiceName {
+    fn declared_columns(self) -> Vec<DeclaredColumn> {
+        let mut columns = declared();
+        if self == Self::Declared {
+            columns.push(DeclaredColumn::new("service.name", DeclaredType::Str));
+        }
+        columns
+    }
+
+    fn expr(self) -> &'static str {
+        match self {
+            Self::Declared => r#""service.name""#,
+            Self::Undeclared => "attrs['service.name']",
+        }
+    }
+}
+
+/// A searchbench `LIMIT 100` statement with no `ORDER BY`: its four columns,
+/// `filter` (where `{service}` stands for `service.name`), and a `ts` range
+/// over the fixture's first segments.
+fn searchbench_sql(service: ServiceName, filter: &str) -> String {
+    format!(
+        "SELECT ts, {{service}}, severity_text, body FROM logs WHERE {filter} \
+         AND ts BETWEEN TIMESTAMP '1970-01-01 00:00:00' \
+         AND TIMESTAMP '1970-01-01 00:00:00.000005' LIMIT 100"
+    )
+    .replace("{service}", service.expr())
+}
+
+/// Q80's predicates: an attribute equality and a `has_word`.
+const Q80_FILTER: &str = "{service} = 'api' AND has_word(body, 'row')";
+/// Q81's predicate: an attribute equality.
+const Q81_FILTER: &str = "{service} = 'api'";
+/// Q82's predicate: a case-insensitive body regex.
+const Q82_FILTER: &str = r"regexp_like(body, '(^|[^\p{Alphabetic}\p{N}])ro', 'i')";
+
+/// What a plan shows at its one logs scan.
+#[derive(Debug)]
+struct ScanSite {
+    /// The scan's own line.
+    line: String,
+    /// The scan's pushed fetch, which its line does not print.
+    fetch: Option<usize>,
+    /// The line of the node directly above the scan.
+    parent: String,
+}
+
+fn one_line(plan: &Arc<dyn ExecutionPlan>) -> String {
+    displayable(plan.as_ref())
+        .one_line()
+        .to_string()
+        .trim()
+        .to_string()
+}
+
+fn scan_sites(plan: &Arc<dyn ExecutionPlan>, out: &mut Vec<ScanSite>) {
+    for child in plan.children() {
+        if let Some(scan) = child.downcast_ref::<LogsScanExec>() {
+            out.push(ScanSite {
+                line: one_line(child),
+                fetch: scan.fetch(),
+                parent: one_line(plan),
+            });
+        }
+        scan_sites(child, out);
+    }
+}
+
+/// The scan of `sql` planned at `partitions` (`None` is the default count).
+async fn scan_site(
+    store: &Arc<dyn ObjectStoreBackend>,
+    service: ServiceName,
+    partitions: Option<usize>,
+    sql: &str,
+) -> ScanSite {
+    let mut config = SqlConfig::default();
+    config.engine.sql_partition_count = partitions;
+    let columns = service.declared_columns();
+    let executor = executor_with(store, config, columns.clone());
+    let accounting = QueryAccounting::new();
+    let (snapshot, _) = executor
+        .resolve_snapshot(tenant().hash(), &request(sql), &accounting)
+        .await
+        .expect("snapshot resolves");
+    let plan = executor
+        .plan_pinned(tenant().hash(), snapshot, sql, &accounting, &columns)
+        .await
+        .expect("statement plans")
+        .create_physical_plan()
+        .await
+        .expect("physical plan");
+    let mut sites = Vec::new();
+    scan_sites(&plan, &mut sites);
+    assert_eq!(sites.len(), 1, "one logs scan: {sites:?}");
+    let site = sites.remove(0);
+    let explained = executor
+        .explain(tenant().hash(), &request(sql))
+        .await
+        .expect("statement explains")
+        .plan_text;
+    assert_eq!(scan_line(&explained).trim(), site.line, "explain agrees");
+    site
+}
+
+/// Plan the shape `filter` with `service.name` declared and undeclared, at
+/// each of [`PARTITION_COUNTS`], and assert the scan's whole line, its pushed
+/// fetch and the operator directly above it. `scan` is the scan line's
+/// `content` and `prune` counts, `tail` what follows its projection, and
+/// `parents` the operator above it, declared then undeclared.
+async fn assert_scan_sites(
+    filter: &str,
+    scan: &str,
+    tail: &str,
+    fetch: Option<usize>,
+    parents: [&str; 2],
+) {
+    let store = store_with(dense).await;
+    for (service, column, parent) in [
+        (ServiceName::Declared, "service.name", parents[0]),
+        (
+            ServiceName::Undeclared,
+            "__ravel_attr[service.name]",
+            parents[1],
+        ),
+    ] {
+        let sql = searchbench_sql(service, filter);
+        for partitions in PARTITION_COUNTS {
+            let site = scan_site(&store, service, partitions, &sql).await;
+            let width = partitions.unwrap_or(OBJECTS as usize);
+            assert_eq!(
+                site.line,
+                format!(
+                    "LogsScanExec: partitions={width}, {scan}, \
+                     projection=[ts, severity_text, body, {column}]{tail}"
+                ),
+                "{service:?} at {partitions:?}: {site:?}"
+            );
+            assert_eq!(site.fetch, fetch, "{service:?} at {partitions:?}: {site:?}");
+            assert!(
+                site.parent.starts_with(parent),
+                "{service:?} at {partitions:?}: {site:?}"
+            );
+        }
+    }
+}
+
+/// Searchbench Q80: the attribute equality stays a `FilterExec`, which takes
+/// the fetch, so the scan carries `limit_hint=100` and no fetch. The
+/// `has_word` is evaluated by the scan (`content=1`).
+#[tokio::test]
+async fn an_attribute_equality_and_has_word_limit_scan_carries_the_limit_hint() {
+    assert_scan_sites(
+        Q80_FILTER,
+        "content=1, prune=1",
+        ", limit_hint=100",
+        None,
+        [
+            "FilterExec: service.name@3 = api, fetch=100",
+            "ProjectionExec:",
+        ],
+    )
+    .await;
+}
+
+/// Searchbench Q81: as Q80 with the attribute equality alone.
+#[tokio::test]
+async fn an_attribute_equality_limit_scan_carries_the_limit_hint() {
+    assert_scan_sites(
+        Q81_FILTER,
+        "content=0, prune=1",
+        ", limit_hint=100",
+        None,
+        [
+            "FilterExec: service.name@3 = api, fetch=100",
+            "ProjectionExec:",
+        ],
+    )
+    .await;
+}
+
+/// Searchbench Q82: the scan evaluates the body regex itself, so no
+/// `FilterExec` is left and the limit reaches the scan as a pushed fetch,
+/// which the scan line does not print. There is no limit hint.
+#[tokio::test]
+async fn a_body_regex_limit_scan_carries_a_pushed_fetch_and_no_limit_hint() {
+    assert_scan_sites(
+        Q82_FILTER,
+        "content=1, prune=0",
+        "",
+        Some(100),
+        ["CoalescePartitionsExec: fetch=100", "ProjectionExec:"],
+    )
+    .await;
 }
