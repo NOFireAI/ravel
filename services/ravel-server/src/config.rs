@@ -2621,8 +2621,8 @@ pub struct MaintainFenceArgs {
     pub late_commit_fence: LateCommitFenceArg,
 }
 
-/// The measurement settings of a compaction unit: the scatter route's sizing
-/// and the unit's metadata read width. Apart from [`MaintenanceArgs`] so that
+/// Two settings of a compaction unit: the scatter route's group memory and the
+/// unit's metadata read width. Apart from [`MaintenanceArgs`] so that
 /// group's `augment_args` frame does not grow with them (see [`Cli`]).
 #[derive(Debug, clap::Args)]
 pub struct MaintainScatterArgs {
@@ -2644,17 +2644,18 @@ pub struct MaintainScatterArgs {
 
     /// How many small metadata reads a compaction unit keeps in flight at
     /// once: the GETs of its input commit records, then the loads of its
-    /// input catalogs, which are separate steps. Omitted, both run at the
-    /// compactor's `input_read_concurrency`, 32. This is a measurement
-    /// setting: leave it unset outside a sweep. It also applies to a format
-    /// migration's rewrite of one bucket. It does not change how many of the
-    /// merge's own block reads are in flight, and it does not change what is
-    /// written. A higher value holds more in memory while the catalogs load:
-    /// one footer read per load in flight (128 KiB for logs, 64 KiB for
-    /// metrics and spans), and up to four loaded catalogs per load in flight
-    /// that wait for an earlier input's. `0` and values above 1024 are
-    /// refused at startup, and so is the flag in a process that does not run
-    /// the maintenance loop.
+    /// input catalogs, which are separate steps. The default is 128;
+    /// `--maintain-metadata-read-concurrency 32` restores the earlier width.
+    /// It also applies to a format migration's rewrite of one bucket. It does
+    /// not change how many of the merge's own block reads are in flight, and
+    /// it does not change what is written. A higher value holds more in
+    /// memory while the catalogs load: one footer read per load in flight
+    /// (128 KiB for logs, 64 KiB for metrics and spans), and up to four loaded
+    /// catalogs per load in flight that wait for an earlier input's. At 128
+    /// that is, for each unit, up to 16 MiB of footer reads for logs or 8 MiB
+    /// for metrics and spans, and up to 512 waiting catalogs. `0` and values
+    /// above 1024 are refused at startup, and so is the flag in a process that
+    /// does not run the maintenance loop.
     #[arg(long = "maintain-metadata-read-concurrency", value_name = "N")]
     pub maintain_metadata_read_concurrency: Option<usize>,
 }
@@ -6559,6 +6560,12 @@ pub const DERIVED_QUERY_DEADLINE: Duration = Duration::from_secs(11 * 60);
 /// The least `--maintain-scatter-group-memory-bytes` startup accepts, 1 MiB.
 pub const MIN_MAINTAIN_SCATTER_GROUP_MEMORY_BYTES: u64 = 1 << 20;
 
+/// The [`ravel_maintain::CompactorConfig::metadata_read_concurrency`] of a
+/// process that runs the maintenance loop without
+/// `--maintain-metadata-read-concurrency`. The library's own default stays
+/// `None`, which runs these reads at `input_read_concurrency`.
+pub const DEFAULT_MAINTAIN_METADATA_READ_CONCURRENCY: usize = 128;
+
 /// The most `--maintain-metadata-read-concurrency` startup accepts.
 pub const MAX_MAINTAIN_METADATA_READ_CONCURRENCY: usize = 1024;
 
@@ -10435,10 +10442,10 @@ impl Cli {
         Ok(Some(bytes))
     }
 
-    /// Parse `--maintain-metadata-read-concurrency` into
-    /// [`ravel_maintain::CompactorConfig::metadata_read_concurrency`], `None`
-    /// when unset. Refuses 0 and a value above
-    /// [`MAX_MAINTAIN_METADATA_READ_CONCURRENCY`].
+    /// Parse `--maintain-metadata-read-concurrency`, `None` when unset:
+    /// [`Self::resolve_compactor_config`] applies
+    /// [`DEFAULT_MAINTAIN_METADATA_READ_CONCURRENCY`]. Refuses 0 and a value
+    /// above [`MAX_MAINTAIN_METADATA_READ_CONCURRENCY`].
     pub fn parse_maintain_metadata_read_concurrency(&self) -> anyhow::Result<Option<usize>> {
         let Some(width) = self.maintain_scatter.maintain_metadata_read_concurrency else {
             return Ok(None);
@@ -10447,7 +10454,7 @@ impl Cli {
             anyhow::bail!(
                 "--maintain-metadata-read-concurrency {width} must be from 1 to \
                  {MAX_MAINTAIN_METADATA_READ_CONCURRENCY}; drop the flag to run these reads at \
-                 the compactor's input_read_concurrency"
+                 the default, {DEFAULT_MAINTAIN_METADATA_READ_CONCURRENCY}"
             );
         }
         Ok(Some(width))
@@ -10686,7 +10693,10 @@ impl Cli {
         config.count_index_scatter_build = config.count_index_build;
         config.rlog_scatter_group_memory_bytes =
             self.parse_maintain_scatter_group_memory_bytes(config.merge_cursor_budget_bytes)?;
-        config.metadata_read_concurrency = self.parse_maintain_metadata_read_concurrency()?;
+        let metadata_read_flag = self.parse_maintain_metadata_read_concurrency()?;
+        config.metadata_read_concurrency = metadata_read_flag.or(self
+            .runs_maintenance()
+            .then_some(DEFAULT_MAINTAIN_METADATA_READ_CONCURRENCY));
         let memory_target = self.resolve_l1_part_memory_target(
             performance,
             config.claim_lease_duration,
@@ -10779,7 +10789,7 @@ impl Cli {
             tracing::info!(
                 setting = "metadata_read_concurrency",
                 value = config.resolved_metadata_read_concurrency(),
-                source = if config.metadata_read_concurrency.is_some() {
+                source = if metadata_read_flag.is_some() {
                     PERF_SOURCE_FLAG
                 } else {
                     PERF_SOURCE_DERIVED
@@ -22928,14 +22938,16 @@ mod tests {
     }
 
     /// `--maintain-metadata-read-concurrency` reaches the compactor config in
-    /// both modes that run the maintenance loop: unset, the width resolves to
-    /// `input_read_concurrency`; set, to the value, from 1 to 1024 inclusive,
-    /// and `input_read_concurrency` stays 32. The startup log names the
-    /// resolved width once, under `flag` or `derived`, and not at all where no
-    /// maintenance loop runs.
+    /// both modes that run the maintenance loop: unset, the width is 128; set,
+    /// it is the value, from 1 to 1024 inclusive, and `input_read_concurrency`
+    /// stays 32 either way. The startup log names the resolved width once,
+    /// under `derived` for the default and `flag` for a given value, 128
+    /// included.
     ///
-    /// Fails against a `resolve_compactor_config` that parses the flag and
-    /// does not write it to the config.
+    /// Fails against a `resolve_compactor_config` that does not write the flag
+    /// to the config, one that applies the default in `--mode all` only, one
+    /// that lets the default replace a given value, and one that reads the
+    /// logged source from the config instead of the flag.
     #[test]
     fn maintain_metadata_read_concurrency_reaches_the_compactor() {
         const FLAG: &str = "--maintain-metadata-read-concurrency";
@@ -22954,16 +22966,17 @@ mod tests {
         };
         for mode in ["all", "maintain"] {
             let (unset, lines) = resolve(&["--mode", mode]);
-            assert_eq!(unset.metadata_read_concurrency, None, "{mode}");
-            assert_eq!(unset.resolved_metadata_read_concurrency(), 32, "{mode}");
+            assert_eq!(unset.metadata_read_concurrency, Some(128), "{mode}");
+            assert_eq!(unset.resolved_metadata_read_concurrency(), 128, "{mode}");
             assert_eq!(lines.len(), 1, "{mode}: {lines:?}");
             assert!(
-                lines[0].contains("value=32 source=\"derived\""),
+                lines[0].contains("value=128 source=\"derived\""),
                 "{lines:?}"
             );
 
-            for width in [1usize, 8, 128, 1024] {
+            for width in [1usize, 8, 32, 128, 500, 1024] {
                 let (set, lines) = resolve(&["--mode", mode, FLAG, &width.to_string()]);
+                assert_eq!(set.metadata_read_concurrency, Some(width), "{mode}");
                 assert_eq!(set.resolved_metadata_read_concurrency(), width, "{mode}");
                 assert_eq!(lines.len(), 1, "{mode}: {lines:?}");
                 assert!(
@@ -22972,8 +22985,55 @@ mod tests {
                 );
             }
         }
-        let (_, lines) = resolve(&["--mode", "all", "--disable-maintenance"]);
-        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    /// The metadata read default is the server's, and it is not a flag that
+    /// was given: where no maintenance loop runs, a command line without
+    /// `--maintain-metadata-read-concurrency` validates, leaves the compactor
+    /// config at the library's `None` and logs no width, and one with the flag
+    /// is refused, at the default's own value too.
+    ///
+    /// Fails against a default set on the flag itself, which refuses startup
+    /// here, and against one made by changing `CompactorConfig::default()`.
+    #[test]
+    fn the_metadata_read_default_is_not_a_given_flag() {
+        const FLAG: &str = "--maintain-metadata-read-concurrency";
+        assert_eq!(
+            ravel_maintain::CompactorConfig::default().metadata_read_concurrency,
+            None
+        );
+        for base in [
+            &["--mode", "query"][..],
+            &["--mode", "gateway"][..],
+            &["--mode", "all", "--disable-maintenance"][..],
+        ] {
+            cli(base)
+                .validate()
+                .unwrap_or_else(|e| panic!("{base:?} validates: {e:#}"));
+            let (captured, guard) = capture_events(tracing::Level::INFO);
+            let config = compactor(base).expect("resolves");
+            drop(guard);
+            assert_eq!(config.metadata_read_concurrency, None, "{base:?}");
+            let lines = captured.lock().clone();
+            assert!(!lines.is_empty(), "{base:?}: the capture saw no line");
+            assert!(
+                !lines
+                    .iter()
+                    .any(|l| l.contains("metadata_read_concurrency")),
+                "{base:?}: {lines:?}"
+            );
+
+            for width in ["32", "128"] {
+                let mut args = base.to_vec();
+                args.extend_from_slice(&[FLAG, width]);
+                let err = cli(&args).validate().expect_err("the flag is refused");
+                assert!(
+                    err.to_string()
+                        .starts_with(&format!("{FLAG} was set with --mode")),
+                    "{args:?}: {err}"
+                );
+            }
+        }
     }
 
     /// `--maintain-metadata-read-concurrency` of 0 or 1025 fails startup
@@ -22988,6 +23048,7 @@ mod tests {
                 text.starts_with(&format!("{FLAG} {width} must be from 1 to 1024")),
                 "{text}"
             );
+            assert!(text.ends_with("at the default, 128"), "{text}");
         }
     }
 
