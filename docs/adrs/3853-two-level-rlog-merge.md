@@ -5470,10 +5470,12 @@ memory. A unit punches about once per fragment: the tracer of run `pp`
 counted 2.54 to 2.76 million punches a unit, equal to the fragment count
 (issue #5385, comment 7931124235). The fragment count follows the group
 memory: on one replayed unit it fell from 2,544,564 at 256 MiB to
-1,174,602 at 512 MiB (issue #5419, comment 7977059269). Issue #5419 makes
-512 MiB the default, and R2's image carries that default. A full-hour unit
-at 140,000 lines/s would then punch about 1 million times, and the 2
-million minimum would void arms A and D with nothing wrong in them.
+1,174,602 at 512 MiB (issue #5419, comment 7977059269). The default is
+256 MiB at the date of this correction. Issue #5419 is to raise it to
+512 MiB, and R2 is to run on an image that carries the raised default. A
+full-hour unit at 140,000 lines/s would then punch about 1 million times,
+and the 2 million minimum would void arms A and D with nothing wrong in
+them.
 
 **The rule now.** Arm A or D is void when a full-hour unit's
 `scratch_punch_calls`, on its `scatter route built the unit` line, is
