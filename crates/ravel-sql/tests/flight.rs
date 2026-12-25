@@ -1552,6 +1552,17 @@ fn decoded_ticket(service: &RavelFlightSqlService, ticket: &Ticket) -> FlightTic
     .expect("the service's own ticket")
 }
 
+/// `ticket` re-signed under the service's own key.
+fn signed_ticket(service: &RavelFlightSqlService, ticket: &FlightTicket) -> Ticket {
+    Ticket::new(
+        TicketStatementQuery {
+            statement_handle: ticket.encode(service.ticket_key()).expect("encode").into(),
+        }
+        .as_any()
+        .encode_to_vec(),
+    )
+}
+
 /// The object-set digest of `ticket`'s pins, as the record writes it.
 fn pins_digest(ticket: &FlightTicket) -> String {
     hex::encode(ravel_maintain::receipt::object_set_digest(
@@ -1829,6 +1840,133 @@ async fn a_flight_stream_failing_midway_records_an_incomplete_result() {
     );
 }
 
+/// A stream that fails after its first batch records that failure's own
+/// outcome: `refused` with its code when the second object's read takes the
+/// statement past its byte budget, `error` when that object is gone. Both
+/// count and digest exactly the first object's rows.
+///
+/// The logs scan emits an object's rows before it needs the next object. The
+/// second object's GET is held until the first batch is out, so neither
+/// failure can come before it.
+///
+/// FLIP: dropping `receipt.failed` from the stream's batches records the
+/// refusal as `error`; recording every failure in the stream as a byte-budget
+/// refusal fails the second leg.
+#[tokio::test]
+async fn a_flight_stream_failing_midway_records_the_failures_own_outcome() {
+    const LOGS: &str = "SELECT ts, body FROM logs";
+    const FIRST_OBJECT_ROWS: usize = 3;
+    for (gone, code, ended) in [
+        (
+            false,
+            tonic::Code::FailedPrecondition,
+            [Some("error"), Some("refused"), Some("budget_bytes")],
+        ),
+        (
+            true,
+            tonic::Code::Unavailable,
+            [Some("error"), Some("error"), None],
+        ),
+    ] {
+        let tenant = tenant_id("acme");
+        let faulted = Arc::new(ravel_object_store::fault::FaultStore::new(
+            MemoryStore::new(),
+            FaultPlan::empty(),
+        ));
+        let store: Arc<dyn ObjectStoreBackend> = Arc::clone(&faulted) as _;
+        let harness = receipt_harness(store, &tenant, &[]).await;
+        util::publish_logs(harness.store.as_ref(), &tenant, 0, &[100, 200, 300]).await;
+        let digest = http_digest(&harness.executor, &tenant, LOGS, FIRST_OBJECT_ROWS).await;
+        let (_, second) = util::publish_logs(harness.store.as_ref(), &tenant, 1, &[400, 500]).await;
+
+        let minted = harness
+            .get_flight_info("acme", LOGS)
+            .await
+            .expect("flight info");
+        let mut pinned = decoded_ticket(&harness.service, &minted);
+        assert_eq!(pinned.segments.len(), 2, "one pin per object");
+        if !gone {
+            // Either object fits; the two together are one byte over.
+            let both: u64 = pinned.segments.iter().map(|pin| pin.object_size).sum();
+            pinned.budgets = Some(ravel_query::RequestBudgets {
+                max_bytes_scanned: Some(ravel_query::ByteLimit::Bounded(both - 1)),
+                max_store_requests: None,
+                max_segments: None,
+            });
+        }
+        let ticket = signed_ticket(&harness.service, &pinned);
+
+        let gate = faulted.hold(Op::Get, Some(second.clone()), Occurrence::Nth(1));
+        let mut stream = harness
+            .do_get_stream("acme", &ticket)
+            .await
+            .expect("do get");
+        assert_eq!(pull_one_batch(&mut stream).await, FIRST_OBJECT_ROWS);
+        gate.wait_until_held(1).await;
+        if gone {
+            harness.store.delete(&second).await.expect("delete");
+        }
+        for id in gate.held() {
+            assert!(gate.release(id));
+        }
+        let status = stream
+            .next()
+            .await
+            .expect("an item")
+            .expect_err("the second object's read fails the statement");
+        assert_eq!(status.code(), code);
+
+        let row = one_audit_record(harness.store.as_ref(), &tenant).await;
+        assert_eq!(attrs(&row, ENDED), ended);
+        assert_eq!(
+            attrs(&row, RESULT),
+            [
+                Some("incomplete"),
+                Some("3"),
+                Some("3"),
+                Some(digest.as_str()),
+            ]
+        );
+    }
+}
+
+/// A deadline that passes while the server produces the first batch is a
+/// `timeout`; a ticket redeemed after its deadline is an `error`. A deadline
+/// that passes midway through the stream is the `error` of
+/// `a_flight_stream_failing_midway_records_an_incomplete_result`.
+///
+/// FLIP: failing the first-batch timeout with `SnapshotInvalidated` fails the
+/// first leg.
+#[tokio::test]
+async fn a_deadline_before_the_first_batch_records_timeout_unless_the_ticket_had_expired() {
+    let tenant = tenant_id("acme");
+    for (left_ns, code, outcome) in [
+        (50_000_000, tonic::Code::DeadlineExceeded, "timeout"),
+        (0, tonic::Code::Unavailable, "error"),
+    ] {
+        // The service's segment reads never complete, so only the deadline can
+        // end the run. The record is read back past the stall.
+        let inner: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let store: Arc<dyn ObjectStoreBackend> = StallingStore::new(Arc::clone(&inner));
+        let harness = receipt_harness(store, &tenant, &specs()).await;
+        let minted = harness
+            .get_flight_info("acme", QUERY)
+            .await
+            .expect("flight info reads no segment");
+        let mut pinned = decoded_ticket(&harness.service, &minted);
+        pinned.deadline_ns = NOW_NS + left_ns;
+        let ticket = signed_ticket(&harness.service, &pinned);
+        let Err(status) = harness.do_get_stream("acme", &ticket).await else {
+            panic!("the statement fails before it has a stream");
+        };
+        assert_eq!(status.code(), code);
+
+        let row = one_audit_record(inner.as_ref(), &tenant).await;
+        assert_eq!(attrs(&row, ENDED), [Some("error"), Some(outcome), None]);
+        assert_eq!(attrs(&row, RESULT), [Some("none"), None, None, None]);
+    }
+}
+
 /// A statement that fails before it has a stream records why, and what its
 /// ticket pinned: once for a segment that is gone, which is an error, and once
 /// for a budget the ticket carries, which is a refusal with its code. Neither
@@ -1893,16 +2031,7 @@ async fn a_flight_error_before_the_stream_records_its_outcome_and_the_ticket_rec
             .expect("flight info reads no segment");
         let mut pinned = decoded_ticket(&harness.service, &minted);
         pinned.budgets = budgets;
-        let ticket = Ticket::new(
-            TicketStatementQuery {
-                statement_handle: pinned
-                    .encode(harness.service.ticket_key())
-                    .expect("encode")
-                    .into(),
-            }
-            .as_any()
-            .encode_to_vec(),
-        );
+        let ticket = signed_ticket(&harness.service, &pinned);
         let Err(status) = harness.do_get_stream("acme", &ticket).await else {
             panic!("the statement fails before it has a stream");
         };

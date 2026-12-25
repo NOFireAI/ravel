@@ -50,9 +50,10 @@ pub enum ResultDigestError {
     Encode(#[from] ResultEncodeError),
 }
 
-/// The most rows of one result an audit receipt digests. The digest is made
-/// after the statement's deadline stops applying, so this is what bounds its
-/// time.
+/// The most rows of one result an audit receipt digests. A surface that
+/// buffers its result digests it after the statement's deadline stops
+/// applying, so there this is what bounds the digest's time. Flight SQL digests
+/// each batch during the stream, under the ticket's deadline.
 pub const RESULT_DIGEST_ROW_CAP: usize = 1_000_000;
 
 /// Digests record batches as they pass, keeping no row
