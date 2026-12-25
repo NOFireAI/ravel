@@ -3215,8 +3215,8 @@ store endpoint `--store-get-concurrency` is capped at 64, ADR-4203 decision
 `--promql-fetch-fanout` is not capped). `--fetch-concurrency`
 still sets all three together (source `legacy-flag` in the startup log);
 combining it with any of the three, or passing `0` to any of the four or to
-`--sql-aggregate-partition-count`, is a startup error naming the offending flag(s), raised before any fetcher,
-engine, or SQL session is constructed. See
+`--sql-aggregate-partition-count`, is a startup error naming the offending
+flag(s), raised before any fetcher, engine, or SQL session is constructed. See
 `docs/guides/operations/configuration.md` for the operator-facing flag
 reference.
 
@@ -3235,9 +3235,9 @@ naming the specific knob in the returned `EngineConfigError`.
 
 ### The aggregate partition count
 
-A statement on `/api/v1/sql` whose aggregates are all exact-typed plans at a
+A statement on `/api/v1/sql` whose aggregates are all exact-typed can plan at a
 second partition count (ADR-1195, aggregate partition amendment).
-`--sql-aggregate-partition-count` sets it. Without the flag it is 64 on a host
+`--sql-aggregate-partition-count` sets that count. Without the flag it is 64 on a host
 with exactly 16 cores and a derived `sql_partition_count`, capped at 32 on a
 loopback store, and equal to `sql_partition_count` everywhere else, where the
 rule changes no plan.

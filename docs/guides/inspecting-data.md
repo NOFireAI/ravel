@@ -945,8 +945,8 @@ differ from the HTTP endpoint's plan for data at the edges of the window.
   the server refuses a zero `--sql-partition-count`. A server can plan an
   aggregate statement at a second, larger count. Pass
   `--sql-aggregate-partitions` with the `value` of its
-  `setting="sql_aggregate_partition_count"` startup line to get the plan it runs
-  for such a statement on `/api/v1/sql`. Other statements keep the
+  `setting="sql_aggregate_partition_count"` startup line to plan such a statement
+  at the count `/api/v1/sql` gives it. Other statements keep the
   `--sql-partitions` count, and `--sql-aggregate-partitions 0` is refused before
   any store request. A tenant's durable typed attribute columns
   (`typed-attr-column set`) are read from its config record; columns declared

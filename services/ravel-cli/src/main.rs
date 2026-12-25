@@ -1285,9 +1285,9 @@ enum SqlCommand {
         /// The partition count of an exact-typed aggregate statement over
         /// `logs`, as the server's `--sql-aggregate-partition-count` sets it
         /// for its HTTP SQL endpoint. Pass the server's resolved value, which
-        /// its `sql_aggregate_partition_count` startup line gives, to print the
-        /// plan it runs. Unset plans every statement at the `--sql-partitions`
-        /// count. Zero is refused.
+        /// its `sql_aggregate_partition_count` startup line gives, to plan such
+        /// a statement at the same count. Unset plans every statement at the
+        /// `--sql-partitions` count. Zero is refused.
         #[arg(long)]
         sql_aggregate_partitions: Option<usize>,
     },
