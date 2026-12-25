@@ -976,6 +976,16 @@ impl RangedGatherer<'_> {
     /// all its cells cell-form. Each run column value is copied once per
     /// decoded value within the call.
     ///
+    /// The batch gets the structural checks of [`RunLogBatch::new_trusted`]
+    /// and no second pass over its content, which is checked as it is
+    /// gathered: a `Str` cell or run value that is not UTF-8 is left absent, a
+    /// dictionary cell is copied from the entry its id names, and a list or
+    /// map from `attrs_raw` is stored with the canonical bytes of the original
+    /// it keeps ([`RunLogBatch::new_trusted`] says where each check is). A
+    /// `body` or `severity_text` that is not UTF-8 refuses the call with
+    /// [`LogSegError::Corrupted`]; [`RunLogBatch::validate`] does not read
+    /// those two.
+    ///
     /// Refused with [`LogSegError::LimitExceeded`] for a range past
     /// [`StreamBlockRows::row_count`].
     pub fn gather_runs(

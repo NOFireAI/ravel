@@ -768,3 +768,7 @@ census of one log bucket").
   spill CPU (HIT against the 0.17 bar) and 0.095 as samples / 997 (MISS
   against the 0.10 floor). Page decode stayed within 0.05 and the output was
   identical.
+- [gather-content-pass-5422.md](gather-content-pass-5422.md): the run gather
+  without its second content pass (issue #5422), same command, another host.
+  Total spill CPU fell 0.045 us per input row (3.541 to 3.496), PARTIAL
+  against the 0.06 bar and the 0.03 floor, with identical output.

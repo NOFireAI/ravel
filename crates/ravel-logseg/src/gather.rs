@@ -660,7 +660,7 @@ impl<'b> BlockPlan<'b> {
         } else {
             self.gather_dynamic(rows, &mut out, Some(&plan))?
         };
-        let batch = RunLogBatch::new(
+        let batch = RunLogBatch::from_gather(
             out,
             plan.columns,
             plan.set_pairs,

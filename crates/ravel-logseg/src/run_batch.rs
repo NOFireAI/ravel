@@ -207,8 +207,48 @@ impl RunLogBatch {
     ///
     /// Only for bytes a reader can prove are bytes a writer produced from a
     /// batch it validated, such as a checksummed local spill read back by
-    /// the process that wrote it. [`Self::validate`] runs the skipped pass.
+    /// the process that wrote it, or for a producer whose content is valid by
+    /// construction. [`Self::validate`] runs the skipped pass.
+    ///
+    /// [`RangedGatherer::gather_runs`] is such a producer, and builds its
+    /// batch by the same checks. For each kind of content skipped here:
+    ///
+    /// - A `Str` cell or run value is checked as it is gathered: a plain page
+    ///   cell on each row, a dictionary entry when a row first takes it as a
+    ///   cell and when a run would take it run-form. One that is not UTF-8 is
+    ///   left absent. A `Str` value from `attrs_raw` was decoded as text.
+    /// - A nested cell is pushed by [`DynCells::push_value`], which stores the
+    ///   canonical bytes of the original it keeps. No run value is nested.
+    /// - A dictionary cell's bytes are copied from the batch dictionary entry
+    ///   its id names, and a value from elsewhere takes the id of an entry
+    ///   with its bytes.
+    ///
+    /// The tests of `rlog_run_gather` and of the gather run
+    /// [`Self::validate`] on the batches they gather.
+    ///
+    /// [`RangedGatherer::gather_runs`]: crate::ranged::RangedGatherer::gather_runs
     pub fn new_trusted(
+        cells: ColumnarLogBatch,
+        run_columns: Vec<RunColumn>,
+        set_pairs: Vec<(u32, u32)>,
+        set_ends: Vec<u32>,
+        run_sets: Vec<u32>,
+        run_ends: Vec<u32>,
+    ) -> Result<Self, RunBatchError> {
+        Self::build(
+            cells,
+            run_columns,
+            set_pairs,
+            set_ends,
+            run_sets,
+            run_ends,
+            false,
+        )
+    }
+
+    /// The batch of a run gather: the checks of [`Self::new_trusted`], whose
+    /// doc says why the gather's content needs no second pass.
+    pub(crate) fn from_gather(
         cells: ColumnarLogBatch,
         run_columns: Vec<RunColumn>,
         set_pairs: Vec<(u32, u32)>,
@@ -1221,6 +1261,34 @@ mod tests {
             "{e}"
         );
         mixed().validate().expect("a batch new built validates");
+    }
+
+    /// The gather's constructor makes the structural checks: a validity bitmap
+    /// one row short is refused, in the words [`RunLogBatch::new`] uses.
+    #[test]
+    fn from_gather_refuses_a_validity_bitmap_one_row_short() {
+        let mut b = four_rows();
+        let c = &mut b.dyn_columns[0];
+        let mut short = Bitmap::new();
+        (0..3).for_each(|r| short.push(c.validity.get(r)));
+        c.validity = short;
+        type Build = fn(
+            ColumnarLogBatch,
+            Vec<RunColumn>,
+            Vec<(u32, u32)>,
+            Vec<u32>,
+            Vec<u32>,
+            Vec<u32>,
+        ) -> Result<RunLogBatch, RunBatchError>;
+        for build in [RunLogBatch::from_gather as Build, RunLogBatch::new] {
+            let e = build(b.clone(), vec![], vec![], vec![0], vec![0], vec![4])
+                .expect_err("a short validity bitmap is refused")
+                .to_string();
+            assert!(
+                e.contains("validity describes 3 rows but num_rows is 4"),
+                "{e}"
+            );
+        }
     }
 
     #[test]
