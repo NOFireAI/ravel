@@ -5,6 +5,7 @@
 //! docs/catalog-and-mvcc.md, ADR-0001, ADR-0002, ADR-0010. Bounded mpsc
 //! everywhere; no task-per-sample; backpressure to the gateway.
 
+mod acked_rows;
 mod admission;
 mod attribution;
 mod budget;
@@ -46,6 +47,7 @@ mod storage_layout;
 mod value;
 mod write_gate;
 
+pub use acked_rows::{AckedLossCause, AckedRowCounters, AckedRowsSnapshot};
 pub use admission::{
     AdmissionController, AdmissionLimits, CountLimit, IdentityAdmission, RateLimit,
     RequestRejection, RequestRejectionReason, TenantUsage,

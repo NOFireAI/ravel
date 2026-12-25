@@ -251,7 +251,7 @@ pub struct SpanIngestRouter {
     pending_ack_budget: Arc<PendingAckBudget>,
     /// The write gate every shard actor's flush encode runs on, shared the same
     /// way. Written by [`SpanIngestRouter::with_write_gate`].
-    write_gate: WriteGateSlot,
+    pub(crate) write_gate: WriteGateSlot,
 }
 
 impl SpanIngestRouter {
@@ -693,6 +693,13 @@ impl SpanIngestRouter {
         let mut ack_rxs = Vec::with_capacity(shard_ids.len());
         for shard in shard_ids {
             let spans = by_shard.remove(&shard).unwrap_or_default();
+            // Raised before the enqueue, so the shard cannot write or lose the
+            // rows before the gauge holds them.
+            let unwritten = (mode == WriteMode::Buffered).then(|| {
+                self.metrics
+                    .acked_rows()
+                    .raise_unwritten(spans.len() as u64)
+            });
             let (ack, arrival) = match mode {
                 WriteMode::Strict | WriteMode::StrictArrival => {
                     let (tx, rx) = oneshot::channel();
@@ -716,6 +723,9 @@ impl SpanIngestRouter {
                 // landed.
                 self.mark_shard_dead(&set[shard as usize]);
                 return Err(SpanWriteError::ShardUnavailable);
+            }
+            if let Some(unwritten) = unwritten {
+                unwritten.enqueued();
             }
             // The message is now in the shard's channel: count it as enqueued.
             // The actor counts it processed when it pulls it, so
@@ -1523,6 +1533,107 @@ mod tests {
                 .expect("the shard survives and the next write commits");
             assert_eq!(router.metrics().snapshot().flush_gate_faults, 1);
         }
+    }
+
+    /// A one-shard router whose shard's mailbox holds one message and never
+    /// flushes on its own.
+    fn one_slot_router() -> SpanIngestRouter {
+        SpanIngestRouter::new(
+            IngestConfig {
+                shard_count: 1,
+                channel_depth: 1,
+                max_flush_delay: Duration::from_secs(3600),
+                max_flush_delay_idle: Duration::from_secs(3600),
+                flush_tick: Duration::from_secs(3600),
+                ..IngestConfig::default()
+            },
+            Arc::new(MemoryStore::new()),
+            Arc::new(SystemClock),
+            Arc::new(PendingAckBudget::new(0)),
+        )
+    }
+
+    fn spans(rows: u8) -> Vec<NormalizedSpan> {
+        (0..rows)
+            .map(|i| norm_span(trace_id(1), i + 1, 1_000))
+            .collect()
+    }
+
+    /// The gauge of rows acknowledged and not yet written rises before the
+    /// enqueue and falls again when the request future is dropped while it
+    /// waits on a full mailbox. The actor shares the test's thread, so it
+    /// takes nothing between the first write's enqueue and the drop.
+    #[tokio::test]
+    async fn a_buffered_write_dropped_on_a_full_mailbox_lowers_the_unwritten_gauge() {
+        let router = one_slot_router();
+        let write = |rows| {
+            router.write(
+                TenantId::new("acme"),
+                spans(rows),
+                WriteMode::Buffered,
+                Duration::from_secs(30),
+            )
+        };
+        write(3).await.expect("the mailbox had room");
+        assert_eq!(router.metrics().acked_rows().unwritten_signed(), 3);
+
+        let mut waiting = Box::pin(write(4));
+        assert!(
+            futures::poll!(waiting.as_mut()).is_pending(),
+            "the mailbox is full"
+        );
+        assert_eq!(
+            router.metrics().acked_rows().unwritten_signed(),
+            7,
+            "raised before the enqueue completes"
+        );
+        drop(waiting);
+        assert_eq!(router.metrics().acked_rows().unwritten_signed(), 3);
+
+        router.flush_all().await;
+        let snap = router.metrics_snapshot();
+        assert_eq!(snap.buffered_spans_total, 3, "the shard never got the rest");
+        assert_eq!(snap.acked_rows, Default::default());
+        assert_eq!(router.metrics().acked_rows().unwritten_signed(), 0);
+        router.shutdown().await;
+    }
+
+    /// The gauge falls again when the enqueue returns an error: the shard
+    /// closes its mailbox while the buffered write waits for room. The strict
+    /// write queued ahead of it takes the slot the actor frees by receiving
+    /// `Shutdown`, so the buffered write is still waiting at the close.
+    #[tokio::test]
+    async fn a_buffered_write_whose_enqueue_fails_lowers_the_unwritten_gauge() {
+        let router = one_slot_router();
+        let tenant = TenantId::new("acme");
+        let set = router
+            .active_set(tenant.hash(), SystemClock.now_ns())
+            .await
+            .expect("active set");
+        let (done, answered) = oneshot::channel();
+        assert!(
+            set[0].tx.try_send(SpanShardMsg::Shutdown { done }).is_ok(),
+            "the mailbox had room"
+        );
+        let write =
+            |rows, mode| router.write(tenant.clone(), spans(rows), mode, Duration::from_secs(30));
+        let mut strict = Box::pin(write(2, WriteMode::Strict));
+        assert!(futures::poll!(strict.as_mut()).is_pending());
+        assert_eq!(
+            router.metrics().acked_rows().unwritten_signed(),
+            0,
+            "a strict write is not acknowledged before its commit"
+        );
+        let mut buffered = Box::pin(write(4, WriteMode::Buffered));
+        assert!(futures::poll!(buffered.as_mut()).is_pending());
+        assert_eq!(router.metrics().acked_rows().unwritten_signed(), 4);
+
+        let (strict, buffered) = tokio::join!(strict, buffered);
+        assert!(matches!(strict, Err(SpanWriteError::ShardUnavailable)));
+        assert!(matches!(buffered, Err(SpanWriteError::ShardUnavailable)));
+        answered.await.expect("Shutdown answered");
+        assert_eq!(router.metrics().acked_rows().unwritten_signed(), 0);
+        assert_eq!(router.metrics_snapshot().acked_rows, Default::default());
     }
 
     async fn stored_objects(store: &dyn ObjectStoreBackend) -> Vec<(String, Vec<u8>)> {
