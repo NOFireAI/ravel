@@ -499,12 +499,13 @@ schemas are untouched: the key travels only as transport metadata.
 A keyed request that sends no `x-ravel-ingest-mode` header is strict under
 any `--default-ingest-mode` (ADR-5361 decision 3), because only a strict
 write records the marker below; a keyed request that names `buffered` is
-buffered and writes no marker, unless `--required-ingest-mode strict` makes it
-strict, when it writes the marker like any strict keyed request. The one exception is a retry: the marker
+buffered and writes no marker. The one exception is a retry: the marker
 lookup runs in every mode, so a request that names `buffered` under a key
 whose marker already exists replays the stored receipt, and its response
-says `strict`. Metrics and OTAP requests take the same rule,
-though neither writes a marker.
+says `strict`. Under `--required-ingest-mode strict` a keyed request that
+names `buffered` is strict, and on logs and traces it writes the marker.
+Metrics and OTAP requests take the same rules, though neither writes a
+marker.
 
 **Ordering guarantee.** For a keyed request the gateway writes the
 idempotency marker *after* the data is durably committed and *before* the
