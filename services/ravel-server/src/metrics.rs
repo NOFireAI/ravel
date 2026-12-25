@@ -5593,6 +5593,23 @@ fn render_shutdown_family(out: &mut String, mode: Mode, drain_overrun_total: u64
     );
 }
 
+/// The `ravel_log_lines_dropped_total` counter (ADR-3853 F2), read from the
+/// process's diagnostic log queue. Rendered in every mode.
+fn render_log_lines_dropped_family(out: &mut String, mode: Mode, lines_dropped_total: u64) {
+    write_header(
+        out,
+        "ravel_log_lines_dropped_total",
+        "Diagnostic log lines this process did not write to stdout, monotonic: the bounded log queue was full, stdout returned an error, or the drain at exit ran out of time. A dropped line can be of any level, ERROR included.",
+        "counter",
+    );
+    write_sample(
+        out,
+        "ravel_log_lines_dropped_total",
+        &[Label::Mode(mode)],
+        lines_dropped_total,
+    );
+}
+
 #[cfg(feature = "agents")]
 fn agents_store_phase_name(phase: ravel_agents_store::counters::Phase) -> &'static str {
     use ravel_agents_store::counters::Phase;
@@ -11501,6 +11518,7 @@ pub fn render(
         crate::store_probe::probe_last_run_unix_ns(),
     );
     render_shutdown_family(&mut out, mode, crate::drain_overrun_total());
+    render_log_lines_dropped_family(&mut out, mode, crate::diagnostic_log::lines_dropped_total());
     render_bucket_protection_family(
         &mut out,
         mode,

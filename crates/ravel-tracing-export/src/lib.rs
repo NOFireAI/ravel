@@ -1,9 +1,11 @@
 //! Subscriber construction shared by `ravel-server` and `ravel-operator`
-//! (ADR-0060). One entry point, [`init`], is the single subscriber
-//! construction each binary calls instead of an inline
-//! `tracing_subscriber::fmt()...init()`.
+//! (ADR-0060). A binary calls one of two entry points instead of an inline
+//! `tracing_subscriber::fmt()...init()`: [`init`], whose `fmt` layer writes
+//! to stdout on the calling thread, or [`init_queued`], whose `fmt` layer
+//! hands each line to a bounded queue that one thread writes out
+//! ([`LogQueue`], ADR-3853 F2). The two differ only in that writer.
 //!
-//! With `otlp: None` it installs exactly today's bare `fmt` subscriber: same
+//! With `otlp: None`, [`init`] installs exactly today's bare `fmt` subscriber: same
 //! output, same behavior, no OTLP object constructed and no export attempted
 //! (ADR-0060 decision 1). With `otlp: Some(_)` it installs a `Registry` gated
 //! by one `EnvFilter` with two layers under it, the same `fmt` layer plus a
@@ -12,6 +14,7 @@
 //! blocks the span-emitting caller (decision 6); [`ExportGuard`] flushes
 //! buffered spans on a clean shutdown (decision 7).
 
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -23,8 +26,13 @@ use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanExporter};
 use tracing::Dispatch;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+
+mod queue;
+
+pub use queue::{DrainOutcome, LogQueue, QUEUE_MAX_BYTES, QUEUE_MAX_LINES};
 
 /// Everything the OTLP trace exporter needs, all supplied by the caller so
 /// this crate stays ignorant of Ravel's own types (ADR-0060 decision 5). The
@@ -41,7 +49,7 @@ pub struct OtlpExportConfig {
     pub mode: String,
 }
 
-/// The value [`init`] returns. Its [`Drop`], or an explicit [`ExportGuard::flush`],
+/// The guard [`init`] and [`init_queued`] return. Its [`Drop`], or an explicit [`ExportGuard::flush`],
 /// shuts the tracer provider down, flushing any spans the
 /// `BatchSpanProcessor` still holds (ADR-0060 decision 7). On the `otlp: None`
 /// path it owns nothing and dropping it is a no-op.
@@ -79,7 +87,48 @@ impl Drop for ExportGuard {
 /// whatever the log stream admits is exactly what export ships, with no
 /// second verbosity knob to drift.
 pub fn init(filter: EnvFilter, otlp: Option<OtlpExportConfig>) -> ExportGuard {
-    let (dispatch, guard, degraded) = build(filter, otlp);
+    install(build(filter, otlp, std::io::stdout))
+}
+
+/// [`init`] for a caller whose threads must not wait on stdout (ADR-3853 F2):
+/// the `fmt` layer hands each formatted line to a bounded in-process queue,
+/// and one thread writes the queue to stdout. A line that does not fit is
+/// dropped and counted.
+///
+/// The returned [`LogQueue`] reads the dropped-line count and drains the
+/// queue. Nothing drains it on its own: a process that exits without calling
+/// [`LogQueue::drain`] loses whatever is still queued.
+///
+/// # Errors
+///
+/// The writer thread could not be started. No subscriber is installed then.
+pub fn init_queued(
+    filter: EnvFilter,
+    otlp: Option<OtlpExportConfig>,
+) -> std::io::Result<(ExportGuard, LogQueue)> {
+    init_queued_to(filter, otlp, std::io::stdout())
+}
+
+/// [`init_queued`] with the sink supplied by the caller, so a test can block
+/// or capture it.
+///
+/// # Errors
+///
+/// As [`init_queued`].
+pub fn init_queued_to(
+    filter: EnvFilter,
+    otlp: Option<OtlpExportConfig>,
+    sink: impl Write + Send + 'static,
+) -> std::io::Result<(ExportGuard, LogQueue)> {
+    let queue = LogQueue::start(sink)?;
+    let guard = install(build(filter, otlp, queue.clone()));
+    Ok((guard, queue))
+}
+
+/// A subscriber not yet installed, its guard, and why export was degraded.
+type Built = (Dispatch, ExportGuard, Option<String>);
+
+fn install((dispatch, guard, degraded): Built) -> ExportGuard {
     dispatch.init();
     // A failed exporter build degrades to the fmt-only subscriber rather than
     // refusing startup: trace export is a best-effort debugging aid, not a
@@ -97,13 +146,18 @@ pub fn init(filter: EnvFilter, otlp: Option<OtlpExportConfig>) -> ExportGuard {
 /// optional degradation reason, without installing it. [`init`] installs the
 /// returned dispatch globally; tests scope it with
 /// `tracing::subscriber::with_default` so several can run in one binary
-/// without fighting over the single global default.
-fn build(
-    filter: EnvFilter,
-    otlp: Option<OtlpExportConfig>,
-) -> (Dispatch, ExportGuard, Option<String>) {
+/// without fighting over the single global default. `writer` is where the
+/// `fmt` layer writes.
+fn build<W>(filter: EnvFilter, otlp: Option<OtlpExportConfig>, writer: W) -> Built
+where
+    W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+{
     let Some(config) = otlp else {
-        return (fmt_only(filter), ExportGuard { provider: None }, None);
+        return (
+            fmt_only(filter, writer),
+            ExportGuard { provider: None },
+            None,
+        );
     };
 
     let provider = match build_provider(&config) {
@@ -112,7 +166,7 @@ fn build(
         // `filter` is still owned here and moves into the fmt subscriber.
         Err(err) => {
             return (
-                fmt_only(filter),
+                fmt_only(filter, writer),
                 ExportGuard { provider: None },
                 Some(err.to_string()),
             );
@@ -126,7 +180,7 @@ fn build(
     // drift.
     let subscriber = tracing_subscriber::registry()
         .with(filter)
-        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_subscriber::fmt::layer().with_writer(writer))
         .with(otel_layer);
     (
         Dispatch::new(subscriber),
@@ -139,10 +193,19 @@ fn build(
 
 /// The bare `fmt` subscriber as a [`Dispatch`] (ADR-0060 decision 1).
 /// `.finish()` builds the same subscriber a plain
-/// `tracing_subscriber::fmt()...init()` installs, so the log path is
-/// unchanged and no OTLP object is constructed.
-fn fmt_only(filter: EnvFilter) -> Dispatch {
-    Dispatch::new(tracing_subscriber::fmt().with_env_filter(filter).finish())
+/// `tracing_subscriber::fmt()...init()` installs, writing to `writer`
+/// ([`init`] passes `std::io::stdout`, that subscriber's own default), and no
+/// OTLP object is constructed.
+fn fmt_only<W>(filter: EnvFilter, writer: W) -> Dispatch
+where
+    W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+{
+    Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(writer)
+            .finish(),
+    )
 }
 
 /// Build the OTLP/gRPC tracer provider with a `BatchSpanProcessor` (decisions

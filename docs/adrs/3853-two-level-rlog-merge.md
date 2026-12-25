@@ -5312,7 +5312,8 @@ run, the low-priority pool has no pd-balanced run, and the `h4` loss at
 stdout layer hands each formatted line to a bounded in-process queue, and
 one writer thread drains it. When the queue is full the line is dropped
 and `ravel_log_lines_dropped_total` counts it. The process drains the queue
-at shutdown, inside `--shutdown-timeout`. The writer is local code: the
+at shutdown, inside `--shutdown-timeout` (the log drain correction below
+states the bound that holds). The writer is local code: the
 workspace has no `tracing-appender`, and this adds no dependency.
 
 The queue is something the caller of `ravel_tracing_export::init` asks
@@ -5599,6 +5600,35 @@ has measured it.
 - `a_unit_spills_at_the_default_group_memory_and_at_the_flags`
   (`services/ravel-server/tests/maintain_unit_cost_e2e.rs`): a running server
   builds a unit at 512 MiB with no flag and at 256 MiB with the flag.
+
+## Correction (2026-12-25): the log drain correction, the log queue's drain takes no time from the ingest drain (#5383)
+
+<!-- amendment-applies: sections="Amendment (2026-12-25): the foreground protection amendment, the scratch punch is its own setting, diagnostic logs cannot block, and a stated rule picks the default (#5329)" pointer="log drain correction" -->
+
+This is the log drain correction. It changes one sentence in F2 of the
+foreground protection amendment: that the process drains the log queue
+"inside `--shutdown-timeout`".
+
+The ingest drain can need the whole timeout. It flushes acknowledged
+buffered rows to object storage, and `docs/consistency-model.md` bounds it by
+`--shutdown-timeout`. A share set aside for log lines would lose the rows of
+a flush that needs that share.
+
+**The rule now.** With T for `--shutdown-timeout`, the ingest drain keeps
+all of T. The log queue's drain ends when the queue is empty, and at the
+latest at the later of these two instants:
+
+- the start of the shutdown plus T;
+- the return of the server's shutdown work, the stop of the health listener
+  included, plus the smaller of 1 second and T/25.
+
+A shutdown that ends early leaves the rest of T to the log queue. One that
+used all of T still gets the short time of the second instant for its last
+lines, so the process can exit that much after T. A startup that is refused
+has the short time alone. A drain that reaches its deadline gives up and
+counts the lines it left, as F2 has it.
+
+The rest of F2 stands.
 
 ## Correction (2026-12-25): the allocated scratch correction, the peak is the same under every punch value (#5385)
 

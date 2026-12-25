@@ -38,6 +38,7 @@ pub mod count_index_metrics;
 pub mod cpu_gates;
 #[cfg(feature = "sql")]
 pub mod declared_columns;
+pub mod diagnostic_log;
 pub mod distrib;
 #[cfg(test)]
 mod erasure_e2e;
@@ -6064,6 +6065,12 @@ mod shutdown_drain_tests {
              got {:?}",
             worst_case + TRACE_EXPORTER_FLUSH_CAP,
         );
+        // `main` drains the diagnostic log queue beside that flush, and gives
+        // the drain less than the flush's cap, so it adds nothing to 32.5s.
+        // Without a trace endpoint it is the last step: 28.5s.
+        let log_drain = diagnostic_log::exit_drain_budget(DEFAULT_SHUTDOWN_TIMEOUT);
+        assert!(log_drain < TRACE_EXPORTER_FLUSH_CAP);
+        assert_eq!(worst_case + log_drain, Duration::from_millis(28_500));
     }
 }
 
