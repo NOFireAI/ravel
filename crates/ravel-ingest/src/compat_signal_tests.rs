@@ -67,7 +67,7 @@ impl Clock for FixedClock {
     }
 }
 
-struct CompatTestClock(AtomicI64);
+pub(crate) struct CompatTestClock(pub(crate) AtomicI64);
 
 impl CompatClock for CompatTestClock {
     fn now_unix_ns(&self) -> i64 {
@@ -231,7 +231,7 @@ async fn no_policy_publishes_the_parents_log_and_span_bytes() {
 /// `sys/compat` at epoch 1 naming each family's `CURRENT`; a policy over a
 /// view that read it, with `family`'s baseline lowered one below `CURRENT`
 /// so `CURRENT` is above the baseline and needs the bucket fence.
-async fn above_baseline(
+pub(crate) async fn above_baseline(
     tenant: &TenantId,
     signal: Signal,
     family: FormatFamily,

@@ -57,6 +57,7 @@ use tokio::task::JoinSet;
 use tokio::time::Duration;
 use uuid::Uuid;
 
+use crate::acked_rows::{AckedLossCause, AckedRuns};
 use crate::budget::{BufferBudgetCeiling, IngestByteCharge};
 use crate::clock::Clock;
 use crate::compat::{
@@ -111,6 +112,8 @@ pub(crate) enum SpanShardMsg {
     HandBack {
         tenant: TenantId,
         spans: Vec<NormalizedSpan>,
+        /// How each of `spans` was acknowledged, in the same order.
+        acked: AckedRuns,
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
     },
@@ -204,6 +207,10 @@ fn to_rspan_record(span: NormalizedSpan) -> SpanRecord {
 #[derive(Default)]
 struct SpanTenantBuf {
     spans: Vec<NormalizedSpan>,
+    /// How each of `spans` was acknowledged, in the same order (ADR-5479
+    /// decision 5). `waiters` cannot say it: a strict waiter can be answered
+    /// while its spans stay buffered.
+    acked: AckedRuns,
     est_bytes: usize,
     /// Estimated bytes the object this buffer's flush writes will hold, the
     /// size trigger's own figure (issue #1305, [`est_span_object_bytes`]).
@@ -240,10 +247,12 @@ impl SpanTenantBuf {
     fn absorb(
         &mut self,
         spans: Vec<NormalizedSpan>,
+        acked: AckedRuns,
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
     ) {
         self.merge_unstamped(spans);
+        self.acked.append(acked);
         self.charges.extend(charges);
         arrival.fold_into(
             &mut self.oldest_arrival_ns,
@@ -264,16 +273,19 @@ impl SpanTenantBuf {
         });
     }
 
-    /// Appends `spans` to this buffer and returns the estimated byte cost
-    /// added (per [`est_span_bytes`]). Like the log buffer and unlike the
-    /// metrics one this never fails: there is no identity check to reject on.
-    fn merge(&mut self, spans: Vec<NormalizedSpan>, arrival_ns: i64) -> usize {
+    /// Appends one write's `spans` to this buffer, `buffered` when the write
+    /// carried no ack, and returns the estimated byte cost added (per
+    /// [`est_span_bytes`]). Like the log buffer and unlike the metrics one
+    /// this never fails: there is no identity check to reject on.
+    fn merge(&mut self, spans: Vec<NormalizedSpan>, buffered: bool, arrival_ns: i64) -> usize {
         self.note_arrival(arrival_ns);
+        self.acked.push(spans.len() as u64, buffered);
         self.merge_unstamped(spans)
     }
 
-    /// [`Self::merge`] without the arrival stamp, for handed-back spans whose
-    /// arrival bookkeeping travels with them ([`HandBackArrival`]).
+    /// [`Self::merge`] without the arrival stamp and the acknowledgement
+    /// runs, for handed-back spans, which bring both with them
+    /// ([`HandBackArrival`], [`AckedRuns`]).
     fn merge_unstamped(&mut self, spans: Vec<NormalizedSpan>) -> usize {
         let bytes_added: usize = spans.iter().map(est_span_bytes).sum();
         let object_bytes_added: usize = spans.iter().map(est_span_object_bytes).sum();
@@ -324,6 +336,8 @@ struct SpanPinnedFlush {
     min_ingest_ts_ns: i64,
     max_ingest_ts_ns: i64,
     spans: Vec<NormalizedSpan>,
+    /// How many of `spans` were acknowledged in buffered mode.
+    buffered_rows: u64,
     /// The buffer's `est_bytes`, which sizes the encode against the write
     /// gate's inline floor.
     input_bytes: u64,
@@ -352,6 +366,7 @@ impl SpanFlushCtx {
             min_ingest_ts_ns,
             max_ingest_ts_ns,
             spans,
+            buffered_rows,
             input_bytes,
             waiters,
             charges,
@@ -360,7 +375,7 @@ impl SpanFlushCtx {
         // The version was chosen at permit grant (ADR-4233 decision 2); with
         // no activation policy it is `WriteVersion::CURRENT`.
         let Ok(write_version) = WriteVersion::new(grant.version()) else {
-            self.refuse_compat(tenant_hash, waiters, grant.unencodable());
+            self.refuse_compat(tenant_hash, buffered_rows, waiters, grant.unencodable());
             drop(charges);
             return;
         };
@@ -407,6 +422,7 @@ impl SpanFlushCtx {
             Some(Err(err)) => {
                 // Gate fault: see `GATE_DEADLINE_MESSAGE`.
                 self.metrics.record_flush_gate_fault();
+                self.lose(tenant_hash, AckedLossCause::GateFault, buffered_rows);
                 tracing::error!(
                     shard = self.shard,
                     error = %err,
@@ -418,6 +434,7 @@ impl SpanFlushCtx {
             None => {
                 // Deadline: see `GATE_DEADLINE_MESSAGE`.
                 self.metrics.record_abandoned_queue_deadline();
+                self.lose(tenant_hash, AckedLossCause::QueueDeadline, buffered_rows);
                 self.ack_waiters(
                     waiters,
                     Err(SpanWriteError::Abandoned(GATE_DEADLINE_MESSAGE.into())),
@@ -433,6 +450,7 @@ impl SpanFlushCtx {
             Ok(encoded) => encoded,
             Err(e) => {
                 self.metrics.record_abandoned_input_rejected();
+                self.lose(tenant_hash, AckedLossCause::InputRejected, buffered_rows);
                 self.ack_waiters(waiters, Err(SpanWriteError::SegmentBuild(e.to_string())));
                 return;
             }
@@ -451,6 +469,7 @@ impl SpanFlushCtx {
             Ok(k) => k,
             Err(e) => {
                 self.metrics.record_abandoned_input_rejected();
+                self.lose(tenant_hash, AckedLossCause::InputRejected, buffered_rows);
                 self.ack_waiters(waiters, Err(SpanWriteError::SegmentBuild(e.to_string())));
                 return;
             }
@@ -468,7 +487,7 @@ impl SpanFlushCtx {
             )
             .await
         {
-            self.refuse_compat(tenant_hash, waiters, refused);
+            self.refuse_compat(tenant_hash, buffered_rows, waiters, refused);
             return;
         }
 
@@ -478,11 +497,12 @@ impl SpanFlushCtx {
         {
             Ok(()) => {}
             Err(PutAbort::Refused(refused)) => {
-                self.refuse_compat(tenant_hash, waiters, refused);
+                self.refuse_compat(tenant_hash, buffered_rows, waiters, refused);
                 return;
             }
             Err(PutAbort::Exhausted) => {
                 self.metrics.record_abandoned_retry_exhausted();
+                self.lose(tenant_hash, AckedLossCause::RetryExhausted, buffered_rows);
                 self.ack_waiters(
                     waiters,
                     Err(SpanWriteError::Abandoned(
@@ -516,6 +536,7 @@ impl SpanFlushCtx {
             Ok(r) => r,
             Err(e) => {
                 self.metrics.record_abandoned_input_rejected();
+                self.lose(tenant_hash, AckedLossCause::InputRejected, buffered_rows);
                 self.ack_waiters(waiters, Err(SpanWriteError::SegmentBuild(e.to_string())));
                 return;
             }
@@ -527,13 +548,15 @@ impl SpanFlushCtx {
                 // tenant (ADR-0076 decision 2, success-time). `tenant_hash` is
                 // `Copy` and untouched by the commit-record build above.
                 self.metrics.record_flush_puts(tenant_hash);
+                self.metrics.acked_rows().record_written(buffered_rows);
                 self.ack_waiters(waiters, Ok(token));
             }
             Err(PutAbort::Refused(refused)) => {
-                self.refuse_compat(tenant_hash, waiters, refused);
+                self.refuse_compat(tenant_hash, buffered_rows, waiters, refused);
             }
             Err(PutAbort::Exhausted) => {
                 self.metrics.record_abandoned_retry_exhausted();
+                self.lose(tenant_hash, AckedLossCause::RetryExhausted, buffered_rows);
                 // NoPublishAfterAbandon is deliberately metrics-shard only (see
                 // the same note in `log_shard.rs`): a logs/spans flush in flight
                 // when a write times out can land past the seal on correct code,
@@ -547,6 +570,18 @@ impl SpanFlushCtx {
                 );
             }
         }
+    }
+
+    /// Counts the `buffered_rows` of one dropped flush or buffer of `tenant`
+    /// under `cause` (ADR-5479 decision 5).
+    fn lose(&self, tenant: TenantHash, cause: AckedLossCause, buffered_rows: u64) {
+        self.metrics.acked_rows().record_lost(
+            Signal::Spans,
+            self.shard,
+            tenant,
+            cause,
+            buffered_rows,
+        );
     }
 
     /// Acks exactly this flush's own waiters with exactly this flush's own
@@ -566,9 +601,14 @@ impl SpanFlushCtx {
     /// and its byte charges are dropped, refunding the ADR-0069 budget.
     fn abandon_in_queue(&self, pinned: SpanPinnedFlush) {
         let SpanPinnedFlush {
-            waiters, charges, ..
+            tenant_hash,
+            buffered_rows,
+            waiters,
+            charges,
+            ..
         } = pinned;
         self.metrics.record_abandoned_queue_deadline();
+        self.lose(tenant_hash, AckedLossCause::QueueDeadline, buffered_rows);
         self.ack_waiters(
             waiters,
             Err(SpanWriteError::Abandoned(
@@ -584,9 +624,14 @@ impl SpanFlushCtx {
     /// charges are dropped.
     fn abandon_hour_bound(&self, pinned: SpanPinnedFlush) {
         let SpanPinnedFlush {
-            waiters, charges, ..
+            tenant_hash,
+            buffered_rows,
+            waiters,
+            charges,
+            ..
         } = pinned;
         self.metrics.record_abandoned_hour_bound();
+        self.lose(tenant_hash, AckedLossCause::HourBound, buffered_rows);
         self.ack_waiters(
             waiters,
             Err(SpanWriteError::Abandoned(
@@ -597,15 +642,18 @@ impl SpanFlushCtx {
     }
 
     /// Fails a flush the activation policy refused (ADR-4233), with nothing
-    /// of it stored: counted under its reason, and its waiters acked with the
-    /// refusal. The caller drops the flush's byte charges.
+    /// of it committed: counted under its reason, its `buffered_rows` counted
+    /// as lost, and its waiters acked with the refusal. The caller drops the
+    /// flush's byte charges.
     fn refuse_compat(
         &self,
         tenant_hash: TenantHash,
+        buffered_rows: u64,
         waiters: Vec<SpanAck>,
         refused: CompatPublishRefusal,
     ) {
         self.metrics.record_compat_refused(refused.reason());
+        self.lose(tenant_hash, AckedLossCause::CompatRefused, buffered_rows);
         warn_publish_refused(Signal::Spans, Some(self.shard), tenant_hash, &refused);
         self.ack_waiters(waiters, Err(SpanWriteError::CompatRefused(refused)));
     }
@@ -615,11 +663,12 @@ impl SpanFlushCtx {
     fn abandon_compat(&self, pinned: SpanPinnedFlush, refused: CompatPublishRefusal) {
         let SpanPinnedFlush {
             tenant_hash,
+            buffered_rows,
             waiters,
             charges,
             ..
         } = pinned;
-        self.refuse_compat(tenant_hash, waiters, refused);
+        self.refuse_compat(tenant_hash, buffered_rows, waiters, refused);
         drop(charges);
     }
 
@@ -628,11 +677,13 @@ impl SpanFlushCtx {
     fn abandon_below_floor(&self, pinned: SpanPinnedFlush, refused: BelowFormatFloor) {
         let SpanPinnedFlush {
             tenant_hash,
+            buffered_rows,
             waiters,
             charges,
             ..
         } = pinned;
         warn_flush_refused(Signal::Spans, self.shard, tenant_hash, &refused);
+        self.lose(tenant_hash, AckedLossCause::FormatFloor, buffered_rows);
         self.ack_waiters(waiters, Err(SpanWriteError::BelowFormatFloor(refused)));
         drop(charges);
     }
@@ -978,8 +1029,15 @@ impl SpanShardActor {
                                 self.clock.now_ns().saturating_sub(started_ns).max(0) as u64;
                             self.metrics.record_shard_processed(self.shard, on_actor_ns);
                         }
-                        Some(SpanShardMsg::HandBack { tenant, spans, charges, arrival }) => {
-                            self.handle_hand_back(tenant, spans, charges, arrival).await;
+                        Some(SpanShardMsg::HandBack {
+                            tenant,
+                            spans,
+                            acked,
+                            charges,
+                            arrival,
+                        }) => {
+                            self.handle_hand_back(tenant, spans, acked, charges, arrival)
+                                .await;
                         }
                         Some(SpanShardMsg::FlushNow { done }) => {
                             // Not a teardown: this arm does not break, so the
@@ -1044,10 +1102,11 @@ impl SpanShardActor {
                 SpanShardMsg::HandBack {
                     tenant,
                     spans,
+                    acked,
                     charges,
                     arrival,
                 } => {
-                    self.absorb_spans(&tenant, spans, charges, arrival);
+                    self.absorb_spans(&tenant, spans, acked, charges, arrival);
                 }
                 other => unprocessed.push(other),
             }
@@ -1074,7 +1133,7 @@ impl SpanShardActor {
         let spans_len = spans.len() as u64;
 
         let buf = self.tenants.entry(tenant.clone()).or_default();
-        let bytes_added = buf.merge(spans, arrival_ns);
+        let bytes_added = buf.merge(spans, ack.is_none(), arrival_ns);
         // The spans are now buffered: hold their budget charge with the buffer
         // until it flushes (ADR-0069).
         if let Some(charge) = charge {
@@ -1115,10 +1174,11 @@ impl SpanShardActor {
         &mut self,
         tenant: TenantId,
         spans: Vec<NormalizedSpan>,
+        acked: AckedRuns,
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
     ) {
-        let buf = self.absorb_spans(&tenant, spans, charges, arrival);
+        let buf = self.absorb_spans(&tenant, spans, acked, charges, arrival);
         let (flush_est_bytes, est_bytes) = (buf.flush_est_bytes, buf.est_bytes);
         let should_flush = size_trigger_fires(
             flush_est_bytes,
@@ -1139,11 +1199,12 @@ impl SpanShardActor {
         &mut self,
         tenant: &TenantId,
         spans: Vec<NormalizedSpan>,
+        acked: AckedRuns,
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
     ) -> &mut SpanTenantBuf {
         let buf = self.tenants.entry(tenant.clone()).or_default();
-        buf.absorb(spans, charges, arrival);
+        buf.absorb(spans, acked, charges, arrival);
         buf
     }
 
@@ -1189,6 +1250,7 @@ impl SpanShardActor {
         );
         let SpanTenantBuf {
             spans,
+            acked,
             oldest_arrival_ns,
             min_ingest_ts_ns,
             max_ingest_ts_ns,
@@ -1203,21 +1265,27 @@ impl SpanShardActor {
             min_ingest_ts_ns,
             max_ingest_ts_ns,
         };
-        let mut by_target: HashMap<u32, Vec<NormalizedSpan>> = HashMap::new();
+        let mut by_target: HashMap<u32, (Vec<NormalizedSpan>, AckedRuns)> = HashMap::new();
+        let mut row_flags = acked.row_flags();
         for span in spans {
-            by_target
+            let (part, part_acked) = by_target
                 .entry(shard_for_span(&span.trace_id, count))
-                .or_default()
-                .push(span);
+                .or_default();
+            part.push(span);
+            // The runs cover every span, so there is a flag for each; driven
+            // by the spans, a missing one could cost a count and not a span.
+            part_acked.push(1, row_flags.next().unwrap_or(false));
         }
         let wait = self.scope.may_wait_on(count);
         let mut delivered = false;
         let mut kept: Option<SpanTenantBuf> = None;
         let mut target_dead = false;
         for (target, tx) in targets.into_iter().zip(senders) {
+            let (spans, acked) = by_target.remove(&target).unwrap_or_default();
             let msg = SpanShardMsg::HandBack {
                 tenant: tenant.clone(),
-                spans: by_target.remove(&target).unwrap_or_default(),
+                spans,
+                acked,
                 charges: charges.clone(),
                 arrival,
             };
@@ -1228,6 +1296,7 @@ impl SpanShardActor {
             target_dead |= refused.closed;
             let SpanShardMsg::HandBack {
                 spans,
+                acked,
                 charges: returned,
                 ..
             } = refused.msg
@@ -1241,7 +1310,7 @@ impl SpanShardActor {
                 mismatch_held_since_ns,
                 ..SpanTenantBuf::default()
             })
-            .absorb(spans, charges, arrival);
+            .absorb(spans, acked, charges, arrival);
         }
         HandedBack {
             delivered,
@@ -1317,6 +1386,11 @@ impl SpanShardActor {
         lag_check: LagCheck,
     ) {
         self.metrics.record_abandoned_stale_provisioning();
+        self.ctx.lose(
+            tenant_hash,
+            AckedLossCause::StaleProvisioning,
+            buf.acked.buffered_rows(),
+        );
         tracing::error!(
             signal = ?Signal::Spans,
             shard = self.shard,
@@ -1562,6 +1636,13 @@ impl SpanShardActor {
             match intent {
                 DrainIntent::Teardown => {
                     self.metrics.record_flush_all_residue(tenant_count as u64);
+                    for (tenant, buf) in &self.tenants {
+                        self.ctx.lose(
+                            tenant.hash(),
+                            AckedLossCause::ShutdownResidue,
+                            buf.acked.buffered_rows(),
+                        );
+                    }
                     tracing::error!(
                         shard = self.shard,
                         tenant_count,
@@ -1868,6 +1949,11 @@ impl SpanShardActor {
                 // (`SegmentBuild`, 400): the buffer is dropped, `charges` refund
                 // on drop.
                 self.metrics.record_abandoned_input_rejected();
+                self.ctx.lose(
+                    tenant_hash,
+                    AckedLossCause::InputRejected,
+                    buf.acked.buffered_rows(),
+                );
                 self.ctx
                     .ack_waiters(buf.waiters, Err(SpanWriteError::SegmentBuild(msg)));
                 return;
@@ -1921,6 +2007,11 @@ impl SpanShardActor {
                 // Defensive: `flush_open_ns` was already hour-bucket-validated;
                 // if it ever fails here it is fail-loud like InvalidReading.
                 self.metrics.record_abandoned_input_rejected();
+                self.ctx.lose(
+                    tenant_hash,
+                    AckedLossCause::InputRejected,
+                    buf.acked.buffered_rows(),
+                );
                 self.ctx
                     .ack_waiters(buf.waiters, Err(SpanWriteError::SegmentBuild(msg)));
                 return;
@@ -2122,6 +2213,11 @@ impl SpanShardActor {
             }
             FloorCheck::Refuse(refused) => {
                 warn_flush_refused(Signal::Spans, self.shard, tenant_hash, &refused);
+                self.ctx.lose(
+                    tenant_hash,
+                    AckedLossCause::FormatFloor,
+                    buf.acked.buffered_rows(),
+                );
                 self.ctx
                     .ack_waiters(buf.waiters, Err(SpanWriteError::BelowFormatFloor(refused)));
                 return;
@@ -2138,6 +2234,7 @@ impl SpanShardActor {
         self.next_seq += 1;
         let SpanTenantBuf {
             spans,
+            acked,
             est_bytes,
             min_ingest_ts_ns,
             max_ingest_ts_ns,
@@ -2181,6 +2278,7 @@ impl SpanShardActor {
             min_ingest_ts_ns,
             max_ingest_ts_ns,
             spans,
+            buffered_rows: acked.buffered_rows(),
             input_bytes: est_bytes as u64,
             waiters,
             charges,
@@ -2344,8 +2442,16 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::*;
+    use crate::acked_rows::AckedRowsSnapshot;
     use crate::budget::{IngestByteBudget, IngestByteBudgetLimit};
+    use crate::compat::IngestCompatPolicy;
+    use crate::compat_signal_tests::{CompatTestClock, above_baseline};
+    use crate::format_floor::{FormatFloorMetrics, FormatFloorPolicy};
     use crate::generation::ScriptedRead;
+    use crate::generation::WarnCapture;
+    use crate::pending_ack::PendingAckBudget;
+    use crate::router::WriteMode;
+    use crate::span_router::{SpanIngestRouter, SpanSubmitted};
 
     const BASE_NS: i64 = 1_700_000_000_000_000_000;
 
@@ -4100,6 +4206,8 @@ mod tests {
         };
         let (rig, start) = HandBackRig::parked(ScanCheck::InScanSet, None, config);
         let charge = Arc::new(rig.budget.try_charge(4_096).expect("charge"));
+        let mut acked = AckedRuns::default();
+        acked.push(6, true);
         let (done, answered) = oneshot::channel();
         rig.tx
             .send(SpanShardMsg::Shutdown { done })
@@ -4109,6 +4217,7 @@ mod tests {
             .send(SpanShardMsg::HandBack {
                 tenant: TenantId::new("acme"),
                 spans: HandBackRig::six_spans(),
+                acked,
                 charges: vec![Arc::clone(&charge)],
                 arrival: HandBackArrival {
                     oldest_arrival_ns: Some(BASE_NS),
@@ -4654,6 +4763,1019 @@ mod tests {
             assert!(gate.release(id));
         }
         h.shutdown().await;
+    }
+
+    /// Rows [`interleaved_writes`] sends in buffered and in strict mode. They
+    /// differ, so a count of the strict rows, of every row or of flushes
+    /// cannot read as the buffered count.
+    const BUFFERED_ROWS: u64 = 7;
+    const STRICT_ROWS: u64 = 5;
+
+    const LOST_LINE: &str = "dropped rows acknowledged in buffered mode";
+
+    /// One shard that flushes only when a drain asks, with every retry
+    /// immediate.
+    fn drained_config() -> IngestConfig {
+        IngestConfig {
+            max_flush_delay_idle: Duration::from_secs(3600),
+            put_retry_max_attempts: 3,
+            put_retry_base_delay: Duration::ZERO,
+            put_retry_max_delay: Duration::ZERO,
+            ..no_size_flush(Duration::from_secs(3600))
+        }
+    }
+
+    fn span_router(
+        config: IngestConfig,
+        store: Arc<dyn ObjectStoreBackend>,
+        clock: Arc<dyn Clock>,
+    ) -> SpanIngestRouter {
+        SpanIngestRouter::new(config, store, clock, Arc::new(PendingAckBudget::new(0)))
+    }
+
+    fn rows_of(rows: u64) -> Vec<NormalizedSpan> {
+        (0..rows)
+            .map(|i| norm_span(i as u8 + 1, 1, 1_000, "op"))
+            .collect()
+    }
+
+    async fn submit<'a>(
+        router: &'a SpanIngestRouter,
+        tenant: &str,
+        rows: u64,
+        mode: WriteMode,
+    ) -> SpanSubmitted<'a> {
+        router
+            .submit(
+                TenantId::new(tenant),
+                rows_of(rows),
+                mode,
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("submitted")
+    }
+
+    /// Four writes of tenant `acme` through the router, 3 buffered, 2 strict,
+    /// 4 buffered and 3 strict rows, into one shard's one buffer. Returns the
+    /// strict ones.
+    async fn interleaved_writes(router: &SpanIngestRouter) -> Vec<SpanSubmitted<'_>> {
+        let before = router.metrics().acked_rows().unwritten_signed();
+        let mut strict = Vec::new();
+        let (mut buffered_rows, mut strict_rows) = (0, 0);
+        for (rows, mode) in [
+            (3, WriteMode::Buffered),
+            (2, WriteMode::Strict),
+            (4, WriteMode::Buffered),
+            (3, WriteMode::Strict),
+        ] {
+            let submitted = submit(router, "acme", rows, mode).await;
+            if mode == WriteMode::Strict {
+                strict.push(submitted);
+                strict_rows += rows;
+            } else {
+                buffered_rows += rows;
+            }
+        }
+        assert_eq!((buffered_rows, strict_rows), (BUFFERED_ROWS, STRICT_ROWS));
+        assert_eq!(
+            router.metrics().acked_rows().unwritten_signed() - before,
+            BUFFERED_ROWS as i64,
+            "the gauge rises by the buffered rows alone"
+        );
+        strict
+    }
+
+    /// Asserts every strict write of [`interleaved_writes`] was answered with
+    /// an error `expected` accepts.
+    async fn assert_strict_errors(
+        label: &str,
+        strict: Vec<SpanSubmitted<'_>>,
+        expected: impl Fn(&SpanWriteError) -> bool,
+    ) {
+        assert_eq!(strict.len(), 2);
+        for submitted in strict {
+            let err = submitted
+                .acks()
+                .await
+                .expect_err("a strict write whose flush is lost fails");
+            assert!(expected(&err), "{label}: unexpected {err:?}");
+        }
+    }
+
+    /// Asserts the metrics snapshot counts exactly `lost` under `cause` and
+    /// nothing under any other, that the gauge is back at 0, and that one
+    /// ERROR line per tenant carries its rows.
+    fn assert_lost(
+        label: &str,
+        metrics: &SpanIngestMetrics,
+        capture: &WarnCapture,
+        cause: AckedLossCause,
+        lost: &[(&str, u64)],
+    ) {
+        let total: u64 = lost.iter().map(|(_, rows)| rows).sum();
+        assert_eq!(
+            metrics.snapshot().acked_rows,
+            AckedRowsSnapshot {
+                lost_by_cause: AckedLossCause::ALL.map(|c| if c == cause { total } else { 0 }),
+                unwritten: 0,
+            },
+            "{label}"
+        );
+        assert_eq!(metrics.acked_rows().unwritten_signed(), 0, "{label}");
+        let lines = capture.errors(LOST_LINE);
+        assert_eq!(lines.len(), lost.len(), "{label}: {lines:?}");
+        for (tenant, rows) in lost {
+            let fields = format!(
+                "tenant_hash={};cause=\"{}\";rows={rows};",
+                TenantId::new(*tenant).hash().to_hex(),
+                cause.as_str()
+            );
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.contains("signal=Spans;") && line.contains(&fields))
+                    .count(),
+                1,
+                "{label}: no line with {fields} in {lines:?}"
+            );
+        }
+    }
+
+    const ACME_LOST: &[(&str, u64)] = &[("acme", BUFFERED_ROWS)];
+
+    fn is_abandoned(err: &SpanWriteError) -> bool {
+        matches!(err, SpanWriteError::Abandoned(_))
+    }
+
+    /// Lets every other task on the test's thread run until none has work
+    /// that needs no clock advance.
+    async fn settle() {
+        yields_until(|| false).await;
+    }
+
+    /// Longer than any flush lifetime, hour bound included, from
+    /// [`BASE_NS`].
+    const PAST_EVERY_BOUND_NS: i64 = 3 * 3_600_000_000_000;
+
+    /// Steps back by more than the monotonic hold bound on every reading once
+    /// armed.
+    struct RecedingClock {
+        now_ns: AtomicI64,
+        step_ns: AtomicI64,
+    }
+
+    impl Clock for RecedingClock {
+        fn now_ns(&self) -> i64 {
+            self.now_ns
+                .fetch_sub(self.step_ns.load(Ordering::SeqCst), Ordering::SeqCst)
+        }
+    }
+
+    /// ADR-5479 decision 5: a lost flush counts the rows its buffer took from
+    /// buffered writes, once for each cause the shard decides, through the
+    /// real router and shard actor.
+    #[tokio::test]
+    async fn abandoned_buffered_flush_counts_acked_rows() {
+        retry_exhausted_counts_acked_rows("/l0/").await;
+        retry_exhausted_counts_acked_rows("/c/").await;
+        queue_deadline_counts_acked_rows().await;
+        gate_deadline_counts_acked_rows().await;
+        hour_bound_counts_acked_rows().await;
+        stale_provisioning_counts_acked_rows().await;
+        input_rejected_counts_acked_rows().await;
+        inverted_spans_count_acked_rows().await;
+        gate_fault_counts_acked_rows(ravel_cpu_gate::CpuGateError::Panicked).await;
+        gate_fault_counts_acked_rows(ravel_cpu_gate::CpuGateError::Cancelled).await;
+        format_floor_at_open_counts_acked_rows().await;
+        format_floor_at_grant_counts_acked_rows().await;
+        compat_refused_counts_acked_rows(CompatStage::Grant).await;
+        compat_refused_counts_acked_rows(CompatStage::DataPut).await;
+        compat_refused_counts_acked_rows(CompatStage::CommitPut).await;
+        compat_fence_failure_counts_acked_rows().await;
+        shutdown_residue_counts_acked_rows().await;
+    }
+
+    async fn retry_exhausted_counts_acked_rows(put: &str) {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let plan = FaultPlan::empty().with_rule(
+            Rule::new(Op::Put, ScriptedFault::Transient("down".into())).with_key_contains(put),
+        );
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+        let router = span_router(drained_config(), fault.clone(), TestClock::new(BASE_NS));
+        let strict = interleaved_writes(&router).await;
+        router.flush_all().await;
+        assert_eq!(fault.fault_count(Op::Put, FaultKind::Transient), 4, "{put}");
+        assert_strict_errors(put, strict, is_abandoned).await;
+        assert_eq!(router.metrics_snapshot().abandoned_retry_exhausted, 1);
+        assert_lost(
+            put,
+            router.metrics(),
+            &capture,
+            AckedLossCause::RetryExhausted,
+            ACME_LOST,
+        );
+    }
+
+    /// A zero flush lifetime puts the flush past its deadline at its first
+    /// poll, before it takes a permit.
+    async fn queue_deadline_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let config = IngestConfig {
+            max_flush_lifetime: Duration::ZERO,
+            ..drained_config()
+        };
+        let router = span_router(
+            config,
+            Arc::new(MemoryStore::new()),
+            TestClock::new(BASE_NS),
+        );
+        let strict = interleaved_writes(&router).await;
+        router.flush_all().await;
+        assert_strict_errors("queue deadline", strict, |err| {
+            matches!(err, SpanWriteError::Abandoned(msg) if msg.contains("queued for a shard flush permit"))
+        })
+        .await;
+        assert_eq!(router.metrics_snapshot().abandoned_queue_deadline, 1);
+        assert_lost(
+            "queue deadline",
+            router.metrics(),
+            &capture,
+            AckedLossCause::QueueDeadline,
+            ACME_LOST,
+        );
+    }
+
+    fn one_permit_gate() -> Arc<ravel_cpu_gate::WriteGate> {
+        Arc::new(ravel_cpu_gate::WriteGate::new(
+            ravel_cpu_gate::CpuGateConfig {
+                inline_floor_bytes: 0,
+                ..ravel_cpu_gate::CpuGateConfig::with_permits(1)
+            },
+            Arc::new(ravel_cpu_gate::InstantClock::new()),
+        ))
+    }
+
+    /// The flush's encode waits behind a job that holds the write gate's one
+    /// permit until the flush's lifetime is over.
+    async fn gate_deadline_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let gate = one_permit_gate();
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move {
+                gate.run(
+                    WriteSite::OtapDecode,
+                    ravel_cpu_gate::JobSize::Bytes(0),
+                    move || {
+                        let _ = parked.recv();
+                    },
+                )
+                .await
+            }
+        });
+        assert!(yields_until(|| gate.running() == 1).await);
+        let clock = TestClock::new(BASE_NS);
+        let router = span_router(
+            drained_config(),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .with_write_gate(Arc::clone(&gate));
+        let strict = interleaved_writes(&router).await;
+        tokio::join!(router.flush_all(), async {
+            assert!(yields_until(|| gate.queued() == 1).await);
+            clock.advance_ns(PAST_EVERY_BOUND_NS);
+        });
+        release.send(()).expect("the parked job waits");
+        blocker.await.expect("joined").expect("the parked job ran");
+        assert_strict_errors(
+            "gate deadline",
+            strict,
+            |err| matches!(err, SpanWriteError::Abandoned(msg) if msg == GATE_DEADLINE_MESSAGE),
+        )
+        .await;
+        assert_lost(
+            "gate deadline",
+            router.metrics(),
+            &capture,
+            AckedLossCause::QueueDeadline,
+            ACME_LOST,
+        );
+    }
+
+    /// `parked`'s flush holds the shard's one permit until the clock is past
+    /// the hour bound of `acme`'s flush behind it. `parked` is strict, so its
+    /// own abandoned flush counts nothing.
+    async fn hour_bound_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let config = IngestConfig {
+            max_inflight_flushes: 1,
+            ..drained_config()
+        };
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+        let gate = fault.hold(Op::Put, Some("/l0/".to_string()), Occurrence::Nth(1));
+        let clock = TestClock::new(BASE_NS);
+        let router = span_router(config, fault.clone(), clock.clone());
+        let parked = submit(&router, "parked", 6, WriteMode::StrictArrival).await;
+        gate.wait_until_held(1).await;
+        let strict = interleaved_writes(&router).await;
+        tokio::join!(router.flush_all(), async {
+            let in_flight = || router.metrics_snapshot().in_flight_flushes_total;
+            assert!(yields_until(|| in_flight() == 2).await);
+            settle().await;
+            clock.advance_ns(PAST_EVERY_BOUND_NS);
+        });
+        assert!(is_abandoned(&parked.acks().await.expect_err("abandoned")));
+        assert_strict_errors("hour bound", strict, |err| {
+            matches!(err, SpanWriteError::Abandoned(msg) if msg.contains("ingest hour's flush bound"))
+        })
+        .await;
+        let snap = router.metrics_snapshot();
+        assert_eq!(
+            (snap.abandoned_hour_bound, snap.abandoned_retry_exhausted),
+            (1, 1)
+        );
+        assert_lost(
+            "hour bound",
+            router.metrics(),
+            &capture,
+            AckedLossCause::HourBound,
+            ACME_LOST,
+        );
+    }
+
+    /// The tenant's provisioning record stops decoding after the writes, so
+    /// no read confirms the view again.
+    async fn stale_provisioning_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let config = IngestConfig {
+            max_flush_lifetime: Duration::from_secs(60),
+            ..drained_config()
+        };
+        let store = Arc::new(MemoryStore::new());
+        let clock = TestClock::new(BASE_NS);
+        let router = span_router(config, store.clone(), clock.clone());
+        let strict = interleaved_writes(&router).await;
+        store
+            .put(
+                &format!("t/{}/s/prov", TenantId::new("acme").hash().to_hex()),
+                Bytes::from_static(b"not a provisioning record"),
+                ravel_object_store::PutOptions::default(),
+            )
+            .await
+            .expect("overwrite the provisioning record");
+        settle().await;
+        for _ in 0..3 {
+            clock.advance_ns(PAST_EVERY_BOUND_NS);
+            router.flush_all().await;
+        }
+        assert_strict_errors(
+            "stale provisioning",
+            strict,
+            |err| matches!(err, SpanWriteError::Abandoned(msg) if msg == STALE_VIEW_ABANDONED),
+        )
+        .await;
+        let snap = router.metrics_snapshot();
+        assert_eq!(snap.abandoned_stale_provisioning, 1);
+        assert!(snap.provisioning_read_failures_decode > 0);
+        assert_lost(
+            "stale provisioning",
+            router.metrics(),
+            &capture,
+            AckedLossCause::StaleProvisioning,
+            ACME_LOST,
+        );
+    }
+
+    /// The flush opens on a clock reading that names no ingest hour.
+    async fn input_rejected_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let clock = TestClock::new(BASE_NS);
+        let router = span_router(
+            drained_config(),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        );
+        let strict = interleaved_writes(&router).await;
+        settle().await;
+        clock.now_ns.store(0, Ordering::SeqCst);
+        router.flush_all().await;
+        assert_strict_errors("input rejected", strict, |err| {
+            matches!(err, SpanWriteError::SegmentBuild(_))
+        })
+        .await;
+        assert_eq!(router.metrics_snapshot().abandoned_input_rejected, 1);
+        assert_lost(
+            "input rejected",
+            router.metrics(),
+            &capture,
+            AckedLossCause::InputRejected,
+            ACME_LOST,
+        );
+    }
+
+    /// Spans that all end before they start leave the commit record's event
+    /// range inverted, so the record does not build once the data object is
+    /// stored.
+    async fn inverted_spans_count_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let store = Arc::new(MemoryStore::new());
+        let router = span_router(drained_config(), store.clone(), TestClock::new(BASE_NS));
+        let mut strict = Vec::new();
+        for (rows, mode) in [(4, WriteMode::Buffered), (3, WriteMode::Strict)] {
+            let mut spans = rows_of(rows);
+            for span in &mut spans {
+                span.end_ts_ns = span.start_ts_ns - 1;
+            }
+            let submitted = router
+                .submit(TenantId::new("acme"), spans, mode, Duration::from_secs(60))
+                .await
+                .expect("submitted");
+            if mode == WriteMode::Strict {
+                strict.push(submitted);
+            }
+        }
+        router.flush_all().await;
+        for submitted in strict {
+            assert!(matches!(
+                submitted.acks().await,
+                Err(SpanWriteError::SegmentBuild(_))
+            ));
+        }
+        assert_eq!(router.metrics_snapshot().abandoned_input_rejected, 1);
+        assert_eq!(data_objects(store.as_ref()).await, 1, "the encode passed");
+        assert_lost(
+            "inverted spans",
+            router.metrics(),
+            &capture,
+            AckedLossCause::InputRejected,
+            &[("acme", 4)],
+        );
+    }
+
+    async fn data_objects(store: &dyn ObjectStoreBackend) -> usize {
+        list_all(store, "t/")
+            .await
+            .expect("list")
+            .iter()
+            .filter(|o| o.key.contains("/l0/"))
+            .count()
+    }
+
+    async fn gate_fault_counts_acked_rows(injected: ravel_cpu_gate::CpuGateError) {
+        let label = format!("gate fault {injected:?}");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let router = span_router(
+            drained_config(),
+            Arc::new(MemoryStore::new()),
+            TestClock::new(BASE_NS),
+        )
+        .with_write_gate(one_permit_gate());
+        router.write_gate.fail_next_encode(injected);
+        let strict = interleaved_writes(&router).await;
+        router.flush_all().await;
+        assert_strict_errors(&label, strict, |err| {
+            matches!(err, SpanWriteError::ShardUnavailable)
+        })
+        .await;
+        assert_eq!(router.metrics_snapshot().flush_gate_faults, 1);
+        assert_lost(
+            &label,
+            router.metrics(),
+            &capture,
+            AckedLossCause::GateFault,
+            ACME_LOST,
+        );
+    }
+
+    /// The tenant's floor rises above this build after the writes, and a
+    /// refused write refreshes the view the flush then opens on.
+    async fn format_floor_at_open_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let acme = TenantId::new("acme");
+        let family = FormatFamily::Rspan;
+        let store = Arc::new(MemoryStore::new());
+        ravel_catalog::validate_or_adopt(
+            store.as_ref(),
+            &acme.hash(),
+            Signal::Spans,
+            1,
+            BASE_NS,
+            ravel_catalog::AbsentPolicy::CreateFromConfig,
+        )
+        .await
+        .expect("provision");
+        let floors = Arc::new(FormatFloorMetrics::default());
+        let clock = TestClock::new(BASE_NS);
+        let router = span_router(drained_config(), store.clone(), clock.clone())
+            .with_format_floor_policy(FormatFloorPolicy::new(false, Arc::clone(&floors)));
+        let strict = interleaved_writes(&router).await;
+        ravel_catalog::raise_format_floor(
+            store.as_ref(),
+            &acme.hash(),
+            Signal::Spans,
+            family.as_str(),
+            family.writable_version() + 1,
+            ravel_catalog::FloorBasis {
+                observed_entries: 0,
+                observed_newest_created_unix_ns: 0,
+                observed_shards: 1,
+            },
+            "test",
+            BASE_NS,
+        )
+        .await
+        .expect("raise floor");
+        clock.advance_ns(61_000_000_000);
+        router
+            .write(
+                acme,
+                rows_of(2),
+                WriteMode::Buffered,
+                Duration::from_secs(60),
+            )
+            .await
+            .expect_err("the refreshed view carries the floor");
+        router.flush_all().await;
+        assert_strict_errors("floor at open", strict, |err| {
+            matches!(err, SpanWriteError::BelowFormatFloor(_))
+        })
+        .await;
+        assert_eq!(floors.refused(family), 2, "the write and the flush");
+        assert_lost(
+            "floor at open",
+            router.metrics(),
+            &capture,
+            AckedLossCause::FormatFloor,
+            ACME_LOST,
+        );
+    }
+
+    /// The flush opens at a version above the floor and is granted one below
+    /// it. The scope is scripted, so the writes go to the actor directly and
+    /// the test raises the gauge the router would have.
+    async fn format_floor_at_grant_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let rig = HandBackRig::with(ScanCheck::InScanSet, None, drained_config());
+        let writing = FormatFamily::Rspan.writable_version();
+        rig.scope.set_open_version(writing + 1);
+        rig.scope.set_floor(FloorCheck::Refuse(BelowFormatFloor {
+            family: FormatFamily::Rspan,
+            floor: writing + 1,
+            writing,
+        }));
+        let mut answers = Vec::new();
+        for (rows, strict) in [(3, false), (2, true), (4, false), (3, true)] {
+            answers.extend(rig.write_rows(rows_of(rows), strict).await);
+        }
+        rig.flush_now().await;
+        for answer in answers {
+            assert!(matches!(
+                answer.await.expect("waiter answered"),
+                Err(SpanWriteError::BelowFormatFloor(_))
+            ));
+        }
+        assert_eq!(rig.metrics.snapshot().flushes_manual, 1, "the flush opened");
+        assert_lost(
+            "floor at grant",
+            &rig.metrics,
+            &capture,
+            AckedLossCause::FormatFloor,
+            ACME_LOST,
+        );
+    }
+
+    /// What the flush is about to do when its `sys/compat` view goes stale.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CompatStage {
+        /// Take its permit.
+        Grant,
+        /// Retry its data PUT, whose first attempt failed.
+        DataPut,
+        /// Attempt its commit PUT, the data object being stored.
+        CommitPut,
+    }
+
+    /// The `sys/compat` view goes stale at `stage` and stays stale for the
+    /// rest of the flush's lifetime.
+    async fn compat_refused_counts_acked_rows(stage: CompatStage) {
+        let label = format!("compat refused at {stage:?}");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let plan = if stage == CompatStage::DataPut {
+            let mut rule = Rule::new(Op::Put, ScriptedFault::Transient("down".into()))
+                .with_key_contains("/l0/");
+            rule.occurrence = Occurrence::Nth(1);
+            FaultPlan::empty().with_rule(rule)
+        } else {
+            FaultPlan::empty()
+        };
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+        let store: Arc<dyn ObjectStoreBackend> = fault.clone();
+        ravel_catalog::validate_or_adopt(
+            store.as_ref(),
+            &TenantId::new("acme").hash(),
+            Signal::Spans,
+            1,
+            BASE_NS,
+            ravel_catalog::AbsentPolicy::CreateFromConfig,
+        )
+        .await
+        .expect("provision");
+        let compat_clock = Arc::new(CompatTestClock(AtomicI64::new(BASE_NS)));
+        let view = ravel_catalog::CompatView::new(
+            Arc::clone(&store),
+            ravel_catalog::CompatKeys::from_file_keys(&[[4; 32]]).expect("one key"),
+            compat_clock.clone(),
+        );
+        view.refresh().await.expect("absent reads");
+        let clock = TestClock::new(BASE_NS);
+        let router = span_router(drained_config(), Arc::clone(&store), clock.clone())
+            .with_compat_policy(Some(Arc::new(IngestCompatPolicy::new(
+                view,
+                compat_clock.clone(),
+            ))))
+            .expect("no publish bound");
+        let strict = interleaved_writes(&router).await;
+        let go_stale = || {
+            compat_clock.0.fetch_add(
+                ravel_catalog::compat::COMPAT_VIEW_HORIZON_NS,
+                Ordering::SeqCst,
+            )
+        };
+        let gate = (stage != CompatStage::Grant)
+            .then(|| fault.hold(Op::Put, Some("/l0/".into()), Occurrence::Nth(1)));
+        if gate.is_none() {
+            go_stale();
+        }
+        tokio::join!(router.flush_all(), async {
+            if let Some(gate) = &gate {
+                gate.wait_until_held(1).await;
+                go_stale();
+                assert!(gate.release(gate.held()[0]));
+            }
+            settle().await;
+            clock.advance_ns(PAST_EVERY_BOUND_NS);
+        });
+        assert_strict_errors(&label, strict, |err| {
+            matches!(err, SpanWriteError::CompatRefused(_))
+        })
+        .await;
+        assert_eq!(
+            (
+                data_objects(store.as_ref()).await,
+                fault.fault_count(Op::Put, FaultKind::Transient)
+            ),
+            match stage {
+                CompatStage::Grant => (0, 0),
+                CompatStage::DataPut => (0, 1),
+                CompatStage::CommitPut => (1, 0),
+            },
+            "{label}"
+        );
+        assert_eq!(
+            router.metrics_snapshot().compat_publish_refused.view_stale,
+            1
+        );
+        assert_lost(
+            &label,
+            router.metrics(),
+            &capture,
+            AckedLossCause::CompatRefused,
+            ACME_LOST,
+        );
+    }
+
+    /// The flush's version needs the bucket fenced first, and the fence's PUT
+    /// does not return inside the flush's lifetime.
+    async fn compat_fence_failure_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let (fault, _compat_clock, policy) =
+            above_baseline(&TenantId::new("acme"), Signal::Spans, FormatFamily::Rspan).await;
+        let clock = TestClock::new(BASE_NS);
+        let router = span_router(drained_config(), fault.clone(), clock.clone())
+            .with_compat_policy(Some(policy))
+            .expect("no publish bound");
+        let strict = interleaved_writes(&router).await;
+        let gate = fault.hold(Op::Put, Some("/prov".into()), Occurrence::Nth(1));
+        tokio::join!(router.flush_all(), async {
+            gate.wait_until_held(1).await;
+            clock.advance_ns(PAST_EVERY_BOUND_NS);
+        });
+        assert_strict_errors("compat fence", strict, |err| {
+            matches!(err, SpanWriteError::CompatRefused(_))
+        })
+        .await;
+        let refused = router.metrics_snapshot().compat_publish_refused;
+        assert_eq!((refused.fence_failed, refused.total()), (1, 1));
+        assert_lost(
+            "compat fence",
+            router.metrics(),
+            &capture,
+            AckedLossCause::CompatRefused,
+            ACME_LOST,
+        );
+    }
+
+    /// Every flush of the drain is refused by a clock that keeps stepping
+    /// back. The refusals before the teardown answer the strict waiters and
+    /// leave their rows buffered, so the residue has no waiter and still
+    /// counts only the buffered rows, one line per tenant.
+    async fn shutdown_residue_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let clock = Arc::new(RecedingClock {
+            now_ns: AtomicI64::new(BASE_NS),
+            step_ns: AtomicI64::new(0),
+        });
+        let config = IngestConfig {
+            flush_tick: Duration::from_secs(3600),
+            ..drained_config()
+        };
+        let router = span_router(config, Arc::new(MemoryStore::new()), clock.clone());
+        let metrics = router.metrics_handle();
+        // One commit arms the monotonic floor the later readings fall below.
+        submit(&router, "acme", 1, WriteMode::StrictArrival)
+            .await
+            .acks()
+            .await
+            .expect("commits");
+        let strict = interleaved_writes(&router).await;
+        drop(submit(&router, "beta", 2, WriteMode::Buffered).await);
+        clock
+            .step_ns
+            .store(MAX_FLUSH_CLOCK_HOLD_NS + 1, Ordering::SeqCst);
+        router.flush_all().await;
+        assert_strict_errors("shutdown residue", strict, is_abandoned).await;
+        assert_eq!(
+            metrics.snapshot().acked_rows,
+            AckedRowsSnapshot {
+                unwritten: BUFFERED_ROWS + 2,
+                ..Default::default()
+            },
+            "a refused flush keeps its rows and counts nothing"
+        );
+        router.shutdown().await;
+        assert_eq!(metrics.snapshot().flush_all_residue_tenants, 2);
+        assert_lost(
+            "shutdown residue",
+            &metrics,
+            &capture,
+            AckedLossCause::ShutdownResidue,
+            &[("acme", BUFFERED_ROWS), ("beta", 2)],
+        );
+    }
+
+    /// A strict waiter answered `Abandoned` at the deferral cap leaves its
+    /// rows buffered, so the later loss of that buffer, with no waiter left,
+    /// counts the buffered writes' rows alone.
+    #[tokio::test]
+    async fn a_loss_after_the_deferral_cap_answered_the_waiters_counts_buffered_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let config = IngestConfig {
+            max_flush_delay: Duration::from_millis(50),
+            max_inflight_flushes: 1,
+            ..drained_config()
+        };
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+        let gate = fault.hold(Op::Put, Some("/l0/".to_string()), Occurrence::Nth(1));
+        let clock = TestClock::new(BASE_NS);
+        let router = span_router(config, fault.clone(), clock.clone());
+        let parked = submit(&router, "acme", 1, WriteMode::StrictArrival).await;
+        gate.wait_until_held(1).await;
+        let strict = interleaved_writes(&router).await;
+        settle().await;
+        clock.advance_ns(60_000_000);
+        let deferred = || router.metrics_snapshot().flush_trigger_deferred_total;
+        assert!(
+            yields_until(|| deferred() > 0).await,
+            "acme is at its flush share"
+        );
+        clock.advance_ns(config.flush_deferral_cap_ns());
+        assert_strict_errors(
+            "deferral cap",
+            strict,
+            |err| matches!(err, SpanWriteError::Abandoned(msg) if msg == DEFERRAL_CAP_ABANDONED),
+        )
+        .await;
+        assert_eq!(
+            router.metrics_snapshot().acked_rows,
+            AckedRowsSnapshot {
+                unwritten: BUFFERED_ROWS,
+                ..Default::default()
+            },
+            "every row is still buffered"
+        );
+
+        assert!(gate.release(gate.held()[0]));
+        parked.acks().await.expect("the held flush commits");
+        clock.now_ns.store(0, Ordering::SeqCst);
+        router.flush_all().await;
+        assert_lost(
+            "deferral cap",
+            router.metrics(),
+            &capture,
+            AckedLossCause::InputRejected,
+            ACME_LOST,
+        );
+    }
+
+    /// A published flush of buffered and strict rows counts nothing and
+    /// returns the gauge to 0.
+    #[tokio::test]
+    async fn a_published_flush_counts_no_lost_rows_and_lowers_the_gauge() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let router = span_router(
+            drained_config(),
+            Arc::new(MemoryStore::new()),
+            TestClock::new(BASE_NS),
+        );
+        let strict = interleaved_writes(&router).await;
+        assert_eq!(
+            router.metrics_snapshot().acked_rows.unwritten,
+            BUFFERED_ROWS
+        );
+        router.flush_all().await;
+        for submitted in strict {
+            submitted.acks().await.expect("the flush commits");
+        }
+        assert_eq!(
+            router.metrics_snapshot().acked_rows,
+            AckedRowsSnapshot::default()
+        );
+        assert_eq!(router.metrics().acked_rows().unwritten_signed(), 0);
+        assert!(capture.errors(LOST_LINE).is_empty());
+    }
+
+    impl HandBackRig {
+        /// Sends `spans` of tenant `acme` as one write, returning a strict
+        /// one's answer, and raises the gauge a buffered one raises in the
+        /// router.
+        async fn write_rows(
+            &self,
+            spans: Vec<NormalizedSpan>,
+            strict: bool,
+        ) -> Option<oneshot::Receiver<Result<CommitToken, SpanWriteError>>> {
+            let (ack, answer) = oneshot::channel();
+            let rows = spans.len() as u64;
+            if !strict {
+                self.metrics.acked_rows().raise_unwritten(rows).enqueued();
+            }
+            self.tx
+                .send(SpanShardMsg::Write {
+                    arrival: false,
+                    tenant: TenantId::new("acme"),
+                    spans,
+                    ack: strict.then_some(ack),
+                    charge: None,
+                })
+                .await
+                .expect("send write");
+            strict.then_some(answer)
+        }
+    }
+
+    /// A buffer of interleaved buffered and strict writes handed back to two
+    /// targets, one of which refuses the send, splits its buffered total
+    /// between them: each row's flag travels with it, and a later loss at the
+    /// source, then at the target, counts its own share.
+    #[tokio::test]
+    async fn a_partial_hand_back_moves_the_buffered_rows_it_sends() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let config = IngestConfig {
+            shard_count: 4,
+            ..IngestConfig::default()
+        };
+        let rig = HandBackRig::with(HAND_BACK, None, config);
+        let (live, mut inbox) = mpsc::channel(4);
+        let (full, _full_inbox) = full_target();
+        rig.scope.set_split(HAND_BACK, vec![live, full]);
+        rig.scope.set_wait(false);
+
+        // The span id marks the write's mode, so a row's flag can be checked
+        // after it moved. `shares[target]` is (buffered, strict) rows.
+        const BUFFERED_ID: u8 = 1;
+        const STRICT_ID: u8 = 2;
+        let writes: [(&[u8], bool); 5] = [
+            (&[1, 2, 3], false),
+            (&[4, 1, 5], true),
+            (&[6, 2, 4, 1], false),
+            (&[3, 6], true),
+            (&[5, 5], false),
+        ];
+        let mut shares = [(0u64, 0u64); 2];
+        let mut answers = Vec::new();
+        for (traces, strict) in writes {
+            let id = if strict { STRICT_ID } else { BUFFERED_ID };
+            let spans: Vec<NormalizedSpan> = traces
+                .iter()
+                .map(|trace| norm_span(*trace, id, 1_000, "op"))
+                .collect();
+            for span in &spans {
+                let share = &mut shares[shard_for_span(&span.trace_id, 2) as usize];
+                if strict {
+                    share.1 += 1;
+                } else {
+                    share.0 += 1;
+                }
+            }
+            answers.extend(rig.write_rows(spans, strict).await);
+        }
+        let [(sent, sent_strict), (kept, kept_strict)] = shares;
+        assert_eq!((sent + kept, sent_strict + kept_strict), (9, 5));
+        assert!(
+            sent > 0 && kept > 0 && sent != kept && sent_strict > 0 && kept_strict > 0,
+            "both targets get rows of both modes: {shares:?}"
+        );
+
+        rig.flush_now().await;
+        for answer in answers {
+            assert!(is_abandoned(
+                &answer
+                    .await
+                    .expect("waiter answered")
+                    .expect_err("abandoned")
+            ));
+        }
+        let handed = inbox.try_recv().expect("the live target got its rows");
+        assert!(inbox.try_recv().is_err(), "one message for one target");
+        let SpanShardMsg::HandBack { spans, acked, .. } = &handed else {
+            panic!("expected a hand-back");
+        };
+        assert_eq!(acked.buffered_rows(), sent);
+        assert_eq!(
+            acked.row_flags().collect::<Vec<_>>(),
+            spans
+                .iter()
+                .map(|span| span.span_id == [BUFFERED_ID; 8])
+                .collect::<Vec<_>>(),
+            "each row brings its own flag"
+        );
+        assert_eq!(
+            rig.metrics.snapshot().acked_rows,
+            AckedRowsSnapshot {
+                unwritten: 9,
+                ..Default::default()
+            },
+            "a hand-back neither loses nor admits a row"
+        );
+
+        // The target shares the router's metrics, as two sets of one router do.
+        let target_clock = TestClock::new(BASE_NS);
+        let (target, target_rx) = mpsc::channel(4);
+        let target_task = tokio::spawn(
+            HandBackRig::actor(
+                config,
+                crate::generation::ScriptedScope::new(ScanCheck::InScanSet, None),
+                Arc::clone(&rig.store),
+                Arc::clone(&rig.metrics),
+                target_clock.clone(),
+                target_rx,
+            )
+            .run(),
+        );
+        assert!(target.send(handed).await.is_ok());
+
+        rig.clock.now_ns.store(0, Ordering::SeqCst);
+        rig.flush_now().await;
+        let snap = rig.metrics.snapshot().acked_rows;
+        assert_eq!(
+            (snap.lost(AckedLossCause::InputRejected), snap.unwritten),
+            (kept, sent),
+            "the source loses the rows it kept"
+        );
+
+        settle().await;
+        target_clock.now_ns.store(0, Ordering::SeqCst);
+        let (done, wait) = oneshot::channel();
+        assert!(target.send(SpanShardMsg::FlushNow { done }).await.is_ok());
+        wait.await.expect("FlushNow answered");
+        assert_lost(
+            "hand-back",
+            &rig.metrics,
+            &capture,
+            AckedLossCause::InputRejected,
+            &[("acme", kept), ("acme", sent)],
+        );
+        drop((rig.tx, target));
+        rig.task.await.expect("source ends");
+        target_task.await.expect("target ends");
     }
 }
 

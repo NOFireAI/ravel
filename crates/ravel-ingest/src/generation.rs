@@ -816,8 +816,8 @@ impl<M> FlushScope<M> for AlwaysInScope {
     }
 }
 
-/// Collects the message of every WARN event on the thread that installed it,
-/// until the guard [`WarnCapture::install`] returns is dropped. A shard actor
+/// Collects the message of every WARN event, and the fields of every ERROR
+/// event, on the thread that installed it, until the guard [`WarnCapture::install`] returns is dropped. A shard actor
 /// a `#[tokio::test]` spawns runs on the test's own thread, so its WARNs land
 /// in that test's capture.
 ///
@@ -825,12 +825,13 @@ impl<M> FlushScope<M> for AlwaysInScope {
 /// a thread-scoped `set_default`: a callsite another test thread registers
 /// while a scoped default is being registered can cache an interest that
 /// leaves the scoped subscriber out, and the capture then sees nothing.
-/// Because that layer marks every non-WARN callsite never, it is safe only
+/// Because that layer marks every other level's callsites never, it is safe only
 /// while no other unit test in this crate's `src` installs a subscriber.
 #[cfg(test)]
 #[derive(Clone, Default)]
 pub(crate) struct WarnCapture {
     messages: Arc<Mutex<Vec<String>>>,
+    errors: Arc<Mutex<Vec<String>>>,
 }
 
 #[cfg(test)]
@@ -839,7 +840,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Hands each WARN event to the capture installed on its thread, if any.
+/// Hands each WARN and ERROR event to the capture installed on its thread, if any.
 #[cfg(test)]
 struct ThreadWarnLayer;
 
@@ -849,7 +850,10 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ThreadWarnLayer {
         &self,
         metadata: &'static tracing::Metadata<'static>,
     ) -> tracing::subscriber::Interest {
-        if *metadata.level() == tracing::Level::WARN {
+        if matches!(
+            *metadata.level(),
+            tracing::Level::WARN | tracing::Level::ERROR
+        ) {
             tracing::subscriber::Interest::always()
         } else {
             tracing::subscriber::Interest::never()
@@ -861,11 +865,22 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ThreadWarnLayer {
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        if *event.metadata().level() != tracing::Level::WARN {
+        let level = *event.metadata().level();
+        if level != tracing::Level::WARN && level != tracing::Level::ERROR {
             return;
         }
         THREAD_CAPTURE.with(|slot| {
             if let Some(capture) = slot.borrow().as_ref() {
+                if level == tracing::Level::ERROR {
+                    let mut visitor = FieldsVisitor::default();
+                    event.record(&mut visitor);
+                    capture
+                        .errors
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(visitor.0);
+                    return;
+                }
                 let mut visitor = MessageVisitor::default();
                 event.record(&mut visitor);
                 capture
@@ -891,6 +906,19 @@ impl tracing::field::Visit for MessageVisitor {
     }
 }
 
+/// Every field of an event as `name=value;`, in the event's order.
+#[cfg(test)]
+#[derive(Default)]
+struct FieldsVisitor(String);
+
+#[cfg(test)]
+impl tracing::field::Visit for FieldsVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, "{}={value:?};", field.name());
+    }
+}
+
 /// Removes this thread's capture when dropped.
 #[cfg(test)]
 pub(crate) struct WarnCaptureGuard;
@@ -904,7 +932,7 @@ impl Drop for WarnCaptureGuard {
 
 #[cfg(test)]
 impl WarnCapture {
-    /// Captures this thread's WARN events until the guard drops.
+    /// Captures this thread's WARN and ERROR events until the guard drops.
     pub(crate) fn install(&self) -> WarnCaptureGuard {
         use tracing_subscriber::layer::SubscriberExt;
         static GLOBAL: std::sync::Once = std::sync::Once::new();
@@ -918,6 +946,18 @@ impl WarnCapture {
         });
         THREAD_CAPTURE.with(|slot| *slot.borrow_mut() = Some(self.clone()));
         WarnCaptureGuard
+    }
+
+    /// Captured ERROR events containing `needle`, each as `name=value;`
+    /// fields.
+    pub(crate) fn errors(&self, needle: &str) -> Vec<String> {
+        self.errors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|line| line.contains(needle))
+            .cloned()
+            .collect()
     }
 
     /// Captured messages containing `needle`.
@@ -941,6 +981,9 @@ pub(crate) struct ScriptedScope<M> {
     split: Mutex<Vec<mpsc::Sender<M>>>,
     wait: Mutex<bool>,
     floor: Mutex<FloorCheck>,
+    /// The version a flush is checked against the floor at when it opens, in
+    /// place of the family's own.
+    open_version: Mutex<Option<u32>>,
     refreshed_at_ns: Mutex<Option<i64>>,
     /// Per-tenant verdicts, used in place of `verdict` for a tenant listed.
     tenant_verdicts: Mutex<HashMap<TenantHash, ScanCheck>>,
@@ -981,6 +1024,7 @@ impl<M> ScriptedScope<M> {
             split: Mutex::new(Vec::new()),
             wait: Mutex::new(true),
             floor: Mutex::new(FloorCheck::Write),
+            open_version: Mutex::new(None),
             refreshed_at_ns: Mutex::new(None),
             tenant_verdicts: Mutex::new(HashMap::new()),
             read: Mutex::new(ScriptedRead::Fails),
@@ -1017,9 +1061,16 @@ impl<M> ScriptedScope<M> {
     }
 
     /// The format-floor verdict every flush gets; [`FloorCheck::Write`] until
-    /// set.
+    /// set. A [`FloorCheck::Refuse`] lets through a version at or above its
+    /// floor.
     pub(crate) fn set_floor(&self, floor: FloorCheck) {
         *self.floor.lock().unwrap_or_else(|p| p.into_inner()) = floor;
+    }
+
+    /// The version a flush opens at. The grant still publishes at the family's
+    /// own, so the floor is checked again there.
+    pub(crate) fn set_open_version(&self, version: u32) {
+        *self.open_version.lock().unwrap_or_else(|p| p.into_inner()) = Some(version);
     }
 
     /// The refresh stamp of the tenant view, as a successful read installed
@@ -1171,12 +1222,18 @@ impl<M: Send + 'static> FlushScope<M> for ScriptedScope<M> {
             .unwrap_or_else(|p| p.into_inner())
     }
 
-    fn floor_check(&self, _tenant: TenantHash, _family: FormatFamily, _writing: u32) -> FloorCheck {
-        *self.floor.lock().unwrap_or_else(|p| p.into_inner())
+    fn floor_check(&self, _tenant: TenantHash, _family: FormatFamily, writing: u32) -> FloorCheck {
+        match *self.floor.lock().unwrap_or_else(|p| p.into_inner()) {
+            FloorCheck::Refuse(refused) if writing >= refused.floor => FloorCheck::Write,
+            floor => floor,
+        }
     }
 
     fn writing_version(&self, family: FormatFamily) -> u32 {
-        family.writable_version()
+        self.open_version
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(|| family.writable_version())
     }
 
     fn compat_grant(
