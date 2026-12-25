@@ -67,16 +67,20 @@ async fn main() -> anyhow::Result<()> {
     let shutdown_timeout = cli
         .parse_shutdown_timeout()
         .unwrap_or(ravel_server::DEFAULT_SHUTDOWN_TIMEOUT);
-    let mut log_drain_deadline = None;
-    let result = serve(cli, &mut log_drain_deadline).await;
-    let deadline = log_drain_deadline.unwrap_or_else(|| Instant::now() + shutdown_timeout);
+    let mut shutdown_started = None;
+    let result = serve(cli, &mut shutdown_started).await;
+    let deadline = ravel_server::diagnostic_log::drain_deadline(
+        shutdown_started,
+        Instant::now(),
+        shutdown_timeout,
+    );
     ravel_server::diagnostic_log::finish(trace_guard, log_queue, deadline).await;
     result
 }
 
 /// Everything between installing the subscriber and flushing it. Sets
-/// `log_drain_deadline` once a graceful shutdown has run.
-async fn serve(mut cli: Cli, log_drain_deadline: &mut Option<Instant>) -> anyhow::Result<()> {
+/// `shutdown_started` when a graceful shutdown begins.
+async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::Result<()> {
     // Issue #4325: the startup store reads below retry a transient store
     // error until --startup-store-deadline, measured on this clock from here,
     // the top of the process.
@@ -810,7 +814,6 @@ async fn serve(mut cli: Cli, log_drain_deadline: &mut Option<Instant>) -> anyhow
     // client's own timeouts, so against a stalling store the hold can outlast
     // an orchestrator's grace period and end in SIGKILL.
     let mut shutdown_listener = ShutdownListener::install();
-    let shutdown_timeout = config.shutdown_timeout;
 
     let running = ravel_server::start_with_heartbeat_and_ipcrypt(
         config,
@@ -858,14 +861,8 @@ async fn serve(mut cli: Cli, log_drain_deadline: &mut Option<Instant>) -> anyhow
     // query-audit drain each return `Err`: log it at error level and propagate
     // so the process exits non-zero, rather than falling through to the
     // "shutdown complete" line and a clean exit it did not earn.
-    let shutdown_started = Instant::now();
-    let shutdown_result = running.shutdown().await;
-    *log_drain_deadline = Some(ravel_server::diagnostic_log::drain_deadline(
-        shutdown_started,
-        Instant::now(),
-        shutdown_timeout,
-    ));
-    if let Err(err) = shutdown_result {
+    *shutdown_started = Some(Instant::now());
+    if let Err(err) = running.shutdown().await {
         ravel_invariant::inv_reachable!(
             "server: a graceful drain did not complete cleanly",
             serde_json::json!({ "error": err.to_string() })

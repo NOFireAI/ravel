@@ -51,22 +51,31 @@ pub fn lines_dropped_total() -> u64 {
     LOG_QUEUE.get().map_or(0, LogQueue::dropped_lines)
 }
 
-/// The slice of `--shutdown-timeout` kept for writing out the queue: a
-/// twenty-fifth, 1 s at the default. `Running::shutdown` stops its own drain
-/// this much early, so the ERROR line that reports an overrun still has time
-/// to be written inside the timeout.
-pub(crate) fn drain_reserve(shutdown_timeout: Duration) -> Duration {
-    shutdown_timeout / 25
+/// The time the queue drain gets once the server's own work is over, whatever
+/// that work used: the smaller of 1 s and a twenty-fifth of
+/// `--shutdown-timeout`.
+pub(crate) fn exit_drain_budget(shutdown_timeout: Duration) -> Duration {
+    (shutdown_timeout / 25).min(Duration::from_secs(1))
 }
 
-/// When the queue drain of a graceful shutdown gives up. `started` is when
-/// `Running::shutdown` was called and `returned` when it came back.
+/// When the queue drain at exit gives up. `shutdown_started` is when the
+/// graceful shutdown began, `None` if the process never got that far, and
+/// `returned` is when the server's work, the health listener's stop included,
+/// was over.
 ///
-/// `--shutdown-timeout` runs from the listener close signal, which `shutdown`
-/// sends after `started`, and `shutdown` stops [`drain_reserve`] short of it,
-/// so neither arm lands past it.
-pub fn drain_deadline(started: Instant, returned: Instant, shutdown_timeout: Duration) -> Instant {
-    (started + shutdown_timeout).max(returned + drain_reserve(shutdown_timeout))
+/// The drain can use what the shutdown left of `--shutdown-timeout`, and gets
+/// [`exit_drain_budget`] after `returned` in any case, so the lines of a
+/// shutdown that overran can still be written. A refused startup gets that
+/// budget alone.
+pub fn drain_deadline(
+    shutdown_started: Option<Instant>,
+    returned: Instant,
+    shutdown_timeout: Duration,
+) -> Instant {
+    let after_return = returned + exit_drain_budget(shutdown_timeout);
+    shutdown_started.map_or(after_return, |started| {
+        after_return.max(started + shutdown_timeout)
+    })
 }
 
 /// Flush the trace exporter (ADR-0060 decision 7) and write out the queue,
@@ -74,8 +83,9 @@ pub fn drain_deadline(started: Instant, returned: Instant, shutdown_timeout: Dur
 /// spans and lines of the shutdown itself are included.
 ///
 /// Both calls block, so they run off the runtime's workers. They run
-/// together, so that a slow collector does not use up the queue's time, and
-/// the queue is drained once more for a line the flush itself logged.
+/// together, so that a slow collector does not use up the queue's time. The
+/// queue is drained once more for a line the flush itself logged, inside the
+/// same `deadline`.
 pub async fn finish(trace_guard: ExportGuard, queue: LogQueue, deadline: Instant) {
     let drain = |queue: LogQueue| {
         tokio::task::spawn_blocking(move || {
@@ -93,23 +103,43 @@ pub async fn finish(trace_guard: ExportGuard, queue: LogQueue, deadline: Instant
 mod tests {
     use super::*;
 
-    /// A shutdown that used little of its time leaves the rest to the queue.
-    /// One that was cut off leaves the reserve, which ends exactly
-    /// `--shutdown-timeout` after the close signal.
+    /// `(timeout, budget after the return)` at the smallest, the default and
+    /// the largest timeout of interest.
+    const CASES: [(Duration, Duration); 3] = [
+        (Duration::from_secs(1), Duration::from_millis(40)),
+        (Duration::from_secs(25), Duration::from_secs(1)),
+        (Duration::from_secs(3_600), Duration::from_secs(1)),
+    ];
+
     #[test]
-    fn the_drain_deadline_stays_inside_the_shutdown_timeout() {
-        let timeout = crate::DEFAULT_SHUTDOWN_TIMEOUT;
-        assert_eq!(drain_reserve(timeout), Duration::from_secs(1));
-
+    fn a_shutdown_that_returns_early_leaves_the_rest_of_the_timeout_to_the_drain() {
         let started = Instant::now();
-        let quick = started + Duration::from_millis(600);
-        assert_eq!(drain_deadline(started, quick, timeout), started + timeout);
+        for (timeout, _) in CASES {
+            let returned = started + timeout / 2;
+            assert_eq!(
+                drain_deadline(Some(started), returned, timeout),
+                started + timeout
+            );
+        }
+    }
 
-        let close_signal = started + Duration::from_millis(2_500);
-        let cut_off = close_signal + (timeout - drain_reserve(timeout));
-        assert_eq!(
-            drain_deadline(started, cut_off, timeout),
-            close_signal + timeout
-        );
+    #[test]
+    fn a_shutdown_that_returns_at_the_timeout_leaves_the_short_budget() {
+        let started = Instant::now();
+        for (timeout, budget) in CASES {
+            let returned = started + timeout;
+            assert_eq!(
+                drain_deadline(Some(started), returned, timeout),
+                returned + budget
+            );
+        }
+    }
+
+    #[test]
+    fn a_startup_that_never_reached_shutdown_gets_the_short_budget_alone() {
+        let returned = Instant::now();
+        for (timeout, budget) in CASES {
+            assert_eq!(drain_deadline(None, returned, timeout), returned + budget);
+        }
     }
 }

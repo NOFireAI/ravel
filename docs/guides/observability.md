@@ -1329,7 +1329,7 @@ Labels: `mode`.
 
 | Metric | Meaning |
 |---|---|
-| `ravel_shutdown_drain_overrun_total` | Graceful shutdowns this process ran past `--shutdown-timeout`, monotonic. An overrun is declared a twenty-fifth of the timeout early, to leave time for the [log queue](#diagnostic-log-ravel_log_lines_dropped_total). The same overrun also logs an ERROR, `graceful shutdown did not complete cleanly`. See [Reachability during shutdown](#reachability-during-shutdown) below for when a scrape can see this change. |
+| `ravel_shutdown_drain_overrun_total` | Graceful shutdowns this process ran past `--shutdown-timeout`, monotonic. The same overrun also logs an ERROR, `graceful shutdown did not complete cleanly`. See [Reachability during shutdown](#reachability-during-shutdown) below for when a scrape can see this change. |
 
 #### Reachability during shutdown
 
@@ -1393,15 +1393,24 @@ write to.
 
 When the server exits, it writes out the queue first:
 
-- After a SIGTERM the wait ends when the queue is empty, and at the latest at
-  `--shutdown-timeout`. The server stops its other shutdown work a twenty-fifth of that timeout early (1 s at the
-  default), so the line that reports an overrun still has time to be written.
-- After a refused startup the wait is at most `--shutdown-timeout`. It ends as
-  soon as the queue is empty.
+- After a SIGTERM the wait ends when the queue is empty. A shutdown that ends
+  early leaves the rest of `--shutdown-timeout` to it. The wait takes no time
+  from the ingest drain.
+- A shutdown that used all of its time still waits for a slow stdout, so the
+  line that reports an overrun can be written. This wait is at most the
+  smaller of 1 second and a twenty-fifth of `--shutdown-timeout` (1 second at
+  the default), counted from the end of the other shutdown work. The process
+  can thus exit that much after `--shutdown-timeout`.
+- After a refused startup the wait is at most the same smaller of 1 second and
+  a twenty-fifth of `--shutdown-timeout`.
 - Lines left when the wait ends are lost. The counter includes them, but no
   scrape can read it by then.
 - A SIGKILL, an abort, or a panic of the main thread writes out nothing. The
   lines queued at that moment are lost.
+- A SIGTERM that arrives during the startup store checks also writes out
+  nothing. The server installs its signal handlers after those checks, so the
+  signal takes its default action and ends the process. When the server is
+  PID 1, the kernel discards the signal instead.
 
 `ravel-operator` has no queue. It writes its log on the thread that logs.
 
