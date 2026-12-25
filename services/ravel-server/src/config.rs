@@ -289,6 +289,33 @@ impl S3UploadIntegrity {
     }
 }
 
+/// The `--maintain-scratch-punch` values (issue #5385). The CLI-facing mirror
+/// of [`ravel_maintain::ScratchPunch`], which lives in a crate that does not
+/// depend on clap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum MaintainScratchPunchArg {
+    /// Follow the unit's CPU mode: no punch under
+    /// `--maintain-unit-cpu-budget` alone, a punch per released run
+    /// otherwise. The default.
+    #[default]
+    Auto,
+    /// Punch each released run, in every CPU mode.
+    Release,
+    /// Punch nothing, in every CPU mode.
+    Off,
+}
+
+impl MaintainScratchPunchArg {
+    /// The library-level setting this flag value selects.
+    pub fn setting(self) -> ravel_maintain::ScratchPunch {
+        match self {
+            MaintainScratchPunchArg::Auto => ravel_maintain::ScratchPunch::Auto,
+            MaintainScratchPunchArg::Release => ravel_maintain::ScratchPunch::Release,
+            MaintainScratchPunchArg::Off => ravel_maintain::ScratchPunch::Off,
+        }
+    }
+}
+
 /// The `--maintain-claims` values (ADR-1029 decision 5). The CLI-facing
 /// mirror of [`ravel_maintain::config::Coordination`], which lives in a crate
 /// that does not depend on clap.
@@ -2178,9 +2205,10 @@ pub struct MaintainCpuArgs {
     /// same intervals; 0 off Linux and with the budget off). A unit the
     /// scatter route builds under the budget alone, without
     /// `--maintain-unit-cpu-idle-cores`, does not punch holes in the scratch
-    /// it releases, so up to its spill peak can stay on disk until the build
-    /// ends, inside the scratch need admission already reserved. The same
-    /// line reports `scratch_punch` (whether the unit punches),
+    /// it releases unless `--maintain-scratch-punch release` is given, so up
+    /// to its spill peak can stay on disk until the build ends, inside the
+    /// scratch need admission already reserved. The same line reports
+    /// `scratch_punch` (`release` when the unit punches, `off` when not),
     /// `scratch_punch_calls` and `scratch_punch_bytes`. A unit the
     /// two-level merge builds takes no budget. Refused at startup in a
     /// process that runs no maintenance loop (`--mode query`, `--mode
@@ -2570,6 +2598,29 @@ pub struct MaintainScratchArgs {
         overrides_with = "maintain_rlog_scatter"
     )]
     pub no_maintain_rlog_scatter: bool,
+
+    /// Whether a compaction unit the scatter route builds punches holes in
+    /// the scratch it releases (issue #5385), one `fallocate` call per
+    /// contiguous run, which gives the space back while the unit still runs
+    /// (Linux only). `auto`, the default, follows the unit's CPU mode: no
+    /// punch under `--maintain-unit-cpu-budget` without
+    /// `--maintain-unit-cpu-idle-cores`, a punch per released run otherwise.
+    /// `release` punches each released run in every CPU mode. `off` punches
+    /// nothing in every CPU mode: scratch goes back when an extent file is
+    /// truncated or deleted, so up to the unit's spill peak can stay on disk
+    /// until its build ends, inside the scratch need admission reserved, and
+    /// a second unit running beside it can be refused as `scratch_headroom`
+    /// by the route and take the two-level merge. The unit's "scatter route
+    /// built the unit" line reports the resolved value as `scratch_punch`,
+    /// `release` or `off`. It has effect only in a process that runs the
+    /// maintenance loop, with the scatter route on.
+    #[arg(
+        long = "maintain-scratch-punch",
+        env = "RAVEL_MAINTAIN_SCRATCH_PUNCH",
+        value_enum,
+        default_value_t = MaintainScratchPunchArg::Auto
+    )]
+    pub maintain_scratch_punch: MaintainScratchPunchArg,
 }
 
 /// The switches of what fences a maintenance write: bucket claims, the format
@@ -10972,7 +11023,8 @@ impl Cli {
     /// maintenance loop unless `--no-maintain-rlog-scatter` is the later of
     /// it and `--maintain-rlog-scatter`, refusing an explicit
     /// `--maintain-rlog-scatter`, or a
-    /// `--maintain-scatter-group-memory-bytes`, without a directory.
+    /// `--maintain-scatter-group-memory-bytes`, without a directory; and
+    /// `--maintain-scratch-punch` as given, with a directory or without.
     fn apply_maintain_scratch(
         &self,
         config: &mut ravel_maintain::CompactorConfig,
@@ -11040,6 +11092,7 @@ impl Cli {
         config.level1_workers = m.maintain_level1_workers;
         config.level2_workers = m.maintain_level2_workers;
         config.rlog_scatter_route = self.runs_maintenance() && !m.no_maintain_rlog_scatter;
+        config.rlog_scatter_scratch_punch = m.maintain_scratch_punch.setting();
         Ok(())
     }
 
@@ -21958,6 +22011,49 @@ mod tests {
             (knobs.level1_workers, knobs.scratch_max_bytes),
             (Some(2), Some(1 << 30))
         );
+    }
+
+    /// Issue #5385: `--maintain-scratch-punch` takes `auto`, `release` and
+    /// `off`, each reaching `CompactorConfig::rlog_scatter_scratch_punch` in
+    /// both modes that run the maintenance loop. Unset it is `auto`, it reads
+    /// `RAVEL_MAINTAIN_SCRATCH_PUNCH`, and any other value fails the parse
+    /// that startup runs first.
+    #[test]
+    fn maintain_scratch_punch_reaches_the_compactor_config_and_refuses_unknown_values() {
+        use clap::CommandFactory;
+        use ravel_maintain::ScratchPunch;
+
+        const FLAG: &str = "--maintain-scratch-punch";
+        for mode in ["all", "maintain"] {
+            let unset = compactor(&["--mode", mode]).expect("resolve");
+            assert_eq!(unset.rlog_scatter_scratch_punch, ScratchPunch::Auto);
+            for (raw, want) in [
+                ("auto", ScratchPunch::Auto),
+                ("release", ScratchPunch::Release),
+                ("off", ScratchPunch::Off),
+            ] {
+                let set = compactor(&["--mode", mode, FLAG, raw]).expect("resolve");
+                assert_eq!(set.rlog_scatter_scratch_punch, want, "{mode} {raw}");
+            }
+        }
+        let env = Cli::command()
+            .get_arguments()
+            .find(|a| a.get_id() == "maintain_scratch_punch")
+            .map(|a| a.get_env().map(|env| env.to_os_string()))
+            .expect("flag is defined");
+        assert_eq!(
+            env,
+            Some(std::ffi::OsString::from("RAVEL_MAINTAIN_SCRATCH_PUNCH"))
+        );
+        for refused in ["on", "true", "false", "Release", ""] {
+            let err = Cli::try_parse_from(["ravel-server", FLAG, refused])
+                .expect_err("an unknown value is refused");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::InvalidValue,
+                "{refused:?}"
+            );
+        }
     }
 
     /// A default scratch directory name carries the process id and the

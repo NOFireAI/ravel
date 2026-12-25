@@ -545,6 +545,14 @@ pub struct ExtentCounters {
     /// release takes its range's bytes off at once, so a released range does
     /// not count toward a peak reached after its release.
     pub peak_live_bytes: u64,
+    /// Scratch bytes still on disk: written, less the bytes punched out,
+    /// truncated away and deleted, each byte taken off once. A released
+    /// range's frames stay in this figure until one of the three gives their
+    /// space back. It counts frame bytes, not file-system blocks, so the
+    /// blocks a punch frees can be fewer ([`Self::punch_bytes`]).
+    pub allocated_bytes: u64,
+    /// The most `allocated_bytes` has been.
+    pub peak_allocated_bytes: u64,
     /// Hole punches that succeeded, one per contiguous run of a released
     /// range's frames in an extent still in use. 0 with
     /// [`ExtentConfig::punch_released`] off, and off Linux.
@@ -560,6 +568,13 @@ impl ExtentCounters {
         self.bytes_written += bytes;
         self.live_bytes += bytes;
         self.peak_live_bytes = self.peak_live_bytes.max(self.live_bytes);
+        self.allocated_bytes += bytes;
+        self.peak_allocated_bytes = self.peak_allocated_bytes.max(self.allocated_bytes);
+    }
+
+    /// `bytes` of scratch went back to the file system.
+    fn freed(&mut self, bytes: u64) {
+        self.allocated_bytes = self.allocated_bytes.saturating_sub(bytes);
     }
 }
 
@@ -1192,6 +1207,7 @@ impl ExtentWriter {
                     file: Arc::new(ExtentFile { path, file }),
                     refs,
                     len,
+                    punched: BTreeMap::new(),
                 })
             })
             .collect();
@@ -1252,6 +1268,39 @@ struct ExtentSlot {
     refs: usize,
     /// Its length on disk: written, less any tail truncated away.
     len: u64,
+    /// The runs punched out of `0..len`, start to end, adjacent ones joined,
+    /// so that a truncation or a delete does not count their bytes as freed
+    /// again.
+    punched: BTreeMap<u64, u64>,
+}
+
+impl ExtentSlot {
+    /// Record `lo..hi` as punched. Released runs do not overlap: a frame
+    /// belongs to one range, and a range is released once.
+    fn note_punched(&mut self, mut lo: u64, mut hi: u64) {
+        if let Some((&start, &end)) = self.punched.range(..lo).next_back()
+            && end == lo
+        {
+            lo = start;
+        }
+        if let Some(end) = self.punched.remove(&hi) {
+            hi = end;
+        }
+        self.punched.insert(lo, hi);
+    }
+
+    /// The bytes of `from..len` still on disk, forgetting the runs punched
+    /// there. `from` is 0 or the end of an unreleased frame, so no punched
+    /// run crosses it.
+    fn take_allocated_from(&mut self, from: u64) -> u64 {
+        let punched: u64 = self
+            .punched
+            .split_off(&from)
+            .iter()
+            .map(|(lo, hi)| hi - lo)
+            .sum();
+        (self.len - from).saturating_sub(punched)
+    }
 }
 
 /// What the reader's methods change, behind its one lock.
@@ -1903,8 +1952,10 @@ impl ReaderState {
             };
             live.refs = live.refs.saturating_sub(1);
             if live.refs == 0 {
-                if let Some(gone) = slot.take() {
-                    remove_scratch_file(&gone.file.path);
+                if let Some(mut gone) = slot.take()
+                    && remove_scratch_file(&gone.file.path)
+                {
+                    self.counters.freed(gone.take_allocated_from(0));
                 }
                 continue;
             }
@@ -1921,12 +1972,17 @@ impl ReaderState {
                     }
                     self.counters.punch_calls += 1;
                     self.counters.punch_bytes += hi - lo;
+                    self.counters.freed(hi - lo);
+                    live.note_punched(lo, hi);
                 }
             }
             let tail = tail.unwrap_or(0);
             if tail < live.len {
                 match live.file.file.set_len(tail) {
-                    Ok(()) => live.len = tail,
+                    Ok(()) => {
+                        self.counters.freed(live.take_allocated_from(tail));
+                        live.len = tail;
+                    }
                     Err(e) => tracing::warn!(
                         path = %live.file.path.display(),
                         error = %e,
@@ -1953,13 +2009,14 @@ fn remove_scratch_file(path: &Path) -> bool {
     }
 }
 
-/// Delete the directory spill file; its bytes leave the live counter once
-/// it is gone.
+/// Delete the directory spill file; its bytes leave the live and the
+/// allocated counter once it is gone.
 fn delete_file(extent: Extent, counters: &mut ExtentCounters) {
     let Extent { path, file, len } = extent;
     drop(file);
     if remove_scratch_file(&path) {
         counters.live_bytes = counters.live_bytes.saturating_sub(len);
+        counters.freed(len);
     }
 }
 
@@ -4709,6 +4766,97 @@ mod tests {
         assert_eq!(r.counters().live_bytes, 0);
         drop((r, twin));
         std::fs::remove_dir_all(&unit).expect("cleanup");
+    }
+
+    /// Issue #5385: the allocated bytes, under an allowance of exactly the
+    /// bytes written. Eight ranges lie end to end in one extent, each of
+    /// `f` bytes of raw frames. With the punch off a release of a middle
+    /// range takes `f` off the live bytes and nothing off the allocated
+    /// ones; a release at the tail truncates away its own frames and those
+    /// of the released ranges next to it, and the last release deletes the
+    /// rest. With the punch on, on Linux, each release frees its own `f`
+    /// once: the truncations and the delete free no punched byte again. The
+    /// allocated peak is the bytes written either way.
+    #[test]
+    fn allocated_peak_stays_within_reservation_with_punch_off() {
+        const RANGES: u32 = 8;
+        let src: Vec<u64> = (0..8).collect();
+        for punch in [false, true] {
+            let unit = unit_dir();
+            let write = |allowance: ByteAllowance| {
+                let cfg = ExtentConfig {
+                    punch_released: punch,
+                    ..config(None, 1 << 30)
+                };
+                let ranges = (0..RANGES).map(|r| r..r + 1).collect();
+                let mut w =
+                    ExtentWriter::create(&unit, ranges, cfg, Arc::new(allowance)).expect("writer");
+                w.compressor = None;
+                for r in 0..RANGES {
+                    let b = batch_of(&mixed_records(stream(r), 8, 1_000));
+                    w.push_pieces(stream(r), &one(0, &b), &src, &b)
+                        .expect("push");
+                }
+                w.finish()
+            };
+            let total = write(ByteAllowance::new(u64::MAX))
+                .expect("finish")
+                .counters()
+                .bytes_written;
+            assert!(matches!(
+                write(ByteAllowance::new(total - 1)),
+                Err(ExtentError::ReservationExhausted { .. })
+            ));
+            let r = write(ByteAllowance::new(total)).expect("within the allowance");
+            let f = total / u64::from(RANGES);
+            for range in 0..RANGES as usize {
+                let entries = r.entries(range).expect("entries");
+                let bytes: u64 = entries.iter().map(|e| u64::from(e.len)).sum();
+                assert_eq!((bytes, entries[0].offset), (f, range as u64 * f));
+            }
+            let c = r.counters();
+            assert_eq!((c.bytes_written, c.write_calls), (8 * f, 1));
+            assert_eq!((c.live_bytes, c.allocated_bytes), (8 * f, 8 * f));
+
+            let punches = punch && cfg!(target_os = "linux");
+            // (range released, frames live after, frames on disk after with
+            // the punch off, with it on)
+            let steps = [
+                (1, 7, 8, 7),
+                (3, 6, 8, 6),
+                (2, 5, 8, 5),
+                (5, 4, 8, 4),
+                // Truncated to range 6's end.
+                (7, 3, 7, 3),
+                // Truncated to range 4's end, over released range 5.
+                (6, 2, 5, 2),
+                // Truncated to range 0's end, over released 1, 2 and 3.
+                (4, 1, 1, 1),
+                // Deleted.
+                (0, 0, 0, 0),
+            ];
+            for (range, live, unpunched, punched) in steps {
+                r.release_range(range).expect("release");
+                let c = r.counters();
+                let on_disk = if punches { punched } else { unpunched };
+                assert_eq!(
+                    (c.live_bytes, c.allocated_bytes),
+                    (live * f, on_disk * f),
+                    "punch {punch}, after range {range}"
+                );
+                assert_eq!(
+                    (c.peak_live_bytes, c.peak_allocated_bytes),
+                    (total, total),
+                    "punch {punch}, after range {range}"
+                );
+                if range == 5 {
+                    let want = if punches { (4, 4 * f) } else { (0, 0) };
+                    assert_eq!((c.punch_calls, c.punch_bytes), want, "punch {punch}");
+                }
+            }
+            drop(r);
+            std::fs::remove_dir_all(&unit).expect("cleanup");
+        }
     }
 
     /// Two ranges whose frames alternate in one extent, a flush per

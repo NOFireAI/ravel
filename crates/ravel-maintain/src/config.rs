@@ -1099,6 +1099,23 @@ pub const DEFAULT_CLOCK_SKEW_ALLOWANCE_NS: i64 = 300_000_000_000;
 /// a derived bound.
 pub const LATE_COMMIT_SETTLE_NS: i64 = 60_000_000_000;
 
+/// Whether a scatter route unit punches holes in the scratch it releases
+/// ([`CompactorConfig::rlog_scatter_scratch_punch`], issue #5385).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScratchPunch {
+    /// Follow the unit's CPU mode: no punch under
+    /// [`CompactorConfig::rlog_unit_cpu_budget`] without
+    /// [`CompactorConfig::rlog_unit_cpu_idle_cores`], and a punch per
+    /// released run for every other unit.
+    #[default]
+    Auto,
+    /// Punch each released run, in every CPU mode.
+    Release,
+    /// Punch nothing, in every CPU mode: scratch goes when an extent file is
+    /// truncated or deleted.
+    Off,
+}
+
 /// Whether maintenance plans only from on-time commit records (ADR-4561 R7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LateCommitFence {
@@ -2618,6 +2635,13 @@ pub struct CompactorConfig {
     /// [`Self::level2_workers`] does not. A measurement knob (issue #4976);
     /// no command-line flag sets it.
     pub rlog_scatter_encode_tasks: Option<usize>,
+    /// Whether a scatter route unit punches holes in the scratch it releases
+    /// (issue #5385). [`ScratchPunch::Auto`], the default, decides it from
+    /// the unit's CPU mode; the other two values hold in every CPU mode. It
+    /// changes when scratch space goes back to the file system, not what the
+    /// unit reserves or publishes. ravel-server sets it from
+    /// `--maintain-scratch-punch`.
+    pub rlog_scatter_scratch_punch: ScratchPunch,
     /// Whether a scatter route unit runs its CPU-bound steps under a budget
     /// of its core share ([`Self::unit_core_share`]) permits (issue #3853):
     /// the spill's input decodes and group pushes, and the build's entry
@@ -2632,7 +2656,9 @@ pub struct CompactorConfig {
     /// [`crate::compact::estimate_budgeted_route_secs`] in place of
     /// [`crate::compact::estimate_route_secs`]. When set and
     /// [`Self::rlog_unit_cpu_idle_cores`] is not, the unit also punches no
-    /// holes in the scratch it releases (issue #5385). Default `false`, which
+    /// holes in the scratch it releases, unless
+    /// [`Self::rlog_scatter_scratch_punch`] is [`ScratchPunch::Release`]
+    /// (issue #5385). Default `false`, which
     /// runs every step where it ran before the budget existed unless
     /// [`Self::rlog_unit_cpu_low_priority`] moves a unit's steps to the
     /// maintenance CPU pool; ravel-server sets it from
@@ -3042,6 +3068,7 @@ impl Default for CompactorConfig {
             rlog_scatter_group_memory_bytes: None,
             rlog_scatter_spill_workers: None,
             rlog_scatter_encode_tasks: None,
+            rlog_scatter_scratch_punch: ScratchPunch::Auto,
             rlog_unit_cpu_budget: false,
             rlog_unit_cpu_idle_cores: false,
             rlog_unit_cpu_low_priority: false,
