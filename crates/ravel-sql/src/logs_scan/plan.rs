@@ -5397,6 +5397,7 @@ mod carried_directory_reservation_tests {
             global: None,
             key_index: KeyIndexPruning::default(),
             route_figures: None,
+            sub_bound: SubBoundPlans::default(),
             deferred: None,
         };
         assert!(exec.counts.set(Arc::new(counts)).is_ok());
