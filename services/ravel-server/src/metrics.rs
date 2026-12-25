@@ -11,11 +11,11 @@
 //! # Label allowlist
 //!
 //! [`Label`] is the only way to attach a label to a rendered sample, and it
-//! renders exactly twenty-eight label keys:
+//! renders exactly twenty-nine label keys:
 //! `tenant_hash`, `signal`, `mode`, `op`, `error_kind`, `workload_class`,
 //! `level`, `reason`, `shard`, `cache`, `tier`, `intent`, `kind`, `outcome`,
 //! `allocator`, `stat`, `component`, `class`, `carrier`, `gate`, `site`,
-//! `worker`, `family`, `variant`, `phase`, `source`, `cause`, and `stage` (ADR-0044 section 4; `reason` added by ADR-0051 section 6 for the
+//! `worker`, `family`, `variant`, `phase`, `source`, `cause`, `stage`, and `ack_mode` (ADR-0044 section 4; `reason` added by ADR-0051 section 6 for the
 //! admission-rejection family and reused by ADR-0059 section 2 for the scrub
 //! seal-divergence family, `shard` added by ADR-1692 decision 2 as the ninth
 //! key for the per-shard ingest-skew family, `cache` to split the read-cache
@@ -41,9 +41,10 @@
 //! build since issue #3533 for the logs phase histograms, and `source` added
 //! by ADR-3541 decision 3 for the subject-drop counter, and `cause` added by
 //! issue #3653 for the provisioning read-failure counter, and `stage` added by
-//! issue #4819 for the PromQL stage histogram). The keys come from
-//! fifty-four `Label` variants, fifty-seven in a `sql` build (`DdlKind`,
-//! `DdlOutcome` and `DdlPhase`) and fifty-eight in a `flight-sql` build,
+//! issue #4819 for the PromQL stage histogram, and `ack_mode` added by ADR-5479
+//! decision 2 for the acknowledgement counter). The keys come from
+//! sixty-four `Label` variants, sixty-seven in a `sql` build (`DdlKind`,
+//! `DdlOutcome` and `DdlPhase`) and sixty-eight in a `flight-sql` build,
 //! which enables `sql`, because some variants share a
 //! key: `RejectReason`, `ScrubReason`, `ScrubUnreadableReason`,
 //! `AlertRetentionSkipReason`, `SupersededHeldReason`,
@@ -60,7 +61,8 @@
 //! in a `sql` build,
 //! `DdlOutcome` render `outcome`, `ReadGateSite`, `WriteGateSite` and `MemoryRefusalSite`
 //! render `site`, and `FlushPhase`, `StrictAckPhase` and, in a `sql` build,
-//! `DdlPhase` render `phase`. `Label::RuntimeWorker(u32)` is bounded like `Label::Shard`, by its
+//! `DdlPhase` render `phase`, and `AuthSubjectSource` and `IngestModeSource`
+//! render `source`. `Label::RuntimeWorker(u32)` is bounded like `Label::Shard`, by its
 //! only constructor.
 //! Every variant's payload is a closed enum
 //! or [`TenantHash`]'s fixed-width hash, so there is no `String` or `&str`
@@ -577,6 +579,13 @@ pub enum Label {
     /// it fell back to the scan. A closed enum owned by `ravel_query`, which
     /// also owns the spelling. Shares the `reason` key.
     CountIndexOutcome(ravel_query::count_index_read::CountIndexOutcome),
+    /// The mode a `ravel_ingest_acknowledgements_total` sample's writes were
+    /// acknowledged under (ADR-5479 decision 2): `buffered` or `strict`. Its
+    /// key is `ack_mode` because `mode` is the process mode.
+    AckMode(crate::ingest_mode::AckMode),
+    /// Which rule chose that mode: `header`, `default`, `idempotency_key` or
+    /// `unknown_value`. Shares the `source` key with `AuthSubjectSource`.
+    IngestModeSource(crate::ingest_mode::ModeSource),
 }
 
 /// The closed `phase` set of `ravel_agents_sweep_list_pages_total`.
@@ -889,6 +898,8 @@ impl Label {
             Label::LinesRefusedReason(_) => "reason",
             Label::PieceMergeRefusal(_) => "reason",
             Label::CountIndexOutcome(_) => "reason",
+            Label::AckMode(_) => "ack_mode",
+            Label::IngestModeSource(_) => "source",
         }
     }
 
@@ -974,6 +985,8 @@ impl Label {
             Label::LinesRefusedReason(reason) => reason.as_str().to_string(),
             Label::PieceMergeRefusal(reason) => reason.as_str().to_string(),
             Label::CountIndexOutcome(outcome) => outcome.name().to_string(),
+            Label::AckMode(mode) => mode.as_str().to_string(),
+            Label::IngestModeSource(source) => source.as_str().to_string(),
         }
     }
 
@@ -4252,6 +4265,50 @@ fn render_logs_direct_decode_families(
             &[Label::Mode(mode), Label::LogsDirectFallbackReason(reason)],
             direct.fallbacks(reason),
         );
+    }
+}
+
+/// `ravel_ingest_acknowledgements_total{mode,signal,ack_mode,source}`
+/// (ADR-5479 decision 2), one sample per combination, zeros included. No
+/// `tenant_hash`: the counters are process-wide.
+fn render_ingest_acknowledgements_family(
+    out: &mut String,
+    mode: Mode,
+    acks: &crate::ingest_mode::IngestAcknowledgements,
+) {
+    use crate::ingest_mode::{ACK_SIGNALS, AckMode, Acknowledgement, ModeSource};
+
+    const FAMILY: &str = "ravel_ingest_acknowledgements_total";
+    write_header(
+        out,
+        FAMILY,
+        "OTLP requests answered with success and OTAP batches answered OK, by signal, by the \
+         mode the write was acknowledged under (ack_mode) and by the rule that chose it \
+         (source). Prometheus Remote Write is not counted.",
+        "counter",
+    );
+    for signal in ACK_SIGNALS {
+        for ack_mode in AckMode::ALL {
+            for source in ModeSource::ALL {
+                write_sample(
+                    out,
+                    FAMILY,
+                    &[
+                        Label::Mode(mode),
+                        Label::Signal(signal),
+                        Label::AckMode(ack_mode),
+                        Label::IngestModeSource(source),
+                    ],
+                    acks.count(
+                        signal,
+                        Acknowledgement {
+                            mode: ack_mode,
+                            source,
+                        },
+                    ),
+                );
+            }
+        }
     }
 }
 
@@ -12125,6 +12182,11 @@ async fn metrics_handler(State(state): State<MetricsState>) -> impl IntoResponse
         state.mode,
         state.normalize_reject_metrics.logs_direct(),
     );
+    render_ingest_acknowledgements_family(
+        &mut body,
+        state.mode,
+        state.normalize_reject_metrics.acknowledgements(),
+    );
     render_head_refusal_undrained_family(
         &mut body,
         state.mode,
@@ -12770,6 +12832,8 @@ mod tests {
             Label::LinesRefusedReason(ravel_ingest::LinesRefusedReason::ALL[0]),
             Label::PieceMergeRefusal(ravel_ingest::PieceMergeRefusal::ALL[0]),
             Label::CountIndexOutcome(ravel_query::count_index_read::CountIndexOutcome::Covered),
+            Label::AckMode(crate::ingest_mode::AckMode::Buffered),
+            Label::IngestModeSource(crate::ingest_mode::ModeSource::Default),
         ];
         let keys: Vec<&'static str> = one_of_each
             .iter()
@@ -12856,6 +12920,8 @@ mod tests {
                 Label::LinesRefusedReason(_) => "reason",
                 Label::PieceMergeRefusal(_) => "reason",
                 Label::CountIndexOutcome(_) => "reason",
+                Label::AckMode(_) => "ack_mode",
+                Label::IngestModeSource(_) => "source",
             })
             .collect();
         assert_eq!(
@@ -12956,7 +13022,7 @@ mod tests {
                 // the `reason` key.
                 "reason",
                 // AuthSubjectSource (ADR-3541 decision 3) is the
-                // twenty-sixth key, for the subject-drop counter only.
+                // twenty-sixth key.
                 "source",
                 // AuthSubjectDropReason reuses the `reason` key.
                 "reason",
@@ -12991,6 +13057,11 @@ mod tests {
                 // CountIndexOutcome (ADR-5255 decision 12) reuses the `reason`
                 // key.
                 "reason",
+                // AckMode (ADR-5479 decision 2) is the twenty-ninth key, for
+                // the acknowledgement counter only.
+                "ack_mode",
+                // IngestModeSource reuses the `source` key.
+                "source",
             ],
             "ADR-0044 section 4's allowlist plus ADR-0051 section 6's `reason` (also reused by \
              ADR-0059 section 2's scrub seal-divergence family), ADR-1692 decision 2's `shard` \
@@ -13001,18 +13072,18 @@ mod tests {
              `component`, ADR-0071's `class` (issue #1722), ADR-0873 decision 2's `carrier`, \
              ADR-1702 decision 11's `gate`/`site`/`worker`, ADR-1746's `family`, ADR-2993's \
              `variant`, issue #3533's `phase`, ADR-3541's `source`, issue #3653's `cause`, \
-             issue #4819's `stage`, and issue #1686's `level` reuse by `ScrubLevel`"
+             issue #4819's `stage`, ADR-5479's `ack_mode`, and issue #1686's `level` reuse by `ScrubLevel`"
         );
         assert_eq!(
             one_of_each.len(),
-            62,
-            "exactly 62 label variants every build has, 28 distinct keys (sql adds DdlKind, \
+            64,
+            "exactly 64 label variants every build has, 29 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(
             keys.iter().collect::<HashSet<_>>().len(),
-            28,
-            "exactly 28 distinct keys"
+            29,
+            "exactly 29 distinct keys"
         );
     }
 
