@@ -345,14 +345,13 @@ in `crates/ravel-maintain/src/audit_retention.rs`).
    statement.
 
 8. **An answer refused after its run says so in `query.outcome`.**
-   `query.status` is `error`, the status the caller received (ADR-5479
-   decision 7), and the cost keeps its split by phase. This holds for an
-   analytics query refused for `partial_coverage` and for a later page of
-   `ravel_query_sql` or `ravel_search_logs` whose cursor no longer holds,
-   refused for `cursor_pin`. `row_cap` is the code of an answer refused over a
-   row or byte cap. No cap refuses one today: each cuts the result.
-   The PromQL engine's own endpoints name every field unknown until they are
-   wired.
+   `query.status` is `error`, the status the caller received (ADR-5479 decision
+   7), and the cost keeps its split by phase. This holds for an analytics,
+   PromQL, labels or series query refused for `partial_coverage` and for a
+   later page of `ravel_query_sql` or `ravel_search_logs` whose cursor no
+   longer holds, refused for `cursor_pin`. `row_cap` is the code of an answer
+   refused over a row or byte cap. No cap refuses one today: each cuts the
+   result.
 9. **A Flight SQL receipt comes from the ticket.** The objects, the erasure
    state and the budgets are read from the decoded ticket before the statement
    runs, so a statement that fails or that its client cancels records them too,
@@ -375,6 +374,24 @@ runs as one, ES|QL statements and the SQL an MCP tool call runs fill the
 receipt in. Flight SQL fills in what item 9 lists. Analytics, exemplars,
 `ravel_explain_query`, a failed `CREATE` or `DROP`, and a SQL, trace lookup,
 ES|QL or MCP SQL statement that failed as it ran record the outcome, the window
-basis and the cost, and name unknown each field they cannot supply. PromQL,
-labels, series and the other DDL records write a receipt that names its fields
-unknown, until each is wired. Alert evaluation writes no query record and gets its own record later.
+basis and the cost, and name unknown each field they cannot supply. The other
+DDL records write a receipt that names its fields unknown, until each is wired.
+
+PromQL instant and range queries and the labels, label values and series calls
+fill it in as well, from what the engine reports it resolved. A PromQL record
+holds the window the engine reads for the query, with basis `read`: the times
+on the request, widened or moved by the lookback, range, subquery, `offset` and
+`@` of its selectors. The basis `request` keeps its meaning, the start and end
+on the request, and `instant` keeps its own, one evaluation time. A PromQL
+query with no selector, or one that is not valid, reads no window, so its
+record holds the times on the request with one of those two. A metadata call
+reads the window on its request as it is, and records `request`. A PromQL
+result is digested as one row per sample, of the series' labels, the timestamp
+and the value, so the order of the series is not in the digest. A metadata call
+records its objects and no result digest. The object and erasure sets are the
+local cluster's: a remote cluster does not report its own, so a query that was
+sent to one names `objects.remote` unknown. The partial-coverage gate is
+decided before the record is written, so a refused answer is recorded as
+`error` at these surfaces too (issue #5471).
+
+Alert evaluation writes no query record and gets its own record later.

@@ -52,10 +52,12 @@
 //! - `query.status` = `ok` or `error`, the request's outcome, or `attempted`,
 //!   which a DDL statement writes before it touches storage and follows with
 //!   its own `ok` or `error` record;
-//! - `query.window_start_ns` / `query.window_end_ns` = the request's resolved
-//!   time range (ADR-0042 decision 4 names time range as part of the record,
-//!   alongside tenant, query text, and result status). A record whose receipt
-//!   has the window basis `pinned` or `none` carries neither;
+//! - `query.window_start_ns` / `query.window_end_ns` = the time range the
+//!   record's `query.window.basis` names: the request's resolved range, or for
+//!   a PromQL query with the basis `read` the window its selectors read
+//!   (ADR-0042 decision 4 names time range as part of the record, alongside
+//!   tenant, query text, and result status). A record whose receipt has the
+//!   window basis `pinned` or `none` carries neither;
 //! - `query.text` = the query text, in the posture the deployment configured
 //!   (see [`AuditTextPolicy`]): the structure-preserving keyed tokenization of
 //!   ADR-0062 decision 2e by default, or verbatim under an explicit opt-in. It

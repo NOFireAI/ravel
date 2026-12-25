@@ -60,7 +60,8 @@ pub mod tally_test_support;
 #[doc(hidden)]
 pub use engine::run_fold_support;
 pub use engine::{
-    Coverage, LiveQueryAccounting, QueryEngine, QueryStats, snapshot_erasure_predicates,
+    Coverage, LiveQueryAccounting, QueryEngine, QueryStats, ResolvedLane,
+    snapshot_erasure_predicates,
 };
 pub use error::{FOLD_LAST_SUCCESS_GAUGE, FoldLag, QueryError};
 pub use fetcher::{

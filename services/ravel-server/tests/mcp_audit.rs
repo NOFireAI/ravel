@@ -199,8 +199,8 @@ async fn every_tool_call_writes_exactly_one_audit_record() {
 /// A client drop is not observable there; the service layer documents that a
 /// dropped future never reaches the audit step and leaves only its usage
 /// record, which `mcp_e2e.rs::dropped_stream_releases_admission_permit`
-/// pins. The receipt on a PromQL record names its cost unknown, so the spend
-/// is asserted on the usage record.
+/// pins. The audit record's receipt says the call timed out and holds the same
+/// spend as one total, since a run that failed hands back no split by phase.
 ///
 /// FLIP: `UsageGuard::finish_failed` (`crates/ravel-query/src/http/service.rs`)
 /// recording `QueryAccountingSnapshot::default()` instead of
@@ -264,6 +264,12 @@ async fn a_call_ended_by_its_deadline_audits_and_records_its_spend() {
     assert_eq!(audit_attr(&new[0], "query.id"), Some(query_id.as_str()));
     assert_eq!(audit_attr(&new[0], "query.text"), Some("m"));
     assert_eq!(audit_attr(&new[0], "query.status"), Some("error"));
+    assert_eq!(audit_attr(&new[0], "query.outcome"), Some("timeout"));
+    assert_eq!(audit_attr(&new[0], "query.cost.basis"), Some("pooled"));
+    assert_eq!(
+        audit_attr(&new[0], "query.cost.total"),
+        Some("get=3,list=0,head=0,wire_bytes=0")
+    );
 
     let outcomes = running.query_accounting.outcome_snapshot();
     let timed_out: Vec<_> = outcomes
@@ -758,10 +764,11 @@ async fn an_mcp_sql_page_does_not_resolve_its_object_set_again_for_the_envelope(
     running.shutdown().await.expect("server stops");
 }
 
-/// Which receipt each tool's fixture call records. The tools that run a
-/// statement built in this crate record its outcome, window basis and cost;
-/// the two PromQL-engine ones, and `ravel_describe_data`, which runs no
-/// statement, name them unknown.
+/// Which receipt each tool's fixture call records. Every tool that runs a
+/// query records its outcome, window basis and cost, the two on the PromQL
+/// engine included: `ravel_query_promql` over the window its selector `read`,
+/// and `ravel_find_labels` over the window its call names.
+/// `ravel_describe_data`, which runs no statement, names all three unknown.
 #[tokio::test]
 async fn each_tool_that_runs_a_statement_records_its_receipt() {
     let (store, metrics) = instrumented_memory();
@@ -792,10 +799,10 @@ async fn each_tool_that_runs_a_statement_records_its_receipt() {
     }
     let want = [
         ["ravel_describe_data", "-", "-", "-"],
-        ["ravel_find_labels", "-", "-", "-"],
+        ["ravel_find_labels", "ok", "request", "phases"],
         ["ravel_explain_query", "ok", "request", "pooled"],
         ["ravel_query_sql", "ok", "request", "phases"],
-        ["ravel_query_promql", "-", "-", "-"],
+        ["ravel_query_promql", "ok", "read", "phases"],
         ["ravel_analyze_timeseries", "ok", "request", "phases"],
         ["ravel_search_logs", "ok", "request", "phases"],
         ["ravel_get_trace", "ok", "request", "phases"],

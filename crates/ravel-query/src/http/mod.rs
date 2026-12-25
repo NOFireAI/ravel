@@ -8,6 +8,7 @@ mod handlers;
 pub(crate) mod json;
 mod metadata_cache;
 mod params;
+mod receipt;
 pub mod service;
 pub mod tenant;
 

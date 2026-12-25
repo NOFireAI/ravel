@@ -702,21 +702,23 @@ async fn the_cost_by_phase_is_the_responses_and_no_table_is_named_for_none() {
     assert!(!record.keys().any(|key| key.contains(".samples.")));
 }
 
-/// A surface that supplies no receipt field of its own still gets the two the
-/// sink adds, and names every other one unknown. The fingerprint is the keyed
-/// hash of the query with its literal replaced, so another literal has the
-/// same one.
+/// A PromQL record holds the fingerprint and key id the sink adds beside the
+/// receipt of its own run: the object the instant's window holds and not the
+/// one after it, the cost by phase, the outcome and the state of the result.
+/// The fingerprint is the keyed hash of the query with its literal replaced,
+/// so another literal has the same one.
 #[tokio::test]
-async fn a_promql_record_is_fingerprinted_and_names_the_rest_unknown() {
+async fn a_promql_record_is_fingerprinted_and_holds_the_receipt_of_its_run() {
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
-    publish_segment(store.as_ref(), 1, &[(100, 1.0)]).await;
+    let read = publish_segment(store.as_ref(), 1, &[(100, 1.0)]).await;
+    publish_segment(store.as_ref(), 2, &[(2_000_000_000, 2.0)]).await;
     let server = Server::start(&store, redacted()).await;
     for query in ["m{job=\"a\"}", "m{job=\"b\"}"] {
         let status = server
             .client
             .get(format!("{}/api/v1/query", server.base))
             .header("authorization", format!("Bearer {TOKEN}"))
-            .query(&[("query", query), ("time", "0")])
+            .query(&[("query", query), ("time", "1")])
             .send()
             .await
             .expect("query request sent")
@@ -731,6 +733,7 @@ async fn a_promql_record_is_fingerprinted_and_names_the_rest_unknown() {
     let hash = blake3::keyed_hash(key.as_bytes(), b"m{job=?}").to_hex();
     let fingerprint = format!("v1:{}", &hash[..32]);
 
+    let digest = hex::encode(object_set_digest(std::iter::once(read.as_str())));
     let records = stored_records(store.as_ref()).await;
     assert_eq!(records.len(), 2, "{records:?}");
     assert_ne!(
@@ -745,12 +748,21 @@ async fn a_promql_record_is_fingerprinted_and_names_the_rest_unknown() {
             record["query.result.key_id"],
             ReceiptKeys::derive(&TOKEN_KEY).key_id()
         );
-        assert!(record.contains_key("query.window_start_ns"));
-        let unknown = unknown(record);
-        for field in ["objects.digest", "cost.basis", "outcome", "result.state"] {
-            assert!(unknown.contains(&field), "{unknown:?}");
-            assert!(!record.contains_key(&format!("query.{field}")), "{field}");
-        }
+        // The five-minute lookback before the instant at one second.
+        assert_eq!(record["query.window.basis"], "read");
+        assert_eq!(record["query.window_start_ns"], "-299000000000");
+        assert_eq!(record["query.window_end_ns"], "1000000000");
+        assert_eq!(record["query.objects.digest"], digest);
+        assert_eq!(record["query.objects.count"], "1");
+        assert_eq!(record["query.cost.basis"], "phases");
+        assert_eq!(record["query.outcome"], "ok");
+        // `m` has no `job` label, so the whole result is no rows.
+        assert_eq!(record["query.result.state"], "complete");
+        assert_eq!(record["query.result.rows"], "0");
+        assert_eq!(
+            unknown(record),
+            ["budgets.exceeded", "budgets.report", "objects.samples.head"]
+        );
     }
 }
 
