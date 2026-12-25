@@ -5359,7 +5359,9 @@ its pass rule and its tie-break are fixed here, before it runs.
 A to D are the two CPU modes against the two punch values, so the CPU
 change and the disk change are each seen alone and together, on both
 disks. Arms A and D must show at least 2 million punch calls per full-hour
-unit (`h4` measured 2.2 to 2.4 million, comment 8054462421).
+unit (`h4` measured 2.2 to 2.4 million, comment 8054462421). (That figure
+holds at 256 MiB groups only: the punch minimum correction below replaces
+it with a share of the unit's fragment count.)
 
 - 140,000 lines/s, one image, one dataset. Each arm runs on pd-balanced
   and on local SSD, on two nodes per disk, for a 7 h hold with four scored
@@ -5453,3 +5455,31 @@ and share that queue with ADR-5479's tasks.
 | B2 | F2, issue #5383, with the ADR-0060 amendment | ravel-tracing-export, ravel-server | `ravel_tracing_export::tests::a_blocked_sink_does_not_stall_the_caller`, the audit assertion above, and a case in which the operator's `init` still writes synchronously | medium |
 | B3 | F3. The reachability test: rendered from a real compaction | ravel-maintain, ravel-server | `ravel_server::metrics::scratch_peak_is_rendered` | low |
 | B4 | Issue #5417, in two landings: the recalibrated model after R2, then the selected default and its negating flag after R3 | ravel-maintain, ravel-server | `ravel_server::config::selected_default_holds_in_mode_all` | medium |
+
+## Correction (2026-12-25): the punch minimum correction, arms A and D are checked against the unit's fragment count (#5329)
+
+<!-- amendment-applies: sections="Amendment (2026-12-25): the foreground protection amendment, the scratch punch is its own setting, diagnostic logs cannot block, and a stated rule picks the default (#5329)" pointer="punch minimum correction" -->
+
+This is the punch minimum correction. It changes one number in F4 of the
+foreground protection amendment, before run R2 is pre-registered, and
+nothing else.
+
+F4 voids arm A or D when a full-hour unit shows fewer than 2 million punch
+calls. That figure was measured at the scatter route's 256 MiB group
+memory. A unit punches about once per fragment: the tracer of run `pp`
+counted 2.54 to 2.76 million punches a unit, equal to the fragment count
+(issue #5385, comment 7931124235). The fragment count follows the group
+memory: on one replayed unit it fell from 2,544,564 at 256 MiB to
+1,174,602 at 512 MiB (issue #5419, comment 7977059269). Issue #5419 makes
+512 MiB the default, and R2's image carries that default. A full-hour unit
+at 140,000 lines/s would then punch about 1 million times, and the 2
+million minimum would void arms A and D with nothing wrong in them.
+
+**The rule now.** Arm A or D is void when a full-hour unit's
+`scratch_punch_calls`, on its `scatter route built the unit` line, is
+under 0.8 of the `fragments` its spill line reports. The 0.8 is
+predicted: the measured ratio is about 1.
+
+The minimum's purpose is unchanged: it shows that an arm whose row says
+`release` did punch. The other void rules, the arms and the pass rule
+stand as F4 states them.
