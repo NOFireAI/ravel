@@ -168,7 +168,7 @@ visible:
 | `--maintain-run-block-records` | `1024` | Records per block of a level-1 run; it changes what level 2 reads and holds per run. Leave it unset outside a measurement. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
 | `--no-maintain-rlog-scatter` | route on | Turns the one-pass scatter route off, so a logs unit bound for the two-level merge runs that merge directly. `--maintain-rlog-scatter` turns it on again, and the later of the two flags wins; `--maintain-rlog-scatter` with no directory to use is refused at startup. A process that does not run the maintenance loop has the route off and refuses both flags at startup. See [One-pass scatter route](#one-pass-scatter-route-on-by-default-in-ravel-server). |
 | `--maintain-scatter-group-memory-bytes` | the smaller of 256 MiB and the unit's memory ceiling divided by its spill workers | The group memory of the scatter route's spill, in bytes: what the decode estimates of the inputs one spill worker reads as one group may sum to, a group holding at least one input whatever its estimate. A measurement setting; leave it unset outside a sweep. A larger value makes fewer, larger groups, and a unit runs fewer spill workers when the ones it would run do not fit its memory ceiling together. A unit whose ceiling one worker does not fit is refused under `reason="worker_memory"` and built by the two-level merge. That ceiling is the 1/k share of the 20 GiB merge cursor budget that unit admission grants the unit; with `--no-maintain-unit-admission` it is always the budget divided by `--maintain-unit-concurrency`, 5 GiB at the default 4, so startup accepts values there that no unit can hold. Refused at startup below 1 MiB, above the 20 GiB budget, with `--no-maintain-rlog-scatter`, with no directory to use, or in a process that does not run the maintenance loop. See [workers and memory](#one-pass-scatter-route-on-by-default-in-ravel-server). |
-| `--maintain-metadata-read-concurrency` | the compactor's `input_read_concurrency`, 32 | How many small metadata reads a compaction unit keeps in flight at once: the GETs of its input commit records, then the loads of its input catalogs, which are separate steps. A measurement setting; leave it unset outside a sweep. Whether a wider value makes these reads faster is not measured. It also applies to a format migration's rewrite of one bucket, and does not change how many block reads the merge has in flight or what the unit writes. A higher value holds more in memory while the catalogs load: one footer read per load in flight (128 KiB for logs, 64 KiB for metrics and spans) and up to four loaded catalogs per load in flight that wait for an earlier input's. `0`, a value above 1024, or the flag in a process that runs no maintenance loop (`--mode query`, `--mode gateway`, or `--mode all --disable-maintenance`) is refused at startup. The width each burst reached is on the latency line: see [store cost per unit](#compaction-cost-report). |
+| `--maintain-metadata-read-concurrency` | `128` | How many small metadata reads a compaction unit keeps in flight at once: the GETs of its input commit records, then the loads of its input catalogs, which are separate steps. `--maintain-metadata-read-concurrency 32` restores the earlier width; [the metadata read width](#the-metadata-read-width) has the measurements behind the default. It also applies to a format migration's rewrite of one bucket, and does not change how many block reads the merge has in flight or what the unit writes. A higher value holds more in memory while the catalogs load: one footer read per load in flight (128 KiB for logs, 64 KiB for metrics and spans) and up to four loaded catalogs per load in flight that wait for an earlier input's. At 128 that is, for each unit, up to 16 MiB of footer reads for logs or 8 MiB for metrics and spans, and up to 512 waiting catalogs. `0`, a value above 1024, or the flag in a process that runs no maintenance loop (`--mode query`, `--mode gateway`, or `--mode all --disable-maintenance`) is refused at startup. The width each burst reached is on the latency line: see [store cost per unit](#compaction-cost-report). |
 | `--no-maintain-scratch-dir` | default directory on | Runs with no scratch directory, as earlier releases did without `--maintain-scratch-dir`: no default directory is created, capped or swept, and a unit that needs scratch is refused under `reason="geometry"`. Together with `--no-maintain-rlog-scatter` it restores the earlier releases' maintenance behaviour in full. It cannot be combined with `--maintain-scratch-dir`, the flags that need a directory are refused with it, and it is refused at startup in a process that does not run the maintenance loop. |
 | `--maintain-stalled-after-intervals` | `3` | Consecutive failed ticks a unit must accrue, with no intervening success, before it counts as stalled. Lower it to be paged sooner on a flaky unit at the cost of noise from transient faults; raise it to tolerate a noisier store at the cost of a slower page. A single success resets that unit's counter. Only passes that run the per-interval work count, so the threshold stays a number of intervals while passes run back to back. |
 | `--maintain-interior-reverify` | `6h` | The slow safety-net cadence for hours that are neither at the head nor the tail of the keyspace this tick. An interior bucket's memoized state is re-verified no less often than this, and the sweeper runs a full-keyspace pass on the same cadence instead of its per-tick head-and-tail pass. Head and tail hours are unaffected and are evaluated every tick. Zero disables the safety net, which makes every interior bucket always due. |
@@ -185,6 +185,21 @@ unit. A unit's owner runs its retention and compaction. The sweep pass
 process that folds the pair, so a hold the sweep finds on any shard reaches
 that pair's fold. [The observability guide](../observability.md) catalogues the metric
 families that report ownership, stalls and merge memory.
+
+### The metadata read width
+
+`--maintain-metadata-read-concurrency` defaults to 128. Measured 2026-12-23 on
+Google Cloud Storage, on one replayed full-hour logs unit of 140,637,919 rows
+and 12,491 inputs, with objects left 15 minutes to go cold, 512 MiB spill
+groups and ingest load, width 32 against width 128: the catalog load took
+35.3 s against 8.7 s, the commit record reads 24.4 s against 3.8 s, the time
+before the spill started 46.0 s against 19.8 s, the spill's fetch wait 53.2 s
+against 17.9 s, and the whole unit 798.1 s against 763.6 s. In a read probe on
+the same store, 64 or 128 requests in flight did not raise the latency per
+request: 56 ms and 64 ms, against 61 ms cold. One live run held 160,000 log
+lines per second for five hours at width 128 with no line dropped. Not
+measured: any store other than Google Cloud Storage, metrics or spans units,
+and a node with less than 32 GB of memory.
 
 ### Two maintaining processes without a shared key
 
@@ -1857,10 +1872,10 @@ storage, as two `INFO` lines written when the run ends. Both carry `bucket`
   before its first read to the last catalog admitted, or to the load that
   failed it, and 0 for a run that loaded none. `catalog_load_in_flight_max`
   is the largest number of catalog loads in flight at once. Both in-flight
-  figures are at most `--maintain-metadata-read-concurrency`, or
-  `input_read_concurrency` when that flag is unset. A value below both that
-  and the unit's input count means the reads finished faster than new ones
-  began. `catalog_load_in_flight_max` reports the peak and cannot show a
+  figures are at most `--maintain-metadata-read-concurrency` in
+  `ravel-server`, 128 by default, and at most `input_read_concurrency` in
+  `ravel-cli`, 32 by default. A value below both that and the unit's input
+  count means the reads finished faster than new ones began. `catalog_load_in_flight_max` reports the peak and cannot show a
   head-of-line stall; a stall reads as `catalog_load_wall_ns` well above
   `catalog_read_latency_ns_sum` divided by the read width.
   `catalog_decode_ns_sum` is the time the logs catalog loads
