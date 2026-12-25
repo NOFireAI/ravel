@@ -338,6 +338,14 @@ pub fn pruning_json(stats: &SqlStats) -> Json {
         "thresholdUnitsFetched": stats.threshold_units_fetched,
         "thresholdUnitsDecoded": stats.threshold_units_decoded,
         "unplannedSegmentsOpened": stats.unplanned_segments_opened,
+        "subBoundSegments": stats.plan_route.sub_bound_segments,
+        "subBoundNeeded": stats.plan_route.sub_bound_needed,
+        "subBoundPlansSkipped": stats.plan_route.sub_bound_plans_skipped,
+        "subBoundPlansKept": stats.plan_route.sub_bound_plans_kept,
+        "scansWithFetch": stats.plan_route.scans_with_fetch,
+        "scansWithLimitHint": stats.plan_route.scans_with_limit_hint,
+        "thresholdRouteScans": stats.plan_route.threshold_route_scans,
+        "fastPathScans": stats.plan_route.fast_path_scans,
         "blocksPredicateDropped": stats.blocks_predicate_dropped,
         "rowsPredicateEvaluated": stats.rows_predicate_evaluated,
         "containsCellsTested": stats.contains_cells_tested,
@@ -1214,6 +1222,16 @@ mod tests {
             threshold_units_fetched: 61,
             threshold_units_decoded: 67,
             unplanned_segments_opened: 89,
+            plan_route: crate::LogsPlanRoute {
+                sub_bound_segments: 97,
+                sub_bound_needed: 101,
+                sub_bound_plans_skipped: 103,
+                sub_bound_plans_kept: 107,
+                scans_with_fetch: 109,
+                scans_with_limit_hint: 113,
+                threshold_route_scans: 127,
+                fast_path_scans: 131,
+            },
             blocks_predicate_dropped: 17,
             rows_predicate_evaluated: 19,
             contains_cells_tested: 31,
@@ -1316,7 +1334,7 @@ mod tests {
         }
     }
 
-    /// `pruning_json`'s key set is exactly the twenty-one counters below,
+    /// `pruning_json`'s key set is exactly the twenty-nine counters below,
     /// each carrying its own `SqlStats` field.
     #[test]
     fn pruning_json_names_every_field_exactly_once() {
@@ -1337,6 +1355,14 @@ mod tests {
             "thresholdUnitsFetched",
             "thresholdUnitsDecoded",
             "unplannedSegmentsOpened",
+            "subBoundSegments",
+            "subBoundNeeded",
+            "subBoundPlansSkipped",
+            "subBoundPlansKept",
+            "scansWithFetch",
+            "scansWithLimitHint",
+            "thresholdRouteScans",
+            "fastPathScans",
             "blocksPredicateDropped",
             "rowsPredicateEvaluated",
             "containsCellsTested",
@@ -1363,12 +1389,51 @@ mod tests {
             ("thresholdUnitsFetched", 61),
             ("thresholdUnitsDecoded", 67),
             ("unplannedSegmentsOpened", 89),
+            ("subBoundSegments", 97),
+            ("subBoundNeeded", 101),
+            ("subBoundPlansSkipped", 103),
+            ("subBoundPlansKept", 107),
+            ("scansWithFetch", 109),
+            ("scansWithLimitHint", 113),
+            ("thresholdRouteScans", 127),
+            ("fastPathScans", 131),
             ("blocksPredicateDropped", 17),
             ("rowsPredicateEvaluated", 19),
             ("containsCellsTested", 31),
             ("strCellsValidated", 37),
             ("rowpathBatches", 41),
             ("columnarBatches", 43),
+        ] {
+            assert_eq!(rendered[key].as_u64(), Some(value), "{key}: {rendered}");
+        }
+    }
+
+    /// ADR-5480 decision 7: the plan-route fields render the counts the scans
+    /// recorded, `subBoundSegments` and `subBoundNeeded` each its own number.
+    /// The shape is issue #5467's: 20 sub-bound segments against 32
+    /// partitions, plans kept.
+    #[test]
+    fn plan_route_reports_sub_bound_count_and_needed() {
+        let stats = SqlStats {
+            plan_route: crate::LogsPlanRoute {
+                sub_bound_segments: 20,
+                sub_bound_needed: 32,
+                sub_bound_plans_kept: 1,
+                scans_with_limit_hint: 1,
+                ..crate::LogsPlanRoute::default()
+            },
+            ..SqlStats::default()
+        };
+        let rendered = pruning_json(&stats);
+        for (key, value) in [
+            ("subBoundSegments", 20),
+            ("subBoundNeeded", 32),
+            ("subBoundPlansSkipped", 0),
+            ("subBoundPlansKept", 1),
+            ("scansWithFetch", 0),
+            ("scansWithLimitHint", 1),
+            ("thresholdRouteScans", 0),
+            ("fastPathScans", 0),
         ] {
             assert_eq!(rendered[key].as_u64(), Some(value), "{key}: {rendered}");
         }

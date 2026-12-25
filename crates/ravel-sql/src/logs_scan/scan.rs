@@ -87,11 +87,12 @@ impl PartitionCtx {
             .ranged_projection_pays(seg.object_size, self.projected_fraction)
     }
 
-    /// Record one whole-segment fast-path open on the route
-    /// [`LogScanStream::routes_ranged`] just chose, on this
+    /// Record the read shape of one whole-segment fast-path open, on the route
+    /// [`LogScanStream::routes_ranged`] just chose, or of one unplanned
+    /// segment's open, which is a whole-object read (issue #2826), on this
     /// query's accounting handle (ADR-0904 decision 5).
     ///
-    /// The plan metrics carry the same split per partition
+    /// The plan metrics carry the fast path's split per partition
     /// ([`BlockMetrics::record_fast_path_route`]), but only for a statement whose
     /// `EXPLAIN ANALYZE` output someone reads. The accounting handle is the
     /// per-query figure a caller can assert on, which is what makes the
@@ -100,7 +101,9 @@ impl PartitionCtx {
     ///
     /// Called once per segment, beside the metric and under the same rule: an
     /// `attrs_raw` fallback re-opens the same segment the same way and does not
-    /// re-count, so the two counters sum to the fast-path segment count.
+    /// re-count, so the two counters sum to the fast-path segments opened plus
+    /// the unplanned segments opened. The open of a planned segment's subset
+    /// is in neither.
     fn record_open_shape(&self, by_column_chunk: bool) {
         if by_column_chunk {
             self.phase_accounting.scan().add_logs_ranged_opens(1);
@@ -2588,6 +2591,7 @@ impl LogScanStream {
                                 // so the touch is recorded here, once.
                                 this.current_by_chunk = false;
                                 this.blocks.unplanned_segments.add(1);
+                                this.ctx.record_open_shape(false);
                                 this.ctx.record_data_object_touched();
                                 LogScanState::Opening(open_segment_whole(
                                     Arc::clone(&this.ctx),
