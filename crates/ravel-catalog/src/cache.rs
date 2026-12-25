@@ -55,7 +55,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::{Mutex, RwLock};
 use ravel_cpu_gate::MonotonicClock;
 use ravel_memory::{MemoryBudget, Reservation};
-use ravel_proto::catalog::v1::SnapshotHead;
 use ravel_proto::commit::v1::{CommitRecord, CompactionRecord};
 use ravel_types::accounting::QueryAccounting;
 use ravel_types::declared_stats::DeclaredColumnStat;
@@ -64,6 +63,7 @@ use ravel_types::{Signal, TenantHash};
 use crate::charged::{Charged, ChargedPart, ChargedPostings};
 use crate::config::RecordCacheBudget;
 use crate::declared_stats::DeclaredColumnStats;
+use crate::head_identity::DecodedHead;
 
 /// What an L0 commit record's successful derivation leaves behind: proof that
 /// its `object_key` matched the key reconstructed from its identity (so the
@@ -1383,7 +1383,7 @@ impl CompactionRecordCache {
 /// record that a query resolve's HEAD GET returned `NotFound`.
 #[derive(Clone)]
 pub(crate) enum CachedHead {
-    Present(Arc<SnapshotHead>),
+    Present(Arc<DecodedHead>),
     Absent,
 }
 
@@ -1514,7 +1514,7 @@ impl HeadCache {
         &self,
         tenant: TenantHash,
         signal: Signal,
-        head: Arc<SnapshotHead>,
+        head: Arc<DecodedHead>,
         bytes: u64,
         stamp_mono_ns: u64,
         bounds: HeadCacheBounds,
@@ -3528,8 +3528,8 @@ mod tests {
         }
     }
 
-    fn head(tenant_hash: [u8; 16], watermark_hour: u32) -> SnapshotHead {
-        SnapshotHead {
+    fn head(tenant_hash: [u8; 16], watermark_hour: u32) -> DecodedHead {
+        ravel_proto::catalog::v1::SnapshotHead {
             format_version: 1,
             tenant_hash: tenant_hash.to_vec(),
             signal: ravel_proto::commit::v1::Signal::Metrics as u32,
@@ -3541,6 +3541,7 @@ mod tests {
             created_unix_ns: 0,
             shard_generation_count: 1,
         }
+        .into()
     }
 
     #[test]

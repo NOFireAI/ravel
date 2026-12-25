@@ -4257,6 +4257,33 @@ part hour ranges disjoint, so today every group sits in one part and the
 two-part case does not arise from a resolve. No reader consumes the claims
 yet; ADR-5255's index reader is the first.
 
+The identity of the HEAD a resolve read (ADR-5060 decision 8). The same entry
+points also return, as `SnapshotParts::head`, which HEAD the resolve read:
+`v<format_version>:<32 hex>`, the hex being the first 32 characters of the
+canonical HEAD digest the fold reports as `head_digest` (blake3 of the HEAD
+re-encoded with `folder_id` and `created_unix_ns` zeroed, one function for
+both), with the HEAD's `watermark_hour` beside it
+(`a_resolve_reports_the_head_it_read`). Two encodings of one HEAD, or the same
+content published by another folder at another time, have one identity
+(`two_encodings_of_one_head_give_one_identity`). The digest covers the fields
+this build decodes; a field added under ADR-4233 H2 raises the HEAD format
+version, so builds that decode the same version agree. It is computed from the
+HEAD the resolve already decoded, so it adds no store request
+(`reporting_the_head_adds_no_store_request`), and a resolve the HEAD cache
+serves reports the cached HEAD, not a newer one in the store
+(`a_cached_head_reports_the_cached_heads_identity_not_the_stores`). When a lost
+part makes the resolve read HEAD again, the second HEAD is the one reported
+(`a_head_reread_after_a_lost_part_is_the_one_reported`), or the first when the
+second read fails (`a_failed_head_reread_reports_the_first_head`): the last
+HEAD read and accepted. A reported HEAD was read, which does not say that a
+segment came from it: one whose parts could not be loaded, or whose watermark
+is below the window, is reported too
+(`a_head_that_served_no_segment_is_still_reported`). There is none when the
+resolve got no usable HEAD: the signal has never been folded, the HEAD does not
+decode (`an_unfolded_signal_reports_no_head`), or the first HEAD GET fails
+(`a_failed_first_head_get_reports_no_head`). The entry points that return no
+parts do not report it, and nothing records it yet.
+
 `SegmentRef.declared_column_stats` is filled on every catalog route
 (ADR-0873 decision 4): from the commit record for a listed or token-resolved
 segment, from the compaction part for a listed L1 segment, and from

@@ -18,6 +18,7 @@ mod declared_stats;
 mod error;
 mod fold;
 mod get_tally;
+mod head_identity;
 mod key_epoch;
 mod key_index_rebuild;
 mod metrics_meta;
@@ -94,6 +95,7 @@ pub use fold::{
     fold_write_version,
 };
 pub use get_tally::tallied_get;
+pub use head_identity::HeadIdentity;
 pub use key_epoch::{
     EpochDefect, KEY_EPOCH_FORMAT_VERSION, KEY_EPOCH_MAX_READ_VERSION, KEY_EPOCH_MIN_READ_VERSION,
     KeyEpoch, KeyEpochError, KeyEpochOutcome, enc_key, epoch_for_write, read_epochs,
