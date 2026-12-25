@@ -92,6 +92,7 @@ stats_line() {
       # count index fully covers leaves at 0, ADR-5255 decision 11);
       # the scan entry gives its own GET wire bytes and the split of them by
       # kind of open, the plan entry its whole-object bytes.
+      # The per-phase GET request counts (issue #5405) follow it too.
       + (($s.pruning // {}) as $pr
          | [("segmentsSkippedByThreshold", "blocksSkippedByThreshold", "blocksSkippedBeforeFetch",
              "thresholdUnitsFetched", "thresholdUnitsDecoded", "unplannedSegmentsOpened",
@@ -103,7 +104,16 @@ stats_line() {
           {phase: "scan", from: "thresholdUnitGetRequests", to: "thresholdUnitGetRequests"},
           {phase: "scan", from: "unplannedWireBytes", to: "unplannedWireBytes"},
           {phase: "scan", from: "unplannedGetRequests", to: "unplannedGetRequests"},
-          {phase: "plan", from: "wholeObjectWireBytes", to: "planWholeObjectWireBytes"}]
+          {phase: "plan", from: "wholeObjectWireBytes", to: "planWholeObjectWireBytes"},
+          {phase: "resolve", from: "s3GetRequests", to: "resolveS3GetRequests"},
+          {phase: "plan", from: "s3GetRequests", to: "planS3GetRequests"},
+          {phase: "probe", from: "s3GetRequests", to: "probeS3GetRequests"},
+          {phase: "keyIndex", from: "s3GetRequests", to: "keyIndexS3GetRequests"},
+          {phase: "scan", from: "s3GetRequests", to: "scanS3GetRequests"},
+          {phase: "fetch", from: "s3GetRequests", to: "fetchS3GetRequests"},
+          {phase: "plan", from: "tailSectionGetRequests", to: "planTailSectionGetRequests"},
+          {phase: "plan", from: "wholeObjectGetRequests", to: "planWholeObjectGetRequests"},
+          {phase: "probe", from: "tailSectionGetRequests", to: "probeTailSectionGetRequests"}]
          | map(. as $k | [$s.phases[]? | select(.phase == $k.phase)] as $p
                | if ($p | length) > 0 and ($p | all((.[$k.from] | type) == "number"))
                  then {($k.to): ([$p[][$k.from]] | add)} else {} end)
