@@ -52,7 +52,8 @@ names no mode. `strict` restores the behaviour before this ADR for every
 request without a header, and is the one setting an operator needs when no
 acknowledged write may be lost in a crash.
 
-The header still decides per request, in both directions.
+The header still decides per request, in both directions. (Not when a
+process requires strict: see the strict floor amendment below.)
 `--strict-flush-policy` still says when a strict flush opens and has no
 effect on which mode a request gets.
 
@@ -126,6 +127,8 @@ acknowledged rows and that strict is the setting that prevents it.
 - **An upgrade weakens the guarantee of clients that send no header.** The
   release note leads with this and names the flag. Nothing in the API
   reports it at run time, so the server logs the default mode at startup.
+  (ADR-5479 decides a response header that reports it: see the strict
+  floor amendment below.)
 - **A default is now chosen for speed.** A benchmark of a default install
   measures buffered. A report of such a figure states the crash window next
   to it.
@@ -141,3 +144,23 @@ for an absent header, against one that treats an unknown value as the
 default, against one that reads an empty or unreadable value as absent,
 against one that ignores the key, and against one that applies the
 flag to Remote Write.
+
+## Amendment (2026-12-25): the strict floor amendment, a process can require strict and a response names its mode (ADR-5479)
+
+<!-- amendment-applies: sections="1. A server flag names the default, and it is buffered|Consequences" pointer="strict floor amendment" -->
+
+This is the strict floor amendment. ADR-5479 decides it; this section
+records what it changes here. The default stays buffered, and decisions 2
+to 5 stand as written.
+
+- **Decision 1.** The header decides per request only while no mode is
+  required. `--required-ingest-mode strict` makes every OTLP and OTAP
+  request strict, whatever its header says. A request that names `buffered`
+  is accepted and acknowledged as strict (ADR-5479 decision 3). The default
+  of the new flag is `none`, under which decision 1 reads as written.
+- **Consequences.** The API now reports the mode: every OTLP and OTAP
+  response carries `x-ravel-effective-ingest-mode` (ADR-5479 decision 2).
+  The server still logs the default mode at startup.
+
+Neither is built at the date of this amendment. ADR-5479's tasks A1 and A2
+build them.
