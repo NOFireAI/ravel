@@ -54,7 +54,7 @@ split more than one family:
 | `outcome` | DDL statements by how they ended. The alert-tick counter by how one evaluation tick ended. The IPCrypt values counter by `encrypted` or `unparsed`. The [PromQL stage histogram](#promql-query-stages-ravel_query_stage_seconds) by how the query ended: `ok`, `error`, `timeout` or `canceled`. |
 | `stage` | The [PromQL stage histogram](#promql-query-stages-ravel_query_stage_seconds) only, by stage: `admission`, `resolve`, `fetch`, `fold`, `evaluate`, `audit`, `encode` or `other`. The histogram renders only in `--mode all` and `--mode query` processes. |
 | `ack_mode` | `ravel_ingest_acknowledgements_total` only, by the mode the write was acknowledged under: `buffered` or `strict`. The `mode` label on the same sample is the process mode. |
-| `source` | `ravel_ingest_acknowledgements_total` by the rule that chose the acknowledgement mode: `header`, `default`, `idempotency_key` or `unknown_value`. `ravel_auth_subject_dropped_total` by where the subject came from: `static_token`, `oidc` or `mtls`. |
+| `source` | `ravel_ingest_acknowledgements_total` by the rule that chose the acknowledgement mode: `header`, `default`, `idempotency_key`, `unknown_value` or `required`. `ravel_auth_subject_dropped_total` by where the subject came from: `static_token`, `oidc` or `mtls`. |
 | `variant` | The IPCrypt values counter only, by `deterministic` or `prefix`. |
 | `reason` | The admission-rejection counter, the scrub counters, the alert retention-skip counter, the superseded-inputs-held counter, the compaction inputs-skipped counter, the ingest rerouted-flushes counter, the fragment capability reject counter, and the SQL slice capability reject counter. |
 | `cache`, `tier` | The read-cache family across its two caches and, when a disk tier is configured, its two tiers. The [caching guide](caching.md) documents both. `cache` alone also splits `ravel_catalog_decoded_cache_reserved_bytes` into its `part` and `postings` decoded-output caches. |
@@ -193,7 +193,12 @@ got the process default because they sent no `x-ravel-ingest-mode` header and
 no idempotency key, and its `ack_mode` is that default. An ingest process also
 logs the default once at startup, at `info`, as `default ingest mode is buffered` (with the crash-loss warning
 and the `--default-ingest-mode strict` value that prevents it) or
-`default ingest mode is strict`. A buffered write never counts on
+`default ingest mode is strict`. Under `--required-ingest-mode strict` that
+line says `strict ingest mode is required` instead, no write counts as
+`buffered` or under `source="default"`, and
+`ravel_ingest_acknowledgements_total{source="required"}` counts the writes the
+requirement decided: those that named `buffered`, and those that sent no mode
+header and no idempotency key, whatever `--default-ingest-mode` says. A buffered write never counts on
 `ravel_ingest_acks_ok_total`, which counts strict waiters only.
 
 | Metric | Meaning |
@@ -211,7 +216,7 @@ and the `--default-ingest-mode strict` value that prevents it) or
 | `ravel_ingest_abandoned_input_rejected_total` | Flushes abandoned because the input could not build a durable object. |
 | `ravel_ingest_buffered_bytes_total` | Bytes admitted into shard buffers at enqueue time. |
 | `ravel_ingest_buffered_items_total` | Samples, records, or spans admitted into shard buffers. |
-| `ravel_ingest_acknowledgements_total` | Acknowledged OTLP and OTAP writes: one for each OTLP request answered with success, over HTTP or gRPC, and one for each OTAP batch answered OK. `ack_mode` is the mode the write was acknowledged under, `buffered` or `strict`, the value the response names in `x-ravel-effective-ingest-mode`. `source` is the rule that chose the mode: `header` (a known mode value), `default` (no header and no idempotency key), `idempotency_key` (a key and no header) or `unknown_value` (an unknown, empty or unreadable header value, or repeated headers that differ). An idempotency replay counts as `strict`, under the `source` of the retry's own header or key, so a retry that names `buffered` counts as `strict` with `source="header"`. Every combination renders, from 0: eight series per signal, two of which (`buffered` with `idempotency_key` or `unknown_value`) never move. Remote Write is not counted. |
+| `ravel_ingest_acknowledgements_total` | Acknowledged OTLP and OTAP writes: one for each OTLP request answered with success, over HTTP or gRPC, and one for each OTAP batch answered OK. `ack_mode` is the mode the write was acknowledged under, `buffered` or `strict`, the value the response names in `x-ravel-effective-ingest-mode`. `source` is the rule that chose the mode: `header` (a known mode value), `default` (no header and no idempotency key), `idempotency_key` (a key and no header), `unknown_value` (an unknown, empty or unreadable header value, or repeated headers that differ) or `required` (`--required-ingest-mode strict` made strict a write that named `buffered` or named nothing). An idempotency replay counts as `strict`, under the `source` of the retry's own header or key, so a retry that names `buffered` counts as `strict` with `source="header"`, or `source="required"` under the requirement. Every combination renders, from 0: ten series per signal, three of which (`buffered` with `idempotency_key`, `unknown_value` or `required`) never move. Remote Write is not counted. |
 | `ravel_ingest_acks_ok_total` | Strict-mode waiters acked with a commit token. |
 | `ravel_ingest_acks_err_total` | Strict-mode waiters acked with a write error. |
 | `ravel_ingest_collisions_total` | Batches rejected for a series or stream identity collision. |
@@ -365,7 +370,8 @@ groups:
 
 The counters count flushes, not rows, and a flush that held only strict
 waiters loses nothing acknowledged: those waiters were answered with an
-error. On a server under `--default-ingest-mode strict` whose clients never
+error. On a server under `--required-ingest-mode strict`, or under
+`--default-ingest-mode strict` whose clients never
 send `x-ravel-ingest-mode: buffered`, an increase means writes were refused,
 not lost. The
 [troubleshooting guide](operations/troubleshooting.md#acknowledged-rows-dropped-without-a-crash)

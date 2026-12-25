@@ -192,15 +192,21 @@ below that floor can wait up to 1 h before its flush opens. For no acknowledged 
 `--default-ingest-mode strict` or send `x-ravel-ingest-mode: strict` on each
 request.
 
+An operator can take the choice away with `--required-ingest-mode strict`
+(`RAVEL_REQUIRED_INGEST_MODE`). Every OTLP and OTAP request is then strict. A
+request that names `buffered` is accepted, waits for object storage, and gets a
+commit token and `x-ravel-effective-ingest-mode: strict`
+([configuration](operations/configuration.md#requiring-strict)).
+
 Two cases are strict whatever the flag says. A header value Ravel does not
 know, an empty or unreadable one included, is strict, so a misspelt `strict`
-keeps its guarantee. A request with an
-`x-ravel-idempotency-key` and no mode header is strict, because only a strict
-write records the key's marker; to send a key on a buffered write, name
-`buffered`, and the key then deduplicates nothing. Ravel honors the header
-for any tenant. No per-tenant setting enables or refuses buffered mode.
-Prometheus Remote Write ignores both the header and the flag and is always
-strict.
+keeps its guarantee. A request with an `x-ravel-idempotency-key` and no mode
+header is strict, because only a strict write records the key's marker; to send
+a key on a buffered write, name `buffered`, and the key then deduplicates
+nothing (under `--required-ingest-mode strict` that request is strict, and on
+logs and traces its key deduplicates). Ravel honors the header for any tenant.
+No per-tenant setting enables or refuses buffered mode. Prometheus Remote Write
+ignores the header and both flags and is always strict.
 
 **Check which mode you got.** Every successful OTLP response names it in
 `x-ravel-effective-ingest-mode`, `buffered` or `strict`: a response header

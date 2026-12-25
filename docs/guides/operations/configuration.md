@@ -836,11 +836,12 @@ SSE-KMS does not cover bytes written to the local read cache. See
 
 `--default-ingest-mode buffered|strict` (`RAVEL_DEFAULT_INGEST_MODE`) sets the
 acknowledgement mode of an OTLP or OTAP request that sends no
-`x-ravel-ingest-mode` header and no non-empty `x-ravel-idempotency-key`.
-Change it with a restart. Clients override it per request with the header,
-in both directions. An acknowledged OTLP write names the mode it got in the
-`x-ravel-effective-ingest-mode` response header, and
-`ravel_ingest_acknowledgements_total` counts acknowledgements by `ack_mode`.
+`x-ravel-ingest-mode` header and no non-empty `x-ravel-idempotency-key`. Change
+it with a restart. Clients override it per request with the header, in both
+directions, unless a mode is [required](#requiring-strict). An acknowledged
+OTLP write names the mode it got in the `x-ravel-effective-ingest-mode`
+response header, and `ravel_ingest_acknowledgements_total` counts
+acknowledgements by `ack_mode`.
 
 - `buffered`, the default, answers once a write is admitted to memory and
   returns no commit token. A crash can lose acknowledged rows, at the
@@ -866,6 +867,35 @@ strict, as is the header sent more than once with values that are not all
 the same, and so is a request with an idempotency key and no mode header.
 Prometheus Remote Write ignores the flag and is always strict. The process
 logs the mode it runs with once at startup, at `info`.
+
+### Requiring strict
+
+`--required-ingest-mode none|strict` (`RAVEL_REQUIRED_INGEST_MODE`, default
+`none`) takes the choice away from clients. With `strict`, every OTLP and
+OTAP request the process acknowledges is strict, whatever its header says:
+
+- A request that names `buffered`, or that sends no mode header and no
+  idempotency key, is accepted and acknowledged as strict. It is not refused
+  for naming `buffered`. It waits under `--strict-flush-policy`, returns a
+  commit token, and its response says
+  `x-ravel-effective-ingest-mode: strict`.
+- A logs or traces request with an idempotency key writes the key's marker,
+  also when it names `buffered`.
+- `ravel_ingest_acknowledgements_total{source="required"}` counts those
+  requests. A request that was strict by its own header or key keeps its own
+  `source`.
+
+The requirement overrides `--default-ingest-mode`, so
+`--required-ingest-mode strict` with `--default-ingest-mode buffered` is
+valid, and the startup line says `strict ingest mode is required` instead of
+naming the default. Any other value, an empty
+`RAVEL_REQUIRED_INGEST_MODE` included, refuses startup with exit code 2. The
+setting is process-wide: set it on every process that takes ingest. Prometheus
+Remote Write is always strict and ignores it.
+
+Set it when you need no acknowledged loss in a crash and do not control what
+every sender puts in its header. A sender that hard-codes `buffered` keeps
+working and waits for the flush on each request.
 
 ## Admission limits
 

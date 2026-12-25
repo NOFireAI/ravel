@@ -329,7 +329,10 @@ and the absence of an `x-ravel-ingest-mode` header on the request.
 **Action.** Send `x-ravel-ingest-mode: strict` on a request that needs its
 token or an immediate read-back. Run the server with
 `--default-ingest-mode strict` (`RAVEL_DEFAULT_INGEST_MODE=strict`) when no
-client may lose an acknowledged write in a crash.
+client may lose an acknowledged write in a crash. A client that names
+`buffered` still gets buffered under that default; run the server with
+`--required-ingest-mode strict` (`RAVEL_REQUIRED_INGEST_MODE=strict`) to make
+its writes strict too.
 
 ### Acknowledged rows dropped without a crash
 
@@ -372,7 +375,9 @@ the process, by signal, or an increase of a counter in the table.
    re-send the window if it can.
 3. For writes that must not be lost this way, run the server with
    `--default-ingest-mode strict` or send `x-ravel-ingest-mode: strict`: a
-   strict write in a dropped flush is answered with an error instead.
+   strict write in a dropped flush is answered with an error instead. If some
+   senders name `buffered` themselves, run it with
+   `--required-ingest-mode strict`, which overrides that header.
 
 ### Sealed commits missing from the snapshot
 
@@ -1733,7 +1738,8 @@ buffered-mode rows that were already acknowledged to the client.
 **Cause.** The clock of the node stepped back past the monotonic flush-open
 floor on every retry pass of the drain. Buffered mode is the default for an
 OTLP or OTAP request without an `x-ravel-ingest-mode` header, so any such
-client is exposed. Each pass refused to open a flush and
+client is exposed, unless the server runs with `--default-ingest-mode strict`
+or `--required-ingest-mode strict`. Each pass refused to open a flush and
 re-inserted the tenant's buffer. Those rows were acked at enqueue in buffered
 mode and are gone when the process exits (see
 [Consistency model](../../consistency-model.md)).

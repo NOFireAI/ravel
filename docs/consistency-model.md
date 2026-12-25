@@ -30,27 +30,30 @@ through it, and keeping them apart is how to read it:
 
 ## Acknowledgement semantics
 
-An OTLP or OTAP request chooses its mode with the `x-ravel-ingest-mode`
-header (ADR-2793, amended by ADR-5361): `buffered`, `strict`,
-`strict-arrival` or `strict-aged`. Any other header value, including an
-empty one and one that is not valid text, is strict, and so is the header
-sent more than once with values that are not all the same; repeats of one
-value read as that value. A request with no mode header and a non-empty
-`x-ravel-idempotency-key`, text or not, is strict. Any other request
-without the header gets the server's `--default-ingest-mode`
-(`RAVEL_DEFAULT_INGEST_MODE`), which is `buffered` unless an operator sets
-it. Under that default a crash can lose acknowledged rows, at the default flush
-settings about 2 s plus the flush for a buffer with at least 256 KiB of
-estimated object bytes, and about 40 s plus the flush for a smaller one. With
-`--idle-flush-byte-floor` set, a buffer below that floor can wait up to 1 h
-before its flush opens (buffered mode below has the exact window).
-Acknowledged rows can also be lost without a crash, when a flush cannot
-complete within its time budget (buffered mode below lists the cases).
-`--default-ingest-mode strict`, or the header `x-ravel-ingest-mode: strict`
-on each request, is the setting for no acknowledged loss in a crash, with the
-guarantee strict mode states below. Prometheus Remote Write reads no mode
-header, ignores the flag, and is always strict. OTAP reads the header and the
-key once, at stream open, for the whole stream.
+An OTLP or OTAP request chooses its mode with the `x-ravel-ingest-mode` header
+(ADR-2793, amended by ADR-5361): `buffered`, `strict`, `strict-arrival` or
+`strict-aged`. Any other header value, including an empty one and one that is
+not valid text, is strict, and so is the header sent more than once with values
+that are not all the same; repeats of one value read as that value. A request
+with no mode header and a non-empty `x-ravel-idempotency-key`, text or not, is
+strict. Any other request without the header gets the server's
+`--default-ingest-mode` (`RAVEL_DEFAULT_INGEST_MODE`), which is `buffered`
+unless an operator sets it. Under that default a crash can lose acknowledged
+rows, at the default flush settings about 2 s plus the flush for a buffer with
+at least 256 KiB of estimated object bytes, and about 40 s plus the flush for a
+smaller one. With `--idle-flush-byte-floor` set, a buffer below that floor can
+wait up to 1 h before its flush opens (buffered mode below has the exact
+window). Acknowledged rows can also be lost without a crash, when a flush
+cannot complete within its time budget (buffered mode below lists the cases).
+`--default-ingest-mode strict`, or the header `x-ravel-ingest-mode: strict` on
+each request, is the setting for no acknowledged loss in a crash, with the
+guarantee strict mode states below. With `--required-ingest-mode strict`
+(`RAVEL_REQUIRED_INGEST_MODE`, default `none`; ADR-5479 decision 3) every OTLP
+and OTAP request is strict: one that the rules above would leave buffered is
+accepted and acknowledged as strict, under the process `--strict-flush-policy`.
+Prometheus Remote Write reads no mode header, ignores both flags, and is always
+strict. OTAP reads the header and the key once, at stream open, for the whole
+stream.
 
 The response names the mode the write was acknowledged under (ADR-5479
 decision 2). `x-ravel-effective-ingest-mode`, with the value `buffered` or
@@ -64,7 +67,8 @@ marker of a strict write, even when the retry itself names `buffered`. Remote
 Write responses do not carry it.
 
 Strict mode (`--default-ingest-mode strict`, or per request with the
-`strict`, `strict-arrival` or `strict-aged` header; always on Remote Write):
+`strict`, `strict-arrival` or `strict-aged` header; for every request under
+`--required-ingest-mode strict`; always on Remote Write):
 - An OTLP export is acknowledged only after every batch it contributed to has
   (a) its L0 data object durably stored and (b) its commit record created.
 - The response carries a commit token set (header `x-ravel-commit-token`,
@@ -93,7 +97,8 @@ Strict mode (`--default-ingest-mode strict`, or per request with the
 
 Buffered mode (the default `--default-ingest-mode` for an OTLP or OTAP
 request without a mode header or an idempotency key, and per request with the
-`buffered` header):
+`buffered` header; no request gets it from a process that runs with
+`--required-ingest-mode strict`):
 - Acknowledged after admission and enqueue to a shard actor. A crash between
   ack and flush loses the buffered window. The response carries no commit
   token. Max flush delay bounds when the
@@ -490,14 +495,15 @@ Log and span ingest accept an optional, opaque `x-ravel-idempotency-key`
 HTTP 400 / gRPC `InvalidArgument`, never truncated). The OTLP protobuf
 schemas are untouched: the key travels only as transport metadata.
 
-A keyed request that sends no `x-ravel-ingest-mode` header is strict under
-any `--default-ingest-mode` (ADR-5361 decision 3), because only a strict
-write records the marker below; a keyed request that names `buffered` is
-buffered and writes no marker. The one exception is a retry: the marker
-lookup runs in every mode, so a request that names `buffered` under a key
-whose marker already exists replays the stored receipt, and its response
-says `strict`. Metrics and OTAP requests take the same rule,
-though neither writes a marker.
+A keyed request that sends no `x-ravel-ingest-mode` header is strict under any
+`--default-ingest-mode` (ADR-5361 decision 3), because only a strict write
+records the marker below; a keyed request that names `buffered` is buffered and
+writes no marker, unless `--required-ingest-mode strict` makes it strict, when
+it writes the marker like any strict keyed request. The one exception is a
+retry: the marker lookup runs in every mode, so a request that names `buffered`
+under a key whose marker already exists replays the stored receipt, and its
+response says `strict`. Metrics and OTAP requests take the same rule, though
+neither writes a marker.
 
 **Ordering guarantee.** For a keyed request the gateway writes the
 idempotency marker *after* the data is durably committed and *before* the

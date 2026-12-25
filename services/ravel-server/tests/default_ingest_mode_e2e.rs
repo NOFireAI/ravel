@@ -5,7 +5,9 @@
 //! crash before the flush does to a buffered acknowledgement. Also what each
 //! surface reports about the mode it used (ADR-5479 decision 2): the
 //! `x-ravel-effective-ingest-mode` response value and
-//! `ravel_ingest_acknowledgements_total`.
+//! `ravel_ingest_acknowledgements_total`. And what
+//! `--required-ingest-mode strict` does to a request that names `buffered`
+//! (decision 3).
 //!
 //! Strict requests here flush on arrival (`--strict-flush-policy arrival`),
 //! so a strict answer does not wait for the 2 s priority clock. A buffered
@@ -32,6 +34,7 @@ use opentelemetry_proto::tonic::metrics::v1::{
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use prost::Message;
 use ravel_catalog::provisioning_key;
+use ravel_object_store::fault::{FaultPlan, FaultStore, GateHandle, Occurrence, Op};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{ObjectStoreBackend, PutOptions, list_all};
 use ravel_server::config::{DefaultIngestMode, StrictFlushPolicy};
@@ -154,10 +157,26 @@ async fn data_objects(store: &MemoryStore, sig: Sig) -> usize {
         .len()
 }
 
-/// How many idempotency markers `store` holds for logs.
-async fn log_markers(store: &MemoryStore) -> usize {
-    let prefix = format!("t/{}/l/idem/", tenant_hash());
+/// How many commit records `store` holds for `sig`.
+async fn commit_records(store: &MemoryStore, sig: Sig) -> usize {
+    list_all(store, &commit_prefix(sig))
+        .await
+        .expect("list commit records")
+        .len()
+}
+
+fn commit_prefix(sig: Sig) -> String {
+    format!("t/{}/{}/c/", tenant_hash(), sig.segment())
+}
+
+/// How many idempotency markers `store` holds for `sig`.
+async fn markers(store: &MemoryStore, sig: Sig) -> usize {
+    let prefix = format!("t/{}/{}/idem/", tenant_hash(), sig.segment());
     list_all(store, &prefix).await.expect("list markers").len()
+}
+
+async fn log_markers(store: &MemoryStore) -> usize {
+    markers(store, Sig::Logs).await
 }
 
 async fn start(default: DefaultIngestMode, store: Arc<MemoryStore>) -> ravel_server::Running {
@@ -169,10 +188,29 @@ async fn start_in(
     default: DefaultIngestMode,
     store: Arc<MemoryStore>,
 ) -> ravel_server::Running {
+    start_with(server_config(mode, default), store).await
+}
+
+async fn start_with<S: ObjectStoreBackend + 'static>(
+    config: ServerConfig,
+    store: Arc<S>,
+) -> ravel_server::Running {
+    ravel_server::start(
+        config,
+        store.clone(),
+        store,
+        Arc::new(ravel_object_store::StoreMetrics::default()),
+        None,
+    )
+    .await
+    .expect("server starts")
+}
+
+fn server_config(mode: Mode, default: DefaultIngestMode) -> ServerConfig {
     let mut tokens = HashMap::new();
     tokens.insert(TOKEN.to_string(), TenantId::new(TENANT));
     let tenant_resolver = ravel_server::tenant::build_resolver(tokens, false);
-    let config = ServerConfig {
+    ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: StrictFlushPolicy::Arrival,
         default_ingest_mode: default,
@@ -237,16 +275,7 @@ async fn start_in(
         ingest_concurrency_limit: ravel_server::ingest_concurrency::IngestConcurrencyLimit::Bounded(
             1024,
         ),
-    };
-    ravel_server::start(
-        config,
-        store.clone(),
-        store,
-        Arc::new(ravel_object_store::StoreMetrics::default()),
-        None,
-    )
-    .await
-    .expect("server starts")
+    }
 }
 
 /// What a client sees of one OTLP/HTTP export.
@@ -786,11 +815,16 @@ fn remote_write_body(ts_ms: i64) -> Vec<u8> {
         .expect("compress")
 }
 
-/// Prometheus Remote Write ignores `--default-ingest-mode`: a write is
-/// answered with a commit token under both values.
+/// Prometheus Remote Write ignores `--default-ingest-mode` and
+/// `--required-ingest-mode`: a write is answered with a commit token under
+/// every value, names no mode and is not counted.
 #[tokio::test]
 async fn remote_write_is_strict_under_either_default() {
-    for default in [DefaultIngestMode::Buffered, DefaultIngestMode::Strict] {
+    for default in [
+        DefaultIngestMode::Buffered,
+        DefaultIngestMode::Strict,
+        DefaultIngestMode::RequiredStrict,
+    ] {
         let store = Arc::new(MemoryStore::new());
         let running = start(default, store.clone()).await;
         let response = reqwest::Client::new()
@@ -845,7 +879,7 @@ async fn acknowledgements(running: &ravel_server::Running) -> BTreeMap<String, u
         let value = value.parse().expect("a counter is an integer");
         assert_eq!(samples.insert(series.to_string(), value), None, "{line}");
     }
-    assert_eq!(samples.len(), 3 * 2 * 4, "one sample for each combination");
+    assert_eq!(samples.len(), 3 * 2 * 5, "one sample for each combination");
     samples
 }
 
@@ -1145,7 +1179,13 @@ async fn the_acknowledgement_family_keeps_mode_for_the_process_mode() {
     let mut want = BTreeMap::new();
     for signal in ["metrics", "logs", "spans"] {
         for ack_mode in ["buffered", "strict"] {
-            for source in ["header", "default", "idempotency_key", "unknown_value"] {
+            for source in [
+                "header",
+                "default",
+                "idempotency_key",
+                "unknown_value",
+                "required",
+            ] {
                 want.insert(series("gateway", signal, ack_mode, source), 0);
             }
         }
@@ -1168,6 +1208,308 @@ async fn the_acknowledgement_family_keeps_mode_for_the_process_mode() {
     running.shutdown().await.expect("graceful shutdown");
 }
 
+/// Reachability (ADR-5479 decision 3): under `--required-ingest-mode strict`
+/// every surface acknowledges a request that names `buffered`, or names
+/// nothing, as strict with a commit token, and counts it once as `strict`
+/// with `source="required"`. A request that was strict by its own header, key
+/// or unknown value keeps that source.
+///
+/// Flip to watch it fail: return `resolved(WriteMode::Buffered, source)` from
+/// the `RequiredStrict` arm of `buffered_unless_required` in
+/// `resolve_write_mode`, or `ModeSource::Required` from its `strict` arm.
+#[tokio::test]
+async fn a_required_strict_mode_upgrades_buffered_requests_on_every_surface() {
+    let running = start(
+        DefaultIngestMode::RequiredStrict,
+        Arc::new(MemoryStore::new()),
+    )
+    .await;
+    type Headers = &'static [(&'static str, &'static [u8])];
+    let rows: [(Headers, &str); 7] = [
+        (&[(MODE, b"buffered")], "required"),
+        (&[(MODE, b"buffered"), (MODE, b"buffered")], "required"),
+        (&[], "required"),
+        (&[(MODE, b"strict")], "header"),
+        (&[(MODE, b"strict-arrival")], "header"),
+        (&[(MODE, b"strct")], "unknown_value"),
+        (&[(KEY, b"http-key")], "idempotency_key"),
+    ];
+    for (headers, source) in rows {
+        assert_every_surface_reports(&running, headers, "strict", source).await;
+    }
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// How long a step of a held-PUT test may take before it counts as stuck.
+const HELD_STEP: Duration = Duration::from_secs(15);
+
+/// A server under `--required-ingest-mode strict` on a store that can hold
+/// PUTs.
+async fn start_required_on_held_store() -> (Arc<FaultStore<MemoryStore>>, ravel_server::Running) {
+    let faults = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+    let config = server_config(Mode::All, DefaultIngestMode::RequiredStrict);
+    let running = start_with(config, faults.clone()).await;
+    (faults, running)
+}
+
+/// Waits until `gate` holds one PUT while `export` is still unanswered, and
+/// keeps watching `export` a moment longer: an answer in either window came
+/// before the commit record existed.
+async fn unanswered_while_held<T: std::fmt::Debug>(
+    case: &str,
+    gate: &GateHandle,
+    export: &mut tokio::task::JoinHandle<T>,
+) {
+    tokio::select! {
+        answer = &mut *export => panic!("{case}: answered before its commit PUT: {answer:?}"),
+        held = tokio::time::timeout(HELD_STEP, gate.wait_until_held(1)) => {
+            held.unwrap_or_else(|_| panic!("{case}: no commit PUT was issued"));
+        }
+    }
+    if let Ok(answer) = tokio::time::timeout(Duration::from_millis(300), &mut *export).await {
+        panic!("{case}: answered while its commit PUT was held: {answer:?}");
+    }
+}
+
+fn release_held(case: &str, gate: &GateHandle) {
+    let held = gate.held();
+    assert_eq!(held.len(), 1, "{case}: one commit PUT is held");
+    assert!(gate.release(held[0]), "{case}");
+}
+
+/// Under `--required-ingest-mode strict` an export that names `buffered` is
+/// answered from object storage, not from memory: on every surface, while the
+/// store holds its commit PUT the export has no answer, and once the PUT is
+/// released the answer arrives with the data object and the commit record
+/// already in the store.
+///
+/// Flip to watch it fail: pass `WriteMode::Buffered` instead of
+/// `resolved.mode` to the router call of any one handler.
+#[tokio::test]
+async fn an_upgraded_export_waits_for_its_commit_record_on_every_surface() {
+    let (faults, running) = start_required_on_held_store().await;
+    let base = format!("http://{}", running.http_addr);
+    let grpc_addr = running.grpc_addr.expect("gRPC listener binds");
+    let gates =
+        SIGNALS.map(|sig| faults.hold(Op::Put, Some(commit_prefix(sig)), Occurrence::Always));
+    // Every handle sees every held call, and one export runs at a time.
+    let gate = &gates[0];
+
+    for sig in SIGNALS {
+        for grpc in [false, true] {
+            let case = format!("{sig:?}, gRPC {grpc}");
+            let stored = data_objects(faults.inner(), sig).await;
+            let committed = commit_records(faults.inner(), sig).await;
+            let base = base.clone();
+            let mut export = tokio::spawn(async move {
+                if grpc {
+                    let metadata =
+                        grpc_export_metadata(grpc_addr, sig, &[(MODE, b"buffered")], now_ns())
+                            .await
+                            .expect("export accepted");
+                    (
+                        metadata_text(&metadata, COMMIT_TOKEN),
+                        metadata_text(&metadata, EFFECTIVE_MODE),
+                    )
+                } else {
+                    let answer = post(&base, sig, Some("buffered"), None, now_ns()).await;
+                    assert_eq!(answer.status, 200, "{sig:?}: accepted, not refused");
+                    (answer.token, answer.effective)
+                }
+            });
+            unanswered_while_held(&case, gate, &mut export).await;
+            assert_eq!(
+                commit_records(faults.inner(), sig).await,
+                committed,
+                "{case}: the commit record is not stored yet"
+            );
+            release_held(&case, gate);
+            let (token, effective) = tokio::time::timeout(HELD_STEP, export)
+                .await
+                .expect("the released export is answered")
+                .expect("export task");
+            assert!(token.is_some_and(|t| !t.is_empty()), "{case}: a token");
+            assert_eq!(effective.as_deref(), Some("strict"), "{case}");
+            assert_eq!(
+                data_objects(faults.inner(), sig).await,
+                stored + 1,
+                "{case}"
+            );
+            assert_eq!(
+                commit_records(faults.inner(), sig).await,
+                committed + 1,
+                "{case}"
+            );
+        }
+    }
+
+    #[cfg(feature = "otap")]
+    {
+        let stored = data_objects(faults.inner(), Sig::Metrics).await;
+        let committed = commit_records(faults.inner(), Sig::Metrics).await;
+        let mut export =
+            tokio::spawn(async move { otap::send_one(grpc_addr, &[(MODE, b"buffered")]).await });
+        unanswered_while_held("OTAP", gate, &mut export).await;
+        release_held("OTAP", gate);
+        let status = tokio::time::timeout(HELD_STEP, export)
+            .await
+            .expect("the released batch is answered")
+            .expect("export task");
+        assert_eq!(
+            status.status_code,
+            ravel_otap::proto::experimental::arrow::v1::StatusCode::Ok as i32
+        );
+        assert!(!status.status_message.is_empty(), "OTAP: a commit token");
+        assert_eq!(data_objects(faults.inner(), Sig::Metrics).await, stored + 1);
+        assert_eq!(
+            commit_records(faults.inner(), Sig::Metrics).await,
+            committed + 1
+        );
+    }
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// Under `--required-ingest-mode strict` a keyed logs or traces export that
+/// names `buffered` writes its idempotency marker before it is answered, on
+/// both transports, and a retry replays the stored receipt and stores nothing
+/// new. A keyed metrics export writes none.
+///
+/// Flip to watch it fail: pass `None` for the key in `export_logs` or
+/// `export_traces` when `resolved.source` is `ModeSource::Required`.
+#[tokio::test]
+async fn an_upgraded_keyed_export_writes_its_marker_and_its_retry_replays() {
+    let store = Arc::new(MemoryStore::new());
+    let running = start(DefaultIngestMode::RequiredStrict, store.clone()).await;
+    let base = format!("http://{}", running.http_addr);
+    let grpc_addr = running.grpc_addr.expect("gRPC listener binds");
+
+    for sig in [Sig::Logs, Sig::Traces] {
+        let want = [(series("all", sig.label(), "strict", "required"), 1)];
+        let ts = now_ns();
+
+        let first = post(&base, sig, Some("buffered"), Some("order-http"), ts).await;
+        assert_eq!(first.status, 200, "HTTP {sig:?}");
+        assert!(first.token.is_some(), "HTTP {sig:?}");
+        assert_eq!(markers(&store, sig).await, 1, "HTTP {sig:?}");
+        let objects = data_objects(&store, sig).await;
+        let before = acknowledgements(&running).await;
+        let retry = post(&base, sig, Some("buffered"), Some("order-http"), ts).await;
+        assert_eq!(retry.status, 200, "HTTP {sig:?}");
+        assert_eq!(retry.token, first.token, "HTTP {sig:?}: replayed");
+        assert_eq!(retry.effective.as_deref(), Some("strict"), "HTTP {sig:?}");
+        assert_eq!(data_objects(&store, sig).await, objects, "HTTP {sig:?}");
+        assert_eq!(moved(&before, &acknowledgements(&running).await), want);
+
+        let headers: &[(&'static str, &[u8])] = &[(MODE, b"buffered"), (KEY, b"order-grpc")];
+        let first = grpc_export(grpc_addr, sig, headers, ts)
+            .await
+            .expect("export accepted");
+        assert!(first.is_some(), "gRPC {sig:?}");
+        assert_eq!(markers(&store, sig).await, 2, "gRPC {sig:?}");
+        let objects = data_objects(&store, sig).await;
+        let retry = grpc_export(grpc_addr, sig, headers, ts)
+            .await
+            .expect("retry accepted");
+        assert_eq!(retry, first, "gRPC {sig:?}: replayed");
+        assert_eq!(data_objects(&store, sig).await, objects, "gRPC {sig:?}");
+        assert_eq!(markers(&store, sig).await, 2, "gRPC {sig:?}");
+    }
+
+    let metrics = post(
+        &base,
+        Sig::Metrics,
+        Some("buffered"),
+        Some("order-http"),
+        now_ns(),
+    )
+    .await;
+    assert!(metrics.token.is_some(), "metrics are strict too");
+    assert_eq!(markers(&store, Sig::Metrics).await, 0);
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// Opens `sig`'s unary export with `buffered` named on its head and never
+/// sends the message, so only a refusal at the head can answer it.
+async fn grpc_head_only(
+    grpc_addr: std::net::SocketAddr,
+    sig: Sig,
+) -> Result<tonic::Status, tokio::time::error::Elapsed> {
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{grpc_addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect to gRPC listener");
+    let mut client = tonic::client::Grpc::new(channel);
+    client.ready().await.expect("client ready");
+    let mut request = tonic::Request::new(futures::stream::pending::<AnyValue>());
+    request.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {TOKEN}").parse().expect("valid metadata"),
+    );
+    request
+        .metadata_mut()
+        .insert(MODE, "buffered".parse().expect("valid metadata"));
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        client.client_streaming(
+            request,
+            axum::http::uri::PathAndQuery::from_static(sig.grpc_path()),
+            tonic_prost::ProstCodec::<AnyValue, AnyValue>::default(),
+        ),
+    )
+    .await
+    .map(|answer| answer.map(|_| ()).expect_err("no message, no success"))
+}
+
+/// The running server's gRPC admission layer resolves the mode under the
+/// requirement its handlers use: with the one pending strict-ack permit taken
+/// by an export whose commit PUT is held, an export that names `buffered` is
+/// refused `RESOURCE_EXHAUSTED` on its head, before its message arrives.
+/// Without the requirement the same head is not refused.
+///
+/// Flip to watch it fail: pass `DefaultIngestMode::Buffered` instead of
+/// `config.default_ingest_mode` to `GrpcIngestAdmissionLayer::new` in
+/// `ravel_server::start`.
+#[tokio::test]
+async fn the_grpc_admission_layer_runs_under_the_requirement() {
+    for (default, refused) in [
+        (DefaultIngestMode::RequiredStrict, true),
+        (DefaultIngestMode::Buffered, false),
+    ] {
+        let faults = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+        let mut config = server_config(Mode::All, default);
+        config.max_pending_strict_acks = 1;
+        let running = start_with(config, faults.clone()).await;
+        let grpc_addr = running.grpc_addr.expect("gRPC listener binds");
+        let gate = faults.hold(Op::Put, Some(commit_prefix(Sig::Logs)), Occurrence::Always);
+        let holder = tokio::spawn(async move {
+            grpc_export(grpc_addr, Sig::Logs, &[(MODE, b"strict")], now_ns()).await
+        });
+        tokio::time::timeout(HELD_STEP, gate.wait_until_held(1))
+            .await
+            .expect("the holder reaches its commit PUT");
+
+        let (metrics, logs, traces) = tokio::join!(
+            grpc_head_only(grpc_addr, Sig::Metrics),
+            grpc_head_only(grpc_addr, Sig::Logs),
+            grpc_head_only(grpc_addr, Sig::Traces),
+        );
+        for (sig, answer) in SIGNALS.into_iter().zip([metrics, logs, traces]) {
+            let code = answer.ok().map(|status| status.code());
+            let want = refused.then_some(tonic::Code::ResourceExhausted);
+            assert_eq!(code, want, "{default:?} {sig:?}");
+        }
+
+        release_held("the holder", &gate);
+        holder
+            .await
+            .expect("holder task")
+            .expect("the holder is acknowledged")
+            .expect("with a commit token");
+        running.shutdown().await.expect("graceful shutdown");
+    }
+}
+
 #[cfg(feature = "otap")]
 mod otap {
     use ravel_otap::encode::{DataPointRow, MetricKind, MetricRow, MetricsStreamEncoder};
@@ -1182,8 +1524,9 @@ mod otap {
         grpc_addr: std::net::SocketAddr,
         metadata: &[(&'static str, &[u8])],
     ) -> BatchStatus {
-        let mut encoder = MetricsStreamEncoder::new("default-mode-test").expect("new encoder");
-        let batch = encoder
+        // The encoder is not `Send`, so it goes before the first await.
+        let batch = MetricsStreamEncoder::new("default-mode-test")
+            .expect("new encoder")
             .encode_batch(0, &[gauge_row()])
             .expect("encode batch");
         let (effective, statuses) = send(grpc_addr, metadata, vec![batch]).await;

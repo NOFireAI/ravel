@@ -53,6 +53,9 @@ Served in `all` and `gateway` modes.
   that carries a non-empty `x-ravel-idempotency-key` is strict, and any other
   request gets the server's `--default-ingest-mode`
   (`RAVEL_DEFAULT_INGEST_MODE`), `buffered` unless the operator sets it.
+  Under `--required-ingest-mode strict` (`RAVEL_REQUIRED_INGEST_MODE`) every
+  request is strict: one that names `buffered` is accepted, not refused, and
+  acknowledged as strict.
 - A buffered 2xx means the request was admitted to memory. It carries no
   commit token, and a crash can lose its rows until their flush, at the
   default flush settings about 2 s plus the flush for a buffer with at least
@@ -76,7 +79,8 @@ Served in `all` and `gateway` modes.
   acknowledge on the same terms.
 - Every acknowledged OTLP write carries an `x-ravel-effective-ingest-mode`
   response header, `buffered` or `strict`: the mode the write was
-  acknowledged under. An error response does not carry it, and neither does
+  acknowledged under. Under `--required-ingest-mode strict` the value is
+  `strict`, also for a request that named `buffered`. An error response does not carry it, and neither does
   Remote Write.
 - The request body limit is 16 MiB on the wire and 64 MiB after
   decompression, on every ingest route.
