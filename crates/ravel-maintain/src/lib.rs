@@ -124,7 +124,7 @@ pub use config::{
     LATE_COMMIT_SETTLE_NS, LateCommitFence, MEMORY_OVERHEAD_RESERVE_BYTES, MergeLiveBytes,
     MergeMemoryTracker, MergePhasePeaks, RLOG_RUN_MEMORY_TARGET_BYTES, ResolvedL1PartMemoryTarget,
     RetentionConfig, RetentionConfigError, RetentionPolicy, RlogLevel2SettingError,
-    RlogRunBlockTargetError, RlogZstdLevelError, claim_lease_max_part_bytes,
+    RlogRunBlockTargetError, RlogZstdLevelError, ScratchPunch, claim_lease_max_part_bytes,
     deduct_count_index_budget, derive_l1_part_memory_target, derive_l1_part_memory_target_bytes,
     detect_host_memory_total_bytes, host_memory_budget_bytes, merge_memory_budget_bytes,
     validate_rlog_level2_settings, validate_rlog_run_block_target_records,

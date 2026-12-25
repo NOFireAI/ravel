@@ -40,7 +40,7 @@
 //! with that merge.
 
 use super::*;
-use crate::config::DEFAULT_RLOG_ZSTD_LEVEL;
+use crate::config::{DEFAULT_RLOG_ZSTD_LEVEL, ScratchPunch};
 use ravel_commit::declared_stats::stamp_commit_record;
 
 /// The cores every leg sees, so the derived worker counts do not follow the
@@ -2409,13 +2409,14 @@ async fn f2_scatter_under_a_unit_cpu_budget_publishes_the_same_bytes_and_logs_it
     }
 }
 
-/// The route line's `scratch_punch`, `scratch_punch_calls` and
-/// `scratch_punch_bytes`, each of which the line carries exactly once.
+/// The route line's `scratch_punch` (whether it is `release`; the only other
+/// value accepted is `off`), `scratch_punch_calls` and `scratch_punch_bytes`,
+/// each of which the line carries exactly once.
 fn punch_fields(line: &str) -> (bool, u64, u64) {
     let times = line.matches(" scratch_punch=").count();
     assert_eq!(times, 1, "scratch_punch appears {times} times in {line}");
-    let on = line.contains(" scratch_punch=true");
-    assert!(on || line.contains(" scratch_punch=false"), "{line}");
+    let on = line.contains(" scratch_punch=\"release\" ");
+    assert!(on || line.contains(" scratch_punch=\"off\" "), "{line}");
     (
         on,
         log_field_once(line, "scratch_punch_calls"),
@@ -2423,54 +2424,65 @@ fn punch_fields(line: &str) -> (bool, u64, u64) {
     )
 }
 
-/// Issue #5385: F2 built by the route with the unit CPU budget off, then
-/// under it, both cut into ranges of [`RANGE_QUANTUM`] records so a worker's
-/// extent holds several ranges. The line says the first punched holes in released scratch and,
-/// on Linux, how many and how many bytes; under the budget it says the route
-/// chose not to, and the readers' summed punch counters are 0. Both legs
-/// spill the same bytes and publish the same objects.
+/// Issue #5385: F2 built by the route with the unit CPU budget off and on,
+/// each with [`CompactorConfig::rlog_scatter_scratch_punch`] at its default
+/// and at the value the default does not resolve to, all cut into ranges of
+/// [`RANGE_QUANTUM`] records so a worker's extent holds several ranges. A
+/// line that says `release` counts, on Linux, the holes punched and their
+/// bytes; one that says `off` reads 0 for both. Every line's
+/// `scratch_allocated_peak_bytes` is the bytes the spill wrote: nothing is
+/// released before the spill's last write. All legs spill the same bytes and
+/// publish the same objects.
 #[tokio::test]
 async fn f2_scatter_under_the_cpu_budget_punches_no_scratch_and_publishes_the_same_bytes() {
     let fixture = f2();
-    let off = CompactorConfig {
+    let base = CompactorConfig {
         rlog_scatter_route: true,
         rlog_range_records: RANGE_QUANTUM,
         ..f2_config(&fixture).await
     };
-    let on = CompactorConfig {
-        rlog_unit_cpu_budget: true,
-        ..off.clone()
-    };
-    let mut legs = Vec::new();
-    for (name, config) in [("scatter-punch-on", &off), ("scatter-punch-off", &on)] {
+    let mut first = None;
+    for (name, budget, setting, punches) in [
+        ("scatter-auto", false, ScratchPunch::Auto, true),
+        ("scatter-budget-auto", true, ScratchPunch::Auto, false),
+        ("scatter-off", false, ScratchPunch::Off, false),
+        ("scatter-budget-release", true, ScratchPunch::Release, true),
+    ] {
+        let config = CompactorConfig {
+            rlog_unit_cpu_budget: budget,
+            rlog_scatter_scratch_punch: setting,
+            ..base.clone()
+        };
         let knobs = Knobs {
             cores: Some(3),
             ..Knobs::default()
         };
-        let leg = leg(&fixture, config, fresh_scratch(name), knobs).await;
+        let leg = leg(&fixture, &config, fresh_scratch(name), knobs).await;
         assert_eq!(leg.run.report.scatter_rows, unit_rows(&fixture), "{name}");
         let line = leg.run.line("scatter route built the unit");
         let spill = leg.run.line("scatter spill wrote the unit's rows");
-        println!("{name}: {:?}", punch_fields(&line));
-        legs.push((
-            punch_fields(&line),
-            log_field(&spill, "scratch_bytes"),
-            snapshot(&leg.store).await,
-        ));
+        let spilled = log_field(&spill, "scratch_bytes");
+        let fields = punch_fields(&line);
+        println!("{name}: {fields:?} of {spilled}");
+        if punches && cfg!(target_os = "linux") {
+            let (chosen, calls, bytes) = fields;
+            assert!(chosen && calls > 0, "{name}: {fields:?}");
+            assert!((calls..=spilled).contains(&bytes), "{name}: {fields:?}");
+        } else {
+            assert_eq!(fields, (punches, 0, 0), "{name}");
+        }
+        assert!(spilled > 0, "{name}");
+        assert_eq!(
+            log_field_once(&line, "scratch_allocated_peak_bytes"),
+            spilled,
+            "{name}: {line}"
+        );
+        let objects = snapshot(&leg.store).await;
+        let (same_spill, reference) = first.get_or_insert_with(|| (spilled, objects.clone()));
+        assert_eq!(spilled, *same_spill, "{name}");
+        assert!(reference.len() > fixture.len(), "the unit was published");
+        assert!(objects == *reference, "{name}: the objects differ");
     }
-    let (punched, spilled, reference) = &legs[0];
-    let (unpunched, same_spill, objects) = &legs[1];
-    if cfg!(target_os = "linux") {
-        let (chosen, calls, bytes) = *punched;
-        assert!(chosen && calls > 0, "{punched:?}");
-        assert!((calls..=*spilled).contains(&bytes), "{punched:?}");
-    } else {
-        assert_eq!(*punched, (true, 0, 0));
-    }
-    assert_eq!(*unpunched, (false, 0, 0));
-    assert_eq!(spilled, same_spill);
-    assert!(reference.len() > fixture.len(), "the unit was published");
-    assert!(objects == reference, "the budgeted leg's objects differ");
 }
 
 /// Issue #5350: F9 built by the route on a CPU share of 3 of 8 usable cores
