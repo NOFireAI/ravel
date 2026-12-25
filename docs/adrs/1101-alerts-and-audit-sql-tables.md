@@ -360,14 +360,15 @@ in `crates/ravel-maintain/src/audit_retention.rs`).
    stays in the ticket's resolve: the basis is `pinned` and the record carries
    no window attributes, where it carried `0` and `0`. The result is digested
    batch by batch ahead of the encoder, under the same row cap; unlike item
-   6, that hashing runs inside the stream, before each batch's deadline
-   check, so its time counts against the ticket's deadline. A stream that
-   ends early records the state `incomplete` over the rows emitted so far,
-   with the outcome `canceled` when the client dropped it and the failure's own
-   outcome otherwise. The cost, the strategy, the report-only budgets and the
-   reasons a repeat may differ are named unknown. The record carries no
-   window because the ticket does not carry one; recording it would change
-   the ticket encoding, which this amendment does not do.
+   6, that hashing runs inside the stream, after each batch's own deadline
+   check, so its time counts against the deadline of the batches that follow.
+   A stream that ends early records the state `incomplete` over the rows
+   emitted so far, with the outcome `canceled` when the client dropped it and
+   the failure's own outcome otherwise. The cost, the strategy, the
+   report-only budgets and the reasons a repeat may differ are named unknown.
+   The record carries no window because the ticket does not carry one;
+   recording it would change the ticket encoding, which this amendment does
+   not do.
 
 SQL queries over HTTP, the trace lookup `GET /api/traces/{trace_id}`, which
 runs as one, ES|QL statements and the SQL an MCP tool call runs fill the
