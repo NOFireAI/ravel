@@ -3497,6 +3497,127 @@ mod tests {
         );
     }
 
+    /// Seeds two inputs into [`bucket`].
+    async fn seed_two(store: &dyn ObjectStoreBackend) {
+        let base = i64::from(HOUR) * NS_PER_HOUR;
+        for (seq, metric) in [(1, "alpha"), (2, "beta")] {
+            let samples = [(base + 1_000, 1.0)];
+            seed(store, seq, vec![series(metric, &samples)], Vec::new()).await;
+        }
+    }
+
+    /// The publish lag config: a 300 s flush lifetime and 30 s of skew.
+    fn lag_config(fence: crate::LateCommitFence) -> CompactorConfig {
+        CompactorConfig {
+            max_flush_lifetime_ns: 300_000_000_000,
+            clock_skew_allowance_ns: 30_000_000_000,
+            late_commit_fence: fence,
+            ..CompactorConfig::default()
+        }
+    }
+
+    /// Issue #5488: the lag of a published hour, under both fence settings.
+    /// The bucket becomes eligible 330 s after its hour ends with the fence
+    /// off, and 60 s later, the settle constant, with it on. A run at exactly
+    /// 1,234 s past that instant records 1,234 s once. Before it, passes that
+    /// published nothing record nothing: one the instant the bucket became
+    /// eligible, abandoned at its deadline, and one that was only a dry run.
+    /// So a bucket that took two attempts records once, at the second, from
+    /// the same start. A pass over the compacted bucket records nothing more.
+    #[tokio::test]
+    async fn a_published_hour_records_its_lag_once_from_the_instant_it_became_eligible() {
+        use crate::LateCommitFence::{Enforce, Off};
+        let sec = 1_000_000_000i64;
+        for (fence, past_hour_end) in [(Off, 330), (Enforce, 390)] {
+            let clock = Arc::new(ravel_cpu_gate::InstantClock::new());
+            let (impact, _scope) = crate::unit_impact::UnitImpact::scoped(clock);
+            let seen = || {
+                let lag = impact.hour_publish_lag(Signal::Metrics);
+                (lag.count(), lag.sum_ns)
+            };
+            let config = lag_config(fence);
+            let eligible = (i64::from(HOUR) + 1) * NS_PER_HOUR + past_hour_end * sec;
+            let store = MemoryStore::new();
+            seed_two(&store).await;
+
+            let first = CompactorConfig {
+                max_compaction_lifetime_ns: -1,
+                ..config.clone()
+            };
+            let outcome = compact_bucket(&store, &FixedClock::new(eligible), &first, &bucket())
+                .await
+                .expect("abandoned");
+            assert_eq!(
+                outcome,
+                CompactionOutcome::Compacted {
+                    parts: 0,
+                    publish: PublishOutcome::Abandoned,
+                },
+                "{fence:?}"
+            );
+            let clock = FixedClock::new(eligible + 1_234 * sec);
+            let dry = CompactorConfig {
+                dry_run: true,
+                ..config.clone()
+            };
+            compact_bucket(&store, &clock, &dry, &bucket())
+                .await
+                .expect("dry run");
+            assert_eq!(seen(), (0, 0), "{fence:?}: nothing was published");
+
+            let outcome = compact_bucket(&store, &clock, &config, &bucket())
+                .await
+                .expect("compact");
+            assert!(
+                matches!(
+                    outcome,
+                    CompactionOutcome::Compacted {
+                        publish: PublishOutcome::Published,
+                        ..
+                    }
+                ),
+                "{fence:?}: {outcome:?}"
+            );
+            assert_eq!(seen(), (1, 1_234_000_000_000), "{fence:?}");
+
+            clock.set(eligible + 9_999 * sec);
+            let again = compact_bucket(&store, &clock, &config, &bucket())
+                .await
+                .expect("again");
+            assert_eq!(again, CompactionOutcome::AlreadyCompacted, "{fence:?}");
+            assert_eq!(seen(), (1, 1_234_000_000_000), "{fence:?}");
+            assert_eq!(impact.hour_publish_lag(Signal::Logs).count(), 0);
+        }
+    }
+
+    /// Issue #5488: a format migration that publishes over a bucket no
+    /// compaction published records no lag.
+    #[tokio::test]
+    async fn a_migration_records_no_publish_lag() {
+        let clock = Arc::new(ravel_cpu_gate::InstantClock::new());
+        let (impact, _scope) = crate::unit_impact::UnitImpact::scoped(clock);
+        let store = MemoryStore::new();
+        seed_two(&store).await;
+        let keys = read::list_bucket(&store, &bucket())
+            .await
+            .expect("list")
+            .commit_keys;
+        let clock = FixedClock::new(sealed_now_ns());
+        let outcome = crate::rewrite::rewrite_and_publish::<RsegCodec>(
+            &store,
+            &clock,
+            &CompactorConfig::default(),
+            &bucket(),
+            &keys,
+            conserve_exact(),
+            clock.now_ns(),
+        )
+        .await
+        .expect("migrate");
+        assert_eq!(outcome.publish, PublishOutcome::Published);
+        assert_eq!(impact.hour_publish_lag(Signal::Metrics).count(), 0);
+    }
+
     /// The acceptance test: the exemplars in the L1 output are
     /// exactly the union (as a multiset) of the inputs', with series indices
     /// remapped into each part's own SERIES_IDS ordering. Series ids are

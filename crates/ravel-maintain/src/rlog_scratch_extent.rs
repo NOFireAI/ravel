@@ -152,6 +152,8 @@ use ravel_logseg::record::FieldType;
 use ravel_logseg::run_batch::{RunColumn, RunLogBatch};
 use ravel_logseg::{AttrValue, LogStreamId};
 
+use crate::unit_impact::UnitScratch;
+
 /// The first four bytes of every scratch frame.
 pub const MAGIC: [u8; 4] = *b"RvSx";
 /// The scratch layout this build writes and reads: 2 carries a piece table
@@ -563,18 +565,27 @@ pub struct ExtentCounters {
 }
 
 impl ExtentCounters {
-    fn wrote(&mut self, bytes: u64) {
+    /// `bytes` were appended to scratch. `unit` is told of it, as
+    /// [`Self::freed`] tells it.
+    fn wrote(&mut self, bytes: u64, unit: Option<&UnitScratch>) {
         self.write_calls += 1;
         self.bytes_written += bytes;
         self.live_bytes += bytes;
         self.peak_live_bytes = self.peak_live_bytes.max(self.live_bytes);
         self.allocated_bytes += bytes;
         self.peak_allocated_bytes = self.peak_allocated_bytes.max(self.allocated_bytes);
+        if let Some(unit) = unit {
+            unit.wrote(bytes);
+        }
     }
 
     /// `bytes` of scratch went back to the file system.
-    fn freed(&mut self, bytes: u64) {
-        self.allocated_bytes = self.allocated_bytes.saturating_sub(bytes);
+    fn freed(&mut self, bytes: u64, unit: Option<&UnitScratch>) {
+        let bytes = bytes.min(self.allocated_bytes);
+        self.allocated_bytes -= bytes;
+        if let Some(unit) = unit {
+            unit.freed(bytes);
+        }
     }
 }
 
@@ -675,6 +686,7 @@ pub struct ExtentWriter {
     in_memory_entries: usize,
     spill: Option<Extent>,
     counters: ExtentCounters,
+    unit: Option<Arc<UnitScratch>>,
     /// An append failed after the allowance was charged for it.
     failed: bool,
 }
@@ -743,8 +755,16 @@ impl ExtentWriter {
             in_memory_entries: 0,
             spill: None,
             counters: ExtentCounters::default(),
+            unit: None,
             failed: false,
         })
+    }
+
+    /// Report every change of [`ExtentCounters::allocated_bytes`], here and
+    /// in the reader [`Self::finish`] returns, to `unit`.
+    pub(crate) fn for_unit(mut self, unit: Option<Arc<UnitScratch>>) -> Self {
+        self.unit = unit;
+        self
     }
 
     /// The writer's subdirectory.
@@ -1099,7 +1119,7 @@ impl ExtentWriter {
             return Err(io_err("append extent", &extent_path)(e));
         }
         extent.len += total;
-        self.counters.wrote(total);
+        self.counters.wrote(total, self.unit.as_deref());
         self.pending_bytes = 0;
         if self.in_memory_entries * size_of::<ChunkEntry>()
             > self.config.directory_memory_budget_bytes
@@ -1177,7 +1197,7 @@ impl ExtentWriter {
             directory.entries.clear();
         }
         self.in_memory_entries = 0;
-        self.counters.wrote(total);
+        self.counters.wrote(total, self.unit.as_deref());
         self.counters.directory_spills += 1;
         Ok(())
     }
@@ -1224,6 +1244,7 @@ impl ExtentWriter {
                 read: vec![false; n],
                 released: vec![false; n],
                 counters: self.counters,
+                unit: self.unit.take(),
                 punch_released: self.config.punch_released,
                 punch_failed: false,
             }),
@@ -1234,21 +1255,28 @@ impl ExtentWriter {
 
 impl Drop for ExtentWriter {
     fn drop(&mut self) {
-        if let Some(dir) = self.dir.take() {
-            remove_extent_dir(&dir);
+        if let Some(dir) = self.dir.take()
+            && remove_extent_dir(&dir)
+        {
+            self.counters
+                .freed(self.counters.allocated_bytes, self.unit.as_deref());
         }
     }
 }
 
-fn remove_extent_dir(dir: &Path) {
+/// Remove a writer's subdirectory, logging a failure. Whether it is gone.
+fn remove_extent_dir(dir: &Path) -> bool {
     match std::fs::remove_dir_all(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => tracing::warn!(
-            dir = %dir.display(),
-            error = %e,
-            "scatter scratch extent removal failed; the next process to lock the scratch directory reclaims it"
-        ),
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %e,
+                "scatter scratch extent removal failed; the next process to lock the scratch directory reclaims it"
+            );
+            false
+        }
     }
 }
 
@@ -1320,6 +1348,7 @@ struct ReaderState {
     /// The range's frames are released.
     released: Vec<bool>,
     counters: ExtentCounters,
+    unit: Option<Arc<UnitScratch>>,
     /// The writer's [`ExtentConfig::punch_released`].
     punch_released: bool,
     /// A hole punch failed, so the reader tries no more.
@@ -1912,7 +1941,7 @@ impl ReaderState {
             *refs == 0
         });
         if done && let Some((file, _)) = self.spill.take() {
-            delete_file(file, &mut self.counters);
+            delete_file(file, &mut self.counters, self.unit.as_deref());
         }
     }
 
@@ -1955,7 +1984,8 @@ impl ReaderState {
                 if let Some(mut gone) = slot.take()
                     && remove_scratch_file(&gone.file.path)
                 {
-                    self.counters.freed(gone.take_allocated_from(0));
+                    self.counters
+                        .freed(gone.take_allocated_from(0), self.unit.as_deref());
                 }
                 continue;
             }
@@ -1972,7 +2002,10 @@ impl ReaderState {
                     }
                     self.counters.punch_calls += 1;
                     self.counters.punch_bytes += hi - lo;
-                    self.counters.freed(hi - lo);
+                    self.counters.freed(hi - lo, self.unit.as_deref());
+                    if let Some(unit) = &self.unit {
+                        unit.punched();
+                    }
                     live.note_punched(lo, hi);
                 }
             }
@@ -1980,7 +2013,8 @@ impl ReaderState {
             if tail < live.len {
                 match live.file.file.set_len(tail) {
                     Ok(()) => {
-                        self.counters.freed(live.take_allocated_from(tail));
+                        self.counters
+                            .freed(live.take_allocated_from(tail), self.unit.as_deref());
                         live.len = tail;
                     }
                     Err(e) => tracing::warn!(
@@ -2011,19 +2045,25 @@ fn remove_scratch_file(path: &Path) -> bool {
 
 /// Delete the directory spill file; its bytes leave the live and the
 /// allocated counter once it is gone.
-fn delete_file(extent: Extent, counters: &mut ExtentCounters) {
+fn delete_file(extent: Extent, counters: &mut ExtentCounters, unit: Option<&UnitScratch>) {
     let Extent { path, file, len } = extent;
     drop(file);
     if remove_scratch_file(&path) {
         counters.live_bytes = counters.live_bytes.saturating_sub(len);
-        counters.freed(len);
+        counters.freed(len, unit);
     }
 }
 
 impl Drop for ExtentReader {
     fn drop(&mut self) {
-        if let Some(dir) = self.dir.take() {
-            remove_extent_dir(&dir);
+        if let Some(dir) = self.dir.take()
+            && remove_extent_dir(&dir)
+        {
+            let mut state = self.lock();
+            let state = &mut *state;
+            state
+                .counters
+                .freed(state.counters.allocated_bytes, state.unit.as_deref());
         }
     }
 }
@@ -4857,6 +4897,179 @@ mod tests {
             drop(r);
             std::fs::remove_dir_all(&unit).expect("cleanup");
         }
+    }
+
+    /// Issue #5488: the process gauge, exact after each write, punch,
+    /// truncation and delete, with two units alive. Both hold eight ranges of
+    /// `f` bytes end to end in one extent, released in the order
+    /// [`allocated_peak_stays_within_reservation_with_punch_off`] uses; the
+    /// first unit then holds the frames that test pins, in units of `f`, and
+    /// the second, which releases nothing, its 8. A figure taken from the
+    /// live bytes falls at the first release with the punch off and fails.
+    ///
+    /// Each state is held for 10 s, the full extent from its write included,
+    /// so the unit's byte-seconds are 10 s times the sum of its states: 53
+    /// `f` with the punch off (8 six times over, 7, 5, 1 and 0 below) and,
+    /// on Linux, 36 `f` with it on.
+    #[test]
+    fn the_gauge_and_the_byte_seconds_follow_every_change_of_allocated_bytes() {
+        use crate::unit_impact::{ManualClock, UnitImpact};
+        use ravel_cpu_gate::MonotonicClock;
+
+        const RANGES: u32 = 8;
+        const STEP_NS: u64 = 10_000_000_000;
+        let src: Vec<u64> = (0..8).collect();
+        let mut byte_ns = Vec::new();
+        for punch in [false, true] {
+            let clock = Arc::new(ManualClock::default());
+            let (impact, _scope) =
+                UnitImpact::scoped(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
+            let gauge = || impact.snapshot().scratch_allocated_bytes;
+            let dir = unit_dir();
+            let open = |unit: &Arc<UnitScratch>| {
+                let cfg = ExtentConfig {
+                    punch_released: punch,
+                    ..config(None, 1 << 30)
+                };
+                let mut w = writer(&dir, (0..RANGES).map(|r| r..r + 1).collect(), cfg)
+                    .for_unit(Some(Arc::clone(unit)));
+                w.compressor = None;
+                for r in 0..RANGES {
+                    let b = batch_of(&mixed_records(stream(r), 8, 1_000));
+                    w.push_pieces(stream(r), &one(0, &b), &src, &b)
+                        .expect("push");
+                }
+                w
+            };
+            let (first, second) = (UnitScratch::new(), UnitScratch::new());
+            let w = open(&first);
+            assert_eq!(gauge(), 0, "nothing is on disk before the first flush");
+            clock.set(STEP_NS);
+            let r = w.finish().expect("finish");
+            let total = r.counters().bytes_written;
+            let f = total / u64::from(RANGES);
+            assert_eq!(gauge(), 8 * f);
+            let other = open(&second).finish().expect("finish");
+            assert_eq!(gauge(), 16 * f);
+
+            let punches = punch && cfg!(target_os = "linux");
+            let mut now = STEP_NS;
+            let mut held = 8;
+            let mut held_sum = 0;
+            for (range, unpunched, punched) in [
+                (1, 8, 7),
+                (3, 8, 6),
+                (2, 8, 5),
+                (5, 8, 4),
+                (7, 7, 3),
+                (6, 5, 2),
+                (4, 1, 1),
+                (0, 0, 0),
+            ] {
+                held_sum += held;
+                now += STEP_NS;
+                clock.set(now);
+                r.release_range(range).expect("release");
+                held = if punches { punched } else { unpunched };
+                assert_eq!(gauge(), (held + 8) * f, "punch {punch}, after {range}");
+                assert_eq!(r.counters().allocated_bytes, held * f);
+            }
+            assert_eq!(held_sum, if punches { 36 } else { 53 });
+            assert_eq!(
+                first.byte_ns(),
+                u128::from(held_sum * f) * u128::from(STEP_NS),
+                "punch {punch}"
+            );
+            byte_ns.push(first.byte_ns());
+            let calls = impact.snapshot().scratch_punch_calls;
+            assert_eq!(calls, r.counters().punch_calls);
+            assert_eq!(calls > 0, punches);
+            drop(r);
+            assert_eq!(gauge(), 8 * f, "a drained reader's drop frees nothing more");
+            // The second unit ends with every range unreleased.
+            drop(other);
+            assert_eq!(gauge(), 0);
+            std::fs::remove_dir_all(&dir).expect("cleanup");
+        }
+        if cfg!(target_os = "linux") {
+            assert!(byte_ns[1] < byte_ns[0], "release holds less: {byte_ns:?}");
+        }
+    }
+
+    /// Issue #5488: a unit whose second flush the allowance refuses, and one
+    /// whose extent cannot be created, leave the gauge at 0 once their
+    /// writers are dropped, as does the directory spill file once its last
+    /// range is listed.
+    #[test]
+    fn a_refused_or_failed_unit_and_a_spilled_directory_leave_the_gauge_at_zero() {
+        use crate::unit_impact::{ManualClock, UnitImpact};
+
+        let (impact, _scope) = UnitImpact::scoped(Arc::new(ManualClock::default()));
+        let gauge = || impact.snapshot().scratch_allocated_bytes;
+        let dir = unit_dir();
+        let (src, b) = eight_row_fragment(stream(0));
+        let open = |cfg: ExtentConfig, limit: u64| {
+            ExtentWriter::create(
+                &dir,
+                one_range(0..1),
+                cfg,
+                Arc::new(ByteAllowance::new(limit)),
+            )
+            .expect("writer")
+            .for_unit(Some(UnitScratch::new()))
+        };
+
+        // A one-byte buffer flushes at every push.
+        let mut w = open(config(None, 1), u64::MAX);
+        w.push(stream(0), 0, &src, &b).expect("push");
+        let frame = w.counters().bytes_written;
+        assert_eq!(gauge(), frame);
+        drop(w);
+        assert_eq!(gauge(), 0);
+
+        let mut w = open(config(None, 1), frame);
+        w.push(stream(0), 0, &src, &b).expect("push");
+        assert!(matches!(
+            w.push(stream(0), 1, &src, &b),
+            Err(ExtentError::ReservationExhausted { .. })
+        ));
+        assert_eq!(gauge(), frame, "the refused bytes were not written");
+        drop(w);
+        assert_eq!(gauge(), 0, "refused");
+
+        let rolling = ExtentConfig {
+            extent_target_bytes: 1,
+            ..config(None, 1)
+        };
+        let mut w = open(rolling, u64::MAX);
+        w.push(stream(0), 0, &src, &b).expect("push");
+        std::fs::write(extent_path(w.dir().expect("dir"), 1), b"").expect("squat");
+        assert!(matches!(
+            w.push(stream(0), 1, &src, &b),
+            Err(ExtentError::Io { .. })
+        ));
+        assert_eq!(gauge(), frame);
+        drop(w);
+        assert_eq!(gauge(), 0, "failed");
+
+        let spilling = ExtentConfig {
+            directory_memory_budget_bytes: 0,
+            ..config(None, 1)
+        };
+        let mut w = open(spilling, u64::MAX);
+        w.push(stream(0), 0, &src, &b).expect("push");
+        let c = w.counters();
+        assert_eq!(c.directory_spills, 1);
+        assert!(c.bytes_written > frame);
+        assert_eq!(gauge(), c.bytes_written);
+        let r = w.finish().expect("finish");
+        r.entries(0).expect("entries");
+        assert_eq!(gauge(), frame, "the listed spill file is deleted");
+        r.release_range(0).expect("release");
+        assert_eq!(gauge(), 0);
+        drop(r);
+        assert_eq!(gauge(), 0);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     /// Two ranges whose frames alternate in one extent, a flush per

@@ -43,6 +43,7 @@ use crate::rlog::count_index::{
     NOT_PUBLISHED_ENCODE_FAILED, NOT_PUBLISHED_NO_POLICY, NOT_PUBLISHED_OBJECTS_MISMATCH,
     NOT_PUBLISHED_PUT_FAILED, NOT_PUBLISHED_RECORD_CEILING, OutputCountIndex,
 };
+use crate::unit_impact::UnitImpact;
 
 /// What publishing did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +72,18 @@ pub enum PublishOutcome {
     /// compaction may still publish a record naming them
     /// (docs/consistency-model.md).
     Abandoned,
+}
+
+/// Which pass publishes a record. The record PUT that wins for the
+/// compaction pass completes its ingest hour bucket, which leaves the
+/// compaction backlog, and records the hour's publish lag
+/// ([`UnitImpact::note_hour_published`]). A format migration publishes over
+/// buckets of any age, some of which never waited for a compaction, so it
+/// records none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordPublisher {
+    Compaction,
+    Other,
 }
 
 /// A record-count conservation predicate. Given the summed input record count
@@ -166,6 +179,7 @@ pub async fn publish_record_with_conservation(
         None,
         start_ns,
         conservation,
+        RecordPublisher::Other,
     )
     .await
 }
@@ -175,7 +189,8 @@ pub async fn publish_record_with_conservation(
 /// whose sample counts the parts must conserve. An `identities` whose length
 /// differs from `inputs`' is refused with [`MaintainError::Invariant`] before
 /// the conservation gate, and nothing is written. `count_index` is the
-/// output's built index, published as [`publish_compaction_record`] says.
+/// output's built index, published as [`publish_compaction_record`] says, and
+/// `publisher` the pass this record is for.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish_identities_with_conservation(
     store: &dyn ObjectStoreBackend,
@@ -189,6 +204,7 @@ pub(crate) async fn publish_identities_with_conservation(
     count_index: Option<&OutputCountIndex>,
     start_ns: i64,
     conservation: impl ConservationPredicate,
+    publisher: RecordPublisher,
 ) -> Result<PublishOutcome> {
     if identities.len() != inputs.len() {
         return Err(MaintainError::Invariant(format!(
@@ -212,6 +228,7 @@ pub(crate) async fn publish_identities_with_conservation(
         count_index,
         start_ns,
         conservation,
+        publisher,
     )
     .await
 }
@@ -272,6 +289,7 @@ pub(crate) async fn publish_superseding_record(
         count_index,
         start_ns,
         conservation,
+        RecordPublisher::Other,
     )
     .await
 }
@@ -320,6 +338,7 @@ async fn publish_compaction_record(
     count_index: Option<&OutputCountIndex>,
     start_ns: i64,
     conservation: impl ConservationPredicate,
+    publisher: RecordPublisher,
 ) -> Result<PublishOutcome> {
     let now = clock.now_ns();
     if past_deadline(config, now, start_ns) {
@@ -447,6 +466,9 @@ async fn publish_compaction_record(
     note_put(ledger, RequestPhase::Publish, timer, payload_len);
     match put {
         Ok(_) => {
+            if publisher == RecordPublisher::Compaction {
+                UnitImpact::process().note_hour_published(bucket, config, clock.now_ns());
+            }
             ravel_invariant::inv_reachable!(
                 "catalog: compaction record published",
                 std::collections::BTreeMap::from([("record_key", record_key.clone())])
@@ -1622,8 +1644,63 @@ pub(crate) mod tests {
             count_index,
             0,
             conserve_exact(),
+            RecordPublisher::Other,
         )
         .await
+    }
+
+    /// Issue #5488: the compaction pass's record PUTs over one bucket. A run
+    /// past its lifetime at the PUT publishes nothing and records nothing. The
+    /// run that wins records once, and 0 when its clock reads an instant
+    /// before the bucket became eligible. A run that converges on that record
+    /// records nothing.
+    #[tokio::test]
+    async fn only_the_winning_record_put_records_a_lag_and_a_skewed_one_records_zero() {
+        let clock = Arc::new(ravel_cpu_gate::InstantClock::new());
+        let (impact, _scope) = UnitImpact::scoped(clock);
+        let config = CompactorConfig::default();
+        let (bucket, inputs, parts) = one_input();
+        let store = MemoryStore::new();
+        let before = crate::late_commit::plannable_from_ns(&bucket, &config) - 1;
+        let publish = |start_ns: i64| {
+            let (store, config, bucket, inputs, parts) =
+                (&store, &config, &bucket, &inputs, &parts);
+            async move {
+                publish_identities_with_conservation(
+                    store,
+                    config,
+                    &FixedClock::new(before),
+                    bucket,
+                    inputs,
+                    input_identities(inputs),
+                    &[7u8; 32],
+                    parts,
+                    None,
+                    start_ns,
+                    conserve_exact(),
+                    RecordPublisher::Compaction,
+                )
+                .await
+            }
+        };
+        let seen = || {
+            let lag = impact.hour_publish_lag(bucket.signal);
+            (lag.count(), lag.sum_ns)
+        };
+        let late_start = before - config.max_compaction_lifetime_ns - 1;
+        assert_eq!(
+            publish(late_start).await.expect("abandon"),
+            PublishOutcome::Abandoned
+        );
+        assert_eq!(seen(), (0, 0));
+        assert_eq!(
+            publish(before).await.expect("publish"),
+            PublishOutcome::Published
+        );
+        assert_eq!(seen(), (1, 0));
+        // Whether the loser's part check passes is not this test's subject.
+        let _ = publish(before).await;
+        assert_eq!(seen(), (1, 0));
     }
 
     /// Publishes a record superseding a record over [`one_input`], under
@@ -1892,6 +1969,7 @@ pub(crate) mod tests {
                 None,
                 1,
                 conserve_exact(),
+                RecordPublisher::Other,
             )
             .await
             .expect_err("a record not naming one identity per input must not publish");
