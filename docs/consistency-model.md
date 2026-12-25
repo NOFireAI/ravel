@@ -52,6 +52,17 @@ guarantee strict mode states below. Prometheus Remote Write reads no mode
 header, ignores the flag, and is always strict. OTAP reads the header and the
 key once, at stream open, for the whole stream.
 
+The response names the mode the write was acknowledged under (ADR-5479
+decision 2). `x-ravel-effective-ingest-mode`, with the value `buffered` or
+`strict`, is a response header on an OTLP/HTTP success and response metadata
+on an OTLP/gRPC OK. The strict flush policy is not part of the value. A
+request that is refused or fails carries none. An OTAP stream carries it once,
+in the response metadata it opens with, and the value covers every batch the
+stream acknowledges; a batch answered with another status was not
+acknowledged. An idempotency replay says `strict`, since it answers from the
+marker of a strict write, even when the retry itself names `buffered`. Remote
+Write responses do not carry it.
+
 Strict mode (`--default-ingest-mode strict`, or per request with the
 `strict`, `strict-arrival` or `strict-aged` header; always on Remote Write):
 - An OTLP export is acknowledged only after every batch it contributed to has

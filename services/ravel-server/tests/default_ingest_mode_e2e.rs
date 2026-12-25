@@ -31,11 +31,12 @@ use opentelemetry_proto::tonic::metrics::v1::{
 };
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use prost::Message;
-use ravel_object_store::list_all;
+use ravel_catalog::provisioning_key;
 use ravel_object_store::memory::MemoryStore;
+use ravel_object_store::{ObjectStoreBackend, PutOptions, list_all};
 use ravel_server::config::{DefaultIngestMode, StrictFlushPolicy};
 use ravel_server::{FoldTaskConfig, Mode, ServerConfig};
-use ravel_types::TenantId;
+use ravel_types::{Signal, TenantId};
 
 const TOKEN: &str = "testtoken";
 const TENANT: &str = "acme";
@@ -969,10 +970,10 @@ async fn malformed_grpc_export(grpc_addr: std::net::SocketAddr, sig: Sig) -> ton
 /// mode and the rule that chose it. A refused write names none and is not
 /// counted.
 ///
-/// Flip to watch it fail: report `default_ingest_mode` instead of
-/// `resolved.mode` in `ResolvedMode::acknowledgement`'s callers, insert the
-/// header on the 400 of `export_metrics`, or return `ModeSource::Header` from
-/// the last arm of `resolve_write_mode`.
+/// Flip to watch it fail: insert `state.default_ingest_mode.as_str()` instead
+/// of `ack.mode.as_str()` in `otlp_response`, insert the header on the 400 of
+/// `export_metrics`, or return `ModeSource::Header` from the last arm of
+/// `resolve_write_mode`.
 #[tokio::test]
 async fn every_surface_reports_effective_mode() {
     let running = start(DefaultIngestMode::default(), Arc::new(MemoryStore::new())).await;
@@ -1036,6 +1037,51 @@ async fn every_surface_reports_effective_mode() {
     let running = start(DefaultIngestMode::Strict, Arc::new(MemoryStore::new())).await;
     assert_every_surface_reports(&running, &[], "strict", "default").await;
     assert_every_surface_reports(&running, &[(MODE, b"buffered")], "buffered", "header").await;
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// A write refused after it decoded names no mode and is not counted, on
+/// every surface: the tenant's provisioning records do not decode, so each
+/// write is refused before it is buffered.
+#[tokio::test]
+async fn a_write_refused_past_decode_reports_no_mode() {
+    let store = Arc::new(MemoryStore::new());
+    let running = start(DefaultIngestMode::Buffered, store.clone()).await;
+    for signal in [Signal::Metrics, Signal::Logs, Signal::Spans] {
+        store
+            .put(
+                &provisioning_key(&TenantId::new(TENANT).hash(), signal),
+                vec![0xff; 8].into(),
+                PutOptions::default(),
+            )
+            .await
+            .expect("write the undecodable record");
+    }
+    let base = format!("http://{}", running.http_addr);
+    let grpc_addr = running.grpc_addr.expect("gRPC listener binds");
+    for sig in SIGNALS {
+        let answer = post(&base, sig, None, None, now_ns()).await;
+        assert_eq!(answer.status, 500, "HTTP {sig:?}");
+        assert_eq!(answer.effective, None, "HTTP {sig:?}");
+        let status = grpc_export_metadata(grpc_addr, sig, &[], now_ns())
+            .await
+            .expect_err("the write is refused");
+        assert_eq!(status.code(), tonic::Code::Internal, "gRPC {sig:?}");
+        assert_eq!(
+            metadata_text(status.metadata(), EFFECTIVE_MODE),
+            None,
+            "gRPC {sig:?}"
+        );
+    }
+    #[cfg(feature = "otap")]
+    assert_eq!(
+        otap::send_one(grpc_addr, &[]).await.status_code,
+        ravel_otap::proto::experimental::arrow::v1::StatusCode::Internal as i32
+    );
+    assert_eq!(
+        moved(&BTreeMap::new(), &acknowledgements(&running).await),
+        []
+    );
     running.shutdown().await.expect("graceful shutdown");
 }
 
