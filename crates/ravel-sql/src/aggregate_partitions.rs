@@ -11,7 +11,7 @@
 use datafusion::common::Column;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::logical_expr::utils::grouping_set_to_exprlist;
-use datafusion::logical_expr::{Distinct, Expr, LogicalPlan};
+use datafusion::logical_expr::{Distinct, Expr, LogicalPlan, SortExpr};
 
 use crate::executor::plan_is_exact_typed;
 use crate::session::LOGS_TABLE;
@@ -77,7 +77,8 @@ impl StatementPartitions {
 /// `DISTINCT`, all of them exact-typed; only `logs` tables read; every scan,
 /// subquery plans included, under an aggregate or `DISTINCT` with no `Limit`
 /// and no fetching `Sort` between the two; and no sort under a row limit that
-/// leads with a bare `ts` grouping key of a node below it.
+/// leads with a bare `ts` grouping key of a node below it, once the keys that
+/// may hold one value are skipped.
 pub(crate) fn classify(analyzed: Option<&LogicalPlan>) -> PartitionOutcome {
     let Some(plan) = analyzed else {
         return PartitionOutcome::Unclassified;
@@ -124,8 +125,8 @@ impl Walk {
                 // optimizer turns it into a sort over the grouped keys.
                 if above.limited
                     && let Distinct::On(on) = distinct
-                    && let Some(first) = on.sort_expr.as_ref().and_then(|sort| sort.first())
-                    && leads_with_grouped_ts(&first.expr, &on.input, true)
+                    && let Some(keys) = &on.sort_expr
+                    && sort_leads_with_grouped_ts(keys, &on.input, true)
                 {
                     self.held = true;
                 }
@@ -139,8 +140,7 @@ impl Walk {
             LogicalPlan::Sort(sort) => {
                 let fetches = sort.fetch.is_some();
                 if (above.limited || fetches)
-                    && let Some(first) = sort.expr.first()
-                    && leads_with_grouped_ts(&first.expr, &sort.input, false)
+                    && sort_leads_with_grouped_ts(&sort.expr, &sort.input, false)
                 {
                     self.held = true;
                 }
@@ -188,14 +188,105 @@ fn bare_column(expr: &Expr) -> Option<&Column> {
     }
 }
 
+/// Whether the first of `keys` that DataFusion keeps in the sort can be a
+/// grouped `ts` ([`is_grouped_ts`]). It drops a key that holds one value, so
+/// the keys that may ([`may_be_constant`]) are skipped.
+fn sort_leads_with_grouped_ts(keys: &[SortExpr], input: &LogicalPlan, grouped: bool) -> bool {
+    keys.iter()
+        .find(|key| is_grouped_ts(&key.expr, input, grouped) || !may_be_constant(&key.expr, input))
+        .is_some_and(|key| is_grouped_ts(&key.expr, input, grouped))
+}
+
+/// Whether `expr` over `input` may hold one value on every row: it reads no
+/// column, or a predicate below names each column it reads.
+///
+/// The predicate's form is not read. DataFusion finds a pinned column by
+/// interval analysis as well as from `column = literal`, so `BETWEEN 9 AND 9`
+/// and `column + 1 = 9` pin one too. A wrong `true` only holds the statement.
+fn may_be_constant(expr: &Expr, input: &LogicalPlan) -> bool {
+    expr.column_refs().into_iter().all(|column| {
+        input
+            .schema()
+            .maybe_index_of_column(column)
+            .is_none_or(|index| output_may_be_constant(index, input))
+    })
+}
+
+/// [`may_be_constant`] for the output column of `plan` at `index`.
+fn output_may_be_constant(index: usize, plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::TableScan(_) => false,
+        LogicalPlan::Projection(projection) => projection
+            .expr
+            .get(index)
+            .is_none_or(|expr| may_be_constant(expr, &projection.input)),
+        LogicalPlan::Aggregate(aggregate) => {
+            let Ok(keys) = grouping_set_to_exprlist(&aggregate.group_expr) else {
+                return true;
+            };
+            match keys.get(index) {
+                Some(key) => may_be_constant(key, &aggregate.input),
+                // An aggregate with no grouping key returns one row.
+                None => keys.is_empty(),
+            }
+        }
+        LogicalPlan::Distinct(Distinct::All(input)) => output_may_be_constant(index, input),
+        LogicalPlan::Distinct(Distinct::On(on)) => on
+            .select_expr
+            .get(index)
+            .is_none_or(|expr| may_be_constant(expr, &on.input)),
+        LogicalPlan::SubqueryAlias(alias) => output_may_be_constant(index, &alias.input),
+        LogicalPlan::Subquery(subquery) => output_may_be_constant(index, &subquery.subquery),
+        LogicalPlan::Filter(filter) => {
+            names_output(&filter.predicate, index, plan)
+                || output_may_be_constant(index, &filter.input)
+        }
+        LogicalPlan::Sort(sort) => output_may_be_constant(index, &sort.input),
+        LogicalPlan::Limit(limit) => output_may_be_constant(index, &limit.input),
+        LogicalPlan::Repartition(repartition) => output_may_be_constant(index, &repartition.input),
+        LogicalPlan::Union(union) => union
+            .inputs
+            .iter()
+            .all(|input| output_may_be_constant(index, input)),
+        LogicalPlan::Window(window) => {
+            index < window.input.schema().fields().len()
+                && output_may_be_constant(index, &window.input)
+        }
+        LogicalPlan::Join(join) => {
+            let (qualifier, field) = join.schema.qualified_field(index);
+            let column = Column::new(qualifier.cloned(), field.name());
+            join.on
+                .iter()
+                .flat_map(|(left, right)| [left, right])
+                .chain(&join.filter)
+                .any(|predicate| names_output(predicate, index, plan))
+                || [&join.left, &join.right].into_iter().any(|input| {
+                    input
+                        .schema()
+                        .maybe_index_of_column(&column)
+                        .is_some_and(|index| output_may_be_constant(index, input))
+                })
+        }
+        _ => true,
+    }
+}
+
+/// Whether `predicate` reads the output column of `plan` at `index`.
+fn names_output(predicate: &Expr, index: usize, plan: &LogicalPlan) -> bool {
+    predicate
+        .column_refs()
+        .into_iter()
+        .any(|column| plan.schema().maybe_index_of_column(column) == Some(index))
+}
+
 /// Whether the sort key `key` over `input` is a bare column that is the `ts`
 /// of a `logs` scan, passed up unchanged as a grouping key of at least one
 /// aggregate or `DISTINCT`. `grouped` says one was already crossed.
-fn leads_with_grouped_ts(key: &Expr, input: &LogicalPlan, grouped: bool) -> bool {
+fn is_grouped_ts(key: &Expr, input: &LogicalPlan, grouped: bool) -> bool {
     bare_column(key).is_some_and(|column| column_is_grouped_ts(column, input, grouped))
 }
 
-/// [`leads_with_grouped_ts`] for an output column of `plan`. A column that
+/// [`is_grouped_ts`] for an output column of `plan`. A column that
 /// does not resolve counts as `ts`, which holds the statement.
 fn column_is_grouped_ts(column: &Column, plan: &LogicalPlan, grouped: bool) -> bool {
     match plan.schema().maybe_index_of_column(column) {
@@ -219,19 +310,19 @@ fn output_is_grouped_ts(index: usize, plan: &LogicalPlan, grouped: bool) -> bool
         LogicalPlan::Projection(projection) => projection
             .expr
             .get(index)
-            .is_none_or(|expr| leads_with_grouped_ts(expr, &projection.input, grouped)),
+            .is_none_or(|expr| is_grouped_ts(expr, &projection.input, grouped)),
         LogicalPlan::Aggregate(aggregate) => {
             let Ok(keys) = grouping_set_to_exprlist(&aggregate.group_expr) else {
                 return true;
             };
             keys.get(index)
-                .is_some_and(|key| leads_with_grouped_ts(key, &aggregate.input, true))
+                .is_some_and(|key| is_grouped_ts(key, &aggregate.input, true))
         }
         LogicalPlan::Distinct(Distinct::All(input)) => output_is_grouped_ts(index, input, true),
         LogicalPlan::Distinct(Distinct::On(on)) => on.select_expr.get(index).is_none_or(|expr| {
             let selected = bare_column(expr);
             on.on_expr.iter().any(|key| bare_column(key) == selected)
-                && leads_with_grouped_ts(expr, &on.input, true)
+                && is_grouped_ts(expr, &on.input, true)
         }),
         LogicalPlan::SubqueryAlias(alias) => output_is_grouped_ts(index, &alias.input, grouped),
         LogicalPlan::Subquery(subquery) => output_is_grouped_ts(index, &subquery.subquery, grouped),
@@ -435,8 +526,8 @@ mod tests {
 
     /// The fifth condition holds only a limited sort that leads with the
     /// scan's own `ts`: not an aggregate's output named `ts`, not another
-    /// column renamed `ts`, not a function of `ts`, not a later sort key, and
-    /// not a sort with no limit.
+    /// column renamed `ts`, not a function of `ts`, not a sort key behind one
+    /// no predicate names, and not a sort with no limit.
     #[tokio::test]
     async fn a_sort_that_does_not_lead_with_a_grouped_ts_is_raised() {
         assert_outcomes(
@@ -449,8 +540,70 @@ mod tests {
                 "SELECT date_trunc('minute', ts) AS minute, count(*) FROM logs GROUP BY minute \
                  ORDER BY minute LIMIT 20",
                 "SELECT ts, count(*) AS n FROM logs GROUP BY ts ORDER BY n DESC, ts LIMIT 20",
+                "SELECT severity_num, ts, count(*) FROM logs WHERE flags = 0 \
+                 GROUP BY severity_num, ts ORDER BY severity_num, ts DESC LIMIT 100",
                 "SELECT ts, count(*) FROM logs GROUP BY ts ORDER BY ts DESC",
                 "SELECT ts, count(*) FROM logs GROUP BY ts LIMIT 20",
+            ],
+        )
+        .await;
+    }
+
+    /// The fifth condition behind a pinned key: DataFusion drops a key that
+    /// holds one value from the sort, so the TopK leads with `ts`.
+    #[tokio::test]
+    async fn a_limited_sort_on_a_grouped_ts_behind_a_pinned_key_holds() {
+        assert_outcomes(
+            PartitionOutcome::Held,
+            &[
+                "SELECT severity_num, ts, count(*) FROM logs WHERE severity_num = 9 \
+                 GROUP BY severity_num, ts ORDER BY severity_num, ts DESC LIMIT 100",
+                "SELECT severity_num, ts, count(*) FROM logs GROUP BY severity_num, ts \
+                 HAVING severity_num = 9 ORDER BY severity_num, ts DESC LIMIT 100",
+                "SELECT s, ts, count(*) FROM \
+                 (SELECT severity_num AS s, ts FROM logs WHERE severity_num = 9) \
+                 GROUP BY s, ts ORDER BY s, ts DESC LIMIT 100",
+                "SELECT severity_num, flags, ts, count(*) FROM logs \
+                 WHERE severity_num = 9 AND flags = 0 GROUP BY severity_num, flags, ts \
+                 ORDER BY severity_num, flags, ts DESC LIMIT 100",
+                "SELECT DISTINCT severity_num, ts FROM logs WHERE severity_num = 9 \
+                 ORDER BY severity_num, ts DESC LIMIT 100",
+                "SELECT a.severity_num, a.ts, count(*) FROM logs a JOIN logs b \
+                 ON a.severity_num = b.severity_num WHERE b.severity_num = 9 \
+                 GROUP BY a.severity_num, a.ts ORDER BY a.severity_num, a.ts DESC LIMIT 100",
+            ],
+        )
+        .await;
+    }
+
+    /// The same with a literal key, which needs no filter to hold one value.
+    #[tokio::test]
+    async fn a_limited_sort_on_a_grouped_ts_behind_a_literal_key_holds() {
+        assert_outcomes(
+            PartitionOutcome::Held,
+            &[
+                "SELECT 'x' AS s, ts, count(*) FROM logs WHERE severity_num = 9 \
+                 GROUP BY s, ts ORDER BY s, ts DESC LIMIT 100",
+                "SELECT 'x' AS s, ts, count(*) FROM logs \
+                 GROUP BY s, ts ORDER BY s, ts DESC LIMIT 100",
+            ],
+        )
+        .await;
+    }
+
+    /// The same with a key that a predicate other than `column = literal`
+    /// pins, which DataFusion finds by interval analysis.
+    #[tokio::test]
+    async fn a_limited_sort_on_a_grouped_ts_behind_a_key_pinned_by_a_range_holds() {
+        assert_outcomes(
+            PartitionOutcome::Held,
+            &[
+                "SELECT severity_num, ts, count(*) FROM logs WHERE severity_num BETWEEN 9 AND 9 \
+                 GROUP BY severity_num, ts ORDER BY severity_num, ts DESC LIMIT 100",
+                "SELECT severity_num, ts, count(*) FROM logs WHERE severity_num + 1 = 10 \
+                 GROUP BY severity_num, ts ORDER BY severity_num, ts DESC LIMIT 100",
+                "SELECT ts, count(*) FROM logs GROUP BY ts HAVING count(*) = 1 \
+                 ORDER BY count(*), ts DESC LIMIT 100",
             ],
         )
         .await;
