@@ -444,6 +444,8 @@ pub enum Refusal {
     BudgetRequests,
     BudgetSegments,
     RowCap,
+    /// The cursor of a later page no longer holds.
+    CursorPin,
     Capability,
     Admission,
 }
@@ -456,6 +458,7 @@ impl Refusal {
             Refusal::BudgetRequests => "budget_requests",
             Refusal::BudgetSegments => "budget_segments",
             Refusal::RowCap => "row_cap",
+            Refusal::CursorPin => "cursor_pin",
             Refusal::Capability => "capability",
             Refusal::Admission => "admission",
         }
@@ -501,7 +504,8 @@ pub enum ResultState {
     Incomplete,
     /// No digest: the process holds no key to make one under.
     NoKey,
-    /// No digest: the statement failed before any row.
+    /// No digest: the statement failed, was refused before its rows were
+    /// handed on, or was only explained.
     None,
 }
 
@@ -586,6 +590,8 @@ pub struct QueryReceipt {
     pub count_index: Option<Vec<(&'static str, u64)>>,
     /// The budgets the caller named; the default when it named none.
     pub budgets_requested: Option<BudgetFigures>,
+    /// The budgets the statement ran under; the default when none of the three
+    /// applies to it.
     pub budgets_enforced: Option<BudgetFigures>,
     /// The report-only limits that have a value.
     pub budgets_report: Option<Vec<(&'static str, u64)>>,
@@ -698,9 +704,10 @@ impl QueryReceipt {
             "budgets.requested",
             self.budgets_requested.map(|budgets| budgets.render()),
         );
-        out.known("budgets.enforced", self.budgets_enforced, |budgets| {
-            budgets.render()
-        });
+        out.known_unless_empty(
+            "budgets.enforced",
+            self.budgets_enforced.map(|budgets| budgets.render()),
+        );
         out.known("budgets.report", self.budgets_report.as_deref(), pairs);
         out.known(
             "budgets.exceeded",
@@ -1212,6 +1219,7 @@ mod tests {
             coverage: Some(ReceiptCoverage::Complete),
             count_index: Some(Vec::new()),
             budgets_requested: Some(BudgetFigures::default()),
+            budgets_enforced: Some(BudgetFigures::default()),
             budgets_exceeded: Some(Vec::new()),
             tables: Some(Vec::new()),
             outcome: Some(ReceiptOutcome::Error),
@@ -1228,6 +1236,7 @@ mod tests {
             "coverage.skipped",
             "strategy.count_index",
             "budgets.requested",
+            "budgets.enforced",
             "objects.tables",
             "refusal",
             "result.digest",

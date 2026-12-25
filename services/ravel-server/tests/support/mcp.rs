@@ -442,6 +442,16 @@ pub async fn publish_series(
 /// Publish `lines` as one RLOG object of service `api` plus its
 /// `Signal::Logs` commit record in ingest hour 0, the way log ingest does.
 pub async fn publish_logs(store: &dyn ObjectStoreBackend, lines: &[(i64, &str)]) {
+    publish_logs_as(store, 1, lines).await;
+}
+
+/// [`publish_logs`] as writer sequence `writer_seq`, so one test can publish
+/// more than one object.
+pub async fn publish_logs_as(
+    store: &dyn ObjectStoreBackend,
+    writer_seq: u64,
+    lines: &[(i64, &str)],
+) {
     use ravel_commit::publish::RetryPolicy;
     use ravel_commit::record::NewCommitRecord;
     use ravel_commit::{keys, publish, record};
@@ -461,7 +471,7 @@ pub async fn publish_logs(store: &dyn ObjectStoreBackend, lines: &[(i64, &str)])
             shard: 0,
             writer_id: writer_id.into_bytes(),
             writer_epoch: 1,
-            writer_seq: 1,
+            writer_seq,
         },
     );
     for &(ts_ns, body) in lines {
@@ -490,7 +500,7 @@ pub async fn publish_logs(store: &dyn ObjectStoreBackend, lines: &[(i64, &str)])
         shard: 0,
         writer_id,
         writer_epoch: 1,
-        writer_seq: 1,
+        writer_seq,
         object_size: bytes.len() as u64,
         content_hash: *blake3::hash(&bytes).as_bytes(),
         sample_count: lines.len() as u64,

@@ -1,45 +1,226 @@
-//! What a SQL statement's audit record says about the run it records: the
+//! What a query surface's audit record says about the run it records: the
 //! [`QueryReceipt`] ADR-5060 decision 8 defines, built from the outcome the
-//! executor returned or from the error it failed with.
+//! run returned or from the error it failed with.
 //!
 //! Nothing here resolves, fetches or fails. A field the run did not report is
 //! left `None`, which the record names in `query.receipt.unknown`.
 
+#[cfg(feature = "mcp")]
+use ravel_maintain::receipt::Refusal;
 use ravel_maintain::receipt::{
-    BudgetFigures, BudgetLimit, ErasureSet, ObjectSet, PhaseCost, QueryReceipt, ReceiptCost,
-    ReceiptCoverage, ReceiptOutcome, ReceiptPhase, ReceiptResult, ReceiptTable, Refusal,
-    RequestFigures, ResultInstability, ResultState, TableObjects, TenantReceiptKeys, WindowBasis,
+    BudgetFigures, BudgetLimit, PhaseCost, QueryReceipt, ReceiptCost, ReceiptCoverage,
+    ReceiptOutcome, ReceiptPhase, ReceiptResult, RequestFigures, ResultState, WindowBasis,
 };
+#[cfg(feature = "sql")]
+use ravel_maintain::receipt::{
+    ErasureSet, ObjectSet, ReceiptTable, ResultInstability, TableObjects, TenantReceiptKeys,
+};
+#[cfg(feature = "mcp")]
+use ravel_mcp::envelope::FailureClass;
+#[cfg(feature = "sql")]
 use ravel_query::io_shape::{IoBudget, IoShapeReport};
-use ravel_query::{ByteLimit, EffectiveBudgets, QueryPhase, RequestBudgets, RequestLimit};
+use ravel_query::{
+    ByteLimit, Coverage, EffectiveBudgets, PhaseAccountingSnapshot, QueryPhase, QueryStats,
+    RequestBudgets, RequestLimit, log_series,
+};
+#[cfg(feature = "sql")]
 use ravel_sql::result_digest::RESULT_DIGEST_ROW_CAP;
-use ravel_sql::{ErrorClass, SqlError, SqlOutcome};
+#[cfg(feature = "sql")]
+use ravel_sql::{QueryOutput, SqlOutcome};
 use ravel_types::accounting::{AccountedOp, QueryAccountingSnapshot};
 
-/// What the service layer knows about a statement whatever way it ended.
-pub(super) struct SqlRun<'a> {
+#[cfg(feature = "sql")]
+use super::ServiceError;
+
+/// What a surface knows about a statement whatever way it ended.
+pub(crate) struct Run {
+    /// Where the record's window came from, or `None` when the surface cannot
+    /// say.
+    pub(crate) basis: Option<WindowBasis>,
+    /// The budgets the caller named, before any clamp.
+    pub(crate) requested: BudgetFigures,
+    /// The budgets the statement ran under; the default when none of the three
+    /// applies to it, which leaves the attribute off the record.
+    pub(crate) enforced: BudgetFigures,
+}
+
+impl Run {
+    /// A run over the request's own window. `requested` is `None` for a caller
+    /// that named no budget.
+    pub(super) fn over_request(
+        requested: Option<&RequestBudgets>,
+        enforced: BudgetFigures,
+    ) -> Self {
+        Run {
+            basis: Some(WindowBasis::Request),
+            requested: requested.map_or_else(BudgetFigures::default, named),
+            enforced,
+        }
+    }
+
+    /// The receipt of a run that ended as `ended` after spending `spent`, with
+    /// no result to describe: it failed, or it was only explained. Such a run
+    /// hands back neither its snapshot nor its split by phase, so the objects,
+    /// the erasure state and the strategy are unknown and the cost is one
+    /// total. `spent` is `None` when that is unknown too.
+    pub(crate) fn without_result(
+        &self,
+        ended: ReceiptOutcome,
+        spent: Option<RequestFigures>,
+    ) -> QueryReceipt {
+        QueryReceipt {
+            cost: spent.map(ReceiptCost::Pooled),
+            result: Some(NO_RESULT),
+            ..self.either_way(ended)
+        }
+    }
+
+    /// The receipt of a run that answered and reports nothing but `spent`.
+    pub(super) fn answered(&self, spent: &QueryAccountingSnapshot) -> QueryReceipt {
+        QueryReceipt {
+            // Only a SQL plan takes a count-index shortcut.
+            count_index: Some(Vec::new()),
+            cost: Some(ReceiptCost::Pooled(figures(spent))),
+            ..self.either_way(ReceiptOutcome::Ok)
+        }
+    }
+
+    /// The receipt of a PromQL evaluation that returned `stats` and ended as
+    /// `ended`. Any other end than `Ok` is an answer refused after the run: no
+    /// row reached the caller, and the cost keeps its split. `spent` is every
+    /// attempt's spend by phase, of which `stats` holds the last attempt's.
+    pub(super) fn evaluated(
+        &self,
+        ended: ReceiptOutcome,
+        stats: &QueryStats,
+        spent: &PhaseAccountingSnapshot,
+    ) -> QueryReceipt {
+        QueryReceipt {
+            coverage: Some(coverage(&Coverage::from_stats(stats))),
+            strategy: Some(stats.io_shape.plan_class.name()),
+            count_index: Some(Vec::new()),
+            cost: attempt_costs(&stats.phase_accounting, spent),
+            // The rows an evaluation answers with are not digested yet.
+            result: (ended != ReceiptOutcome::Ok).then_some(NO_RESULT),
+            ..self.either_way(ended)
+        }
+    }
+
+    fn either_way(&self, outcome: ReceiptOutcome) -> QueryReceipt {
+        QueryReceipt {
+            window_basis: self.basis,
+            budgets_requested: Some(self.requested),
+            budgets_enforced: Some(self.enforced),
+            outcome: Some(outcome),
+            ..QueryReceipt::default()
+        }
+    }
+}
+
+/// The result of a statement that handed its caller none.
+const NO_RESULT: ReceiptResult = ReceiptResult {
+    state: ResultState::None,
+    digest: None,
+    rows: None,
+    unstable: None,
+};
+
+/// How the statement that returned `result` ended.
+#[cfg(feature = "sql")]
+pub(super) fn ended<T>(result: &Result<T, ServiceError>) -> ReceiptOutcome {
+    result
+        .as_ref()
+        .map_or_else(ServiceError::receipt_outcome, |_| ReceiptOutcome::Ok)
+}
+
+/// A pooled accounting snapshot as a receipt's figures.
+pub(super) fn figures(spent: &QueryAccountingSnapshot) -> RequestFigures {
+    RequestFigures {
+        get: spent.s3_requests(AccountedOp::Get),
+        list: spent.s3_requests(AccountedOp::List),
+        head: spent.s3_requests(AccountedOp::Head),
+        wire_bytes: spent.s3_bytes(AccountedOp::Get),
+    }
+}
+
+/// The three budgets a statement ran under.
+pub(super) fn enforced(budgets: &EffectiveBudgets) -> BudgetFigures {
+    BudgetFigures {
+        bytes: Some(bytes_limit(budgets.max_bytes_scanned)),
+        requests: Some(requests_limit(budgets.max_store_requests)),
+        segments: Some(segments_limit(budgets.max_segments)),
+    }
+}
+
+fn named(budgets: &RequestBudgets) -> BudgetFigures {
+    BudgetFigures {
+        bytes: budgets.max_bytes_scanned.map(bytes_limit),
+        requests: budgets.max_store_requests.map(requests_limit),
+        segments: budgets.max_segments.map(segments_limit),
+    }
+}
+
+/// `skipped` lists the evaluation's warnings, which hold one for each skipped
+/// cluster and one for each log metric it answered from this cluster alone.
+fn coverage(coverage: &Coverage) -> ReceiptCoverage {
+    if !coverage.is_partial() {
+        return ReceiptCoverage::Complete;
+    }
+    let about_logs = |warning: &str| {
+        warning.starts_with(log_series::LOG_LINES_METRIC)
+            || warning.starts_with(log_series::LOG_BYTES_METRIC)
+    };
+    ReceiptCoverage::Partial {
+        skipped: coverage
+            .skipped()
+            .iter()
+            .filter(|warning| !about_logs(warning))
+            .count() as u64,
+    }
+}
+
+/// Each phase's cost over every attempt, `spent`, of which `kept` is the share
+/// of the attempt that answered.
+fn attempt_costs(
+    kept: &PhaseAccountingSnapshot,
+    spent: &PhaseAccountingSnapshot,
+) -> Option<ReceiptCost> {
+    QueryPhase::ALL
+        .into_iter()
+        .map(|phase| {
+            let (kept, spent) = (kept.phase(phase), spent.phase(phase));
+            let discarded = |all: u64, answered: u64| all.saturating_sub(answered);
+            Some(PhaseCost {
+                phase: ReceiptPhase::from_name(phase.name())?,
+                figures: figures(spent),
+                retried: discarded(spent.total_s3_requests(), kept.total_s3_requests()),
+                retried_wire_bytes: discarded(
+                    spent.s3_bytes(AccountedOp::Get),
+                    kept.s3_bytes(AccountedOp::Get),
+                ),
+            })
+        })
+        .collect::<Option<_>>()
+        .map(ReceiptCost::Phases)
+}
+
+/// A [`Run`] whose result the receipt digests.
+#[cfg(feature = "sql")]
+pub(super) struct SqlRun {
+    pub(super) run: Run,
     /// The tenant's receipt keys, or `None` when the process holds none.
     pub(super) keys: Option<TenantReceiptKeys>,
-    /// The budgets the caller named, before any clamp.
-    pub(super) requested: Option<&'a RequestBudgets>,
-    /// The budgets the statement ran under.
-    pub(super) enforced: EffectiveBudgets,
     pub(super) max_rows: Option<usize>,
     /// The most rows the result digest covers.
     digest_row_cap: usize,
 }
 
-impl<'a> SqlRun<'a> {
-    pub(super) fn new(
-        keys: Option<TenantReceiptKeys>,
-        requested: Option<&'a RequestBudgets>,
-        enforced: EffectiveBudgets,
-        max_rows: Option<usize>,
-    ) -> Self {
+#[cfg(feature = "sql")]
+impl SqlRun {
+    pub(super) fn new(run: Run, keys: Option<TenantReceiptKeys>, max_rows: Option<usize>) -> Self {
         SqlRun {
+            run,
             keys,
-            requested,
-            enforced,
             max_rows,
             digest_row_cap: RESULT_DIGEST_ROW_CAP,
         }
@@ -101,76 +282,73 @@ impl<'a> SqlRun<'a> {
             ),
             cost: phase_costs(&outcome.io_report),
             result: Some(self.result(outcome).await),
-            ..self.either_way(ReceiptOutcome::Ok)
+            ..self.run.either_way(ReceiptOutcome::Ok)
         }
     }
 
-    /// The receipt of a statement that ended as `ended` after spending
-    /// `spent`. The failed run handed back neither its snapshot nor its split
-    /// by phase, so the objects, the erasure state and the strategy are
-    /// unknown and the cost is one total.
-    pub(super) fn failed(
+    /// The receipt of a statement that names no table and ran outside the
+    /// executor, so it resolved nothing and reports only its rows and `spent`.
+    #[cfg(feature = "esql")]
+    pub(super) async fn tableless(
         &self,
-        ended: ReceiptOutcome,
+        output: &QueryOutput,
         spent: &QueryAccountingSnapshot,
     ) -> QueryReceipt {
         QueryReceipt {
-            cost: Some(ReceiptCost::Pooled(RequestFigures {
-                get: spent.s3_requests(AccountedOp::Get),
-                list: spent.s3_requests(AccountedOp::List),
-                head: spent.s3_requests(AccountedOp::Head),
-                wire_bytes: spent.s3_bytes(AccountedOp::Get),
-            })),
-            result: Some(ReceiptResult {
-                state: ResultState::None,
-                digest: None,
-                rows: None,
-                unstable: None,
-            }),
-            ..self.either_way(ended)
-        }
-    }
-
-    fn either_way(&self, outcome: ReceiptOutcome) -> QueryReceipt {
-        QueryReceipt {
-            window_basis: Some(WindowBasis::Request),
-            budgets_requested: Some(self.requested.map_or_else(BudgetFigures::default, |asked| {
-                BudgetFigures {
-                    bytes: asked.max_bytes_scanned.map(bytes_limit),
-                    requests: asked.max_store_requests.map(requests_limit),
-                    segments: asked.max_segments.map(segments_limit),
-                }
-            })),
-            budgets_enforced: Some(BudgetFigures {
-                bytes: Some(bytes_limit(self.enforced.max_bytes_scanned)),
-                requests: Some(requests_limit(self.enforced.max_store_requests)),
-                segments: Some(segments_limit(self.enforced.max_segments)),
-            }),
-            outcome: Some(outcome),
-            ..QueryReceipt::default()
+            objects: Some(ObjectSet::of(std::iter::empty())),
+            tables: Some(Vec::new()),
+            erasure: Some(ErasureSet::of(
+                self.keys.as_ref().map(|keys| &keys.erasure),
+                Vec::new(),
+            )),
+            coverage: Some(ReceiptCoverage::Complete),
+            // Such a statement has at most one row, so no order, tie, limit or
+            // merge can change its result.
+            result: Some(self.digested(output, false, Some(Vec::new())).await),
+            ..self.run.answered(spent)
         }
     }
 
     async fn result(&self, outcome: &SqlOutcome) -> ReceiptResult {
+        let mut result = self
+            .digested(
+                &outcome.output,
+                outcome.stats.row_cap_hit,
+                Some(outcome.result_unstable.clone()),
+            )
+            .await;
+        // Which rows come first is as open as which ones a `LIMIT` keeps.
+        if result.state == ResultState::TruncatedDigest
+            && !outcome.result_ordered
+            && let Some(unstable) = &mut result.unstable
+            && !unstable.contains(&ResultInstability::UnorderedLimit)
+        {
+            unstable.push(ResultInstability::UnorderedLimit);
+        }
+        result
+    }
+
+    async fn digested(
+        &self,
+        output: &QueryOutput,
+        row_cap_hit: bool,
+        unstable: Option<Vec<ResultInstability>>,
+    ) -> ReceiptResult {
         // A capped run hands back one row past the cap, which the caller never
         // sees.
-        let shown = self
-            .max_rows
-            .filter(|_| outcome.stats.row_cap_hit)
-            .unwrap_or(usize::MAX);
-        let rows = outcome.output.num_rows().min(shown);
-        let mut unstable = outcome.result_unstable.clone();
+        let shown = self.max_rows.filter(|_| row_cap_hit).unwrap_or(usize::MAX);
+        let rows = output.num_rows().min(shown);
         let Some(keys) = &self.keys else {
             return ReceiptResult {
                 state: ResultState::NoKey,
                 digest: None,
                 rows: Some(rows as u64),
-                unstable: Some(unstable),
+                unstable,
             };
         };
         let digest = ravel_sql::result_digest::digest_output(
             keys.result,
-            &outcome.output,
+            output,
             Some(rows.min(self.digest_row_cap)),
         )
         .await
@@ -179,24 +357,47 @@ impl<'a> SqlRun<'a> {
         })
         .ok();
         let cut = digest.is_some_and(|digest| digest.rows < rows as u64);
-        // Which rows come first is as open as which ones a `LIMIT` keeps.
-        if cut && !outcome.result_ordered && !unstable.contains(&ResultInstability::UnorderedLimit)
-        {
-            unstable.push(ResultInstability::UnorderedLimit);
-        }
         ReceiptResult {
             state: if cut {
                 ResultState::TruncatedDigest
-            } else if outcome.stats.row_cap_hit {
+            } else if row_cap_hit {
                 ResultState::Truncated
             } else {
                 ResultState::Complete
             },
             digest,
             rows: Some(rows as u64),
-            unstable: Some(unstable),
+            unstable,
         }
     }
+}
+
+/// Records that the call was answered with a failure of `class` after its
+/// statement ran: how it ended, and that the caller got no rows.
+///
+/// A cap or a cursor that no longer holds refused a finished result. Any other
+/// class is a fault in turning the result into an answer, which is an error,
+/// as it is for a statement that fails that way itself.
+#[cfg(feature = "mcp")]
+pub(super) fn answer_failed(receipt: &mut QueryReceipt, class: FailureClass) {
+    receipt.outcome = Some(match class {
+        FailureClass::BudgetEstimateExceedsCeiling | FailureClass::BudgetExceeded => {
+            ReceiptOutcome::Refused(Some(Refusal::RowCap))
+        }
+        FailureClass::CursorExpired | FailureClass::CursorInvalid => {
+            ReceiptOutcome::Refused(Some(Refusal::CursorPin))
+        }
+        FailureClass::Deadline => ReceiptOutcome::Timeout,
+        FailureClass::Unauthorized
+        | FailureClass::InvalidArgument
+        | FailureClass::MissingArgument
+        | FailureClass::Validation
+        | FailureClass::Unsupported
+        | FailureClass::Unavailable
+        | FailureClass::SnapshotInvalidated
+        | FailureClass::Internal => ReceiptOutcome::Error,
+    });
+    response_cut_to(receipt, 0);
 }
 
 /// Records that the response carries only `rows` of the statement's rows. The
@@ -214,6 +415,7 @@ pub(super) fn response_cut_to(receipt: &mut QueryReceipt, rows: u64) {
 
 /// The objects of each signal table the statement named, none for a statement
 /// naming none.
+#[cfg(feature = "sql")]
 fn tables(outcome: &SqlOutcome) -> Option<Vec<TableObjects>> {
     if outcome.signal_tables_named == 0 {
         return Some(Vec::new());
@@ -230,6 +432,7 @@ fn tables(outcome: &SqlOutcome) -> Option<Vec<TableObjects>> {
         .collect()
 }
 
+#[cfg(feature = "sql")]
 fn phase_costs(report: &IoShapeReport) -> Option<ReceiptCost> {
     QueryPhase::ALL
         .into_iter()
@@ -249,25 +452,6 @@ fn phase_costs(report: &IoShapeReport) -> Option<ReceiptCost> {
         })
         .collect::<Option<_>>()
         .map(ReceiptCost::Phases)
-}
-
-/// How `err` ended the statement. A budget with no code of its own is still a
-/// refusal, with the code unknown.
-pub(super) fn outcome_of(err: &SqlError) -> ReceiptOutcome {
-    match (err, err.class()) {
-        (SqlError::TooManyBytesScanned { .. }, _) => {
-            ReceiptOutcome::Refused(Some(Refusal::BudgetBytes))
-        }
-        (SqlError::RequestBudgetExceeded { .. }, _) => {
-            ReceiptOutcome::Refused(Some(Refusal::BudgetRequests))
-        }
-        (SqlError::TooManySegments { .. }, _) => {
-            ReceiptOutcome::Refused(Some(Refusal::BudgetSegments))
-        }
-        (_, ErrorClass::BudgetExceeded) => ReceiptOutcome::Refused(None),
-        (_, ErrorClass::Timeout) => ReceiptOutcome::Timeout,
-        _ => ReceiptOutcome::Error,
-    }
 }
 
 fn bytes_limit(limit: ByteLimit) -> BudgetLimit {
@@ -290,6 +474,73 @@ fn segments_limit(max: usize) -> BudgetLimit {
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
+mod run_tests {
+    use ravel_query::PhaseAccounting;
+
+    use super::*;
+
+    /// A federated query also warns, for each log metric, that no remote
+    /// cluster was asked. That warning is not a cluster that did not answer.
+    #[test]
+    fn a_log_metric_warning_is_not_a_skipped_cluster() {
+        let skipped = |warnings: &[String]| {
+            coverage(&Coverage::Partial {
+                skipped: warnings.to_vec(),
+            })
+        };
+        let about = |metric: &str| {
+            format!("{metric} is answered by this cluster only; log series are not federated")
+        };
+        let cluster = "cluster eu-2 did not answer".to_string();
+        assert_eq!(
+            skipped(&[
+                about("ravel_log_lines"),
+                cluster.clone(),
+                about("ravel_log_bytes"),
+            ]),
+            ReceiptCoverage::Partial { skipped: 1 }
+        );
+        assert_eq!(coverage(&Coverage::Complete), ReceiptCoverage::Complete);
+    }
+
+    /// An evaluation that ran twice records both attempts' cost, with the
+    /// first one's share as retried.
+    #[test]
+    fn the_retried_share_is_what_the_kept_attempt_did_not_spend() {
+        let every = PhaseAccounting::new();
+        every.scan().record_s3_request(AccountedOp::Get);
+        every.scan().add_s3_bytes(AccountedOp::Get, 10);
+        let kept = PhaseAccounting::new();
+        for spent in [&every, &kept] {
+            spent.scan().record_s3_request(AccountedOp::Get);
+            spent.scan().record_s3_request(AccountedOp::Get);
+            spent.scan().add_s3_bytes(AccountedOp::Get, 300);
+        }
+        let Some(ReceiptCost::Phases(phases)) = attempt_costs(&kept.snapshot(), &every.snapshot())
+        else {
+            panic!("a cost by phase");
+        };
+        assert_eq!(phases.len(), 6);
+        for cost in phases {
+            let scan = cost.phase == ReceiptPhase::Scan;
+            let want = if scan { (3, 310, 1, 10) } else { (0, 0, 0, 0) };
+            assert_eq!(
+                (
+                    cost.figures.get,
+                    cost.figures.wire_bytes,
+                    cost.retried,
+                    cost.retried_wire_bytes
+                ),
+                want,
+                "{:?}",
+                cost.phase
+            );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "sql"))]
+#[allow(clippy::expect_used)]
 mod tests {
     use std::sync::Arc;
 
@@ -301,44 +552,9 @@ mod tests {
 
     use super::*;
 
-    fn ceilings() -> EffectiveBudgets {
-        EffectiveBudgets::from_ceiling(&EngineConfig::default())
-    }
-
-    #[test]
-    fn an_error_is_a_refusal_only_when_a_budget_made_it() {
-        let refused = |code| ReceiptOutcome::Refused(code);
-        for (err, want) in [
-            (
-                SqlError::TooManyBytesScanned { scanned: 2, max: 1 },
-                refused(Some(Refusal::BudgetBytes)),
-            ),
-            (
-                SqlError::TooManySegments { count: 2, max: 1 },
-                refused(Some(Refusal::BudgetSegments)),
-            ),
-            (SqlError::TooManySeries { count: 2, max: 1 }, refused(None)),
-            (
-                SqlError::ResourcesExhausted("pool".to_string()),
-                refused(None),
-            ),
-            (
-                SqlError::Shared {
-                    class: ErrorClass::BudgetExceeded,
-                    message: String::new(),
-                    detail: String::new(),
-                },
-                refused(None),
-            ),
-            (
-                SqlError::DeadlineExceeded { millis: 1 },
-                ReceiptOutcome::Timeout,
-            ),
-            (SqlError::Plan("no".to_string()), ReceiptOutcome::Error),
-            (SqlError::SnapshotInvalidated, ReceiptOutcome::Error),
-        ] {
-            assert_eq!(outcome_of(&err), want, "{err}");
-        }
+    fn sql_run(keys: Option<TenantReceiptKeys>) -> SqlRun {
+        let ceilings = EffectiveBudgets::from_ceiling(&EngineConfig::default());
+        SqlRun::new(Run::over_request(None, enforced(&ceilings)), keys, None)
     }
 
     async fn outcome() -> SqlOutcome {
@@ -380,7 +596,7 @@ mod tests {
     /// not recorded as the whole; an empty set that was looked for is.
     #[tokio::test]
     async fn a_statement_reading_parquet_names_its_objects_unknown() {
-        let run = SqlRun::new(None, None, ceilings(), None);
+        let run = sql_run(None);
         let mut outcome = outcome().await;
         let signals_only = run.finished(&outcome).await;
         assert_eq!(signals_only.objects.map(|set| set.count), Some(0));
@@ -391,7 +607,7 @@ mod tests {
     /// A count-index plan reports every outcome, most of them zero.
     #[tokio::test]
     async fn only_the_count_index_outcomes_that_happened_are_recorded() {
-        let run = SqlRun::new(None, None, ceilings(), None);
+        let run = sql_run(None);
         let mut outcome = outcome().await;
         assert_eq!(run.finished(&outcome).await.count_index, Some(Vec::new()));
         outcome.stats.count_index = Some(ravel_sql::CountIndexStats {
@@ -419,7 +635,7 @@ mod tests {
         };
         let run = SqlRun {
             digest_row_cap: CAP,
-            ..SqlRun::new(Some(keys()), None, ceilings(), None)
+            ..sql_run(Some(keys()))
         };
         let result = async |sql: &str| {
             let outcome = outcome_of_sql(sql).await;
@@ -459,9 +675,6 @@ mod tests {
 
     #[test]
     fn a_run_digests_up_to_the_documented_cap() {
-        assert_eq!(
-            SqlRun::new(None, None, ceilings(), None).digest_row_cap,
-            1_000_000
-        );
+        assert_eq!(sql_run(None).digest_row_cap, 1_000_000);
     }
 }

@@ -204,7 +204,9 @@ same key.
   [MCP reference](../reference/mcp.md) for which tools are audited.
 - `query.tenant`: the hex hash of the resolved tenant. The record names the
   tenant that Ravel authenticated, whatever identity the client claimed.
-- `query.status`: `ok` or `error`, the outcome of the request, or `attempted`.
+- `query.status`: `ok` or `error`, the outcome of the run, or `attempted`. A
+  statement that ran and whose answer was then refused has `ok` here, and
+  `query.outcome` says that it was refused.
 - `query.text`: the query text as that surface understands it, in the form
   that `--audit-text` selected. Under `redacted`, Ravel stores a text that it
   cannot parse as a single token over the whole text. The record then shows
@@ -268,7 +270,8 @@ The window attributes hold this range for each surface:
 | Surface | Recorded window |
 |---|---|
 | `sql`, `analytics` | The resolved range of the request. |
-| `esql` | The statement's resolved window. A `ROW` statement, and one refused before binding finished, records the query clock as both ends. |
+| `esql` | The statement's resolved window. A `ROW` statement has none, and neither does one that failed before its window was resolved: the record carries no window attributes. |
+| A SQL `CREATE` or `DROP` statement | The statement's clock as both ends on its `attempted` and `ok` records. Its `error` record carries no window attributes. |
 | `promql` instant query | Its one instant, as `(t, t)`. |
 | `promql` range query | `(start, end)`. |
 | `labels`, `label_values`, `series` | The resolved selector window. |
@@ -293,49 +296,67 @@ could not tell":
 - A field that does not apply to the statement is left off and not named.
 - Neither is ever written as a zero or as an empty digest. A `0` was counted.
 
-A SQL query through `POST /api/v1/sql`, a trace lookup through
-`GET /api/traces/{trace_id}`, which runs as a SQL statement, and a SQL query
-that an MCP tool call runs fill the receipt in. Every other record, that of a
-SQL `CREATE` or `DROP` or of `ravel_explain_query` included, has a receipt that
-names its fields unknown, apart from the fingerprint and the key id. The table
-lists the whole format.
-These values have no writer yet: every window basis but `request`, coverage
-`partial`, outcome `canceled`, result state `incomplete`, and every refusal but
-the three `budget_` ones.
+How much of the receipt a record fills in depends on what ran. Every record
+has the key id when the server holds a [token key](#token-key), and then also
+the fingerprint, unless redaction cannot parse the statement. This table names
+what else is unknown:
+
+| Record | `query.window.basis` | `query.cost.basis` | Named unknown |
+|---|---|---|---|
+| A SQL query that answered: `POST /api/v1/sql`, `GET /api/traces/{trace_id}`, or the SQL that an MCP tool call runs | `request` | `phases` | The HEAD version of each table. |
+| An ES&vert;QL `FROM` statement that answered | `statement` | `phases` | The HEAD version of `logs`. |
+| An ES&vert;QL `ROW` statement that answered | `none` | `pooled` | `strategy`, `budgets.report` and `budgets.exceeded`. |
+| An analytics query that was evaluated | `request` | `phases` | The objects, the erasure state, `budgets.report`, `budgets.exceeded`, and all of `result` but the key id. |
+| An analytics query that was evaluated and then refused for partial coverage | `request` | `phases` | The same, without the `result` fields: its state is `none`. |
+| An exemplars query that answered | `request` | `pooled` | The same as for an analytics query that was evaluated, and `coverage` and `strategy`. |
+| An MCP `ravel_explain_query` call, whether it answered or not | `request` | `pooled` | The objects, the erasure state, `coverage`, both `strategy` fields, `budgets.report` and `budgets.exceeded`. |
+| Any query above that failed before it returned a result | As above, and `none` for an ES&vert;QL statement that failed before its window was resolved | `pooled` | The same as for an explain. |
+| The `error` record of a SQL `CREATE` or `DROP` | `none` | `pooled`, or unknown when the task that ran the statement died | The same as for an explain. |
+| Every other record: `promql`, `labels`, `label_values` and `series`, the MCP tools that run those, `ravel_describe_data`, Flight SQL, and the `attempted` and `ok` records of a `CREATE` or `DROP` | Unknown | Unknown | Every field. |
+
+These values have no writer yet: the window bases `instant` and `pinned`,
+outcome `canceled`, result state `incomplete`, and refusal `row_cap`: every
+row or byte cap cuts the result today and refuses nothing.
 
 | Attribute | Value |
 |---|---|
 | `query.receipt.version` | `1`. |
 | `query.receipt.unknown` | The unknown fields, sorted and joined by `,`. Absent when there are none. |
 | `query.fingerprint` | `v1:` and 32 hex characters: a keyed hash of the statement's redacted text with every literal token replaced by `?`. Two statements that differ only in the literals that redaction tokenizes have one fingerprint, under either `--audit-text`. A statement that redaction cannot parse has none, and the field is unknown. |
-| `query.window.basis` | Where the two window attributes come from: `request`, `instant`, `statement`, `pinned` or `none`. SQL records `request`. A record with `pinned` or `none` carries no window attributes. |
-| `query.objects.digest`, `query.objects.count` | The digest of the set of data objects that the statement's resolve returned, over all tables that it names, and how many. 64 hex characters, no key. A statement that names no table, such as `SELECT 1`, read no object: its count is `0` and its digest is that of the empty set. An MCP paging cursor over the same statement and snapshot pins the same digest. Unknown for a statement that reads a Parquet table, whose files this set does not cover. |
+| `query.window.basis` | Where the two window attributes come from: `request`, `instant`, `statement`, `pinned` or `none`. The table above has the value that each record takes. A record with `pinned` or `none` carries no window attributes. |
+| `query.objects.digest`, `query.objects.count` | The digest of the set of data objects that the statement's resolve returned, over all tables that it names, and how many. 64 hex characters, no key. A statement that names no table, such as `SELECT 1`, read no object: its count is `0` and its digest is that of the empty set. An MCP paging cursor over the same statement and snapshot pins the same digest. A later page records the set that its own resolve returned, which equals the pinned set only when the set did not move. When it moved, a `ravel_query_sql` walk ordered by a value computed from other rows, such as a count, is refused: the record carries the moved set, outcome `refused` and refusal `cursor_pin`. A moved set alone does not refuse any other walk or a `ravel_search_logs` page: it is served with the warning `segment set changed since page one`, and the record carries the moved set and outcome `ok`. Unknown for a statement that reads a Parquet table, whose files this set does not cover. |
 | `query.objects.<table>.digest`, `query.objects.<table>.count` | The same for one table: `samples`, `logs`, `spans`, `alerts` or `audit`. Present only for the tables that the statement names. When the server cannot tell which tables those are, `query.receipt.unknown` holds `objects.tables`. |
 | `query.objects.<table>.head` | The version of the catalog HEAD that the resolve read. No server supplies it yet, so `query.receipt.unknown` holds it for every table named above. |
 | `query.erasure.count` | How many distinct erasure predicates were pending in the snapshot. `0` for a statement that names no table. |
 | `query.erasure.digest` | `v1:` and 32 hex characters: a keyed hash of those predicates. For a statement that names no table it is the keyed hash of the empty set. Unknown when the server holds no key, whether or not the statement names a table. |
-| `query.coverage`, `query.coverage.skipped` | `complete` or `partial`, and for `partial` how many clusters did not answer. SQL reads one cluster and records `complete`. |
+| `query.coverage`, `query.coverage.skipped` | `complete` or `partial`, and for `partial` how many clusters did not answer. SQL and ES&vert;QL read one cluster and record `complete`. Analytics records `partial` when a remote cluster was skipped. |
 | `query.strategy` | How the scan was narrowed: `metadata_only`, `selective_indexed`, `exhaustive_scan` or `unclassified`, the value of `stats.io.planClass`. |
 | `query.strategy.count_index` | `outcome=n` pairs for the outputs of a count-index plan, zeros left out. Absent when no such plan ran. |
-| `query.budgets.requested` | The budgets that the caller named, before any clamp: `bytes=..,requests=..,segments=..`, with only the named ones present. On an MCP tool call these are the call's own arguments, not the ceilings that the server put in for the ones it left out. Absent when the caller named none, which is every `POST /api/v1/sql` and `GET /api/traces/{trace_id}` request. |
-| `query.budgets.enforced` | The three budgets that the statement ran under. A limit is a number or `unlimited`. The logs statement of `ravel_get_trace` runs under what the span lookup left of the call's budgets. |
+| `query.budgets.requested` | The budgets that the caller named, before any clamp: `bytes=..,requests=..,segments=..`, with only the named ones present. On an MCP tool call these are the call's own arguments, not the ceilings that the server put in for the ones it left out. Absent when the caller named none, which is every request to `POST /api/v1/sql`, `POST /api/v1/esql`, `POST /api/v1/analytics`, `GET /api/v1/query_exemplars` and `GET /api/traces/{trace_id}`. |
+| `query.budgets.enforced` | The three budgets that the statement ran under. A limit is a number or `unlimited`. Absent, and not named unknown, when none of the three applies: on an ES&vert;QL `ROW` statement and on the `error` record of a `CREATE` or `DROP`. An exemplars record has no `bytes`, because an exemplars read does not check that budget. The logs statement of `ravel_get_trace` runs under what the span lookup left of the call's budgets. |
 | `query.budgets.report` | The report-only I/O budgets that have a limit, as `name=limit` pairs. They refuse nothing. |
 | `query.budgets.exceeded` | The report-only budgets that the statement went past. An empty value says that all were checked and none was passed. |
-| `query.cost.basis` | `phases`, or `pooled` for a statement that failed. |
+| `query.cost.basis` | `phases` when the server has the cost of each phase. `pooled`, one total, only when it has no split by phase. An answer refused after its run keeps `phases`. The table above has the value that each record takes. |
 | `query.cost.<phase>` | `get=..,list=..,head=..,wire_bytes=..,retried=..,retried_wire_bytes=..` for each of `resolve`, `plan`, `probe`, `scan`, `keyIndex` and `fetch`. The first three count store requests. `wire_bytes` counts GET response bytes as transferred. Every attempt is included, and the two `retried` figures are the share of discarded attempts. |
-| `query.cost.total` | Under `pooled` only: `get=..,list=..,head=..,wire_bytes=..` over all phases and attempts. |
-| `query.outcome` | `ok`, `error`, `refused`, `timeout` or `canceled`. `query.status` keeps its meaning: it is `error` for each of the last four. |
-| `query.refusal` | With `refused`: `partial_coverage`, `budget_bytes`, `budget_requests`, `budget_segments`, `row_cap`, `capability` or `admission`. A statement refused over a budget with no code here, such as memory, records `refused` and names `refusal` unknown. |
-| `query.result.state` | `complete`: the caller got every row and the digest covers them. `truncated`: a row cap cut the result, an MCP response dropped rows, or `ravel_query_sql` or `ravel_search_logs` refused the call after its statement ran. `truncated_digest`: the digest stops at its own cap of 1,000,000 rows, before the last row that the caller got; it is recorded in place of `truncated` when both apply. `incomplete`: a stream ended early. `no_key`: the server holds no key. `none`: the statement failed. |
+| `query.cost.total` | Under `pooled` only: `get=..,list=..,head=..,wire_bytes=..` over all phases and attempts. For a `CREATE` or `DROP` this leaves out the PUT requests, and the DELETE of the probe object that a `CREATE` writes: a receipt has a figure for neither. The read of the tenant's configuration that finds its typed attribute columns is in neither this nor a phase. |
+| `query.outcome` | `ok`, `error`, `refused`, `timeout` or `canceled`. `query.status` keeps its meaning and says whether the run itself failed. It is `error` for each of the last four, except when the statement ran and its answer then failed: an analytics query refused for partial coverage, and a `ravel_query_sql` or `ravel_search_logs` call that failed after its statement ran, have `query.status` `ok`. |
+| `query.refusal` | With `refused`: `partial_coverage`, `budget_bytes`, `budget_requests`, `budget_segments`, `row_cap`, `cursor_pin`, `capability` or `admission`. `partial_coverage` is an analytics query with a skipped cluster whose request did not set `allow_partial`. `row_cap` is an answer refused over a row or byte cap. `cursor_pin` is a later page of `ravel_query_sql` or `ravel_search_logs` refused after its statement ran, because its cursor no longer holds: the object set moved under a walk that needs it unchanged, an erasure or a change to the typed attribute columns came after page one, or the cursor expired while the statement ran. `capability` and `admission` are recorded for a `CREATE` or `DROP`; any other query that the admission limit refuses writes no record. A statement refused over a budget with no code here, such as memory, records `refused` and names `refusal` unknown. |
+| `query.result.state` | `complete`: the caller got every row and the digest covers them. `truncated`: a row cap cut the result, an MCP response dropped rows, or a `ravel_query_sql` or `ravel_search_logs` call failed after its statement ran. `truncated_digest`: the digest stops at its own cap of 1,000,000 rows, before the last row that the caller got; it is recorded in place of `truncated` when both apply. `incomplete`: a stream ended early. `no_key`: the server holds no key. `none`: the statement failed, an analytics query was refused for partial coverage, or `ravel_explain_query` only explained the statement. |
 | `query.result.rows` | The rows that the caller got. |
-| `query.result.digest.rows` | The rows that the digest covers. Fewer than `query.result.rows` under `truncated_digest`, and more when an MCP response dropped rows or was refused after the statement returned some. |
+| `query.result.digest.rows` | The rows that the digest covers. Fewer than `query.result.rows` under `truncated_digest`, and more when an MCP response dropped rows or the call failed after the statement returned some. |
 | `query.result.digest` | `v1:` and 64 hex characters. See [The result digest](#the-result-digest). |
 | `query.result.unstable` | Why a repeat run over the same objects may give another digest, joined by `,`: `float_aggregate`, `order_dependent_aggregate`, `order_dependent_window`, `unordered_limit`. Absent when no rule applies. See [The result digest](#the-result-digest). |
 | `query.result.key_id` | 8 hex characters that name the receipt keys. |
 
-A failed statement returned neither its snapshot nor its cost by phase, so its
-record names the objects, the erasure state, the coverage and the strategy
-unknown.
+A statement that failed as it ran returned neither its snapshot nor its cost by
+phase, so its record names the objects, the erasure state, the coverage and the
+strategy unknown, and its cost is one total: what it had spent when it ended. An
+answer refused after the run is different. The run returned its cost by phase,
+and the record keeps it.
+
+The record of an analytics query is written when its evaluation ends and before
+the analysis runs. A query that then matches too many series, or whose
+operation fails, is answered with an error and has a record that says `ok`.
 
 The receipt keys are derived from the [token key](#token-key), whatever
 `--audit-text` says, and each tenant has its own. Under `plaintext` with no
@@ -386,18 +407,21 @@ byte limit, or to hold back a group of rows equal under its order that one page
 does not hold whole. The digest still covers the rows that the statement
 returned, which `query.result.digest.rows` counts. For `ravel_query_sql` and
 `ravel_search_logs` the state is then `truncated` and `query.result.rows` is
-what the response carries. When one of the two refuses the call after its
-statement ran, such as a later page whose cursor no longer matches the data,
-the caller gets no rows, and the record says `truncated` with
-`query.result.rows` at `0`. `ravel_get_trace` submits each of its records as
+what the response carries. When a call to one of the two fails after its
+statement ran, the caller gets no rows, and the record says `truncated` with
+`query.result.rows` at `0`. Its `query.outcome` is `refused` for a later page
+whose cursor no longer holds, and `error` for a result that JSON has no form
+for. `ravel_get_trace` submits each of its records as
 the statement ends, so its logs record describes the rows before the tool cuts
 them.
 
-The record is submitted before the response is encoded, because the response
-reports the time that took. A result that the server then cannot encode, such
-as one with a column type that JSON has no form for, or that an MCP tool cannot
-fit in its response at all, has a record that says `ok` with a digest while the
-client gets an error.
+Over HTTP the record is submitted before the response is encoded, because the
+response reports the time that took. A result that the server then cannot
+encode, such as one with a column type that JSON has no form for, has a record
+that says `ok` with a digest while the client gets an error. `ravel_get_trace`
+submits its records at the same point. `ravel_query_sql` and
+`ravel_search_logs` submit theirs once the answer is built, so a result that
+they cannot encode has a record that says `error`.
 
 What it does and does not say:
 

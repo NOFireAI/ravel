@@ -199,9 +199,8 @@ async fn every_tool_call_writes_exactly_one_audit_record() {
 /// A client drop is not observable there; the service layer documents that a
 /// dropped future never reaches the audit step and leaves only its usage
 /// record, which `mcp_e2e.rs::dropped_stream_releases_admission_permit`
-/// pins. The audit record carries no spend attribute at all
-/// (`ravel_maintain::query_audit` has none), so the spend is asserted on the
-/// usage record, the one place the server records it.
+/// pins. The receipt on a PromQL record names its cost unknown, so the spend
+/// is asserted on the usage record.
 ///
 /// FLIP: `UsageGuard::finish_failed` (`crates/ravel-query/src/http/service.rs`)
 /// recording `QueryAccountingSnapshot::default()` instead of
@@ -428,18 +427,20 @@ async fn a_response_that_drops_rows_is_recorded_as_truncated() {
     running.shutdown().await.expect("server stops");
 }
 
-/// A later page the tool refuses after its statement ran is recorded as a
-/// result cut to no rows: `query.result.rows` is `0` and the state is
-/// `truncated`, while `query.result.digest.rows` keeps the two rows the
-/// statement returned. The page is refused because the walk's order is a
-/// count, and a segment published between the pages moved the set page one
-/// read.
+/// A later page under `SegmentSetPin::Required` whose set moved is refused, and
+/// its record says so: outcome `refused` for `cursor_pin`, over the two objects
+/// its own resolve returned and not the one page one's cursor pins. The caller
+/// got no rows, so `query.result.rows` is `0` and the state `truncated`, while
+/// `query.result.digest.rows` keeps the two rows the statement returned.
+/// `query.status` stays `ok`, because the statement itself ran, and the cost
+/// stays by phase. The walk requires the pin because its order is a count.
 ///
-/// FLIP: skipping the cut in `ServiceBackend::submit_held_audit`
-/// (`src/mcp/service_impl.rs`) when the envelope carries a failure records
-/// `complete` with 2 rows.
+/// FLIP: only cutting the rows in `ServiceBackend::submit_held_audit`
+/// (`src/mcp/service_impl.rs`) when the envelope carries a failure leaves the
+/// outcome `ok` with no refusal; `Refused(None)` names the refusal unknown;
+/// skipping the cut records `complete` with 2 rows.
 #[tokio::test]
-async fn a_page_refused_after_its_statement_ran_is_recorded_with_no_rows() {
+async fn a_page_whose_required_set_moved_is_recorded_as_refused() {
     let (store, metrics) = instrumented_memory();
     seed_fixture(store.as_ref()).await;
     let mut config = server_config();
@@ -473,16 +474,465 @@ async fn a_page_refused_after_its_statement_ran_is_recorded_with_no_rows() {
 
     let new = new_records(&before, query_audit_records(store.as_ref()).await);
     assert_eq!(new.len(), 1, "{new:?}");
-    let attr = |name: &str| audit_attr(&new[0], name);
-    assert_eq!(
-        (
-            attr("query.outcome"),
-            attr("query.result.state"),
-            attr("query.result.rows"),
-            attr("query.result.digest.rows"),
-        ),
-        (Some("ok"), Some("truncated"), Some("0"), Some("2"))
+    let moved = object_set(store.as_ref(), "m").await;
+    assert_eq!(moved.0, "2");
+    for (name, want) in [
+        ("query.status", Some("ok")),
+        ("query.outcome", Some("refused")),
+        ("query.refusal", Some("cursor_pin")),
+        ("query.objects.count", Some("2")),
+        ("query.objects.digest", Some(moved.1.as_str())),
+        ("query.objects.samples.digest", Some(moved.1.as_str())),
+        ("query.cost.basis", Some("phases")),
+        ("query.result.state", Some("truncated")),
+        ("query.result.rows", Some("0")),
+        ("query.result.digest.rows", Some("2")),
+        ("query.receipt.unknown", Some("objects.samples.head")),
+    ] {
+        assert_eq!(audit_attr(&new[0], name), want, "{name}");
+    }
+
+    client.cancel().await.expect("client stops");
+    running.shutdown().await.expect("server stops");
+}
+
+/// A pending erasure request on the tenant's metrics.
+async fn request_metrics_erasure(store: &dyn ObjectStoreBackend) {
+    use ravel_commit::{erasure, keys, signal};
+    use ravel_proto::commit::v1::{ErasurePredicateMatcher, ErasureRequest};
+
+    let id = uuid::Uuid::from_u128(0x5070);
+    let request = ErasureRequest {
+        format_version: 1,
+        tenant_hash: expected_tenant().0.to_vec(),
+        signal: signal::to_proto(ravel_types::Signal::Metrics) as i32,
+        request_id: id.to_string(),
+        created_unix_ns: 1,
+        predicate: vec![ErasurePredicateMatcher {
+            key: "user".to_string(),
+            value: "u1".to_string(),
+        }],
+        window_start_ns: 0,
+        window_end_ns: 0,
+        reason: String::new(),
+    };
+    let key = keys::erasure_request_key(&expected_tenant(), ravel_types::Signal::Metrics, id)
+        .expect("erasure request key");
+    store
+        .put(
+            &key,
+            erasure::encode_request(&request),
+            ravel_object_store::PutOptions::default(),
+        )
+        .await
+        .expect("erasure request written");
+}
+
+/// The other two ways a finished statement's answer becomes a failure. A later
+/// page whose cursor an erasure expired is refused for `cursor_pin`, whatever
+/// the walk's order. A result with a column JSON has no form for is a fault and
+/// not a refusal, so it is an `error` with no code. Neither is `ok`.
+///
+/// FLIP: one outcome for every failure class records the encoding fault as a
+/// refusal, or the expired cursor as an error.
+#[tokio::test]
+async fn an_answer_that_fails_after_its_statement_ran_is_not_recorded_as_ok() {
+    let (store, metrics) = instrumented_memory();
+    seed_fixture(store.as_ref()).await;
+    let running = start_with(server_config(), Arc::clone(&store), metrics).await;
+    let client = connect(&running).await;
+
+    let mut paged = json!({
+        "query": "SELECT ts, series_id, value FROM samples ORDER BY ts, series_id",
+        "time_range": window(),
+        "max_rows": 3,
+    });
+    let (is_error, one) = call(&client, "ravel_query_sql", paged.clone()).await;
+    assert_eq!(is_error, Some(false), "{one}");
+    paged["cursor"] = one["presentation"]["cursor"].clone();
+    assert!(paged["cursor"].is_string(), "{one}");
+    request_metrics_erasure(store.as_ref()).await;
+    let unencodable = json!({
+        "query": "SELECT arrow_cast(1700000000123, 'Date64') AS d FROM samples",
+        "time_range": window(),
+    });
+
+    for (arguments, class, outcome, refusal) in [
+        (paged, "cursor_expired", "refused", Some("cursor_pin")),
+        (unencodable, "unsupported", "error", None),
+    ] {
+        let before = query_audit_records(store.as_ref()).await;
+        let (is_error, envelope) = call(&client, "ravel_query_sql", arguments).await;
+        assert_eq!(is_error, Some(true), "{envelope}");
+        assert_eq!(envelope["failure"]["class"], json!(class), "{envelope}");
+        let new = new_records(&before, query_audit_records(store.as_ref()).await);
+        assert_eq!(new.len(), 1, "{new:?}");
+        for (name, want) in [
+            ("query.status", Some("ok")),
+            ("query.outcome", Some(outcome)),
+            ("query.refusal", refusal),
+            ("query.cost.basis", Some("phases")),
+            ("query.result.rows", Some("0")),
+        ] {
+            assert_eq!(audit_attr(&new[0], name), want, "{class}: {name}");
+        }
+    }
+
+    client.cancel().await.expect("client stops");
+    running.shutdown().await.expect("server stops");
+}
+
+/// The tenant's data-object keys under `signal`'s prefix, in key order.
+async fn data_objects(store: &dyn ObjectStoreBackend, signal: &str) -> Vec<String> {
+    let prefix = format!("t/{}/{signal}/l0/", expected_tenant().to_hex());
+    let listed = list_all(store, &prefix).await.expect("list data objects");
+    listed.into_iter().map(|meta| meta.key).collect()
+}
+
+/// `query.objects.count` and `query.objects.digest` of every data object under
+/// `signal`'s prefix.
+async fn object_set(store: &dyn ObjectStoreBackend, signal: &str) -> (String, String) {
+    let keys = data_objects(store, signal).await;
+    let digest = ravel_maintain::receipt::object_set_digest(keys.iter().map(String::as_str));
+    (keys.len().to_string(), hex::encode(digest))
+}
+
+/// A later page under `SegmentSetPin::Advisory`, which both tools page under
+/// here, records the set its own resolve returned: page one's when nothing
+/// moved, and the moved set when an object was published between the pages. A
+/// moved set is served with a warning, so the outcome is `ok` with no refusal.
+///
+/// FLIP: a receipt that copies the cursor's pinned digest records page one's
+/// set on the moved pages.
+#[tokio::test]
+async fn a_later_page_records_the_set_its_own_resolve_returned() {
+    let sql = "SELECT ts, series_id, value FROM samples ORDER BY ts, series_id";
+    for (tool, table, signal, moves) in [
+        ("ravel_query_sql", "samples", "m", true),
+        ("ravel_search_logs", "logs", "l", false),
+        ("ravel_search_logs", "logs", "l", true),
+    ] {
+        let (store, metrics) = instrumented_memory();
+        seed_fixture(store.as_ref()).await;
+        let running = start_with(server_config(), Arc::clone(&store), metrics).await;
+        let client = connect(&running).await;
+
+        let mut arguments = json!({"time_range": window(), "max_rows": 1});
+        if tool == "ravel_query_sql" {
+            arguments["query"] = json!(sql);
+        }
+        let first = object_set(store.as_ref(), signal).await;
+        let (is_error, one) = call(&client, tool, arguments.clone()).await;
+        assert_eq!(is_error, Some(false), "{one}");
+        arguments["cursor"] = one["presentation"]["cursor"].clone();
+        assert!(arguments["cursor"].is_string(), "{one}");
+        if moves {
+            let late: SeriesEntry<'_> = (Some("late"), &[(50 * NS_PER_SEC, 1.0)]);
+            publish_series(store.as_ref(), 0, 2, &[late]).await;
+            publish_logs_as(store.as_ref(), 2, &[(50 * NS_PER_SEC, "late")]).await;
+        }
+        let now = object_set(store.as_ref(), signal).await;
+        assert_eq!(now != first, moves);
+
+        let before = query_audit_records(store.as_ref()).await;
+        let (is_error, two) = call(&client, tool, arguments).await;
+        assert_eq!(is_error, Some(false), "{two}");
+        let warned = two["warnings"].as_array().is_some_and(|warnings| {
+            warnings.iter().any(|warning| {
+                warning
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("segment set changed since page one"))
+            })
+        });
+        assert_eq!(warned, moves, "{two}");
+
+        let new = new_records(&before, query_audit_records(store.as_ref()).await);
+        assert_eq!(new.len(), 1, "{new:?}");
+        for (name, want) in [
+            ("query.outcome".to_string(), Some("ok")),
+            ("query.refusal".to_string(), None),
+            ("query.objects.count".to_string(), Some(now.0.as_str())),
+            ("query.objects.digest".to_string(), Some(now.1.as_str())),
+            (
+                format!("query.objects.{table}.digest"),
+                Some(now.1.as_str()),
+            ),
+        ] {
+            assert_eq!(
+                audit_attr(&new[0], &name),
+                want,
+                "{tool}, moved {moves}: {name}"
+            );
+        }
+
+        client.cancel().await.expect("client stops");
+        running.shutdown().await.expect("server stops");
+    }
+}
+
+/// The set on a later page's record is the one its statement resolved, and is
+/// not resolved again when the envelope is built: a segment published while
+/// page two is reading is not in it, though a resolve made when the page is
+/// done finds that segment. Nothing moved before page two resolved, so the set
+/// is also page one's, and the one page one's cursor is pinned to.
+///
+/// The cursor is signed and not encrypted, so the test reads the pin out of
+/// it: the presence byte of its `segment_set_digest` and the 32 bytes after.
+///
+/// FLIP: a receipt whose object set comes from a resolve made as the envelope
+/// is built records two objects on page two.
+#[tokio::test]
+async fn an_mcp_sql_page_does_not_resolve_its_object_set_again_for_the_envelope() {
+    use base64::Engine as _;
+
+    let faults = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+    let store: Arc<dyn ObjectStoreBackend> = faults.clone();
+    seed_fixture(store.as_ref()).await;
+    let objects = data_objects(store.as_ref(), "m").await;
+    assert_eq!(objects.len(), 1);
+    let digest = ravel_maintain::receipt::object_set_digest(objects.iter().map(String::as_str));
+    let mut config = server_config();
+    config.audit_text = keyed_audit_text();
+    // Page two has to read the segment again for its read to be held.
+    config.disable_cache = true;
+    let running = start_with(
+        config,
+        Arc::clone(&store),
+        Arc::new(StoreMetrics::default()),
+    )
+    .await;
+    let client = connect(&running).await;
+
+    let mut arguments = json!({
+        "query": "SELECT ts, series_id, value FROM samples ORDER BY ts, series_id",
+        "time_range": window(),
+        "max_rows": 3,
+    });
+    let before = query_audit_records(store.as_ref()).await;
+    let (is_error, one) = call(&client, "ravel_query_sql", arguments.clone()).await;
+    assert_eq!(is_error, Some(false), "{one}");
+    let page_one = new_records(&before, query_audit_records(store.as_ref()).await);
+    let cursor = one["presentation"]["cursor"].as_str().expect("a cursor");
+    let pinned: Vec<u8> = std::iter::once(1).chain(digest).collect();
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cursor)
+        .expect("a base64url token");
+    assert!(
+        token.windows(pinned.len()).any(|bytes| bytes == pinned),
+        "the cursor is pinned to the published segment"
     );
+    arguments["cursor"] = json!(cursor);
+
+    let before = query_audit_records(store.as_ref()).await;
+    let gate = faults.hold(Op::Get, Some("/m/l0/".to_string()), Occurrence::Nth(1));
+    let ((is_error, two), ()) = tokio::join!(call(&client, "ravel_query_sql", arguments), async {
+        gate.wait_until_held(1).await;
+        let late: SeriesEntry<'_> = (Some("late"), &[(50 * NS_PER_SEC, 1.0)]);
+        publish_series(store.as_ref(), 0, 2, &[late]).await;
+        for id in gate.held() {
+            gate.release(id);
+        }
+    });
+    assert_eq!(is_error, Some(false), "{two}");
+    assert_eq!(two["data"]["rows"].as_array().map(Vec::len), Some(3));
+    assert_eq!(data_objects(store.as_ref(), "m").await.len(), 2);
+
+    let page_two = new_records(&before, query_audit_records(store.as_ref()).await);
+    let digest = hex::encode(digest);
+    for page in [page_one, page_two] {
+        assert_eq!(page.len(), 1, "{page:?}");
+        for (name, want) in [
+            ("query.objects.count", "1"),
+            ("query.objects.digest", digest.as_str()),
+            ("query.objects.samples.digest", digest.as_str()),
+            ("query.window.basis", "request"),
+            ("query.outcome", "ok"),
+            ("query.result.digest.rows", "3"),
+        ] {
+            assert_eq!(audit_attr(&page[0], name), Some(want), "{name}");
+        }
+    }
+
+    client.cancel().await.expect("client stops");
+    running.shutdown().await.expect("server stops");
+}
+
+/// Which receipt each tool's fixture call records. The tools that run a
+/// statement built in this crate record its outcome, window basis and cost;
+/// the two PromQL-engine ones, and `ravel_describe_data`, which runs no
+/// statement, name them unknown.
+#[tokio::test]
+async fn each_tool_that_runs_a_statement_records_its_receipt() {
+    let (store, metrics) = instrumented_memory();
+    seed_fixture(store.as_ref()).await;
+    let running = start_with(server_config(), Arc::clone(&store), metrics).await;
+    let client = connect(&running).await;
+
+    let mut seen = Vec::new();
+    for (name, arguments) in nine_tool_calls() {
+        let before = query_audit_records(store.as_ref()).await;
+        let (is_error, envelope) = call(&client, name, arguments).await;
+        assert_eq!(is_error, Some(false), "{name}: {envelope}");
+        for record in new_records(&before, query_audit_records(store.as_ref()).await) {
+            let attr = |name: &str| audit_attr(&record, name).unwrap_or("-").to_string();
+            let unknown = attr("query.receipt.unknown");
+            let named = |field: &str| unknown.split(',').any(|name| name == field);
+            for field in ["outcome", "window.basis", "cost.basis"] {
+                let present = audit_attr(&record, &format!("query.{field}")).is_some();
+                assert_ne!(present, named(field), "{name} {field}: {unknown}");
+            }
+            seen.push([
+                name.to_string(),
+                attr("query.outcome"),
+                attr("query.window.basis"),
+                attr("query.cost.basis"),
+            ]);
+        }
+    }
+    let want = [
+        ["ravel_describe_data", "-", "-", "-"],
+        ["ravel_find_labels", "-", "-", "-"],
+        ["ravel_explain_query", "ok", "request", "pooled"],
+        ["ravel_query_sql", "ok", "request", "phases"],
+        ["ravel_query_promql", "-", "-", "-"],
+        ["ravel_analyze_timeseries", "ok", "request", "phases"],
+        ["ravel_search_logs", "ok", "request", "phases"],
+        ["ravel_get_trace", "ok", "request", "phases"],
+    ];
+    assert_eq!(seen, want.map(|row| row.map(str::to_string)));
+
+    client.cancel().await.expect("client stops");
+    running.shutdown().await.expect("server stops");
+}
+
+/// An MCP statement refused over the caller's own request budget records the
+/// refusal, that budget's code and one total, and no object set or digest.
+#[tokio::test]
+async fn a_refused_mcp_statement_records_the_refusal() {
+    let (store, metrics) = instrumented_memory();
+    seed_fixture(store.as_ref()).await;
+    let mut config = server_config();
+    config.audit_text = keyed_audit_text();
+    let running = start_with(config, Arc::clone(&store), metrics).await;
+    let client = connect(&running).await;
+
+    let before = query_audit_records(store.as_ref()).await;
+    let arguments = json!({
+        "query": "SELECT value FROM samples",
+        "time_range": window(),
+        "max_store_requests": 1,
+    });
+    let (is_error, envelope) = call(&client, "ravel_query_sql", arguments).await;
+    assert_eq!(is_error, Some(true), "{envelope}");
+    assert_eq!(envelope["failure"]["class"], json!("budget_exceeded"));
+    let new = new_records(&before, query_audit_records(store.as_ref()).await);
+    assert_eq!(new.len(), 1, "{new:?}");
+    for (name, want) in [
+        ("query.status", Some("error")),
+        ("query.outcome", Some("refused")),
+        ("query.refusal", Some("budget_requests")),
+        ("query.budgets.requested", Some("requests=1")),
+        (
+            "query.budgets.enforced",
+            Some("bytes=unlimited,requests=1,segments=1024"),
+        ),
+        ("query.cost.basis", Some("pooled")),
+        (
+            "query.cost.total",
+            Some("get=4,list=2,head=0,wire_bytes=283"),
+        ),
+        ("query.objects.digest", None),
+        ("query.result.state", Some("none")),
+        ("query.result.digest", None),
+    ] {
+        assert_eq!(audit_attr(&new[0], name), want, "{name}");
+    }
+
+    client.cancel().await.expect("client stops");
+    running.shutdown().await.expect("server stops");
+}
+
+/// An explained statement records its fingerprint, how the explain ended,
+/// where its window came from, what it spent as one total, and that it has no
+/// result, with the rest named unknown. An explain that fails records the
+/// same fields.
+#[tokio::test]
+async fn an_explain_record_names_what_it_cannot_supply() {
+    let (store, metrics) = instrumented_memory();
+    seed_fixture(store.as_ref()).await;
+    let mut config = server_config();
+    config.audit_text = keyed_audit_text();
+    let running = start_with(config, Arc::clone(&store), metrics).await;
+    let client = connect(&running).await;
+
+    for (query, failed, outcome, total) in [
+        (
+            "SELECT value FROM samples WHERE value > 1",
+            false,
+            "ok",
+            "get=4,list=2,head=0,wire_bytes=283",
+        ),
+        (
+            "SELECT no_such_column FROM samples",
+            true,
+            // The explain before it left the commit record in the cache.
+            "error",
+            "get=2,list=2,head=0,wire_bytes=0",
+        ),
+    ] {
+        let before = query_audit_records(store.as_ref()).await;
+        let arguments = json!({"query": query, "time_range": window(), "max_segments": 2_000});
+        let (is_error, envelope) = call(&client, "ravel_explain_query", arguments).await;
+        assert_eq!(is_error, Some(failed), "{envelope}");
+        let new = new_records(&before, query_audit_records(store.as_ref()).await);
+        assert_eq!(new.len(), 1, "{new:?}");
+        let mut attrs: Vec<(&str, &str)> = new[0]
+            .attrs
+            .iter()
+            .filter_map(|(name, _)| Some((name.as_str(), audit_attr(&new[0], name)?)))
+            .filter(|(name, _)| {
+                [
+                    "budgets.", "cost.", "outcome", "refusal", "result.", "window",
+                ]
+                .iter()
+                .any(|field| {
+                    name.strip_prefix("query.")
+                        .is_some_and(|name| name.starts_with(field))
+                })
+            })
+            .collect();
+        attrs.sort_unstable();
+        let end = (3_600 * NS_PER_SEC).to_string();
+        let keys = ravel_maintain::ReceiptKeys::derive(&[1; 32]);
+        assert_eq!(
+            attrs,
+            [
+                (
+                    "query.budgets.enforced",
+                    "bytes=unlimited,requests=1527800,segments=1024"
+                ),
+                ("query.budgets.requested", "segments=2000"),
+                ("query.cost.basis", "pooled"),
+                ("query.cost.total", total),
+                ("query.outcome", outcome),
+                ("query.result.key_id", keys.key_id()),
+                ("query.result.state", "none"),
+                ("query.window.basis", "request"),
+                ("query.window_end_ns", end.as_str()),
+                ("query.window_start_ns", "0"),
+            ],
+            "{query}"
+        );
+        assert!(audit_attr(&new[0], "query.fingerprint").is_some());
+        assert_eq!(
+            audit_attr(&new[0], "query.receipt.unknown"),
+            Some(
+                "budgets.exceeded,budgets.report,coverage,erasure.count,erasure.digest,\
+                 objects.count,objects.digest,objects.tables,strategy,strategy.count_index"
+            ),
+            "{query}"
+        );
+    }
 
     client.cancel().await.expect("client stops");
     running.shutdown().await.expect("server stops");

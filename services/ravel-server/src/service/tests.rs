@@ -3124,3 +3124,78 @@ async fn the_audit_object_set_digest_equals_the_mcp_cursor_pin() {
     assert_eq!(ravel_maintain::receipt::object_set_digest(keys()), pin);
     assert_eq!(ravel_mcp::cursor::segment_set_digest(keys()), pin);
 }
+
+/// Every failure class an MCP envelope can carry once its statement ran has an
+/// outcome that is not `ok`: a cap or a cursor refused the finished result, a
+/// deadline is a timeout, and any other class is an error. No tool answers a
+/// cap with a failure today (it cuts rows), so this is the one test that
+/// reaches `row_cap`.
+///
+/// FLIP: dropping `answer_failed` from `submit_held_audit`
+/// (`src/mcp/service_impl.rs`) leaves every row `ok` with no code; mapping
+/// every class to one refusal fails the error rows.
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn an_envelope_failure_after_the_run_is_recorded_as_its_outcome() {
+    use ravel_mcp::budget::{McpBudgetConfig, McpRequestBudgets};
+    use ravel_mcp::envelope::{Envelope, Failure, FailureClass};
+    use ravel_mcp::service::QueryBackend as _;
+
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    publish_up_segment(store.as_ref()).await;
+    let budgets =
+        McpRequestBudgets::default().clamp(&sql_config().engine, &McpBudgetConfig::default());
+    let refused = |code| ("refused", Some(code));
+    let error = ("error", None);
+    for (class, (outcome, refusal)) in [
+        (FailureClass::BudgetExceeded, refused("row_cap")),
+        (
+            FailureClass::BudgetEstimateExceedsCeiling,
+            refused("row_cap"),
+        ),
+        (FailureClass::CursorExpired, refused("cursor_pin")),
+        (FailureClass::CursorInvalid, refused("cursor_pin")),
+        (FailureClass::Deadline, ("timeout", None)),
+        (FailureClass::Unauthorized, error),
+        (FailureClass::InvalidArgument, error),
+        (FailureClass::MissingArgument, error),
+        (FailureClass::Validation, error),
+        (FailureClass::Unsupported, error),
+        (FailureClass::Unavailable, error),
+        (FailureClass::SnapshotInvalidated, error),
+        (FailureClass::Internal, error),
+    ] {
+        let sink = ReceiptRecordingSink::new(false);
+        let h = harness(
+            Arc::clone(&store),
+            QueryConcurrencyLimit::Unlimited,
+            sink.clone(),
+            None,
+        );
+        let backend =
+            crate::mcp::ServiceBackend::new(h.service.clone(), budgets).holding_sql_audit();
+        let request = sql_request("SELECT value FROM samples");
+        backend
+            .sql_execute(h.tenant_hash, &request, NOW_NS, &[])
+            .await
+            .expect("the statement runs");
+        let failed = Envelope {
+            failure: Some(Failure {
+                class,
+                message: "refused".to_string(),
+                counter: None,
+            }),
+            ..Envelope::default()
+        };
+        backend.submit_held_audit(failed).await;
+
+        let event = sink.only_event();
+        let attr = |name: &str| event.get(name).map(String::as_str);
+        assert_eq!(attr("query.outcome"), Some(outcome), "{class:?}");
+        assert_eq!(attr("query.refusal"), refusal, "{class:?}");
+        assert_eq!(attr("query.status"), Some("ok"), "{class:?}");
+        assert_eq!(attr("query.result.rows"), Some("0"), "{class:?}");
+        let unknown = attr("query.receipt.unknown").expect("unknown fields");
+        assert!(!unknown.contains("refusal"), "{class:?}: {unknown}");
+    }
+}
