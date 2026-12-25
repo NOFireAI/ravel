@@ -5558,6 +5558,26 @@ and block-level reported independently:
   threshold skipped was not opened and is not counted. The `scan` entry's
   `unplannedWireBytes` and `unplannedGetRequests` are the GETs of these
   opens.
+- `subBoundSegments`: per statement, the segments its logs scans could open
+  without a plan and compared with `subBoundNeeded`: at or under the plan
+  bound, relevant to the query window and not pruned by the tier-2 router.
+- `subBoundNeeded`: per statement, the sum over the scans that held such a
+  segment of the count each needed to skip its plans: its target partitions,
+  or 1 on the threshold route of ADR-5173.
+- `subBoundPlansSkipped`: per statement, the logs scans whose comparison
+  skipped the plans of those segments.
+- `subBoundPlansKept`: per statement, the logs scans that held at least one
+  such segment and planned it, because they held fewer than they needed.
+- `scansWithFetch`: per statement, the logs scans that carried a pushed
+  fetch, the exact row cap of a `LIMIT` with no inexact filter in between.
+- `scansWithLimitHint`: per statement, the logs scans that carried a limit
+  hint and no pushed fetch: a `LIMIT` above a filter the scan does not apply
+  exactly.
+- `thresholdRouteScans`: per statement, the logs scans planned on the
+  threshold route of ADR-5173. One that took the whole-segment fast path is
+  counted in `fastPathScans` only.
+- `fastPathScans`: per statement, the logs scans on the whole-segment fast
+  path, which has no plan pass and adds nothing to the four `subBound` fields.
 - `blocksPredicateDropped`: scanned blocks whose rows the exact content
   predicate kept without evaluating any: every arm was a `ts` window or stream
   set the block's skip-index bounds proved true for all of its rows, or there
@@ -5608,7 +5628,7 @@ and block-level reported independently:
 The two key-index counts are 0 for a statement with no spans
 `trace_id =` lookup and are sums over every spans scan in the plan. The two
 carrier counts are 0 for a statement with no metadata-only answer. The
-other fifteen counts after `segments` are 0 for a statement with no logs scan.
+other twenty-four counts after `segments` are 0 for a statement with no logs scan.
 They are sums over every logs scan in the plan (`stats.timings.scans`),
 while `segments` counts every segment of every resolved snapshot. With one
 scan, `segmentsPrunedByStats` is a subset of `segments`; with two, each scan

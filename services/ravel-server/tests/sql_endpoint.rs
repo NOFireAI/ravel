@@ -2614,6 +2614,14 @@ const PRUNING_KEYS: &[&str] = &[
     "strCellsValidated",
     "rowpathBatches",
     "columnarBatches",
+    "subBoundSegments",
+    "subBoundNeeded",
+    "subBoundPlansSkipped",
+    "subBoundPlansKept",
+    "scansWithFetch",
+    "scansWithLimitHint",
+    "thresholdRouteScans",
+    "fastPathScans",
 ];
 
 /// ADR-2677 decision 4: the JSON response carries `stats.timings` and

@@ -80,7 +80,10 @@ use datafusion::logical_expr::{Expr, col, ident, lit};
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use ravel_cache::{Cache, CacheLimits};
-use ravel_catalog::{SegmentLevel, SegmentRef, Snapshot};
+use ravel_catalog::{Catalog, CatalogConfig, SegmentLevel, SegmentRef, Snapshot};
+use ravel_commit::publish::RetryPolicy;
+use ravel_commit::record::NewCommitRecord;
+use ravel_commit::{keys, publish, record as commit_record};
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{
     AttrValue, ColumnSelection, LogRecord, Predicate, RlogConfig, RlogReader, RlogWriter,
@@ -93,12 +96,14 @@ use ravel_object_store::{
 };
 use ravel_query::{
     BlockRangeFetcher, CacheFetchError, LogQuery, LogSegmentFetcher, PhaseAccounting, QueryPhase,
+    SegmentFetcher,
 };
 use ravel_sql::{
-    DeclaredColumn, DeclaredType, FIRST_DECLARED_COL, LOG_COL_TS, LogsTableProvider, has_word_udf,
+    DeclaredColumn, DeclaredType, FIRST_DECLARED_COL, LOG_COL_TS, LogsTableProvider,
+    SpanSegmentFetcher, SqlConfig, SqlExecutor, SqlRequest, StaticDeclaredColumns, has_word_udf,
 };
-use ravel_types::TenantHash;
 use ravel_types::accounting::{AccountedOp, QueryAccounting};
+use ravel_types::{Signal, TenantHash, TenantId, TimeRange};
 use uuid::Uuid;
 
 const TENANT: [u8; 16] = [7u8; 16];
@@ -767,6 +772,16 @@ const HAS_WORD_PLAN_BYTES: u64 = SEGMENTS as u64 * SUFFIX_LEN;
 /// incompressible filler) dominates it.
 const BLOCK0_SCAN_BYTES_SEG0: u64 = 12_403;
 
+/// The `sub_bound_*` counters of a plan's logs scan, summed over partitions,
+/// so a counter recorded once per partition reads too high here.
+#[derive(Debug, PartialEq, Eq)]
+struct SubBound {
+    segments: usize,
+    needed: usize,
+    plans_skipped: usize,
+    plans_kept: usize,
+}
+
 /// One measured shape.
 struct Shape {
     label: &'static str,
@@ -777,6 +792,10 @@ struct Shape {
     gets_per_key: BTreeMap<String, u64>,
     /// Segments the scan opened without planning them (ADR-2677 decision 2).
     unplanned: usize,
+    /// The scan's sub-bound comparison (ADR-5480 decision 7).
+    sub_bound: SubBound,
+    /// `logs_whole_object_opens` of the accounting handle (issue #2826).
+    whole_object_opens: u64,
     acc_objects_touched: u64,
     gets: u64,
     full_gets: u64,
@@ -912,6 +931,13 @@ async fn measure_with_fetcher(
         row_lines,
         gets_per_key: counting.gets_per_key(),
         unplanned: sum_metric(&plan, "segments_unplanned"),
+        sub_bound: SubBound {
+            segments: sum_metric(&plan, "sub_bound_segments"),
+            needed: sum_metric(&plan, "sub_bound_needed"),
+            plans_skipped: sum_metric(&plan, "sub_bound_plans_skipped"),
+            plans_kept: sum_metric(&plan, "sub_bound_plans_kept"),
+        },
+        whole_object_opens: snap.logs_whole_object_opens,
         acc_objects_touched: snap.data_objects_touched,
         gets: counting.gets(),
         full_gets: counting.full_gets(),
@@ -1930,6 +1956,20 @@ async fn sub_break_even_segments_are_read_once() {
         "every sub-break-even object takes the unplanned route"
     );
     assert_eq!(
+        unplanned.sub_bound,
+        SubBound {
+            segments: SEGMENTS,
+            needed: PLAN_CONCURRENCY,
+            plans_skipped: 1,
+            plans_kept: 0,
+        },
+        "one scan compared its 8 sub-bound objects with its 3 partitions, once"
+    );
+    assert_eq!(
+        unplanned.whole_object_opens, SEGMENTS as u64,
+        "each unplanned open is recorded as a whole-object open"
+    );
+    assert_eq!(
         unplanned.acc_objects_touched, SEGMENTS as u64,
         "each object is recorded as touched once, by its owner"
     );
@@ -1947,6 +1987,19 @@ async fn sub_break_even_segments_are_read_once() {
     );
 
     assert_eq!(planned.unplanned, 0, "bound 0 plans every object");
+    assert_eq!(
+        (planned.sub_bound, planned.whole_object_opens),
+        (
+            SubBound {
+                segments: 0,
+                needed: 0,
+                plans_skipped: 0,
+                plans_kept: 0,
+            },
+            0
+        ),
+        "a scan with no sub-bound segment reports no comparison"
+    );
     assert_eq!(planned.rows, SEGMENTS, "planned: one record per segment");
     assert_eq!(
         unplanned.row_lines, planned.row_lines,
@@ -2041,6 +2094,29 @@ async fn fewer_sub_break_even_segments_than_partitions_keep_the_plan() {
         above.unplanned, 0,
         "fewer sub-bound segments than partitions: every one is planned"
     );
+    assert_eq!(
+        (at_count.sub_bound, above.sub_bound),
+        (
+            SubBound {
+                segments: SEGMENTS,
+                needed: SEGMENTS,
+                plans_skipped: 1,
+                plans_kept: 0,
+            },
+            SubBound {
+                segments: SEGMENTS,
+                needed: SEGMENTS + 1,
+                plans_skipped: 0,
+                plans_kept: 1,
+            }
+        ),
+        "the same 8 objects against 8 partitions, then against 9"
+    );
+    assert_eq!(
+        (at_count.whole_object_opens, above.whole_object_opens),
+        (SEGMENTS as u64, 0),
+        "only the unplanned route's opens are whole-object opens"
+    );
     // The planned route here: the plan reads each object whole, once, and
     // carries it, since the carry budget (the partition count) exceeds the
     // segment count, so the scan issues no GET of its own.
@@ -2061,6 +2137,172 @@ async fn fewer_sub_break_even_segments_than_partitions_keep_the_plan() {
         "both routes return the same rows"
     );
     assert_eq!(above.rows, SEGMENTS, "one matching record per segment");
+}
+
+/// The result rows (as `(ts, code)`) and `stats.pruning` of `sql`, run by a
+/// real `SqlExecutor` with `partitions` partitions and a read cache over
+/// [`SEGMENTS`] published objects holding [`record`]'s rows. Every object is
+/// under the default plan bound.
+async fn run_published(sql: &str, partitions: usize) -> (Vec<(i64, i64)>, serde_json::Value) {
+    let tenant = TenantId::new("plan-route-5489".to_string());
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    for seg in 0..SEGMENTS {
+        let recs: Vec<LogRecord> = (0..BLOCKS_PER_SEG).map(|b| record(seg, b)).collect();
+        let seq = seg as u64 + 1;
+        let mut id = identity(seq);
+        id.tenant_hash = tenant.hash().0;
+        let mut w = RlogWriter::new(one_record_blocks(), id);
+        for r in &recs {
+            w.push(r.clone()).expect("push");
+        }
+        let bytes = w.finish().expect("finish");
+        let (min, max) = (recs[0].ts_ns, recs[BLOCKS_PER_SEG - 1].ts_ns);
+        let rec = commit_record::build(NewCommitRecord {
+            tenant_hash: tenant.hash(),
+            signal: Signal::Logs,
+            shard: 0,
+            writer_id: Uuid::from_u128(5_489),
+            writer_epoch: 1,
+            writer_seq: seq,
+            object_size: bytes.len() as u64,
+            content_hash: *blake3::hash(&bytes).as_bytes(),
+            sample_count: recs.len() as u64,
+            series_count: 1,
+            min_event_ts_ns: min,
+            max_event_ts_ns: max,
+            min_ingest_ts_ns: min,
+            max_ingest_ts_ns: max,
+            segment_format_version: u32::from(ravel_logseg::footer::VERSION),
+            created_unix_ns: 10,
+            ingest_hour_bucket: 0,
+        })
+        .expect("valid logs commit record");
+        let key = keys::reconstruct_data_key(&rec).expect("logs data key");
+        store
+            .put(&key, bytes::Bytes::from(bytes), PutOptions::default())
+            .await
+            .expect("put rlog object");
+        publish::publish(store.as_ref(), &rec, &RetryPolicy::default())
+            .await
+            .expect("publish logs commit record");
+    }
+    let mut config = SqlConfig::default();
+    config.engine.sql_partition_count = Some(partitions);
+    let outcome = SqlExecutor::new(
+        Arc::new(Catalog::new(Arc::clone(&store), CatalogConfig::default()).expect("catalog")),
+        SegmentFetcher::new(Arc::clone(&store)),
+        LogSegmentFetcher::new(Arc::clone(&store)).with_cache(read_cache(64 << 20)),
+        SpanSegmentFetcher::new(Arc::clone(&store)),
+        config,
+        1 << 30,
+    )
+    .with_declared_column_source(Arc::new(StaticDeclaredColumns::new(vec![
+        DeclaredColumn::new(CODE_COL, DeclaredType::I64),
+        DeclaredColumn::new(SERVICE_COL, DeclaredType::Str),
+    ])))
+    .execute(
+        tenant.hash(),
+        &SqlRequest {
+            sql: sql.to_string(),
+            window: TimeRange {
+                start_ns: 0,
+                end_ns: 1_000_000_000,
+            },
+            min_tokens: Vec::new(),
+            now_ns: 1_000_000_000,
+            deadline: std::time::Duration::from_secs(30),
+            row_window: false,
+            max_rows: None,
+            budgets: None,
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{sql} executes: {e}"));
+    let json = outcome.output.to_json().expect("rows render");
+    let rows = json["rows"]
+        .as_array()
+        .expect("rows array")
+        .iter()
+        .map(|row| {
+            (
+                row[0].as_i64().expect("ts is an integer"),
+                row[1].as_i64().expect("code is an integer"),
+            )
+        })
+        .collect();
+    (rows, ravel_sql::stats_json::pruning_json(&outcome.stats))
+}
+
+/// ADR-5480 decision 7: what a `LIMIT` statement's scan reports it carried,
+/// and the route it took, in `stats.pruning`. The objects hold disjoint `ts`
+/// ranges.
+///
+/// With no `ORDER BY`, an I64 key equality leaves no `FilterExec` above the
+/// scan, so the `LIMIT` reaches it as a pushed fetch; a Str key equality keeps
+/// its `FilterExec`, so the scan carries the limit hint instead. At one more
+/// partition than objects either one keeps its plans. `ORDER BY ts DESC LIMIT`
+/// carries neither: its scan is on the threshold route, where one sub-bound
+/// object is enough, or on the fast path once there is an object per
+/// partition.
+#[tokio::test]
+async fn limit_statements_report_the_limit_and_route_their_scan_carried() {
+    const I64_KEY: &str = "SELECT ts, code FROM logs WHERE code = 2 LIMIT 3";
+    const STR_KEY: &str = r#"SELECT ts, code FROM logs WHERE "service.name" = 'svc' LIMIT 3"#;
+    const TOPK: &str = "SELECT ts, code FROM logs ORDER BY ts DESC LIMIT 3";
+    const KEYED_TOPK: &str = "SELECT ts, code FROM logs WHERE code = 2 ORDER BY ts DESC LIMIT 3";
+    const KEYS: [&str; 8] = [
+        "subBoundSegments",
+        "subBoundNeeded",
+        "subBoundPlansSkipped",
+        "subBoundPlansKept",
+        "scansWithFetch",
+        "scansWithLimitHint",
+        "thresholdRouteScans",
+        "fastPathScans",
+    ];
+    for (sql, partitions, expected) in [
+        (
+            "SELECT ts, code FROM logs LIMIT 3",
+            8,
+            [0, 0, 0, 0, 1, 0, 0, 1],
+        ),
+        (I64_KEY, 8, [8, 8, 1, 0, 1, 0, 0, 0]),
+        (I64_KEY, 9, [8, 9, 0, 1, 1, 0, 0, 0]),
+        (STR_KEY, 8, [8, 8, 1, 0, 0, 1, 0, 0]),
+        (STR_KEY, 9, [8, 9, 0, 1, 0, 1, 0, 0]),
+        (TOPK, 8, [0, 0, 0, 0, 0, 0, 0, 1]),
+        (TOPK, 9, [8, 1, 1, 0, 0, 0, 1, 0]),
+        (KEYED_TOPK, 9, [8, 1, 1, 0, 0, 0, 1, 0]),
+    ] {
+        let (rows, pruning) = run_published(sql, partitions).await;
+        let reported = KEYS.map(|key| pruning[key].as_u64().expect("a count"));
+        assert_eq!(reported, expected, "{sql} at {partitions}: {KEYS:?}");
+
+        let last = (SEGMENTS as i64 - 1) * 1_000_000;
+        match sql {
+            TOPK => assert_eq!(rows, [(last + 5, 5), (last + 4, 4), (last + 3, 3)]),
+            KEYED_TOPK => assert_eq!(
+                rows,
+                [
+                    (last + 2, 2),
+                    (last - 1_000_000 + 2, 2),
+                    (last - 2_000_000 + 2, 2)
+                ]
+            ),
+            // Which rows a LIMIT with no ORDER BY returns depends on the
+            // partitions' order, so each is checked as a fixture row.
+            _ => {
+                let distinct: std::collections::BTreeSet<_> = rows.iter().collect();
+                assert_eq!((rows.len(), distinct.len()), (3, 3), "{sql}: {rows:?}");
+                assert!(
+                    rows.iter().all(|&(ts, code)| ts % 1_000_000 == code
+                        && (0..=last + 5).contains(&ts)
+                        && (sql != I64_KEY || code == 2)),
+                    "{sql}: {rows:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Issue #835 follow-up (finding 3): the carry budget must not be spent on a

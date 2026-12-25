@@ -1046,6 +1046,9 @@ pub struct SqlStats {
     /// scan in the plan. Counted with or without a TopK; zero for a
     /// statement on the whole-segment fast path, which publishes no unit.
     pub unplanned_segments_opened: u64,
+    /// The plan route the logs scans took and what decided it (ADR-5480
+    /// decision 7), summed over every logs scan in the plan.
+    pub plan_route: LogsPlanRoute,
     /// Integer column value buffers the successful attempt's logs scans built
     /// decoding blocks (ADR-2773 decision 1), read off the scans'
     /// `int_values_buffers` counter and summed over every logs scan in the
@@ -1497,6 +1500,7 @@ struct BlockCounts {
     threshold_units_fetched: u64,
     threshold_units_decoded: u64,
     unplanned_segments_opened: u64,
+    plan_route: LogsPlanRoute,
     scan_wire: ScanWireSplit,
     int_values_buffers: u64,
     blocks_predicate_dropped: u64,
@@ -1530,7 +1534,8 @@ struct BlockCounts {
 /// `segments_pruned_by_stats` / `blocks_skipped_by_threshold` /
 /// `segments_skipped_by_threshold` / `blocks_skipped_before_fetch` /
 /// `threshold_units_fetched` / `threshold_units_decoded` /
-/// `segments_unplanned` / `threshold_unit_wire_bytes` /
+/// `segments_unplanned` / the eight [`LogsPlanRoute`] names /
+/// `threshold_unit_wire_bytes` /
 /// `threshold_unit_get_requests` / `unplanned_wire_bytes` /
 /// `unplanned_get_requests` / `int_values_buffers` /
 /// `blocks_predicate_dropped` / `rows_predicate_evaluated` /
@@ -1538,7 +1543,7 @@ struct BlockCounts {
 /// `str_dict_values_built` / `rowpath_batches` / `columnar_batches`
 /// DataFusion counters over `plan` and its descendants, plus the metrics
 /// scan's `histogram_series_skipped`. Only `LogsScanExec` publishes the first
-/// twenty-two names (crate::logs_scan) and only `RsegScanExec` the last
+/// thirty names (crate::logs_scan) and only `RsegScanExec` the last
 /// (crate::scan), so each sum is that scan's total however the optimizer
 /// nested it, and a plan carrying neither scan contributes nothing. The
 /// `segments_pruned_by_key_index` and `blocks_pruned_by_key_index` sums come
@@ -1575,6 +1580,24 @@ fn accumulate_block_counts(plan: &Arc<dyn ExecutionPlan>, counts: &mut BlockCoun
         counts.threshold_units_fetched += sum("threshold_units_fetched");
         counts.threshold_units_decoded += sum("threshold_units_decoded");
         counts.unplanned_segments_opened += sum("segments_unplanned");
+        counts.plan_route = LogsPlanRoute {
+            sub_bound_segments: counts.plan_route.sub_bound_segments
+                + sum(crate::logs_scan::METRIC_SUB_BOUND_SEGMENTS),
+            sub_bound_needed: counts.plan_route.sub_bound_needed
+                + sum(crate::logs_scan::METRIC_SUB_BOUND_NEEDED),
+            sub_bound_plans_skipped: counts.plan_route.sub_bound_plans_skipped
+                + sum(crate::logs_scan::METRIC_SUB_BOUND_PLANS_SKIPPED),
+            sub_bound_plans_kept: counts.plan_route.sub_bound_plans_kept
+                + sum(crate::logs_scan::METRIC_SUB_BOUND_PLANS_KEPT),
+            scans_with_fetch: counts.plan_route.scans_with_fetch
+                + sum(crate::logs_scan::METRIC_SCANS_WITH_FETCH),
+            scans_with_limit_hint: counts.plan_route.scans_with_limit_hint
+                + sum(crate::logs_scan::METRIC_SCANS_WITH_LIMIT_HINT),
+            threshold_route_scans: counts.plan_route.threshold_route_scans
+                + sum(crate::logs_scan::METRIC_THRESHOLD_ROUTE_SCANS),
+            fast_path_scans: counts.plan_route.fast_path_scans
+                + sum(crate::logs_scan::METRIC_FAST_PATH_SCANS),
+        };
         counts.scan_wire = counts.scan_wire.saturating_add(&ScanWireSplit {
             threshold_unit_bytes: sum(crate::logs_scan::METRIC_THRESHOLD_UNIT_WIRE_BYTES),
             threshold_unit_gets: sum(crate::logs_scan::METRIC_THRESHOLD_UNIT_GET_REQUESTS),
@@ -1818,6 +1841,39 @@ pub struct ExplainReport {
     /// (ADR-2904 decision 7), the same entries [`SqlOutcome::signals`]
     /// carries.
     pub signals: Vec<SignalStats>,
+}
+
+/// The plan route a statement's logs scans took and the figures that decided
+/// it (ADR-5480 decision 7), read off the scans' counters of the same names
+/// and summed over every logs scan in the plan. Each scan records its share
+/// once, whatever its partition count.
+///
+/// A sub-bound segment is one the scan may open without planning it: at or
+/// under `LogSegmentFetcher::plan_whole_object_bound`, relevant to the query
+/// window, not pruned by the tier-2 key-index router. A keyed scan counts the
+/// ones it would probe for the key first as well. A scan that holds none, and
+/// a scan on the whole-segment fast path, which makes no such comparison, add
+/// nothing to the `sub_bound_*` fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogsPlanRoute {
+    /// Sub-bound segments the scans compared with `sub_bound_needed`.
+    pub sub_bound_segments: u64,
+    /// The count each scan needed to open its sub-bound segments unplanned: 1
+    /// on the threshold route of ADR-5173, its target partitions otherwise.
+    pub sub_bound_needed: u64,
+    /// Scans that had enough sub-bound segments and skipped their plans.
+    pub sub_bound_plans_skipped: u64,
+    /// Scans that held a sub-bound segment and planned it, having too few.
+    pub sub_bound_plans_kept: u64,
+    /// Scans that carried a pushed `fetch`, an exact per-partition row cap.
+    pub scans_with_fetch: u64,
+    /// Scans that carried a limit hint and no pushed `fetch`.
+    pub scans_with_limit_hint: u64,
+    /// Scans planned on the threshold route of ADR-5173: a confirmed `ts`
+    /// TopK with a read cache wired, and not on the whole-segment fast path.
+    pub threshold_route_scans: u64,
+    /// Scans on the whole-segment fast path, which has no plan pass.
+    pub fast_path_scans: u64,
 }
 
 /// The logs scans' share of a `scan` entry's GET wire bytes and GET calls,
@@ -3297,6 +3353,7 @@ impl SqlExecutor {
                     stats.threshold_units_fetched = blocks.threshold_units_fetched;
                     stats.threshold_units_decoded = blocks.threshold_units_decoded;
                     stats.unplanned_segments_opened = blocks.unplanned_segments_opened;
+                    stats.plan_route = blocks.plan_route;
                     stats.int_values_buffers = blocks.int_values_buffers;
                     stats.blocks_predicate_dropped = blocks.blocks_predicate_dropped;
                     stats.rows_predicate_evaluated = blocks.rows_predicate_evaluated;

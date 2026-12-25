@@ -563,6 +563,21 @@ pub(crate) const METRIC_THRESHOLD_UNIT_GET_REQUESTS: &str = "threshold_unit_get_
 pub(crate) const METRIC_UNPLANNED_WIRE_BYTES: &str = "unplanned_wire_bytes";
 pub(crate) const METRIC_UNPLANNED_GET_REQUESTS: &str = "unplanned_get_requests";
 
+/// The `LogsScanExec` counters behind [`crate::executor::LogsPlanRoute`]
+/// (ADR-5480 decision 7), which the executor sums over the plan's logs scans.
+/// Each is added to once per scan, not once per partition: the `sub_bound_*`
+/// ones by the partition whose poll completes the shared plan pass
+/// ([`plan_counts_future`]), the rest by the scan's first
+/// `LogsScanExec::execute`. A counter with nothing to add is not registered.
+pub(crate) const METRIC_SUB_BOUND_SEGMENTS: &str = "sub_bound_segments";
+pub(crate) const METRIC_SUB_BOUND_NEEDED: &str = "sub_bound_needed";
+pub(crate) const METRIC_SUB_BOUND_PLANS_SKIPPED: &str = "sub_bound_plans_skipped";
+pub(crate) const METRIC_SUB_BOUND_PLANS_KEPT: &str = "sub_bound_plans_kept";
+pub(crate) const METRIC_SCANS_WITH_FETCH: &str = "scans_with_fetch";
+pub(crate) const METRIC_SCANS_WITH_LIMIT_HINT: &str = "scans_with_limit_hint";
+pub(crate) const METRIC_THRESHOLD_ROUTE_SCANS: &str = "threshold_route_scans";
+pub(crate) const METRIC_FAST_PATH_SCANS: &str = "fast_path_scans";
+
 /// `rows` as a counter increment, saturating on a target where `usize` is
 /// narrower.
 fn rows_usize(rows: u64) -> usize {
@@ -1720,6 +1735,10 @@ pub struct LogsScanExec {
     /// counted it ([`Alternation::reversed`]), shared with its siblings so
     /// every partition and re-execution round takes the same one.
     reversed: Arc<std::sync::OnceLock<bool>>,
+    /// Set by this plan node's first `execute`, which records the scan's
+    /// route ([`Self::record_scan_route`]). Shared with its siblings, as
+    /// [`Self::metrics`] is.
+    route_recorded: Arc<std::sync::Once>,
     /// The statement's byte and request budgets, checked after every plan,
     /// open and row-fetch read completes, before its blocks are decoded.
     budget: ScanBudget,
@@ -2731,6 +2750,7 @@ impl LogsScanExec {
             created_at: self.created_at,
             scan_executions: self.scan_executions.clone(),
             reversed: Arc::clone(&self.reversed),
+            route_recorded: Arc::clone(&self.route_recorded),
             budget: self.budget.clone(),
             key_index_route: self.key_index_route.clone(),
             refetch_scan: self.refetch_scan,
@@ -2920,6 +2940,7 @@ impl LogsScanExec {
             created_at: Instant::now(),
             scan_executions: None,
             reversed: Arc::new(std::sync::OnceLock::new()),
+            route_recorded: Arc::new(std::sync::Once::new()),
             key_index_route: None,
             refetch_scan: NEXT_REFETCH_SCAN.fetch_add(1, Ordering::Relaxed),
             count_index: None,
@@ -3442,6 +3463,31 @@ impl LogsScanExec {
             return Err(FastPathRejection::TopKThreshold);
         }
         Ok(relevant)
+    }
+
+    /// Record what this scan carried and the route it took, once per scan
+    /// whichever partition executes first ([`Self::route_recorded`]).
+    /// `fast_path` is the answer of [`Self::whole_segment_fast_path`]. A scan
+    /// on the fast path is not counted on the threshold route: it has no plan
+    /// pass and publishes no unit in [`global_order`].
+    fn record_scan_route(&self, fast_path: bool) {
+        self.route_recorded.call_once(|| {
+            let add_one = |name: &'static str| {
+                MetricBuilder::new(&self.metrics)
+                    .global_counter(name)
+                    .add(1);
+            };
+            if self.fetch.is_some() {
+                add_one(METRIC_SCANS_WITH_FETCH);
+            } else if self.limit_hint.is_some() {
+                add_one(METRIC_SCANS_WITH_LIMIT_HINT);
+            }
+            if fast_path {
+                add_one(METRIC_FAST_PATH_SCANS);
+            } else if threshold_route(self.stripe_blocks, self.topk_direction()).is_some() {
+                add_one(METRIC_THRESHOLD_ROUTE_SCANS);
+            }
+        });
     }
 
     /// The overlap depth `D` of ADR-5173 decision 2 over the segments
@@ -4064,6 +4110,7 @@ impl ExecutionPlan for LogsScanExec {
         let (work, round, alternation, fast_whole_segment, state) =
             match self.whole_segment_fast_path(&ctx.query) {
                 Ok(relevant) => {
+                    self.record_scan_route(true);
                     // Issue #5335: a full drain (no fetch, no limit hint, no
                     // confirmed TopK) joins the round's shared queue, which
                     // its first taker publishes largest object first
@@ -4119,6 +4166,7 @@ impl ExecutionPlan for LogsScanExec {
                     (work, round, None, true, state)
                 }
                 Err(reason) => {
+                    self.record_scan_route(false);
                     BlockMetrics::record_fast_path_rejection(&self.metrics, partition, reason);
                     // The block-level assignment needs each segment's surviving-block
                     // count, which a prune must produce (async). The first partition
@@ -4136,6 +4184,7 @@ impl ExecutionPlan for LogsScanExec {
                         self.stripe_blocks,
                         self.topk_direction(),
                         blocks.plan_init_elapsed.clone(),
+                        self.metrics.clone(),
                     );
                     let alternation = Alternation::for_scan(
                         self.scan_executions.as_ref(),
