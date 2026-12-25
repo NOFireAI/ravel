@@ -682,14 +682,14 @@ jobs:
       - name: Format-bump release-note guard (issue #2725)
         if: github.event_name == 'pull_request'
         run: scripts/guards/check-format-bump-release-note.sh "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"
-      # Changelog fragments under changelog.d/ are folded into CHANGELOG.md
-      # before a release tag is cut (issue #2323). Validating them here makes
-      # a malformed fragment fail at its pull request, not at release time.
       # The `changes` job's reuse of an earlier green run, against a stubbed
       # API and throwaway repositories. Here and not in `lint`, which a run
       # that reuses a result skips.
       - name: Green-run reuse cases
         run: bash scripts/guards/ci-reuse-green-run.test.sh
+      # Changelog fragments under changelog.d/ are folded into CHANGELOG.md
+      # before a release tag is cut (issue #2323). Validating them here makes
+      # a malformed fragment fail at its pull request, not at release time.
       - name: Changelog fragment assembler cases (issue #2323)
         run: bash scripts/changelog-assemble.test.sh
       - name: Changelog fragments are well formed (issue #2323)
