@@ -14371,6 +14371,50 @@ pub(crate) mod tests {
         assert!(rendered.contains("fan_out_narrowings: 4"), "{rendered}");
     }
 
+    /// The reserve-ahead envelope width follows the count the statement plans
+    /// at, capped at the host's parallelism: 12 aggregate partitions give a
+    /// raised statement 12 on 16 cores and 8 on 8, and a held one keeps the
+    /// width of `sql_partition_count`.
+    #[tokio::test]
+    async fn the_envelope_width_reads_the_statements_own_partition_count() {
+        const RAISED: &str = "SELECT count(*) FROM logs";
+        const HELD: &str = "SELECT ts FROM logs ORDER BY ts DESC LIMIT 5";
+        for (sql, cores, planned, width) in
+            [(RAISED, 16, 12, 12), (RAISED, 8, 12, 8), (HELD, 16, 4, 4)]
+        {
+            let mut executor = executor_over(empty_store())
+                .with_envelope_parallelism(NonZeroUsize::new(cores).expect("nonzero"));
+            executor.config.engine.sql_partition_count = Some(4);
+            executor.config.first_attempt_min_partitions = 0;
+            let snapshot = Snapshot {
+                segments: Vec::new(),
+                segments_pruned: 0,
+                pending_erasure: Vec::new(),
+            };
+            let pinned = executor
+                .plan_pinned_lanes_aggregate(
+                    TenantHash([112u8; 16]),
+                    vec![(TargetSignal::Logs, snapshot)],
+                    sql,
+                    &QueryAccounting::new(),
+                    PinnedPlanInputs {
+                        declared: Vec::new(),
+                        parquet: ParquetPlan::Unresolved,
+                        budgets: None,
+                    },
+                    Some(12),
+                )
+                .await
+                .expect("the statement plans");
+            assert_eq!(pinned.partitions().planned, planned, "{sql}");
+            let pool = format!("{:?}", pinned.ctx.runtime_env().memory_pool);
+            assert!(
+                pool.contains(&format!("envelope_width: {width},")),
+                "{sql} on {cores} cores: {pool}"
+            );
+        }
+    }
+
     /// A logs statement's dependency depth reads the bound `plan_segment`
     /// routes on, `plan_whole_object_bound`: a 1,000,000 byte object above the
     /// 524,288 byte routing threshold and under the 18,900,000 byte

@@ -3202,7 +3202,7 @@ method:
 - `sql_partition_count` / `sql_partition_count()` -- DataFusion
   `target_partitions`, read at `crates/ravel-sql/src/session.rs`. A statement
   the aggregate partition rule raises reads the aggregate count instead (see
-  [the aggregate partition count](#the-aggregate-partition-count-issue-5398)
+  [the aggregate partition count](#the-aggregate-partition-count)
   below).
 - `promql_fetch_fanout` / `promql_fetch_fanout()` -- the `buffer_unordered`
   fan-out width PromQL's per-selector fetch streams use.
@@ -3214,8 +3214,8 @@ store endpoint `--store-get-concurrency` is capped at 64, ADR-4203 decision
 3, and `--sql-partition-count` at 32, ADR-4203 amendment 2026-11-16;
 `--promql-fetch-fanout` is not capped). `--fetch-concurrency`
 still sets all three together (source `legacy-flag` in the startup log);
-combining it with any of the three, or passing `0` to any of the four, is a
-startup error naming the offending flag(s), raised before any fetcher,
+combining it with any of the three, or passing `0` to any of the four or to
+`--sql-aggregate-partition-count`, is a startup error naming the offending flag(s), raised before any fetcher,
 engine, or SQL session is constructed. See
 `docs/guides/operations/configuration.md` for the operator-facing flag
 reference.
@@ -3233,7 +3233,7 @@ concurrency trades store pressure for memory, not for nothing.
 knob's resolved value (an explicit override of `0`, not just an unset one),
 naming the specific knob in the returned `EngineConfigError`.
 
-### The aggregate partition count (issue #5398)
+### The aggregate partition count
 
 A statement on `/api/v1/sql` whose aggregates are all exact-typed plans at a
 second partition count (ADR-1195, aggregate partition amendment).

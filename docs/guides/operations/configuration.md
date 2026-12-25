@@ -2720,10 +2720,11 @@ exists.
 A statement sent to `/api/v1/sql` plans at the aggregate partition count when
 it reads only `logs`, its aggregates are all exact-typed, and every scan feeds
 an aggregate or a `DISTINCT` with no `LIMIT` in between, as in `SELECT body,
-count(*) FROM logs GROUP BY body`. A statement such as `SELECT ts, body FROM
-logs ORDER BY ts DESC LIMIT 100` keeps the SQL partition count, and so does
-every statement on Flight SQL, ES|QL and MCP. The exact rule is in
-[the query engine reference](../../query-engine.md#the-aggregate-partition-count-issue-5398).
+count(*) FROM logs GROUP BY body`. `SELECT ts, body FROM logs ORDER BY ts DESC
+LIMIT 100` keeps the SQL partition count, and so does an aggregate grouped by
+`ts` under an `ORDER BY ts LIMIT`, and every statement on Flight SQL, ES|QL and
+MCP. The exact rule is in
+[the query engine reference](../../query-engine.md#the-aggregate-partition-count).
 The `stats.partitions` object of each `/api/v1/sql` JSON response gives the
 count the statement planned at (`planned`) and the rule's outcome (`outcome`:
 `aggregate`, `held` or `unclassified`). To plan every statement at one count,

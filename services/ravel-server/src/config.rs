@@ -3380,13 +3380,15 @@ pub struct QueryArgs {
     /// `POST /api/v1/sql` (ADR-1195, aggregate partition amendment, issue
     /// #5398). It applies to a statement that reads only `logs`, whose
     /// aggregates are all exact-typed, and whose every `logs` scan feeds an
-    /// aggregate or a `DISTINCT` with no row limit between them. Every other
-    /// statement, and every other surface, keeps `--sql-partition-count`.
+    /// aggregate or a `DISTINCT` with no row limit between them, unless it
+    /// groups by `ts` under an `ORDER BY ts LIMIT`. Every other statement, and
+    /// every other surface, keeps `--sql-partition-count`. Default when unset:
+    /// 64 on a host of exactly 16 cores, capped at 32 on a loopback store
+    /// endpoint, and the resolved `--sql-partition-count` on every other core
+    /// count.
     ///
-    /// Default when unset: 64 on a host of exactly 16 cores, logged at source
-    /// `derived-16-cores`, and the resolved `--sql-partition-count` on every
-    /// other core count. The derived value is capped at
-    /// `LOOPBACK_SQL_PARTITION_COUNT_CAP` (32) on a loopback store endpoint.
+    /// The 16-core value is logged at source `derived-16-cores`, or at
+    /// `derived-loopback-cap` once capped at `LOOPBACK_SQL_PARTITION_COUNT_CAP`.
     /// An explicit `--sql-partition-count` or `--fetch-concurrency` sets this
     /// count to the same value, logged at source `sql-partition-count`. This
     /// flag overrides all of them, is not capped, and can be combined with
