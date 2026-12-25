@@ -356,7 +356,7 @@ the safe one.
 
 ### Aggregate partition decision
 
-1. **The rule.** A statement plans at the aggregate count when all four of
+1. **The rule.** A statement plans at the aggregate count when all five of
    these hold. Otherwise it plans at `sql_partition_count`, as today.
    - Its analyzed logical plan exists.
    - The plan holds at least one aggregate or `DISTINCT`, and
@@ -365,6 +365,8 @@ the safe one.
    - Every logs table scan in the plan, subquery plans included, has an
      aggregate or `DISTINCT` above it, and no `Limit` and no `Sort` with a
      fetch sits between that node and the scan.
+   - No `Sort` with a fetch above an aggregate leads with a bare `ts` group
+     key of that aggregate.
 
    A plan the executor cannot classify keeps today's count. The fourth
    condition is stated per scan because the count is session-wide (decision
@@ -372,10 +374,14 @@ the safe one.
    `(SELECT ts FROM logs ORDER BY ts DESC LIMIT 100) UNION ALL (SELECT
    max(ts) FROM logs)`, would otherwise plan at the raised count.
    `ConfirmTopKThreshold` and `LogsLimitHint` reach every scan in the plan,
-   whatever its siblings are. So a statement with any scan that could carry
-   a confirmed TopK, a pushed fetch or a limit hint keeps today's count, and
+   whatever its siblings are. The fifth condition holds a TopK that reaches
+   the scan through the aggregate: in `SELECT ts, count(*) FROM logs GROUP
+   BY ts ORDER BY ts DESC LIMIT 100` the aggregate passes the sort's filter
+   on its `ts` group key down to the scan, and `ConfirmTopKThreshold`
+   confirms it there. So a statement with any scan that could carry a
+   confirmed TopK, a pushed fetch or a limit hint keeps today's count, and
    ADR-5173's threshold route and ADR-3326's limit hint run as they do
-   today. The change carries a test of that `UNION ALL` shape.
+   today. The change carries a test of both shapes.
 2. **Everything in the statement moves together.** For a raised statement,
    the session's `target_partitions`, the logs scan's declared count and its
    queue, the hash exchanges and round-robin, the plan-pass concurrency and
