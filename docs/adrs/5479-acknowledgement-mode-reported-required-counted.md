@@ -1,0 +1,243 @@
+# ADR-5479: The acknowledgement mode is reported, can be required, and its losses are counted
+
+Status: Accepted (2026-12-25); not implemented. Epic #5479. The number is the epic issue
+number. It changes no persistent format and no flush rule. It amends
+ADR-5361 decision 1 and one of its Consequences.
+
+## Context
+
+ADR-5361 made buffered the acknowledgement for an OTLP or OTAP request that
+names no mode, from 0.39.0. The engineering review of 2026-12-25 calls this
+the worst design decision in the tree: a client that sends no header got a
+durable acknowledgement on 0.38.1 and gets a memory acknowledgement after
+the upgrade, with no change on its side. The review asks for five things.
+The tree at `c8ae7488a` has one of them.
+
+| The review asks for | State | Where |
+|---|---|---|
+| Strict as an available default | built | `--default-ingest-mode`, `RAVEL_DEFAULT_INGEST_MODE`, operator `spec.gateway.defaultIngestMode` |
+| The effective mode in the response and in metrics | missing | no response header or metadata names it; the `mode` label on the flush families is the process setting |
+| A strict policy an operator can enforce | missing | a `buffered` header wins over a strict default (ADR-5361 decision 1, services/ravel-server/src/ingest_mode.rs:32-56) |
+| The earlier contract kept on upgrade | no signal exists | nothing in a store records which release wrote it (ADR-4233), and the operator status does not record it either |
+| Lost acknowledged rows counted | partial | five `ravel_ingest_abandoned_*_total` counters count flushes, strict flushes included; four more documented cases move none of them (docs/guides/operations/troubleshooting.md, "Acknowledged rows dropped without a crash") |
+
+Two facts limit what "keep the earlier contract" can mean. No store or
+status field says a deployment predates 0.39.0, so a server cannot treat
+old deployments differently without a new durable marker. And 0.39.0 and
+0.39.1 have shipped the buffered default, so a return to strict now is a
+second behaviour change for every install made or upgraded since.
+
+The project owner ruled on 2026-12-20 that the default favours throughput,
+and confirmed on 2026-12-25 that the ruling stands. This ADR builds what is
+missing around that default.
+
+## Decision
+
+```mermaid
+flowchart TD
+    Q[OTLP or OTAP request] --> H{x-ravel-ingest-mode?}
+    H -->|buffered| R{--required-ingest-mode}
+    H -->|strict, strict-arrival, strict-aged, or any unknown value| S[strict: 2xx once in object storage]
+    H -->|absent| K{x-ravel-idempotency-key?}
+    K -->|present| S
+    K -->|absent| F{--default-ingest-mode}
+    F -->|buffered, the default| R
+    F -->|strict| S
+    R -->|strict: upgraded, source=required| S
+    R -->|none, the default| B[buffered: 2xx once admitted to memory]
+    B --> A[response: x-ravel-effective-ingest-mode: buffered]
+    S --> A2[response: x-ravel-effective-ingest-mode: strict]
+    B --> L{flush dropped unwritten?}
+    L -->|yes| C[ravel_ingest_acknowledged_rows_lost_total, in rows, by cause]
+```
+
+### 1. Buffered stays the default
+
+`--default-ingest-mode` keeps the default `buffered`. ADR-5361 decisions 2
+to 5 stand as written: an unknown value is strict, a keyed request with no
+mode is strict, Remote Write is strict, and buffered is never called
+durable.
+
+### 2. Every response names the mode the write got
+
+Each OTLP/HTTP, OTLP/gRPC and OTAP response for which a mode was resolved
+carries `x-ravel-effective-ingest-mode`, with the value `buffered` or
+`strict`. The value is the mode the write was acknowledged under, after
+every rule of `resolve_write_mode` and decision 3 below. The strict flush
+policy is not part of it.
+
+| Surface | Where the value goes |
+|---|---|
+| OTLP/HTTP | a response header, set where `x-ravel-commit-token` is set today |
+| OTLP/gRPC, metrics, logs and traces | response metadata, set where `x-ravel-commit-token` is set today |
+| OTAP | the response metadata of the stream, set once when the stream opens. An OTAP stream resolves its mode once from the stream-open metadata (services/ravel-server/src/otap_grpc.rs), so one value covers every batch. `BatchStatus` is unchanged: its `status_message` keeps carrying the commit tokens |
+
+The mode is not added to a response body. The OTLP and OTAP bodies are
+upstream schemas, and a field under `proto/` is a frozen-format change.
+
+One counter records the same fact for an operator:
+`ravel_ingest_acknowledgements_total`, by `signal`, `mode` (`buffered`,
+`strict`) and `source`. `source` says which rule chose the mode: `header`,
+`default`, `idempotency_key`, `unknown_value` or `required`. `required`
+marks a request that would have been buffered and was made strict by
+decision 3. A request that was strict by its own header or key keeps that
+source under a requirement, so `source="required"` counts the overrides
+and nothing else. The label values are a closed set. Remote Write is always strict and takes no header,
+so it gets neither the header nor a `source`.
+
+### 3. A process can require strict
+
+`ravel-server --required-ingest-mode none|strict`, environment
+`RAVEL_REQUIRED_INGEST_MODE`, default `none`. The operator passes it from
+`spec.gateway.requiredIngestMode`.
+
+With `strict`, every OTLP and OTAP request is strict, whatever its header
+says. A request that would have been buffered, by its header or by the
+default, is accepted and acknowledged as strict. It is not refused: a sender that drops its batch on a 4xx would
+lose the data the setting exists to protect. The response header says
+`strict`, and the acknowledgement counter records `source="required"`.
+
+- The upgraded request is a strict request in every respect. It waits under
+  `--strict-flush-policy`, it returns a commit token, and with an
+  idempotency key it writes the marker.
+- `--required-ingest-mode strict` with `--default-ingest-mode buffered` is
+  valid. The requirement wins and the start line says so.
+- A value that is not `none` or `strict`, an empty one included, refuses
+  startup. It is never read as `none`.
+- The requirement is process-wide. A per-tenant requirement belongs in the
+  tenant config record, which is a versioned record: an older writer that
+  rewrites it without the field would drop the requirement silently. Issue
+  #2813 already plans a format change to that record for the per-tenant
+  strict flush policy, and the per-tenant requirement goes with it, with a
+  stamped record version and a reader that fails to strict when the record
+  cannot be read.
+
+### 4. The operator says when nobody chose
+
+When `spec.gateway.defaultIngestMode` and `spec.gateway.requiredIngestMode`
+are both unset, the operator sets a status condition
+`IngestModeChosen=False` with reason `BufferedByDefault` and a message that
+names both fields. Setting either field makes it `True`. The condition does
+not change `Available` or `Degraded`.
+
+This is what replaces "keep the earlier contract on upgrade". The operator
+cannot know which release wrote a store. It can know that no person has
+chosen the mode for this cluster, and say so where a person looks.
+
+### 5. Acknowledged rows that are lost are counted, in rows
+
+`ravel_ingest_acknowledged_rows_lost_total`, by `signal` and `cause`,
+counts rows that were acknowledged in buffered mode and then dropped
+without reaching object storage, while the process is alive to count them.
+`cause` covers the nine documented cases: `retry_exhausted`,
+`queue_deadline`, `hour_bound`, `stale_provisioning`, `input_rejected`,
+`gate_fault`, `shutdown_residue`, `format_floor` and `compat_refused`.
+
+- Rows of a strict waiter that received an error are not counted. The
+  client was told.
+- Each loss also writes one ERROR log line with tenant, signal, cause and
+  the row count. The shutdown case relies on that line, because the process
+  exits before a scrape.
+- The five `ravel_ingest_abandoned_*_total` counters stay. They count
+  flushes of either mode and remain the signal for a stuck backend.
+- The `RavelIngestAcknowledgedRowsDropped` alert moves to the row counter,
+  so it also fires for the four cases it misses today.
+- A crash cannot be counted by the process that crashed. The window stays
+  as ADR-5361 states it, and decision 6 checks it from outside.
+
+### 6. The upgrade is drilled
+
+One drill, built on `scripts/compat/released-binary-drill.sh`, runs the
+path the review describes: start the 0.38.1 release with its shipped
+configuration and role templates, write, upgrade to the build under test,
+write under kill at acknowledgement, restart on a fresh container, and
+reconcile acknowledgements against durable rows. It has two legs.
+
+| Leg | Settings after the upgrade | Passes when |
+|---|---|---|
+| default | none changed | every headerless response says `buffered`; every strict token's rows are present; the buffered rows missing after the kill are reported and are all from writes acknowledged inside the flush window before the kill |
+| required | `--required-ingest-mode strict` | every response says `strict`; every acknowledged write is present |
+
+The drill exits non-zero on any strict token without its rows. It runs in a
+workflow, and that workflow's run is the task's evidence.
+
+### 7. An audit record states what the caller received
+
+A PromQL request refused for partial coverage is audited today with status
+`ok` (issue #5471). The audit record takes the status the caller received.
+This is the same rule as decision 2 applied to the read path: what Ravel
+reports about a request matches what the request got.
+
+## Rejected alternatives
+
+- **Restore strict as the default.** This is the review's own choice. It
+  halves default-settings throughput at the measured load (86,000 against
+  172,000 lines per second, ADR-5361 Context), and it changes behaviour a
+  second time for every install on 0.39.0 or 0.39.1. The owner ruled for
+  buffered on 2026-12-20 and again on 2026-12-25.
+- **Strict only for stores that predate 0.39.0.** It needs a durable
+  deployment marker, which is persistent-format work. It still cannot tell
+  apart a store that has already run 0.39.0.
+- **Refuse a `buffered` request under the requirement.** Loud, and it loses
+  data at any sender that does not retry a 4xx.
+- **Let the operator choose between upgrade and refusal.** One more setting
+  to document and test, for a case nobody has asked for.
+- **A per-tenant requirement through the limits file.** No frozen format,
+  but a change needs a restart, and ADR-0088 records that the file's
+  per-tenant overrides are not enforced per tenant today.
+- **A per-tenant requirement in the tenant config record now.** A format
+  change on its own. It rides with #2813 so the record is bumped once.
+- **The mode in the response body.** A `proto/` change for a fact a header
+  carries.
+- **A strict throughput sweep in this epic.** The owner's standing guidance
+  is to optimise buffered and let strict take stated, bounded penalties.
+  The figures of run `up1` stay the reference. The guides keep saying that
+  strict is the setting for no acknowledged loss, with those figures.
+
+## Consequences
+
+- A caller can tell, per write, whether a 2xx means memory or object
+  storage. A client library can assert on it.
+- An operator who needs no acknowledged loss sets one field. A sender that
+  hard-codes `buffered` keeps working and gets slower acknowledgements.
+  The override counter shows how many such requests arrive.
+- A default install still acknowledges from memory. The upgrade still
+  weakens a headerless client, and the release note still has to lead with
+  it. What changes is that the client, the operator status and the metrics
+  each show it.
+- The loss counter makes a buffered loss a number of rows. It does not
+  cover a crash.
+- `services/ravel-server` gains one flag. Flag parsing sits within 8 KiB of
+  its 512 KiB stack limit (issue #5444), so that issue lands first.
+- One more label set on the ingest path. `source` and `mode` are closed
+  sets, and seven pairs of them can occur, so the family has at most seven
+  series per signal.
+
+## Changes to other ADRs
+
+- **ADR-5361 decision 1.** "The header still decides per request, in both
+  directions" holds only while no mode is required. Amended in place by the
+  strict floor amendment.
+- **ADR-5361 Consequences.** "Nothing in the API reports it at run time" is
+  retired by decision 2. Same amendment.
+
+## Task decomposition
+
+Final ids and sub-issues are set after approval. Every task that edits
+`services/ravel-server` lands alone, in the order shown, because those
+tasks share `config.rs` and `metrics.rs` with the tasks of epic #5329.
+
+| ID | Title | Crates | Acceptance test | Risk |
+|---|---|---|---|---|
+| P0 | #5444: flag parsing gets stack room | ravel-server | a parser test reports headroom above a stated floor | low |
+| A1 | Decision 2: the response header and the acknowledgement counter. The epic's reachability test: it drives the real handlers | ravel-server | `default_ingest_mode_e2e::every_surface_reports_effective_mode` | low |
+| A3 | Decision 5: the lost-row counter over nine causes, the log line and the alert | ravel-ingest, ravel-server | `log_shard::tests::abandoned_buffered_flush_counts_acked_rows`, one case per cause, each under a `FaultStore` fault whose counter is asserted | medium |
+| A2 | Decisions 3 and 4: the required mode, the operator field and the status condition | ravel-server, ravel-operator | `ingest_mode::tests::required_strict_overrides_explicit_buffered` | high: changes the acknowledgement a request gets at admission |
+| A4 | Decision 6: the upgrade drill and its workflow | scripts, workflows | the drill exits non-zero on a strict token without its rows; a green Actions run | low |
+| A5 | Decision 7: #5471 | ravel-query | `http::service::tests::partial_refusal_is_not_audited_ok` | medium |
+
+A2's test must fail against a resolver that lets a `buffered` header win
+under the requirement, against one that refuses the request, against one
+that writes no idempotency marker for the upgraded request, against one
+that counts a request that named `strict` as `source="required"`, and
+against a flag parser that reads an empty value as `none`.
