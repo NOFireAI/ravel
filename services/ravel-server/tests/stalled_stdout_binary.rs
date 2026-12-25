@@ -1,12 +1,13 @@
 //! ADR-3853 F2 on the shipped binary: with the reader of its stdout stalled,
 //! `ravel-server` keeps answering, counts the lines it drops on `/metrics`,
-//! and still exits inside `--shutdown-timeout` after a SIGTERM.
+//! and still exits inside its shutdown bounds. With a reader that recovers,
+//! a clean exit writes every queued line first.
 #![cfg(unix)]
 #![allow(clippy::expect_used)]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read as _};
 use std::net::TcpStream;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_ravel-server");
@@ -14,34 +15,28 @@ const BINARY: &str = env!("CARGO_BIN_EXE_ravel-server");
 /// Turns a hang into a failure on a loaded host; nothing is measured by it.
 const DEADLINE: Duration = Duration::from_secs(60);
 
-/// Kills the child if an assertion unwinds first.
-struct KillOnDrop(Child);
+/// A server whose stdout nobody reads past the line that names its address.
+struct StalledServer {
+    child: Child,
+    address: String,
+    stdout: Option<BufReader<ChildStdout>>,
+}
 
-impl Drop for KillOnDrop {
+/// Kills the child if an assertion unwinds first.
+impl Drop for StalledServer {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
-/// The value of the process's one `ravel_log_lines_dropped_total` sample.
-fn dropped(body: &str) -> u64 {
-    let samples: Vec<&str> = body
-        .lines()
-        .filter_map(|line| line.strip_prefix("ravel_log_lines_dropped_total{mode=\"gateway\"} "))
-        .collect();
-    assert_eq!(samples.len(), 1, "one sample with the mode label alone");
-    samples[0].parse().expect("a counter value")
-}
-
-#[tokio::test]
-async fn a_stalled_stdout_reader_neither_blocks_the_server_nor_its_exit() {
-    let mut child = KillOnDrop(
-        Command::new(BINARY)
+impl StalledServer {
+    async fn start(shutdown_timeout: &str) -> Self {
+        let mut child = Command::new(BINARY)
             .args(["--mode", "gateway"])
             .args(["--listen-http", "127.0.0.1:0"])
             .args(["--listen-grpc", "127.0.0.1:0"])
-            .args(["--shutdown-timeout", "3s"])
+            .args(["--shutdown-timeout", shutdown_timeout])
             .arg("--tenant-hash-unkeyed")
             .env("RUST_LOG", "trace")
             .env("NO_COLOR", "1")
@@ -49,47 +44,42 @@ async fn a_stalled_stdout_reader_neither_blocks_the_server_nor_its_exit() {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .expect("the built binary must be runnable"),
-    );
-
-    // Read up to the line that names the address, then stop reading and keep
-    // the pipe open.
-    let mut stdout = BufReader::new(child.0.stdout.take().expect("stdout is piped"));
-    let (address_tx, address_rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let mut line = String::new();
-        while stdout.read_line(&mut line).is_ok_and(|read| read > 0) {
-            if line.contains("ravel-server listening") {
-                let address = line
-                    .split_whitespace()
-                    .find_map(|field| field.strip_prefix("http="))
-                    .map(str::to_string);
-                let _ = address_tx.send((address, stdout));
-                return;
+            .expect("the built binary must be runnable");
+        let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
+        let mut server = Self {
+            child,
+            address: String::new(),
+            stdout: None,
+        };
+        let (address_tx, address_rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            while stdout.read_line(&mut line).is_ok_and(|read| read > 0) {
+                if line.contains("ravel-server listening") {
+                    let address = line
+                        .split_whitespace()
+                        .find_map(|field| field.strip_prefix("http="))
+                        .map(str::to_string);
+                    let _ = address_tx.send((address, stdout));
+                    return;
+                }
+                line.clear();
             }
-            line.clear();
-        }
-    });
-    let (address, _unread_stdout) = tokio::time::timeout(DEADLINE, address_rx)
-        .await
-        .expect("the server must start in time")
-        .expect("the server must log its address");
-    let address = address.expect("an http= field");
-    let url = format!("http://{address}/metrics");
+        });
+        let (address, stdout) = tokio::time::timeout(DEADLINE, address_rx)
+            .await
+            .expect("the server must start in time")
+            .expect("the server must log its address");
+        server.address = address.expect("an http= field");
+        server.stdout = Some(stdout);
+        server
+    }
 
-    let client = reqwest::Client::new();
-    let scrape = || async {
-        let response = client.get(&url).timeout(DEADLINE).send().await;
-        let response = response.expect("the server must keep answering");
-        response.text().await.expect("metrics body")
-    };
-    let limit = Instant::now() + DEADLINE;
-    while dropped(&scrape().await) == 0 {
-        assert!(Instant::now() < limit, "the queue never filled");
-        // At `trace` the server logs one line for each accepted connection.
-        let address = address.clone();
+    /// At `trace` the server logs one line for each accepted connection.
+    async fn log_lines(&self, count: usize) {
+        let address = self.address.clone();
         tokio::task::spawn_blocking(move || {
-            for _ in 0..1_000 {
+            for _ in 0..count {
                 TcpStream::connect(&address).expect("the server must keep accepting");
             }
         })
@@ -97,21 +87,88 @@ async fn a_stalled_stdout_reader_neither_blocks_the_server_nor_its_exit() {
         .expect("connect loop");
     }
 
-    let term = Command::new("kill")
-        .args(["-TERM", &child.0.id().to_string()])
-        .status()
-        .expect("`kill` must be runnable");
-    assert!(term.success());
-    let limit = Instant::now() + DEADLINE;
-    let status = loop {
-        if let Some(status) = child.0.try_wait().expect("poll the child") {
-            break status;
+    /// The value of the process's one `ravel_log_lines_dropped_total` sample,
+    /// from `/metrics`.
+    async fn dropped(&self) -> u64 {
+        let response = reqwest::Client::new()
+            .get(format!("http://{}/metrics", self.address))
+            .timeout(DEADLINE)
+            .send()
+            .await
+            .expect("the server must keep answering");
+        let body = response.text().await.expect("metrics body");
+        let samples: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("ravel_log_lines_dropped_total"))
+            .collect();
+        assert_eq!(samples.len(), 1, "one sample: {samples:?}");
+        samples[0]
+            .strip_prefix("{mode=\"gateway\"} ")
+            .expect("the mode label alone")
+            .parse()
+            .expect("a counter value")
+    }
+
+    fn terminate(&self) {
+        let term = Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status()
+            .expect("`kill` must be runnable");
+        assert!(term.success());
+    }
+
+    async fn wait(&mut self) -> ExitStatus {
+        let limit = Instant::now() + DEADLINE;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("poll the child") {
+                return status;
+            }
+            assert!(Instant::now() < limit, "the server never exited");
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(
-            Instant::now() < limit,
-            "the exit waited on the stalled stdout"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_stdout_reader_neither_blocks_the_server_nor_its_exit() {
+    let mut server = StalledServer::start("3s").await;
+    let limit = Instant::now() + DEADLINE;
+    while server.dropped().await == 0 {
+        assert!(Instant::now() < limit, "the queue never filled");
+        server.log_lines(1_000).await;
+    }
+    server.terminate();
+    let status = server.wait().await;
     assert_eq!(status.code(), Some(0), "{status:?}");
+}
+
+/// The lines are several times a pipe's 64 KiB and well under the queue's
+/// bounds, so at the SIGTERM most of them are in the queue.
+#[tokio::test]
+async fn a_clean_exit_writes_every_queued_line() {
+    const LINES: usize = 5_000;
+    let mut server = StalledServer::start("60s").await;
+    server.log_lines(LINES).await;
+    assert_eq!(server.dropped().await, 0);
+    server.terminate();
+
+    let mut stdout = server.stdout.take().expect("the unread stdout");
+    let text = tokio::task::spawn_blocking(move || {
+        let mut text = String::new();
+        stdout.read_to_string(&mut text).map(|_| text)
+    })
+    .await
+    .expect("reader thread")
+    .expect("read stdout to its end");
+    let status = server.wait().await;
+    assert_eq!(status.code(), Some(0), "{status:?}");
+
+    // One more connection than the loop's: the scrape.
+    let accepted = text
+        .lines()
+        .filter(|line| line.contains("axum::serve: connection") && line.ends_with(" accepted"))
+        .count();
+    assert_eq!(accepted, LINES + 1);
+    let last = text.lines().last().expect("a last line");
+    assert!(last.ends_with("shutdown complete"), "last line: {last:?}");
 }
