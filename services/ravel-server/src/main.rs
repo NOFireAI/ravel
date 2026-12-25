@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use ravel_maintain::RetentionConfig;
@@ -50,16 +50,33 @@ async fn main() -> anyhow::Result<()> {
     // never schedule a fold (ADR-1693), which needs the `ArgMatches` to tell a
     // passed `--fold-interval-secs` from its generated default. `exit` gives a
     // refusal the same shape as clap's own, and keeps `--help` on stdout.
-    let mut cli = Cli::parse_validated_from(std::env::args_os()).unwrap_or_else(|err| err.exit());
+    let cli = Cli::parse_validated_from(std::env::args_os()).unwrap_or_else(|err| err.exit());
 
-    // Trace subscriber (ADR-0060). The filter is exactly today's:
-    // RUST_LOG when set, else `info`. With --otlp-trace-endpoint absent,
-    // `init` installs the same bare `fmt` subscriber this called inline
-    // before, byte-for-byte (decision 1); with it set, the same subscriber
-    // gains an OTLP/gRPC export layer sharing that one filter (decision 2).
+    // Trace subscriber (ADR-0060): RUST_LOG when set, else `info`. Lines go
+    // to stdout through a bounded queue, so a stalled reader of stdout cannot
+    // block a thread that logs (ADR-3853 F2). With --otlp-trace-endpoint set
+    // the same subscriber gains an OTLP/gRPC export layer sharing that one
+    // filter (ADR-0060 decision 2).
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let trace_guard = ravel_tracing_export::init(filter, cli.otlp_export_config());
+    let (trace_guard, log_queue) =
+        ravel_server::diagnostic_log::init(filter, cli.otlp_export_config())
+            .context("failed to start the diagnostic log writer thread")?;
 
+    // Every return from `serve` reaches the drain, so a startup refusal's last
+    // lines are written too. An invalid flag value is refused inside `serve`.
+    let shutdown_timeout = cli
+        .parse_shutdown_timeout()
+        .unwrap_or(ravel_server::DEFAULT_SHUTDOWN_TIMEOUT);
+    let mut log_drain_deadline = None;
+    let result = serve(cli, &mut log_drain_deadline).await;
+    let deadline = log_drain_deadline.unwrap_or_else(|| Instant::now() + shutdown_timeout);
+    ravel_server::diagnostic_log::finish(trace_guard, log_queue, deadline).await;
+    result
+}
+
+/// Everything between installing the subscriber and flushing it. Sets
+/// `log_drain_deadline` once a graceful shutdown has run.
+async fn serve(mut cli: Cli, log_drain_deadline: &mut Option<Instant>) -> anyhow::Result<()> {
     // Issue #4325: the startup store reads below retry a transient store
     // error until --startup-store-deadline, measured on this clock from here,
     // the top of the process.
@@ -444,7 +461,7 @@ async fn main() -> anyhow::Result<()> {
     )
     .await;
     let mut compactor = cli.resolve_compactor_config(&gc_runtime, &performance)?;
-    // Held until main returns, and by the maintenance loop, which recovers it
+    // Held until `serve` returns, and by the maintenance loop, which recovers it
     // before each pass: the default scratch directory's owner lock is what
     // keeps another process's startup sweep from removing it. A process that
     // does not run the maintenance loop resolves no directory, so this
@@ -793,6 +810,7 @@ async fn main() -> anyhow::Result<()> {
     // client's own timeouts, so against a stalling store the hold can outlast
     // an orchestrator's grace period and end in SIGKILL.
     let mut shutdown_listener = ShutdownListener::install();
+    let shutdown_timeout = config.shutdown_timeout;
 
     let running = ravel_server::start_with_heartbeat_and_ipcrypt(
         config,
@@ -840,7 +858,14 @@ async fn main() -> anyhow::Result<()> {
     // query-audit drain each return `Err`: log it at error level and propagate
     // so the process exits non-zero, rather than falling through to the
     // "shutdown complete" line and a clean exit it did not earn.
-    if let Err(err) = running.shutdown().await {
+    let shutdown_started = Instant::now();
+    let shutdown_result = running.shutdown().await;
+    *log_drain_deadline = Some(ravel_server::diagnostic_log::drain_deadline(
+        shutdown_started,
+        Instant::now(),
+        shutdown_timeout,
+    ));
+    if let Err(err) = shutdown_result {
         ravel_invariant::inv_reachable!(
             "server: a graceful drain did not complete cleanly",
             serde_json::json!({ "error": err.to_string() })
@@ -856,22 +881,6 @@ async fn main() -> anyhow::Result<()> {
             .context("health listener shutdown task failed")??;
     }
     tracing::info!("shutdown complete");
-    // Flush the OTLP trace exporter AFTER draining (ADR-0060 decision 7): a
-    // span for the last request the server handled closes as that request
-    // drains, so flushing once the drain has completed gives it the best
-    // chance of having been recorded and enqueued before the exporter shuts
-    // down. A no-op when --otlp-trace-endpoint was absent. `ExportGuard`'s
-    // `Drop` is the backstop if an earlier `?` returns before this line.
-    // `flush` is a blocking call (both test files wrap it in `spawn_blocking`
-    // for the same reason); running it directly on this async task would
-    // hold a runtime worker for up to the exporter's own shutdown timeout,
-    // risking an otherwise-graceful shutdown overrunning its termination
-    // grace period against a slow collector. The discarded `Result` is a
-    // `JoinError` should `flush()` itself ever panic, not an export error --
-    // `flush()` already swallows those by design (decision 6) -- so this
-    // deliberately does not propagate a panic into shutdown either; the
-    // process still exits cleanly either way.
-    let _ = tokio::task::spawn_blocking(move || trace_guard.flush()).await;
     Ok(())
 }
 

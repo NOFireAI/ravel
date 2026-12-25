@@ -307,16 +307,19 @@ order:
    before it waits on those sockets.
 4. It stops the background tasks.
 5. With `--listen-health` set, it stops that listener.
-6. After the drain returns, `main` flushes the OTLP trace exporter.
+6. After the drain returns, `main` flushes the OTLP trace exporter and writes
+   out the [diagnostic log queue](guides/observability.md#diagnostic-log-ravel_log_lines_dropped_total),
+   both at once.
 
 Each step has a bound:
 
 | Step | Bound |
 |---|---|
 | Heartbeat drain write, which runs ahead of the drain | A tenth of `--shutdown-timeout` (2.5s at the default) |
-| Drain, from the close signal onwards | `--shutdown-timeout` (default 25s) |
+| Drain, from the close signal onwards | `--shutdown-timeout` (default 25s), less a twenty-fifth (1s) kept for the log queue |
 | Stop of the `--listen-health` listener, when that flag is set | Up to 6s (a 5s shutdown deadline plus a 1s join margin) |
 | Trace exporter flush | Provider shutdown is hard-capped at 5s |
+| Write-out of the diagnostic log queue | Ends when the queue is empty, and at the latest `--shutdown-timeout` after the close signal |
 
 So neither a wedged flush nor an unreachable object store can hold the
 *drain* past 27.5s at the defaults. That is not the whole SIGTERM-to-exit

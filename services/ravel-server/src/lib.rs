@@ -38,6 +38,7 @@ pub mod count_index_metrics;
 pub mod cpu_gates;
 #[cfg(feature = "sql")]
 pub mod declared_columns;
+pub mod diagnostic_log;
 pub mod distrib;
 #[cfg(test)]
 mod erasure_e2e;
@@ -1673,8 +1674,9 @@ impl Running {
     /// sub-budget, and join the shard actors and background tasks.
     ///
     /// Every step carries a bound. The drain from the listener close signal
-    /// onwards is bounded by `--shutdown-timeout`, with the listener join carved
-    /// into its own sub-budget inside it; the heartbeat stop runs ahead of that
+    /// onwards is bounded by `--shutdown-timeout` less
+    /// [`diagnostic_log::drain_reserve`], with the listener join carved into
+    /// its own sub-budget inside it; the heartbeat stop runs ahead of that
     /// close signal and so carries a tenth of `--shutdown-timeout` as its own
     /// bound instead. Nothing on the path awaits an object-store operation
     /// without a bound above it.
@@ -1803,7 +1805,8 @@ impl Running {
         let flush_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flush_completed_writer = flush_completed.clone();
 
-        // The drain, bounded as a whole by `--shutdown-timeout`, with the
+        // The drain, bounded as a whole by `--shutdown-timeout` less the slice
+        // kept for the diagnostic log drain `main` runs afterwards, with the
         // listener join carved out its OWN inner sub-budget so a connection held
         // open to its wall deadline cannot starve the remaining steps.
         let drain = async move {
@@ -1939,7 +1942,11 @@ impl Running {
         };
 
         let outcome: Result<anyhow::Result<()>, tokio::time::error::Elapsed> =
-            tokio::time::timeout(shutdown_timeout, drain).await;
+            tokio::time::timeout(
+                shutdown_timeout.saturating_sub(diagnostic_log::drain_reserve(shutdown_timeout)),
+                drain,
+            )
+            .await;
         let timed_out = outcome.is_err();
         if timed_out {
             record_drain_overrun();
