@@ -163,6 +163,7 @@ visible:
 | `--maintain-unit-admission-fraction` | `0.6` | The share of the 1 h compaction lifetime an admitted unit's estimate may reach. Lower it if units are still abandoned at a deadline checkpoint; raise it only with measured wall times below 1.45 times the estimate, the top of the model's band. Values outside (0, 1] are refused at startup. |
 | `--maintain-scratch-dir` | `ravel-maintain-scratch-<pid>-<suffix>` under the system temporary directory | The local directory the scatter route and the two-level RLOG merge write their scratch under. Omitted, the process uses `ravel-maintain-scratch-<pid>-<suffix>`, the suffix 16 random hex digits, under the system temporary directory (`TMPDIR`, else `/tmp`) when it can create it owner-only at startup, capped at half the bytes available on its filesystem, and otherwise logs one warning and runs without a scratch directory; if that directory is removed or replaced later, the unit that finds it is refused under `reason="scratch_root_changed"` and the process tries, by the same rules, to create a fresh one before its next pass. See [The default scratch directory](#the-default-scratch-directory) for those rules, what that is in a container and what happens when it is small. A configured directory that cannot be created stops startup, and one removed later is created again on demand. A process that does not run the maintenance loop gets no directory, and the flag is refused at startup there. The startup line `maintenance: scratch directory resolved` names the directory once, with `source="default"` or `source="configured"`. The directory is a cache: each unit's scratch is wiped when the unit ends and nothing durable is read from it, so an `emptyDir` serves. Give each process its own directory, because the first merge that uses it locks `ravel-scratch.lock` in it for the life of the process; a second process refuses the bucket under `reason="scratch_locked"`. Size it at about 3 times the stored input bytes of the largest bucket it merges: the scatter route admits a unit only when 3 times them is free and the two-level merge when 1.3 times is, and a unit neither admits is refused under `reason="scratch_headroom"`. |
 | `--maintain-scratch-max-bytes` | none with `--maintain-scratch-dir`; half the available bytes with the default directory | A cap on the bytes the scratch directory may hold, for a directory on a volume larger than its share, such as an `emptyDir` with a size limit on the node's root disk. A unit is admitted against the smaller of the volume's free bytes and this cap less the bytes already under the directory; the scatter route and the two-level merge both are. Omitted with the default directory, the cap is the bytes available to this user on its filesystem at startup (`statvfs` `f_bavail` times `f_frsize`) divided by 2, rounded down, and the startup line `maintenance: scratch directory resolved` logs it as `max_bytes` with the directory. Omitted with a configured directory, there is no cap. `0`, or the flag with no directory to cap (with `--no-maintain-scratch-dir`, or in a process that does not run the maintenance loop), is refused at startup. |
+| `--maintain-scratch-punch` | `auto` | Whether a unit the scatter route builds punches holes in the scratch it releases: `auto` follows the unit's CPU mode, `release` punches each released run in every CPU mode, and `off` punches nothing in any. Any other value is refused at startup. `RAVEL_MAINTAIN_SCRATCH_PUNCH` sets it too. It has effect only in a process that runs the maintenance loop, with the scatter route on. See [the scratch punch](#one-pass-scatter-route-on-by-default-in-ravel-server). |
 | `--maintain-level1-workers` | derived | How many level-1 groups of one two-level merge run at once, each under its share of the unit's memory ceiling. Omitted, it is derived per bucket from the unit's share of the usable cores, the usable cores divided by `--maintain-unit-concurrency` and at least 1, and the largest count whose groups still fit. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
 | `--maintain-level2-workers` | derived | How many level-2 range workers one two-level merge runs, each merging its own contiguous share of the bucket's ranges into its own parts. Omitted, it is derived jointly with `--maintain-level1-workers` from the same core share. No more workers run than the bucket has ranges, and a count whose level-2 read side does not fit the unit's memory ceiling is refused. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
 | `--maintain-run-block-records` | `1024` | Records per block of a level-1 run; it changes what level 2 reads and holds per run. Leave it unset outside a measurement. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
@@ -1459,11 +1460,20 @@ begins, and it does so for a unit the route then refuses as well. The `cpu_`
 fields below leave it out. The `prespill_plan_streams_wall_ns` row under the
 latency lines below says when a plan is large.
 
-Under the budget alone, without `--maintain-unit-cpu-idle-cores`, a unit also
-stops punching holes in the scratch it releases. Every other unit the route
-builds punches each released stream range's fragments out of an extent file
-that is still in use (on Linux), which gives the space back early at the cost
-of one `fallocate` call per contiguous run. On an 8-vCPU node at 160,000 log
+`--maintain-scratch-punch` (or `RAVEL_MAINTAIN_SCRATCH_PUNCH`) sets whether a
+unit the route builds punches holes in the scratch it releases:
+
+| Value | What happens to a unit's released scratch |
+|---|---|
+| `auto` (the default) | No punch under the budget alone, a punch per released run in every other CPU mode |
+| `release` | A punch per released run, in every CPU mode |
+| `off` | No punch, in every CPU mode: scratch goes back when an extent file is truncated or deleted |
+
+Under `auto` with the budget alone, without `--maintain-unit-cpu-idle-cores`, a
+unit does not punch. Every other unit the route builds under `auto` punches
+each released stream range's fragments out of an extent file that is still in
+use (on Linux), which gives the space back early at the cost of one
+`fallocate` call per contiguous run. On an 8-vCPU node at 160,000 log
 lines/s that was 2.54 to 2.76 million calls a unit, and other writers on the
 node blocked for up to 14 s; under the budget with no punch no writer blocked
 and no line was dropped (measured 2026-12-21 and 2026-12-22).
@@ -1475,15 +1485,22 @@ build runs can see less free space on the scratch volume than it would with
 the punch, because admission reads the free space from the filesystem
 (`statvfs`) and still subtracts the running unit's whole need, and when what
 is left is below the new unit's own need the route refuses it as
-`scratch_headroom` and falls back to the two-level merge. The punch stays on
-with the budget off, with idle cores and on the low-priority pool, where no
-run has shown that ingest keeps its cores without it. The `scatter route
-built the unit` line reports `scratch_punch` (`true` when the unit punches),
-`scratch_punch_calls` (the punches that succeeded, 0 off Linux) and
-`scratch_punch_bytes` (the bytes of the runs they covered).
+`scratch_headroom` and falls back to the two-level merge. So with `off` a
+second unit that runs beside the first can take the two-level merge where the
+punch would have let it through. `auto` keeps the punch with the budget
+off, with idle cores and on the low-priority pool, where no run has shown that
+ingest keeps its cores without it. The `scatter route built the unit` line
+reports `scratch_punch` (the resolved value: `release` when the unit punches,
+`off` when it does not), `scratch_punch_calls` (the punches that succeeded, 0
+off Linux), `scratch_punch_bytes` (the bytes of the runs they covered) and
+`scratch_allocated_peak_bytes` (the most scratch the unit held on disk: bytes
+written less bytes punched, truncated and deleted, each spill worker's peak
+summed). The route releases no scratch before its spill has written its last
+byte, so that peak is the bytes the unit spilled under all three values; the
+punch changes how soon after the peak the space goes back.
 
-The flag is off by default because a budgeted build takes longer. The build
-of the unit above was predicted at 393 to 459 s under a budget of 3, against
+`--maintain-unit-cpu-budget` is off by default because a budgeted build takes
+longer. The build of the unit above was predicted at 393 to 459 s under a budget of 3, against
 the 263 s it took: 1.49 to 1.75 times as long. That unit was not run under
 the budget, and the run below measured less. With the flag on, the route's
 `estimate_over_lifetime` check uses the budgeted route model of the
