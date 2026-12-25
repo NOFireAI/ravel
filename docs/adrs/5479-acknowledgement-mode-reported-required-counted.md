@@ -141,7 +141,8 @@ chosen the mode for this cluster, and say so where a person looks.
 `ravel_ingest_acknowledged_rows_lost_total`, by `signal` and `cause`,
 counts rows that were acknowledged in buffered mode and then dropped
 without reaching object storage, while the process is alive to count them.
-`cause` has ten values. Nine are the cases the troubleshooting guide
+`cause` has ten values (eleven as it is built, and three cases overcount:
+see the lost-row correction below). Nine are the cases the troubleshooting guide
 lists: `retry_exhausted`, `queue_deadline`, `hour_bound`,
 `stale_provisioning`, `input_rejected`, `gate_fault`, `shutdown_residue`,
 `format_floor` and `compat_refused`. The tenth is `shutdown_overrun`: a
@@ -265,6 +266,7 @@ before the audit record is written, and the doc is updated with it.
 Final ids and sub-issues are set after approval. Every task that edits
 `services/ravel-server` lands alone, in the order shown, because those
 tasks share `config.rs` and `metrics.rs` with the tasks of epic #5329.
+A3 is built as four tasks: see the lost-row correction below.
 
 | ID | Title | Crates | Acceptance test | Risk |
 |---|---|---|---|---|
@@ -303,3 +305,104 @@ and two things differ from what Consequences and decision 2 say.
 
 Repeated mode headers that differ are counted as `unknown_value`, and are
 strict, as before.
+
+## Correction (2026-12-25): the lost-row correction, how decision 5 counts (#5486)
+
+<!-- amendment-applies: sections="5. Acknowledged rows that are lost are counted, in rows|Task decomposition" pointer="lost-row correction" -->
+
+This is the lost-row correction. A code read at `49b7cec93` before
+decision 5 was specified found five things the decision does not say. None
+is built yet.
+
+### What a counted row is
+
+A row is counted when it entered a shard through a write with no strict
+waiter and is then dropped by one of the causes below. The shard knows this
+at admission: a buffered write reaches it with no reply channel.
+
+One tenant buffer can hold rows of buffered and of strict writes at once,
+and a strict waiter can be answered while its rows stay buffered. So the
+number of waiters at a loss says nothing about the rows. The count is kept
+with the rows:
+
+| Signal | Where the count is kept | Why it stays exact |
+|---|---|---|
+| metrics | one count per series in the buffer | a flush takes the whole buffer, and a hand-back moves a series whole |
+| logs, traces | runs in arrival order, each a number of rows and whether they were buffered | a flush takes the whole buffer, and a hand-back keeps arrival order when it splits by stream or trace id |
+
+A flush carries one total. A hand-back carries the counts with the rows it
+sends, and takes them back with the rows a failed send returns.
+
+No second count is needed for strict rows. A strict waiter is told of
+success only after its commit is published, and every earlier answer is an
+error. So a strict row is never counted, whether its waiter is still
+attached at the loss or was answered before it.
+
+### An eleventh cause
+
+`cause` gains `merge_refused`: a buffered row that a buffer or a flush
+refused after the 2xx, with no waiter to tell.
+
+| Loss | Counted in rows today |
+|---|---|
+| a metrics batch refused for a series-id or value-kind collision | no, `ravel_ingest_collisions_total` counts the event |
+| a log flush dropped for a stream-id collision | no, same counter |
+| a hand-back whose merge at the target collides | no, same counter |
+| a buffered log write the buffer refuses to merge | in lines, by `ravel_ingest_lines_refused_without_waiter_total`, which stays |
+
+### Three causes are upper bounds
+
+The counter does not undercount a cause it lists. Three cases overcount,
+and the family's HELP text and the troubleshooting guide say so:
+
+- `retry_exhausted`: a commit PUT whose reply was lost may have landed.
+  Its rows are counted and are in the store.
+- A buffered request that spans several shards and fails partway returns
+  an error to the client. The shards that already took their part hold
+  those rows as buffered. If one of them later drops them, they are counted
+  under that drop's cause although the client was told.
+- `shutdown_overrun`: a flush that was in flight when the timeout expired
+  can still commit before the process exits.
+
+### Rows acknowledged and not yet written
+
+`shutdown_overrun` has no rows in hand: the drain that owns the buffers is
+dropped when the timeout expires. A gauge supplies the number, and it is
+also the size of the crash window in rows:
+`ravel_ingest_acknowledged_rows_unwritten`, by `signal`, the rows
+acknowledged in buffered mode that are neither in object storage nor
+counted as lost. It rises before the enqueue that acknowledges the write.
+It falls when the commit that holds the rows is published and when a loss
+is counted. At an overrun the server counts its value under
+`shutdown_overrun` and writes it in the ERROR line.
+
+### Not counted
+
+- A crash, as decision 5 says.
+- A shard actor that dies with its buffers and its mailbox.
+  `ravel_ingest_shard_deaths_total` shows the event, and the rows it held
+  stay in the gauge above until the process restarts. Issue #5525.
+- An ERROR line can be lost when stdout stalls (ADR-3853, F2).
+  `ravel_log_lines_dropped_total` shows that it happened. The counters do
+  not depend on the line.
+
+### Tasks
+
+A3 becomes four tasks, each landing alone and in this order. The first
+three change `crates/ravel-ingest` only and render nothing, so the family
+appears on `/metrics` once, complete, with the fourth.
+
+| ID | Scope | Acceptance test |
+|---|---|---|
+| A3a | the cause set, the counter and gauge types, the runs, and traces | `span_shard::tests::abandoned_buffered_flush_counts_acked_rows` |
+| A3b | logs, rows and columnar | `log_shard::tests::abandoned_buffered_flush_counts_acked_rows` |
+| A3c | metrics | `shard::tests::abandoned_buffered_flush_counts_acked_rows` |
+| A3d | `ravel-server`: both families rendered, the overrun count, the alert, the dashboard and the guides | `acknowledged_rows_lost_is_rendered`, through the real handlers and `/metrics` |
+
+Each of the first three tests admits a known number of buffered rows and a
+known number of strict rows to one buffer and asserts the buffered number
+exactly, for every cause, under a `FaultStore` fault whose counter is
+asserted. Each must fail against a counter that counts every row of a lost
+flush, one that counts flushes, one that treats a flush with no waiter as
+all buffered, and one that counts the rows of a strict waiter that received
+an error.
