@@ -37,7 +37,7 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use futures::StreamExt;
 use prost::Message;
-use ravel_maintain::{QueryAuditSink, QueryStatus, query_audit_event};
+use ravel_maintain::QueryAuditSink;
 use ravel_query::QueryAdmissionController;
 use ravel_types::TenantHash;
 use ravel_types::accounting::{QueryAccounting, QueryCostRecorder, QueryWorkloadClass};
@@ -54,11 +54,14 @@ use crate::distributed::{
     DistributedFlightConfig, FlightWorkerSliceClient, SliceTlsDialCounter, WorkerSliceClient,
 };
 use crate::executor::{ParquetPlan, PinnedLanes, PinnedPlanInputs, SqlExecutor};
+use crate::flight::receipt::{StatementEnd, StatementReceipt};
 use crate::flight::request::{self, sql_request, status_from_sql};
 use crate::flight::slice::{
     FlightListenerRole, SliceReject, SliceRejectCounters, check_slice_claims, verify_slice,
 };
-use crate::flight::stream::{DoGetStream, audited_stream, fragment_stream, statement_stream};
+use crate::flight::stream::{
+    AuditCtx, DoGetStream, audited_stream, fragment_stream, statement_stream,
+};
 use crate::flight::{ClockRef, FlightAuth, FlightClock, FlightSqlConfig, metadata};
 use crate::flight_ticket::{
     FlightTicket, SegmentPin, SignalGroup, SqlTicketKeys, TicketKey, TicketSurface,
@@ -716,9 +719,23 @@ impl FlightSqlService for RavelFlightSqlService {
         // or first-batch error surfaced by `statement_stream` as a redacted
         // `Status`) is that query's final outcome, so it is audited Error and
         // awaited here, synchronously, before the error is returned.
-        let subject = self.auth.audit_subject(request.metadata())?;
-        let now_ns = self.clock.now_ns();
-        let query_text = decoded.statement.clone();
+        //
+        // The receipt is built here, from the ticket and before anything is
+        // read, so every one of those exits records what the statement was
+        // pinned to. It covers the whole pinned set: the slice tickets below
+        // are cut from `decoded` and write no record.
+        let audit = AuditCtx {
+            sink: Arc::clone(&self.audit_sink),
+            tenant,
+            subject: self.auth.audit_subject(request.metadata())?,
+            now_ns: self.clock.now_ns(),
+            query_text: decoded.statement.clone(),
+            receipt: StatementReceipt::of(
+                &decoded,
+                &self.executor.config().engine,
+                self.audit_sink.as_ref(),
+            ),
+        };
 
         // ADR-0071: the ENGAGE decision for this whole-set
         // statement. With a distributed config installed, recompute the cost
@@ -812,6 +829,7 @@ impl FlightSqlService for RavelFlightSqlService {
             permit,
             distributed,
             query_id,
+            Arc::clone(&audit.receipt),
         )
         .instrument(span.clone())
         .await;
@@ -820,30 +838,14 @@ impl FlightSqlService for RavelFlightSqlService {
             // The stream started: wrap it so the audit fires at completion with
             // the stream's real terminal status, awaiting durability before the
             // client observes the stream end.
-            Ok(stream) => Ok(Response::new(audited_stream(
-                stream,
-                Arc::clone(&self.audit_sink),
-                tenant,
-                subject,
-                now_ns,
-                query_text,
-            ))),
+            Ok(stream) => Ok(Response::new(audited_stream(stream, audit))),
             // The statement never produced a stream (plan / first-batch error):
             // that is its final outcome. Audit Error and await durability before
             // returning; a submission failure fails the request closed with an
             // `Unavailable` status (audit_mode=required), the deliberate
             // inversion of "queries outlive the trail".
             Err(status) => {
-                let event = query_audit_event(
-                    &tenant,
-                    now_ns,
-                    &query_text,
-                    "sql",
-                    QueryStatus::Error,
-                    subject.as_ref(),
-                    0,
-                    0,
-                );
+                let event = audit.event(StatementEnd::Failed);
                 if self.audit_sink.submit(event).await.is_err() {
                     return Err(Status::unavailable(
                         ravel_query::http::MSG_AUDIT_UNAVAILABLE,

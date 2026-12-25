@@ -62,7 +62,7 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{Stream, StreamExt};
 use ravel_catalog::Snapshot;
-use ravel_maintain::{AuditSubject, QueryAuditSink, QueryStatus, query_audit_event};
+use ravel_maintain::{AuditSubject, QueryAuditSink, query_audit_event_with_receipt};
 use ravel_query::QueryPermit;
 use ravel_types::TenantHash;
 use ravel_types::accounting::{
@@ -79,6 +79,7 @@ use crate::executor::{
 };
 use crate::flight::ClockRef;
 use crate::flight::FlightSqlConfig;
+use crate::flight::receipt::{StatementEnd, StatementReceipt};
 use crate::flight::request::status_from_sql;
 use crate::flight_ticket::FlightTicket;
 use crate::validate::validate_query;
@@ -94,7 +95,8 @@ pub(super) type DoGetStream =
 /// already rejected a ticket whose embedded tenant disagrees with it. `permit`
 /// is the fleet-global concurrency slot the caller admitted for this execution;
 /// it moves into the stream's guard so the slot is held for the whole streaming
-/// phase.
+/// phase. `receipt` is told of each batch the stream emits and of the error the
+/// statement fails with, before or after the stream starts.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn statement_stream(
     executor: &SqlExecutor,
@@ -108,17 +110,22 @@ pub(super) async fn statement_stream(
     permit: QueryPermit,
     distributed: Option<DistributedScan>,
     query_id: Option<String>,
+    receipt: Arc<StatementReceipt>,
 ) -> Result<DoGetStream, Status> {
     // Created first, so a refusal or failure from here on still logs the
     // statement's figures when this guard drops.
     let mut figures = query_id.map(|id| StatementFigures::start(id, Arc::clone(&clock)));
 
+    let refuse = |err: SqlError| {
+        receipt.failed(&err);
+        status_from_sql(&err, tenant)
+    };
+
     // Re-run the security gate on redemption. The statement is carried in
     // bytes a client holds, and the gate is cheap; running it again means a
     // tampered or replayed ticket cannot reach the planner even if it somehow
     // survived the MAC.
-    validate_query(&ticket.statement)
-        .map_err(|err| status_from_sql(&SqlError::from(err), tenant))?;
+    validate_query(&ticket.statement).map_err(|err| refuse(SqlError::from(err)))?;
 
     let now_ns = clock.now_ns();
     // The ticket's own deadline_ns is client-supplied and may only shorten
@@ -129,7 +136,7 @@ pub(super) async fn statement_stream(
         // The pin's GC protection window has closed. This is exactly the
         // "ticket replay after deadline expiry" case: never different data,
         // always SnapshotInvalidated.
-        return Err(status_from_sql(&SqlError::SnapshotInvalidated, tenant));
+        return Err(refuse(SqlError::SnapshotInvalidated));
     }
     let budget = remaining(now_ns, deadline_ns);
 
@@ -148,8 +155,9 @@ pub(super) async fn statement_stream(
         })
     });
 
-    let (first, stream, accounting) = started.map_err(|err| status_from_sql(&err, tenant))?;
+    let (first, stream, accounting) = started.map_err(refuse)?;
     let schema = stream.schema();
+    receipt.started(&schema);
     if let Some(figures) = figures.as_mut() {
         figures.plan = Some(stream.executed_plan());
     }
@@ -199,6 +207,10 @@ pub(super) async fn statement_stream(
                 Ok(batch)
             }
         })
+        // Read here, ahead of the encoder, so the digest covers the rows as
+        // the plan produced them and no batch the deadline withheld.
+        .inspect(|batch| receipt.emitted(batch))
+        .inspect_err(|err| receipt.failed(err))
         // The encoder's error type is the only channel out of the stream, so
         // the already-redacted `Status` rides inside it and is unwrapped
         // again by `flight_error_to_status` below.
@@ -538,35 +550,37 @@ impl Drop for RecordOnStreamEnd {
 /// drift apart on the wire.
 const AUDIT_UNAVAILABLE_MSG: &str = ravel_query::http::MSG_AUDIT_UNAVAILABLE;
 
-/// The evidential-audit context one Flight statement submits at stream
-/// completion: the sink, the resolved tenant, the caller's subject when the
-/// principal has one, the request timestamp, and the statement text. Held by [`AuditedStream`] until the terminal event, then
-/// consumed to build and submit the [`AuditEvent`](ravel_maintain::AuditEvent).
-struct AuditCtx {
-    sink: Arc<dyn QueryAuditSink>,
-    tenant: TenantHash,
-    subject: Option<AuditSubject>,
-    now_ns: i64,
-    query_text: String,
+/// The evidential-audit context of one Flight statement: the sink, the
+/// resolved tenant, the caller's subject when the principal has one, the
+/// request timestamp, the statement text and the receipt the ticket pins. The
+/// one builder of a Flight audit record: [`AuditedStream`] holds it until the
+/// stream's terminal event, and the service submits it itself for a statement
+/// that never produced a stream.
+pub(super) struct AuditCtx {
+    pub(super) sink: Arc<dyn QueryAuditSink>,
+    pub(super) tenant: TenantHash,
+    pub(super) subject: Option<AuditSubject>,
+    pub(super) now_ns: i64,
+    pub(super) query_text: String,
+    pub(super) receipt: Arc<StatementReceipt>,
 }
 
 impl AuditCtx {
-    /// Build the query-audit event for this statement at `status`. The window
-    /// bounds are recorded as `0, 0`: a Flight statement carries no event-time
-    /// window on the `DoGet` redemption path (the window a client sends via
-    /// metadata is consumed at `GetFlightInfo` to resolve and pin the snapshot
-    /// and is not carried in the ticket), so recording `0, 0` states "unknown"
-    /// plainly rather than fabricating a range the request never used.
-    fn event(&self, status: QueryStatus) -> ravel_maintain::AuditEvent {
-        query_audit_event(
+    /// The query-audit event of this statement, which ended as `end`. The
+    /// receipt's window basis is `pinned`: the window was consumed at
+    /// `GetFlightInfo` and is not in the ticket, so the record carries neither
+    /// window attribute and the two bounds passed here are not read.
+    pub(super) fn event(&self, end: StatementEnd) -> ravel_maintain::AuditEvent {
+        query_audit_event_with_receipt(
             &self.tenant,
             self.now_ns,
             &self.query_text,
             "sql",
-            status,
+            end.status(),
             self.subject.as_ref(),
-            0,
-            0,
+            self.now_ns,
+            self.now_ns,
+            &self.receipt.finish(end),
         )
     }
 }
@@ -718,7 +732,7 @@ impl Stream for AuditedStream {
                             // at most once). Nothing left to audit inline.
                             return Poll::Ready(Some(Err(status)));
                         };
-                        let event = ctx.event(QueryStatus::Error);
+                        let event = ctx.event(StatementEnd::Failed);
                         let sink = Arc::clone(&ctx.sink);
                         this.phase = AuditPhase::FlushingError(
                             Box::pin(async move { sink.submit(event).await }),
@@ -734,12 +748,12 @@ impl Stream for AuditedStream {
                             this.phase = AuditPhase::Done;
                             return Poll::Ready(None);
                         };
-                        let status = if this.saw_error {
-                            QueryStatus::Error
+                        let end = if this.saw_error {
+                            StatementEnd::Failed
                         } else {
-                            QueryStatus::Ok
+                            StatementEnd::Finished
                         };
-                        let event = ctx.event(status);
+                        let event = ctx.event(end);
                         let sink = Arc::clone(&ctx.sink);
                         this.phase =
                             AuditPhase::Flushing(Box::pin(async move { sink.submit(event).await }));
@@ -754,15 +768,15 @@ impl Drop for AuditedStream {
     fn drop(&mut self) {
         // If `ctx` is still present the stream was dropped before its terminal
         // event: the client cancelled (disconnected) mid-stream. Record that
-        // outcome as `Error` so the trail never shows a false "ok" for a
-        // cancelled query. This is the one audit path that cannot
+        // as status `Error` with outcome `canceled`, so the trail never shows
+        // a false "ok" for a cancelled query. This is the one audit path that cannot
         // await durability: `Drop` is synchronous and there is no response left
         // to gate -- the client is already gone -- so it is submitted
         // best-effort on a detached task rather than fire-and-forget on a live
         // response path. Once the terminal poll path has taken `ctx` (audit
         // submitted and awaited inline), this does nothing.
         if let Some(ctx) = self.ctx.take() {
-            let event = ctx.event(QueryStatus::Error);
+            let event = ctx.event(StatementEnd::Canceled);
             let sink = ctx.sink;
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
@@ -773,26 +787,13 @@ impl Drop for AuditedStream {
     }
 }
 
-/// Wrap `inner` so exactly one audit event is submitted at stream completion
-/// with the stream's actual terminal status, its durability awaited before the
-/// client observes the end. See [`AuditedStream`].
-pub(super) fn audited_stream(
-    inner: DoGetStream,
-    sink: Arc<dyn QueryAuditSink>,
-    tenant: TenantHash,
-    subject: Option<AuditSubject>,
-    now_ns: i64,
-    query_text: String,
-) -> DoGetStream {
+/// Wrap `inner` so exactly one audit event, built from `ctx`, is submitted at
+/// stream completion with the stream's actual terminal status, its durability
+/// awaited before the client observes the end. See [`AuditedStream`].
+pub(super) fn audited_stream(inner: DoGetStream, ctx: AuditCtx) -> DoGetStream {
     Box::pin(AuditedStream {
         inner,
-        ctx: Some(AuditCtx {
-            sink,
-            tenant,
-            subject,
-            now_ns,
-            query_text,
-        }),
+        ctx: Some(ctx),
         saw_error: false,
         phase: AuditPhase::Streaming,
     })
@@ -1108,6 +1109,37 @@ mod tests {
         }
     }
 
+    /// The audit context of a `SELECT 1` whose record goes to `sink`.
+    fn ctx(sink: Arc<dyn QueryAuditSink>) -> AuditCtx {
+        let ticket = FlightTicket {
+            tenant: TENANT,
+            statement: "SELECT 1".to_string(),
+            segments: Vec::new(),
+            min_commit_tokens: Vec::new(),
+            now_ns: 42,
+            deadline_ns: 43,
+            slice_index: 0,
+            slice_count: 1,
+            pending_erasure: Vec::new(),
+            declared_columns: Vec::new(),
+            parquet_tables: Vec::new(),
+            budgets: None,
+            signal_groups: Vec::new(),
+        };
+        AuditCtx {
+            receipt: StatementReceipt::of(
+                &ticket,
+                &ravel_query::EngineConfig::default(),
+                sink.as_ref(),
+            ),
+            sink,
+            tenant: TENANT,
+            subject: None,
+            now_ns: 42,
+            query_text: ticket.statement,
+        }
+    }
+
     fn inner_stream(items: Vec<Result<FlightData, Status>>) -> DoGetStream {
         Box::pin(futures::stream::iter(items))
     }
@@ -1131,7 +1163,7 @@ mod tests {
     }
 
     fn status_text(event: &AuditEvent) -> &str {
-        // `query_audit_event` derives severity from status: INFO for ok, ERROR
+        // `query_audit_event_with_receipt` derives severity from status: INFO for ok, ERROR
         // for error. Asserting on it avoids naming the attr value type here.
         &event.severity_text
     }
@@ -1145,7 +1177,7 @@ mod tests {
             events: Arc::clone(&events),
         });
         let inner = inner_stream(vec![Ok(FlightData::default())]);
-        let stream = audited_stream(inner, sink, TENANT, None, 42, "SELECT 1".to_string());
+        let stream = audited_stream(inner, ctx(sink));
 
         let items = drain(stream).await;
         assert_eq!(items.len(), 1, "the one data item passes through");
@@ -1171,7 +1203,7 @@ mod tests {
             Ok(FlightData::default()),
             Err(Status::internal("boom")),
         ]);
-        let stream = audited_stream(inner, sink, TENANT, None, 42, "SELECT 1".to_string());
+        let stream = audited_stream(inner, ctx(sink));
 
         let items = drain(stream).await;
         assert_eq!(items.len(), 2);
@@ -1209,7 +1241,7 @@ mod tests {
             Ok(FlightData::default()),
             Err(Status::internal("boom")),
         ]);
-        let mut stream = audited_stream(inner, sink, TENANT, None, 42, "SELECT 1".to_string());
+        let mut stream = audited_stream(inner, ctx(sink));
 
         // Consume as tonic's server role does: the first batch, then the error.
         let first = stream.next().await;
@@ -1251,14 +1283,7 @@ mod tests {
             Ok(FlightData::default()),
             Err(Status::internal("boom")),
         ]);
-        let stream = audited_stream(
-            inner,
-            Arc::new(FailingSink),
-            TENANT,
-            None,
-            42,
-            "SELECT 1".to_string(),
-        );
+        let stream = audited_stream(inner, ctx(Arc::new(FailingSink)));
 
         let items = drain(stream).await;
         assert_eq!(items.len(), 2, "one data item, then the fail-closed error");
@@ -1284,14 +1309,7 @@ mod tests {
     #[tokio::test]
     async fn a_required_audit_flush_failure_fails_the_stream_closed() {
         let inner = inner_stream(vec![Ok(FlightData::default())]);
-        let stream = audited_stream(
-            inner,
-            Arc::new(FailingSink),
-            TENANT,
-            None,
-            42,
-            "SELECT 1".to_string(),
-        );
+        let stream = audited_stream(inner, ctx(Arc::new(FailingSink)));
 
         let items = drain(stream).await;
         assert_eq!(items.len(), 2, "one data item, then a trailing audit error");
@@ -1314,7 +1332,7 @@ mod tests {
         // A stream that yields one batch then would continue; we drop it after
         // the first item, before its terminal event.
         let inner = inner_stream(vec![Ok(FlightData::default()), Ok(FlightData::default())]);
-        let mut stream = audited_stream(inner, sink, TENANT, None, 42, "SELECT 1".to_string());
+        let mut stream = audited_stream(inner, ctx(sink));
         let first = stream.next().await;
         assert!(first.is_some_and(|i| i.is_ok()), "pulled the first batch");
         drop(stream);

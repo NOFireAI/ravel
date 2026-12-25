@@ -104,6 +104,7 @@
 //! catalog/metadata surface are the v1 Flight SQL contract.
 
 mod metadata;
+mod receipt;
 mod request;
 mod service;
 mod slice;

@@ -284,7 +284,7 @@ so the `alerts` table cannot answer it. Suppressed alerts are left out.
 
 ## Amendment (2026-12-25, #5070): query records carry an investigation receipt
 
-<!-- amendment-applies: none reason="adds attributes to the attrs map the audit table already exposes; the table, its columns and its access rules stand as written" -->
+<!-- amendment-applies: none reason="adds attributes to the attrs map the audit table already exposes, and leaves the two zero window attributes off Flight SQL records; the table, its columns and its access rules stand as written" -->
 
 Implements ADR-5060 decision 8 for the `audit` table. Every `kind=query`
 record gains receipt attributes under `query.`: the object set the statement
@@ -353,12 +353,27 @@ in `crates/ravel-maintain/src/audit_retention.rs`).
    row or byte cap. No cap refuses one today: each cuts the result.
    The PromQL engine's own endpoints name every field unknown until they are
    wired.
+9. **A Flight SQL receipt comes from the ticket.** The objects, the erasure
+   state and the budgets are read from the decoded ticket before the statement
+   runs, so a statement that fails or that its client cancels records them too,
+   and a distributed statement records the whole pinned set once. The window
+   stays in the ticket's resolve: the basis is `pinned` and the record carries
+   no window attributes, where it carried `0` and `0`. The result is digested
+   batch by batch ahead of the encoder, under the same row cap; unlike item
+   6, that hashing runs inside the stream, before each batch's deadline
+   check, so its time counts against the ticket's deadline. A stream that
+   ends early records the state `incomplete` over the rows emitted so far,
+   with the outcome `canceled` when the client dropped it and the failure's own
+   outcome otherwise. The cost, the strategy, the report-only budgets and the
+   reasons a repeat may differ are named unknown. The record carries no
+   window because the ticket does not carry one; recording it would change
+   the ticket encoding, which this amendment does not do.
 
 SQL queries over HTTP, the trace lookup `GET /api/traces/{trace_id}`, which
 runs as one, ES|QL statements and the SQL an MCP tool call runs fill the
-receipt in. Analytics, exemplars, `ravel_explain_query`, a failed `CREATE` or
-`DROP`, and a SQL, trace lookup, ES|QL or MCP SQL statement that failed as it
-ran record the outcome, the window basis and the cost, and name unknown each
-field they cannot supply. PromQL, labels, series, Flight SQL and the other DDL
-records write a receipt that names its fields unknown, until each is wired.
-Alert evaluation writes no query record and gets its own record later.
+receipt in. Flight SQL fills in what item 9 lists. Analytics, exemplars,
+`ravel_explain_query`, a failed `CREATE` or `DROP`, and a SQL, trace lookup,
+ES|QL or MCP SQL statement that failed as it ran record the outcome, the window
+basis and the cost, and name unknown each field they cannot supply. PromQL,
+labels, series and the other DDL records write a receipt that names its fields
+unknown, until each is wired. Alert evaluation writes no query record and gets its own record later.

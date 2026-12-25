@@ -37,8 +37,8 @@ the record to be written before it sends that end to the client. Under
 `required` a write failure turns the end into `Unavailable` (see
 [Write failures](#write-failures)). A client that cancels a Flight SQL stream
 part way through gets no such guarantee. The server submits that stream's
-record, with status `Error`, on a background task, and the stream does not
-wait for the write or act on its result. Under either mode, the record of a
+record, with status `error` and outcome `canceled`, on a background task, and
+the stream does not wait for the write or act on its result. Under either mode, the record of a
 cancelled Flight SQL stream is best-effort.
 
 One group-commit pipeline writes the records of every surface. Ravel installs
@@ -274,11 +274,13 @@ The window attributes hold this range for each surface:
 | `promql` range query | `(start, end)`. |
 | `labels`, `label_values`, `series` | The resolved selector window. |
 | `exemplars` | Its own resolved start and end. |
-| Flight SQL statement | `0` and `0`. |
+| Flight SQL statement | None: the record carries no window attributes. |
 
-The Flight path consumes the window earlier, when it pins the snapshot. It
-does not carry the window on the path that runs the statement. Read a `0`/`0`
-window as "not known at audit time". It is not an empty window.
+The Flight path consumes the window earlier, when it pins the snapshot, and
+the ticket does not carry it. A Flight SQL record says so with
+`query.window.basis` `pinned`. On a Flight SQL record from a build that wrote
+no such basis, read a `0`/`0` window as "not known at audit time". It is not an
+empty window.
 
 #### Receipt attributes
 
@@ -310,11 +312,18 @@ what else is unknown:
 | An MCP `ravel_explain_query` call, whether it answered or not | `request` | `pooled` | The objects, the erasure state, `coverage`, both `strategy` fields, `budgets.report` and `budgets.exceeded`. |
 | Any query above that failed before it returned a result | As above, and `none` for an ES&vert;QL statement that failed before its window was resolved | `pooled` | The same as for an explain. |
 | The `error` record of a SQL `CREATE` or `DROP` | `none` | `pooled`, or unknown when the task that ran the statement died | The same as for an explain. |
-| Every other record: `promql`, `labels`, `label_values` and `series`, the MCP tools that run those, `ravel_describe_data`, Flight SQL, and the `attempted` and `ok` records of a `CREATE` or `DROP` | Unknown | Unknown | Every field. |
+| A Flight SQL statement whose stream reached its end | `pinned` | Unknown | The HEAD version of each table, the cost, both `strategy` fields, `budgets.report`, `budgets.exceeded` and `result.unstable`. |
+| A Flight SQL statement whose stream the client dropped, or that failed after its stream started | `pinned` | Unknown | The same, and `coverage`. |
+| A Flight SQL statement that failed before it had a stream | `pinned` | Unknown | The same, without `result.unstable`: its result state is `none`. |
+| Every other record: `promql`, `labels`, `label_values` and `series`, the MCP tools that run those, `ravel_describe_data`, and the `attempted` and `ok` records of a `CREATE` or `DROP` | Unknown | Unknown | Every field. |
 
-These values have no writer yet: the window bases `instant` and `pinned`,
-outcome `canceled`, result state `incomplete`, and refusal `row_cap`: every
-row or byte cap cuts the result today and refuses nothing.
+These values have no writer yet: the window basis `instant`, and refusal
+`row_cap`: every row or byte cap cuts the result today and refuses nothing.
+
+A Flight SQL record takes the objects, the erasure state and the budgets from
+the ticket that the client redeemed, so it has them whatever way the statement
+ended. A statement that the server fans out to workers writes one record, over
+the whole set that its ticket pins. A worker writes none for its slice.
 
 | Attribute | Value |
 |---|---|
@@ -322,15 +331,15 @@ row or byte cap cuts the result today and refuses nothing.
 | `query.receipt.unknown` | The unknown fields, sorted and joined by `,`. Absent when there are none. |
 | `query.fingerprint` | `v1:` and 32 hex characters: a keyed hash of the statement's redacted text with every literal token replaced by `?`. Two statements that differ only in the literals that redaction tokenizes have one fingerprint, under either `--audit-text`. A statement that redaction cannot parse has none, and the field is unknown. |
 | `query.window.basis` | Where the two window attributes come from: `request`, `instant`, `statement`, `pinned` or `none`. The table above has the value that each record takes. A record with `pinned` or `none` carries no window attributes. |
-| `query.objects.digest`, `query.objects.count` | The digest of the set of data objects that the statement's resolve returned, over all tables that it names, and how many. 64 hex characters, no key. A statement that names no table, such as `SELECT 1`, read no object: its count is `0` and its digest is that of the empty set. An MCP paging cursor over the same statement and snapshot pins the same digest. A later page records the set that its own resolve returned, which equals the pinned set only when the set did not move. When it moved, a `ravel_query_sql` walk ordered by a value computed from other rows, such as a count, is refused: the record carries the moved set, outcome `refused` and refusal `cursor_pin`. A moved set alone does not refuse any other walk or a `ravel_search_logs` page: it is served with the warning `segment set changed since page one`, and the record carries the moved set and outcome `ok`. Unknown for a statement that reads a Parquet table, whose files this set does not cover. |
+| `query.objects.digest`, `query.objects.count` | The digest of the set of data objects that the statement's resolve returned, over all tables that it names, and how many. For Flight SQL that is the resolve of `GetFlightInfo`, whose set the ticket pins. 64 hex characters, no key. A statement that names no table, such as `SELECT 1`, read no object: its count is `0` and its digest is that of the empty set. An MCP paging cursor over the same statement and snapshot pins the same digest. A later page records the set that its own resolve returned, which equals the pinned set only when the set did not move. When it moved, a `ravel_query_sql` walk ordered by a value computed from other rows, such as a count, is refused: the record carries the moved set, outcome `refused` and refusal `cursor_pin`. A moved set alone does not refuse any other walk or a `ravel_search_logs` page: it is served with the warning `segment set changed since page one`, and the record carries the moved set and outcome `ok`. Unknown for a statement that reads a Parquet table, whose files this set does not cover. |
 | `query.objects.<table>.digest`, `query.objects.<table>.count` | The same for one table: `samples`, `logs`, `spans`, `alerts` or `audit`. Present only for the tables that the statement names. When the server cannot tell which tables those are, `query.receipt.unknown` holds `objects.tables`. |
 | `query.objects.<table>.head` | The version of the catalog HEAD that the resolve read. No server supplies it yet, so `query.receipt.unknown` holds it for every table named above. |
 | `query.erasure.count` | How many distinct erasure predicates were pending in the snapshot. `0` for a statement that names no table. |
 | `query.erasure.digest` | `v1:` and 32 hex characters: a keyed hash of those predicates. For a statement that names no table it is the keyed hash of the empty set. Unknown when the server holds no key, whether or not the statement names a table. |
-| `query.coverage`, `query.coverage.skipped` | `complete` or `partial`, and for `partial` how many clusters did not answer. SQL and ES&vert;QL read one cluster and record `complete`. Analytics records `partial` when a remote cluster was skipped. |
+| `query.coverage`, `query.coverage.skipped` | `complete` or `partial`, and for `partial` how many clusters did not answer. SQL, Flight SQL and ES&vert;QL read one cluster and record `complete` when they answer. Analytics records `partial` when a remote cluster was skipped. |
 | `query.strategy` | How the scan was narrowed: `metadata_only`, `selective_indexed`, `exhaustive_scan` or `unclassified`, the value of `stats.io.planClass`. |
 | `query.strategy.count_index` | `outcome=n` pairs for the outputs of a count-index plan, zeros left out. Absent when no such plan ran. |
-| `query.budgets.requested` | The budgets that the caller named, before any clamp: `bytes=..,requests=..,segments=..`, with only the named ones present. On an MCP tool call these are the call's own arguments, not the ceilings that the server put in for the ones it left out. Absent when the caller named none, which is every request to `POST /api/v1/sql`, `POST /api/v1/esql`, `POST /api/v1/analytics`, `GET /api/v1/query_exemplars` and `GET /api/traces/{trace_id}`. |
+| `query.budgets.requested` | The budgets that the caller named, before any clamp: `bytes=..,requests=..,segments=..`, with only the named ones present. On an MCP tool call these are the call's own arguments, not the ceilings that the server put in for the ones it left out. Absent when the caller named none, which is every request to `POST /api/v1/sql`, `POST /api/v1/esql`, `POST /api/v1/analytics`, `GET /api/v1/query_exemplars` and `GET /api/traces/{trace_id}`, and every Flight SQL statement. |
 | `query.budgets.enforced` | The three budgets that the statement ran under. A limit is a number or `unlimited`. Absent, and not named unknown, when none of the three applies: on an ES&vert;QL `ROW` statement and on the `error` record of a `CREATE` or `DROP`. An exemplars record has no `bytes`, because an exemplars read does not check that budget. The logs statement of `ravel_get_trace` runs under what the span lookup left of the call's budgets. |
 | `query.budgets.report` | The report-only I/O budgets that have a limit, as `name=limit` pairs. They refuse nothing. |
 | `query.budgets.exceeded` | The report-only budgets that the statement went past. An empty value says that all were checked and none was passed. |
@@ -339,15 +348,15 @@ row or byte cap cuts the result today and refuses nothing.
 | `query.cost.total` | Under `pooled` only: `get=..,list=..,head=..,wire_bytes=..` over all phases and attempts. For a `CREATE` or `DROP` this leaves out the PUT requests, and the DELETE of the probe object that a `CREATE` writes: a receipt has a figure for neither. The read of the tenant's configuration that finds its typed attribute columns is in neither this nor a phase. |
 | `query.outcome` | `ok`, `error`, `refused`, `timeout` or `canceled`. `query.status` keeps its meaning: it is `error` for each of the last four. |
 | `query.refusal` | With `refused`: `partial_coverage`, `budget_bytes`, `budget_requests`, `budget_segments`, `row_cap`, `cursor_pin`, `capability` or `admission`. `partial_coverage` is an analytics query with a skipped cluster whose request did not set `allow_partial`. `row_cap` is an answer refused over a row or byte cap. `cursor_pin` is a later page of `ravel_query_sql` or `ravel_search_logs` refused after its statement ran, because its cursor no longer holds: the object set moved under a walk that needs it unchanged, an erasure or a change to the typed attribute columns came after page one, or the cursor expired while the statement ran. `capability` and `admission` are recorded for a `CREATE` or `DROP`; any other query that the admission limit refuses writes no record. A statement refused over a budget with no code here, such as memory, records `refused` and names `refusal` unknown. |
-| `query.result.state` | `complete`: the caller got every row and the digest covers them. `truncated`: a row cap cut the result, an MCP response dropped rows, or a `ravel_query_sql` or `ravel_search_logs` call failed after its statement ran. `truncated_digest`: the digest stops at its own cap of 1,000,000 rows, before the last row that the caller got; it is recorded in place of `truncated` when both apply. `incomplete`: a stream ended early. `no_key`: the server holds no key. `none`: the statement failed, an analytics query was refused for partial coverage, or `ravel_explain_query` only explained the statement. |
-| `query.result.rows` | The rows that the caller got. |
+| `query.result.state` | `complete`: the caller got every row and the digest covers them. `truncated`: a row cap cut the result, an MCP response dropped rows, or a `ravel_query_sql` or `ravel_search_logs` call failed after its statement ran. `truncated_digest`: the digest stops at its own cap of 1,000,000 rows, before the last row that the caller got; it is recorded in place of `truncated` when both apply. `incomplete`: a Flight SQL stream started and did not reach its end, because the client dropped it or the statement failed. It is recorded in place of `no_key` and `truncated_digest`. `no_key`: the server holds no key. `none`: the statement failed, an analytics query was refused for partial coverage, or `ravel_explain_query` only explained the statement. |
+| `query.result.rows` | The rows that the caller got. Under `incomplete`, the rows that the server had passed to its encoder, of which the last batch may not have reached the client. |
 | `query.result.digest.rows` | The rows that the digest covers. Fewer than `query.result.rows` under `truncated_digest`, and more when an MCP response dropped rows or the call failed after the statement returned some. |
 | `query.result.digest` | `v1:` and 64 hex characters. See [The result digest](#the-result-digest). |
 | `query.result.unstable` | Why a repeat run over the same objects may give another digest, joined by `,`: `float_aggregate`, `order_dependent_aggregate`, `order_dependent_window`, `unordered_limit`. Absent when no rule applies. See [The result digest](#the-result-digest). |
 | `query.result.key_id` | 8 hex characters that name the receipt keys. |
 
-A statement that failed as it ran returned neither its snapshot nor its cost by
-phase, so its record names the objects, the erasure state, the coverage and the
+Outside Flight SQL, a statement that failed as it ran returned neither its
+snapshot nor its cost by phase, so its record names the objects, the erasure state, the coverage and the
 strategy unknown, and its cost is one total: what it had spent when it ended. An
 answer refused after the run is different. The run returned its cost by phase,
 and the record keeps it.
@@ -449,7 +458,9 @@ What it does and does not say:
     is total only when the `ORDER BY` names every column of the rows it sorts.
     A digest that stopped at its own cap is marked too when the result has no
     total order.
-- The absence of `query.result.unstable` says that no rule applied. A mismatch
+- The absence of `query.result.unstable` says that no rule applied, unless
+  `query.receipt.unknown` names `result.unstable`. A Flight SQL record names it
+  whenever it has a result: the rules did not run. A mismatch
   is still not by itself proof of tampering when the statement calls `now()`,
   `random()` or another function whose value changes between runs. No rule
   looks for those.
