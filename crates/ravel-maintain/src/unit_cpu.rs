@@ -155,6 +155,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::MaintainError;
 use crate::read_gate::MaintainReadGate;
+use crate::unit_impact::UnitImpact;
 
 /// The nice value a [`MaintainCpuPool`] thread sets itself to on Linux, the
 /// lowest priority an unprivileged thread can take.
@@ -1658,6 +1659,7 @@ pub(crate) struct UnitCpuBudget {
     low_priority: Option<LowPriorityTier>,
     clock: Arc<dyn MonotonicClock>,
     counters: Arc<Counters>,
+    impact: Arc<UnitImpact>,
 }
 
 impl std::fmt::Debug for UnitCpuBudget {
@@ -1747,6 +1749,7 @@ impl UnitCpuBudget {
             low_priority: None,
             clock,
             counters: Arc::new(Counters::default()),
+            impact: UnitImpact::process(),
         }
     }
 
@@ -1768,6 +1771,7 @@ impl UnitCpuBudget {
             low_priority: Some(LowPriorityTier { permits, pool }),
             clock,
             counters: Arc::new(Counters::default()),
+            impact: UnitImpact::process(),
         }
     }
 
@@ -1849,6 +1853,7 @@ impl UnitCpuBudget {
         };
         let waited = self.clock.now_nanos().saturating_sub(wait_started);
         self.counters.wait_ns.fetch_add(waited, Ordering::Relaxed);
+        self.impact.note_permit_wait(waited);
         #[cfg(test)]
         {
             self.counters.granted.fetch_add(1, Ordering::Relaxed);

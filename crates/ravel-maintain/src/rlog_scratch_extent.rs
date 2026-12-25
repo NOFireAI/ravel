@@ -152,6 +152,8 @@ use ravel_logseg::record::FieldType;
 use ravel_logseg::run_batch::{RunColumn, RunLogBatch};
 use ravel_logseg::{AttrValue, LogStreamId};
 
+use crate::unit_impact::UnitScratch;
+
 /// The first four bytes of every scratch frame.
 pub const MAGIC: [u8; 4] = *b"RvSx";
 /// The scratch layout this build writes and reads: 2 carries a piece table
@@ -563,18 +565,27 @@ pub struct ExtentCounters {
 }
 
 impl ExtentCounters {
-    fn wrote(&mut self, bytes: u64) {
+    /// `bytes` were appended to scratch. `unit` is told of it, as
+    /// [`Self::freed`] tells it.
+    fn wrote(&mut self, bytes: u64, unit: Option<&UnitScratch>) {
         self.write_calls += 1;
         self.bytes_written += bytes;
         self.live_bytes += bytes;
         self.peak_live_bytes = self.peak_live_bytes.max(self.live_bytes);
         self.allocated_bytes += bytes;
         self.peak_allocated_bytes = self.peak_allocated_bytes.max(self.allocated_bytes);
+        if let Some(unit) = unit {
+            unit.wrote(bytes);
+        }
     }
 
     /// `bytes` of scratch went back to the file system.
-    fn freed(&mut self, bytes: u64) {
-        self.allocated_bytes = self.allocated_bytes.saturating_sub(bytes);
+    fn freed(&mut self, bytes: u64, unit: Option<&UnitScratch>) {
+        let bytes = bytes.min(self.allocated_bytes);
+        self.allocated_bytes -= bytes;
+        if let Some(unit) = unit {
+            unit.freed(bytes);
+        }
     }
 }
 
@@ -675,6 +686,7 @@ pub struct ExtentWriter {
     in_memory_entries: usize,
     spill: Option<Extent>,
     counters: ExtentCounters,
+    unit: Option<Arc<UnitScratch>>,
     /// An append failed after the allowance was charged for it.
     failed: bool,
 }
@@ -743,8 +755,16 @@ impl ExtentWriter {
             in_memory_entries: 0,
             spill: None,
             counters: ExtentCounters::default(),
+            unit: None,
             failed: false,
         })
+    }
+
+    /// Report every change of [`ExtentCounters::allocated_bytes`], here and
+    /// in the reader [`Self::finish`] returns, to `unit`.
+    pub(crate) fn for_unit(mut self, unit: Option<Arc<UnitScratch>>) -> Self {
+        self.unit = unit;
+        self
     }
 
     /// The writer's subdirectory.
@@ -1099,7 +1119,7 @@ impl ExtentWriter {
             return Err(io_err("append extent", &extent_path)(e));
         }
         extent.len += total;
-        self.counters.wrote(total);
+        self.counters.wrote(total, self.unit.as_deref());
         self.pending_bytes = 0;
         if self.in_memory_entries * size_of::<ChunkEntry>()
             > self.config.directory_memory_budget_bytes
@@ -1177,7 +1197,7 @@ impl ExtentWriter {
             directory.entries.clear();
         }
         self.in_memory_entries = 0;
-        self.counters.wrote(total);
+        self.counters.wrote(total, self.unit.as_deref());
         self.counters.directory_spills += 1;
         Ok(())
     }
@@ -1224,6 +1244,7 @@ impl ExtentWriter {
                 read: vec![false; n],
                 released: vec![false; n],
                 counters: self.counters,
+                unit: self.unit.take(),
                 punch_released: self.config.punch_released,
                 punch_failed: false,
             }),
@@ -1234,21 +1255,28 @@ impl ExtentWriter {
 
 impl Drop for ExtentWriter {
     fn drop(&mut self) {
-        if let Some(dir) = self.dir.take() {
-            remove_extent_dir(&dir);
+        if let Some(dir) = self.dir.take()
+            && remove_extent_dir(&dir)
+        {
+            self.counters
+                .freed(self.counters.allocated_bytes, self.unit.as_deref());
         }
     }
 }
 
-fn remove_extent_dir(dir: &Path) {
+/// Remove a writer's subdirectory, logging a failure. Whether it is gone.
+fn remove_extent_dir(dir: &Path) -> bool {
     match std::fs::remove_dir_all(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => tracing::warn!(
-            dir = %dir.display(),
-            error = %e,
-            "scatter scratch extent removal failed; the next process to lock the scratch directory reclaims it"
-        ),
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %e,
+                "scatter scratch extent removal failed; the next process to lock the scratch directory reclaims it"
+            );
+            false
+        }
     }
 }
 
@@ -1320,6 +1348,7 @@ struct ReaderState {
     /// The range's frames are released.
     released: Vec<bool>,
     counters: ExtentCounters,
+    unit: Option<Arc<UnitScratch>>,
     /// The writer's [`ExtentConfig::punch_released`].
     punch_released: bool,
     /// A hole punch failed, so the reader tries no more.
@@ -1912,7 +1941,7 @@ impl ReaderState {
             *refs == 0
         });
         if done && let Some((file, _)) = self.spill.take() {
-            delete_file(file, &mut self.counters);
+            delete_file(file, &mut self.counters, self.unit.as_deref());
         }
     }
 
@@ -1955,7 +1984,8 @@ impl ReaderState {
                 if let Some(mut gone) = slot.take()
                     && remove_scratch_file(&gone.file.path)
                 {
-                    self.counters.freed(gone.take_allocated_from(0));
+                    self.counters
+                        .freed(gone.take_allocated_from(0), self.unit.as_deref());
                 }
                 continue;
             }
@@ -1972,7 +2002,10 @@ impl ReaderState {
                     }
                     self.counters.punch_calls += 1;
                     self.counters.punch_bytes += hi - lo;
-                    self.counters.freed(hi - lo);
+                    self.counters.freed(hi - lo, self.unit.as_deref());
+                    if let Some(unit) = &self.unit {
+                        unit.punched();
+                    }
                     live.note_punched(lo, hi);
                 }
             }
@@ -1980,7 +2013,8 @@ impl ReaderState {
             if tail < live.len {
                 match live.file.file.set_len(tail) {
                     Ok(()) => {
-                        self.counters.freed(live.take_allocated_from(tail));
+                        self.counters
+                            .freed(live.take_allocated_from(tail), self.unit.as_deref());
                         live.len = tail;
                     }
                     Err(e) => tracing::warn!(
@@ -2011,19 +2045,25 @@ fn remove_scratch_file(path: &Path) -> bool {
 
 /// Delete the directory spill file; its bytes leave the live and the
 /// allocated counter once it is gone.
-fn delete_file(extent: Extent, counters: &mut ExtentCounters) {
+fn delete_file(extent: Extent, counters: &mut ExtentCounters, unit: Option<&UnitScratch>) {
     let Extent { path, file, len } = extent;
     drop(file);
     if remove_scratch_file(&path) {
         counters.live_bytes = counters.live_bytes.saturating_sub(len);
-        counters.freed(len);
+        counters.freed(len, unit);
     }
 }
 
 impl Drop for ExtentReader {
     fn drop(&mut self) {
-        if let Some(dir) = self.dir.take() {
-            remove_extent_dir(&dir);
+        if let Some(dir) = self.dir.take()
+            && remove_extent_dir(&dir)
+        {
+            let mut state = self.lock();
+            let state = &mut *state;
+            state
+                .counters
+                .freed(state.counters.allocated_bytes, state.unit.as_deref());
         }
     }
 }

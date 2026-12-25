@@ -2904,6 +2904,125 @@ fn render_logs_latency_families(
     }
 }
 
+/// What this process's compaction units did to the node (issue #5488,
+/// ADR-3853 F3).
+fn render_unit_impact_families(
+    out: &mut String,
+    mode: Mode,
+    snapshot: &MaintenanceSafetySnapshot,
+) {
+    write_header(
+        out,
+        "ravel_maintain_hour_publish_lag_seconds",
+        "Seconds from the instant an ingest hour bucket (tenant, signal, shard, hour) became \
+         eligible for compaction to the instant its compaction record was published, by signal, \
+         one observation per bucket whose record this process's compaction pass published. The \
+         start is computed from the bucket and the configuration alone: the end of the ingest \
+         hour plus max_flush_lifetime plus clock_skew_allowance, and under the late-commit fence \
+         that sum truncated to a whole second plus the 60-second settle constant. When a pass \
+         first planned the bucket plays no part, so the wait before the first plan is inside the \
+         figure. An attempt that was deferred or abandoned records nothing; the attempt that \
+         publishes records the bucket once. A publish before the start instant records 0. A run \
+         that converged on a record already there, and a format migration, record nothing. The \
+         INFO line \"ingest hour compaction published\" gives each bucket's exact lag. Per \
+         process: sum across maintain replicas for the fleet.",
+        "histogram",
+    );
+    for (signal, lag) in &snapshot.hour_publish_lag {
+        write_duration_histogram(
+            out,
+            "ravel_maintain_hour_publish_lag_seconds",
+            &[Label::Mode(mode), Label::Signal(*signal)],
+            lag,
+        );
+    }
+
+    let unit = &snapshot.unit_impact;
+    for (family, help, kind, value) in [
+        (
+            "ravel_maintain_scratch_allocated_bytes",
+            "Scratch bytes the scatter route's compaction units of this process hold on disk now: \
+             bytes written less bytes punched, truncated and deleted. It counts frame bytes, not \
+             file-system blocks, and leaves out the two-level merge's scratch. A released range \
+             whose space has not gone back stays in it. 0 when no route unit holds scratch.",
+            "gauge",
+            unit.scratch_allocated_bytes,
+        ),
+        (
+            "ravel_maintain_scratch_punch_calls_total",
+            "Hole punches of released scratch that succeeded, one fallocate call each, summed \
+             over the scatter route's compaction units since process start, units that failed \
+             included. Stays 0 with --maintain-scratch-punch off, and off Linux.",
+            "counter",
+            unit.scratch_punch_calls,
+        ),
+        (
+            "ravel_maintain_scratch_peak_bytes",
+            "The peak live scratch bytes of the last compaction unit the scatter route built in \
+             this process: each spill worker's peak of bytes written less bytes released, summed. \
+             It is a logical count and equals the bytes the unit spilled under every \
+             --maintain-scratch-punch value. 0 before the first such unit.",
+            "gauge",
+            unit.scratch_peak_bytes,
+        ),
+        (
+            "ravel_maintain_scratch_reserved_bytes",
+            "The scratch need, in bytes, that the unit of ravel_maintain_scratch_peak_bytes \
+             reserved before its first spill write. 0 before the first such unit.",
+            "gauge",
+            unit.scratch_reserved_bytes,
+        ),
+    ] {
+        write_header(out, family, help, kind);
+        write_sample(out, family, &[Label::Mode(mode)], value);
+    }
+
+    write_header(
+        out,
+        "ravel_maintain_unit_cpu_permit_wait_seconds",
+        "Seconds a CPU-bound step of a scatter route compaction unit waited for its permit, one \
+         observation per permit taken, a permit that was free at once included. The step's own \
+         run time is not in it. Steps take permits under --maintain-unit-cpu-budget and on the \
+         low-priority pool of --maintain-unit-cpu-low-priority; a unit with neither records \
+         nothing.",
+        "histogram",
+    );
+    write_duration_histogram(
+        out,
+        "ravel_maintain_unit_cpu_permit_wait_seconds",
+        &[Label::Mode(mode)],
+        &unit.cpu_permit_wait,
+    );
+}
+
+/// One histogram series on the histogram's own bounds: a cumulative `_bucket`
+/// per bound plus `+Inf`, `_sum` in seconds, and `_count`, which is the
+/// `+Inf` bucket.
+fn write_duration_histogram(
+    out: &mut String,
+    name: &str,
+    labels: &[Label],
+    histogram: &ravel_maintain::unit_impact::DurationHistogram,
+) {
+    let bucket_name = format!("{name}_bucket");
+    let mut cumulative = 0u64;
+    for (i, count) in histogram.buckets.iter().enumerate() {
+        cumulative = cumulative.saturating_add(*count);
+        let le = match histogram.bounds_ns.get(i) {
+            Some(bound_ns) => (*bound_ns as f64 / 1e9).to_string(),
+            None => "+Inf".to_string(),
+        };
+        write_histogram_bucket(out, &bucket_name, labels, &le, cumulative);
+    }
+    write_sample_f64(
+        out,
+        &format!("{name}_sum"),
+        labels,
+        histogram.sum_ns as f64 / 1e9,
+    );
+    write_sample(out, &format!("{name}_count"), labels, cumulative);
+}
+
 /// One histogram series on the fixed store latency bounds: a cumulative
 /// `_bucket` per bound plus `+Inf`, `_sum` in seconds, and `_count` read from
 /// the `+Inf` bucket so the two always agree.
@@ -6768,6 +6887,13 @@ pub struct MaintenanceSafetySnapshot {
     /// [`ravel_maintain::compact::compaction_deadline_widened_total`], read at
     /// scrape time.
     pub compaction_deadline_widened: u64,
+    /// [`ravel_maintain::unit_impact::hour_publish_lag`] for every maintained
+    /// signal, in [`crate::maintain::MAINTAINED_SIGNALS`] order, read at
+    /// scrape time (issue #5488).
+    pub hour_publish_lag: Vec<(Signal, ravel_maintain::unit_impact::DurationHistogram)>,
+    /// [`ravel_maintain::unit_impact::snapshot`], read at scrape time (issue
+    /// #5488). Not signal-scoped.
+    pub unit_impact: ravel_maintain::unit_impact::UnitImpactSnapshot,
     pub signals: Vec<MaintenanceSafetySignalSnapshot>,
 }
 
@@ -6869,6 +6995,16 @@ impl MaintenanceSafetySnapshot {
                 ravel_maintain::compact::compaction_admission_granted_bytes(),
             compaction_deadline_widened: ravel_maintain::compact::compaction_deadline_widened_total(
             ),
+            hour_publish_lag: crate::maintain::MAINTAINED_SIGNALS
+                .iter()
+                .map(|&signal| {
+                    (
+                        signal,
+                        ravel_maintain::unit_impact::hour_publish_lag(signal),
+                    )
+                })
+                .collect(),
+            unit_impact: ravel_maintain::unit_impact::snapshot(),
             signals: crate::maintain::MAINTAINED_SIGNALS
                 .iter()
                 .map(|&signal| (signal, metrics.compaction_backlog(signal)))
@@ -7826,6 +7962,8 @@ fn render_maintain_safety_family(
             signal.compaction_backlog_oldest_age_ns as f64 / 1e9,
         );
     }
+
+    render_unit_impact_families(out, mode, snapshot);
 
     write_header(
         out,

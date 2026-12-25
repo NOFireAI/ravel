@@ -106,6 +106,7 @@ use crate::rlog_scratch_extent::{
 };
 use crate::scratch_root::ScratchRoot;
 use crate::unit_cpu::UnitCpu;
+use crate::unit_impact::{UnitScratch, byte_seconds};
 
 /// Why the scatter route declined a unit, which the merge its
 /// [`ScatterFallback`] names then builds. Every variant is decided before the
@@ -659,6 +660,8 @@ struct RoutePlan {
     /// process has no such pool. The spill and the build take their permits
     /// from this one budget.
     cpu: UnitCpu,
+    /// The scratch the unit holds on disk, which its spill's extents update.
+    unit_scratch: Arc<UnitScratch>,
 }
 
 /// Whether `config` runs its unit on the low-priority pool, when the
@@ -837,6 +840,7 @@ impl RoutePlan {
             Some(cpu) => cpu,
             None => settings_cpu(config, share, usable),
         };
+        let unit_scratch = UnitScratch::new();
         Ok(RoutePlan {
             share,
             spill: SpillParams {
@@ -850,6 +854,7 @@ impl RoutePlan {
                     ..ExtentConfig::default()
                 },
                 cpu: cpu.clone(),
+                unit_scratch: Some(Arc::clone(&unit_scratch)),
                 ..SpillParams::for_unit(config)
             },
             spill_bound,
@@ -863,6 +868,7 @@ impl RoutePlan {
             worker_share_bytes: build.worker_share_bytes,
             range_bound: build.bound,
             cpu,
+            unit_scratch,
         })
     }
 }
@@ -1120,7 +1126,8 @@ struct SpillRead {
 /// build's figures, the window plan they were checked against, the spill's
 /// read figures and the readers' counters summed after the build, or a
 /// refusal with the rows the spill had read when it was decided (`None` when
-/// the spill stopped partway).
+/// the spill stopped partway). A built unit's last figure is its scratch
+/// held over time, in byte-nanoseconds, read as its build ended.
 enum InUnit {
     Built(
         Box<MergeOutput>,
@@ -1128,6 +1135,7 @@ enum InUnit {
         WindowPlan,
         SpillRead,
         ExtentCounters,
+        u128,
     ),
     Refused(ScatterRefusal, Option<u64>),
 }
@@ -1232,7 +1240,8 @@ pub(super) async fn scatter_merge(
     // two-level merge's admission.
     scratch.close().await;
     match ran? {
-        InUnit::Built(merged, stats, planned, spill_read, extents) => {
+        InUnit::Built(merged, stats, planned, spill_read, extents, scratch_byte_ns) => {
+            plan.unit_scratch.note_built(extents.peak_live_bytes, need);
             if let Some(ledger) = &config.request_ledger {
                 ledger.record_scatter_rows(unit_rows);
             }
@@ -1260,6 +1269,7 @@ pub(super) async fn scatter_merge(
                 scratch_punch_calls = extents.punch_calls,
                 scratch_punch_bytes = extents.punch_bytes,
                 scratch_allocated_peak_bytes = extents.peak_allocated_bytes,
+                scratch_allocated_byte_seconds = byte_seconds(scratch_byte_ns),
                 spill_workers = plan.spill.decode_workers,
                 cpu_share_reason = config.unit_cpu.map_or("none", |c| c.reason.label()),
                 cpu_share_cores = config.unit_cpu.map(|c| c.cores),
@@ -1515,6 +1525,7 @@ async fn run_in_unit(
         unit.index_plan,
     )
     .await;
+    let scratch_byte_ns = plan.unit_scratch.byte_ns();
     let mut extents = ExtentCounters::default();
     for reader in readers.iter() {
         add_counters(&mut extents, &reader.counters());
@@ -1533,6 +1544,7 @@ async fn run_in_unit(
         windows,
         spill_read,
         extents,
+        scratch_byte_ns,
     ))
 }
 
