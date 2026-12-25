@@ -426,8 +426,10 @@ pub(super) type CountsFuture = Pin<Box<dyn Future<Output = DFResult<Arc<PlanCoun
 /// route again and the statement's routing figures and process totals move
 /// once. `topk` is the direction of the confirmed `ts` TopK the scan feeds
 /// ([`LogsScanExec::active_topk`]), if any; with `stripe_blocks` it selects
-/// [`global_order`] in that direction. The pass that fills `cell` records its
-/// [`SubBoundPlans`] in `metrics`; a failed or cancelled one records nothing.
+/// [`global_order`] in that direction. `limit` is the scan's
+/// [`LogsScanExec::row_limit`], read by [`skips_sub_bound_plans`]. The pass
+/// that fills `cell` records its [`SubBoundPlans`] in `metrics`; a failed or
+/// cancelled one records nothing.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_counts_future(
     cell: Arc<OnceCell<Arc<PlanCounts>>>,
@@ -437,6 +439,7 @@ pub(super) fn plan_counts_future(
     plan_concurrency: usize,
     stripe_blocks: bool,
     topk: Option<TopKDirection>,
+    limit: Option<usize>,
     plan_init_elapsed: Time,
     metrics: ExecutionPlanMetricsSet,
 ) -> CountsFuture {
@@ -453,6 +456,7 @@ pub(super) fn plan_counts_future(
                     plan_concurrency,
                     stripe_blocks,
                     topk,
+                    limit,
                 )
                 .await;
                 plan_init_elapsed.add_elapsed(started);
@@ -669,7 +673,17 @@ pub(super) fn threshold_route(
 /// owner, so with fewer such segments than partitions the unplanned route
 /// would leave partitions idle that the planned route stripes blocks over
 /// when a read cache is wired (ADR-0102). Those scans keep planning every
-/// segment.
+/// segment, unless their limit is under the segments' rows.
+///
+/// `limit` is the scan's pushed fetch or limit hint
+/// ([`LogsScanExec::row_limit`]). One below the summed
+/// [`SegmentRef::sample_count`] of the counted segments makes one segment
+/// enough (ADR-2677, limited-scan amendment): the scan may end before it
+/// reads them all, and a plan would read each of them first. A limit at or
+/// above that sum cannot end a scan made only of such segments early, so it
+/// keeps the partition count. A count of 0 adds nothing to the sum. The cost
+/// is the striping: when few rows match, the scan still reads every such
+/// segment, and one partition decodes each.
 ///
 /// On the threshold route ([`threshold_route`]) the answer is yes whenever the
 /// scan holds one such segment, whatever `target_partitions` is (ADR-5173
@@ -688,8 +702,9 @@ fn skips_sub_bound_plans(
     routes: &[Option<SegmentRoute>],
     target_partitions: usize,
     threshold_route: bool,
+    limit: Option<usize>,
 ) -> SubBoundPlans {
-    let sub_bound = segments
+    let (sub_bound, rows) = segments
         .iter()
         .zip(routes)
         .filter(|(seg, route)| {
@@ -701,8 +716,11 @@ fn skips_sub_bound_plans(
                     ctx.query.ts_max_ns,
                 )
         })
-        .count();
-    let needed = if threshold_route {
+        .fold((0usize, 0u64), |(count, rows), (seg, _)| {
+            (count + 1, rows.saturating_add(seg.sample_count))
+        });
+    let may_end_early = limit.is_some_and(|n| u64::try_from(n).is_ok_and(|n| n < rows));
+    let needed = if threshold_route || may_end_early {
         1
     } else {
         target_partitions.max(1)
@@ -933,6 +951,7 @@ async fn compute_plan_counts(
     plan_concurrency: usize,
     stripe_blocks: bool,
     topk: Option<TopKDirection>,
+    limit: Option<usize>,
 ) -> DFResult<Arc<PlanCounts>> {
     // Not-yet-polled futures, one per segment tagged with its snapshot
     // position, so `buffer_unordered` decides how many run at once and the
@@ -953,6 +972,7 @@ async fn compute_plan_counts(
         routes,
         plan_concurrency,
         threshold_route(stripe_blocks, topk).is_some(),
+        limit,
     );
     let skip_sub_bound = sub_bound.skipped;
     for (idx, seg) in segments.iter().enumerate() {
@@ -985,8 +1005,8 @@ async fn compute_plan_counts(
         // ADR-2677 decision 2: at or under the bound the plan would read the
         // object whole only to count its survivors, so the scan reads it once
         // instead, when the scan has enough such segments to fill its
-        // partitions, or is on the threshold route (see
-        // `skips_sub_bound_plans`).
+        // partitions, has a limit below their rows, or is on the threshold
+        // route (see `skips_sub_bound_plans`).
         // ADR-2707 decision 5: a keyed one above the block-range threshold is
         // probed here instead, and left unplanned unless a key is absent.
         let probe_only = blocks.is_none() && skip_sub_bound && may_skip_plan(ctx, seg);
@@ -4681,9 +4701,17 @@ mod carried_directory_reservation_tests {
         );
 
         let skipping = ctx();
-        let counts = compute_plan_counts(&skipping, &RoutesCell::new(), &segments, 2, true, None)
-            .await
-            .expect("plan counts");
+        let counts = compute_plan_counts(
+            &skipping,
+            &RoutesCell::new(),
+            &segments,
+            2,
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("plan counts");
         assert!(counts.is_unplanned(0) && counts.is_unplanned(1));
         assert_eq!(
             counts.deferred_verdict(),
@@ -4700,9 +4728,17 @@ mod carried_directory_reservation_tests {
         );
 
         let planning = ctx();
-        let counts = compute_plan_counts(&planning, &RoutesCell::new(), &segments, 3, true, None)
-            .await
-            .expect("plan counts");
+        let counts = compute_plan_counts(
+            &planning,
+            &RoutesCell::new(),
+            &segments,
+            3,
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("plan counts");
         let mut expected = 0u64;
         for (i, obj) in objects.iter().enumerate() {
             assert!(!counts.is_unplanned(i));
@@ -4735,6 +4771,81 @@ mod carried_directory_reservation_tests {
             (s.deferred_set_estimate_bytes, s.deferred_served),
             (Some(expected), true)
         );
+    }
+
+    /// ADR-2677, limited-scan amendment, and ADR-3326: the scan of
+    /// `a_scan_that_skips_sub_bound_plans_is_withheld` at a plan concurrency
+    /// of 3, over two sub-bound segments of 12 rows each. A limit of 23, one
+    /// below their rows, leaves both unplanned and withholds the scan from the
+    /// decoded cache; a limit of 24 plans both and serves it, as no limit
+    /// does. With the first segment's count at 0 the sum is 12, so 11 skips
+    /// and 12 plans.
+    ///
+    /// FLIP: `deferred_verdict` keyed on the partition count instead of the
+    /// skip serves the scan at 23; `n <= rows` skips the plans at 24.
+    #[tokio::test]
+    async fn a_limited_scan_that_skips_sub_bound_plans_is_withheld() {
+        use ravel_logseg::decoded_cache::DecodedColumnCache;
+
+        let store = Arc::new(MemoryStore::new());
+        let mut segments = Vec::new();
+        for seq in [41u64, 42] {
+            let obj = object(seq, 1);
+            let key = format!("t/limited{seq}.rlog");
+            store
+                .put(&key, bytes::Bytes::from(obj.clone()), PutOptions::default())
+                .await
+                .expect("put");
+            segments.push(seg_ref(&key, &obj, 1, seq));
+        }
+        assert_eq!(segments.iter().map(|s| s.sample_count).sum::<u64>(), 24);
+        let mut uncounted = segments.clone();
+        uncounted[0].sample_count = 0;
+        let cache = Arc::new(DecodedColumnCache::new(1 << 30, None));
+        for (segments, limit, needed) in [
+            (&segments, Some(23), 1),
+            (&segments, Some(24), 3),
+            (&segments, None, 3),
+            (&uncounted, Some(11), 1),
+            (&uncounted, Some(12), 3),
+        ] {
+            let ctx = PartitionCtx {
+                fetcher: LogSegmentFetcher::new(store.clone())
+                    .with_decoded_cache(Arc::clone(&cache)),
+                tenant_hash: TENANT,
+                query: LogQuery::new(0, 100).with_content(Predicate::Contains {
+                    key: "k".into(),
+                    needle: "row".into(),
+                    negated: false,
+                }),
+                columns: ColumnSelection::all(),
+                projected_fraction: 1.0,
+                phase_accounting: PhaseAccounting::new(),
+                budget: ScanBudget::unlimited(&PhaseAccounting::new()),
+                serve_deferred: Default::default(),
+                key_index_route: None,
+                wanted: None,
+            };
+            let counts =
+                compute_plan_counts(&ctx, &RoutesCell::new(), segments, 3, true, None, limit)
+                    .await
+                    .expect("plan counts");
+            let skipped = needed == 1;
+            assert_eq!(
+                counts.sub_bound,
+                SubBoundPlans {
+                    segments: 2,
+                    needed,
+                    skipped
+                },
+                "limit {limit:?}"
+            );
+            assert_eq!(
+                [counts.is_unplanned(0), counts.is_unplanned(1)],
+                [skipped; 2]
+            );
+            assert_eq!(counts.serves_deferred(), !skipped, "limit {limit:?}");
+        }
     }
 
     /// ADR-5173 decision 1: two sub-bound segments at a plan concurrency of 3,
@@ -4803,6 +4914,7 @@ mod carried_directory_reservation_tests {
                 3,
                 true,
                 Some(direction),
+                None,
             )
             .await
             .expect("plan counts");
@@ -4836,6 +4948,7 @@ mod carried_directory_reservation_tests {
                 3,
                 stripe_blocks,
                 topk,
+                None,
             )
             .await
             .expect("plan counts");
@@ -4860,6 +4973,7 @@ mod carried_directory_reservation_tests {
             3,
             true,
             Some(TopKDirection::Descending),
+            None,
         )
         .await
         .expect("plan counts");
@@ -4939,7 +5053,7 @@ mod carried_directory_reservation_tests {
             .with_block_range_threshold(1)
             .with_projection_break_even_bytes(Some(1)));
         assert_eq!(above.fetcher.plan_whole_object_bound(), 1);
-        let counts = compute_plan_counts(&above, &routed(routes()), &segments, 2, true, None)
+        let counts = compute_plan_counts(&above, &routed(routes()), &segments, 2, true, None, None)
             .await
             .expect("plan counts");
         assert!(counts.segs[0].is_none() && !counts.is_unplanned(0));
@@ -4965,9 +5079,17 @@ mod carried_directory_reservation_tests {
 
         let sub_bound = ctx(LogSegmentFetcher::new(store.clone()));
         assert!(segments.iter().all(|s| !sub_bound.fetcher.plans_segment(s)));
-        let counts = compute_plan_counts(&sub_bound, &routed(routes()), &segments, 2, true, None)
-            .await
-            .expect("plan counts");
+        let counts = compute_plan_counts(
+            &sub_bound,
+            &routed(routes()),
+            &segments,
+            2,
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("plan counts");
         assert!(counts.segs[0].is_none() && !counts.is_unplanned(0));
         assert_eq!(counts.key_index.segments_pruned, 1);
         assert!(counts.is_unplanned(1) && counts.is_unplanned(2));
@@ -5056,6 +5178,7 @@ mod carried_directory_reservation_tests {
                 Arc::new(segments.clone()),
                 4,
                 true,
+                None,
                 None,
                 Time::new(),
                 ExecutionPlanMetricsSet::new(),
@@ -5152,7 +5275,7 @@ mod carried_directory_reservation_tests {
             wanted: None,
         };
         assert_eq!(budget.reserved(), 0);
-        let counts = compute_plan_counts(&ctx, &RoutesCell::new(), &segments, 4, true, None)
+        let counts = compute_plan_counts(&ctx, &RoutesCell::new(), &segments, 4, true, None, None)
             .await
             .expect("plan counts");
         assert_eq!(
@@ -5223,6 +5346,7 @@ mod carried_directory_reservation_tests {
             1,
             true,
             None,
+            None,
         )
         .await;
         assert!(
@@ -5237,6 +5361,7 @@ mod carried_directory_reservation_tests {
             &segments,
             1,
             true,
+            None,
             None,
         )
         .await
@@ -5302,7 +5427,7 @@ mod carried_directory_reservation_tests {
             key_index_route: None,
             wanted: None,
         };
-        let counts = compute_plan_counts(&ctx, &RoutesCell::new(), &segments, 2, true, None)
+        let counts = compute_plan_counts(&ctx, &RoutesCell::new(), &segments, 2, true, None, None)
             .await
             .expect("plan counts");
         let planned = counts.planned(0).expect("planned");
