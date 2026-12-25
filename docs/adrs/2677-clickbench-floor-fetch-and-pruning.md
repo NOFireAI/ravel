@@ -892,9 +892,16 @@ ranges cost more. How many segments make up the estimate, and the exact
 form of the time estimate, are the implementing task's, under the bands
 below.
 
+The ranges this rule reads are coalesced with a gap equal to the same
+measured latency times per-connection throughput, not the global
+`cost-based` gap. Under `cost-based` that gap is the 6.3 MB request price,
+which on a 7.16 MB part would bridge almost every range back into the whole
+part. Two wanted runs closer than that measured figure are read as one, and
+the bytes between them count as wanted bytes in the estimate below.
+
 With one range, the probe and range win when latency times throughput is
 below S(1 - f) - p, where S is the segment's size, f the wanted fraction
-and p the probe's bytes. For Q10's parts (S = 7.16 MB, f about 0.26,
+including bridged gaps, and p the probe's bytes. For Q10's parts (S = 7.16 MB, f about 0.26,
 p = 256 KiB) that bound is about 5.0 MB. The profile's per-connection
 figures (70 ms at 90 MB/s, 6.3 MB) are above it, so on the profile alone
 Q10 stays on whole reads. The rule fires only where the scan's own measured
@@ -932,10 +939,12 @@ margin. A probe that cannot reserve is declined and counted, and its
 segment stays on its whole read.
 
 Once the probe returns the directory, the actual range count is compared
-with the count reserved. If it is larger, the segment is read whole, which
-the reservation for this segment's whole read covers. The statement
-therefore spends no request that its whole-read plan did not already need,
-plus the probes the reservation admitted. A test pins the case where the
+with the count reserved. If it is larger, the scan tries to reserve the
+extra ranges from the remaining budget, on the same terms. If it can, it
+reads the ranges. If it cannot, it reads the segment whole, which the
+reservation for this segment's whole read covers. The statement therefore
+spends no request beyond what its whole-read plan already needed plus the
+probes and ranges the reservations admitted. A test pins the case where the
 directory shows more ranges than estimated, and the case where the margin
 is exactly zero.
 
