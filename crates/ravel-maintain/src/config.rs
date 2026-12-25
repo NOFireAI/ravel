@@ -2341,9 +2341,10 @@ pub struct CompactorConfig {
     /// The catalog load's transient bytes follow this width: one footer probe
     /// per load in flight, and at most four times this many finished catalogs
     /// waiting for an earlier input's. Like [`Self::input_read_concurrency`]
-    /// it changes timing and never output bytes. A measurement knob (issue
-    /// #5420); ravel-server sets it from
-    /// `--maintain-metadata-read-concurrency`.
+    /// it changes timing and never output bytes. A ravel-server that runs the
+    /// maintenance loop always sets it: to
+    /// `--maintain-metadata-read-concurrency` when that is given, and
+    /// otherwise to a default of its own, 128.
     pub metadata_read_concurrency: Option<usize>,
     /// The RLOG merge's per-stream cursor-memory budget (ADR-0979 decision 4).
     /// Unlike the two part-split targets and `input_read_concurrency`, this one

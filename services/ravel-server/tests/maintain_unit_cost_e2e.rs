@@ -724,17 +724,23 @@ async fn concurrent_units_each_log_their_own_cost() {
 
 /// `--maintain-metadata-read-concurrency` on the command line sets how many
 /// commit record reads and catalog loads a unit of the running server has in
-/// flight: 3 of the bucket's 7 inputs with the flag at 3, and all 7 without
-/// it, where the width is `input_read_concurrency`, 32.
+/// flight: 3 of the bucket's 60 inputs with the flag at 3, 32 with it at 32,
+/// and all 60 without it, where the width is the server's default, 128.
 ///
-/// Fails against a flag that is parsed and not copied into the config.
+/// Fails against a flag that is parsed and not copied into the config, and
+/// against a default of `input_read_concurrency`, 32.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_metadata_read_flag_sets_the_width_of_a_units_small_reads() {
     let _serial = SERIAL.lock().await;
     capture();
     let hour = sealed_hour();
     for (name, flag, width) in [
-        ("unset", &[][..], u64::from(SMALL_INPUTS)),
+        ("unset", &[][..], u64::from(INPUTS)),
+        (
+            "thirty-two",
+            &["--maintain-metadata-read-concurrency", "32"][..],
+            32,
+        ),
         (
             "three",
             &["--maintain-metadata-read-concurrency", "3"][..],
@@ -743,7 +749,7 @@ async fn the_metadata_read_flag_sets_the_width_of_a_units_small_reads() {
     ] {
         let tenant = TenantId::new(format!("maintain-metadata-width-{name}-e2e"));
         let inner = MemoryStore::new();
-        publish_inputs(&inner, &tenant, 0, hour, SMALL_INPUTS).await;
+        publish_inputs(&inner, &tenant, 0, hour, INPUTS).await;
         let store = Arc::new(WatchedStore::new(inner, None));
         let scratch = tempfile::tempdir().expect("scratch dir");
         let mut flags = vec![
