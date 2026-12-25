@@ -3422,17 +3422,18 @@ pub struct QueryArgs {
     /// aggregates are all exact-typed, and whose every `logs` scan feeds an
     /// aggregate or a `DISTINCT` with no row limit between them, unless it
     /// groups by `ts` under an `ORDER BY ts LIMIT`. Every other statement, and
-    /// every other surface, keeps `--sql-partition-count`. Default when unset:
-    /// 64 on a host of exactly 16 cores, capped at 32 on a loopback store
-    /// endpoint, and the resolved `--sql-partition-count` on every other core
-    /// count.
+    /// every other surface, keeps `--sql-partition-count`. Default when unset,
+    /// with a derived `--sql-partition-count`: 64 on a host of exactly 16
+    /// cores, capped at 32 on a loopback store endpoint, and the resolved
+    /// `--sql-partition-count` on every other core count. An explicit
+    /// `--sql-partition-count` or `--fetch-concurrency` sets this count to the
+    /// same value.
     ///
     /// The 16-core value is logged at source `derived-16-cores`, or at
     /// `derived-loopback-cap` once capped at `LOOPBACK_SQL_PARTITION_COUNT_CAP`.
-    /// An explicit `--sql-partition-count` or `--fetch-concurrency` sets this
-    /// count to the same value, logged at source `sql-partition-count`. This
-    /// flag overrides all of them, is not capped, and can be combined with
-    /// either.
+    /// A value set by `--sql-partition-count` or `--fetch-concurrency` is
+    /// logged at source `sql-partition-count`. This flag overrides all of them,
+    /// is not capped, and can be combined with either.
     #[arg(long = "sql-aggregate-partition-count", value_name = "COUNT")]
     pub sql_aggregate_partition_count: Option<usize>,
 
