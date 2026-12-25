@@ -106,7 +106,8 @@ green run pays no extra serialization on its critical path. `check` and
   changes. Workspace-level (Cargo.toml, Cargo.lock, rust-toolchain.toml,
   .github, proto) always runs everything. Skipped required checks still
   satisfy branch protection. Mappings are conservative; when in doubt a
-  lane runs.
+  lane runs. A push of prose on top of a green pull request run skips them
+  all; see the green-run reuse amendment below.
 - Unify `check` on the `ci` profile: nextest already uses it; doctests
   move to `--profile ci`, collapsing one full compile configuration. The
   profile is now `ci-opt`; see the check on ci-opt amendment below.
@@ -487,3 +488,56 @@ runs on main only when a change reaches it. A failure that the area map does
 not route to its lane is found later, by the next change that reaches that
 lane or by a nightly workflow, and not at the queue. The pull request run had
 the same exposure already; the queue no longer adds a second, wider check.
+
+## Amendment: green-run reuse
+
+<!-- amendment-applies: sections="D4. Run less, share more" pointer="green-run reuse amendment" -->
+
+Dated 2026-12-25. Tracked in issue #5506.
+
+The docs-only filter classifies the whole pull request, so a push that fixes a
+sentence in a pull request with code reran the cargo lanes that had just
+passed. In a 14-day sample, 61 of 158 pull request pushes differed from the
+last green head only in Markdown or SVG. The filter already skipped 25 of them.
+
+### Decision
+
+On a new push to a pull request, the `changes` job reuses the pull request's
+last green run when only prose that no test reads changed since that run's
+head. It emits the outputs of a docs-only change, so every required check still
+reports. All of these must hold:
+
+- The run is the newest successful one of the same head repository and branch
+  in which `lint`, `check-shard` and the job of every area lane this head needs
+  ran and passed. A run that itself reused a result does not count.
+- Its commit is an ancestor of the new head, with the same merge base.
+- No newer run failed, and no newer cancelled or unfinished run has a failed
+  lane.
+- The base was never retargeted, and no other pull request used the branch.
+- Every changed file is `.md` or `.svg`, is not in the workflow's
+  `test_read_docs` list, and has a file name that appears in no `.rs` file. The
+  normative documents that set `formal_area` are in that list.
+
+Any other case, and any API or git error, runs the lanes. `merge_group` and
+`push` runs make no lookup. The `tla` models still run when the new prose is
+under `formal/`.
+
+Closing and reopening the pull request, "Re-run all jobs", or a change to any
+other file forces a full run.
+
+### Rejected alternatives
+
+- Workflow-level path filters: a required check of a workflow that a filter
+  skips stays pending, so the pull request cannot merge.
+- A published action that skips duplicate runs: it judges changed files by name
+  only, so it cannot see that a test reads a document, and it counts a run
+  whose lanes all skipped as green.
+- Reuse after a change to comments only: Rust doc comments hold doctests, and
+  some tests read source files as text, so a comment can change a result.
+
+### What is given up
+
+The reused result was tested against `main` as it was then. If `main` moved
+since, the pull request's checks do not show whether the two still work
+together. The merge queue tests the change against current `main`, in the lanes
+the change reaches.

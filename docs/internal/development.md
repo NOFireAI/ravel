@@ -49,7 +49,8 @@ scripts/gates.sh -p <crate>       # the crate and everything that depends on it
 lists what the script runs, its workspace form, and the documentation checks.
 A plain `cargo fmt`, `cargo clippy`, and `cargo test` list is not equivalent:
 it skips the `sql`, `flight-sql`, `esql` and other feature lanes. CI runs the
-full gates on every push.
+full gates on every push, except a push of prose; see
+[When CI skips the cargo lanes](#when-ci-skips-the-cargo-lanes).
 
 ## What CI does to keep those gates fast
 
@@ -84,3 +85,46 @@ jobs then do not each recompile the overlapping crates from scratch.
 
 You do not need sccache or nextest on your machine. `cargo check` and the gate
 list above are enough for the local loop.
+
+## When CI skips the cargo lanes
+
+The `changes` job in `.github/workflows/ci.yml` decides which lanes a run
+needs. It skips every cargo lane in two cases:
+
+- Every file the pull request changes is `.md` or `.svg`, or part of the TLA+
+  models. This applies in the merge queue too.
+- On a pull request only: the pull request already has a green run in which the
+  lanes ran, and the pushes since then changed only prose. The new run then
+  stands on that result.
+
+For the second case the job looks for the newest successful `ci` run of the
+same head repository and branch in which `lint`, `check-shard` and the job of
+every area lane the pull request needs now ran and passed. It reuses that run
+only when all of these hold:
+
+- That run's commit is an ancestor of the new head, with the same merge base. A
+  rebase, or a merge of `main` into the branch, means a full run.
+- No newer run of the branch failed. A cancelled run counts as failed when one
+  of its lanes had already failed.
+- Every file changed since that commit is `.md` or `.svg`, and none of them is
+  read by a test: not in the `test_read_docs` list in the workflow, and its
+  file name appears in no `.rs` file.
+- The pull request was never pointed at another base, and no other pull request
+  has used the branch.
+
+Everything else, and any API or git error, runs the lanes as before. A push to
+`main` and a merge queue run never look for an earlier run. `doc-scripts`,
+`actionlint` and `compat-tests` run every time, and the `tla` models run when
+the new prose is under `formal/`. The notice on the `changes` job names the run
+it reused.
+
+To force a full run, close and reopen the pull request, use "Re-run all jobs",
+or push a change to any other file.
+
+The reused result was tested against `main` as it was then. If `main` has moved
+since, the pull request's checks do not show whether the two still work
+together. The merge queue runs the lanes the change reaches on the merged tree,
+and that is the check against current `main`.
+
+A test that builds a Markdown path from parts, so that the file name appears in
+no `.rs` file, needs its document added to `test_read_docs`.
