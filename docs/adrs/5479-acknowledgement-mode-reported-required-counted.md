@@ -141,7 +141,7 @@ chosen the mode for this cluster, and say so where a person looks.
 `ravel_ingest_acknowledged_rows_lost_total`, by `signal` and `cause`,
 counts rows that were acknowledged in buffered mode and then dropped
 without reaching object storage, while the process is alive to count them.
-`cause` has ten values (eleven as it is built, and three cases overcount:
+`cause` has ten values (eleven as it is built, and some cases overcount:
 see the lost-row correction below). Nine are the cases the troubleshooting guide
 lists: `retry_exhausted`, `queue_deadline`, `hour_bound`,
 `stale_provisioning`, `input_rejected`, `gate_fault`, `shutdown_residue`,
@@ -349,11 +349,14 @@ refused after the 2xx, with no waiter to tell.
 | a log flush dropped for a stream-id collision | no, same counter |
 | a metrics hand-back whose merge at the target collides | no, same counter |
 | a buffered log write the buffer refuses to merge, at admission or at a hand-back's target | in lines, by `ravel_ingest_lines_refused_without_waiter_total`, which stays |
+| a columnar log hand-back whose split by stream fails, a path the code marks unreachable | no, it writes a log line only |
 
-### Three causes are upper bounds
+### Where the count is an upper bound
 
-The counter does not undercount a cause it lists. Three cases overcount,
-and the family's HELP text and the troubleshooting guide say so:
+At each cause the number added is the buffered rows of the unit that was
+dropped, which the tests under Tasks pin. Four cases add rows that were
+not lost or that no client saw acknowledged, and the family's HELP text
+and the troubleshooting guide say so:
 
 - `retry_exhausted`: a commit PUT whose reply was lost may have landed.
   Its rows are counted and are in the store.
@@ -361,6 +364,9 @@ and the family's HELP text and the troubleshooting guide say so:
   an error to the client. The shards that already took their part hold
   those rows as buffered. If one of them later drops them, they are counted
   under that drop's cause although the client was told.
+- A client that goes away after the enqueue completed and before the
+  response is written never sees the 2xx. The shard holds its rows as
+  buffered and counts them if it later drops them.
 - `shutdown_overrun`: a flush that was in flight when the timeout expired
   can still commit before the process exits.
 
@@ -373,8 +379,14 @@ also the size of the crash window in rows:
 acknowledged in buffered mode that are neither in object storage nor
 counted as lost. It rises before the enqueue that acknowledges the write.
 It falls in three places: when the commit that holds the rows is
-published, when a loss is counted, and when that enqueue fails, because
-then the client is told and the shard never took the rows. At an overrun
+published, when a loss is counted, and when that enqueue does not
+complete. The enqueue waits on a bounded mailbox inside the request, so it
+can end two ways without the shard taking the rows: it returns an error,
+or the request is dropped while it waits, as when the client disconnects.
+A guard taken with the rise lowers the gauge when it is dropped and is
+disarmed only by a completed enqueue, so both ways lower it. Tasks A3a to
+A3c each assert that the gauge returns to its earlier value for a failed
+enqueue and for a request dropped while the mailbox is full. At an overrun
 the server counts its value under `shutdown_overrun` and writes it in the
 ERROR line.
 
@@ -410,7 +422,9 @@ cause but `shutdown_overrun`, which A3d counts, and `merge_refused` for
 traces, which have no such refusal. A cause that a store failure produces
 is driven by a `FaultStore` fault whose counter is asserted. The others
 are driven by what produces them: the injected clock, the input, the
-provisioning view, the format floor or the compat record. Each test must
+provisioning view, the format floor, the compat record, the write gate's
+injected encode failure for `gate_fault`, and a teardown for
+`shutdown_residue`. Each test must
 fail against a counter that counts every row of a lost
 flush, one that counts flushes, one that treats a flush with no waiter as
 all buffered, and one that counts the rows of a strict waiter that received
