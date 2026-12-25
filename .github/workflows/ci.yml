@@ -16,7 +16,8 @@ env:
 # read-write GITHUB_TOKEN in the environment of every dependency build script
 # cargo runs. `contents: read` is what actions/checkout and the cargo lanes
 # need and nothing more. Jobs needing anything else declare it themselves:
-# `coverage` adds id-token: write for the Codecov OIDC upload. Nothing in this
+# `coverage` adds id-token: write for the Codecov OIDC upload, and `changes`
+# adds actions: read and pull-requests: read to look up earlier runs. Nothing in this
 # workflow writes an issue, a comment, a package or a release.
 #
 # Every checkout below carries `persist-credentials: false` for the same
@@ -51,9 +52,34 @@ jobs:
   # merge-base rather than the base branch tip, so commits landing on main
   # during an open PR don't get pulled into the changed-file list. Any file
   # outside `*.md` / `*.svg` flips this back to the normal full run.
+  #
+  # On a pull request, a push that adds only prose to a head that already has
+  # a green run takes the same docs-only path: see reuse_green_run below and
+  # docs/internal/development.md. merge_group and push runs never do.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # A job-level block replaces the workflow-level one, so contents is
+    # repeated.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    # For the check step, never expanded into its script: a fork chooses its
+    # branch name. On the job because
+    # scripts/guards/check-ci-lane-areas.test.sh reads that step's script from
+    # this file and expects `run: |` right after `- id: check`, and no blank
+    # line in the script.
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EVENT_ACTION: ${{ github.event.action }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+      HEAD_OWNER: ${{ github.event.pull_request.head.repo.owner.login }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      LABEL_K8S: ${{ contains(github.event.pull_request.labels.*.name, 'run-k8s') }}
+      LABEL_COVERAGE: ${{ contains(github.event.pull_request.labels.*.name, 'run-coverage') }}
     outputs:
       # docs_only skips every compiling job (ADR-0053 pre-D4 behaviour). The
       # four *_area outputs (ADR-0053 D4) narrow which lanes run within a
@@ -150,8 +176,9 @@ jobs:
           # even when it skips every compiling job. Running the suite on a
           # normative-doc change does not check the model still matches the
           # prose; it puts the suite in front of that change's reviewer.
+          formal_paths='^formal/|^scripts/check-tla\.sh$|^crates/ravel-object-store/|^crates/ravel-commit/|^crates/ravel-catalog/|^crates/ravel-ingest/|^crates/ravel-maintain/|^crates/ravel-agents-|^crates/ravel-fleet/|^crates/ravel-query/|^services/ravel-server/|^docs/object-store-contract\.md$|^docs/consistency-model\.md$|^docs/catalog-and-mvcc\.md$|^docs/deletion-and-gc\.md$|^docs/ingest\.md$'
           formal_area=false
-          if echo "$changed" | grep -qE '^formal/|^scripts/check-tla\.sh$|^crates/ravel-object-store/|^crates/ravel-commit/|^crates/ravel-catalog/|^crates/ravel-ingest/|^crates/ravel-maintain/|^crates/ravel-agents-|^crates/ravel-fleet/|^crates/ravel-query/|^services/ravel-server/|^docs/object-store-contract\.md$|^docs/consistency-model\.md$|^docs/catalog-and-mvcc\.md$|^docs/deletion-and-gc\.md$|^docs/ingest\.md$'; then
+          if echo "$changed" | grep -qE "$formal_paths"; then
             formal_area=true
           fi
           # docs/formal-only: every changed path is prose (.md/.svg), a TLA+
@@ -162,11 +189,150 @@ jobs:
             emit true false false false false "$formal_area" false false false false
             exit 0
           fi
+          # Markdown a Rust test or include_str! reads, plus the five normative
+          # documents in formal_paths: a change to one is a code change here.
+          test_read_docs='^README\.md$|^antithesis/store-contract/README\.md$|^benchmarks/agents/prereg\.md$|^deploy/metricsbench/README\.md$|^formal/tla/common/traceability\.md$|^docs/adrs/(1374-agent-mcp-server|README)\.md$|^docs/(architecture|catalog-and-mvcc|concepts|consistency-model|deletion-and-gc|esql-conformance|ingest|object-store-contract|otap-ingest|query-engine|sql-conformance)\.md$|^docs/guides/(caching|disaster-recovery|getting-started|ingest|kubernetes|observability|operations)\.md$|^docs/guides/operations/(configuration|deployment|troubleshooting)\.md$|^docs/reference/(http-api|mcp|ravel-cli-flags|ravel-server-flags)\.md$'
+          # GET into $RUNNER_TEMP/reuse.json. The two-minute budget keeps a slow
+          # API inside this job's timeout, so it costs a full run, not a red
+          # required check.
+          api_get() {
+            [ "$SECONDS" -lt 120 ] || return 1
+            curl -fsS --max-time 20 --retry 2 --retry-max-time 40 \
+              -o "$RUNNER_TEMP/reuse.json" \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Accept: application/vnd.github+json' "$@"
+          }
+          # True when every path in $1 is prose no skipped lane reads. grep
+          # exits 1 for "no match"; 0 and an error (2) both mean not inert. The
+          # basename search over the Rust sources catches a test that starts
+          # reading a document nobody added to the list above.
+          inert_docs() {
+            local rc=0
+            grep -qvE '\.(md|svg)$' <<< "$1" || rc=$?
+            [ "$rc" -eq 1 ] || return 1
+            rc=0
+            grep -qE "$test_read_docs" <<< "$1" || rc=$?
+            [ "$rc" -eq 1 ] || return 1
+            awk -F/ '{ print $NF }' <<< "$1" > "$RUNNER_TEMP/reuse-names" || return 1
+            rc=0
+            grep -rqF --include='*.rs' -f "$RUNNER_TEMP/reuse-names" . || rc=$?
+            [ "$rc" -eq 1 ]
+          }
+          # Emits the docs-only outputs and returns 0 when an earlier green run
+          # of this pull request covers this head. The arguments are emit's $2
+          # to $10: the areas the full path would run now. Returns 1 on any
+          # doubt, and the caller goes on to run those lanes. errexit is off in
+          # here (it is called from an `if`), so every command that can fail is
+          # checked.
+          reuse_green_run() {
+            [ "$GITHUB_EVENT_NAME" = pull_request ] || return 1
+            # Closing and reopening, or "Re-run all jobs", asks for a full run.
+            [ "$EVENT_ACTION" = synchronize ] && [ "$GITHUB_RUN_ATTEMPT" = 1 ] || return 1
+            [ -n "$HEAD_REF" ] && [ -n "$HEAD_SHA" ] && [ -n "$HEAD_REPO_ID" ] || return 1
+            [ -n "$HEAD_OWNER" ] && [ -n "$PR_NUMBER" ] || return 1
+            # The jobs that must have run and passed. A run whose lanes all
+            # skipped also concludes success, and so do its collectors (check,
+            # sql, flight-sql, features, tla, coverage), so these are the jobs
+            # that do the work. lint and check-shard stand for every job gated
+            # on docs_only alone.
+            local want="lint check-shard"
+            if [ "$2" = true ]; then want+=" sql-shard"; fi
+            if [ "$3" = true ]; then want+=" promql-difftest"; fi
+            if [ "$4" = true ]; then want+=" object-store-contract"; fi
+            if [ "$5" = true ]; then want+=" tla-models"; fi
+            if [ "$1" = true ] || [ "$6" = true ]; then want+=" features-agents"; fi
+            if [ "$7" = true ]; then want+=" sdk"; fi
+            if [ "$8" = true ]; then want+=" flight-sql-shard"; fi
+            if [ "$1" = true ] || [ "$9" = true ]; then want+=" features-mcp"; fi
+            if [ "$1" = true ] && [ "$LABEL_K8S" = true ]; then want+=" k8s-integration"; fi
+            if [ "$LABEL_COVERAGE" = true ]; then want+=" coverage-shard"; fi
+            local repo_api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
+            local base head_bases anchor_bases runs run anchor result delta rc formal
+            # The runs API names a run's branch, not its pull request or the
+            # base it tested. So no reuse when another pull request ever used
+            # this branch, or when this one was pointed at another base. A full
+            # page of events counts as doubt.
+            api_get -G "$repo_api/pulls" -d state=all -d per_page=100 \
+              --data-urlencode "head=$HEAD_OWNER:$HEAD_REF" || return 1
+            jq -e --arg n "$PR_NUMBER" 'length == 1 and (.[0].number | tostring) == $n' \
+              "$RUNNER_TEMP/reuse.json" > /dev/null || return 1
+            api_get "$repo_api/issues/$PR_NUMBER/events?per_page=100" || return 1
+            jq -e 'type == "array" and length < 100 and (any(.[]; .event
+              | startswith("base_ref_") or startswith("automatic_base_change_")) | not)' \
+              "$RUNNER_TEMP/reuse.json" > /dev/null || return 1
+            # The checkout is the pull request merged into its base.
+            [ "$(git rev-parse --verify -q 'HEAD^2')" = "$HEAD_SHA" ] || return 1
+            base=$(git rev-parse --verify -q 'HEAD^1') || return 1
+            head_bases=$(git merge-base --all "$base" "$HEAD_SHA") || return 1
+            api_get -G "$repo_api/actions/workflows/ci.yml/runs" \
+              --data-urlencode "branch=$HEAD_REF" -d event=pull_request \
+              -d per_page=50 || return 1
+            # Newest first. The branch filter also matches a same-named branch
+            # of another fork, hence the repository id.
+            runs=$(jq -r --arg repo "$HEAD_REPO_ID" --arg self "$GITHUB_RUN_ID" '
+              .workflow_runs | sort_by(.id) | reverse | .[]
+              | select(.event == "pull_request")
+              | select((.head_repository.id | tostring) == $repo)
+              | select((.id | tostring) != $self)
+              | "\(.id) \(.head_sha) \(if .status == "completed" then .conclusion else "unfinished" end)"
+              ' "$RUNNER_TEMP/reuse.json") || return 1
+            while read -r run anchor result; do
+              case "$result" in
+                success) ;;
+                cancelled | unfinished)
+                  # A later push cut this run short. A lane that had already
+                  # failed counts; the collectors do not, since they report
+                  # failure for a cancelled lane.
+                  api_get "$repo_api/actions/runs/$run/jobs?per_page=100" || return 1
+                  jq -e '.total_count == (.jobs | length) and (any(.jobs[];
+                    (.conclusion == "failure" or .conclusion == "timed_out")
+                    and (.name | IN("check", "sql", "flight-sql", "features",
+                      "tla", "coverage", "doc-scripts") | not)) | not)' \
+                    "$RUNNER_TEMP/reuse.json" > /dev/null || return 1
+                  continue ;;
+                # Red, or unknown, and newer than any green run: an older pass
+                # proves nothing.
+                *) return 1 ;;
+              esac
+              # A head from before a rebase is not an ancestor.
+              git merge-base --is-ancestor "$anchor" "$HEAD_SHA" 2> /dev/null || continue
+              # The merge base moves when main is merged into the branch. If
+              # that merge was then undone, the tree looks unchanged and the
+              # pull request reverts main.
+              anchor_bases=$(git merge-base --all "$base" "$anchor") || return 1
+              [ "$anchor_bases" = "$head_bases" ] || return 1
+              # --no-renames, so a source file renamed to .md shows its old name.
+              delta=$(git diff --no-renames --name-only "$anchor" "$HEAD_SHA") || return 1
+              [ -n "$delta" ] || return 1
+              inert_docs "$delta" || return 1
+              api_get "$repo_api/actions/runs/$run/jobs?per_page=100" || return 1
+              jq -e '.total_count == (.jobs | length)' "$RUNNER_TEMP/reuse.json" > /dev/null || return 1
+              # A matrix leg is "name (leg)"; a skipped matrix is the bare name.
+              if jq -e --arg want "$want" '
+                  .jobs as $jobs | $want | split(" ") | all(. as $w | $jobs | any(
+                    (.name == $w or (.name | startswith($w + " (")))
+                    and .conclusion == "success"))' "$RUNNER_TEMP/reuse.json" > /dev/null; then
+                formal=true
+                rc=0
+                grep -qE "$formal_paths" <<< "$delta" || rc=$?
+                if [ "$rc" -eq 1 ]; then formal=false; fi
+                echo "::notice::only prose changed since $anchor, whose run $run passed ($want); skipping compiling jobs"
+                emit true false false false false "$formal" false false false false
+                return 0
+              fi
+              # That run skipped a needed lane, as a run that reused an earlier
+              # result does. Look further back.
+            done <<< "$runs"
+            return 1
+          }
           # Workspace-level paths change the build for every crate, so they
           # force every area true: the root manifests, the lockfile, the
           # toolchain pin, anything under .github/ (CI itself), and anything
           # under proto/ (regenerates types every crate can depend on).
           if echo "$changed" | grep -qE '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml)$|^\.github/|^proto/'; then
+            if reuse_green_run true true true true true true true true true; then
+              exit 0
+            fi
             echo "::notice::workspace-level change, running every area"
             emit false true true true true true true true true true
             exit 0
@@ -284,6 +450,9 @@ jobs:
             agents_area=true
             flight_sql_area=true
             mcp_area=true
+          fi
+          if reuse_green_run "$server_or_operator" "$sql_area" "$promql_area" "$object_store_area" "$formal_area" "$agents_area" "$sdk_area" "$flight_sql_area" "$mcp_area"; then
+            exit 0
           fi
           echo "::notice::areas server_or_operator=$server_or_operator sql=$sql_area promql=$promql_area object_store=$object_store_area formal=$formal_area agents=$agents_area sdk=$sdk_area flight_sql=$flight_sql_area mcp=$mcp_area"
           emit false "$server_or_operator" "$sql_area" "$promql_area" "$object_store_area" "$formal_area" "$agents_area" "$sdk_area" "$flight_sql_area" "$mcp_area"
@@ -516,6 +685,11 @@ jobs:
       # Changelog fragments under changelog.d/ are folded into CHANGELOG.md
       # before a release tag is cut (issue #2323). Validating them here makes
       # a malformed fragment fail at its pull request, not at release time.
+      # The `changes` job's reuse of an earlier green run, against a stubbed
+      # API and throwaway repositories. Here and not in `lint`, which a run
+      # that reuses a result skips.
+      - name: Green-run reuse cases
+        run: bash scripts/guards/ci-reuse-green-run.test.sh
       - name: Changelog fragment assembler cases (issue #2323)
         run: bash scripts/changelog-assemble.test.sh
       - name: Changelog fragments are well formed (issue #2323)

@@ -217,7 +217,7 @@ These pages are outside the user manual. They are held to the same currency
 rule as every other page.
 
 - [internal/development.md](internal/development.md): the local iteration
-  loop, the gate list, and how CI shares build work.
+  loop, the gate list, how CI shares build work, and when it skips lanes.
 - [internal/dev-in-brig.md](internal/dev-in-brig.md): Claude Code on Ravel
   inside a Brig sandbox, with credentials kept on the host.
 - [internal/clickbench.md](internal/clickbench.md): running the public
