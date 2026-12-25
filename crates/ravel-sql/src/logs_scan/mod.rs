@@ -65,15 +65,16 @@
 //! A segment at or under [`LogSegmentFetcher::plan_whole_object_bound`] (the
 //! larger of the block-range threshold and the projection break-even) is not
 //! planned when the scan holds at least `target_partitions` such segments
-//! relevant to the query window (ADR-2677 decision 2,
+//! relevant to the query window, or holds one and carries a limit below the
+//! rows of such segments (ADR-2677 decision 2 and its limited-scan amendment,
 //! [`LogSegmentFetcher::plans_segment`], [`skips_sub_bound_plans`]): the plan
 //! pass issues no read for it beyond the KEY_IDX probe below,
 //! [`PlanCounts::publish`] publishes it as one unit, and the partition that
 //! takes that unit opens it with one
 //! whole-object read and prunes blocks from the directory that read already
 //! holds, unless the wanted-bytes rule ([`wanted`]) range-reads it. With
-//! fewer such segments, every segment takes the plan-then-stripe
-//! route described here, except on the threshold route of ADR-5173 (a
+//! fewer such segments and no such limit, every segment takes the
+//! plan-then-stripe route described here, except on the threshold route of ADR-5173 (a
 //! confirmed `ts` TopK with a read cache wired), where such a segment is
 //! unplanned at every partition count: its unit is tested on its catalog span
 //! when a partition takes it, and a plan would read it whole before the TopK
@@ -1670,13 +1671,17 @@ pub struct LogsScanExec {
     /// [`LogsLimitHint`] when only pass-through nodes sit between them and no
     /// TopK sits above. Unlike [`Self::fetch`] it never truncates output or
     /// stops a partition: the filter above is inexact, so the scan cannot know
-    /// how many of its rows the filter keeps. It only tells the whole-segment
+    /// how many of its rows the filter keeps. It tells the whole-segment
     /// fast path that the query may stop early, so the serve-if-fits verdict's
     /// directory reads are not awaited before the first open
-    /// ([`fast_path_verdict_future`]). Pinned by
+    /// ([`fast_path_verdict_future`]), and the plan pass that a limit below
+    /// the sub-bound segments' rows needs no plan of them
+    /// ([`skips_sub_bound_plans`]). Pinned by
     /// `the_hint_does_not_truncate_a_scan_whose_filter_drops_most_rows` and
     /// `a_like_limit_scan_skips_the_verdict_and_a_topk_keeps_it` in
-    /// `tests/logs_limit_hint.rs`.
+    /// `tests/logs_limit_hint.rs`, and by
+    /// `limited_scan_reads_no_whole_object_in_plan` in
+    /// `tests/logs_limit_route.rs`.
     limit_hint: Option<usize>,
     /// A dynamic filter pushed into this scan whose leading child is `ts`
     /// (ADR-2677 decision 6), kept for its `ts` threshold and never applied
@@ -3482,6 +3487,12 @@ impl LogsScanExec {
         Ok(relevant)
     }
 
+    /// The rows this scan's `LIMIT` needs, when it carries one: its pushed
+    /// fetch, or its limit hint when it has no fetch.
+    fn row_limit(&self) -> Option<usize> {
+        self.fetch.or(self.limit_hint)
+    }
+
     /// Record what this scan carried and the route it took, once per scan
     /// whichever partition executes first ([`Self::route_recorded`]).
     /// `fast_path` is the answer of [`Self::whole_segment_fast_path`]. A scan
@@ -4233,6 +4244,7 @@ impl ExecutionPlan for LogsScanExec {
                     self.target_partitions,
                     self.stripe_blocks,
                     self.topk_direction(),
+                    self.row_limit(),
                     blocks.plan_init_elapsed.clone(),
                     self.metrics.clone(),
                 );

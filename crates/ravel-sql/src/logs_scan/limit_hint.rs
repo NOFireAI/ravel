@@ -17,7 +17,8 @@ use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 /// it further. The scan's own `fetch` is an exact per-partition
 /// cap and cannot be set below an inexact filter, so this rule copies the
 /// filter's fetch into the scan's separate `limit_hint`, which never truncates
-/// output and only spares the whole-segment fast path its verdict.
+/// output. It spares the whole-segment fast path its verdict and is the limit
+/// `skips_sub_bound_plans` compares with the sub-bound segments' rows.
 ///
 /// Pass-through nodes are those that neither reorder, drop nor aggregate
 /// rows: `ProjectionExec`, `CooperativeExec`, and a round-robin

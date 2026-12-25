@@ -1504,7 +1504,12 @@ reads such an object whole in one GET regardless, so planning it costs a second
 read rather than saving one when the scan's carry does not hold it. The scan
 decides once, over its whole segment list, before any partition starts: when it
 holds at least as many such segments relevant to the query window as it has
-target partitions, none of them is planned. The plan pass issues no read for
+target partitions, none of them is planned. One such segment is enough when the
+scan carries a pushed fetch or a limit hint below the summed row counts those
+segments have in the catalog (ADR-2677, limited-scan amendment;
+`limited_scan_reads_no_whole_object_in_plan` in
+`crates/ravel-sql/tests/logs_limit_route.rs`): the scan may end before it reads
+them all. The plan pass issues no read for
 them and they are not counted in `plan_full_reads`, `PlanCounts::units`
 publishes each as one unit, the one partition that takes it opens it with one whole-object GET
 (or a probe and ranges, under the wanted-bytes rule below, off by default)
@@ -1514,7 +1519,10 @@ open. `LogsScanExec` publishes `segments_unplanned` with the count, which
 `/api/v1/sql` renders as `stats.pruning.unplannedSegmentsOpened`. The TopK
 threshold skip applies to such a segment before the open, so a skipped one is
 not read. With a read cache wired, these segments are not striped across
-partitions. When the scan holds fewer such segments than target partitions,
+partitions. So a small `LIMIT` with a rare predicate, over fewer such segments
+than partitions, reads every one of them and decodes each on one partition
+(`a_rare_predicate_under_a_limit_opens_each_segment_once_unplanned`). When the
+scan holds fewer such segments than target partitions and no such limit,
 every segment keeps the planned route described above, unless the scan is on
 the threshold route of ADR-5173 (the next paragraph): an unplanned segment
 has one owner, so routing them unplanned would leave partitions idle that the
@@ -1629,7 +1637,8 @@ for each such segment the bound does not exclude and none for one it does,
 on a scan with twelve partitions and eight such segments, and
 `a_keyed_plan_on_the_route_reads_no_blocks_byte` pins that the plan pass of a
 `has_word` statement and of a keyed one reads no BLOCKS byte beyond a suffix
-probe there. Off the route the count stands: a statement with no `ORDER BY`, a
+probe there. Off the route the count stands for a scan with no limit below
+those segments' rows: a statement with no `ORDER BY` and no `LIMIT`, a
 TopK on another column, a TopK the scan does not confirm, and a `ts` TopK with
 no read cache plan those eight segments at twelve partitions
 (`without_a_topk_the_count_rule_stands`). On the route, a scan with one or more
@@ -5703,7 +5712,8 @@ and block-level reported independently:
   bound, relevant to the query window and not pruned by the tier-2 router.
 - `subBoundNeeded`: per statement, the sum over the scans that held such a
   segment of the count each needed to skip its plans: its target partitions,
-  or 1 on the threshold route of ADR-5173.
+  or 1 on the threshold route of ADR-5173 and for a scan whose pushed fetch or
+  limit hint is below the summed rows of those segments.
 - `subBoundPlansSkipped`: per statement, the logs scans whose comparison
   skipped the plans of those segments.
 - `subBoundPlansKept`: per statement, the logs scans that held at least one
@@ -9043,7 +9053,8 @@ the flag.
   (`the_decoded_set_estimate_matches_heap_bytes_per_kind` in
   `crates/ravel-logseg/src/reader.rs`). A scan that leaves a sub-bound
   segment unplanned does not fit
-  (`a_scan_that_skips_sub_bound_plans_is_withheld`). The whole-segment
+  (`a_scan_that_skips_sub_bound_plans_is_withheld`), a limited scan among them
+  (`a_limited_scan_that_skips_sub_bound_plans_is_withheld`). The whole-segment
   fast path runs no plan pass, so it makes the same estimate and verdict
   itself, once per scan before any partition opens a segment, from each
   relevant segment's directories read once through the read cache and

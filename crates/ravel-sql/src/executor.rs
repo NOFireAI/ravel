@@ -1882,7 +1882,9 @@ pub struct LogsPlanRoute {
     /// Sub-bound segments the scans compared with `sub_bound_needed`.
     pub sub_bound_segments: u64,
     /// The count each scan needed to open its sub-bound segments unplanned: 1
-    /// on the threshold route of ADR-5173, its target partitions otherwise.
+    /// on the threshold route of ADR-5173 and for a scan whose fetch or limit
+    /// hint is below the rows of its sub-bound segments, its target partitions
+    /// otherwise.
     pub sub_bound_needed: u64,
     /// Scans that had enough sub-bound segments and skipped their plans.
     pub sub_bound_plans_skipped: u64,

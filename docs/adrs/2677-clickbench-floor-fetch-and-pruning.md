@@ -145,7 +145,7 @@ bounded `list_after` per shard on an empty prefix. A hot q1 goes from one
 ### 2. A segment is read once: no plan phase for an object the scan reads whole anyway
 
 The plan phase exists to decide which blocks of an object to range-read.
-It gates on `plan_whole_object_bound()` (`log_fetcher.rs:1393-1396`: the
+It gates on `plan_whole_object_bound()` (`log_fetcher.rs:2112-2115`: the
 larger of `block_range_threshold` and the effective projection break-even,
 which differ only under `cost-based`). An object at or under that bound is
 read whole by the scan whatever the plan says, so planning it is a
@@ -154,7 +154,8 @@ segment at or under `plan_whole_object_bound()` is not planned (narrowed to
 scans that hold at least as many such segments as target partitions: see the
 partition-count amendment below; under a confirmed `ts` TopK with a read
 cache wired the count does not apply: see the threshold-route text below;
-off that route, a later such segment is probed and range-read when the bytes
+nor does it to a scan whose limit is below the rows of such segments: see the
+limited-scan amendment below; off the threshold route, a later such segment is probed and range-read when the bytes
 the scan wants from it pay for the extra requests: see the wanted-bytes
 amendment below).
 The scan
@@ -460,7 +461,8 @@ at the core-derived permit count.
   the requests.
 - Segments at or under `plan_whole_object_bound()` no longer run a plan phase
   when the scan holds at least as many of them as target partitions (see the
-  partition-count amendment below); the accounting
+  partition-count amendment below), or holds one and has a limit below their
+  rows (see the limited-scan amendment below); the accounting
   `plan` bucket drops to the probe-and-stats cost for those segments, and
   `docs/query-engine.md`'s description of the planned route says which
   segments it covers.
@@ -662,10 +664,12 @@ Refs: #2682.
 Task T4 narrowed decision 2's rule. A SQL logs scan opens its segments at
 or under `plan_whole_object_bound()` unplanned only when it holds at least
 as many of them, relevant to the query window, as it has target
-partitions. With fewer, every segment keeps the planned route. The count
+partitions. With fewer, every segment keeps the planned route (narrowed to
+scans with no limit below those segments' rows: see the limited-scan
+amendment below). The count
 is taken once per scan over its whole segment list, so every partition
 routes a segment the same way (`skips_sub_bound_plans` in
-`crates/ravel-sql/src/logs_scan.rs`). A scan on the threshold route of
+`crates/ravel-sql/src/logs_scan/plan.rs`). A scan on the threshold route of
 ADR-5173 leaves such a segment unplanned at every partition count: see the
 threshold-route text below.
 
@@ -790,7 +794,8 @@ segment leaves none idle, and planning it would read it whole before the
 TopK has a threshold that could skip it. It is one unit, read whole at most
 once, and skipped when the bound a take reads excludes its catalog span.
 Decision 2 and the bound are unchanged; off that route the partition-count
-rule stands as written, with its tests.
+rule stands as written, with its tests (since narrowed for a limited scan:
+see the limited-scan amendment below).
 
 Two limits on that paragraph, which is ADR-5173's text. The shared queue
 decides which partition takes a unit, not how many units there are: a scan
@@ -1056,3 +1061,86 @@ fetcher's call into the store stack, so under `--store-scheduling` it includes
 the wait for a permit, which an extra request pays as well. Until a GET is
 measured the figures are the store cost profile's, whose request price also
 decides wherever that profile bills bytes.
+
+## Amendment (2026-12-25): a limited scan needs one sub-bound segment, not one per partition, to skip the plan
+
+<!-- amendment-applies: sections="2. A segment is read once: no plan phase for an object the scan reads whole anyway|Consequences|Amendment (2026-10-11): sub-bound segments skip the plan only when they fill the partitions|Amendment (2026-12-15): on the threshold route of ADR-5173 a segment at or under the bound is unplanned at every partition count" pointer="limited-scan amendment" -->
+
+Refs: #5467, ADR-5480 decision 3.
+
+This is the limited-scan amendment. It narrows the partition-count rule of
+the 2026-10-11 amendment, which planned every sub-bound segment of a scan that
+held fewer of them than partitions, even when a small `LIMIT` could end the
+scan after a few of them.
+
+### What was measured
+
+One m8gd.4xlarge, the kept 1B tenant, 32 GET permits, cold tries (source:
+issue #5467, comment 8065402282). The statement is Q81, which selects one
+service's rows over 30 minutes with `LIMIT 100`. It holds 28 sub-bound
+segments, and its scan carries a limit hint.
+
+| partitions | needed | plans | plan whole-object bytes | GETs | wire MB | seconds |
+|---|---|---|---|---|---|---|
+| 16 | 16 | skipped | 0 | 21 | 1.9 to 4.0 | 0.16 to 0.19 |
+| 24 | 24 | skipped | 0 | 29 | 5.5 to 6.2 | 0.18 to 0.21 |
+| 32 | 32 | kept | 260,507,602 | 61 | 261.0 | 0.31 to 0.32 |
+
+32 is the derived partition count on a 16-core host. In the same run Q76,
+with 6 such segments, read 46,036,786 plan whole-object bytes, and Q80, with
+1, read 2,787,983. These figures are from before this amendment; the rule
+below has not been measured on that host.
+
+### The rule
+
+Off the threshold route, a scan needs one sub-bound segment to skip the plans
+of all of them, as on that route, when both of these hold:
+
+- it carries a pushed fetch or a limit hint of `n` rows;
+- `n` is less than the summed `SegmentRef::sample_count` of the sub-bound
+  segments the rule counts. A segment whose count is 0 adds 0.
+
+Every other scan off the threshold route still needs as many such segments as
+it has target partitions: a full scan, an aggregate, and a limited scan whose
+limit is at least those rows. In a scan made only of sub-bound segments such
+a limit cannot end the scan before every one of them is read, so skipping
+their plans would save no bytes and would cost the block striping the
+partition-count rule exists for.
+
+The comparison is in `skips_sub_bound_plans`
+(`crates/ravel-sql/src/logs_scan/plan.rs`), and `subBoundNeeded` reports the
+count it used. What followed the skip before still follows it: a keyed scan
+probes the KEY_IDX of each such segment above the block-range threshold, each
+segment is one unit with one owner, and a scan with a `Contains` arm is not
+served from the decoded cache (ADR-3326).
+
+### The accepted cost
+
+An unplanned segment has one owner partition. A statement with a small limit
+and a rare predicate, over fewer sub-bound segments than partitions, still
+reads every one of those segments, because the limit never fills. Each is now
+decoded by one partition, where before its row groups were striped across
+partitions when a read cache was wired. The scan cannot tell this statement from
+Q81 before it reads: the catalog gives it the segments' rows, not how many of
+them match.
+
+A second cost is in the decoded cache. The skip is one verdict for the whole
+scan, and a scan that skips is not served from the decoded cache (ADR-3326).
+So a limited scan with a `Contains` arm over many segments above the bound
+and one sub-bound segment, which kept its plan before and could be served, is
+now withheld when its limit is below that one segment's rows. A repeat of
+such a statement decodes again where it was served before.
+
+### Tests
+
+In `crates/ravel-sql/tests/logs_limit_route.rs`:
+
+- `limited_scan_reads_no_whole_object_in_plan`: 28 segments at 16, 24 and 32
+  partitions, with the limit as a hint and as a pushed fetch.
+- `limit_at_or_above_segment_rows_keeps_the_plan`: one row below, at, and one
+  above the segments' rows.
+- `the_limit_is_compared_with_the_sub_bound_rows_only`: a segment above the
+  bound does not count.
+- `a_full_scan_and_an_aggregate_keep_the_plan`.
+- `a_rare_predicate_under_a_limit_opens_each_segment_once_unplanned`: the
+  accepted cost.

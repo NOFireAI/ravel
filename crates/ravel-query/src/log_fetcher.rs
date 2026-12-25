@@ -2121,9 +2121,9 @@ impl LogSegmentFetcher {
     /// the object once through
     /// [`scan_whole_accounted_with_tenant`](Self::scan_whole_accounted_with_tenant),
     /// which prunes blocks from the directories that one read holds. This is
-    /// the per-segment size test only: the SQL logs scan skips the plan for
-    /// these segments only when it holds at least as many of them as target
-    /// partitions, and plans them otherwise. For a query with [`KeyEquals`]
+    /// the per-segment size test only: the SQL logs scan decides for the whole
+    /// scan whether to skip the plan for these segments, and plans them
+    /// otherwise. For a query with [`KeyEquals`]
     /// arms that scan probes the KEY_IDX of each skipped segment above
     /// [`Self::block_range_threshold`] first
     /// ([`probe_segment_keyed`](Self::probe_segment_keyed)) and opens it only
