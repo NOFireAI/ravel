@@ -368,6 +368,27 @@ in `crates/ravel-maintain/src/audit_retention.rs`).
    The record carries no window because the ticket does not carry one;
    recording it would change the ticket encoding, which this amendment does
    not do.
+10. **Each table records the catalog HEAD its own resolve read.**
+    `query.objects.<table>.head` is the identity the resolve reports for the
+    HEAD it decoded: `SnapshotParts::head` on the lanes that take the parts
+    for their key-index routes (SQL `logs` and `spans`, and the metrics that a
+    PromQL instant or range query reads), and the value that
+    `Catalog::resolve_pruned_with_head_timed` returns on every other lane.
+    Recording it adds no store request and no charge to the catalog's memory
+    budget. A SQL `logs` or `spans` lane whose parts are refused their charge
+    resolves again without them, as it did before, and reports the HEAD of
+    that second resolve. The value is `none` in each of these cases, which the
+    catalog does not tell apart:
+    - the signal has no HEAD: `alerts` and `audit` are never folded, and
+      another signal has none before its first fold;
+    - the HEAD could not be read or decoded, or names another signal;
+    - the catalog's HEAD cache holds an earlier `NotFound`, which it does for
+      `head_cache_ttl`, so a first fold can go unseen for that long;
+    - the window holds no ingest hour, so the resolve read no HEAD.
+
+    A table that one call resolved more than once, from different HEADs, has
+    its head unknown. So has every Flight SQL table, since the ticket does not
+    carry it.
 
 SQL queries over HTTP, the trace lookup `GET /api/traces/{trace_id}`, which
 runs as one, ES|QL statements and the SQL an MCP tool call runs fill the

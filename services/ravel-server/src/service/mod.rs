@@ -264,10 +264,6 @@ pub struct QueryService {
     /// service submits (ADR-3541). Set per request by
     /// [`Self::with_audit_subject`]; `None` writes no subject attributes.
     audit_subject: Option<AuditSubject>,
-    /// The budgets a receipt records as requested, for a transport whose
-    /// requests carry budgets it filled in itself
-    /// (`with_requested_budgets`). `None` records the request's own.
-    requested_budgets: Option<ravel_query::RequestBudgets>,
 }
 
 impl QueryService {
@@ -289,6 +285,7 @@ impl QueryService {
                 cost_recorder,
                 usage_sink,
                 audit_sink,
+                requested_budgets: None,
             },
             clock,
             engine: None,
@@ -299,7 +296,6 @@ impl QueryService {
             #[cfg(feature = "sql")]
             describe: None,
             audit_subject: None,
-            requested_budgets: None,
         }
     }
 
@@ -384,14 +380,14 @@ impl QueryService {
         self
     }
 
-    /// This service, recording `budgets` as what the caller asked for on the
-    /// receipt of every statement this layer builds one for. A transport that
-    /// clamps before it builds its request sets it, with every field `None` for a caller
-    /// that named no budget. It changes the record only: a statement still
-    /// runs under its own request's budgets.
+    /// This service, recording `budgets` as what the caller asked for on every
+    /// receipt that has budgets ([`QueryControls::requested_budgets`]). A
+    /// transport that clamps before it builds its request sets it, with every
+    /// field `None` for a caller that named no budget. It changes the record
+    /// only: a statement still runs under its own request's budgets.
     #[cfg(feature = "mcp")]
     pub(crate) fn with_requested_budgets(mut self, budgets: ravel_query::RequestBudgets) -> Self {
-        self.requested_budgets = Some(budgets);
+        self.controls.requested_budgets = Some(budgets);
         self
     }
 
@@ -565,7 +561,7 @@ impl QueryService {
         });
 
         let run = receipt::Run::over_request(
-            self.requested_budgets.as_ref(),
+            self.controls.requested_budgets.as_ref(),
             receipt::enforced(&EffectiveBudgets::from_ceiling(state.engine.config())),
         );
         // The gate is decided before the record, so the record says what the
@@ -665,7 +661,7 @@ impl QueryService {
 
         let ceilings = receipt::enforced(&EffectiveBudgets::from_ceiling(&state.engine_config));
         let run = receipt::Run::over_request(
-            self.requested_budgets.as_ref(),
+            self.controls.requested_budgets.as_ref(),
             BudgetFigures {
                 // An exemplar read never checks the scanned-bytes budget.
                 bytes: None,
@@ -889,7 +885,7 @@ impl QueryService {
             .ok_or_else(|| ServiceError::unsupported_surface("SQL"))?;
 
         let permit = self.controls.admit()?;
-        let requested_budgets = self.requested_budgets.or(request.budgets);
+        let requested_budgets = self.controls.requested_budgets.or(request.budgets);
         let request = &self.clamped_sql_request(state, request);
         let live = ravel_sql::LiveAccounting::new();
         let guard = self
@@ -1064,7 +1060,7 @@ impl QueryService {
 
         let audit_started = std::time::Instant::now();
         let receipt = if self.controls.audit_sink.records() {
-            let requested = self.requested_budgets.or(query.request.budgets);
+            let requested = self.controls.requested_budgets.or(query.request.budgets);
             let run = receipt::Run {
                 // A `ROW` statement, and one that ended before binding fixed
                 // its window, has none.
@@ -1147,7 +1143,7 @@ impl QueryService {
             .ok_or_else(|| ServiceError::unsupported_surface("SQL"))?;
 
         let _permit = self.controls.admit()?;
-        let requested_budgets = self.requested_budgets.or(request.budgets);
+        let requested_budgets = self.controls.requested_budgets.or(request.budgets);
         let request = &self.clamped_sql_request(state, request);
         // An explain resolves a snapshot, so it spends store requests and is
         // accounted like any other read.

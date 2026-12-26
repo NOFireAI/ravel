@@ -141,6 +141,7 @@ impl AppState {
             cost_recorder: Arc::clone(&self.cost_recorder),
             usage_sink: Arc::clone(&self.usage_sink),
             audit_sink: Arc::clone(&self.audit_sink),
+            requested_budgets: None,
         }
     }
 

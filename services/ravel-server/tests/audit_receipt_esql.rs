@@ -73,6 +73,7 @@ async fn an_esql_statement_records_the_object_set_it_read() {
             ("objects.digest", logs.as_str()),
             ("objects.logs.count", "2"),
             ("objects.logs.digest", logs.as_str()),
+            ("objects.logs.head", "none"),
         ]
     );
     assert_eq!(record["query.window.basis"], "statement");
@@ -87,7 +88,7 @@ async fn an_esql_statement_records_the_object_set_it_read() {
     assert_eq!(record["query.result.digest.rows"], "3");
     assert_eq!(record["query.result.unstable"], "unordered_limit");
     assert!(record.contains_key("query.fingerprint"), "{record:?}");
-    assert_eq!(unknown(&record), ["objects.logs.head"]);
+    assert!(unknown(&record).is_empty(), "{record:?}");
 }
 
 /// With no bounds in the request, the recorded window is the one the

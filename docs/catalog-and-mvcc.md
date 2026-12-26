@@ -4281,8 +4281,10 @@ is below the window, is reported too
 (`a_head_that_served_no_segment_is_still_reported`). There is none when the
 resolve got no usable HEAD: the signal has never been folded, the HEAD does not
 decode (`an_unfolded_signal_reports_no_head`), or the first HEAD GET fails
-(`a_failed_first_head_get_reports_no_head`). The entry points that return no
-parts do not report it, and nothing records it yet.
+(`a_failed_first_head_get_reports_no_head`). Of the entry points that return no
+parts, `Catalog::resolve_pruned_with_head_timed` alone reports it, and it
+charges the memory budget nothing for it
+(`a_resolve_without_parts_reports_the_same_head_and_reserves_nothing_for_it`).
 
 `SegmentRef.declared_column_stats` is filled on every catalog route
 (ADR-0873 decision 4): from the commit record for a listed or token-resolved

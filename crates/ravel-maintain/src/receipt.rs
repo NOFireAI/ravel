@@ -29,6 +29,7 @@
 //! - `query.objects.count`
 //! - `query.objects.<table>.digest`
 //! - `query.objects.<table>.count`
+//! - `query.objects.<table>.head`
 //! - `query.erasure.digest`
 //! - `query.erasure.count`
 //! - `query.coverage`
@@ -55,6 +56,7 @@
 
 use std::sync::Arc;
 
+use ravel_catalog::{HeadIdentity, SnapshotParts};
 use ravel_logseg::AttrValue;
 use ravel_types::TenantHash;
 
@@ -152,12 +154,42 @@ impl std::fmt::Debug for TenantReceiptKeys {
     }
 }
 
-/// A set of data objects a statement read: the digest of their keys and how
-/// many there are.
+/// The catalog HEAD one signal table's resolve read,
+/// `query.objects.<table>.head`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogHead {
+    /// The resolve read no usable HEAD, so it listed every object it returned:
+    /// what [`SnapshotParts::head`] reports as `None`.
+    None,
+    Read(HeadIdentity),
+}
+
+impl CatalogHead {
+    /// The HEAD behind `parts`, which has to be the value a resolve returned:
+    /// one rebuilt with [`SnapshotParts::new`] has dropped it.
+    pub fn of(parts: &SnapshotParts) -> Self {
+        parts
+            .head()
+            .map_or(CatalogHead::None, |head| CatalogHead::Read(*head))
+    }
+
+    fn render(self) -> String {
+        match self {
+            CatalogHead::None => "none".to_string(),
+            CatalogHead::Read(head) => head.to_string(),
+        }
+    }
+}
+
+/// A set of data objects a statement read: the digest of their keys, how many
+/// there are, and the catalog HEAD behind them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObjectSet {
     pub digest: [u8; 32],
     pub count: u64,
+    /// The HEAD the resolve that returned the set read. `None` when the
+    /// surface cannot tell, and for a set that is not one table's.
+    pub head: Option<CatalogHead>,
 }
 
 impl ObjectSet {
@@ -168,7 +200,15 @@ impl ObjectSet {
         ObjectSet {
             digest: hash_object_keys(&keys),
             count: keys.len() as u64,
+            head: None,
         }
+    }
+
+    /// This set as returned by a resolve that read `head`.
+    #[must_use]
+    pub fn read_from(mut self, head: Option<CatalogHead>) -> Self {
+        self.head = head;
+        self
     }
 }
 
@@ -680,8 +720,11 @@ impl QueryReceipt {
                         &format!("objects.{table}.count"),
                         entry.objects.count.to_string(),
                     );
-                    // No surface reports the HEAD a resolve read yet.
-                    out.unknown(format!("objects.{table}.head"));
+                    out.known(
+                        &format!("objects.{table}.head"),
+                        entry.objects.head,
+                        CatalogHead::render,
+                    );
                 }
             }
             None => out.unknown("objects.tables"),
@@ -1003,6 +1046,7 @@ mod tests {
         ObjectSet {
             digest: [byte; 32],
             count,
+            head: None,
         }
     }
 
@@ -1016,7 +1060,7 @@ mod tests {
                     .into_iter()
                     .map(|table| TableObjects {
                         table,
-                        objects: set(2, 3),
+                        objects: set(2, 3).read_from(Some(CatalogHead::None)),
                     })
                     .collect(),
             ),
@@ -1083,6 +1127,7 @@ mod tests {
             ("query.objects.count", "7".to_string()),
             ("query.objects.logs.digest", "02".repeat(32)),
             ("query.objects.logs.count", "3".to_string()),
+            ("query.objects.logs.head", "none".to_string()),
             ("query.erasure.digest", format!("v1:{}", "04".repeat(16))),
             ("query.erasure.count", "1".to_string()),
             ("query.coverage", "partial".to_string()),
@@ -1125,16 +1170,8 @@ mod tests {
         }
         assert_eq!(
             unknown(&attrs),
-            [
-                "fingerprint",
-                "objects.alerts.head",
-                "objects.audit.head",
-                "objects.logs.head",
-                "objects.samples.head",
-                "objects.spans.head",
-                "result.key_id",
-            ],
-            "only the sink's two fields and the HEADs no surface reports yet"
+            ["fingerprint", "result.key_id"],
+            "only the sink's two fields"
         );
     }
 
@@ -1339,10 +1376,11 @@ mod tests {
             .take_while(|line| line.starts_with("//! - `"))
             .filter_map(|line| line.split('`').nth(1).map(str::to_string))
             .collect();
-        assert_eq!(documented.len(), 29, "{documented:?}");
+        assert_eq!(documented.len(), 30, "{documented:?}");
 
         let pooled = QueryReceipt {
             cost: Some(ReceiptCost::Pooled(RequestFigures::default())),
+            strategy: None,
             ..full()
         };
         let mut written = std::collections::BTreeSet::new();

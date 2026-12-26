@@ -232,6 +232,11 @@ pub struct QueryControls {
     pub cost_recorder: Arc<dyn QueryCostRecorder>,
     pub usage_sink: Arc<dyn QueryUsageSink>,
     pub audit_sink: Arc<dyn QueryAuditSink>,
+    /// The budgets a receipt records as requested, for a transport whose
+    /// requests carry budgets it filled in itself: what its caller named, with
+    /// every field `None` for one that named none. It changes the record only.
+    /// `None` leaves the receipt with what the request says.
+    pub requested_budgets: Option<RequestBudgets>,
 }
 
 impl QueryControls {
@@ -736,6 +741,7 @@ pub async fn promql_instant_traced(
         &request.query,
         Run::new(
             basis,
+            controls.requested_budgets.as_ref(),
             request.budgets.as_ref(),
             &budgets.clamp(engine.config()),
         ),
@@ -869,6 +875,7 @@ pub async fn promql_range_traced(
         &request.query,
         Run::new(
             basis,
+            controls.requested_budgets.as_ref(),
             request.budgets.as_ref(),
             &budgets.clamp(engine.config()),
         ),
@@ -1027,6 +1034,7 @@ async fn metadata(
         Run::new(
             // The engine reads this window as it is, for every selector.
             WindowBasis::Request,
+            controls.requested_budgets.as_ref(),
             request.budgets.as_ref(),
             &budgets.clamp(engine.config()),
         )
@@ -1353,6 +1361,7 @@ mod tests {
                 cost_recorder: Arc::new(ravel_types::accounting::NoopQueryCostRecorder),
                 usage_sink: Arc::new(NoopQueryUsageSink),
                 audit_sink,
+                requested_budgets: None,
             };
             receipt_work::take();
 
