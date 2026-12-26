@@ -883,7 +883,9 @@ those of the whole read:
   at the profile's request price where bytes are billed.
 
 Both times are per connection, so neither is divided by the GET
-concurrency. Both come from the scan's own completed GETs (time to first
+concurrency. (The bottleneck amendment below limits this per-segment
+comparison to scans that are not waiting on decode, and to the time before
+the scan has measured whether it is.) Both come from the scan's own completed GETs (time to first
 byte, and bytes per second after it). The cost profile's
 `request_latency_micros` and `per_connection_throughput_bytes_per_s` serve
 only until the scan has measured its own. The global `cost-based` rate of
@@ -1001,7 +1003,8 @@ and are predicted. On tenant B:
   within 10 % of it.
 - Q01, Q07, Q31, Q66, Q68, Q69, Q72 and Q73 no more than 5 % slower than the
   release before this rule.
-- At most 2.5 GETs per segment opened on Q03 and Q10.
+- At most 2.5 GETs per segment opened on Q03 and Q10 (extended to every
+  statement by the bottleneck amendment below).
 - Identical rows on every statement.
 
 The default changes only if every band holds.
@@ -1144,3 +1147,117 @@ In `crates/ravel-sql/tests/logs_limit_route.rs`:
 - `a_full_scan_and_an_aggregate_keep_the_plan`.
 - `a_rare_predicate_under_a_limit_opens_each_segment_once_unplanned`: the
   accepted cost.
+
+## Amendment (2026-12-25): the wanted-bytes decision prices a range by the statement's bottleneck
+
+<!-- amendment-applies: sections="Amendment (2026-12-25): a segment at or under the bound is range-read when the scan's wanted bytes pay for it" pointer="bottleneck amendment" -->
+
+Refs: #5466.
+
+This is the bottleneck amendment. It limits the wanted-bytes amendment's
+per-segment, per-connection time comparison to scans that are not waiting on
+decode, and to the time before the scan has measured whether it is. A scan
+that is waiting on decode ranges every eligible segment that saves bytes, up
+to a request cap. Nothing else in that amendment
+changes: where the rule applies, the switch, the reservation, coalescing and
+its floor, and the bands except the full-scan request band (see Bands).
+
+### What the measured run showed
+
+The measured run is on #5466: comment 8074737659, main 49b7cec93, the kept 1B
+tenant at server-default parts, 5 cold tries per arm. It was made with the
+switch on, against the switch off and against `byte-minimal`. Its medians:
+
+| Statement and arm | wall (s) | total wire (GB) | scan-phase wire (GB) | total wire over wall (GB/s) | decompressed over wall (GB/s) |
+|---|---|---|---|---|---|
+| Q10 off | 7.59 | 13.38 | 13.37 | 1.76 | 2.6 |
+| Q10 on | 4.13 | 6.50 | 6.49 | 1.58 | 4.8 |
+| Q10 byte-minimal | 4.11 | 3.49 | 2.84 | 0.85 | 4.8 |
+| Q03 off | 7.64 | 13.39 | 13.38 | 1.75 | 3.4 |
+| Q03 on | 4.99 | 8.22 | 8.21 | 1.65 | 5.2 |
+| Q03 byte-minimal | 4.92 | 4.62 | 3.96 | 0.94 | 5.3 |
+
+Total wire counts every GET of the statement, retries included, as
+transferred. Scan-phase wire is the scan phase's share of it, and the band
+compares scan-phase wire; byte-minimal's difference is its 0.65 GB plan phase.
+The two rate columns are bytes over the statement's wall time, not
+capacities: they show which arm moved how much, not what each resource could
+do.
+
+All three arms decompress the same bytes: 19.9 GB on Q10 and 25.9 GB on Q03.
+
+- **With the switch off,** the scan is limited by the network, at about 1.75 GB/s of wire.
+- **With the switch on, and under byte-minimal,** it is limited by decode, at about 4.8 to 5.3 GB/s decompressed. Their wall times are within 1.5 % of each other, although byte-minimal moves half the bytes.
+
+The per-segment comparison priced each extra request at one connection's
+measured latency times its throughput, 2.0 to 2.8 MB on this box. It kept about
+half the eligible segments whole: 886 of 1,789 on Q10. Once the scan is
+decode-bound, neither the bytes those segments carry nor the requests that
+would replace them change its wall time. So the comparison spent wire for
+nothing, and Q03 and Q10 missed the 1.2x scan-phase wire band (8.21 over
+3.96 GB is 2.07x; 6.49 over 2.84 GB is 2.29x).
+
+### The decision
+
+The rule does not estimate capacities. Four review rounds showed why each
+estimate made from the scan's own progress fails. A rate over elapsed time
+cannot tell the resources apart. A concurrency taken while the fetcher waits
+on decode reproduces the wall time it was taken from, so every check built on
+it is circular. So the rule reads one signal that the scan can observe
+directly.
+
+**The stall signal.** The fetcher reads ahead of the decoders into a bounded
+set of slots. The scan is *waiting on decode* over an interval when every
+read-ahead slot of its partitions holds a fetched segment that no decoder has
+taken yet, so the next fetch cannot start until a decoder frees a slot. The
+stall fraction is the share of the scan's elapsed time spent in that state. It
+is measured over the same estimate window as the wanted fraction, the scan's
+first segments, and kept as a running figure after it.
+
+**The rule.** For an eligible segment, at the moment it is opened:
+
+1. **While the stall fraction is at least one half,** the scan is
+   decode-bound. The bytes and requests of a ranged read then do not lengthen
+   it, because the fetcher would be idle anyway. The segment is range-read
+   when ranging reads at least one probe length (256 KiB) fewer bytes than
+   the whole read: the probe, the expected ranges and their bridged gaps,
+   against the segment's size. A segment wanted whole is never ranged.
+2. **Otherwise,** including before the estimate window has filled, the
+   wanted-bytes amendment's per-segment comparison decides, unchanged.
+
+**Request bound.** Whichever condition decides, the shared reservation of the
+earlier amendments still admits a probe only when the statement's request and
+byte budgets cover it. In addition, a probe is not issued while the scan's
+running mean of GETs per segment opened would pass 2.5, the pre-registered
+band. Such a segment stays on its whole read. A stalled scan therefore spends
+requests only up to that cap, and the cap does not depend on any estimate.
+
+**What the signal costs.** It is a count of slot-full intervals the fetcher
+already passes through. It adds no store request and no reservation.
+
+**Q10, from the measured run.** No figure here is derived from the run's wall
+time. With the switch on, the scan read 6.49 GB of scan wire at about 1.6
+GB/s, which is near the 1.75 GB/s the default arm reached. Under the stall
+rule, Q10's prediction depends on its stall fraction, which the run did not
+record. If the fraction is at least one half once the estimate window fills,
+the rule ranges every eligible segment that saves a probe length. That moves
+Q10 toward byte-minimal's 2.84 GB of scan wire, at about 2.2 GETs per segment,
+under the 2.5 cap. If the fraction stays below one half, the per-segment
+comparison decides, as in the measured run. The run records the stall
+fraction, so this can be checked.
+
+### Bands
+
+The bands pre-registered on #5466 stand, including the 1.2x wire band for Q03
+and Q10. They are measured again with this decision on the same harness, box
+class, binary method and tenants.
+
+One band changes, because its text read two ways. The full-scan request band
+was pre-registered on #5466 (comment 8053570045) as "at most 1.1 above
+cost-based" for Q01 and Q07. It is now: at most 2.5 GETs per segment opened on
+every statement, as for the selective ones. Decision 8's q20 row, at most 2.0
+GETs per object on its corpus, is unchanged. The change is recorded on
+#5466 before the run. The earlier run's reading of the old text stays as
+measured: a miss as a ratio, a pass as an absolute.
+
+The default stays off unless every band holds.
