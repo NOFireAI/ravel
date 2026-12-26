@@ -162,3 +162,5 @@ the reason. `scripts/guards/check-ci-prose-gate.py` fails when a skipped step
 has no row, or when a listed script starts to name another document. It finds
 names, not reads: list the directory when a script walks one without naming a
 `.md` file.
+
+Trial line for timing a docs-only push. Not for merge.
