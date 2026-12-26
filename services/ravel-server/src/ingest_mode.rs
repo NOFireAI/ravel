@@ -52,14 +52,18 @@ pub enum ModeSource {
     /// Rule 2: a header that names no one known mode: an unknown, empty or
     /// non-text value, or repeated values that differ.
     UnknownValue,
+    /// `--required-ingest-mode strict` made strict a request that rule 1 or
+    /// rule 4 would otherwise have left buffered, and no other request.
+    Required,
 }
 
 impl ModeSource {
-    pub const ALL: [ModeSource; 4] = [
+    pub const ALL: [ModeSource; 5] = [
         ModeSource::Header,
         ModeSource::Default,
         ModeSource::IdempotencyKey,
         ModeSource::UnknownValue,
+        ModeSource::Required,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -68,6 +72,7 @@ impl ModeSource {
             ModeSource::Default => "default",
             ModeSource::IdempotencyKey => "idempotency_key",
             ModeSource::UnknownValue => "unknown_value",
+            ModeSource::Required => "required",
         }
     }
 }
@@ -175,6 +180,15 @@ impl IngestAcknowledgements {
 ///    records the key's marker.
 /// 4. Otherwise `default_mode` decides.
 ///
+/// Under `--required-ingest-mode strict` (ADR-5479 decision 3), which
+/// `default_mode` carries as
+/// [`DefaultIngestMode::RequiredStrictOverBuffered`] or
+/// [`DefaultIngestMode::RequiredStrictOverStrict`], a request the rules leave
+/// buffered, by rule 1 under either or by rule 4 under a buffered default, is
+/// strict under `policy` with [`ModeSource::Required`]. One that the rules
+/// make strict, by its own header, its key or a strict default, keeps its
+/// mode and source.
+///
 /// Every handler and admission layer calls this and none decides a mode
 /// itself, so the pending strict-ack permit taken on a request's head and
 /// the handler's write always agree.
@@ -184,22 +198,35 @@ pub(crate) fn resolve_write_mode(
     policy: StrictFlushPolicy,
 ) -> ResolvedMode {
     let resolved = |mode, source| ResolvedMode { mode, source };
+    // The only way to a buffered result, so a requirement cannot be missed.
+    let buffered_unless_required = |source| match default_mode {
+        DefaultIngestMode::Buffered | DefaultIngestMode::Strict => {
+            resolved(WriteMode::Buffered, source)
+        }
+        DefaultIngestMode::RequiredStrictOverBuffered
+        | DefaultIngestMode::RequiredStrictOverStrict => {
+            resolved(policy.write_mode(), ModeSource::Required)
+        }
+    };
     let mut values = headers.get_all(INGEST_MODE_HEADER).iter();
     let Some(first) = values.next() else {
         if idempotency_key_from_headers(headers).is_some() {
             return resolved(policy.write_mode(), ModeSource::IdempotencyKey);
         }
-        let mode = match default_mode {
-            DefaultIngestMode::Buffered => WriteMode::Buffered,
-            DefaultIngestMode::Strict => policy.write_mode(),
+        return match default_mode {
+            DefaultIngestMode::Strict | DefaultIngestMode::RequiredStrictOverStrict => {
+                resolved(policy.write_mode(), ModeSource::Default)
+            }
+            DefaultIngestMode::Buffered | DefaultIngestMode::RequiredStrictOverBuffered => {
+                buffered_unless_required(ModeSource::Default)
+            }
         };
-        return resolved(mode, ModeSource::Default);
     };
     if values.any(|value| value != first) {
         return resolved(policy.write_mode(), ModeSource::UnknownValue);
     }
     match first.to_str() {
-        Ok("buffered") => resolved(WriteMode::Buffered, ModeSource::Header),
+        Ok("buffered") => buffered_unless_required(ModeSource::Header),
         Ok("strict") => resolved(policy.write_mode(), ModeSource::Header),
         Ok("strict-arrival") => resolved(WriteMode::StrictArrival, ModeSource::Header),
         Ok("strict-aged") => resolved(WriteMode::Strict, ModeSource::Header),
@@ -208,7 +235,8 @@ pub(crate) fn resolve_write_mode(
 }
 
 /// The startup line naming the process default ingest mode (ADR-5361
-/// consequences). Nothing in the API reports the default at run time, so an
+/// consequences), or the required one, which overrides it (ADR-5479
+/// decision 3). Nothing in the API reports the default at run time, so an
 /// operator reads it here; under `buffered` the line says what a crash can
 /// cost and which flag value prevents it. Under `buffered` with a non-zero
 /// `--idle-flush-byte-floor` (ADR-1737) it also names the sub-floor hold: a
@@ -241,6 +269,12 @@ pub(crate) fn default_ingest_mode_notice(
             "default ingest mode is strict: an OTLP or OTAP request without \
              x-ravel-ingest-mode is acknowledged once its rows are in object storage",
         ),
+        DefaultIngestMode::RequiredStrictOverBuffered
+        | DefaultIngestMode::RequiredStrictOverStrict => String::from(
+            "strict ingest mode is required (--required-ingest-mode strict): every OTLP or OTAP \
+             request is acknowledged once its rows are in object storage, which overrides \
+             --default-ingest-mode and a request's x-ravel-ingest-mode: buffered header",
+        ),
     }
 }
 
@@ -261,6 +295,7 @@ mod tests {
     use axum::http::HeaderValue;
 
     use super::*;
+    use crate::config::RequiredIngestMode;
     use crate::otlp_http::IDEMPOTENCY_KEY_HEADER;
 
     /// The header's value as it reaches the resolver.
@@ -270,6 +305,8 @@ mod tests {
         Text(&'static str),
         /// Bytes `HeaderValue` accepts but `to_str` refuses.
         NotText,
+        /// The header sent twice, in this order.
+        Twice(&'static str, &'static str),
     }
 
     fn headers(mode: Mode, key: Option<&'static [u8]>) -> HeaderMap {
@@ -287,6 +324,11 @@ mod tests {
                 assert!(value.to_str().is_err(), "the value must not be text");
                 headers.insert(INGEST_MODE_HEADER, value);
             }
+            Mode::Twice(first, second) => {
+                for text in [first, second] {
+                    headers.append(INGEST_MODE_HEADER, HeaderValue::from_static(text));
+                }
+            }
         }
         if let Some(key) = key {
             headers.insert(
@@ -297,12 +339,16 @@ mod tests {
         headers
     }
 
-    /// Every header case, with and without a key, under both default modes
-    /// and both strict flush policies, against the exact mode ADR-5361's
-    /// decision diagram gives it and the rule that chose it.
+    /// Every header case, with and without a key, under both default modes,
+    /// both requirements and both strict flush policies, against the exact
+    /// mode the decision diagrams of ADR-5361 and ADR-5479 give it and the
+    /// rule that chose it. No row under the requirement is buffered, and a row
+    /// under it counts as `required` exactly when the same row without it is
+    /// buffered.
     #[test]
     fn resolver_table() {
         use DefaultIngestMode as D;
+        use RequiredIngestMode as R;
         use StrictFlushPolicy as P;
         use WriteMode as W;
 
@@ -316,9 +362,18 @@ mod tests {
             Mode::Text("strct"),
             Mode::Text(""),
             Mode::NotText,
+            Mode::Twice("strict", "buffered"),
+            Mode::Twice("buffered", "strict"),
+            Mode::Twice("buffered", "buffered"),
         ];
         let mut cases = 0;
-        for default_mode in [D::Buffered, D::Strict] {
+        for (default_mode, required) in [
+            (D::Buffered, R::None),
+            (D::Strict, R::None),
+            (D::Buffered, R::Strict),
+            (D::Strict, R::Strict),
+        ] {
+            let process_mode = required.over(default_mode);
             for policy in [P::Aged, P::Arrival] {
                 let strict = match policy {
                     P::Aged => W::Strict,
@@ -329,37 +384,172 @@ mod tests {
                     // that is not text is a key.
                     for key in [None, Some(&b""[..]), Some(b"retry-1"), Some(b"k\xffey")] {
                         let keyed = matches!(key, Some(k) if !k.is_empty());
-                        let want = match mode {
-                            Mode::Text("buffered") => W::Buffered,
-                            Mode::Text("strict-arrival") => W::StrictArrival,
-                            Mode::Text("strict-aged") => W::Strict,
-                            Mode::Text(_) | Mode::NotText => strict,
-                            Mode::Absent if keyed => strict,
+                        let asked = match mode {
+                            Mode::Text("buffered") | Mode::Twice("buffered", "buffered") => {
+                                (W::Buffered, ModeSource::Header)
+                            }
+                            Mode::Text("strict") => (strict, ModeSource::Header),
+                            Mode::Text("strict-arrival") => (W::StrictArrival, ModeSource::Header),
+                            Mode::Text("strict-aged") => (W::Strict, ModeSource::Header),
+                            Mode::Text(_) | Mode::NotText | Mode::Twice(..) => {
+                                (strict, ModeSource::UnknownValue)
+                            }
+                            Mode::Absent if keyed => (strict, ModeSource::IdempotencyKey),
                             Mode::Absent => match default_mode {
-                                D::Buffered => W::Buffered,
-                                D::Strict => strict,
+                                D::Buffered => (W::Buffered, ModeSource::Default),
+                                D::Strict => (strict, ModeSource::Default),
+                                D::RequiredStrictOverBuffered | D::RequiredStrictOverStrict => {
+                                    unreachable!("not a flag value")
+                                }
                             },
                         };
-                        let source = match mode {
-                            Mode::Text(
-                                "buffered" | "strict" | "strict-arrival" | "strict-aged",
-                            ) => ModeSource::Header,
-                            Mode::Text(_) | Mode::NotText => ModeSource::UnknownValue,
-                            Mode::Absent if keyed => ModeSource::IdempotencyKey,
-                            Mode::Absent => ModeSource::Default,
+                        let (want, source) = match (required, asked) {
+                            (R::Strict, (W::Buffered, _)) => (strict, ModeSource::Required),
+                            _ => asked,
                         };
-                        let got = resolve_write_mode(&headers(mode, key), default_mode, policy);
-                        assert_eq!(
-                            got,
-                            ResolvedMode { mode: want, source },
-                            "mode {mode:?}, key {key:?}, default {default_mode:?}, policy {policy:?}"
+                        let got = resolve_write_mode(&headers(mode, key), process_mode, policy);
+                        let row = format!(
+                            "mode {mode:?}, key {key:?}, default {default_mode:?}, required \
+                             {required:?}, policy {policy:?}"
                         );
+                        assert_eq!(got, ResolvedMode { mode: want, source }, "{row}");
+                        if required == R::Strict {
+                            assert_ne!(got.mode, W::Buffered, "{row}");
+                            let free =
+                                resolve_write_mode(&headers(mode, key), default_mode, policy);
+                            assert_eq!(
+                                got.source == ModeSource::Required,
+                                free.mode == W::Buffered,
+                                "{row}"
+                            );
+                        }
                         cases += 1;
                     }
                 }
             }
         }
-        assert_eq!(cases, 2 * 2 * 9 * 4);
+        assert_eq!(cases, 4 * 2 * 12 * 4);
+    }
+
+    /// ADR-5479 decision 3's acceptance test, rows spelled out: under
+    /// `--required-ingest-mode strict` a request that names `buffered`, keyed
+    /// or not, is strict under the process flush policy and counted
+    /// `required`; so is one that names nothing over a buffered default, while
+    /// over a strict one it was strict already and is counted `default`. A
+    /// request that was strict by its own header or key keeps its mode and
+    /// source. Without the requirement the same `buffered` header is buffered.
+    ///
+    /// Flip to watch it fail: return `resolved(WriteMode::Buffered, source)`
+    /// from the required arm of `buffered_unless_required`, or move
+    /// `RequiredStrictOverStrict` to the buffered arm of rule 4.
+    #[test]
+    fn required_strict_overrides_explicit_buffered() {
+        use DefaultIngestMode as D;
+        use ModeSource as S;
+        use StrictFlushPolicy as P;
+        use WriteMode as W;
+        type Key = Option<&'static [u8]>;
+
+        let rows: [(Mode, Key, P, W, S); 10] = [
+            (
+                Mode::Text("buffered"),
+                None,
+                P::Aged,
+                W::Strict,
+                S::Required,
+            ),
+            (
+                Mode::Text("buffered"),
+                None,
+                P::Arrival,
+                W::StrictArrival,
+                S::Required,
+            ),
+            (
+                Mode::Text("buffered"),
+                Some(b"k"),
+                P::Aged,
+                W::Strict,
+                S::Required,
+            ),
+            (
+                Mode::Twice("buffered", "buffered"),
+                None,
+                P::Aged,
+                W::Strict,
+                S::Required,
+            ),
+            (Mode::Text("strict"), None, P::Aged, W::Strict, S::Header),
+            (
+                Mode::Text("strict-arrival"),
+                None,
+                P::Aged,
+                W::StrictArrival,
+                S::Header,
+            ),
+            (
+                Mode::Text("strict-aged"),
+                None,
+                P::Arrival,
+                W::Strict,
+                S::Header,
+            ),
+            (
+                Mode::Absent,
+                Some(b"k"),
+                P::Aged,
+                W::Strict,
+                S::IdempotencyKey,
+            ),
+            (
+                Mode::Text("strct"),
+                None,
+                P::Aged,
+                W::Strict,
+                S::UnknownValue,
+            ),
+            (
+                Mode::Twice("buffered", "strict"),
+                None,
+                P::Aged,
+                W::Strict,
+                S::UnknownValue,
+            ),
+        ];
+        for (default, unnamed) in [(D::Buffered, S::Required), (D::Strict, S::Default)] {
+            let required = RequiredIngestMode::Strict.over(default);
+            for (policy, want) in [(P::Aged, W::Strict), (P::Arrival, W::StrictArrival)] {
+                assert_eq!(
+                    resolve_write_mode(&headers(Mode::Absent, None), required, policy),
+                    ResolvedMode {
+                        mode: want,
+                        source: unnamed
+                    },
+                    "nothing named, default {default:?}, policy {policy:?}"
+                );
+            }
+            for (mode, key, policy, want, source) in rows {
+                assert_eq!(
+                    resolve_write_mode(&headers(mode, key), required, policy),
+                    ResolvedMode { mode: want, source },
+                    "mode {mode:?}, key {key:?}, default {default:?}, policy {policy:?}"
+                );
+            }
+            let not_required = RequiredIngestMode::None.over(default);
+            assert_eq!(not_required, default);
+            assert_eq!(
+                resolve_write_mode(
+                    &headers(Mode::Text("buffered"), None),
+                    not_required,
+                    P::Aged
+                ),
+                ResolvedMode {
+                    mode: W::Buffered,
+                    source: S::Header
+                },
+                "default {default:?}, nothing required"
+            );
+        }
     }
 
     /// The literal rows the table above derives, spelled out so a change to
@@ -496,7 +686,7 @@ mod tests {
         for (index, (signal, ack)) in triples.iter().enumerate() {
             assert_eq!(acks.count(*signal, *ack), index as u64 + 1, "{ack:?}");
         }
-        assert_eq!(triples.len(), 24);
+        assert_eq!(triples.len(), 30);
 
         let (_, ack) = triples[0];
         acks.record(Signal::Audit, ack);
@@ -524,6 +714,34 @@ mod tests {
             assert!(strict.contains("is strict"), "{strict}");
             assert!(!strict.contains("lose"), "{strict}");
             assert!(!strict.contains("idle-flush-byte-floor"), "{strict}");
+        }
+    }
+
+    /// Under a requirement the line says strict is required and names the two
+    /// things it overrides, and claims no loss, whatever the byte floor and
+    /// the default it overrides.
+    #[test]
+    fn startup_notice_names_the_requirement_and_what_it_overrides() {
+        for floor in [0, 4096] {
+            let notice =
+                default_ingest_mode_notice(DefaultIngestMode::RequiredStrictOverBuffered, floor);
+            assert_eq!(
+                notice,
+                default_ingest_mode_notice(DefaultIngestMode::RequiredStrictOverStrict, floor)
+            );
+            assert!(
+                notice.contains("strict ingest mode is required (--required-ingest-mode strict)"),
+                "{notice}"
+            );
+            assert!(
+                notice.contains(
+                    "overrides --default-ingest-mode and a request's x-ravel-ingest-mode: \
+                     buffered header"
+                ),
+                "{notice}"
+            );
+            assert!(!notice.contains("lose"), "{notice}");
+            assert!(!notice.contains("default ingest mode is"), "{notice}");
         }
     }
 
@@ -560,6 +778,16 @@ pub(crate) mod agreement_cases {
     /// for no header) and the `x-ravel-idempotency-key` bytes.
     pub(crate) type Case = (&'static [&'static [u8]], Option<&'static [u8]>);
 
+    /// Every state the process default can hold: the two
+    /// `--default-ingest-mode` values, and `--required-ingest-mode strict`
+    /// over each.
+    pub(crate) const DEFAULTS: [DefaultIngestMode; 4] = [
+        DefaultIngestMode::Buffered,
+        DefaultIngestMode::Strict,
+        DefaultIngestMode::RequiredStrictOverBuffered,
+        DefaultIngestMode::RequiredStrictOverStrict,
+    ];
+
     pub(crate) const CASES: [Case; 17] = [
         (&[], None),
         (&[], Some(b"retry-1")),
@@ -580,15 +808,20 @@ pub(crate) mod agreement_cases {
         (&[b"strict", b"strict"], None),
     ];
 
-    /// Whether a case is strict, written out from ADR-5361 rather than read
-    /// from the resolver: one known value, or repeats of it, wins; any other
+    /// Whether a case is strict, written out from ADR-5361 and ADR-5479
+    /// rather than read from the resolver: a requirement makes every case
+    /// strict; without one, one known value, or repeats of it, wins; any other
     /// value or mix of values is strict; a non-empty key without a mode is
     /// strict; and otherwise the default decides.
     pub(crate) fn expected_strict(case: Case, default: DefaultIngestMode) -> bool {
+        let default_strict = match default {
+            DefaultIngestMode::RequiredStrictOverBuffered
+            | DefaultIngestMode::RequiredStrictOverStrict => return true,
+            DefaultIngestMode::Buffered => false,
+            DefaultIngestMode::Strict => true,
+        };
         match case {
-            ([], key) => {
-                key.is_some_and(|key| !key.is_empty()) || default == DefaultIngestMode::Strict
-            }
+            ([], key) => key.is_some_and(|key| !key.is_empty()) || default_strict,
             ([first, rest @ ..], _) => {
                 rest.iter().any(|value| value != first) || *first != b"buffered"
             }

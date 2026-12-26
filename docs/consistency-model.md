@@ -48,8 +48,12 @@ Acknowledged rows can also be lost without a crash, when a flush cannot
 complete within its time budget (buffered mode below lists the cases).
 `--default-ingest-mode strict`, or the header `x-ravel-ingest-mode: strict`
 on each request, is the setting for no acknowledged loss in a crash, with the
-guarantee strict mode states below. Prometheus Remote Write reads no mode
-header, ignores the flag, and is always strict. OTAP reads the header and the
+guarantee strict mode states below. With `--required-ingest-mode strict`
+(`RAVEL_REQUIRED_INGEST_MODE`, default `none`; ADR-5479 decision 3) every OTLP
+and OTAP request is strict: one that the rules above would leave buffered is
+accepted and acknowledged as strict, under the process
+`--strict-flush-policy`. Prometheus Remote Write reads no mode
+header, ignores both flags, and is always strict. OTAP reads the header and the
 key once, at stream open, for the whole stream.
 
 The response names the mode the write was acknowledged under (ADR-5479
@@ -64,7 +68,8 @@ marker of a strict write, even when the retry itself names `buffered`. Remote
 Write responses do not carry it.
 
 Strict mode (`--default-ingest-mode strict`, or per request with the
-`strict`, `strict-arrival` or `strict-aged` header; always on Remote Write):
+`strict`, `strict-arrival` or `strict-aged` header; for every request under
+`--required-ingest-mode strict`; always on Remote Write):
 - An OTLP export is acknowledged only after every batch it contributed to has
   (a) its L0 data object durably stored and (b) its commit record created.
 - The response carries a commit token set (header `x-ravel-commit-token`,
@@ -93,7 +98,8 @@ Strict mode (`--default-ingest-mode strict`, or per request with the
 
 Buffered mode (the default `--default-ingest-mode` for an OTLP or OTAP
 request without a mode header or an idempotency key, and per request with the
-`buffered` header):
+`buffered` header; no request gets it from a process that runs with
+`--required-ingest-mode strict`):
 - Acknowledged after admission and enqueue to a shard actor. A crash between
   ack and flush loses the buffered window. The response carries no commit
   token. Max flush delay bounds when the
@@ -496,8 +502,10 @@ write records the marker below; a keyed request that names `buffered` is
 buffered and writes no marker. The one exception is a retry: the marker
 lookup runs in every mode, so a request that names `buffered` under a key
 whose marker already exists replays the stored receipt, and its response
-says `strict`. Metrics and OTAP requests take the same rule,
-though neither writes a marker.
+says `strict`. Under `--required-ingest-mode strict` a keyed request that
+names `buffered` is strict, and on logs and traces it writes the marker.
+Metrics and OTAP requests take the same rules, though neither writes a
+marker.
 
 **Ordering guarantee.** For a keyed request the gateway writes the
 idempotency marker *after* the data is durably committed and *before* the

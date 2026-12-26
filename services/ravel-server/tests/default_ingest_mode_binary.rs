@@ -1,8 +1,9 @@
-//! `--default-ingest-mode` through the shipped binary (ADR-5361): the flag
+//! `--default-ingest-mode` (ADR-5361) and `--required-ingest-mode` (ADR-5479
+//! decision 3) through the shipped binary: each flag
 //! and its environment variable are read by `main`, a value the flag does
 //! not know refuses startup, and the process logs the effective default at
 //! startup, naming the crash risk and the setting that removes it when the
-//! default is buffered.
+//! default is buffered, or the requirement when one is set.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -22,6 +23,8 @@ const LISTENING: &str = "ravel-server listening";
 
 const ENV: &str = "RAVEL_DEFAULT_INGEST_MODE";
 
+const REQUIRED_ENV: &str = "RAVEL_REQUIRED_INGEST_MODE";
+
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Exited(Option<i32>),
@@ -36,10 +39,16 @@ fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<String
     })
 }
 
-/// Runs the binary with `args` and `env` (and [`ENV`] removed otherwise)
-/// until it exits or logs [`LISTENING`], when it is killed. Returns the
-/// outcome with stdout and stderr, ANSI escapes stripped.
+/// [`run_env`] with [`ENV`] set to `env`, if any.
 fn run(args: &[&str], env: Option<&str>) -> (Outcome, String, String) {
+    let env: Vec<_> = env.map(|value| (ENV, value)).into_iter().collect();
+    run_env(args, &env)
+}
+
+/// Runs the binary with `args` and `env` ([`ENV`] and [`REQUIRED_ENV`] are
+/// removed otherwise) until it exits or logs [`LISTENING`], when it is
+/// killed. Returns the outcome with stdout and stderr, ANSI escapes stripped.
+fn run_env(args: &[&str], env: &[(&str, &str)]) -> (Outcome, String, String) {
     let mut command = Command::new(BINARY);
     command
         .args(args)
@@ -52,12 +61,11 @@ fn run(args: &[&str], env: Option<&str>) -> (Outcome, String, String) {
         ])
         .env("RUST_LOG", "info")
         .env_remove(ENV)
+        .env_remove(REQUIRED_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(value) = env {
-        command.env(ENV, value);
-    }
+    command.envs(env.iter().copied());
     let mut child = command
         .spawn()
         .unwrap_or_else(|e| panic!("the built binary at {BINARY} must be runnable: {e}"));
@@ -129,6 +137,19 @@ fn an_unknown_default_ingest_mode_refuses_startup() {
     for (args, env) in [
         (&["--default-ingest-mode", "bogus"][..], None),
         (&["--default-ingest-mode", "strict-aged"][..], None),
+        // The state `--required-ingest-mode strict` sets is not a value of
+        // this flag.
+        (&["--default-ingest-mode", "required-strict"][..], None),
+        (&["--default-ingest-mode", "strict-required"][..], None),
+        (
+            &["--default-ingest-mode", "required-strict-over-buffered"][..],
+            None,
+        ),
+        (
+            &["--default-ingest-mode", "required-strict-over-strict"][..],
+            None,
+        ),
+        (&[][..], Some("required-strict")),
         (&[][..], Some("bogus")),
     ] {
         let (outcome, _stdout, stderr) = run(args, env);
@@ -177,4 +198,73 @@ fn the_strict_default_is_read_from_the_flag_and_the_environment() {
             "{args:?} {env:?}"
         );
     }
+}
+
+/// `--required-ingest-mode` takes `none` and `strict` only. Any other value
+/// refuses startup, and an empty `RAVEL_REQUIRED_INGEST_MODE` is refused too,
+/// not read as `none`.
+///
+/// Flip to watch it fail: give the flag a `value_parser` that maps `""` to
+/// `RequiredIngestMode::None`.
+#[test]
+fn an_empty_or_unknown_required_ingest_mode_refuses_startup() {
+    for (args, env) in [
+        (&[][..], &[(REQUIRED_ENV, "")][..]),
+        (&["--required-ingest-mode", ""][..], &[]),
+        (&["--required-ingest-mode="][..], &[]),
+        (&[][..], &[(REQUIRED_ENV, "bogus")][..]),
+        (&["--required-ingest-mode", "buffered"][..], &[]),
+        (&["--required-ingest-mode", "strict-aged"][..], &[]),
+    ] {
+        let (outcome, _stdout, stderr) = run_env(args, env);
+        assert_eq!(outcome, Outcome::Exited(Some(2)), "{args:?} {env:?}");
+        assert!(
+            stderr.contains("--required-ingest-mode"),
+            "{args:?} {env:?}: the refusal names the flag; stderr: {stderr}"
+        );
+    }
+}
+
+/// A required strict mode is valid beside `--default-ingest-mode buffered`,
+/// from the flag and the environment alike: the process starts and its start
+/// line says strict is required and what that overrides. Beside a strict
+/// default the line is the same. `none` leaves the default's own line.
+#[test]
+fn a_required_strict_mode_starts_beside_a_buffered_default_and_is_logged() {
+    for (args, env) in [
+        (
+            &[
+                "--required-ingest-mode",
+                "strict",
+                "--default-ingest-mode",
+                "buffered",
+            ][..],
+            &[][..],
+        ),
+        (&[][..], &[(REQUIRED_ENV, "strict"), (ENV, "buffered")][..]),
+        (&[][..], &[(REQUIRED_ENV, "strict"), (ENV, "strict")][..]),
+    ] {
+        let (outcome, stdout, stderr) = run_env(args, env);
+        assert_eq!(outcome, Outcome::Listening, "{args:?} {env:?}: {stderr}");
+        let line = stdout
+            .lines()
+            .find(|line| line.contains("strict ingest mode is required"))
+            .unwrap_or_else(|| panic!("no start line for the requirement; stdout: {stdout}"));
+        assert!(
+            line.contains(
+                "overrides --default-ingest-mode and a request's x-ravel-ingest-mode: buffered \
+                 header"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("required-strict"), "{line}");
+        assert!(!stdout.contains("default ingest mode is"), "{stdout}");
+    }
+
+    let (outcome, stdout, stderr) = run_env(&["--required-ingest-mode", "none"], &[]);
+    assert_eq!(outcome, Outcome::Listening, "stderr: {stderr}");
+    assert!(
+        stdout.contains("default ingest mode is buffered"),
+        "{stdout}"
+    );
 }
