@@ -157,7 +157,8 @@ partitions (`planWholeObjectWireBytes` is 0). Its total GETs and wire at
 skip route's scan phase moves at 24. The reference is the 16-partition
 row, 21 GETs and 2 MB. The first wave of a limited scan can still open
 every unplanned object it holds, and Q81 holds 16 to 31, so the bound on
-that wave is decision 4's, and the 64-partition band belongs to it.
+that wave is decision 4's, and the 64-partition band belongs to it. (That
+band is withdrawn: see the interface correction below.)
 
 ### 4. Speculative I/O has a budget of its own
 
@@ -393,7 +394,7 @@ scan that returns a row the full scan does not.
 
 ## Correction (2026-12-26): the interface correction, decisions 4 and 5 are for Q82 and land together (#5490, #5491)
 
-<!-- amendment-applies: sections="Measured bottlenecks|4. Speculative I/O has a budget of its own|5. An unordered LIMIT starts small and widens on low yield|Task decomposition" pointer="interface correction" -->
+<!-- amendment-applies: sections="Measured bottlenecks|3. A limited scan needs one small segment to skip the plan pass|4. Speculative I/O has a budget of its own|5. An unordered LIMIT starts small and widens on low yield|Task decomposition" pointer="interface correction" -->
 
 This is the interface correction. The statement counters add a GET's bytes
 when its body has arrived in full, so a read that a satisfied limit abandons
@@ -410,7 +411,7 @@ instead, after decision 3 was built.
 **Decision 4 is for Q82, not for Q81.** Decision 3 already took Q81's first
 wave down to 17 MB. Q82 is a pushed fetch on the whole-segment fast path:
 each of the 32 partitions opens its first segment at once. The 58 MB that the
-counter shows is one or two objects read to the end. The limit is then full,
+counter shows at the median is one or two objects read to the end. The limit is then full,
 and the other opens are dropped part way. That is the first wave
 that decision 4's second bullet describes. Its scope stands.
 
@@ -421,33 +422,48 @@ that would serialise a scan whose limit does not fill: a rare match under a
 `LIMIT` would lose the parallelism of 32 partitions. Decision 5's widening is
 what prevents it, so neither ships without the other.
 
-**The widening follows the yield, and does not double.** From one open object
-to 32 partitions, doubling takes five rounds of opens, each a full object
-read. In its place, when a unit is drained and the limit is not filled:
+**The budget is lifted once, and wholly.** It replaces decision 5's doubling.
+A scan starts under the budget. As soon as one unit has been drained and the
+limit is not full, the budget stops applying to that scan: every waiting
+partition opens at once, those opens draw on neither the bytes nor the
+requests, and the scan runs from there as it does today.
 
-- if the units drained so far returned no row, the scan opens to its full
-  width at once;
-- otherwise it opens as many units as the rows still missing need at the
-  yield seen so far, up to its full width.
+So a scan pays at most one round of opens more than today, once, whatever its
+rows look like. Two other rules were considered and lose:
 
-A scan that finds nothing in its first unit so pays one round, once.
+- *Doubling.* From one open object to 32 partitions it takes five rounds,
+  each a full object read.
+- *Opening as many units as the yield so far says are needed.* When the first
+  unit returns 99 of 100 rows and no other returns any, it opens one object a
+  round. The objects are sorted by stream, so matches do cluster like that.
+
+The price is a scan whose first unit returns some rows and not enough. It
+then opens at full width and abandons what it abandons today. It is never
+worse off than today by more than the one round.
 
 **One object is always admitted.** An open larger than the byte budget starts
 when no other speculative open of the statement is in flight. Without that
 rule a 112 MB object could never start.
 
-**Bands, at 32 partitions, cold, counted at the interface.** They replace the
-figures of decisions 4 and 5.
+**Bands, on medians of cold tries, counted at the interface.** They replace
+the figures of decisions 4 and 5.
 
-| Statement | Interface MB | Seconds, new over old | Source |
-|---|---|---|---|
-| Q82 | at most 150, from 490.4 | at most 1.10 | predicted: two median objects in flight beside the 58 MB that completes |
-| Q82's shape with a regular expression that matches nothing | at most 1.02 of the old figure | at most 1.10 | predicted: one extra round of opens |
-| Q76 to Q81 and Q83 | at most the old figure | at most 1.05 | predicted: none has a first wave of large objects |
+| Statement | Partitions | Interface MB | Seconds, new over old | Source |
+|---|---|---|---|---|
+| Q82 | 32 | at most 80, from 490.4 | at most 1.10 | predicted: one object in flight, 37 MB at the median. The figure varies: the opens that completed in run R6 read 21 to 146 MB a call |
+| Q82 | 64 | at most 80, from 347.6 | at most 1.10 | predicted: the budget does not follow the partition count |
+| Q82's shape with a regular expression that matches nothing | 32 | at most 1.02 of the old figure | at most 1.10 | predicted: one extra round of opens |
+| Q76 to Q81 and Q83 | 32 | at most the old figure | at most 1.05 | predicted: none has a first wave of large objects |
 
-The second row is the one that can sink the design. If it misses, the
-starting width is raised before anything else is changed.
+The third row is the one that can sink the design. If it misses, the starting
+width is raised before anything else is changed.
 
-The acceptance test of C5 gains a case that no row matches: the scan must
-reach its full width after its first unit. It must fail against a scan that
-doubles, and against one that keeps the starting budget.
+Decision 3 hands decision 4 a band for Q81 at 64 partitions. It is withdrawn:
+run R6 read 15.5 MB there, against 17.2 MB at 32 (issue #5480, comment
+8093186112), so there is nothing left to bound. Q82 at 64 takes its place.
+
+The acceptance test of C5 gains two cases: no row matches, and the first unit
+returns one row fewer than the limit while no other unit returns any. In both
+the scan reaches its full width after its first drained unit. The test must
+fail against a scan that doubles, against one that sizes its next opens by
+the yield, and against one that keeps the budget.
