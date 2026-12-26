@@ -898,6 +898,13 @@ Set it when you need no acknowledged loss in a crash and do not control what
 every sender puts in its header. A sender that hard-codes `buffered` keeps
 working and waits for the flush on each request.
 
+Those requests now count against `--max-pending-strict-acks` (default 8,192)
+until their flush commits, where a buffered request does not. With many
+concurrent senders, check that ceiling before you set the requirement: a
+request over it is refused with HTTP 429 or gRPC `RESOURCE_EXHAUSTED`, and
+nothing of it is buffered. See
+[Transient decompression memory](#transient-decompression-memory).
+
 ## Admission limits
 
 `--limits-file` names a TOML file with a `[defaults]` table and zero or more
