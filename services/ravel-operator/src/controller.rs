@@ -3329,6 +3329,8 @@ fn spec_conditions(spec: &RavelClusterSpec, observed_generation: Option<i64>) ->
 
 /// The `IngestModeChosen` condition (ADR-5479 decision 4). An explicit
 /// `requiredIngestMode: none` counts as chosen, because a person wrote it.
+/// It reads the spec only: a pass that failed to apply the gateway sends it
+/// too, so no message may claim what the running pods do.
 ///
 /// The `BufferedByDefault` message excludes a request with an idempotency key:
 /// `ravel-server` makes a keyed request that names no mode strict, whatever
@@ -3343,17 +3345,19 @@ fn ingest_mode_chosen_condition(
             true,
             INGEST_MODE_SET_IN_SPEC_REASON,
             "spec.gateway.requiredIngestMode chose the mode: strict is \
-             required, so every OTLP and OTAP request is acknowledged once it \
-             is in object storage, whatever its x-ravel-ingest-mode header or \
+             required, so a gateway pod that runs with this spec acknowledges \
+             every OTLP and OTAP request once it is in object storage, \
+             whatever its x-ravel-ingest-mode header or \
              spec.gateway.defaultIngestMode says",
         ),
         (_, Some(DefaultIngestMode::Strict)) => (
             true,
             INGEST_MODE_SET_IN_SPEC_REASON,
             "spec.gateway.defaultIngestMode chose the mode: strict is the \
-             default, so an OTLP or OTAP request that names no mode is \
-             acknowledged once it is in object storage; strict is not required, so a \
-             request can still name buffered",
+             default, so a gateway pod that runs with this spec acknowledges \
+             an OTLP or OTAP request that names no mode once it is in object \
+             storage; strict is not required, so a request can still name \
+             buffered",
         ),
         (_, Some(DefaultIngestMode::Buffered)) => (
             true,
