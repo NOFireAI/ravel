@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared by the two compat drills, scripts/compat/released-binary-drill.sh and
 # scripts/compat/ack-upgrade-drill.sh, and by their case suites: the process
 # helpers both use, then the fence drill's decision logic, which reads files

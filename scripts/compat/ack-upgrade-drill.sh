@@ -10,7 +10,7 @@
 #   required   --required-ingest-mode strict added after the upgrade
 #
 # usage: ack-upgrade-drill.sh PHASE --leg default|required
-#   preflight     check the 0.38.1 binaries' sha256 against the pins below;
+#   preflight     check the 0.38.1 binaries' sha256 against the pinned ones;
 #                 print both servers' versions and the commit under test
 #   old           0.38.1 on an empty bucket: metrics, logs and traces, naming
 #                 strict and naming nothing; graceful stop
@@ -76,12 +76,6 @@ STREAM_REQUIRED_S=20
 OLD_EACH=5
 
 OLD_VERSION=0.38.1
-# From the SHA256SUMS of release v0.38.1, read 2026-12-26.
-PIN_SERVER_amd64=e6ecd342e0f842f19108d3fb52527aa9c180b3ab9fc6aa893c01cfa562404ce5
-PIN_SERVER_arm64=3adbe19709e650b2311b7707cd38ed5e69d731b129f489f39227e0645f573b66
-PIN_CLI_amd64=af6e7355121c79e1f5f358e1c70f27d56af1ac75c0d0985df239a6e988df7e44
-PIN_CLI_arm64=74d34c1592212b49404781fa6d2b3a1c04f59cd4275e0e83157bc62ed868a510
-
 ROWS_COMMON="old-release old-stop old-tokens coverage kill vacuous stored-once reads-settled"
 ROWS_DEFAULT="headerless-buffered named-mode-kept strict-present missing-in-window"
 ROWS_REQUIRED="all-strict acknowledged-present"
@@ -105,13 +99,20 @@ case "$LEG" in
   *) usage ;;
 esac
 
+# The pins are from the SHA256SUMS of release v0.38.1, read 2026-12-26.
 case "$(uname -m)" in
-  x86_64) ARCH=amd64 ;;
-  aarch64 | arm64) ARCH=arm64 ;;
+  x86_64)
+    ARCH=amd64
+    PIN_SERVER=e6ecd342e0f842f19108d3fb52527aa9c180b3ab9fc6aa893c01cfa562404ce5
+    PIN_CLI=af6e7355121c79e1f5f358e1c70f27d56af1ac75c0d0985df239a6e988df7e44
+    ;;
+  aarch64 | arm64)
+    ARCH=arm64
+    PIN_SERVER=3adbe19709e650b2311b7707cd38ed5e69d731b129f489f39227e0645f573b66
+    PIN_CLI=74d34c1592212b49404781fa6d2b3a1c04f59cd4275e0e83157bc62ed868a510
+    ;;
   *) die "no 0.38.1 release asset for $(uname -m)" ;;
 esac
-pin_server=PIN_SERVER_$ARCH
-pin_cli=PIN_CLI_$ARCH
 
 OLD=$(realpath -m "${DRILL_OLD:-$ROOT/.dd-tools/v0381}")
 OLD_SERVER="$OLD/ravel-server-linux-$ARCH"
@@ -185,9 +186,9 @@ stop_all() {
 
 check_old_pins() {
   local allow=${DRILL_ALLOW_UNPINNED_OLD:-0} line
-  line=$(drill_check_pin "$OLD_SERVER" "${!pin_server}" "$allow") || die "ravel-server $OLD_VERSION: $line"
+  line=$(drill_check_pin "$OLD_SERVER" "$PIN_SERVER" "$allow") || die "ravel-server $OLD_VERSION: $line"
   echo "stamp old_server $line"
-  line=$(drill_check_pin "$OLD_CLI" "${!pin_cli}" "$allow") || die "ravel-cli $OLD_VERSION: $line"
+  line=$(drill_check_pin "$OLD_CLI" "$PIN_CLI" "$allow") || die "ravel-cli $OLD_VERSION: $line"
   echo "stamp old_cli $line"
 }
 
