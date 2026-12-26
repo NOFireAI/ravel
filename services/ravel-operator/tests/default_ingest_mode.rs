@@ -2,8 +2,13 @@
 //! Deployment the operator applies, as `--default-ingest-mode <value>`, and
 //! no other Deployment; unset, no Deployment carries the flag.
 //!
+//! Issue #5485: `spec.gateway.requiredIngestMode` does the same as
+//! `--required-ingest-mode <value>`, and the `IngestModeChosen` condition is
+//! in the status the operator sends, on a pass that succeeds and on one that
+//! fails.
+//!
 //! One reconcile pass runs from a `RavelCluster` object against a loopback
-//! fake apiserver that records every Deployment apply, so the assertions are
+//! fake apiserver that records every Deployment apply and the status, so the assertions are
 //! on what the operator sent, not on a render function called directly.
 
 #![allow(clippy::expect_used)]
@@ -37,7 +42,7 @@ const KEY_B64: &str =
     "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMA==";
 const DEPLOYMENTS: &str = "/apis/apps/v1/namespaces/default/deployments/";
 
-fn spec(mode: Option<&str>) -> Value {
+fn spec(gateway: &Value) -> Value {
     let mut spec = json!({
         "image": "ravel-server:test",
         "shards": 1,
@@ -49,14 +54,14 @@ fn spec(mode: Option<&str>) -> Value {
         "auditTokenKeySecretRef": { "name": "audit-key" },
         "maintain": { "enabled": true, "keySecretRef": { "name": "maintain-keys" } },
     });
-    if let Some(mode) = mode {
-        spec["gateway"] = json!({ "defaultIngestMode": mode });
-    }
+    spec["gateway"] = gateway.clone();
     spec
 }
 
-fn cluster(mode: Option<&str>) -> Value {
-    let spec = spec(mode);
+/// The `RavelCluster` with `gateway` as its `spec.gateway` and `conditions`
+/// as the conditions an earlier pass left in its status.
+fn cluster(gateway: &Value, conditions: &Value) -> Value {
+    let spec = spec(gateway);
     let typed: RavelClusterSpec = serde_json::from_value(spec.clone()).expect("spec parses");
     json!({
         "apiVersion": "ravel.nofire.ai/v1alpha1",
@@ -73,6 +78,7 @@ fn cluster(mode: Option<&str>) -> Value {
         // qualification gate to the Deployments.
         "status": {
             "storeQualifiedHash": qualify_job_input_hash(&typed, Some(CREDENTIALS_RV)),
+            "conditions": conditions,
         },
     })
 }
@@ -95,21 +101,23 @@ fn empty_list(kind: &str, api_version: &str) -> Value {
     })
 }
 
-fn not_found() -> Value {
+fn failure(reason: &str, code: StatusCode) -> Value {
     json!({
         "apiVersion": "v1",
         "kind": "Status",
         "metadata": {},
         "status": "Failure",
-        "reason": "NotFound",
-        "code": 404,
+        "reason": reason,
+        "code": code.as_u16(),
     })
 }
 
-/// The cluster served, every Deployment apply by Deployment name, and the
-/// last status patch.
+/// The cluster served, whether Deployment applies are refused, every
+/// Deployment apply by Deployment name, and the last status patch that
+/// carries conditions.
 struct Fake {
-    mode: Option<&'static str>,
+    cluster: Value,
+    refuse_deployments: bool,
     applies: Mutex<BTreeMap<String, Value>>,
     status: Mutex<Option<Value>>,
 }
@@ -157,7 +165,7 @@ async fn apiserver(
                 "apiVersion": "ravel.nofire.ai/v1alpha1",
                 "kind": "RavelClusterList",
                 "metadata": { "resourceVersion": "1" },
-                "items": [cluster(fake.mode)],
+                "items": [fake.cluster.clone()],
             }),
         ),
         (&Method::GET, "/apis/apps/v1/deployments") => {
@@ -186,18 +194,30 @@ async fn apiserver(
             &secret("maintain-keys", json!({ "keys": KEY_B64 })),
         ),
         (&Method::PATCH, p) if p == status => {
-            *fake.status.lock().expect("lock") = Some(applied());
-            json_response(StatusCode::OK, &cluster(fake.mode))
+            let patch = applied();
+            if patch["status"]["conditions"].is_array() {
+                *fake.status.lock().expect("lock") = Some(patch["status"].clone());
+            }
+            json_response(StatusCode::OK, &fake.cluster)
         }
         (&Method::PATCH, p) if p.starts_with(DEPLOYMENTS) => {
             let name = p.trim_start_matches(DEPLOYMENTS).to_string();
             fake.applies.lock().expect("lock").insert(name, applied());
-            json_response(StatusCode::OK, &applied())
+            if fake.refuse_deployments {
+                let code = StatusCode::FORBIDDEN;
+                return Ok(json_response(code, &failure("Forbidden", code)));
+            }
+            let mut deployment = applied();
+            deployment["status"] = json!({ "replicas": 1, "readyReplicas": 1 });
+            json_response(StatusCode::OK, &deployment)
         }
         // Every other server-side apply echoes the applied object back.
         (&Method::PATCH, _) => json_response(StatusCode::OK, &applied()),
         // Nothing else exists: every other read and every delete is a 404.
-        _ => json_response(StatusCode::NOT_FOUND, &not_found()),
+        _ => json_response(
+            StatusCode::NOT_FOUND,
+            &failure("NotFound", StatusCode::NOT_FOUND),
+        ),
     };
     Ok(response)
 }
@@ -217,14 +237,21 @@ async fn serve_fake(listener: TcpListener, fake: Arc<Fake>) {
     }
 }
 
-/// Run the operator against the fake until its first status write, then
-/// stop it, and return the container args of every Deployment it applied,
-/// by Deployment name.
-async fn applied_args(mode: Option<&'static str>) -> BTreeMap<String, Vec<String>> {
+/// What one reconcile pass sent: the container args of every Deployment it
+/// applied, by Deployment name, and the `status` it wrote.
+struct Pass {
+    args: BTreeMap<String, Vec<String>>,
+    status: Value,
+}
+
+/// Run the operator against a fake serving `cluster` until its first status
+/// write that carries conditions, then stop it.
+async fn reconcile_once(cluster: Value, refuse_deployments: bool) -> Pass {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let fake = Arc::new(Fake {
-        mode,
+        cluster,
+        refuse_deployments,
         applies: Mutex::default(),
         status: Mutex::default(),
     });
@@ -252,12 +279,14 @@ async fn applied_args(mode: Option<&'static str>) -> BTreeMap<String, Vec<String
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     operator.abort();
-    assert!(
-        fake.status.lock().expect("lock").is_some(),
-        "the pass wrote a status"
-    );
+    let status = fake
+        .status
+        .lock()
+        .expect("lock")
+        .clone()
+        .expect("the pass wrote a status");
     let applies = fake.applies.lock().expect("lock").clone();
-    applies
+    let args = applies
         .into_iter()
         .map(|(name, deployment)| {
             let args = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
@@ -268,13 +297,20 @@ async fn applied_args(mode: Option<&'static str>) -> BTreeMap<String, Vec<String
                 .collect();
             (name, args)
         })
-        .collect()
+        .collect();
+    Pass { args, status }
 }
 
-fn flag_values(args: &[String]) -> Vec<&str> {
+async fn applied_args(gateway: Value) -> BTreeMap<String, Vec<String>> {
+    reconcile_once(cluster(&gateway, &json!([])), false)
+        .await
+        .args
+}
+
+fn flag_values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
     args.iter()
         .enumerate()
-        .filter(|(_, a)| a.as_str() == "--default-ingest-mode")
+        .filter(|(_, a)| a.as_str() == flag)
         .map(|(i, _)| args.get(i + 1).map_or("", String::as_str))
         .collect()
 }
@@ -291,11 +327,15 @@ fn assert_tiers(applied: &BTreeMap<String, Vec<String>>) {
 #[tokio::test]
 async fn reconcile_passes_each_mode_to_the_gateway_deployment_only() {
     for mode in ["strict", "buffered"] {
-        let applied = applied_args(Some(mode)).await;
+        let applied = applied_args(json!({ "defaultIngestMode": mode })).await;
         assert_tiers(&applied);
         for (name, args) in &applied {
             let want: &[&str] = if name == "rc-gateway" { &[mode] } else { &[] };
-            assert_eq!(flag_values(args), want, "{mode}: {name}: {args:?}");
+            assert_eq!(
+                flag_values(args, "--default-ingest-mode"),
+                want,
+                "{mode}: {name}: {args:?}"
+            );
             assert!(
                 !args
                     .iter()
@@ -308,7 +348,7 @@ async fn reconcile_passes_each_mode_to_the_gateway_deployment_only() {
 
 #[tokio::test]
 async fn reconcile_with_the_field_unset_renders_the_flag_nowhere() {
-    let applied = applied_args(None).await;
+    let applied = applied_args(json!({})).await;
     assert_tiers(&applied);
     for (name, args) in &applied {
         assert!(
@@ -316,4 +356,129 @@ async fn reconcile_with_the_field_unset_renders_the_flag_nowhere() {
             "{name}: {args:?}"
         );
     }
+}
+
+/// The status's one condition of this type.
+fn condition<'a>(status: &'a Value, kind: &str) -> &'a Value {
+    let found: Vec<&Value> = status["conditions"]
+        .as_array()
+        .expect("conditions")
+        .iter()
+        .filter(|c| c["type"] == kind)
+        .collect();
+    assert_eq!(found.len(), 1, "exactly one {kind}: {status}");
+    found[0]
+}
+
+fn message(condition: &Value) -> &str {
+    condition["message"].as_str().expect("message")
+}
+
+/// Issue #5485: over unset, `none` and `strict`, the gateway Deployment the
+/// operator applies carries `--required-ingest-mode` 0 or 1 times with that
+/// value and no other Deployment does, and the status it sends carries
+/// `IngestModeChosen` to match, beside an `Available=True` it does not touch.
+#[tokio::test]
+async fn reconcile_sends_the_required_mode_flag_and_the_chosen_condition() {
+    for (gateway, value, chosen, reason, needle) in [
+        (
+            json!({}),
+            None,
+            "False",
+            "BufferedByDefault",
+            "acknowledged from memory",
+        ),
+        (
+            json!({ "requiredIngestMode": "none" }),
+            Some("none"),
+            "True",
+            "SetInSpec",
+            "none requires nothing",
+        ),
+        (
+            json!({ "requiredIngestMode": "strict" }),
+            Some("strict"),
+            "True",
+            "SetInSpec",
+            "strict is required",
+        ),
+    ] {
+        let pass = reconcile_once(cluster(&gateway, &json!([])), false).await;
+        assert_tiers(&pass.args);
+        for (name, args) in &pass.args {
+            let want: Vec<&str> = value.filter(|_| name == "rc-gateway").into_iter().collect();
+            assert_eq!(
+                flag_values(args, "--required-ingest-mode"),
+                want,
+                "{name}: {args:?}"
+            );
+            assert_eq!(
+                args.iter()
+                    .filter(|a| a.contains("required-ingest-mode"))
+                    .count(),
+                want.len(),
+                "{name}: no other spelling of the flag: {args:?}"
+            );
+        }
+        let cond = condition(&pass.status, "IngestModeChosen");
+        assert_eq!(cond["status"], chosen, "{gateway}: {cond}");
+        assert_eq!(cond["reason"], reason, "{gateway}: {cond}");
+        assert_eq!(cond["observedGeneration"], 1, "{gateway}: {cond}");
+        assert!(message(cond).contains(needle), "{gateway}: {cond}");
+        assert_eq!(condition(&pass.status, "Available")["status"], "True");
+    }
+}
+
+/// Issue #5485: a pass that fails, here because every Deployment apply is
+/// refused, still sends `IngestModeChosen`, `False` and `True` alike.
+/// `Degraded=True` and `Available=False` keep the failure's own reason.
+///
+/// FLIP: dropping the condition from either status writer's input fails this
+/// test or `reconcile_sends_the_required_mode_flag_and_the_chosen_condition`.
+#[tokio::test]
+async fn a_failed_reconcile_sends_the_chosen_condition_beside_degraded() {
+    for (gateway, chosen, reason) in [
+        (json!({}), "False", "BufferedByDefault"),
+        (
+            json!({ "requiredIngestMode": "strict" }),
+            "True",
+            "SetInSpec",
+        ),
+    ] {
+        let pass = reconcile_once(cluster(&gateway, &json!([])), true).await;
+        let cond = condition(&pass.status, "IngestModeChosen");
+        assert_eq!(cond["status"], chosen, "{gateway}: {cond}");
+        assert_eq!(cond["reason"], reason, "{gateway}: {cond}");
+        let degraded = condition(&pass.status, "Degraded");
+        assert_eq!(degraded["status"], "True", "{degraded}");
+        assert_eq!(degraded["reason"], "ReconcileError", "{degraded}");
+        let available = condition(&pass.status, "Available");
+        assert_eq!(available["status"], "False", "{available}");
+        assert_eq!(available["reason"], "ReconcileError", "{available}");
+    }
+}
+
+/// Issue #5485: a second pass with nothing changed sends the stored
+/// `lastTransitionTime` back, and setting a field moves the condition to
+/// `True` with a new one.
+#[tokio::test]
+async fn chosen_condition_keeps_its_transition_time_until_a_field_is_set() {
+    const STORED: &str = "2000-01-01T00:00:00Z";
+    let first = reconcile_once(cluster(&json!({}), &json!([])), false).await;
+    let mut stored = first.status["conditions"].clone();
+    for c in stored.as_array_mut().expect("conditions") {
+        c["lastTransitionTime"] = json!(STORED);
+    }
+
+    let unchanged = reconcile_once(cluster(&json!({}), &stored), false).await;
+    let cond = condition(&unchanged.status, "IngestModeChosen");
+    assert_eq!(cond["status"], "False");
+    assert_eq!(cond["lastTransitionTime"], STORED);
+
+    let gateway = json!({ "requiredIngestMode": "none" });
+    let set = reconcile_once(cluster(&gateway, &stored), false).await;
+    let cond = condition(&set.status, "IngestModeChosen");
+    assert_eq!(cond["status"], "True");
+    assert!(cond["lastTransitionTime"].is_string(), "{cond}");
+    assert_ne!(cond["lastTransitionTime"], STORED);
 }

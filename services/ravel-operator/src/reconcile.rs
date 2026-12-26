@@ -1930,6 +1930,12 @@ pub fn desired_gateway_deployment(
         args.push("--default-ingest-mode".to_string());
         args.push(mode.flag_value().to_string());
     }
+    // Unset must render nothing, not `none`: a ravel-server image older than
+    // the flag refuses to start when it is given one.
+    if let Some(mode) = spec.gateway.required_ingest_mode {
+        args.push("--required-ingest-mode".to_string());
+        args.push(mode.flag_value().to_string());
+    }
     // `--mode gateway` flushes logs commit records and accepts the flag.
     if spec.no_declared_stat_aggregates {
         args.push("--no-declared-stat-aggregates".to_string());
@@ -4964,7 +4970,7 @@ mod tests {
         AffinityBackend, AffinityKeySpec, DEFAULT_AFFINITY_SUBSET_SIZE, DefaultIngestMode,
         DistributedQuerySpec, FoldSpec, GatewayApiExposureSpec, GatewayExposureSpec,
         GatewayReference, GatewaySpec, GcSpec, IngestAffinitySpec, LocalSecretRef, MaintainSpec,
-        ProbesSpec, QuerySpec, RetentionSpec, S3Spec, StorageSpec,
+        ProbesSpec, QuerySpec, RequiredIngestMode, RetentionSpec, S3Spec, StorageSpec,
     };
     use std::collections::BTreeMap;
 
@@ -5008,6 +5014,7 @@ mod tests {
                 max_inflight_flushes: None,
                 max_inflight_flushes_per_tenant: None,
                 default_ingest_mode: None,
+                required_ingest_mode: None,
                 autoscaling: None,
             },
             query: QuerySpec {
@@ -13013,6 +13020,10 @@ mod tests {
                 !json.contains("default-ingest-mode") && !json.contains("DEFAULT_INGEST_MODE"),
                 "{component} must not select a default ingest mode when the field is unset"
             );
+            assert!(
+                !json.contains("required-ingest-mode") && !json.contains("REQUIRED_INGEST_MODE"),
+                "{component} must not require an ingest mode when the field is unset"
+            );
             assert_eq!(
                 blake3::hash(json.as_bytes()).to_hex().to_string(),
                 pinned_hash,
@@ -13096,6 +13107,104 @@ mod tests {
                         assert_ne!(ta, tb, "the gateway must roll on a mode edit");
                     } else {
                         assert_eq!(ta, tb, "{component} must not roll on a mode edit");
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`ingest_mode_spec`] with `gateway.requiredIngestMode` as well.
+    fn required_ingest_mode_spec(
+        default: Option<DefaultIngestMode>,
+        required: Option<RequiredIngestMode>,
+    ) -> RavelClusterSpec {
+        let mut spec = ingest_mode_spec(default);
+        spec.gateway.required_ingest_mode = required;
+        spec
+    }
+
+    /// Issue #5485: over unset, `none` and `strict`, the flag is on the
+    /// gateway exactly as often as the field is set (0 or 1 times) with
+    /// exactly that value, and on no other workload. Taking the flag pair out
+    /// gives back the unset render, which
+    /// `unset_default_ingest_mode_renders_no_flag_and_leaves_pod_templates_as_before`
+    /// pins to the hashes from before the field existed.
+    ///
+    /// FLIP: rendering `none` when the field is unset fails the first row;
+    /// rendering the flag from `common_store_args` puts it on the query and
+    /// maintain tiers and fails the last two.
+    #[test]
+    fn required_ingest_mode_renders_exactly_the_flag_on_the_gateway_only() {
+        let unset = workload_pod_templates(&ingest_mode_spec(None));
+        for (required, value) in [
+            (None, None),
+            (Some(RequiredIngestMode::None), Some("none")),
+            (Some(RequiredIngestMode::Strict), Some("strict")),
+        ] {
+            let rendered = workload_pod_templates(&required_ingest_mode_spec(None, required));
+            assert_eq!(rendered.len(), unset.len());
+            for ((component, template), (_, unset_template)) in rendered.iter().zip(&unset) {
+                let want = if *component == "gateway" { value } else { None };
+                let args = pod_template_args(template);
+                let count = args
+                    .iter()
+                    .filter(|a| a.contains("required-ingest-mode"))
+                    .count();
+                assert_eq!(
+                    count,
+                    usize::from(want.is_some()),
+                    "{component} with {value:?}: {args:?}"
+                );
+                assert_eq!(
+                    arg_value(&args, "--required-ingest-mode").as_deref(),
+                    want,
+                    "{component}: {args:?}"
+                );
+                let json = serde_json::to_string(template).expect("serializes");
+                assert!(!json.contains("REQUIRED_INGEST_MODE"), "{component}");
+
+                let mut stripped = template.clone();
+                if want.is_some() {
+                    let container = &mut stripped.spec.as_mut().expect("pod spec").containers[0];
+                    let stripped_args = container.args.as_mut().expect("args");
+                    let at = stripped_args
+                        .iter()
+                        .position(|a| a == "--required-ingest-mode")
+                        .expect("the flag");
+                    stripped_args.drain(at..at + 2);
+                }
+                assert_eq!(
+                    &stripped, unset_template,
+                    "{component} with {value:?}: only the flag pair differs"
+                );
+            }
+        }
+    }
+
+    /// Issue #5485: with both mode fields set, the gateway carries both flags,
+    /// once each, with their own values.
+    #[test]
+    fn default_and_required_ingest_mode_together_render_both_flags_once() {
+        for default in [DefaultIngestMode::Buffered, DefaultIngestMode::Strict] {
+            for required in [RequiredIngestMode::None, RequiredIngestMode::Strict] {
+                let spec = required_ingest_mode_spec(Some(default), Some(required));
+                for (component, template) in workload_pod_templates(&spec) {
+                    let args = pod_template_args(&template);
+                    for (flag, value) in [
+                        ("--default-ingest-mode", default.flag_value()),
+                        ("--required-ingest-mode", required.flag_value()),
+                    ] {
+                        let on_gateway = component == "gateway";
+                        assert_eq!(
+                            args.iter().filter(|a| a.contains(flag)).count(),
+                            usize::from(on_gateway),
+                            "{component} {flag}: {args:?}"
+                        );
+                        assert_eq!(
+                            arg_value(&args, flag).as_deref(),
+                            on_gateway.then_some(value),
+                            "{component}: {args:?}"
+                        );
                     }
                 }
             }

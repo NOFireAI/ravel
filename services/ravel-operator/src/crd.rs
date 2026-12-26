@@ -539,6 +539,12 @@ pub struct GatewaySpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_ingest_mode: Option<DefaultIngestMode>,
 
+    /// The acknowledgement every OTLP and OTAP request must get
+    /// (`--required-ingest-mode`). See [`RequiredIngestMode`], whose doc is
+    /// the schema description. Omit to render no flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_ingest_mode: Option<RequiredIngestMode>,
+
     /// Hands the gateway Deployment's replica count to a horizontal scaler
     /// (ADR-4314). See [`AutoscalingSpec`]. Omit to keep the operator
     /// applying `replicas`. Withheld, with the `AutoscalingWithheld`
@@ -560,6 +566,7 @@ impl Default for GatewaySpec {
             max_inflight_flushes: None,
             max_inflight_flushes_per_tenant: None,
             default_ingest_mode: None,
+            required_ingest_mode: None,
             autoscaling: None,
         }
     }
@@ -570,13 +577,13 @@ impl Default for GatewaySpec {
 /// admitted to memory, so a crash can lose acknowledged rows. `strict`
 /// answers once the data and its commit record are in object storage, and is
 /// the setting for zero acknowledged loss in a crash. A request's
-/// `x-ravel-ingest-mode` header still decides for that request, and Remote
-/// Write is strict either way. Rendered on the gateway tier only, the one
-/// tier that serves OTLP and OTAP ingest. Omit to render no flag and keep
-/// `ravel-server`'s own default, `buffered`. The operator does not check
-/// the image's version: set this only with a `ravel-server` image that has
-/// `--default-ingest-mode`, since an older image refuses the unknown flag
-/// and its gateway pods restart-loop.
+/// `x-ravel-ingest-mode` header still decides for that request unless
+/// `requiredIngestMode` is `strict`, and Remote Write is strict either way.
+/// Rendered on the gateway tier only, the one tier that serves OTLP and OTAP
+/// ingest. Omit to render no flag and keep `ravel-server`'s own default,
+/// `buffered`. The operator does not check the image's version: set this
+/// only with a `ravel-server` image that has `--default-ingest-mode`, since
+/// an older image refuses the unknown flag and its gateway pods restart-loop.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum DefaultIngestMode {
@@ -592,6 +599,39 @@ impl DefaultIngestMode {
         match self {
             DefaultIngestMode::Buffered => "buffered",
             DefaultIngestMode::Strict => "strict",
+        }
+    }
+}
+
+/// The acknowledgement every OTLP and OTAP request must get, whatever its
+/// `x-ravel-ingest-mode` header says (`--required-ingest-mode`, ADR-5479).
+/// With `strict`, every such request is strict: one that names `buffered` is
+/// accepted, not refused, and waits until its data and commit record are in
+/// object storage. `strict` overrides `defaultIngestMode`. The requests it
+/// upgrades count against the server's pending strict ack ceiling
+/// (`--max-pending-strict-acks`), and a request over that ceiling is refused
+/// as overloaded. `none` requires nothing. Rendered on the gateway tier only,
+/// the one tier that serves OTLP and OTAP ingest. Omit to render no flag. The
+/// operator does not check the image's version: set this, `none` included,
+/// only with a `ravel-server` image that has `--required-ingest-mode`, since
+/// an older image refuses to start with the unknown flag and its gateway pods
+/// restart-loop.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RequiredIngestMode {
+    /// Require nothing: the request, then the default, decides.
+    None,
+    /// Acknowledge every request once its data and commit record are in
+    /// object storage.
+    Strict,
+}
+
+impl RequiredIngestMode {
+    /// The `--required-ingest-mode` value this selects.
+    pub fn flag_value(self) -> &'static str {
+        match self {
+            RequiredIngestMode::None => "none",
+            RequiredIngestMode::Strict => "strict",
         }
     }
 }
@@ -1606,7 +1646,10 @@ pub struct RavelClusterStatus {
     /// `AutoscalingWithheld`, `AutoscalingDegraded`,
     /// `BucketProtectionVerified` (on a `storage.azure` cluster only, False
     /// with reason NotImplementedForAzure: no bucket-protection check runs
-    /// there). The operator emits no `Progressing` condition.
+    /// there), `IngestModeChosen` (on every cluster, False with reason
+    /// BufferedByDefault while `spec.gateway.defaultIngestMode` and
+    /// `spec.gateway.requiredIngestMode` are both unset). The operator emits
+    /// no `Progressing` condition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,
 }
@@ -3530,6 +3573,82 @@ mod tests {
             assert!(
                 !props.contains_key("defaultIngestMode"),
                 "{tier} must not carry defaultIngestMode"
+            );
+        }
+    }
+
+    /// Issue #5485: `gateway.requiredIngestMode` is an optional string enum of
+    /// exactly `none` and `strict`, so the API server refuses any other value
+    /// at admission, and the operator's own parse refuses it too. No other
+    /// tier carries the property.
+    #[test]
+    fn required_ingest_mode_schema_admits_exactly_none_and_strict() {
+        let props = gateway_schema_props();
+        let schema = props
+            .get("requiredIngestMode")
+            .expect("requiredIngestMode prop");
+        let values: Vec<serde_json::Value> = schema
+            .enum_
+            .as_ref()
+            .expect("an enum")
+            .iter()
+            .map(|v| v.0.clone())
+            .collect();
+        assert_eq!(
+            values,
+            [serde_json::json!("none"), serde_json::json!("strict")]
+        );
+        assert_eq!(schema.type_.as_deref(), Some("string"));
+
+        let base = serde_json::json!({
+            "image": "ravel:dev",
+            "shards": 4,
+            "storage": { "s3": { "bucket": "b", "credentialsSecretRef": { "name": "creds" } } }
+        });
+        let spec: RavelClusterSpec = serde_json::from_value(base.clone()).expect("deserialize");
+        assert_eq!(spec.gateway.required_ingest_mode, None);
+        for (text, mode) in [
+            ("none", RequiredIngestMode::None),
+            ("strict", RequiredIngestMode::Strict),
+        ] {
+            let mut with_field = base.clone();
+            with_field["gateway"] = serde_json::json!({ "requiredIngestMode": text });
+            let spec: RavelClusterSpec =
+                serde_json::from_value(with_field).expect("deserialize with field");
+            assert_eq!(spec.gateway.required_ingest_mode, Some(mode));
+            assert_eq!(mode.flag_value(), text);
+        }
+        for refused in ["", "buffered", "Strict", "STRICT", "None", "bogus"] {
+            assert!(
+                !values.contains(&serde_json::json!(refused)),
+                "{refused:?} must not be admitted"
+            );
+            let mut with_field = base.clone();
+            with_field["gateway"] = serde_json::json!({ "requiredIngestMode": refused });
+            assert!(
+                serde_json::from_value::<RavelClusterSpec>(with_field).is_err(),
+                "{refused:?} must not parse"
+            );
+        }
+
+        let crd = ravel_cluster_crd();
+        let spec_props = crd.spec.versions[0]
+            .schema
+            .as_ref()
+            .and_then(|s| s.open_api_v3_schema.as_ref())
+            .and_then(|s| s.properties.as_ref())
+            .and_then(|p| p.get("spec"))
+            .and_then(|s| s.properties.as_ref())
+            .expect("spec properties");
+        assert!(!spec_props.contains_key("requiredIngestMode"));
+        for tier in ["query", "maintain"] {
+            let props = spec_props
+                .get(tier)
+                .and_then(|t| t.properties.as_ref())
+                .expect("tier properties");
+            assert!(
+                !props.contains_key("requiredIngestMode"),
+                "{tier} must not carry requiredIngestMode"
             );
         }
     }
