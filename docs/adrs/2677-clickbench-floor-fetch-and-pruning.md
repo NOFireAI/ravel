@@ -1103,15 +1103,24 @@ commit before the rule):
 The byte column, here and in the wire column of the table above, is a lower
 bound on what crossed the network. A GET is counted when it is issued and
 its bytes when it completes, so a read that the statement abandons once its
-limit fills adds a request and no bytes. With the rule Q81 issued 32 scan
-GETs and completed one unplanned open. What the abandoned ones transferred
-is not measured: issue #5543.
+limit fills adds a request and no bytes (issue #5545). With the rule Q81
+issued 32 scan GETs and completed one unplanned open.
+
+Run R5d counted at the network interface instead, over 60 cold tries an arm
+(source: issue #5467, comment 8092088967). Q81 moved 270.2 MB before the
+rule and 17.6 MB with it, at the median. Its cold time fell from 0.320 s to
+0.177 s, a ratio of 0.544 with a 95 percent interval of 0.532 to 0.555.
 
 No statement of the 92 returned different rows. The eight guard statements
 of ADR-5480 decision 8 stayed inside 5 percent: seven in that run, and Q72
 in a run of its own with 240 cold tries an arm, at 0.9945 with a 95 percent
-interval of 0.9724 to 1.0160 (issue #5467, comment 8090081993). The first
-cost under "The accepted cost" has not been measured: issue #5543.
+interval of 0.9724 to 1.0160 (issue #5467, comment 8090081993).
+
+Run R5d also ran two statements that match nothing, for the first cost under
+"The accepted cost". Where 28 sub-bound segments hold 73 percent of the
+bytes, the ratio of cold times with the rule to without it is 1.007 (0.984
+to 1.028). Where 4 hold 23 percent, it is 0.934 (0.901 to 0.960). No cost
+shows. The second figure says little about 4 segments on their own.
 
 ### The rule
 
