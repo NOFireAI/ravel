@@ -1108,19 +1108,30 @@ issued 32 scan GETs and completed one unplanned open.
 
 Run R5d counted at the network interface instead, over 60 cold tries an arm
 (source: issue #5467, comment 8092088967). Q81 moved 270.2 MB before the
-rule and 17.6 MB with it, at the median. Its cold time fell from 0.320 s to
-0.177 s, a ratio of 0.544 with a 95 percent interval of 0.532 to 0.555.
+rule and 17.6 MB with it, at the median. Its median cold time fell from
+0.320 s to 0.177 s. The ratio of cold times is 0.544, with a 95 percent
+interval of 0.532 to 0.555. Here and below a ratio is the geometric mean
+over blocks of paired rounds, not the quotient of the two medians.
 
-No statement of the 92 returned different rows. The eight guard statements
-of ADR-5480 decision 8 stayed inside 5 percent: seven in that run, and Q72
-in a run of its own with 240 cold tries an arm, at 0.9945 with a 95 percent
+In run R5 no statement of the 92 returned different rows. The eight guard
+statements of ADR-5480 decision 8 stayed inside 5 percent: seven in run R5,
+and Q72 in a run of its own with 240 cold tries an arm, at 0.9945 with a 95 percent
 interval of 0.9724 to 1.0160 (issue #5467, comment 8090081993).
 
 Run R5d also ran two statements that match nothing, for the first cost under
-"The accepted cost". Where 28 sub-bound segments hold 73 percent of the
-bytes, the ratio of cold times with the rule to without it is 1.007 (0.984
-to 1.028). Where 4 hold 23 percent, it is 0.934 (0.901 to 0.960). No cost
-shows. The second figure says little about 4 segments on their own.
+"The accepted cost", at 32 partitions with a 1 GiB read cache wired, so that
+the plans it is compared with were striped. The bands were fixed before the
+run, and both held:
+
+| sub-bound segments | their share of the bytes | ratio of cold times | band, upper end of the interval | source |
+|---|---|---|---|---|
+| 28 | 73 percent | 1.007 (0.984 to 1.028) | 1.10 | issue #5467, comment 8092088967 |
+| 4 | 23 percent | 0.934 (0.901 to 0.960) | 1.50 | issue #5467, comment 8092088967 |
+
+No cost shows. The first row carries the result. The second is the count of
+segments that ADR-5480 asks for, but at that share it says little about 4
+segments on their own. None of the 19 windows that the run tried held a few
+sub-bound segments and little else.
 
 ### The rule
 
