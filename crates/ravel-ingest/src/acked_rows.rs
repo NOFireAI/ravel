@@ -127,7 +127,8 @@ impl AckedRowCounters {
     }
 
     /// Raises the gauge by `rows` for a buffered write about to be enqueued.
-    /// Take the guard before the enqueue, and call [`UnwrittenGuard::enqueued`]
+    /// Take the guard before the enqueue, so the shard cannot write or lose the
+    /// rows before the gauge holds them, and call [`UnwrittenGuard::enqueued`]
     /// once the shard's mailbox has the rows.
     pub(crate) fn raise_unwritten(&self, rows: u64) -> UnwrittenGuard<'_> {
         self.add_unwritten(rows);

@@ -46,6 +46,7 @@ use tokio::task::JoinSet;
 use tokio::time::Duration;
 use uuid::Uuid;
 
+use crate::acked_rows::AckedLossCause;
 use crate::budget::{BufferBudgetCeiling, IngestByteCharge};
 use crate::clock::Clock;
 use crate::compat::{
@@ -109,6 +110,9 @@ pub(crate) enum ShardMsg {
     HandBack {
         tenant: TenantId,
         points: Vec<IngestPoint>,
+        /// [`SeriesAccum::buffered_points`] of each series in `points` that has
+        /// any.
+        buffered: Vec<(SeriesId, u64)>,
         exemplars: Vec<IngestExemplar>,
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
@@ -186,6 +190,21 @@ struct SeriesAccum {
     /// [`Arc::try_unwrap`] hands `SeriesInputV3` the allocation by move.
     labels: Arc<LabelSet>,
     values: SeriesAccumValues,
+    /// How many of `values` came from writes acknowledged in buffered mode
+    /// (ADR-5479, the lost-row correction). A repeated timestamp is kept as a
+    /// further value, so it counts again.
+    buffered_points: u64,
+}
+
+/// The points of `series` acknowledged in buffered mode: what a loss of them
+/// counts.
+fn buffered_total(series: &HashMap<SeriesId, SeriesAccum>) -> u64 {
+    series.values().map(|accum| accum.buffered_points).sum()
+}
+
+/// The same total for the per-series counts a hand-back carries.
+fn handed_back_points(buffered: &[(SeriesId, u64)]) -> u64 {
+    buffered.iter().map(|(_, points)| points).sum()
 }
 
 #[derive(Default)]
@@ -261,16 +280,22 @@ struct TenantBuf {
 impl TenantBuf {
     /// Merges rows that are already admitted and charged: rows handed back
     /// to this shard, or rows a failed hand-back send returned. Their arrival
-    /// bookkeeping travels with them. Leaves the buffer untouched on a
-    /// collision, as [`TenantBuf::merge`] does.
+    /// bookkeeping and their `buffered` counts travel with them. Leaves the
+    /// buffer untouched on a collision, as [`TenantBuf::merge`] does.
     fn absorb(
         &mut self,
         points: Vec<IngestPoint>,
+        buffered: &[(SeriesId, u64)],
         exemplars: Vec<IngestExemplar>,
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
     ) -> Result<(), WriteError> {
-        self.merge_unstamped(points)?;
+        self.merge_unstamped(points, false)?;
+        for (series_id, points) in buffered {
+            if let Some(accum) = self.series.get_mut(series_id) {
+                accum.buffered_points += points;
+            }
+        }
         self.absorb_exemplars(exemplars);
         self.charges.extend(charges);
         arrival.fold_into(
@@ -329,15 +354,27 @@ impl TenantBuf {
     /// unaffected. Without this check a collision would silently merge the
     /// losing series' samples under the winning label set (the id-keyed
     /// `HashMap` below cannot tell them apart), which ADR-0005 forbids.
-    fn merge(&mut self, points: Vec<IngestPoint>, arrival_ns: i64) -> Result<usize, WriteError> {
-        let bytes_added = self.merge_unstamped(points)?;
+    ///
+    /// `buffered` is set for a write with no ack, whose points each series
+    /// then counts in [`SeriesAccum::buffered_points`].
+    fn merge(
+        &mut self,
+        points: Vec<IngestPoint>,
+        buffered: bool,
+        arrival_ns: i64,
+    ) -> Result<usize, WriteError> {
+        let bytes_added = self.merge_unstamped(points, buffered)?;
         self.note_arrival(arrival_ns);
         Ok(bytes_added)
     }
 
     /// [`TenantBuf::merge`] without the arrival stamp, for handed-back rows
     /// whose arrival bookkeeping travels with them ([`HandBackArrival`]).
-    fn merge_unstamped(&mut self, points: Vec<IngestPoint>) -> Result<usize, WriteError> {
+    fn merge_unstamped(
+        &mut self,
+        points: Vec<IngestPoint>,
+        buffered: bool,
+    ) -> Result<usize, WriteError> {
         let mut batch_claims: HashMap<SeriesId, (&Arc<LabelSet>, ValueKind)> = HashMap::new();
         for point in &points {
             let point_kind = point.value.kind();
@@ -376,11 +413,14 @@ impl TenantBuf {
 
         let mut bytes_added = 0usize;
         let mut object_bytes_added = 0usize;
+        let buffered = u64::from(buffered);
         for point in points {
             object_bytes_added += point.est_object_sample_bytes();
             match self.series.entry(point.series_id) {
                 Entry::Occupied(mut occ) => {
-                    occ.get_mut().values.try_push(point.value);
+                    let accum = occ.get_mut();
+                    accum.values.try_push(point.value);
+                    accum.buffered_points += buffered;
                 }
                 Entry::Vacant(vac) => {
                     let label_bytes: usize = point
@@ -393,6 +433,7 @@ impl TenantBuf {
                     vac.insert(SeriesAccum {
                         labels: point.labels,
                         values: SeriesAccumValues::new_with(point.value),
+                        buffered_points: buffered,
                     });
                 }
             }
@@ -672,6 +713,8 @@ impl FlushCtx {
             waiters
         };
 
+        // Read before the encode job takes `series`.
+        let buffered_points = buffered_total(&series);
         let exemplar_inputs = self.admit_exemplars(exemplars, &series);
 
         // The version was chosen at permit grant (ADR-4233 decision 2); with
@@ -680,7 +723,7 @@ impl FlushCtx {
         // `into_series_values` and the writer picks the VAL/HIST page per
         // series.
         let Some(segment_version) = SegmentVersion::from_number(grant.version()) else {
-            self.refuse_compat(tenant_hash, waiters, grant.unencodable());
+            self.refuse_compat(tenant_hash, buffered_points, waiters, grant.unencodable());
             drop(charges);
             return;
         };
@@ -732,6 +775,7 @@ impl FlushCtx {
             Some(Err(err)) => {
                 // Gate fault: see `GATE_DEADLINE_MESSAGE`.
                 self.metrics.record_flush_gate_fault();
+                self.lose(tenant_hash, AckedLossCause::GateFault, buffered_points);
                 tracing::error!(
                     shard = self.shard,
                     error = %err,
@@ -743,6 +787,7 @@ impl FlushCtx {
             None => {
                 // Deadline: see `GATE_DEADLINE_MESSAGE`.
                 self.metrics.record_abandoned_queue_deadline();
+                self.lose(tenant_hash, AckedLossCause::QueueDeadline, buffered_points);
                 ravel_invariant::inv_reachable!(
                     "commit: flush abandoned",
                     std::collections::BTreeMap::from([
@@ -765,6 +810,7 @@ impl FlushCtx {
             Ok(w) => w,
             Err(e) => {
                 self.metrics.record_abandoned_input_rejected();
+                self.lose(tenant_hash, AckedLossCause::InputRejected, buffered_points);
                 self.ack_waiters(waiters, Err(WriteError::SegmentBuild(e.to_string())));
                 return;
             }
@@ -785,6 +831,7 @@ impl FlushCtx {
             Ok(k) => k,
             Err(e) => {
                 self.metrics.record_abandoned_input_rejected();
+                self.lose(tenant_hash, AckedLossCause::InputRejected, buffered_points);
                 self.ack_waiters(waiters, Err(WriteError::SegmentBuild(e.to_string())));
                 return;
             }
@@ -802,7 +849,7 @@ impl FlushCtx {
             )
             .await
         {
-            self.refuse_compat(tenant_hash, waiters, refused);
+            self.refuse_compat(tenant_hash, buffered_points, waiters, refused);
             return;
         }
 
@@ -812,11 +859,12 @@ impl FlushCtx {
         {
             Ok(()) => {}
             Err(PutAbort::Refused(refused)) => {
-                self.refuse_compat(tenant_hash, waiters, refused);
+                self.refuse_compat(tenant_hash, buffered_points, waiters, refused);
                 return;
             }
             Err(PutAbort::Exhausted) => {
                 self.metrics.record_abandoned_retry_exhausted();
+                self.lose(tenant_hash, AckedLossCause::RetryExhausted, buffered_points);
                 ravel_invariant::inv_reachable!(
                     "commit: flush abandoned",
                     std::collections::BTreeMap::from([
@@ -857,6 +905,7 @@ impl FlushCtx {
             Ok(r) => r,
             Err(e) => {
                 self.metrics.record_abandoned_input_rejected();
+                self.lose(tenant_hash, AckedLossCause::InputRejected, buffered_points);
                 self.ack_waiters(waiters, Err(WriteError::SegmentBuild(e.to_string())));
                 return;
             }
@@ -871,6 +920,7 @@ impl FlushCtx {
                 // tenant (ADR-0076 decision 2, success-time). `tenant_hash` is
                 // `Copy` and untouched by the commit-record build above.
                 self.metrics.record_flush_puts(tenant_hash);
+                self.metrics.acked_rows().record_written(buffered_points);
                 ravel_invariant::inv_reachable!(
                     "commit: strict ack sent",
                     std::collections::BTreeMap::from([("signal", "metrics")])
@@ -878,10 +928,11 @@ impl FlushCtx {
                 self.ack_waiters(waiters, Ok(token));
             }
             Err(PutAbort::Refused(refused)) => {
-                self.refuse_compat(tenant_hash, waiters, refused);
+                self.refuse_compat(tenant_hash, buffered_points, waiters, refused);
             }
             Err(PutAbort::Exhausted) => {
                 self.metrics.record_abandoned_retry_exhausted();
+                self.lose(tenant_hash, AckedLossCause::RetryExhausted, buffered_points);
                 ravel_invariant::inv_reachable!(
                     "commit: flush abandoned",
                     std::collections::BTreeMap::from([
@@ -1089,6 +1140,18 @@ impl FlushCtx {
         admitted
     }
 
+    /// Counts the `buffered_points` of one dropped flush, buffer or write of
+    /// `tenant` under `cause` (ADR-5479 decision 5).
+    fn lose(&self, tenant: TenantHash, cause: AckedLossCause, buffered_points: u64) {
+        self.metrics.acked_rows().record_lost(
+            self.signal,
+            self.shard,
+            tenant,
+            cause,
+            buffered_points,
+        );
+    }
+
     /// Acks exactly this flush's own waiters with exactly this flush's own
     /// result (ADR-0067 decision 1's ack-isolation requirement): `waiters`
     /// was moved out of this flush's `TenantBuf` at pin time and never
@@ -1111,6 +1174,11 @@ impl FlushCtx {
             waiters, charges, ..
         } = pinned;
         self.metrics.record_abandoned_queue_deadline();
+        self.lose(
+            pinned.tenant_hash,
+            AckedLossCause::QueueDeadline,
+            buffered_total(&pinned.series),
+        );
         ravel_invariant::inv_reachable!(
             "commit: flush abandoned",
             std::collections::BTreeMap::from([
@@ -1136,6 +1204,11 @@ impl FlushCtx {
             waiters, charges, ..
         } = pinned;
         self.metrics.record_abandoned_hour_bound();
+        self.lose(
+            pinned.tenant_hash,
+            AckedLossCause::HourBound,
+            buffered_total(&pinned.series),
+        );
         ravel_invariant::inv_reachable!(
             "commit: flush abandoned",
             std::collections::BTreeMap::from([
@@ -1153,15 +1226,18 @@ impl FlushCtx {
     }
 
     /// Fails a flush the activation policy refused (ADR-4233), with nothing
-    /// of it stored: counted under its reason, and its waiters acked with the
-    /// refusal. The caller drops the flush's byte charges.
+    /// of it stored: counted under its reason, its `buffered_points` counted as
+    /// lost, and its waiters acked with the refusal. The caller drops the
+    /// flush's byte charges.
     fn refuse_compat(
         &self,
         tenant_hash: TenantHash,
+        buffered_points: u64,
         waiters: Vec<Ack>,
         refused: CompatPublishRefusal,
     ) {
         self.metrics.record_compat_refused(refused.reason());
+        self.lose(tenant_hash, AckedLossCause::CompatRefused, buffered_points);
         warn_publish_refused(self.signal, Some(self.shard), tenant_hash, &refused);
         self.ack_waiters(waiters, Err(WriteError::CompatRefused(refused)));
     }
@@ -1171,6 +1247,7 @@ impl FlushCtx {
     fn abandon_compat(&self, pinned: PinnedFlush, refused: CompatPublishRefusal) {
         let PinnedFlush {
             tenant_hash,
+            series,
             exemplars,
             waiters,
             charges,
@@ -1179,7 +1256,7 @@ impl FlushCtx {
         if !exemplars.is_empty() {
             self.metrics.record_exemplars(0, exemplars.len() as u64);
         }
-        self.refuse_compat(tenant_hash, waiters, refused);
+        self.refuse_compat(tenant_hash, buffered_total(&series), waiters, refused);
         drop(charges);
     }
 
@@ -1188,12 +1265,18 @@ impl FlushCtx {
     fn abandon_below_floor(&self, pinned: PinnedFlush, refused: BelowFormatFloor) {
         let PinnedFlush {
             tenant_hash,
+            series,
             exemplars,
             waiters,
             charges,
             ..
         } = pinned;
         warn_flush_refused(self.signal, self.shard, tenant_hash, &refused);
+        self.lose(
+            tenant_hash,
+            AckedLossCause::FormatFloor,
+            buffered_total(&series),
+        );
         if !exemplars.is_empty() {
             self.metrics.record_exemplars(0, exemplars.len() as u64);
         }
@@ -1729,9 +1812,18 @@ impl ShardActor {
                                 self.clock.now_ns().saturating_sub(started_ns).max(0) as u64;
                             self.metrics.record_shard_processed(self.shard, on_actor_ns);
                         }
-                        Some(ShardMsg::HandBack { tenant, points, exemplars, charges, arrival }) => {
-                            self.handle_hand_back(tenant, points, exemplars, charges, arrival)
-                                .await;
+                        Some(ShardMsg::HandBack {
+                            tenant,
+                            points,
+                            buffered,
+                            exemplars,
+                            charges,
+                            arrival,
+                        }) => {
+                            self.handle_hand_back(
+                                tenant, points, buffered, exemplars, charges, arrival,
+                            )
+                            .await;
                         }
                         Some(ShardMsg::FlushNow { done }) => {
                             // Not a teardown: this arm does not break, so the
@@ -1808,11 +1900,12 @@ impl ShardActor {
                 ShardMsg::HandBack {
                     tenant,
                     points,
+                    buffered,
                     exemplars,
                     charges,
                     arrival,
                 } => {
-                    self.absorb_rows(&tenant, points, exemplars, charges, arrival);
+                    self.absorb_rows(&tenant, points, buffered, exemplars, charges, arrival);
                 }
                 other => unprocessed.push(other),
             }
@@ -1855,7 +1948,9 @@ impl ShardActor {
         // next flush of the surviving series.
         #[cfg(feature = "stage-timing")]
         let merge_start = std::time::Instant::now();
-        let mut bytes_added = match buf.merge(points, arrival_ns) {
+        // A strict write reaches the shard with no ack only for a part that
+        // holds exemplars and no points, which counts 0.
+        let mut bytes_added = match buf.merge(points, ack.is_none(), arrival_ns) {
             Ok(bytes_added) => bytes_added,
             Err(err) => {
                 // Fail-loud rejection: the buffer is untouched, so this
@@ -1864,8 +1959,11 @@ impl ShardActor {
                 // `charge`, refunding them (ADR-0069) rather than pinning the
                 // budget to a batch that was rejected.
                 self.metrics.record_series_id_collision();
-                if let Some(ack) = ack {
-                    self.ctx.ack_waiters(vec![ack], Err(err));
+                match ack {
+                    Some(ack) => self.ctx.ack_waiters(vec![ack], Err(err)),
+                    None => self
+                        .ctx
+                        .lose(tenant.hash(), AckedLossCause::MergeRefused, points_len),
                 }
                 return;
             }
@@ -1978,11 +2076,12 @@ impl ShardActor {
         &mut self,
         tenant: TenantId,
         points: Vec<IngestPoint>,
+        buffered: Vec<(SeriesId, u64)>,
         exemplars: Vec<IngestExemplar>,
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
     ) {
-        if !self.absorb_rows(&tenant, points, exemplars, charges, arrival) {
+        if !self.absorb_rows(&tenant, points, buffered, exemplars, charges, arrival) {
             return;
         }
         let should_flush = self.tenants.get(&tenant).is_some_and(|buf| {
@@ -2007,16 +2106,22 @@ impl ShardActor {
         &mut self,
         tenant: &TenantId,
         points: Vec<IngestPoint>,
+        buffered: Vec<(SeriesId, u64)>,
         exemplars: Vec<IngestExemplar>,
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
     ) -> bool {
         let buf = self.tenants.entry(tenant.clone()).or_default();
-        if let Err(err) = buf.absorb(points, exemplars, charges, arrival) {
+        if let Err(err) = buf.absorb(points, &buffered, exemplars, charges, arrival) {
             // A series id claiming a second label set is the ADR-0005 collision
             // a fresh write would have been refused for; there is no caller
             // left to answer, so the rows are dropped loudly.
             self.metrics.record_series_id_collision();
+            self.ctx.lose(
+                tenant.hash(),
+                AckedLossCause::MergeRefused,
+                handed_back_points(&buffered),
+            );
             tracing::error!(
                 shard = self.shard,
                 error = %err,
@@ -2103,8 +2208,16 @@ impl ShardActor {
             max_ingest_ts_ns,
         };
         let mut points: HashMap<u32, Vec<IngestPoint>> = HashMap::new();
+        let mut buffered_by: HashMap<u32, Vec<(SeriesId, u64)>> = HashMap::new();
         for (series_id, accum) in series {
-            let into = points.entry(shard_for(&series_id, count)).or_default();
+            let target = shard_for(&series_id, count);
+            if accum.buffered_points > 0 {
+                buffered_by
+                    .entry(target)
+                    .or_default()
+                    .push((series_id, accum.buffered_points));
+            }
+            let into = points.entry(target).or_default();
             let labels = accum.labels;
             match accum.values {
                 SeriesAccumValues::Scalar(samples) => {
@@ -2138,6 +2251,7 @@ impl ShardActor {
             let msg = ShardMsg::HandBack {
                 tenant: tenant.clone(),
                 points: points.remove(&target).unwrap_or_default(),
+                buffered: buffered_by.remove(&target).unwrap_or_default(),
                 exemplars: exemplars_by.remove(&target).unwrap_or_default(),
                 charges: charges.clone(),
                 arrival,
@@ -2149,6 +2263,7 @@ impl ShardActor {
             target_dead |= refused.closed;
             let ShardMsg::HandBack {
                 points,
+                buffered,
                 exemplars,
                 charges: returned,
                 ..
@@ -2164,8 +2279,13 @@ impl ShardActor {
                 ..TenantBuf::default()
             });
             // Rows of one buffer cannot claim two label sets for one id.
-            if let Err(err) = rest.absorb(points, exemplars, charges, arrival) {
+            if let Err(err) = rest.absorb(points, &buffered, exemplars, charges, arrival) {
                 self.metrics.record_series_id_collision();
+                self.ctx.lose(
+                    tenant.hash(),
+                    AckedLossCause::MergeRefused,
+                    handed_back_points(&buffered),
+                );
                 tracing::error!(
                     shard = self.shard,
                     error = %err,
@@ -2395,6 +2515,13 @@ impl ShardActor {
             match intent {
                 DrainIntent::Teardown => {
                     self.metrics.record_flush_all_residue(tenant_count as u64);
+                    for (tenant, buf) in &self.tenants {
+                        self.ctx.lose(
+                            tenant.hash(),
+                            AckedLossCause::ShutdownResidue,
+                            buffered_total(&buf.series),
+                        );
+                    }
                     tracing::error!(
                         shard = self.shard,
                         tenant_count,
@@ -2704,6 +2831,11 @@ impl ShardActor {
     fn drop_stale_view_flush(&self, tenant_hash: TenantHash, buf: TenantBuf, lag_check: LagCheck) {
         let rows: usize = buf.series.values().map(|accum| accum.values.len()).sum();
         self.metrics.record_abandoned_stale_provisioning();
+        self.ctx.lose(
+            tenant_hash,
+            AckedLossCause::StaleProvisioning,
+            buffered_total(&buf.series),
+        );
         if !buf.exemplars.is_empty() {
             self.metrics.record_exemplars(0, buf.exemplars.len() as u64);
         }
@@ -2842,6 +2974,11 @@ impl ShardActor {
                     self.metrics.record_exemplars(0, buf.exemplars.len() as u64);
                 }
                 self.metrics.record_abandoned_input_rejected();
+                self.ctx.lose(
+                    tenant_hash,
+                    AckedLossCause::InputRejected,
+                    buffered_total(&buf.series),
+                );
                 self.ctx
                     .ack_waiters(buf.waiters, Err(WriteError::SegmentBuild(msg)));
                 return;
@@ -2903,6 +3040,11 @@ impl ShardActor {
                     self.metrics.record_exemplars(0, buf.exemplars.len() as u64);
                 }
                 self.metrics.record_abandoned_input_rejected();
+                self.ctx.lose(
+                    tenant_hash,
+                    AckedLossCause::InputRejected,
+                    buffered_total(&buf.series),
+                );
                 self.ctx
                     .ack_waiters(buf.waiters, Err(WriteError::SegmentBuild(msg)));
                 return;
@@ -3106,6 +3248,11 @@ impl ShardActor {
             }
             FloorCheck::Refuse(refused) => {
                 warn_flush_refused(self.ctx.signal, self.shard, tenant_hash, &refused);
+                self.ctx.lose(
+                    tenant_hash,
+                    AckedLossCause::FormatFloor,
+                    buffered_total(&buf.series),
+                );
                 if !buf.exemplars.is_empty() {
                     self.metrics.record_exemplars(0, buf.exemplars.len() as u64);
                 }
@@ -3517,7 +3664,7 @@ mod buffer_accounting_tests {
 
             let mut buf = TenantBuf::default();
             let added = buf
-                .merge(points, 1_000)
+                .merge(points, true, 1_000)
                 .expect("distinct series ids, one value kind") as u64;
 
             assert_eq!(
@@ -3550,7 +3697,7 @@ mod buffer_accounting_tests {
             "test setup: the two points must hold distinct Arcs"
         );
         let err = buf
-            .merge(vec![a, b], 1_000)
+            .merge(vec![a, b], true, 1_000)
             .expect_err("same id, different labels is a collision");
         assert!(matches!(err, WriteError::SeriesIdCollision(_)), "{err:?}");
     }
@@ -3568,7 +3715,7 @@ mod buffer_accounting_tests {
             !Arc::ptr_eq(&a.labels, &b.labels),
             "test setup: the two points must hold distinct Arcs"
         );
-        buf.merge(vec![a, b], 1_000)
+        buf.merge(vec![a, b], true, 1_000)
             .expect("equal labels under one id are not a collision");
         assert_eq!(buf.series.len(), 1, "both points merged into one series");
     }
@@ -3600,7 +3747,8 @@ mod buffer_accounting_tests {
                 .collect()
         };
         let mut buf = TenantBuf::default();
-        buf.merge(pts, 1_000).expect("one series, one value kind");
+        buf.merge(pts, true, 1_000)
+            .expect("one series, one value kind");
         let accum = buf
             .series
             .get(&SeriesId([1u8; 16]))
@@ -3621,10 +3769,10 @@ mod buffer_accounting_tests {
         let labels = labels_of(10);
         let mut buf = TenantBuf::default();
         let first = buf
-            .merge(vec![point(1, labels.clone())], 1_000)
+            .merge(vec![point(1, labels.clone())], true, 1_000)
             .expect("first sighting");
         let repeat = buf
-            .merge(vec![point(1, labels)], 2_000)
+            .merge(vec![point(1, labels)], true, 2_000)
             .expect("same series again");
         assert_eq!(repeat, 16, "a repeat sighting charges the sample only");
         assert_eq!(first, 16 + 10 * (size_of::<Label>() + 3));
@@ -5452,6 +5600,7 @@ mod tests {
             .send(ShardMsg::HandBack {
                 tenant: TenantId::new("acme"),
                 points: HandBackRig::six_points(),
+                buffered: Vec::new(),
                 exemplars: Vec::new(),
                 charges: vec![Arc::clone(&charge)],
                 arrival: HandBackArrival {

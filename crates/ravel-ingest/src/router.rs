@@ -1094,6 +1094,11 @@ impl IngestRouter {
         let mut ack_rxs = Vec::with_capacity(shard_ids.len());
         for shard in shard_ids {
             let points = by_shard.remove(&shard).unwrap_or_default();
+            let unwritten = (mode == WriteMode::Buffered).then(|| {
+                self.metrics
+                    .acked_rows()
+                    .raise_unwritten(points.len() as u64)
+            });
             // The current live sender for this shard and the incarnation it
             // belongs to, captured together so a send failure or a dropped ack
             // is attributed to exactly the incarnation this request used.
@@ -1131,6 +1136,9 @@ impl IngestRouter {
                 // the points landed.
                 self.observe_shard_death(shard, &set[shard as usize], incarnation);
                 return Err(WriteError::ShardUnavailable);
+            }
+            if let Some(unwritten) = unwritten {
+                unwritten.enqueued();
             }
             // The message is now in the shard's channel (issue #865): count it
             // as enqueued. The actor counts it processed when it pulls it, so
