@@ -298,7 +298,10 @@ groups:
           description: >-
             The rule is skipped and retried every tick, so the condition it
             watches is unguarded for as long as this holds. The evaluator logs
-            name the rule_id and the error.
+            name the rule_id and the error. With --audit-mode required the
+            cause can be the audit plane and not the rule: the error is then
+            "alert rule refused: the audit record of its query could not be
+            written", and it clears when audit records can be written again.
           runbook: docs/guides/observability.md#the-alerting-pipeline-alerts
       - alert: RavelAlertPipelineBlocked
         # The two store-failure outcomes, and ONLY those two. lease_not_held is

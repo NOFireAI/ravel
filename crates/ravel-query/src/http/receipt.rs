@@ -209,8 +209,9 @@ fn tables(lanes: &[ResolvedLane]) -> Option<Vec<TableObjects>> {
         .collect()
 }
 
-/// The catalog HEAD every lane of `signal` read, or `None` when two differ: each `match[]` selector resolves for itself, so a fold can
-/// land between them.
+/// The catalog HEAD every lane of `signal` read, or `None` when two differ:
+/// each `match[]` selector resolves for itself, so a fold can land between
+/// them.
 fn head(lanes: &[ResolvedLane], signal: Signal) -> Option<CatalogHead> {
     let mut heads = lanes
         .iter()

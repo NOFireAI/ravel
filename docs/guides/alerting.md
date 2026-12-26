@@ -201,7 +201,8 @@ delivery. The work that precedes delivery in the same tick spends it too:
 - the history read
 - the lease acquire
 - on the lease holder, rule evaluation, the repeat pass, and the alert state
-  memo write
+  memo write. With the query audit on, rule evaluation includes the wait for
+  [the audit record of each rule](#time-that-the-query-audit-adds)
 
 On a tick whose history read failed, delivery follows that store read
 directly, with no rule evaluation. The same applies after the lease acquire
@@ -426,6 +427,42 @@ never trip. Until that is wired, write rules against the other four tables.
   own `WHERE` still applies above the scan. A PromQL rule evaluates as an
   instant query and does not use this window.
 
+### Time that the query audit adds
+
+With the [query audit](audit.md#alert-rule-evaluations) on, the evaluator
+submits one audit record for the query of each rule, and waits until the write
+of that record ends before it tests the condition. The rules of a tenant run
+one after another, so a tick gets longer by the sum of these waits. The wait
+is the same under `--audit-mode required` and `best-effort`, which differ only
+in what a failed write does. The evaluator puts no timeout of its own on it.
+
+- **Healthy store.** Each rule adds two PUT requests, one after the other: the
+  data object and its commit record. If each takes 50 ms, 100 rules add 10
+  seconds to a tick. A record that does not find the audit pipeline idle waits
+  up to `--audit-max-age` more (25 ms by default).
+- **Slow store.** The pipeline gives the write of a record 30 seconds in
+  total, with its retries. So a tick can grow by 30 seconds for each rule: 5
+  minutes for 10 rules. One task writes the audit records of every tenant and
+  query surface of the process, one tenant after another. A rule also waits
+  for the writes ahead of its own, and each of those has its own 30 seconds.
+
+**The lease.** The evaluator takes or renews the alert lease of the tenant at
+the start of a tick, for three evaluation intervals, and does not renew it
+during the tick. The next tick starts up to 1.1 intervals after this one ends.
+So a tick longer than about 1.9 intervals, 114 seconds at the default interval
+of 60 seconds, can let the lease expire before the evaluator renews it. Four
+rules that each wait 30 seconds can be enough. Then:
+
+- Another replica with the same rules can take the lease. If the first tick is
+  still running then, both replicas evaluate the rules, and one transition can
+  have two records and two notifications.
+- `GET /api/v1/alerts` can answer `503` until the slow tick ends, because the
+  snapshot is too old. See [`GET /api/v1/alerts`](#get-apiv1alerts).
+
+To shorten the ticks, use fewer rules. A longer `--alert-eval-interval-secs`
+makes the lease longer in proportion. `--audit-mode off` avoids the wait: the
+evaluator then writes no audit record, and neither does any query surface.
+
 ## Reading back rules and active alerts
 
 Two routes show what the evaluator is doing now, in the shapes that
@@ -502,7 +539,8 @@ How to read the response:
   shows its statement alone.
 - `health` is `ok` when the last tick ran the rule. It is `err`, with a
   message in `lastError`, when the rule's query, condition or record write
-  failed, or when the tick could not read alert history or take the tenant's
+  failed, when `--audit-mode required` could not write the audit record of the
+  query, or when the tick could not read alert history or take the tenant's
   lease. `lastEvaluation` is the time of that tick, and is present whenever
   `health` is `ok` or `err`.
 - `lastError` for a failed query reads as the PromQL or SQL query endpoint
@@ -513,7 +551,11 @@ How to read the response:
   write policy refused `alert writes refused by the format write policy`, a
   rule a tick skipped after running past the policy's publish lifetime `alert
   tick abandoned past the publish lifetime`, and a failed record write `alert
-  record write failed`. `lastError` never carries an object
+  record write failed`. Under `--audit-mode required`, a rule whose audit
+  record could not be written reads `alert rule refused: the audit record of
+  its query could not be written`. The cause is then the audit plane and not
+  the rule: see [Alert rule evaluations](audit.md#alert-rule-evaluations).
+  `lastError` never carries an object
   key, the tenant hash or the storage backend's own error text; the server
   log has the full error.
 - `state` is `firing` when any alert of the rule is firing, else `pending`
@@ -637,7 +679,7 @@ looks the same as a condition that never occurred.
 | Metric | Meaning |
 |---|---|
 | `ravel_alert_rules_evaluated_total` | Rules whose query ran and whose condition was decided. |
-| `ravel_alert_rules_failed_total` | Rules skipped because the query, the condition, or the write failed, including a rule over the 1000-alert cap (`TooManyAlerts`) or with two series sharing one alert identity (`DuplicateAlertIdentity`). Each is logged with its `rule_id` and retried next tick. |
+| `ravel_alert_rules_failed_total` | Rules skipped because the query, the condition, or the write failed, including a rule over the 1000-alert cap (`TooManyAlerts`) or with two series sharing one alert identity (`DuplicateAlertIdentity`). Under `--audit-mode required` it also counts a rule refused because the audit record of its query could not be written, whatever the rule itself did. Each is logged with its `rule_id` and retried next tick. |
 | `ravel_alert_records_written_total` | Transition records durably written. |
 | `ravel_alert_repeats_queued_total` | Repeat notifications queued for a still-firing alert. A repeat writes no new record. |
 | `ravel_alert_notifications_delivered_total` | Notifications accepted by every configured sink. |

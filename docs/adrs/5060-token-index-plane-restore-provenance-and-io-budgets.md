@@ -385,7 +385,8 @@ semantics are unchanged. Attributes on an audit record are data in an RLOG
 record, not a schema change. A digest cannot reconstruct an object list, and
 re-execution needs a valid pin plus current authorization, retention and
 erasure checks. Per-process chains and Ed25519-signed anchors add a key family
-and need their own ADR.
+and need their own ADR. (Alert evaluation had no audit record to add to: see
+the alert evaluation record amendment below.)
 
 ### 9. Compaction keep-up and metrics are measured, not decided, here
 
@@ -628,3 +629,35 @@ not stop the tenant: a principal that can run SQL and read its own `audit`
 table can confirm a guessed result against an old record, a value erased since
 included, for the query-audit retention (90 days by default), because an
 erasure does not rewrite past audit records.
+
+## Amendment (2026-12-26, #5070): alert evaluation writes an audit record of its own
+
+<!-- amendment-applies: sections="8. Receipts, first part (authorized)" pointer="alert evaluation record amendment" -->
+
+Decision 8 lists alert evaluation among the surfaces that add attributes to
+"their existing audit record", and says that audit modes and `required`
+semantics are unchanged. Alert evaluation had no audit record: the evaluator
+called the engine and the SQL executor directly. Decision 8 is corrected for
+that one surface.
+
+- **A new record.** Each rule query that the evaluator runs submits one
+  `kind=query` record with the receipt of decision 8, one for each rule
+  evaluation. `query.language` is `alert:promql` or `alert:sql`, `query.id` is
+  the rule id, and there is no subject.
+- **`required` now covers alerting.** The evaluator waits for the record
+  before it tests the condition. Under `--audit-mode required` a record that
+  did not become durable refuses the rule for that tick. It writes no
+  transition, keeps the state of its alerts, and runs again on the next tick.
+  Alerting therefore fails closed on the audit plane: while audit records
+  cannot be written, the tenant's alerts neither fire nor resolve. Before this
+  change an audit failure did not reach alerting. Under `best-effort` the
+  failure is counted and the rule is evaluated. Under `off` there is no record
+  and no wait.
+- **The cost is tick time.** The rules of a tenant wait one after another, and
+  the evaluator has no timeout of its own on the wait. The pipeline bounds the
+  write of one tenant's batch at 30 seconds, so a slow store can make a tick
+  outlive the alert lease. `docs/guides/alerting.md`, "Time that the query
+  audit adds", has the figures.
+
+The other surfaces, and the audit modes on them, stand as decision 8 has them.
+The record's shape is in the #5070 amendment of ADR-1101.

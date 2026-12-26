@@ -64,8 +64,8 @@
 //!
 //! A rule's `health` is `ok` when the last tick ran its query and wrote its
 //! transitions, and `err`, with `lastError`, when its query, condition or
-//! write failed or the tick could not read history or take the tenant's
-//! lease. The evaluator classifies the error before it publishes it
+//! write failed, its query's audit record was not durable under `--audit-mode
+//! required`, or the tick could not read history or take the tenant's lease. The evaluator classifies the error before it publishes it
 //! ([`crate::alerting::RuleHealth::Err`]), so `lastError` never carries an
 //! object key, a tenant hash or backend error text, and this module renders
 //! it as is. `lastEvaluation` is that tick's clock reading, present whenever

@@ -2075,7 +2075,7 @@ which keeps the alert rules below quiet there.
 | Metric | Meaning |
 |---|---|
 | `ravel_alert_rules_evaluated_total` | Alert rules whose query ran and whose condition was decided. |
-| `ravel_alert_rules_failed_total` | Alert rules skipped because the query, the condition, or the write failed. Every one is logged. The rule is retried next tick. |
+| `ravel_alert_rules_failed_total` | Alert rules skipped because the query, the condition, or the write failed, or, under `--audit-mode required`, because the audit record of the rule's query could not be written. For the last one `lastError` on `/api/v1/rules` is `alert rule refused: the audit record of its query could not be written`, and the cause is the audit plane and not the rule (see [Alert rule evaluations](audit.md#alert-rule-evaluations)). Every one is logged. The rule is retried next tick. |
 | `ravel_alert_records_written_total` | Alert transition records durably written. |
 | `ravel_alert_repeats_queued_total` | Repeat notifications queued for a still-firing alert. A repeat writes no new record, so it advances this and then the delivery counter, never `ravel_alert_records_written_total`. |
 | `ravel_alert_notifications_delivered_total` | Notifications delivered to every configured sink, including ones carried over from an earlier tick's failure. |
@@ -2189,7 +2189,9 @@ groups:
         # A rule whose query, condition, or write fails is retried next tick, so
         # a persistently broken rule (a PromQL expression that no longer parses
         # against the data, a SQL statement naming a dropped column) advances
-        # this every tick and never self-heals.
+        # this every tick and never self-heals. Under --audit-mode required a
+        # rule whose audit record cannot be written advances it too, and that
+        # clears when the audit plane recovers.
         #
         # Quiet with no rules configured, for the same reason as above: no
         # series to match. Quiet on a deployment whose rules all evaluate
@@ -2205,7 +2207,10 @@ groups:
           description: >-
             The rule is skipped and retried every tick, so the condition it
             watches is unguarded for as long as this holds. The evaluator logs
-            name the rule_id and the error.
+            name the rule_id and the error. With --audit-mode required the
+            cause can be the audit plane and not the rule: the error is then
+            "alert rule refused: the audit record of its query could not be
+            written", and it clears when audit records can be written again.
       - alert: RavelAlertPipelineBlocked
         # The two store-failure outcomes, and ONLY those two. `lease_not_held`
         # is excluded on purpose: it is the steady state of every replica that

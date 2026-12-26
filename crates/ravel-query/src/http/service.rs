@@ -55,7 +55,7 @@ use crate::http::error::{ApiError, MSG_AUDIT_UNAVAILABLE};
 use crate::http::receipt::{self, Read, ResultRows, Run};
 use crate::io_shape::{PlanClass, merge_plan_class};
 use crate::log_series;
-use crate::request_budgets::RequestBudgets;
+use crate::request_budgets::{EffectiveBudgets, RequestBudgets};
 use crate::{
     Coverage, EngineConfig, LiveQueryAccounting, PhaseAccountingSnapshot, QueryAdmissionController,
     QueryEngine, QueryError, QueryPermit, QueryStage, QueryStats, QueryTrace, ResolvedLane,
@@ -451,8 +451,8 @@ impl Ended {
     /// budget its failure tripped.
     fn decide<T>(
         controls: &QueryControls,
-        exec: &Result<T, ApiError>,
-        coverage: impl FnOnce(&T) -> Coverage,
+        exec: Result<T, &ApiError>,
+        coverage: impl FnOnce(T) -> Coverage,
         allow_partial: bool,
         code: Option<Refusal>,
     ) -> Self {
@@ -512,6 +512,131 @@ impl AuditedCall<'_> {
         }
         controls.submit_audit(event, self.language).await
     }
+}
+
+/// What an instant evaluation's audit record is made of beside how it ended.
+struct InstantRecord<'a> {
+    tenant_hash: TenantHash,
+    subject: Option<&'a AuditSubject>,
+    query: &'a str,
+    time_ms: i64,
+    now_ns: i64,
+    /// The budgets the request carries ([`Run::new`]).
+    carried: Option<&'a RequestBudgets>,
+    enforced: EffectiveBudgets,
+    allow_partial: bool,
+    live: &'a LiveQueryAccounting,
+}
+
+impl InstantRecord<'_> {
+    /// Submit the record of the evaluation that ended as `exec`, whose failure
+    /// tripped the budget `code`. Returns the partial-coverage gate, which the
+    /// caller applies once the record is durable, and the submission's result.
+    async fn submit(
+        &self,
+        controls: &QueryControls,
+        exec: Result<(&Value, &QueryStats), &ApiError>,
+        code: Option<Refusal>,
+    ) -> (Result<(), ApiError>, Result<(), ApiError>) {
+        let time_ns = ms_to_ns(self.time_ms);
+        let ended = Ended::decide(
+            controls,
+            exec,
+            |(_, stats)| Coverage::from_stats(stats),
+            self.allow_partial,
+            code,
+        );
+        let (basis, window) = promql_window(
+            controls,
+            || instant_read_window(self.query, self.time_ms),
+            (WindowBasis::Instant, (time_ns, time_ns)),
+        );
+        let receipt = promql_receipt(
+            controls,
+            self.tenant_hash,
+            self.query,
+            Run::new(
+                basis,
+                controls.requested_budgets.as_ref(),
+                self.carried,
+                &self.enforced,
+            ),
+            ended.outcome,
+            exec.ok()
+                .map(|(value, stats)| (stats, ResultRows::instant(value, time_ns))),
+            self.live,
+        )
+        .await;
+        let audited = AuditedCall {
+            tenant_hash: self.tenant_hash,
+            subject: self.subject,
+            now_ns: self.now_ns,
+            text: self.query,
+            language: "promql",
+            window,
+        }
+        .submit(
+            controls,
+            ended.status,
+            &receipt,
+            exec.is_ok_and(|(_, stats)| stats.asked_remotes),
+        )
+        .await;
+        (ended.gated, audited)
+    }
+}
+
+/// An instant evaluation its caller ran on the engine itself, for no
+/// authenticated caller and under the engine's own ceilings: an alert rule's.
+pub struct InstantEvaluation<'a> {
+    pub query: &'a str,
+    pub time_ms: i64,
+    /// The clock reading the evaluation started at, which stamps the record.
+    pub now_ns: i64,
+    pub result: &'a Result<(Value, QueryStats), QueryError>,
+    /// The handle the engine recorded its spend into
+    /// ([`QueryEngine::with_live_usage`]).
+    pub live: &'a LiveQueryAccounting,
+}
+
+/// Step 6 alone, for an evaluation that did not run through
+/// [`promql_instant`]: submit the record `/api/v1/query` would, with no
+/// subject, and await its durability. An answer over partial coverage is
+/// recorded as refused, so the caller must refuse it.
+///
+/// `engine` is the one that ran the evaluation, built with
+/// [`QueryEngine::with_resolved_lanes`]: without that the result names no
+/// lane, and the receipt records an empty object set for it.
+pub async fn audit_instant_evaluation(
+    controls: &QueryControls,
+    engine: &QueryEngine,
+    tenant_hash: TenantHash,
+    evaluation: &InstantEvaluation<'_>,
+) -> Result<(), ApiError> {
+    let code = evaluation
+        .result
+        .as_ref()
+        .err()
+        .and_then(receipt::budget_code);
+    let exec = evaluation.result.as_ref().map_err(ApiError::from);
+    let (_gated, audited) = InstantRecord {
+        tenant_hash,
+        subject: None,
+        query: evaluation.query,
+        time_ms: evaluation.time_ms,
+        now_ns: evaluation.now_ns,
+        carried: None,
+        enforced: EffectiveBudgets::from_ceiling(engine.config()),
+        allow_partial: false,
+        live: evaluation.live,
+    }
+    .submit(
+        controls,
+        exec.as_ref().map(|(value, stats)| (value, stats)),
+        code,
+    )
+    .await;
+    audited
 }
 
 /// The receipt of a PromQL query, or the empty one when no record is kept.
@@ -721,50 +846,22 @@ pub async fn promql_instant_traced(
         |(_, _, stats): &(Value, Annotations, QueryStats)| (stats.accounting, stats.estimate),
     );
 
-    let time_ns = ms_to_ns(request.time_ms);
     trace.timings.enter(QueryStage::Audit);
-    let ended = Ended::decide(
-        controls,
-        &exec,
-        |(_, _, stats)| Coverage::from_stats(stats),
-        request.allow_partial,
-        code,
-    );
-    let (basis, window) = promql_window(
-        controls,
-        || instant_read_window(&request.query, request.time_ms),
-        (WindowBasis::Instant, (time_ns, time_ns)),
-    );
-    let receipt = promql_receipt(
-        controls,
-        tenant_hash,
-        &request.query,
-        Run::new(
-            basis,
-            controls.requested_budgets.as_ref(),
-            request.budgets.as_ref(),
-            &budgets.clamp(engine.config()),
-        ),
-        ended.outcome,
-        exec.as_ref()
-            .ok()
-            .map(|(value, _, stats)| (stats, ResultRows::instant(value, time_ns))),
-        &live,
-    )
-    .await;
-    let audited = AuditedCall {
+    let (gated, audited) = InstantRecord {
         tenant_hash,
         subject,
+        query: &request.query,
+        time_ms: request.time_ms,
         now_ns: request.now_ns,
-        text: &request.query,
-        language: "promql",
-        window,
+        carried: request.budgets.as_ref(),
+        enforced: budgets.clamp(engine.config()),
+        allow_partial: request.allow_partial,
+        live: &live,
     }
     .submit(
         controls,
-        ended.status,
-        &receipt,
-        exec.as_ref().is_ok_and(|(_, _, stats)| stats.asked_remotes),
+        exec.as_ref().map(|(value, _, stats)| (value, stats)),
+        code,
     )
     .await;
     if audited.is_err() {
@@ -773,7 +870,7 @@ pub async fn promql_instant_traced(
     trace.timings.leave();
     audited?;
     let (value, annotations, stats) = exec?;
-    ended.gated?;
+    gated?;
 
     let coverage = Coverage::from_stats(&stats);
     let (warnings, infos) = merge_annotations(annotations, &stats);
@@ -852,7 +949,7 @@ pub async fn promql_range_traced(
     trace.timings.enter(QueryStage::Audit);
     let ended = Ended::decide(
         controls,
-        &exec,
+        exec.as_ref(),
         |(_, _, stats)| Coverage::from_stats(stats),
         request.allow_partial,
         code,
@@ -1025,7 +1122,7 @@ async fn metadata(
 
     let ended = Ended::decide(
         controls,
-        &resolved,
+        resolved.as_ref(),
         ResolvedSeries::coverage,
         request.allow_partial,
         code,

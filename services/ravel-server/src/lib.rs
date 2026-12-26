@@ -4561,6 +4561,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             config.alerting.clone(),
             published_alerts.clone(),
             compat_view.clone(),
+            audit_sink.clone(),
         )?;
 
         if let Some(mtls) = &config.mtls_listener {
