@@ -12,6 +12,7 @@ use futures::stream::{self, StreamExt};
 use promql_parser::parser::{Expr, Offset};
 use ravel_catalog::{Catalog, SegmentOrigin, SegmentRef, ShardGeneration, Snapshot, SnapshotParts};
 use ravel_cpu_gate::{InstantClock, JobSize, MonotonicClock, ReadGate, ReadSite};
+use ravel_maintain::receipt::CatalogHead;
 use ravel_object_store::{ObjectStoreBackend, StoreError};
 use ravel_promql::{
     Annotations, Evaluator, FloatHistogram, HistogramSeriesData, LabelMatcher, MatchOp, PlanAnchor,
@@ -216,6 +217,8 @@ pub struct ResolvedLane {
     /// The erasure predicates pending in the snapshot. Their matcher values
     /// are personal data, so `Debug` prints only how many there are.
     pub pending_erasure: Vec<ErasurePredicate>,
+    /// The catalog HEAD the resolve read.
+    pub head: CatalogHead,
 }
 
 impl std::fmt::Debug for ResolvedLane {
@@ -224,6 +227,7 @@ impl std::fmt::Debug for ResolvedLane {
             signal,
             data_object_keys,
             pending_erasure,
+            head,
         } = self;
         f.debug_struct("ResolvedLane")
             .field("signal", signal)
@@ -232,6 +236,7 @@ impl std::fmt::Debug for ResolvedLane {
                 "pending_erasure",
                 &format_args!("<{} redacted>", pending_erasure.len()),
             )
+            .field("head", head)
             .finish()
     }
 }
@@ -261,7 +266,7 @@ pub(crate) mod receipt_work {
 }
 
 impl ResolvedLane {
-    fn of(signal: Signal, snapshot: &Snapshot) -> Self {
+    fn of(signal: Signal, snapshot: &Snapshot, head: CatalogHead) -> Self {
         #[cfg(test)]
         receipt_work::lane();
         ResolvedLane {
@@ -272,6 +277,7 @@ impl ResolvedLane {
                 .map(|seg| seg.data_object_key.clone())
                 .collect(),
             pending_erasure: snapshot_erasure_predicates(snapshot),
+            head,
         }
     }
 }
@@ -637,6 +643,8 @@ struct ResolvedBounded {
     /// The snapshot's parts and each segment's place in them, from this
     /// resolve, when the caller asked for them (ADR-3692 decision 1).
     parts: Option<SnapshotParts>,
+    /// The catalog HEAD this resolve read.
+    head: CatalogHead,
 }
 
 /// Resolves snapshots, fetches segments, merges cross-segment duplicates,
@@ -796,11 +804,16 @@ impl QueryEngine {
         self
     }
 
-    /// `snapshot` as [`QueryStats::resolved`] has it, or `None` when this
-    /// engine does not fill that in.
-    fn resolved_lane(&self, signal: Signal, snapshot: &Snapshot) -> Option<ResolvedLane> {
+    /// `snapshot`, resolved from `head`, as [`QueryStats::resolved`] has it, or
+    /// `None` when this engine does not fill that in.
+    fn resolved_lane(
+        &self,
+        signal: Signal,
+        snapshot: &Snapshot,
+        head: CatalogHead,
+    ) -> Option<ResolvedLane> {
         self.resolved_lanes
-            .then(|| ResolvedLane::of(signal, snapshot))
+            .then(|| ResolvedLane::of(signal, snapshot, head))
     }
 
     /// Replaces the monotonic clock request timings read (ADR-4802 decision
@@ -1982,6 +1995,7 @@ impl QueryEngine {
             // second tail, and a refusal on this lane names that one
             // (ADR-1306 decision 6), never the metrics lane's.
             fold_lag,
+            head: log_head,
             ..
         } = self
             .resolve_bounded(
@@ -2151,7 +2165,7 @@ impl QueryEngine {
         stats.estimate_excludes_spend = true;
         stats
             .resolved
-            .extend(self.resolved_lane(Signal::Logs, &log_snapshot));
+            .extend(self.resolved_lane(Signal::Logs, &log_snapshot, log_head));
 
         // Fold the log lane's own io_shape contribution into the metrics
         // lane's, mirroring the `combine_phase_accounting` fold above. The
@@ -3015,6 +3029,7 @@ impl QueryEngine {
             fold_lag: first_fold_lag,
             postings_filtered: first_postings_filtered,
             parts: first_parts,
+            head: first_head,
         } = self
             .resolve_bounded(
                 tenant_hash,
@@ -3042,7 +3057,7 @@ impl QueryEngine {
         }
         let first_estimate = estimate_cost(&first, fetch_multiplier, catalog_requests);
         let first_segments = first.segments.len() as u64;
-        let first_resolved = self.resolved_lane(signal, &first);
+        let first_resolved = self.resolved_lane(signal, &first, first_head);
         let first_pruned = first.segments_pruned;
         let first_io_shape = io_shape_for_resolve(
             &first,
@@ -3085,6 +3100,7 @@ impl QueryEngine {
                     fold_lag: second_fold_lag,
                     postings_filtered: second_postings_filtered,
                     parts: second_parts,
+                    head: second_head,
                 } = self
                     .resolve_bounded(
                         tenant_hash,
@@ -3106,7 +3122,7 @@ impl QueryEngine {
                 }
                 let second_estimate = estimate_cost(&second, fetch_multiplier, catalog_requests);
                 let second_segments = second.segments.len() as u64;
-                let second_resolved = self.resolved_lane(signal, &second);
+                let second_resolved = self.resolved_lane(signal, &second, second_head);
                 let second_pruned = second.segments_pruned;
                 let second_io_shape = io_shape_for_resolve(
                     &second,
@@ -3201,14 +3217,14 @@ impl QueryEngine {
         with_parts: bool,
         accounting: &QueryAccounting,
     ) -> Result<ResolvedBounded, QueryError> {
-        // `resolve_pruned_with_generations` returns the shard-generation history
-        // THIS resolve computed its scan set from (ADR-0103 decision 1(b)): the
+        // Both entry points return the shard-generation history THIS resolve
+        // computed its scan set from (ADR-0103 decision 1(b)): the
         // pushdown eligibility gate reads exactly this copy, never a separately
         // re-read one, so a generation appended between two reads can never be
         // visible in the resolved segments while invisible to the gate.
         // With `with_parts`, the parts come from the same resolve as the
         // generations, so both read one scan set.
-        let (snapshot, origins, generations, parts, resolve_parts) = if with_parts {
+        let (snapshot, origins, generations, head, parts, resolve_parts) = if with_parts {
             let (snapshot, origins, generations, parts, resolve_parts) = self
                 .catalog
                 .resolve_pruned_with_parts_and_generations_timed(
@@ -3221,11 +3237,19 @@ impl QueryEngine {
                     accounting,
                 )
                 .await?;
-            (snapshot, origins, generations, Some(parts), resolve_parts)
+            let head = parts.head().copied();
+            (
+                snapshot,
+                origins,
+                generations,
+                head,
+                Some(parts),
+                resolve_parts,
+            )
         } else {
-            let (snapshot, origins, generations, resolve_parts) = self
+            let (snapshot, origins, generations, head, resolve_parts) = self
                 .catalog
-                .resolve_pruned_with_generations_timed(
+                .resolve_pruned_with_head_timed(
                     &tenant_hash,
                     signal,
                     window,
@@ -3235,7 +3259,7 @@ impl QueryEngine {
                     accounting,
                 )
                 .await?;
-            (snapshot, origins, generations, None, resolve_parts)
+            (snapshot, origins, generations, head, None, resolve_parts)
         };
         if let Some(timings) = &self.timings {
             timings.record_resolve_parts(resolve_parts);
@@ -3279,6 +3303,7 @@ impl QueryEngine {
             unfolded_segments_resolved,
             fold_lag,
             postings_filtered,
+            head: head.map_or(CatalogHead::None, CatalogHead::Read),
             parts,
         })
     }
@@ -6812,6 +6837,7 @@ mod tests {
                     0,
                     0,
                 )],
+                head: CatalogHead::None,
             }],
             ..QueryStats::default()
         };

@@ -604,6 +604,34 @@ mod tests {
         assert_eq!(run.finished(&outcome).await.objects, None);
     }
 
+    /// The table's head is what the executor reported for it: `none` when it
+    /// says the resolve read no HEAD, and unknown when it could not say.
+    #[tokio::test]
+    async fn a_head_the_executor_does_not_report_is_unknown() {
+        let run = sql_run(None);
+        let mut outcome = outcome().await;
+        let head = |receipt: &QueryReceipt| {
+            let attrs = receipt.attrs();
+            let value = |key: &str| {
+                attrs
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, value)| format!("{value:?}"))
+            };
+            let unknown = value("query.receipt.unknown").unwrap_or_default();
+            (
+                value("query.objects.samples.head"),
+                unknown.contains("objects.samples.head"),
+            )
+        };
+        assert_eq!(
+            head(&run.finished(&outcome).await),
+            (Some(r#"Str("none")"#.to_string()), false)
+        );
+        outcome.signals[0].objects.head = None;
+        assert_eq!(head(&run.finished(&outcome).await), (None, true));
+    }
+
     /// A count-index plan reports every outcome, most of them zero.
     #[tokio::test]
     async fn only_the_count_index_outcomes_that_happened_are_recorded() {

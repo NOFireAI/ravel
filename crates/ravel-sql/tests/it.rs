@@ -206,6 +206,8 @@ mod pipeline;
 mod pushdown_memory;
 #[path = "query_accounting.rs"]
 mod query_accounting;
+#[path = "receipt_heads.rs"]
+mod receipt_heads;
 #[path = "resolve_timing_parts.rs"]
 mod resolve_timing_parts;
 #[path = "rowpath_stats.rs"]

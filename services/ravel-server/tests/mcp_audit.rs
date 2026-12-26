@@ -493,7 +493,8 @@ async fn a_page_whose_required_set_moved_is_recorded_as_refused() {
         ("query.result.state", Some("truncated")),
         ("query.result.rows", Some("0")),
         ("query.result.digest.rows", Some("2")),
-        ("query.receipt.unknown", Some("objects.samples.head")),
+        ("query.objects.samples.head", Some("none")),
+        ("query.receipt.unknown", None),
     ] {
         assert_eq!(audit_attr(&new[0], name), want, "{name}");
     }
@@ -1023,6 +1024,70 @@ async fn a_sql_tool_call_records_the_budgets_its_caller_named() {
         );
         let unknown = audit_attr(&new[0], "query.receipt.unknown").unwrap_or_default();
         assert!(!unknown.contains("budgets"), "{budgets}: {unknown}");
+    }
+
+    client.cancel().await.expect("client stops");
+    running.shutdown().await.expect("server stops");
+}
+
+/// The tools on the PromQL engine record the caller's own budgets too, on a
+/// call that names none, one over the ceilings, and one that names a single
+/// budget.
+///
+/// FLIP: dropping `named` in `Run::new` (`crates/ravel-query/src/http/receipt.rs`)
+/// names `budgets.requested` unknown on every call; filling it in from the
+/// clamped request records the ceilings.
+#[tokio::test]
+async fn a_promql_or_labels_tool_call_records_the_budgets_its_caller_named() {
+    let (store, metrics) = instrumented_memory();
+    seed_fixture(store.as_ref()).await;
+    let running = start_with(with_ceilings(), Arc::clone(&store), metrics).await;
+    let client = connect(&running).await;
+
+    let over = json!({
+        "max_bytes_scanned": 2_000_000,
+        "max_store_requests": 800,
+        "max_segments": 90,
+    });
+    for (tool, call_arguments) in nine_tool_calls() {
+        if !["ravel_query_promql", "ravel_find_labels"].contains(&tool) {
+            continue;
+        }
+        for (budgets, requested, enforced) in [
+            (json!({}), None, CEILINGS),
+            (
+                over.clone(),
+                Some("bytes=2000000,requests=800,segments=90"),
+                CEILINGS,
+            ),
+            (
+                json!({"max_segments": 40}),
+                Some("segments=40"),
+                "bytes=1000000,requests=400,segments=40",
+            ),
+        ] {
+            let mut arguments = call_arguments.clone();
+            for (name, value) in budgets.as_object().expect("an object") {
+                arguments[name] = value.clone();
+            }
+            let before = query_audit_records(store.as_ref()).await;
+            let (is_error, envelope) = call(&client, tool, arguments).await;
+            assert_eq!(is_error, Some(false), "{envelope}");
+            let new = new_records(&before, query_audit_records(store.as_ref()).await);
+            assert_eq!(new.len(), 1, "{new:?}");
+            assert_eq!(
+                audit_attr(&new[0], "query.budgets.requested"),
+                requested,
+                "{tool} {budgets}"
+            );
+            assert_eq!(
+                audit_attr(&new[0], "query.budgets.enforced"),
+                Some(enforced),
+                "{tool} {budgets}"
+            );
+            let unknown = audit_attr(&new[0], "query.receipt.unknown").unwrap_or_default();
+            assert!(!unknown.contains("budgets.requested"), "{tool}: {unknown}");
+        }
     }
 
     client.cancel().await.expect("client stops");

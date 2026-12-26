@@ -43,6 +43,7 @@ use crate::count_index_groups::CountIndexCarriage;
 use crate::declared_stats::DeclaredColumnStats;
 use crate::error::CatalogError;
 use crate::get_tally::tallied_get;
+use crate::head_identity::HeadIdentity;
 use crate::provisioning::ShardGeneration;
 use crate::resolve_timings::{ResolveTimings, between};
 use crate::snapshot::{
@@ -51,13 +52,26 @@ use crate::snapshot::{
 };
 
 /// One resolve's full output: the snapshot, its origins, the generation
-/// history it scanned under, and, when asked for, its part handles.
+/// history it scanned under, and, when asked for ([`Extra`]), the identity of
+/// the HEAD it read and its part handles.
 type Resolved = (
     Snapshot,
     SegmentOrigins,
     Vec<ShardGeneration>,
+    Option<HeadIdentity>,
     Option<SnapshotParts>,
 );
+
+/// What a resolve collects beside the snapshot, its origins and its shard
+/// generations.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Extra {
+    Nothing,
+    /// The identity of the HEAD it read.
+    Head,
+    /// The part handles, which carry that identity too.
+    Parts,
+}
 
 const NS_PER_HOUR: i64 = 3_600_000_000_000;
 /// One shard's listed commit-bucket entries, keyed by `(shard, ingest_hour)`,
@@ -2627,7 +2641,7 @@ impl Catalog {
         accounting: &QueryAccounting,
     ) -> Result<(Snapshot, SegmentOrigins, ResolveTimings), CatalogError> {
         let mut timings = ResolveTimings::default();
-        let (snapshot, origins, _generations, _parts) = self
+        let (snapshot, origins, ..) = self
             .resolve_traced(
                 tenant,
                 signal,
@@ -2636,7 +2650,7 @@ impl Catalog {
                 now_ns,
                 name_filter,
                 accounting,
-                false,
+                Extra::Nothing,
                 self.window_hour_bounds(range, now_ns),
                 &mut timings,
             )
@@ -2801,7 +2815,7 @@ impl Catalog {
         ),
         CatalogError,
     > {
-        let (snapshot, origins, generations, parts) = self
+        let (snapshot, origins, generations, _head, parts) = self
             .resolve_traced(
                 tenant,
                 signal,
@@ -2810,7 +2824,7 @@ impl Catalog {
                 now_ns,
                 name_filter,
                 accounting,
-                true,
+                Extra::Parts,
                 self.window_hour_bounds(range, now_ns),
                 timings,
             )
@@ -2891,7 +2905,7 @@ impl Catalog {
         CatalogError,
     > {
         let mut timings = ResolveTimings::default();
-        let (snapshot, origins, generations, _parts) = self
+        let (snapshot, origins, generations, ..) = self
             .resolve_traced(
                 tenant,
                 signal,
@@ -2900,12 +2914,57 @@ impl Catalog {
                 now_ns,
                 name_filter,
                 accounting,
-                false,
+                Extra::Nothing,
                 self.window_hour_bounds(range, now_ns),
                 &mut timings,
             )
             .await?;
         Ok((snapshot, origins, generations, timings))
+    }
+
+    /// [`Catalog::resolve_pruned_with_generations_timed`], also returning the
+    /// identity of the HEAD the resolve read, the value
+    /// [`SnapshotParts::head`] has for the same call, and `None` where that is
+    /// `None`. It comes from the HEAD the resolve decoded, so unlike the
+    /// entry points that return the parts this one charges the memory budget
+    /// for nothing it returns, and issues the requests of a resolve that
+    /// returns no identity.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_pruned_with_head_timed(
+        &self,
+        tenant: &TenantHash,
+        signal: Signal,
+        range: TimeRange,
+        min_tokens: &[CommitToken],
+        now_ns: i64,
+        name_filter: Option<&str>,
+        accounting: &QueryAccounting,
+    ) -> Result<
+        (
+            Snapshot,
+            SegmentOrigins,
+            Vec<ShardGeneration>,
+            Option<HeadIdentity>,
+            ResolveTimings,
+        ),
+        CatalogError,
+    > {
+        let mut timings = ResolveTimings::default();
+        let (snapshot, origins, generations, head, _parts) = self
+            .resolve_traced(
+                tenant,
+                signal,
+                range,
+                min_tokens,
+                now_ns,
+                name_filter,
+                accounting,
+                Extra::Head,
+                self.window_hour_bounds(range, now_ns),
+                &mut timings,
+            )
+            .await?;
+        Ok((snapshot, origins, generations, head, timings))
     }
 
     /// Instruments the whole LIST/GET fan-out with the `catalog_resolve` span
@@ -2937,12 +2996,12 @@ impl Catalog {
             now_ns,
             name_filter,
             accounting,
-            false,
+            Extra::Nothing,
             self.window_hour_bounds(range, now_ns),
             &mut ResolveTimings::default(),
         )
         .await
-        .map(|(snapshot, origins, generations, _parts)| (snapshot, origins, generations))
+        .map(|(snapshot, origins, generations, ..)| (snapshot, origins, generations))
     }
 
     /// Every segment filed under an ingest-hour bucket in `[start_hour,
@@ -2983,17 +3042,17 @@ impl Catalog {
             now_ns,
             None,
             accounting,
-            false,
+            Extra::Nothing,
             window,
             &mut ResolveTimings::default(),
         )
         .await
-        .map(|(snapshot, _origins, _generations, _parts)| snapshot)
+        .map(|(snapshot, ..)| snapshot)
     }
 
     /// [`Self::resolve_impl`]'s span and fan-out over the ingest-hour
-    /// `window` (`None`: list nothing); `want_parts` also builds the part
-    /// handles and per-segment part origins. `timings` receives this resolve's
+    /// `window` (`None`: list nothing); `extra` says what to collect beside the
+    /// snapshot. `timings` receives this resolve's
     /// parts, `other` being what the fan-out's three timed parts leave of the
     /// whole call.
     #[allow(clippy::too_many_arguments)]
@@ -3006,7 +3065,7 @@ impl Catalog {
         now_ns: i64,
         name_filter: Option<&str>,
         accounting: &QueryAccounting,
-        want_parts: bool,
+        extra: Extra,
         window: Option<(u32, u32)>,
         timings: &mut ResolveTimings,
     ) -> Result<Resolved, CatalogError> {
@@ -3035,7 +3094,7 @@ impl Catalog {
                 min_tokens,
                 name_filter,
                 accounting,
-                want_parts,
+                extra,
                 window,
                 &mut parts,
             )
@@ -3059,7 +3118,7 @@ impl Catalog {
                 .total_s3_bytes()
                 .saturating_sub(before.total_s3_bytes()),
         );
-        if let Ok((snapshot, _origins, _generations, _parts)) = &result {
+        if let Ok((snapshot, ..)) = &result {
             span.record("segments_pruned", snapshot.segments_pruned);
         }
         let whole = between(started_ns, self.monotonic_clock.now_nanos());
@@ -3080,7 +3139,7 @@ impl Catalog {
         min_tokens: &[CommitToken],
         name_filter: Option<&str>,
         accounting: &QueryAccounting,
-        want_parts: bool,
+        extra: Extra,
         window: Option<(u32, u32)>,
         timings: &mut ResolveTimings,
     ) -> Result<Resolved, CatalogError> {
@@ -3133,13 +3192,13 @@ impl Catalog {
         // from an earlier, higher-precedence source (sealed over recent,
         // either over token-resolved) keeps its original tag.
         let mut origin_by_key: HashMap<String, SegmentOrigin> = HashMap::new();
-        // Only when `want_parts`: the window's part handles, and each sealed
+        // Only for [`Extra::Parts`]: the window's part handles, and each sealed
         // key's (part, ordinal), recorded by the same insertion gate.
         let mut part_handles = Vec::new();
         let mut count_indexes = CountIndexCarriage::default();
         let mut head_identity = None;
         let mut part_origin_by_key: Option<HashMap<String, SegmentPartOrigin>> =
-            want_parts.then(HashMap::new);
+            (extra == Extra::Parts).then(HashMap::new);
 
         // The pending-erasure LIST (ADR-0064 decision 2) is started before the
         // listing fan-out and joined with it, so its round trip overlaps the
@@ -3180,7 +3239,7 @@ impl Catalog {
                     &mut timings.list_wave,
                 )
                 .await?;
-            if want_parts {
+            if extra != Extra::Nothing {
                 head_identity = head.map(|head| head.identity()).transpose()?;
             }
             // When head validation performed a one-shot record
@@ -3206,7 +3265,7 @@ impl Catalog {
                         &mut segments,
                         part_origin_by_key.as_mut(),
                     )?;
-                    if want_parts {
+                    if extra == Extra::Parts {
                         part_handles = window.part_handles();
                         // ADR-5255 decision 1: count indexes serve logs only.
                         if signal == Signal::Logs {
@@ -3478,6 +3537,7 @@ impl Catalog {
             },
             origins,
             generations,
+            head_identity,
             parts,
         ))
     }
@@ -9356,8 +9416,8 @@ mod tests {
         assert_eq!(sealed, 3);
     }
 
-    /// `resolve_pruned_with_parts` builds its handles behind `want_parts`;
-    /// every other resolve entry passes `false` and runs the code it ran
+    /// `resolve_pruned_with_parts` builds its handles behind `Extra::Parts`;
+    /// every other resolve entry passes another `Extra` and runs the code it ran
     /// before, so its output is unchanged by construction (the equality in
     /// the test above is the output half). This is the cost half: two fresh
     /// catalogs over one store, and the one that did not ask for handles

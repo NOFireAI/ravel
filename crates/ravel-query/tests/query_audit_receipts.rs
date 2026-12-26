@@ -32,6 +32,7 @@ use ravel_logseg::{AttrValue, LogRecord, RlogConfig, RlogWriter, stream_attrs_by
 use ravel_maintain::receipt::{ErasureSet, TenantReceiptKeys, object_set_digest};
 use ravel_maintain::result_digest::{ColumnType, DigestTimeUnit, ResultDigester};
 use ravel_maintain::{AuditEvent, MaintainError, QueryAuditSink, ReceiptKeys};
+use ravel_memory::MemoryBudget;
 use ravel_object_store::fault::{FaultPlan, FaultStore, Occurrence, Op};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{ObjectStoreBackend, PutOptions};
@@ -43,7 +44,8 @@ use ravel_query::erasure::ErasurePredicate;
 use ravel_query::http::{AppState, StaticBearerTokenResolver, router};
 use ravel_query::{ByteLimit, EngineConfig, QueryEngine, RequestLimit};
 use ravel_segment::{IngestBounds, SegmentIdentity, SegmentWriter, SeriesInput};
-use ravel_types::{Label, LabelSet, Sample, SeriesId, Signal, TenantId};
+use ravel_types::accounting::{AccountedOp, QueryAccounting};
+use ravel_types::{Label, LabelSet, Sample, SeriesId, Signal, TenantId, TimeRange};
 use serde_json::Value as Json;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -101,6 +103,10 @@ struct Setup {
     config: EngineConfig,
     remotes: Vec<RemoteCluster>,
     keyed: bool,
+    /// Whether the app has an audit sink.
+    audited: bool,
+    /// The bytes the catalog's memory budget holds, unlimited when `None`.
+    catalog_bytes: Option<u64>,
 }
 
 impl Setup {
@@ -110,13 +116,26 @@ impl Setup {
             config: EngineConfig::default(),
             remotes: Vec::new(),
             keyed: true,
+            audited: true,
+            catalog_bytes: None,
+        }
+    }
+
+    /// An app of its own over `store`, with nothing cached yet.
+    fn over(store: &Arc<MemoryStore>) -> Self {
+        Setup {
+            store: store.clone(),
+            ..Setup::new(MemoryStore::new())
         }
     }
 
     fn app(self) -> App {
-        let catalog = Catalog::new(Arc::clone(&self.store), CatalogConfig::default());
-        let mut engine =
-            QueryEngine::new(Arc::new(catalog.expect("catalog")), self.store, self.config);
+        let mut catalog =
+            Catalog::new(Arc::clone(&self.store), CatalogConfig::default()).expect("catalog");
+        if let Some(bytes) = self.catalog_bytes {
+            catalog = catalog.with_memory_budget(Arc::new(MemoryBudget::new(bytes)));
+        }
+        let mut engine = QueryEngine::new(Arc::new(catalog), self.store, self.config);
         if !self.remotes.is_empty() {
             engine = engine.with_federation(Arc::new(Federation::new(self.remotes)));
         }
@@ -127,11 +146,13 @@ impl Setup {
                 .then(|| Arc::new(ReceiptKeys::derive(&TOKEN_KEY))),
         });
         let tokens = HashMap::from([(TOKEN.to_string(), tenant())]);
-        let state = AppState::new(
+        let mut state = AppState::new(
             Arc::new(engine),
             Arc::new(StaticBearerTokenResolver::new(tokens)),
-        )
-        .with_audit_sink(sink.clone());
+        );
+        if self.audited {
+            state = state.with_audit_sink(sink.clone());
+        }
         App {
             router: router(state),
             sink,
@@ -140,8 +161,8 @@ impl Setup {
 }
 
 impl App {
-    /// Answer `path` with `params`, and the one record it wrote.
-    async fn get(&self, path: &str, params: &[(&str, &str)]) -> (StatusCode, Json, Record) {
+    /// Answer `path` with `params`.
+    async fn answer(&self, path: &str, params: &[(&str, &str)]) -> (StatusCode, Json) {
         let query: Vec<String> = params
             .iter()
             .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
@@ -161,6 +182,12 @@ impl App {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("body");
+        (status, serde_json::from_slice(&body).expect("json"))
+    }
+
+    /// Answer `path` with `params`, and the one record it wrote.
+    async fn get(&self, path: &str, params: &[(&str, &str)]) -> (StatusCode, Json, Record) {
+        let (status, json) = self.answer(path, params).await;
         let mut events = std::mem::take(&mut *self.sink.events.lock().expect("lock"));
         assert_eq!(events.len(), 1, "one record for {path}");
         let record = events
@@ -172,7 +199,6 @@ impl App {
                 other => panic!("{name} is not a string: {other:?}"),
             })
             .collect();
-        let json = serde_json::from_slice(&body).expect("json");
         (status, json, record)
     }
 
@@ -488,6 +514,7 @@ async fn a_promql_range_query_records_the_object_set_the_engine_fetched() {
             ("objects.count", Some("2")),
             ("objects.samples.digest", Some(&digest)),
             ("objects.samples.count", Some("2")),
+            ("objects.samples.head", Some("none")),
             ("objects.logs.digest", None),
             ("erasure.count", Some("0")),
             ("erasure.digest", Some(&erasure)),
@@ -519,7 +546,6 @@ async fn a_promql_range_query_records_the_object_set_the_engine_fetched() {
             "budgets.exceeded",
             "budgets.report",
             "fingerprint",
-            "objects.samples.head",
             "result.key_id",
         ]
     );
@@ -1050,6 +1076,7 @@ async fn labels_and_series_calls_record_metadata_only_and_no_result_digest() {
                 ("objects.count", Some("2")),
                 ("objects.samples.digest", Some(&digest)),
                 ("objects.samples.count", Some("2")),
+                ("objects.samples.head", Some("none")),
                 ("strategy", Some("metadata_only")),
                 ("coverage", Some("complete")),
                 ("erasure.count", Some("0")),
@@ -1068,7 +1095,6 @@ async fn labels_and_series_calls_record_metadata_only_and_no_result_digest() {
                 "budgets.exceeded",
                 "budgets.report",
                 "fingerprint",
-                "objects.samples.head",
                 "result.key_id",
             ],
             "{path}"
@@ -1319,4 +1345,276 @@ async fn without_a_key_the_result_digest_is_named_unknown() {
     for name in ["erasure.digest", "result.digest", "result.digest.rows"] {
         assert!(unknown(&record).contains(&name), "{name}");
     }
+}
+
+/// Publishes one metrics object and one log object an hour a fold at
+/// [`now_s`] has sealed, and returns that hour's time.
+async fn publish_sealed(store: &dyn ObjectStoreBackend) -> i64 {
+    let at = now_s() - 4 * 3_600;
+    publish(store, 11, &[("up", "a", &[(at, 1.0)])]).await;
+    publish_log(store, at).await;
+    at
+}
+
+async fn fold(store: &Arc<MemoryStore>, signal: Signal, at_s: i64) {
+    Catalog::new(store.clone(), CatalogConfig::default())
+        .expect("catalog")
+        .fold(
+            &tenant().hash(),
+            signal,
+            Uuid::from_u128(5),
+            at_s * NS,
+            &[],
+            None,
+        )
+        .await
+        .expect("fold");
+}
+
+/// The HEAD identity `SnapshotParts::head` reports for `signal` over
+/// `window_s`, and what a resolve that returns no parts spends on the same
+/// call, as `[get, list, head]`.
+async fn oracle(
+    store: &Arc<MemoryStore>,
+    signal: Signal,
+    window_s: (i64, i64),
+) -> (Option<String>, [u64; 3]) {
+    let fresh = || Catalog::new(store.clone(), CatalogConfig::default()).expect("catalog");
+    let range = TimeRange {
+        start_ns: window_s.0 * NS,
+        end_ns: window_s.1 * NS,
+    };
+    let (tenant, now_ns) = (tenant().hash(), now_s() * NS);
+    let (_, _, parts) = fresh()
+        .resolve_pruned_with_parts(
+            &tenant,
+            signal,
+            range,
+            &[],
+            now_ns,
+            None,
+            &QueryAccounting::new(),
+        )
+        .await
+        .expect("resolve");
+    let plain = QueryAccounting::new();
+    fresh()
+        .resolve_pruned_with_admission(&tenant, signal, range, &[], now_ns, None, &plain)
+        .await
+        .expect("resolve");
+    let spent = plain.snapshot();
+    (
+        parts.head().map(ToString::to_string),
+        [AccountedOp::Get, AccountedOp::List, AccountedOp::Head].map(|op| spent.s3_requests(op)),
+    )
+}
+
+fn resolve_requests(record: &Record) -> [u64; 3] {
+    let cost = cost(record, "resolve");
+    ["get", "list", "head"].map(|figure| cost[figure])
+}
+
+/// Each PromQL surface records the HEAD its own metrics resolve read, and a
+/// fold between two queries changes what the second records.
+///
+/// FLIP: dropping the HEAD that `QueryEngine::resolve_bounded` gets from either
+/// resolve records `none` on the surfaces whose lanes use it.
+#[tokio::test]
+async fn a_promql_query_records_the_head_of_its_metrics_resolve() {
+    let store = Arc::new(MemoryStore::new());
+    let at = publish_sealed(store.as_ref()).await;
+    let now = now_s();
+    let mut heads = Vec::new();
+    for fold_at in [now, now + 3_600] {
+        fold(&store, Signal::Metrics, fold_at).await;
+        let (head, _) = oracle(&store, Signal::Metrics, (at - LOOKBACK_S, at)).await;
+        let head = head.expect("a folded HEAD");
+        let (start, end) = ((at - 60).to_string(), at.to_string());
+        let window = [
+            ("match[]", "up"),
+            ("start", start.as_str()),
+            ("end", end.as_str()),
+        ];
+        let app = Setup::over(&store).app();
+        for (surface, (status, body, record)) in [
+            ("query", app.instant("up", at).await),
+            ("query_range", app.range("up", at - 60, at, 30).await),
+            ("labels", app.get("/api/v1/labels", &window).await),
+            ("series", app.get("/api/v1/series", &window).await),
+        ] {
+            assert_eq!(status, StatusCode::OK, "{surface}: {body}");
+            assert_fields(
+                &record,
+                &[
+                    ("objects.samples.count", Some("1")),
+                    ("objects.samples.head", Some(&head)),
+                    ("objects.logs.head", None),
+                ],
+            );
+            assert!(!unknown(&record).iter().any(|name| name.ends_with(".head")));
+        }
+        heads.push(head);
+    }
+    assert_ne!(heads[0], heads[1], "the fold published another HEAD");
+}
+
+/// A query over metrics and logs records two HEADs, one for each table, and
+/// `none` for the one that was not folded.
+///
+/// FLIP: dropping the signal filter in `head` (`src/http/receipt.rs`) puts one
+/// lane's value, or none at all, on both tables.
+#[tokio::test]
+async fn a_query_over_two_tables_records_a_head_for_each() {
+    let store = Arc::new(MemoryStore::new());
+    let at = publish_sealed(store.as_ref()).await;
+    let query = "up or count_over_time(ravel_log_lines[5m])";
+    let window = (at - LOOKBACK_S, at);
+
+    fold(&store, Signal::Logs, now_s()).await;
+    let (logs, _) = oracle(&store, Signal::Logs, window).await;
+    let (status, body, record) = Setup::over(&store).app().instant(query, at).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_fields(
+        &record,
+        &[
+            ("objects.samples.head", Some("none")),
+            ("objects.logs.head", logs.as_deref()),
+        ],
+    );
+
+    fold(&store, Signal::Metrics, now_s()).await;
+    let (metrics, _) = oracle(&store, Signal::Metrics, window).await;
+    assert_ne!(metrics, logs);
+    let (_, _, record) = Setup::over(&store).app().instant(query, at).await;
+    assert_fields(
+        &record,
+        &[
+            ("objects.samples.head", metrics.as_deref()),
+            ("objects.logs.head", logs.as_deref()),
+        ],
+    );
+}
+
+/// The lanes that route nothing charge the catalog's memory budget for no
+/// parts, so a budget that refuses every charge costs them neither the answer,
+/// the HEAD nor a second resolve. With the audit off they do the same.
+///
+/// The request budget is what each query costs, pinned, and one request less
+/// refuses it.
+///
+/// FLIP: resolving these lanes with the parts when the audit is on, and again
+/// without when their charge is refused, goes past the request budget.
+#[tokio::test]
+async fn a_request_budget_that_fits_one_resolve_admits_the_lanes_without_parts() {
+    let store = Arc::new(MemoryStore::new());
+    let at = publish_sealed(store.as_ref()).await;
+    let (start, end) = ((at - 60).to_string(), at.to_string());
+    let window = |selector| {
+        vec![
+            ("match[]", selector),
+            ("start", start.as_str()),
+            ("end", end.as_str()),
+        ]
+    };
+    let series = "/api/v1/series";
+    let log_values = vec![
+        ("query", "count_over_time(ravel_log_lines[5m])"),
+        ("time", end.as_str()),
+    ];
+    for (lane, table, path, params, exact) in [
+        ("metric discovery", "samples", series, window("up"), 5),
+        (
+            "log discovery",
+            "logs",
+            series,
+            window("ravel_log_lines"),
+            6,
+        ),
+        ("log values", "logs", "/api/v1/query", log_values, 6),
+    ] {
+        let app = |audited, max| {
+            let mut setup = Setup::over(&store);
+            setup.audited = audited;
+            setup.catalog_bytes = Some(0);
+            setup.config.max_s3_requests = RequestLimit::Bounded(max);
+            setup.app()
+        };
+        for audited in [false, true] {
+            let (status, body) = app(audited, exact).answer(path, &params).await;
+            assert_eq!(status, StatusCode::OK, "{lane} audited={audited}: {body}");
+            let (status, body) = app(audited, exact - 1).answer(path, &params).await;
+            assert_ne!(status, StatusCode::OK, "{lane} audited={audited}: {body}");
+        }
+        let (_, _, record) = app(true, exact).get(path, &params).await;
+        assert_eq!(resolve_requests(&record), [2, 2, 0], "{lane}");
+        assert_fields(
+            &record,
+            &[
+                (&format!("objects.{table}.count"), Some("1")),
+                (&format!("objects.{table}.head"), Some("none")),
+            ],
+        );
+    }
+}
+
+/// Reading the HEAD's identity adds no store request to any lane, folded or
+/// not: each issues exactly what the resolve that returns no parts does.
+///
+/// FLIP: resolving a second time for the parts doubles every count.
+#[tokio::test]
+async fn the_head_adds_no_request_to_any_lanes_resolve() {
+    let store = Arc::new(MemoryStore::new());
+    let at = publish_sealed(store.as_ref()).await;
+    let read = (at - LOOKBACK_S, at);
+    let (start, end) = (read.0.to_string(), read.1.to_string());
+    let window = |selector| {
+        [
+            ("match[]", selector),
+            ("start", start.as_str()),
+            ("end", end.as_str()),
+        ]
+    };
+    let series = "/api/v1/series";
+    let logs = "count_over_time(ravel_log_lines[5m])";
+    // An app for each, so none answers from another's cache.
+    let app = || Setup::over(&store).app();
+    let mut seen = Vec::new();
+    for folded in [false, true] {
+        if folded {
+            fold(&store, Signal::Metrics, now_s()).await;
+            fold(&store, Signal::Logs, now_s()).await;
+        }
+        for (lane, signal, (status, body, record)) in [
+            (
+                "metric discovery",
+                Signal::Metrics,
+                // No name, so the resolve reads no postings, as the oracle's.
+                app().get(series, &window(r#"{job="a"}"#)).await,
+            ),
+            (
+                "log discovery",
+                Signal::Logs,
+                app().get(series, &window("ravel_log_lines")).await,
+            ),
+            ("log values", Signal::Logs, app().instant(logs, at).await),
+        ] {
+            assert_eq!(status, StatusCode::OK, "{lane}: {body}");
+            let spent = resolve_requests(&record);
+            let (_, plain) = oracle(&store, signal, read).await;
+            assert_eq!(spent, plain, "{lane} folded={folded}");
+            seen.push((lane, folded, spent));
+        }
+    }
+    // `[get, list, head]`.
+    assert_eq!(
+        seen,
+        [
+            ("metric discovery", false, [2, 2, 0]),
+            ("log discovery", false, [2, 2, 0]),
+            ("log values", false, [2, 2, 0]),
+            ("metric discovery", true, [2, 2, 0]),
+            ("log discovery", true, [2, 2, 0]),
+            ("log values", true, [2, 2, 0]),
+        ]
+    );
 }

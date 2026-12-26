@@ -133,7 +133,7 @@ use ravel_catalog::{
     SnapshotParts,
 };
 use ravel_logseg::decoded_cache::{DecodedCacheSnapshot, PressureSnapshot};
-use ravel_maintain::receipt::{ObjectSet, ResultInstability};
+use ravel_maintain::receipt::{CatalogHead, ObjectSet, ResultInstability};
 use ravel_memory::MemoryBudget;
 use ravel_parquet::ReadLimits;
 use ravel_pqtable::clock::Clock;
@@ -614,6 +614,9 @@ struct ResolvedLane {
     /// The parts the snapshot's sealed segments came from, for the spans
     /// and logs lanes' tier-2 key-index routers; `None` on every other lane.
     parts: Option<SnapshotParts>,
+    /// The catalog HEAD the resolve read, for an audit receipt. `None` on the
+    /// Parquet lane, which resolves no catalog.
+    head: Option<CatalogHead>,
 }
 
 impl Resolved {
@@ -655,7 +658,8 @@ impl Resolved {
                             .segments
                             .iter()
                             .map(|segment| segment.data_object_key.as_str()),
-                    ),
+                    )
+                    .read_from(lane.head),
                     segments_pruned: lane.snapshot.segments_pruned,
                 })
             })
@@ -2000,7 +2004,8 @@ pub struct SignalStats {
     /// sum to [`SqlStats::segments`].
     pub segments: usize,
     /// The distinct data objects behind [`Self::segments`], as an
-    /// investigation receipt records them (ADR-5060 decision 8).
+    /// investigation receipt records them (ADR-5060 decision 8), with the
+    /// catalog HEAD this table's own resolve read.
     pub objects: ObjectSet,
     /// Segments this table's catalog resolve pruned by postings
     /// ([`Snapshot::segments_pruned`]). Per table only: the statement has no
@@ -5114,6 +5119,7 @@ impl SqlExecutor {
                             exempt_count: 0,
                         },
                         parts: None,
+                        head: None,
                     }],
                     estimate,
                     unfolded_segments_resolved: 0,
@@ -5206,13 +5212,14 @@ impl SqlExecutor {
             } else {
                 None
             };
-            let (snapshot, origins, parts, lane_timings) =
+            let (snapshot, origins, parts, head, lane_timings) =
                 if let Some((snapshot, origins, parts, lane_timings)) = with_parts {
-                    (snapshot, origins, Some(parts), lane_timings)
+                    let head = parts.head().copied();
+                    (snapshot, origins, Some(parts), head, lane_timings)
                 } else {
-                    let (snapshot, origins, lane_timings) = self
+                    let (snapshot, origins, _generations, head, lane_timings) = self
                         .catalog
-                        .resolve_pruned_with_admission_timed(
+                        .resolve_pruned_with_head_timed(
                             &tenant_hash,
                             signal,
                             req.window,
@@ -5222,7 +5229,7 @@ impl SqlExecutor {
                             phase_accounting.lane(lane).resolve(),
                         )
                         .await?;
-                    (snapshot, origins, None, lane_timings)
+                    (snapshot, origins, None, head, lane_timings)
                 };
             timings = timings.saturating_add(lane_timings);
             // Exact count of `SegmentOrigin::Recent` entries (issue #1214): the
@@ -5274,6 +5281,7 @@ impl SqlExecutor {
                 snapshot,
                 admission,
                 parts,
+                head: Some(head.map_or(CatalogHead::None, CatalogHead::Read)),
             });
         }
         Ok(Resolved {

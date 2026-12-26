@@ -10,10 +10,10 @@ use promql_parser::parser::Expr;
 use promql_parser::parser::value::ValueType;
 use ravel_maintain::AuditEvent;
 use ravel_maintain::receipt::{
-    ATTR_RECEIPT_UNKNOWN, BudgetFigures, BudgetLimit, ErasureSet, ObjectSet, PhaseCost,
-    QueryReceipt, ReceiptCost, ReceiptCoverage, ReceiptOutcome, ReceiptPhase, ReceiptResult,
-    ReceiptTable, Refusal, RequestFigures, ResultDigest, ResultInstability, ResultState,
-    TableObjects, TenantReceiptKeys, WindowBasis,
+    ATTR_RECEIPT_UNKNOWN, BudgetFigures, BudgetLimit, CatalogHead, ErasureSet, ObjectSet,
+    PhaseCost, QueryReceipt, ReceiptCost, ReceiptCoverage, ReceiptOutcome, ReceiptPhase,
+    ReceiptResult, ReceiptTable, Refusal, RequestFigures, ResultDigest, ResultInstability,
+    ResultState, TableObjects, TenantReceiptKeys, WindowBasis,
 };
 use ravel_maintain::result_digest::{
     ColumnType, DigestTimeUnit, ResultDigester, ResultEncodeError, RowEncoder,
@@ -81,28 +81,32 @@ impl<'a> Read<'a> {
 }
 
 impl Run {
-    /// `requested` is what the request carries. A request that carries budgets
-    /// may have had the ones its caller left out filled in from the server's
-    /// ceilings, as the MCP tools do, so only an absent one says what the
-    /// caller named: nothing.
+    /// `named` is what the transport says its caller named
+    /// ([`QueryControls::requested_budgets`](super::service::QueryControls)),
+    /// and `carried` what the request carries. Without `named`, a request that
+    /// carries budgets may have had the ones its caller left out filled in from
+    /// the server's ceilings, so only an absent one says what the caller named:
+    /// nothing.
     pub(super) fn new(
         basis: WindowBasis,
-        requested: Option<&RequestBudgets>,
+        named: Option<&RequestBudgets>,
+        carried: Option<&RequestBudgets>,
         enforced: &EffectiveBudgets,
     ) -> Self {
         Run {
             basis,
-            requested: requested.is_none().then(BudgetFigures::default),
+            requested: match named {
+                Some(named) => Some(BudgetFigures {
+                    bytes: named.max_bytes_scanned.map(bytes_limit),
+                    requests: named.max_store_requests.map(requests_limit),
+                    segments: named.max_segments.map(segments_limit),
+                }),
+                None => carried.is_none().then(BudgetFigures::default),
+            },
             enforced: BudgetFigures {
-                bytes: Some(match enforced.max_bytes_scanned {
-                    ByteLimit::Bounded(max) => BudgetLimit::Bounded(max),
-                    ByteLimit::Unlimited => BudgetLimit::Unlimited,
-                }),
-                requests: Some(match enforced.max_store_requests {
-                    RequestLimit::Bounded(max) => BudgetLimit::Bounded(max),
-                    RequestLimit::Unlimited => BudgetLimit::Unlimited,
-                }),
-                segments: Some(BudgetLimit::Bounded(enforced.max_segments as u64)),
+                bytes: Some(bytes_limit(enforced.max_bytes_scanned)),
+                requests: Some(requests_limit(enforced.max_store_requests)),
+                segments: Some(segments_limit(enforced.max_segments)),
             },
         }
     }
@@ -153,6 +157,24 @@ impl Run {
     }
 }
 
+fn bytes_limit(limit: ByteLimit) -> BudgetLimit {
+    match limit {
+        ByteLimit::Bounded(max) => BudgetLimit::Bounded(max),
+        ByteLimit::Unlimited => BudgetLimit::Unlimited,
+    }
+}
+
+fn requests_limit(limit: RequestLimit) -> BudgetLimit {
+    match limit {
+        RequestLimit::Bounded(max) => BudgetLimit::Bounded(max),
+        RequestLimit::Unlimited => BudgetLimit::Unlimited,
+    }
+}
+
+fn segments_limit(max: usize) -> BudgetLimit {
+    BudgetLimit::Bounded(max as u64)
+}
+
 /// The set of data objects the lanes `include` keeps resolved between them.
 fn objects(lanes: &[ResolvedLane], include: impl Fn(Signal) -> bool) -> ObjectSet {
     ObjectSet::of(
@@ -181,10 +203,21 @@ fn tables(lanes: &[ResolvedLane]) -> Option<Vec<TableObjects>> {
             };
             Some(TableObjects {
                 table,
-                objects: objects(lanes, |of| of == signal),
+                objects: objects(lanes, |of| of == signal).read_from(head(lanes, signal)),
             })
         })
         .collect()
+}
+
+/// The catalog HEAD every lane of `signal` read, or `None` when two differ: each `match[]` selector resolves for itself, so a fold can
+/// land between them.
+fn head(lanes: &[ResolvedLane], signal: Signal) -> Option<CatalogHead> {
+    let mut heads = lanes
+        .iter()
+        .filter(|lane| lane.signal == signal)
+        .map(|lane| lane.head);
+    let first = heads.next()?;
+    heads.all(|head| head == first).then_some(first)
 }
 
 /// `coverage` as a receipt has it. The warnings it lists hold one for each
@@ -750,13 +783,97 @@ mod tests {
         assert_eq!(ResultRows::range(&repeated, 0, 25, 10).count, 3);
     }
 
+    /// Two selectors of one call resolve a table each for itself. A fold
+    /// between them leaves the table with no one HEAD.
+    #[test]
+    fn lanes_that_read_different_heads_leave_the_tables_head_unknown() {
+        let lane = |signal, head| ResolvedLane {
+            signal,
+            data_object_keys: Vec::new(),
+            pending_erasure: Vec::new(),
+            head,
+        };
+        let none = CatalogHead::None;
+        let read = some_head();
+        for (heads, want) in [
+            (vec![read, read], Some(read)),
+            (vec![none, none], Some(none)),
+            (vec![none, read], None),
+            (vec![read, none], None),
+        ] {
+            let mut lanes: Vec<_> = heads
+                .iter()
+                .map(|head| lane(Signal::Metrics, *head))
+                .collect();
+            lanes.push(lane(Signal::Logs, none));
+            let tables = tables(&lanes).expect("both are signal tables");
+            let found: Vec<_> = tables
+                .iter()
+                .map(|entry| (entry.table, entry.objects.head))
+                .collect();
+            assert_eq!(
+                found,
+                [
+                    (ReceiptTable::Samples, want),
+                    (ReceiptTable::Logs, Some(none))
+                ],
+                "{heads:?}"
+            );
+        }
+    }
+
+    /// The identity of a HEAD a fold published.
+    fn some_head() -> CatalogHead {
+        use ravel_types::TimeRange;
+
+        const NOW_NS: i64 = 100 * 3_600_000_000_000;
+        let tenant = ravel_types::TenantHash([1; 16]);
+        let store = std::sync::Arc::new(ravel_object_store::memory::MemoryStore::new());
+        let catalog = ravel_catalog::Catalog::new(store, ravel_catalog::CatalogConfig::default())
+            .expect("catalog");
+        let parts = futures::executor::block_on(async {
+            catalog
+                .fold(
+                    &tenant,
+                    Signal::Metrics,
+                    uuid::Uuid::nil(),
+                    NOW_NS,
+                    &[],
+                    None,
+                )
+                .await
+                .expect("fold");
+            let range = TimeRange {
+                start_ns: 0,
+                end_ns: NOW_NS,
+            };
+            let accounting = ravel_types::accounting::QueryAccounting::new();
+            catalog
+                .resolve_pruned_with_parts(
+                    &tenant,
+                    Signal::Metrics,
+                    range,
+                    &[],
+                    NOW_NS,
+                    None,
+                    &accounting,
+                )
+                .await
+                .expect("resolve")
+                .2
+        });
+        let head = CatalogHead::of(&parts);
+        assert_ne!(head, CatalogHead::None, "the fold published a HEAD");
+        head
+    }
+
     /// Budgets on the request may be the server's, so what the caller named is
     /// unknown.
     #[test]
     fn budgets_on_the_request_leave_the_callers_own_unknown() {
         let enforced = EffectiveBudgets::from_ceiling(&crate::EngineConfig::default());
         let requested = |budgets: Option<&RequestBudgets>| {
-            Run::new(WindowBasis::Instant, budgets, &enforced)
+            Run::new(WindowBasis::Instant, None, budgets, &enforced)
                 .receipt(
                     ReceiptOutcome::Error,
                     None,

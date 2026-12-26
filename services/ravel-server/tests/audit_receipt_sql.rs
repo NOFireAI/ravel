@@ -86,6 +86,7 @@ async fn an_audited_sql_statement_records_the_executors_object_set_digest() {
             "query.objects.count",
             "query.objects.samples.digest",
             "query.objects.samples.count",
+            "query.objects.samples.head",
             "query.receipt.version",
             "query.receipt.unknown",
             "query.window.basis",
@@ -118,9 +119,10 @@ async fn an_audited_sql_statement_records_the_executors_object_set_digest() {
         Some(count.as_str()),
         Some(digest.as_str()),
         Some(count.as_str()),
+        Some("none"),
         Some("1"),
-        // The HEAD version is the one figure no surface supplies.
-        Some("objects.samples.head"),
+        // Every field is supplied.
+        None,
         Some("request"),
         Some("complete"),
         Some("0"),
@@ -496,7 +498,6 @@ async fn a_process_with_no_key_records_no_key_and_no_digest() {
         [
             "erasure.digest",
             "fingerprint",
-            "objects.samples.head",
             "result.digest",
             "result.digest.rows",
             "result.key_id",
@@ -759,11 +760,283 @@ async fn a_promql_record_is_fingerprinted_and_holds_the_receipt_of_its_run() {
         // `m` has no `job` label, so the whole result is no rows.
         assert_eq!(record["query.result.state"], "complete");
         assert_eq!(record["query.result.rows"], "0");
-        assert_eq!(
-            unknown(record),
-            ["budgets.exceeded", "budgets.report", "objects.samples.head"]
-        );
+        assert_eq!(record["query.objects.samples.head"], "none");
+        assert_eq!(unknown(record), ["budgets.exceeded", "budgets.report"]);
     }
+}
+
+/// Folds `signal` at `now_ns`, with a catalog of its own.
+async fn fold(store: &Arc<dyn ObjectStoreBackend>, signal: Signal, now_ns: i64) {
+    Catalog::new(Arc::clone(store), CatalogConfig::default())
+        .expect("catalog")
+        .fold(&tenant(), signal, Uuid::from_u128(5), now_ns, &[], None)
+        .await
+        .expect("fold");
+}
+
+/// What `SnapshotParts::head` of a resolve of `signal` reports now.
+async fn head_of(store: &Arc<dyn ObjectStoreBackend>, signal: Signal) -> Option<String> {
+    let (_, _, parts) = Catalog::new(Arc::clone(store), CatalogConfig::default())
+        .expect("catalog")
+        .resolve_pruned_with_parts(
+            &tenant(),
+            signal,
+            TimeRange {
+                start_ns: 0,
+                end_ns: NOW_NS,
+            },
+            &[],
+            NOW_NS,
+            None,
+            &ravel_types::accounting::QueryAccounting::new(),
+        )
+        .await
+        .expect("resolve");
+    parts.head().map(ToString::to_string)
+}
+
+/// The record of `sql`, run by a server that has cached no HEAD yet.
+async fn record_of(store: &Arc<dyn ObjectStoreBackend>, sql: &str) -> Attrs {
+    let before = stored_records(store.as_ref()).await;
+    let server = Server::start(store, redacted()).await;
+    let (status, value) = server.sql(sql, 0, NOW_S).await;
+    assert_eq!(status, 200, "{sql}: {value}");
+    server.stop().await;
+    new_record(store.as_ref(), &before).await
+}
+
+/// The `(table, head)` pairs of `record`.
+fn heads(record: &Attrs) -> Vec<(&str, &str)> {
+    assert!(
+        !unknown(record).iter().any(|name| name.ends_with(".head")),
+        "{record:?}"
+    );
+    attrs_under(record, &["objects."])
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let table = name.strip_prefix("objects.")?.strip_suffix(".head")?;
+            Some((table, value))
+        })
+        .collect()
+}
+
+const METRICS_AND_LOGS: &str =
+    "SELECT count(*) AS n FROM samples UNION ALL SELECT count(*) AS n FROM logs";
+
+async fn metrics_and_logs() -> Arc<dyn ObjectStoreBackend> {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    publish_segment(store.as_ref(), 1, &[(100, 1.0)]).await;
+    publish_logs(store.as_ref(), 1, &[(100, "one")]).await;
+    store
+}
+
+/// A statement over two folded tables records the HEAD each table's resolve
+/// read. A fold of one of them before the next statement changes that table's
+/// value and leaves the other's.
+#[tokio::test]
+async fn an_audited_statement_records_the_head_its_resolve_read() {
+    let store = metrics_and_logs().await;
+    fold(&store, Signal::Metrics, NOW_NS).await;
+    fold(&store, Signal::Logs, NOW_NS).await;
+    let metrics = head_of(&store, Signal::Metrics).await.expect("folded");
+    let logs = head_of(&store, Signal::Logs).await.expect("folded");
+    assert_ne!(metrics, logs);
+    let first = record_of(&store, METRICS_AND_LOGS).await;
+    assert_eq!(
+        heads(&first),
+        [("logs", logs.as_str()), ("samples", metrics.as_str())]
+    );
+
+    fold(&store, Signal::Logs, NOW_NS + NS_PER_HOUR).await;
+    let refolded = head_of(&store, Signal::Logs).await.expect("folded");
+    assert_ne!(refolded, logs, "the fold published another HEAD");
+    let second = record_of(&store, METRICS_AND_LOGS).await;
+    assert_eq!(
+        heads(&second),
+        [("logs", refolded.as_str()), ("samples", metrics.as_str())]
+    );
+}
+
+/// With only one of its two tables folded, a statement records that HEAD on
+/// that table alone.
+///
+/// FLIP: taking the first signal's HEAD for every entry in `tables`
+/// (`src/service/receipt.rs`) records one value on both tables.
+#[tokio::test]
+async fn a_multi_table_statement_does_not_stamp_one_head_on_every_table() {
+    for (folded, other) in [
+        (("samples", Signal::Metrics), "logs"),
+        (("logs", Signal::Logs), "samples"),
+    ] {
+        let store = metrics_and_logs().await;
+        fold(&store, folded.1, NOW_NS).await;
+        let head = head_of(&store, folded.1).await.expect("folded");
+        let mut want = [(folded.0, head.as_str()), (other, "none")];
+        want.sort_unstable();
+        let record = record_of(&store, METRICS_AND_LOGS).await;
+        assert_eq!(heads(&record), want);
+    }
+}
+
+/// Alerts and audit are never folded. Their tables record `none` on a tenant
+/// whose metrics are folded, the audit table when it holds records.
+#[tokio::test]
+async fn a_never_folded_signal_records_none() {
+    let store = metrics_and_logs().await;
+    fold(&store, Signal::Metrics, NOW_NS).await;
+    let alerts = record_of(&store, "SELECT count(*) AS n FROM alerts").await;
+    assert_eq!(heads(&alerts), [("alerts", "none")]);
+
+    // The record of the statement above is in the audit table by now, stamped
+    // with real time.
+    let server = Server::start(&store, redacted()).await;
+    let read = server.audit_table(&["query.objects.alerts.head"]).await;
+    assert_eq!(read, [Some("none".to_string())]);
+    server.stop().await;
+    let records = stored_records(store.as_ref()).await;
+    let audit = records
+        .iter()
+        .find(|record| record.contains_key("query.objects.audit.count"))
+        .expect("the audit statement's own record");
+    assert_eq!(audit["query.objects.audit.count"], "1");
+    assert_eq!(heads(audit), [("audit", "none")]);
+}
+
+/// A tenant with no HEAD in any signal records `none` for each table it reads.
+#[tokio::test]
+async fn an_unfolded_tenant_records_none() {
+    let store = metrics_and_logs().await;
+    assert_eq!(head_of(&store, Signal::Metrics).await, None);
+    let record = record_of(
+        &store,
+        &format!("{METRICS_AND_LOGS} UNION ALL SELECT count(*) AS n FROM spans"),
+    )
+    .await;
+    assert_eq!(
+        heads(&record),
+        [("logs", "none"), ("samples", "none"), ("spans", "none")]
+    );
+}
+
+struct AtNow;
+
+impl ravel_ingest::Clock for AtNow {
+    fn now_ns(&self) -> i64 {
+        NOW_NS
+    }
+}
+
+/// Keeps the attributes of each record it is given.
+#[derive(Default)]
+struct KeepingSink(std::sync::Mutex<Vec<Attrs>>);
+
+#[async_trait::async_trait]
+impl ravel_maintain::QueryAuditSink for KeepingSink {
+    async fn submit(
+        &self,
+        event: ravel_maintain::AuditEvent,
+    ) -> Result<(), ravel_maintain::MaintainError> {
+        let attrs = event.attrs.into_iter().map(|(name, value)| match value {
+            ravel_logseg::AttrValue::Str(value) => (name, value),
+            other => panic!("{name} is not a string: {other:?}"),
+        });
+        self.0.lock().expect("lock").push(attrs.collect());
+        Ok(())
+    }
+}
+
+/// The status of `POST /api/v1/sql` for a sum over `samples` in `store`,
+/// audited to `sink`, with a request budget of `max` and a catalog that has
+/// memory for no charge at all.
+async fn sum_samples_within(
+    store: &Arc<dyn ObjectStoreBackend>,
+    sink: Arc<dyn ravel_maintain::QueryAuditSink>,
+    max: u64,
+) -> (u16, serde_json::Value) {
+    use tower::ServiceExt;
+
+    let catalog = Catalog::new(Arc::clone(store), CatalogConfig::default())
+        .expect("catalog")
+        .with_memory_budget(Arc::new(ravel_memory::MemoryBudget::new(0)));
+    let config = ravel_sql::SqlConfig {
+        engine: ravel_query::EngineConfig {
+            max_s3_requests: ravel_query::RequestLimit::Bounded(max),
+            ..ravel_query::EngineConfig::default()
+        },
+        ..ravel_sql::SqlConfig::default()
+    };
+    let tokens =
+        std::collections::HashMap::from([(TOKEN.to_string(), ravel_types::TenantId::new(TENANT))]);
+    let app = ravel_server::sql::router(ravel_server::sql::SqlState {
+        executor: Arc::new(ravel_sql::SqlExecutor::new(
+            Arc::new(catalog),
+            ravel_query::SegmentFetcher::new(Arc::clone(store)),
+            ravel_query::LogSegmentFetcher::new(Arc::clone(store)),
+            ravel_sql::SpanSegmentFetcher::new(Arc::clone(store)),
+            config,
+            1 << 30,
+        )),
+        tenant_resolver: Arc::new(ravel_query::http::StaticBearerTokenResolver::new(tokens)),
+        store: Arc::clone(store),
+        clock: Arc::new(AtNow),
+        max_deadline: std::time::Duration::from_secs(60),
+        query_accounting: Arc::new(ravel_server::metrics::QueryAccountingMetrics::new(
+            std::collections::HashSet::new(),
+        )),
+        query_admission: ravel_query::QueryAdmissionController::shared(
+            ravel_query::QueryConcurrencyLimit::Unlimited,
+        ),
+        audit_sink: sink,
+    });
+    let body = serde_json::json!({
+        "query": "SELECT sum(value) AS total FROM samples",
+        "start": 0,
+        "end": NOW_S,
+    });
+    let request = axum::http::Request::post("/api/v1/sql")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .expect("request");
+    let response = app.oneshot(request).await.expect("infallible");
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    (status, serde_json::from_slice(&body).expect("json"))
+}
+
+/// A statement over samples costs four requests to resolve and one to read its
+/// object, with the audit on and off, when the catalog refuses every memory
+/// charge. A request budget of five answers it and one of four refuses it.
+///
+/// FLIP: a samples lane that takes the parts and resolves again when their
+/// charge is refused spends seven requests on its resolves alone.
+#[tokio::test]
+async fn a_request_budget_that_fits_one_resolve_answers_audited_or_not() {
+    const EXACT: u64 = 5;
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    publish_segment(store.as_ref(), 1, &[(100, 1.5)]).await;
+
+    let off = || Arc::new(ravel_maintain::NoopQueryAuditSink);
+    let (status, value) = sum_samples_within(&store, off(), EXACT).await;
+    assert_eq!(status, 200, "{value}");
+    assert_eq!(value["data"]["rows"], serde_json::json!([[1.5]]));
+    let (status, value) = sum_samples_within(&store, off(), EXACT - 1).await;
+    assert_ne!(status, 200, "{value}");
+
+    let sink = Arc::new(KeepingSink::default());
+    let (status, value) = sum_samples_within(&store, sink.clone(), EXACT).await;
+    assert_eq!(status, 200, "{value}");
+    let (status, value) = sum_samples_within(&store, sink.clone(), EXACT - 1).await;
+    assert_ne!(status, 200, "{value}");
+    let records = sink.0.lock().expect("lock").clone();
+    let outcomes: Vec<_> = records
+        .iter()
+        .map(|record| record["query.outcome"].as_str())
+        .collect();
+    assert_eq!(outcomes, ["ok", "refused"]);
+    assert_eq!(heads(&records[0]), [("samples", "none")]);
 }
 
 /// The pre-registered band of issue #5070: `auditMs`, which holds the receipt

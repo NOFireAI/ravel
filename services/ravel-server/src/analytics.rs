@@ -775,6 +775,7 @@ mod tests {
             cost_recorder: Arc::new(ravel_types::accounting::NoopQueryCostRecorder),
             usage_sink: Arc::new(ravel_query::http::NoopQueryUsageSink),
             audit_sink: Arc::new(ravel_maintain::NoopQueryAuditSink),
+            requested_budgets: None,
         };
         let partial = Coverage::Partial {
             skipped: vec!["remote cluster west unavailable".to_string()],

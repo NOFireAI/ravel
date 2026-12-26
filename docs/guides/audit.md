@@ -306,8 +306,8 @@ what else is unknown:
 
 | Record | `query.window.basis` | `query.cost.basis` | Named unknown |
 |---|---|---|---|
-| A SQL query that answered: `POST /api/v1/sql`, `GET /api/traces/{trace_id}`, or the SQL that an MCP tool call runs | `request` | `phases` | The HEAD version of each table. |
-| An ES&vert;QL `FROM` statement that answered | `statement` | `phases` | The HEAD version of `logs`. |
+| A SQL query that answered: `POST /api/v1/sql`, `GET /api/traces/{trace_id}`, or the SQL that an MCP tool call runs | `request` | `phases` | Nothing. |
+| An ES&vert;QL `FROM` statement that answered | `statement` | `phases` | Nothing. |
 | An ES&vert;QL `ROW` statement that answered | `none` | `pooled` | `strategy`, `budgets.report` and `budgets.exceeded`. |
 | An analytics query that was evaluated | `request` | `phases` | The objects, the erasure state, `budgets.report`, `budgets.exceeded`, and all of `result` but the key id. |
 | An analytics query that was evaluated and then refused for partial coverage | `request` | `phases` | The same, without the `result` fields: its state is `none`. |
@@ -315,10 +315,10 @@ what else is unknown:
 | An MCP `ravel_explain_query` call, whether it answered or not | `request` | `pooled` | The objects, the erasure state, `coverage`, both `strategy` fields, `budgets.report` and `budgets.exceeded`. |
 | Any query above that failed before it returned a result | As above, and `none` for an ES&vert;QL statement that failed before its window was resolved | `pooled` | The same as for an explain. |
 | The `error` record of a SQL `CREATE` or `DROP` | `none` | `pooled`, or unknown when the task that ran the statement died | The same as for an explain. |
-| A Flight SQL statement whose stream reached its end | `pinned` | Unknown | The HEAD version of each table, the cost, both `strategy` fields, `budgets.report`, `budgets.exceeded` and `result.unstable`. |
+| A Flight SQL statement whose stream reached its end | `pinned` | Unknown | The HEAD identity of each table, the cost, both `strategy` fields, `budgets.report`, `budgets.exceeded` and `result.unstable`. |
 | A Flight SQL statement whose stream the client dropped, or that failed after its stream started | `pinned` | Unknown | The same, and `coverage`. |
 | A Flight SQL statement that failed before it had a stream | `pinned` | Unknown | The same, without `result.unstable`: its result state is `none`. |
-| A PromQL instant query that answered: `/api/v1/query`, or `ravel_query_promql` with one time | `read`, or `instant` when the query has no selector | `phases` | The HEAD version of each table, `budgets.report` and `budgets.exceeded`. `strategy` when the query has no selector. |
+| A PromQL instant query that answered: `/api/v1/query`, or `ravel_query_promql` with one time | `read`, or `instant` when the query has no selector | `phases` | `budgets.report` and `budgets.exceeded`. `strategy` when the query has no selector. |
 | A PromQL range query that answered: `/api/v1/query_range`, or `ravel_query_promql` over a range | `read`, or `request` when the query has no selector | `phases` | The same. |
 | A `labels`, `label_values` or `series` call that answered, `ravel_find_labels` included | `request` | `phases` | The same. |
 | Any of these three refused for partial coverage | As above | `phases` | The same. |
@@ -328,10 +328,15 @@ what else is unknown:
 A PromQL, `labels`, `label_values` or `series` record names two more fields
 unknown in these cases: `objects.remote` when remote clusters were asked (see
 [Receipts of a federated query](#receipts-of-a-federated-query)), and
-`budgets.requested` on a `ravel_query_promql` or `ravel_find_labels` call.
+`objects.<table>.head` when two `match[]` selectors of one call read different
+HEADs of that table.
 
-These values have no writer yet: the refusal `row_cap`: every row or byte cap
-cuts the result today and refuses nothing.
+Recording `objects.<table>.head` adds no store request and no charge to the
+catalog's memory budget: the server computes it from the HEAD that the resolve
+already read.
+
+The refusal `row_cap` has no writer yet: today every row or byte cap cuts the
+result, and no cap refuses the statement.
 
 A Flight SQL record takes the objects, the erasure state and the budgets from
 the ticket that the client redeemed, so it has them whatever way the statement
@@ -346,13 +351,13 @@ the whole set that its ticket pins. A worker writes none for its slice.
 | `query.window.basis` | Where the two window attributes come from. `request`: the start and end of the request, with its defaults filled in. `instant`: the one evaluation time of the request, in both attributes. `read`: the window that the engine reads for a PromQL query, and not the time or range on the request. It goes from the earliest start to the latest end of the windows of the query's selectors, each of which the lookback, the range, a subquery, `offset` or `@` widened or moved. `statement`: the text of the statement. `pinned`: a snapshot pinned earlier. `none`: the statement has no window. The table above has the value that each record takes. A record with `pinned` or `none` carries no window attributes. |
 | `query.objects.digest`, `query.objects.count` | The digest of the set of data objects that the statement's resolve returned, over all tables that it names, and how many. For Flight SQL that is the resolve of `GetFlightInfo`, whose set the ticket pins. 64 hex characters, no key. A statement that names no table, such as `SELECT 1`, read no object: its count is `0` and its digest is that of the empty set. An MCP paging cursor over the same statement and snapshot pins the same digest. A later page records the set that its own resolve returned, which equals the pinned set only when the set did not move. When it moved, a `ravel_query_sql` walk ordered by a value computed from other rows, such as a count, is refused: the record carries the moved set, outcome `refused` and refusal `cursor_pin`. A moved set alone does not refuse any other walk or a `ravel_search_logs` page: it is served with the warning `segment set changed since page one`, and the record carries the moved set and outcome `ok`. Unknown for a statement that reads a Parquet table, whose files this set does not cover. For a PromQL, `labels`, `label_values` or `series` query that was also sent to remote clusters, the digest and the count cover the objects of the local cluster only, and `query.receipt.unknown` holds `objects.remote`. |
 | `query.objects.<table>.digest`, `query.objects.<table>.count` | The same for one table: `samples`, `logs`, `spans`, `alerts` or `audit`. Present only for the tables that the statement names. When the server cannot tell which tables those are, `query.receipt.unknown` holds `objects.tables`. |
-| `query.objects.<table>.head` | The version of the catalog HEAD that the resolve read. No server supplies it yet, so `query.receipt.unknown` holds it for every table named above. |
+| `query.objects.<table>.head` | The catalog HEAD that the resolve of this table read: `v`, the HEAD's format version, `:` and the first 32 hex characters of its digest. Each table has its own. The digest leaves out which process folded the HEAD and when, so two folds that publish the same content have one value. `none` when the resolve had no HEAD that it could use. That is one of these cases, and the catalog does not tell them apart: the table has no HEAD, because it is never folded (`alerts` and `audit`) or no fold has published one yet; the HEAD could not be read or decoded, or names another signal; the server found no HEAD a short time ago and has not looked again, so that a table can record `none` for up to `head_cache_ttl` (30 seconds by default) after its first fold; or the window starts after the last hour that the server looks in. A server can answer from a HEAD that it holds in memory, and then records that one. Unknown on every Flight SQL record, because the ticket does not carry it, and in the case of two selectors above. |
 | `query.erasure.count` | How many distinct erasure predicates were pending in the snapshot. `0` for a statement that names no table. |
 | `query.erasure.digest` | `v1:` and 32 hex characters: a keyed hash of those predicates. For a statement that names no table it is the keyed hash of the empty set. Unknown when the server holds no key, whether or not the statement names a table. |
 | `query.coverage`, `query.coverage.skipped` | `complete` or `partial`, and for `partial` how many clusters did not answer. SQL, Flight SQL and ES&vert;QL read one cluster and record `complete` when they answer. Analytics, PromQL, `labels`, `label_values` and `series` record `partial` when a remote cluster was skipped, whether the answer was served with `allow_partial` or refused. |
 | `query.strategy` | How the scan was narrowed: `metadata_only`, `selective_indexed`, `exhaustive_scan` or `unclassified`, the value of `stats.io.planClass`. A `labels`, `label_values` or `series` call reads no samples and records `metadata_only`. |
 | `query.strategy.count_index` | `outcome=n` pairs for the outputs of a count-index plan, zeros left out. Absent when no such plan ran. |
-| `query.budgets.requested` | The budgets that the caller named, before any clamp: `bytes=..,requests=..,segments=..`, with only the named ones present. On an MCP tool call these are the call's own arguments, not the ceilings that the server put in for the ones it left out. Absent when the caller named none, which is every request to `POST /api/v1/sql`, `POST /api/v1/esql`, `POST /api/v1/analytics`, `GET /api/v1/query_exemplars` and `GET /api/traces/{trace_id}`, every PromQL, `labels`, `label_values` and `series` request over HTTP, and every Flight SQL statement. Unknown on a `ravel_query_promql` or `ravel_find_labels` call, where the record cannot tell the call's own budgets from the ceilings. |
+| `query.budgets.requested` | The budgets that the caller named, before any clamp: `bytes=..,requests=..,segments=..`, with only the named ones present. On an MCP tool call these are the call's own arguments, not the ceilings that the server put in for the ones it left out. Absent when the caller named none, which is every request to `POST /api/v1/sql`, `POST /api/v1/esql`, `POST /api/v1/analytics`, `GET /api/v1/query_exemplars` and `GET /api/traces/{trace_id}`, every PromQL, `labels`, `label_values` and `series` request over HTTP, and every Flight SQL statement. |
 | `query.budgets.enforced` | The three budgets that the statement ran under. A limit is a number or `unlimited`. Absent, and not named unknown, when none of the three applies: on an ES&vert;QL `ROW` statement and on the `error` record of a `CREATE` or `DROP`. An exemplars record has no `bytes`, because an exemplars read does not check that budget. The logs statement of `ravel_get_trace` runs under what the span lookup left of the call's budgets. |
 | `query.budgets.report` | The report-only I/O budgets that have a limit, as `name=limit` pairs. They refuse nothing. |
 | `query.budgets.exceeded` | The report-only budgets that the statement went past. An empty value says that all were checked and none was passed. |
