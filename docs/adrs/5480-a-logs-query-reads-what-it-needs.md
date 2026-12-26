@@ -428,15 +428,23 @@ statement still wants rows, the budget stops applying to that scan: every
 waiting partition opens at once, those opens draw on neither the bytes nor
 the requests, and the scan runs from there as it does today.
 
-Whether the statement still wants rows is read in one of two ways:
+The moment is the poll that finds the first unit exhausted. That poll comes
+after the unit's last batch was handed up, or after the unit emitted nothing.
+The budget is lifted in it whether or not the partition has another unit: a
+partition that owns one object ends its stream there and is not polled again.
+What is checked in that poll depends on the scan:
 
-- With a pushed fetch, the scan's rows are the statement's rows. It wants
-  more while the rows that all partitions emitted are fewer than the fetch.
+- With a pushed fetch, the scan's rows are the statement's rows. The budget
+  is lifted if the rows that all partitions emitted are fewer than the fetch.
 - With a limit hint only, an inexact filter sits above the scan, and the scan
   cannot know how many of its rows that filter keeps. Its own count says
-  nothing and is not used. The statement wants more when the partition that
-  drained the unit is polled again. Had the limit been full, the operator
-  above would have dropped the scan.
+  nothing and is not used. The budget is lifted without a check.
+
+The second case can lift the budget early. An operator that buffers, such as
+a round-robin repartition, polls the scan ahead of the filter, so a first
+unit that fills the limit can still be found exhausted before the scan is
+dropped. The waiting partitions then open and are abandoned, at no more than
+today's cost.
 
 So a scan pays at most one round of opens more than today, once, whatever its
 rows look like. Two other rules were considered and lose:
@@ -477,6 +485,8 @@ returns one row fewer than the limit while no other unit returns any. In both
 the scan reaches its full width after its first drained unit. Both cases run
 on a scan with a pushed fetch and on one with a limit hint only, where the
 first unit emits more rows than the limit and the filter above keeps too few.
+Both run with several units a partition and with one unit a partition.
 The test must fail against a scan that doubles, against one that sizes its
-next opens by the yield, against one that keeps the budget, and against one
-that compares the hint with its own row count.
+next opens by the yield, against one that keeps the budget, against one that
+compares the hint with its own row count, and against one that waits for the
+partition to be polled again.
