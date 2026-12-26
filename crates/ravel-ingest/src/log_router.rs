@@ -718,8 +718,6 @@ impl LogIngestRouter {
         let mut ack_rxs = Vec::with_capacity(shard_ids.len());
         for shard in shard_ids {
             let records = by_shard.remove(&shard).unwrap_or_default();
-            // Raised before the enqueue, so the shard cannot write or lose the
-            // rows before the gauge holds them.
             let unwritten = (mode == WriteMode::Buffered).then(|| {
                 self.metrics
                     .acked_rows()
@@ -1159,8 +1157,6 @@ impl LogIngestRouter {
         let mut ack_shards = Vec::with_capacity(by_shard.len());
         let mut ack_rxs = Vec::with_capacity(by_shard.len());
         for (shard, shard_batch) in by_shard {
-            // Raised before the enqueue, so the shard cannot write or lose the
-            // rows before the gauge holds them.
             let unwritten = (mode == WriteMode::Buffered).then(|| {
                 self.metrics
                     .acked_rows()
@@ -1335,8 +1331,6 @@ impl LogIngestRouter {
         let mut ack_shards = Vec::with_capacity(pieces.len());
         let mut ack_rxs = Vec::with_capacity(pieces.len());
         for (shard, piece) in pieces {
-            // Raised before the enqueue, so the shard cannot write or lose the
-            // rows before the gauge holds them.
             let unwritten = (mode == WriteMode::Buffered).then(|| {
                 self.metrics
                     .acked_rows()
