@@ -83,9 +83,17 @@ image's version. Leave the field unset on an older image, and the operator
 renders no flag.
 
 Apply `crd.yaml` and upgrade the operator before you set the field. An older
-operator renders nothing for it, so strict is not enforced. To check, read the
-status: `IngestModeChosen=True` with a message that says strict is required
-means the operator acted on the field.
+operator renders nothing for it, so strict is not enforced. Strict holds once
+every gateway pod runs with the flag. To check:
+
+1. The args of the gateway Deployment carry `--required-ingest-mode strict`.
+2. `kubectl rollout status` on that Deployment completes. Until then an old pod
+   can still acknowledge from memory.
+
+A request that names `buffered` and gets the response header
+`x-ravel-effective-ingest-mode: strict` shows it for the pod that answered.
+`IngestModeChosen` does not show it: the condition reads the spec, not the
+pods.
 
 With both fields unset, the cluster's status carries
 `IngestModeChosen=False` with reason `BufferedByDefault`, so you can find the
