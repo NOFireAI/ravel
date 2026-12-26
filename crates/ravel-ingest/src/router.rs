@@ -428,7 +428,7 @@ pub struct IngestRouter {
     pending_ack_budget: Arc<PendingAckBudget>,
     /// The write gate every shard actor's flush encode runs on, shared the same
     /// way. Written by [`IngestRouter::with_write_gate`].
-    write_gate: WriteGateSlot,
+    pub(crate) write_gate: WriteGateSlot,
     /// Per-stage timing accumulator (ADR-0104 decision 1), shared by `Arc` with
     /// every shard actor and flush task so the seam records into one table the
     /// bench reporter reads via [`IngestRouter::stage_timings`]. Present only
@@ -1798,6 +1798,159 @@ mod tests {
         let snapshot = router.metrics_snapshot();
         assert_eq!(snapshot.stale_provisioning_flushes, 1);
         assert_eq!(snapshot.grace_extended_stale_flushes, 1);
+    }
+
+    /// A one-shard router whose shard's mailbox holds one message and never
+    /// flushes on its own.
+    fn one_slot_router() -> IngestRouter {
+        IngestRouter::new(
+            IngestConfig {
+                shard_count: 1,
+                channel_depth: 1,
+                max_flush_delay: Duration::from_secs(3600),
+                max_flush_delay_idle: Duration::from_secs(3600),
+                flush_tick: Duration::from_secs(3600),
+                ..IngestConfig::default()
+            },
+            Arc::new(MemoryStore::new()),
+            Signal::Metrics,
+            Arc::new(crate::clock::SystemClock),
+            Arc::new(PendingAckBudget::new(0)),
+        )
+    }
+
+    /// The public methods that enqueue a metrics write. The `write*` ones call
+    /// these.
+    #[derive(Debug, Clone, Copy)]
+    enum SendPath {
+        Points,
+        Values,
+        ValuesWithExemplars,
+        Admitted,
+    }
+
+    impl SendPath {
+        const ALL: [SendPath; 4] = [
+            SendPath::Points,
+            SendPath::Values,
+            SendPath::ValuesWithExemplars,
+            SendPath::Admitted,
+        ];
+
+        /// Sends `count` points of tenant `acme`; `None` for an accepted write.
+        async fn send(
+            self,
+            router: &IngestRouter,
+            count: i64,
+            mode: WriteMode,
+        ) -> Option<WriteError> {
+            let tenant = TenantId::new("acme");
+            let deadline = Duration::from_secs(30);
+            let points: Vec<NormalizedPoint> = (0..count)
+                .map(|i| test_point(&tenant, "cpu", 1_000 + i, 1.0))
+                .collect();
+            let values = || points.iter().cloned().map(IngestPoint::from).collect();
+            let submitted = match self {
+                SendPath::Points => router.submit(tenant, points, mode, deadline).await,
+                SendPath::Values => router.submit_values(tenant, values(), mode, deadline).await,
+                SendPath::ValuesWithExemplars => {
+                    router
+                        .submit_values_with_exemplars(tenant, values(), Vec::new(), mode, deadline)
+                        .await
+                }
+                SendPath::Admitted => {
+                    router
+                        .submit_admitted(tenant, values(), Vec::new(), mode, deadline, None)
+                        .await
+                }
+            };
+            match submitted {
+                Ok(submitted) => submitted.acks().await.err(),
+                Err(err) => Some(err),
+            }
+        }
+    }
+
+    /// The gauge of points acknowledged and not yet written rises before the
+    /// enqueue and falls again when the request future is dropped while it
+    /// waits on a full mailbox, on each send path. The actor shares the test's
+    /// thread, so it takes nothing between the first write's enqueue and the
+    /// drop.
+    #[tokio::test]
+    async fn a_buffered_write_dropped_on_a_full_mailbox_lowers_the_unwritten_gauge() {
+        for path in SendPath::ALL {
+            let router = one_slot_router();
+            let gauge = || router.metrics().acked_rows().unwritten_signed();
+            let refused = path.send(&router, 3, WriteMode::Buffered).await;
+            assert!(refused.is_none(), "{path:?}: the mailbox had room");
+            assert_eq!(gauge(), 3, "{path:?}");
+
+            let mut waiting = Box::pin(path.send(&router, 4, WriteMode::Buffered));
+            assert!(
+                futures::poll!(waiting.as_mut()).is_pending(),
+                "{path:?}: the mailbox is full"
+            );
+            assert_eq!(gauge(), 7, "{path:?}: raised before the enqueue completes");
+            drop(waiting);
+            assert_eq!(gauge(), 3, "{path:?}");
+
+            router.flush_all().await;
+            let snap = router.metrics_snapshot();
+            assert_eq!(
+                snap.buffered_points_total, 3,
+                "{path:?}: the shard never got the rest"
+            );
+            assert_eq!(snap.acked_rows, Default::default(), "{path:?}");
+            assert_eq!(gauge(), 0, "{path:?}");
+            router.shutdown().await;
+        }
+    }
+
+    /// The gauge falls again when the enqueue returns an error, on each send
+    /// path: the shard closes its mailbox while the buffered write waits for
+    /// room. The strict write queued ahead of it takes the slot the actor
+    /// frees by receiving `Shutdown`, so the buffered write is still waiting
+    /// at the close.
+    #[tokio::test]
+    async fn a_buffered_write_whose_enqueue_fails_lowers_the_unwritten_gauge() {
+        for path in SendPath::ALL {
+            let router = one_slot_router();
+            let gauge = || router.metrics().acked_rows().unwritten_signed();
+            let set = router
+                .active_set(
+                    TenantId::new("acme").hash(),
+                    crate::clock::SystemClock.now_ns(),
+                )
+                .await
+                .expect("active set");
+            let (done, answered) = oneshot::channel();
+            let (shard_tx, _) = set[0].send_target();
+            assert!(
+                shard_tx.try_send(ShardMsg::Shutdown { done }).is_ok(),
+                "the mailbox had room"
+            );
+            let mut strict = Box::pin(path.send(&router, 2, WriteMode::Strict));
+            assert!(futures::poll!(strict.as_mut()).is_pending());
+            assert_eq!(
+                gauge(),
+                0,
+                "{path:?}: a strict write is not acknowledged before its commit"
+            );
+            let mut buffered = Box::pin(path.send(&router, 4, WriteMode::Buffered));
+            assert!(futures::poll!(buffered.as_mut()).is_pending());
+            assert_eq!(gauge(), 4, "{path:?}");
+
+            let (strict, buffered) = tokio::join!(strict, buffered);
+            for refused in [strict, buffered] {
+                assert!(
+                    matches!(refused, Some(WriteError::ShardUnavailable)),
+                    "{path:?}: {refused:?}"
+                );
+            }
+            answered.await.expect("Shutdown answered");
+            assert_eq!(gauge(), 0, "{path:?}");
+            assert_eq!(router.metrics_snapshot().acked_rows, Default::default());
+        }
     }
 
     /// ADR-1702 task 9: a gated encode that panics, or that the gate cancels,

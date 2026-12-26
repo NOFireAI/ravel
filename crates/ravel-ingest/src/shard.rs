@@ -3826,7 +3826,9 @@ mod tests {
     use std::pin::Pin;
 
     use ravel_commit::record;
-    use ravel_object_store::fault::{FaultPlan, FaultStore, GateHandle, Occurrence, Op};
+    use ravel_object_store::fault::{
+        FaultKind, FaultPlan, FaultStore, GateHandle, Occurrence, Op, Rule, ScriptedFault,
+    };
     use ravel_object_store::memory::MemoryStore;
     use ravel_object_store::{GetRange, list_all};
     use ravel_otlp::normalize::NormalizedPoint;
@@ -3836,9 +3838,11 @@ mod tests {
     use crate::compat_get_store::{CompatGet, CompatGetStore};
 
     use super::*;
+    use crate::acked_rows::AckedRowsSnapshot;
     use crate::budget::{IngestByteBudget, IngestByteBudgetLimit};
     use crate::config::NS_PER_HOUR;
-    use crate::generation::ScriptedRead;
+    use crate::format_floor::{FormatFloorMetrics, FormatFloorPolicy};
+    use crate::generation::{ScriptedRead, WarnCapture};
     use crate::router::{IngestRouter, WriteMode};
     use ravel_catalog::{
         DEFAULT_CLOCK_SKEW_ALLOWANCE_NS, DEFAULT_FOLD_SAFETY_MARGIN_NS,
@@ -5047,8 +5051,20 @@ mod tests {
             clock: Arc<TestClock>,
             rx: mpsc::Receiver<ShardMsg>,
         ) -> ShardActor {
+            Self::actor_on(3, config, scope, store, metrics, clock, rx)
+        }
+
+        fn actor_on(
+            shard: u32,
+            config: IngestConfig,
+            scope: Arc<crate::generation::ScriptedScope<ShardMsg>>,
+            store: Arc<dyn ObjectStoreBackend>,
+            metrics: Arc<IngestMetrics>,
+            clock: Arc<TestClock>,
+            rx: mpsc::Receiver<ShardMsg>,
+        ) -> ShardActor {
             ShardActor::new(
-                3,
+                shard,
                 Signal::Metrics,
                 Uuid::new_v4(),
                 1,
@@ -9950,5 +9966,1364 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(10), write).await;
         stall.store(false, std::sync::atomic::Ordering::SeqCst);
         router.flush_all().await;
+    }
+
+    /// The writes [`interleaved_writes`] sends, each point named by its series'
+    /// host. Series `a` and `b` hold points of both modes, `c` buffered points
+    /// alone and `d` a strict one alone.
+    const WRITES: [(&[&str], WriteMode); 4] = [
+        (&["a", "a", "b"], WriteMode::Buffered),
+        (&["a", "b"], WriteMode::Strict),
+        (&["c", "a", "b", "b"], WriteMode::Buffered),
+        (&["b", "a", "d"], WriteMode::Strict),
+    ];
+
+    /// The points of [`WRITES`] in buffered and in strict mode. They differ,
+    /// so a count of the strict points, of every point, of series or of
+    /// flushes cannot read as the buffered count.
+    const BUFFERED_POINTS: u64 = 7;
+    const STRICT_POINTS: u64 = 5;
+
+    const ACME_LOST: &[(&str, u64)] = &[("acme", BUFFERED_POINTS)];
+
+    const LOST_LINE: &str = "dropped rows acknowledged in buffered mode";
+
+    /// Longer than any flush lifetime, hour bound included, from [`BASE_NS`].
+    const PAST_EVERY_BOUND_NS: i64 = 3 * NS_PER_HOUR;
+
+    fn acme() -> TenantId {
+        TenantId::new("acme")
+    }
+
+    /// One shard that flushes only when a drain asks, with every retry
+    /// immediate.
+    fn drained_config() -> IngestConfig {
+        IngestConfig {
+            shard_count: 1,
+            target_bytes: 8 * 1024 * 1024,
+            max_flush_delay: Duration::from_secs(3600),
+            max_flush_delay_idle: Duration::from_secs(3600),
+            flush_tick: Duration::from_millis(10),
+            put_retry_max_attempts: 3,
+            put_retry_base_delay: Duration::ZERO,
+            put_retry_max_delay: Duration::ZERO,
+            ..IngestConfig::default()
+        }
+    }
+
+    fn metric_router(
+        config: IngestConfig,
+        store: Arc<dyn ObjectStoreBackend>,
+        clock: Arc<dyn Clock>,
+    ) -> IngestRouter {
+        IngestRouter::new(
+            config,
+            store,
+            Signal::Metrics,
+            clock,
+            Arc::new(crate::pending_ack::PendingAckBudget::new(0)),
+        )
+    }
+
+    /// One scalar point of `tenant` for each host, all at `ts_ns`.
+    fn points_at(tenant: &TenantId, hosts: &[&str], ts_ns: i64) -> Vec<IngestPoint> {
+        hosts
+            .iter()
+            .map(|host| {
+                let p = point(tenant, host);
+                IngestPoint {
+                    series_id: p.series_id,
+                    labels: p.labels,
+                    value: IngestValue::Scalar(Sample { ts_ns, ..p.sample }),
+                }
+            })
+            .collect()
+    }
+
+    async fn submit<'a>(
+        router: &'a IngestRouter,
+        tenant: &str,
+        hosts: &[&str],
+        mode: WriteMode,
+    ) -> crate::router::Submitted<'a> {
+        let tenant = TenantId::new(tenant);
+        let points = points_at(&tenant, hosts, 1_000);
+        router
+            .submit_values(tenant, points, mode, Duration::from_secs(60))
+            .await
+            .expect("submitted")
+    }
+
+    /// Sends [`WRITES`] of tenant `acme` through the router into one shard's
+    /// one buffer. Returns the strict ones.
+    async fn interleaved_writes(router: &IngestRouter) -> Vec<crate::router::Submitted<'_>> {
+        let before = router.metrics().acked_rows().unwritten_signed();
+        let mut strict = Vec::new();
+        let (mut buffered_points, mut strict_points) = (0, 0);
+        for (hosts, mode) in WRITES {
+            let submitted = submit(router, "acme", hosts, mode).await;
+            if mode == WriteMode::Strict {
+                strict.push(submitted);
+                strict_points += hosts.len() as u64;
+            } else {
+                buffered_points += hosts.len() as u64;
+            }
+        }
+        assert_eq!(
+            (buffered_points, strict_points),
+            (BUFFERED_POINTS, STRICT_POINTS)
+        );
+        assert_eq!(
+            router.metrics().acked_rows().unwritten_signed() - before,
+            BUFFERED_POINTS as i64,
+            "the gauge rises by the buffered points alone"
+        );
+        strict
+    }
+
+    /// Asserts every strict write of [`interleaved_writes`] was answered with
+    /// an error `expected` accepts.
+    async fn assert_strict_errors(
+        label: &str,
+        strict: Vec<crate::router::Submitted<'_>>,
+        expected: impl Fn(&WriteError) -> bool,
+    ) {
+        assert_eq!(strict.len(), 2);
+        for submitted in strict {
+            let err = submitted
+                .acks()
+                .await
+                .expect_err("a strict write whose flush is lost fails");
+            assert!(expected(&err), "{label}: unexpected {err:?}");
+        }
+    }
+
+    /// Asserts the metrics snapshot counts exactly `lost` under `cause` and
+    /// nothing under any other, that the gauge is back at 0, and that one
+    /// ERROR line per entry carries its points.
+    fn assert_lost(
+        label: &str,
+        metrics: &IngestMetrics,
+        capture: &WarnCapture,
+        cause: AckedLossCause,
+        lost: &[(&str, u64)],
+    ) {
+        let total: u64 = lost.iter().map(|(_, points)| points).sum();
+        assert_eq!(
+            metrics.snapshot().acked_rows,
+            AckedRowsSnapshot {
+                lost_by_cause: AckedLossCause::ALL.map(|c| if c == cause { total } else { 0 }),
+                unwritten: 0,
+            },
+            "{label}"
+        );
+        assert_eq!(metrics.acked_rows().unwritten_signed(), 0, "{label}");
+        let lines = capture.errors(LOST_LINE);
+        assert_eq!(lines.len(), lost.len(), "{label}: {lines:?}");
+        for (tenant, points) in lost {
+            let fields = format!(
+                "tenant_hash={};cause=\"{}\";rows={points};",
+                TenantId::new(*tenant).hash().to_hex(),
+                cause.as_str()
+            );
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.contains("signal=Metrics;") && line.contains(&fields))
+                    .count(),
+                1,
+                "{label}: no line with {fields} in {lines:?}"
+            );
+        }
+    }
+
+    fn is_abandoned(err: &WriteError) -> bool {
+        matches!(err, WriteError::Abandoned(_))
+    }
+
+    /// Lets every other task on the test's thread run until none has work
+    /// that needs no clock advance.
+    async fn settle() {
+        settles(|| false).await;
+    }
+
+    /// Steps back by more than the monotonic hold bound on every reading once
+    /// armed.
+    struct RecedingClock {
+        now_ns: AtomicI64,
+        step_ns: AtomicI64,
+    }
+
+    impl Clock for RecedingClock {
+        fn now_ns(&self) -> i64 {
+            self.now_ns
+                .fetch_sub(self.step_ns.load(Ordering::SeqCst), Ordering::SeqCst)
+        }
+    }
+
+    async fn data_objects(store: &dyn ObjectStoreBackend) -> usize {
+        list_all(store, "t/")
+            .await
+            .expect("list")
+            .iter()
+            .filter(|o| o.key.contains("/l0/"))
+            .count()
+    }
+
+    /// Samples across every commit record in `store`.
+    async fn committed_samples(store: &dyn ObjectStoreBackend) -> u64 {
+        let mut samples = 0;
+        for object in list_all(store, "t/").await.expect("list") {
+            if object.key.contains("/c/") {
+                let bytes = store
+                    .get(&object.key, GetRange::Full)
+                    .await
+                    .expect("get commit record")
+                    .data;
+                samples += record::decode(&bytes).expect("decode").sample_count;
+            }
+        }
+        samples
+    }
+
+    /// ADR-5479 decision 5: a lost flush counts the points its buffer took
+    /// from buffered writes, once for each cause the shard decides, through
+    /// the real router and shard actor. `merge_refused` is pinned by the two
+    /// `merge_refused_*` tests.
+    #[tokio::test]
+    async fn abandoned_buffered_flush_counts_acked_rows() {
+        retry_exhausted_counts_acked_rows("/l0/").await;
+        retry_exhausted_counts_acked_rows("/c/").await;
+        queue_deadline_counts_acked_rows().await;
+        gate_deadline_counts_acked_rows().await;
+        hour_bound_counts_acked_rows().await;
+        stale_provisioning_counts_acked_rows().await;
+        input_rejected_counts_acked_rows().await;
+        inconsistent_histogram_counts_acked_rows().await;
+        gate_fault_counts_acked_rows(ravel_cpu_gate::CpuGateError::Panicked).await;
+        gate_fault_counts_acked_rows(ravel_cpu_gate::CpuGateError::Cancelled).await;
+        format_floor_at_open_counts_acked_rows().await;
+        format_floor_at_grant_counts_acked_rows().await;
+        compat_refused_counts_acked_rows(CompatStage::Grant).await;
+        compat_refused_counts_acked_rows(CompatStage::DataPut).await;
+        compat_refused_counts_acked_rows(CompatStage::CommitPut).await;
+        compat_fence_failure_counts_acked_rows().await;
+        compat_unencodable_counts_acked_rows().await;
+        shutdown_residue_counts_acked_rows().await;
+    }
+
+    async fn retry_exhausted_counts_acked_rows(put: &str) {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let plan = FaultPlan::empty().with_rule(
+            Rule::new(Op::Put, ScriptedFault::Transient("down".into())).with_key_contains(put),
+        );
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+        let router = metric_router(drained_config(), fault.clone(), TestClock::new(BASE_NS));
+        let strict = interleaved_writes(&router).await;
+        router.flush_all().await;
+        assert_eq!(fault.fault_count(Op::Put, FaultKind::Transient), 4, "{put}");
+        assert_strict_errors(put, strict, is_abandoned).await;
+        assert_eq!(router.metrics_snapshot().abandoned_retry_exhausted, 1);
+        assert_lost(
+            put,
+            router.metrics(),
+            &capture,
+            AckedLossCause::RetryExhausted,
+            ACME_LOST,
+        );
+    }
+
+    /// A zero flush lifetime puts the flush past its deadline at its first
+    /// poll, before it takes a permit.
+    async fn queue_deadline_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let config = IngestConfig {
+            max_flush_lifetime: Duration::ZERO,
+            ..drained_config()
+        };
+        let router = metric_router(
+            config,
+            Arc::new(MemoryStore::new()),
+            TestClock::new(BASE_NS),
+        );
+        let strict = interleaved_writes(&router).await;
+        router.flush_all().await;
+        assert_strict_errors("queue deadline", strict, |err| {
+            matches!(err, WriteError::Abandoned(msg) if msg.contains("queued for a shard flush permit"))
+        })
+        .await;
+        assert_eq!(router.metrics_snapshot().abandoned_queue_deadline, 1);
+        assert_lost(
+            "queue deadline",
+            router.metrics(),
+            &capture,
+            AckedLossCause::QueueDeadline,
+            ACME_LOST,
+        );
+    }
+
+    fn one_permit_gate() -> Arc<ravel_cpu_gate::WriteGate> {
+        Arc::new(ravel_cpu_gate::WriteGate::new(
+            ravel_cpu_gate::CpuGateConfig {
+                inline_floor_bytes: 0,
+                ..ravel_cpu_gate::CpuGateConfig::with_permits(1)
+            },
+            Arc::new(ravel_cpu_gate::InstantClock::new()),
+        ))
+    }
+
+    /// The flush's encode waits behind a job that holds the write gate's one
+    /// permit until the flush's lifetime is over.
+    async fn gate_deadline_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let gate = one_permit_gate();
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move {
+                gate.run(
+                    WriteSite::OtapDecode,
+                    ravel_cpu_gate::JobSize::Bytes(0),
+                    move || {
+                        let _ = parked.recv();
+                    },
+                )
+                .await
+            }
+        });
+        assert!(settles(|| gate.running() == 1).await);
+        let clock = TestClock::new(BASE_NS);
+        let router = metric_router(
+            drained_config(),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .with_write_gate(Arc::clone(&gate));
+        let strict = interleaved_writes(&router).await;
+        tokio::join!(router.flush_all(), async {
+            assert!(settles(|| gate.queued() == 1).await);
+            clock.advance_ns(PAST_EVERY_BOUND_NS);
+        });
+        release.send(()).expect("the parked job waits");
+        blocker.await.expect("joined").expect("the parked job ran");
+        assert_strict_errors(
+            "gate deadline",
+            strict,
+            |err| matches!(err, WriteError::Abandoned(msg) if msg == GATE_DEADLINE_MESSAGE),
+        )
+        .await;
+        assert_eq!(router.metrics_snapshot().abandoned_queue_deadline, 1);
+        assert_lost(
+            "gate deadline",
+            router.metrics(),
+            &capture,
+            AckedLossCause::QueueDeadline,
+            ACME_LOST,
+        );
+    }
+
+    /// `parked`'s flush holds the shard's one permit until the clock is past
+    /// the hour bound of `acme`'s flush behind it. `parked` is strict, so its
+    /// own abandoned flush counts nothing.
+    async fn hour_bound_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let config = IngestConfig {
+            max_inflight_flushes: 1,
+            ..drained_config()
+        };
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+        let gate = fault.hold(Op::Put, Some("/l0/".to_string()), Occurrence::Nth(1));
+        let clock = TestClock::new(BASE_NS);
+        let router = metric_router(config, fault.clone(), clock.clone());
+        let parked = submit(&router, "parked", &["a", "b"], WriteMode::StrictArrival).await;
+        gate.wait_until_held(1).await;
+        let strict = interleaved_writes(&router).await;
+        tokio::join!(router.flush_all(), async {
+            assert!(settles(|| in_flight(&router) == 2).await);
+            settle().await;
+            clock.advance_ns(PAST_EVERY_BOUND_NS);
+        });
+        assert!(is_abandoned(&parked.acks().await.expect_err("abandoned")));
+        assert_strict_errors("hour bound", strict, |err| {
+            matches!(err, WriteError::Abandoned(msg) if msg.contains("ingest hour's flush bound"))
+        })
+        .await;
+        let snap = router.metrics_snapshot();
+        assert_eq!(
+            (snap.abandoned_hour_bound, snap.abandoned_retry_exhausted),
+            (1, 1)
+        );
+        assert_lost(
+            "hour bound",
+            router.metrics(),
+            &capture,
+            AckedLossCause::HourBound,
+            ACME_LOST,
+        );
+    }
+
+    /// The tenant's provisioning record stops decoding after the writes, so
+    /// no read confirms the view again.
+    async fn stale_provisioning_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let config = IngestConfig {
+            max_flush_lifetime: Duration::from_secs(60),
+            ..drained_config()
+        };
+        let store = Arc::new(MemoryStore::new());
+        let clock = TestClock::new(BASE_NS);
+        let router = metric_router(config, store.clone(), clock.clone());
+        let strict = interleaved_writes(&router).await;
+        store
+            .put(
+                &ravel_catalog::provisioning_key(&acme().hash(), Signal::Metrics),
+                Bytes::from_static(b"not a provisioning record"),
+                ravel_object_store::PutOptions::default(),
+            )
+            .await
+            .expect("overwrite the provisioning record");
+        settle().await;
+        for _ in 0..3 {
+            clock.advance_ns(PAST_EVERY_BOUND_NS);
+            router.flush_all().await;
+        }
+        assert_strict_errors(
+            "stale provisioning",
+            strict,
+            |err| matches!(err, WriteError::Abandoned(msg) if msg == STALE_VIEW_ABANDONED),
+        )
+        .await;
+        let snap = router.metrics_snapshot();
+        assert_eq!(snap.abandoned_stale_provisioning, 1);
+        assert!(snap.provisioning_read_failures_decode > 0);
+        assert_lost(
+            "stale provisioning",
+            router.metrics(),
+            &capture,
+            AckedLossCause::StaleProvisioning,
+            ACME_LOST,
+        );
+    }
+
+    /// The flush opens on a clock reading that names no ingest hour.
+    async fn input_rejected_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let clock = TestClock::new(BASE_NS);
+        let router = metric_router(
+            drained_config(),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        );
+        let strict = interleaved_writes(&router).await;
+        settle().await;
+        clock.now_ns.store(0, Ordering::SeqCst);
+        router.flush_all().await;
+        assert_strict_errors("input rejected", strict, |err| {
+            matches!(err, WriteError::SegmentBuild(_))
+        })
+        .await;
+        assert_eq!(router.metrics_snapshot().abandoned_input_rejected, 1);
+        assert_lost(
+            "input rejected",
+            router.metrics(),
+            &capture,
+            AckedLossCause::InputRejected,
+            ACME_LOST,
+        );
+    }
+
+    /// A strict native histogram whose total is below its buckets' sum merges
+    /// and then fails the encode of the whole flush.
+    async fn inconsistent_histogram_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let store = Arc::new(MemoryStore::new());
+        let router = metric_router(drained_config(), store.clone(), TestClock::new(BASE_NS));
+        let strict = interleaved_writes(&router).await;
+        let mut histogram = histogram_point(&acme(), "latency", 1_000);
+        let IngestValue::Histogram(sample) = &mut histogram.value else {
+            panic!("a histogram point");
+        };
+        let ravel_segment::HistogramCounts::Int { count, .. } = &mut sample.value.counts else {
+            panic!("integer counts");
+        };
+        *count = 0;
+        let malformed = router
+            .submit_values(
+                acme(),
+                vec![histogram],
+                WriteMode::Strict,
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("submitted");
+        router.flush_all().await;
+        assert!(matches!(
+            malformed.acks().await,
+            Err(WriteError::SegmentBuild(_))
+        ));
+        assert_strict_errors("encode", strict, |err| {
+            matches!(err, WriteError::SegmentBuild(_))
+        })
+        .await;
+        let snap = router.metrics_snapshot();
+        assert_eq!(
+            (snap.flushes_manual, snap.abandoned_input_rejected),
+            (1, 1),
+            "the flush opened"
+        );
+        assert_eq!(data_objects(store.as_ref()).await, 0);
+        assert_lost(
+            "encode",
+            router.metrics(),
+            &capture,
+            AckedLossCause::InputRejected,
+            ACME_LOST,
+        );
+    }
+
+    async fn gate_fault_counts_acked_rows(injected: ravel_cpu_gate::CpuGateError) {
+        let label = format!("gate fault {injected:?}");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let router = metric_router(
+            drained_config(),
+            Arc::new(MemoryStore::new()),
+            TestClock::new(BASE_NS),
+        )
+        .with_write_gate(one_permit_gate());
+        router.write_gate.fail_next_encode(injected);
+        let strict = interleaved_writes(&router).await;
+        router.flush_all().await;
+        assert_strict_errors(&label, strict, |err| {
+            matches!(err, WriteError::ShardUnavailable)
+        })
+        .await;
+        assert_eq!(router.metrics_snapshot().flush_gate_faults, 1);
+        assert_lost(
+            &label,
+            router.metrics(),
+            &capture,
+            AckedLossCause::GateFault,
+            ACME_LOST,
+        );
+    }
+
+    /// The tenant's floor rises above this build after the writes, and a
+    /// refused write refreshes the view the flush then opens on.
+    async fn format_floor_at_open_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let family = FormatFamily::Rseg;
+        let store = Arc::new(MemoryStore::new());
+        provision(store.as_ref(), &acme()).await;
+        let floors = Arc::new(FormatFloorMetrics::default());
+        let clock = TestClock::new(BASE_NS);
+        let router = metric_router(drained_config(), store.clone(), clock.clone())
+            .with_format_floor_policy(FormatFloorPolicy::new(false, Arc::clone(&floors)));
+        let strict = interleaved_writes(&router).await;
+        ravel_catalog::raise_format_floor(
+            store.as_ref(),
+            &acme().hash(),
+            Signal::Metrics,
+            family.as_str(),
+            family.writable_version() + 1,
+            ravel_catalog::FloorBasis {
+                observed_entries: 0,
+                observed_newest_created_unix_ns: 0,
+                observed_shards: 1,
+            },
+            "test",
+            BASE_NS,
+        )
+        .await
+        .expect("raise floor");
+        clock.advance_ns(61_000_000_000);
+        router
+            .write_values(
+                acme(),
+                points_at(&acme(), &["a", "e"], 1_000),
+                WriteMode::Buffered,
+                Duration::from_secs(60),
+            )
+            .await
+            .expect_err("the refreshed view carries the floor");
+        router.flush_all().await;
+        assert_strict_errors("floor at open", strict, |err| {
+            matches!(err, WriteError::BelowFormatFloor(_))
+        })
+        .await;
+        assert_eq!(floors.refused(family), 2, "the write and the flush");
+        assert_lost(
+            "floor at open",
+            router.metrics(),
+            &capture,
+            AckedLossCause::FormatFloor,
+            ACME_LOST,
+        );
+    }
+
+    /// The flush opens at a version above the floor and is granted one below
+    /// it. The scope is scripted, so the writes go to the actor directly and
+    /// the test raises the gauge the router would have.
+    async fn format_floor_at_grant_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let rig = HandBackRig::with(ScanCheck::InScanSet, None, drained_config());
+        let writing = FormatFamily::Rseg.writable_version();
+        rig.scope.set_open_version(writing + 1);
+        rig.scope.set_floor(FloorCheck::Refuse(BelowFormatFloor {
+            family: FormatFamily::Rseg,
+            floor: writing + 1,
+            writing,
+        }));
+        let mut answers = Vec::new();
+        for (hosts, mode) in WRITES {
+            let points = points_at(&acme(), hosts, 1_000);
+            answers.extend(rig.write_points(points, mode == WriteMode::Strict).await);
+        }
+        rig.flush_now().await;
+        for answer in answers {
+            assert!(matches!(
+                answer.await.expect("waiter answered"),
+                Err(WriteError::BelowFormatFloor(_))
+            ));
+        }
+        assert_eq!(rig.metrics.snapshot().flushes_manual, 1, "the flush opened");
+        assert_lost(
+            "floor at grant",
+            &rig.metrics,
+            &capture,
+            AckedLossCause::FormatFloor,
+            ACME_LOST,
+        );
+    }
+
+    /// What the flush is about to do when its `sys/compat` view goes stale.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CompatStage {
+        /// Take its permit.
+        Grant,
+        /// Retry its data PUT, whose first attempt failed.
+        DataPut,
+        /// Attempt its commit PUT, the data object being stored.
+        CommitPut,
+    }
+
+    /// The `sys/compat` view goes stale at `stage` and stays stale for the
+    /// rest of the flush's lifetime.
+    async fn compat_refused_counts_acked_rows(stage: CompatStage) {
+        let label = format!("compat refused at {stage:?}");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let plan = if stage == CompatStage::DataPut {
+            let mut rule = Rule::new(Op::Put, ScriptedFault::Transient("down".into()))
+                .with_key_contains("/l0/");
+            rule.occurrence = Occurrence::Nth(1);
+            FaultPlan::empty().with_rule(rule)
+        } else {
+            FaultPlan::empty()
+        };
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+        let store: Arc<dyn ObjectStoreBackend> = fault.clone();
+        provision(store.as_ref(), &acme()).await;
+        let compat_clock = CompatTestClock::at(BASE_NS);
+        let view = compat_view(&store, &compat_clock, None).await;
+        let clock = TestClock::new(BASE_NS);
+        let router = compat_router(
+            drained_config(),
+            &store,
+            &clock,
+            crate::compat::IngestCompatPolicy::new(view, compat_clock.clone()),
+        );
+        let strict = interleaved_writes(&router).await;
+        let go_stale = || compat_clock.advance_ns(ravel_catalog::compat::COMPAT_VIEW_HORIZON_NS);
+        let gate = (stage != CompatStage::Grant)
+            .then(|| fault.hold(Op::Put, Some("/l0/".into()), Occurrence::Nth(1)));
+        if gate.is_none() {
+            go_stale();
+        }
+        tokio::join!(router.flush_all(), async {
+            if let Some(gate) = &gate {
+                gate.wait_until_held(1).await;
+                go_stale();
+                assert!(gate.release(gate.held()[0]));
+            }
+            settle().await;
+            clock.advance_ns(PAST_EVERY_BOUND_NS);
+        });
+        assert_strict_errors(&label, strict, |err| {
+            matches!(err, WriteError::CompatRefused(_))
+        })
+        .await;
+        assert_eq!(
+            (
+                data_objects(store.as_ref()).await,
+                fault.fault_count(Op::Put, FaultKind::Transient)
+            ),
+            match stage {
+                CompatStage::Grant => (0, 0),
+                CompatStage::DataPut => (0, 1),
+                CompatStage::CommitPut => (1, 0),
+            },
+            "{label}"
+        );
+        assert_eq!(refused(&router).view_stale, 1);
+        assert_lost(
+            &label,
+            router.metrics(),
+            &capture,
+            AckedLossCause::CompatRefused,
+            ACME_LOST,
+        );
+    }
+
+    /// The flush's version needs the bucket fenced first, and the fence's PUT
+    /// does not return inside the flush's lifetime.
+    async fn compat_fence_failure_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let (fault, _compat_clock, policy) = crate::compat_signal_tests::above_baseline(
+            &acme(),
+            Signal::Metrics,
+            FormatFamily::Rseg,
+        )
+        .await;
+        let clock = TestClock::new(BASE_NS);
+        let router = metric_router(drained_config(), fault.clone(), clock.clone())
+            .with_compat_policy(Some(policy))
+            .expect("no publish bound");
+        let strict = interleaved_writes(&router).await;
+        let gate = fault.hold(Op::Put, Some("/prov".into()), Occurrence::Nth(1));
+        tokio::join!(router.flush_all(), async {
+            gate.wait_until_held(1).await;
+            clock.advance_ns(PAST_EVERY_BOUND_NS);
+        });
+        assert_strict_errors("compat fence", strict, |err| {
+            matches!(err, WriteError::CompatRefused(_))
+        })
+        .await;
+        let counts = refused(&router);
+        assert_eq!((counts.fence_failed, counts.total()), (1, 1));
+        assert_lost(
+            "compat fence",
+            router.metrics(),
+            &capture,
+            AckedLossCause::CompatRefused,
+            ACME_LOST,
+        );
+    }
+
+    /// The policy grants a version the RSEG writer cannot encode.
+    async fn compat_unencodable_counts_acked_rows() {
+        const NO_SUCH_VERSION: u16 = 200;
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        provision(store.as_ref(), &acme()).await;
+        let compat_clock = CompatTestClock::at(BASE_NS);
+        let view = compat_view(&store, &compat_clock, None).await;
+        let policy = crate::compat::IngestCompatPolicy::new(view, compat_clock)
+            .with_family_versions(FormatFamily::Rseg, vec![NO_SUCH_VERSION], NO_SUCH_VERSION);
+        let router = compat_router(drained_config(), &store, &TestClock::new(BASE_NS), policy);
+        let strict = interleaved_writes(&router).await;
+        router.flush_all().await;
+        assert_strict_errors("compat unencodable", strict, |err| {
+            matches!(err, WriteError::CompatRefused(_))
+        })
+        .await;
+        assert_eq!(refused(&router).total(), 1);
+        assert_lost(
+            "compat unencodable",
+            router.metrics(),
+            &capture,
+            AckedLossCause::CompatRefused,
+            ACME_LOST,
+        );
+    }
+
+    /// Every flush of the drain is refused by a clock that keeps stepping
+    /// back. The refusals before the teardown answer the strict waiters and
+    /// leave their points buffered, so the residue has no waiter and still
+    /// counts only the buffered points, one line per tenant.
+    async fn shutdown_residue_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let clock = Arc::new(RecedingClock {
+            now_ns: AtomicI64::new(BASE_NS),
+            step_ns: AtomicI64::new(0),
+        });
+        let config = IngestConfig {
+            flush_tick: Duration::from_secs(3600),
+            ..drained_config()
+        };
+        let router = metric_router(config, Arc::new(MemoryStore::new()), clock.clone());
+        let metrics = router.metrics_handle();
+        // One commit arms the monotonic floor the later readings fall below.
+        submit(&router, "acme", &["a"], WriteMode::StrictArrival)
+            .await
+            .acks()
+            .await
+            .expect("commits");
+        let strict = interleaved_writes(&router).await;
+        drop(submit(&router, "beta", &["a", "b"], WriteMode::Buffered).await);
+        clock
+            .step_ns
+            .store(MAX_FLUSH_CLOCK_HOLD_NS + 1, Ordering::SeqCst);
+        router.flush_all().await;
+        assert_strict_errors("shutdown residue", strict, is_abandoned).await;
+        assert_eq!(
+            metrics.snapshot().acked_rows,
+            AckedRowsSnapshot {
+                unwritten: BUFFERED_POINTS + 2,
+                ..Default::default()
+            },
+            "a refused flush keeps its points and counts nothing"
+        );
+        router.shutdown().await;
+        assert_eq!(metrics.snapshot().flush_all_residue_tenants, 2);
+        assert_lost(
+            "shutdown residue",
+            &metrics,
+            &capture,
+            AckedLossCause::ShutdownResidue,
+            &[("acme", BUFFERED_POINTS), ("beta", 2)],
+        );
+    }
+
+    /// A running shard actor of its own index, store and clock that shares a
+    /// router's metrics, as two shards of one router do.
+    struct Peer {
+        tx: mpsc::Sender<ShardMsg>,
+        clock: Arc<TestClock>,
+        store: Arc<dyn ObjectStoreBackend>,
+    }
+
+    impl Peer {
+        fn spawn(shard: u32, metrics: &Arc<IngestMetrics>) -> Self {
+            let (tx, rx) = mpsc::channel(16);
+            let clock = TestClock::new(BASE_NS);
+            let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+            let actor = HandBackRig::actor_on(
+                shard,
+                drained_config(),
+                crate::generation::ScriptedScope::new(ScanCheck::InScanSet, None),
+                Arc::clone(&store),
+                Arc::clone(metrics),
+                clock.clone(),
+                rx,
+            );
+            tokio::spawn(actor.run());
+            Peer { tx, clock, store }
+        }
+
+        async fn send(&self, msg: ShardMsg) {
+            assert!(self.tx.send(msg).await.is_ok(), "the actor runs");
+        }
+
+        async fn flush_now(&self) {
+            let (done, wait) = oneshot::channel();
+            self.send(ShardMsg::FlushNow { done }).await;
+            wait.await.expect("FlushNow answered");
+        }
+    }
+
+    impl HandBackRig {
+        /// Sends `points` of tenant `acme` as one write, returning a strict
+        /// one's answer, and raises the gauge a buffered one raises in the
+        /// router.
+        async fn write_points(
+            &self,
+            points: Vec<IngestPoint>,
+            strict: bool,
+        ) -> Option<oneshot::Receiver<Result<CommitToken, WriteError>>> {
+            let (ack, answer) = oneshot::channel();
+            if !strict {
+                self.metrics
+                    .acked_rows()
+                    .raise_unwritten(points.len() as u64)
+                    .enqueued();
+            }
+            self.tx
+                .send(ShardMsg::Write {
+                    arrival: false,
+                    tenant: acme(),
+                    points,
+                    exemplars: Vec::new(),
+                    ack: strict.then_some(ack),
+                    charge: None,
+                })
+                .await
+                .expect("send write");
+            strict.then_some(answer)
+        }
+    }
+
+    async fn assert_abandoned(answers: Vec<oneshot::Receiver<Result<CommitToken, WriteError>>>) {
+        for answer in answers {
+            let answer = answer.await.expect("waiter answered");
+            assert!(is_abandoned(&answer.expect_err("abandoned")));
+        }
+    }
+
+    /// The data key and the commit record can each refuse a flush that opened
+    /// and encoded. A write through the router does not reach these, so each
+    /// case feeds an actor one crafted hand-back of the points of [`WRITES`].
+    #[tokio::test]
+    async fn a_flush_that_cannot_be_built_counts_acked_rows() {
+        let stamped = HandBackArrival {
+            oldest_arrival_ns: Some(BASE_NS),
+            min_ingest_ts_ns: Some(BASE_NS),
+            max_ingest_ts_ns: Some(BASE_NS),
+        };
+        // Arrival stamps out of order invert the commit record's ingest range.
+        let inverted = HandBackArrival {
+            max_ingest_ts_ns: Some(BASE_NS - 1),
+            ..stamped
+        };
+        // A shard index past the four digits an object key holds.
+        for (label, shard, arrival, stored) in [
+            ("data key", 10_000, stamped, 0),
+            ("commit record", 0, inverted, 1),
+        ] {
+            let capture = WarnCapture::default();
+            let _guard = capture.install();
+            let metrics = Arc::new(IngestMetrics::new(1));
+            let peer = Peer::spawn(shard, &metrics);
+            metrics
+                .acked_rows()
+                .raise_unwritten(BUFFERED_POINTS)
+                .enqueued();
+            let id = |host| point(&acme(), host).series_id;
+            peer.send(ShardMsg::HandBack {
+                tenant: acme(),
+                points: WRITES
+                    .iter()
+                    .flat_map(|(hosts, _)| points_at(&acme(), hosts, 1_000))
+                    .collect(),
+                buffered: vec![(id("a"), 3), (id("b"), 3), (id("c"), 1)],
+                exemplars: Vec::new(),
+                charges: Vec::new(),
+                arrival,
+            })
+            .await;
+            peer.flush_now().await;
+            let snap = metrics.snapshot();
+            assert_eq!(
+                (snap.flushes_manual, snap.abandoned_input_rejected),
+                (1, 1),
+                "{label}"
+            );
+            assert_eq!(data_objects(peer.store.as_ref()).await, stored, "{label}");
+            assert_lost(
+                label,
+                &metrics,
+                &capture,
+                AckedLossCause::InputRejected,
+                ACME_LOST,
+            );
+        }
+    }
+
+    /// The buffer keeps a repeated timestamp of one series as a further
+    /// sample and the flush writes it, so it counts again: a buffer of
+    /// buffered writes alone holds as many counted points as its commit
+    /// record counts samples, and a loss of the same writes with a strict
+    /// repeat among them counts the buffered ones.
+    #[tokio::test]
+    async fn a_repeated_point_counts_as_often_as_the_flush_would_write_it() {
+        let store = Arc::new(MemoryStore::new());
+        let router = metric_router(drained_config(), store.clone(), TestClock::new(BASE_NS));
+        for hosts in [&["a", "a"][..], &["a"], &["a", "b"]] {
+            drop(submit(&router, "acme", hosts, WriteMode::Buffered).await);
+        }
+        assert_eq!(router.metrics_snapshot().acked_rows.unwritten, 5);
+        router.flush_all().await;
+        assert_eq!(committed_samples(store.as_ref()).await, 5);
+        assert_eq!(router.metrics().acked_rows().unwritten_signed(), 0);
+
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let clock = TestClock::new(BASE_NS);
+        let router = metric_router(
+            drained_config(),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        );
+        drop(submit(&router, "acme", &["a", "a"], WriteMode::Buffered).await);
+        let strict = submit(&router, "acme", &["a"], WriteMode::Strict).await;
+        drop(submit(&router, "acme", &["a", "b"], WriteMode::Buffered).await);
+        settle().await;
+        clock.now_ns.store(0, Ordering::SeqCst);
+        router.flush_all().await;
+        strict.acks().await.expect_err("the flush is lost");
+        assert_lost(
+            "repeated point",
+            router.metrics(),
+            &capture,
+            AckedLossCause::InputRejected,
+            &[("acme", 4)],
+        );
+    }
+
+    /// The first `count` hosts whose series of tenant `acme` route to `target`
+    /// of a two-shard set.
+    fn hosts_on(target: u32, count: usize) -> Vec<String> {
+        (0..)
+            .map(|i| format!("host-{i}"))
+            .filter(|host| shard_for(&point(&acme(), host).series_id, 2) == target)
+            .take(count)
+            .collect()
+    }
+
+    /// A strict write's part for a shard that gets its exemplars alone also
+    /// reaches the shard with no ack. It adds no point: the gauge stays at the
+    /// 3 buffered points the shard holds, and their loss counts 3.
+    #[tokio::test]
+    async fn an_exemplar_only_strict_part_adds_no_buffered_points() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let config = IngestConfig {
+            shard_count: 2,
+            ..drained_config()
+        };
+        let clock = TestClock::new(BASE_NS);
+        let router = metric_router(config, Arc::new(MemoryStore::new()), clock.clone());
+        let (measured, decorated) = (&hosts_on(0, 1)[0], &hosts_on(1, 1)[0]);
+        drop(
+            submit(
+                &router,
+                "acme",
+                &[decorated.as_str(); 3],
+                WriteMode::Buffered,
+            )
+            .await,
+        );
+        let gauge = || router.metrics().acked_rows().unwritten_signed();
+        assert_eq!(gauge(), 3);
+        let exemplar = IngestExemplar {
+            series_id: point(&acme(), decorated).series_id,
+            exemplar: ravel_types::Exemplar {
+                ts_ns: 1_000,
+                value_bits: 1.0f64.to_bits(),
+                trace_id: [1; 16],
+                span_id: [1; 8],
+                filtered_attributes: Vec::new(),
+            },
+        };
+        let strict = router
+            .submit_values_with_exemplars(
+                acme(),
+                points_at(&acme(), &[measured, measured], 1_000),
+                vec![exemplar],
+                WriteMode::Strict,
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("submitted");
+        assert_eq!(gauge(), 3, "a strict write leaves the gauge alone");
+        settle().await;
+        clock.now_ns.store(0, Ordering::SeqCst);
+        router.flush_all().await;
+        strict.acks().await.expect_err("the flush is lost");
+        let snap = router.metrics_snapshot();
+        assert_eq!(snap.abandoned_input_rejected, 2, "one flush per shard");
+        assert_eq!(snap.exemplars_dropped_total, 1, "the exemplar was buffered");
+        assert_lost(
+            "exemplar-only part",
+            router.metrics(),
+            &capture,
+            AckedLossCause::InputRejected,
+            &[("acme", 3)],
+        );
+    }
+
+    /// `host`'s point under the label set of another series, or as a value of
+    /// the other kind.
+    fn colliding(host: &str, other_kind: bool) -> IngestPoint {
+        let mut points = points_at(&acme(), &[host, "elsewhere"], 1_000);
+        if other_kind {
+            points[0].value = histogram_point(&acme(), "latency", 1_000).value;
+        } else {
+            points[0].labels = Arc::clone(&points[1].labels);
+        }
+        points.swap_remove(0)
+    }
+
+    /// `merge_refused`, first case: a batch whose last point collides with the
+    /// buffer is refused whole. The strict batch of 3 is answered and counts
+    /// nothing, the buffered one of 4 counts 4 at once, and the 2 points
+    /// buffered before them commit.
+    #[tokio::test]
+    async fn merge_refused_at_admission_counts_acked_rows() {
+        for other_kind in [false, true] {
+            let label = format!("other_kind={other_kind}");
+            let capture = WarnCapture::default();
+            let _guard = capture.install();
+            let store = Arc::new(MemoryStore::new());
+            let router = metric_router(drained_config(), store.clone(), TestClock::new(BASE_NS));
+            drop(submit(&router, "acme", &["a", "b"], WriteMode::Buffered).await);
+            let send = async |hosts: &[&str], mode| {
+                let mut points = points_at(&acme(), hosts, 1_000);
+                points.push(colliding("a", other_kind));
+                router
+                    .write_values(acme(), points, mode, Duration::from_secs(60))
+                    .await
+            };
+            let err = send(&["b", "x"], WriteMode::Strict)
+                .await
+                .expect_err("the waiter is told");
+            assert_eq!(
+                matches!(err, WriteError::SeriesValueKindMismatch(_)),
+                other_kind,
+                "{err:?}"
+            );
+            assert_eq!(router.metrics_snapshot().acked_rows.lost_by_cause, [0; 11]);
+            send(&["b", "x", "y"], WriteMode::Buffered)
+                .await
+                .expect("acknowledged at enqueue");
+            settle().await;
+            let snap = router.metrics_snapshot();
+            assert_eq!(snap.series_id_collisions, 2, "{label}");
+            assert_eq!(
+                (
+                    snap.acked_rows.lost(AckedLossCause::MergeRefused),
+                    snap.acked_rows.unwritten
+                ),
+                (4, 2),
+                "{label}: counted before any flush"
+            );
+            router.flush_all().await;
+            assert_eq!(committed_samples(store.as_ref()).await, 2, "{label}");
+            assert_lost(
+                &label,
+                router.metrics(),
+                &capture,
+                AckedLossCause::MergeRefused,
+                &[("acme", 4)],
+            );
+        }
+    }
+
+    /// `merge_refused`, second case: shard 3 hands back 6 buffered and 3
+    /// strict points over two series of both modes, and the target, shard 1,
+    /// holds one of the series under another label set. The target counts the
+    /// 6, keeps its own 2 buffered points and commits them.
+    #[tokio::test]
+    async fn merge_refused_at_a_hand_back_target_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let source = HandBackRig::new(None);
+        let target = Peer::spawn(1, &source.metrics);
+        source.scope.set(HAND_BACK, Some(target.tx.clone()));
+        let hosts = hosts_on(1, 2);
+        let (x, y) = (hosts[0].as_str(), hosts[1].as_str());
+        source.metrics.acked_rows().raise_unwritten(2).enqueued();
+        target
+            .send(ShardMsg::Write {
+                arrival: false,
+                tenant: acme(),
+                points: vec![colliding(x, false), colliding(x, false)],
+                exemplars: Vec::new(),
+                ack: None,
+                charge: None,
+            })
+            .await;
+        let mut answers = Vec::new();
+        for (hosts, strict) in [
+            (&[x, x][..], false),
+            (&[x, y, y], true),
+            (&[y, y, x, y], false),
+        ] {
+            let points = points_at(&acme(), hosts, 1_000);
+            answers.extend(source.write_points(points, strict).await);
+        }
+        source.flush_now().await;
+        assert_abandoned(answers).await;
+        target.flush_now().await;
+        assert_eq!(source.metrics.snapshot().series_id_collisions, 1);
+        assert_eq!(committed_samples(target.store.as_ref()).await, 2);
+        assert_lost(
+            "hand-back target",
+            &source.metrics,
+            &capture,
+            AckedLossCause::MergeRefused,
+            &[("acme", 6)],
+        );
+        let lines = capture.errors(LOST_LINE);
+        assert!(lines[0].contains("shard=1;"), "{lines:?}");
+    }
+
+    /// A strict waiter answered `Abandoned` at the deferral cap leaves its
+    /// points buffered, so the later loss of that buffer, with no waiter left,
+    /// counts the buffered writes' points alone.
+    #[tokio::test]
+    async fn a_loss_after_the_deferral_cap_answered_the_waiters_counts_buffered_points() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let config = IngestConfig {
+            max_flush_delay: Duration::from_millis(50),
+            max_inflight_flushes: 1,
+            ..drained_config()
+        };
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+        let gate = fault.hold(Op::Put, Some("/l0/".to_string()), Occurrence::Nth(1));
+        let clock = TestClock::new(BASE_NS);
+        let router = metric_router(config, fault.clone(), clock.clone());
+        let parked = submit(&router, "acme", &["a"], WriteMode::StrictArrival).await;
+        gate.wait_until_held(1).await;
+        let strict = interleaved_writes(&router).await;
+        settle().await;
+        clock.advance_ns(60_000_000);
+        assert!(
+            settles(|| router.metrics_snapshot().flush_trigger_deferred_total > 0).await,
+            "acme is at its flush share"
+        );
+        clock.advance_ns(config.flush_deferral_cap_ns());
+        assert_strict_errors(
+            "deferral cap",
+            strict,
+            |err| matches!(err, WriteError::Abandoned(msg) if msg == DEFERRAL_CAP_ABANDONED),
+        )
+        .await;
+        assert_eq!(
+            router.metrics_snapshot().acked_rows,
+            AckedRowsSnapshot {
+                unwritten: BUFFERED_POINTS,
+                ..Default::default()
+            },
+            "every point is still buffered"
+        );
+
+        assert!(gate.release(gate.held()[0]));
+        parked.acks().await.expect("the held flush commits");
+        clock.now_ns.store(0, Ordering::SeqCst);
+        router.flush_all().await;
+        assert_lost(
+            "deferral cap",
+            router.metrics(),
+            &capture,
+            AckedLossCause::InputRejected,
+            ACME_LOST,
+        );
+    }
+
+    /// A published flush of buffered and strict points counts nothing and
+    /// returns the gauge to 0.
+    #[tokio::test]
+    async fn a_published_flush_counts_no_lost_points_and_lowers_the_gauge() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let store = Arc::new(MemoryStore::new());
+        let router = metric_router(drained_config(), store.clone(), TestClock::new(BASE_NS));
+        let strict = interleaved_writes(&router).await;
+        assert_eq!(
+            router.metrics_snapshot().acked_rows.unwritten,
+            BUFFERED_POINTS
+        );
+        router.flush_all().await;
+        for submitted in strict {
+            submitted.acks().await.expect("the flush commits");
+        }
+        assert_eq!(
+            committed_samples(store.as_ref()).await,
+            BUFFERED_POINTS + STRICT_POINTS
+        );
+        assert_eq!(
+            router.metrics_snapshot().acked_rows,
+            AckedRowsSnapshot::default()
+        );
+        assert_eq!(router.metrics().acked_rows().unwritten_signed(), 0);
+        assert!(capture.errors(LOST_LINE).is_empty());
+    }
+
+    /// A buffer of interleaved buffered and strict writes handed back to two
+    /// targets, one of which refuses the send, splits its buffered total
+    /// between them: each series' count travels with it, and a later loss at
+    /// the source, then at the target, counts its own share.
+    #[tokio::test]
+    async fn a_partial_hand_back_moves_the_buffered_points_it_sends() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let rig = HandBackRig::new(None);
+        let (live, mut inbox) = mpsc::channel(4);
+        let (full, _full_inbox) = full_target();
+        rig.scope.set_split(HAND_BACK, vec![live, full]);
+        rig.scope.set_wait(false);
+
+        let (sent_hosts, kept_hosts) = (hosts_on(0, 3), hosts_on(1, 3));
+        let [s0, s1, s2] = [0, 1, 2].map(|i| sent_hosts[i].as_str());
+        let [k0, k1, k2] = [0, 1, 2].map(|i| kept_hosts[i].as_str());
+        // Sent: s0 3 buffered and 1 strict, s1 2 buffered, s2 1 of each.
+        // Kept: k0 2 of each, k1 1 strict, k2 1 buffered.
+        const SENT: u64 = 6;
+        const KEPT: u64 = 3;
+        let mut answers = Vec::new();
+        for (hosts, strict) in [
+            (&[s0, k0, s1][..], false),
+            (&[s0, k1, k0], true),
+            (&[s0, s1, k0, s2], false),
+            (&[s2, k0], true),
+            (&[k2, s0], false),
+        ] {
+            let points = points_at(&acme(), hosts, 1_000);
+            answers.extend(rig.write_points(points, strict).await);
+        }
+
+        rig.flush_now().await;
+        assert_abandoned(answers).await;
+        let handed = inbox.try_recv().expect("the live target got its points");
+        assert!(inbox.try_recv().is_err(), "one message for one target");
+        let ShardMsg::HandBack {
+            points, buffered, ..
+        } = &handed
+        else {
+            panic!("expected a hand-back");
+        };
+        assert_eq!(points.len(), 8);
+        assert_eq!(
+            buffered.iter().copied().collect::<HashMap<_, _>>(),
+            HashMap::from(
+                [(s0, 3), (s1, 2), (s2, 1)]
+                    .map(|(host, points)| { (point(&acme(), host).series_id, points) })
+            ),
+            "each series brings its own count"
+        );
+        assert_eq!(
+            rig.metrics.snapshot().acked_rows,
+            AckedRowsSnapshot {
+                unwritten: SENT + KEPT,
+                ..Default::default()
+            },
+            "a hand-back neither loses nor admits a point"
+        );
+
+        let target = Peer::spawn(0, &rig.metrics);
+        target.send(handed).await;
+        rig.clock.now_ns.store(0, Ordering::SeqCst);
+        rig.flush_now().await;
+        let snap = rig.metrics.snapshot().acked_rows;
+        assert_eq!(
+            (snap.lost(AckedLossCause::InputRejected), snap.unwritten),
+            (KEPT, SENT),
+            "the source loses the points it kept"
+        );
+
+        settle().await;
+        target.clock.now_ns.store(0, Ordering::SeqCst);
+        target.flush_now().await;
+        assert_lost(
+            "hand-back",
+            &rig.metrics,
+            &capture,
+            AckedLossCause::InputRejected,
+            &[("acme", KEPT), ("acme", SENT)],
+        );
     }
 }
