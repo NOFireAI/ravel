@@ -164,8 +164,8 @@ band is withdrawn: see the interface correction below.)
 
 A read is speculative when the statement has not yet shown that it needs
 it: a read-ahead open, or a first-wave open of an unplanned object, in a
-scan that a `LIMIT` can end early. Such reads draw from a per-statement
-budget in bytes and in requests. The budget does not derive from
+scan that a `LIMIT` can end early. Such reads draw from a budget in bytes
+and in requests, one for each scan (see the interface correction below). The budget does not derive from
 `--sql-partition-count` or from the decode gate.
 
 - It binds a scan that carries a fetch or a limit hint and is not on the
@@ -413,7 +413,7 @@ wave down to 17 MB. Q82 is a pushed fetch on the whole-segment fast path:
 each of the 32 partitions opens its first segment at once. The 58 MB that the
 counter shows at the median is one or two objects read to the end. The limit is then full,
 and the other opens are dropped part way. That is the first wave
-that decision 4's second bullet describes. Its scope stands.
+that decision 4's second bullet describes.
 
 **Decisions 4 and 5 land in one change.** The compacted log objects of this
 tenant have a median of 37 MB and the largest is 112 MB (the tenant's
@@ -446,8 +446,12 @@ unit that fills the limit can still be found exhausted before the scan is
 dropped. The waiting partitions then open and are abandoned, at no more than
 today's cost.
 
-So a scan pays at most one round of opens more than today, once, whatever its
-rows look like. Two other rules were considered and lose:
+**What it can cost.** A scan whose first unit does not fill the limit pays
+that one unit, opened and drained by one partition, before the others start.
+It pays it once, whatever its rows look like. At `k` units a partition that is
+about `1/k` more time. The worst case is one unit a partition and no match,
+where the scan takes about twice today's time. Two other rules were
+considered and lose:
 
 - *Doubling.* From one open object to 32 partitions it takes five rounds,
   each a full object read.
@@ -456,12 +460,37 @@ rows look like. Two other rules were considered and lose:
   round. The objects are sorted by stream, so matches do cluster like that.
 
 The price is a scan whose first unit returns some rows and not enough. It
-then opens at full width and abandons what it abandons today. It is never
-worse off than today by more than the one round.
+then opens at full width and abandons what it abandons today.
 
-**One object is always admitted.** An open larger than the byte budget starts
-when no other speculative open of the statement is in flight. Without that
-rule a 112 MB object could never start.
+**What the budget is and whom it binds.** This replaces the wording of
+decision 4 where they differ.
+
+- *Scope.* The budget, its count of units in flight, the count of emitted
+  rows and the lift belong to one execution of one scan node, not to the
+  statement. A statement with two limited scans under a join would hang on a
+  shared budget: the join does not poll one side until the other is done, so
+  a unit admitted on the side that is not polled would keep the other side
+  waiting. A node that runs again starts a new budget.
+- *Which scans.* Only one whose limit is below the summed row counts of its
+  relevant segments, the test that decision 3 already makes. A larger limit
+  needs every read.
+- *Which units.* A segment on the whole-segment fast path and an unplanned
+  unit draw on the budget. A planned unit does not, but finding one exhausted
+  lifts the budget as any other does.
+- *How long.* A unit takes one admission before its first open. It covers
+  every reopen of that unit. It is returned, and waiters are woken, when the
+  unit is exhausted, when its partition reaches its fetch, and when the
+  stream fails or is dropped. An open that returns no scan counts as
+  exhausted. A read-ahead that a revocation drops returns its own.
+- *One object is always admitted.* A unit larger than the byte budget is
+  admitted when no other unit of the scan is. Without that rule a 112 MB
+  object could never start.
+- *Order.* A partition takes its unit, then the admission, and then its turn
+  in the fetch-memory fan-out. One that waits for an admission holds no turn
+  and no reserved bytes. In the other order the waiters look like siblings
+  that hold memory, a refused open waits for them, they wait for its
+  admission, and the statement fails when the refusal times out.
+- *Read-ahead.* The lift also wakes a partition whose read-ahead was held.
 
 **Bands, on medians of cold tries, counted at the interface.** They replace
 the figures of decisions 4 and 5.
@@ -470,11 +499,14 @@ the figures of decisions 4 and 5.
 |---|---|---|---|---|
 | Q82 | 32 | at most 80, from 490.4 | at most 1.10 | predicted: one object in flight, 37 MB at the median. The figure varies: the opens that completed in run R6 read 21 to 146 MB a call |
 | Q82 | 64 | at most 80, from 347.6 | at most 1.10 | predicted: the budget does not follow the partition count |
-| Q82's shape with a regular expression that matches nothing | 32 | at most 1.02 of the old figure | at most 1.10 | predicted: one extra round of opens |
+| Q82's shape with a regular expression that matches nothing | 32 | at most 1.02 of the old figure | at most 1.10 | predicted: one unit more, over the units a partition that the readout states |
 | Q76 to Q81 and Q83 | 32 | at most the old figure | at most 1.05 | predicted: none has a first wave of large objects |
 
-The third row is the one that can sink the design. If it misses, the starting
-width is raised before anything else is changed.
+The third row is the one that can sink the design. If it misses, the budget
+is lifted sooner, when the first unit has handed up a stated share of its
+blocks without filling the limit, before anything else is changed. A run at
+one unit a partition is reported beside it, against the predicted factor of
+two.
 
 Decision 3 hands decision 4 a band for Q81 at 64 partitions. It is withdrawn:
 run R6 read 15.5 MB there, against 17.2 MB at 32 (issue #5480, comment
@@ -485,7 +517,10 @@ returns one row fewer than the limit while no other unit returns any. In both
 the scan reaches its full width after its first drained unit. Both cases run
 on a scan with a pushed fetch and on one with a limit hint only, where the
 first unit emits more rows than the limit and the filter above keeps too few.
-Both run with several units a partition and with one unit a partition.
+Both run with several units a partition and with one unit a partition. A
+third case joins two limited scans, each with more units than its budget
+admits, and must finish. A fourth has the first open refused fetch memory
+while other partitions wait for an admission.
 The test must fail against a scan that doubles, against one that sizes its
 next opens by the yield, against one that keeps the budget, against one that
 compares the hint with its own row count, and against one that waits for the
