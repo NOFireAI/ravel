@@ -891,8 +891,9 @@ The requirement overrides `--default-ingest-mode`, so
 valid, and the startup line says `strict ingest mode is required` instead of
 naming the default. Any other value, an empty
 `RAVEL_REQUIRED_INGEST_MODE` included, refuses startup with exit code 2. The
-setting is process-wide: set it on every process that takes ingest. Prometheus
-Remote Write is always strict and ignores it.
+setting is process-wide: set it on every process that takes ingest. On
+Kubernetes, `spec.gateway.requiredIngestMode` sets it on the gateway
+Deployment. Prometheus Remote Write is always strict and ignores it.
 
 Set it when you need no acknowledged loss in a crash and do not control what
 every sender puts in its header. A sender that hard-codes `buffered` keeps
