@@ -93,7 +93,7 @@ const GUIDE_FILE: &str = concat!(
 /// no longer resolves) would otherwise leave every assertion below passing
 /// vacuously over an empty set. Adding a rule that names a new metric fails
 /// here until this number is updated.
-const EXPECTED_METRIC_NAMES: usize = 49;
+const EXPECTED_METRIC_NAMES: usize = 45;
 
 /// Groups and alert rules in the shipped file, counted off the parsed
 /// structure. Pinned for the same reason as the name count: a file that lost
@@ -141,8 +141,8 @@ const DASHBOARD_FILE: &str = concat!(
 /// nothing. `deploy/README.md` states the row and name figures.
 const EXPECTED_DASHBOARD_ROWS: usize = 6;
 const EXPECTED_DASHBOARD_PANELS: usize = 37;
-const EXPECTED_DASHBOARD_TARGETS: usize = 119;
-const EXPECTED_DASHBOARD_METRIC_NAMES: usize = 126;
+const EXPECTED_DASHBOARD_TARGETS: usize = 120;
+const EXPECTED_DASHBOARD_METRIC_NAMES: usize = 127;
 
 /// Families the dashboard graphs that no shipped rule alerts on.
 ///
@@ -152,7 +152,7 @@ const EXPECTED_DASHBOARD_METRIC_NAMES: usize = 126;
 /// threshold should page on. The complement is asserted in the other
 /// direction: every name the rule file alerts on is graphed somewhere here,
 /// so a page always has a panel to land on.
-const EXPECTED_DASHBOARD_ONLY_NAMES: usize = 77;
+const EXPECTED_DASHBOARD_ONLY_NAMES: usize = 82;
 
 /// Fenced `yaml` blocks in the guide, and the alert rules they hold between
 /// them. Pinned so that an extractor that matches no block, or a block that
@@ -1226,6 +1226,34 @@ fn the_guide_and_the_shipped_rule_file_agree() {
             "alert {name:?} carries no severity label"
         );
     }
+}
+
+/// The acknowledged-loss alert reads the row counter, by signal and cause, and
+/// none of the abandoned-flush counters (ADR-5479 decision 5): those miss four
+/// causes and count flushes of strict writes too.
+#[test]
+fn the_acknowledged_loss_rule_reads_the_row_counter_alone() {
+    let groups = shipped_rule_groups();
+    let rules: Vec<&AlertRule> = groups
+        .iter()
+        .flat_map(|group| group.rules.iter())
+        .filter(|rule| rule.name == "RavelIngestAcknowledgedRowsDropped")
+        .collect();
+    assert_eq!(rules.len(), 1);
+    let rule = rules[0];
+    assert_eq!(
+        metric_names(&rule.expr),
+        BTreeSet::from(["ravel_ingest_acknowledged_rows_lost_total".to_string()])
+    );
+    assert_eq!(
+        rule.expr.trim(),
+        "sum by (signal, cause) (increase(ravel_ingest_acknowledged_rows_lost_total[10m])) > 0"
+    );
+    assert!(rule.annotations["summary"].contains("{{ $labels.cause }}"));
+    assert_eq!(
+        rule.annotations["runbook"],
+        "docs/guides/operations/troubleshooting.md#acknowledged-rows-dropped-without-a-crash"
+    );
 }
 
 /// `store_probe::spawn` stamps `ravel_store_probe_last_run_timestamp_seconds`

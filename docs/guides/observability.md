@@ -356,17 +356,13 @@ groups:
     rules:
       - alert: RavelIngestAcknowledgedRowsDropped
         expr: |
-          sum by (signal) (increase(ravel_ingest_abandoned_retry_exhausted_total[10m])) > 0
-          or sum by (signal) (increase(ravel_ingest_abandoned_queue_deadline_total[10m])) > 0
-          or sum by (signal) (increase(ravel_ingest_abandoned_hour_bound_total[10m])) > 0
-          or sum by (signal) (increase(ravel_ingest_abandoned_stale_provisioning_total[10m])) > 0
-          or sum by (signal) (increase(ravel_ingest_abandoned_input_rejected_total[10m])) > 0
+          sum by (signal, cause) (increase(ravel_ingest_acknowledged_rows_lost_total[10m])) > 0
         labels:
           severity: critical
         annotations:
           summary: >-
-            Ravel dropped a {{ $labels.signal }} flush unwritten, losing any
-            buffered rows it had already acknowledged
+            Ravel lost {{ $labels.signal }} rows it had acknowledged in
+            buffered mode ({{ $labels.cause }})
 ```
 
 The counters count flushes, not rows, and a flush that held only strict

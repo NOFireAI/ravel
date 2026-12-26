@@ -43,8 +43,8 @@
 //! issue #3653 for the provisioning read-failure counter, and `stage` added by
 //! issue #4819 for the PromQL stage histogram, and `ack_mode` added by ADR-5479
 //! decision 2 for the acknowledgement counter). The keys come from
-//! sixty-four `Label` variants, sixty-seven in a `sql` build (`DdlKind`,
-//! `DdlOutcome` and `DdlPhase`) and sixty-eight in a `flight-sql` build,
+//! sixty-five `Label` variants, sixty-eight in a `sql` build (`DdlKind`,
+//! `DdlOutcome` and `DdlPhase`) and sixty-nine in a `flight-sql` build,
 //! which enables `sql`, because some variants share a
 //! key: `RejectReason`, `ScrubReason`, `ScrubUnreadableReason`,
 //! `AlertRetentionSkipReason`, `SupersededHeldReason`,
@@ -61,7 +61,8 @@
 //! in a `sql` build,
 //! `DdlOutcome` render `outcome`, `ReadGateSite`, `WriteGateSite` and `MemoryRefusalSite`
 //! render `site`, and `FlushPhase`, `StrictAckPhase` and, in a `sql` build,
-//! `DdlPhase` render `phase`, and `AuthSubjectSource` and `IngestModeSource`
+//! `DdlPhase` render `phase`, `ProvisioningReadCause` and `AckedLossCause`
+//! render `cause`, and `AuthSubjectSource` and `IngestModeSource`
 //! render `source`. `Label::RuntimeWorker(u32)` is bounded like `Label::Shard`, by its
 //! only constructor.
 //! Every variant's payload is a closed enum
@@ -570,6 +571,11 @@ pub enum Label {
     /// request (`ravel_ingest::LinesRefusedReason`). A closed enum owned by
     /// `ravel_ingest`, which also owns the spelling. Shares the `reason` key.
     LinesRefusedReason(ravel_ingest::LinesRefusedReason),
+    /// Why rows acknowledged in buffered mode were lost
+    /// (`ravel_ingest::AckedLossCause`, ADR-5479 decision 5). A closed enum
+    /// owned by `ravel_ingest`, which also owns the spelling. Shares the
+    /// `cause` key with `ProvisioningReadCause`.
+    AckedLossCause(ravel_ingest::AckedLossCause),
     /// The rule that refused a merge of small columnar pieces in a log shard
     /// buffer (`ravel_ingest::PieceMergeRefusal`). A closed enum owned by
     /// `ravel_ingest`, which also owns the spelling. Shares the `reason` key.
@@ -897,6 +903,7 @@ impl Label {
             Label::PromqlOutcome(_) => "outcome",
             Label::LogsDirectFallbackReason(_) => "reason",
             Label::LinesRefusedReason(_) => "reason",
+            Label::AckedLossCause(_) => "cause",
             Label::PieceMergeRefusal(_) => "reason",
             Label::CountIndexOutcome(_) => "reason",
             Label::AckMode(_) => "ack_mode",
@@ -984,6 +991,7 @@ impl Label {
             Label::PromqlOutcome(outcome) => outcome.name().to_string(),
             Label::LogsDirectFallbackReason(reason) => reason.as_str().to_string(),
             Label::LinesRefusedReason(reason) => reason.as_str().to_string(),
+            Label::AckedLossCause(cause) => cause.as_str().to_string(),
             Label::PieceMergeRefusal(reason) => reason.as_str().to_string(),
             Label::CountIndexOutcome(outcome) => outcome.name().to_string(),
             Label::AckMode(mode) => mode.as_str().to_string(),
@@ -1587,6 +1595,9 @@ pub struct IngestPipelineSnapshot {
     /// (issue #5304). `Some` only for logs, the one pipeline whose buffers
     /// merge pieces.
     pub piece_merges: Option<ravel_ingest::PieceMergesSnapshot>,
+    /// Rows acknowledged in buffered mode: lost, by cause, and not yet
+    /// written (ADR-5479 decision 5).
+    pub acked_rows: ravel_ingest::AckedRowsSnapshot,
 }
 
 /// Exemplar admission counters, mirroring
@@ -1711,6 +1722,7 @@ impl IngestPipelineSnapshot {
             log_latency: None,
             lines_refused_without_waiter: None,
             piece_merges: None,
+            acked_rows: snapshot.acked_rows,
         }
     }
 
@@ -1775,6 +1787,7 @@ impl IngestPipelineSnapshot {
             log_latency: Some(snapshot.latency),
             lines_refused_without_waiter: Some(snapshot.lines_refused_without_waiter),
             piece_merges: Some(snapshot.piece_merges),
+            acked_rows: snapshot.acked_rows,
         }
     }
 
@@ -1830,7 +1843,60 @@ impl IngestPipelineSnapshot {
             log_latency: None,
             lines_refused_without_waiter: None,
             piece_merges: None,
+            acked_rows: snapshot.acked_rows,
         }
+    }
+}
+
+/// `ravel_ingest_acknowledged_rows_lost_total`, one sample per pipeline and
+/// [`ravel_ingest::AckedLossCause`], zeros included, and
+/// `ravel_ingest_acknowledged_rows_unwritten`, one per pipeline (ADR-5479
+/// decision 5 and its lost-row correction).
+fn render_acked_rows_families(out: &mut String, mode: Mode, pipelines: &[IngestPipelineSnapshot]) {
+    const LOST: &str = "ravel_ingest_acknowledged_rows_lost_total";
+    write_header(
+        out,
+        LOST,
+        "Rows acknowledged in buffered mode and then dropped before their commit was confirmed, \
+         by signal and cause. Rows lost in a crash are not in it. An upper bound in five cases: \
+         retry_exhausted, and compat_refused between commit retries, count rows whose commit \
+         landed with its reply lost; a buffered request that failed on another shard, or whose \
+         client left before the response, had no 2xx, but its rows count if they are dropped; \
+         and shutdown_overrun counts flushes in flight that can still commit before the process \
+         exits.",
+        "counter",
+    );
+    for pipeline in pipelines {
+        for cause in ravel_ingest::AckedLossCause::ALL {
+            write_sample(
+                out,
+                LOST,
+                &[
+                    Label::Mode(mode),
+                    Label::Signal(pipeline.signal),
+                    Label::AckedLossCause(cause),
+                ],
+                pipeline.acked_rows.lost(cause),
+            );
+        }
+    }
+
+    const UNWRITTEN: &str = "ravel_ingest_acknowledged_rows_unwritten";
+    write_header(
+        out,
+        UNWRITTEN,
+        "Rows of buffered-mode writes held in memory, neither in a published commit nor counted \
+         as lost, by signal: what a crash now would lose. It rises just before the enqueue that \
+         acknowledges the write, and it keeps the rows a dead shard actor held.",
+        "gauge",
+    );
+    for pipeline in pipelines {
+        write_sample(
+            out,
+            UNWRITTEN,
+            &[Label::Mode(mode), Label::Signal(pipeline.signal)],
+            pipeline.acked_rows.unwritten,
+        );
     }
 }
 
@@ -2139,6 +2205,8 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
             pipeline.abandoned_input_rejected,
         );
     }
+
+    render_acked_rows_families(out, mode, pipelines);
 
     write_header(
         out,
@@ -12985,6 +13053,7 @@ mod tests {
             Label::PromqlOutcome(PromqlOutcome::Timeout),
             Label::LogsDirectFallbackReason(crate::logs_direct::FallbackReason::ShardCountMismatch),
             Label::LinesRefusedReason(ravel_ingest::LinesRefusedReason::ALL[0]),
+            Label::AckedLossCause(ravel_ingest::AckedLossCause::ALL[0]),
             Label::PieceMergeRefusal(ravel_ingest::PieceMergeRefusal::ALL[0]),
             Label::CountIndexOutcome(ravel_query::count_index_read::CountIndexOutcome::Covered),
             Label::AckMode(crate::ingest_mode::AckMode::Buffered),
@@ -13073,6 +13142,7 @@ mod tests {
                 Label::PromqlOutcome(_) => "outcome",
                 Label::LogsDirectFallbackReason(_) => "reason",
                 Label::LinesRefusedReason(_) => "reason",
+                Label::AckedLossCause(_) => "cause",
                 Label::PieceMergeRefusal(_) => "reason",
                 Label::CountIndexOutcome(_) => "reason",
                 Label::AckMode(_) => "ack_mode",
@@ -13187,7 +13257,7 @@ mod tests {
                 // StrictAckPhase (issue #3533) reuses the `phase` key.
                 "phase",
                 // ProvisioningReadCause (issue #3653) is the twenty-seventh
-                // key, for the provisioning read-failure counter only.
+                // key, for the provisioning read-failure counter.
                 "cause",
                 // HeadHoldOutcome (ADR-3718) reuses the `outcome` key.
                 "outcome",
@@ -13207,6 +13277,8 @@ mod tests {
                 "reason",
                 // LinesRefusedReason (issue #5223) reuses the `reason` key.
                 "reason",
+                // AckedLossCause (ADR-5479 decision 5) reuses the `cause` key.
+                "cause",
                 // PieceMergeRefusal (issue #5304) reuses the `reason` key.
                 "reason",
                 // CountIndexOutcome (ADR-5255 decision 12) reuses the `reason`
@@ -13231,8 +13303,8 @@ mod tests {
         );
         assert_eq!(
             one_of_each.len(),
-            64,
-            "exactly 64 label variants every build has, 29 distinct keys (sql adds DdlKind, \
+            65,
+            "exactly 65 label variants every build has, 29 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(
