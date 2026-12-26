@@ -211,7 +211,7 @@ pub struct LogIngestRouter {
     pending_ack_budget: Arc<PendingAckBudget>,
     /// The write gate every shard actor's flush encode runs on, shared the same
     /// way. Written by [`LogIngestRouter::with_write_gate`].
-    write_gate: WriteGateSlot,
+    pub(crate) write_gate: WriteGateSlot,
     /// Per-stage timing accumulator (ADR-0104 decision 1), shared by `Arc` with
     /// every shard actor and flush task so the seam records into one table the
     /// bench reporter reads via [`LogIngestRouter::stage_timings`]. Present only
@@ -718,6 +718,13 @@ impl LogIngestRouter {
         let mut ack_rxs = Vec::with_capacity(shard_ids.len());
         for shard in shard_ids {
             let records = by_shard.remove(&shard).unwrap_or_default();
+            // Raised before the enqueue, so the shard cannot write or lose the
+            // rows before the gauge holds them.
+            let unwritten = (mode == WriteMode::Buffered).then(|| {
+                self.metrics
+                    .acked_rows()
+                    .raise_unwritten(records.len() as u64)
+            });
             let (ack, arrival) = match mode {
                 WriteMode::Strict | WriteMode::StrictArrival => {
                     let (tx, rx) = oneshot::channel();
@@ -741,6 +748,9 @@ impl LogIngestRouter {
                 // landed.
                 self.mark_shard_dead(&set[shard as usize]);
                 return Err(LogWriteError::ShardUnavailable);
+            }
+            if let Some(unwritten) = unwritten {
+                unwritten.enqueued();
             }
             // The message is now in the shard's channel (issue #865): count it
             // as enqueued. The actor counts it processed when it pulls it, so
@@ -1149,6 +1159,13 @@ impl LogIngestRouter {
         let mut ack_shards = Vec::with_capacity(by_shard.len());
         let mut ack_rxs = Vec::with_capacity(by_shard.len());
         for (shard, shard_batch) in by_shard {
+            // Raised before the enqueue, so the shard cannot write or lose the
+            // rows before the gauge holds them.
+            let unwritten = (mode == WriteMode::Buffered).then(|| {
+                self.metrics
+                    .acked_rows()
+                    .raise_unwritten(shard_batch.num_rows as u64)
+            });
             let (ack, arrival) = match mode {
                 WriteMode::Strict | WriteMode::StrictArrival => {
                     let (tx, rx) = oneshot::channel();
@@ -1170,6 +1187,9 @@ impl LogIngestRouter {
                 // typed error rather than acking as if the batch landed.
                 self.mark_shard_dead(&set[shard as usize]);
                 return Err(LogWriteError::ShardUnavailable);
+            }
+            if let Some(unwritten) = unwritten {
+                unwritten.enqueued();
             }
             // Enqueue-time, exactly as the row path above (issue #865). The
             // bulk loader drives this path (ADR-0109), so omitting it here would
@@ -1315,6 +1335,13 @@ impl LogIngestRouter {
         let mut ack_shards = Vec::with_capacity(pieces.len());
         let mut ack_rxs = Vec::with_capacity(pieces.len());
         for (shard, piece) in pieces {
+            // Raised before the enqueue, so the shard cannot write or lose the
+            // rows before the gauge holds them.
+            let unwritten = (mode == WriteMode::Buffered).then(|| {
+                self.metrics
+                    .acked_rows()
+                    .raise_unwritten(piece.num_rows as u64)
+            });
             let (ack, arrival) = match mode {
                 WriteMode::Strict | WriteMode::StrictArrival => {
                     let (tx, rx) = oneshot::channel();
@@ -1334,6 +1361,9 @@ impl LogIngestRouter {
             if set[shard as usize].tx.send(msg).await.is_err() {
                 self.mark_shard_dead(&set[shard as usize]);
                 return Err(SubmitPiecesError::Refused(LogWriteError::ShardUnavailable));
+            }
+            if let Some(unwritten) = unwritten {
+                unwritten.enqueued();
             }
             self.metrics.record_shard_enqueued(shard);
         }
@@ -4646,6 +4676,144 @@ mod tests {
         assert_eq!(latency.strict_ack(StrictAckPhase::Request).count(), 1);
         assert_eq!(latency.strict_ack(StrictAckPhase::ShardSkew).count(), 0);
         assert_eq!(latency.strict_ack(StrictAckPhase::Queued).count(), 1);
+    }
+
+    /// A one-shard router whose shard's mailbox holds one message and never
+    /// flushes on its own.
+    fn one_slot_router() -> LogIngestRouter {
+        LogIngestRouter::new(
+            IngestConfig {
+                shard_count: 1,
+                channel_depth: 1,
+                ..buffer_all()
+            },
+            Arc::new(MemoryStore::new()),
+            Arc::new(crate::clock::SystemClock),
+            Arc::new(PendingAckBudget::new(0)),
+        )
+    }
+
+    /// The three ways a write reaches a shard's mailbox.
+    #[derive(Debug, Clone, Copy)]
+    enum SendPath {
+        Rows,
+        Columnar,
+        Pieces,
+    }
+
+    impl SendPath {
+        const ALL: [SendPath; 3] = [SendPath::Rows, SendPath::Columnar, SendPath::Pieces];
+
+        /// Sends `rows` rows of tenant `acme`; `None` for an accepted write.
+        async fn send(
+            self,
+            router: &LogIngestRouter,
+            rows: usize,
+            mode: WriteMode,
+        ) -> Option<LogWriteError> {
+            let tenant = ravel_types::TenantId::new("acme");
+            let deadline = Duration::from_secs(30);
+            let records = diverse_records()[..rows].to_vec();
+            let batch = || ColumnarLogBatch::try_from_rows(&records).expect("a batch");
+            let submitted = match self {
+                SendPath::Rows => router.submit(tenant, records, mode, deadline).await,
+                SendPath::Columnar => {
+                    router
+                        .submit_columnar(tenant, batch(), mode, deadline)
+                        .await
+                }
+                SendPath::Pieces => router
+                    .submit_pieces(tenant, 1, vec![(0, batch())], mode, deadline, None)
+                    .await
+                    .map_err(|err| match err {
+                        SubmitPiecesError::Refused(err) => err,
+                        SubmitPiecesError::ShardCountMismatch(_) => panic!("one shard routes"),
+                    }),
+            };
+            match submitted {
+                Ok(submitted) => submitted.acks().await.err(),
+                Err(err) => Some(err),
+            }
+        }
+    }
+
+    /// The gauge of rows acknowledged and not yet written rises before the
+    /// enqueue and falls again when the request future is dropped while it
+    /// waits on a full mailbox, on each send path. The actor shares the test's
+    /// thread, so it takes nothing between the first write's enqueue and the
+    /// drop.
+    #[tokio::test]
+    async fn a_buffered_write_dropped_on_a_full_mailbox_lowers_the_unwritten_gauge() {
+        for path in SendPath::ALL {
+            let router = one_slot_router();
+            let gauge = || router.metrics().acked_rows().unwritten_signed();
+            let refused = path.send(&router, 3, WriteMode::Buffered).await;
+            assert!(refused.is_none(), "{path:?}: the mailbox had room");
+            assert_eq!(gauge(), 3, "{path:?}");
+
+            let mut waiting = Box::pin(path.send(&router, 4, WriteMode::Buffered));
+            assert!(
+                futures::poll!(waiting.as_mut()).is_pending(),
+                "{path:?}: the mailbox is full"
+            );
+            assert_eq!(gauge(), 7, "{path:?}: raised before the enqueue completes");
+            drop(waiting);
+            assert_eq!(gauge(), 3, "{path:?}");
+
+            router.flush_all().await;
+            let snap = router.metrics_snapshot();
+            assert_eq!(
+                snap.buffered_records_total, 3,
+                "{path:?}: the shard never got the rest"
+            );
+            assert_eq!(snap.acked_rows, Default::default(), "{path:?}");
+            assert_eq!(gauge(), 0, "{path:?}");
+            router.shutdown().await;
+        }
+    }
+
+    /// The gauge falls again when the enqueue returns an error, on each send
+    /// path: the shard closes its mailbox while the buffered write waits for
+    /// room. The strict write queued ahead of it takes the slot the actor
+    /// frees by receiving `Shutdown`, so the buffered write is still waiting
+    /// at the close.
+    #[tokio::test]
+    async fn a_buffered_write_whose_enqueue_fails_lowers_the_unwritten_gauge() {
+        for path in SendPath::ALL {
+            let router = one_slot_router();
+            let gauge = || router.metrics().acked_rows().unwritten_signed();
+            let tenant = ravel_types::TenantId::new("acme");
+            let set = router
+                .active_set(tenant.hash(), crate::clock::SystemClock.now_ns())
+                .await
+                .expect("active set");
+            let (done, answered) = oneshot::channel();
+            assert!(
+                set[0].tx.try_send(LogShardMsg::Shutdown { done }).is_ok(),
+                "the mailbox had room"
+            );
+            let mut strict = Box::pin(path.send(&router, 2, WriteMode::Strict));
+            assert!(futures::poll!(strict.as_mut()).is_pending());
+            assert_eq!(
+                gauge(),
+                0,
+                "{path:?}: a strict write is not acknowledged before its commit"
+            );
+            let mut buffered = Box::pin(path.send(&router, 4, WriteMode::Buffered));
+            assert!(futures::poll!(buffered.as_mut()).is_pending());
+            assert_eq!(gauge(), 4, "{path:?}");
+
+            let (strict, buffered) = tokio::join!(strict, buffered);
+            for refused in [strict, buffered] {
+                assert!(
+                    matches!(refused, Some(LogWriteError::ShardUnavailable)),
+                    "{path:?}: {refused:?}"
+                );
+            }
+            answered.await.expect("Shutdown answered");
+            assert_eq!(gauge(), 0, "{path:?}");
+            assert_eq!(router.metrics_snapshot().acked_rows, Default::default());
+        }
     }
 }
 
