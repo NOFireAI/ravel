@@ -107,7 +107,8 @@ green run pays no extra serialization on its critical path. `check` and
   .github, proto) always runs everything. Skipped required checks still
   satisfy branch protection. Mappings are conservative; when in doubt a
   lane runs. A push of prose on top of a green pull request run skips them
-  all; see the green-run reuse amendment below.
+  all; see the green-run reuse amendment below. A change of prose alone also
+  skips lanes outside the cargo set; see the prose fast path amendment below.
 - Unify `check` on the `ci` profile: nextest already uses it; doctests
   move to `--profile ci`, collapsing one full compile configuration. The
   profile is now `ci-opt`; see the check on ci-opt amendment below.
@@ -493,7 +494,8 @@ the same exposure already; the queue no longer adds a second, wider check.
 
 <!-- amendment-applies: sections="D4. Run less, share more" pointer="green-run reuse amendment" -->
 
-Dated 2026-12-25. Tracked in issue #5506.
+Dated 2026-12-25. Tracked in issue #5506. The run it reuses must have passed
+more jobs since the prose fast path amendment below.
 
 The docs-only filter classifies the whole pull request, so a push that fixes a
 sentence in a pull request with code reran the cargo lanes that had just
@@ -541,3 +543,69 @@ The reused result was tested against `main` as it was then. If `main` moved
 since, the pull request's checks do not show whether the two still work
 together. The merge queue tests the change against current `main`, in the lanes
 the change reaches.
+
+## Amendment: prose fast path
+
+<!-- amendment-applies: sections="D4. Run less, share more|Amendment: green-run reuse" pointer="prose fast path amendment" -->
+
+Dated 2026-12-26. Tracked in issue #5541.
+
+A run that skipped every cargo lane still took a median of 22.1 minutes on a
+pull request and 26.2 minutes in the merge queue (5 and 3 runs, 2026-12-25
+16:30 to 2026-12-26 08:30 UTC, issue #5541). The time went to the three legs of
+`doc-scripts-suite`, to `compat-tests` and to `doc-scripts-rest`, none of which
+looked at what had changed.
+
+### Decision
+
+The `changes` job has one more output, `prose_only`. It is `true` only when all
+of these hold:
+
+- The event is `pull_request` or `merge_group`. A push to `main` runs
+  everything.
+- `docs_only` is `true`.
+- The diff that decided it only adds or edits `.md` and `.svg` files outside
+  `formal/`. That diff is the whole change, or the one since the reused green
+  run. Git's rename detection is off, so a renamed file is a deletion.
+- No job or step that would be skipped reads one of those files.
+
+When it is `true`, `doc-scripts-suite` and `compat-tests` skip, and
+`doc-scripts-rest` skips the slower script self-tests. The test-hygiene guard
+skips as well: it reads Rust sources and seed files only. A self-test may read
+other files of the repository and still skip, because prose changes none of
+them: a Dockerfile, a workflow, a compose file, a Rust source. If it reads a
+document, its row lists the document, and a change to it runs everything. Every
+check that reads documents, the changelog or the pull request runs always.
+
+The required check `doc-scripts` accepts a skipped suite only when `changes`
+succeeded and `prose_only` is `true`. A failed `changes` job runs everything.
+
+`scripts/ci-prose-gate.tsv` lists each skipped script and job with the documents
+it names, the files it uses and the reason it may skip.
+`scripts/guards/check-ci-prose-gate.py` answers `prose_only` from that list. In
+every run it also fails when the list and `ci.yml` differ, or when a listed file
+names a document that its row does not cover.
+
+The run that green-run reuse stands on must also have run and passed
+`compat-tests` and every `doc-scripts-suite` leg, because a prose push on top of
+it now skips them.
+
+### Rejected alternatives
+
+- A list of the documents alone, kept by hand: nothing fails when a suite starts
+  to read another one. The list in the issue had missed four documents that the
+  investigations suite reads.
+- Tracing the files each suite opens: one run shows the reads of that run only,
+  and the suites take 11.6 to 18.8 minutes each (run 51852523222).
+- Counting only real reads, and not documents named in a message or a docstring:
+  a script cannot tell the two apart. The cost is a full run for some prose
+  changes that did not need one.
+
+### What is given up
+
+The scan finds names. A script that walks a directory of documents without
+naming a `.md` file is covered only if its row lists the directory.
+
+A script self-test that breaks for a reason outside the diff, such as a new
+runner image, no longer shows on a prose change. It shows on the next change
+with code, and on the push to `main`.

@@ -473,6 +473,9 @@ syntax and exit codes:
 - `check-amendment-integrity.sh`, `check-adr-band-sources.sh`: an ADR
   amendment's marker matches the document, and every band table row has a
   source. `docs/adrs/README.md`, "Amending an ADR", has the marker syntax.
+- `check-ci-prose-gate.py`: every script and job that ci.yml skips on a
+  change of prose alone has a row in `scripts/ci-prose-gate.tsv` that covers
+  each document it names. `gates.sh` does not run it.
 - `scripts/check-injected-clock-helpers.sh`: no wall-clock wait in an
   injected-clock test helper. Scope is `services/ravel-cli/src/load.rs`
   only; issue #1278 widens it.

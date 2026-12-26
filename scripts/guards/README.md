@@ -692,6 +692,23 @@ than passing for "no pull request open".
   with no band table below it are each a finding. Wired into `gates.sh`
   and ci.yml's `doc-scripts` job, cases first. Cases in
   `scripts/guards/check-adr-band-sources.test.sh`.
+- `scripts/guards/check-ci-prose-gate.py`: exits 1 when
+  `scripts/ci-prose-gate.tsv`, the list of what ci.yml skips on `prose_only`,
+  no longer matches ci.yml or the files it names. It checks that every skipped
+  script and job has one row and every row is skipped, that the `needs` and `if`
+  of the four jobs involved are as expected, that `compat-tests` lists each
+  crate it builds, that listed paths exist, and that every `.md` or `.svg` name
+  outside a comment line in a row's files is covered by that row. A name with a
+  wildcard or a variable in its last part is a finding too, because it does not
+  say which document it is; `!<name>` in the row's documents column accepts it
+  for a script that never opens such a file. The scan reads names: a script that
+  walks a directory without naming a `.md` file needs that directory in its
+  inputs column. With `--prose-only` it reads `git diff --no-renames
+  --name-status` on stdin and prints `true` or `false`; the `changes` job calls
+  it that way. Exit 70 is could-not-check (no list, no rows, a malformed row, an
+  unexpected ci.yml), never a pass, and 64 is bad usage. Wired into ci.yml's
+  `doc-scripts-rest` job. Cases in
+  `scripts/guards/check-ci-prose-gate.test.sh`.
 - `scripts/check-injected-clock-helpers.sh [file]`: exits non-zero when an
   injected-clock test helper contains `thread::sleep`, `tokio::time::sleep`,
   a bare or aliased `sleep()` call, `tokio::time::timeout`, `Instant::`,

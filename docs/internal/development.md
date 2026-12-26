@@ -98,9 +98,9 @@ needs. It skips every cargo lane in two cases:
   stands on that result.
 
 For the second case the job looks for the newest successful `ci` run of the
-same head repository and branch in which `lint`, `check-shard` and the job of
-every area lane the pull request needs now ran and passed. It reuses that run
-only when all of these hold:
+same head repository and branch in which `lint`, `check-shard`, `compat-tests`,
+every `doc-scripts-suite` leg and the job of every area lane the pull request
+needs now ran and passed. It reuses that run only when all of these hold:
 
 - That run's commit is an ancestor of the new head, with the same merge base. A
   rebase, or a merge of `main` into the branch, means a full run.
@@ -114,9 +114,9 @@ only when all of these hold:
 
 Everything else, and any API or git error, runs the lanes as before. A push to
 `main` and a merge queue run never look for an earlier run. `doc-scripts`,
-`actionlint` and `compat-tests` run every time, and the `tla` models run when
-the new prose is under `formal/`. The notice on the `changes` job names the run
-it reused.
+`doc-scripts-rest` and `actionlint` run every time, and the `tla` models run
+when the new prose is under `formal/`. The notice on the `changes` job names the
+run it reused.
 
 To force a full run, close and reopen the pull request, use "Re-run all jobs",
 or push a change to any other file.
@@ -128,3 +128,37 @@ and that is the check against current `main`.
 
 A test that builds a Markdown path from parts, so that the file name appears in
 no `.rs` file, needs its document added to `test_read_docs`.
+
+### What else CI skips for prose
+
+When the cargo lanes are skipped, the `changes` job also sets `prose_only` if
+all of these hold:
+
+- The event is `pull_request` or `merge_group`. A push to `main` runs
+  everything.
+- Every file in the diff is an added or edited `.md` or `.svg` outside
+  `formal/`. When the job reused a green run, the diff is the one since that
+  run. A deleted or renamed document does not qualify.
+- No script or job that would be skipped names one of those files or has it in a
+  directory it uses. `scripts/ci-prose-gate.tsv` lists them.
+
+With `prose_only` set, CI skips:
+
+- `doc-scripts-suite`: the metricsbench, clickbench-kit and investigations legs.
+- `compat-tests`.
+- 23 steps of `doc-scripts-rest`: the slower script self-tests, and the
+  test-hygiene guard, which reads only Rust sources and seed files. Some of the
+  self-tests also read Dockerfiles, workflows, compose files or Rust sources,
+  which prose does not change. Every check that reads documents, the changelog
+  or the pull request still runs.
+
+`doc-scripts` accepts a skipped suite only when `changes` succeeded and
+`prose_only` is `true`.
+
+To skip another step of `doc-scripts-rest`, give it
+`if: needs.changes.outputs.prose_only != 'true'` and add a row to
+`scripts/ci-prose-gate.tsv` with the documents it names, the files it uses and
+the reason. `scripts/guards/check-ci-prose-gate.py` fails when a skipped step
+has no row, or when a listed script starts to name another document. It finds
+names, not reads: list the directory when a script walks one without naming a
+`.md` file.
