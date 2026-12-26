@@ -38,7 +38,9 @@ The tree at `c8ae7488a` does this:
 
 ### Measured bottlenecks
 
-Each row is wire bytes the answer did not need.
+Each row is wire bytes the answer did not need. (The wire figures are of
+completed reads only, and Q82's is far too low: see the interface correction
+below.)
 
 | Statement | Arm | GETs | Wire | Cold seconds | Source |
 |---|---|---|---|---|---|
@@ -179,6 +181,8 @@ budget in bytes and in requests. The budget does not derive from
   measured that route across partition counts and decided against a cap.
 - It paces. It never refuses a statement and never truncates a result, so
   it is not one of ADR-5060 decision 7's budgets, which stay report-only.
+- (The statement this is for, its band, and the order of the tasks are
+  changed by the interface correction below.)
 - Starting values are 64 MiB and 8 requests in flight (predicted), set by
   `ravel-server` flags. Against 32 GET permits, the request figure binds
   small ranged reads and the byte figure binds whole-object opens: seven
@@ -198,7 +202,8 @@ erasure and dedup apply as in a full scan. The acceptance test runs that
 check at 1, 16, 32 and 64 partitions.
 
 Expected, at 32 partitions, cold (predicted): Q82 at most 35 MB of wire,
-against 58 MB.
+against 58 MB. (Both figures, and the doubling step, are replaced by the
+interface correction below.)
 
 The plan barrier stays. Streaming the plan pass into the scan (issue
 #3081) would retire it for every shape and is a larger change.
@@ -364,6 +369,8 @@ starts. It reads decision 7's route fields and the per-phase GET counts.
 
 ## Task decomposition
 
+C4 and C5 are one task: see the interface correction below.
+
 Final ids and sub-issues are set after approval. The planner queue is the
 order below. The task for issue #5466 belongs to the session that opened
 PR #5477, and nothing here is dispatched into `ravel-sql` while it is in
@@ -383,3 +390,64 @@ C3's test must fail against a rule that still needs one segment per
 partition, and against one that skips the plans of a scan whose limit is
 at least the rows its sub-bound segments hold. C5's must fail against a
 scan that returns a row the full scan does not.
+
+## Correction (2026-12-26): the interface correction, decisions 4 and 5 are for Q82 and land together (#5490, #5491)
+
+<!-- amendment-applies: sections="Measured bottlenecks|4. Speculative I/O has a budget of its own|5. An unordered LIMIT starts small and widens on low yield|Task decomposition" pointer="interface correction" -->
+
+This is the interface correction. The statement counters add a GET's bytes
+when its body has arrived in full, so a read that a satisfied limit abandons
+adds no bytes (issue #5545). The wire figures behind decisions 4 and 5 came
+from those counters. Run R6 read the network interface around each call
+instead, after decision 3 was built.
+
+| Statement, 32 partitions, cold | Interface MB | Counter MB | Abandoned MB | Seconds | Source |
+|---|---|---|---|---|---|
+| Q81 | 17.2 | 2.6 | 13.2 | 0.178 | issue #5480, comment 8093186112 |
+| Q82 | 490.4 | 57.9 | 428.2 | 0.333 | same comment 8093186112 |
+| the six others with a `LIMIT` and no `ORDER BY` | 143.3 to 413.3 | 133.9 to 381.2 | 3.2 to 19.8 | 0.274 to 0.542 | same comment 8093186112 |
+
+**Decision 4 is for Q82, not for Q81.** Decision 3 already took Q81's first
+wave down to 17 MB. Q82 is a pushed fetch on the whole-segment fast path:
+each of the 32 partitions opens its first segment at once. The 58 MB that the
+counter shows is one or two objects read to the end. The limit is then full,
+and the other opens are dropped part way. That is the first wave
+that decision 4's second bullet describes. Its scope stands.
+
+**Decisions 4 and 5 land in one change.** The compacted log objects of this
+tenant have a median of 37 MB and the largest is 112 MB (the tenant's
+listing, run R6). A budget of 64 MiB admits one of them at a time. Alone,
+that would serialise a scan whose limit does not fill: a rare match under a
+`LIMIT` would lose the parallelism of 32 partitions. Decision 5's widening is
+what prevents it, so neither ships without the other.
+
+**The widening follows the yield, and does not double.** From one open object
+to 32 partitions, doubling takes five rounds of opens, each a full object
+read. In its place, when a unit is drained and the limit is not filled:
+
+- if the units drained so far returned no row, the scan opens to its full
+  width at once;
+- otherwise it opens as many units as the rows still missing need at the
+  yield seen so far, up to its full width.
+
+A scan that finds nothing in its first unit so pays one round, once.
+
+**One object is always admitted.** An open larger than the byte budget starts
+when no other speculative open of the statement is in flight. Without that
+rule a 112 MB object could never start.
+
+**Bands, at 32 partitions, cold, counted at the interface.** They replace the
+figures of decisions 4 and 5.
+
+| Statement | Interface MB | Seconds, new over old | Source |
+|---|---|---|---|
+| Q82 | at most 150, from 490.4 | at most 1.10 | predicted: two median objects in flight beside the 58 MB that completes |
+| Q82's shape with a regular expression that matches nothing | at most 1.02 of the old figure | at most 1.10 | predicted: one extra round of opens |
+| Q76 to Q81 and Q83 | at most the old figure | at most 1.05 | predicted: none has a first wave of large objects |
+
+The second row is the one that can sink the design. If it misses, the
+starting width is raised before anything else is changed.
+
+The acceptance test of C5 gains a case that no row matches: the scan must
+reach its full width after its first unit. It must fail against a scan that
+doubles, and against one that keeps the starting budget.
