@@ -873,16 +873,18 @@ logs the mode it runs with once at startup, at `info`.
 `none`) takes the choice away from clients. With `strict`, every OTLP and
 OTAP request the process acknowledges is strict, whatever its header says:
 
-- A request that names `buffered`, or that sends no mode header and no
-  idempotency key, is accepted and acknowledged as strict. It is not refused
-  for naming `buffered`. It waits under `--strict-flush-policy`, returns a
-  commit token, and its response says
+- A request that would have been buffered, because it names `buffered` or
+  because it sends no mode header and no idempotency key while
+  `--default-ingest-mode` is `buffered`, is accepted and acknowledged as
+  strict. It is not refused for naming `buffered`. It waits under
+  `--strict-flush-policy`, returns a commit token, and its response says
   `x-ravel-effective-ingest-mode: strict`.
 - A logs or traces request with an idempotency key writes the key's marker,
   also when it names `buffered`.
 - `ravel_ingest_acknowledgements_total{source="required"}` counts those
-  requests. A request that was strict by its own header or key keeps its own
-  `source`.
+  upgraded requests. A request that was strict without the requirement keeps
+  its own `source`: `header`, `idempotency_key` or `unknown_value`, or
+  `default` when `--default-ingest-mode` is `strict`.
 
 The requirement overrides `--default-ingest-mode`, so
 `--required-ingest-mode strict` with `--default-ingest-mode buffered` is

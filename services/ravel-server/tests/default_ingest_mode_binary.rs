@@ -141,6 +141,14 @@ fn an_unknown_default_ingest_mode_refuses_startup() {
         // this flag.
         (&["--default-ingest-mode", "required-strict"][..], None),
         (&["--default-ingest-mode", "strict-required"][..], None),
+        (
+            &["--default-ingest-mode", "required-strict-over-buffered"][..],
+            None,
+        ),
+        (
+            &["--default-ingest-mode", "required-strict-over-strict"][..],
+            None,
+        ),
         (&[][..], Some("required-strict")),
         (&[][..], Some("bogus")),
     ] {
@@ -219,8 +227,8 @@ fn an_empty_or_unknown_required_ingest_mode_refuses_startup() {
 
 /// A required strict mode is valid beside `--default-ingest-mode buffered`,
 /// from the flag and the environment alike: the process starts and its start
-/// line says strict is required and what that overrides. `none` leaves the
-/// default's own line.
+/// line says strict is required and what that overrides. Beside a strict
+/// default the line is the same. `none` leaves the default's own line.
 #[test]
 fn a_required_strict_mode_starts_beside_a_buffered_default_and_is_logged() {
     for (args, env) in [
@@ -234,6 +242,7 @@ fn a_required_strict_mode_starts_beside_a_buffered_default_and_is_logged() {
             &[][..],
         ),
         (&[][..], &[(REQUIRED_ENV, "strict"), (ENV, "buffered")][..]),
+        (&[][..], &[(REQUIRED_ENV, "strict"), (ENV, "strict")][..]),
     ] {
         let (outcome, stdout, stderr) = run_env(args, env);
         assert_eq!(outcome, Outcome::Listening, "{args:?} {env:?}: {stderr}");

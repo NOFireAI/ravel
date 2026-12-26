@@ -981,10 +981,10 @@ pub struct ServerConfig {
     /// [`remote_write_state`]. See [`crate::config::StrictFlushPolicy`] for
     /// the header-interaction semantics.
     pub strict_flush_policy: crate::config::StrictFlushPolicy,
-    /// The process `--default-ingest-mode` (ADR-5361 decision 1), or
-    /// `RequiredStrict` under `--required-ingest-mode strict` (ADR-5479
-    /// decision 3), carried onto [`otlp_http::GatewayState`] and the gRPC
-    /// ingest admission layer.
+    /// The process `--default-ingest-mode` (ADR-5361 decision 1), or the
+    /// required state over it under `--required-ingest-mode strict` (ADR-5479
+    /// decision 3; [`crate::config::RequiredIngestMode::over`]), carried onto
+    /// [`otlp_http::GatewayState`] and the gRPC ingest admission layer.
     /// Remote Write does not read it.
     pub default_ingest_mode: crate::config::DefaultIngestMode,
 }

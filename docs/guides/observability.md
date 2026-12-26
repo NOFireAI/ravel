@@ -195,11 +195,12 @@ logs the default once at startup, at `info`, as `default ingest mode is buffered
 and the `--default-ingest-mode strict` value that prevents it) or
 `default ingest mode is strict`. Under `--required-ingest-mode strict` that
 line says `strict ingest mode is required` instead, no write counts as
-`buffered` or under `source="default"`, and
-`ravel_ingest_acknowledgements_total{source="required"}` counts the writes the
-requirement decided: those that named `buffered`, and those that sent no mode
-header and no idempotency key, whatever `--default-ingest-mode` says. A buffered write never counts on
-`ravel_ingest_acks_ok_total`, which counts strict waiters only.
+`buffered`, and `ravel_ingest_acknowledgements_total{source="required"}` counts
+the writes that would have been buffered without the requirement: those that
+named `buffered`, and, when `--default-ingest-mode` is `buffered`, those that
+sent no mode header and no idempotency key. When it is `strict`, the second
+group was strict already and counts under `source="default"`. A buffered write
+never counts on `ravel_ingest_acks_ok_total`, which counts strict waiters only.
 
 | Metric | Meaning |
 |---|---|
@@ -216,7 +217,7 @@ header and no idempotency key, whatever `--default-ingest-mode` says. A buffered
 | `ravel_ingest_abandoned_input_rejected_total` | Flushes abandoned because the input could not build a durable object. |
 | `ravel_ingest_buffered_bytes_total` | Bytes admitted into shard buffers at enqueue time. |
 | `ravel_ingest_buffered_items_total` | Samples, records, or spans admitted into shard buffers. |
-| `ravel_ingest_acknowledgements_total` | Acknowledged OTLP and OTAP writes: one for each OTLP request answered with success, over HTTP or gRPC, and one for each OTAP batch answered OK. `ack_mode` is the mode the write was acknowledged under, `buffered` or `strict`, the value the response names in `x-ravel-effective-ingest-mode`. `source` is the rule that chose the mode: `header` (a known mode value), `default` (no header and no idempotency key), `idempotency_key` (a key and no header), `unknown_value` (an unknown, empty or unreadable header value, or repeated headers that differ) or `required` (`--required-ingest-mode strict` made strict a write that named `buffered` or named nothing). An idempotency replay counts as `strict`, under the `source` of the retry's own header or key, so a retry that names `buffered` counts as `strict` with `source="header"`, or `source="required"` under the requirement. Every combination renders, from 0: ten series per signal, three of which (`buffered` with `idempotency_key`, `unknown_value` or `required`) never move. Remote Write is not counted. |
+| `ravel_ingest_acknowledgements_total` | Acknowledged OTLP and OTAP writes: one for each OTLP request answered with success, over HTTP or gRPC, and one for each OTAP batch answered OK. `ack_mode` is the mode the write was acknowledged under, `buffered` or `strict`, the value the response names in `x-ravel-effective-ingest-mode`. `source` is the rule that chose the mode: `header` (a known mode value), `default` (no header and no idempotency key), `idempotency_key` (a key and no header), `unknown_value` (an unknown, empty or unreadable header value, or repeated headers that differ) or `required` (`--required-ingest-mode strict` made strict a write that named `buffered`, or that named nothing under a buffered default). An idempotency replay counts as `strict`, under the `source` of the retry's own header or key, so a retry that names `buffered` counts as `strict` with `source="header"`, or `source="required"` under the requirement. Every combination renders, from 0: ten series per signal, three of which (`buffered` with `idempotency_key`, `unknown_value` or `required`) never move. Remote Write is not counted. |
 | `ravel_ingest_acks_ok_total` | Strict-mode waiters acked with a commit token. |
 | `ravel_ingest_acks_err_total` | Strict-mode waiters acked with a write error. |
 | `ravel_ingest_collisions_total` | Batches rejected for a series or stream identity collision. |

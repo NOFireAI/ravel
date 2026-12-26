@@ -37,7 +37,7 @@ use ravel_catalog::provisioning_key;
 use ravel_object_store::fault::{FaultPlan, FaultStore, GateHandle, Occurrence, Op};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{ObjectStoreBackend, PutOptions, list_all};
-use ravel_server::config::{DefaultIngestMode, StrictFlushPolicy};
+use ravel_server::config::{DefaultIngestMode, RequiredIngestMode, StrictFlushPolicy};
 use ravel_server::{FoldTaskConfig, Mode, ServerConfig};
 use ravel_types::{Signal, TenantId};
 
@@ -823,7 +823,8 @@ async fn remote_write_is_strict_under_either_default() {
     for default in [
         DefaultIngestMode::Buffered,
         DefaultIngestMode::Strict,
-        DefaultIngestMode::RequiredStrict,
+        DefaultIngestMode::RequiredStrictOverBuffered,
+        DefaultIngestMode::RequiredStrictOverStrict,
     ] {
         let store = Arc::new(MemoryStore::new());
         let running = start(default, store.clone()).await;
@@ -1210,34 +1211,39 @@ async fn the_acknowledgement_family_keeps_mode_for_the_process_mode() {
 
 /// Reachability (ADR-5479 decision 3): under `--required-ingest-mode strict`
 /// every surface acknowledges a request that names `buffered`, or names
-/// nothing, as strict with a commit token, and counts it once as `strict`
-/// with `source="required"`. A request that was strict by its own header, key
-/// or unknown value keeps that source.
+/// nothing, as strict with a commit token, and counts it once as `strict`.
+/// The source is `required` for one that would have been buffered; a request
+/// that names nothing under a strict default was strict already and counts as
+/// `default`. A request that was strict by its own header, key or unknown
+/// value keeps that source.
 ///
 /// Flip to watch it fail: return `resolved(WriteMode::Buffered, source)` from
-/// the `RequiredStrict` arm of `buffered_unless_required` in
-/// `resolve_write_mode`, or `ModeSource::Required` from its `strict` arm.
+/// the required arm of `buffered_unless_required` in `resolve_write_mode`,
+/// `ModeSource::Required` from its `strict` arm, or move
+/// `RequiredStrictOverStrict` to the buffered arm of its rule 4.
 #[tokio::test]
 async fn a_required_strict_mode_upgrades_buffered_requests_on_every_surface() {
-    let running = start(
-        DefaultIngestMode::RequiredStrict,
-        Arc::new(MemoryStore::new()),
-    )
-    .await;
     type Headers = &'static [(&'static str, &'static [u8])];
-    let rows: [(Headers, &str); 7] = [
+    let rows: [(Headers, &str); 6] = [
         (&[(MODE, b"buffered")], "required"),
         (&[(MODE, b"buffered"), (MODE, b"buffered")], "required"),
-        (&[], "required"),
         (&[(MODE, b"strict")], "header"),
         (&[(MODE, b"strict-arrival")], "header"),
         (&[(MODE, b"strct")], "unknown_value"),
         (&[(KEY, b"http-key")], "idempotency_key"),
     ];
-    for (headers, source) in rows {
-        assert_every_surface_reports(&running, headers, "strict", source).await;
+    for (default, unnamed) in [
+        (DefaultIngestMode::Buffered, "required"),
+        (DefaultIngestMode::Strict, "default"),
+    ] {
+        let required = RequiredIngestMode::Strict.over(default);
+        let running = start(required, Arc::new(MemoryStore::new())).await;
+        assert_every_surface_reports(&running, &[], "strict", unnamed).await;
+        for (headers, source) in rows {
+            assert_every_surface_reports(&running, headers, "strict", source).await;
+        }
+        running.shutdown().await.expect("graceful shutdown");
     }
-    running.shutdown().await.expect("graceful shutdown");
 }
 
 /// How long a step of a held-PUT test may take before it counts as stuck.
@@ -1247,7 +1253,7 @@ const HELD_STEP: Duration = Duration::from_secs(15);
 /// PUTs.
 async fn start_required_on_held_store() -> (Arc<FaultStore<MemoryStore>>, ravel_server::Running) {
     let faults = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
-    let config = server_config(Mode::All, DefaultIngestMode::RequiredStrict);
+    let config = server_config(Mode::All, DefaultIngestMode::RequiredStrictOverBuffered);
     let running = start_with(config, faults.clone()).await;
     (faults, running)
 }
@@ -1379,7 +1385,7 @@ async fn an_upgraded_export_waits_for_its_commit_record_on_every_surface() {
 #[tokio::test]
 async fn an_upgraded_keyed_export_writes_its_marker_and_its_retry_replays() {
     let store = Arc::new(MemoryStore::new());
-    let running = start(DefaultIngestMode::RequiredStrict, store.clone()).await;
+    let running = start(DefaultIngestMode::RequiredStrictOverBuffered, store.clone()).await;
     let base = format!("http://{}", running.http_addr);
     let grpc_addr = running.grpc_addr.expect("gRPC listener binds");
 
@@ -1473,7 +1479,8 @@ async fn grpc_head_only(
 #[tokio::test]
 async fn the_grpc_admission_layer_runs_under_the_requirement() {
     for (default, refused) in [
-        (DefaultIngestMode::RequiredStrict, true),
+        (DefaultIngestMode::RequiredStrictOverBuffered, true),
+        (DefaultIngestMode::RequiredStrictOverStrict, true),
         (DefaultIngestMode::Buffered, false),
     ] {
         let faults = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));

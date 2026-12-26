@@ -2304,9 +2304,9 @@ request head and the handler's write agree. Honored for any tenant; Remote
 Write ignores the header and `--default-ingest-mode` and stays strict.
 `--required-ingest-mode strict` (`RAVEL_REQUIRED_INGEST_MODE`, default `none`;
 ADR-5479 decision 3) makes every OTLP and OTAP request strict. The
-requirement reaches `resolve_write_mode` as a third state of the process
-default, `DefaultIngestMode::RequiredStrict`, so a caller that passes the
-default passes the requirement too.
+requirement reaches `resolve_write_mode` inside the process default, as
+`DefaultIngestMode::RequiredStrictOverBuffered` or `RequiredStrictOverStrict`,
+so a caller that passes the default passes the requirement too.
 
 Strict mode has two flush policies (ADR-2793). Both ack on the same
 contract; they differ only in when the flush a strict write waits on opens.
@@ -2339,10 +2339,12 @@ every batch on that stream. While no mode is required:
 | absent, no key, `--default-ingest-mode buffered` (the default) | buffered |
 | absent, no key, `--default-ingest-mode strict` | strict, process default policy |
 
-Under `--required-ingest-mode strict` the `buffered` row and both rows without
-a header or key become strict under the process default policy, and those
-requests count on `ravel_ingest_acknowledgements_total` with
-`source="required"`. The other rows are unchanged.
+Under `--required-ingest-mode strict` the two rows that say buffered, the
+`buffered` header and the buffered default, become strict under the process
+default policy, and those requests count on
+`ravel_ingest_acknowledgements_total` with `source="required"`. The other rows
+are unchanged, the strict default's included: its requests keep
+`source="default"`.
 
 Prometheus Remote Write reads no header and always uses the process
 default.

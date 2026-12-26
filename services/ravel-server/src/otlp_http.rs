@@ -114,8 +114,9 @@ pub struct GatewayState {
     pub strict_flush_policy: crate::config::StrictFlushPolicy,
     /// The process `--default-ingest-mode` (ADR-5361 decision 1), which
     /// [`resolve_write_mode`] applies to a request that names no mode and
-    /// carries no idempotency key, or `RequiredStrict` under
-    /// `--required-ingest-mode strict`, which it applies to every request.
+    /// carries no idempotency key. Under `--required-ingest-mode strict` it is
+    /// the required state over that default, under which no request resolves
+    /// to buffered.
     pub default_ingest_mode: crate::config::DefaultIngestMode,
 }
 
