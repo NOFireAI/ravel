@@ -419,6 +419,71 @@ async fn metrics_render_abandoned_stale_provisioning_family_per_signal() {
     assert_zero_per_ingest_signal("ravel_ingest_abandoned_stale_provisioning_total").await;
 }
 
+/// ADR-5479 decision 5: before any write, every ingest signal renders all
+/// eleven causes and one gauge at zero in the modes that run an ingest router,
+/// 33 and 3 samples in all, and query mode renders neither family.
+#[tokio::test]
+async fn acknowledged_row_families_render_every_cause_from_zero() {
+    const LOST: &str = "ravel_ingest_acknowledged_rows_lost_total";
+    const UNWRITTEN: &str = "ravel_ingest_acknowledged_rows_unwritten";
+    const CAUSES: [&str; 11] = [
+        "retry_exhausted",
+        "queue_deadline",
+        "hour_bound",
+        "stale_provisioning",
+        "input_rejected",
+        "gate_fault",
+        "shutdown_residue",
+        "format_floor",
+        "compat_refused",
+        "shutdown_overrun",
+        "merge_refused",
+    ];
+    for (mode, expect_ingest) in [
+        (Mode::All, true),
+        (Mode::Gateway, true),
+        (Mode::Query, false),
+    ] {
+        let running = start_test_server(mode, u64::MAX, false).await;
+        let body = scrape(&running).await;
+        let label = match mode {
+            Mode::All => "all",
+            _ => "gateway",
+        };
+        let mut lost = Vec::new();
+        let mut unwritten = Vec::new();
+        if expect_ingest {
+            for signal in ["metrics", "logs", "spans"] {
+                for cause in CAUSES {
+                    lost.push(format!(
+                        "{LOST}{{mode=\"{label}\",signal=\"{signal}\",cause=\"{cause}\"}} 0"
+                    ));
+                }
+                unwritten.push(format!(
+                    "{UNWRITTEN}{{mode=\"{label}\",signal=\"{signal}\"}} 0"
+                ));
+            }
+            assert_eq!((lost.len(), unwritten.len()), (33, 3));
+        }
+        for (family, metric_type, expected) in
+            [(LOST, "counter", lost), (UNWRITTEN, "gauge", unwritten)]
+        {
+            let samples: Vec<&str> = body
+                .lines()
+                .filter(|line| line.starts_with(family))
+                .collect();
+            assert_eq!(samples, expected, "mode {mode:?}, {family}");
+            assert_eq!(
+                body.matches(&format!("# TYPE {family} {metric_type}\n"))
+                    .count(),
+                usize::from(expect_ingest),
+                "mode {mode:?}, {family}"
+            );
+        }
+        running.shutdown().await.expect("graceful shutdown");
+    }
+}
+
 /// One declaration of counter `family` and one zero sample per ingest signal
 /// in the modes that run an ingest router, none in query mode.
 async fn assert_zero_per_ingest_signal(family: &str) {

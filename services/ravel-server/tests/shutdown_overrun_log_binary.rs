@@ -1,6 +1,7 @@
 //! ADR-3853 F2 on the shipped binary: after a graceful shutdown that overran
 //! `--shutdown-timeout`, the ERROR line that reports the overrun, logged just
-//! before the process exits, still reaches stdout.
+//! before the process exits, still reaches stdout, and so does the line that
+//! counts the rows the overrun left unwritten (ADR-5479 decision 5).
 //!
 //! The overrun is real: the object store stops answering while a buffered row
 //! waits for its flush. The timeout is the default 25 s, at which the drain of
@@ -228,4 +229,17 @@ fn the_error_line_of_an_overrun_shutdown_reaches_stdout() {
         .filter(|line| parts.iter().all(|part| line.contains(part)))
         .count();
     assert_eq!(reports, 1, "lines after SIGTERM: {after_term:#?}");
+    let losses: Vec<&String> = after_term
+        .iter()
+        .filter(|line| line.contains("shutdown_overrun"))
+        .collect();
+    assert_eq!(losses.len(), 1, "lines after SIGTERM: {after_term:#?}");
+    for part in [
+        "ERROR",
+        "signal=Metrics",
+        "cause=\"shutdown_overrun\"",
+        "rows=1",
+    ] {
+        assert!(losses[0].contains(part), "{part} missing: {}", losses[0]);
+    }
 }

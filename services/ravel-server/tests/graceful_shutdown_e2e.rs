@@ -16,13 +16,16 @@
 mod fragment_tls;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value as AnyValueVariant;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::metrics::v1::metric::Data as MetricData;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value as NumberValue;
 use opentelemetry_proto::tonic::metrics::v1::{
@@ -33,13 +36,15 @@ use prost::Message;
 use ravel_fleet::query_workers::{
     DRAINED_STAMP_NS, QUERY_WORKERS_PREFIX, QueryWorkerRecord, QueryWorkers, RecordKeys,
 };
+use ravel_ingest::{AckedLossCause, AckedRowsSnapshot};
 use ravel_object_store::fault::{FaultPlan, FaultStore, Occurrence, Op};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, list_all};
 use ravel_query::distrib::partition::DistribThresholds;
 use ravel_server::config::DistribSettings;
 use ravel_server::{FoldTaskConfig, Mode, ServerConfig};
-use ravel_types::TenantId;
+use ravel_types::{Signal, TenantId};
+use tracing_subscriber::fmt::MakeWriter;
 
 const TOKEN: &str = "testtoken";
 const TENANT: &str = "acme";
@@ -107,6 +112,120 @@ fn export_request(
             }],
             ..Default::default()
         }],
+    }
+}
+
+/// Sends one buffered metrics export of `metric_rows` points and one buffered
+/// logs export of `log_rows` records.
+async fn send_buffered_rows(running: &ravel_server::Running, metric_rows: i64, log_rows: i64) {
+    let ts_ns = now_ns();
+    let mut metrics = export_request("held_metric", "demo", 3.0, ts_ns);
+    let Some(MetricData::Gauge(gauge)) =
+        &mut metrics.resource_metrics[0].scope_metrics[0].metrics[0].data
+    else {
+        panic!("export_request builds a gauge");
+    };
+    gauge.data_points = (0..metric_rows)
+        .map(|i| NumberDataPoint {
+            time_unix_nano: (ts_ns + i) as u64,
+            value: Some(NumberValue::AsDouble(3.0)),
+            ..Default::default()
+        })
+        .collect();
+    let logs = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                log_records: (0..log_rows)
+                    .map(|i| LogRecord {
+                        time_unix_nano: (ts_ns + i) as u64,
+                        body: Some(AnyValue {
+                            value: Some(AnyValueVariant::StringValue("held".to_string())),
+                        }),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    for (path, body) in [
+        ("/v1/metrics", metrics.encode_to_vec()),
+        ("/v1/logs", logs.encode_to_vec()),
+    ] {
+        let response = reqwest::Client::new()
+            .post(format!("http://{}{path}", running.http_addr))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/x-protobuf")
+            .header("x-ravel-ingest-mode", "buffered")
+            .body(body)
+            .send()
+            .await
+            .expect("buffered export request succeeds");
+        assert_eq!(response.status(), 200, "{path}");
+    }
+}
+
+/// The lines of the subscriber installed on this thread, where a
+/// `#[tokio::test]` runtime runs `Running::shutdown`.
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl CapturedLog {
+    fn install(&self) -> tracing::subscriber::DefaultGuard {
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(self.clone())
+                .with_max_level(tracing::Level::ERROR)
+                .with_ansi(false)
+                .finish(),
+        )
+    }
+
+    fn overrun_lines(&self) -> Vec<String> {
+        String::from_utf8(self.0.lock().expect("log buffer lock").clone())
+            .expect("log bytes are utf-8")
+            .lines()
+            .filter(|line| line.contains("shutdown_overrun"))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+impl io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .expect("log buffer lock")
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for CapturedLog {
+    type Writer = CapturedLog;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// `rows` lost to a shutdown overrun, nothing to any other cause, and nothing
+/// left unwritten.
+fn only_overrun(rows: u64) -> AckedRowsSnapshot {
+    AckedRowsSnapshot {
+        lost_by_cause: AckedLossCause::ALL.map(|cause| {
+            if cause == AckedLossCause::ShutdownOverrun {
+                rows
+            } else {
+                0
+            }
+        }),
+        unwritten: 0,
     }
 }
 
@@ -453,11 +572,18 @@ async fn shutdown_timeout_during_ingest_flush_warns_records_may_not_be_durable()
 /// assertion still passes (a false negative for THIS test alone) but
 /// `drain_overrun_counter_stays_zero_on_a_clean_drain` below then observes 1
 /// instead of 0, which is how that mutation is actually caught.
+///
+/// The rows the overrun leaves behind are counted too (ADR-5479 decision 5):
+/// buffered rows of two signals, in different numbers, move under
+/// `shutdown_overrun` with one ERROR line each, and spans, which have none, get
+/// no line.
 #[tokio::test]
 async fn drain_overrun_counter_increments_exactly_once_on_a_real_overrun() {
     let _overrun_guard = DRAIN_OVERRUN_TEST_LOCK.lock().await;
 
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+    const METRIC_ROWS: i64 = 3;
+    const LOG_ROWS: i64 = 5;
 
     let faults = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
     let store: Arc<dyn ObjectStoreBackend> = faults.clone();
@@ -465,22 +591,24 @@ async fn drain_overrun_counter_increments_exactly_once_on_a_real_overrun() {
         config.shutdown_timeout = SHUTDOWN_TIMEOUT;
     })
     .await;
-    let base = format!("http://{}", running.http_addr);
-    let client = reqwest::Client::new();
+    send_buffered_rows(&running, METRIC_ROWS, LOG_ROWS).await;
+    let acked = running.acked_row_handles();
+    let waiting = |rows: i64| AckedRowsSnapshot {
+        unwritten: rows as u64,
+        ..Default::default()
+    };
+    assert_eq!(
+        acked.snapshots(),
+        [
+            (Signal::Metrics, waiting(METRIC_ROWS)),
+            (Signal::Logs, waiting(LOG_ROWS)),
+            (Signal::Spans, waiting(0)),
+        ]
+    );
+    let log = CapturedLog::default();
+    let _subscriber = log.install();
 
-    let request = export_request("held_metric", "demo", 3.0, now_ns());
-    let response = client
-        .post(format!("{base}/v1/metrics"))
-        .header("authorization", format!("Bearer {TOKEN}"))
-        .header("content-type", "application/x-protobuf")
-        .header("x-ravel-ingest-mode", "buffered")
-        .body(request.encode_to_vec())
-        .send()
-        .await
-        .expect("buffered export request succeeds");
-    assert_eq!(response.status(), 200, "buffered export should be accepted");
-
-    let gate = faults.hold(Op::Put, Some(metrics_l0_prefix()), Occurrence::Always);
+    let gate = faults.hold(Op::Put, Some("/l0/".to_string()), Occurrence::Always);
 
     let before = ravel_server::drain_overrun_total();
     let err = running
@@ -497,6 +625,24 @@ async fn drain_overrun_counter_increments_exactly_once_on_a_real_overrun() {
         1,
         "a real overrun must increment the counter by exactly 1, before={before} after={after}"
     );
+    assert_eq!(
+        acked.snapshots(),
+        [
+            (Signal::Metrics, only_overrun(METRIC_ROWS as u64)),
+            (Signal::Logs, only_overrun(LOG_ROWS as u64)),
+            (Signal::Spans, only_overrun(0)),
+        ]
+    );
+    let lines = log.overrun_lines();
+    assert_eq!(lines.len(), 2, "one line per signal with rows: {lines:#?}");
+    for (line, signal, rows) in [
+        (&lines[0], "signal=Metrics", "rows=3"),
+        (&lines[1], "signal=Logs", "rows=5"),
+    ] {
+        for part in ["ERROR", signal, "cause=\"shutdown_overrun\"", rows] {
+            assert!(line.contains(part), "{part} missing: {line}");
+        }
+    }
 
     for id in gate.held() {
         assert!(gate.release(id), "releasing a held call must succeed");
@@ -605,12 +751,22 @@ async fn the_drain_is_not_cut_off_before_the_shutdown_timeout() {
 /// on every drain, this clean one included; a test that only checked the
 /// overrun case at 1 would pass against that mutation too, since 1 - 0 = 1
 /// either way if this test did not also assert 0 here.
+///
+/// It drains buffered rows of two signals, so it also pins the clean side of
+/// the acknowledged-row count (ADR-5479 decision 5): the rows are written, none
+/// is counted as lost, and the counters `shutdown` holds across the drain do
+/// not keep a router from sending `Shutdown` to its shards.
 #[tokio::test]
 async fn drain_overrun_counter_stays_zero_on_a_clean_drain() {
     let _overrun_guard = DRAIN_OVERRUN_TEST_LOCK.lock().await;
 
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
     let running = start_server(store.clone(), Mode::Gateway, None).await;
+    send_buffered_rows(&running, 3, 5).await;
+    let acked = running.acked_row_handles();
+    let joined = running.shard_actors_joined_handle();
+    let log = CapturedLog::default();
+    let _subscriber = log.install();
 
     let before = ravel_server::drain_overrun_total();
     running.shutdown().await.expect("graceful shutdown");
@@ -621,6 +777,19 @@ async fn drain_overrun_counter_stays_zero_on_a_clean_drain() {
         0,
         "a clean drain must not increment the overrun counter, before={before} after={after}"
     );
+    assert!(
+        joined.load(Ordering::SeqCst),
+        "every shard must receive Shutdown: a held handle kept a router alive"
+    );
+    assert_eq!(
+        acked.snapshots(),
+        [
+            (Signal::Metrics, only_overrun(0)),
+            (Signal::Logs, only_overrun(0)),
+            (Signal::Spans, only_overrun(0)),
+        ]
+    );
+    assert_eq!(log.overrun_lines(), Vec::<String>::new());
 }
 
 /// Readiness flips to 503 before the first listener closes: a probe issued
