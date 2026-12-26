@@ -114,6 +114,13 @@ jobs:
       # agents_area, mcp_area and promql_area the same way.
       flight_sql_area: ${{ steps.check.outputs.flight_sql_area }}
       mcp_area: ${{ steps.check.outputs.mcp_area }}
+      # prose_only skips doc-scripts-suite, compat-tests and the self-tests in
+      # doc-scripts-rest (ADR-0053, prose fast path amendment). Narrower than
+      # docs_only: only added or edited .md and .svg files outside formal/, and
+      # none that something it skips reads, per scripts/ci-prose-gate.tsv.
+      # Anything but `true`, the empty output of a failed job included, runs
+      # everything.
+      prose_only: ${{ steps.check.outputs.prose_only }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -121,11 +128,12 @@ jobs:
           persist-credentials: false
       - id: check
         run: |
-          # Emit all ten outputs from a single point so no code path forgets
+          # Emit all eleven outputs from a single point so no code path forgets
           # one. $1 is docs_only; $2..$5 are the four Rust area flags in output
           # order (server_or_operator, sql_area, promql_area, object_store_area);
           # $6 is formal_area; $7 is agents_area; $8 is sdk_area; $9 is
-          # flight_sql_area; $10 is mcp_area.
+          # flight_sql_area; $10 is mcp_area; $11 is prose_only, false when
+          # left out.
           emit() {
             {
               echo "docs_only=$1"
@@ -138,7 +146,25 @@ jobs:
               echo "sdk_area=$8"
               echo "flight_sql_area=$9"
               echo "mcp_area=${10}"
+              echo "prose_only=${11:-false}"
             } >> "$GITHUB_OUTPUT"
+          }
+          # Prints true when the change from $1 to $2 is prose that nothing
+          # gated on prose_only reads, else false. A push to main, and any
+          # error, is false. --no-renames, so a script renamed to .md shows as
+          # a deletion.
+          prose_only() {
+            local delta answer
+            case "$GITHUB_EVENT_NAME" in
+              pull_request | merge_group) ;;
+              *) echo false; return 0 ;;
+            esac
+            if ! delta=$(git diff --no-renames --name-status "$1" "$2") ||
+              ! answer=$(python3 scripts/guards/check-ci-prose-gate.py --prose-only <<< "$delta"); then
+              echo "::warning::could not decide prose_only, running everything" >&2
+              answer=false
+            fi
+            if [ "$answer" = true ]; then echo true; else echo false; fi
           }
           # A merge_group run (the GitHub merge queue, ADR-0053 D1) narrows
           # like a pull request, against merge_group.base_sha (ADR-0053 queue
@@ -185,8 +211,9 @@ jobs:
           # model or config under formal/, or the TLA+ harness. No compiling job
           # runs; the tla lane still runs when formal_area is true.
           if ! echo "$changed" | grep -qvE '\.(md|svg)$|^formal/|^scripts/check-tla\.sh$'; then
-            echo "::notice::docs/formal-only change, skipping compiling jobs"
-            emit true false false false false "$formal_area" false false false false
+            prose=$(prose_only "$merge_base" "${{ github.sha }}")
+            echo "::notice::docs/formal-only change, skipping compiling jobs (prose_only=$prose)"
+            emit true false false false false "$formal_area" false false false false "$prose"
             exit 0
           fi
           # Markdown a Rust test or include_str! reads, plus the five normative
@@ -234,8 +261,9 @@ jobs:
             # skipped also concludes success, and so do its collectors (check,
             # sql, flight-sql, features, tla, coverage), so these are the jobs
             # that do the work. lint and check-shard stand for every job gated
-            # on docs_only alone.
-            local want="lint check-shard"
+            # on docs_only alone. compat-tests, and every doc-scripts-suite leg
+            # below, stand for what prose_only skips.
+            local want="lint check-shard compat-tests"
             if [ "$2" = true ]; then want+=" sql-shard"; fi
             if [ "$3" = true ]; then want+=" promql-difftest"; fi
             if [ "$4" = true ]; then want+=" object-store-contract"; fi
@@ -247,7 +275,7 @@ jobs:
             if [ "$1" = true ] && [ "$LABEL_K8S" = true ]; then want+=" k8s-integration"; fi
             if [ "$LABEL_COVERAGE" = true ]; then want+=" coverage-shard"; fi
             local repo_api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
-            local base head_bases anchor_bases runs run anchor result delta rc formal
+            local base head_bases anchor_bases runs run anchor result delta rc formal prose
             # The runs API names a run's branch, not its pull request or the
             # base it tested. So no reuse when another pull request ever used
             # this branch, or when this one was pointed at another base. A full
@@ -309,15 +337,20 @@ jobs:
               jq -e '.total_count == (.jobs | length)' "$RUNNER_TEMP/reuse.json" > /dev/null || return 1
               # A matrix leg is "name (leg)"; a skipped matrix is the bare name.
               if jq -e --arg want "$want" '
-                  .jobs as $jobs | $want | split(" ") | all(. as $w | $jobs | any(
+                  .jobs as $jobs | ($want | split(" ") | all(. as $w | $jobs | any(
                     (.name == $w or (.name | startswith($w + " (")))
-                    and .conclusion == "success"))' "$RUNNER_TEMP/reuse.json" > /dev/null; then
+                    and .conclusion == "success")))
+                  and (["metricsbench", "clickbench-kit", "investigations"]
+                    | all(. as $leg | $jobs | any(
+                      .name == "doc-scripts-suite (\($leg))" and .conclusion == "success")))
+                  ' "$RUNNER_TEMP/reuse.json" > /dev/null; then
                 formal=true
                 rc=0
                 grep -qE "$formal_paths" <<< "$delta" || rc=$?
                 if [ "$rc" -eq 1 ]; then formal=false; fi
-                echo "::notice::only prose changed since $anchor, whose run $run passed ($want); skipping compiling jobs"
-                emit true false false false false "$formal" false false false false
+                prose=$(prose_only "$anchor" "$HEAD_SHA")
+                echo "::notice::only prose changed since $anchor, whose run $run passed ($want doc-scripts-suite); skipping compiling jobs (prose_only=$prose)"
+                emit true false false false false "$formal" false false false false "$prose"
                 return 0
               fi
               # That run skipped a needed lane, as a run that reused an earlier
@@ -471,15 +504,19 @@ jobs:
   #     broken into always-passing fails here rather than going quiet.
   # All exit non-zero on drift/failure, which fails this job.
   #
-  # Deliberately not gated on docs_only and not `needs: changes`: it uses no
-  # cargo toolchain and no build, so it is seconds either way, and the
-  # doc-drift target it guards lives under docs/ -- a docs-only PR that edits
-  # docs/query-engine.md must still be checked, which a docs_only skip would
-  # miss. It is one lightweight runner, not a workspace compile.
+  # The job itself runs on every change: the doc-drift target it guards lives
+  # under docs/, so a docs-only PR that edits docs/query-engine.md must still
+  # be checked. On prose_only it skips the steps that carry that `if:`: they
+  # test a script, or scan Rust sources, and read no document but those in
+  # their row of scripts/ci-prose-gate.tsv. A step that checks documents, the
+  # changelog or the pull request always runs.
   #
   # Split in three (issue #4375): this job, the doc-scripts-suite matrix for
   # the three slow suites, and the required check `doc-scripts` after them.
   doc-scripts-rest:
+    needs: changes
+    # Without a status function a failed `changes` job would skip this one.
+    if: ${{ !cancelled() }}
     # The guard only reads the checkout; nothing here needs write scope.
     permissions:
       contents: read
@@ -499,6 +536,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Supply-chain pin check cases (issue #1720)
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash deploy/metricsbench/tests/every_comparator_pins_an_image_digest.test.sh
       - name: Supply-chain pin check (issue #1310)
         run: deploy/metricsbench/tests/every_comparator_pins_an_image_digest.sh
@@ -522,15 +560,18 @@ jobs:
       # only in k8s-nightly.yml, and a parser that never matches would first
       # show up there as a nightly failure with the wrong cause.
       - name: Chaos-lane helper cases (issue #534)
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/chaos/lib.test.sh
       # The agents chaos script's assertions on canned figures; the script
       # itself runs only in k8s-nightly.yml's agents-chaos job.
       - name: Agents chaos assertion cases (issue #3363)
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/chaos/agents-replace-worker.test.sh
       # The ADR-4314 replicas-handover check's own assertion logic, against a
       # stubbed kubectl; the check itself runs only in k8s-integration and
       # k8s-nightly against a real apiserver (issue #4324).
       - name: ADR-4314 replicas-handover check cases (issue #4324)
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/kind-autoscaling-check.test.sh
       # The opt-in sample-PGO script's cases (ADR-4523 decision 4), against
       # stub perf, llvm-profgen, llvm-profdata, rustc, cargo, git and uname;
@@ -566,8 +607,10 @@ jobs:
       - name: Format-version doc consistency (issue #531)
         run: python3 scripts/check_format_version_docs.py
       - name: Test-hygiene guard cases
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/guards/check-test-hygiene.test.sh
       - name: Test-hygiene guard (issue #778)
+        if: needs.changes.outputs.prose_only != 'true'
         run: scripts/guards/check-test-hygiene.sh
       # No local gate compiles .github/, so a workflow added without a
       # top-level permissions floor is invisible until it runs on main with
@@ -610,15 +653,18 @@ jobs:
       # A green run only takes the clean-create path, so the retry
       # classification is covered by these cases or not at all (issue #2036).
       - name: CI bucket-create cases (issue #2036)
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/ci-create-bucket.test.sh
       # The green contract job takes only the behaved path against RustFS, so
       # the helper's refusals are covered by these cases (issue #2672).
       - name: verify-protection negative-path helper cases (issue #2672)
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/ci-verify-protection-cases.test.sh
       # A filter that stopped matching the service container would surface in
       # the demo as a timeout three minutes later instead of the real exit code
       # (issue #2308).
       - name: Demo createbucket container-filter cases (issue #2308)
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/demo.test.sh
 
       # An ADR amendment sometimes claims it updated other places in the same
@@ -672,6 +718,7 @@ jobs:
       # The supply-chain job runs the Cargo.lock downgrade guard itself; its
       # cases need git alone and run here.
       - name: Cargo.lock downgrade guard cases (issue #4595)
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/guards/check-lockfile-downgrade.test.sh
       # A change to an RLOG, RSPAN or RSEG reader version must ship a
       # changelog fragment naming every signal that format carries (issue
@@ -687,6 +734,13 @@ jobs:
       # that reuses a result skips.
       - name: Green-run reuse cases
         run: bash scripts/guards/ci-reuse-green-run.test.sh
+      # Every step below and above that skips on prose_only has a row in
+      # scripts/ci-prose-gate.tsv, and no file it uses names a document outside
+      # that row. Never gated itself. Cases first, same reason as the others.
+      - name: Prose gate cases (issue #5541)
+        run: bash scripts/guards/check-ci-prose-gate.test.sh
+      - name: Prose gate list matches the workflow (issue #5541)
+        run: python3 scripts/guards/check-ci-prose-gate.py
       # Changelog fragments under changelog.d/ are folded into CHANGELOG.md
       # before a release tag is cut (issue #2323). Validating them here makes
       # a malformed fragment fail at its pull request, not at release time.
@@ -737,6 +791,7 @@ jobs:
       # #2528). Other profiles are tuned for test speed; this pins the one the
       # shipping Dockerfile builds on. Cases first, same reason as above.
       - name: Release-profile guard cases (issue #2528)
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/guards/check-release-profile.test.sh
       - name: Release-profile guard (issue #2528)
         run: bash scripts/guards/check-release-profile.sh
@@ -781,6 +836,7 @@ jobs:
       # ran in no job until now, which is how it went stale and non-hermetic
       # without anything noticing.
       - name: pr-review-status.sh cases
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/pr-review-status.test.sh
       # Requires lsof, which is what reads a process cwd and is the entire
       # scoping property; the guard refuses to run without it. If this step
@@ -791,8 +847,10 @@ jobs:
       # the other bash-only guard suites and runs once here rather than once
       # per area in the tla-models matrix.
       - name: check-tla.sh self-test
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/check-tla.test.sh
       - name: Disk-watchdog guard cases
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/guards/disk-watchdog.test.sh
       # Same reason as the two above: a guard suite that runs in no job is
       # decorative from the day it lands. Bash and coreutils only, and it
@@ -809,6 +867,7 @@ jobs:
       # Fixture git repositories with a main and a forked branch; git only,
       # no network (issue #2811).
       - name: Post-fork struct literal and call site guard cases
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/guards/assert-struct-literals-current.test.sh
       - name: Clean authorship guard cases
         run: bash scripts/guards/assert-clean-authorship.test.sh
@@ -824,8 +883,10 @@ jobs:
       # against stubbed `gh` (and, for the pre-push hook, real local
       # repositories), so they need no toolchain and no network.
       - name: Epic orchestrator cases (state, resume, reconcile)
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/tests/epic-orchestrator.test.sh
       - name: Duplicate-dispatch guard cases
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/tests/assert-no-duplicate-dispatch.test.sh
       # The dispatch chokepoint. Its refusals are the only thing standing
       # between a hurried session and a second task on a ticket someone is
@@ -839,6 +900,7 @@ jobs:
       - name: Verify-dispatch gate cases
         run: bash scripts/tests/verify-dispatch-gates-with-gates.test.sh
       - name: Green-before-merge guard cases
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/tests/assert-green-head.test.sh
       - name: Destructive pre-push hook cases
         run: bash scripts/tests/pre-push-destructive.test.sh
@@ -847,6 +909,7 @@ jobs:
       # regression in it would have been found by a session hitting it, not
       # by CI. Needs node, which this runner already has.
       - name: PreToolUse guard cases
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash .claude/guards/pretooluse.test.sh
       # Issue #1834. These five ran in no job: each was green locally from the
       # day it landed and proved nothing, and flag-doc-guard.test.sh had in
@@ -857,6 +920,7 @@ jobs:
       # above does -- both survive a runner image change only while it ships
       # node, and that is worth knowing in one place rather than implied.
       - name: Epic-status nudge cases (needs node)
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash .claude/guards/epic-status-nudge.test.sh
       - name: Disk-reap cases
         run: bash scripts/disk-reap.test.sh
@@ -864,6 +928,7 @@ jobs:
       - name: Brig host script cases
         run: bash scripts/brig.test.sh
       - name: Make-reference cases
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash benchmarks/clickbench/parquet/make-reference.test.sh
       - name: Reproduce-figure cases
         run: bash scripts/reproduce-figure.test.sh
@@ -873,6 +938,7 @@ jobs:
       - name: Scoped gate selection cases (issue #2877)
         run: bash scripts/gates.test.sh
       - name: Fleet-result-merge squash and shape-guard cases
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/tests/fleet-result-merge-squash.test.sh
       - name: Fresh-box launcher cases
         run: bash scripts/bench/fresh-box.test.sh
@@ -886,6 +952,7 @@ jobs:
       # somebody remembers. This asserts every tracked *.test.sh is named in
       # some workflow.
       - name: Orphan-suite guard cases (issue #1834)
+        if: needs.changes.outputs.prose_only != 'true'
         run: bash scripts/tests/check-test-suites-run.test.sh
       - name: Every shell test suite runs somewhere (issue #1834)
         run: bash scripts/guards/check-test-suites-run.sh
@@ -894,8 +961,12 @@ jobs:
 
   # The three slow suites of the doc-scripts check, one runner each. They
   # stub every tool and read no git history. One cap for all legs: the
-  # budget guard pools matrix legs under the job key.
+  # budget guard pools matrix legs under the job key. Skipped on prose_only;
+  # the documents these suites read are in scripts/ci-prose-gate.tsv. A new leg
+  # also goes into reuse_green_run's list in `changes`.
   doc-scripts-suite:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.prose_only != 'true' }}
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -948,9 +1019,11 @@ jobs:
           esac
 
   # The required check, under the name the protect-main ruleset lists. Same
-  # shape as `check`: a skipped required check passes, so it always runs.
+  # shape as `check`: a skipped required check passes, so it always runs. The
+  # suites may be skipped for one reason, prose_only from a `changes` job that
+  # succeeded.
   doc-scripts:
-    needs: [doc-scripts-rest, doc-scripts-suite]
+    needs: [changes, doc-scripts-rest, doc-scripts-suite]
     if: always()
     permissions:
       contents: read
@@ -961,11 +1034,17 @@ jobs:
     steps:
       - name: Decide the doc-scripts lane
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          PROSE_ONLY: ${{ needs.changes.outputs.prose_only }}
           REST_RESULT: ${{ needs.doc-scripts-rest.result }}
           SUITE_RESULT: ${{ needs.doc-scripts-suite.result }}
         run: |
-          echo "doc-scripts-rest=$REST_RESULT doc-scripts-suite=$SUITE_RESULT"
-          if [ "$REST_RESULT" != "success" ] || [ "$SUITE_RESULT" != "success" ]; then
+          echo "changes=$CHANGES_RESULT prose_only=$PROSE_ONLY doc-scripts-rest=$REST_RESULT doc-scripts-suite=$SUITE_RESULT"
+          want_suite=success
+          if [ "$CHANGES_RESULT" = "success" ] && [ "$PROSE_ONLY" = "true" ]; then
+            want_suite=skipped
+          fi
+          if [ "$REST_RESULT" != "success" ] || [ "$SUITE_RESULT" != "$want_suite" ]; then
             echo "::error::doc-scripts is not green"
             exit 1
           fi
@@ -1367,10 +1446,12 @@ jobs:
   # is excluded from the workspace so the format-drill window never reaches a
   # workspace build, which also means no other job compiles, lints or tests
   # it. The released-binary fence drill needs the v0.33.0 assets and runs by
-  # hand; its decision logic runs here on recorded key lists. No `if:` and no
-  # `needs:`, so the job reports on every pull request and merge-queue entry
-  # and can be a required check.
+  # hand; its decision logic runs here on recorded key lists. Runs on every
+  # change but prose_only; the documents its crates name are in
+  # scripts/ci-prose-gate.tsv.
   compat-tests:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.prose_only != 'true' }}
     permissions:
       contents: read
     runs-on: ubuntu-latest

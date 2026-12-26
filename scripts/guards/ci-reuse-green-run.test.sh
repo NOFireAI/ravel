@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Cases for reuse_green_run, the function in the `check` step of ci.yml's
-# `changes` job that lets a push of prose to a pull request stand on that pull
-# request's last green run. Add a case here before changing a rule.
+# Cases for the `check` step of ci.yml's `changes` job: reuse_green_run, which
+# lets a push of prose to a pull request stand on that pull request's last green
+# run, and the prose_only output, which skips the script suites. The last
+# section covers the `doc-scripts` job, which judges those skips. Add a case
+# here before changing a rule.
 #
-# The step's script is read from ci.yml, so these run what CI runs. The
+# The scripts are read from ci.yml, so these run what CI runs. The
 # repository is a throwaway, and a stub `curl` on PATH serves the GitHub API
 # from fixture files and records every call. Needs git and jq.
 #
@@ -100,7 +102,9 @@ jobs() {
   shift
   for spec in lint "check-shard (1)" "check-shard (2)" "sql-shard (endpoints, 1/2)" \
     "flight-sql-shard (1)" features-agents features-mcp promql-difftest \
-    object-store-contract "tla-models (commit)" sdk supply-chain \
+    object-store-contract "tla-models (commit)" sdk supply-chain compat-tests \
+    doc-scripts-rest "doc-scripts-suite (metricsbench)" \
+    "doc-scripts-suite (clickbench-kit)" "doc-scripts-suite (investigations)" \
     check sql flight-sql features tla coverage doc-scripts; do
     printf '%s=success\n' "${spec}"
   done >"${TMP}/jobs.txt"
@@ -117,7 +121,8 @@ jobs() {
 reused_jobs() {
   jobs "$1" lint=skipped check-shard=skipped sql-shard=skipped flight-sql-shard=skipped \
     features-agents=skipped features-mcp=skipped promql-difftest=skipped \
-    object-store-contract=skipped tla-models=skipped sdk=skipped supply-chain=skipped
+    object-store-contract=skipped tla-models=skipped sdk=skipped supply-chain=skipped \
+    compat-tests=skipped doc-scripts-suite=skipped
 }
 
 pulls() { printf '%s\n' "$@" | jq -s 'map({number: .})' >"${API}/pulls.json"; }
@@ -147,12 +152,19 @@ g config commit.gpgsign false
 mkdir -p "${R}/scripts/guards" "${R}/crates/ravel-types/src"
 cp "${REPO}/scripts/guards/check-ci-lane-areas.sh" "${R}/scripts/guards/"
 cp "${REPO}/scripts/ci-lane-areas.tsv" "${R}/scripts/"
+cp "${REPO}/scripts/guards/check-ci-prose-gate.py" "${R}/scripts/guards/"
+cp "${REPO}/scripts/ci-prose-gate.tsv" "${R}/scripts/"
 # A document a Rust source names and the workflow's list does not.
 echo 'const DOC: &str = "docs/named-by-a-test.md";' >"${R}/crates/ravel-types/src/lib.rs"
 seq 60 >"${R}/seq.txt"
 mkdir -p "${R}/crates/ravel-sql/src"
 mv "${R}/seq.txt" "${R}/crates/ravel-sql/src/lib.rs"
-BASE="$(change docs/adrs/1-a.md docs/adrs/2-b.md docs/named-by-a-test.md \
+# The runbook is one kit.test.sh reads, the README one searchbench.test.sh does.
+RUNBOOK=docs/internal/clickbench-aws-runbook.md
+seq 60 | sed 's/^/runbook /' >"${R}/runbook.txt"
+mkdir -p "${R}/docs/internal"
+mv "${R}/runbook.txt" "${R}/${RUNBOOK}"
+BASE="$(change benchmarks/searchbench/README.md docs/adrs/1-a.md docs/adrs/2-b.md docs/named-by-a-test.md \
   docs/guides/caching.md docs/ingest.md docs/diagrams/a.svg formal/tla/commit/notes.md)"
 SQL=crates/ravel-sql/src/lib.rs
 CODE="$(change "${SQL}")"
@@ -167,15 +179,17 @@ MAIN2="$(change crates/ravel-types/src/new.rs)"
 #
 # reuse: docs_only=true, and the notice names the green run. docs: docs_only
 # is true through the whole-pull-request filter, with no API call. full: the
-# lanes run. FORMAL=<true|false> also checks formal_area, and CALLS=0 that
-# the API was never called.
+# lanes run. FORMAL=<true|false> also checks formal_area, PROSE=<true|false>
+# prose_only, and CALLS=0 that the API was never called. prose_only is never
+# true without docs_only.
 expect() {
-  local name="$1" want="$2" event="$3" base="$4" head="$5" sha rc=0 got formal=""
+  local name="$1" want="$2" event="$3" base="$4" head="$5" sha rc=0 got formal="" prose=""
   local calls="" bad="" arg extra=()
   shift 5
   for arg in "$@"; do
     case "${arg}" in
       FORMAL=*) formal="${arg#*=}" ;;
+      PROSE=*) prose="${arg#*=}" ;;
       CALLS=*) calls="${arg#*=}" ;;
       *) extra+=("${arg}") ;;
     esac
@@ -208,13 +222,19 @@ expect() {
     if grep -q 'only prose changed since' "${TMP}/log"; then got=reuse; fi
   fi
   [[ "${rc}" -eq 0 ]] || bad="exit ${rc}"
-  [[ "$(wc -l <"${TMP}/output")" -eq 10 ]] || bad="${bad} not ten outputs"
+  [[ "$(wc -l <"${TMP}/output")" -eq 11 ]] || bad="${bad} not eleven outputs"
   [[ "${got}" == "${want}" ]] || bad="${bad} got ${got}, wanted ${want}"
   if [[ -n "${formal}" ]] && ! grep -q "^formal_area=${formal}\$" "${TMP}/output"; then
     bad="${bad} formal_area is not ${formal}"
   fi
+  if [[ -n "${prose}" ]] && ! grep -q "^prose_only=${prose}\$" "${TMP}/output"; then
+    bad="${bad} prose_only is not ${prose}"
+  fi
+  if [[ "${got}" == full ]] && ! grep -q '^prose_only=false$' "${TMP}/output"; then
+    bad="${bad} prose_only is not false on a full run"
+  fi
   # A reused result must turn on no lane but tla.
-  if [[ "${got}" == reuse ]] && grep -v '^docs_only=\|^formal_area=' "${TMP}/output" | grep -q '=true$'; then
+  if [[ "${got}" == reuse ]] && grep -v '^docs_only=\|^formal_area=\|^prose_only=' "${TMP}/output" | grep -q '=true$'; then
     bad="${bad} a reused result turned a lane on"
   fi
   if [[ "${calls}" == 0 && -s "${API}/calls" ]]; then bad="${bad} called the API"; fi
@@ -239,7 +259,7 @@ reset() {
 reset
 
 # FLIP: make reuse_green_run `return 1` at its top.
-pr "docs push after green" reuse "${DOC1}" FORMAL=false
+pr "docs push after green" reuse "${DOC1}" FORMAL=false PROSE=true
 if grep -q '^runs .*branch=topic' "${API}/calls" && grep -q '^pulls .*head=o:topic' "${API}/calls"; then
   printf 'ok    the lookups name the head branch\n'
   passes=$((passes + 1))
@@ -260,7 +280,62 @@ pr "closed and reopened" full "${DOC1}" EVENT_ACTION=reopened CALLS=0
 pr "re-run of all jobs" full "${DOC1}" GITHUB_RUN_ATTEMPT=2 CALLS=0
 at "${BASE}"
 X="$(change docs/adrs/1-a.md)"
-pr "whole pull request is docs: the older filter decides" docs "${X}" CALLS=0
+pr "whole pull request is docs: the older filter decides" docs "${X}" CALLS=0 PROSE=true
+
+# --- prose_only on a whole change ---
+
+expect "a queue group of prose" docs merge_group "${BASE}" "${X}" CALLS=0 PROSE=true
+# FLIP: drop the GITHUB_EVENT_NAME test in prose_only.
+expect "a push of prose to main runs every suite" docs push "${BASE}" "${X}" CALLS=0 PROSE=false
+at "${BASE}"
+X="$(change docs/adrs/1-a.md crates/ravel-types/src/lib.rs)"
+expect "a queue group of prose and one source file" full merge_group "${BASE}" "${X}"
+runs
+pr "a pull request of prose and one source file" full "${X}"
+reset
+for f in formal/tla/commit/M.tla scripts/check-tla.sh formal/tla/commit/notes.md; do
+  at "${BASE}"
+  X="$(change docs/adrs/1-a.md "${f}")"
+  pr "prose and ${f}" docs "${X}" FORMAL=true PROSE=false
+done
+# FLIP: drop the runbook from kit.test.sh's row in scripts/ci-prose-gate.tsv.
+at "${BASE}"
+X="$(change docs/adrs/1-a.md "${RUNBOOK}")"
+pr "a document a suite reads" docs "${X}" PROSE=false
+expect "a document a suite reads, in the queue" docs merge_group "${BASE}" "${X}" PROSE=false
+at "${BASE}"
+X="$(change benchmarks/searchbench/README.md)"
+pr "a document in a suite's own directory" docs "${X}" PROSE=false
+at "${BASE}"
+g rm -q docs/adrs/2-b.md
+g commit -qm "delete a document"
+pr "a deleted document" docs "$(g rev-parse HEAD)" PROSE=false
+# docs_only follows renames, so it sees one new .md here. prose_only does not:
+# --no-renames shows the deletion, and an R line would be refused as well.
+at "${BASE}"
+g mv scripts/guards/check-ci-lane-areas.sh docs/adrs/3-c.md
+g commit -qm "rename a script to .md"
+pr "a script renamed to .md" docs "$(g rev-parse HEAD)" PROSE=false
+at "${BASE}"
+ln -s 1-a.md "${R}/docs/adrs/4-d.md"
+g add -A
+g commit -qm "add a link"
+g rm -q docs/adrs/1-a.md
+ln -s 2-b.md "${R}/docs/adrs/1-a.md"
+g add -A
+g commit -qm "a document becomes a link"
+pr "a document replaced by a link" docs "$(g rev-parse HEAD)" PROSE=false
+# FLIP: answer true when the script fails.
+at "${BASE}"
+X="$(change docs/adrs/1-a.md)"
+cat >"${TMP}/bin/python3" <<'EOF'
+#!/usr/bin/env bash
+echo true
+exit 70
+EOF
+chmod +x "${TMP}/bin/python3"
+pr "the prose check cannot run" docs "${X}" PROSE=false
+rm "${TMP}/bin/python3"
 
 # --- finding the green run ---
 
@@ -304,6 +379,19 @@ jobs 1 sql-shard=skipped
 pr "green run skipped a lane this head needs" full "${DOC1}"
 jobs 1 object-store-contract=skipped sdk=skipped tla-models=skipped
 pr "green run skipped only lanes this head does not need" reuse "${DOC1}"
+# FLIP: drop compat-tests from want, or one leg from reuse_green_run's list.
+jobs 1 compat-tests=skipped
+pr "green run skipped compat-tests" full "${DOC1}"
+jobs 1 compat-tests=failure
+pr "green run in which compat-tests failed" full "${DOC1}"
+for leg in metricsbench clickbench-kit investigations; do
+  jobs 1 "doc-scripts-suite (${leg})=failure"
+  pr "green run in which the ${leg} suite failed" full "${DOC1}"
+  jobs 1 "doc-scripts-suite (${leg})=skipped"
+  pr "green run skipped the ${leg} suite" full "${DOC1}"
+done
+jobs 1 doc-scripts-suite=skipped
+pr "green run skipped every suite" full "${DOC1}"
 jobs 1
 jq '.total_count += 1' "${API}/jobs-1.json" >"${TMP}/x" && mv "${TMP}/x" "${API}/jobs-1.json"
 pr "job list is incomplete" full "${DOC1}"
@@ -336,6 +424,20 @@ reset
 at "${CODE}"
 X="$(change docs/adrs/1-a.md "${SQL}")"
 pr "docs and code" full "${X}"
+# The relevant change is the one since the green run, not the pull request.
+at "${CODE}"
+X="$(change docs/adrs/1-a.md "${RUNBOOK}")"
+pr "a document a suite reads, since the green run" reuse "${X}" PROSE=false
+at "${BASE}"
+Y="$(change "${SQL}" "${RUNBOOK}")"
+runs "1:${Y}"
+X="$(change docs/adrs/1-a.md)"
+pr "a document a suite reads, before the green run" reuse "${X}" PROSE=true
+reset
+at "${CODE}"
+g rm -q docs/adrs/2-b.md
+g commit -qm "delete a document"
+pr "a document deleted since the green run" reuse "$(g rev-parse HEAD)" PROSE=false
 # FLIP: drop docs/guides/caching.md from test_read_docs.
 at "${CODE}"
 X="$(change docs/guides/caching.md)"
@@ -349,7 +451,7 @@ X="$(change docs/ingest.md)"
 pr "normative document" full "${X}" FORMAL=true
 at "${CODE}"
 X="$(change formal/tla/commit/notes.md)"
-pr "prose under formal/ still runs tla" reuse "${X}" FORMAL=true
+pr "prose under formal/ still runs tla" reuse "${X}" FORMAL=true PROSE=false
 jobs 1 tla-models=skipped
 pr "prose under formal/, green run skipped tla" full "${X}" FORMAL=true
 reset
@@ -403,6 +505,65 @@ for name in all pulls events runs jobs; do
   pr "API answers 500 (${name})" full "${DOC1}" API_DOWN="${name}"
   pr "API answers malformed JSON (${name})" full "${DOC1}" API_GARBAGE="${name}"
 done
+
+# --- the legs reuse_green_run asks for are the matrix's ---
+
+asked="$(sed -n 's/^ *and (\["\(.*\)"\]$/\1/p' "${TMP}/step.sh" | sed 's/", "/ /g')"
+matrix="$(sed -n '/^  doc-scripts-suite:$/,/^    steps:$/s/^        suite: \[\(.*\)\]$/\1/p' "${WORKFLOW}" | sed 's/, / /g')"
+if [[ -n "${matrix}" && "${asked}" == "${matrix}" ]]; then
+  printf 'ok    reuse asks for every leg of the matrix\n'
+  passes=$((passes + 1))
+else
+  printf 'FAIL  reuse asks for every leg of the matrix: asks for "%s", matrix is "%s"\n' "${asked}" "${matrix}"
+  fails=$((fails + 1))
+fi
+
+# --- the doc-scripts job ---
+
+sed -n '/^      - name: Decide the doc-scripts lane$/,/^$/p' "${WORKFLOW}" \
+  | sed '1,/^        run: |$/d; s/^          //' >"${TMP}/decide.sh"
+if ! grep -q SUITE_RESULT "${TMP}/decide.sh"; then
+  echo "FAIL  no decision script in the doc-scripts job of ${WORKFLOW}"
+  exit 1
+fi
+
+# Every combination of results and output, against the rule: rest passed, and
+# the suites passed, or were skipped because a `changes` that succeeded said
+# prose_only. A suite that ran on prose_only means the gating is wrong.
+# FLIP: drop either half of the `if` that sets want_suite.
+combos=0
+wrong=0
+for changes in success failure cancelled skipped; do
+  for prose in true false "" True; do
+    for rest in success failure cancelled skipped; do
+      for suite in success failure cancelled skipped; do
+        want=1
+        if [[ "${rest}" == success ]]; then
+          if [[ "${changes}/${prose}" == success/true ]]; then
+            if [[ "${suite}" == skipped ]]; then want=0; fi
+          elif [[ "${suite}" == success ]]; then
+            want=0
+          fi
+        fi
+        got=0
+        CHANGES_RESULT="${changes}" PROSE_ONLY="${prose}" REST_RESULT="${rest}" \
+          SUITE_RESULT="${suite}" bash -e "${TMP}/decide.sh" >/dev/null 2>&1 || got=$?
+        combos=$((combos + 1))
+        if [[ "${got}" -ne "${want}" ]]; then
+          printf 'FAIL  doc-scripts: changes=%s prose_only=%s rest=%s suite=%s exits %s, wanted %s\n' \
+            "${changes}" "${prose}" "${rest}" "${suite}" "${got}" "${want}"
+          wrong=$((wrong + 1))
+        fi
+      done
+    done
+  done
+done
+if [[ "${combos}" -eq 256 && "${wrong}" -eq 0 ]]; then
+  printf 'ok    doc-scripts decides all 256 combinations\n'
+  passes=$((passes + 1))
+else
+  fails=$((fails + 1))
+fi
 
 printf '\n%d passed, %d failed\n' "${passes}" "${fails}"
 [[ "${fails}" -eq 0 ]]

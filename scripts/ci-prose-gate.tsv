@@ -1,0 +1,42 @@
+# What ci.yml skips when a change is prose alone (the changes job's prose_only
+# output), and what each of these reads. scripts/guards/check-ci-prose-gate.py
+# uses this list to answer prose_only and fails when it no longer matches.
+#
+# step: the script a gated step runs, or the job. documents: the documents its
+# files name, comma-separated, or -. inputs: the scripts and sources it uses; a
+# directory ends in / and counts every document under it as read. reason: why
+# prose outside those two columns cannot change its result, with the files it
+# reads as data alone: what a workflow or manifest names is not read by a step
+# that parses it.
+#
+# step	documents	inputs	reason
+deploy/metricsbench/tests/run.test.sh	docs/adrs/3694-long-range-metrics-exact-economics.md,docs/adrs/4146-series-level-key-index-for-metrics.md	deploy/metricsbench/,benchmarks/metrics/	runs the MetricsBench driver against stub tools and copies both directories; the launch cases archive HEAD into a tarball they do not open
+benchmarks/clickbench/kit/kit.test.sh	docs/internal/clickbench-aws-runbook.md	benchmarks/clickbench/	runs the ClickBench kit against stub tools; extracts the analysis script from the runbook
+benchmarks/searchbench/searchbench.test.sh	-	benchmarks/searchbench/	runs the Searchbench adapter against stub tools; greps the adapter's README
+benchmarks/searchbench/kit/kit.test.sh	-	benchmarks/searchbench/	runs the Searchbench kit against stub tools; greps the whole adapter tree
+scripts/compat/released-binary-drill.test.sh	docs/segment-format.md,docs/log-segment-format.md,docs/span-segment-format.md	scripts/compat/	runs the drill's decisions on recorded key lists; the documents are named in a docstring
+compat-tests	docs/segment-format.md,docs/log-segment-format.md,docs/span-segment-format.md,CHANGELOG.md	crates/ravel-compat-tests/,crates/ravel-segment/,crates/ravel-logseg/,crates/ravel-rspan/,crates/ravel-maintain/	builds and tests Rust; the documents are named in assertion messages and in the corpus's provenance record
+benchmarks/investigations/investigations.test.sh	docs/adrs/2707-exact-key-index-for-spans-and-logs.md,docs/adrs/2983-predicate-transfer-across-signal-joins.md,docs/adrs/3692-selective-investigations-logs-traces.md,docs/adrs/3939-key-index-day-seal.md,docs/catalog-and-mvcc.md,docs/internal/bench-reports.md	benchmarks/investigations/	re-evaluates a committed run; compares figures with the harness's README, two ADRs and the bench report
+deploy/metricsbench/tests/every_comparator_pins_an_image_digest.test.sh	-	deploy/metricsbench/tests/every_comparator_pins_an_image_digest.sh,deploy/metricsbench/tests/workflow_uses_refs.sh	mutates copies of two Dockerfiles, the workflows and actions, four compose files, run.sh and deploy/k8s; its directory scans take only .yml and .yaml files
+scripts/check-tla.test.sh	formal/tla/agents/traceability.md,formal/tla/catalog/traceability.md,formal/tla/commit/traceability.md,formal/tla/common/traceability.md,formal/tla/lifecycle/traceability.md,formal/tla/maintenance/traceability.md,formal/tla/resharding/traceability.md,antithesis/ingest-durability/README.md	scripts/check-tla.sh	fixture model areas; of the real tree it checks every area's traceability table with the Rust sources it cites, tla-nightly.yml, and the areas' .tsv and .cfg files; the README is a fixture's name
+scripts/chaos/lib.test.sh	-	scripts/chaos/	stub tools; reads by exact path the chaos scripts, k8s-nightly.yml, maintain.rs, gen_otlp_fixture.rs and two compose files
+.claude/guards/pretooluse.test.sh	AGENTS.md	.claude/guards/pretooluse.mjs,.claude/guards/agent-cli-nudges.json,scripts/pr-review-status.sh	JSON payloads on stdin; asks whether bin/agent-cli exists and greps pr-review-status.sh; AGENTS.md is named in a message
+scripts/chaos/agents-replace-worker.test.sh	-	scripts/chaos/agents-replace-worker.sh	canned figures
+scripts/kind-autoscaling-check.test.sh	-	scripts/kind-autoscaling-check.sh	stub kubectl
+scripts/guards/check-test-hygiene.test.sh	-	scripts/guards/check-test-hygiene.sh	fixture Rust sources
+scripts/guards/check-test-hygiene.sh	-	-	reads .rs files under crates/ and services/ and the seed files beside them, nothing else
+scripts/ci-create-bucket.test.sh	-	scripts/ci-create-bucket.sh	stub aws
+scripts/ci-verify-protection-cases.test.sh	-	scripts/ci-verify-protection-cases.sh	stub ravel-cli and aws
+scripts/demo.test.sh	-	scripts/demo.sh	stub docker
+scripts/guards/check-lockfile-downgrade.test.sh	README.md	scripts/guards/check-lockfile-downgrade.sh	fixture repositories, which hold a README.md of their own
+scripts/guards/check-release-profile.test.sh	-	scripts/guards/check-release-profile.sh	fixture repositories
+scripts/pr-review-status.test.sh	-	scripts/pr-review-status.sh,scripts/lib/,scripts/guards/assert-fresh-merge-base.sh,scripts/guards/assert-struct-literals-current.sh	stub gh and git
+scripts/guards/disk-watchdog.test.sh	-	scripts/guards/disk-watchdog.sh	stub df and processes of its own
+scripts/guards/assert-struct-literals-current.test.sh	README.md	scripts/guards/assert-struct-literals-current.sh	fixture repositories, which hold a README.md of their own
+scripts/tests/epic-orchestrator.test.sh	-	scripts/epic-orchestrator.sh	stub gh, throwaway state
+scripts/tests/assert-no-duplicate-dispatch.test.sh	!docs/*.md	scripts/guards/assert-no-duplicate-dispatch.sh	stub gh and a fixture repository; docs/*.md is a pattern the guard matches its arguments against
+scripts/tests/assert-green-head.test.sh	-	scripts/guards/assert-green-head.sh	stub gh
+.claude/guards/epic-status-nudge.test.sh	-	.claude/guards/epic-status-nudge.mjs	JSON payloads on stdin
+benchmarks/clickbench/parquet/make-reference.test.sh	-	benchmarks/clickbench/parquet/make-reference.sh	stub datafusion-cli
+scripts/tests/fleet-result-merge-squash.test.sh	README.md	scripts/fleet-result-merge.sh,scripts/fleet-result-inspect.sh,scripts/guards/strip-attribution-trailers.sh,scripts/guards/assert-clean-authorship.sh	fixture repositories, which hold a README.md of their own
+scripts/tests/check-test-suites-run.test.sh	README.md	scripts/guards/check-test-suites-run.sh	fixture repositories, which hold a README.md of their own
