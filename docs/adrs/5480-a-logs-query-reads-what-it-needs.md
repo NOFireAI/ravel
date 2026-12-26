@@ -472,8 +472,8 @@ decision 4 where they differ.
   a unit admitted on the side that is not polled would keep the other side
   waiting. A node that runs again starts a new budget.
 - *Which scans.* Only one whose limit is below the summed row counts of its
-  relevant segments, the test that decision 3 already makes. A larger limit
-  needs every read.
+  relevant segments: the comparison of decision 3, over all of them and not
+  only the small ones. A larger limit needs every read.
 - *Which units.* A segment on the whole-segment fast path and an unplanned
   unit draw on the budget. A planned unit does not, but finding one exhausted
   lifts the budget as any other does.
@@ -481,7 +481,9 @@ decision 4 where they differ.
   every reopen of that unit. It is returned, and waiters are woken, when the
   unit is exhausted, when its partition reaches its fetch, and when the
   stream fails or is dropped. An open that returns no scan counts as
-  exhausted. A read-ahead that a revocation drops returns its own.
+  exhausted. A read-ahead that a revocation drops returns its own. With a
+  pushed fetch, an admission returned after the emitted rows reached the
+  fetch is not handed on: nothing more is needed.
 - *One object is always admitted.* A unit larger than the byte budget is
   admitted when no other unit of the scan is. Without that rule a 112 MB
   object could never start.
@@ -489,7 +491,16 @@ decision 4 where they differ.
   in the fetch-memory fan-out. One that waits for an admission holds no turn
   and no reserved bytes. In the other order the waiters look like siblings
   that hold memory, a refused open waits for them, they wait for its
-  admission, and the statement fails when the refusal times out.
+  admission, and the statement fails when the refusal times out. A read-ahead
+  has its admission already and stays in its slot until the turn, where a
+  revocation can reach it.
+- *Memory refusals.* The budget must not fail a statement that succeeds
+  today. Few partitions hold a turn while the budget binds, so a refused open
+  can find no sibling to wait for, which today ends the statement. If
+  partitions are waiting for an admission at that point, the refusal lifts
+  the budget and queues behind them instead. And a refusal under the budget
+  narrows the fan-out to the few that hold a turn: the lift restores it to
+  the partition count, and a later refusal narrows it again.
 - *Read-ahead.* The lift also wakes a partition whose read-ahead was held.
 
 **Bands, on medians of cold tries, counted at the interface.** They replace
@@ -520,7 +531,8 @@ first unit emits more rows than the limit and the filter above keeps too few.
 Both run with several units a partition and with one unit a partition. A
 third case joins two limited scans, each with more units than its budget
 admits, and must finish. A fourth has the first open refused fetch memory
-while other partitions wait for an admission.
+while other partitions wait for an admission, and must complete at full
+width.
 The test must fail against a scan that doubles, against one that sizes its
 next opens by the yield, against one that keeps the budget, against one that
 compares the hint with its own row count, and against one that waits for the
