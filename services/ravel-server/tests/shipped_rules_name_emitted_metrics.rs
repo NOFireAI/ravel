@@ -1229,8 +1229,9 @@ fn the_guide_and_the_shipped_rule_file_agree() {
 }
 
 /// The acknowledged-loss alert reads the row counter, by signal and cause, and
-/// none of the abandoned-flush counters (ADR-5479 decision 5): those miss four
-/// causes and count flushes of strict writes too.
+/// none of the abandoned-flush counters (ADR-5479 decision 5): those miss
+/// `gate_fault`, `format_floor`, `compat_refused` and `merge_refused`, and
+/// count flushes of strict writes too.
 #[test]
 fn the_acknowledged_loss_rule_reads_the_row_counter_alone() {
     let groups = shipped_rule_groups();

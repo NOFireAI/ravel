@@ -1886,8 +1886,8 @@ fn render_acked_rows_families(out: &mut String, mode: Mode, pipelines: &[IngestP
         out,
         UNWRITTEN,
         "Rows of buffered-mode writes held in memory, neither in a published commit nor counted \
-         as lost, by signal: what a crash now would lose. It rises just before the enqueue that \
-         acknowledges the write, and it keeps the rows a dead shard actor held.",
+         as lost, by signal: the size of the crash window in rows. It rises just before the \
+         enqueue that acknowledges the write, and it keeps the rows a dead shard actor held.",
         "gauge",
     );
     for pipeline in pipelines {

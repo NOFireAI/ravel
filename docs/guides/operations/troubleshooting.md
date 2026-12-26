@@ -340,37 +340,40 @@ its writes strict too.
 buffered write that was acknowledged never becomes queryable although no
 process crashed. No client saw an error for those rows.
 
-**Cause.** A flush was dropped unwritten after its buffered rows were
-acknowledged. The alert watches the five `ravel_ingest_abandoned_*_total`
-counters, and each names a cause: `retry_exhausted` (the data or commit PUT did not land within
-its retries or `max_flush_lifetime`), `queue_deadline` (its lifetime ran out
-queued for a permit or the write gate), `hour_bound` (its permit came after
-its ingest hour's bound), `stale_provisioning` (its provisioning view stayed
-untrusted) or `input_rejected` (its rows could not be built into an object).
+**Cause.** Rows were dropped after they were acknowledged and before their
+commit was confirmed. `ravel_ingest_acknowledged_rows_lost_total` counts them
+in rows, by `signal`, and its `cause` label says why:
 
-Four rarer cases drop acknowledged rows and move none of those counters, so
-the alert does not fire for them. When rows are missing and all five read
-zero, check these before you rule out a loss:
-
-| Case | Where it shows |
-|---|---|
-| The write gate lost the flush's encode job (a server fault) | `ravel_ingest_flush_gate_faults_total`, and an ERROR log line |
-| A shutdown drain could not flush every tenant | `ravel_ingest_flush_all_residue_tenants_total`, and an ERROR log line from the exiting process |
-| The bucket's format floor rose above what this build writes | `ravel_format_floor_refused_total`, which also counts writes refused before they were acknowledged |
-| The `sys/compat` activation policy refused the flush | `ravel_compat_publish_refused_total`, by `reason` |
+| `cause` | What it points at | See also |
+|---|---|---|
+| `retry_exhausted` | A slow, failing or refusing store | `ravel_ingest_abandoned_retry_exhausted_total` |
+| `queue_deadline`, `hour_bound` | A stalled shard or a full write gate | `ravel_ingest_abandoned_queue_deadline_total`, `ravel_ingest_abandoned_hour_bound_total` |
+| `stale_provisioning` | Failing reads of the provisioning record | `ravel_ingest_abandoned_stale_provisioning_total` |
+| `input_rejected` | A broken host clock or a writer defect | `ravel_ingest_abandoned_input_rejected_total` |
+| `gate_fault` | A server defect on the write gate, or an encode cancelled at shutdown | `ravel_ingest_flush_gate_faults_total` |
+| `format_floor` | A build older than the bucket's format floor | `ravel_format_floor_refused_total`, which also counts writes refused before they were acknowledged |
+| `compat_refused` | The `sys/compat` activation policy | `ravel_compat_publish_refused_total`, by `reason` |
+| `merge_refused` | Two identities under one series or stream id, or log rows that cannot be converted | `ravel_ingest_collisions_total`, `ravel_ingest_lines_refused_without_waiter_total` |
+| `shutdown_residue`, `shutdown_overrun` | A shutdown that could not write every row | [Shutdown lost acknowledged rows](#shutdown-lost-acknowledged-rows) |
 
 The [consistency model](../../consistency-model.md), buffered mode, lists
-every case.
+every case. The counter is an upper bound in the cases
+[the observability guide](../observability.md#the-acknowledged-loss-alert)
+lists: some of the counted rows can be in the store, or belong to a request
+that got no 2xx. It does not cover a crash, and it does not move when a shard
+actor dies with rows in its buffers (`ravel_ingest_shard_deaths_total`).
 
-**Confirm.** `increase(ravel_ingest_abandoned_<cause>_total[10m]) > 0` on
-the process, by signal, or an increase of a counter in the table.
+**Confirm.** `increase(ravel_ingest_acknowledged_rows_lost_total[10m]) > 0` on
+the process, by signal and cause. Each loss also writes an ERROR line with
+`cause` and `rows`, which names the shard and the tenant hash for every cause
+except `shutdown_overrun`. For the two shutdown causes read the log of the
+process that exited: a scrape is unlikely to see them.
 
 **Action.**
 
-1. Fix the cause the counter names: a slow or failing store for
-   `retry_exhausted`, a stalled shard for `queue_deadline` and
-   `hour_bound`, failing provisioning reads for `stale_provisioning`, a
-   broken host clock or a writer defect for `input_rejected`.
+1. Fix what the `cause` label points at. The
+   [cause table](../observability.md#the-acknowledged-loss-alert) in the
+   observability guide has one action for each.
 2. The dropped rows are not recoverable from Ravel. Have the sender
    re-send the window if it can.
 3. For writes that must not be lost this way, run the server with
@@ -1746,8 +1749,11 @@ mode and are gone when the process exits (see
 
 A drain whose STORE calls stall is a different case. The buffer moves into a
 spawned task before any store call, so the tenant is already out of the map
-when the PUT hangs. That loss shows as `ravel_shutdown_drain_overrun_total`,
-with this counter at 0.
+when the PUT hangs. When `--shutdown-timeout` ends that drain, the process
+counts the rows not yet written under
+`ravel_ingest_acknowledged_rows_lost_total{cause="shutdown_overrun"}`, raises
+`ravel_shutdown_drain_overrun_total`, and leaves
+`ravel_ingest_flush_all_residue_tenants_total` alone.
 
 **Confirm.** `ravel_ingest_flush_all_residue_tenants_total` on `/metrics`, by
 signal.
@@ -1761,6 +1767,12 @@ signal.
 - So grep the logs of that process for
   `ravel-ingest: flush_all left buffered tenants unflushed after exhausting retry passes`.
   The line names the shard, tenant count, and buffered point count.
+- For an overrun, grep the same logs for
+  `ravel-ingest: the shutdown timeout ended the drain with rows acknowledged in buffered mode not yet written`.
+  There is one such ERROR line for each signal that had rows waiting, with
+  `signal`, `cause="shutdown_overrun"` and `rows`. It names no tenant. `rows`
+  is an upper bound: a flush in flight can still commit before the process
+  exits.
 
 **Action.** The rows already lost are not recoverable. Buffered mode returns
 no commit token, so this side has nothing to replay from.
@@ -1769,10 +1781,12 @@ no commit token, so this side has nothing to replay from.
 2. Check whether the client can detect the loss and resend. Buffered mode has
    no idempotency key for metrics. Logs and spans can dedup a resend with
    `x-ravel-idempotency-key`.
-3. If the loss recurs, investigate the clock of the node. Do not investigate
-   the object store or `--shutdown-timeout`. A receding clock is the only
+3. If a residue loss recurs, investigate the clock of the node. Do not
+   investigate the object store or `--shutdown-timeout`. A receding clock is the only
    condition that leaves residue here, and `--shutdown-timeout` only bounds
-   how long the process waits before it gives up.
+   how long the process waits before it gives up. If an overrun recurs, do
+   the opposite: find why the store is slow, or raise `--shutdown-timeout`
+   together with the termination grace period.
 
 ## Query cost and results
 

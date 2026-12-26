@@ -1,7 +1,7 @@
 # ADR-5479: The acknowledgement mode is reported, can be required, and its losses are counted
 
-Status: Accepted (2026-12-25); partly implemented (decisions 2, 3 and
-4). Epic #5479. The number is the epic issue
+Status: Accepted (2026-12-25); partly implemented (decisions 2, 3, 4
+and 5). Epic #5479. The number is the epic issue
 number. It changes no persistent format and no flush rule. It amends
 ADR-5361 decisions 1 and 3 and one of its Consequences.
 
@@ -312,8 +312,8 @@ strict, as before.
 <!-- amendment-applies: sections="5. Acknowledged rows that are lost are counted, in rows|Task decomposition" pointer="lost-row correction" -->
 
 This is the lost-row correction. A code read at `49b7cec93` before
-decision 5 was specified found five things the decision does not say. None
-is built yet.
+decision 5 was specified found five things the decision does not say. All
+five are built.
 
 ### What a counted row is
 
@@ -355,12 +355,14 @@ refused after the 2xx, with no waiter to tell.
 ### Where the count is an upper bound
 
 At each cause the number added is the buffered rows of the unit that was
-dropped, which the tests under Tasks pin. Four cases add rows that were
+dropped, which the tests under Tasks pin. Five cases add rows that were
 not lost or that no client saw acknowledged, and the family's HELP text
 and the troubleshooting guide say so:
 
 - `retry_exhausted`: a commit PUT whose reply was lost may have landed.
   Its rows are counted and are in the store.
+- `compat_refused`: the same, when the refusal comes between two attempts of
+  the commit PUT and an earlier attempt landed with its reply lost.
 - A buffered request that spans several shards and fails partway returns
   an error to the client. The shards that already took their part hold
   those rows as buffered. If one of them later drops them, they are counted

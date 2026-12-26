@@ -195,7 +195,7 @@ request without a mode header or an idempotency key, and per request with the
   server fault, not bad input: no store call is made, any strict waiter is
   acked with the retryable `ShardUnavailable` (503), the shard actor keeps
   running, and the flush is logged at ERROR and counted in no `abandoned_*`
-  counter. In a build with the Antithesis fault switches compiled in (the
+  counter (`flush_gate_faults` counts it). In a build with the Antithesis fault switches compiled in (the
   `antithesis` or `ravel-invariant/capture` feature, never a published
   build), the `ingest/encode-cancelled` switch (ADR-4326) produces this same
   case: the encode call returns the gate's `Cancelled` error without running
@@ -312,6 +312,33 @@ request without a mode header or an idempotency key, and per request with the
   "Catalog snapshot staleness" below). What it does change is when the floor
   gets its say, since a lag refusal returns before the floor is read, which is
   why case two states the enforced and the bypass passes separately.
+- `ravel_ingest_acknowledged_rows_lost_total{signal,cause}` counts, in rows,
+  the acknowledged buffered rows each of these cases drops (ADR-5479 decision
+  5). Rows of a strict write are not in it. The cases above map to its causes
+  as follows:
+
+  | Case | `cause` |
+  |---|---|
+  | One, the store calls do not land | `retry_exhausted` |
+  | Two, a drain leaves residue | `shutdown_residue` |
+  | Three, an unusable flush-open clock reading | `input_rejected` |
+  | Four, the flush cannot be built | `input_rejected` |
+  | Five, the write gate returns no result | `gate_fault` |
+  | Six, the lifetime elapses before the encode returns | `queue_deadline` |
+  | Seven, the format floor rose | `format_floor` |
+  | Eight, `sys/compat` refuses the flush | `compat_refused` |
+  | Nine, the provisioning view stays untrusted | `stale_provisioning` |
+  | No number: the flush-open deadline passed before a permit was taken | `queue_deadline` |
+  | No number: the permit came past the hour bound | `hour_bound` |
+  | No number: `--shutdown-timeout` expired with rows not yet written | `shutdown_overrun` |
+  | No number: a merge refused after the acknowledgement, the next bullet and "Online resharding" | `merge_refused` |
+
+  The counter is an upper bound: ADR-5479's lost-row correction lists the
+  cases that add a row that was stored or that no client saw acknowledged. A
+  crash is not in it. The rows of a shard actor that died are in it only if a
+  later shutdown overrun counts them.
+  `ravel_ingest_acknowledged_rows_unwritten{signal}` is the number of buffered
+  rows in neither a published commit nor that counter.
 - A buffered log write can also be refused after the router returned
   success, at merge into its shard buffer, when that buffer holds the other
   layout (row-major against columnar) and the row side has to be converted
