@@ -1,6 +1,6 @@
 # ADR-5480: A logs query reads what it needs, not what object size and partition count dictate
 
-Status: Accepted (2026-12-25); partly implemented (decision 7). Epic #5480. The number is the epic issue
+Status: Accepted (2026-12-25); partly implemented (decisions 3 and 7). Epic #5480. The number is the epic issue
 number. It changes no persistent format, no commit protocol and no object
 size. It authorizes ADR-5173's stage B for small objects, under the
 conditions that ADR set.
