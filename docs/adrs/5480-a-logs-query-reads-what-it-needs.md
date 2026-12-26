@@ -424,9 +424,19 @@ what prevents it, so neither ships without the other.
 
 **The budget is lifted once, and wholly.** It replaces decision 5's doubling.
 A scan starts under the budget. As soon as one unit has been drained and the
-limit is not full, the budget stops applying to that scan: every waiting
-partition opens at once, those opens draw on neither the bytes nor the
-requests, and the scan runs from there as it does today.
+statement still wants rows, the budget stops applying to that scan: every
+waiting partition opens at once, those opens draw on neither the bytes nor
+the requests, and the scan runs from there as it does today.
+
+Whether the statement still wants rows is read in one of two ways:
+
+- With a pushed fetch, the scan's rows are the statement's rows. It wants
+  more while the rows that all partitions emitted are fewer than the fetch.
+- With a limit hint only, an inexact filter sits above the scan, and the scan
+  cannot know how many of its rows that filter keeps. Its own count says
+  nothing and is not used. The statement wants more when the partition that
+  drained the unit is polled again. Had the limit been full, the operator
+  above would have dropped the scan.
 
 So a scan pays at most one round of opens more than today, once, whatever its
 rows look like. Two other rules were considered and lose:
@@ -464,6 +474,9 @@ run R6 read 15.5 MB there, against 17.2 MB at 32 (issue #5480, comment
 
 The acceptance test of C5 gains two cases: no row matches, and the first unit
 returns one row fewer than the limit while no other unit returns any. In both
-the scan reaches its full width after its first drained unit. The test must
-fail against a scan that doubles, against one that sizes its next opens by
-the yield, and against one that keeps the budget.
+the scan reaches its full width after its first drained unit. Both cases run
+on a scan with a pushed fetch and on one with a limit hint only, where the
+first unit emits more rows than the limit and the filter above keeps too few.
+The test must fail against a scan that doubles, against one that sizes its
+next opens by the yield, against one that keeps the budget, and against one
+that compares the hint with its own row count.
