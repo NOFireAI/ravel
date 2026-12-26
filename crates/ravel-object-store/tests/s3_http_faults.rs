@@ -5666,15 +5666,17 @@ async fn overlapping_reads_on_two_tasks_each_tally_their_own_requests() {
     assert_eq!(&first.data[..], &six_chunks[..]);
     assert_eq!(&second.data[..], &three_chunks[..]);
 
-    // The reads overlapped: the second read's first request arrived while the
-    // first read's first request was still held, before any other request.
-    let order: Vec<String> = fake
+    // The reads overlapped: each one's first request arrived before any later
+    // request of either. Which of the two is logged first is not fixed: the
+    // endpoint counts a request in flight before it logs it.
+    let mut first_two: Vec<String> = fake
         .requests(Op::Get)
         .into_iter()
         .take(2)
         .map(|seen| seen.key)
         .collect();
-    assert_eq!(order, ["tally/six", "tally/three"]);
+    first_two.sort();
+    assert_eq!(first_two, ["tally/six", "tally/three"]);
 
     assert_eq!(six.requests(), 6);
     assert_eq!(three.requests(), 3);
