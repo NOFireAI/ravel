@@ -92,10 +92,17 @@ impl From<AuthError> for ApiError {
 
 impl From<QueryError> for ApiError {
     fn from(e: QueryError) -> Self {
+        ApiError::from(&e)
+    }
+}
+
+/// For a caller that keeps the error: [`super::audit_instant_evaluation`].
+impl From<&QueryError> for ApiError {
+    fn from(e: &QueryError) -> Self {
         // Storage-layer faults are redacted to a fixed, class-specific
         // message; the full `Display` (which embeds the object key and tenant
         // hash) is logged here and never placed in the body.
-        if let Some(redacted) = redacted_storage_message(&e) {
+        if let Some(redacted) = redacted_storage_message(e) {
             tracing::warn!(
                 error = %e,
                 client_message = redacted,
@@ -114,11 +121,11 @@ impl From<QueryError> for ApiError {
         // An object outside this build's reader window (ADR-2708 D5a): not
         // corruption and not an outage. 422 with the version-only message; the
         // object key stays in the server log.
-        if let QueryError::Fetch(FetchError::UnsupportedVersion { version, .. }) = &e {
+        if let QueryError::Fetch(FetchError::UnsupportedVersion { version, .. }) = e {
             tracing::warn!(error = %e, "query read an object outside the reader window");
             return ApiError::Unsupported(unsupported_version_message(*version));
         }
-        match &e {
+        match e {
             QueryError::Parse(_)
             | QueryError::NonPositiveStep { .. }
             | QueryError::InvalidRange { .. }
@@ -162,7 +169,7 @@ impl From<QueryError> for ApiError {
             | QueryError::Catalog(CatalogError::MemoryExhausted(_))
             | QueryError::AllocationRefused { .. } => ApiError::BudgetExceeded(e.to_string()),
             QueryError::DeadlineExceeded { .. } => ApiError::Timeout(e.to_string()),
-            QueryError::Eval(inner) => from_eval_error(inner, &e),
+            QueryError::Eval(inner) => from_eval_error(inner, e),
             // Handled above by `redacted_storage_message`.
             QueryError::Catalog(_)
             | QueryError::Fetch(_)

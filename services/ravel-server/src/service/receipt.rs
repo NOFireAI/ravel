@@ -134,7 +134,7 @@ pub(super) fn ended<T>(result: &Result<T, ServiceError>) -> ReceiptOutcome {
 }
 
 /// A pooled accounting snapshot as a receipt's figures.
-pub(super) fn figures(spent: &QueryAccountingSnapshot) -> RequestFigures {
+pub(crate) fn figures(spent: &QueryAccountingSnapshot) -> RequestFigures {
     RequestFigures {
         get: spent.s3_requests(AccountedOp::Get),
         list: spent.s3_requests(AccountedOp::List),
@@ -144,7 +144,7 @@ pub(super) fn figures(spent: &QueryAccountingSnapshot) -> RequestFigures {
 }
 
 /// The three budgets a statement ran under.
-pub(super) fn enforced(budgets: &EffectiveBudgets) -> BudgetFigures {
+pub(crate) fn enforced(budgets: &EffectiveBudgets) -> BudgetFigures {
     BudgetFigures {
         bytes: Some(bytes_limit(budgets.max_bytes_scanned)),
         requests: Some(requests_limit(budgets.max_store_requests)),
@@ -206,7 +206,7 @@ fn attempt_costs(
 
 /// A [`Run`] whose result the receipt digests.
 #[cfg(feature = "sql")]
-pub(super) struct SqlRun {
+pub(crate) struct SqlRun {
     pub(super) run: Run,
     /// The tenant's receipt keys, or `None` when the process holds none.
     pub(super) keys: Option<TenantReceiptKeys>,
@@ -217,7 +217,7 @@ pub(super) struct SqlRun {
 
 #[cfg(feature = "sql")]
 impl SqlRun {
-    pub(super) fn new(run: Run, keys: Option<TenantReceiptKeys>, max_rows: Option<usize>) -> Self {
+    pub(crate) fn new(run: Run, keys: Option<TenantReceiptKeys>, max_rows: Option<usize>) -> Self {
         SqlRun {
             run,
             keys,
@@ -227,7 +227,7 @@ impl SqlRun {
     }
 
     /// The receipt of a statement that returned rows.
-    pub(super) async fn finished(&self, outcome: &SqlOutcome) -> QueryReceipt {
+    pub(crate) async fn finished(&self, outcome: &SqlOutcome) -> QueryReceipt {
         // A statement naming no signal table still resolves the default
         // `samples` lane, which it does not read.
         let (segments, pending) = if outcome.signal_tables_named == 0 {

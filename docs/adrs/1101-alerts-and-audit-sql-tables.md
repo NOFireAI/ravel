@@ -284,7 +284,7 @@ so the `alerts` table cannot answer it. Suppressed alerts are left out.
 
 ## Amendment (2026-12-25, #5070): query records carry an investigation receipt
 
-<!-- amendment-applies: none reason="adds attributes to the attrs map the audit table already exposes, and leaves the two zero window attributes off Flight SQL records; the table, its columns and its access rules stand as written" -->
+<!-- amendment-applies: none reason="adds attributes to the attrs map the audit table already exposes, leaves the two zero window attributes off Flight SQL records, and adds one kind=query record for each alert rule evaluation, which wrote none; the table, its columns and its access rules stand as written" -->
 
 Implements ADR-5060 decision 8 for the `audit` table. Every `kind=query`
 record gains receipt attributes under `query.`: the object set the statement
@@ -415,4 +415,15 @@ sent to one names `objects.remote` unknown. The partial-coverage gate is
 decided before the record is written, so a refused answer is recorded as
 `error` at these surfaces too (issue #5471).
 
-Alert evaluation writes no query record and gets its own record later.
+Alert evaluation writes a record of its own. It ran rules through the engine
+and the executor directly and left none. Each rule query the evaluator runs now
+submits one `kind=query` record, one per rule per tick, with `query.language`
+`alert:promql` or `alert:sql`, `query.id` the rule id and no subject. The
+receipt is the one the PromQL and SQL surfaces build. A PromQL rule's window
+and basis are those of an instant query. A SQL rule's window is the evaluator's
+own lookback, recorded with basis `read`: `request` means the start and end on
+a request, and there was no request. Under `required` a record that did not
+become durable refuses the rule for that tick, so it writes no transition and
+runs again on the next one. The records add at most the number of rules times
+the tick rate for each tenant, kept for the query-audit retention.
+`docs/guides/audit.md`, "Alert rule evaluations", has the figures.

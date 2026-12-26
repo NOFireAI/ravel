@@ -27,6 +27,8 @@ required` (or `RAVEL_AUDIT_MODE=required`) to enable it, or `best-effort`
 - `/api/v1/labels`, `/api/v1/label_values`, and `/api/v1/series`
 - `/api/v1/analytics`
 - `/api/v1/query_exemplars`
+- the query of an alert rule, each time the rule is evaluated (see
+  [Alert rule evaluations](#alert-rule-evaluations))
 
 The record comes from the execution path of the server. It does not come from
 the request body or from the ticket that a client sent. A tenant cannot forge
@@ -64,6 +66,9 @@ cannot make a record durable:
 | `off` (default) | No pipeline and no `kind = query` record. No token key is needed, and `/metrics` carries no `ravel_audit_*` family. |
 | `required` | The query fails with a 503 (HTTP) or `Unavailable` (Flight). |
 | `best-effort` | Ravel logs the failure, counts it on `ravel_audit_write_failures_total`, and lets the response proceed. |
+
+An alert rule has no caller to answer. Under `required` the rule is refused
+for that tick instead: see [Alert rule evaluations](#alert-rule-evaluations).
 
 Use `required` where the trail is evidence. Use `best-effort` for a
 deployment that prefers an unaudited response to a failed query.
@@ -195,13 +200,18 @@ same key.
 - `query.language`: the surface that produced the record: `sql`, `esql`, `promql`,
   `labels`, `label_values`, `series`, `analytics`, or `exemplars`. A query
   made through an MCP tool call records `mcp:<tool>` here instead, for example
-  `mcp:ravel_query_sql`.
-- `query.engine_language` and `query.id`: on an MCP tool call's records only.
-  `query.engine_language` is the language the query engine ran (one of the
-  values above), and `query.id` is the call's id, the same value as the tool
-  envelope's `ids.query_id`. A tool call that runs two queries writes both
-  records under one `query.id`. See the
-  [MCP reference](../reference/mcp.md) for which tools are audited.
+  `mcp:ravel_query_sql`. The query of an alert rule records `alert:promql` or
+  `alert:sql`.
+- `query.engine_language` and `query.id`: on the records of an MCP tool call
+  and of an alert rule only. `query.engine_language` is the language the query
+  engine ran (one of the values above). For a tool call, `query.id` is the
+  call's id, the same value as the tool envelope's `ids.query_id`. A tool call
+  that runs two queries writes both records under one `query.id`. See the
+  [MCP reference](../reference/mcp.md) for which tools are audited. For an
+  alert rule, `query.id` is the `rule_id`: one id covers every evaluation of
+  the rule, and not one request. A statement that groups by `query.id` must
+  group by `query.language` too, because the operator chooses the `rule_id` and
+  a rule can keep it when its query changes from PromQL to SQL.
 - `query.tenant`: the hex hash of the resolved tenant. The record names the
   tenant that Ravel authenticated, whatever identity the client claimed.
 - `query.status`: `ok` or `error`, the outcome of the request, or `attempted`.
@@ -216,7 +226,8 @@ same key.
 - `query.principal.subject` and `query.principal.subject_source`: who the
   caller is, and where that came from (`static_token`, `oidc` or `mtls`).
   Both are absent when no subject is configured for the caller's credential,
-  and never written empty. A subject comes from a `subject=LABEL` entry on a
+  and on the record of an alert rule, which has no caller. They are never
+  written empty. A subject comes from a `subject=LABEL` entry on a
   static token or from the claim named by `--oidc-subject-claim`, never from a
   request header the caller chooses. On the mTLS listener it is the value the
   proxy forwards in the header named by `--mtls-subject-header`, recorded
@@ -237,6 +248,7 @@ The number of records depends on the request:
 | A SQL `CREATE` or `DROP` statement that passes the `ddl` capability check | Two: `attempted` before it touches storage, then `ok` or `error` with its outcome. |
 | A DDL statement refused for the capability | One. |
 | A request refused before that | None. |
+| One evaluation of one alert rule | One. |
 
 These requests are refused before that and write no record:
 
@@ -263,6 +275,7 @@ statements and not records, leave out the `attempted` rows.
 | `promql`, `analytics` | The PromQL expression. |
 | `labels`, `label_values`, `series` | The joined selector list. |
 | `exemplars` | The selector. |
+| `alert:promql`, `alert:sql` | The query of the rule, a PromQL expression or a SQL statement. |
 | `mcp:<tool>` | The text for its `query.engine_language` above, except `mcp:ravel_find_labels`: its selectors as sent, joined by `; ` like the `labels` row, or `{}` with no selector. |
 
 The window attributes hold this range for each surface:
@@ -278,12 +291,78 @@ The window attributes hold this range for each surface:
 | `labels`, `label_values`, `series` | The resolved selector window. |
 | `exemplars` | Its own resolved start and end. |
 | Flight SQL statement | None: the record carries no window attributes. |
+| Alert rule in PromQL | That of a `promql` instant query at the time of the tick. |
+| Alert rule in SQL | The window its tables are resolved over: `--alert-sql-lookback`, 5 minutes by default, up to the time of the tick. |
 
 The Flight path consumes the window earlier, when it pins the snapshot, and
 the ticket does not carry it. A Flight SQL record says so with
 `query.window.basis` `pinned`. On a Flight SQL record from a build that wrote
 no such basis, read a `0`/`0` window as "not known at audit time". It is not an
 empty window.
+
+#### Alert rule evaluations
+
+The [alert evaluator](alerting.md) runs the query of each rule on every tick.
+With the query audit on, it submits one record for each of those queries when
+the query ends, and waits for the record before it tests the condition of the
+rule. A rule that changes no alert has a record too, and so has a rule whose
+query failed.
+
+A rule that runs no query has no record. That is so:
+
+- when evaluation is off. A rule has no switch or schedule of its own: every
+  rule of a tenant runs on every tick;
+- on a replica that does not hold the evaluation lease of the tenant;
+- on a tick that ends before it reaches the rule, such as one that could not
+  read the alert history;
+- for a SQL rule in a server that has no SQL executor.
+
+What a failed write does depends on `--audit-mode`:
+
+- `required`: the rule is refused for this tick. It writes no transition, its
+  alerts stay in the state they had, and the next tick runs the query again.
+  The refusal counts on `ravel_alert_rules_failed_total`, and `lastError` in
+  `/api/v1/rules` is `alert rule refused: the audit record of its query could
+  not be written`. While the audit prefix cannot be written, no alert of the
+  tenant fires or resolves.
+- `best-effort`: the failure is counted on
+  `ravel_audit_write_failures_total` and the rule is evaluated.
+
+**Volume.** These records do not depend on how often anyone queries. While
+one replica holds the lease of a tenant, they are at most, for that tenant:
+
+```text
+records per day = rules * 86400 / --alert-eval-interval-secs
+```
+
+At the default interval of 60 seconds that is 1,440 records per rule per day.
+The real number is lower, because the evaluator waits for the interval, plus up
+to 10% jitter, after each tick ends. A second replica adds none while the other
+holds the lease. The records are on the query-audit shard with every other
+query record and expire with them, after `--audit-retention`. At its default of
+90 days, one rule keeps up to 129,600 records, and 100 rules keep up to
+12,960,000. The rules of one tenant wait for their records one after another,
+so each record is usually a write of its own: two PUT requests, the data object
+and its commit record. To lower the volume, raise the interval or use fewer
+rules. `query.language` starts with `alert:` on every one of these records, so
+a statement over `audit` can leave them out.
+
+**Tick time.** The wait for each record makes the tick longer, under
+`required` and `best-effort` alike, and the evaluator puts no timeout of its
+own on it:
+
+- On a healthy store, each rule adds the time of its two PUT requests, and up
+  to `--audit-max-age` when its record does not find the pipeline idle (see
+  [Batching](#batching)).
+- On a slow store, the write of a record ends after at most 30 seconds, with
+  its retries, so a tick can grow by 30 seconds for each rule. One task writes
+  the records of all tenants, one tenant after another. A rule also waits for
+  the writes ahead of its own, and each of those has its own 30 seconds.
+
+The evaluator renews the lease of the tenant only at the start of a tick, so
+ticks that become this long can let it expire. `--audit-mode off` avoids the
+wait: it writes no record. See
+[Time that the query audit adds](alerting.md#time-that-the-query-audit-adds).
 
 #### Receipt attributes
 
@@ -323,6 +402,9 @@ what else is unknown:
 | A `labels`, `label_values` or `series` call that answered, `ravel_find_labels` included | `request` | `phases` | The same. |
 | Any of these three refused for partial coverage | As above | `phases` | The same. |
 | Any of these three that failed before it returned a result | As above, and `instant` or `request` for a PromQL query that is not valid | `pooled` | The objects, the erasure state, `coverage`, `strategy`, `budgets.report` and `budgets.exceeded`. |
+| The query of an alert rule in PromQL | As for a PromQL instant query that ended the same way | As there | As there. |
+| The query of an alert rule in SQL that answered | `read` | `phases` | Nothing. |
+| The query of an alert rule in SQL that failed | `read` | `pooled` | The same as for an explain. |
 | Every other record: `ravel_describe_data`, and the `attempted` and `ok` records of a `CREATE` or `DROP` | Unknown | Unknown | Every field. |
 
 A PromQL, `labels`, `label_values` or `series` record names two more fields
@@ -348,7 +430,7 @@ the whole set that its ticket pins. A worker writes none for its slice.
 | `query.receipt.version` | `1`. |
 | `query.receipt.unknown` | The unknown fields, sorted and joined by `,`. Absent when there are none. |
 | `query.fingerprint` | `v1:` and 32 hex characters: a keyed hash of the statement's redacted text with every literal token replaced by `?`. Two statements that differ only in the literals that redaction tokenizes have one fingerprint, under either `--audit-text`. A statement that redaction cannot parse has none, and the field is unknown. |
-| `query.window.basis` | Where the two window attributes come from. `request`: the start and end of the request, with its defaults filled in. `instant`: the one evaluation time of the request, in both attributes. `read`: the window that the engine reads for a PromQL query, and not the time or range on the request. It goes from the earliest start to the latest end of the windows of the query's selectors, each of which the lookback, the range, a subquery, `offset` or `@` widened or moved. `statement`: the text of the statement. `pinned`: a snapshot pinned earlier. `none`: the statement has no window. The table above has the value that each record takes. A record with `pinned` or `none` carries no window attributes. |
+| `query.window.basis` | Where the two window attributes come from. `request`: the start and end of the request, with its defaults filled in. `instant`: the one evaluation time of the request, in both attributes. `read`: the window that the engine reads for a PromQL query, and not the time or range on the request. It goes from the earliest start to the latest end of the windows of the query's selectors, each of which the lookback, the range, a subquery, `offset` or `@` widened or moved. On the record of an alert rule in SQL it is the lookback that the evaluator resolves the statement's tables over, which no caller asked for. `statement`: the text of the statement. `pinned`: a snapshot pinned earlier. `none`: the statement has no window. The table above has the value that each record takes. A record with `pinned` or `none` carries no window attributes. |
 | `query.objects.digest`, `query.objects.count` | The digest of the set of data objects that the statement's resolve returned, over all tables that it names, and how many. For Flight SQL that is the resolve of `GetFlightInfo`, whose set the ticket pins. 64 hex characters, no key. A statement that names no table, such as `SELECT 1`, read no object: its count is `0` and its digest is that of the empty set. An MCP paging cursor over the same statement and snapshot pins the same digest. A later page records the set that its own resolve returned, which equals the pinned set only when the set did not move. When it moved, a `ravel_query_sql` walk ordered by a value computed from other rows, such as a count, is refused: the record carries the moved set, outcome `refused` and refusal `cursor_pin`. A moved set alone does not refuse any other walk or a `ravel_search_logs` page: it is served with the warning `segment set changed since page one`, and the record carries the moved set and outcome `ok`. Unknown for a statement that reads a Parquet table, whose files this set does not cover. For a PromQL, `labels`, `label_values` or `series` query that was also sent to remote clusters, the digest and the count cover the objects of the local cluster only, and `query.receipt.unknown` holds `objects.remote`. |
 | `query.objects.<table>.digest`, `query.objects.<table>.count` | The same for one table: `samples`, `logs`, `spans`, `alerts` or `audit`. Present only for the tables that the statement names. When the server cannot tell which tables those are, `query.receipt.unknown` holds `objects.tables`. |
 | `query.objects.<table>.head` | The catalog HEAD that the resolve of this table read: `v`, the HEAD's format version, `:` and the first 32 hex characters of its digest. Each table has its own. The digest leaves out which process folded the HEAD and when, so two folds that publish the same content have one value. `none` when the resolve had no HEAD that it could use. That is one of these cases, and the catalog does not tell them apart: the table has no HEAD, because it is never folded (`alerts` and `audit`) or no fold has published one yet; the HEAD could not be read or decoded, or names another signal; the server found no HEAD a short time ago and has not looked again, so that a table can record `none` for up to `head_cache_ttl` (30 seconds by default) after its first fold; or the window starts after the last hour that the server looks in. A server can answer from a HEAD that it holds in memory, and then records that one. Unknown on every Flight SQL record, because the ticket does not carry it, and in the case of two selectors above. |
@@ -357,7 +439,7 @@ the whole set that its ticket pins. A worker writes none for its slice.
 | `query.coverage`, `query.coverage.skipped` | `complete` or `partial`, and for `partial` how many clusters did not answer. SQL, Flight SQL and ES&vert;QL read one cluster and record `complete` when they answer. Analytics, PromQL, `labels`, `label_values` and `series` record `partial` when a remote cluster was skipped, whether the answer was served with `allow_partial` or refused. |
 | `query.strategy` | How the scan was narrowed: `metadata_only`, `selective_indexed`, `exhaustive_scan` or `unclassified`, the value of `stats.io.planClass`. A `labels`, `label_values` or `series` call reads no samples and records `metadata_only`. |
 | `query.strategy.count_index` | `outcome=n` pairs for the outputs of a count-index plan, zeros left out. Absent when no such plan ran. |
-| `query.budgets.requested` | The budgets that the caller named, before any clamp: `bytes=..,requests=..,segments=..`, with only the named ones present. On an MCP tool call these are the call's own arguments, not the ceilings that the server put in for the ones it left out. Absent when the caller named none, which is every request to `POST /api/v1/sql`, `POST /api/v1/esql`, `POST /api/v1/analytics`, `GET /api/v1/query_exemplars` and `GET /api/traces/{trace_id}`, every PromQL, `labels`, `label_values` and `series` request over HTTP, and every Flight SQL statement. |
+| `query.budgets.requested` | The budgets that the caller named, before any clamp: `bytes=..,requests=..,segments=..`, with only the named ones present. On an MCP tool call these are the call's own arguments, not the ceilings that the server put in for the ones it left out. Absent when the caller named none, which is every request to `POST /api/v1/sql`, `POST /api/v1/esql`, `POST /api/v1/analytics`, `GET /api/v1/query_exemplars` and `GET /api/traces/{trace_id}`, every PromQL, `labels`, `label_values` and `series` request over HTTP, every Flight SQL statement, and every alert rule. |
 | `query.budgets.enforced` | The three budgets that the statement ran under. A limit is a number or `unlimited`. Absent, and not named unknown, when none of the three applies: on an ES&vert;QL `ROW` statement and on the `error` record of a `CREATE` or `DROP`. An exemplars record has no `bytes`, because an exemplars read does not check that budget. The logs statement of `ravel_get_trace` runs under what the span lookup left of the call's budgets. |
 | `query.budgets.report` | The report-only I/O budgets that have a limit, as `name=limit` pairs. They refuse nothing. |
 | `query.budgets.exceeded` | The report-only budgets that the statement went past. An empty value says that all were checked and none was passed. |

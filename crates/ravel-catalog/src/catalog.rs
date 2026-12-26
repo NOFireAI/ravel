@@ -2884,51 +2884,12 @@ impl Catalog {
     }
 
     /// [`Catalog::resolve_pruned_with_generations`], also returning where the
-    /// resolve's wall time went ([`ResolveTimings`]).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn resolve_pruned_with_generations_timed(
-        &self,
-        tenant: &TenantHash,
-        signal: Signal,
-        range: TimeRange,
-        min_tokens: &[CommitToken],
-        now_ns: i64,
-        name_filter: Option<&str>,
-        accounting: &QueryAccounting,
-    ) -> Result<
-        (
-            Snapshot,
-            SegmentOrigins,
-            Vec<ShardGeneration>,
-            ResolveTimings,
-        ),
-        CatalogError,
-    > {
-        let mut timings = ResolveTimings::default();
-        let (snapshot, origins, generations, ..) = self
-            .resolve_traced(
-                tenant,
-                signal,
-                range,
-                min_tokens,
-                now_ns,
-                name_filter,
-                accounting,
-                Extra::Nothing,
-                self.window_hour_bounds(range, now_ns),
-                &mut timings,
-            )
-            .await?;
-        Ok((snapshot, origins, generations, timings))
-    }
-
-    /// [`Catalog::resolve_pruned_with_generations_timed`], also returning the
-    /// identity of the HEAD the resolve read, the value
-    /// [`SnapshotParts::head`] has for the same call, and `None` where that is
-    /// `None`. It comes from the HEAD the resolve decoded, so unlike the
-    /// entry points that return the parts this one charges the memory budget
-    /// for nothing it returns, and issues the requests of a resolve that
-    /// returns no identity.
+    /// resolve's wall time went ([`ResolveTimings`]) and the identity of the
+    /// HEAD the resolve read, the value [`SnapshotParts::head`] has for the
+    /// same call, and `None` where that is `None`. The identity comes from the
+    /// HEAD the resolve decoded, so unlike the entry points that return the
+    /// parts this one charges the memory budget for nothing it returns, and
+    /// issues the requests of a resolve that returns no identity.
     #[allow(clippy::too_many_arguments)]
     pub async fn resolve_pruned_with_head_timed(
         &self,

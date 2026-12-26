@@ -216,14 +216,9 @@ impl ServiceError {
     /// keeps warn, because it is either a storage fault or a bug.
     #[cfg(feature = "sql")]
     pub fn from_sql(err: ravel_sql::SqlError, tenant_hash: ravel_types::TenantHash) -> Self {
-        use ravel_sql::{ErrorClass, SqlError};
+        use ravel_sql::ErrorClass;
 
-        let refusal = match &err {
-            SqlError::TooManyBytesScanned { .. } => Some(Refusal::BudgetBytes),
-            SqlError::RequestBudgetExceeded { .. } => Some(Refusal::BudgetRequests),
-            SqlError::TooManySegments { .. } => Some(Refusal::BudgetSegments),
-            _ => None,
-        };
+        let refusal = sql_refusal(&err);
         let message = err.client_message();
         let (kind, status, error_type) = match err.class() {
             ErrorClass::BadRequest => (
@@ -614,6 +609,36 @@ impl From<ServiceError> for Response {
 impl IntoResponse for ServiceError {
     fn into_response(self) -> Response {
         ApiError::from(self).into_response()
+    }
+}
+
+/// The receipt code of the budget `err` refused the statement over, when it
+/// is one of the three that have one.
+#[cfg(feature = "sql")]
+fn sql_refusal(err: &ravel_sql::SqlError) -> Option<Refusal> {
+    use ravel_sql::SqlError;
+
+    match err {
+        SqlError::TooManyBytesScanned { .. } => Some(Refusal::BudgetBytes),
+        SqlError::RequestBudgetExceeded { .. } => Some(Refusal::BudgetRequests),
+        SqlError::TooManySegments { .. } => Some(Refusal::BudgetSegments),
+        _ => None,
+    }
+}
+
+/// [`ServiceError::receipt_outcome`] of the error [`ServiceError::from_sql`]
+/// makes of `err`, for a caller that keeps `err` itself.
+#[cfg(feature = "sql")]
+pub(crate) fn sql_receipt_outcome(err: &ravel_sql::SqlError) -> ReceiptOutcome {
+    use ravel_sql::ErrorClass;
+
+    match err.class() {
+        ErrorClass::Timeout => ReceiptOutcome::Timeout,
+        ErrorClass::BudgetExceeded => ReceiptOutcome::Refused(sql_refusal(err)),
+        ErrorClass::BadRequest
+        | ErrorClass::Unsupported
+        | ErrorClass::Unavailable
+        | ErrorClass::Internal => ReceiptOutcome::Error,
     }
 }
 
@@ -1310,7 +1335,9 @@ pub(crate) mod tests {
         for (err, expected) in rows {
             let label = format!("{err:?}");
             covered[sql_variant_index(&err)] = true;
+            let outcome = sql_receipt_outcome(&err);
             let error = ServiceError::from_sql(err, ravel_types::TenantHash([0; 16]));
+            assert_eq!(outcome, error.receipt_outcome(), "{label}");
             let got = (error.kind, error.status, error.error_type);
             if got != expected {
                 mismatches.push(format!("{label}: got {got:?}, want {expected:?}"));

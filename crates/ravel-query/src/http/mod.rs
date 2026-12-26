@@ -28,9 +28,10 @@ pub use metadata_cache::{
     MetadataCache, MetadataCacheConfig, MetadataCacheCounters, MetadataRecord, MetadataSnapshot,
 };
 pub use service::{
-    InstantOutcome, InstantRequest, LabelValuesOutcome, LabelsOutcome, LiveUsage, MSG_CONCURRENCY,
-    MetadataOutcome, MetadataRequest, NoopQueryUsageSink, QueryControls, QueryUsageSink,
-    RangeOutcome, RangeRequest, UsageGuard, UsageStatus, audit_subject, partial_refusal_message,
+    InstantEvaluation, InstantOutcome, InstantRequest, LabelValuesOutcome, LabelsOutcome,
+    LiveUsage, MSG_CONCURRENCY, MetadataOutcome, MetadataRequest, NoopQueryUsageSink,
+    QueryControls, QueryUsageSink, RangeOutcome, RangeRequest, UsageGuard, UsageStatus,
+    audit_instant_evaluation, audit_subject, partial_refusal_message,
 };
 pub use tenant::{
     AuthError, DevHeaderTenantResolver, MtlsResolver, OidcError, OidcJwksCache, OidcResolver,

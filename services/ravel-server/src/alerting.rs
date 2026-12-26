@@ -67,6 +67,20 @@
 //! decision 3); a lost, stale, or corrupt memo costs a full fold, never
 //! correctness, because the tail listing re-folds every hour that could hold a
 //! record written since the memo. Only the lease holder writes it.
+//!
+//! # The audit record
+//!
+//! Each rule query the evaluator runs submits one `kind = query` record to the
+//! process's query-audit sink (ADR-5060 decision 8), before the rule's
+//! condition is tested. Under `--audit-mode required` a record that did not
+//! become durable refuses the rule for this tick, so no transition rests on a
+//! query the trail does not hold. Under `off` the evaluator holds the no-op
+//! sink and builds nothing.
+//!
+//! The evaluator awaits each submission with no timeout of its own, in both
+//! other modes, one rule after another. The pipeline bounds one tenant's write,
+//! not the writes queued ahead of it, so the wait adds to the tick's length and
+//! counts against the lease, which only the start of a tick renews.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -89,12 +103,19 @@ use ravel_commit::rng::{RngSource, SystemRng};
 use ravel_commit::{keys, publish, record};
 use ravel_ingest::Clock;
 use ravel_logseg::{LogSegError, ObjectIdentity, Predicate, RlogConfig, RlogReader, WriteVersion};
+use ravel_maintain::{AuditCall, AuditCallSink, NoopQueryAuditSink, QueryAuditSink};
 use ravel_object_store::{
     GetRange, ObjectMeta, ObjectStoreBackend, PageToken, PutMode, PutOptions, StoreError,
 };
 use ravel_promql::Value as PromqlValue;
-use ravel_query::http::QueryErrorResponse;
-use ravel_query::{Coverage, QueryEngine};
+use ravel_query::http::{
+    ApiError, InstantEvaluation, NoopQueryUsageSink, QueryControls, QueryErrorResponse,
+    audit_instant_evaluation,
+};
+use ravel_query::{
+    Coverage, LiveQueryAccounting, QueryAdmissionController, QueryConcurrencyLimit, QueryEngine,
+};
+use ravel_types::accounting::NoopQueryCostRecorder;
 use ravel_types::{Signal, TenantHash, TenantId};
 use serde::Deserialize;
 use tokio::sync::oneshot;
@@ -103,6 +124,14 @@ use uuid::Uuid;
 
 use crate::alert_sink::{AlertNotification, AlertSink, DEFAULT_SINK_TIMEOUT, deliver};
 use crate::alert_state_memo::{AlertStateMemo, read_alert_state_memo, write_alert_state_memo};
+#[cfg(feature = "sql")]
+use crate::service::{error::sql_receipt_outcome, receipt};
+#[cfg(feature = "sql")]
+use ravel_maintain::QueryStatus;
+#[cfg(feature = "sql")]
+use ravel_maintain::receipt::{BudgetFigures, WindowBasis};
+#[cfg(feature = "sql")]
+use ravel_query::EffectiveBudgets;
 
 /// Default `--alert-eval-interval-secs`: 60 seconds, Prometheus' own default
 /// rule-evaluation interval.
@@ -499,7 +528,8 @@ pub enum RuleHealth {
     /// The rule's query ran and its transitions were written.
     Ok,
     /// The rule was not evaluated: its query, its condition or its write
-    /// failed, or the tick could not read history or take the lease. The text
+    /// failed, its query's audit record was not durable under `--audit-mode
+    /// required`, or the tick could not read history or take the lease. The text
     /// is served to the tenant as `lastError`, so it never carries an object
     /// key, a tenant hash or backend error text; see `rule_last_error`.
     Err(String),
@@ -521,6 +551,11 @@ const MSG_RECORD_WRITE_FAILED: &str = "alert record write failed";
 /// The `lastError` of a rule that failed in a way [`rule_last_error`] does
 /// not classify.
 const MSG_RULE_FAILED: &str = "alert rule evaluation failed";
+
+/// The `lastError` of a rule whose query-audit record did not become durable
+/// under `--audit-mode required`.
+const MSG_AUDIT_NOT_DURABLE: &str =
+    "alert rule refused: the audit record of its query could not be written";
 
 /// A rule refusal whose message is built only from the rule's own
 /// configuration and the shape of its query result, so `lastError` shows it.
@@ -638,7 +673,9 @@ struct TickObservation {
 /// conditions.
 ///
 /// Every evaluator publishes into `published` after each tick; build it with
-/// [`PublishedAlerts::for_config`] over the same `config`.
+/// [`PublishedAlerts::for_config`] over the same `config`. Every evaluator
+/// submits its rule queries' audit records to `audit_sink`, the one the query
+/// surfaces submit to.
 pub fn spawn(
     store: Arc<dyn ObjectStoreBackend>,
     engines: AlertQueryEngines,
@@ -646,6 +683,7 @@ pub fn spawn(
     config: AlertEvalConfig,
     published: PublishedAlerts,
     compat: Option<CompatView>,
+    audit_sink: Arc<dyn QueryAuditSink>,
 ) -> anyhow::Result<AlertEvalTasks> {
     config.check_spawnable()?;
     if !config.enabled || config.rules.is_empty() {
@@ -672,7 +710,8 @@ pub fn spawn(
             &config,
         )?
         .with_published(published.clone())
-        .with_compat(compat.clone());
+        .with_compat(compat.clone())
+        .with_audit_sink(Arc::clone(&audit_sink));
         // Warn once per rule whose repeat cadence is finer than the tick can
         // deliver: the effective cadence is `repeat_interval` rounded up to the
         // next tick, so a sub-tick interval is silently coarsened to the tick
@@ -757,7 +796,9 @@ pub struct AlertEvalReport {
     /// Rules whose query ran and whose condition was decided.
     pub rules_evaluated: u32,
     /// Rules skipped this tick because the query, the condition, or the write
-    /// failed. Every one is logged; the rule is retried next tick.
+    /// failed, or because `--audit-mode required` could not make the query's
+    /// audit record durable. Every one is logged; the rule is retried next
+    /// tick.
     pub rules_failed: u32,
     /// Transition records durably written this tick.
     pub records_written: u32,
@@ -1174,6 +1215,9 @@ pub struct AlertEvaluator {
     /// version alert history is written at, and the lease rules. `None`
     /// writes [`WriteVersion::CURRENT`] and an unparked lease, as before.
     compat: Option<CompatView>,
+    /// Where each rule query's audit record goes. The no-op sink unless
+    /// [`AlertEvaluator::with_audit_sink`] set it.
+    audit_sink: Arc<dyn QueryAuditSink>,
 }
 
 /// What the `sys/compat` write policy says about this evaluator's alert
@@ -1249,7 +1293,59 @@ impl AlertEvaluator {
             metrics: global_alert_metrics(),
             published: PublishedAlerts::none(),
             compat: None,
+            audit_sink: Arc::new(NoopQueryAuditSink),
         })
+    }
+
+    /// Submit the audit record of every rule query to `audit_sink`. [`spawn`]
+    /// sets the process's sink on every evaluator it starts.
+    pub fn with_audit_sink(mut self, audit_sink: Arc<dyn QueryAuditSink>) -> AlertEvaluator {
+        self.audit_sink = audit_sink;
+        self
+    }
+
+    /// The controls `rule`'s record is submitted through, naming the rule on
+    /// it: `query.language` is `alert:` before the engine's language, and
+    /// `query.id` the rule id. Only the audit step runs through them, so the
+    /// other three controls are the ones that do nothing.
+    fn audit_controls(&self, rule: &Rule, engine_language: &str) -> QueryControls {
+        QueryControls {
+            admission: QueryAdmissionController::shared(QueryConcurrencyLimit::Unlimited),
+            cost_recorder: Arc::new(NoopQueryCostRecorder),
+            usage_sink: Arc::new(NoopQueryUsageSink),
+            audit_sink: Arc::new(AuditCallSink::new(
+                Arc::clone(&self.audit_sink),
+                AuditCall {
+                    language: format!("alert:{engine_language}"),
+                    query_id: rule.rule_id.clone(),
+                    text: None,
+                },
+            )),
+            requested_budgets: None,
+        }
+    }
+
+    /// The refusal of `rule` when its record's submission failed. The refusal
+    /// hides the query's own error, `query_error`, so that is logged here; the
+    /// submission's error is logged where it is submitted.
+    fn refuse_unaudited(
+        &self,
+        rule: &Rule,
+        submitted: Result<(), ApiError>,
+        query_error: Option<&dyn std::fmt::Display>,
+    ) -> anyhow::Result<()> {
+        if submitted.is_ok() {
+            return Ok(());
+        }
+        if let Some(error) = query_error {
+            tracing::warn!(
+                tenant = %self.tenant.to_hex(),
+                rule_id = %rule.rule_id,
+                %error,
+                "alert evaluation: the query of a rule refused for its audit record failed too"
+            );
+        }
+        Err(RuleRefusal(MSG_AUDIT_NOT_DURABLE.to_string()).into())
     }
 
     /// Follow `compat`'s write policy for alert history and the lease
@@ -2291,23 +2387,55 @@ impl AlertEvaluator {
     /// tick-start reading would hand each later rule a wall-clock deadline
     /// earlier than its own timer's, short by however long the earlier rules
     /// took.
+    ///
+    /// The query's audit record is submitted here, once the query has ended
+    /// and whichever way it did, and awaited before the result is used. A
+    /// submission `--audit-mode required` failed refuses the rule. A SQL rule
+    /// this process has no executor for ran no query and has no record.
     async fn run_query(&self, rule: &Rule, now_ns: i64) -> anyhow::Result<QueryResultSummary> {
         match &rule.query {
             RuleQuery::Promql(text) => {
                 let entry_ns = self.clock.now_ns();
-                let (value, coverage) = self
-                    .engines
-                    .promql
-                    .instant(
+                let time_ms = now_ns.div_euclid(NS_PER_MS);
+                let live = LiveQueryAccounting::new();
+                let audited = self.audit_sink.records().then(|| {
+                    self.engines
+                        .promql
+                        .with_live_usage(&live)
+                        .with_resolved_lanes(true)
+                });
+                let engine = audited.as_ref().unwrap_or(&self.engines.promql);
+                let result = engine
+                    .instant_with_stats(
                         self.tenant,
                         text,
-                        now_ns.div_euclid(NS_PER_MS),
+                        time_ms,
                         &[],
                         entry_ns,
                         self.query_deadline,
                     )
-                    .await?;
-                if let Coverage::Partial { skipped } = coverage {
+                    .await;
+                if audited.is_some() {
+                    let controls = self.audit_controls(rule, "promql");
+                    let evaluation = InstantEvaluation {
+                        query: text,
+                        time_ms,
+                        now_ns: entry_ns,
+                        result: &result,
+                        live: &live,
+                    };
+                    let submitted = Box::pin(audit_instant_evaluation(
+                        &controls,
+                        engine,
+                        self.tenant,
+                        &evaluation,
+                    ))
+                    .await;
+                    let error = result.as_ref().err().map(|err| err as _);
+                    self.refuse_unaudited(rule, submitted, error)?;
+                }
+                let (value, stats) = result?;
+                if let Coverage::Partial { skipped } = Coverage::from_stats(&stats) {
                     return Err(RuleRefusal(format!(
                         "alert rule query ran over partial federated coverage (degraded \
                          clusters: {}); refusing to evaluate the rule on an incomplete result",
@@ -2317,12 +2445,17 @@ impl AlertEvaluator {
                 }
                 promql_summary(value)
             }
-            RuleQuery::Sql(text) => self.run_sql(text, now_ns).await,
+            RuleQuery::Sql(text) => self.run_sql(rule, text, now_ns).await,
         }
     }
 
     #[cfg(feature = "sql")]
-    async fn run_sql(&self, text: &str, now_ns: i64) -> anyhow::Result<QueryResultSummary> {
+    async fn run_sql(
+        &self,
+        rule: &Rule,
+        text: &str,
+        now_ns: i64,
+    ) -> anyhow::Result<QueryResultSummary> {
         let Some(executor) = self.engines.sql.as_ref() else {
             return Err(RuleRefusal(
                 "SQL alert rule needs a SQL executor, and this process mounts none".to_string(),
@@ -2348,14 +2481,78 @@ impl AlertEvaluator {
             max_rows: None,
             budgets: None,
         };
-        let outcome = executor.execute(self.tenant, &request).await?;
+        let live = ravel_sql::LiveAccounting::new();
+        let result = executor
+            .execute_accounted(self.tenant, &request, &live)
+            .await;
+        if self.audit_sink.records() {
+            let submitted =
+                Box::pin(self.audit_sql(rule, executor, &request, &result, &live)).await;
+            let error = result.as_ref().err().map(|err| err as _);
+            self.refuse_unaudited(rule, submitted, error)?;
+        }
         Ok(QueryResultSummary::RowCount(
-            outcome.output.num_rows() as u64
+            result?.output.num_rows() as u64
         ))
     }
 
+    /// Submit the audit record of `rule`'s SQL query, which ended as `result`
+    /// after spending `live`.
+    ///
+    /// No caller asked for the window: the evaluator derived it from its own
+    /// lookback, so its basis is the window the query read.
+    #[cfg(feature = "sql")]
+    async fn audit_sql(
+        &self,
+        rule: &Rule,
+        executor: &ravel_sql::SqlExecutor,
+        request: &ravel_sql::SqlRequest,
+        result: &Result<ravel_sql::SqlOutcome, ravel_sql::SqlError>,
+        live: &ravel_sql::LiveAccounting,
+    ) -> Result<(), ApiError> {
+        let run = receipt::Run {
+            basis: Some(WindowBasis::Read),
+            requested: BudgetFigures::default(),
+            enforced: receipt::enforced(&EffectiveBudgets::from_ceiling(&executor.config().engine)),
+        };
+        let (status, receipt) = match result {
+            Ok(outcome) => {
+                let keys = self
+                    .audit_sink
+                    .receipt_keys()
+                    .map(|keys| keys.for_tenant(&self.tenant));
+                let run = receipt::SqlRun::new(run, keys, request.max_rows);
+                (QueryStatus::Ok, run.finished(outcome).await)
+            }
+            Err(err) => (
+                QueryStatus::Error,
+                run.without_result(
+                    sql_receipt_outcome(err),
+                    Some(receipt::figures(&live.snapshot())),
+                ),
+            ),
+        };
+        self.audit_controls(rule, "sql")
+            .audit_with_receipt(
+                self.tenant,
+                request.now_ns,
+                &request.sql,
+                "sql",
+                (request.window.start_ns, request.window.end_ns),
+                status,
+                None,
+                &receipt,
+            )
+            .await
+    }
+
     #[cfg(not(feature = "sql"))]
-    async fn run_sql(&self, _text: &str, _now_ns: i64) -> anyhow::Result<QueryResultSummary> {
+    async fn run_sql(
+        &self,
+        _rule: &Rule,
+        _text: &str,
+        _now_ns: i64,
+    ) -> anyhow::Result<QueryResultSummary> {
         Err(RuleRefusal(
             "SQL alert rules require the `sql` feature; this build of ravel-server has it disabled"
                 .to_string(),
@@ -8862,6 +9059,7 @@ mod tick_tests {
             config,
             PublishedAlerts::none(),
             None,
+            Arc::new(NoopQueryAuditSink),
         )
         .err()
         .expect("a zero eval interval must be refused at spawn");
@@ -9621,6 +9819,7 @@ mod tick_tests {
             config,
             published.clone(),
             None,
+            Arc::new(NoopQueryAuditSink),
         )
         .expect("spawn");
         assert!(matches!(
