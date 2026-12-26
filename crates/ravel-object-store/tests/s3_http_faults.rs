@@ -326,8 +326,8 @@ struct FakeState {
     list_bodies: Mutex<VecDeque<String>>,
     log: Mutex<Vec<Seen>>,
     next_upload_id: Mutex<u64>,
-    /// Requests the handler is serving right now, and the most it has ever
-    /// served at once.
+    /// Requests the handler has logged and is serving right now, and the most
+    /// it has ever served at once.
     in_flight: AtomicUsize,
     peak_in_flight: AtomicUsize,
     /// Woken whenever `in_flight` changes.
@@ -1079,7 +1079,6 @@ async fn handle(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let _in_flight = InFlight::enter(&state);
     let query = query_pairs(uri.query().unwrap_or_default());
     let key = key_of(uri.path());
     let Some(op) = classify(&method, &query) else {
@@ -1104,6 +1103,9 @@ async fn handle(
 
     let fault = state.take_fault(op);
     state.record(op, &key, fault, &headers, &query, &data);
+    // Counted only once it is logged, so that a test which waits for a number
+    // of requests in flight finds them all in the log, in that order.
+    let _in_flight = InFlight::enter(&state);
     let hold = state.hold.lock().clone();
     if let Some((ops, target, grace)) = hold
         && ops.contains(&op)
@@ -5666,17 +5668,15 @@ async fn overlapping_reads_on_two_tasks_each_tally_their_own_requests() {
     assert_eq!(&first.data[..], &six_chunks[..]);
     assert_eq!(&second.data[..], &three_chunks[..]);
 
-    // The reads overlapped: each one's first request arrived before any later
-    // request of either. Which of the two is logged first is not fixed: the
-    // endpoint counts a request in flight before it logs it.
-    let mut first_two: Vec<String> = fake
+    // The reads overlapped: the second read's first request arrived while the
+    // first read's first request was still held, before any other request.
+    let order: Vec<String> = fake
         .requests(Op::Get)
         .into_iter()
         .take(2)
         .map(|seen| seen.key)
         .collect();
-    first_two.sort();
-    assert_eq!(first_two, ["tally/six", "tally/three"]);
+    assert_eq!(order, ["tally/six", "tally/three"]);
 
     assert_eq!(six.requests(), 6);
     assert_eq!(three.requests(), 3);
