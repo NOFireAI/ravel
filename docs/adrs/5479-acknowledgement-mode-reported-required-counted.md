@@ -1,8 +1,8 @@
 # ADR-5479: The acknowledgement mode is reported, can be required, and its losses are counted
 
-Status: Accepted (2026-12-25); partly implemented (decisions 2, 3 and
-4; the drill of decision 6 is built and its first workflow run is still
-owed). Epic #5479. The number is the epic issue
+Status: Accepted (2026-12-25); partly implemented (decisions 2 to 6, the
+drill of decision 6 as its correction states; decision 7, #5471, is not
+built). Epic #5479. The number is the epic issue
 number. It changes no persistent format and no flush rule. It amends
 ADR-5361 decisions 1 and 3 and one of its Consequences.
 
@@ -315,8 +315,8 @@ strict, as before.
 <!-- amendment-applies: sections="5. Acknowledged rows that are lost are counted, in rows|Task decomposition" pointer="lost-row correction" -->
 
 This is the lost-row correction. A code read at `49b7cec93` before
-decision 5 was specified found five things the decision does not say. None
-is built yet.
+decision 5 was specified found five things the decision does not say. All
+five are built.
 
 ### What a counted row is
 
@@ -358,12 +358,14 @@ refused after the 2xx, with no waiter to tell.
 ### Where the count is an upper bound
 
 At each cause the number added is the buffered rows of the unit that was
-dropped, which the tests under Tasks pin. Four cases add rows that were
+dropped, which the tests under Tasks pin. Five cases add rows that were
 not lost or that no client saw acknowledged, and the family's HELP text
 and the troubleshooting guide say so:
 
 - `retry_exhausted`: a commit PUT whose reply was lost may have landed.
   Its rows are counted and are in the store.
+- `compat_refused`: the same, when the refusal comes between two attempts of
+  the commit PUT and an earlier attempt landed with its reply lost.
 - A buffered request that spans several shards and fails partway returns
   an error to the client. The shards that already took their part hold
   those rows as buffered. If one of them later drops them, they are counted
@@ -372,7 +374,10 @@ and the troubleshooting guide say so:
   response is written never sees the 2xx. The shard holds its rows as
   buffered and counts them if it later drops them.
 - `shutdown_overrun`: a flush that was in flight when the timeout expired
-  can still commit before the process exits.
+  can still commit before the process exits. If it is dropped instead, its
+  rows are counted a second time, under that drop's cause. A request that
+  still waits on a full mailbox is counted too, because the gauge rises
+  before the enqueue, although it was never acknowledged.
 
 ### Rows acknowledged and not yet written
 
@@ -402,6 +407,15 @@ ERROR line.
   held stay in the gauge above until the process exits, so a later overrun
   counts them under `shutdown_overrun`, and a clean drain counts them
   nowhere. Issue #5525.
+- A drain that ends within `--shutdown-timeout` after it gave up on joining
+  the listeners. A write acknowledged after the last flush is lost with the
+  process. Issue #5555.
+- A write acknowledged after `shutdown_overrun` was counted and before the
+  process exits. The gauge is read once, and a listener that was still open
+  can acknowledge a write after that. Issue #5555.
+- The tenant of a `shutdown_overrun`. Decision 5 asks each loss line for one,
+  but the owner of the buffers is gone, so that line names the signal, the
+  cause and the rows.
 - An ERROR line can be lost when stdout stalls (ADR-3853, F2).
   `ravel_log_lines_dropped_total` shows that it happened. The counters do
   not depend on the line.

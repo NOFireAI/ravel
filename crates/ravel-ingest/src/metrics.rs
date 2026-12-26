@@ -1175,8 +1175,9 @@ impl IngestMetrics {
     }
 
     /// The counts of points acknowledged in buffered mode, for the router's
-    /// enqueue and the shard's commit and loss sites.
-    pub(crate) fn acked_rows(&self) -> &AckedRowCounters {
+    /// enqueue, the shard's commit and loss sites, and the server's count of
+    /// a shutdown overrun.
+    pub fn acked_rows(&self) -> &AckedRowCounters {
         &self.acked_rows
     }
 

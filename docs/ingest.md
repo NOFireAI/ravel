@@ -2685,7 +2685,7 @@ Counters recorded today:
   drain, and the channel-close drop-path drain. These are **attempt-time**:
   incremented when a flush is opened, before the segment build or any PUT, so
   a later-abandoned flush is counted here as well as in an `abandoned_*`
-  counter. Successful flushes = the six trigger counters minus the four
+  counter. Successful flushes = the six trigger counters minus the five
   `abandoned_*` counters, minus `flush_gate_faults`.
 - `flush_gate_faults`: flush whose encode the ADR-1702 write gate returned no
   result for: the job, or one of a log flush's page jobs, panicked, or the
@@ -2695,7 +2695,16 @@ Counters recorded today:
   retryable `ShardUnavailable` (503), the answer an encode panic gave when it
   took the shard actor down. The actor survives, so `shard_deaths` does not
   move either. Exported as `ravel_ingest_flush_gate_faults_total` by
-  `{mode, signal}`; any increase is a server defect to investigate.
+  `{mode, signal}`; an increase on a process that is not shutting down is a
+  server defect to investigate.
+- `acked_rows`: rows acknowledged in buffered mode, on the metrics, log and
+  span snapshots alike. `lost_by_cause` counts those dropped before their
+  commit was confirmed, by one of eleven causes, and `unwritten` is the number
+  neither stored nor counted as lost. Both count rows, where the `abandoned_*`
+  counters count flushes of either mode. Exported as
+  `ravel_ingest_acknowledged_rows_lost_total` by `{mode, signal, cause}` and
+  `ravel_ingest_acknowledged_rows_unwritten` by `{mode, signal}` (ADR-5479
+  decision 5).
 - `arrival_coalesced`: strict-arrival writes that merged while their tenant
   already had a flush in flight on the shard, so they marked the buffer
   arrival-pending instead of opening a flush. Reported on the metrics, log,

@@ -404,7 +404,7 @@
       "id": 7,
       "type": "timeseries",
       "title": "Active series and write faults",
-      "description": "Cardinality under admission control, and the ingest faults that are never routine. A nonzero partial-write or shard-death rate means data was acknowledged and then lost a writer, and a nonzero abandoned-flush rate means a flush was dropped unwritten, losing any buffered rows it had acknowledged (the RavelIngestAcknowledgedRowsDropped alert).",
+      "description": "Cardinality under admission control, and the ingest faults that are never routine. A nonzero partial-write or shard-death rate means data was acknowledged and then lost a writer, a nonzero lost-acknowledged-rows rate means rows acknowledged in buffered mode were dropped, by cause (the RavelIngestAcknowledgedRowsDropped alert), and a nonzero abandoned-flush rate means a flush of either mode was dropped unwritten.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -423,7 +423,7 @@
           {
             "matcher": {
               "id": "byRegexp",
-              "options": "^(put retries|partial writes|shard deaths|shards condemned|abandoned flushes)$"
+              "options": "^(put retries|partial writes|shard deaths|shards condemned|abandoned flushes|lost acknowledged rows .*)$"
             },
             "properties": [
               {
@@ -505,6 +505,15 @@
           },
           "legendFormat": "abandoned flushes",
           "expr": "sum(rate(ravel_ingest_abandoned_retry_exhausted_total[$__rate_interval])) + sum(rate(ravel_ingest_abandoned_queue_deadline_total[$__rate_interval])) + sum(rate(ravel_ingest_abandoned_hour_bound_total[$__rate_interval])) + sum(rate(ravel_ingest_abandoned_stale_provisioning_total[$__rate_interval])) + sum(rate(ravel_ingest_abandoned_input_rejected_total[$__rate_interval]))"
+        },
+        {
+          "refId": "H",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "lost acknowledged rows {{signal}} {{cause}}",
+          "expr": "sum by (signal, cause) (rate(ravel_ingest_acknowledged_rows_lost_total[$__rate_interval]))"
         }
       ]
     },
