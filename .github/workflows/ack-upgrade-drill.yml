@@ -1,0 +1,120 @@
+name: ack-upgrade-drill
+
+# Acknowledgement upgrade drill (issue #5487, ADR-5479 decision 6).
+#
+# Runs scripts/compat/ack-upgrade-drill.sh, both legs, against RustFS: write
+# with the published 0.38.1 server, upgrade to the build of this checkout,
+# SIGKILL it at an acknowledgement, restart it with nothing local left, and
+# check every acknowledged id against what the server's query API returns.
+# The script's header has the phases, the rules and what differs from the
+# release's shipped configuration.
+#
+# Not a required check. The pull_request trigger covers the drill's own files
+# only; a change to the server is drilled by the weekly run.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/ack-upgrade-drill.yml
+      - scripts/compat/ack-upgrade-drill.sh
+      - scripts/compat/ack_drill.py
+      - scripts/compat/drill-lib.sh
+      - scripts/compat/drill_payload.py
+      - scripts/compat/drill_s3.py
+  schedule:
+    # Weekly, Wednesday 04:51 UTC. Off the :00/:30 marks, at a time no other
+    # scheduled workflow in this directory uses.
+    - cron: "51 4 * * 3"
+
+concurrency:
+  group: ack-upgrade-drill-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  drill:
+    runs-on: ubuntu-latest
+    # Predicted, not measured: a cold debug build of ravel-server with the sql
+    # feature, then two legs of a few minutes each. Set a real p90 from the
+    # first green runs.
+    # budget: p90 45 min on 2026-12-26
+    timeout-minutes: 45
+    env:
+      DRILL_S3_ENDPOINT: http://127.0.0.1:9000
+      DRILL_S3_ACCESS_KEY: rustfsadmin
+      DRILL_S3_SECRET_KEY: rustfsadmin
+      DRILL_OLD: ${{ github.workspace }}/ack-upgrade-old
+      DRILL_RUN: ${{ github.workspace }}/ack-upgrade-run
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check the drill's own cases
+        run: bash scripts/compat/ack-upgrade-drill.test.sh
+      - name: Download the 0.38.1 release binaries
+        # The drill's preflight phase checks both against the sha256 values
+        # pinned in the script, and stops on a mismatch.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.38.1 --repo NOFireAI/ravel --dir "${DRILL_OLD}" \
+            --pattern ravel-server-linux-amd64 --pattern ravel-cli-linux-amd64
+          chmod +x "${DRILL_OLD}"/ravel-*
+      - uses: ./.github/actions/free-disk-space
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # Restore everywhere, save only on main, as in dr-rehearsal.yml
+          # (#1643).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the server under test
+        # The read-back goes through /api/v1/sql, which needs the sql feature.
+        run: cargo build --locked -p ravel-server --features sql
+      - name: Start RustFS
+        id: rustfs
+        run: |
+          # The image and digest dr-rehearsal.yml runs; ghcr.io for the reason
+          # given there.
+          docker run -d --name rustfs \
+            -p 127.0.0.1:9000:9000 \
+            -e RUSTFS_ACCESS_KEY=rustfsadmin \
+            -e RUSTFS_SECRET_KEY=rustfsadmin \
+            ghcr.io/rustfs/rustfs:1.0.0@sha256:8cc9801755448b71a786705ce76692c77e14936cccd87cf2fc31842e58f4d1ff /data
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:9000/health; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "RustFS did not become healthy in time"
+          docker logs rustfs || true
+          exit 1
+      - name: Default leg
+        run: scripts/compat/ack-upgrade-drill.sh all --leg default
+      - name: Required leg
+        # Runs whether or not the default leg passed: each reports on its own.
+        if: ${{ !cancelled() && steps.rustfs.outcome == 'success' }}
+        run: scripts/compat/ack-upgrade-drill.sh all --leg required
+      - name: Stop RustFS
+        if: always()
+        run: docker rm -f rustfs || true
+      - name: Upload the logs and the acknowledgement records
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ack-upgrade-drill
+          # Named one by one, so the run's audit key and the servers' own
+          # directories stay on the runner.
+          path: |
+            ack-upgrade-run/*/*.log
+            ack-upgrade-run/*/records.*
+            ack-upgrade-run/*/reads
+            ack-upgrade-run/*/classes
+            ack-upgrade-run/*/stamps
+            ack-upgrade-run/*/verdict
+            ack-upgrade-run/*/old.stop
+          if-no-files-found: warn
+          retention-days: 14

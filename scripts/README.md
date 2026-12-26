@@ -291,6 +291,35 @@ connection, a pushed-but-broken main).
   `DRILL_RUN` (default `.dd-tools/drill-run`); the script header lists
   the other variables. `scripts/compat/released-binary-drill.test.sh`
   runs the decision logic (`drill-lib.sh`) on recorded listings in CI.
+- `scripts/compat/ack-upgrade-drill.sh <phase> --leg default|required`: the
+  acknowledgement upgrade drill of ADR-5479 decision 6 (issue #5487). It
+  writes with the published 0.38.1 server, upgrades to the build under test
+  on the same bucket, SIGKILLs that build at an acknowledgement while a
+  stream of metrics, logs and traces runs, restarts it with an empty working
+  directory, HOME, cache and temporary directory, and compares every
+  acknowledged id with what `/api/v1/sql` returns. Phases: `preflight`,
+  `old`, `upgrade-kill`, `restart`, `reconcile`, `verdict`, `all` and
+  `stop`. The `default` leg changes no setting at the upgrade and fails on a
+  headerless response that does not say `buffered`, on a missing id that was
+  acknowledged as strict (0.38.1's included), and on a missing buffered id
+  acknowledged more than 50 s before the kill: the 40 s idle flush delay plus
+  a 10 s allowance the drill chose for the flush itself. The `required` leg
+  adds `--required-ingest-mode strict` and fails on any response that does
+  not say `strict` and on any acknowledged id that is missing. Both fail on
+  an id stored twice (logs and traces only: metrics duplicates collapse at
+  query time), on a verdict row that is absent, and as `vacuous` when the
+  kill proved nothing: no buffered id was lost on the `default` leg, or no
+  request that had reached the server was unanswered at the kill on the
+  `required` leg. The read-back covers the last six hours. `preflight` stops
+  on a 0.38.1 binary whose sha256 is not the pinned one, unless
+  `DRILL_ALLOW_UNPINNED_OLD=1`, which the verdict prints. It needs a RustFS
+  endpoint in `DRILL_S3_ENDPOINT` with its credentials; the script header
+  lists every variable and what differs from the shipped configuration.
+  `verdict` exits 1 on any failed or missing row. `ack_drill.py` holds the
+  writer, the reader and the judge. `.github/workflows/ack-upgrade-drill.yml`
+  runs both legs weekly and on a pull request that touches the drill;
+  `scripts/compat/ack-upgrade-drill.test.sh` runs its cases in CI against
+  canned records and a fake server.
 - `scripts/compat/check-corpus-identity.sh RELEASE_DIR`: the release-time
   byte-identity check of a frozen corpus (ADR-4233 decision 9, issue
   #4399). `RELEASE_DIR` is a directory name under
