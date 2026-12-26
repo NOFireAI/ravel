@@ -198,8 +198,9 @@ RAVEL_IMAGE_VAR_REF='${RAVEL_IMAGE:-ghcr.io/nofireai/ravel-server:0.40.0}'
 # stack instead (issue #940). Raised 12->13 when ci.yml's
 # object-store-contract job started the Azurite emulator (ADR-4158 D8).
 # Lowered 13->12 when that job stopped starting its second fake-S3
-# container (issue #5287).
-RUN_IMAGE_EXPECTED_COUNT=12
+# container (issue #5287). Raised 12->13 when ack-upgrade-drill.yml started a
+# RustFS container (issue #5487).
+RUN_IMAGE_EXPECTED_COUNT=13
 
 # Of those, the number that must carry a digest pin: every reference except
 # the three shell-variable exemptions below. Update deliberately alongside
@@ -209,8 +210,9 @@ RUN_IMAGE_EXPECTED_COUNT=12
 # runs above, both digest pinned. Lowered 7->6 with metricsbench-nightly.yml's
 # RustFS run above, which was digest pinned. Raised 6->7 with the Azurite
 # run above, which is digest pinned. Lowered 7->6 with the second fake-S3
-# container run above, which was digest pinned.
-RUN_IMAGE_EXPECTED_PINNED_COUNT=6
+# container run above, which was digest pinned. Raised 6->7 with
+# ack-upgrade-drill.yml's RustFS run above, which is digest pinned.
+RUN_IMAGE_EXPECTED_PINNED_COUNT=7
 
 # The exact text of an extracted image argument (same stripping as the
 # extraction below: the whitespace-delimited token itself, quotes included

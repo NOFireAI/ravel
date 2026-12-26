@@ -174,7 +174,9 @@ One drill, built on `scripts/compat/released-binary-drill.sh`, runs the
 path the review describes: start the 0.38.1 release with its shipped
 configuration and role templates, write, upgrade to the build under test,
 write under kill at acknowledgement, restart on a fresh container, and
-reconcile acknowledgements against durable rows. It has two legs.
+reconcile acknowledgements against durable rows. It has two legs. (The
+role templates and three bucket settings are not in it: see the drill
+correction below.)
 
 | Leg | Settings after the upgrade | Passes when |
 |---|---|---|
@@ -431,3 +433,25 @@ fail against a counter that counts every row of a lost
 flush, one that counts flushes, one that treats a flush with no waiter as
 all buffered, and one that counts the rows of a strict waiter that received
 an error.
+
+## Correction (2026-12-26): the drill correction, what decision 6 leaves out (#5487)
+
+<!-- amendment-applies: sections="6. The upgrade is drilled" pointer="drill correction" -->
+
+This is the drill correction. Decision 6 asks for the 0.38.1 release "with
+its shipped configuration and role templates" and for a restart "on a fresh
+container". `scripts/compat/ack-upgrade-drill.sh` runs the release's compose
+service with these differences:
+
+- **No role templates.** `deploy/iam` holds AWS policies. The drill runs on
+  RustFS with one credential for every role. A green run says nothing about
+  an upgrade under the templates.
+- **A bucket without Object Lock, versioning and the lifecycle rule** that
+  the compose file sets.
+- **No container.** Each server starts in a new, empty working directory,
+  HOME, cache and temporary directory, and those of the killed server are
+  deleted before the restart.
+- **Addresses and keys** of the run: loopback ports, the run's store and a
+  random audit key.
+
+The two legs and what they must show are as decision 6 states them.
