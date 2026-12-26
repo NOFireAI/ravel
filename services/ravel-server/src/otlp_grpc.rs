@@ -352,13 +352,12 @@ mod tests {
     /// `ingest_admission`'s `grpc_layer_takes_the_pending_ack_permit_exactly_for_strict_requests`.
     #[tokio::test]
     async fn grpc_handler_mode_follows_the_resolution_rule_for_every_case() {
-        use crate::config::DefaultIngestMode;
-        use crate::ingest_mode::agreement_cases::{CASES, apply, expected_strict};
+        use crate::ingest_mode::agreement_cases::{CASES, DEFAULTS, apply, expected_strict};
         use crate::otlp_http::tests::mode_case_state;
         use ravel_ingest::PendingAckBudget;
 
         let refusal = crate::ingest_admission::pending_ack_shed_status();
-        for default in [DefaultIngestMode::Buffered, DefaultIngestMode::Strict] {
+        for default in DEFAULTS {
             for signal in [Signal::Metrics, Signal::Logs, Signal::Spans] {
                 for case in CASES {
                     let strict = expected_strict(case, default);

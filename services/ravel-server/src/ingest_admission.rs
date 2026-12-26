@@ -1209,15 +1209,16 @@ mod tests {
     /// The gRPC layer resolves a request's mode the way the handlers do,
     /// from the same metadata: with the only pending-ack permit held, the
     /// layer refuses exactly the requests ADR-5361 makes strict (a key with
-    /// no mode, text or not, and a repeated mode with mixed values included)
+    /// no mode, text or not, and a repeated mode with mixed values included),
+    /// and every request under `--required-ingest-mode strict` (ADR-5479),
     /// and passes the rest to the service behind it, on every OTLP export.
     #[tokio::test]
     async fn grpc_layer_takes_the_pending_ack_permit_exactly_for_strict_requests() {
-        use crate::config::{DefaultIngestMode, StrictFlushPolicy};
-        use crate::ingest_mode::agreement_cases::{CASES, apply, expected_strict};
+        use crate::config::StrictFlushPolicy;
+        use crate::ingest_mode::agreement_cases::{CASES, DEFAULTS, apply, expected_strict};
 
         let refusal = pending_ack_shed_status();
-        for default in [DefaultIngestMode::Buffered, DefaultIngestMode::Strict] {
+        for default in DEFAULTS {
             for (path, case) in OTLP_EXPORT_PATHS
                 .iter()
                 .flat_map(|path| CASES.iter().map(move |case| (*path, *case)))

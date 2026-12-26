@@ -583,8 +583,9 @@ pub enum Label {
     /// acknowledged under (ADR-5479 decision 2): `buffered` or `strict`. Its
     /// key is `ack_mode` because `mode` is the process mode.
     AckMode(crate::ingest_mode::AckMode),
-    /// Which rule chose that mode: `header`, `default`, `idempotency_key` or
-    /// `unknown_value`. Shares the `source` key with `AuthSubjectSource`.
+    /// Which rule chose that mode: `header`, `default`, `idempotency_key`,
+    /// `unknown_value` or `required`. Shares the `source` key with
+    /// `AuthSubjectSource`.
     IngestModeSource(crate::ingest_mode::ModeSource),
 }
 
