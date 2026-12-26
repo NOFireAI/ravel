@@ -693,8 +693,6 @@ impl SpanIngestRouter {
         let mut ack_rxs = Vec::with_capacity(shard_ids.len());
         for shard in shard_ids {
             let spans = by_shard.remove(&shard).unwrap_or_default();
-            // Raised before the enqueue, so the shard cannot write or lose the
-            // rows before the gauge holds them.
             let unwritten = (mode == WriteMode::Buffered).then(|| {
                 self.metrics
                     .acked_rows()
