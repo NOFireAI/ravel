@@ -1104,7 +1104,7 @@ async fn handle(
     let fault = state.take_fault(op);
     state.record(op, &key, fault, &headers, &query, &data);
     // Counted only once it is logged, so that a test which waits for a number
-    // of requests in flight finds them all in the log, in that order.
+    // of requests in flight finds them all in the log.
     let _in_flight = InFlight::enter(&state);
     let hold = state.hold.lock().clone();
     if let Some((ops, target, grace)) = hold
