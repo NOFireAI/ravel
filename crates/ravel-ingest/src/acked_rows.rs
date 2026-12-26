@@ -171,6 +171,31 @@ impl AckedRowCounters {
         );
     }
 
+    /// Counts the rows the gauge holds under
+    /// [`AckedLossCause::ShutdownOverrun`], lowers the gauge by the same
+    /// number, writes one ERROR line, and returns the number. For the process
+    /// whose graceful drain `--shutdown-timeout` ended: the buffers' owner is
+    /// gone, so there is no shard or tenant to name. At a gauge of 0 it does
+    /// nothing. An upper bound: a flush still in flight can commit after this
+    /// read.
+    pub fn record_shutdown_overrun(&self, signal: Signal) -> u64 {
+        let rows = self.snapshot().unwritten;
+        if rows == 0 {
+            return 0;
+        }
+        let cause = AckedLossCause::ShutdownOverrun;
+        self.counters.lost[cause.index()].fetch_add(rows, Ordering::Relaxed);
+        self.sub_unwritten(rows);
+        tracing::error!(
+            signal = ?signal,
+            cause = cause.as_str(),
+            rows,
+            "ravel-ingest: the shutdown timeout ended the drain with rows acknowledged in \
+             buffered mode not yet written"
+        );
+        rows
+    }
+
     fn add_unwritten(&self, rows: u64) {
         self.counters
             .unwritten
@@ -349,6 +374,21 @@ mod tests {
                 ..snap
             }
         );
+    }
+
+    /// The overrun counts the whole gauge under its own cause, and a second
+    /// call finds nothing left to count.
+    #[test]
+    fn a_shutdown_overrun_counts_the_gauge_once() {
+        let counters = AckedRowCounters::default();
+        assert_eq!(counters.record_shutdown_overrun(Signal::Logs), 0);
+        assert_eq!(counters.snapshot(), AckedRowsSnapshot::default());
+        counters.raise_unwritten(7).enqueued();
+        assert_eq!(counters.record_shutdown_overrun(Signal::Logs), 7);
+        assert_eq!(counters.record_shutdown_overrun(Signal::Logs), 0);
+        let snap = counters.snapshot();
+        assert_eq!(snap.lost_by_cause, [0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0]);
+        assert_eq!(counters.unwritten_signed(), 0);
     }
 
     #[test]

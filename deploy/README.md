@@ -38,7 +38,7 @@ carries a single `ds` data-source variable and no hardcoded data-source uid.
 
 It graphs Ravel's own `ravel_` families: 37 panels in 6 rows, named Ingest,
 Query, Catalog fold, Maintenance, Object store and probe, and Alerting.
-Between them the panels reference 126 distinct `ravel_` metric names.
+Between them the panels reference 127 distinct `ravel_` metric names.
 
 Keep it outside `grafana/dashboards/`. `deploy/docker-compose/ravel.yml`
 mounts that whole directory into the quickstart's Grafana, and
@@ -59,7 +59,7 @@ any Ravel family.
 both files against a `/metrics` body rendered by a running server:
 
 - It parses the rule file into its 10 groups and 39 rules and asserts that
-  each of the 49 distinct `ravel_` metric names their expressions and
+  each of the 45 distinct `ravel_` metric names their expressions and
   annotations reference appears on a `# TYPE` line. It also checks each
   `for:` duration against Prometheus's duration grammar and parses every
   `expr` with Ravel's own PromQL parser.
@@ -68,9 +68,9 @@ both files against a `/metrics` body rendered by a running server:
   that each of the 16 rules they hold carries the same expression, `for:`
   duration and severity as the rule of that name here.
 - It extracts the metric names from every dashboard target's PromQL and
-  asserts each one appears on a `# TYPE` line, and that every one of the 49
+  asserts each one appears on a `# TYPE` line, and that every one of the 45
   names the rules alert on is graphed by some panel. The 6 rows, 37 panels,
-  119 targets and 126 names are pinned as literals.
+  120 targets and 127 names are pinned as literals.
 
 The dashboard check covers metric names only. It does not validate the
 PromQL around them, the label matchers inside a selector, the panel layout,

@@ -271,20 +271,34 @@ Acked buffered rows can be lost in these cases:
   3600 s. It runs from the
   moment the permit is granted, not from flush open, and it is not tunable
   from the server. This case is therefore a stuck backend and not a queue
-  wait. `ravel_ingest_abandoned_retry_exhausted_total` counts these flushes.
+  wait. `ravel_ingest_abandoned_retry_exhausted_total` counts these flushes
+  (`cause="retry_exhausted"` below).
 - **A flush past its flush-open deadline.** The flush is abandoned without
   taking a permit, and its rows are lost the same way.
-  `ravel_ingest_abandoned_queue_deadline_total` counts these flushes.
+  `ravel_ingest_abandoned_queue_deadline_total` counts these flushes
+  (`cause="queue_deadline"`).
 - **A flush granted past its hour's bound.** A flush that waited for its
   permit past the end of its pinned ingest hour plus `max_flush_lifetime` is
   abandoned without a PUT rather than published into an hour the catalog has
   already sealed. `ravel_ingest_abandoned_hour_bound_total` counts these
-  flushes.
+  flushes (`cause="hour_bound"`).
 - **A flush whose encode fails on the write gate.** If the encode job panics,
   or the runtime cancels it while shutting down, nothing is stored and the
   buffered rows are dropped. Strict waiters get a retryable 503.
-  `ravel_ingest_flush_gate_faults_total` counts these flushes; any increase
-  is a server defect.
+  `ravel_ingest_flush_gate_faults_total` counts these flushes
+  (`cause="gate_fault"`); an increase on a process that is not shutting down is
+  a server defect.
+- **A shutdown that overruns `--shutdown-timeout`.** The rows not yet written
+  when the timeout expires are lost with the process
+  (`cause="shutdown_overrun"`), except those of a flush that still commits
+  before it exits.
+
+The list is not complete: the
+[observability guide](observability.md#the-acknowledged-loss-alert) has all
+eleven causes. Except for a crash and a shard actor that dies,
+`ravel_ingest_acknowledged_rows_lost_total{signal,cause}` counts the lost rows,
+and `ravel_ingest_acknowledged_rows_unwritten{signal}` is the size of the crash
+window in rows.
 
 One stalled tenant holds at most `--max-inflight-flushes-per-tenant` of its
 shard's permits (default 7 of 8), so a co-resident tenant's flush normally

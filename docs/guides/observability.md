@@ -65,6 +65,7 @@ split more than one family:
 | `gate`, `site` | The CPU gate families by gate and by call site, each from a closed set. `site` also splits the memory gate's two refusal counters (`ravel_memory_gate_refusals_total`, refusals while host available memory was below `ravel_memory_gate_available_floor_bytes`, and `ravel_memory_budget_refusals_total`, refusals by the ledger) by check site. |
 | `worker` | The tokio runtime's per-worker busy counter, bounded by the runtime's fixed worker count. |
 | `level` | The scrub counters by which part of the commit lineage a target came from (`l0`, `l1` or `rewrite`). |
+| `cause` | `ravel_ingest_acknowledged_rows_lost_total` by why the rows were lost, eleven values listed under [the acknowledged-loss alert](#the-acknowledged-loss-alert). `ravel_ingest_provisioning_read_failures_total` by `store` or `decode`. |
 | `shard` | The per-shard ingest skew family only, beside `mode` and `signal` and never beside `tenant_hash`. |
 | `family` | The [format-floor families](#format-floors-ravel_format_floor_) only, by format family: `rseg`, `rlog` or `rspan`. |
 
@@ -186,7 +187,9 @@ carry `phase`; select one phase before summing either, since their `total` and
 `ravel_ingest_logs_direct_decode_*` families carry no `signal`: they count
 OTLP/HTTP log requests process-wide, by `mode`, and the fallbacks family by
 `reason` too. `ravel_ingest_acknowledgements_total` also carries `ack_mode`
-and `source`.
+and `source`. `ravel_ingest_acknowledged_rows_lost_total` also carries `cause`:
+an ingest process renders 33 series of it, eleven causes for each of the three
+signals, from zero, and 3 of `ravel_ingest_acknowledged_rows_unwritten`.
 
 `ravel_ingest_acknowledgements_total{source="default"}` counts the writes that
 got the process default because they sent no `x-ravel-ingest-mode` header and
@@ -218,6 +221,8 @@ never counts on `ravel_ingest_acks_ok_total`, which counts strict waiters only.
 | `ravel_ingest_buffered_bytes_total` | Bytes admitted into shard buffers at enqueue time. |
 | `ravel_ingest_buffered_items_total` | Samples, records, or spans admitted into shard buffers. |
 | `ravel_ingest_acknowledgements_total` | Acknowledged OTLP and OTAP writes: one for each OTLP request answered with success, over HTTP or gRPC, and one for each OTAP batch answered OK. `ack_mode` is the mode the write was acknowledged under, `buffered` or `strict`, the value the response names in `x-ravel-effective-ingest-mode`. `source` is the rule that chose the mode: `header` (a known mode value), `default` (no header and no idempotency key), `idempotency_key` (a key and no header), `unknown_value` (an unknown, empty or unreadable header value, or repeated headers that differ) or `required` (`--required-ingest-mode strict` made strict a write that named `buffered`, or that named nothing under a buffered default). An idempotency replay counts as `strict`, under the `source` of the retry's own header or key, so a retry that names `buffered` counts as `strict` with `source="header"`, or `source="required"` under the requirement. Every combination renders, from 0: ten series per signal, three of which (`buffered` with `idempotency_key`, `unknown_value` or `required`) never move. Remote Write is not counted. |
+| `ravel_ingest_acknowledged_rows_lost_total` | Rows (metric points, log records or spans) acknowledged in buffered mode and then dropped before their commit was confirmed, by `cause`. A strict row whose client got an error is not counted, and rows lost in a crash are not either. An upper bound in the cases [the acknowledged-loss alert](#the-acknowledged-loss-alert) lists. Alert on any increase. |
+| `ravel_ingest_acknowledged_rows_unwritten` | Rows of buffered writes held in memory, neither in a published commit nor counted as lost (a gauge): the size of the crash window in rows. It rises just before the enqueue that acknowledges the write. It keeps the rows a dead shard actor held until the process exits. |
 | `ravel_ingest_acks_ok_total` | Strict-mode waiters acked with a commit token. |
 | `ravel_ingest_acks_err_total` | Strict-mode waiters acked with a write error. |
 | `ravel_ingest_collisions_total` | Batches rejected for a series or stream identity collision. |
@@ -282,6 +287,8 @@ process still renders a real (possibly zero) sample for each:
 - `ravel_ingest_flush_permit_wait_seconds_total`
 - `ravel_ingest_queued_flushes`
 - `ravel_ingest_flush_trigger_deferred_total`
+- `ravel_ingest_acknowledged_rows_lost_total`, every cause
+- `ravel_ingest_acknowledged_rows_unwritten`
 - `ravel_ingest_abandoned_hour_bound_total`
 - `ravel_ingest_abandoned_stale_provisioning_total`
 - `ravel_ingest_grace_extended_stale_flushes_total`
@@ -336,16 +343,47 @@ The other two clock-lag counters do not page:
 A buffered write is acknowledged when it is admitted to memory, so a flush
 that is dropped unwritten loses rows the client was already told were
 accepted, and no client sees an error for them. A strict waiter in the same
-flush gets an error and can retry; a buffered row cannot. Each of the five
-`ravel_ingest_abandoned_*_total` counters counts such a dropped flush:
-`retry_exhausted` (its store calls did not land), `queue_deadline` (its
-lifetime ran out waiting for a permit or the write gate), `hour_bound` (its
-permit came after its ingest hour's bound), `stale_provisioning` (its
-provisioning view stayed untrusted) and `input_rejected` (its rows could not
-be built into an object). Any increase pages: the rows are gone, and no
-client reports it. The alert does not cover every way to lose acknowledged
-rows without a crash. Four rarer cases move other counters, and the
-troubleshooting guide names them.
+flush gets an error and can retry; a buffered row cannot.
+`ravel_ingest_acknowledged_rows_lost_total` counts those buffered rows, by
+`signal` and `cause`, and each increase comes with an ERROR log line that names
+the signal, the cause and the number of rows. Any increase pages: the rows are
+gone, and no client reports it.
+
+| `cause` | What happened | What to do |
+|---|---|---|
+| `retry_exhausted` | The data or commit PUT did not land within its retries or `max_flush_lifetime`, or the store refused it for good. | Fix the store or its credentials. |
+| `queue_deadline` | The flush's lifetime ran out while it waited for a permit or for its encode on the write gate. | Find what holds the shard's permits or the write gate. |
+| `hour_bound` | The flush got its permit after its ingest hour's bound. | Find the stalled flush that held the permits. |
+| `stale_provisioning` | The provisioning view stayed untrusted until the hold was spent, or a shutdown could not confirm it. | Fix the reads of the provisioning record. |
+| `input_rejected` | The flush could not be built: an unusable clock reading, or an encode, data-key or commit-record failure. | Check the host clock; otherwise report the ERROR line as a defect. |
+| `gate_fault` | The write gate returned no result for the encode: the job panicked, or the runtime cancelled it at shutdown. | Report a panic as a server defect. |
+| `shutdown_residue` | A shutdown drain ended with the rows still in a buffer. | Fix the host clock: see [Shutdown lost acknowledged rows](operations/troubleshooting.md#shutdown-lost-acknowledged-rows). |
+| `format_floor` | The bucket's format floor rose above the version this build writes. | Upgrade this writer. |
+| `compat_refused` | The `sys/compat` activation policy refused the flush. | Read `reason` on `ravel_compat_publish_refused_total`. |
+| `shutdown_overrun` | `--shutdown-timeout` ended the drain with the rows not yet written. | Fix the slow store, or raise `--shutdown-timeout` and the termination grace period. |
+| `merge_refused` | A buffer or a flush refused to merge the rows after the 2xx: two label sets under one series id or two value kinds in one series, or two attribute blobs under one log stream id, or log rows that cannot be converted. Always 0 for `spans`. | Read the ERROR line, and `ravel_ingest_collisions_total` or `ravel_ingest_lines_refused_without_waiter_total`. |
+
+The number is an upper bound in five cases:
+
+- `retry_exhausted` counts the rows of a commit PUT that landed with its reply
+  lost. They are in the store.
+- `compat_refused` does the same when the refusal comes between two attempts
+  of the commit PUT and an earlier attempt landed with its reply lost.
+- A buffered request that spans several shards can fail on one after another
+  took its rows. The client got an error, and those rows count if they are
+  dropped later.
+- A client can leave after its rows were enqueued and before the response.
+  Those rows count too if they are dropped.
+- `shutdown_overrun` counts every row not yet written when the timeout
+  expired. A flush in flight can still commit before the process exits, and
+  one that is dropped in that time is counted again under its own cause.
+
+The counter does not show a crash. Nor does it move when a shard actor dies
+with rows in its buffers: `ravel_ingest_shard_deaths_total` shows the death,
+and the rows stay in `ravel_ingest_acknowledged_rows_unwritten`, where only a
+later shutdown overrun counts them. The two shutdown causes move while
+the process is exiting, so find them through their ERROR lines
+([Reachability during shutdown](#reachability-during-shutdown)).
 
 The rule ships as the `ravel-ingest-loss` group. It fires on the first
 increase, with no `for:`.
@@ -356,25 +394,20 @@ groups:
     rules:
       - alert: RavelIngestAcknowledgedRowsDropped
         expr: |
-          sum by (signal) (increase(ravel_ingest_abandoned_retry_exhausted_total[10m])) > 0
-          or sum by (signal) (increase(ravel_ingest_abandoned_queue_deadline_total[10m])) > 0
-          or sum by (signal) (increase(ravel_ingest_abandoned_hour_bound_total[10m])) > 0
-          or sum by (signal) (increase(ravel_ingest_abandoned_stale_provisioning_total[10m])) > 0
-          or sum by (signal) (increase(ravel_ingest_abandoned_input_rejected_total[10m])) > 0
+          sum by (signal, cause) (increase(ravel_ingest_acknowledged_rows_lost_total[10m])) > 0
         labels:
           severity: critical
         annotations:
           summary: >-
-            Ravel dropped a {{ $labels.signal }} flush unwritten, losing any
-            buffered rows it had already acknowledged
+            Ravel lost {{ $labels.signal }} rows it had acknowledged in
+            buffered mode ({{ $labels.cause }})
 ```
 
-The counters count flushes, not rows, and a flush that held only strict
-waiters loses nothing acknowledged: those waiters were answered with an
-error. On a server under `--required-ingest-mode strict`, or under
-`--default-ingest-mode strict` whose clients never
-send `x-ravel-ingest-mode: buffered`, an increase means writes were refused,
-not lost. The
+The five `ravel_ingest_abandoned_*_total` counters are not the alert's input.
+They count flushes of either mode, so they also move for a flush that held
+only strict rows, whose clients got an error, and they stay the signal for a
+stuck backend. On a server under `--required-ingest-mode strict` no write is
+acknowledged as buffered, so the row counter stays at 0 there. The
 [troubleshooting guide](operations/troubleshooting.md#acknowledged-rows-dropped-without-a-crash)
 has the procedure.
 
@@ -1342,20 +1375,26 @@ Labels: `mode`.
 #### Reachability during shutdown
 
 A scrape that lands before shutdown begins, or one already in flight when the
-drain starts, reads both shutdown counters correctly. A scrape that opens its
-connection later cannot see either counter change during that shutdown:
+drain starts, reads the shutdown counters correctly. A scrape that opens its
+connection later cannot see any of them change during that shutdown:
 
 - The drain stops the client-facing HTTP listener from accepting new
   connections at its very start, so that Kubernetes drains traffic before
   anything else closes.
 - `ravel_ingest_flush_all_residue_tenants_total` can change only later in the
   same drain, at the ingest flush.
+- `ravel_ingest_acknowledged_rows_lost_total{cause="shutdown_residue"}` changes
+  at the same point.
 - `ravel_shutdown_drain_overrun_total` is known only when the whole drain, or
-  its `--shutdown-timeout` bound, finishes.
+  its `--shutdown-timeout` bound, finishes. So is
+  `ravel_ingest_acknowledged_rows_lost_total{cause="shutdown_overrun"}`.
 
 The ERROR log lines are the only channel that can carry such a single event
 to an operator. `ravel-ingest` logs one line per residual shard, each naming
-the tenant count of that shard. The server logs one line on an overrun. These
+the tenant count of that shard, and one line for each dropped buffer that held
+acknowledged rows, with `cause="shutdown_residue"` and `rows`. The server logs one line on an
+overrun, and one more with `cause="shutdown_overrun"` and `rows` for each
+signal that had acknowledged rows not yet written. These
 lines go through the [diagnostic log queue](#diagnostic-log-ravel_log_lines_dropped_total),
 so they reach stdout only while its reader keeps up.
 

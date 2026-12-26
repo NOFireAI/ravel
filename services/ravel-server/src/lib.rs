@@ -1597,6 +1597,61 @@ fn ingest_hold_sample_source(
     }
 }
 
+/// Each ingest pipeline's counters of rows acknowledged in buffered mode, for
+/// [`Running::shutdown`] to read after the drain that owned the routers is
+/// gone.
+///
+/// Holds metrics handles only, never router `Arc` clones, for the reason
+/// [`ingest_health_sources`] gives.
+#[derive(Clone)]
+pub struct AckedRowHandles {
+    metrics: Option<Arc<ravel_ingest::IngestMetrics>>,
+    logs: Option<Arc<ravel_ingest::LogIngestMetrics>>,
+    spans: Option<Arc<ravel_ingest::SpanIngestMetrics>>,
+}
+
+impl AckedRowHandles {
+    fn new(
+        metrics_router: Option<&Arc<IngestRouter>>,
+        log_router: Option<&Arc<LogIngestRouter>>,
+        span_router: Option<&Arc<SpanIngestRouter>>,
+    ) -> Self {
+        AckedRowHandles {
+            metrics: metrics_router.map(|r| r.metrics_handle()),
+            logs: log_router.map(|r| r.metrics_handle()),
+            spans: span_router.map(|r| r.metrics_handle()),
+        }
+    }
+
+    fn counters(&self) -> impl Iterator<Item = (Signal, &ravel_ingest::AckedRowCounters)> {
+        let metrics = self.metrics.as_ref().map(|m| m.acked_rows());
+        let logs = self.logs.as_ref().map(|m| m.acked_rows());
+        let spans = self.spans.as_ref().map(|m| m.acked_rows());
+        [
+            (Signal::Metrics, metrics),
+            (Signal::Logs, logs),
+            (Signal::Spans, spans),
+        ]
+        .into_iter()
+        .filter_map(|(signal, counters)| Some((signal, counters?)))
+    }
+
+    /// Each present pipeline's counts, in the order metrics, logs, spans.
+    pub fn snapshots(&self) -> Vec<(Signal, ravel_ingest::AckedRowsSnapshot)> {
+        self.counters()
+            .map(|(signal, counters)| (signal, counters.snapshot()))
+            .collect()
+    }
+
+    /// Counts the rows a drain cut off by `--shutdown-timeout` left unwritten,
+    /// with one ERROR line per signal that had any.
+    fn record_shutdown_overrun(&self) {
+        for (signal, counters) in self.counters() {
+            counters.record_shutdown_overrun(signal);
+        }
+    }
+}
+
 /// Attempt to flush a router's buffers, then join its shard actors only as a
 /// best-effort step. The flush ALWAYS runs (it takes `&self`); the join runs
 /// only when this is the sole `Arc` owner, because joining consumes the router.
@@ -1667,6 +1722,18 @@ impl Running {
     #[cfg(any(test, feature = "ingest-hold-test-support"))]
     pub fn shard_actors_joined_handle(&self) -> Arc<AtomicBool> {
         self.shard_actors_joined.clone()
+    }
+
+    /// This process's acknowledged-row counters, readable after
+    /// [`Running::shutdown`] consumes `self`. Test-only seam, behind the same
+    /// feature as [`Running::ingest_hold`].
+    #[cfg(any(test, feature = "ingest-hold-test-support"))]
+    pub fn acked_row_handles(&self) -> AckedRowHandles {
+        AckedRowHandles::new(
+            self.ingest_router.as_ref(),
+            self.log_ingest_router.as_ref(),
+            self.span_ingest_router.as_ref(),
+        )
     }
 
     /// Gracefully stop the server: flip readiness to draining so a probe sees
@@ -1805,6 +1872,14 @@ impl Running {
         // durability fact the drain never reached.
         let flush_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flush_completed_writer = flush_completed.clone();
+
+        // Taken before the drain moves the routers: an overrun drops them with
+        // the drain future.
+        let acked_rows = AckedRowHandles::new(
+            ingest_router.as_ref(),
+            log_ingest_router.as_ref(),
+            span_ingest_router.as_ref(),
+        );
 
         // The drain, bounded as a whole by `--shutdown-timeout`, with the
         // listener join carved out its OWN inner sub-budget so a connection held
@@ -1946,6 +2021,7 @@ impl Running {
         let timed_out = outcome.is_err();
         if timed_out {
             record_drain_overrun();
+            acked_rows.record_shutdown_overrun();
         }
         let drain_err = outcome.ok().and_then(anyhow::Result::err);
         let captured = listener_err_cell
