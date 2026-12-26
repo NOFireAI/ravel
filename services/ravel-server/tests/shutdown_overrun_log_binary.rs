@@ -1,6 +1,6 @@
 //! ADR-3853 F2 on the shipped binary: after a graceful shutdown that overran
-//! `--shutdown-timeout`, the ERROR line that reports the overrun, the last
-//! line the process logs, still reaches stdout.
+//! `--shutdown-timeout`, the ERROR line that reports the overrun, logged just
+//! before the process exits, still reaches stdout.
 //!
 //! The overrun is real: the object store stops answering while a buffered row
 //! waits for its flush. The timeout is the default 25 s, at which the drain of
@@ -204,10 +204,10 @@ fn the_error_line_of_an_overrun_shutdown_reaches_stdout() {
 
     // Ends when the process closes stdout.
     let limit = Instant::now() + DEADLINE;
-    let mut last = String::new();
+    let mut after_term = Vec::new();
     loop {
         match lines.recv_timeout(limit.saturating_duration_since(Instant::now())) {
-            Ok(line) => last = line,
+            Ok(line) => after_term.push(line),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => panic!("the server never exited"),
         }
@@ -216,11 +216,16 @@ fn the_error_line_of_an_overrun_shutdown_reaches_stdout() {
     drop(store_runtime);
 
     assert_eq!(status.code(), Some(1), "{status:?}");
-    for part in [
+    // Not always the last line: a store retry of the abandoned flush can log
+    // while the queue drains.
+    let parts = [
         "ERROR",
         "graceful shutdown did not complete cleanly",
         "exceeded --shutdown-timeout (25s) before the ingest flush completed",
-    ] {
-        assert!(last.contains(part), "no {part:?} in the last line: {last}");
-    }
+    ];
+    let reports = after_term
+        .iter()
+        .filter(|line| parts.iter().all(|part| line.contains(part)))
+        .count();
+    assert_eq!(reports, 1, "lines after SIGTERM: {after_term:#?}");
 }

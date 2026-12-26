@@ -253,6 +253,12 @@ async fn a_clean_exit_writes_every_queued_line() {
         .take(LINES)
         .collect();
     assert_eq!(accepted, connected);
-    let last = text.lines().last().expect("a last line");
-    assert!(last.ends_with("shutdown complete"), "last line: {last:?}");
+    // The queue is written in order, so this line proves the ones before it.
+    // A background task may still log after it.
+    let complete = text
+        .lines()
+        .filter(|line| line.ends_with("shutdown complete"))
+        .count();
+    let tail: Vec<&str> = text.lines().rev().take(5).collect();
+    assert_eq!(complete, 1, "last lines, newest first: {tail:?}");
 }
