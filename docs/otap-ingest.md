@@ -302,15 +302,17 @@ classic histogram exploding into several series, not a separate rule.
   `x-ravel-ingest-mode` value, else strict when the metadata carries an
   `x-ravel-idempotency-key` (OTAP writes no idempotency marker, so the key
   only selects strict), else the server's `--default-ingest-mode`, which is
-  `buffered` unless the operator sets it. On a buffered stream a crash can
+  `buffered` unless the operator sets it. Under
+  `--required-ingest-mode strict` every stream is strict, whatever its
+  metadata says. On a buffered stream a crash can
   lose acknowledged batches, at the default flush settings about 2 s plus the
   flush for a buffer with at least 256 KiB of estimated object bytes, and
   about 40 s plus the flush for a smaller one. With `--idle-flush-byte-floor`
   set, a buffer below that floor can wait up to 1 h before its flush opens. Acknowledged rows can also be lost without a crash, when a
   flush cannot complete within its time budget (docs/consistency-model.md,
   buffered mode). Open the stream with `x-ravel-ingest-mode: strict`, or run
-  the server with `--default-ingest-mode strict`, for no acknowledged loss in
-  a crash.
+  the server with `--default-ingest-mode strict` or
+  `--required-ingest-mode strict`, for no acknowledged loss in a crash.
 - **Strict ack.** On a strict stream the gateway replies `BatchStatus` for a
   `batch_id` only after that batch's flushes have data and commit objects
   durable, with the commit tokens in the status details, so read-your-write

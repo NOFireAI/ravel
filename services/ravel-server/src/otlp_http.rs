@@ -112,9 +112,11 @@ pub struct GatewayState {
     /// it to a request it resolves to strict without the header naming
     /// `strict-arrival` or `strict-aged`.
     pub strict_flush_policy: crate::config::StrictFlushPolicy,
-    /// The process `--default-ingest-mode` (ADR-5361 decision 1).
-    /// [`resolve_write_mode`] applies it to a request that names no mode and
-    /// carries no idempotency key.
+    /// The process `--default-ingest-mode` (ADR-5361 decision 1), which
+    /// [`resolve_write_mode`] applies to a request that names no mode and
+    /// carries no idempotency key. Under `--required-ingest-mode strict` it is
+    /// the required state over that default, under which no request resolves
+    /// to buffered.
     pub default_ingest_mode: crate::config::DefaultIngestMode,
 }
 
@@ -1144,10 +1146,7 @@ pub(crate) mod tests {
         use tower::ServiceExt;
 
         let body = minimal_log_request().encode_to_vec();
-        for default in [
-            crate::config::DefaultIngestMode::Buffered,
-            crate::config::DefaultIngestMode::Strict,
-        ] {
+        for default in crate::ingest_mode::agreement_cases::DEFAULTS {
             for case in crate::ingest_mode::agreement_cases::CASES {
                 let state = mode_case_state(default, Arc::new(PendingAckBudget::new(0)));
                 let request = mode_case_request(case, axum::body::Body::from(body.clone()));
@@ -1177,10 +1176,7 @@ pub(crate) mod tests {
     async fn middleware_mode_follows_the_resolution_rule_for_every_case() {
         use tower::ServiceExt;
 
-        for default in [
-            crate::config::DefaultIngestMode::Buffered,
-            crate::config::DefaultIngestMode::Strict,
-        ] {
+        for default in crate::ingest_mode::agreement_cases::DEFAULTS {
             for case in crate::ingest_mode::agreement_cases::CASES {
                 let budget = Arc::new(PendingAckBudget::new(1));
                 let _held = budget.try_acquire().expect("the only pending-ack permit");
