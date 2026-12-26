@@ -74,11 +74,12 @@
 //! clock), and its severity reflects the status: `INFO` for `ok`, `ERROR` for
 //! `error`.
 //!
-//! A record submitted through an [`AuditCallSink`] (an MCP tool call,
-//! ADR-1374 decision 3 item 6) also carries `query.id`, the call's id, and
-//! `query.engine_language`, the engine's language, while its
-//! `query.language` names the call (`mcp:<tool>`). Every other record
-//! carries neither.
+//! A record submitted through an [`AuditCallSink`] also carries `query.id`
+//! and `query.engine_language`, the engine's language, while its
+//! `query.language` names the caller: an MCP tool call (ADR-1374 decision 3
+//! item 6) records the call's id and `mcp:<tool>`, and an alert rule
+//! evaluation records the rule's id and `alert:promql` or `alert:sql`. Every
+//! other record carries neither.
 //!
 //! Every record this build writes also carries the attributes of its
 //! investigation receipt ([`crate::receipt`], which lists them), at least

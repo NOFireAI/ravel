@@ -295,7 +295,9 @@ pub enum WindowBasis {
     Instant,
     /// The window the engine reads for the request: from the earliest start to
     /// the latest end of its selectors' windows, each widened or moved from
-    /// the request's times by its lookback, range, offset and `@`.
+    /// the request's times by its lookback, range, offset and `@`. For an SQL
+    /// alert rule, the lookback window up to the tick, which no caller
+    /// requested.
     Read,
     /// The statement's own text.
     Statement,
