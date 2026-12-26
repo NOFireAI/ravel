@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex};
 
 use ravel_types::TenantHash;
 
+use crate::acked_rows::{AckedRowCounters, AckedRowsSnapshot};
 use crate::attribution::{TenantCount, TenantPutAttribution, TenantTopK};
 use crate::compat::{CompatRefusalCounters, CompatRefusalReason, CompatRefusalSnapshot};
 use crate::generation::HandBackReason;
@@ -380,6 +381,10 @@ pub struct LogIngestMetrics {
     /// Flush-phase and strict-ack-phase latency histograms (issue #3533),
     /// carried on the snapshot as `latency`.
     latency: LogLatency,
+    /// Rows acknowledged in buffered mode: lost, by cause, and not yet
+    /// written (ADR-5479 decision 5). Counts rows, where the `abandoned_*`
+    /// counters count flushes of either mode.
+    acked_rows: AckedRowCounters,
 }
 
 /// Point-in-time copy of [`LogIngestMetrics`] for scraping. See the
@@ -547,6 +552,10 @@ pub struct LogIngestMetricsSnapshot {
     /// [`crate::FlushPhase`] and [`crate::StrictAckPhase`] for what each phase
     /// spans.
     pub latency: LogLatencySnapshot,
+    /// Log records acknowledged in buffered mode: lost, by cause, and not yet
+    /// written (ADR-5479 decision 5). The log pipeline leaves
+    /// `shutdown_overrun` at 0.
+    pub acked_rows: AckedRowsSnapshot,
 }
 
 /// Why a shard buffer refused a write at merge, when a buffer holding one
@@ -874,6 +883,12 @@ impl LogIngestMetrics {
     /// [`crate::LogIngestRouter::metrics`].
     pub fn tenant_put_attribution(&self) -> &TenantPutAttribution {
         &self.put_attribution
+    }
+
+    /// The counts of rows acknowledged in buffered mode, for the router's
+    /// enqueue and the shard's commit and loss sites.
+    pub(crate) fn acked_rows(&self) -> &AckedRowCounters {
+        &self.acked_rows
     }
 
     pub(crate) fn record_put_retry(&self) {
@@ -1329,6 +1344,7 @@ impl LogIngestMetrics {
             pending_strict_acks: 0,
             pending_ack_shed: 0,
             latency: self.latency.snapshot(),
+            acked_rows: self.acked_rows.snapshot(),
         }
     }
 }
