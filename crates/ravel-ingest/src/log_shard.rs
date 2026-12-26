@@ -69,6 +69,7 @@ use tokio::task::JoinSet;
 use tokio::time::Duration;
 use uuid::Uuid;
 
+use crate::acked_rows::{AckedLossCause, AckedRuns};
 use crate::budget::{BufferBudgetCeiling, IngestByteCharge};
 use crate::clock::Clock;
 use crate::compat::{
@@ -129,7 +130,7 @@ impl ShardRecords {
         self.records.is_empty()
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.records.len()
     }
 }
@@ -183,6 +184,8 @@ pub(crate) enum LogShardMsg {
     HandBack {
         tenant: TenantId,
         payload: FlushPayload,
+        /// How each of `payload`'s rows was acknowledged, in the same order.
+        acked: AckedRuns,
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
     },
@@ -650,6 +653,14 @@ struct MergeRefusal {
     error: LogWriteError,
 }
 
+/// A hand-back that could not merge whole, with how many of the rows it did
+/// not merge were acknowledged in buffered mode.
+#[derive(Debug)]
+struct HandBackRefusal {
+    refusal: MergeRefusal,
+    buffered_rows: u64,
+}
+
 /// Fails if a stream id has one `stream_attrs` blob in `rows` and another in
 /// `batches`, naming the first such stream in `batches` order.
 fn check_across_shapes(
@@ -899,6 +910,10 @@ enum BufContent {
 #[derive(Default)]
 struct LogTenantBuf {
     content: BufContent,
+    /// How each row of `content` was acknowledged, in the same order
+    /// (ADR-5479 decision 5). `waiters` cannot say it: a strict waiter can be
+    /// answered while its rows stay buffered.
+    acked: AckedRuns,
     est_bytes: usize,
     /// Estimated bytes the object this buffer's flush writes will hold, the
     /// size trigger's own figure (issue #1305, [`est_record_object_bytes`]).
@@ -958,13 +973,22 @@ impl LogTenantBuf {
 
     /// Merges records that are already admitted and charged: records handed
     /// back to this shard, or records a failed hand-back send returned.
+    /// `acked` holds one flag per row of `payload`, in its order.
     fn absorb(
         &mut self,
         payload: FlushPayload,
+        acked: AckedRuns,
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
-    ) -> Result<(), MergeRefusal> {
-        self.merge_hand_back(payload)?;
+    ) -> Result<(), HandBackRefusal> {
+        let held = self.record_count();
+        if let Err(refusal) = self.merge_hand_back(payload) {
+            return Err(HandBackRefusal {
+                refusal,
+                buffered_rows: self.keep_merged_flags(held, &acked),
+            });
+        }
+        self.acked.append(acked);
         self.charges.extend(charges);
         arrival.fold_into(
             &mut self.oldest_arrival_ns,
@@ -972,6 +996,24 @@ impl LogTenantBuf {
             &mut self.max_ingest_ts_ns,
         );
         Ok(())
+    }
+
+    /// After a hand-back was refused on a buffer that held `held` rows before
+    /// it: keeps the flags of the rows merged ahead of the refusal, which are
+    /// the first ones of `acked`, and returns how many of the others were
+    /// acknowledged in buffered mode.
+    fn keep_merged_flags(&mut self, held: u64, acked: &AckedRuns) -> u64 {
+        let mut merged = self.record_count().saturating_sub(held);
+        let mut refused_buffered = 0;
+        for buffered in acked.row_flags() {
+            if merged > 0 {
+                merged -= 1;
+                self.acked.push(1, buffered);
+            } else {
+                refused_buffered += u64::from(buffered);
+            }
+        }
+        refused_buffered
     }
 
     fn note_arrival(&mut self, arrival_ns: i64) {
@@ -1247,6 +1289,8 @@ struct LogPinnedFlush {
     min_ingest_ts_ns: i64,
     max_ingest_ts_ns: i64,
     payload: FlushPayload,
+    /// How many of `payload`'s rows were acknowledged in buffered mode.
+    buffered_rows: u64,
     /// The buffer's `est_bytes`, which sizes the encode against the write
     /// gate's inline floor.
     input_bytes: u64,
@@ -1342,6 +1386,7 @@ impl LogFlushCtx {
             min_ingest_ts_ns,
             max_ingest_ts_ns,
             payload,
+            buffered_rows,
             input_bytes,
             waiters,
             charges,
@@ -1350,7 +1395,7 @@ impl LogFlushCtx {
         // The version was chosen at permit grant (ADR-4233 decision 2); with
         // no activation policy it is `WriteVersion::CURRENT`.
         let Ok(write_version) = WriteVersion::new(grant.version()) else {
-            self.refuse_compat(tenant_hash, waiters, grant.unencodable());
+            self.refuse_compat(tenant_hash, buffered_rows, waiters, grant.unencodable());
             drop(charges);
             return;
         };
@@ -1571,6 +1616,7 @@ impl LogFlushCtx {
             Some(Err(err)) => {
                 // Gate fault: see `GATE_DEADLINE_MESSAGE`.
                 self.metrics.record_flush_gate_fault();
+                self.lose(tenant_hash, AckedLossCause::GateFault, buffered_rows);
                 tracing::error!(
                     shard = self.shard,
                     error = %err,
@@ -1582,6 +1628,7 @@ impl LogFlushCtx {
             None => {
                 // Deadline: see `GATE_DEADLINE_MESSAGE`.
                 self.metrics.record_abandoned_queue_deadline();
+                self.lose(tenant_hash, AckedLossCause::QueueDeadline, buffered_rows);
                 self.ack_waiters(
                     waiters,
                     Err(LogWriteError::Abandoned(GATE_DEADLINE_MESSAGE.into())),
@@ -1622,11 +1669,13 @@ impl LogFlushCtx {
             }
             Err(RlogEncodeError::Finish(LogSegError::InconsistentStreamAttrs(msg))) => {
                 self.metrics.record_stream_id_collision();
+                self.lose(tenant_hash, AckedLossCause::MergeRefused, buffered_rows);
                 self.ack_waiters(waiters, Err(LogWriteError::StreamIdCollision(msg)));
                 return;
             }
             Err(RlogEncodeError::Push(e) | RlogEncodeError::Finish(e)) => {
                 self.metrics.record_abandoned_input_rejected();
+                self.lose(tenant_hash, AckedLossCause::InputRejected, buffered_rows);
                 self.ack_waiters(waiters, Err(LogWriteError::SegmentBuild(e.to_string())));
                 return;
             }
@@ -1657,6 +1706,7 @@ impl LogFlushCtx {
             Ok(k) => k,
             Err(e) => {
                 self.metrics.record_abandoned_input_rejected();
+                self.lose(tenant_hash, AckedLossCause::InputRejected, buffered_rows);
                 self.ack_waiters(waiters, Err(LogWriteError::SegmentBuild(e.to_string())));
                 return;
             }
@@ -1674,7 +1724,7 @@ impl LogFlushCtx {
             )
             .await
         {
-            self.refuse_compat(tenant_hash, waiters, refused);
+            self.refuse_compat(tenant_hash, buffered_rows, waiters, refused);
             return;
         }
 
@@ -1691,11 +1741,12 @@ impl LogFlushCtx {
         match data_put {
             Ok(()) => {}
             Err(PutAbort::Refused(refused)) => {
-                self.refuse_compat(tenant_hash, waiters, refused);
+                self.refuse_compat(tenant_hash, buffered_rows, waiters, refused);
                 return;
             }
             Err(PutAbort::Exhausted) => {
                 self.metrics.record_abandoned_retry_exhausted();
+                self.lose(tenant_hash, AckedLossCause::RetryExhausted, buffered_rows);
                 self.ack_waiters(
                     waiters,
                     Err(LogWriteError::Abandoned(
@@ -1769,6 +1820,7 @@ impl LogFlushCtx {
             Ok(r) => r,
             Err(e) => {
                 self.metrics.record_abandoned_input_rejected();
+                self.lose(tenant_hash, AckedLossCause::InputRejected, buffered_rows);
                 self.ack_waiters(waiters, Err(LogWriteError::SegmentBuild(e.to_string())));
                 return;
             }
@@ -1793,13 +1845,15 @@ impl LogFlushCtx {
                 // tenant (ADR-0076 decision 2, success-time). `tenant_hash` is
                 // `Copy` and untouched by the commit-record build above.
                 self.metrics.record_flush_puts(tenant_hash);
+                self.metrics.acked_rows().record_written(buffered_rows);
                 self.ack_waiters(waiters, Ok(token));
             }
             Err(PutAbort::Refused(refused)) => {
-                self.refuse_compat(tenant_hash, waiters, refused);
+                self.refuse_compat(tenant_hash, buffered_rows, waiters, refused);
             }
             Err(PutAbort::Exhausted) => {
                 self.metrics.record_abandoned_retry_exhausted();
+                self.lose(tenant_hash, AckedLossCause::RetryExhausted, buffered_rows);
                 // NoPublishAfterAbandon is deliberately metrics-shard only: the
                 // catalog-maintenance workload writes logs across forward clock
                 // jumps of +9000 s and more, so a logs flush still in flight
@@ -1823,6 +1877,18 @@ impl LogFlushCtx {
         }
     }
 
+    /// Counts the `buffered_rows` of one dropped flush, buffer or write of
+    /// `tenant` under `cause` (ADR-5479 decision 5).
+    fn lose(&self, tenant: TenantHash, cause: AckedLossCause, buffered_rows: u64) {
+        self.metrics.acked_rows().record_lost(
+            Signal::Logs,
+            self.shard,
+            tenant,
+            cause,
+            buffered_rows,
+        );
+    }
+
     /// Acks exactly this flush's own waiters with exactly this flush's own
     /// result: `waiters` was moved out of this flush's `LogTenantBuf` at pin
     /// time and never merged with another flush's, so there is no other waiter
@@ -1841,9 +1907,14 @@ impl LogFlushCtx {
     /// and its byte charges are dropped, refunding the ADR-0069 budget.
     fn abandon_in_queue(&self, pinned: LogPinnedFlush) {
         let LogPinnedFlush {
-            waiters, charges, ..
+            tenant_hash,
+            buffered_rows,
+            waiters,
+            charges,
+            ..
         } = pinned;
         self.metrics.record_abandoned_queue_deadline();
+        self.lose(tenant_hash, AckedLossCause::QueueDeadline, buffered_rows);
         self.ack_waiters(
             waiters,
             Err(LogWriteError::Abandoned(
@@ -1859,9 +1930,14 @@ impl LogFlushCtx {
     /// charges are dropped.
     fn abandon_hour_bound(&self, pinned: LogPinnedFlush) {
         let LogPinnedFlush {
-            waiters, charges, ..
+            tenant_hash,
+            buffered_rows,
+            waiters,
+            charges,
+            ..
         } = pinned;
         self.metrics.record_abandoned_hour_bound();
+        self.lose(tenant_hash, AckedLossCause::HourBound, buffered_rows);
         self.ack_waiters(
             waiters,
             Err(LogWriteError::Abandoned(
@@ -1871,16 +1947,20 @@ impl LogFlushCtx {
         drop(charges);
     }
 
-    /// Fails a flush the activation policy refused (ADR-4233), with nothing
-    /// of it stored: counted under its reason, and its waiters acked with the
-    /// refusal. The caller drops the flush's byte charges.
+    /// Fails a flush the activation policy refused (ADR-4233): counted under
+    /// its reason, its `buffered_rows` counted as lost, and its waiters acked
+    /// with the refusal. The caller drops the flush's byte charges. The count
+    /// is an upper bound for a refusal between commit retries: a commit PUT
+    /// whose reply was lost may have landed.
     fn refuse_compat(
         &self,
         tenant_hash: TenantHash,
+        buffered_rows: u64,
         waiters: Vec<LogAck>,
         refused: CompatPublishRefusal,
     ) {
         self.metrics.record_compat_refused(refused.reason());
+        self.lose(tenant_hash, AckedLossCause::CompatRefused, buffered_rows);
         warn_publish_refused(Signal::Logs, Some(self.shard), tenant_hash, &refused);
         self.ack_waiters(waiters, Err(LogWriteError::CompatRefused(refused)));
     }
@@ -1890,11 +1970,12 @@ impl LogFlushCtx {
     fn abandon_compat(&self, pinned: LogPinnedFlush, refused: CompatPublishRefusal) {
         let LogPinnedFlush {
             tenant_hash,
+            buffered_rows,
             waiters,
             charges,
             ..
         } = pinned;
-        self.refuse_compat(tenant_hash, waiters, refused);
+        self.refuse_compat(tenant_hash, buffered_rows, waiters, refused);
         drop(charges);
     }
 
@@ -1903,11 +1984,13 @@ impl LogFlushCtx {
     fn abandon_below_floor(&self, pinned: LogPinnedFlush, refused: BelowFormatFloor) {
         let LogPinnedFlush {
             tenant_hash,
+            buffered_rows,
             waiters,
             charges,
             ..
         } = pinned;
         warn_flush_refused(Signal::Logs, self.shard, tenant_hash, &refused);
+        self.lose(tenant_hash, AckedLossCause::FormatFloor, buffered_rows);
         self.ack_waiters(waiters, Err(LogWriteError::BelowFormatFloor(refused)));
         drop(charges);
     }
@@ -2287,8 +2370,15 @@ impl LogShardActor {
                                 self.clock.now_ns().saturating_sub(started_ns).max(0) as u64;
                             self.metrics.record_shard_processed(self.shard, on_actor_ns);
                         }
-                        Some(LogShardMsg::HandBack { tenant, payload, charges, arrival }) => {
-                            self.handle_hand_back(tenant, payload, charges, arrival).await;
+                        Some(LogShardMsg::HandBack {
+                            tenant,
+                            payload,
+                            acked,
+                            charges,
+                            arrival,
+                        }) => {
+                            self.handle_hand_back(tenant, payload, acked, charges, arrival)
+                                .await;
                         }
                         Some(LogShardMsg::FlushNow { done }) => {
                             // Not a teardown: this arm does not break, so the
@@ -2353,10 +2443,11 @@ impl LogShardActor {
                 LogShardMsg::HandBack {
                     tenant,
                     payload,
+                    acked,
                     charges,
                     arrival,
                 } => {
-                    self.absorb_records(&tenant, payload, charges, arrival);
+                    self.absorb_records(&tenant, payload, acked, charges, arrival);
                 }
                 other => unprocessed.push(other),
             }
@@ -2415,6 +2506,7 @@ impl LogShardActor {
             LogCpuStage::Merge,
             merge_timings.cpu_now().saturating_sub(merge_cpu),
         );
+        buf.acked.push(records_len, ack.is_none());
         // The records are now buffered: hold their budget charge with the buffer
         // until it flushes (ADR-0069).
         if let Some(charge) = charge {
@@ -2456,10 +2548,11 @@ impl LogShardActor {
         &mut self,
         tenant: TenantId,
         payload: FlushPayload,
+        acked: AckedRuns,
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
     ) {
-        if !self.absorb_records(&tenant, payload, charges, arrival) {
+        if !self.absorb_records(&tenant, payload, acked, charges, arrival) {
             return;
         }
         let should_flush = self.tenants.get(&tenant).is_some_and(|buf| {
@@ -2479,11 +2572,12 @@ impl LogShardActor {
     /// Merges records that are already admitted and charged into `tenant`'s
     /// buffer: a hand-back arriving here, or records a failed hand-back send
     /// returned to this shard. Returns `false` when they could not merge and
-    /// were dropped.
+    /// were dropped, their buffered rows counted as lost by this shard.
     fn absorb_records(
         &mut self,
         tenant: &TenantId,
         payload: FlushPayload,
+        acked: AckedRuns,
         charges: Vec<Arc<IngestByteCharge>>,
         arrival: HandBackArrival,
     ) -> bool {
@@ -2493,9 +2587,15 @@ impl LogShardActor {
         {
             buf.piece_tail.disabled = self.ctx.coalesce_disabled.get().is_some();
         }
-        if let Err(refusal) = buf.absorb(payload, charges, arrival) {
+        if let Err(HandBackRefusal {
+            refusal,
+            buffered_rows,
+        }) = buf.absorb(payload, acked, charges, arrival)
+        {
             self.metrics
                 .record_lines_refused_without_waiter(refusal.reason, lines);
+            self.ctx
+                .lose(tenant.hash(), AckedLossCause::MergeRefused, buffered_rows);
             tracing::error!(
                 shard = self.shard,
                 tenant_hash = %tenant.hash().to_hex(),
@@ -2513,7 +2613,8 @@ impl LogShardActor {
     /// Answers a write its tenant buffer refused at merge: the waiter with the
     /// typed error, or, for a write with none (buffered mode, where the router
     /// already returned success), a count of its `lines` under the refusal's
-    /// reason and one WARN line, so the loss is visible.
+    /// reason and one WARN line, and its lines counted as acknowledged rows
+    /// lost, so the loss is visible.
     fn refuse_merge(
         &self,
         tenant: &TenantId,
@@ -2528,6 +2629,8 @@ impl LogShardActor {
             None => {
                 self.metrics
                     .record_lines_refused_without_waiter(refusal.reason, lines);
+                self.ctx
+                    .lose(tenant.hash(), AckedLossCause::MergeRefused, lines);
                 tracing::warn!(
                     shard = self.shard,
                     tenant_hash = %tenant.hash().to_hex(),
@@ -2546,10 +2649,11 @@ impl LogShardActor {
     /// `shard::ShardActor::hand_back`: every target's liveness first, the
     /// buffer back untouched if one is not live, then strict waiters answered
     /// `Abandoned` and a clone of every charge to each target. Columnar batches
-    /// are re-partitioned by the same rule the router's columnar path uses. A
-    /// failed send returns its records and charges in [`HandedBack::kept`],
-    /// as in the metrics actor, and so does a full mailbox on a send that may
-    /// not wait.
+    /// are re-partitioned by the same rule the router's columnar path uses.
+    /// Each target gets the acknowledgement flags of its own rows, in their
+    /// order. A failed send returns its records, flags and charges in
+    /// [`HandedBack::kept`], as in the metrics actor, and so does a full
+    /// mailbox on a send that may not wait.
     async fn hand_back(
         &mut self,
         tenant: &TenantId,
@@ -2595,6 +2699,7 @@ impl LogShardActor {
         );
         let LogTenantBuf {
             content,
+            acked,
             oldest_arrival_ns,
             min_ingest_ts_ns,
             max_ingest_ts_ns,
@@ -2609,22 +2714,39 @@ impl LogShardActor {
             min_ingest_ts_ns,
             max_ingest_ts_ns,
         };
-        let mut payloads: HashMap<u32, FlushPayload> = HashMap::new();
+        let mut payloads: HashMap<u32, (FlushPayload, AckedRuns)> = HashMap::new();
+        // One flag per buffered row. Driven by the rows, so a missing flag
+        // could cost a count and not a row.
+        let mut row_flags = acked.row_flags();
         match content {
             BufContent::Empty => {}
             BufContent::Rows(records) => {
                 for record in records {
                     let target = shard_for_log(&record.stream_id, count);
-                    if let FlushPayload::Rows(into) = payloads
+                    let (part, part_acked) = payloads
                         .entry(target)
-                        .or_insert_with(|| FlushPayload::Rows(Vec::new()))
-                    {
+                        .or_insert_with(|| (FlushPayload::Rows(Vec::new()), AckedRuns::default()));
+                    if let FlushPayload::Rows(into) = part {
                         into.push(record);
+                        part_acked.push(1, row_flags.next().unwrap_or(false));
                     }
                 }
             }
             BufContent::Columnar(batches) => {
                 for batch in batches {
+                    let mut batch_flags = row_flags.by_ref().take(batch.num_rows);
+                    let stream_targets: Vec<u32> = batch
+                        .stream_ids
+                        .iter()
+                        .map(|id| shard_for_log(id, count))
+                        .collect();
+                    let mut batch_acked: HashMap<u32, AckedRuns> = HashMap::new();
+                    for (&stream, buffered) in batch.stream_refs.iter().zip(&mut batch_flags) {
+                        batch_acked
+                            .entry(stream_targets[stream as usize])
+                            .or_default()
+                            .push(1, buffered);
+                    }
                     // This refusal cannot happen: every buffered batch is a write
                     // the router's `validate()` accepted, or a partition of one,
                     // a piece `submit_pieces` accepted (its `check_pieces` runs
@@ -2634,8 +2756,9 @@ impl LogShardActor {
                     // validates), and a partition of a valid batch validates.
                     // `validate()` covers a strict superset of what
                     // `partition_columnar` refuses on (column lengths, stream
-                    // refs, cell counts). A refusal is a bug, dropped loudly as
-                    // a hand-back that cannot merge is below.
+                    // refs, cell counts). A refusal is a bug, dropped loudly and
+                    // its buffered rows counted, as a hand-back that cannot merge
+                    // is below.
                     let parts = match partition_columnar(batch, count) {
                         Ok(parts) => parts,
                         Err(err) => {
@@ -2645,15 +2768,21 @@ impl LogShardActor {
                                 "ravel-ingest: a buffered columnar batch could not be \
                                  re-partitioned for hand-back; dropping it"
                             );
+                            self.ctx.lose(
+                                tenant.hash(),
+                                AckedLossCause::MergeRefused,
+                                batch_acked.values().map(AckedRuns::buffered_rows).sum(),
+                            );
                             continue;
                         }
                     };
                     for (target, part) in parts {
-                        if let FlushPayload::Columnar(into) = payloads
-                            .entry(target)
-                            .or_insert_with(|| FlushPayload::Columnar(Vec::new()))
-                        {
+                        let (into, into_acked) = payloads.entry(target).or_insert_with(|| {
+                            (FlushPayload::Columnar(Vec::new()), AckedRuns::default())
+                        });
+                        if let FlushPayload::Columnar(into) = into {
                             into.push(part);
+                            into_acked.append(batch_acked.remove(&target).unwrap_or_default());
                         }
                     }
                 }
@@ -2664,12 +2793,13 @@ impl LogShardActor {
         let mut kept: Option<LogTenantBuf> = None;
         let mut target_dead = false;
         for (target, tx) in targets.into_iter().zip(senders) {
-            let Some(payload) = payloads.remove(&target) else {
+            let Some((payload, acked)) = payloads.remove(&target) else {
                 continue;
             };
             let msg = LogShardMsg::HandBack {
                 tenant: tenant.clone(),
                 payload,
+                acked,
                 charges: charges.clone(),
                 arrival,
             };
@@ -2680,6 +2810,7 @@ impl LogShardActor {
             target_dead |= refused.closed;
             let LogShardMsg::HandBack {
                 payload,
+                acked,
                 charges: returned,
                 ..
             } = refused.msg
@@ -2696,9 +2827,15 @@ impl LogShardActor {
             // Every payload here is cut from one buffer, so all share its
             // shape and merge with no conversion: this refusal cannot fire.
             let lines = payload.row_count();
-            if let Err(refusal) = rest.absorb(payload, charges, arrival) {
+            if let Err(HandBackRefusal {
+                refusal,
+                buffered_rows,
+            }) = rest.absorb(payload, acked, charges, arrival)
+            {
                 self.metrics
                     .record_lines_refused_without_waiter(refusal.reason, lines);
+                self.ctx
+                    .lose(tenant.hash(), AckedLossCause::MergeRefused, buffered_rows);
                 tracing::error!(
                     shard = self.shard,
                     lines,
@@ -2782,6 +2919,11 @@ impl LogShardActor {
         lag_check: LagCheck,
     ) {
         self.metrics.record_abandoned_stale_provisioning();
+        self.ctx.lose(
+            tenant_hash,
+            AckedLossCause::StaleProvisioning,
+            buf.acked.buffered_rows(),
+        );
         tracing::error!(
             signal = ?Signal::Logs,
             shard = self.shard,
@@ -2864,6 +3006,7 @@ impl LogShardActor {
             LogCpuStage::Merge,
             merge_timings.cpu_now().saturating_sub(merge_cpu),
         );
+        buf.acked.push(records_len, ack.is_none());
         if let Some(charge) = charge {
             buf.charges.push(charge);
         }
@@ -3117,6 +3260,13 @@ impl LogShardActor {
             match intent {
                 DrainIntent::Teardown => {
                     self.metrics.record_flush_all_residue(tenant_count as u64);
+                    for (tenant, buf) in &self.tenants {
+                        self.ctx.lose(
+                            tenant.hash(),
+                            AckedLossCause::ShutdownResidue,
+                            buf.acked.buffered_rows(),
+                        );
+                    }
                     tracing::error!(
                         shard = self.shard,
                         tenant_count,
@@ -3435,6 +3585,11 @@ impl LogShardActor {
                 // (`SegmentBuild`, 400): the buffer is dropped, `charges` refund
                 // on drop.
                 self.metrics.record_abandoned_input_rejected();
+                self.ctx.lose(
+                    tenant_hash,
+                    AckedLossCause::InputRejected,
+                    buf.acked.buffered_rows(),
+                );
                 self.ctx
                     .ack_waiters(buf.waiters, Err(LogWriteError::SegmentBuild(msg)));
                 return;
@@ -3490,6 +3645,11 @@ impl LogShardActor {
                 // Defensive: `flush_open_ns` was already hour-bucket-validated;
                 // if it ever fails here it is fail-loud like InvalidReading.
                 self.metrics.record_abandoned_input_rejected();
+                self.ctx.lose(
+                    tenant_hash,
+                    AckedLossCause::InputRejected,
+                    buf.acked.buffered_rows(),
+                );
                 self.ctx
                     .ack_waiters(buf.waiters, Err(LogWriteError::SegmentBuild(msg)));
                 return;
@@ -3691,6 +3851,11 @@ impl LogShardActor {
             }
             FloorCheck::Refuse(refused) => {
                 warn_flush_refused(Signal::Logs, self.shard, tenant_hash, &refused);
+                self.ctx.lose(
+                    tenant_hash,
+                    AckedLossCause::FormatFloor,
+                    buf.acked.buffered_rows(),
+                );
                 self.ctx
                     .ack_waiters(buf.waiters, Err(LogWriteError::BelowFormatFloor(refused)));
                 return;
@@ -3705,6 +3870,7 @@ impl LogShardActor {
         };
         let LogTenantBuf {
             content,
+            acked,
             est_bytes,
             min_ingest_ts_ns,
             max_ingest_ts_ns,
@@ -3727,6 +3893,11 @@ impl LogShardActor {
                 // waiter with a typed error rather than dropping its oneshot
                 // (which the router reads as a dead shard).
                 self.metrics.record_abandoned_input_rejected();
+                self.ctx.lose(
+                    tenant_hash,
+                    AckedLossCause::InputRejected,
+                    acked.buffered_rows(),
+                );
                 drop(charges);
                 self.ctx.ack_waiters(
                     waiters,
@@ -3775,6 +3946,7 @@ impl LogShardActor {
             min_ingest_ts_ns,
             max_ingest_ts_ns,
             payload,
+            buffered_rows: acked.buffered_rows(),
             input_bytes: est_bytes as u64,
             waiters,
             charges,
@@ -3985,9 +4157,15 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::*;
+    use crate::acked_rows::AckedRowsSnapshot;
     use crate::budget::{IngestByteBudget, IngestByteBudgetLimit};
-    use crate::generation::ScriptedRead;
+    use crate::compat::IngestCompatPolicy;
+    use crate::compat_signal_tests::{CompatTestClock, above_baseline};
+    use crate::format_floor::{FormatFloorMetrics, FormatFloorPolicy};
+    use crate::generation::{ScriptedRead, WarnCapture};
     use crate::log_metrics::FlushTriggerMix;
+    use crate::log_router::{LogIngestRouter, LogSubmitted};
+    use crate::pending_ack::PendingAckBudget;
     use crate::router::WriteMode;
 
     const BASE_NS: i64 = 1_700_000_000_000_000_000;
@@ -7284,6 +7462,7 @@ mod tests {
         h.tx.send(LogShardMsg::HandBack {
             tenant: TenantId::new("back"),
             payload: FlushPayload::Columnar(handed),
+            acked: AckedRuns::default(),
             charges: Vec::new(),
             arrival: HandBackArrival {
                 oldest_arrival_ns: Some(BASE_NS),
@@ -7326,6 +7505,7 @@ mod tests {
         h.tx.send(LogShardMsg::HandBack {
             tenant: tenant.clone(),
             payload: FlushPayload::Columnar(handed),
+            acked: AckedRuns::default(),
             charges: Vec::new(),
             arrival: HandBackArrival {
                 oldest_arrival_ns: Some(BASE_NS),
@@ -8250,6 +8430,7 @@ mod tests {
         h.tx.send(LogShardMsg::HandBack {
             tenant: tenant.clone(),
             payload: FlushPayload::Columnar(vec![handed]),
+            acked: AckedRuns::default(),
             charges: Vec::new(),
             arrival: HandBackArrival {
                 oldest_arrival_ns: Some(BASE_NS),
@@ -9258,6 +9439,7 @@ mod tests {
             .send(LogShardMsg::HandBack {
                 tenant: TenantId::new("acme"),
                 payload: FlushPayload::Rows(HandBackRig::six_records()),
+                acked: AckedRuns::default(),
                 charges: vec![Arc::clone(&charge)],
                 arrival: HandBackArrival {
                     oldest_arrival_ns: Some(BASE_NS),
@@ -9702,6 +9884,7 @@ mod tests {
             tx.send(LogShardMsg::HandBack {
                 tenant: TenantId::new("acme"),
                 payload,
+                acked: AckedRuns::default(),
                 charges: Vec::new(),
                 arrival,
             })
@@ -11145,6 +11328,1494 @@ mod tests {
             );
             assert_eq!(totals(&snap, LogCpuStage::FlushTask).1, 0);
             assert_eq!(totals(&snap, LogCpuStage::Merge), (1, MERGE_NS));
+        }
+    }
+
+    /// Rows [`interleaved_writes`] sends in buffered and in strict mode. They
+    /// differ, so a count of the strict rows, of every row, of flushes or of
+    /// batches cannot read as the buffered count.
+    const BUFFERED_ROWS: u64 = 7;
+    const STRICT_ROWS: u64 = 5;
+
+    const LOST_LINE: &str = "dropped rows acknowledged in buffered mode";
+
+    /// The router path [`interleaved_writes`] sends its writes down.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Path {
+        /// [`crate::LogIngestRouter::submit`].
+        Rows,
+        /// [`crate::LogIngestRouter::submit_columnar`].
+        Columnar,
+        /// [`crate::LogIngestRouter::submit_pieces`].
+        Pieces,
+        /// The first and last write as rows and the two between as columns, so
+        /// each shape carries a buffered and a strict write, and the buffer
+        /// converts rows both when they are buffered and when they arrive.
+        Mixed,
+    }
+
+    impl Path {
+        const ALL: [Path; 4] = [Path::Rows, Path::Columnar, Path::Pieces, Path::Mixed];
+
+        /// The path of the `nth` interleaved write.
+        fn of_write(self, nth: usize) -> Path {
+            match self {
+                Path::Mixed if nth == 0 || nth == 3 => Path::Rows,
+                Path::Mixed => Path::Columnar,
+                path => path,
+            }
+        }
+    }
+
+    /// One shard that flushes only when a drain asks, with every retry
+    /// immediate.
+    fn drained_config() -> IngestConfig {
+        IngestConfig {
+            max_flush_delay_idle: Duration::from_secs(3600),
+            put_retry_max_attempts: 3,
+            put_retry_base_delay: Duration::ZERO,
+            put_retry_max_delay: Duration::ZERO,
+            ..no_size_flush(Duration::from_secs(3600))
+        }
+    }
+
+    fn log_router(
+        config: IngestConfig,
+        store: Arc<dyn ObjectStoreBackend>,
+        clock: Arc<dyn Clock>,
+    ) -> LogIngestRouter {
+        LogIngestRouter::new(config, store, clock, Arc::new(PendingAckBudget::new(0)))
+    }
+
+    fn rows_of(rows: u64) -> Vec<NormalizedLogRecord> {
+        (0..rows)
+            .map(|i| {
+                norm_record(
+                    &[("service.name", &format!("svc-{i}"))],
+                    "scope",
+                    1_000,
+                    "x",
+                )
+            })
+            .collect()
+    }
+
+    async fn submit_records<'a>(
+        router: &'a LogIngestRouter,
+        tenant: &str,
+        path: Path,
+        records: Vec<NormalizedLogRecord>,
+        mode: WriteMode,
+    ) -> LogSubmitted<'a> {
+        let tenant = TenantId::new(tenant);
+        let deadline = Duration::from_secs(60);
+        let batch = || ColumnarLogBatch::try_from_rows(&records).expect("a batch");
+        match path {
+            Path::Rows | Path::Mixed => router
+                .submit(tenant, records, mode, deadline)
+                .await
+                .expect("rows submitted"),
+            Path::Columnar => router
+                .submit_columnar(tenant, batch(), mode, deadline)
+                .await
+                .expect("a batch submitted"),
+            Path::Pieces => router
+                .submit_pieces(tenant, 1, vec![(0, batch())], mode, deadline, None)
+                .await
+                .expect("a piece submitted"),
+        }
+    }
+
+    /// Four writes of tenant `acme` through the router, 3 buffered, 2 strict,
+    /// 4 buffered and 3 strict rows, into one shard's one buffer, the last one
+    /// built by `last`. Returns the strict ones.
+    async fn interleaved_writes_ending(
+        router: &LogIngestRouter,
+        path: Path,
+        last: impl Fn(u64) -> Vec<NormalizedLogRecord>,
+    ) -> Vec<LogSubmitted<'_>> {
+        let before = router.metrics().acked_rows().unwritten_signed();
+        let mut strict = Vec::new();
+        let (mut buffered_rows, mut strict_rows) = (0, 0);
+        for (nth, (rows, mode)) in [
+            (3, WriteMode::Buffered),
+            (2, WriteMode::Strict),
+            (4, WriteMode::Buffered),
+            (3, WriteMode::Strict),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let records = if nth == 3 { last(rows) } else { rows_of(rows) };
+            let path = path.of_write(nth);
+            let submitted = submit_records(router, "acme", path, records, mode).await;
+            if mode == WriteMode::Strict {
+                strict.push(submitted);
+                strict_rows += rows;
+            } else {
+                buffered_rows += rows;
+            }
+        }
+        assert_eq!((buffered_rows, strict_rows), (BUFFERED_ROWS, STRICT_ROWS));
+        assert_eq!(
+            router.metrics().acked_rows().unwritten_signed() - before,
+            BUFFERED_ROWS as i64,
+            "the gauge rises by the buffered rows alone"
+        );
+        strict
+    }
+
+    async fn interleaved_writes(router: &LogIngestRouter, path: Path) -> Vec<LogSubmitted<'_>> {
+        interleaved_writes_ending(router, path, rows_of).await
+    }
+
+    /// Asserts every strict write of [`interleaved_writes`] was answered with
+    /// an error `expected` accepts.
+    async fn assert_strict_errors(
+        label: &str,
+        strict: Vec<LogSubmitted<'_>>,
+        expected: impl Fn(&LogWriteError) -> bool,
+    ) {
+        assert_eq!(strict.len(), 2);
+        for submitted in strict {
+            let err = submitted
+                .acks()
+                .await
+                .expect_err("a strict write whose flush is lost fails");
+            assert!(expected(&err), "{label}: unexpected {err:?}");
+        }
+    }
+
+    /// The snapshot of `lost` rows under `cause` alone.
+    fn only_lost(cause: AckedLossCause, lost: u64, unwritten: u64) -> AckedRowsSnapshot {
+        AckedRowsSnapshot {
+            lost_by_cause: AckedLossCause::ALL.map(|c| if c == cause { lost } else { 0 }),
+            unwritten,
+        }
+    }
+
+    /// Asserts one ERROR line per entry of `lost` with its tenant and rows,
+    /// under `cause`, and no other loss line for that cause.
+    fn assert_loss_lines(
+        label: &str,
+        capture: &WarnCapture,
+        cause: AckedLossCause,
+        lost: &[(&str, u64)],
+    ) {
+        let cause = format!("cause=\"{}\";", cause.as_str());
+        let mut lines = capture.errors(LOST_LINE);
+        lines.retain(|line| line.contains(&cause));
+        assert_eq!(lines.len(), lost.len(), "{label}: {lines:?}");
+        for (tenant, rows) in lost {
+            let fields = format!(
+                "tenant_hash={};{cause}rows={rows};",
+                TenantId::new(*tenant).hash().to_hex(),
+            );
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.contains("signal=Logs;") && line.contains(&fields))
+                    .count(),
+                1,
+                "{label}: no line with {fields} in {lines:?}"
+            );
+        }
+    }
+
+    /// Asserts the metrics snapshot counts exactly `lost` under `cause` and
+    /// nothing under any other, that the gauge is back at 0, and that one
+    /// ERROR line per tenant carries its rows.
+    fn assert_lost(
+        label: &str,
+        metrics: &LogIngestMetrics,
+        capture: &WarnCapture,
+        cause: AckedLossCause,
+        lost: &[(&str, u64)],
+    ) {
+        let total: u64 = lost.iter().map(|(_, rows)| rows).sum();
+        assert_eq!(
+            metrics.snapshot().acked_rows,
+            only_lost(cause, total, 0),
+            "{label}"
+        );
+        assert_eq!(metrics.acked_rows().unwritten_signed(), 0, "{label}");
+        assert_eq!(capture.errors(LOST_LINE).len(), lost.len(), "{label}");
+        assert_loss_lines(label, capture, cause, lost);
+    }
+
+    const ACME_LOST: &[(&str, u64)] = &[("acme", BUFFERED_ROWS)];
+
+    fn is_abandoned(err: &LogWriteError) -> bool {
+        matches!(err, LogWriteError::Abandoned(_))
+    }
+
+    /// Lets every other task on the test's thread run until none has work
+    /// that needs no clock advance.
+    async fn settle() {
+        yields_until(|| false).await;
+    }
+
+    /// Longer than any flush lifetime, hour bound included, from
+    /// [`BASE_NS`].
+    const PAST_EVERY_BOUND_NS: i64 = 3 * 3_600_000_000_000;
+
+    /// Steps back by more than the monotonic hold bound on every reading once
+    /// armed.
+    struct RecedingClock {
+        now_ns: AtomicI64,
+        step_ns: AtomicI64,
+    }
+
+    impl Clock for RecedingClock {
+        fn now_ns(&self) -> i64 {
+            self.now_ns
+                .fetch_sub(self.step_ns.load(Ordering::SeqCst), Ordering::SeqCst)
+        }
+    }
+
+    /// ADR-5479 decision 5: a lost flush counts the rows its buffer took from
+    /// buffered writes, once for each cause the shard decides, through the
+    /// real router and shard actor, for each path a write takes and for a
+    /// buffer that mixes them. `merge_refused` is pinned by the four
+    /// `merge_refused_*` tests.
+    #[tokio::test]
+    async fn abandoned_buffered_flush_counts_acked_rows() {
+        for path in Path::ALL {
+            retry_exhausted_counts_acked_rows(path, "/l0/").await;
+            retry_exhausted_counts_acked_rows(path, "/c/").await;
+            queue_deadline_counts_acked_rows(path).await;
+            gate_deadline_counts_acked_rows(path).await;
+            hour_bound_counts_acked_rows(path).await;
+            stale_provisioning_counts_acked_rows(path).await;
+            input_rejected_counts_acked_rows(path).await;
+            gate_fault_counts_acked_rows(path, ravel_cpu_gate::CpuGateError::Panicked).await;
+            gate_fault_counts_acked_rows(path, ravel_cpu_gate::CpuGateError::Cancelled).await;
+            format_floor_at_open_counts_acked_rows(path).await;
+            format_floor_at_grant_counts_acked_rows(path).await;
+            compat_refused_counts_acked_rows(path, CompatStage::Grant).await;
+            compat_refused_counts_acked_rows(path, CompatStage::DataPut).await;
+            compat_refused_counts_acked_rows(path, CompatStage::CommitPut).await;
+            compat_fence_failure_counts_acked_rows(path).await;
+            compat_unencodable_counts_acked_rows(path).await;
+            shutdown_residue_counts_acked_rows(path).await;
+        }
+    }
+
+    async fn retry_exhausted_counts_acked_rows(path: Path, put: &str) {
+        let label = format!("{path:?} {put}");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let plan = FaultPlan::empty().with_rule(
+            Rule::new(Op::Put, ScriptedFault::Transient("down".into())).with_key_contains(put),
+        );
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+        let router = log_router(drained_config(), fault.clone(), TestClock::new(BASE_NS));
+        let strict = interleaved_writes(&router, path).await;
+        router.flush_all().await;
+        assert_eq!(
+            fault.fault_count(Op::Put, FaultKind::Transient),
+            4,
+            "{label}"
+        );
+        assert_strict_errors(&label, strict, is_abandoned).await;
+        assert_eq!(router.metrics_snapshot().abandoned_retry_exhausted, 1);
+        assert_lost(
+            &label,
+            router.metrics(),
+            &capture,
+            AckedLossCause::RetryExhausted,
+            ACME_LOST,
+        );
+    }
+
+    /// A zero flush lifetime puts the flush past its deadline at its first
+    /// poll, before it takes a permit.
+    async fn queue_deadline_counts_acked_rows(path: Path) {
+        let label = format!("{path:?} queue deadline");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let config = IngestConfig {
+            max_flush_lifetime: Duration::ZERO,
+            ..drained_config()
+        };
+        let router = log_router(
+            config,
+            Arc::new(MemoryStore::new()),
+            TestClock::new(BASE_NS),
+        );
+        let strict = interleaved_writes(&router, path).await;
+        router.flush_all().await;
+        assert_strict_errors(&label, strict, |err| {
+            matches!(err, LogWriteError::Abandoned(msg) if msg.contains("queued for a shard flush permit"))
+        })
+        .await;
+        assert_eq!(router.metrics_snapshot().abandoned_queue_deadline, 1);
+        assert_lost(
+            &label,
+            router.metrics(),
+            &capture,
+            AckedLossCause::QueueDeadline,
+            ACME_LOST,
+        );
+    }
+
+    fn one_permit_gate() -> Arc<ravel_cpu_gate::WriteGate> {
+        Arc::new(ravel_cpu_gate::WriteGate::new(
+            ravel_cpu_gate::CpuGateConfig {
+                inline_floor_bytes: 0,
+                ..ravel_cpu_gate::CpuGateConfig::with_permits(1)
+            },
+            Arc::new(ravel_cpu_gate::InstantClock::new()),
+        ))
+    }
+
+    /// The flush's encode waits behind a job that holds the write gate's one
+    /// permit until the flush's lifetime is over.
+    async fn gate_deadline_counts_acked_rows(path: Path) {
+        let label = format!("{path:?} gate deadline");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let gate = one_permit_gate();
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move {
+                gate.run(
+                    WriteSite::OtapDecode,
+                    ravel_cpu_gate::JobSize::Bytes(0),
+                    move || {
+                        let _ = parked.recv();
+                    },
+                )
+                .await
+            }
+        });
+        assert!(yields_until(|| gate.running() == 1).await);
+        let clock = TestClock::new(BASE_NS);
+        let router = log_router(
+            drained_config(),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        )
+        .with_write_gate(Arc::clone(&gate));
+        let strict = interleaved_writes(&router, path).await;
+        tokio::join!(router.flush_all(), async {
+            assert!(yields_until(|| gate.queued() == 1).await);
+            clock.advance_ns(PAST_EVERY_BOUND_NS);
+        });
+        release.send(()).expect("the parked job waits");
+        blocker.await.expect("joined").expect("the parked job ran");
+        assert_strict_errors(
+            &label,
+            strict,
+            |err| matches!(err, LogWriteError::Abandoned(msg) if msg == GATE_DEADLINE_MESSAGE),
+        )
+        .await;
+        assert_lost(
+            &label,
+            router.metrics(),
+            &capture,
+            AckedLossCause::QueueDeadline,
+            ACME_LOST,
+        );
+    }
+
+    /// `parked`'s flush holds the shard's one permit until the clock is past
+    /// the hour bound of `acme`'s flush behind it. `parked` is strict, so its
+    /// own abandoned flush counts nothing.
+    async fn hour_bound_counts_acked_rows(path: Path) {
+        let label = format!("{path:?} hour bound");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let config = IngestConfig {
+            max_inflight_flushes: 1,
+            ..drained_config()
+        };
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+        let gate = fault.hold(Op::Put, Some("/l0/".to_string()), Occurrence::Nth(1));
+        let clock = TestClock::new(BASE_NS);
+        let router = log_router(config, fault.clone(), clock.clone());
+        let parked = submit_records(
+            &router,
+            "parked",
+            path,
+            rows_of(6),
+            WriteMode::StrictArrival,
+        )
+        .await;
+        gate.wait_until_held(1).await;
+        let strict = interleaved_writes(&router, path).await;
+        tokio::join!(router.flush_all(), async {
+            let in_flight = || router.metrics_snapshot().in_flight_flushes_total;
+            assert!(yields_until(|| in_flight() == 2).await);
+            settle().await;
+            clock.advance_ns(PAST_EVERY_BOUND_NS);
+        });
+        assert!(is_abandoned(&parked.acks().await.expect_err("abandoned")));
+        assert_strict_errors(&label, strict, |err| {
+            matches!(err, LogWriteError::Abandoned(msg) if msg.contains("ingest hour's flush bound"))
+        })
+        .await;
+        let snap = router.metrics_snapshot();
+        assert_eq!(
+            (snap.abandoned_hour_bound, snap.abandoned_retry_exhausted),
+            (1, 1)
+        );
+        assert_lost(
+            &label,
+            router.metrics(),
+            &capture,
+            AckedLossCause::HourBound,
+            ACME_LOST,
+        );
+    }
+
+    /// The tenant's provisioning record stops decoding after the writes, so
+    /// no read confirms the view again.
+    async fn stale_provisioning_counts_acked_rows(path: Path) {
+        let label = format!("{path:?} stale provisioning");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let config = IngestConfig {
+            max_flush_lifetime: Duration::from_secs(60),
+            ..drained_config()
+        };
+        let store = Arc::new(MemoryStore::new());
+        let clock = TestClock::new(BASE_NS);
+        let router = log_router(config, store.clone(), clock.clone());
+        let strict = interleaved_writes(&router, path).await;
+        store
+            .put(
+                &format!("t/{}/l/prov", TenantId::new("acme").hash().to_hex()),
+                Bytes::from_static(b"not a provisioning record"),
+                ravel_object_store::PutOptions::default(),
+            )
+            .await
+            .expect("overwrite the provisioning record");
+        settle().await;
+        for _ in 0..3 {
+            clock.advance_ns(PAST_EVERY_BOUND_NS);
+            router.flush_all().await;
+        }
+        assert_strict_errors(
+            &label,
+            strict,
+            |err| matches!(err, LogWriteError::Abandoned(msg) if msg == STALE_VIEW_ABANDONED),
+        )
+        .await;
+        let snap = router.metrics_snapshot();
+        assert_eq!(snap.abandoned_stale_provisioning, 1);
+        assert!(snap.provisioning_read_failures_decode > 0);
+        assert_lost(
+            &label,
+            router.metrics(),
+            &capture,
+            AckedLossCause::StaleProvisioning,
+            ACME_LOST,
+        );
+    }
+
+    /// The flush opens on a clock reading that names no ingest hour.
+    async fn input_rejected_counts_acked_rows(path: Path) {
+        let label = format!("{path:?} input rejected");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let clock = TestClock::new(BASE_NS);
+        let router = log_router(
+            drained_config(),
+            Arc::new(MemoryStore::new()),
+            clock.clone(),
+        );
+        let strict = interleaved_writes(&router, path).await;
+        settle().await;
+        clock.now_ns.store(0, Ordering::SeqCst);
+        router.flush_all().await;
+        assert_strict_errors(&label, strict, |err| {
+            matches!(err, LogWriteError::SegmentBuild(_))
+        })
+        .await;
+        assert_eq!(router.metrics_snapshot().abandoned_input_rejected, 1);
+        assert_lost(
+            &label,
+            router.metrics(),
+            &capture,
+            AckedLossCause::InputRejected,
+            ACME_LOST,
+        );
+    }
+
+    async fn data_objects(store: &dyn ObjectStoreBackend) -> usize {
+        list_all(store, "t/")
+            .await
+            .expect("list")
+            .iter()
+            .filter(|o| o.key.contains("/l0/"))
+            .count()
+    }
+
+    async fn gate_fault_counts_acked_rows(path: Path, injected: ravel_cpu_gate::CpuGateError) {
+        let label = format!("{path:?} gate fault {injected:?}");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let router = log_router(
+            drained_config(),
+            Arc::new(MemoryStore::new()),
+            TestClock::new(BASE_NS),
+        )
+        .with_write_gate(one_permit_gate());
+        router.write_gate.fail_next_encode(injected);
+        let strict = interleaved_writes(&router, path).await;
+        router.flush_all().await;
+        assert_strict_errors(&label, strict, |err| {
+            matches!(err, LogWriteError::ShardUnavailable)
+        })
+        .await;
+        assert_eq!(router.metrics_snapshot().flush_gate_faults, 1);
+        assert_lost(
+            &label,
+            router.metrics(),
+            &capture,
+            AckedLossCause::GateFault,
+            ACME_LOST,
+        );
+    }
+
+    /// The tenant's floor rises above this build after the writes, and a
+    /// refused write refreshes the view the flush then opens on.
+    async fn format_floor_at_open_counts_acked_rows(path: Path) {
+        let label = format!("{path:?} floor at open");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let acme = TenantId::new("acme");
+        let family = FormatFamily::Rlog;
+        let store = Arc::new(MemoryStore::new());
+        provision(store.as_ref()).await;
+        let floors = Arc::new(FormatFloorMetrics::default());
+        let clock = TestClock::new(BASE_NS);
+        let router = log_router(drained_config(), store.clone(), clock.clone())
+            .with_format_floor_policy(FormatFloorPolicy::new(false, Arc::clone(&floors)));
+        let strict = interleaved_writes(&router, path).await;
+        ravel_catalog::raise_format_floor(
+            store.as_ref(),
+            &acme.hash(),
+            Signal::Logs,
+            family.as_str(),
+            family.writable_version() + 1,
+            ravel_catalog::FloorBasis {
+                observed_entries: 0,
+                observed_newest_created_unix_ns: 0,
+                observed_shards: 1,
+            },
+            "test",
+            BASE_NS,
+        )
+        .await
+        .expect("raise floor");
+        clock.advance_ns(61_000_000_000);
+        router
+            .write(
+                acme,
+                rows_of(2),
+                WriteMode::Buffered,
+                Duration::from_secs(60),
+            )
+            .await
+            .expect_err("the refreshed view carries the floor");
+        router.flush_all().await;
+        assert_strict_errors(&label, strict, |err| {
+            matches!(err, LogWriteError::BelowFormatFloor(_))
+        })
+        .await;
+        assert_eq!(floors.refused(family), 2, "the write and the flush");
+        assert_lost(
+            &label,
+            router.metrics(),
+            &capture,
+            AckedLossCause::FormatFloor,
+            ACME_LOST,
+        );
+    }
+
+    /// Creates tenant `acme`'s one-shard logs provisioning record.
+    async fn provision(store: &dyn ObjectStoreBackend) {
+        ravel_catalog::validate_or_adopt(
+            store,
+            &TenantId::new("acme").hash(),
+            Signal::Logs,
+            1,
+            BASE_NS,
+            ravel_catalog::AbsentPolicy::CreateFromConfig,
+        )
+        .await
+        .expect("provision");
+    }
+
+    /// The flush opens at a version above the floor and is granted one below
+    /// it. The scope is scripted, so the writes go to the actor directly and
+    /// the test raises the gauge the router would have.
+    async fn format_floor_at_grant_counts_acked_rows(path: Path) {
+        let label = format!("{path:?} floor at grant");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let rig = HandBackRig::with(ScanCheck::InScanSet, None, drained_config());
+        let writing = FormatFamily::Rlog.writable_version();
+        rig.scope.set_open_version(writing + 1);
+        rig.scope.set_floor(FloorCheck::Refuse(BelowFormatFloor {
+            family: FormatFamily::Rlog,
+            floor: writing + 1,
+            writing,
+        }));
+        let mut answers = Vec::new();
+        for (nth, (rows, strict)) in [(3, false), (2, true), (4, false), (3, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let shape = match path.of_write(nth) {
+                Path::Rows => Shape::Rows,
+                _ => Shape::Columns,
+            };
+            answers.extend(rig.write_rows(shape, rows_of(rows), strict).await);
+        }
+        rig.flush_now().await;
+        for answer in answers {
+            assert!(matches!(
+                answer.await.expect("waiter answered"),
+                Err(LogWriteError::BelowFormatFloor(_))
+            ));
+        }
+        assert_eq!(rig.metrics.snapshot().flushes_manual, 1, "the flush opened");
+        assert_lost(
+            &label,
+            &rig.metrics,
+            &capture,
+            AckedLossCause::FormatFloor,
+            ACME_LOST,
+        );
+    }
+
+    /// What the flush is about to do when its `sys/compat` view goes stale.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CompatStage {
+        /// Take its permit.
+        Grant,
+        /// Retry its data PUT, whose first attempt failed.
+        DataPut,
+        /// Attempt its commit PUT, the data object being stored.
+        CommitPut,
+    }
+
+    /// A view of `store`, whose `sys/compat` is absent, read once.
+    async fn absent_compat_view(
+        store: &Arc<dyn ObjectStoreBackend>,
+        clock: &Arc<CompatTestClock>,
+    ) -> ravel_catalog::CompatView {
+        let view = ravel_catalog::CompatView::new(
+            Arc::clone(store),
+            ravel_catalog::CompatKeys::from_file_keys(&[[4; 32]]).expect("one key"),
+            clock.clone(),
+        );
+        view.refresh().await.expect("absent reads");
+        view
+    }
+
+    /// The `sys/compat` view goes stale at `stage` and stays stale for the
+    /// rest of the flush's lifetime.
+    async fn compat_refused_counts_acked_rows(path: Path, stage: CompatStage) {
+        let label = format!("{path:?} compat refused at {stage:?}");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let plan = if stage == CompatStage::DataPut {
+            let mut rule = Rule::new(Op::Put, ScriptedFault::Transient("down".into()))
+                .with_key_contains("/l0/");
+            rule.occurrence = Occurrence::Nth(1);
+            FaultPlan::empty().with_rule(rule)
+        } else {
+            FaultPlan::empty()
+        };
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+        let store: Arc<dyn ObjectStoreBackend> = fault.clone();
+        provision(store.as_ref()).await;
+        let compat_clock = Arc::new(CompatTestClock(AtomicI64::new(BASE_NS)));
+        let view = absent_compat_view(&store, &compat_clock).await;
+        let clock = TestClock::new(BASE_NS);
+        let router = log_router(drained_config(), Arc::clone(&store), clock.clone())
+            .with_compat_policy(Some(Arc::new(IngestCompatPolicy::new(
+                view,
+                compat_clock.clone(),
+            ))))
+            .expect("no publish bound");
+        let strict = interleaved_writes(&router, path).await;
+        let go_stale = || {
+            compat_clock.0.fetch_add(
+                ravel_catalog::compat::COMPAT_VIEW_HORIZON_NS,
+                Ordering::SeqCst,
+            )
+        };
+        let gate = (stage != CompatStage::Grant)
+            .then(|| fault.hold(Op::Put, Some("/l0/".into()), Occurrence::Nth(1)));
+        if gate.is_none() {
+            go_stale();
+        }
+        tokio::join!(router.flush_all(), async {
+            if let Some(gate) = &gate {
+                gate.wait_until_held(1).await;
+                go_stale();
+                assert!(gate.release(gate.held()[0]));
+            }
+            settle().await;
+            clock.advance_ns(PAST_EVERY_BOUND_NS);
+        });
+        assert_strict_errors(&label, strict, |err| {
+            matches!(err, LogWriteError::CompatRefused(_))
+        })
+        .await;
+        assert_eq!(
+            (
+                data_objects(store.as_ref()).await,
+                fault.fault_count(Op::Put, FaultKind::Transient)
+            ),
+            match stage {
+                CompatStage::Grant => (0, 0),
+                CompatStage::DataPut => (0, 1),
+                CompatStage::CommitPut => (1, 0),
+            },
+            "{label}"
+        );
+        assert_eq!(
+            router.metrics_snapshot().compat_publish_refused.view_stale,
+            1
+        );
+        assert_lost(
+            &label,
+            router.metrics(),
+            &capture,
+            AckedLossCause::CompatRefused,
+            ACME_LOST,
+        );
+    }
+
+    /// The flush's version needs the bucket fenced first, and the fence's PUT
+    /// does not return inside the flush's lifetime.
+    async fn compat_fence_failure_counts_acked_rows(path: Path) {
+        let label = format!("{path:?} compat fence");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let (fault, _compat_clock, policy) =
+            above_baseline(&TenantId::new("acme"), Signal::Logs, FormatFamily::Rlog).await;
+        let clock = TestClock::new(BASE_NS);
+        let router = log_router(drained_config(), fault.clone(), clock.clone())
+            .with_compat_policy(Some(policy))
+            .expect("no publish bound");
+        let strict = interleaved_writes(&router, path).await;
+        let gate = fault.hold(Op::Put, Some("/prov".into()), Occurrence::Nth(1));
+        tokio::join!(router.flush_all(), async {
+            gate.wait_until_held(1).await;
+            clock.advance_ns(PAST_EVERY_BOUND_NS);
+        });
+        assert_strict_errors(&label, strict, |err| {
+            matches!(err, LogWriteError::CompatRefused(_))
+        })
+        .await;
+        let refused = router.metrics_snapshot().compat_publish_refused;
+        assert_eq!((refused.fence_failed, refused.total()), (1, 1));
+        assert_lost(
+            &label,
+            router.metrics(),
+            &capture,
+            AckedLossCause::CompatRefused,
+            ACME_LOST,
+        );
+    }
+
+    /// The policy grants a version the RLOG writer cannot encode.
+    async fn compat_unencodable_counts_acked_rows(path: Path) {
+        const NO_SUCH_VERSION: u16 = 200;
+        let label = format!("{path:?} compat unencodable");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        provision(store.as_ref()).await;
+        let compat_clock = Arc::new(CompatTestClock(AtomicI64::new(BASE_NS)));
+        let view = absent_compat_view(&store, &compat_clock).await;
+        let policy = IngestCompatPolicy::new(view, compat_clock.clone()).with_family_versions(
+            FormatFamily::Rlog,
+            vec![NO_SUCH_VERSION],
+            NO_SUCH_VERSION,
+        );
+        let router = log_router(drained_config(), store, TestClock::new(BASE_NS))
+            .with_compat_policy(Some(Arc::new(policy)))
+            .expect("no publish bound");
+        let strict = interleaved_writes(&router, path).await;
+        router.flush_all().await;
+        assert_strict_errors(&label, strict, |err| {
+            matches!(err, LogWriteError::CompatRefused(_))
+        })
+        .await;
+        assert_eq!(router.metrics_snapshot().compat_publish_refused.total(), 1);
+        assert_lost(
+            &label,
+            router.metrics(),
+            &capture,
+            AckedLossCause::CompatRefused,
+            ACME_LOST,
+        );
+    }
+
+    /// Every flush of the drain is refused by a clock that keeps stepping
+    /// back. The refusals before the teardown answer the strict waiters and
+    /// leave their rows buffered, so the residue has no waiter and still
+    /// counts only the buffered rows, one line per tenant.
+    async fn shutdown_residue_counts_acked_rows(path: Path) {
+        let label = format!("{path:?} shutdown residue");
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let clock = Arc::new(RecedingClock {
+            now_ns: AtomicI64::new(BASE_NS),
+            step_ns: AtomicI64::new(0),
+        });
+        let config = IngestConfig {
+            flush_tick: Duration::from_secs(3600),
+            ..drained_config()
+        };
+        let router = log_router(config, Arc::new(MemoryStore::new()), clock.clone());
+        let metrics = router.metrics_handle();
+        // One commit arms the monotonic floor the later readings fall below.
+        submit_records(&router, "acme", path, rows_of(1), WriteMode::StrictArrival)
+            .await
+            .acks()
+            .await
+            .expect("commits");
+        let strict = interleaved_writes(&router, path).await;
+        drop(submit_records(&router, "beta", path, rows_of(2), WriteMode::Buffered).await);
+        clock
+            .step_ns
+            .store(MAX_FLUSH_CLOCK_HOLD_NS + 1, Ordering::SeqCst);
+        router.flush_all().await;
+        assert_strict_errors(&label, strict, is_abandoned).await;
+        assert_eq!(
+            metrics.snapshot().acked_rows,
+            AckedRowsSnapshot {
+                unwritten: BUFFERED_ROWS + 2,
+                ..Default::default()
+            },
+            "a refused flush keeps its rows and counts nothing"
+        );
+        router.shutdown().await;
+        assert_eq!(metrics.snapshot().flush_all_residue_tenants, 2);
+        assert_lost(
+            &label,
+            &metrics,
+            &capture,
+            AckedLossCause::ShutdownResidue,
+            &[("acme", BUFFERED_ROWS), ("beta", 2)],
+        );
+    }
+
+    const STAMPED_AT_BASE: HandBackArrival = HandBackArrival {
+        oldest_arrival_ns: Some(BASE_NS),
+        min_ingest_ts_ns: Some(BASE_NS),
+        max_ingest_ts_ns: Some(BASE_NS),
+    };
+
+    fn runs_of(runs: &[(u64, bool)]) -> AckedRuns {
+        let mut acked = AckedRuns::default();
+        for (rows, buffered) in runs {
+            acked.push(*rows, *buffered);
+        }
+        acked
+    }
+
+    /// The encode, the data key and the commit record can each refuse a flush
+    /// that opened. A write through the router does not reach these, so each
+    /// case feeds the actor one crafted hand-back of 7 buffered and 5 strict rows.
+    #[tokio::test]
+    async fn a_flush_that_cannot_be_built_counts_acked_rows() {
+        let mut surplus_blob = ColumnarLogBatch::try_from_rows(&rows_of(12)).expect("a batch");
+        surplus_blob.stream_attrs.push(b"surplus".to_vec());
+        // Arrival stamps out of order invert the commit record's ingest range.
+        let inverted = HandBackArrival {
+            max_ingest_ts_ns: Some(BASE_NS - 1),
+            ..STAMPED_AT_BASE
+        };
+        for (label, shard, payload, arrival, stored) in [
+            (
+                "encode",
+                0,
+                FlushPayload::Columnar(vec![surplus_blob]),
+                STAMPED_AT_BASE,
+                0,
+            ),
+            // A shard index past the four digits an object key holds.
+            (
+                "data key",
+                10_000,
+                FlushPayload::Rows(rows_of(12)),
+                STAMPED_AT_BASE,
+                0,
+            ),
+            (
+                "commit record",
+                0,
+                FlushPayload::Rows(rows_of(12)),
+                inverted,
+                1,
+            ),
+        ] {
+            let capture = WarnCapture::default();
+            let _guard = capture.install();
+            let rig = HandBackRig::on_shard(shard, Arc::default());
+            let acked = runs_of(&[(3, true), (2, false), (4, true), (3, false)]);
+            rig.metrics
+                .acked_rows()
+                .raise_unwritten(BUFFERED_ROWS)
+                .enqueued();
+            let msg = LogShardMsg::HandBack {
+                tenant: TenantId::new("acme"),
+                payload,
+                acked,
+                charges: Vec::new(),
+                arrival,
+            };
+            assert!(rig.tx.send(msg).await.is_ok());
+            rig.flush_now().await;
+            let snap = rig.metrics.snapshot();
+            assert_eq!(
+                (snap.flushes_manual, snap.abandoned_input_rejected),
+                (1, 1),
+                "{label}"
+            );
+            assert_eq!(data_objects(rig.store.as_ref()).await, stored, "{label}");
+            assert_lost(
+                label,
+                &rig.metrics,
+                &capture,
+                AckedLossCause::InputRejected,
+                ACME_LOST,
+            );
+        }
+    }
+
+    /// `rows` rows whose first one carries [`rows_of`]'s first stream id under
+    /// another blob.
+    fn colliding_rows(rows: u64) -> Vec<NormalizedLogRecord> {
+        let mut records = rows_of(rows);
+        records[0] = colliding_with(&records, 1_000);
+        records
+    }
+
+    /// `merge_refused`, first case: the flush finds two blobs for one stream
+    /// id. Rows and columns of one buffer are checked against each other when
+    /// they meet, so a mixed buffer refuses the write instead (the next test).
+    #[tokio::test]
+    async fn merge_refused_at_flush_counts_acked_rows() {
+        for path in [Path::Rows, Path::Columnar, Path::Pieces] {
+            let label = format!("{path:?} collision");
+            let capture = WarnCapture::default();
+            let _guard = capture.install();
+            let router = log_router(
+                drained_config(),
+                Arc::new(MemoryStore::new()),
+                TestClock::new(BASE_NS),
+            );
+            let strict = interleaved_writes_ending(&router, path, colliding_rows).await;
+            router.flush_all().await;
+            assert_strict_errors(&label, strict, |err| {
+                matches!(err, LogWriteError::StreamIdCollision(_))
+            })
+            .await;
+            let snap = router.metrics_snapshot();
+            assert_eq!(snap.stream_id_collisions, 1, "{label}");
+            assert_eq!(snap.lines_refused_without_waiter.total(), 0, "{label}");
+            assert_lost(
+                &label,
+                router.metrics(),
+                &capture,
+                AckedLossCause::MergeRefused,
+                ACME_LOST,
+            );
+        }
+    }
+
+    /// `merge_refused`, second case: a buffer of the other shape refuses a
+    /// write at admission. The 4 rows of the buffered one are counted at once,
+    /// beside the lines counter; the 2 of the strict one are not. The buffer
+    /// gained neither, so its own later loss counts the 3 rows it took.
+    #[tokio::test]
+    async fn merge_refused_at_admission_counts_acked_rows() {
+        for (first, second) in [
+            (Path::Rows, Path::Columnar),
+            (Path::Rows, Path::Pieces),
+            (Path::Columnar, Path::Rows),
+            (Path::Pieces, Path::Rows),
+        ] {
+            let label = format!("{first:?} then {second:?}");
+            let capture = WarnCapture::default();
+            let _guard = capture.install();
+            let clock = TestClock::new(BASE_NS);
+            let router = log_router(
+                drained_config(),
+                Arc::new(MemoryStore::new()),
+                clock.clone(),
+            );
+            let send = |path, records, mode| submit_records(&router, "acme", path, records, mode);
+            drop(send(first, rows_of(3), WriteMode::Buffered).await);
+            drop(send(second, colliding_rows(4), WriteMode::Buffered).await);
+            let strict = send(second, colliding_rows(2), WriteMode::Strict).await;
+            assert!(matches!(
+                strict.acks().await,
+                Err(LogWriteError::StreamIdCollision(_))
+            ));
+            let snap = router.metrics_snapshot();
+            assert_eq!(snap.lines_refused_without_waiter.total(), 4, "{label}");
+            assert_eq!(
+                snap.acked_rows,
+                only_lost(AckedLossCause::MergeRefused, 4, 3),
+                "{label}"
+            );
+            assert_loss_lines(
+                &label,
+                &capture,
+                AckedLossCause::MergeRefused,
+                &[("acme", 4)],
+            );
+
+            clock.now_ns.store(0, Ordering::SeqCst);
+            router.flush_all().await;
+            let acked = router.metrics_snapshot().acked_rows;
+            assert_eq!(
+                (
+                    acked.lost(AckedLossCause::MergeRefused),
+                    acked.lost(AckedLossCause::InputRejected),
+                ),
+                (4, 3),
+                "{label}"
+            );
+            assert_eq!(router.metrics().acked_rows().unwritten_signed(), 0);
+            assert_loss_lines(
+                &label,
+                &capture,
+                AckedLossCause::InputRejected,
+                &[("acme", 3)],
+            );
+        }
+    }
+
+    /// `merge_refused`, third case: a retired shard hands back a buffer of 6
+    /// buffered and 3 strict rows of one stream, and the target, shard 1,
+    /// holds that stream under another blob in the other shape. The target
+    /// counts the 6, keeps its own 2 buffered rows and commits them.
+    #[tokio::test]
+    async fn merge_refused_at_a_hand_back_target_counts_acked_rows() {
+        for (shape, held) in [(Shape::Rows, Shape::Columns), (Shape::Columns, Shape::Rows)] {
+            let label = format!("{shape:?} into {held:?}");
+            let capture = WarnCapture::default();
+            let _guard = capture.install();
+            let source = HandBackRig::new(None);
+            let target = HandBackRig::on_shard(1, Arc::clone(&source.metrics));
+            source.scope.set(HAND_BACK, Some(target.tx.clone()));
+            let one_stream = |rows| vec![colliding_rows(1).remove(0); rows];
+            target.write_rows(held, rows_of(2), false).await;
+            let mut answers = Vec::new();
+            for (rows, strict) in [(2, false), (3, true), (4, false)] {
+                answers.extend(source.write_rows(shape, one_stream(rows), strict).await);
+            }
+            source.flush_now().await;
+            for answer in answers {
+                assert!(is_abandoned(
+                    &answer
+                        .await
+                        .expect("waiter answered")
+                        .expect_err("abandoned")
+                ));
+            }
+            target.flush_now().await;
+            let snap = source.metrics.snapshot();
+            assert_eq!(snap.lines_refused_without_waiter.total(), 9, "{label}");
+            assert_lost(
+                &label,
+                &source.metrics,
+                &capture,
+                AckedLossCause::MergeRefused,
+                &[("acme", 6)],
+            );
+            let lines = capture.errors(LOST_LINE);
+            assert!(lines[0].contains("shard=1;"), "{label}: {lines:?}");
+            assert_eq!(data_objects(target.store.as_ref()).await, 1, "{label}");
+        }
+    }
+
+    /// `merge_refused`, fourth case: a buffered batch the hand-back cannot
+    /// split by stream. The router's checks keep such a batch out, so the test
+    /// sends it to the actor. Its 4 buffered rows are counted, a malformed
+    /// strict batch counts nothing, and the batches between them keep their
+    /// own flags.
+    #[tokio::test]
+    async fn merge_refused_at_a_failed_columnar_split_counts_acked_rows() {
+        let capture = WarnCapture::default();
+        let _guard = capture.install();
+        let (target, mut inbox) = mpsc::channel(4);
+        let rig = HandBackRig::new(Some(target));
+        let mut answers = Vec::new();
+        for (rows, strict, malformed) in [
+            (2, true, false),
+            (4, false, true),
+            (3, false, false),
+            (5, true, true),
+            (6, false, false),
+        ] {
+            let mut batch = ColumnarLogBatch::try_from_rows(&rows_of(rows)).expect("a batch");
+            if malformed {
+                batch.stream_attrs.push(b"surplus".to_vec());
+            }
+            answers.extend(rig.write_batch(batch, strict).await);
+        }
+        rig.flush_now().await;
+        assert_eq!(
+            rig.metrics.snapshot().acked_rows,
+            only_lost(AckedLossCause::MergeRefused, 4, 9)
+        );
+        assert_loss_lines(
+            "split",
+            &capture,
+            AckedLossCause::MergeRefused,
+            &[("acme", 4)],
+        );
+        let (mut rows, mut buffered) = (0, 0);
+        while let Ok(msg) = inbox.try_recv() {
+            if let LogShardMsg::HandBack { payload, acked, .. } = msg {
+                rows += payload.row_count();
+                assert_eq!(acked.row_flags().count() as u64, payload.row_count());
+                buffered += acked.buffered_rows();
+            }
+        }
+        assert_eq!((rows, buffered), (11, 9));
+        assert_eq!(answers.len(), 2);
+    }
+
+    /// A hand-back refused after its first batch merged keeps that batch's
+    /// flags with its rows and reports the buffered rows of the rest. The
+    /// refusal is injected through the per-batch step, which no shipped input
+    /// refuses after the conversion.
+    #[test]
+    fn a_hand_back_refused_partway_counts_only_the_rows_it_did_not_merge() {
+        let batch = |rows| ColumnarLogBatch::try_from_rows(&rows_of(rows)).expect("a batch");
+        let mut buf = LogTenantBuf::default();
+        buf.merge_columnar(batch(2), BASE_NS, &LogIngestMetrics::default())
+            .expect("merges");
+        buf.acked.push(2, false);
+        let held = buf.record_count();
+        let mut calls = 0;
+        buf.merge_hand_back_batches(vec![batch(4), batch(5)], |buf, batch| {
+            calls += 1;
+            if calls == 2 {
+                return Err(MergeRefusal {
+                    reason: LinesRefusedReason::StreamCollisionAcrossShapes,
+                    error: LogWriteError::StreamIdCollision("injected".into()),
+                });
+            }
+            buf.merge_columnar_unstamped(batch, None)
+        })
+        .expect_err("the second batch is refused");
+        let acked = runs_of(&[(3, true), (2, false), (4, true)]);
+        assert_eq!(buf.keep_merged_flags(held, &acked), 4);
+        assert_eq!(buf.acked, runs_of(&[(2, false), (3, true), (1, false)]));
+        assert_eq!(buf.record_count(), 6);
+    }
+
+    /// A strict waiter answered `Abandoned` at the deferral cap leaves its
+    /// rows buffered, so the later loss of that buffer, with no waiter left,
+    /// counts the buffered writes' rows alone.
+    #[tokio::test]
+    async fn a_loss_after_the_deferral_cap_answered_the_waiters_counts_buffered_rows() {
+        for path in Path::ALL {
+            let label = format!("{path:?} deferral cap");
+            let capture = WarnCapture::default();
+            let _guard = capture.install();
+            let config = IngestConfig {
+                max_flush_delay: Duration::from_millis(50),
+                max_inflight_flushes: 1,
+                ..drained_config()
+            };
+            let fault = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+            let gate = fault.hold(Op::Put, Some("/l0/".to_string()), Occurrence::Nth(1));
+            let clock = TestClock::new(BASE_NS);
+            let router = log_router(config, fault.clone(), clock.clone());
+            let parked =
+                submit_records(&router, "acme", path, rows_of(1), WriteMode::StrictArrival).await;
+            gate.wait_until_held(1).await;
+            let strict = interleaved_writes(&router, path).await;
+            settle().await;
+            clock.advance_ns(60_000_000);
+            let deferred = || router.metrics_snapshot().flush_trigger_deferred_total;
+            assert!(
+                yields_until(|| deferred() > 0).await,
+                "acme is at its flush share"
+            );
+            clock.advance_ns(config.flush_deferral_cap_ns());
+            assert_strict_errors(
+                &label,
+                strict,
+                |err| matches!(err, LogWriteError::Abandoned(msg) if msg == DEFERRAL_CAP_ABANDONED),
+            )
+            .await;
+            assert_eq!(
+                router.metrics_snapshot().acked_rows,
+                AckedRowsSnapshot {
+                    unwritten: BUFFERED_ROWS,
+                    ..Default::default()
+                },
+                "every row is still buffered"
+            );
+
+            assert!(gate.release(gate.held()[0]));
+            parked.acks().await.expect("the held flush commits");
+            clock.now_ns.store(0, Ordering::SeqCst);
+            router.flush_all().await;
+            assert_lost(
+                &label,
+                router.metrics(),
+                &capture,
+                AckedLossCause::InputRejected,
+                ACME_LOST,
+            );
+        }
+    }
+
+    /// A published flush of buffered and strict rows counts nothing and
+    /// returns the gauge to 0.
+    #[tokio::test]
+    async fn a_published_flush_counts_no_lost_rows_and_lowers_the_gauge() {
+        for path in Path::ALL {
+            let capture = WarnCapture::default();
+            let _guard = capture.install();
+            let router = log_router(
+                drained_config(),
+                Arc::new(MemoryStore::new()),
+                TestClock::new(BASE_NS),
+            );
+            let strict = interleaved_writes(&router, path).await;
+            assert_eq!(
+                router.metrics_snapshot().acked_rows.unwritten,
+                BUFFERED_ROWS
+            );
+            router.flush_all().await;
+            for submitted in strict {
+                submitted.acks().await.expect("the flush commits");
+            }
+            assert_eq!(
+                router.metrics_snapshot().acked_rows,
+                AckedRowsSnapshot::default()
+            );
+            assert_eq!(router.metrics().acked_rows().unwritten_signed(), 0);
+            assert!(capture.errors(LOST_LINE).is_empty());
+        }
+    }
+
+    type Answer = oneshot::Receiver<Result<CommitToken, LogWriteError>>;
+
+    impl HandBackRig {
+        /// A rig whose actor is shard `shard`, in scope, over `metrics`: a
+        /// hand-back target shares its source's, as two sets of one router do.
+        fn on_shard(shard: u32, metrics: Arc<LogIngestMetrics>) -> Self {
+            let scope = crate::generation::ScriptedScope::new(ScanCheck::InScanSet, None);
+            let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+            let clock = TestClock::new(BASE_NS);
+            let (tx, rx) = mpsc::channel(64);
+            let mut actor = Self::actor(
+                drained_config(),
+                scope.clone(),
+                Arc::clone(&store),
+                Arc::clone(&metrics),
+                clock.clone(),
+                rx,
+            );
+            actor.shard = shard;
+            Arc::get_mut(&mut actor.ctx)
+                .expect("no flush holds the context yet")
+                .shard = shard;
+            HandBackRig {
+                tx,
+                scope,
+                metrics,
+                store,
+                budget: IngestByteBudget::shared(IngestByteBudgetLimit::Bounded(1 << 30)),
+                clock,
+                task: tokio::spawn(actor.run()),
+            }
+        }
+
+        /// Sends `records` of tenant `acme` as one write of `shape`, returning
+        /// a strict one's answer, and raises the gauge a buffered one raises
+        /// in the router.
+        async fn write_rows(
+            &self,
+            shape: Shape,
+            records: Vec<NormalizedLogRecord>,
+            strict: bool,
+        ) -> Option<Answer> {
+            if shape == Shape::Columns {
+                let batch = ColumnarLogBatch::try_from_rows(&records).expect("a batch");
+                return self.write_batch(batch, strict).await;
+            }
+            let rows = records.len() as u64;
+            self.send_write(rows, strict, |ack| LogShardMsg::Write {
+                arrival: false,
+                tenant: TenantId::new("acme"),
+                records: records.into(),
+                ack,
+                charge: None,
+            })
+            .await
+        }
+
+        /// [`Self::write_rows`] for one columnar batch.
+        async fn write_batch(&self, batch: ColumnarLogBatch, strict: bool) -> Option<Answer> {
+            self.send_write(batch.num_rows as u64, strict, |ack| {
+                LogShardMsg::WriteColumnar {
+                    arrival: false,
+                    tenant: TenantId::new("acme"),
+                    batch: Box::new(batch),
+                    ack,
+                    charge: None,
+                }
+            })
+            .await
+        }
+
+        async fn send_write(
+            &self,
+            rows: u64,
+            strict: bool,
+            msg: impl FnOnce(Option<LogAck>) -> LogShardMsg,
+        ) -> Option<Answer> {
+            let (ack, answer) = oneshot::channel();
+            if !strict {
+                self.metrics.acked_rows().raise_unwritten(rows).enqueued();
+            }
+            assert!(self.tx.send(msg(strict.then_some(ack))).await.is_ok());
+            strict.then_some(answer)
+        }
+    }
+
+    /// The body of every row of `payload`, in its order.
+    fn payload_bodies(payload: &FlushPayload) -> Vec<String> {
+        match payload {
+            FlushPayload::Rows(records) => records.iter().map(|r| r.body.clone()).collect(),
+            FlushPayload::Columnar(batches) => batches
+                .iter()
+                .flat_map(|b| (0..b.num_rows).map(|row| b.body.get(row)))
+                .map(|body| String::from_utf8(body.to_vec()).expect("utf-8"))
+                .collect(),
+        }
+    }
+
+    /// A buffer of interleaved buffered and strict writes handed back to two
+    /// targets, one of which refuses the send, splits its buffered total
+    /// between them: each row's flag travels with it, and a later loss at the
+    /// source, then at the target, counts its own share. Once for a buffer of
+    /// rows and once for one of batches.
+    #[tokio::test]
+    async fn a_partial_hand_back_moves_the_buffered_rows_it_sends() {
+        for shape in [Shape::Rows, Shape::Columns] {
+            let capture = WarnCapture::default();
+            let _guard = capture.install();
+            let rig = HandBackRig::new(None);
+            let (live, mut inbox) = mpsc::channel(4);
+            let (full, _full_inbox) = full_target();
+            rig.scope.set_split(HAND_BACK, vec![live, full]);
+            rig.scope.set_wait(false);
+
+            // The body marks the write's mode, so a row's flag can be checked
+            // after it moved. `shares[target]` is (buffered, strict) rows.
+            let writes: [(&[u8], bool); 5] = [
+                (&[1, 2, 3], false),
+                (&[4, 1, 5], true),
+                (&[6, 2, 4, 1], false),
+                (&[3, 6], true),
+                (&[5, 5], false),
+            ];
+            let mut shares = [(0u64, 0u64); 2];
+            let mut answers = Vec::new();
+            for (streams, strict) in writes {
+                let body = if strict { "strict" } else { "buffered" };
+                let records: Vec<NormalizedLogRecord> = streams
+                    .iter()
+                    .map(|stream| {
+                        let service = format!("svc-{stream}");
+                        norm_record(&[("service.name", &service)], "scope", 1_000, body)
+                    })
+                    .collect();
+                for record in &records {
+                    let share = &mut shares[shard_for_log(&record.stream_id, 2) as usize];
+                    if strict {
+                        share.1 += 1;
+                    } else {
+                        share.0 += 1;
+                    }
+                }
+                answers.extend(rig.write_rows(shape, records, strict).await);
+            }
+            let [(sent, sent_strict), (kept, kept_strict)] = shares;
+            assert_eq!((sent + kept, sent_strict + kept_strict), (9, 5));
+            assert!(
+                sent > 0 && kept > 0 && sent != kept && sent_strict > 0 && kept_strict > 0,
+                "both targets get rows of both modes: {shares:?}"
+            );
+
+            rig.flush_now().await;
+            for answer in answers {
+                assert!(is_abandoned(
+                    &answer
+                        .await
+                        .expect("waiter answered")
+                        .expect_err("abandoned")
+                ));
+            }
+            let handed = inbox.try_recv().expect("the live target got its rows");
+            assert!(inbox.try_recv().is_err(), "one message for one target");
+            let LogShardMsg::HandBack { payload, acked, .. } = &handed else {
+                panic!("expected a hand-back");
+            };
+            assert_eq!(acked.buffered_rows(), sent, "{shape:?}");
+            assert_eq!(
+                acked.row_flags().collect::<Vec<_>>(),
+                payload_bodies(payload)
+                    .iter()
+                    .map(|body| body == "buffered")
+                    .collect::<Vec<_>>(),
+                "{shape:?}: each row brings its own flag"
+            );
+            assert_eq!(
+                rig.metrics.snapshot().acked_rows,
+                AckedRowsSnapshot {
+                    unwritten: 9,
+                    ..Default::default()
+                },
+                "a hand-back neither loses nor admits a row"
+            );
+
+            let target = HandBackRig::on_shard(0, Arc::clone(&rig.metrics));
+            assert!(target.tx.send(handed).await.is_ok());
+
+            rig.clock.now_ns.store(0, Ordering::SeqCst);
+            rig.flush_now().await;
+            let snap = rig.metrics.snapshot().acked_rows;
+            assert_eq!(
+                (snap.lost(AckedLossCause::InputRejected), snap.unwritten),
+                (kept, sent),
+                "{shape:?}: the source loses the rows it kept"
+            );
+
+            settle().await;
+            target.clock.now_ns.store(0, Ordering::SeqCst);
+            target.flush_now().await;
+            assert_lost(
+                "hand-back",
+                &rig.metrics,
+                &capture,
+                AckedLossCause::InputRejected,
+                &[("acme", kept), ("acme", sent)],
+            );
         }
     }
 }
