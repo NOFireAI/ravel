@@ -1,8 +1,104 @@
-# Decision logic of the released-binary fence drill
-# (scripts/compat/released-binary-drill.sh), sourced by the drill and by
-# scripts/compat/released-binary-drill.test.sh. No network, no state: every
-# function reads files and prints or returns.
-#
+# shellcheck shell=bash
+# Shared by the two compat drills, scripts/compat/released-binary-drill.sh and
+# scripts/compat/ack-upgrade-drill.sh, and by their case suites: the process
+# helpers both use, then the fence drill's decision logic, which reads files
+# and prints or returns, with no network and no state.
+
+say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+die() {
+  say "refused: $*" >&2
+  exit 1
+}
+
+# Start a daemon in its own session, bounded by LIFE (set by the
+# caller), pid in $1.pid. The pid is timeout's, and it leads the process
+# group that holds the server.
+spawn() {
+  local name=$1
+  shift
+  setsid timeout "$LIFE" "$@" > "$name.log" 2>&1 < /dev/null &
+  echo $! > "$name.pid"
+}
+
+# Stops the process in $1 and records how in ${1%.pid}.stop: "graceful" (it
+# exited within 120 s of SIGTERM), "killed", or "absent" (it was no longer
+# running, so this stop observed nothing).
+stop_pid() {
+  local pidfile=$1 pid i how=absent
+  [ -f "$pidfile" ] || return 0
+  pid=$(cat "$pidfile")
+  if kill -0 "$pid" 2> /dev/null; then
+    # timeout forwards SIGTERM to the server: a graceful stop.
+    kill -TERM "$pid" 2> /dev/null || true
+    how=graceful
+    for i in $(seq 1 120); do
+      kill -0 "$pid" 2> /dev/null || break
+      sleep 1
+    done
+    if kill -0 "$pid" 2> /dev/null; then
+      say "$pidfile did not stop in 120 s, killing"
+      kill -KILL "$pid" 2> /dev/null || true
+      how=killed
+    fi
+  fi
+  echo "$how $(date -u +%s)" > "${pidfile%.pid}.stop"
+  rm -f "$pidfile"
+}
+
+wait_ready() {
+  local url=$1 i
+  for i in $(seq 1 60); do
+    if curl -fsS -o /dev/null "$url/readyz" 2> /dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# One verdict row: "verdict <row>-<tag> pass|FAIL <detail>" from the exit
+# code of the check that ran before it.
+row() {
+  local code=$1 name=$2
+  shift 2
+  if [ "$code" -eq 0 ]; then echo "verdict $name pass $*"; else echo "verdict $name FAIL $*"; fi
+}
+
+# Every row in $2.. present exactly once in verdict file $1 and passed. Prints
+# one line per row that is missing, repeated or failed; returns 1 on any.
+drill_rows_pass() {
+  local file=$1 name n rc=0
+  shift
+  for name in "$@"; do
+    n=$(awk -v r="$name" '$1 == "verdict" && $2 == r { n++ } END { print n + 0 }' "$file")
+    if [ "$n" -ne 1 ]; then
+      echo "row $name present $n times (want exactly 1)"
+      rc=1
+    elif [ "$(awk -v r="$name" '$1 == "verdict" && $2 == r { print $3 }' "$file")" != pass ]; then
+      echo "row $name failed"
+      rc=1
+    fi
+  done
+  return "$rc"
+}
+
+# Binary $1 against its pinned sha256 $2. Prints "pinned sha256=<sha>", or
+# "UNPINNED ..." when they differ and $3 is 1 (the caller's explicit
+# override). Returns 1 when they differ without it.
+drill_check_pin() {
+  local file=$1 want=$2 allow=${3:-0} got
+  got=$(sha256sum "$file") || return 1
+  got=${got%% *}
+  if [ "$got" = "$want" ]; then
+    echo "pinned sha256=$got"
+  elif [ "$allow" = 1 ]; then
+    echo "UNPINNED sha256=$got want=$want (override set)"
+  else
+    echo "sha256 mismatch: $file is $got, pinned $want"
+    return 1
+  fi
+}
+
 # A listing file holds one key per line: "<key>\t<LastModified>\t<size>",
 # LastModified as ISO 8601 UTC (what ListObjectsV2 returns).
 

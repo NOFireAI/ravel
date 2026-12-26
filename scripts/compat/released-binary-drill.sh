@@ -109,12 +109,6 @@ BUDGET_S=11700
 V033_SERVER="$V033/ravel-server-linux-amd64"
 V033_CLI="$V033/ravel-cli-linux-amd64"
 
-say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
-die() {
-  say "refused: $*" >&2
-  exit 1
-}
-
 load_creds() {
   [ -f "$RUN/creds" ] || die "no $RUN/creds: run the start phase first"
   # shellcheck disable=SC1091
@@ -129,50 +123,6 @@ ls_bucket() {
   python3 "$HERE/drill_s3.py" ls "$1" > "$2.tmp" || die "listing $1 failed"
   sort "$2.tmp" > "$2"
   rm -f "$2.tmp"
-}
-
-# Start a daemon in its own session, bounded by LIFE, pid in $1.pid.
-spawn() {
-  local name=$1
-  shift
-  setsid timeout "$LIFE" "$@" > "$name.log" 2>&1 < /dev/null &
-  echo $! > "$name.pid"
-}
-
-# Stops the process in $1 and records how in ${1%.pid}.stop: "graceful" (it
-# exited within 120 s of SIGTERM), "killed", or "absent" (it was no longer
-# running, so this stop observed nothing).
-stop_pid() {
-  local pidfile=$1 pid i how=absent
-  [ -f "$pidfile" ] || return 0
-  pid=$(cat "$pidfile")
-  if kill -0 "$pid" 2> /dev/null; then
-    # timeout forwards SIGTERM to the server: a graceful stop.
-    kill -TERM "$pid" 2> /dev/null || true
-    how=graceful
-    for i in $(seq 1 120); do
-      kill -0 "$pid" 2> /dev/null || break
-      sleep 1
-    done
-    if kill -0 "$pid" 2> /dev/null; then
-      say "$pidfile did not stop in 120 s, killing"
-      kill -KILL "$pid" 2> /dev/null || true
-      how=killed
-    fi
-  fi
-  echo "$how $(date -u +%s)" > "${pidfile%.pid}.stop"
-  rm -f "$pidfile"
-}
-
-wait_ready() {
-  local url=$1 i
-  for i in $(seq 1 60); do
-    if curl -fsS -o /dev/null "$url/readyz" 2> /dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
 }
 
 write_rules() {
@@ -261,14 +211,6 @@ fence_bucket() {
   grep -q '^lease-outcome outcome=\(replaced\|created\)' "$dir/fence.log" \
     || die "lease park on $bucket did not replace a held lease (see $dir/fence.log)"
   grep -q '^tenant=' "$dir/fence.log" && sed -n 's/^tenant=[^ ]* tenant_hash=//p' "$dir/fence.log" | head -n 1 > "$RUN/tenant.hash"
-}
-
-# One verdict row: "verdict <row>-<tag> pass|FAIL <detail>" from the exit
-# code of the check that ran before it.
-row() {
-  local code=$1 name=$2
-  shift 2
-  if [ "$code" -eq 0 ]; then echo "verdict $name pass $*"; else echo "verdict $name FAIL $*"; fi
 }
 
 # The revised pre-registration's rows for one fenced run, after its
