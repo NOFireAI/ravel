@@ -138,7 +138,7 @@
                         "type": "object"
                       },
                       "defaultIngestMode": {
-                        "description": "The acknowledgement an OTLP or OTAP request gets when it names no mode\n(`--default-ingest-mode`, ADR-5361). `buffered` answers once rows are\nadmitted to memory, so a crash can lose acknowledged rows. `strict`\nanswers once the data and its commit record are in object storage, and is\nthe setting for zero acknowledged loss in a crash. A request's\n`x-ravel-ingest-mode` header still decides for that request, and Remote\nWrite is strict either way. Rendered on the gateway tier only, the one\ntier that serves OTLP and OTAP ingest. Omit to render no flag and keep\n`ravel-server`'s own default, `buffered`. The operator does not check\nthe image's version: set this only with a `ravel-server` image that has\n`--default-ingest-mode`, since an older image refuses the unknown flag\nand its gateway pods restart-loop.",
+                        "description": "The acknowledgement an OTLP or OTAP request gets when it names no mode\n(`--default-ingest-mode`, ADR-5361). `buffered` answers once rows are\nadmitted to memory, so a crash can lose acknowledged rows. `strict`\nanswers once the data and its commit record are in object storage, and is\nthe setting for zero acknowledged loss in a crash. A request's\n`x-ravel-ingest-mode` header still decides for that request unless\n`requiredIngestMode` is `strict`, and Remote Write is strict either way.\nRendered on the gateway tier only, the one tier that serves OTLP and OTAP\ningest. Omit to render no flag and keep `ravel-server`'s own default,\n`buffered`. The operator does not check the image's version: set this\nonly with a `ravel-server` image that has `--default-ingest-mode`, since\nan older image refuses the unknown flag and its gateway pods restart-loop.",
                         "enum": [
                           "buffered",
                           "strict"
@@ -327,6 +327,15 @@
                         "format": "int32",
                         "minimum": 1.0,
                         "type": "integer"
+                      },
+                      "requiredIngestMode": {
+                        "description": "The acknowledgement every OTLP and OTAP request must get, whatever its\n`x-ravel-ingest-mode` header says (`--required-ingest-mode`, ADR-5479).\nWith `strict`, every such request is strict: one that names `buffered` is\naccepted, not refused, and waits until its data and commit record are in\nobject storage. `strict` overrides `defaultIngestMode`. The requests it\nupgrades count against the server's pending strict ack ceiling\n(`--max-pending-strict-acks`), and a request over that ceiling is refused\nas overloaded. `none` requires nothing. Rendered on the gateway tier only,\nthe one tier that serves OTLP and OTAP ingest. Omit to render no flag. The\noperator does not check the image's version: set this, `none` included,\nonly with a `ravel-server` image that has `--required-ingest-mode`, since\nan older image refuses to start with the unknown flag and its gateway pods\nrestart-loop.",
+                        "enum": [
+                          "none",
+                          "strict"
+                        ],
+                        "nullable": true,
+                        "type": "string"
                       },
                       "resources": {
                         "description": "Container resource requests/limits. Omit to render the default request\nof `100m` CPU / `256Mi` memory and no limits\n([`GATEWAY_DEFAULT_CPU_REQUEST`], [`GATEWAY_DEFAULT_MEMORY_REQUEST`]).\nAn explicit block here replaces the default entirely rather than\nmerging with it.",
@@ -1113,7 +1122,7 @@
                     "type": "array"
                   },
                   "conditions": {
-                    "description": "Status conditions the operator actually sets: `Available`, `Degraded`,\n`StoreQualified`, `KubernetesVersionUnsupported`,\n`IngestAffinityBackendDeprecated`, `HealthProbeOnMainHttpPort`,\n`AutoscalingWithheld`, `AutoscalingDegraded`,\n`BucketProtectionVerified` (on a `storage.azure` cluster only, False\nwith reason NotImplementedForAzure: no bucket-protection check runs\nthere). The operator emits no `Progressing` condition.",
+                    "description": "Status conditions the operator actually sets: `Available`, `Degraded`,\n`StoreQualified`, `KubernetesVersionUnsupported`,\n`IngestAffinityBackendDeprecated`, `HealthProbeOnMainHttpPort`,\n`AutoscalingWithheld`, `AutoscalingDegraded`,\n`BucketProtectionVerified` (on a `storage.azure` cluster only, False\nwith reason NotImplementedForAzure: no bucket-protection check runs\nthere), `IngestModeChosen` (on every cluster, False with reason\nBufferedByDefault while `spec.gateway.defaultIngestMode` and\n`spec.gateway.requiredIngestMode` are both unset). The operator emits\nno `Progressing` condition.",
                     "items": {
                       "description": "A standard Kubernetes status condition (the `metav1.Condition` shape). Kept\nas a local type rather than `k8s-openapi`'s `Condition` so the status schema\nderives from `schemars` without the `k8s-openapi` schemars coupling.",
                       "properties": {

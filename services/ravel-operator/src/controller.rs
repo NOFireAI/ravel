@@ -46,8 +46,9 @@ use crate::health::{self, HealthState};
 use crate::metrics::{ReconcileMetrics, ReconcileResult};
 
 use crate::crd::{
-    AffinityBackend, Condition, LocalSecretRef, MIN_RESHARD_LEAD_HOURS, RavelCluster,
-    RavelClusterSpec, RavelClusterStatus, S3Spec, ShardOverridesSpec, StorageBackend,
+    AffinityBackend, Condition, DefaultIngestMode, LocalSecretRef, MIN_RESHARD_LEAD_HOURS,
+    RavelCluster, RavelClusterSpec, RavelClusterStatus, RequiredIngestMode, S3Spec,
+    ShardOverridesSpec, StorageBackend,
 };
 use crate::pod_identity::{AgentEndpoint, OperatorCredentialCache};
 use crate::reconcile::{
@@ -3150,6 +3151,17 @@ pub(crate) const BUCKET_PROTECTION_NOT_IMPLEMENTED_FOR_AZURE_REASON: &str =
 pub(crate) const CONDITION_TYPE_KUBERNETES_VERSION_UNSUPPORTED: &str =
     "KubernetesVersionUnsupported";
 
+/// `status.conditions[].type` value saying whether the spec sets an
+/// acknowledgement mode for OTLP and OTAP ingest (ADR-5479 decision 4). Set
+/// on every cluster, `True` or `False`.
+pub(crate) const CONDITION_TYPE_INGEST_MODE_CHOSEN: &str = "IngestModeChosen";
+
+/// The `IngestModeChosen=False` reason: neither mode field is set.
+pub(crate) const INGEST_MODE_BUFFERED_BY_DEFAULT_REASON: &str = "BufferedByDefault";
+
+/// The `IngestModeChosen=True` reason: at least one mode field is set.
+pub(crate) const INGEST_MODE_SET_IN_SPEC_REASON: &str = "SetInSpec";
+
 /// Every `status.conditions[].type` value the operator emits, in the order
 /// the crd.rs `status.conditions` description names them (issue #3140). It
 /// exists only under test: the doc-staleness and reachability tests read it,
@@ -3167,6 +3179,7 @@ pub(crate) const CONDITION_TYPES: &[&str] = &[
     CONDITION_TYPE_AUTOSCALING_WITHHELD,
     CONDITION_TYPE_AUTOSCALING_DEGRADED,
     CONDITION_TYPE_BUCKET_PROTECTION_VERIFIED,
+    CONDITION_TYPE_INGEST_MODE_CHOSEN,
 ];
 
 /// Build a status Condition, stamping the current time as its transition time.
@@ -3249,6 +3262,12 @@ fn preserve_transition_times(
 /// `--require-bucket-protection` for S3 (ADR-0072) and has no Azure probes,
 /// so the missing check is reported rather than silent (ADR-4158 D11).
 ///
+/// `IngestModeChosen` (ADR-5479 decision 4) is set on every cluster: `False`
+/// while `spec.gateway.defaultIngestMode` and
+/// `spec.gateway.requiredIngestMode` are both unset, `True` once either holds
+/// any value. It is advisory and changes neither `Available` nor `Degraded`.
+/// See [`ingest_mode_chosen_condition`].
+///
 /// The reconcile pass hands the result to whichever status writer runs; there
 /// is deliberately no read-modify-write against live status, which would race
 /// a concurrent writer.
@@ -3303,7 +3322,74 @@ fn spec_conditions(spec: &RavelClusterSpec, observed_generation: Option<i64>) ->
         ));
     }
 
+    conditions.push(ingest_mode_chosen_condition(spec, observed_generation));
+
     conditions
+}
+
+/// The `IngestModeChosen` condition (ADR-5479 decision 4). An explicit
+/// `requiredIngestMode: none` counts as chosen, because a person wrote it.
+///
+/// The `BufferedByDefault` message excludes a request with an idempotency key:
+/// `ravel-server` makes a keyed request that names no mode strict, whatever
+/// the default is.
+fn ingest_mode_chosen_condition(
+    spec: &RavelClusterSpec,
+    observed_generation: Option<i64>,
+) -> Condition {
+    let default = spec.gateway.default_ingest_mode;
+    let (chosen, reason, message) = match (spec.gateway.required_ingest_mode, default) {
+        (Some(RequiredIngestMode::Strict), _) => (
+            true,
+            INGEST_MODE_SET_IN_SPEC_REASON,
+            "spec.gateway.requiredIngestMode chose the mode: strict is \
+             required, so every OTLP and OTAP request is acknowledged once it \
+             is in object storage, whatever its x-ravel-ingest-mode header or \
+             spec.gateway.defaultIngestMode says",
+        ),
+        (_, Some(DefaultIngestMode::Strict)) => (
+            true,
+            INGEST_MODE_SET_IN_SPEC_REASON,
+            "spec.gateway.defaultIngestMode chose the mode: strict is the \
+             default, so an OTLP or OTAP request that names no mode is \
+             acknowledged once it is in object storage; strict is not required, so a \
+             request can still name buffered",
+        ),
+        (_, Some(DefaultIngestMode::Buffered)) => (
+            true,
+            INGEST_MODE_SET_IN_SPEC_REASON,
+            "spec.gateway.defaultIngestMode chose the mode: buffered is the \
+             default, so an OTLP or OTAP request that names no mode and \
+             carries no idempotency key is acknowledged from memory, and a \
+             gateway crash can lose it",
+        ),
+        (Some(RequiredIngestMode::None), None) => (
+            true,
+            INGEST_MODE_SET_IN_SPEC_REASON,
+            "spec.gateway.requiredIngestMode chose the mode: none requires \
+             nothing, so ravel-server's own default, buffered, stands: an \
+             OTLP or OTAP request that names no mode and carries no \
+             idempotency key is acknowledged from memory, and a gateway \
+             crash can lose it",
+        ),
+        (None, None) => (
+            false,
+            INGEST_MODE_BUFFERED_BY_DEFAULT_REASON,
+            "spec.gateway.defaultIngestMode and \
+             spec.gateway.requiredIngestMode are both unset, so \
+             ravel-server's own default, buffered, applies: an OTLP or OTAP \
+             request that names no mode and carries no idempotency key is \
+             acknowledged from memory, and a gateway crash can lose it. Set \
+             either field to choose the mode (see docs/guides/kubernetes.md)",
+        ),
+    };
+    condition(
+        CONDITION_TYPE_INGEST_MODE_CHOSEN,
+        chosen,
+        observed_generation,
+        reason,
+        message,
+    )
 }
 
 /// The `HealthProbeOnMainHttpPort` condition (issue #3112) for a cluster whose
@@ -4873,7 +4959,10 @@ mod tests {
         let legacy_extra = spec_conditions(&legacy_spec, Some(1));
         assert_eq!(
             condition_types(&legacy_extra),
-            vec![CONDITION_TYPE_INGEST_AFFINITY_BACKEND_DEPRECATED]
+            vec![
+                CONDITION_TYPE_INGEST_AFFINITY_BACKEND_DEPRECATED,
+                CONDITION_TYPE_INGEST_MODE_CHOSEN
+            ]
         );
         produced.push(CONDITION_TYPE_INGEST_AFFINITY_BACKEND_DEPRECATED);
 
@@ -4884,7 +4973,10 @@ mod tests {
         let probe_extra = spec_conditions(&no_dedicated_port_spec, Some(1));
         assert_eq!(
             condition_types(&probe_extra),
-            vec![CONDITION_TYPE_HEALTH_PROBE_ON_MAIN_HTTP_PORT]
+            vec![
+                CONDITION_TYPE_HEALTH_PROBE_ON_MAIN_HTTP_PORT,
+                CONDITION_TYPE_INGEST_MODE_CHOSEN
+            ]
         );
         produced.push(CONDITION_TYPE_HEALTH_PROBE_ON_MAIN_HTTP_PORT);
 
@@ -4903,9 +4995,21 @@ mod tests {
         let azure_extra = spec_conditions(&azure_spec(), Some(1));
         assert_eq!(
             condition_types(&azure_extra),
-            vec![CONDITION_TYPE_BUCKET_PROTECTION_VERIFIED]
+            vec![
+                CONDITION_TYPE_BUCKET_PROTECTION_VERIFIED,
+                CONDITION_TYPE_INGEST_MODE_CHOSEN
+            ]
         );
         produced.push(CONDITION_TYPE_BUCKET_PROTECTION_VERIFIED);
+
+        // IngestModeChosen: spec_conditions on a spec that triggers no other
+        // spec-derived condition.
+        let plain_extra = spec_conditions(&spec_with_affinity(None), Some(1));
+        assert_eq!(
+            condition_types(&plain_extra),
+            vec![CONDITION_TYPE_INGEST_MODE_CHOSEN]
+        );
+        produced.push(CONDITION_TYPE_INGEST_MODE_CHOSEN);
 
         // AutoscalingWithheld: spec_conditions on a Managed gateway whose
         // pods carry no CPU request.
@@ -4921,7 +5025,10 @@ mod tests {
         let withheld_extra = spec_conditions(&withheld_spec, Some(1));
         assert_eq!(
             condition_types(&withheld_extra),
-            vec![CONDITION_TYPE_AUTOSCALING_WITHHELD]
+            vec![
+                CONDITION_TYPE_AUTOSCALING_WITHHELD,
+                CONDITION_TYPE_INGEST_MODE_CHOSEN
+            ]
         );
         produced.push(CONDITION_TYPE_AUTOSCALING_WITHHELD);
 
@@ -5035,7 +5142,7 @@ mod tests {
         let extra = spec_conditions(&spec, Some(7));
         assert_eq!(
             condition_types(&extra),
-            vec!["IngestAffinityBackendDeprecated"]
+            vec!["IngestAffinityBackendDeprecated", "IngestModeChosen"]
         );
 
         let ok = build_status(
@@ -5049,7 +5156,11 @@ mod tests {
         );
         assert_eq!(
             condition_types(&ok.conditions),
-            vec!["Available", "IngestAffinityBackendDeprecated"]
+            vec![
+                "Available",
+                "IngestAffinityBackendDeprecated",
+                "IngestModeChosen"
+            ]
         );
         assert_eq!(find(&ok.conditions, "Available").status, "True");
 
@@ -5072,7 +5183,12 @@ mod tests {
         );
         assert_eq!(
             condition_types(&degraded.conditions),
-            vec!["Degraded", "Available", "IngestAffinityBackendDeprecated"]
+            vec![
+                "Degraded",
+                "Available",
+                "IngestAffinityBackendDeprecated",
+                "IngestModeChosen"
+            ]
         );
         assert_eq!(find(&degraded.conditions, "Degraded").status, "True");
         assert_eq!(find(&degraded.conditions, "Available").status, "False");
@@ -5093,14 +5209,14 @@ mod tests {
         let spec = spec_with_affinity(Some(affinity));
         assert_eq!(
             condition_types(&spec_conditions(&spec, Some(1))),
-            vec!["IngestAffinityBackendDeprecated"]
+            vec!["IngestAffinityBackendDeprecated", "IngestModeChosen"]
         );
     }
 
     /// No deprecation condition when there is no legacy backend in play, and
-    /// the rest of the status is unchanged in each case: `Available` alone on
-    /// success, `Degraded` + `Available` on failure, exactly as before this
-    /// condition existed.
+    /// the rest of the status is unchanged in each case: `Available` on
+    /// success, `Degraded` + `Available` on failure, each with the
+    /// `IngestModeChosen` every cluster carries.
     #[test]
     fn no_legacy_backend_condition_when_affinity_is_native_disabled_or_absent() {
         let native = spec_with_affinity(Some(IngestAffinitySpec {
@@ -5120,11 +5236,7 @@ mod tests {
 
         for spec in [&native, &disabled, &disabled_native, &absent] {
             let extra = spec_conditions(spec, Some(2));
-            assert!(
-                extra.is_empty(),
-                "no spec-derived condition, got {:?}",
-                condition_types(&extra)
-            );
+            assert_eq!(condition_types(&extra), vec!["IngestModeChosen"]);
             let ok = build_status(
                 Some(2),
                 Some(1),
@@ -5134,7 +5246,10 @@ mod tests {
                 PersistedStatus::default(),
                 extra.clone(),
             );
-            assert_eq!(condition_types(&ok.conditions), vec!["Available"]);
+            assert_eq!(
+                condition_types(&ok.conditions),
+                vec!["Available", "IngestModeChosen"]
+            );
             let degraded = build_degraded_status(
                 Some(2),
                 "ReconcileError",
@@ -5144,7 +5259,7 @@ mod tests {
             );
             assert_eq!(
                 condition_types(&degraded.conditions),
-                vec!["Degraded", "Available"]
+                vec!["Degraded", "Available", "IngestModeChosen"]
             );
         }
     }
@@ -5266,7 +5381,12 @@ mod tests {
         );
         assert_eq!(
             condition_types(&degraded.conditions),
-            vec!["Degraded", "Available", "KubernetesVersionUnsupported"]
+            vec![
+                "Degraded",
+                "Available",
+                "IngestModeChosen",
+                "KubernetesVersionUnsupported"
+            ]
         );
         assert_eq!(find(&degraded.conditions, "Degraded").status, "True");
         assert_eq!(
@@ -5290,13 +5410,13 @@ mod tests {
         let below = pass_conditions(&spec, Some(5), Some(&below_floor));
         assert_eq!(
             condition_types(&below),
-            vec!["KubernetesVersionUnsupported"]
+            vec!["IngestModeChosen", "KubernetesVersionUnsupported"]
         );
         assert_eq!(find(&below, "KubernetesVersionUnsupported").status, "True");
 
         let at_floor = version_info("30", "v1.30.0");
         let at = pass_conditions(&spec, Some(5), Some(&at_floor));
-        assert_eq!(condition_types(&at), Vec::<&str>::new());
+        assert_eq!(condition_types(&at), vec!["IngestModeChosen"]);
     }
 
     /// `reconcile`'s call site (issue #1714) reads `ctx.kubernetes_version()`
@@ -5345,7 +5465,7 @@ mod tests {
 
         assert_eq!(
             condition_types(&extra),
-            vec!["KubernetesVersionUnsupported"]
+            vec!["IngestModeChosen", "KubernetesVersionUnsupported"]
         );
         assert_eq!(find(&extra, "KubernetesVersionUnsupported").status, "True");
     }
@@ -5362,7 +5482,10 @@ mod tests {
 
         let extra = spec_conditions(&spec, Some(7));
 
-        assert_eq!(condition_types(&extra), vec!["HealthProbeOnMainHttpPort"]);
+        assert_eq!(
+            condition_types(&extra),
+            vec!["HealthProbeOnMainHttpPort", "IngestModeChosen"]
+        );
         let cond = find(&extra, "HealthProbeOnMainHttpPort");
         assert_eq!(cond.status, "True");
         assert_eq!(cond.reason, "DedicatedHealthPortDisabled");
@@ -5407,7 +5530,7 @@ mod tests {
         explicit_true.probes.dedicated_health_port = true;
         assert_eq!(
             condition_types(&spec_conditions(&explicit_true, Some(7))),
-            Vec::<&str>::new()
+            vec!["IngestModeChosen"]
         );
 
         let absent_json = serde_json::json!({
@@ -5428,7 +5551,7 @@ mod tests {
         );
         assert_eq!(
             condition_types(&spec_conditions(&absent, Some(7))),
-            Vec::<&str>::new()
+            vec!["IngestModeChosen"]
         );
     }
 
@@ -5442,7 +5565,10 @@ mod tests {
         let mut spec = spec_with_affinity(None);
         spec.probes.dedicated_health_port = false;
         let extra = pass_conditions(&spec, Some(7), None);
-        assert_eq!(condition_types(&extra), vec!["HealthProbeOnMainHttpPort"]);
+        assert_eq!(
+            condition_types(&extra),
+            vec!["HealthProbeOnMainHttpPort", "IngestModeChosen"]
+        );
 
         let ok = build_status(
             Some(7),
@@ -5470,6 +5596,102 @@ mod tests {
             find(&degraded.conditions, "HealthProbeOnMainHttpPort").status,
             "True"
         );
+    }
+
+    /// ADR-5479 decision 4: `IngestModeChosen` over every combination of the
+    /// two mode fields. It is present in all nine, `False` only when both are
+    /// unset, and its message names the field that chose the mode and the
+    /// mode.
+    ///
+    /// FLIP: reading `defaultIngestMode` alone, or treating
+    /// `requiredIngestMode: none` as unset, fails the rows where the default
+    /// is unset.
+    #[test]
+    fn ingest_mode_chosen_covers_every_combination_of_the_two_fields() {
+        use DefaultIngestMode as D;
+        use RequiredIngestMode as R;
+        /// The default mode, the required mode, whether the condition is
+        /// `True`, and what its message must say.
+        type Row<'a> = (Option<D>, Option<R>, bool, &'a [&'a str]);
+        const DEFAULT_FIELD: &str = "spec.gateway.defaultIngestMode chose the mode";
+        const REQUIRED_FIELD: &str = "spec.gateway.requiredIngestMode chose the mode";
+        const STRICT_REQUIRED: [&str; 2] = [REQUIRED_FIELD, "strict is required"];
+        let unset: &[&str] = &[
+            "spec.gateway.defaultIngestMode",
+            "spec.gateway.requiredIngestMode",
+            "both unset",
+            "buffered",
+            "names no mode",
+            "acknowledged from memory",
+            "crash can lose it",
+        ];
+        let rows: [Row<'_>; 9] = [
+            (None, None, false, unset),
+            (
+                None,
+                Some(R::None),
+                true,
+                &[REQUIRED_FIELD, "none requires nothing", "buffered"],
+            ),
+            (None, Some(R::Strict), true, &STRICT_REQUIRED),
+            (
+                Some(D::Buffered),
+                None,
+                true,
+                &[DEFAULT_FIELD, "buffered is the default"],
+            ),
+            (
+                Some(D::Buffered),
+                Some(R::None),
+                true,
+                &[DEFAULT_FIELD, "buffered is the default"],
+            ),
+            (Some(D::Buffered), Some(R::Strict), true, &STRICT_REQUIRED),
+            (
+                Some(D::Strict),
+                None,
+                true,
+                &[DEFAULT_FIELD, "strict is the default"],
+            ),
+            (
+                Some(D::Strict),
+                Some(R::None),
+                true,
+                &[DEFAULT_FIELD, "strict is the default"],
+            ),
+            (Some(D::Strict), Some(R::Strict), true, &STRICT_REQUIRED),
+        ];
+        for (default, required, chosen, needles) in rows {
+            let mut spec = spec_with_affinity(None);
+            spec.gateway.default_ingest_mode = default;
+            spec.gateway.required_ingest_mode = required;
+            let conditions = spec_conditions(&spec, Some(7));
+            let row = format!("default {default:?}, required {required:?}");
+            assert_eq!(
+                condition_types(&conditions),
+                vec!["IngestModeChosen"],
+                "{row}"
+            );
+            let cond = &conditions[0];
+            assert_eq!(cond.status, if chosen { "True" } else { "False" }, "{row}");
+            assert_eq!(
+                cond.reason,
+                if chosen {
+                    "SetInSpec"
+                } else {
+                    "BufferedByDefault"
+                },
+                "{row}"
+            );
+            assert_eq!(cond.observed_generation, Some(7), "{row}");
+            for needle in needles {
+                assert!(
+                    cond.message.contains(needle),
+                    "{row}: the message must say {needle:?}: {}",
+                    cond.message
+                );
+            }
+        }
     }
 
     /// A reconcile error during a bootstrap hold must not restart the stall
