@@ -1094,11 +1094,18 @@ With the rule, at 32 partitions on the same host and tenant, cold (source:
 run R5, issue #5467, comment 8088613926; two rounds an arm, against the
 commit before the rule):
 
-| statement | plan whole-object bytes | GETs | wire MB | seconds |
+| statement | plan whole-object bytes | GETs | bytes of completed GETs, MB | seconds |
 |---|---|---|---|---|
 | Q81 | 260,507,602 to 0 | 61 to 37 | 261.0 to 2.6 and 4.0 | 0.32 to 0.20 and 0.22 |
 | Q76 | 46,036,786 to 0 | 95 to 90 and 91 | 178.9 to 133.6 and 136.8 | 0.35 and 0.36 to 0.25 and 0.29 |
 | Q80 | 2,787,983 to 0 | 88 to 87 | 138.8 to 135.9 and 136.5 | unchanged, 0.25 |
+
+The byte column, here and in the wire column of the table above, is a lower
+bound on what crossed the network. A GET is counted when it is issued and
+its bytes when it completes, so a read that the statement abandons once its
+limit fills adds a request and no bytes. With the rule Q81 issued 32 scan
+GETs and completed one unplanned open. What the abandoned ones transferred
+is not measured: issue #5543.
 
 No statement of the 92 returned different rows. The eight guard statements
 of ADR-5480 decision 8 stayed inside 5 percent: seven in that run, and Q72
