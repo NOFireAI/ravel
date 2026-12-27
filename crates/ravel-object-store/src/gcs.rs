@@ -79,9 +79,8 @@
 //! The client sends through the S3 adapter's connector
 //! ([`crate::s3`]'s `connector` module), installed with
 //! `GoogleCloudStorageBuilder::with_http_connector`. It counts every HTTP
-//! attempt of a call, retries included (a multipart upload's requests are not
-//! a call's, below), into the [`StoreMetrics`] this store was built
-//! with, and records each response's `Date` header, which
+//! attempt, retries and a multipart upload's requests included, into the
+//! [`StoreMetrics`] this store was built with, and records each response's `Date` header, which
 //! [`ObjectStoreBackend::observed_store_time_ns`] reports. The listing client
 //! sends through the same connector, around a reqwest client of its own that
 //! follows no redirect. The data-plane client sends its credential requests
@@ -98,8 +97,8 @@
 //! it with the S3 adapter's handle, so the part-sequence rules, the poisoning
 //! and the checksum pre-flight are the S3 code. `complete` returns the
 //! generation from `x-goog-generation` as the version, as `put` does. Its
-//! requests are not counted into [`StoreMetrics`], as on S3: a multipart
-//! upload is a handle, not a call.
+//! requests are attempts under `put`, as on S3, and add no `calls`: a
+//! multipart upload is a handle, not a call.
 //!
 //! Google documents no MD5 for an object an XML multipart upload completed,
 //! and whether its listing item carries `componentCount` is not verified. An
@@ -622,9 +621,8 @@ impl ObjectStoreBackend for GcsStore {
         &'a self,
         key: &str,
     ) -> Result<Box<dyn MultipartUpload + 'a>, StoreError> {
-        let upload = self
-            .store
-            .put_multipart(&path_of(key)?)
+        let path = path_of(key)?;
+        let upload = connector::scope(StoreOp::Put, self.store.put_multipart(&path))
             .await
             .map_err(map_error_common)?;
         Ok(Box::new(S3MultipartUpload::new(

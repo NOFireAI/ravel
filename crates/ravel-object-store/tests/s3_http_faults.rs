@@ -6124,11 +6124,10 @@ async fn a_put_settling_a_409_with_a_head_tallies_both_requests() {
     assert_eq!(fake.total_requests(), 2);
 }
 
-/// `put_multipart` and its upload's part and complete requests run under no
-/// operation scope, so the connector records none of them as an attempt and
-/// none reaches the tally, although the endpoint serves every one.
+/// `put_multipart` and its upload's part and complete requests are `put`
+/// attempts, so each reaches the tally.
 #[tokio::test]
-async fn a_multipart_upload_through_put_multipart_adds_nothing_to_the_tally() {
+async fn a_multipart_upload_through_put_multipart_tallies_each_request() {
     let fake = FakeS3::start().await;
     let (store, metrics, _) = tallied_store(&fake);
     let first = Bytes::from(patterned(ravel_object_store::MULTIPART_MIN_PART_SIZE));
@@ -6153,13 +6152,14 @@ async fn a_multipart_upload_through_put_multipart_adds_nothing_to_the_tally() {
         })
         .await;
 
-    assert_eq!(tally.requests(), 0);
+    assert_eq!(tally.requests(), 4);
     assert_eq!(fake.count(Op::CreateMultipart), 1);
     assert_eq!(fake.count(Op::UploadPart), 2);
     assert_eq!(fake.count(Op::CompleteMultipart), 1);
     assert_eq!(fake.total_requests(), 4);
     for op in StoreOp::ALL {
-        assert_eq!(metrics.snapshot().op(op).attempts, 0, "{op:?}");
+        let attempts = if op == StoreOp::Put { 4 } else { 0 };
+        assert_eq!(metrics.snapshot().op(op).attempts, attempts, "{op:?}");
     }
     let mut expected = first.to_vec();
     expected.extend_from_slice(&last);
@@ -6249,6 +6249,42 @@ async fn a_multipart_abort_is_its_own_kind() {
     );
     assert_eq!(metrics.snapshot().put.attempts, 6);
     assert_eq!(metrics.snapshot().delete.attempts, 0, "it keeps op put");
+}
+
+/// Every request of an upload the caller drives counts under the task of the
+/// handle that opened it, and the decorator above still counts no call.
+#[tokio::test]
+async fn an_explicit_multipart_upload_is_counted() {
+    let fake = FakeS3::start().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = Arc::new(InstrumentedStore::with_metrics(
+        fake.store_with_metrics(Arc::clone(&metrics)),
+        Arc::clone(&metrics),
+    ));
+    let compaction = store.for_task(StoreTask::Compaction);
+    let part = Bytes::from(vec![7u8; ravel_object_store::MULTIPART_MIN_PART_SIZE]);
+
+    let mut upload = compaction.put_multipart("explicit/k").await.expect("open");
+    for part in [part.clone(), Bytes::from_static(b"tail")] {
+        upload.put_part(part, None).await.expect("part");
+    }
+    upload.complete().await.expect("complete");
+    let mut upload = compaction.put_multipart("explicit/x").await.expect("open");
+    upload.put_part(part, None).await.expect("part");
+    upload.abort().await.expect("abort");
+
+    assert_eq!(fake.total_requests(), 7);
+    assert_eq!(
+        by_kind(&metrics, StoreTask::Compaction, StoreOp::Put),
+        [0, 0, 2, 3, 1, 1]
+    );
+    assert_eq!(metrics.snapshot().put.attempts, 7);
+    assert_eq!(metrics.snapshot().put.calls, 0);
+    let unattributed = metrics.task_snapshot(StoreTask::Unattributed);
+    assert_eq!(
+        unattributed,
+        StoreMetrics::default().task_snapshot(StoreTask::Unattributed)
+    );
 }
 
 /// The kind is the request's: a range the caller asked for is one ranged GET,

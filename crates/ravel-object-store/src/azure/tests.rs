@@ -17,7 +17,8 @@ use crate::conformance::{Property, run_conformance_suite_with_seeder};
 use crate::s3::SigningClock;
 use crate::{
     Etag, GetRange, InstrumentedStore, ObjectMeta, ObjectStoreBackend, PageToken, Pin, PutMode,
-    PutOptions, RequestTally, StoreError, StoreMetrics, StoreOp, Version, is_addressable_key,
+    PutOptions, RequestTally, StoreError, StoreMetrics, StoreOp, StoreTask, Version,
+    is_addressable_key,
 };
 
 const ACCOUNT: &str = "ravelfake";
@@ -1499,12 +1500,17 @@ async fn attempts_and_observed_store_time_are_recorded() {
             .expect("store"),
         Arc::clone(&metrics),
     );
-    // Construction's Get Account Information response is observed, outside
-    // any operation, so it is no attempt.
+    // Construction sends one Get Account Information, a startup check and no
+    // call.
     assert_eq!(store.observed_store_time_ns(), Some(fake.date_unix_ns()));
+    assert_eq!(fake.requests().len(), 1);
     let before = metrics.snapshot();
-    for op in [StoreOp::Get, StoreOp::Head, StoreOp::List] {
-        assert_eq!(before.op(op).attempts, 0, "{op:?}");
+    let control = metrics.task_snapshot(StoreTask::Control);
+    for op in StoreOp::ALL {
+        let attempts = if op == StoreOp::Get { 1 } else { 0 };
+        assert_eq!(before.op(op).attempts, attempts, "{op:?}");
+        assert_eq!(control.op(op).attempts, attempts, "{op:?}");
+        assert_eq!(before.op(op).calls, 0, "{op:?}");
     }
     fake.set_date_unix_secs(1_800_000_000);
     fake.clear_requests();
@@ -1533,8 +1539,8 @@ async fn attempts_and_observed_store_time_are_recorded() {
     assert_eq!(calls(StoreOp::Put), 1);
     assert_eq!(
         attempts(StoreOp::Get),
-        3,
-        "a full GET, and a HEAD and a GET"
+        4,
+        "construction's, a full GET, and a HEAD and a GET"
     );
     assert_eq!(calls(StoreOp::Get), 2);
     assert_eq!(attempts(StoreOp::Head), 1);
@@ -1548,8 +1554,8 @@ async fn attempts_and_observed_store_time_are_recorded() {
 /// A read fills the caller's request tally (ADR-5171 decision 1). A full or
 /// bounded read is one request. A suffix read is two, the HEAD that learns
 /// the size and the bounded GET, and four when an overwrite between them
-/// sends it round again. Construction's Get Account Information request runs
-/// outside any operation, so it is no attempt and no tallied request.
+/// sends it round again. Construction's Get Account Information request is an
+/// attempt, so a tally around construction reads 1.
 #[tokio::test]
 async fn a_get_fills_the_request_tally() {
     let fake = fake().await;
@@ -1563,7 +1569,7 @@ async fn a_get_fills_the_request_tally() {
         .await
         .expect("store");
     assert_eq!(fake.requests().len(), 1, "Get Account Information");
-    assert_eq!(construction.requests(), 0);
+    assert_eq!(construction.requests(), 1);
     fake.insert_blob("t/k", &b"0123456789"[..]);
     let (_, pin) = store.pin_of("t/k").await.expect("pin_of");
     let get_attempts = || metrics.snapshot().op(StoreOp::Get).attempts;
@@ -1699,7 +1705,7 @@ async fn workload_identity_tokens_are_fetched_from_another_host_uncounted() {
         token_requests.load(std::sync::atomic::Ordering::SeqCst) > fetched_at_construction,
         "no token was fetched inside an operation, so nothing was excluded"
     );
-    let snapshot = metrics.snapshot();
+    let snapshot = metrics.task_snapshot(StoreTask::Unattributed);
     for op in [StoreOp::Put, StoreOp::Get, StoreOp::List] {
         assert_eq!(
             snapshot.op(op).attempts,
@@ -1707,6 +1713,8 @@ async fn workload_identity_tokens_are_fetched_from_another_host_uncounted() {
             "{op:?}: the store request only"
         );
     }
+    let control = metrics.task_snapshot(StoreTask::Control);
+    assert_eq!(control.op(StoreOp::Get).attempts, 1, "account information");
     assert_eq!(store.observed_store_time_ns(), Some(fake.date_unix_ns()));
     let requests = fake.requests();
     assert_eq!(requests.len(), 4, "account information, put, get, list");

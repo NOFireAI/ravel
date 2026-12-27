@@ -1901,6 +1901,37 @@ mod tests {
         }
     }
 
+    /// The test-support media upload and delete are the requests the GCS
+    /// adapter sends with no operation scope. They count as attempts, under
+    /// `unattributed` even while a task is in scope.
+    #[tokio::test]
+    async fn a_request_with_no_scope_counts_under_unattributed() {
+        use crate::gcs::{GcsStore, fake::FakeGcs};
+        use crate::store_task::as_task;
+
+        let fake = FakeGcs::start("bucket").await.expect("bind the fake");
+        let metrics = Arc::new(StoreMetrics::default());
+        let store = GcsStore::with_metrics(fake.config(), Arc::clone(&metrics)).expect("store");
+        as_task(StoreTask::Ingest, async {
+            let data = Bytes::from_static(b"abc");
+            store.upload_foreign("k", data).await.expect("upload");
+            store.delete_foreign("k").await.expect("delete");
+        })
+        .await;
+
+        assert_eq!(fake.requests().len(), 2);
+        for task in StoreTask::ALL {
+            for op in StoreOp::ALL {
+                let expected = match (task, op) {
+                    (StoreTask::Unattributed, StoreOp::Put | StoreOp::Delete) => 1,
+                    _ => 0,
+                };
+                let attempts = metrics.task_snapshot(task).op(op).attempts;
+                assert_eq!(attempts, expected, "{}.{}", task.name(), op.name());
+            }
+        }
+    }
+
     /// A decorator over a tagged handle counts the calls it forwards under that
     /// handle's task, for each decorator that counts calls or forwards them.
     /// The parts of a multipart upload are counted by the scheduled handle

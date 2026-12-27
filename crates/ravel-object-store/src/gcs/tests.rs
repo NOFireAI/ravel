@@ -10,7 +10,7 @@ use super::{GcsConfig, GcsStore, is_generation, list_client, store_authority};
 use crate::conformance::{Property, run_conformance_suite_with_seeder};
 use crate::s3::connector::{self, ObservedStoreTime, S3HttpConnector};
 use crate::{
-    GetRange, InstrumentedStore, ObjectStoreBackend, PageToken, Pin, PutMode, PutOptions,
+    Count, GetRange, InstrumentedStore, ObjectStoreBackend, PageToken, Pin, PutMode, PutOptions,
     RequestTally, StoreError, StoreMetrics, StoreOp, Version,
 };
 
@@ -284,7 +284,7 @@ async fn attempts_and_observed_store_time_are_recorded() {
 }
 
 #[tokio::test]
-async fn multipart_requests_are_not_counted() {
+async fn multipart_requests_are_put_attempts_of_no_call() {
     let fake = fake().await;
     let metrics = Arc::new(StoreMetrics::default());
     let store = InstrumentedStore::with_metrics(
@@ -298,12 +298,18 @@ async fn multipart_requests_are_not_counted() {
         .expect("part");
     upload.complete().await.expect("complete");
     assert_eq!(fake.requests().len(), 3, "initiate, one part, complete");
+    let mut upload = store.put_multipart("m/aborted").await.expect("open");
+    upload.abort().await.expect("abort");
+    assert_eq!(fake.requests().len(), 5, "initiate, abort");
 
     let snapshot = metrics.snapshot();
     for op in StoreOp::ALL {
-        assert_eq!(snapshot.op(op).attempts, 0, "{op:?}");
+        let attempts = if op == StoreOp::Put { 5 } else { 0 };
+        assert_eq!(snapshot.op(op).attempts, attempts, "{op:?}");
         assert_eq!(snapshot.op(op).calls, 0, "{op:?}");
     }
+    let kinds = snapshot.billed.op(StoreOp::Put).attempts_by_kind;
+    assert_eq!(kinds, [0, 0, 2, 1, 1, 1].map(Count::Counted));
 }
 
 #[tokio::test]

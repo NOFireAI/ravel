@@ -35,8 +35,10 @@
 //! default [`ReqwestConnector`] both run the request inline on the task that
 //! awaited the op (no [`SpawnedReqwestConnector`]), so the task-local is in
 //! scope for every attempt, including a whole-object read's concurrent ranged
-//! GETs. A request issued with no scope in effect (a credential-provider
-//! refresh, say) simply records nothing --- it is not an S3 data request.
+//! GETs. A request to the store issued with no scope in effect is counted under
+//! [`StoreTask::Unattributed`], whatever the task in scope, and under the
+//! operation its method names (`op_of`). The kind of an attempt is read off the
+//! request itself (`kind_of`), since one call sends requests of several kinds.
 //!
 //! [`SpawnedReqwestConnector`]: object_store::client::SpawnedReqwestConnector
 //!
@@ -101,7 +103,7 @@ use crate::billed::AttemptKind;
 use crate::instrument::{StoreMetrics, StoreOp};
 use crate::s3::checksum::{self, ObservedChecksum};
 use crate::s3::http_date::parse_imf_fixdate_ns;
-use crate::store_task::current_task;
+use crate::store_task::{StoreTask, current_task};
 
 tokio::task_local! {
     /// The [`StoreOp`] the S3 adapter is currently executing, read by
@@ -290,11 +292,9 @@ impl HttpConnector for S3HttpConnector {
     }
 }
 
-/// The [`HttpService`] [`S3HttpConnector`] builds: record one attempt for the
-/// scoped [`StoreOp`] and add it to the caller's
-/// [`RequestTally`](crate::RequestTally), delegate the request unchanged, then
-/// record what the
-/// response said about the object's stored checksum and about the store's
+/// The [`HttpService`] [`S3HttpConnector`] builds: record one attempt and add
+/// it to the caller's [`RequestTally`](crate::RequestTally), delegate the
+/// request unchanged, then record what the response said about the object's stored checksum and about the store's
 /// clock. Delegation is byte-for-byte the default reqwest path, so no
 /// observation adds behaviour to the request itself.
 #[derive(Debug)]
@@ -317,13 +317,15 @@ impl HttpService for S3HttpService {
             return self.inner.execute(req).await;
         }
         // Count before dispatch: the request is about to go on the wire and be
-        // billed whether or not the response ever arrives. A request issued
-        // outside any `scope` (e.g. a credential refresh) records nothing.
-        if let Ok(op) = CURRENT_OP.try_with(|op| *op) {
-            self.metrics
-                .record_request(current_task(), op, kind_of(&req));
-            crate::request_tally::tally_request();
-        }
+        // billed whether or not the response ever arrives.
+        let (task, op) = match CURRENT_OP.try_with(|op| *op) {
+            Ok(op) => (current_task(), op),
+            // Whatever the task in scope: `unattributed` at zero has to mean
+            // that no request escaped a scope.
+            Err(_) => (StoreTask::Unattributed, op_of(&req)),
+        };
+        self.metrics.record_request(task, op, kind_of(&req));
+        crate::request_tally::tally_request();
         let response = self.inner.execute(req).await;
         if let Ok(response) = &response {
             if let Ok(slot) = GET_OBSERVATION.try_with(Arc::clone)
@@ -369,6 +371,17 @@ fn kind_of(req: &HttpRequest) -> AttemptKind {
             _ => AttemptKind::Whole,
         },
         _ => AttemptKind::Whole,
+    }
+}
+
+/// The operation a request with no [`scope`] counts under, by its method: the
+/// tier a provider bills it in. A listing sent without a scope reads as `get`.
+fn op_of(req: &HttpRequest) -> StoreOp {
+    match (req.method().as_str(), kind_of(req)) {
+        (_, AttemptKind::MultipartAbort) | ("PUT" | "POST", _) => StoreOp::Put,
+        ("HEAD", _) => StoreOp::Head,
+        ("DELETE", _) => StoreOp::Delete,
+        _ => StoreOp::Get,
     }
 }
 

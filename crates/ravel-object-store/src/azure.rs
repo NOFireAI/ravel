@@ -83,7 +83,9 @@
 //! store's own host, so `ravel_store_attempts_total` counts every attempt and
 //! [`ObjectStoreBackend::observed_store_time_ns`] reports the last `Date`.
 //! A suffix read is one `get` call and two attempts. A token request to
-//! Microsoft Entra ID or the metadata service is neither.
+//! Microsoft Entra ID or the metadata service is neither. Construction's Get
+//! Account Information requests are `get` attempts of the task `control`, and
+//! belong to no call.
 //!
 //! # Multipart upload
 //!
@@ -136,6 +138,7 @@ use crate::s3::{
     LIST_PAGE_SIZE, S3HttpConfig, S3MultipartUpload, SigningClock, SystemSigningClock,
     list_http_client, map_error_common, map_get_error, path_of, preflight_checksum, s3_error_code,
 };
+use crate::store_task::{StoreTask, as_task};
 use crate::{
     Capabilities, DelimitedList, Etag, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
     ObjectStoreBackend, PageToken, Pin, PinnedRead, PutMode, PutOptions, PutOutcome, StoreError,
@@ -502,7 +505,12 @@ impl AzureStore {
             container: config.container.clone(),
             page_size: config.list_page_size,
         });
-        rest.refuse_hierarchical_namespace().await?;
+        // A startup check that serves no tenant request.
+        as_task(
+            StoreTask::Control,
+            connector::scope(StoreOp::Get, rest.refuse_hierarchical_namespace()),
+        )
+        .await?;
         Ok(AzureStore {
             store,
             rest,

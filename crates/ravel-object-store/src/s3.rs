@@ -2115,7 +2115,8 @@ impl MultipartUpload for S3MultipartUpload {
         // index is already spent, so a retry would land at a new index and
         // `complete` could never assemble a whole object. The first failure
         // surfaces the classified cause; later calls get the poison error.
-        match self.upload.put_part(PutPayload::from(data)).await {
+        let part = self.upload.put_part(PutPayload::from(data));
+        match connector::scope(StoreOp::Put, part).await {
             Ok(()) => Ok(()),
             Err(e) => {
                 let mapped = (self.map_error)(e);
@@ -2133,7 +2134,9 @@ impl MultipartUpload for S3MultipartUpload {
             return Err(multipart_poisoned(&self.key, cause));
         }
         self.sequence.finish(&self.key)?;
-        let result = self.upload.complete().await.map_err(self.map_error)?;
+        let result = connector::scope(StoreOp::Put, self.upload.complete())
+            .await
+            .map_err(self.map_error)?;
         self.finished = true;
         (self.outcome)(&self.key, result)
     }
@@ -2147,7 +2150,9 @@ impl MultipartUpload for S3MultipartUpload {
         // an upload S3 never heard the abort for is orphaned parts (billed
         // until a lifecycle rule reaps them), never a visible object.
         self.finished = true;
-        self.upload.abort().await.map_err(self.map_error)
+        connector::scope(StoreOp::Put, self.upload.abort())
+            .await
+            .map_err(self.map_error)
     }
 }
 
@@ -2815,9 +2820,8 @@ impl ObjectStoreBackend for S3Store {
         &'a self,
         key: &str,
     ) -> Result<Box<dyn MultipartUpload + 'a>, StoreError> {
-        let upload = self
-            .store
-            .put_multipart(&path_of(key)?)
+        let path = path_of(key)?;
+        let upload = connector::scope(StoreOp::Put, self.store.put_multipart(&path))
             .await
             .map_err(map_error_common)?;
         Ok(Box::new(S3MultipartUpload::new(key, upload, outcome_of)))
