@@ -135,7 +135,9 @@ in steps, and the legs are ordered around them:
 
 So the old build's failure appears only at step 3, and a count index can
 exist only in a bucket that was compacted before step 1. The two legs without
-an index and the two with one therefore have different orders.
+an index and the two with one therefore have different orders. (What the
+`inert` phase and the legs with an index do differently from the lists below is
+in the 2026-12-27 index-leg correction at the end.)
 
 **`walk`, no index.** The operator who copied the old role. This is the
 upgrade the review describes.
@@ -287,10 +289,10 @@ Its own workflow: weekly, and, when the clock is moved (decision 6), on a
 pull request that touches `crates/ravel-maintain/src/retention.rs`,
 `count_index_gc.rs`, `deploy/iam/`, `deploy/prometheus/ravel.rules.yaml` or
 the drill's files (and `sweep.rs`: see the 2026-12-27 fold-leg correction
-below). It is not a required check. Its case suite
-(`retention-upgrade-drill.test.sh`) is named in `ci.yml` and in
-`scripts/ci-prose-gate.tsv`, and the script has an entry in
-`scripts/README.md`.
+below; and `reachability.rs`: see the 2026-12-27 index-leg correction below). It
+is not a required check. Its case suite (`retention-upgrade-drill.test.sh`) is
+named in `ci.yml` and in `scripts/ci-prose-gate.tsv`, and the script has an entry
+in `scripts/README.md`.
 
 ### 8. Operators get a check for a copied role
 
@@ -423,7 +425,8 @@ of decisions 3 and 6 that cannot hold.
   v0.39.0 tag; the drill's fixture rows fail if v0.39.0 leaves the inputs. So the `old` phase moves the clock four
   times: to five minutes past an hour, past the seal, past the inputs'
   protection horizon and past their pinned-query window. A leg has seven
-  jumps, each with its own clock row.
+  jumps, each with its own clock row. (These two legs as built then: `walk` has
+  an eighth since the 2026-12-27 index-leg correction below.)
 
 The store runs as a process of the drill, from the binary of the pinned
 `1.0.0-glibc` image and not in a container: each leg needs a store whose clock
@@ -502,4 +505,52 @@ count alone; the HEAD reading does.
 
 **One more path in decision 7.** The pull-request filter also holds
 `crates/ravel-maintain/src/sweep.rs`: `list_cidx_scoped` there issues the LIST
-that the `site="sweep"` refusals count.
+that the `site="sweep"` refusals count. (And one more after it: see the
+2026-12-27 index-leg correction below.)
+
+## Correction (2026-12-27): the inert phase and the two legs with a count index
+
+<!-- amendment-applies: sections="3. Four legs, and the old build's failure is shown first|7. Where it runs|Correction (2026-12-27): access returns with another user, and the clock moves in `old` too|Correction (2026-12-27): a leg with the fold on, and what HEAD does to step 2" pointer="2026-12-27 index-leg correction" -->
+
+Building the `inert` phase and the legs `walk-index` and `corrected-index`
+(#5590) changed these points of decision 3. The five legs passed with the real
+binaries in run 52165232458.
+
+- **What v0.39.0 kept expires in the legs with an index.** Decision 3 has
+  v0.39.0 write its logs, and the build under test then write the logs that get
+  an index. Those are younger than everything v0.39.0 wrote, and retention goes
+  by the newest event of a bucket, so once they expire so has the log that was
+  to stay. In these two legs it counts as expired data, and the build under test
+  writes the log that has to stay after the first retention step.
+- **The index bucket has an hour of its own.** The clock moves one hour before
+  its logs are written. In the hour of the kept log, the three commits would be
+  one bucket and one compaction.
+- **`walk` gets an eighth jump.** The logs of the `inert` phase have to seal
+  before they are compacted. The legs with an index have nine: four in `old`, two
+  for the index bucket, three retention steps.
+- **The old file is not attached again.** Decision 3's `walk` with an index
+  attaches it to the maintain user. The drill restarts the maintain process with
+  the old role's user, as `access-returns` does with the corrected one's.
+- **The families are activated with v0.39.0's `ravel-cli`.** It writes the same
+  versions. The legs show nothing about `compat init` and `compat activate` of
+  the build under test.
+- **A refused index PUT has no metric of its own.** `ravel_store_errors_total`
+  counts it as it counts any refused PUT. The rows read the WARN lines of
+  `stage_count_index` and `note_publication` in
+  `crates/ravel-maintain/src/publish.rs`, which name the index. The counter and
+  the alert of decision 5 are about the refused LIST only.
+
+**The fold stays off in these legs.** Compaction builds the index and names it in
+its record, and retention finds it by a LIST, so neither needs a catalog HEAD.
+The legs therefore do not show how an index that HEAD names is handled
+(`crates/ravel-maintain/src/reachability.rs`), and no query reads an index in the
+drill.
+
+**Paths and jobs of decision 7.** The pull-request filter also holds
+`crates/ravel-maintain/src/reachability.rs`, which decides whether HEAD blocks a
+bucket's deletes in `walk-fold`, and `crates/ravel-maintain/src/publish.rs`,
+whose refused index PUT and its two WARN lines the `inert` rows read.
+`crates/ravel-catalog/src/fold.rs`, which drops
+the bucket from HEAD, is left to the weekly run because it changes often. The
+five legs run in two jobs, the two with an index in the second, and each job
+builds the server.
