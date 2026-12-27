@@ -707,8 +707,9 @@ than the default.
 | object at which 5 small GETs cost one whole read | 8.5 MB | 7.8 MB | computed from the rows above |
 
 Expanding an object costs a tail read and then its first block. At one range a
-column that is five GETs for the eight TopK statements (estimated; the most a
-block can take is 12, and 13 with the tail). The largest uncompacted object of
+column that is five GETs for a statement that reads four stored columns, and
+six for Q69, which reads five (estimated; the most a block can take is 12, and
+15 for Q69, plus one for the tail). The largest uncompacted object of
 the two kept tenants is 5.8 MB, and a default one is about 1 MB. So a whole
 read is cheaper for both.
 
@@ -725,6 +726,6 @@ columns by range needs no block queue. That is issue #5599, with nothing to
 build until a deployment is measured where bytes are dear.
 
 **When to look again.** Both of these have to hold: an accepted decision makes
-default uncompacted objects larger than about 8 MB and more than one row group,
-and a run with bands written first shows a time-ordered TopK over them limited
-by bandwidth.
+default uncompacted objects larger than about 8 MB, which is some ten blocks in
+one row group, and a run with bands written first shows a time-ordered TopK
+over them limited by bandwidth.
