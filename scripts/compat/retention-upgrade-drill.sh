@@ -51,7 +51,11 @@
 #                    checked, since the binary does not report it
 #   DRILL_RUN        state directory [.dd-tools/retention-upgrade]; one
 #                    subdirectory per leg, and a leg that ran needs a fresh one
-#   DRILL_PORT       first of the five local ports used [39640]
+#   DRILL_PORT       first of the five local ports used [19640]. Keep it
+#                    below the kernel's ephemeral range (32768 and up on
+#                    Linux): a port in that range can be the local port of a
+#                    server's own outbound connection, and the bind then
+#                    fails although nothing listens on it
 #   DRILL_FAKETIME_LIB
 #                    libfaketimeMT.so.1 [where Debian and Ubuntu install it]
 #   DRILL_RULES      the alert rule file [deploy/prometheus/ravel.rules.yaml]
@@ -363,7 +367,7 @@ LIB=${DRILL_FAKETIME_LIB:-/usr/lib/$LIBDIR/faketime/libfaketimeMT.so.1}
 NEW_ROLE="$ROOT/deploy/iam/maintain.json"
 JUDGE="$HERE/retention_drill.py"
 BUCKET=retention-upgrade-$LEG
-PORT=${DRILL_PORT:-39640}
+PORT=${DRILL_PORT:-19640}
 GATEWAY_URL="http://127.0.0.1:$PORT"
 MAINTAIN_URL="http://127.0.0.1:$((PORT + 2))"
 STORE_URL="http://127.0.0.1:$((PORT + 4))"
