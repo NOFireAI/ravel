@@ -4,14 +4,14 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ravel_commit::{keys, record};
 use ravel_object_store::fault::{FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault};
 use ravel_object_store::instrument::{
-    InstrumentedStore, LATENCY_BUCKET_BOUNDS_MICROS, StoreErrorClass, StoreOp,
+    InstrumentedStore, LATENCY_BUCKET_BOUNDS_MICROS, StoreErrorClass, StoreMetricsSnapshot, StoreOp,
 };
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{
@@ -2967,10 +2967,48 @@ fn assert_store_family(
     );
 }
 
+/// The latency histogram has the series of each operation and no other, none
+/// with a `task` label, and its count per operation is the sum of the rendered
+/// calls over task.
+fn assert_store_latency(body: &str, totals: &StoreMetricsSnapshot) {
+    let bounds: Vec<String> = LATENCY_BUCKET_BOUNDS_MICROS
+        .iter()
+        .map(|bound| (*bound as f64 / 1e6).to_string())
+        .chain(["+Inf".to_string()])
+        .collect();
+    let calls = store_samples(body, "ravel_store_calls_total");
+    let [mut buckets, mut sums, mut counts] = [const { Vec::<StoreSample>::new() }; 3];
+    for op in StoreOp::ALL {
+        let labels = vec![
+            ("mode".to_string(), "all".to_string()),
+            ("op".to_string(), op.name().to_string()),
+        ];
+        let block = totals.op(op);
+        let mut cumulative = 0;
+        for (le, n) in bounds.iter().zip(block.latency_micros_buckets) {
+            cumulative += n;
+            let mut labels = labels.clone();
+            labels.push(("le".to_string(), le.clone()));
+            buckets.push((labels, cumulative as f64));
+        }
+        sums.push((labels.clone(), block.latency_nanos_total as f64 / 1e9));
+        let calls_over_task = calls
+            .iter()
+            .filter(|(got, _)| got.contains(&labels[1]))
+            .map(|(_, value)| value)
+            .sum();
+        counts.push((labels, calls_over_task));
+    }
+    for (suffix, expected) in [("bucket", buckets), ("sum", sums), ("count", counts)] {
+        let name = format!("ravel_store_latency_seconds_{suffix}");
+        assert_eq!(store_samples(body, &name), expected, "{name}");
+    }
+}
+
 /// The object-store families on the scrape of a server that took a write and
 /// answered a query over the memory store (ADR-5559 decisions 1 and 2): every
-/// per-operation family has a series per task that sums to the store's own
-/// total, cancelled calls are rendered, and retries and wire bytes, which the
+/// per-operation counter has a series per task that sums to the store's own
+/// total, the latency histogram has none, cancelled calls are rendered, and retries and wire bytes, which the
 /// memory store does not count, have no series.
 #[tokio::test]
 async fn store_families_split_every_total_by_task_after_a_write_and_a_query() {
@@ -3053,31 +3091,7 @@ async fn store_families_split_every_total_by_task_after_a_write_and_a_query() {
         },
         |op, i| totals.op(op).errors[i] as f64,
     );
-    assert_store_family(
-        &body,
-        "ravel_store_latency_seconds_bucket",
-        |_| {
-            LATENCY_BUCKET_BOUNDS_MICROS
-                .iter()
-                .map(|bound| (*bound as f64 / 1e6).to_string())
-                .chain(["+Inf".to_string()])
-                .map(|le| Some(("le", le)))
-                .collect()
-        },
-        |op, i| {
-            let buckets = &totals.op(op).latency_micros_buckets;
-            buckets[..=i].iter().sum::<u64>() as f64
-        },
-    );
-    assert_store_family(
-        &body,
-        "ravel_store_latency_seconds_count",
-        whole,
-        |op, _| totals.op(op).calls as f64,
-    );
-    assert_store_family(&body, "ravel_store_latency_seconds_sum", whole, |op, _| {
-        totals.op(op).latency_nanos_total as f64 / 1e9
-    });
+    assert_store_latency(&body, &totals);
     // The memory store sends no HTTP request, so each of these is a zero.
     assert_store_family(
         &body,
@@ -3120,6 +3134,72 @@ async fn store_families_split_every_total_by_task_after_a_write_and_a_query() {
             "{name} TYPE line:\n{body}"
         );
         assert_eq!(mode_only_samples(&body, name), Vec::<&str>::new(), "{name}");
+    }
+}
+
+/// The number of series each per-operation store family renders in one process,
+/// for a store with no HTTP connector and for one with it, and the number left
+/// once `task` and `kind` are summed away, which is what the families that had
+/// an `op` label before `task` (ADR-5559 decision 2) rendered then. A changed
+/// figure here changes what every scraped process costs.
+#[tokio::test]
+async fn store_families_render_a_pinned_number_of_series() {
+    let memory = InstrumentedStore::new(MemoryStore::new()).metrics();
+    let http: Arc<StoreMetrics> = Arc::default();
+    let s3 = s3_store_on("http://127.0.0.1:1".to_string(), &http);
+    let http = InstrumentedStore::with_metrics(s3, http).metrics();
+
+    // Family, series over the memory store, over the HTTP store, and without
+    // `task` and `kind` (0 for a family that is new with the label).
+    let families = [
+        ("ravel_store_calls_total", 66, 66, 6),
+        ("ravel_store_attempts_total", 121, 121, 6),
+        ("ravel_store_ok_total", 66, 66, 6),
+        ("ravel_store_errors_total", 660, 660, 60),
+        ("ravel_store_bytes_total", 66, 66, 6),
+        ("ravel_store_latency_seconds_bucket", 78, 78, 78),
+        ("ravel_store_latency_seconds_sum", 6, 6, 6),
+        ("ravel_store_latency_seconds_count", 6, 6, 6),
+        ("ravel_store_retries_total", 0, 66, 0),
+        ("ravel_store_cancelled_total", 66, 66, 0),
+        ("ravel_store_wire_bytes_sent_total", 0, 66, 0),
+        ("ravel_store_wire_bytes_received_total", 0, 66, 0),
+    ];
+    for (store, metrics, total) in [("memory", memory, 1_135), ("http", http, 1_333)] {
+        let running =
+            start_test_server_with_store_metrics(Mode::Query, u64::MAX, false, None, metrics).await;
+        let body = scrape(&running).await;
+        running.shutdown().await.expect("graceful shutdown");
+
+        let (mut rendered, mut without_task) = (0, 0);
+        for (name, over_memory, over_http, unsplit) in families {
+            let samples = store_samples(&body, name);
+            let expected = if store == "http" {
+                over_http
+            } else {
+                over_memory
+            };
+            assert_eq!(samples.len(), expected, "{name} over the {store} store");
+            rendered += samples.len();
+            if unsplit > 0 {
+                let label_sets: BTreeSet<Vec<(String, String)>> = samples
+                    .into_iter()
+                    .map(|(mut labels, _)| {
+                        labels.retain(|(key, _)| key != "task" && key != "kind");
+                        labels
+                    })
+                    .collect();
+                assert_eq!(label_sets.len(), unsplit, "{name} without task and kind");
+                without_task += unsplit;
+            }
+        }
+        assert_eq!(rendered, total, "{store}");
+        assert_eq!(without_task, 174, "{store}");
+        let with_op = body
+            .lines()
+            .filter(|line| line.starts_with("ravel_store_") && line.contains(",op=\""))
+            .count();
+        assert_eq!(with_op, total, "a family missing from the table: {store}");
     }
 }
 
