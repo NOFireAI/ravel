@@ -1,0 +1,301 @@
+# ADR-5559: S3 request and storage cost is counted by issuing task and reconciled per bucket
+
+Status: Accepted (2026-12-27); not implemented. Epic #5559. The number is the
+epic issue number. It changes no stored object. Decision 4 may add LIST and
+HEAD counts to `PhaseReport` in `ravel.queryfrag.v1`, the frozen wire schema
+of the read fan-out, under the additive rule for proto records. It adds a label to the
+`ravel_store_*` metric families and takes over workstream A of epic #996.
+
+## Context
+
+The engineering review of 2026-12-25 asks for S3 spend by workload before any
+cost change is ranked. It found no bucket-level billing export, and it could
+not reproduce the request share at the top of `docs/guides/cost-model.md`,
+which the guide itself calls an illustration.
+
+### Stage 0: the run nobody can explain
+
+`bench-s3.yml`, run 50727568604 (2026-12-21), `bench_report --store s3
+--shards 4 --target-series 1000 --points-per-sec 50000 --duration-secs 10`:
+
+- LIST: 50,160 calls, 50,161 attempts.
+- GET: 95,472 calls. PUT: 150.
+- `scripts/bench-s3-compare.py` found 4 of 17 figures outside their bands
+  (put, get and their attempts). The workflow prints the compare as
+  "advisory" with its exit code and goes on, so the job passed.
+
+Issue #2686 has asked since 2026-10-09 why about 50,000 LISTs sit beside
+about 128 PUTs and why GETs rose from about 47,000 to 78,000. It has no
+comments.
+
+A reading of the harness gives a prediction for the LISTs, not yet measured:
+500,000 points at 200 a batch is 2,500 batches; each receipt carries 4
+tokens; `bench_report` resolves once per token
+(`crates/ravel-bench/src/report.rs:621-644`); one resolve at 4 shards lists 5
+prefixes. That is 50,000. The other 160 would be 32 resolves by queries and
+the poller. Nothing explains the GETs.
+
+### What the tree counts today
+
+- **At the store.** `ravel_store_{calls,attempts,ok,bytes}_total` by `mode`
+  and `op`, for every operation. Calls and attempts are separate, but
+  attempts include range fan-out, so attempts minus calls is not a retry
+  count (`docs/object-store-contract.md`). Multipart create, part and
+  complete all count as `put`. Nothing says which subsystem issued a call.
+  `RequestClass` (foreground, background) is set per store handle and is not
+  exported.
+- **In a query.** A per-query handle counts GET, LIST and HEAD by
+  `QueryPhase`. It has no PUT or DELETE, and no call site in ingest or
+  maintenance. Callers disagree on when a call counts: fetchers at issue, the
+  catalog after return (#3976).
+- **In compaction.** `RequestLedger` counts by `RequestPhase`. It is
+  installed in `ravel-cli` and `ravel-bench`, not in the server.
+- **Workers.** A worker returns one pooled snapshot. On the PromQL path all
+  of it lands in the coordinator's scan phase. Pinned-resolve record GETs, a
+  slice that fails before its summary decodes, and cancelled slices are in no
+  query total.
+- **Prices.** `StoreCostProfile` has request, transfer and retrieval prices
+  and no storage price. `bench_report`'s modeled cost leaves out HEAD and
+  DELETE.
+- **Bytes at rest.** No tool inventories a bucket by class. Nothing reaps or
+  counts incomplete multipart uploads beyond one process counter.
+
+Epic #996 (open) wanted most of this in its workstream A, shaped around the
+ClickBench load. Every box of its Instrumentation section is unticked.
+
+## Decision
+
+```mermaid
+flowchart TB
+  subgraph proc["ravel-server, ravel-cli, ravel-bench"]
+    I[ingest] --> H
+    C[compaction] --> H
+    M[maintenance and fold] --> H
+    R[query: resolve, plan, probe, scan] --> H
+    X[harness checks] --> H
+    H["store handle, tagged with its task"] --> K["StoreMetrics: calls, attempts, retries, bytes by task and op"]
+  end
+  K --> S3[(bucket)]
+  K --> MET["/metrics: ravel_store_* with a task label"]
+  INV["ravel-cli store inventory (read only)"] --> S3
+  MET --> L[cost ledger]
+  INV --> L
+  PR[price profile, with storage prices] --> L
+  BILL[billing export for the bucket] -.-> L
+  L --> OUT["per task and op: counts, bytes, dollars; residual against the bill; three unit costs"]
+```
+
+### 1. The task is a property of the store handle
+
+A new `StoreTask` names who issued a call: `ingest`, `compaction`,
+`maintenance`, `fold`, `resolve`, `plan`, `probe`, `scan`, `harness`,
+`control`, and `unattributed`. A subsystem gets its handle already tagged
+(`store.for_task(..)`), the way `RequestClass` is set per handle today. The
+query path keeps its task-local `GetPhase` and maps it onto the four query
+tasks.
+
+The tag is on the handle and not in a task-local for the write and
+maintenance paths because a task-local does not cross a spawn, and a count
+that silently falls into `unattributed` is the failure this epic exists for.
+
+`unattributed` is a real value with a rule: every bench and gate run asserts
+it is present exactly once and zero.
+
+### 2. Counted once, in the store's own metrics, as billed
+
+`StoreMetrics` (`crates/ravel-object-store/src/instrument.rs`) is the block
+every backend records calls into, and the S3 connector records each attempt
+into it before dispatch. It becomes the one place that counts for cost, by
+`task` and `op`. The first task lists, per backend (S3, GCS, Azure), which of
+the counts below it records today, and a backend that cannot supply one
+reports it as "not counted", not as zero.
+
+- `calls`: logical operations.
+- `attempts`: HTTP requests sent, which is what the provider bills.
+- `retries`: attempts caused by a retry, counted on their own. Range fan-out
+  stops being mistaken for retries.
+- `rejected`: attempts the store refused by kind, including a failed
+  precondition on a conditional write.
+- `bytes`: wire bytes, sent and received, named as such.
+
+`op` today is `put`, `get`, `head`, `list`, `list_delimited` and `delete`.
+It gains four values: `get_range`, `multipart_create`, `multipart_part` and
+`multipart_complete`. A LIST counts once per page, as now. The existing
+idempotency-probe counter stays, and the ledger reads it as its own line
+under task `ingest`.
+
+The `task` label is added to the existing `ravel_store_*` families. Two
+families that must agree would need reconciling, and reconciling is the work
+this epic removes. Sums over the new label equal the old series; a dashboard
+that matches a series exactly needs `sum by`. The changelog says so.
+
+A call counts when it is issued. `record_s3_request`'s doc and its catalog
+callers are brought to that rule (#3976).
+
+### 3. Ingest PUTs carry their flush reason
+
+Data PUTs under task `ingest` are also counted by `signal` and flush reason:
+timer, size, pressure, strict waiter, shutdown. No reason is counted in the
+tree today, and two parked review rows (timer-driven and size-driven PUTs)
+cannot be ranked without it. There is no tenant label on `/metrics`; the
+per-tenant split is in the ledger report of a run.
+
+### 4. Worker reads keep their phase
+
+A worker's snapshot carries its counts per phase, and the coordinator merges
+them per phase instead of into scan. The three known gaps (pinned-resolve
+record GETs, a slice lost before its summary, a cancelled slice) stay outside
+the per-query total by design, and each gets a line in the ledger so that the
+store-level total and the query totals reconcile exactly in a fixture.
+
+Every slice type ends with the same `Summary` frame, and that frame already
+has a per-phase report: `slice_report` (field 7), a `PhaseReport` per phase
+with GET requests and GET wire bytes. The coordinator shows it under
+`timings.fanout.slices` and does not merge it. Merging it changes no wire
+message, and a worker path that leaves the report empty today fills the
+field that exists.
+
+`PhaseReport` has no LIST or HEAD count. If the per-phase split needs them
+from a worker, they are added to `PhaseReport` in `ravel.queryfrag.v1`. That
+schema is frozen, so the change follows the format-change procedure, and
+this is the case it falls under:
+
+- a new field number, nothing renumbered or reused, no protocol version
+  bump;
+- the message is sent between processes and never stored, so no writer
+  rewrites it;
+- an older coordinator ignores the field and an older worker omits it. In
+  both cases the samples and rows returned are the same; only the cost
+  split differs, and the counts of that slice land under `unattributed`,
+  visibly;
+- it is not a `sys/compat` family, and no data object, catalog object or
+  identity encoding changes.
+
+The codec's property tests are extended for the fields present, absent and
+malformed. If the worker's LIST and HEAD calls all fall in one phase, the
+pooled snapshot already gives their split, this decision needs no schema
+change, and the task that finds that corrects the status line.
+
+### 5. The harness is a task, and verification is measured apart
+
+`bench_report`, the ingest bench and the end-to-end bench tag their own
+checks `harness`. The report gives the time to the last acknowledgement
+separately from the verification that follows it.
+
+Per-token and per-receipt checks are both kept and compared. A missing
+visibility fails the run in both. A fall in LISTs from checking per receipt
+is a harness saving and is reported under `harness`, never as a customer
+saving.
+
+`bench-s3-compare.py` stops being advisory for any figure that has a band.
+A figure outside its band, missing, or present twice fails the job.
+
+### 6. A read-only inventory of the bucket
+
+`ravel-cli store inventory` lists a bucket, with versions and multipart
+uploads where the store has them, and reports bytes and object counts by:
+
+- state: current, noncurrent, held (a legal hold or a version hold), delayed
+  (named for deletion and inside the protection horizon), incomplete upload;
+- key class: data by level, commit records, catalog, index, count index;
+- age band.
+
+It deletes nothing and writes nothing. On a store without versions it says
+"not available" for those rows, not zero. `StoreCostProfile` gains optional
+storage prices per GiB-month by storage class.
+
+### 7. One ledger, three unit costs, and a residual
+
+A ledger command takes two `/metrics` scrapes (or a run's JSON), an
+inventory, and a price profile, and writes JSON and a Markdown summary:
+
+- per task and op: calls, attempts, retries, rejected, bytes, dollars;
+- dollars per billion committed rows, per 1,000 queries by workload class,
+  and per retained GiB-month;
+- the profile it priced with, stamped in full.
+
+Given a billing export for the bucket, it adds the residual per usage type:
+billed minus counted. AWS bills PUT, COPY, POST and LIST as one tier and GET
+and HEAD as another, so the join is per tier, and the report says so. The
+residual has a band stated before the run; outside it the command exits
+non-zero until each contributor is named.
+
+The export is an account setting. Until the owner enables it on the bench
+account, the ledger runs without the residual and says "no bill joined".
+
+### 8. The guide is rewritten from a ledger
+
+`docs/guides/cost-model.md` drops the illustrative share and carries figures
+from one pre-registered run on real S3, with the command that reproduces
+them. Savings are ranked only after that run's residual is explained.
+
+## Rejected alternatives
+
+- **Tasks under #996.** Its goals and acceptance are written around the
+  ClickBench load and object geometry. The scope here is logs ingest,
+  maintenance and the harness. Workstream A moves here; #996 keeps B to F.
+- **A task-local for every path.** It is what `GetPhase` does, and the result
+  is an `Unattributed` variant that takes every GET issued outside a wrapped
+  future. A task-local does not cross a spawn.
+- **New `ravel_store_task_*` families beside the old ones.** Two sources that
+  must agree.
+- **Derive the task from the key prefix.** A data GET is issued by scans,
+  compaction and retention alike; the prefix cannot tell them apart.
+- **Count from S3 server access logs.** They show what arrived, hours later,
+  and not which subsystem sent it. Useful as a cross-check for the residual,
+  not as the source.
+- **A tenant label on the store metrics.** Cardinality on the hottest
+  counters in the process. The per-tenant split belongs in a run's report.
+- **Fix only the harness.** If the prediction above holds, checking per
+  receipt removes 37,500 of the bench's LISTs. Ingest, compaction and
+  maintenance stay uncounted.
+
+## Consequences
+
+- Every request the process sends to S3 is attributable to a task on
+  `/metrics`. GCS and Azure get the task label on calls at once, and on
+  attempts and retries where the backend records them.
+- `ravel_store_*` gains a label and four op values. Operators with
+  exact-match selectors adjust them once.
+- The weekly S3 bench can fail where it passed with figures out of band.
+  The first run after the change is expected to: its bands are re-derived
+  from the per-task split and pre-registered on the epic.
+- The inventory lists a whole bucket; on a large bucket that is itself LIST
+  spend, reported under `harness`.
+- Three review rows (timer-driven PUTs, bucket lifecycle, L1 layout) and the
+  cost row of the release gate read this ledger.
+- Not covered: KMS, CPU and RAM cost, network path charges. The ledger has a
+  line for each as "not measured".
+
+## Changes to other issues
+
+- #996: workstream A and the Instrumentation boxes are delivered here.
+- #2686: closed by decisions 1, 2 and 5 once the LIST prediction is tested
+  and the GET rise is attributed.
+- #3976: closed by decision 2.
+- #1216 stays with #1199; it reads the same counts.
+
+## Task decomposition
+
+Predicted crates in brackets. Tasks in one crate are separate waves.
+
+- **L1, the task tag and the billed counts** (medium). `StoreTask`,
+  `for_task`, retries, rejected, the op split. [`ravel-object-store`,
+  `ravel-types`]
+- **L2, wire the tags and export them** (medium, after L1). Ingest,
+  compaction, maintenance, fold and query handles; `/metrics`; the
+  reachability test: one write, one compaction, one retention pass and one
+  query through the server, with `unattributed` at zero. [`ravel-server`;
+  queues behind #5479, #5480 and #5329]
+- **L3, flush reason** (low, after L1). [`ravel-ingest`]
+- **L4, harness tag, per-receipt comparison, blocking bands** (low, after
+  L1). [`ravel-bench`, `scripts/bench-s3-compare.py`, `bench-s3.yml`]
+- **L5, worker phases and the reconciliation fixture** (medium, after L2;
+  high and alone in its wave if it adds the `PhaseReport` fields).
+  [`ravel-query`, `proto/ravel/queryfrag.proto` if needed; behind #5480]
+- **L6, bucket inventory and storage prices** (medium). [`ravel-cli`,
+  `ravel-object-store`, `ravel-types`; after L1 in those crates]
+- **L7, the ledger command** (medium, after L4 and L6). [`ravel-bench` or
+  `ravel-cli`, decided in Stage 2]
+- **L8, the bill join** (low, after L7). Waits for the export.
+- **L9, the S3 run and the guide** (low, after L7). Pre-registered.
