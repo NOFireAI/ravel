@@ -92,6 +92,7 @@ use futures::Stream;
 use ravel_catalog::{DeclaredColumnStats, SegmentLevel, SegmentRef, tallied_get};
 use ravel_commit::keys;
 use ravel_cpu_gate::{InstantClock, MonotonicClock};
+use ravel_object_store::get_latency::InGetPhase;
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError};
 use ravel_proto::queryfrag::v1 as pb;
 use ravel_types::accounting::{AccountedOp, QueryAccounting, QueryAccountingSnapshot};
@@ -298,7 +299,13 @@ impl ReconstructingSegmentResolver {
         let got = match self.get_limiter.acquire().await {
             Ok(_permit) => {
                 accounting.record_s3_request(AccountedOp::Get);
-                tallied_get(accounting, self.store.get(key, GetRange::Full)).await
+                tallied_get(
+                    accounting,
+                    self.store
+                        .get(key, GetRange::Full)
+                        .in_get_phase(QueryPhase::Resolve.into()),
+                )
+                .await
             }
             Err(closed) => {
                 return Err(ResolveIdentityError::RecordRead {

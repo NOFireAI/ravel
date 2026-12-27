@@ -107,7 +107,7 @@ use ravel_maintain::worker_set::{
     RecordRejectMetrics, owns, run_bounded,
 };
 use ravel_maintain::{
-    AlertKeepSet, Bucket, ClaimParticipant, Clock, CompactorConfig,
+    AlertKeepSet, Bucket, ClaimParticipant, Clock, CompactionStore, CompactorConfig,
     DEFAULT_MEMO_SNAPSHOT_STALENESS_NS, ErasureAbandon, ErasureRewriteOutcome, HoldSource,
     LeaseCheck, LegalHoldCheck, MaintainError, MemoSnapshotLimits, MemoSnapshotReject,
     MemoSnapshotRejects, OrphanPass, PendingErasureRequest, QUERY_AUDIT_SHARD, RetentionConfig,
@@ -116,7 +116,7 @@ use ravel_maintain::{
     sweep_erasure_requests, sweep_idempotency_markers, sweep_shard, sweep_shard_zoned_with_holds,
     sweep_unreferenced_catalog_objects, write_memo_snapshot,
 };
-use ravel_object_store::{ObjectStoreBackend, PutOptions, StoreError};
+use ravel_object_store::{ForTask, ObjectStoreBackend, PutOptions, StoreError, StoreTask};
 use ravel_proto::commit::v1::{
     ErasureBucketDrop, ErasureCompletion, ErasureDeferralCause, ErasureRequest, RewriteRecord,
 };
@@ -1918,6 +1918,7 @@ pub fn spawn(
     // informational, never dedup-priority).
     let mut compactor = compactor_config_from_gc(&config.compactor, &stored_gc);
     compactor.compactor_writer_id = rng.new_uuid();
+    compactor.compaction_store = Some(CompactionStore(store.for_task(StoreTask::Compaction)));
     let compactor = Arc::new(compactor);
     let retention = Arc::new(config.retention.clone());
     let fallback_allow = if fallback_allow.is_empty() {
@@ -2392,8 +2393,10 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
     let live_rx = live_tx.subscribe();
     ownership.set_workers_live(live_rx.borrow().len() as u64);
     let (heartbeat_shutdown_tx, mut heartbeat_shutdown_rx) = oneshot::channel::<()>();
+    // The loop's `sys/maintain/` records: heartbeats and memo snapshots.
+    let control = store.for_task(StoreTask::Control);
     let heartbeat_handle = {
-        let store = Arc::clone(&store);
+        let store = Arc::clone(&control);
         let worker = Arc::clone(&worker);
         let membership = membership.clone();
         let ownership = Arc::clone(&ownership);
@@ -2525,7 +2528,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                     // degrades to a cold start, never blocks the loop.
                     if reseed {
                         match reseed_memo(
-                            store.as_ref(),
+                            control.as_ref(),
                             membership.keys(),
                             MemoSnapshotLimits::DEFAULT,
                             MemoReseedBudget::DEFAULT,
@@ -2610,7 +2613,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                     // writes at most one snapshot per interval, as before.
                     if scope.runs_interval_work() {
                         persist_memo_snapshot(
-                            store.as_ref(),
+                            control.as_ref(),
                             &worker,
                             membership.keys(),
                             &memo,
@@ -3969,8 +3972,12 @@ pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
             ),
         }
 
+        let compaction_store = compactor
+            .compaction_store
+            .as_ref()
+            .map_or(store, |compaction| compaction.0.as_ref());
         match scan_and_compact(
-            store,
+            compaction_store,
             clock,
             compactor,
             *tenant,

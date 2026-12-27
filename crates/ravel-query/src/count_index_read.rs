@@ -65,6 +65,7 @@ use ravel_codec::didx::{
     ParsedTail, TAIL_READ_BYTES, TailRead,
 };
 use ravel_codec::tokenizer::{tokenizer_id_matches_runtime, tokens};
+use ravel_object_store::get_latency::InGetPhase;
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError};
 use ravel_proto::catalog::v1::CountIndexCatalogRef;
 use ravel_proto::commit::v1::ErasureRequest;
@@ -75,7 +76,7 @@ use ravel_logseg::skip_index::SkipIndex;
 
 use crate::key_index_route::{LeafDecodeBudget, LeafDecodeGuard};
 use crate::log_fetcher::{LogFetchError, LogSegmentFetcher};
-use crate::phase_accounting::PhaseAccounting;
+use crate::phase_accounting::{PhaseAccounting, QueryPhase};
 
 /// Outputs whose index reads run at once.
 pub const READ_CONCURRENCY: usize = 16;
@@ -776,7 +777,8 @@ enum GetFailure {
     Stopped,
 }
 
-/// GETs `range` of `key`, charging `accounting`, unless `stop` has refused,
+/// GETs `range` of the `.cidx` object `key` in the probe phase, charging
+/// `accounting`, unless `stop` has refused,
 /// and runs `stop`'s check once the GET completes, failed or not.
 async fn get_range(
     store: &dyn ObjectStoreBackend,
@@ -789,7 +791,11 @@ async fn get_range(
         return Err(GetFailure::Stopped);
     }
     accounting.record_s3_request(AccountedOp::Get);
-    let got = ravel_catalog::tallied_get(accounting, store.get(key, range)).await;
+    let got = ravel_catalog::tallied_get(
+        accounting,
+        store.get(key, range).in_get_phase(QueryPhase::Probe.into()),
+    )
+    .await;
     if let Ok(got) = &got {
         accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
     }

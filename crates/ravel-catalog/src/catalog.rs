@@ -18,6 +18,7 @@ use ravel_cache::{
 };
 use ravel_commit::keys::BucketEntry;
 use ravel_commit::{erasure, keys, record, signal};
+use ravel_object_store::get_latency::{GetPhase, InGetPhase};
 use ravel_object_store::{
     DrainStep, GetOutcome, GetRange, MAX_LIST_PAGES, ObjectMeta, ObjectStoreBackend, StoreError,
     drain_pages,
@@ -451,12 +452,25 @@ const fn fold_slot(signal: Signal) -> usize {
     }
 }
 
+tokio::task_local! {
+    /// Set while the task polls a fold; see [`Catalog::with_fold_store`].
+    static IN_FOLD: ();
+}
+
+/// Run `fold` so that [`Catalog::store`] answers with the fold handle.
+pub(crate) async fn as_fold<F: std::future::Future>(fold: F) -> F::Output {
+    IN_FOLD.scope((), fold).await
+}
+
 /// Listing-based catalog over an object store backend (Phase 1, ADR-0003).
 /// A future compaction phase folds commit records into immutable snapshot
 /// objects behind a CAS'd HEAD pointer; this type's public API does not
 /// change when that lands.
 pub struct Catalog {
     store: Arc<dyn ObjectStoreBackend>,
+    /// The handle a fold's calls go through. `None` uses `store`. See
+    /// [`Catalog::with_fold_store`].
+    fold_store: Option<Arc<dyn ObjectStoreBackend>>,
     config: CatalogConfig,
     cache: RecordCache,
     compaction_cache: CompactionRecordCache,
@@ -870,6 +884,7 @@ impl Catalog {
         cache.set_memory_budget(Arc::clone(&memory_budget));
         Ok(Catalog {
             store,
+            fold_store: None,
             config,
             cache,
             compaction_cache,
@@ -917,6 +932,20 @@ impl Catalog {
     #[must_use]
     pub fn with_monotonic_clock(mut self, clock: Arc<dyn ravel_cpu_gate::MonotonicClock>) -> Self {
         self.monotonic_clock = clock;
+        self
+    }
+
+    /// Send the calls of this catalog's folds through `store`, a second handle
+    /// to the same objects, in place of the one the catalog was built with.
+    /// For a process that serves queries and folds from one catalog and counts
+    /// the two under different store tasks (ADR-5559 decision 1).
+    ///
+    /// Inside a fold the choice is a `tokio` task-local, because a fold and a
+    /// resolve share this catalog's guarded reads. A call the fold issued from
+    /// a task it spawned would use the catalog's own handle.
+    #[must_use]
+    pub fn with_fold_store(mut self, store: Arc<dyn ObjectStoreBackend>) -> Self {
+        self.fold_store = Some(store);
         self
     }
 
@@ -1431,7 +1460,7 @@ impl Catalog {
         accounting: &QueryAccounting,
     ) -> Result<GetOutcome, StoreError> {
         let _permits = self.acquire_request_permits(key).await?;
-        let result = tallied_get(accounting, self.store.get(key, range)).await;
+        let result = tallied_get(accounting, self.store().get(key, range)).await;
         accounting.record_s3_request(AccountedOp::Get);
         if let Ok(got) = &result {
             accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
@@ -1574,7 +1603,7 @@ impl Catalog {
             MAX_LIST_PAGES,
             |_start_after, page_token| async move {
                 let _permits = self.acquire_request_permits(prefix).await?;
-                let page = self.store.list(prefix, page_token).await;
+                let page = self.store().list(prefix, page_token).await;
                 accounting.record_s3_request(AccountedOp::List);
                 Ok(page?)
             },
@@ -1748,8 +1777,14 @@ impl Catalog {
     /// its own LIST/GET/PUT calls through the same store handle, in its own
     /// `impl Catalog` block in `fold.rs`, without duplicating the
     /// `store`/`config`/`cache` fields in a separate type.
+    ///
+    /// The one place this catalog picks a handle: inside a fold it is the
+    /// handle of [`Catalog::with_fold_store`], when one is installed.
     pub(crate) fn store(&self) -> &dyn ObjectStoreBackend {
-        self.store.as_ref()
+        match &self.fold_store {
+            Some(fold) if IN_FOLD.try_with(|()| ()).is_ok() => fold.as_ref(),
+            _ => self.store.as_ref(),
+        }
     }
 
     /// `pub(crate)`: lets `snapshot_resolve`
@@ -1822,6 +1857,20 @@ impl Catalog {
     /// lacks. A window whose every
     /// covered part is served from the cache costs exactly the HEAD GET.
     pub async fn load_column_stats(
+        &self,
+        tenant: &TenantHash,
+        signal: Signal,
+        range: TimeRange,
+        now_ns: i64,
+        request: &ColumnStatsRequest,
+        accounting: &QueryAccounting,
+    ) -> Result<Option<Arc<LoadedColumnStats>>, LoadColumnStatsError> {
+        self.load_column_stats_unphased(tenant, signal, range, now_ns, request, accounting)
+            .in_get_phase(GetPhase::Plan)
+            .await
+    }
+
+    async fn load_column_stats_unphased(
         &self,
         tenant: &TenantHash,
         signal: Signal,
@@ -3060,6 +3109,7 @@ impl Catalog {
                 &mut parts,
             )
             .instrument(span.clone())
+            .in_get_phase(GetPhase::Resolve)
             .await;
         // The counts this resolve alone added: its LIST/GET fan-out increments
         // `accounting`, so the after-minus-before delta is this call's own S3
@@ -3678,6 +3728,18 @@ impl Catalog {
         now_ns: i64,
         accounting: &QueryAccounting,
     ) -> Result<Option<(u32, bool)>, CatalogError> {
+        self.latest_ingest_hour_unphased(tenant, signal, now_ns, accounting)
+            .in_get_phase(GetPhase::Resolve)
+            .await
+    }
+
+    async fn latest_ingest_hour_unphased(
+        &self,
+        tenant: &TenantHash,
+        signal: Signal,
+        now_ns: i64,
+        accounting: &QueryAccounting,
+    ) -> Result<Option<(u32, bool)>, CatalogError> {
         let max_hour_ns = now_ns.saturating_add(self.config.clock_skew_allowance_ns);
         if max_hour_ns < 0 {
             return Ok(None);
@@ -3777,7 +3839,7 @@ impl Catalog {
                         }
                         let _permits = self.acquire_request_permits(prefix_ref).await?;
                         let page = self
-                            .store
+                            .store()
                             .list_after(prefix_ref, start_after.as_deref(), page_token)
                             .await;
                         accounting.record_s3_request(AccountedOp::List);
@@ -3996,7 +4058,7 @@ impl Catalog {
             |start_after: Option<String>, page_token| async move {
                 let _permits = self.acquire_request_permits(prefix_ref).await?;
                 let page = self
-                    .store
+                    .store()
                     .list_after(prefix_ref, start_after.as_deref(), page_token)
                     .await;
                 accounting.record_s3_request(AccountedOp::List);
@@ -4516,7 +4578,7 @@ impl Catalog {
                 }
                 let _permits = self.acquire_request_permits(prefix_ref).await?;
                 let page = self
-                    .store
+                    .store()
                     .list_after(prefix_ref, start_after.as_deref(), page_token)
                     .await;
                 // Accounted when the page returns, so a page still in flight
@@ -5428,7 +5490,7 @@ impl Catalog {
         let Ok(commit_key) = keys::commit_key_for_token(tenant, signal, token) else {
             return None;
         };
-        if self.store.head(&commit_key).await.is_ok() {
+        if self.store().head(&commit_key).await.is_ok() {
             return Some(false);
         }
         if !nor_tombstone {
@@ -5439,7 +5501,7 @@ impl Catalog {
         else {
             return None;
         };
-        Some(self.store.head(&tombstone_key).await.is_err())
+        Some(self.store().head(&tombstone_key).await.is_err())
     }
 
     /// Asserts TokenResolvesAcrossReshards for a token the resolve refused as
@@ -5453,7 +5515,7 @@ impl Catalog {
         token: &CommitToken,
     ) {
         let record_absent = match keys::commit_key_for_token(tenant, signal, token) {
-            Ok(key) => match self.store.head(&key).await {
+            Ok(key) => match self.store().head(&key).await {
                 Ok(_) => Some(false),
                 Err(StoreError::NotFound) => Some(true),
                 Err(_) => None,
@@ -5533,7 +5595,7 @@ impl Catalog {
         let Ok(commit_key) = keys::commit_key_for_token(tenant, signal, token) else {
             return false;
         };
-        let Ok(objects) = ravel_object_store::list_all(self.store.as_ref(), &prefix).await else {
+        let Ok(objects) = ravel_object_store::list_all(self.store(), &prefix).await else {
             return true;
         };
         let mut bucket = TokenBucketRecords {
@@ -5553,7 +5615,7 @@ impl Catalog {
                 }
                 Err(_) => return true,
             };
-            let Ok(got) = self.store.get(&meta.key, GetRange::Full).await else {
+            let Ok(got) = self.store().get(&meta.key, GetRange::Full).await else {
                 return true;
             };
             let data = got.data;
@@ -15015,7 +15077,7 @@ mod tests {
     /// the handle that takes the logical request, on success and on error,
     /// and leaves the logical request and byte figures as they were.
     ///
-    /// FLIP: await `self.store.get(key, range)` in `Catalog::guarded_get`
+    /// FLIP: await `self.store().get(key, range)` in `Catalog::guarded_get`
     /// without `tallied_get` and the first extra-requests assertion reads 0.
     #[tokio::test]
     async fn the_resolve_funnel_charges_a_gets_requests_beyond_its_first() {
