@@ -11,15 +11,21 @@
 #              under the corrected one
 #   corrected  the operator who updated the role first: the build under test
 #              under the corrected role from its first pass
+#   walk-fold  walk with the scheduled catalog fold on in both builds, as a
+#              shipped maintain process runs it (issue #5598)
 #
-# usage: retention-upgrade-drill.sh PHASE --leg walk|corrected
+# usage: retention-upgrade-drill.sh PHASE --leg walk|corrected|walk-fold
 #   preflight        binary pins, versions, a store of this run's own, the role
 #                    policy preflight on its own bucket, one store user per role
 #   old              v0.39.0 writes logs that will expire, logs that will not,
 #                    and logs that will expire under a legal hold
-#   old-retention    (walk) v0.39.0, old role: tombstone, marker, refused LIST
-#   upgrade-refused  (walk) the build under test, old role, one pass
-#   access-returns   (walk) the same build with the corrected role's user
+#   old-retention    (walk, walk-fold) v0.39.0, old role: tombstone, marker,
+#                    refused LIST
+#   upgrade-refused  (walk, walk-fold) the build under test, old role, one pass
+#   head-blocked     (walk-fold) the same build and role: a bucket the catalog
+#                    HEAD still names, before and after the fold drops it
+#   access-returns   (walk, walk-fold) the same build with the corrected
+#                    role's user
 #   corrected        (corrected) the build under test, corrected role
 #   verdict          one row per rule; exit 1 when any failed or is missing
 #   all              every phase of the leg in order
@@ -62,46 +68,122 @@
 # does not move it. The store refuses a
 # signature 900 s off its own time, so every user and policy exists before the
 # first jump. curl on /readyz and the clock proof sign nothing and stay on the
-# real clock. Seven jumps, H being the hour the first logs land in:
+# real clock. Seven jumps, nine in walk-fold, H being the hour the first logs
+# land in:
 #   align              to H:05, so that no write straddles an hour
 #   seal               past H's seal: v0.39.0 compacts the first logs
 #   superseded         past the protection horizon of that compaction's inputs
 #   superseded-window  past their pinned-query window: v0.39.0 deletes them
 #   expiry, horizon, window
 #                      the three retention steps of ADR-5558 decision 3
+#   blocked, blocked-window
+#                      (walk-fold) steps 2 and 3 again, for hour H+2
 # The seal and superseded jumps are here because the superseded-input sweep
 # runs before the LIST the role refuses (sweep_shard_with_holds in
 # crates/ravel-maintain/src/sweep.rs), so v0.39.0 would delete inputs still
 # there at expiry, and "expired objects deleted" would not be 0. The
 # fixture-* rows fail if v0.39.0 did not delete them before that.
 #
-# Rules on the path of these two legs that read a store last_modified (they
+# The fold (walk-fold only). A maintain process folds its tenants every
+# --fold-interval-secs and names the result in t/<tenant>/catalog/l/HEAD. An
+# hour is sealed for the fold once max_flush_lifetime 1 h + clock_skew_allowance
+# 5 min + fold_safety_margin 15 min = 1 h 20 min have passed since it ended:
+# DEFAULT_MAX_FLUSH_LIFETIME_NS, DEFAULT_CLOCK_SKEW_ALLOWANCE_NS and
+# DEFAULT_FOLD_SAFETY_MARGIN_NS in crates/ravel-catalog/src/config.rs. So:
+#   seal (H+2:15)      is five minutes short of sealing hour H at H+2:20
+#   superseded (H+27:25)
+#                      seals through hour H+25, so H and H+2: this is the jump
+#                      that puts the fixture's expiring hours into HEAD, H as
+#                      its compacted part because the compaction came first
+#   expiry (H+73:20)   seals the hour of the kept logs, H+55
+#   blocked            is there for the HEAD blocker, not for a seal
+# The expiry jump lands between the expiry of hour H (H+72:05) and of hour H+2
+# (H+74:15), so v0.39.0 retires them one step apart:
+#   hour H    v0.39.0 writes the tombstone at expiry; its fold drops the hour
+#             from HEAD at horizon; its pass then writes the marker, and is
+#             refused the LIST at window. The build under test deletes the hour
+#             in its first pass and waits for no fold: it is blocked by HEAD on
+#             0 buckets there, because v0.39.0 cannot have reached that LIST
+#             before its own fold had dropped the hour.
+#   hour H+2  v0.39.0 writes the tombstone at horizon, after that step's fold,
+#             and no fold runs again before the upgrade. The build under test
+#             finds HEAD naming it past its protection horizon (jump blocked)
+#             and may delete nothing of it until its own fold has dropped it
+#             and the marker has aged (jump blocked-window).
+# With no re-fold request queued, a fold drops a tombstoned hour only when it
+# advances the watermark (the retention-frontier reconcile of
+# crates/ravel-catalog/src/fold.rs), so a second fold within one step leaves
+# HEAD as it was. Which of fold and pass comes first is set by the fold
+# interval: 10 s puts it before the first pass at 20 s, 45 s after it, and the
+# default of 300 s after the process has gone.
+# HEAD is read with v0.39.0's `ravel-cli catalog inspect --signal logs
+# --entries`, whose lines name the data object of each entry.
+#
+# The build under test has no log field and no metric for a bucket the HEAD
+# blocks: MaintainReport.blocked_by_snapshot (crates/ravel-maintain/src/scan.rs)
+# is not in the pass line of services/ravel-server/src/maintain.rs. The
+# blocked-by-head row is therefore the pass line's `retired`, less its
+# `blocked_by_pinned_window`, less the buckets the listing after the pass shows
+# emptied; blocked-head-buckets reads HEAD itself after the same pass.
+#
+# The catalog's own objects. Each fold that advances the watermark writes a new
+# last part under catalog/l/snap/ and leaves the old one, which the
+# unreferenced-catalog sweep deletes a protection horizon after it was written.
+# At the end every part that named an expired object is older than that, so
+# catalog-parts-left is 0. No row counts catalog/l/idx/. A logs fold whose
+# snapshot holds no entry writes a name-postings object there, 93 bytes; one
+# with entries abandons its postings build (issue #5603). Runs 52144396517
+# and 52147400843 of this leg each ended with two such objects, of the held
+# tenant's last two folds. They belong to no expired hour, and removing a
+# superseded one is the unreferenced-catalog sweep's work, not retention's.
+#
+# Rules on the path of these legs that read a store last_modified (they
 # hold only because the store is moved too; clock-* rows prove it was):
 #   crates/ravel-maintain/src/read.rs is_late_stamp: a commit stamped after
 #     its hour's cutoff is left out of a compaction
 #   crates/ravel-maintain/src/sweep.rs object_age_ns: the age of an
-#     unreferenced part or index, and of an orphaned data object; its third
-#     caller, the unreferenced-catalog sweep, has nothing to judge here
+#     unreferenced part or index, and of an orphaned data object; and, in
+#     walk-fold only, of a snapshot part HEAD no longer names
 #   crates/ravel-maintain/src/claim_guard.rs: when a compaction claim expires
 #   crates/ravel-maintain/src/memo_snapshot.rs check_listed and admit: which
 #     memo snapshots a starting maintain process reads
 #   crates/ravel-fleet/src/worker_set.rs mtime_stale: which maintain workers
 #     are alive
-#   crates/ravel-ingest/src/reconcile.rs: the gateway's reconcile loop, every
-#     10 s by default; the gateways of these legs live for less than that
-# Not crossed: late_writes.rs (needs sys/compat), migrate.rs (an operator
-# command), sweep.rs late_commit_buckets (needs an erasure request).
+# Not crossed: crates/ravel-ingest/src/reconcile.rs, the gateway's reconcile
+#   loop: reconcile_once lists only prefixes of tenants the process already
+#   tracks, and old-gateway-3, the one that waits for a maintain pass, gets its
+#   first write after the wait and is stopped at once; late_writes.rs (needs
+#   sys/compat), migrate.rs (an operator command), sweep.rs late_commit_buckets
+#   (needs an erasure request).
 #
-# Changed from a shipped deployment: --disable-fold, so there is no catalog
-# HEAD and its delete-blocker never applies; retention 72 h; a 20 s maintain
-# interval; three shards. Each maintain process gets a maintain key of its
-# own, so that the registry record of the one before it, which outlives it by
-# minutes, does not take a share of the shards.
+# Changed from a shipped deployment, and what the drill does not show for it:
+#   --disable-fold (walk, corrected)  there is no catalog HEAD, so nothing
+#     about its delete blocker
+#   --fold-interval-secs 10 or 45 (walk-fold, some processes)  not how long a
+#     bucket stays blocked at the shipped 300 s; the order of fold and pass is
+#     arranged, not met by chance
+#   --maintain-interval-secs 20  nothing about the pace of the shipped 300 s
+#   --retention-default 72h  nothing about another window, or a tenant's own
+#   --shards 3  nothing about more shards; the logs are in one shard per tenant
+#   --maintain-key-file, a new key for each process  the registry record of the
+#     process before it, which outlives it by minutes, takes no share of the
+#     shards; so nothing about several replicas, a hand-over or a memo kept
+#     across a restart
+#   --tenant-token on the command line  nothing about token files or OIDC
+#   --listen-http, --listen-grpc on loopback  nothing about TLS or a proxy
+# The store is RustFS over plain HTTP with static keys (RAVEL_S3_*), so nothing
+# about AWS or instance roles. The version probe of the preflight phase runs
+# --store memory and --tenant-hash-unkeyed; no row but the versions rests on it.
 set -euo pipefail
 
 SHARDS=3
 RETENTION_H=72
 INTERVAL_S=20
+# walk-fold: the fold interval that puts a process's first fold before its first
+# pass, and the one that puts it after. Both loops first wait one interval, plus
+# up to a tenth of it.
+FOLD_FIRST_S=10
+FOLD_AFTER_S=45
 # How far a process's clock may be from the offset: the Date header has whole
 # seconds and libfaketime rereads the offset every 2 s.
 CLOCK_TOLERANCE_S=5
@@ -115,6 +197,14 @@ JUMP_SUPERSEDED_WINDOW_S=$((12 * 3600))     # H+39:25, late enough that the logs
 JUMP_EXPIRY_S=$((36 * 3600))                # H+75:25; the second logs expire at H+74:15
 JUMP_HORIZON_S=$((25 * 3600 + 600))         # H+100:35
 JUMP_WINDOW_S=$((4830 + 300))               # H+102:00; the kept logs expire at H+111:25
+# walk-fold, where the last jump is 23 h later than in the other legs, so that
+# the kept logs are written later too, and hour H+2 expires a step after H.
+FOLD_JUMP_SUPERSEDED_WINDOW_S=$((28 * 3600))            # H+55:25
+FOLD_JUMP_EXPIRY_S=$((17 * 3600 + 3300))                # H+73:20; H expires at H+72:05, H+2 at H+74:15
+FOLD_JUMP_HORIZON_S=$((25 * 3600 + 600))                # H+98:30
+FOLD_JUMP_WINDOW_S=$((4830 + 300))                      # H+99:55
+FOLD_JUMP_BLOCKED_S=$((24 * 3600))                      # H+123:55; past the horizon of H+2's tombstone at H+123:35
+FOLD_JUMP_BLOCKED_WINDOW_S=$((4830 + 300))              # H+125:21; the kept logs expire at H+127:25
 
 # The fixture. One stream, so one shard, per tenant.
 COMPACTED_WRITES=2    # the plain tenant, hour H: two commits, compacted into one part
@@ -124,6 +214,8 @@ HELD_WRITES=1         # the held tenant, hour H
 TENANTS=2
 EXPIRED_BUCKETS=2     # of the plain tenant: hours H and H+2
 HELD_BUCKETS=1
+FIRST_BUCKETS=1       # of EXPIRED_BUCKETS, walk-fold: hour H, retired first
+LATER_BUCKETS=1       # of EXPIRED_BUCKETS, walk-fold: hour H+2, a step later
 ADMIN_CALLS=5         # the policy preflight and four users
 
 OLD_VERSION=0.39.0
@@ -133,11 +225,13 @@ PIN_CLI_AMD64=d0674e70635918f9a4af23122a57e1d5588dbc67cbb0a0d405e8b4dc4d6f02d9
 
 PHASES_WALK="old old-retention upgrade-refused access-returns"
 PHASES_CORRECTED="old corrected"
+PHASES_FOLD="old old-retention upgrade-refused head-blocked access-returns"
 
 # Which processes each clock-<step> row reads.
 CLOCK_COMMON="align:store,maintain,gateway seal:store,maintain,gateway superseded:store,maintain superseded-window:store,maintain,gateway expiry:store,maintain horizon:store,maintain window:store,maintain"
 CLOCK_WALK="$CLOCK_COMMON refused:store,maintain returns:store,maintain"
 CLOCK_CORRECTED="$CLOCK_COMMON"
+CLOCK_FOLD="$CLOCK_COMMON refused:store,maintain blocked:store,maintain blocked-window:store,maintain returns:store,maintain"
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 HERE="$ROOT/scripts/compat"
@@ -155,6 +249,13 @@ LEG=$3
 case "$LEG" in
   walk) PHASES=$PHASES_WALK CLOCK=$CLOCK_WALK ;;
   corrected) PHASES=$PHASES_CORRECTED CLOCK=$CLOCK_CORRECTED ;;
+  walk-fold)
+    PHASES=$PHASES_FOLD CLOCK=$CLOCK_FOLD
+    JUMP_SUPERSEDED_WINDOW_S=$FOLD_JUMP_SUPERSEDED_WINDOW_S
+    JUMP_EXPIRY_S=$FOLD_JUMP_EXPIRY_S
+    JUMP_HORIZON_S=$FOLD_JUMP_HORIZON_S
+    JUMP_WINDOW_S=$FOLD_JUMP_WINDOW_S
+    ;;
   *) usage ;;
 esac
 
@@ -170,9 +271,19 @@ stated_figures() {
   echo "fixture-held $((HELD_WRITES * 2))"
   echo "admin-calls $ADMIN_CALLS"
   echo "admin-calls-after-jump 0"
+  if [ "$LEG" = walk-fold ]; then
+    # The precondition: HEAD at the end of the old phase, before any tombstone.
+    echo "head-exists $TENANTS"
+    echo "head-names-expiring $((LONE_WRITES + 1))"  # a data object and a part
+    echo "head-names-held $HELD_WRITES"
+  fi
   # A hold stops the deletes, not the tombstone or the marker.
   echo "tombstones-written $((EXPIRED_BUCKETS + HELD_BUCKETS))"
-  echo "markers-written $((EXPIRED_BUCKETS + HELD_BUCKETS))"
+  if [ "$LEG" = walk-fold ]; then
+    echo "markers-written $((FIRST_BUCKETS + HELD_BUCKETS))"
+  else
+    echo "markers-written $((EXPIRED_BUCKETS + HELD_BUCKETS))"
+  fi
   for p in $PHASES; do echo "held-deleted-$p 0"; done
   echo "kept-deleted 0"
   # Everything of the fixture that expired and is not held.
@@ -186,12 +297,29 @@ stated_figures() {
   echo "new-sweeps-complete $((TENANTS * SHARDS))"
   echo "end-tombstones 0"
   echo "end-markers 0"
-  if [ "$LEG" = walk ]; then
+  if [ "$LEG" != corrected ]; then
     echo "old-denied-units $TENANTS"             # one shard per tenant has an expired bucket
     echo "old-deleted 0"
     echo "refused-tombstones $EXPIRED_BUCKETS"
     echo "refused-markers $EXPIRED_BUCKETS"
-    echo "refused-swept-partial $EXPIRED_BUCKETS"
+    if [ "$LEG" = walk ]; then
+      echo "refused-swept-partial $EXPIRED_BUCKETS"
+    else
+      echo "upgrade-head-buckets $LATER_BUCKETS"   # v0.39.0's fold dropped hour H
+      echo "refused-emptied $FIRST_BUCKETS"
+      echo "blocked-head-buckets $LATER_BUCKETS"
+      echo "blocked-by-head $LATER_BUCKETS"
+      echo "blocked-deleted 0"
+      echo "blocked-markers 0"
+      echo "cleared-folds 1"
+      echo "cleared-head-buckets 0"
+      echo "cleared-markers $EXPIRED_BUCKETS"
+      echo "last-emptied $EXPIRED_BUCKETS"
+      echo "last-blocked 0"
+      echo "end-head-expired 0"
+      echo "end-head-kept $KEPT_WRITES"
+      echo "catalog-parts-left 0"
+    fi
     # Once per tenant and shard: retention lists only a shard with an expired
     # bucket, and does so before it looks at the hold; the first pass of a
     # process sweeps every shard.
@@ -213,7 +341,7 @@ row_names() {
   echo policy-preflight
   for item in $CLOCK; do echo "clock-${item%%:*}"; done
   stated_figures | cut -d' ' -f1
-  if [ "$LEG" = walk ]; then
+  if [ "$LEG" != corrected ]; then
     echo old-list-denied
     echo alert
   fi
@@ -394,10 +522,23 @@ stop_server() {
   grep -q '^graceful ' "$D/$1.stop" || die "$1 did not stop gracefully: $(cat "$D/$1.stop")"
 }
 
-# The maintain loop of binary $2 as store user $3. Its counters are scraped
-# before its first pass, which starts INTERVAL_S after it does.
+# The fold flags of a maintain process whose fold interval is $1, or the shipped
+# default when that is empty.
+fold_flags() {
+  if [ "$LEG" != walk-fold ]; then
+    echo --disable-fold
+  elif [ -n "$1" ]; then
+    echo "--fold-interval-secs $1"
+  fi
+}
+
+# The maintain loop of binary $2 as store user $3, with fold interval $4 in
+# walk-fold. Its counters are scraped before its first pass, which starts
+# INTERVAL_S after it does.
 maintain_up() {
-  step maintain-up "$1" "$3" || return 0
+  local fold
+  read -ra fold < <(fold_flags "${4:-}") || true
+  step maintain-up "$1" "$3" "${fold[@]}" || return 0
   (
     umask 077
     openssl rand -hex 32 > "$D/$1.maintain-key"
@@ -405,7 +546,7 @@ maintain_up() {
   (
     role_env "$3"
     start_server "$1" $((PORT + 2)) "$2" --mode maintain --store s3 --tenant-hash-key-file "$D/tenant-hash.key" \
-      --maintain-key-file "$D/$1.maintain-key" --disable-fold --retention-default "${RETENTION_H}h" \
+      --maintain-key-file "$D/$1.maintain-key" "${fold[@]}" --retention-default "${RETENTION_H}h" \
       --maintain-interval-secs "$INTERVAL_S"
   ) || exit 1
   python3 "$JUDGE" scrape --url "$MAINTAIN_URL" --out "$D/scrape.$1.before" || die "could not scrape $1"
@@ -417,6 +558,22 @@ one_pass() {
   step one-pass "$1" || return 0
   python3 "$JUDGE" scrape --url "$MAINTAIN_URL" --out "$D/scrape.$1.after" --after-pass 300 \
     || die "$1: no scrape after a pass (see $D/$1.log)"
+  stop_server "$1"
+}
+
+# Waits for the first pass of maintain process $1 and leaves it running.
+first_pass() {
+  step first-pass "$1" || return 0
+  python3 "$JUDGE" scrape --url "$MAINTAIN_URL" --out "$D/scrape.$1.first" --after-pass 300 \
+    || die "$1: no scrape after a pass (see $D/$1.log)"
+}
+
+# Waits until maintain process $1 has folded and then run a whole pass, scrapes
+# and stops it.
+pass_after_fold() {
+  step pass-after-fold "$1" || return 0
+  python3 "$JUDGE" scrape --url "$MAINTAIN_URL" --out "$D/scrape.$1.after" --after-fold 300 \
+    || die "$1: no scrape after a fold and a pass (see $D/$1.log)"
   stop_server "$1"
 }
 
@@ -471,6 +628,21 @@ hold_logs() {
     "${CLOCKED[@]}" "$OLD_CLI" --store s3 --tenant-hash-key-file "$D/tenant-hash.key" \
       hold set --tenant held --scope "t/$(cat "$D/held.hash")/l/" --reason retention-upgrade-drill >> "$D/cli.log" 2>&1
   ) || die "hold set failed (see $D/cli.log)"
+}
+
+# walk-fold: what the logs HEAD of tenant $2 names now, as $D/head.$1.$2. One
+# that could not be read leaves no file, and its rows fail.
+read_head() {
+  [ "$LEG" = walk-fold ] || return 0
+  step read-head "$1" "$2" || return 0
+  (
+    role_env admin
+    "${CLOCKED[@]}" "$OLD_CLI" --store s3 --tenant-hash-key-file "$D/tenant-hash.key" \
+      catalog inspect --tenant "$2" --signal logs --entries > "$D/head.$1.$2" 2>> "$D/cli.log"
+  ) || {
+    say "HEAD of tenant $2 was not read (see $D/cli.log)"
+    mv "$D/head.$1.$2" "$D/unread-head.$1.$2"
+  }
 }
 
 # Every tenant key in the bucket now, as $D/keys.$1.
@@ -575,18 +747,21 @@ phase_old() {
   one_pass old-seal
 
   jump superseded "$JUMP_SUPERSEDED_S"
-  maintain_up old-superseded "$OLD_SERVER" old-maintain
+  maintain_up old-superseded "$OLD_SERVER" old-maintain "$FOLD_FIRST_S"
   clock_proof superseded maintain
   one_pass old-superseded
+  read_head superseded plain
 
   jump superseded-window "$JUMP_SUPERSEDED_WINDOW_S"
-  maintain_up old-superseded-window "$OLD_SERVER" old-maintain
+  maintain_up old-superseded-window "$OLD_SERVER" old-maintain "$FOLD_FIRST_S"
   gateway_up old-gateway-3
   clock_proof superseded-window maintain gateway
   one_pass old-superseded-window
   snapshot expiring
   write_logs plain "$KEPT_WRITES"
   server_down old-gateway-3
+  read_head old plain
+  read_head old held
 }
 
 # The three retention steps with binary $1 as store user $2, the maintain
@@ -594,13 +769,14 @@ phase_old() {
 retention_steps() {
   local bin=$1 user=$2 prefix=$3
   jump expiry "$JUMP_EXPIRY_S"
-  maintain_up "${prefix}expiry" "$bin" "$user"
+  maintain_up "${prefix}expiry" "$bin" "$user" "$FOLD_FIRST_S"
   clock_proof expiry maintain
   one_pass "${prefix}expiry"
   snapshot expiry
+  read_head expiry plain
 
   jump horizon "$JUMP_HORIZON_S"
-  maintain_up "${prefix}horizon" "$bin" "$user"
+  maintain_up "${prefix}horizon" "$bin" "$user" "$FOLD_FIRST_S"
   clock_proof horizon maintain
   one_pass "${prefix}horizon"
   snapshot horizon
@@ -615,6 +791,7 @@ phase_old_retention() {
   need "$D/keys.phase-old" old
   retention_steps "$OLD_SERVER" old-maintain old-
   probe_denied_list
+  read_head upgrade plain
 }
 
 phase_upgrade_refused() {
@@ -624,11 +801,36 @@ phase_upgrade_refused() {
   one_pass refused
 }
 
-phase_access_returns() {
+# Hour H+2, past its protection horizon and still named by HEAD: a pass before
+# the fold, the fold, a pass after it, and one past the pinned-query window.
+phase_head_blocked() {
   need "$D/keys.phase-upgrade-refused" upgrade-refused
-  maintain_up returns "$NEW" new-maintain
+  jump blocked "$FOLD_JUMP_BLOCKED_S"
+  maintain_up blocked "$NEW" old-maintain "$FOLD_AFTER_S"
+  clock_proof blocked maintain
+  first_pass blocked
+  snapshot blocked
+  read_head blocked plain
+  pass_after_fold blocked
+  snapshot cleared
+  read_head cleared plain
+
+  jump blocked-window "$FOLD_JUMP_BLOCKED_WINDOW_S"
+  maintain_up blocked-window "$NEW" old-maintain "$FOLD_FIRST_S"
+  clock_proof blocked-window maintain
+  one_pass blocked-window
+}
+
+phase_access_returns() {
+  if [ "$LEG" = walk-fold ]; then
+    need "$D/keys.phase-head-blocked" head-blocked
+  else
+    need "$D/keys.phase-upgrade-refused" upgrade-refused
+  fi
+  maintain_up returns "$NEW" new-maintain "$FOLD_FIRST_S"
   clock_proof returns maintain
   one_pass returns
+  read_head end plain
 }
 
 phase_corrected() {
@@ -642,6 +844,7 @@ run_phase() {
     old) phase_old ;;
     old-retention) phase_old_retention ;;
     upgrade-refused) phase_upgrade_refused ;;
+    head-blocked) phase_head_blocked ;;
     access-returns) phase_access_returns ;;
     corrected) phase_corrected ;;
   esac
@@ -666,7 +869,7 @@ phase_verdict() {
   python3 "$JUDGE" clocks --run "$D" --want "$CLOCK" --tolerance "$CLOCK_TOLERANCE_S" > "$D/judged" \
     || say "the clock was not judged"
   python3 "$JUDGE" measure --leg "$LEG" --run "$D" --phases "$PHASES" > "$D/report" || say "the run was not measured"
-  if [ "$LEG" = walk ]; then
+  if [ "$LEG" != corrected ]; then
     python3 "$JUDGE" alert --run "$D" --rules "$RULES" --name "$ALERT" --scrapes "refused.before refused.after" \
       >> "$D/judged" || say "the alert was not evaluated"
   fi
@@ -680,7 +883,7 @@ phase_verdict() {
     while IFS=$'\t' read -r code name detail; do
       row "$code" "$name" "$detail"
     done < "$D/judged"
-    if [ "$LEG" = walk ]; then
+    if [ "$LEG" != corrected ]; then
       got=$(cat "$D/list-probe" 2> /dev/null) || got=missing
       c=0
       [ "$got" = denied ] || c=1

@@ -7,10 +7,10 @@ name: retention-upgrade-drill
 # deploy/iam, and a list of calls the store has to allow or deny as the files
 # say. No Ravel server runs in it.
 #
-# drill (issue #5570, decision 3) runs scripts/compat/retention-upgrade-drill.sh,
-# its two legs without a count index: published v0.39.0, then the build of this
-# checkout, taken through retention under a moved clock. The script's header has
-# the phases, the clock and what differs from a shipped deployment.
+# drill (issues #5570 and #5598, decision 3) runs scripts/compat/retention-upgrade-drill.sh,
+# its three legs without a count index: published v0.39.0, then the build of
+# this checkout, taken through retention under a moved clock. The script's
+# header has the phases, the clock and what differs from a shipped deployment.
 #
 # Not a required check.
 on:
@@ -20,6 +20,7 @@ on:
       - .github/workflows/retention-upgrade-drill.yml
       - crates/ravel-maintain/src/count_index_gc.rs
       - crates/ravel-maintain/src/retention.rs
+      - crates/ravel-maintain/src/sweep.rs
       - deploy/iam/**
       - deploy/prometheus/ravel.rules.yaml
       - scripts/compat/drill-faketime-run.sh
@@ -110,10 +111,13 @@ jobs:
 
   drill:
     runs-on: ubuntu-latest
-    # Predicted, not measured: a cold debug build of ravel-server, then two legs
-    # of about five minutes each. Set a real p90 from the first green runs.
-    # budget: p90 50 min on 2026-12-27
-    timeout-minutes: 50
+    # Measured: two runs with the walk and corrected legs took 15 min 37 s and
+    # 16 min 41 s, build included, and one run with the three legs took
+    # 22 min 28 s (52147400843). One run is not a p90: the figure below is
+    # that run with a margin, and the timeout keeps it under 0.7 of itself.
+    # Set a real p90 once the three-leg job has run ten times.
+    # budget: p90 25 min on 2026-12-27
+    timeout-minutes: 40
     env:
       DRILL_OLD: ${{ github.workspace }}/retention-upgrade-old
       DRILL_RUN: ${{ github.workspace }}/retention-upgrade-run
@@ -167,6 +171,9 @@ jobs:
         # Runs whether or not the walk leg passed: each reports on its own.
         if: ${{ !cancelled() && steps.store.outcome == 'success' && steps.build.outcome == 'success' }}
         run: scripts/compat/retention-upgrade-drill.sh all --leg corrected
+      - name: Walk leg with the catalog fold on
+        if: ${{ !cancelled() && steps.store.outcome == 'success' && steps.build.outcome == 'success' }}
+        run: scripts/compat/retention-upgrade-drill.sh all --leg walk-fold
       - name: Upload the rows and the logs
         # On every outcome: a green run is evidence too, and its rows can only
         # be checked against the servers' own log lines if those are kept.
@@ -180,6 +187,7 @@ jobs:
             retention-upgrade-run/*/*.log
             retention-upgrade-run/*/*.stop
             retention-upgrade-run/*/clock
+            retention-upgrade-run/*/head.*
             retention-upgrade-run/*/judged
             retention-upgrade-run/*/keys.*
             retention-upgrade-run/*/last-jump
@@ -191,6 +199,7 @@ jobs:
             retention-upgrade-run/*/scrape.*
             retention-upgrade-run/*/stamps
             retention-upgrade-run/*/steps
+            retention-upgrade-run/*/unread-head.*
             retention-upgrade-run/*/users/*.admin.log
             retention-upgrade-run/*/users/*.policy.json
             retention-upgrade-run/*/users/*.removed
