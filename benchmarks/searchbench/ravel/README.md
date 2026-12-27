@@ -456,7 +456,9 @@ A `stats.jsonl` line carries these fields:
     `thresholdUnitsDecoded` and `unplannedSegmentsOpened`; and the plan
     route counters of a logs scan, `subBoundSegments`, `subBoundNeeded`,
     `subBoundPlansSkipped`, `subBoundPlansKept`, `scansWithFetch`,
-    `scansWithLimitHint`, `thresholdRouteScans` and `fastPathScans`.
+    `scansWithLimitHint`, `thresholdRouteScans` and `fastPathScans`; and the
+    figures of its speculative budget, `speculativeOpens`,
+    `speculativeOpenBytes`, `speculativeWaits` and `speculativeBudgetLifted`.
   - From the `scan` entry of `stats.phases`: `scanS3GetWireBytes` (the
     entry's `s3GetWireBytes`, wire bytes as transferred, which the sum above
     also includes and which holds the probe phase's tail-section bytes), and

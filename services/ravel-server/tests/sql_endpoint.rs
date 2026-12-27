@@ -2765,6 +2765,10 @@ const PRUNING_KEYS: &[&str] = &[
     "scansWithLimitHint",
     "thresholdRouteScans",
     "fastPathScans",
+    "speculativeOpens",
+    "speculativeOpenBytes",
+    "speculativeWaits",
+    "speculativeBudgetLifted",
 ];
 
 /// ADR-2677 decision 4: the JSON response carries `stats.timings` and
@@ -2852,6 +2856,34 @@ async fn sql_response_carries_timings_and_pruning_stats() {
         "auditMs covers the sink's {SLOW_AUDIT:?} hold, got {audit_ms}: {value}"
     );
     stats_object(&raw, &value, "pruning", PRUNING_KEYS);
+}
+
+/// ADR-5480 decisions 4 and 5 on the real response: a `LIMIT` no row matches
+/// opens its first segments under the default budget of 8 and lifts it at the
+/// first one it drains.
+#[tokio::test]
+async fn sql_response_carries_the_speculative_budget_of_a_limited_logs_scan() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let tenant = TenantId::new("acme".to_string());
+    for index in 0..40 {
+        let records = [log_record("api", 100 + index as i64, "hello world")];
+        publish_log_segment(store.as_ref(), &tenant, index, &records).await;
+    }
+    let app = build_router(store, tokens(&[("acme-token", "acme")]));
+    let query = "SELECT ts, body FROM logs WHERE regexp_like(body, 'nowhere') LIMIT 5";
+    let (status, raw) = post(&app, Some("acme-token"), None, body(query)).await;
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_slice(&raw).expect("JSON body");
+    assert_eq!(value["data"]["rows"], serde_json::json!([]), "{value}");
+    let pruning = stats_object(&raw, &value, "pruning", PRUNING_KEYS);
+    assert_eq!(pruning["speculativeBudgetLifted"], 1, "{value}");
+    let figure = |key: &str| pruning[key].as_u64().expect("a count");
+    assert!((1..=8).contains(&figure("speculativeOpens")), "{value}");
+    assert!(
+        figure("speculativeOpenBytes") > figure("speculativeOpens"),
+        "{value}"
+    );
+    assert!(figure("speculativeWaits") < 40, "{value}");
 }
 
 /// The `samples` table has no column that can hold a native histogram, so a

@@ -508,6 +508,9 @@ struct Prefetch {
     /// When the open was issued: the start of this segment's `open_elapsed`.
     issued: Instant,
     open: PrefetchOpen,
+    /// The unit's admission on a scan under a speculative budget. After
+    /// `open`, so a dropped prefetch frees its bytes before its admission.
+    share: Option<AdmissionShare>,
 }
 
 enum PrefetchOpen {
@@ -555,19 +558,30 @@ pub(super) struct PrefetchPool {
 ///
 /// `cap` starts at the partition count, so before any narrowing a partition,
 /// which holds at most one current open, is always admitted at once.
-/// [`PrefetchPool::narrow`] lowers it to the number of siblings holding an
-/// open when one partition's retried open is refused; it never rises again.
-/// Waiters are admitted in arrival order, a narrowed partition first, so a
-/// sibling that finishes a segment cannot take the freed turn ahead of it.
+/// [`PrefetchPool::narrow`] lowers it when one partition's retried open is
+/// refused, to the number of siblings holding an open plus those
+/// [`Self::starting`] whose wait has not run out. Only the lift of a
+/// speculative budget raises it, back to the partition count
+/// ([`PrefetchPool::widen`]), and a later refusal lowers it again.
+/// Waiters are admitted in queue order. A narrowed partition goes first, so a
+/// sibling that finishes a segment cannot take the freed turn ahead of it,
+/// except that it goes behind the partitions counted as starting.
 /// A waiter whose own wait has passed its bound no longer holds up the
 /// waiters behind it: its consumer may have stopped polling it, and every
 /// sibling would otherwise pay the bound again at each of its segments.
 struct FanOut {
     cap: usize,
     holding: Vec<bool>,
+    /// The partitions a lifted speculative budget released that have not
+    /// taken a turn since: each has a unit to open, so a refused partition
+    /// queues behind them until their [`Self::deadlines`] pass.
+    starting: Vec<bool>,
     queue: VecDeque<usize>,
-    /// When each queued partition's wait reaches [`Self::wait`], set as it
-    /// joins the queue; `None` for a partition not queued.
+    /// When each partition's wait reaches [`Self::wait`]: set when it is
+    /// marked [`Self::starting`], when it asks for a turn and joins the queue,
+    /// and when it is refused. A starting partition that
+    /// [`PrefetchPool::narrow`] queues keeps the one it has. `None` for a
+    /// partition neither queued nor starting.
     deadlines: Vec<Option<tokio::time::Instant>>,
     wakers: Vec<Option<std::task::Waker>>,
     /// Bumped whenever a partition gives back an open it held
@@ -583,8 +597,8 @@ struct FanOut {
 
 /// What [`PrefetchPool::narrow`] decided for a refused retry.
 enum Narrowing {
-    /// Siblings hold opens: wait for one of them to finish, at most `cap`
-    /// partitions now holding one at a time.
+    /// Siblings hold opens, or are about to: wait for a turn, at most `cap`
+    /// partitions holding one at a time until a lift restores the cap.
     Wait { cap: usize },
     /// No sibling holds an open, but one stopped holding since the refused
     /// open was issued: retry at once.
@@ -611,6 +625,7 @@ impl PrefetchPool {
             fan_out: std::sync::Mutex::new(FanOut {
                 cap: partitions,
                 holding: vec![false; partitions],
+                starting: vec![false; partitions],
                 queue: VecDeque::new(),
                 deadlines: vec![None; partitions],
                 wakers: vec![None; partitions],
@@ -675,6 +690,7 @@ impl PrefetchPool {
             if held < f.cap && turn {
                 f.queue.retain(|&p| p != partition);
                 f.holding[partition] = true;
+                f.starting[partition] = false;
                 f.deadlines[partition] = None;
                 f.wakers[partition] = None;
                 if held + 1 < f.cap {
@@ -703,6 +719,9 @@ impl PrefetchPool {
         if let Some(h) = f.holding.get_mut(partition) {
             *h = true;
         }
+        if let Some(s) = f.starting.get_mut(partition) {
+            *s = false;
+        }
         if let Some(d) = f.deadlines.get_mut(partition) {
             *d = None;
         }
@@ -717,37 +736,90 @@ impl PrefetchPool {
         Ok(self.fan_out()?.releases)
     }
 
-    /// `partition`'s retried open was refused too. While a sibling holds a
-    /// current open, which it gives back when it finishes its segment, the
-    /// cap drops to the number of siblings holding one, `partition` stops
-    /// holding and goes to the front of the queue. `since` is
+    /// `partition`'s retried open was refused too. `since` is
     /// [`Self::releases`] when the refused open was issued.
+    ///
+    /// Partitions a lifted budget released that have taken no turn yet, and
+    /// whose wait has not run out, are about to open: `partition` gives up its
+    /// turn and goes behind all of them, and the cap drops to those plus the
+    /// siblings holding an open. It has to go behind: at the front it would be
+    /// admitted under that cap at once, and refused again, in one poll. It may
+    /// have held the only turn, so the waiters are woken here.
+    ///
+    /// With none of those, while a sibling holds an open, which it gives back
+    /// when it finishes its segment, the cap drops to the number of siblings
+    /// holding one and `partition` goes to the front of the queue. That leaves
+    /// no turn free, so [`Self::release_open`] is the wake.
+    ///
+    /// With no such sibling either, the open is retried or the refusal stands.
     fn narrow(&self, partition: usize, since: u64) -> DFResult<Narrowing> {
-        let mut f = self.fan_out()?;
-        let others = f
-            .holding
-            .iter()
-            .enumerate()
-            .filter(|&(p, h)| *h && p != partition)
-            .count();
-        if others == 0 {
-            return Ok(if f.releases == since {
-                Narrowing::Alone
+        let (cap, wake) = {
+            let mut f = self.fan_out()?;
+            let now = tokio::time::Instant::now();
+            let holding = f.holding.iter().enumerate();
+            let others = holding.filter(|&(p, h)| *h && p != partition).count();
+            let starting: Vec<usize> = f
+                .starting
+                .iter()
+                .zip(&f.deadlines)
+                .enumerate()
+                .filter(|&(p, (s, d))| *s && p != partition && d.is_some_and(|d| d > now))
+                .map(|(p, _)| p)
+                .collect();
+            if starting.is_empty() && others == 0 {
+                return Ok(if f.releases != since {
+                    Narrowing::Retry
+                } else {
+                    Narrowing::Alone
+                });
+            }
+            if let Some(h) = f.holding.get_mut(partition) {
+                *h = false;
+            }
+            f.queue.retain(|&p| p != partition);
+            f.cap = f.cap.min(others + starting.len());
+            let mut wake = Vec::new();
+            if starting.is_empty() {
+                f.queue.push_front(partition);
             } else {
-                Narrowing::Retry
-            });
-        }
-        f.cap = f.cap.min(others);
-        if let Some(h) = f.holding.get_mut(partition) {
-            *h = false;
-        }
-        f.queue.retain(|&p| p != partition);
-        f.queue.push_front(partition);
+                for p in starting {
+                    if !f.queue.contains(&p) {
+                        f.queue.push_back(p);
+                    }
+                }
+                f.queue.push_back(partition);
+                wake.extend(f.wakers.iter_mut().filter_map(Option::take));
+            }
+            let deadline = now + f.wait;
+            if let Some(d) = f.deadlines.get_mut(partition) {
+                *d = Some(deadline);
+            }
+            (f.cap, wake)
+        };
+        wake.into_iter().for_each(std::task::Waker::wake);
+        Ok(Narrowing::Wait { cap })
+    }
+
+    /// A speculative budget was lifted: restores the cap to the partition
+    /// count, marks the `starting` partitions, which waited for an admission
+    /// and hold no turn, starts their wait, and returns the wakers of the
+    /// partitions waiting for a turn.
+    pub(super) fn widen(&self, starting: &BTreeSet<usize>) -> Vec<std::task::Waker> {
+        let mut f = self
+            .fan_out
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f.cap = f.holding.len();
         let deadline = tokio::time::Instant::now() + f.wait;
-        if let Some(d) = f.deadlines.get_mut(partition) {
-            *d = Some(deadline);
+        for &partition in starting {
+            if let Some(s) = f.starting.get_mut(partition) {
+                *s = true;
+            }
+            if let Some(d) = f.deadlines.get_mut(partition) {
+                *d = Some(deadline);
+            }
         }
-        Ok(Narrowing::Wait { cap: f.cap })
+        f.wakers.iter_mut().filter_map(Option::take).collect()
     }
 
     /// `partition` gives back its turn and leaves the queue, waking every
@@ -765,6 +837,9 @@ impl PrefetchPool {
                 .holding
                 .get_mut(partition)
                 .is_some_and(|h| std::mem::replace(h, false));
+            if let Some(s) = f.starting.get_mut(partition) {
+                *s = false;
+            }
             if let Some(d) = f.deadlines.get_mut(partition) {
                 *d = None;
             }
@@ -821,15 +896,22 @@ impl PrefetchPool {
     /// prefetch of every partition, one slot at a time in index order:
     /// each is popped from the back and its segment pushed on the front of
     /// that slot's `handed_back`, so owned order is kept. Dropping a
-    /// prefetch releases its fetch reservations before this returns.
+    /// prefetch releases its fetch reservations before this returns, and
+    /// its speculative admission, which its segment takes again at its turn.
     /// Returns how many were dropped.
     fn revoke_all(&self) -> DFResult<usize> {
         self.off.store(true, Ordering::SeqCst);
         let mut dropped = 0;
+        // Declared before the slot guard, so returned after it is released.
+        let mut shares = Vec::new();
         for partition in 0..self.slots.len() {
             let mut slot = self.slot(partition)?;
-            while let Some(Prefetch { owned, open, .. }) = slot.prefetched.pop_back() {
+            while let Some(Prefetch {
+                owned, open, share, ..
+            }) = slot.prefetched.pop_back()
+            {
                 drop(open);
+                shares.push(share);
                 slot.handed_back.push_front(owned);
                 dropped += 1;
             }
@@ -842,11 +924,12 @@ impl PrefetchPool {
     /// rather than leaving its prefetches' bytes reserved.
     fn clear(&self, partition: usize) {
         if let Some(slot) = self.slots.get(partition) {
-            let mut slot = slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            slot.prefetched.clear();
-            slot.handed_back.clear();
+            let left = std::mem::take(
+                &mut *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            drop(left);
         }
         self.release_open(partition);
     }
@@ -861,6 +944,18 @@ impl PrefetchPool {
         }
     }
 }
+
+/// A unit a partition under a speculative budget has taken and not opened.
+pub(super) struct NextUnit {
+    owned: OwnedSeg,
+    /// Whether it needs no admission any more: it has one, the budget was
+    /// lifted, or it is a planned unit, which the budget does not bind.
+    admitted: bool,
+}
+
+/// What a partition opens next: the prefetched open whose turn has come, or
+/// the unit to open now. Neither, when it is done.
+type TakenUnit = (Option<Prefetch>, Option<OwnedSeg>);
 
 /// Which open [`LogScanStream::on_open_refused`] retries.
 #[derive(Clone, Copy)]
@@ -1411,6 +1506,10 @@ impl LogScanStream {
     /// decided: the skipped partition's waker is registered with the route,
     /// and [`Self::resume_read_ahead`] tops up after the decision wakes it.
     /// Once the decision is whole objects there is no ranged head to claim.
+    ///
+    /// Under a speculative budget each claim takes its admission first. One
+    /// the budget has no room for is held back, and [`Self::resume_read_ahead`]
+    /// tops up once the lift wakes the partition.
     fn top_up_prefetch(&mut self, cx: &mut Context<'_>) -> DFResult<()> {
         self.read_ahead_held = false;
         if !self.current_by_chunk || self.prefetch_pool.is_off() {
@@ -1439,6 +1538,18 @@ impl LogScanStream {
                 if self.prefetch_pool.is_off() || slot.prefetched.len() + 1 >= self.prefetch_share {
                     break;
                 }
+                let share = match (&self.admission, self.work.front()) {
+                    (Some(admission), Some(next)) => {
+                        match admission.poll_read_ahead(self.partition, next.seg.object_size, cx) {
+                            Poll::Ready(share) => share,
+                            Poll::Pending => {
+                                self.read_ahead_held = true;
+                                break;
+                            }
+                        }
+                    }
+                    _ => None,
+                };
                 let next = match self.work.pop_front() {
                     Some(next) => Some(next),
                     None => match (self.queue.as_ref(), self.round.as_ref()) {
@@ -1464,6 +1575,7 @@ impl LogScanStream {
                     owned: next,
                     issued: Instant::now(),
                     open: PrefetchOpen::InFlight(open),
+                    share,
                 });
                 ordinal
             };
@@ -1488,7 +1600,8 @@ impl LogScanStream {
     }
 
     /// Tops up read-ahead behind a segment already being drained, when an
-    /// earlier top-up was skipped because the drain's route was undecided.
+    /// earlier top-up was skipped because the drain's route was undecided or
+    /// the speculative budget had no room.
     /// An open still pending is topped up by its own poll, after it.
     fn resume_read_ahead(&mut self, cx: &mut Context<'_>) -> DFResult<()> {
         let draining = matches!(
@@ -1600,6 +1713,98 @@ impl LogScanStream {
         Ok(!(slot.prefetched.is_empty() && slot.handed_back.is_empty()))
     }
 
+    /// The next unit of a scan under no speculative budget: a prefetched
+    /// open whose turn has come, or a unit to open now, or neither when the
+    /// partition is done.
+    fn poll_next_unit(&mut self, cx: &mut Context<'_>) -> DFResult<Poll<TakenUnit>> {
+        // A fast-path segment is opened on a turn of the statement's fan-out
+        // (issue #3899), granted at once unless a refused open narrowed it.
+        if self.fast_whole_segment {
+            // The fast path usually never enters `Planning`, so a full drain
+            // publishes its queue at its first take.
+            self.publish_drain_queue();
+            if self.has_owned_next()? && self.poll_turn(cx)?.is_pending() {
+                return Ok(Poll::Pending);
+            }
+        }
+        if let Some(prefetch) = self.take_next_prefetch()? {
+            return Ok(Poll::Ready((Some(prefetch), None)));
+        }
+        Ok(Poll::Ready((None, self.take_unit())))
+    }
+
+    /// [`Self::poll_next_unit`] under a speculative budget: the unit first,
+    /// then its admission, then the turn, so a partition waiting for an
+    /// admission holds no turn a refused open could wait for. The unit it
+    /// took stays its own in [`Self::next_unit`] while it waits. A
+    /// prefetched open has its admission and stays in its slot, where a
+    /// revocation reaches it, until the turn.
+    fn poll_admitted_unit(&mut self, cx: &mut Context<'_>) -> DFResult<Poll<TakenUnit>> {
+        loop {
+            self.reclaim_handed_back()?;
+            if self.next_unit.is_none()
+                && self
+                    .prefetch_pool
+                    .slot(self.partition)?
+                    .prefetched
+                    .is_empty()
+            {
+                let Some(owned) = self.take_unit() else {
+                    return Ok(Poll::Ready((None, None)));
+                };
+                let admitted = !(self.fast_whole_segment || owned.unplanned);
+                self.next_unit = Some(NextUnit { owned, admitted });
+            }
+            if let (Some(unit), Some(admission)) = (&mut self.next_unit, &self.admission)
+                && !unit.admitted
+            {
+                match admission.poll_admit(self.partition, unit.owned.seg.object_size, cx) {
+                    Poll::Ready(share) => {
+                        unit.admitted = true;
+                        self.current_share = share;
+                    }
+                    Poll::Pending => return Ok(Poll::Pending),
+                }
+            }
+            if self.fast_whole_segment && self.poll_turn(cx)?.is_pending() {
+                return Ok(Poll::Pending);
+            }
+            if let Some(unit) = self.next_unit.take() {
+                return Ok(Poll::Ready((None, Some(unit.owned))));
+            }
+            if let Some(prefetch) = self.take_next_prefetch()? {
+                return Ok(Poll::Ready((Some(prefetch), None)));
+            }
+            // A sibling's refused open revoked the prefetch during the wait
+            // for the turn. Its segment needs an admission again, which is
+            // not waited for with a turn held.
+            self.prefetch_pool.release_open(self.partition);
+        }
+    }
+
+    /// The next unit of this partition's work, or of the shared queue.
+    fn take_unit(&mut self) -> Option<OwnedSeg> {
+        match self.work.pop_front() {
+            Some(owned) => Some(owned),
+            None => self.queue.as_ref().and_then(|queue| queue.take_next()),
+        }
+    }
+
+    /// Waits for this partition's turn to open a fast-path segment. A wait
+    /// that runs out admits it anyway: it was not refused, and its open meets
+    /// the budget as any open does.
+    fn poll_turn(&mut self, cx: &mut Context<'_>) -> DFResult<Poll<()>> {
+        Ok(match self.poll_admission(cx)? {
+            Poll::Ready(turn) => {
+                if !turn {
+                    self.prefetch_pool.force_admit(self.partition)?;
+                }
+                Poll::Ready(())
+            }
+            Poll::Pending => Poll::Pending,
+        })
+    }
+
     /// Handles a refused current open on the whole-segment fast path: a first
     /// open, a consumed prefetch ([`Reopen::Fast`]), or the `attrs_raw`
     /// row-path reopen ([`Reopen::Rows`]).
@@ -1620,19 +1825,28 @@ impl LogScanStream {
     /// sibling partitions still hold current opens (issue #3899): their
     /// bytes come back as each finishes its segment. The statement's fan-out
     /// is then narrowed ([`PrefetchPool::narrow`]): at most as many
-    /// partitions as held an open at that moment hold one at a time from
-    /// then on, and this partition waits, at the front of the queue, for the
-    /// next turn ([`LogScanState::Narrowed`]) before it issues the open
-    /// again. Only the order and concurrency of the opens change, never what
-    /// they read. When no sibling holds an open, the retry is issued again
-    /// at once if one finished since the refused open was issued, and
-    /// otherwise the refusal is returned.
+    /// partitions as held an open at that moment hold one at a time, until
+    /// the lift of a speculative budget restores the partition count, and
+    /// this partition waits, at the front of the queue, for the next turn
+    /// ([`LogScanState::Narrowed`]) before it issues the open again. Only the
+    /// order and concurrency of the opens change, never what they read. When
+    /// no sibling holds an open, the retry is issued again at once if one
+    /// finished since the refused open was issued. Failing that, partitions
+    /// waiting for a speculative admission get one by the lift of the budget.
+    /// While partitions a lift released have yet to take a turn, and their
+    /// wait is within [`NARROWED_ADMISSION_WAIT`], this partition queues
+    /// behind them instead and they count beside the holders. Otherwise the
+    /// refusal is returned.
     ///
     /// The property this gives: within one statement a current open (a first
     /// open, a consumed prefetch, or the `attrs_raw` reopen) is reported
     /// refused only when the budget refused it while no other partition of
-    /// the statement held a current open or a prefetch, or when its narrowed
-    /// turn did not come within [`NARROWED_ADMISSION_WAIT`]. Across
+    /// the statement held a current open or a prefetch and none was waiting
+    /// for a speculative admission or, within its bound, for its first turn
+    /// after the lift, or when its narrowed turn did not come within
+    /// [`NARROWED_ADMISSION_WAIT`]. One case is not covered: a sibling that
+    /// held the bytes, was refused too and stopped holding before this
+    /// refusal was handled is not seen as a release. Across
     /// statements the budget stays fail-fast: another statement's opens can
     /// hold the bytes, and that refusal is typed and reported like any
     /// contended reservation.
@@ -1669,10 +1883,18 @@ impl LogScanStream {
         if self.current_seg.is_none() {
             return Err(e);
         }
-        match self
+        let mut narrowing = self
             .prefetch_pool
-            .narrow(self.partition, self.retry_releases)?
-        {
+            .narrow(self.partition, self.retry_releases)?;
+        // Under a speculative budget few partitions hold a turn, so the
+        // siblings to wait for may be the ones waiting for an admission.
+        if let (Narrowing::Alone, Some(admission)) = (&narrowing, &self.admission) {
+            admission.lift_for_waiters(&self.prefetch_pool);
+            narrowing = self
+                .prefetch_pool
+                .narrow(self.partition, self.retry_releases)?;
+        }
+        match narrowing {
             Narrowing::Alone => Err(e),
             Narrowing::Retry => self.reissue(reopen),
             Narrowing::Wait { cap } => {
@@ -2175,6 +2397,15 @@ impl LogScanStream {
         if self.fast_whole_segment {
             self.prefetch_pool.release_open(self.partition);
         }
+        // The lift goes before the share: a waiter this unit's return let in
+        // would be counted against a budget that no longer applies.
+        if let Some(admission) = &self.admission {
+            let fan_out = self
+                .fast_whole_segment
+                .then_some(self.prefetch_pool.as_ref());
+            admission.unit_exhausted(fan_out);
+        }
+        self.current_share = None;
         lock_str_values(&self.str_values).retain_live();
     }
 
@@ -2216,10 +2447,24 @@ impl LogScanStream {
         self.work.clear();
         self.queue = None;
         self.round = None;
-        self.prefetch_pool.clear(self.partition);
+        self.leave_statement();
         self.release_block();
         self.resident.free();
         self.release_str_values();
+    }
+
+    /// Leaves the statement's fan-out and the scan's speculative budget, on
+    /// every way out of the stream. The wait for an admission ends first, so
+    /// a lift cannot mark this partition as starting once its turn is given
+    /// back, and the share goes back last, after the fetch reservations.
+    fn leave_statement(&mut self) {
+        if let Some(admission) = &self.admission {
+            admission.leave(self.partition);
+        }
+        self.prefetch_pool.clear(self.partition);
+        self.next_unit = None;
+        self.current_share = None;
+        self.admission = None;
     }
 
     /// Abandon the stream on error, releasing everything the scan still holds.
@@ -2231,7 +2476,7 @@ impl LogScanStream {
         self.work.clear();
         self.queue = None;
         self.round = None;
-        self.prefetch_pool.clear(self.partition);
+        self.leave_statement();
         self.release_block();
         self.resident.free();
         self.release_str_values();
@@ -2296,7 +2541,7 @@ impl Drop for LogScanStream {
         // The open's fetch reservations go before the fan-out turn does.
         self.state = LogScanState::Done;
         self.current_dirs = None;
-        self.prefetch_pool.clear(self.partition);
+        self.leave_statement();
         self.prefetch_pool.unregister(self.partition);
     }
 }
@@ -2338,6 +2583,9 @@ impl LogScanStream {
                             _ => batch,
                         };
                         this.rows_emitted += batch.num_rows();
+                        if let Some(admission) = &this.admission {
+                            admission.emitted(batch.num_rows());
+                        }
                         Poll::Ready(Some(Ok(batch)))
                     }
                     Err(e) => this.fail(e),
@@ -2422,35 +2670,18 @@ impl LogScanStream {
                     Poll::Pending => return Poll::Pending,
                 },
                 LogScanState::NextSegment => {
-                    // A fast-path segment is opened on a turn of the
-                    // statement's fan-out (issue #3899), granted at once
-                    // unless a refused open narrowed it. A wait that runs
-                    // out admits this partition anyway: it was not refused,
-                    // and its open meets the budget as any open does.
-                    if this.fast_whole_segment {
-                        // The fast path usually never enters `Planning`, so
-                        // a full drain publishes its queue at its first take.
-                        this.publish_drain_queue();
-                        let next = match this.has_owned_next() {
-                            Ok(next) => next,
+                    let (prefetch, next) = if this.admission.is_some() {
+                        match this.poll_admitted_unit(cx) {
+                            Ok(Poll::Ready(taken)) => taken,
+                            Ok(Poll::Pending) => return Poll::Pending,
                             Err(e) => return this.fail(e),
-                        };
-                        if next {
-                            match this.poll_admission(cx) {
-                                Ok(Poll::Ready(true)) => {}
-                                Ok(Poll::Ready(false)) => {
-                                    if let Err(e) = this.prefetch_pool.force_admit(this.partition) {
-                                        return this.fail(e);
-                                    }
-                                }
-                                Ok(Poll::Pending) => return Poll::Pending,
-                                Err(e) => return this.fail(e),
-                            }
                         }
-                    }
-                    let prefetch = match this.take_next_prefetch() {
-                        Ok(prefetch) => prefetch,
-                        Err(e) => return this.fail(e),
+                    } else {
+                        match this.poll_next_unit(cx) {
+                            Ok(Poll::Ready(taken)) => taken,
+                            Ok(Poll::Pending) => return Poll::Pending,
+                            Err(e) => return this.fail(e),
+                        }
                     };
                     // The next owned segment's open was issued ahead of its
                     // turn (ADR-2414 decision A2). Everything the sequential
@@ -2464,8 +2695,10 @@ impl LogScanStream {
                             },
                         issued,
                         open,
+                        share,
                     }) = prefetch
                     {
+                        this.current_share = share;
                         this.unit_rows = rows;
                         this.unit_rows_base = this.blocks.rows_consumed.value();
                         this.threshold_unit_undecoded = false;
@@ -2525,10 +2758,6 @@ impl LogScanStream {
                         }
                         continue;
                     }
-                    let next = match this.work.pop_front() {
-                        Some(owned) => Some(owned),
-                        None => this.queue.as_ref().and_then(|queue| queue.take_next()),
-                    };
                     match next {
                         Some(owned) => {
                             // ADR-5173 decision 2: a unit whose own pair the
@@ -3254,6 +3483,10 @@ mod coverage_verdict_tests;
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
+mod tests;
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
 mod fast_path_prefetch_tests {
     //! ADR-2414 decision A2: on the ranged whole-segment fast path a partition
     //! issues its next owned segments' opens while the current one opens and
@@ -3326,7 +3559,7 @@ mod fast_path_prefetch_tests {
         writer.finish().expect("finish")
     }
 
-    fn key(seq: usize) -> String {
+    pub(super) fn key(seq: usize) -> String {
         format!("t/pf{seq}.rlog")
     }
 
@@ -3345,7 +3578,7 @@ mod fast_path_prefetch_tests {
     }
 
     /// [`fixture_with_faults`] with `count` segments instead of `SEGMENTS`.
-    async fn fixture_of(
+    pub(super) async fn fixture_of(
         count: usize,
         overflow: Option<usize>,
         faults: FaultPlan,
@@ -3457,7 +3690,10 @@ mod fast_path_prefetch_tests {
 
     /// The fetcher [`exec`] scans with: `permits` GET permits, every segment
     /// routed ranged.
-    fn ranged_fetcher(store: &Arc<FaultStore<MemoryStore>>, permits: usize) -> LogSegmentFetcher {
+    pub(super) fn ranged_fetcher(
+        store: &Arc<FaultStore<MemoryStore>>,
+        permits: usize,
+    ) -> LogSegmentFetcher {
         let store = Arc::clone(store) as Arc<dyn ObjectStoreBackend>;
         LogSegmentFetcher::new(Arc::clone(&store))
             .with_block_range(
@@ -3470,7 +3706,7 @@ mod fast_path_prefetch_tests {
     }
 
     /// [`exec`] over a caller-built fetcher.
-    fn exec_with(
+    pub(super) fn exec_with(
         fetcher: LogSegmentFetcher,
         segments: &[SegmentRef],
         partitions: usize,
@@ -3495,7 +3731,7 @@ mod fast_path_prefetch_tests {
         .with_segment_timing(true)
     }
 
-    fn timestamps(batches: &[RecordBatch]) -> Vec<i64> {
+    pub(super) fn timestamps(batches: &[RecordBatch]) -> Vec<i64> {
         batches
             .iter()
             .flat_map(|b| {
@@ -3509,7 +3745,7 @@ mod fast_path_prefetch_tests {
             .collect()
     }
 
-    fn metric_total(plan: &dyn ExecutionPlan, name: &str) -> usize {
+    pub(super) fn metric_total(plan: &dyn ExecutionPlan, name: &str) -> usize {
         plan.metrics()
             .expect("metrics")
             .iter()
@@ -3547,7 +3783,7 @@ mod fast_path_prefetch_tests {
     }
 
     /// Releases every held call until the task it is spawned beside ends.
-    fn release_all(gate: GateHandle) -> tokio::task::JoinHandle<()> {
+    pub(super) fn release_all(gate: GateHandle) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             loop {
                 gate.wait_until_held(1).await;
@@ -4096,7 +4332,7 @@ mod fast_path_prefetch_tests {
     }
 
     /// The fixture's rows for `segments`, in that order.
-    fn rows_of(segments: &[usize]) -> Vec<i64> {
+    pub(super) fn rows_of(segments: &[usize]) -> Vec<i64> {
         segments
             .iter()
             .flat_map(|&s| (0..BLOCKS).map(move |j| s as i64 * SPAN + j))
@@ -4384,7 +4620,7 @@ mod fast_path_prefetch_tests {
     }
 
     /// The smallest budget the one-partition pipeline-off run completes in.
-    async fn fits_1() -> u64 {
+    pub(super) async fn fits_1() -> u64 {
         fits_with(1, None, Drive::Order(vec![0])).await
     }
 
