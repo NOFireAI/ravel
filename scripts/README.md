@@ -160,7 +160,7 @@ connection, a pushed-but-broken main).
 - `scripts/bench-s3-compare.py --envelope FILE --report FILE`: compares one
   `bench_report` run on real S3 with `bench/baselines/s3-envelope.json`, a
   range over five runs. The weekly `bench-s3` job runs it, and its exit code
-  is the job's. Of its 17 figures, three must equal the envelope and seven
+  is the job's. Of its 17 figures, two must equal the envelope and eight
   request and byte counts must lie between 10% below its min and 10% above its
   max; one of these ten that is outside its band, zero, missing or present
   twice exits 1 with an `::error::` line. The seven latency figures have an

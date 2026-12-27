@@ -7,20 +7,23 @@ Usage:
 
 Band reasoning: the five runs the envelope summarises were taken at the same
 load point on a shared hosted runner, and their latency figures disagree. As
-how far the envelope max sits above its min: strict-ack p50 by 40 percent,
-strict-ack p99 by 29 percent, warm p50 by 39 percent and cold p50 by 53
+how far the envelope max sits above its min: strict-ack p50 by 34 percent,
+strict-ack p99 by 45 percent, warm p50 by 49 percent and cold p50 by 54
 percent. A latency figure therefore warns only past the envelope max plus 25
 percent, and it is advisory: it is printed and annotated, and does not change
-the exit code (ADR-0070 decision 3, as amended on 2026-12-27). Request and byte counts are not timings, but they move between runs
-too: GET spans 47,205 to 78,279, by 66 percent, stepping up between the
-2026-09-21 and 2026-09-28 runs (one of the envelope's unexplained items), and
-bytes read by 10 percent. They have to lie between COUNT_LOWER_BAND_PCT below
+the exit code (ADR-0070 decision 3, as amended on 2026-12-27). Request and
+byte counts are not timings, but they move between runs too: PUT spans 144 to
+152 and GET spans 101,659 to 112,825, which is PUT by 6 percent, GET by 11
+percent and bytes read by 4 percent. A run with more PUTs has more GETs: the
+largest rise in GET from one run to the next, between runs 52137062592 and
+52138843618, is where PUT goes from 144 to 152 (both are among the envelope's
+unexplained items). All of them have to lie between COUNT_LOWER_BAND_PCT below
 the envelope min and the max plus 10 percent, and so do the billed attempt
-counts (put_attempts, get_attempts, list_attempts), which
-S3 charges on and which a retry regression moves while the call counts stay
-put. PUTs, accepted points and matched series, identical across every run, must
-equal the envelope exactly. An exact, count or byte figure that is outside its
-band, missing from the report, or present twice in it fails the comparison.
+counts (put_attempts, get_attempts, list_attempts), which S3 charges on and
+which a retry regression moves while the call counts stay put. Accepted points
+and matched series, identical across every run, must equal the envelope
+exactly. An exact, count or byte figure that is outside its band, missing from
+the report, or present twice in it fails the comparison.
 
 This is a separate script from bench-compare.py, not a mode of it: that tool
 compares criterion point estimates with one symmetric threshold, while this one
@@ -39,22 +42,15 @@ import sys
 
 LATENCY_BAND_PCT = 25.0
 # The two bounds of a count or byte figure, each measured from the same source:
-# the envelope's min and max over its five real-S3 runs of 2026-09-07 to
-# 2026-10-05. The upper bound is this far above the max.
+# the min and max over the five real-S3 runs the committed envelope
+# summarises. The upper bound is this far above the max.
 COUNT_BAND_PCT = 10.0
 # The lower bound is this far below the min. The min and max are measured, on
 # those runs. The two margins are a choice and rest on no measurement: the
 # upper one predates this script's exit code, the lower one mirrors it.
 #
-# Predicted, not measured: the first weekly run after this change has six
-# figures outside their bands: PUT, GET, LIST and their three attempt counts,
-# which are blocking too and are no lower than the calls. PUT was 150 on
-# 2026-12-21 against an exact 128. GET was 95,472 against an upper bound of
-# about 86,100. LIST was 50,160, and the harness's second visibility check (per
-# receipt) adds a predicted 12,500, which passes the upper bound of 55,176. The
-# envelope is recorded again from five runs after this change, as
-# bench/baselines/README.md describes, so the weekly job is expected to stay
-# red until those five exist (pre-registered on issue #5559).
+# PUT is a count and not an exact figure because it differs between runs at
+# one load point, so no single value is the right one to require.
 COUNT_LOWER_BAND_PCT = 10.0
 
 # The kinds whose figures decide the exit code.
@@ -78,7 +74,7 @@ FIGURES = (
      ("warm_latency_ms", "p99"), "latency"),
     ("query.cold_latency_ms.p50", ("query", "cold_latency_ms", "p50"),
      ("cold_latency_ms_p50",), "latency"),
-    ("s3_requests.put", ("s3_requests", "put"), ("s3_requests", "put"), "exact"),
+    ("s3_requests.put", ("s3_requests", "put"), ("s3_requests", "put"), "count"),
     ("s3_requests.get", ("s3_requests", "get"), ("s3_requests", "get"), "count"),
     ("s3_requests.list", ("s3_requests", "list"), ("s3_requests", "list"), "count"),
     ("s3_requests.put_attempts", ("s3_requests", "put_attempts"),

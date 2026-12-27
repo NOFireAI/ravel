@@ -9,6 +9,7 @@ path.
 import copy
 import importlib.util
 import json
+import math
 import os
 import re
 import subprocess
@@ -143,12 +144,22 @@ class CommittedEnvelope(unittest.TestCase):
     def test_summariser_refuses_an_exact_figure_that_varies(self):
         doc = _envelope_doc()
         runs = copy.deepcopy(doc["runs"])
-        runs[-1]["s3_requests"]["put"] += 1
+        runs[-1]["matched_series"] += 1
         with self.assertRaises(s3_envelope.InputError) as caught:
             s3_envelope.build_document(doc["environment"], runs, doc["_meta"]["runs_on"], [])
-        self.assertIn("s3_requests.put", str(caught.exception))
+        self.assertIn("query.matched_series", str(caught.exception))
         built = s3_envelope.build_document(doc["environment"], doc["runs"], doc["_meta"]["runs_on"], [])
         self.assertEqual(built["envelope"], doc["envelope"])
+
+    def test_summariser_takes_a_put_count_that_varies(self):
+        doc = _envelope_doc()
+        runs = copy.deepcopy(doc["runs"])
+        highest = doc["envelope"]["s3_requests.put"]["max"] + 1
+        runs[-1]["s3_requests"]["put"] = highest
+        built = s3_envelope.build_document(doc["environment"], runs, doc["_meta"]["runs_on"], [])
+        self.assertEqual(built["envelope"]["s3_requests.put"]["max"], highest)
+        self.assertIn("PUT, GET, LIST", built["_meta"]["bands"])
+        self.assertIn("accepted points and matched series must equal", built["_meta"]["bands"])
 
     def test_exact_figures_are_identical_across_every_run(self):
         doc = _envelope_doc()
@@ -157,8 +168,11 @@ class CommittedEnvelope(unittest.TestCase):
                 self.assertEqual(doc["envelope"][name]["min"], doc["envelope"][name]["max"], name)
         self.assertEqual(
             sorted(n for n, _r, _p, k in bench_s3_compare.FIGURES if k == "exact"),
-            ["ingest.accepted_points", "query.matched_series", "s3_requests.put"],
+            ["ingest.accepted_points", "query.matched_series"],
         )
+        kinds = {n: k for n, _r, _p, k in bench_s3_compare.FIGURES}
+        self.assertEqual(kinds["s3_requests.put"], "count")
+        self.assertEqual(list(kinds.values()).count("count"), 8)
 
     def test_envelope_workload_keys_match_the_report_struct(self):
         # The compare refuses on any workload key one side has and the other
@@ -298,8 +312,46 @@ class Compare(unittest.TestCase):
         self.assertIn("OUTSIDE", line)
         self.assertIn("==", line)
 
-    def test_put_off_by_one_fails_its_exact_check(self):
-        self._assert_exact_off_by_one("s3_requests", "put", "s3_requests.put")
+    def _run_with_put(self, put):
+        report = _latest_report()
+        # put_attempts keeps the in-band value: the compare must read `put`.
+        report["s3_requests"]["put"] = put
+        return _run(report)
+
+    def _assert_put_outside(self, put):
+        res = self._run_with_put(put)
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertEqual(_failed_figures(res.stdout), ["s3_requests.put"])
+        self.assertEqual(_warned(res.stdout), [])
+        line = [l for l in res.stdout.splitlines() if l.startswith("s3_requests.put:")][0]
+        self.assertIn("OUTSIDE", line)
+        self.assertIn(f">= min -{bench_s3_compare.COUNT_LOWER_BAND_PCT:g}%", line)
+        self.assertNotIn("==", line)
+
+    def test_put_inside_its_band_passes(self):
+        band = _envelope_doc()["envelope"]["s3_requests.put"]
+        # The runs disagree on PUT, and a value none of them had is inside the
+        # band too, on either side of the range.
+        self.assertLess(band["min"], band["max"])
+        inside = (band["min"], band["max"], band["min"] + 1,
+                  math.ceil(band["min"] * 0.91), int(band["max"] * 1.09))
+        self.assertLess(inside[3], band["min"])
+        self.assertGreater(inside[4], band["max"])
+        for put in inside:
+            res = self._run_with_put(put)
+            self.assertEqual(res.returncode, 0, (put, res.stdout))
+            self.assertEqual(_failed_figures(res.stdout), [], put)
+
+    def test_put_above_the_max_plus_its_margin_fails_on_exactly_it(self):
+        hi = _envelope_doc()["envelope"]["s3_requests.put"]["max"]
+        self._assert_put_outside(int(hi * 1.11) + 1)
+
+    def test_put_below_the_min_less_its_margin_fails_on_exactly_it(self):
+        lo = _envelope_doc()["envelope"]["s3_requests.put"]["min"]
+        self._assert_put_outside(int(lo * 0.89))
+
+    def test_put_zero_fails_on_exactly_it(self):
+        self._assert_put_outside(0)
 
     def test_accepted_points_off_by_one_fails_its_exact_check(self):
         self._assert_exact_off_by_one("ingest", "accepted_points", "ingest.accepted_points")
@@ -384,10 +436,11 @@ class GuideQuotesTheEnvelope(unittest.TestCase):
         self.assertIn(doc["environment"]["region"], section)
         for run in doc["runs"]:
             self.assertIn(run["scheduled"], section)
+            self.assertIn(str(run["run_id"]), section)
         flat = " ".join(section.split())
         self.assertIn(f"`{doc['_meta']['load_point']}`", flat)
         self.assertIn(f"{doc['environment']['max_flush_delay_ms']} ms flush delay", flat)
-        self.assertIn(f"{len(doc['runs'])} scheduled runs", flat.replace("five", "5"))
+        self.assertIn(f"over {len(doc['runs'])} runs", flat.replace("five", "5"))
         p50 = doc["envelope"]["ingest.strict_ack_latency_ms.p50"]
         spread = round((p50["max"] / p50["min"] - 1.0) * 100)
         self.assertIn(f"up to {spread} percent on strict-ack p50", " ".join(section.split()))
@@ -410,7 +463,8 @@ class PercentagesQuoteTheEnvelope(unittest.TestCase):
         ("strict-ack p99 by {} percent", "ingest.strict_ack_latency_ms.p99"),
         ("warm p50 by {} percent", "query.warm_latency_ms.p50"),
         ("cold p50 by {} percent", "query.cold_latency_ms.p50"),
-        ("by {} percent, stepping up", "s3_requests.get"),
+        ("PUT by {} percent", "s3_requests.put"),
+        ("GET by {} percent", "s3_requests.get"),
         ("bytes read by {} percent", "bytes.read"),
     )
 
@@ -433,19 +487,35 @@ class PercentagesQuoteTheEnvelope(unittest.TestCase):
             phrase = template.format(_spread_pct(env, name))
             self.assertIn(phrase, flat, name)
             known.append(phrase)
+        put = env["s3_requests.put"]
         get = env["s3_requests.get"]
+        self.assertIn(f"PUT spans {put['min']:,} to {put['max']:,}", flat)
         self.assertIn(f"GET spans {get['min']:,} to {get['max']:,}", flat)
         self._assert_only_known_percentages(flat, known)
 
-    def test_docstring_step_dates_are_where_get_steps(self):
+    def test_docstring_names_the_runs_where_get_rises_most(self):
+        # The runs can share a date, so the docstring names them by run id.
         doc = _envelope_doc()
         flat = " ".join(bench_s3_compare.__doc__.split())
         runs = doc["runs"]
+        self.assertEqual([r["run_id"] for r in runs], sorted(r["run_id"] for r in runs))
         jumps = [(runs[i + 1]["s3_requests"]["get"] - runs[i]["s3_requests"]["get"], i)
                  for i in range(len(runs) - 1)]
-        _, i = max(jumps)
-        self.assertIn(f"between the {runs[i]['scheduled']} and {runs[i + 1]['scheduled']} runs",
-                      flat)
+        rise, i = max(jumps)
+        self.assertGreater(rise, 0)
+        before, after = runs[i]["s3_requests"]["put"], runs[i + 1]["s3_requests"]["put"]
+        self.assertIn(
+            f"between runs {runs[i]['run_id']} and {runs[i + 1]['run_id']}, "
+            f"is where PUT goes from {before} to {after}", flat)
+
+    def test_docstring_claim_that_more_puts_mean_more_gets_holds(self):
+        flat = " ".join(bench_s3_compare.__doc__.split())
+        self.assertIn("A run with more PUTs has more GETs", flat)
+        runs = [r["s3_requests"] for r in _envelope_doc()["runs"]]
+        pairs = [(a, b) for a in runs for b in runs if a["put"] < b["put"]]
+        self.assertTrue(pairs)
+        for a, b in pairs:
+            self.assertLess(a["get"], b["get"], (a, b))
 
     def test_readme_percentages_are_the_band_constants(self):
         with open(os.path.join(_ROOT, "bench", "baselines", "README.md"),
