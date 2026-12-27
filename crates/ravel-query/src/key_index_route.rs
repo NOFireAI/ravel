@@ -52,12 +52,13 @@ use ravel_catalog::{
     select_key_index_slice, tallied_get,
 };
 use ravel_codec::key_idx::{Key8, KeyType};
+use ravel_object_store::get_latency::InGetPhase;
 use ravel_object_store::{GetRange, ObjectStoreBackend};
 use ravel_proto::catalog::v1::SnapshotKeyIndexLeafRef;
 use ravel_types::accounting::{AccountedOp, QueryAccounting};
 use ravel_types::{Signal, TenantHash};
 
-use crate::phase_accounting::PhaseAccounting;
+use crate::phase_accounting::{PhaseAccounting, QueryPhase};
 use crate::span_fetcher::SpanSegmentFetcher;
 use crate::{DEFAULT_LOG_WHOLE_OBJECT_THRESHOLD, LogSegmentFetcher};
 
@@ -268,7 +269,8 @@ impl LeafRangeReader for StoreLeafReader {
             let got = tallied_get(
                 accounting,
                 self.store
-                    .get(&leaf.key, GetRange::Range(range.start, range.end)),
+                    .get(&leaf.key, GetRange::Range(range.start, range.end))
+                    .in_get_phase(QueryPhase::KeyIndex.into()),
             )
             .await
             .map_err(|e| LeafReadError::Failed(e.to_string()))?;

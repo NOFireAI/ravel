@@ -35,7 +35,7 @@ use ravel_types::accounting::{AccountedOp, QueryAccounting};
 use ravel_types::{METRIC_NAME_LABEL, Signal, TenantHash};
 use uuid::Uuid;
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, as_fold};
 use crate::charged::DecodeReserver;
 use crate::column_stats_build;
 use crate::compat;
@@ -4904,18 +4904,17 @@ impl Catalog {
                 "the sys/compat write policy refuses a catalog family this fold writes",
             ));
         }
-        let result = self
-            .fold_inner(
-                tenant,
-                signal,
-                folder_id,
-                now_ns,
-                transactions,
-                default_retention_ns,
-                refold_request,
-                seal_through_hour,
-            )
-            .await;
+        let result = as_fold(self.fold_inner(
+            tenant,
+            signal,
+            folder_id,
+            now_ns,
+            transactions,
+            default_retention_ns,
+            refold_request,
+            seal_through_hour,
+        ))
+        .await;
         self.record_fold_outcome(
             signal,
             now_ns,
@@ -4938,10 +4937,7 @@ impl Catalog {
         signal: Signal,
     ) -> Result<Option<u32>, CatalogError> {
         let mut counters = RequestCounters::default();
-        match self
-            .get_head(&head_object_key(tenant, signal), &mut counters)
-            .await?
-        {
+        match as_fold(self.get_head(&head_object_key(tenant, signal), &mut counters)).await? {
             HeadState::UnsupportedVersion { format_version } => {
                 Err(CatalogError::UnsupportedHeadVersion { format_version })
             }

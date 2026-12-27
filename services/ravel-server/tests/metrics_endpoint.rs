@@ -4,7 +4,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2925,8 +2925,8 @@ fn store_samples(body: &str, name: &str) -> Vec<StoreSample> {
 
 /// `name` has one sample per operation, task and value of `split` (the label
 /// after `task`, `None` for no fourth label), and no other. Each split's sum
-/// over task is `total`, all of it under `unattributed`: the server tags no
-/// store handle until task L2b of epic #5559, which changes this expectation.
+/// over task is `total`, none of it under `unattributed`: every store handle
+/// of the server carries a task (ADR-5559 decision 1).
 fn assert_store_family(
     body: &str,
     name: &str,
@@ -2951,7 +2951,7 @@ fn assert_store_family(
                     .map(|(_, value)| *value)
                     .collect();
                 assert_eq!(values.len(), 1, "{name} {labels:?}:\n{body}");
-                if task != StoreTask::Unattributed {
+                if task == StoreTask::Unattributed {
                     assert_eq!(values[0], 0.0, "{name} {labels:?}");
                 }
                 sum += values[0];
@@ -3005,11 +3005,101 @@ fn assert_store_latency(body: &str, totals: &StoreMetricsSnapshot) {
     }
 }
 
+/// Every per-operation family the memory store renders, against the store's own
+/// totals, by [`assert_store_family`].
+fn assert_store_families(body: &str, totals: &StoreMetricsSnapshot) {
+    let whole = |_: StoreOp| vec![None];
+    assert_store_family(body, "ravel_store_calls_total", whole, |op, _| {
+        totals.op(op).calls as f64
+    });
+    assert_store_family(body, "ravel_store_ok_total", whole, |op, _| {
+        totals.op(op).ok as f64
+    });
+    assert_store_family(body, "ravel_store_bytes_total", whole, |op, _| {
+        totals.op(op).bytes as f64
+    });
+    assert_store_family(
+        body,
+        "ravel_store_errors_total",
+        |_| {
+            StoreErrorClass::ALL
+                .iter()
+                .map(|class| Some(("error_kind", class.name().to_string())))
+                .collect()
+        },
+        |op, i| totals.op(op).errors[i] as f64,
+    );
+    assert_store_latency(body, totals);
+    // The memory store sends no HTTP request, so each of these is a zero.
+    assert_store_family(
+        body,
+        "ravel_store_attempts_total",
+        |op| {
+            let kinds: &[&str] = match op {
+                StoreOp::Get => &["whole", "range"],
+                StoreOp::Put => &[
+                    "whole",
+                    "multipart_create",
+                    "multipart_part",
+                    "multipart_complete",
+                    "multipart_abort",
+                ],
+                _ => &["whole"],
+            };
+            kinds
+                .iter()
+                .map(|kind| Some(("kind", kind.to_string())))
+                .collect()
+        },
+        |op, _| totals.op(op).attempts as f64,
+    );
+    assert_store_family(body, "ravel_store_cancelled_total", whole, |op, _| {
+        totals
+            .billed
+            .op(op)
+            .cancelled
+            .counted()
+            .expect("an instrumented store counts cancelled calls") as f64
+    });
+}
+
+/// A scrape and the store's totals at that scrape. Background loops share the
+/// store, so the totals must read the same on both sides of it.
+async fn settled_scrape(
+    running: &ravel_server::Running,
+    metrics: &StoreMetrics,
+) -> (StoreMetricsSnapshot, String) {
+    for _ in 0..50 {
+        let before = metrics.snapshot();
+        let body = scrape(running).await;
+        if metrics.snapshot() == before {
+            return (before, body);
+        }
+    }
+    panic!("no scrape without a store call beside it");
+}
+
+/// `ravel_store_calls_total` of a scrape by (task, operation), without zeros.
+fn calls_by_task(body: &str) -> BTreeMap<(String, String), u64> {
+    store_samples(body, "ravel_store_calls_total")
+        .into_iter()
+        .filter(|(_, calls)| *calls > 0.0)
+        .map(|(labels, calls)| {
+            let label = |name: &str| {
+                let found = labels.iter().find(|(key, _)| key == name);
+                found.expect("a task and an op label").1.clone()
+            };
+            ((label("task"), label("op")), calls as u64)
+        })
+        .collect()
+}
+
 /// The object-store families on the scrape of a server that took a write and
 /// answered a query over the memory store (ADR-5559 decisions 1 and 2): every
 /// per-operation counter has a series per task that sums to the store's own
-/// total, the latency histogram has none, cancelled calls are rendered, and retries and wire bytes, which the
-/// memory store does not count, have no series.
+/// total with nothing under `unattributed`, the latency histogram has none,
+/// cancelled calls are rendered, and retries and wire bytes, which the memory
+/// store does not count, have no series.
 #[tokio::test]
 async fn store_families_split_every_total_by_task_after_a_write_and_a_query() {
     let store = Arc::new(InstrumentedStore::new(MemoryStore::new()));
@@ -3054,75 +3144,22 @@ async fn store_families_split_every_total_by_task_after_a_write_and_a_query() {
         "the query reads the written series: {answered}"
     );
 
-    // Background loops share the store, so the scrape is compared with totals
-    // that read the same on both sides of it.
-    let mut settled = None;
-    for _ in 0..50 {
-        let before = metrics.snapshot();
-        let body = scrape(&running).await;
-        if metrics.snapshot() == before {
-            settled = Some((before, body));
-            break;
-        }
-    }
-    let (totals, body) = settled.expect("a scrape with no store call beside it");
+    let (totals, body) = settled_scrape(&running, &metrics).await;
     running.shutdown().await.expect("graceful shutdown");
     assert!(totals.put.calls > 0, "the write put objects: {totals:?}");
     assert!(totals.get.calls > 0, "the query read objects: {totals:?}");
+    let tasks: BTreeSet<String> = calls_by_task(&body)
+        .into_keys()
+        .map(|(task, _)| task)
+        .collect();
+    // The written object is small, so the query's planning GET reads it whole.
+    assert_eq!(
+        Vec::from_iter(&tasks),
+        ["control", "ingest", "plan", "resolve"],
+        "the tasks with a call"
+    );
 
-    let whole = |_: StoreOp| vec![None];
-    assert_store_family(&body, "ravel_store_calls_total", whole, |op, _| {
-        totals.op(op).calls as f64
-    });
-    assert_store_family(&body, "ravel_store_ok_total", whole, |op, _| {
-        totals.op(op).ok as f64
-    });
-    assert_store_family(&body, "ravel_store_bytes_total", whole, |op, _| {
-        totals.op(op).bytes as f64
-    });
-    assert_store_family(
-        &body,
-        "ravel_store_errors_total",
-        |_| {
-            StoreErrorClass::ALL
-                .iter()
-                .map(|class| Some(("error_kind", class.name().to_string())))
-                .collect()
-        },
-        |op, i| totals.op(op).errors[i] as f64,
-    );
-    assert_store_latency(&body, &totals);
-    // The memory store sends no HTTP request, so each of these is a zero.
-    assert_store_family(
-        &body,
-        "ravel_store_attempts_total",
-        |op| {
-            let kinds: &[&str] = match op {
-                StoreOp::Get => &["whole", "range"],
-                StoreOp::Put => &[
-                    "whole",
-                    "multipart_create",
-                    "multipart_part",
-                    "multipart_complete",
-                    "multipart_abort",
-                ],
-                _ => &["whole"],
-            };
-            kinds
-                .iter()
-                .map(|kind| Some(("kind", kind.to_string())))
-                .collect()
-        },
-        |op, _| totals.op(op).attempts as f64,
-    );
-    assert_store_family(&body, "ravel_store_cancelled_total", whole, |op, _| {
-        totals
-            .billed
-            .op(op)
-            .cancelled
-            .counted()
-            .expect("an instrumented store counts cancelled calls") as f64
-    });
+    assert_store_families(&body, &totals);
 
     for name in [
         "ravel_store_retries_total",
@@ -3290,4 +3327,460 @@ async fn retries_and_wire_bytes_of_an_http_store_render_by_task() {
             format!("ravel_store_attempts_total{{{scan_get},kind=\"whole\"}} 1"),
         ]
     );
+}
+
+/// The calls [`ParkedPasses`] holds back, by what issues them: every pass of
+/// the maintain loop that runs the interval work starts with the reap's LIST,
+/// every other pass of it and every tick of the three fold loops with the
+/// tenant discovery's, and a cycle of the store probe is one GET.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassStart {
+    Reap,
+    Discovery,
+    Probe,
+}
+
+impl PassStart {
+    fn of(key: &str) -> Option<Self> {
+        match key {
+            ravel_fleet::query_workers::QUERY_WORKERS_PREFIX => Some(PassStart::Reap),
+            "t/" => Some(PassStart::Discovery),
+            ravel_server::tenancy::TENANCY_MARKER_KEY => Some(PassStart::Probe),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Parked {
+    /// Set at the end of the test, so the loops can finish and be joined.
+    open: bool,
+    /// Calls of each kind that go through instead of being parked.
+    admitted: Vec<PassStart>,
+    waiting: Vec<(PassStart, tokio::sync::oneshot::Sender<()>)>,
+}
+
+/// Holds the first call of each background pass until the test admits it, so
+/// that a pass runs once, and alone, however long the machine takes. A parked
+/// call has not reached the counting store, so it is in no count.
+struct ParkedPasses {
+    inner: Arc<InstrumentedStore<MemoryStore>>,
+    parked: std::sync::Mutex<Parked>,
+}
+
+impl ParkedPasses {
+    async fn turn(&self, key: &str) {
+        let turn = {
+            let mut parked = self.parked.lock().unwrap();
+            let Some(start) = PassStart::of(key).filter(|_| !parked.open) else {
+                return;
+            };
+            if let Some(i) = parked.admitted.iter().position(|kind| *kind == start) {
+                parked.admitted.remove(i);
+                return;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            parked.waiting.push((start, tx));
+            rx
+        };
+        let _ = turn.await;
+    }
+
+    /// Let the next call of `start` through without parking it.
+    fn admit(&self, start: PassStart) {
+        self.parked.lock().unwrap().admitted.push(start);
+    }
+
+    /// Resume every call of `start` parked by now.
+    fn resume(&self, start: PassStart) {
+        let mut parked = self.parked.lock().unwrap();
+        for (_, turn) in parked.waiting.extract_if(.., |(kind, _)| *kind == start) {
+            let _ = turn.send(());
+        }
+    }
+
+    fn open(&self) {
+        let mut parked = self.parked.lock().unwrap();
+        parked.open = true;
+        parked.waiting.clear();
+    }
+
+    /// Wait until `passes` reap and discovery calls and `probes` probe calls
+    /// are parked.
+    async fn until_parked(&self, what: &str, passes: usize, probes: usize) {
+        for _ in 0..2_400 {
+            {
+                let parked = self.parked.lock().unwrap();
+                let probing = |(start, _): &&(PassStart, _)| *start == PassStart::Probe;
+                let probe_calls = parked.waiting.iter().filter(probing).count();
+                if (parked.waiting.len() - probe_calls, probe_calls) == (passes, probes) {
+                    return;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("{what}: not reached in 60 s");
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStoreBackend for ParkedPasses {
+    async fn put(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        opts: PutOptions,
+    ) -> Result<PutOutcome, StoreError> {
+        self.turn(key).await;
+        self.inner.put(key, data, opts).await
+    }
+
+    async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+        self.turn(key).await;
+        self.inner.get(key, range).await
+    }
+
+    async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+        self.turn(key).await;
+        self.inner.head(key).await
+    }
+
+    async fn list(&self, prefix: &str, page: Option<PageToken>) -> Result<ListPage, StoreError> {
+        self.turn(prefix).await;
+        self.inner.list(prefix, page).await
+    }
+
+    async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
+        self.turn(prefix).await;
+        self.inner.list_delimited(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.turn(key).await;
+        self.inner.delete(key).await
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+/// Publish `inputs` L0 logs objects of one record each into shard 0 of `hour`.
+async fn publish_log_inputs(store: &MemoryStore, tenant: &TenantHash, hour: u32, inputs: u32) {
+    const NS_PER_HOUR: i64 = 3_600_000_000_000;
+    let hour_start_ns = i64::from(hour) * NS_PER_HOUR;
+    for input in 0..inputs {
+        let resource = vec![(
+            "service.name".to_string(),
+            ravel_logseg::AttrValue::Str("svc".into()),
+        )];
+        let ts_ns = hour_start_ns + 1_000_000_000 + i64::from(input);
+        let writer_id = uuid::Uuid::from_u128(u128::from(input) + 1);
+        let mut writer = ravel_logseg::RlogWriter::new(
+            ravel_logseg::RlogConfig::default(),
+            ravel_logseg::ObjectIdentity {
+                tenant_hash: tenant.0,
+                shard: 0,
+                writer_id: writer_id.into_bytes(),
+                writer_epoch: 1,
+                writer_seq: 1,
+            },
+        );
+        writer
+            .push(ravel_logseg::LogRecord {
+                stream_id: ravel_types::logstream::log_stream_id(&resource, "scope", "1", &[]),
+                stream_attrs: ravel_logseg::stream_attrs_bytes(&resource, "scope", "1", &[]),
+                ts_ns,
+                observed_ts_ns: ts_ns,
+                severity_num: 9,
+                severity_text: "INFO".into(),
+                body: format!("in{input}"),
+                trace_id: None,
+                span_id: None,
+                flags: 0,
+                attrs: Vec::new(),
+            })
+            .expect("push log record");
+        let bytes = writer.finish().expect("finish log object");
+        let created_unix_ns = hour_start_ns + 2_000_000_000;
+        let commit = record::build(record::NewCommitRecord {
+            tenant_hash: *tenant,
+            signal: Signal::Logs,
+            shard: 0,
+            writer_id,
+            writer_epoch: 1,
+            writer_seq: 1,
+            object_size: bytes.len() as u64,
+            content_hash: *blake3::hash(&bytes).as_bytes(),
+            sample_count: 1,
+            series_count: 1,
+            min_event_ts_ns: ts_ns,
+            max_event_ts_ns: ts_ns,
+            min_ingest_ts_ns: created_unix_ns,
+            max_ingest_ts_ns: created_unix_ns,
+            segment_format_version: u32::from(ravel_ingest::LOG_SEGMENT_FORMAT_VERSION),
+            created_unix_ns,
+            ingest_hour_bucket: hour,
+        })
+        .expect("valid commit record");
+        store
+            .put(
+                &keys::reconstruct_data_key(&commit).expect("data key"),
+                bytes.into(),
+                PutOptions::default(),
+            )
+            .await
+            .expect("put log data object");
+        ravel_commit::publish::publish(
+            store,
+            &commit,
+            &ravel_commit::publish::RetryPolicy::default(),
+        )
+        .await
+        .expect("publish log commit");
+    }
+}
+
+/// Every store call of a running server counts on `/metrics` under the task that
+/// issued it (ADR-5559 decision 1), and none under `unattributed`: the exact
+/// calls of the start, of one strict write and its flush, of one maintain pass
+/// that retires one bucket and compacts another, of one tick of the three fold
+/// loops, and of one query. Every task has a call here but `harness`, which no
+/// server path uses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn store_calls_are_attributed_to_their_task() {
+    const NS_PER_HOUR: i64 = 3_600_000_000_000;
+    const HOUR: std::time::Duration = std::time::Duration::from_secs(3_600);
+    /// L0 objects of the logs bucket the maintain pass compacts.
+    const INPUTS: u32 = 3;
+    /// Enough series that their object is past the size the engine reads whole
+    /// and its catalog is past the footer read, so that the query probes and
+    /// scans.
+    const SERIES: usize = 8_192;
+
+    let tenant = TenantId::new("acme").hash();
+    let mem = MemoryStore::new();
+    let now_ns = admission_now_ns();
+    let now_hour = (now_ns / NS_PER_HOUR) as u32;
+    publish_log_inputs(&mem, &tenant, now_hour - 5, INPUTS).await;
+    // Past the retention window below.
+    publish_log_inputs(&mem, &tenant, now_hour - 400, 1).await;
+
+    let counted = Arc::new(InstrumentedStore::new(mem));
+    let metrics = counted.metrics();
+    let store = Arc::new(ParkedPasses {
+        inner: counted,
+        parked: Default::default(),
+    });
+    let mut config = test_server_config(Mode::All, u64::MAX, true);
+    config.fold_tenants = vec![tenant];
+    config.store_probe_interval = std::time::Duration::from_millis(200);
+    config.admission_reconcile_interval = HOUR;
+    config.fold.fold_interval = std::time::Duration::from_secs(1);
+    config.maintain.enabled = true;
+    config.maintain.shard_count = 1;
+    config.maintain.interval = std::time::Duration::from_secs(1);
+    config.maintain.heartbeat_interval = HOUR;
+    config.maintain.compactor.geometry_floor_decoded_rows = 0;
+    config.maintain.retention = ravel_maintain::RetentionConfig::from_policy(
+        ravel_maintain::RetentionPolicy {
+            default: Some(200 * NS_PER_HOUR),
+            ..Default::default()
+        },
+        &config.maintain.compactor,
+        0,
+    )
+    .expect("retention config");
+    // The probe's first cycle runs; every later one is parked.
+    store.admit(PassStart::Probe);
+    let running = ravel_server::start(config, store.clone(), store.clone(), metrics.clone(), None)
+        .await
+        .expect("server starts");
+
+    let mut seen = BTreeMap::new();
+    // Assert the calls since the previous stage.
+    let mut stage = async |name: &str, expected: &[(&str, &str, u64)]| {
+        let body = scrape(&running).await;
+        let now = calls_by_task(&body);
+        let moved: Vec<(&str, &str, u64)> = now
+            .iter()
+            .map(|(series, calls)| {
+                let before = seen.get(series).copied().unwrap_or(0);
+                (series.0.as_str(), series.1.as_str(), calls - before)
+            })
+            .filter(|(_, _, calls)| *calls > 0)
+            .collect();
+        assert_eq!(moved, expected, "{name}");
+        seen = now;
+    };
+
+    const SIGNALS: u64 = 3;
+    let inputs = u64::from(INPUTS);
+
+    store.until_parked("the first passes", 4, 1).await;
+    stage(
+        "start",
+        &[
+            // The address-policy marker, one provisioning record per signal,
+            // and the store probe.
+            ("control", "get", 1 + SIGNALS + 1),
+            // The worker live set and the memo snapshots.
+            ("control", "list", 1 + 1),
+            // The worker heartbeat.
+            ("control", "put", 1),
+        ],
+    )
+    .await;
+
+    let base = format!("http://{}", running.http_addr);
+    let client = reqwest::Client::new();
+    let mut export = export_request(SERIES, now_ns);
+    for (i, metric) in export.resource_metrics[0].scope_metrics[0]
+        .metrics
+        .iter_mut()
+        .enumerate()
+    {
+        let Some(MetricData::Gauge(gauge)) = &mut metric.data else {
+            panic!("export_request writes gauges");
+        };
+        // Text that does not compress.
+        gauge.data_points[0].attributes.push(KeyValue {
+            key: "pad".to_string(),
+            value: Some(AnyValue {
+                value: Some(AnyValueVariant::StringValue(
+                    blake3::hash(&i.to_le_bytes()).to_hex().to_string(),
+                )),
+            }),
+            ..Default::default()
+        });
+    }
+    let written = client
+        .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/x-protobuf")
+        .body(export.encode_to_vec())
+        .send()
+        .await
+        .expect("export request completes");
+    assert_eq!(written.status(), 200);
+    stage(
+        "write and flush",
+        &[
+            // The provisioning record, before and after it is written.
+            ("ingest", "get", 2),
+            // Whether the tenant already has data: its objects, its commits.
+            ("ingest", "list_delimited", 2),
+            // The provisioning record, the data object, the commit record.
+            ("ingest", "put", 1 + 1 + 1),
+        ],
+    )
+    .await;
+
+    // The maintain loop's discovery goes through with its reap; the three fold
+    // loops stay parked on theirs. It is done when it parks on its next pass.
+    store.admit(PassStart::Discovery);
+    store.resume(PassStart::Reap);
+    store.until_parked("the second maintain pass", 4, 1).await;
+    stage(
+        "compaction and retention",
+        &[
+            // Per input its commit record, its footer and its data, and the
+            // cursor of the query-audit shard.
+            ("compaction", "get", 3 * inputs + 1),
+            // The bucket, before the merge and before the publish.
+            ("compaction", "list", 2),
+            // The hours of the query-audit shard.
+            ("compaction", "list_delimited", 1),
+            // The claim, one part, the compaction record, the claim's release.
+            ("compaction", "put", 4),
+            // The memo snapshot.
+            ("control", "put", 1),
+            // The tenant config, once for the tenant and once per signal; the
+            // provisioning record twice and the catalog HEAD once per signal;
+            // the commit records of the retired and of the compacted bucket;
+            // the new compaction record in two sweeps; the alert state.
+            (
+                "maintenance",
+                "get",
+                (1 + SIGNALS) + 2 * SIGNALS + SIGNALS + (1 + inputs) + 2 + 1,
+            ),
+            // Seven per swept shard (one per signal and the query audit's);
+            // the catalog's snapshots and postings and the erasure requests,
+            // twice, per signal; the idempotency markers of logs and spans;
+            // the count indexes of logs; three of alerts; the two buckets; the
+            // query-audit shard's two; the query-worker reap.
+            (
+                "maintenance",
+                "list",
+                7 * (SIGNALS + 1) + 2 * SIGNALS + 2 * SIGNALS + 2 + 1 + 3 + 2 + 2 + 1,
+            ),
+            // The tenants; the hours of each signal; and for logs and spans,
+            // with no provisioning record, whether they have data.
+            ("maintenance", "list_delimited", 1 + SIGNALS + 2 * 2),
+            // The provisioning record of logs and the retention tombstone.
+            ("maintenance", "put", 1 + 1),
+        ],
+    )
+    .await;
+
+    store.resume(PassStart::Discovery);
+    store.until_parked("the second fold ticks", 4, 1).await;
+    stage(
+        "fold",
+        &[
+            // Per signal the tenant config twice, the HEAD twice and the
+            // provisioning record; for logs the compaction record, the commit
+            // records of its inputs and its part.
+            ("fold", "get", 5 * SIGNALS + (1 + inputs + 1)),
+            // The two hours of logs.
+            ("fold", "list", 2),
+            // Per signal the tenants and the hours.
+            ("fold", "list_delimited", 2 * SIGNALS),
+            // Per signal the snapshot part and the HEAD, and the postings of
+            // metrics and spans.
+            ("fold", "put", 2 * SIGNALS + 2),
+        ],
+    )
+    .await;
+
+    // Six hours back reaches the hours the fold sealed, whatever the minute.
+    let query = "last_over_time(adm_series_0[6h])";
+    let time_s = (now_ns / 1_000_000_000 + 1).to_string();
+    let answered: serde_json::Value = client
+        .get(format!("{base}/api/v1/query"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .query(&[("query", query), ("time", time_s.as_str())])
+        .send()
+        .await
+        .expect("query request completes")
+        .json()
+        .await
+        .expect("JSON body");
+    assert_eq!(
+        answered["data"]["result"].as_array().map(Vec::len),
+        Some(1),
+        "the query reads the written series: {answered}"
+    );
+    stage(
+        "query",
+        &[
+            // The first footer read of the object.
+            ("plan", "get", 1),
+            ("probe", "get", 2),
+            // The provisioning record twice, the HEAD, the snapshot part, its
+            // postings, and the commit record of the write.
+            ("resolve", "get", 2 + 1 + 1 + 1 + 1),
+            // The commits past the snapshot and the erasure requests.
+            ("resolve", "list", 1 + 1),
+            // The pages of the one matching series.
+            ("scan", "get", 1),
+        ],
+    )
+    .await;
+
+    let (totals, body) = settled_scrape(&running, &metrics).await;
+    assert_store_families(&body, &totals);
+    store.open();
+    running.shutdown().await.expect("graceful shutdown");
 }

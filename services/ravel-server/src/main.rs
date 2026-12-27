@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use ravel_maintain::RetentionConfig;
+use ravel_object_store::{ForTask, StoreTask};
 use ravel_server::alert_sink::DEFAULT_SINK_TIMEOUT;
 use ravel_server::alerting::{DEFAULT_QUERY_DEADLINE, load_rules_file};
 use ravel_server::{AlertEvalConfig, Cli, MaintenanceTaskConfig, Mode, ServerConfig};
@@ -183,6 +184,10 @@ async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::
         .await
         .context("failed to build object store backend")?;
 
+    // What `main` itself asks of the store is housekeeping (ADR-5559
+    // decision 1). `start` tags its own handles.
+    let control = store.for_task(StoreTask::Control);
+
     // Inputs of the startup store checks below, parsed first so a flag error
     // refuses before any of those checks runs. None of these hash a tenant:
     // the tenant-hash scheme is installed inside the checks.
@@ -278,7 +283,7 @@ async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::
     } = ravel_server::startup_retry::run_startup_store_checks(
         &startup_retry,
         ravel_server::startup_retry::StartupStoreInputs {
-            store: &store,
+            store: &control,
             store_kind: cli.store,
             backend_identity: cli.backend_identity().as_deref(),
             require_bucket_protection: cli.startup_checks.require_bucket_protection,
@@ -414,7 +419,7 @@ async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::
         let format_window_tenants =
             ravel_server::format_window::tenants_to_check(&fold_tenants, &alert_rule_tenants);
         let format_window_report = ravel_server::format_window::check(
-            store.as_ref(),
+            control.as_ref(),
             &format_window_tenants,
             cli.startup_checks.format_window_check_timeout,
         )
@@ -459,7 +464,7 @@ async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::
     // count-index builders' budget only when the build stays on.
     ravel_server::count_index_build::gate(
         &mut cli,
-        store.as_ref(),
+        control.as_ref(),
         deployment_key.as_deref(),
         &startup_retry,
     )

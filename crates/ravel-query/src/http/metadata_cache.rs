@@ -43,8 +43,11 @@ use std::time::Duration;
 
 use ravel_cache::Clock;
 use ravel_catalog::{MetricMetadataEntry, read_metrics_meta_for_serve};
+use ravel_object_store::get_latency::InGetPhase;
 use ravel_object_store::{ObjectStoreBackend, Version};
 use ravel_types::TenantHash;
+
+use crate::phase_accounting::QueryPhase;
 
 /// A cheap-to-clone snapshot of one tenant's metric metadata: the decoded
 /// entries behind an `Arc`, so a handler clones a pointer, never the record.
@@ -432,6 +435,7 @@ async fn fetch_snapshot(
     tenant_hash: TenantHash,
 ) -> (MetadataSnapshot, Option<Version>) {
     match read_metrics_meta_for_serve(shared.store.as_ref(), &tenant_hash, &shared.memory_budget)
+        .in_get_phase(QueryPhase::Resolve.into())
         .await
     {
         Ok(Some((entries, version, reservation))) => {
@@ -466,6 +470,7 @@ fn spawn_refresh(shared: Arc<Shared>, tenant_hash: TenantHash) {
     tokio::spawn(async move {
         let result =
             read_metrics_meta_for_serve(shared.store.as_ref(), &tenant_hash, &shared.memory_budget)
+                .in_get_phase(QueryPhase::Resolve.into())
                 .await;
         let now = shared.clock.now_ns();
         let mut inner = shared.lock();
