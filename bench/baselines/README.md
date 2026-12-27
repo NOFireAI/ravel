@@ -175,15 +175,17 @@ an `unexplained` list of what the runs show that nobody has explained yet.
 
 The weekly lane's "Compare against the committed real-S3 envelope" step runs
 `scripts/bench-s3-compare.py` against it after every run. Latency figures warn
-past the envelope max plus 25 percent and never fail the job. GET, LIST, the
-three billed attempt counts (`*_attempts`, what S3 charges on) and both byte
-counts must not pass the max plus 10 percent, nor fall below the min by the
-same margin; PUT, accepted points and matched series must equal the envelope
-exactly. The min and max are measured; the margin on each side is a choice,
-not a measurement. One of these figures outside its band, missing or
-present twice fails the job (exit 1). A pair whose environment differs is
-refused as not a comparison (exit 2). The script takes no `--enforce` flag
-any more: the exit code is the same in the job and in a local run.
+past the envelope max plus 25 percent and never fail the job. PUT, GET, LIST,
+the three billed attempt counts (`*_attempts`, what S3 charges on) and both
+byte counts must not pass the max plus 10 percent, nor fall below the min by
+the same margin; accepted points and matched series must equal the envelope
+exactly. PUT has a band and not one required value because it differs between
+runs at the same load point. The min and max are measured; the margin on each
+side is a choice, not a measurement. One of these figures outside its band,
+missing or present twice fails the job (exit 1). A pair whose environment
+differs is refused as not a comparison (exit 2). The script takes no
+`--enforce` flag any more: the exit code is the same in the job and in a local
+run.
 
 To re-record it, take five runs of the lane at the same load point (five
 scheduled runs, or dispatch it five times), download each run's
@@ -191,12 +193,13 @@ scheduled runs, or dispatch it five times), download each run's
 `scripts/test_bench_s3_compare.py` recomputes every min and max from `runs`
 and fails on a disagreement.
 
-The committed envelope predates the per-receipt visibility check of
-`bench_report`, whose requests its LIST figures leave out. It is to be recorded
-again from five runs that have the check. Until those five exist, the weekly
-job is expected to stay red, on PUT, GET, LIST and their three attempt counts;
-that is a prediction, and `scripts/bench-s3-compare.py` gives the figures
-behind it.
+The committed envelope was recorded from five runs of the lane dispatched on
+2026-12-27 from `main`: runs 52134813132, 52137062592, 52138843618,
+52140127708 and 52142122005. Each run's entry under `runs` stamps the commit
+it built. All five have the per-receipt visibility check of `bench_report`,
+so its requests are in the GET and LIST figures. The envelope this one
+replaced, of the five scheduled runs of 2026-09-07 to 2026-10-05, predated
+that check, and PUT was 128 on each of its runs.
 
 ```sh
 scripts/bench/s3-envelope.py summarise --out bench/baselines/s3-envelope.json \

@@ -280,7 +280,8 @@ ADR-5559 decision 5 adds a third gate beside tiers A and B. The weekly
 comparison as advisory under decision 3.
 
 Of its 17 figures, 3 are exact, 7 are request or byte counts and 7 are
-latency percentiles. The exact, count and byte figures now fail the job when
+latency percentiles. (Corrected to 2 exact and 8 counts: see the 2026-12-27
+correction below.) The exact, count and byte figures now fail the job when
 one is outside its band, missing, or present twice, and a count band has a
 lower bound as well as an upper one. A request count on real S3 is not
 timing: it moves when the code issues different requests, and the run that
@@ -290,3 +291,15 @@ The seven latency figures stay advisory, for the reason decision 3 and its
 rejected alternative give: they are measured on a shared hosted runner. Tier
 A stays MemoryStore only and tier B stays as the 2026-09-19 amendment left
 it. The job is weekly and gates no pull request.
+
+## Correction (2026-12-27): PUT is a count figure, so the comparison has 2 exact figures
+
+<!-- amendment-applies: sections="Amendment (2026-12-27): the weekly real-S3 comparison fails on its counts (ADR-5559)" pointer="2026-12-27 correction" -->
+
+The amendment above counts 3 exact figures, and PUT was one of them. PUT is
+not constant at one load point: over five runs of the `bench-s3` lane on
+2026-12-27 it was 144 to 152. So PUT is a count figure, with a lower and an
+upper bound like the other counts. Of the comparison's 17 figures, 2 are
+exact, 8 are request or byte counts and 7 are latency percentiles. Which
+figures fail the job does not change. ADR-5559 carries the same correction
+with the run ids.

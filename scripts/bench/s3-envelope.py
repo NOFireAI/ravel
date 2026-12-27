@@ -110,11 +110,11 @@ def build_document(environment, runs, runs_on, unexplained):
             "scope": SCOPE,
             "bands": (
                 "scripts/bench-s3-compare.py: latency figures warn past the max "
-                f"+{bench_s3_compare.LATENCY_BAND_PCT:g}% and never fail the job; GET, "
-                "LIST, the three billed attempt counts and bytes fail it below the min "
-                f"-{bench_s3_compare.COUNT_LOWER_BAND_PCT:g}% or above the max "
-                f"+{bench_s3_compare.COUNT_BAND_PCT:g}%; PUT, accepted points "
-                "and matched series must equal the envelope exactly."
+                f"+{bench_s3_compare.LATENCY_BAND_PCT:g}% and never fail the job; PUT, "
+                "GET, LIST, the three billed attempt counts and bytes fail it below the "
+                f"min -{bench_s3_compare.COUNT_LOWER_BAND_PCT:g}% or above the max "
+                f"+{bench_s3_compare.COUNT_BAND_PCT:g}%; accepted points and matched "
+                "series must equal the envelope exactly."
             ),
             "unexplained": list(unexplained),
         },
@@ -156,7 +156,8 @@ def summarise(args):
         elif env != environment:
             raise InputError(f"run {run_id} ran in a different environment: {env!r}")
         runs.append(run_entry(run_id, date, report))
-    runs.sort(key=lambda r: r["scheduled"])
+    # Run ids rise with time, so they order runs that share a date.
+    runs.sort(key=lambda r: (r["scheduled"], r["run_id"]))
     doc = build_document(environment, runs, args.runs_on, args.unexplained or [])
     with open(args.out, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(doc, indent=2) + "\n")

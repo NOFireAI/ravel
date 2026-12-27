@@ -236,7 +236,8 @@ is a harness saving and is reported under `harness`, never as a customer
 saving.
 
 `bench-s3-compare.py` has 17 figures: 3 exact, 7 request or byte counts and
-7 latency percentiles. The exact, count and byte figures become blocking: one
+7 latency percentiles. (Corrected to 2 exact and 8 counts: see the 2026-12-27
+correction below.) The exact, count and byte figures become blocking: one
 outside its band, missing, or present twice fails the weekly job. A count
 band gets a lower bound as well as an upper one; today it is an upper limit
 only, so a LIST count that fell to zero would pass.
@@ -363,3 +364,20 @@ Predicted crates in brackets. Tasks in one crate are separate waves.
   `ravel-cli`, decided in Stage 2]
 - **L8, the bill join** (low, after L7). Waits for the export.
 - **L9, the S3 run and the guide** (low, after L7). Pre-registered.
+
+## Correction (2026-12-27): PUT is a count figure, so the comparison has 2 exact figures
+
+<!-- amendment-applies: sections="5. The harness is a task, and verification is measured apart" pointer="2026-12-27 correction" -->
+
+Decision 5 counts 3 exact figures, and PUT was one of them. PUT is not
+constant at one load point. Five runs of the `bench-s3` lane on 2026-12-27
+(52134813132, 52137062592, 52138843618, 52140127708 and 52142122005) had 150,
+144, 152, 152 and 144 PUTs. An exact band cannot hold a figure that differs
+between runs, so PUT is a count figure, with the lower and the upper bound
+decision 5 gives every count.
+
+`bench-s3-compare.py` has 17 figures: 2 exact (accepted points and matched
+series), 8 request or byte counts and 7 latency percentiles. The rest of
+decision 5 stands: the exact, count and byte figures are blocking and the
+latency figures are advisory. Why PUT differs between runs is not explained,
+and #2686 tracks it.

@@ -625,32 +625,50 @@ The weekly `bench-s3` workflow runs one load point against real S3 in
 eu-central-1: `bench_report --store s3 --shards 4 --target-series 1000
 --points-per-sec 50000 --duration-secs 10`, with a 500 ms flush delay, on a
 shared `ubuntu-latest` hosted runner. The table gives the minimum and maximum
-over its five scheduled runs of 2026-09-07, 2026-09-14, 2026-09-21,
-2026-09-28 and 2026-10-05. Latencies are in milliseconds, rounded to the
-whole millisecond.
+over five runs of it, all dispatched on 2026-12-27: runs 52134813132,
+52137062592, 52138843618, 52140127708 and 52142122005. Latencies are in
+milliseconds, rounded to the whole millisecond.
 
 | figure | min | max |
 |---|---:|---:|
-| `ingest.strict_ack_latency_ms.p50` | 735 | 1,026 |
-| `ingest.strict_ack_latency_ms.p95` | 1,077 | 1,505 |
-| `ingest.strict_ack_latency_ms.p99` | 1,479 | 1,903 |
-| `query.warm_latency_ms.p50` | 1,221 | 1,696 |
-| `query.warm_latency_ms.p95` | 1,248 | 1,875 |
-| `query.warm_latency_ms.p99` | 1,250 | 1,896 |
-| `query.cold_latency_ms.p50` | 1,491 | 2,278 |
-| `s3_requests.put` | 128 | 128 |
-| `s3_requests.get` | 47,205 | 78,279 |
-| `s3_requests.list` | 50,135 | 50,160 |
+| `ingest.strict_ack_latency_ms.p50` | 773 | 1,035 |
+| `ingest.strict_ack_latency_ms.p95` | 1,043 | 1,585 |
+| `ingest.strict_ack_latency_ms.p99` | 1,367 | 1,986 |
+| `query.warm_latency_ms.p50` | 1,235 | 1,844 |
+| `query.warm_latency_ms.p95` | 1,321 | 2,146 |
+| `query.warm_latency_ms.p99` | 1,330 | 2,226 |
+| `query.cold_latency_ms.p50` | 1,601 | 2,460 |
+| `s3_requests.put` | 144 | 152 |
+| `s3_requests.get` | 101,659 | 112,825 |
+| `s3_requests.list` | 62,755 | 62,755 |
 
 This is a range at one load point on a shared hosted runner, comparable only
 to runs of the same lane. It is a range rather than one run because the five
-runs disagree by up to 40 percent on strict-ack p50 at the same load point.
+runs disagree by up to 34 percent on strict-ack p50 at the same load point.
+
+Do not read these request counts as what the product issues for this load.
+Most of them are the bench harness's own: it checks that every acknowledged
+write is visible, once per commit token and once per receipt, and it polls a
+listing. Each run's report splits its requests by the task that issued them.
+On every one of the five runs, 62,650 of the 62,755 LISTs are the harness's:
+50,000 from the per-token check, 12,500 from the per-receipt check and 150
+from the listing poll. The other 105 are not attributed to a task yet; they
+are 5 LISTs for each of the run's 21 queries. Of the GETs,
+99,911 to 111,017 are the harness's and 1,734 to 1,808 are not. Every PUT is
+ingest's. The earlier envelope, of 2026-09-07 to 2026-10-05, left open why
+about 50,135 LISTs sat beside 128 PUTs. Its reports carry no split, but the
+per-token check alone issues 50,000 LISTs on each of these runs.
+
 Three things in it are unexplained and tracked as an open issue, named under
 [Background](#background); do not read them as expected behaviour:
 
-- About 50,135 LIST requests for 128 PUTs on every run.
-- GET stepping from about 47,000 to about 78,000 between the 2026-09-21 and
-  2026-09-28 runs.
+- PUT differs from run to run at one load point: 144 to 152 on these five
+  runs, and 128 on each of the five scheduled runs of 2026-09-07 to
+  2026-10-05.
+- The harness's per-token check issues about 9.0 to 9.9 GETs per resolve on
+  these runs, and more on the runs with more PUTs. The first three runs of
+  September 2026 issued 47,205 to 50,285 GETs in all, which is at most about
+  4.7 to 5.0 per resolve if they made the same 10,000 resolves.
 - 506 matched series against `--target-series 1000` on every run.
 
 The runs, the computed envelope and its provenance are in

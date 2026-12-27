@@ -64,7 +64,7 @@ case_() {
 
 case_ "every figure inside its band" 0 "0 blocking and 0 advisory findings over 17 figures"
 
-for figure in get list get_attempts list_attempts put_attempts; do
+for figure in put get list put_attempts get_attempts list_attempts; do
   name="s3_requests.$figure"
   case_ "$name above its band" 1 "::error::$name = " \
     "r['s3_requests']['$figure'] = int(env['$name']['max'] * 1.11) + 1"
@@ -82,7 +82,12 @@ done
 case_ "a count just inside its lower bound" 0 "s3_requests.list: " \
   "r['s3_requests']['list'] = int(env['s3_requests.list']['min'] * 0.91)"
 case_ "a count that is not a number" 1 "::error::s3_requests.list = nan" "r['s3_requests']['list'] = float('nan')"
-case_ "an exact figure off by one" 1 "::error::s3_requests.put = " "r['s3_requests']['put'] += 1"
+# PUT differs between the envelope's runs, so it has a band and not one value.
+case_ "PUT one above the envelope max is inside its band" 0 "s3_requests.put: " \
+  "assert env['s3_requests.put']['min'] < env['s3_requests.put']['max']; r['s3_requests']['put'] = env['s3_requests.put']['max'] + 1"
+case_ "PUT one below the envelope min is inside its band" 0 "s3_requests.put: " \
+  "r['s3_requests']['put'] = env['s3_requests.put']['min'] - 1"
+case_ "an exact figure off by one" 1 "::error::ingest.accepted_points = " "r['ingest']['accepted_points'] += 1"
 case_ "an exact figure missing" 1 "::error::query.matched_series is missing" "del r['query']['matched_series']"
 
 # A repeated key cannot be built through a dict, so it is put in the text. The
