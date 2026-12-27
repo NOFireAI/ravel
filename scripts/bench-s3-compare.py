@@ -46,12 +46,15 @@ COUNT_BAND_PCT = 10.0
 # those runs. The two margins are a choice and rest on no measurement: the
 # upper one predates this script's exit code, the lower one mirrors it.
 #
-# Predicted, not measured: the first weekly run after this change is outside
-# three bands. PUT was 150 on 2026-12-21 against an exact 128. GET was 95,472
-# against an upper bound of about 86,100. LIST was 50,160, and the harness's
-# second visibility check (per receipt) adds a predicted 12,500, which passes
-# the upper bound of 55,176. The envelope is recorded again from that run
-# (pre-registered on issue #5559).
+# Predicted, not measured: the first weekly run after this change has six
+# figures outside their bands: PUT, GET, LIST and their three attempt counts,
+# which are blocking too and are no lower than the calls. PUT was 150 on
+# 2026-12-21 against an exact 128. GET was 95,472 against an upper bound of
+# about 86,100. LIST was 50,160, and the harness's second visibility check (per
+# receipt) adds a predicted 12,500, which passes the upper bound of 55,176. The
+# envelope is recorded again from five runs after this change, as
+# bench/baselines/README.md describes, so the weekly job is expected to stay
+# red until those five exist (pre-registered on issue #5559).
 COUNT_LOWER_BAND_PCT = 10.0
 
 # The kinds whose figures decide the exit code.
