@@ -400,6 +400,14 @@ impl RequestLimit {
 /// single request moves more than this many bytes.
 pub const DEFAULT_LOG_MAX_FETCH_RUN_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Default [`EngineConfig::logs_speculative_open_requests`] (ADR-5480 decision
+/// 4).
+pub const DEFAULT_LOGS_SPECULATIVE_OPEN_REQUESTS: usize = 8;
+
+/// Default [`EngineConfig::logs_speculative_open_bytes`]: 64 MiB (ADR-5480
+/// decision 4).
+pub const DEFAULT_LOGS_SPECULATIVE_OPEN_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Bytes in one GiB, the unit both of a [`StoreCostProfile`]'s per-GiB prices
 /// are quoted in. The cost-based derivation below needs a per-byte rate, so it
 /// multiplies the per-request price by this before dividing by the per-GiB
@@ -935,6 +943,17 @@ pub struct EngineConfig {
     /// `false`, the default, reads every such segment whole; `true` has an
     /// effect only where [`Self::logs_projection_break_even_bytes`] is `Some`.
     pub logs_wanted_bytes_reads: bool,
+    /// The unplanned objects a SQL logs scan a `LIMIT` can end early holds
+    /// open at once before its first unit is drained (ADR-5480 decision 4;
+    /// ravel-server's `--logs-speculative-open-requests`). Defaults to
+    /// [`DEFAULT_LOGS_SPECULATIVE_OPEN_REQUESTS`]; 0 turns the budget off.
+    pub logs_speculative_open_requests: usize,
+    /// The summed catalog sizes, in bytes, of the objects
+    /// [`Self::logs_speculative_open_requests`] counts (ravel-server's
+    /// `--logs-speculative-open-bytes`). One object larger than this is
+    /// opened when no other is held. Defaults to
+    /// [`DEFAULT_LOGS_SPECULATIVE_OPEN_BYTES`].
+    pub logs_speculative_open_bytes: u64,
     /// The store cost profile's request latency, throughput and price as the
     /// wanted-bytes rule weighs them ([`crate::RequestCost::of_profile`]),
     /// handed to the logs fetcher by
@@ -1055,6 +1074,8 @@ impl Default for EngineConfig {
             logs_fetch_policy: LogsFetchPolicy::default(),
             logs_projection_break_even_bytes: None,
             logs_wanted_bytes_reads: false,
+            logs_speculative_open_requests: DEFAULT_LOGS_SPECULATIVE_OPEN_REQUESTS,
+            logs_speculative_open_bytes: DEFAULT_LOGS_SPECULATIVE_OPEN_BYTES,
             logs_wanted_request_cost: None,
             logs_max_fetch_run_bytes: DEFAULT_LOG_MAX_FETCH_RUN_BYTES,
             logs_cache_admission: CacheAdmission::All,
