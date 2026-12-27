@@ -1,11 +1,16 @@
 name: retention-upgrade-drill
 
-# Role policy preflight of the retention upgrade drill (issue #5568, ADR-5558
-# decision 2).
+# The retention upgrade drill (ADR-5558), in two jobs.
 #
-# Runs drill_iam_preflight of scripts/compat/drill-lib.sh against RustFS: one
-# store user per role file of deploy/iam, and a list of calls the store has to
-# allow or deny as the files say. No Ravel server runs here.
+# policy-preflight (issue #5568, decision 2) runs drill_iam_preflight of
+# scripts/compat/drill-lib.sh against RustFS: one store user per role file of
+# deploy/iam, and a list of calls the store has to allow or deny as the files
+# say. No Ravel server runs in it.
+#
+# drill (issue #5570, decision 3) runs scripts/compat/retention-upgrade-drill.sh,
+# its two legs without a count index: published v0.39.0, then the build of this
+# checkout, taken through retention under a moved clock. The script's header has
+# the phases, the clock and what differs from a shipped deployment.
 #
 # Not a required check.
 on:
@@ -13,9 +18,18 @@ on:
   pull_request:
     paths:
       - .github/workflows/retention-upgrade-drill.yml
+      - crates/ravel-maintain/src/count_index_gc.rs
+      - crates/ravel-maintain/src/retention.rs
       - deploy/iam/**
+      - deploy/prometheus/ravel.rules.yaml
+      - scripts/compat/drill-faketime-run.sh
       - scripts/compat/drill-lib.sh
       - scripts/compat/drill_iam.py
+      - scripts/compat/drill_payload.py
+      - scripts/compat/drill_s3.py
+      - scripts/compat/retention-upgrade-drill.sh
+      - scripts/compat/retention-upgrade-drill.test.sh
+      - scripts/compat/retention_drill.py
       - scripts/compat/fixtures/iam-v0.39.0/**
   schedule:
     # Weekly, Thursday 05:33 UTC. Off the :00/:30 marks, at a time no other
@@ -91,5 +105,94 @@ jobs:
             policy-preflight-run/*.policy.json
             policy-preflight-run/*.admin.log
             policy-preflight-rustfs.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  drill:
+    runs-on: ubuntu-latest
+    # Predicted, not measured: a cold debug build of ravel-server, then two legs
+    # of about five minutes each. Set a real p90 from the first green runs.
+    # budget: p90 50 min on 2026-12-27
+    timeout-minutes: 50
+    env:
+      DRILL_OLD: ${{ github.workspace }}/retention-upgrade-old
+      DRILL_RUN: ${{ github.workspace }}/retention-upgrade-run
+      DRILL_STORE_BIN: ${{ github.workspace }}/retention-upgrade-store/rustfs
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check the drill's own cases
+        run: bash scripts/compat/retention-upgrade-drill.test.sh
+      - name: Download the 0.39.0 release binaries
+        # The drill's preflight phase checks both against the sha256 values
+        # pinned in the script, and stops on a mismatch.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.39.0 --repo NOFireAI/ravel --dir "${DRILL_OLD}" \
+            --pattern ravel-server-linux-amd64 --pattern ravel-cli-linux-amd64
+          chmod +x "${DRILL_OLD}"/ravel-*
+      - name: Install libfaketime
+        # drill-faketime-run.sh checks that it moves a clock before it starts
+        # anything, so the distribution's version is not pinned.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfaketime
+      - name: Copy the store's binary out of its image
+        id: store
+        run: |
+          # The image and digest of the job above. The drill starts the binary
+          # itself, once per leg, under the clock offset: the image holds no
+          # libfaketime, and each leg creates its users before its first jump.
+          mkdir "$(dirname "${DRILL_STORE_BIN}")"
+          docker create --name rustfs-image \
+            ghcr.io/rustfs/rustfs:1.0.0-glibc@sha256:bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858
+          docker cp rustfs-image:/usr/bin/rustfs "${DRILL_STORE_BIN}"
+          docker rm rustfs-image
+      - uses: ./.github/actions/free-disk-space
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # Restore everywhere, save only on main, as in dr-rehearsal.yml
+          # (#1643).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the server under test
+        id: build
+        run: cargo build --locked -p ravel-server --features sql
+      - name: Walk leg
+        run: scripts/compat/retention-upgrade-drill.sh all --leg walk
+      - name: Corrected leg
+        # Runs whether or not the walk leg passed: each reports on its own.
+        if: ${{ !cancelled() && steps.store.outcome == 'success' && steps.build.outcome == 'success' }}
+        run: scripts/compat/retention-upgrade-drill.sh all --leg corrected
+      - name: Upload the rows and the logs
+        # A job that runs out of time is cancelled, not failed.
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: retention-upgrade-drill
+          # Named one by one, so the users' secrets, the keys and the servers'
+          # own directories stay on the runner.
+          path: |
+            retention-upgrade-run/*/*.log
+            retention-upgrade-run/*/*.stop
+            retention-upgrade-run/*/clock
+            retention-upgrade-run/*/judged
+            retention-upgrade-run/*/keys.*
+            retention-upgrade-run/*/last-jump
+            retention-upgrade-run/*/list-probe
+            retention-upgrade-run/*/policy/calls
+            retention-upgrade-run/*/policy/verdict
+            retention-upgrade-run/*/policy/*.admin.log
+            retention-upgrade-run/*/report
+            retention-upgrade-run/*/scrape.*
+            retention-upgrade-run/*/stamps
+            retention-upgrade-run/*/steps
+            retention-upgrade-run/*/users/*.admin.log
+            retention-upgrade-run/*/users/*.policy.json
+            retention-upgrade-run/*/users/*.removed
+            retention-upgrade-run/*/verdict
           if-no-files-found: warn
           retention-days: 14
