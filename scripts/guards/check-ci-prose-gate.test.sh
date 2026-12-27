@@ -268,6 +268,16 @@ fresh
 echo 'cat "$ADRS/README.md"' >>"${R}/bench/kit/kit.test.sh"
 # shellcheck disable=SC2016 # fixture text
 check "a shared name behind another variable" 1 '`$ADRS/README.md` does not say which document'
+# FLIP: look only for a variable in ELSEWHERE.
+# shellcheck disable=SC2016 # fixture text
+for name in '"$ADRS"/README.md' '../README.md' 'x/../README.md'; do
+  fresh
+  echo "cat ${name}" >>"${R}/bench/kit/kit.test.sh"
+  check "a shared name that can lie elsewhere: ${name}" 1 "README.md\` does not say which document"
+done
+fresh
+# shellcheck disable=SC2016 # fixture text
+echo 'cat "$ADRS/README.md"' >>"${R}/bench/kit/kit.test.sh"
 # FLIP: drop the `=` part of an entry instead of reading the document.
 # shellcheck disable=SC2016 # fixture text
 edit scripts/ci-prose-gate.tsv 's/docs.runbook.md,/&$ADRS\/README.md=docs\/adrs\/README.md,/'
