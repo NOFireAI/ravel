@@ -3,14 +3,20 @@
 //!
 //! Every commit token of a strict receipt has to resolve to its segment. A
 //! caller can ask the catalog once per token or once for the whole receipt,
-//! and `bench_report` does both, so the two can be compared on one run. Each
+//! and `bench_report` does both, so the two can be compared on one run. The
+//! ingest and end-to-end benches ask once per token. Each
 //! [`VisibilityChecker`] has a catalog and a request counter of its own; the
 //! calls still pass through the store it is given, so they also count there,
 //! under the task that store's handle is tagged with.
+//!
+//! The checks run between acknowledgements, so a bench that reads its clock
+//! after them charges them to ingest. [`AckTiming`] is how the three benches
+//! keep them out of the accepted-points rate.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use ravel_catalog::{Catalog, CatalogConfig, CatalogError};
 use ravel_object_store::{InstrumentedStore, ObjectStoreBackend, StoreMetrics};
@@ -226,6 +232,11 @@ impl VisibilityChecker {
         self.misses.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The catalog the checks resolve through, record cache included.
+    pub fn catalog(&self) -> &CountedCatalog {
+        &self.catalog
+    }
+
     pub fn misses(&self) -> Vec<Miss> {
         self.lock_misses().clone()
     }
@@ -245,6 +256,54 @@ pub fn require_visible(checkers: &[&VisibilityChecker]) -> Result<(), MissingVis
         Ok(())
     } else {
         Err(MissingVisibility { misses })
+    }
+}
+
+/// A strict write the router accepted.
+#[derive(Debug, Clone, Copy)]
+pub struct AcceptedBatch {
+    pub points: u64,
+    /// Commit tokens of its receipt.
+    pub tokens: u64,
+    /// When the write returned, before any check of its receipt.
+    pub acked_at: Instant,
+    /// When the last check of its receipt finished. `None` when the run
+    /// checks nothing.
+    pub checked_at: Option<Instant>,
+}
+
+/// The accepted-points rate of a run and the two times around its last
+/// acknowledgement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AckTiming {
+    pub accepted_points: u64,
+    /// From the start of dispatch to the last acknowledgement. `None` when no
+    /// batch was accepted.
+    pub time_to_last_ack_secs: Option<f64>,
+    /// From the last acknowledgement until the last check finished. `None`
+    /// when nothing was checked.
+    pub after_last_ack_secs: Option<f64>,
+}
+
+impl AckTiming {
+    /// `dispatch_start` has to be read before the first batch is dispatched.
+    pub fn new(dispatch_start: Instant, accepted: &[AcceptedBatch]) -> Self {
+        let last_ack = accepted.iter().map(|batch| batch.acked_at).max();
+        let last_check = accepted.iter().filter_map(|batch| batch.checked_at).max();
+        AckTiming {
+            accepted_points: accepted.iter().map(|batch| batch.points).sum(),
+            time_to_last_ack_secs: last_ack.map(|at| (at - dispatch_start).as_secs_f64()),
+            after_last_ack_secs: last_ack
+                .zip(last_check)
+                .map(|(acked, checked)| (checked - acked).as_secs_f64()),
+        }
+    }
+
+    /// Accepted points over [`Self::time_to_last_ack_secs`], and zero when no
+    /// batch was accepted.
+    pub fn accepted_points_per_sec(&self) -> f64 {
+        self.time_to_last_ack_secs
+            .map_or(0.0, |secs| self.accepted_points as f64 / secs.max(1e-9))
     }
 }
 

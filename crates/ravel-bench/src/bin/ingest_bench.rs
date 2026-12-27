@@ -5,6 +5,9 @@
 //! report structure all live in the lib so `tests/ingest_smoke.rs` exercises
 //! the same path this bin runs. Report-only: never changes
 //! ravel-ingest/ravel-catalog behavior, only measures it.
+//!
+//! Exits 1 and prints no report when a commit token of an acknowledged write
+//! cannot be resolved to its segment.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use clap::Parser;
@@ -18,7 +21,13 @@ async fn main() {
         std::process::exit(2);
     }
     let config = args.to_config();
-    let report = run(&config).await;
+    let report = match run(&config).await {
+        Ok(report) => report,
+        Err(missing) => {
+            eprintln!("ingest_bench: {missing}; no report printed");
+            std::process::exit(1);
+        }
+    };
 
     println!(
         "{}",
@@ -45,6 +54,12 @@ fn print_human_table(report: &Report) {
         report.accepted_points_per_sec
     );
     println!("  accepted points   : {}", report.accepted_points);
+    if let Some(secs) = report.time_to_last_ack_secs {
+        println!("  time to last ack s: {secs:.3}");
+    }
+    if let Some(secs) = report.after_last_ack_secs {
+        println!("  checks after it s : {secs:.3}");
+    }
     println!(
         "  ack latency ms    : p50={:.3} p95={:.3} p99={:.3} max={:.3} (n={})",
         report.ack_latency_ms.p50,
@@ -139,7 +154,7 @@ mod tests {
             max_flush_lifetime: Duration::ZERO,
         };
 
-        let report = run(&config).await;
+        let report = run(&config).await.expect("every token visible");
 
         assert_eq!(
             ravel_bench::format_abandoned_line(
