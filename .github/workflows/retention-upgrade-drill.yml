@@ -7,12 +7,12 @@ name: retention-upgrade-drill
 # deploy/iam, and a list of calls the store has to allow or deny as the files
 # say. No Ravel server runs in it.
 #
-# drill (issues #5570, #5598 and #5590, decision 3) runs
+# drill (issues #5570, #5598, #5590 and #5571, decisions 3 and 4) runs
 # scripts/compat/retention-upgrade-drill.sh: published v0.39.0, then the build of
 # this checkout, taken through retention under a moved clock. The script's
 # header has the phases, the clock and what differs from a shipped deployment.
-# Its five legs run in two jobs of one matrix, the three without a count index
-# built by a corrected role and the two with one.
+# Its seven legs run in three jobs of one matrix: the three without a count index
+# built by a corrected role, the two with one, and the two of the repeat cases.
 #
 # Not a required check.
 on:
@@ -21,6 +21,8 @@ on:
     paths:
       - .github/workflows/retention-upgrade-drill.yml
       - crates/ravel-maintain/src/count_index_gc.rs
+      - crates/ravel-maintain/src/erasure_rewrite.rs
+      - crates/ravel-maintain/src/error.rs
       - crates/ravel-maintain/src/publish.rs
       - crates/ravel-maintain/src/reachability.rs
       - crates/ravel-maintain/src/retention.rs
@@ -36,6 +38,7 @@ on:
       - scripts/compat/retention-upgrade-drill.test.sh
       - scripts/compat/retention_drill.py
       - scripts/compat/fixtures/iam-v0.39.0/**
+      - services/ravel-cli/src/erase.rs
   schedule:
     # Weekly, Thursday 05:33 UTC. Off the :00/:30 marks, at a time no other
     # scheduled workflow in this directory uses.
@@ -114,23 +117,26 @@ jobs:
           retention-days: 14
 
   drill:
-    # Two jobs, because the five legs in one would take about 36 min
-    # (the two jobs' leg time plus one build). Each builds the server itself: sharing one build would put
-    # both jobs behind a third that builds, uploads and is then downloaded from,
-    # and the build is the shorter part of a job.
+    # Three jobs. The five legs of the first two in one would take about 36 min
+    # (the two jobs' leg time plus one build), and a repeat leg in either of them
+    # would bring that job near 30 min. Each builds the server itself: sharing one
+    # build would put them behind a job that builds, uploads and is then downloaded
+    # from, and the build is the shorter part of a job.
     name: drill (${{ matrix.legs }})
     strategy:
       # Each job reports on its own legs.
       fail-fast: false
       matrix:
-        legs: [no-index, index]
+        legs: [no-index, index, repeat]
     runs-on: ubuntu-latest
     # Measured, before the inert phase and with no index leg: two runs with the
     # walk and corrected legs took 15 min 37 s and 16 min 41 s, build included,
     # and one run with those and walk-fold took 22 min 28 s. Measured with the
     # inert phase and the index legs, one run (52165232458): no-index 21 min
-    # 51 s, index 18 min 4 s. One run is not a p90: the figure below is the
-    # longer job with a margin, and the timeout keeps it under 0.7 of itself.
+    # 51 s, index 18 min 4 s. Measured with the repeat job, one run
+    # (52180985383): no-index 22 min 3 s, index 15 min 45 s, repeat 24 min 8 s,
+    # which also builds ravel-cli. One run is not a p90: the figure below is the
+    # longest job with a margin, and the timeout keeps it under 0.7 of itself.
     # Set a real p90 once each job has run ten times.
     # budget: p90 27 min on 2026-12-27
     timeout-minutes: 40
@@ -181,6 +187,11 @@ jobs:
       - name: Build the server under test
         id: build
         run: cargo build --locked -p ravel-server --features sql
+      - name: Build ravel-cli under test
+        # Only the erasure leg runs it.
+        id: cli
+        if: ${{ matrix.legs == 'repeat' }}
+        run: cargo build --locked -p ravel-cli
       # A leg runs whether or not the one before it passed: each reports on its
       # own.
       - name: Walk leg
@@ -198,6 +209,12 @@ jobs:
       - name: Corrected leg with a count index
         if: ${{ !cancelled() && matrix.legs == 'index' && steps.store.outcome == 'success' && steps.build.outcome == 'success' }}
         run: scripts/compat/retention-upgrade-drill.sh all --leg corrected-index
+      - name: Late-write leg
+        if: ${{ !cancelled() && matrix.legs == 'repeat' && steps.store.outcome == 'success' && steps.build.outcome == 'success' }}
+        run: scripts/compat/retention-upgrade-drill.sh all --leg late-write
+      - name: Erasure leg, with a lost rewrite part
+        if: ${{ !cancelled() && matrix.legs == 'repeat' && steps.store.outcome == 'success' && steps.build.outcome == 'success' && steps.cli.outcome == 'success' }}
+        run: scripts/compat/retention-upgrade-drill.sh all --leg erasure
       - name: Upload the rows and the logs
         # On every outcome: a green run is evidence too, and its rows can only
         # be checked against the servers' own log lines if those are kept.
@@ -212,10 +229,18 @@ jobs:
             retention-upgrade-run/*/*.stop
             retention-upgrade-run/*/clock
             retention-upgrade-run/*/compat
+            retention-upgrade-run/*/erase-status
+            retention-upgrade-run/*/erase-submit.*
+            retention-upgrade-run/*/erase-verify
+            retention-upgrade-run/*/erase-verify.json
+            retention-upgrade-run/*/fold.json
             retention-upgrade-run/*/head.*
             retention-upgrade-run/*/judged
             retention-upgrade-run/*/keys.*
             retention-upgrade-run/*/last-jump
+            retention-upgrade-run/*/late.early
+            retention-upgrade-run/*/late.mid
+            retention-upgrade-run/*/late.after
             retention-upgrade-run/*/list-probe
             retention-upgrade-run/*/policy/calls
             retention-upgrade-run/*/policy/verdict

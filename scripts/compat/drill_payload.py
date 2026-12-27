@@ -73,7 +73,9 @@ def otlp_metrics(seq, now_ns):
     return f_bytes(1, resource("drill-otlp") + f_bytes(2, scope_metrics))
 
 
-def otlp_logs(seq, now_ns):
+def otlp_logs(seq, now_ns, subject=None):
+    """One log record. With SUBJECT it has one more attribute, subject=SUBJECT,
+    which an erasure request can match."""
     record = (
         f_fixed64(1, now_ns)
         + f_fixed64(11, now_ns)
@@ -82,6 +84,8 @@ def otlp_logs(seq, now_ns):
         + f_bytes(5, f_str(1, "drill log line %d" % seq))
         + f_bytes(6, kv("drill", "fence"))
     )
+    if subject is not None:
+        record += f_bytes(6, kv("subject", subject))
     scope_logs = SCOPE + f_bytes(2, record)
     return f_bytes(1, resource("drill-logs") + f_bytes(2, scope_logs))
 
