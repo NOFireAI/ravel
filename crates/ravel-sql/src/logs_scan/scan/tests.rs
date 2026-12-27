@@ -1,8 +1,11 @@
 //! The speculative budget (ADR-5480 decision 4) at the scan node: read-ahead
-//! under it, and an admission given back on every way out of a stream. The
-//! statements are in `tests/logs_limit_route.rs`.
+//! under it, an admission given back on every way out of a stream, and the
+//! fan-out turns of a refused open once the budget is lifted. The statements
+//! are in `tests/logs_limit_route.rs`.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::AtomicUsize;
+use std::task::{Wake, Waker};
 use std::time::Duration;
 
 use datafusion::physical_plan::SendableRecordBatchStream;
@@ -10,9 +13,15 @@ use ravel_object_store::fault::{
     FaultPlan, FaultStore, GateHandle, Occurrence, Op, Rule, ScriptedFault,
 };
 use ravel_object_store::memory::MemoryStore;
+use ravel_object_store::{
+    Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, ObjectMeta, ObjectStoreBackend,
+    PageToken, PutOptions, PutOutcome, StoreError,
+};
+use ravel_query::BlockRangeFetcher;
 
 use super::fast_path_prefetch_tests::{
-    exec_with, fixture_of, key, metric_total, ranged_fetcher, release_all, rows_of, timestamps,
+    exec_with, fits_1, fixture_of, key, metric_total, ranged_fetcher, release_all, rows_of,
+    timestamps,
 };
 use super::*;
 
@@ -88,8 +97,10 @@ async fn drain(mut stream: SendableRecordBatchStream) -> Vec<i64> {
 /// out with no other segment finished: each partition has its share in
 /// flight, or together all 23 other segments.
 ///
-/// Fails against read-ahead outside the budget, against a budget for each
-/// partition, and against a lift that does not wake a draining partition.
+/// Fails against read-ahead outside the budget and against a budget for each
+/// partition. Partition 0 holds all three admissions and performs the lift
+/// itself, so the partition it wakes while draining is the subject of
+/// [`the_lift_wakes_a_partition_whose_read_ahead_was_held_back`].
 #[tokio::test]
 async fn read_ahead_stays_within_budget_at_any_partition_count() {
     let (_, sized) = fixture_of(24, None, FaultPlan::empty()).await;
@@ -234,4 +245,320 @@ async fn a_filled_fetch_hands_no_admission_on() {
     assert_eq!(metric_total(plan.as_ref(), "speculative_opens"), 1);
     assert_eq!(metric_total(plan.as_ref(), "speculative_waits"), 1);
     assert_eq!(metric_total(plan.as_ref(), "speculative_budget_lifted"), 0);
+}
+
+/// Partition 1 has emitted the clean rows of segment 1 and drains on: the
+/// GET that reopens it for its last row is held for good. Its read-ahead of
+/// segment 3 found no room: segments 0 and 1 and partition 0's read-ahead of
+/// segment 2 are the budget.
+/// Partition 0 reads segment 0 to its end and lifts the budget, and the
+/// read-ahead of segment 3 goes out with segment 1 still held.
+///
+/// Fails against a held-back read-ahead that registers no waker.
+#[tokio::test]
+async fn the_lift_wakes_a_partition_whose_read_ahead_was_held_back() {
+    let (store, segments): (Store, _) = fixture_of(4, Some(1), FaultPlan::empty()).await;
+    let gate = store.hold(Op::Get, None, Occurrence::Always);
+    let plan = limited(ranged_fetcher(&store, 8), &segments, 2, (3, u64::MAX), None);
+    let release = |seq: usize| {
+        for (id, _, held) in gate.held_details() {
+            if held == key(seq) {
+                gate.release(id);
+            }
+        }
+    };
+    let emitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let s0 = tokio::spawn(drain(execute(&plan, 0)));
+    let mut stream = execute(&plan, 1);
+    let rows = Arc::clone(&emitted);
+    let s1 = tokio::spawn(async move {
+        while let Some(batch) = stream.next().await {
+            let batch = timestamps(&[batch.expect("batch")]);
+            rows.lock().expect("rows").extend(batch);
+        }
+    });
+    let so_far = || emitted.lock().expect("rows").clone();
+
+    assert_eq!(
+        in_flight(&gate).await,
+        BTreeSet::from([key(0), key(1), key(2)])
+    );
+    for _ in 0..8 {
+        if !so_far().is_empty() {
+            break;
+        }
+        release(1);
+        in_flight(&gate).await;
+    }
+    let clean = rows_of(&[1])[..3].to_vec();
+    assert_eq!(so_far(), clean, "the last row needs the reopen");
+    assert_eq!(
+        in_flight(&gate).await,
+        BTreeSet::from([key(0), key(1), key(2)])
+    );
+    assert_eq!(metric_total(plan.as_ref(), "speculative_opens"), 3);
+
+    for _ in 0..8 {
+        if metric_total(plan.as_ref(), "speculative_budget_lifted") == 1 {
+            break;
+        }
+        release(0);
+        in_flight(&gate).await;
+    }
+    assert_eq!(metric_total(plan.as_ref(), "speculative_budget_lifted"), 1);
+    let wide = in_flight(&gate).await;
+    assert_eq!(wide, BTreeSet::from([key(1), key(2), key(3)]));
+    assert_eq!(so_far(), clean, "partition 1 is still at its reopen");
+
+    let releaser = release_all(gate);
+    assert_eq!(s0.await.expect("no panic"), rows_of(&[0, 2]));
+    tokio::time::timeout(HANG, s1)
+        .await
+        .expect("partition 1 ends")
+        .expect("no panic");
+    releaser.abort();
+    assert_eq!(so_far(), rows_of(&[1, 3]));
+}
+
+/// A waker that counts its wakes.
+#[derive(Default)]
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A pool's partitions, each asking for turns with a waker of its own.
+struct Turns {
+    pool: PrefetchPool,
+    wakes: Vec<Arc<Wakes>>,
+}
+
+impl Turns {
+    fn new(partitions: usize) -> Self {
+        Turns {
+            pool: PrefetchPool::new(partitions),
+            wakes: (0..partitions).map(|_| Arc::default()).collect(),
+        }
+    }
+
+    fn admit(&self, partition: usize) -> bool {
+        let waker = Waker::from(Arc::clone(&self.wakes[partition]));
+        self.pool
+            .admit(partition, &Context::from_waker(&waker))
+            .expect("a fan-out slot")
+    }
+
+    fn lift(&self, starting: &[usize]) {
+        let starting = starting.iter().copied().collect();
+        self.pool.widen(&starting).into_iter().for_each(Waker::wake);
+    }
+
+    /// `partition`'s retried open is refused with nothing given back since.
+    fn refuse(&self, partition: usize) -> Narrowing {
+        let since = self.pool.releases().expect("releases");
+        self.pool.narrow(partition, since).expect("narrow")
+    }
+
+    fn woken(&self) -> Vec<usize> {
+        let counts = self.wakes.iter();
+        counts.map(|w| w.0.load(Ordering::SeqCst)).collect()
+    }
+}
+
+/// One turn, held by partition 0. The released partitions 1 and 2 have asked
+/// for it and sleep. Partition 0 is refused, goes behind them and gives the
+/// turn up: both are woken, the first of them takes it, and partition 0 has it
+/// again only after both.
+///
+/// Fails against a refusal that gives its turn up without waking.
+#[test]
+fn a_refused_partition_wakes_the_starting_ones_it_queues_behind() {
+    let turns = Turns::new(3);
+    assert!(turns.admit(0));
+    turns.lift(&[1, 2]);
+    turns.pool.fan_out().expect("fan-out").cap = 1;
+    assert!(!turns.admit(1) && !turns.admit(2), "the one turn is taken");
+    assert_eq!(turns.woken(), [0, 0, 0]);
+
+    assert!(matches!(turns.refuse(0), Narrowing::Wait { cap: 1 }));
+    assert_eq!(turns.woken(), [0, 1, 1]);
+    assert!(!turns.admit(0), "behind both");
+    assert!(turns.admit(1));
+    assert!(!turns.admit(2));
+    turns.pool.release_open(1);
+    assert_eq!(turns.woken(), [1, 1, 2]);
+    assert!(!turns.admit(0), "behind partition 2");
+    assert!(turns.admit(2));
+    turns.pool.release_open(2);
+    assert!(turns.admit(0));
+}
+
+/// Partitions 1, 2 and 3 are released, and partition 1 has taken a turn when
+/// partition 0 is refused: the cap keeps room for the holder and the two still
+/// starting, both are admitted, and partition 0 waits for a turn given back.
+///
+/// Fails against a cap of the holding siblings alone (partition 2 gets no
+/// turn) and against the refused partition at the front of the queue (it is
+/// admitted at once).
+#[test]
+fn a_refused_partition_leaves_room_for_holding_and_starting_siblings() {
+    let turns = Turns::new(5);
+    assert!(turns.admit(0));
+    turns.lift(&[1, 2, 3]);
+    assert!(turns.admit(1));
+
+    assert!(matches!(turns.refuse(0), Narrowing::Wait { cap: 3 }));
+    assert!(!turns.admit(0), "behind the starting ones");
+    assert!(turns.admit(2));
+    assert!(!turns.admit(0), "behind partition 3");
+    assert!(turns.admit(3));
+    assert!(!turns.admit(0), "three turns, all taken");
+    turns.pool.release_open(1);
+    assert!(turns.admit(0));
+}
+
+/// Released partitions nobody polls count for the bound of a wait. Until it
+/// passes, a refused partition goes behind them, whether they have asked for a
+/// turn or not. After it, the partition is admitted past them, and its refusal
+/// stands.
+///
+/// Fails against an expired partition still counted as starting (the refusal
+/// waits behind it and is admitted past it again, without end).
+#[tokio::test(start_paused = true)]
+async fn a_refusal_does_not_wait_for_starting_partitions_past_their_deadline() {
+    let turns = Turns::new(3);
+    assert!(turns.admit(0));
+    turns.lift(&[1, 2]);
+    tokio::time::advance(NARROWED_ADMISSION_WAIT - Duration::from_millis(1)).await;
+    assert!(matches!(turns.refuse(0), Narrowing::Wait { cap: 2 }));
+    assert!(!turns.admit(0));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(turns.admit(0), "past both deadlines");
+    assert!(matches!(turns.refuse(0), Narrowing::Alone));
+}
+
+/// A store whose data can be read only past a probe while `pressure` holds
+/// most of the fetch memory. The first GET of a second object ends that.
+struct Relief {
+    inner: Store,
+    first: std::sync::Mutex<Option<String>>,
+    pressure: std::sync::Mutex<Option<ravel_memory::Reservation>>,
+}
+
+#[async_trait::async_trait]
+impl ObjectStoreBackend for Relief {
+    async fn put(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        opts: PutOptions,
+    ) -> Result<PutOutcome, StoreError> {
+        self.inner.put(key, data, opts).await
+    }
+    async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+        let second = {
+            let mut first = self.first.lock().expect("first");
+            first.get_or_insert_with(|| key.to_string()) != key
+        };
+        if second {
+            drop(self.pressure.lock().expect("pressure").take());
+        }
+        tokio::task::yield_now().await;
+        self.inner.get(key, range).await
+    }
+    async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+        self.inner.head(key).await
+    }
+    async fn list(&self, prefix: &str, page: Option<PageToken>) -> Result<ListPage, StoreError> {
+        self.inner.list(prefix, page).await
+    }
+    async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
+        self.inner.list_delimited(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key).await
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+/// [`limited`]'s scan of `inner`'s segments under a budget of one open and
+/// `limit` bytes of fetch memory, all but `room` of them taken until a second
+/// object is read.
+fn pressed(
+    inner: &Store,
+    segments: &[SegmentRef],
+    partitions: usize,
+    (limit, room): (u64, u64),
+) -> (
+    Arc<LogsScanExec>,
+    Arc<Relief>,
+    Arc<ravel_memory::MemoryBudget>,
+) {
+    let memory = Arc::new(ravel_memory::MemoryBudget::new(limit));
+    let relief = Arc::new(Relief {
+        inner: Arc::clone(inner),
+        first: std::sync::Mutex::default(),
+        pressure: std::sync::Mutex::new(Some(memory.reserve(limit - room).expect("free"))),
+    });
+    let store = Arc::clone(&relief) as Arc<dyn ObjectStoreBackend>;
+    let fetcher = LogSegmentFetcher::new(Arc::clone(&store))
+        .with_block_range(
+            BlockRangeFetcher::new(store)
+                .with_suffix_len(256)
+                .with_whole_object_threshold(0),
+        )
+        .with_block_range_threshold(0)
+        .with_max_concurrent_gets(256)
+        .with_memory_budget(Arc::clone(&memory));
+    let plan = limited(fetcher, segments, partitions, (1, u64::MAX), None);
+    (plan, relief, memory)
+}
+
+/// 16 partitions on 4 workers, one admitted open and fetch memory for one to
+/// four opens, 200 times: every run returns every row once, inside a timeout
+/// below the 30 s bound of a refused wait, and gives all its memory back.
+///
+/// Every run starts with the case the budget adds. The admitted open passes
+/// its probe and is refused, twice, while the other 15 partitions wait for an
+/// admission: a scan of one partition fails under that pressure. So a GET of a
+/// second object with the pressure still on follows a lift by refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refusals_while_partitions_wait_complete_on_many_threads() {
+    const PARTITIONS: usize = 16;
+    let (store, segments): (Store, _) = fixture_of(40, None, FaultPlan::empty()).await;
+    let one = fits_1().await;
+    let one = one + one / 8;
+    let room = one / 2;
+
+    let (plan, relief, _) = pressed(&store, &segments, 1, (4 * one, room));
+    let alone = execute(&plan, 0).next().await.expect("an item");
+    assert!(is_fetch_memory_refusal(&alone.expect_err("refused")));
+    assert!(relief.first.lock().expect("first").is_some(), "a probe");
+    assert_eq!(metric_total(plan.as_ref(), "speculative_budget_lifted"), 0);
+
+    let every = rows_of(&(0..40).collect::<Vec<_>>());
+    let (mut by_refusal, mut narrowings) = (0, 0);
+    for run in 0..200 {
+        let limit = one * (1 + run % 4);
+        let (plan, relief, memory) = pressed(&store, &segments, PARTITIONS, (limit, room));
+        let tasks: Vec<_> = (0..PARTITIONS)
+            .map(|p| tokio::spawn(drain(execute(&plan, p))))
+            .collect();
+        let mut rows = Vec::new();
+        for task in tasks {
+            rows.extend(task.await.unwrap_or_else(|e| panic!("run {run}: {e}")));
+        }
+        rows.sort_unstable();
+        assert_eq!(rows, every, "run {run}");
+        assert_eq!(memory.reserved(), 0, "run {run}");
+        by_refusal += usize::from(relief.pressure.lock().expect("pressure").is_none());
+        narrowings += metric_total(plan.as_ref(), "fan_out_narrowings");
+    }
+    assert!(by_refusal > 0, "no refusal lifted a budget");
+    assert!(narrowings > 0, "no open waited for a turn");
 }

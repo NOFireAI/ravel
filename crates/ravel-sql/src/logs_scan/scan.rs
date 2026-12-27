@@ -4616,7 +4616,7 @@ mod fast_path_prefetch_tests {
     }
 
     /// The smallest budget the one-partition pipeline-off run completes in.
-    async fn fits_1() -> u64 {
+    pub(super) async fn fits_1() -> u64 {
         fits_with(1, None, Drive::Order(vec![0])).await
     }
 

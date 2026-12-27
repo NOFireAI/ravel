@@ -182,6 +182,8 @@ impl Fixture {
         for (seg, records) in segments.into_iter().enumerate() {
             let seq = seg as u64 + 1;
             let rows = records.len();
+            let times = || records.iter().map(|rec| rec.ts_ns);
+            let window = (times().min().expect("a row"), times().max().expect("a row"));
             let mut writer = RlogWriter::new(
                 RlogConfig {
                     block_target_records: 2,
@@ -199,10 +201,7 @@ impl Fixture {
                 writer.push(record).expect("push");
             }
             let bytes = writer.finish().expect("finish");
-            let (min, max) = (
-                (seg * 1_000_000) as i64,
-                (seg * 1_000_000 + rows - 1) as i64,
-            );
+            let (min, max) = window;
             let rec = commit_record::build(NewCommitRecord {
                 tenant_hash: tenant.hash(),
                 signal: Signal::Logs,
@@ -961,8 +960,9 @@ async fn erase_cart(fixture: &Fixture) {
 
 /// A row filter, a pending erasure and rows stored twice under a limit below
 /// and above the rows that match: what comes back is what the full scan
-/// holds. A logs scan drops no duplicate, so a row two segments hold may come
-/// twice and not more often.
+/// holds. Segment 40 holds every row of segment 4, and one more. A logs scan
+/// drops no duplicate, so the full scan returns each of those rows twice, a
+/// limit above the matches does too, and one below returns none more often.
 #[tokio::test]
 async fn a_limited_scan_filters_erases_and_repeats_rows_as_the_full_scan_does() {
     let mut records: Vec<Vec<LogRecord>> = (0..40)
@@ -978,28 +978,27 @@ async fn a_limited_scan_filters_erases_and_repeats_rows_as_the_full_scan_does() 
                 .collect()
         })
         .collect();
-    let repeated = records[4].clone();
+    let mut repeated = records[4].clone();
+    repeated.push(record(4, ROWS, 16));
     records.push(repeated);
-    // The repeated segment's commit record names its own window.
-    for (row, rec) in records[40].iter_mut().enumerate() {
-        rec.ts_ns = 40_000_000 + row as i64;
-        rec.body = "needle twice".to_string();
-        rec.observed_ts_ns = rec.ts_ns;
-    }
     let fixture = Fixture::of(records, RlogConfig::default()).await;
     let filtered: Vec<String> = LOW_YIELD
         .iter()
         .map(|(sql, _)| sql.replace("ts, code, body", "code, body") + " AND code <> 1")
         .collect();
-    for (erased, matching) in [(false, 170), (true, 170)] {
+    // Of a segment's eight matching rows, four are of service `web`.
+    for erased in [false, true] {
         if erased {
             erase_cart(&fixture).await;
         }
         for sql in filtered.iter().map(String::as_str).chain([LOW_YIELD[0].0]) {
             let full = fixture.run(sql, 32).await;
-            if sql.contains("<>") {
-                assert_eq!(full.rows.len(), matching, "{sql}");
-            }
+            let matching = if erased || sql.contains("<>") { 4 } else { 8 };
+            assert_eq!(full.rows.len(), 41 * matching, "{sql}");
+            let held = counted(&full.rows);
+            assert_eq!(held.len(), 40 * matching, "{sql}");
+            let twice = held.values().filter(|&&count| count == 2).count();
+            assert_eq!(twice, matching, "{sql}: the rows of segment 4");
             for partitions in [1, 16, 32, 64] {
                 for limit in [LOW_LIMIT, 150, 700] {
                     let case = format!("{sql} LIMIT {limit} at {partitions}, erased {erased}");
@@ -1007,6 +1006,9 @@ async fn a_limited_scan_filters_erases_and_repeats_rows_as_the_full_scan_does() 
                         .run(&format!("{sql} LIMIT {limit}"), partitions)
                         .await;
                     assert_limited(&run, &full, limit, &case);
+                    if limit > full.rows.len() {
+                        assert_eq!(counted(&run.rows), held, "{case}");
+                    }
                     if erased {
                         assert!(!run.rows.iter().any(|row| row.starts_with("[1,")), "{case}");
                     }
