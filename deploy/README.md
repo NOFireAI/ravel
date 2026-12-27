@@ -36,7 +36,7 @@ Import `grafana/dashboards-standalone/ravel.json` into Grafana and pick the
 Prometheus data source that scrapes your Ravel processes. The dashboard
 carries a single `ds` data-source variable and no hardcoded data-source uid.
 
-It graphs Ravel's own `ravel_` families: 38 panels in 6 rows, named Ingest,
+It graphs Ravel's own `ravel_` families: 39 panels in 6 rows, named Ingest,
 Query, Catalog fold, Maintenance, Object store and probe, and Alerting.
 Between them the panels reference 128 distinct `ravel_` metric names.
 
@@ -46,7 +46,7 @@ mounts that whole directory into the quickstart's Grafana, and
 it, so anything there is auto-provisioned. The quickstart scrapes no Ravel
 process: its collector declares only the `hostmetrics` receiver, so no
 `ravel_` series exists in the only data source that dashboard could reach,
-and all 38 panels would draw nothing. Move it there only after giving the
+and all 39 panels would draw nothing. Move it there only after giving the
 quickstart a scrape path for ravel-server's `/metrics`.
 
 `grafana/dashboards/ravel-overview.json` belongs to the quickstart compose
@@ -69,8 +69,8 @@ both files against a `/metrics` body rendered by a running server:
   duration and severity as the rule of that name here.
 - It extracts the metric names from every dashboard target's PromQL and
   asserts each one appears on a `# TYPE` line, and that every one of the 46
-  names the rules alert on is graphed by some panel. The 6 rows, 38 panels,
-  121 targets and 128 names are pinned as literals.
+  names the rules alert on is graphed by some panel. The 6 rows, 39 panels,
+  122 targets and 128 names are pinned as literals.
 
 The dashboard check covers metric names only. It does not validate the
 PromQL around them, the label matchers inside a selector, the panel layout,

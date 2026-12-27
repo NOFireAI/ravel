@@ -140,8 +140,8 @@ const DASHBOARD_FILE: &str = concat!(
 /// per-name assertion below iterating an empty set and passing while checking
 /// nothing. `deploy/README.md` states the row and name figures.
 const EXPECTED_DASHBOARD_ROWS: usize = 6;
-const EXPECTED_DASHBOARD_PANELS: usize = 38;
-const EXPECTED_DASHBOARD_TARGETS: usize = 121;
+const EXPECTED_DASHBOARD_PANELS: usize = 39;
+const EXPECTED_DASHBOARD_TARGETS: usize = 122;
 const EXPECTED_DASHBOARD_METRIC_NAMES: usize = 128;
 
 /// Families the dashboard graphs that no shipped rule alerts on.
