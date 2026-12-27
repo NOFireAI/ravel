@@ -899,9 +899,10 @@ footer/section/page crc32c hierarchy (docs/segment-format.md), same as for any
 other object.
 
 **Observability and faults.** `InstrumentedStore` passes `put_multipart`
-through uncounted: a multipart upload is a handle, not a call, and no `StoreOp`
-describes its parts. `put()`'s own above-threshold multipart path is counted,
-as one `put`, because that is what the caller invoked. `FaultStore` carries no
+through with no `calls`: a multipart upload is a handle, not a call, and no
+`StoreOp` describes its parts. Its HTTP requests are `put` attempts, which the
+adapter's connector records. `put()`'s own above-threshold multipart path is
+counted, as one `put`, because that is what the caller invoked. `FaultStore` carries no
 scripted (`Rule`/`Sequence`) fault on a multipart part, but part completions
 are hold sites for its test-only completion-ordering gate (ADR-0059 decision
 5): `complete()` can hold each submitted part until a `GateHandle` releases it,
@@ -1220,7 +1221,8 @@ with a `CompleteMultipartUpload` body publishes it, and `DELETE
 rules, the checksum pre-flight and poisoning under "Multipart upload" hold
 unchanged; the one difference is the outcome, whose version is the
 generation the complete response's `x-goog-generation` header names. As on
-S3, the multipart requests are not counted into `StoreMetrics`. An
+S3, its requests count as `put` attempts by multipart kind and add no `calls`
+(see "Instrumentation decorator"). An
 object completed this way has no `md5Hash`, so a listing that reaches one
 fails, as for any listed item with neither `md5Hash` nor `componentCount`
 (above). What real GCS lists for such an object is unmeasured; the
@@ -1342,11 +1344,12 @@ permission); every other 401 and 403 keeps the plain text.
 Both clients send through the S3 adapter's connector, scoped to the store's
 own host (`<account>.blob.core.windows.net`, or the endpoint's host and
 port, with the scheme's default port, 443 or 80, left out as a request URI
-leaves it out), so `ravel_store_attempts_total` counts every attempt inside an
-operation and each response's `Date` feeds `observed_store_time_ns`. A token
+leaves it out), so `ravel_store_attempts_total` counts every attempt, the
+account-information request at construction included (operation `get`, task
+`control`), and each response's `Date` feeds `observed_store_time_ns`. A token
 request to Microsoft Entra ID or the instance metadata service goes to
 another host and is neither counted nor dated. As on S3 and GCS, the
-multipart requests are not counted into `StoreMetrics`.
+multipart requests count as `put` attempts and add no `calls`.
 
 `put_multipart` sends Put Block per part and one Put Block List at
 `complete`, through `object_store`'s client and on `S3Store`'s handle, so the
@@ -2369,17 +2372,17 @@ the `object_store` retry loop that runs *below* this decorator (`RetryConfig`,
 default `max_retries = 10`) is invisible to it: one `get()` that retried nine
 times is one `calls`/`get` while the provider bills ten HTTP requests. The
 billed count is carried in a separate per-operation `attempts`
-counter on the same `StoreMetrics` block, filled in by the S3 adapter's counting
+counter on the same `StoreMetrics` block. An attempt counts when it is issued,
+before any response. The counter is filled in by the S3 adapter's counting
 HTTP connector (`S3Store::with_metrics`, installed via
 `AmazonS3Builder::with_http_connector`), which records one attempt per HTTP
 request `object_store` issues, retries included, and per ListObjectsV2
 request the listing's own retry loop issues, which goes through the same
-recording on its own redirect-free HTTP client. `attempts >= calls` holds
-exactly when every store the decorator counts a `calls` on records its attempts
-into the same `StoreMetrics` handle: a store built with `S3Store::new` (no
+recording on its own redirect-free HTTP client. The two figures
+describe the same traffic only when the decorator and the store record into the
+same `StoreMetrics` handle: a store built with `S3Store::new` (no
 handle) wrapped in `InstrumentedStore::with_metrics` would count `calls` while
-recording no `attempts`, so the relation is a property of the wiring, not of the
-decorator. `ravel-server` establishes it for the whole S3 chain by handing one
+recording no `attempts`. `ravel-server` hands one
 handle to the base `S3Store` and, under `--tenant-kms-config`, to every
 per-tenant KMS-routed store (`KmsRoutingStore::new`); a store built without the
 handle would make `ravel_store_attempts_total` under-report for the traffic it
@@ -2389,17 +2392,66 @@ serves.
 one reason it exceeds `calls`, and not the only one: a whole-object read and a
 multipart write each issue several HTTP requests per logical call, so `attempts`
 exceeds `calls` for `get`/`put` even when nothing retried. Read `attempts` as
-what the provider bills, and do not read `attempts - calls` as retry overhead;
-isolating retries specifically would need a separate counter this does not
-add. The connector wraps the default reqwest client and delegates unchanged,
+what the provider bills, and do not read `attempts - calls` as retry overhead:
+retries have their own count, below. The connector wraps the default reqwest
+client and delegates unchanged,
 so `RetryConfig` and every retry behavior above stay exactly as documented:
 this observes the loop, it does not alter it. A backend that issues no HTTP
 (`MemoryStore`) leaves `attempts` at zero. `ravel-server` exports it as
 `ravel_store_attempts_total` beside `ravel_store_calls_total`.
 
+Beside them, each per operation, are the billed counts (ADR-5559 decision 2),
+read through `StoreMetricsSnapshot::billed` and `TaskMetricsSnapshot::billed`.
+`/metrics` does not render them.
+
+- `attempts` by kind: `whole`, `range`, `multipart_create`, `multipart_part`,
+  `multipart_complete` or `multipart_abort`, read off each request. The kinds
+  of an operation sum to its `attempts`. An abort counts under `put`. The
+  requests of an upload the caller drives through `put_multipart` count under
+  `put` and add no `calls`.
+- `retries`: attempts that sent a request again because an earlier send of it
+  failed, the ranged GET that fetches the rest of a cut body included. The
+  adapter marks each request it makes and the connector counts every send after
+  the first inside one mark, so the ranged GETs of a split read and the requests
+  of a multipart upload are not retries. A call the caller makes again is a new
+  call. An operation with an attempt that cannot be told either way (one
+  recorded through `StoreMetrics::record_attempt`) reads as not counted.
+- `cancelled`: calls whose future was polled and then dropped before the backend
+  answered, recorded by `InstrumentedStore` whether or not a request had gone
+  out. A dropped call is not in `calls`, and `calls + cancelled` is the calls
+  issued and since completed or dropped. Requests the dropped call had issued
+  stay in `attempts`.
+- `wire_bytes_sent` and `wire_bytes_received`: request-body bytes once per
+  attempt that offered them, and response-body bytes as they are read, listing
+  pages and error bodies included. Header, TLS and framing bytes are in neither.
+  A body nobody reads adds nothing: `object_store` drops the error body of an
+  attempt it retries, `GcsStore`'s listing client reads no error body, and
+  `AzureStore`'s reads one only when no `x-ms-error-code` header names the code.
+  `bytes` stays the payload of the call.
+
+`cancelled` and `retries` are not derived from `attempts` minus `calls`: that
+difference also holds the fan-out of a split read, multipart requests, settling
+HEADs and the attempts of cancelled calls. Failures by class count failed calls
+and not refused attempts: a create-if-absent put that lost is one
+`AlreadyExists`, a compare-and-swap that lost is one `PreconditionFailed`, and a
+503 that a retry got past is in no class.
+
+Each billed count reads as a figure or as `Count::NotCounted`, so a store that
+does not record one is told apart from a zero:
+
+| Store | kinds, `retries`, wire bytes | `cancelled` |
+|---|---|---|
+| `S3Store`, `GcsStore`, `AzureStore` | counted | not counted |
+| the same under `InstrumentedStore`, on one handle | counted | counted |
+| `MemoryStore` under `InstrumentedStore` | not counted | counted |
+
+A request sent outside any operation counts under task `unattributed` and the
+operation its HTTP method names: `put` for PUT, POST and a multipart abort,
+`head`, `delete`, and `get` for the rest.
+
 Each of these per-operation counts is kept per issuing task as well (ADR-5559
-decision 1): `calls`, `ok`, failures by class, `attempts`, `bytes` and the
-latency histogram with its total. The task is a `StoreTask`
+decision 1): `calls`, `ok`, failures by class, `attempts`, the billed counts,
+`bytes` and the latency histogram with its total. The task is a `StoreTask`
 (`crates/ravel-object-store/src/store_task.rs`): `ingest`, `compaction`,
 `maintenance`, `fold`, `resolve`, `plan`, `probe`, `scan`, `harness`, `control`
 or `unattributed`. It is a property of the store handle.
@@ -2541,14 +2593,10 @@ requests.
 
 Which backends fill it: `S3Store`, `GcsStore` and `AzureStore`, which install
 that connector. A request the connector does not record as an attempt adds
-nothing: one to a host other than the store's (a GCS credential request), or
-one issued outside any operation (`AzureStore`'s Get Account Information
-request at construction, and the requests of an upload opened with
-`put_multipart`: the create, each part and the complete). For `S3Store` a
-test pins the create, part and complete requests at 0; its `abort`, and the
-`put_multipart` of `GcsStore` and `AzureStore`, run under no operation either,
-read from the code (`s3.rs`, `gcs.rs` and `azure.rs`, `put_multipart` and
-`abort`). A backend with no connector leaves the tally at 0:
+nothing: one to a host other than the store's (a GCS credential request). The
+requests of an upload opened with `put_multipart` are attempts, so they are
+tallied, and so is `AzureStore`'s Get Account Information request at
+construction. A backend with no connector leaves the tally at 0:
 `MemoryStore`, which issues no HTTP request, and the GCS and Azure profiles of
 `ExternalStore`, whose clients are built without it. For those two profiles a
 0 means not counted: the read did issue requests.

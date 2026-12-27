@@ -1,6 +1,6 @@
 //! The HTTP connector the S3 adapter installs below `object_store`'s retry
-//! loop, and the three things it observes there: billed requests (issue #928,
-//! ADR-0927 decision 8), the stored checksum a GET response carries
+//! loop, and what it observes there: billed requests and their body bytes
+//! (issue #928, ADR-0927 decision 8; ADR-5559 decision 2), the stored checksum a GET response carries
 //! (ADR-1696 decisions 2 to 4), and the store's own clock from each response's
 //! `Date` header (ADR-1685 decision 1). [`crate::gcs`] installs the same
 //! connector.
