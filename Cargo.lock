@@ -5136,6 +5136,7 @@ dependencies = [
  "crc-fast",
  "crc32c",
  "futures",
+ "hyper",
  "object_store 0.14.1",
  "parking_lot",
  "proptest",

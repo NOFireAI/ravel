@@ -40,6 +40,10 @@ serde_json = { workspace = true }
 # the link-local metadata endpoint. Version pinned once in the workspace so all
 # crates resolve the same reqwest.
 reqwest = { workspace = true }
+# The `Body` trait, to count a response body's bytes as they are read
+# (ADR-5559 decision 2, crates/ravel-object-store/src/s3/connector.rs). Already
+# in the graph under reqwest.
+hyper = { workspace = true }
 # SigV4 HMAC-SHA256 and SHA-256 for the read-only bucket-protection control
 # plane (ADR-1727 decision 1, crates/ravel-object-store/src/s3/bucket_config.rs).
 # Already in the graph under object_store; a direct dependency here so the

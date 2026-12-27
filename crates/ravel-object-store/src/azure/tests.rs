@@ -16,9 +16,9 @@ use super::{
 use crate::conformance::{Property, run_conformance_suite_with_seeder};
 use crate::s3::SigningClock;
 use crate::{
-    Etag, GetRange, InstrumentedStore, ObjectMeta, ObjectStoreBackend, PageToken, Pin, PutMode,
-    PutOptions, RequestTally, StoreError, StoreMetrics, StoreOp, StoreTask, Version,
-    is_addressable_key,
+    AttemptKind, Count, Etag, GetRange, InstrumentedStore, ObjectMeta, ObjectStoreBackend,
+    PageToken, Pin, PutMode, PutOptions, RequestTally, StoreError, StoreMetrics, StoreOp,
+    StoreTask, Version, is_addressable_key,
 };
 
 const ACCOUNT: &str = "ravelfake";
@@ -1549,6 +1549,45 @@ async fn attempts_and_observed_store_time_are_recorded() {
     assert_eq!(attempts(StoreOp::Delete), 1);
     assert_eq!(fake.requests().len(), 9, "every attempt counted, no more");
     assert_eq!(metrics.get_unverified(), 1, "the full read only");
+}
+
+/// The adapter's connector records the kind, the retries and the wire bytes.
+/// `cancelled` is the decorator's: without one it is not counted, not zero.
+#[tokio::test]
+async fn the_azure_adapter_records_every_billed_count_but_cancelled() {
+    let fake = fake().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = AzureStore::with_metrics(fake.config(), Arc::clone(&metrics))
+        .await
+        .expect("store");
+    let billed = |op| metrics.snapshot().billed.op(op);
+
+    fake.fail_next(503, 1);
+    let data = Bytes::from_static(b"value");
+    store
+        .put("b/k", data, PutOptions::default())
+        .await
+        .expect("put");
+    fake.fail_next(503, 1);
+    store.get("b/k", GetRange::Range(1, 4)).await.expect("get");
+    fake.fail_next(503, 2);
+    store.list("b/", None).await.expect("list");
+    store.head("b/k").await.expect("head");
+    store.delete("b/k").await.expect("delete");
+
+    let retries = StoreOp::ALL.map(|op| billed(op).retries.counted());
+    assert_eq!(retries, [1, 1, 0, 2, 0, 0].map(Some));
+    for op in StoreOp::ALL {
+        assert_eq!(billed(op).cancelled, Count::NotCounted, "{op:?}");
+    }
+    // Construction's account request is the one whole GET.
+    let gets =
+        [AttemptKind::Whole, AttemptKind::Range].map(|kind| billed(StoreOp::Get).attempts(kind));
+    assert_eq!(gets, [Count::Counted(1), Count::Counted(2)]);
+    assert_eq!(billed(StoreOp::Put).wire_bytes_sent, Count::Counted(10));
+    let received = |op| billed(op).wire_bytes_received.counted().expect("counted");
+    assert!(received(StoreOp::Get) >= 3, "the range");
+    assert!(received(StoreOp::List) > 0, "the page");
 }
 
 /// A read fills the caller's request tally (ADR-5171 decision 1). A full or

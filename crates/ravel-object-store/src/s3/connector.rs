@@ -92,13 +92,18 @@
 
 use std::future::Future;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
+use bytes::Bytes;
+use hyper::body::{Body, Frame, SizeHint};
 use object_store::ClientOptions;
 use object_store::client::{
-    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
+    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpResponseBody, HttpService,
+    ReqwestConnector,
 };
 use parking_lot::Mutex;
 use rand::seq::SliceRandom;
@@ -356,10 +361,20 @@ impl HttpService for S3HttpService {
             // that no request escaped a scope.
             Err(_) => (StoreTask::Unattributed, op_of(&req)),
         };
+        let body_bytes = req.body().content_length() as u64;
         self.metrics
-            .record_request(task, op, kind_of(&req), note_send());
+            .record_request(task, op, kind_of(&req), note_send(), body_bytes);
         crate::request_tally::tally_request();
-        let response = self.inner.execute(req).await;
+        let response = self.inner.execute(req).await.map(|response| {
+            response.map(|inner| {
+                HttpResponseBody::new(CountedBody {
+                    inner,
+                    metrics: Arc::clone(&self.metrics),
+                    task,
+                    op,
+                })
+            })
+        });
         if let Ok(response) = &response {
             if let Ok(slot) = GET_OBSERVATION.try_with(Arc::clone)
                 && let Some(observation) = observation_of(response)
@@ -374,6 +389,42 @@ impl HttpService for S3HttpService {
             }
         }
         response
+    }
+}
+
+/// A response body that records its bytes as they are read, under the task and
+/// operation of its request: whoever reads it may be outside their scopes.
+struct CountedBody {
+    inner: HttpResponseBody,
+    metrics: Arc<StoreMetrics>,
+    task: StoreTask,
+    op: StoreOp,
+}
+
+impl Body for CountedBody {
+    type Data = Bytes;
+    type Error = HttpError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, HttpError>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &polled
+            && let Some(data) = frame.data_ref()
+        {
+            self.metrics
+                .record_wire_received(self.task, self.op, data.len() as u64);
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
     }
 }
 

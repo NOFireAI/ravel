@@ -72,8 +72,8 @@ use ravel_object_store::s3::{
 use ravel_object_store::scheduling::{ClassedStore, SchedulerConfig};
 use ravel_object_store::{
     ATTEMPT_KIND_COUNT, AttemptKind, Count, ForTask, GetRange, InstrumentedStore, KmsRoutingStore,
-    ListPage, ObjectStoreBackend, Pin, PutOptions, RequestTally, StoreError, StoreMetrics, StoreOp,
-    StoreTask, is_addressable_key, list_all_reporting,
+    ListPage, ObjectStoreBackend, OpBilledSnapshot, Pin, PutOptions, RequestTally, StoreError,
+    StoreMetrics, StoreOp, StoreTask, is_addressable_key, list_all_reporting,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
@@ -6323,6 +6323,7 @@ async fn a_ranged_read_is_a_get_attempt_of_kind_range() {
 async fn a_retry_is_counted_apart_from_range_fan_out() {
     let fake = FakeS3::start().await;
     let (store, metrics, bound) = tallied_store(&fake);
+    let store = InstrumentedStore::with_metrics(store, Arc::clone(&metrics));
     let retries = |op| metrics.snapshot().billed.op(op).retries;
     let object = patterned(5 * bound + 123);
     fake.seed("retries/split", &object);
@@ -6363,6 +6364,98 @@ async fn a_retry_is_counted_apart_from_range_fan_out() {
     assert_eq!(fake.count(Op::UploadPart), 4);
     assert_eq!(metrics.snapshot().put.attempts, 6);
     assert_eq!(retries(StoreOp::Put), Count::Counted(1));
+}
+
+/// The adapter's connector records the kind, the retries and the wire bytes.
+/// `cancelled` is the decorator's: without one it is not counted, not zero,
+/// and with one it is a figure beside the connector's.
+#[tokio::test]
+async fn the_s3_adapter_records_every_billed_count_but_cancelled() {
+    let fake = FakeS3::start().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = fake.store_with_metrics(Arc::clone(&metrics));
+    let counted = Count::Counted(0);
+    let bare = OpBilledSnapshot {
+        attempts_by_kind: [counted; ATTEMPT_KIND_COUNT],
+        retries: counted,
+        cancelled: Count::NotCounted,
+        wire_bytes_sent: counted,
+        wire_bytes_received: counted,
+    };
+    for op in StoreOp::ALL {
+        assert_eq!(metrics.snapshot().billed.op(op), bare, "{op:?}");
+    }
+
+    let _decorated = InstrumentedStore::with_metrics(store, Arc::clone(&metrics));
+    let decorated = OpBilledSnapshot {
+        cancelled: counted,
+        ..bare
+    };
+    for op in StoreOp::ALL {
+        assert_eq!(metrics.snapshot().billed.op(op), decorated, "{op:?}");
+    }
+}
+
+/// Every request body offered and every response byte read, retries, error
+/// bodies and listings included, while `bytes` keeps the payload of the call.
+#[tokio::test]
+async fn wire_bytes_count_every_body_sent_and_read() {
+    let fake = FakeS3::start().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = InstrumentedStore::with_metrics(
+        fake.store_with_metrics(Arc::clone(&metrics)),
+        Arc::clone(&metrics),
+    );
+    let wire = |op| {
+        let billed = metrics.snapshot().billed.op(op);
+        let n = |count: Count| count.counted().expect("the connector counts bytes");
+        (n(billed.wire_bytes_sent), n(billed.wire_bytes_received))
+    };
+    let refused = s3_error_body("AccessDenied", "Access Denied by the fake endpoint.");
+    let refused = refused.len() as u64;
+    let object = patterned(100_000);
+
+    fake.script(Op::Put, [Fault::ServiceUnavailable]);
+    store
+        .put("wire/k", Bytes::from(object.clone()), PutOptions::default())
+        .await
+        .expect("one 503 is retried");
+    // `object_store` drops the body of a 503 it retries without reading it,
+    // and reads the one of a refusal it reports.
+    assert_eq!(wire(StoreOp::Put), (200_000, 0));
+    assert_eq!(metrics.snapshot().put.bytes, 100_000);
+    fake.script(Op::Put, [Fault::AccessDenied]);
+    store
+        .put("wire/k2", Bytes::from_static(b"abc"), PutOptions::default())
+        .await
+        .expect_err("refused");
+    assert_eq!(wire(StoreOp::Put), (200_003, refused));
+
+    // The cut body's first half and its continuation are the object once.
+    fake.script(Op::Get, [Fault::CutGetBody]);
+    store
+        .get("wire/k", GetRange::Full)
+        .await
+        .expect("whole read");
+    assert_eq!(gets_of(&fake, "wire/k").len(), 2);
+    assert_eq!(wire(StoreOp::Get), (0, 100_000));
+    store
+        .get("wire/k", GetRange::Range(10, 30))
+        .await
+        .expect("ranged read");
+    assert_eq!(wire(StoreOp::Get), (0, 100_020));
+    assert_eq!(metrics.snapshot().get.bytes, 100_020);
+
+    // The adapter's own listing loop reads the error body of every attempt.
+    let page = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+    let unavailable = s3_error_body("ServiceUnavailable", "Reduce your request rate.");
+    fake.script(Op::List, [Fault::ServiceUnavailable]);
+    fake.script_list([page.to_string()]);
+    store.list("wire/", None).await.expect("list");
+    assert_eq!(fake.count(Op::List), 2);
+    let received = (unavailable.len() + page.len()) as u64;
+    assert_eq!(wire(StoreOp::List), (0, received));
+    assert_eq!(metrics.snapshot().list.bytes, 0);
 }
 
 // ---------------------------------------------------------------------------

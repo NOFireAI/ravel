@@ -578,8 +578,16 @@ impl StoreMetrics {
         op: StoreOp,
         kind: AttemptKind,
         sent: Sent,
+        body_bytes: u64,
     ) {
-        self.op(task, op).billed.record_attempt(kind, sent);
+        let billed = &self.op(task, op).billed;
+        billed.record_attempt(kind, sent);
+        billed.record_wire_sent(body_bytes);
+    }
+
+    /// Record bytes read off a response body to a request `task` sent.
+    pub(crate) fn record_wire_received(&self, task: StoreTask, op: StoreOp, bytes: u64) {
+        self.op(task, op).billed.record_wire_received(bytes);
     }
 
     /// Record one completed call issued by `task`. `bytes` is the payload length for `put`, the
@@ -606,7 +614,7 @@ impl StoreMetrics {
     /// this `tokio` task, or under [`StoreTask::Unattributed`]. See the
     /// [module docs](self).
     pub fn record_attempt(&self, op: StoreOp) {
-        self.record_request(current_task(), op, AttemptKind::Whole, Sent::Unknown);
+        self.record_request(current_task(), op, AttemptKind::Whole, Sent::Unknown, 0);
     }
 
     /// Record one full-object read served without verifying it against a
@@ -671,15 +679,22 @@ impl StoreMetrics {
         }
     }
 
-    /// Record one completed call from outside this module, using the same
-    /// accounting [`InstrumentedStore`] applies internally.
+    /// Record one completed call with the accounting [`InstrumentedStore`]
+    /// applies, without a call having been issued.
     ///
     /// The call counts under the task of the tagged handle whose call is being
     /// polled on this `tokio` task, or under [`StoreTask::Unattributed`].
     /// `bytes` follows the module conventions (payload length for `put`,
     /// returned data length for a successful `get`, 0 otherwise);
     /// `elapsed_nanos` is measured around the inner call only.
-    pub fn record_op(&self, op: StoreOp, elapsed_nanos: u64, bytes: u64, err: Option<&StoreError>) {
+    #[cfg(test)]
+    pub(crate) fn record_op(
+        &self,
+        op: StoreOp,
+        elapsed_nanos: u64,
+        bytes: u64,
+        err: Option<&StoreError>,
+    ) {
         self.record(current_task(), op, elapsed_nanos, bytes, err);
     }
 
@@ -831,6 +846,7 @@ impl<S: ObjectStoreBackend> InstrumentedStore<S> {
         clock: Arc<dyn MonotonicClock>,
         metrics: Arc<StoreMetrics>,
     ) -> Self {
+        metrics.recorders.add_decorator();
         InstrumentedStore {
             inner,
             metrics,
@@ -848,15 +864,16 @@ impl<S: ObjectStoreBackend> InstrumentedStore<S> {
         &self.inner
     }
 
-    fn record<T>(&self, op: StoreOp, start_nanos: u64, bytes: u64, result: &Result<T, StoreError>) {
-        let elapsed = self.clock.now_nanos().saturating_sub(start_nanos);
-        self.metrics.record(
-            task_through(&self.inner),
+    /// Open the accounting of one call that is about to go to the backend.
+    fn issue(&self, op: StoreOp) -> IssuedCall<'_> {
+        IssuedCall {
+            metrics: &self.metrics,
+            clock: &*self.clock,
+            task: task_through(&self.inner),
             op,
-            elapsed,
-            bytes,
-            result.as_ref().err(),
-        );
+            start_nanos: self.clock.now_nanos(),
+            completed: false,
+        }
     }
 
     /// Time one GET: the per-op `get` block as every other op, plus its first
@@ -872,7 +889,8 @@ impl<S: ObjectStoreBackend> InstrumentedStore<S> {
         F: Future<Output = Result<T, StoreError>>,
     {
         let phase = get_latency::current_phase();
-        let start = self.clock.now_nanos();
+        let issued = self.issue(StoreOp::Get);
+        let start = issued.start_nanos;
         let (result, first_byte_at) =
             get_latency::observe_first_byte(Arc::clone(&self.clock), call).await;
         let end = self.clock.now_nanos();
@@ -880,13 +898,7 @@ impl<S: ObjectStoreBackend> InstrumentedStore<S> {
         // Bytes actually handed back: a ranged read counts the range, not
         // `total_size`, and a failed read counts nothing.
         let bytes = result.as_ref().map_or(0, &returned);
-        self.metrics.record(
-            task_through(&self.inner),
-            StoreOp::Get,
-            total,
-            bytes,
-            result.as_ref().err(),
-        );
+        issued.complete_after(total, bytes, &result);
         let latency = self.metrics.get_latency();
         match &result {
             Ok(_) => {
@@ -904,6 +916,41 @@ impl<S: ObjectStoreBackend> InstrumentedStore<S> {
     }
 }
 
+/// One call issued to the backend. Dropped before it is completed, it counts
+/// as cancelled: exactly one of the two happens to every issued call.
+struct IssuedCall<'a> {
+    metrics: &'a StoreMetrics,
+    clock: &'a dyn MonotonicClock,
+    task: StoreTask,
+    op: StoreOp,
+    start_nanos: u64,
+    completed: bool,
+}
+
+impl IssuedCall<'_> {
+    fn complete<T>(self, bytes: u64, result: &Result<T, StoreError>) {
+        let elapsed = self.clock.now_nanos().saturating_sub(self.start_nanos);
+        self.complete_after(elapsed, bytes, result);
+    }
+
+    fn complete_after<T>(mut self, elapsed: u64, bytes: u64, result: &Result<T, StoreError>) {
+        self.completed = true;
+        self.metrics
+            .record(self.task, self.op, elapsed, bytes, result.as_ref().err());
+    }
+}
+
+impl Drop for IssuedCall<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.metrics
+                .op(self.task, self.op)
+                .billed
+                .record_cancelled();
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl<S: ObjectStoreBackend> ObjectStoreBackend for InstrumentedStore<S> {
     async fn put(
@@ -915,9 +962,9 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for InstrumentedStore<S> {
         // Payload length is read before the move into the inner call, and is
         // counted whether or not the backend accepts the write.
         let bytes = data.len() as u64;
-        let start = self.clock.now_nanos();
+        let issued = self.issue(StoreOp::Put);
         let result = self.inner.put(key, data, opts).await;
-        self.record(StoreOp::Put, start, bytes, &result);
+        issued.complete(bytes, &result);
         result
     }
 
@@ -961,9 +1008,9 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for InstrumentedStore<S> {
 
     /// One HEAD on the wire, counted as [`StoreOp::Head`] like [`Self::head`].
     async fn pin_of(&self, key: &str) -> Result<(ObjectMeta, crate::Pin), StoreError> {
-        let start = self.clock.now_nanos();
+        let issued = self.issue(StoreOp::Head);
         let result = self.inner.pin_of(key).await;
-        self.record(StoreOp::Head, start, 0, &result);
+        issued.complete(0, &result);
         result
     }
 
@@ -989,17 +1036,17 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for InstrumentedStore<S> {
     }
 
     async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
-        let start = self.clock.now_nanos();
+        let issued = self.issue(StoreOp::Head);
         let result = self.inner.head(key).await;
-        self.record(StoreOp::Head, start, 0, &result);
+        issued.complete(0, &result);
         result
     }
 
     async fn list(&self, prefix: &str, page: Option<PageToken>) -> Result<ListPage, StoreError> {
-        let start = self.clock.now_nanos();
+        let issued = self.issue(StoreOp::List);
         let result = self.inner.list(prefix, page).await;
         // One call is one page, so a full drain of N pages is N calls.
-        self.record(StoreOp::List, start, 0, &result);
+        issued.complete(0, &result);
         if let Ok(page) = &result {
             self.metrics
                 .record_list_unaddressable(page.unaddressable.len() as u64);
@@ -1013,10 +1060,10 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for InstrumentedStore<S> {
         start_after: Option<&str>,
         page: Option<PageToken>,
     ) -> Result<ListPage, StoreError> {
-        let start = self.clock.now_nanos();
+        let issued = self.issue(StoreOp::List);
         let result = self.inner.list_after(prefix, start_after, page).await;
         // A start-after page is still one LIST, counted the same as `list`.
-        self.record(StoreOp::List, start, 0, &result);
+        issued.complete(0, &result);
         if let Ok(page) = &result {
             self.metrics
                 .record_list_unaddressable(page.unaddressable.len() as u64);
@@ -1025,9 +1072,9 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for InstrumentedStore<S> {
     }
 
     async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
-        let start = self.clock.now_nanos();
+        let issued = self.issue(StoreOp::ListDelimited);
         let result = self.inner.list_delimited(prefix).await;
-        self.record(StoreOp::ListDelimited, start, 0, &result);
+        issued.complete(0, &result);
         if let Ok(list) = &result {
             self.metrics.record_list_unaddressable(
                 (list.unaddressable.len() + list.unaddressable_prefixes.len()) as u64,
@@ -1037,9 +1084,9 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for InstrumentedStore<S> {
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
-        let start = self.clock.now_nanos();
+        let issued = self.issue(StoreOp::Delete);
         let result = self.inner.delete(key).await;
-        self.record(StoreOp::Delete, start, 0, &result);
+        issued.complete(0, &result);
         result
     }
 
@@ -1369,11 +1416,13 @@ mod tests {
         }
     }
 
+    use crate::billed::{ATTEMPT_KIND_COUNT, Count, OpBilledSnapshot};
     use crate::fault::{FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault};
     use crate::get_latency::{GetPhase, InGetPhase};
     use crate::memory::MemoryStore;
     use crate::store_task::ForTask;
     use crate::{PutMode, UploadChecksum};
+    use futures::FutureExt;
 
     /// Every task's block for `op` other than those of `expected` is empty, and
     /// those hold exactly `(calls, ok)`.
@@ -1553,10 +1602,61 @@ mod tests {
     }
 
     /// A backend that records attempts the way the HTTP connector does, from
-    /// inside the call: two for a GET, one for anything else.
+    /// inside the call: two for a GET, a whole one and a ranged retry, and one
+    /// for anything else. A call for a key or prefix containing `hang` never
+    /// resolves after that, and one containing `unsent` hangs before it.
     struct AttemptingStore {
         inner: MemoryStore,
         metrics: Arc<StoreMetrics>,
+        /// Record the billed counts too. Off, an attempt is all it records.
+        billed: bool,
+    }
+
+    /// Response bytes of a `get`'s two requests, of a listing, and of any
+    /// other request.
+    const RECEIVED: (u64, u64, u64, u64) = (100, 7, 50, 2);
+
+    impl AttemptingStore {
+        fn new(metrics: &Arc<StoreMetrics>, billed: bool) -> Self {
+            if billed {
+                metrics.recorded_by_connector();
+            }
+            AttemptingStore {
+                inner: MemoryStore::new(),
+                metrics: Arc::clone(metrics),
+                billed,
+            }
+        }
+
+        fn send(&self, op: StoreOp, kind: AttemptKind, sent: Sent, bytes: (u64, u64)) {
+            if self.billed {
+                let task = current_task();
+                self.metrics.record_request(task, op, kind, sent, bytes.0);
+                self.metrics.record_wire_received(task, op, bytes.1);
+            } else {
+                self.metrics.record_attempt(op);
+            }
+        }
+
+        async fn attempt(&self, op: StoreOp, key: &str, body_bytes: u64) {
+            if key.contains("unsent") {
+                std::future::pending::<()>().await;
+            }
+            let (whole, ranged, listing, other) = RECEIVED;
+            let received = match op {
+                StoreOp::Get => whole,
+                StoreOp::List | StoreOp::ListDelimited => listing,
+                _ => other,
+            };
+            let bytes = (body_bytes, received);
+            self.send(op, AttemptKind::Whole, Sent::First, bytes);
+            if op == StoreOp::Get {
+                self.send(op, AttemptKind::Range, Sent::Retry, (0, ranged));
+            }
+            if key.contains("hang") {
+                std::future::pending::<()>().await;
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -1567,18 +1667,27 @@ mod tests {
             data: Bytes,
             opts: PutOptions,
         ) -> Result<PutOutcome, StoreError> {
-            self.metrics.record_attempt(StoreOp::Put);
+            self.attempt(StoreOp::Put, key, data.len() as u64).await;
             self.inner.put(key, data, opts).await
         }
 
         async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
-            self.metrics.record_attempt(StoreOp::Get);
-            self.metrics.record_attempt(StoreOp::Get);
+            self.attempt(StoreOp::Get, key, 0).await;
             self.inner.get(key, range).await
         }
 
+        async fn get_pinned(
+            &self,
+            key: &str,
+            range: GetRange,
+            pin: &crate::Pin,
+        ) -> Result<crate::PinnedRead, StoreError> {
+            self.attempt(StoreOp::Get, key, 0).await;
+            self.inner.get_pinned(key, range, pin).await
+        }
+
         async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
-            self.metrics.record_attempt(StoreOp::Head);
+            self.attempt(StoreOp::Head, key, 0).await;
             self.inner.head(key).await
         }
 
@@ -1587,17 +1696,17 @@ mod tests {
             prefix: &str,
             page: Option<PageToken>,
         ) -> Result<ListPage, StoreError> {
-            self.metrics.record_attempt(StoreOp::List);
+            self.attempt(StoreOp::List, prefix, 0).await;
             self.inner.list(prefix, page).await
         }
 
         async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
-            self.metrics.record_attempt(StoreOp::ListDelimited);
+            self.attempt(StoreOp::ListDelimited, prefix, 0).await;
             self.inner.list_delimited(prefix).await
         }
 
         async fn delete(&self, key: &str) -> Result<(), StoreError> {
-            self.metrics.record_attempt(StoreOp::Delete);
+            self.attempt(StoreOp::Delete, key, 0).await;
             self.inner.delete(key).await
         }
 
@@ -1620,15 +1729,13 @@ mod tests {
     }
 
     /// 17 calls over every op: 9 succeed and 8 fail, 6 of those by injection.
-    /// `tagged` picks between a handle per task and the one untagged store.
-    async fn mixed_workload(tagged: bool) -> Arc<StoreMetrics> {
+    /// `tagged` picks between a handle per task and the one untagged store,
+    /// `billed` whether the backend records the billed counts.
+    async fn mixed_workload(tagged: bool, billed: bool) -> Arc<StoreMetrics> {
         let metrics = Arc::new(StoreMetrics::default());
         let fail = |op, key: &str, fault| Rule::new(op, fault).with_key_contains(key);
         let faults = Arc::new(FaultStore::new(
-            AttemptingStore {
-                inner: MemoryStore::new(),
-                metrics: Arc::clone(&metrics),
-            },
+            AttemptingStore::new(&metrics, billed),
             FaultPlan::empty()
                 .with_rule(fail(
                     Op::Put,
@@ -1743,13 +1850,18 @@ mod tests {
     }
 
     /// The per-op snapshot that `/metrics` renders is the same whether or not
-    /// the handles are tagged, holds the exact figures of the workload, and
-    /// equals the sum over task in every field.
+    /// the handles are tagged and whether or not the billed counts are
+    /// recorded, holds the exact figures of the workload, and equals the sum
+    /// over task in every field.
     #[tokio::test]
     async fn totals_over_task_equal_the_per_op_totals() {
-        let metrics = mixed_workload(true).await;
+        let metrics = mixed_workload(true, true).await;
         let snap = metrics.snapshot();
-        assert_eq!(snap, mixed_workload(false).await.snapshot());
+        assert_eq!(snap, mixed_workload(false, true).await.snapshot());
+        let unbilled = mixed_workload(true, false).await.snapshot();
+        assert_ne!(snap, unbilled, "the billed counts are part of the snapshot");
+        let billed = snap.billed;
+        assert_eq!(snap, StoreMetricsSnapshot { billed, ..unbilled });
 
         // No rest pattern: a per-op field added to the snapshot has to be
         // compared here too. The two store-wide totals have no task.
@@ -1907,6 +2019,200 @@ mod tests {
         ] {
             assert_eq!(error(task, op, class), 1, "{}.{}", task.name(), op.name());
         }
+    }
+
+    /// Every billed figure of the per-op snapshot is the sum over task, the
+    /// kinds sum to `attempts`, and each is the workload's exact figure.
+    #[tokio::test]
+    async fn totals_over_task_and_kind_equal_the_per_op_totals() {
+        let metrics = mixed_workload(true, true).await;
+        let store = Arc::new(InstrumentedStore::with_metrics(
+            AttemptingStore::new(&metrics, true),
+            Arc::clone(&metrics),
+        ));
+        let compaction = store.for_task(StoreTask::Compaction);
+        let hanging = compaction.get("hang", GetRange::Full);
+        assert!(hanging.now_or_never().is_none());
+
+        let snap = metrics.snapshot();
+        let n = |count: Count| count.counted().expect("both recorders are present");
+        let figures = |b: &OpBilledSnapshot| {
+            // No rest pattern: a figure added to the block has to be compared.
+            let OpBilledSnapshot {
+                attempts_by_kind,
+                retries,
+                cancelled,
+                wire_bytes_sent,
+                wire_bytes_received,
+            } = *b;
+            let rest = [retries, cancelled, wire_bytes_sent, wire_bytes_received];
+            (attempts_by_kind.map(n), rest.map(n))
+        };
+        for op in StoreOp::ALL {
+            let (kinds, rest) = figures(&snap.billed.op(op));
+            let tasks = StoreTask::ALL.map(|task| metrics.task_snapshot(task));
+            let blocks = tasks.map(|task| (figures(&task.billed().op(op)), *task.op(op)));
+            for (i, total) in kinds.iter().enumerate() {
+                let sum: u64 = blocks.iter().map(|((kinds, _), _)| kinds[i]).sum();
+                assert_eq!(*total, sum, "{} kind {i}", op.name());
+            }
+            for (i, total) in rest.iter().enumerate() {
+                let sum: u64 = blocks.iter().map(|((_, rest), _)| rest[i]).sum();
+                assert_eq!(*total, sum, "{} figure {i}", op.name());
+            }
+            let of_kinds: u64 = kinds.iter().sum();
+            assert_eq!(of_kinds, snap.op(op).attempts, "{}", op.name());
+            for ((kinds, _), block) in &blocks {
+                assert_eq!(kinds.iter().sum::<u64>(), block.attempts, "{}", op.name());
+            }
+        }
+
+        // whole and ranged attempts; retries, cancelled, bytes sent, received.
+        let two = |op| {
+            let (kinds, rest) = figures(&snap.billed.op(op));
+            assert_eq!(kinds[2..], [0; 4], "no multipart request");
+            ([kinds[0], kinds[1]], rest)
+        };
+        assert_eq!(two(StoreOp::Put), ([3, 0], [0, 0, 16, 6]));
+        assert_eq!(two(StoreOp::Get), ([4, 4], [4, 1, 0, 4 * 107]));
+        assert_eq!(two(StoreOp::Head), ([1, 0], [0, 0, 0, 2]));
+        assert_eq!(two(StoreOp::List), ([1, 0], [0, 0, 0, 50]));
+        assert_eq!(two(StoreOp::ListDelimited), ([1, 0], [0, 0, 0, 50]));
+        assert_eq!(two(StoreOp::Delete), ([2, 0], [0, 0, 0, 4]));
+        let fold = metrics.task_snapshot(StoreTask::Compaction);
+        let (kinds, rest) = figures(&fold.billed().op(StoreOp::Get));
+        assert_eq!((kinds[0], kinds[1]), (3, 3));
+        assert_eq!(rest, [3, 1, 0, 3 * 107]);
+    }
+
+    /// Each call the decorator forwards, dropped while it waits, counts once
+    /// as cancelled under its handle's task and adds nothing to `calls`,
+    /// whether or not a request had gone out. A call that completes, `Ok` or
+    /// `Err`, counts only as a call, and a future nobody polled as neither.
+    #[tokio::test]
+    async fn a_call_dropped_before_completion_counts_as_cancelled_and_not_as_a_call() {
+        let metrics = Arc::new(StoreMetrics::default());
+        let store = Arc::new(InstrumentedStore::with_metrics(
+            AttemptingStore::new(&metrics, true),
+            Arc::clone(&metrics),
+        ));
+        let fold = store.for_task(StoreTask::Fold);
+        // calls, cancelled, attempts, for each operation.
+        let figures = |task: StoreTask| {
+            let snap = metrics.task_snapshot(task);
+            StoreOp::ALL.map(|op| {
+                let cancelled = snap.billed().op(op).cancelled.counted();
+                let block = snap.op(op);
+                (block.calls, cancelled.expect("counted"), block.attempts)
+            })
+        };
+        let pin = crate::Pin::etag("e".to_string());
+
+        let dropped = |key: &'static str| {
+            let (full, opts) = (GetRange::Full, PutOptions::default());
+            let polled = [
+                fold.put(key, Bytes::from_static(b"x"), opts)
+                    .now_or_never()
+                    .is_some(),
+                fold.get(key, full).now_or_never().is_some(),
+                fold.get_pinned(key, full, &pin).now_or_never().is_some(),
+                fold.get_with_pin(key, full).now_or_never().is_some(),
+                fold.head(key).now_or_never().is_some(),
+                fold.pin_of(key).now_or_never().is_some(),
+                fold.list(key, None).now_or_never().is_some(),
+                fold.list_after(key, None, None).now_or_never().is_some(),
+                fold.list_delimited(key).now_or_never().is_some(),
+                fold.delete(key).now_or_never().is_some(),
+            ];
+            assert_eq!(polled, [false; 10], "every call is pending when dropped");
+        };
+        dropped("hang");
+        let once = [
+            (0, 1, 1),
+            (0, 3, 6),
+            (0, 2, 2),
+            (0, 2, 2),
+            (0, 1, 1),
+            (0, 1, 1),
+        ];
+        assert_eq!(figures(StoreTask::Fold), once);
+        dropped("unsent");
+        let twice = once.map(|(calls, cancelled, sent)| (calls, 2 * cancelled, sent));
+        assert_eq!(figures(StoreTask::Fold), twice);
+
+        drop(fold.head("never polled"));
+        put_bytes(&fold, "k", b"v").await;
+        fold.get("k", GetRange::Full).await.expect("get");
+        fold.get("absent", GetRange::Full)
+            .await
+            .expect_err("absent");
+        fold.head("k").await.expect("head");
+        fold.list("", None).await.expect("list");
+        fold.list_delimited("").await.expect("list_delimited");
+        fold.delete("k").await.expect("delete");
+        assert_eq!(
+            figures(StoreTask::Fold),
+            [
+                (1, 2, 2),
+                (2, 6, 10),
+                (1, 4, 3),
+                (1, 4, 3),
+                (1, 2, 2),
+                (1, 2, 2),
+            ]
+        );
+        assert_eq!(
+            figures(StoreTask::Unattributed),
+            [(0, 0, 0); STORE_OP_COUNT]
+        );
+    }
+
+    /// The memory store sends no request: only `cancelled`, the decorator's
+    /// own, is a figure, and without the decorator nothing is.
+    #[tokio::test]
+    async fn the_memory_store_reads_the_request_counts_as_not_counted() {
+        let store = InstrumentedStore::new(MemoryStore::new());
+        store.head("absent").await.expect_err("absent");
+        let snap = store.metrics().snapshot();
+        assert_eq!(snap.head.calls, 1);
+        let unrecorded = OpBilledSnapshot {
+            attempts_by_kind: [Count::NotCounted; ATTEMPT_KIND_COUNT],
+            retries: Count::NotCounted,
+            cancelled: Count::Counted(0),
+            wire_bytes_sent: Count::NotCounted,
+            wire_bytes_received: Count::NotCounted,
+        };
+        for op in StoreOp::ALL {
+            assert_eq!(snap.billed.op(op), unrecorded, "{}", op.name());
+            let nothing = StoreMetrics::default().snapshot().billed.op(op);
+            let cancelled = Count::NotCounted;
+            assert_eq!(
+                nothing,
+                OpBilledSnapshot {
+                    cancelled,
+                    ..unrecorded
+                }
+            );
+        }
+    }
+
+    /// An attempt recorded from outside the crate does not say whether it is a
+    /// retry, so the operation's retries stop being a figure; the others stay.
+    #[test]
+    fn an_attempt_of_unknown_origin_makes_retries_not_counted() {
+        let metrics = StoreMetrics::default();
+        metrics.recorded_by_connector();
+        let (task, kind) = (StoreTask::Fold, AttemptKind::Whole);
+        metrics.record_request(task, StoreOp::Get, kind, Sent::Retry, 0);
+        let retries = |op| metrics.snapshot().billed.op(op).retries;
+        assert_eq!(retries(StoreOp::Get), Count::Counted(1));
+
+        metrics.record_attempt(StoreOp::Get);
+        assert_eq!(retries(StoreOp::Get), Count::NotCounted);
+        assert_eq!(retries(StoreOp::Put), Count::Counted(0));
+        assert_eq!(metrics.snapshot().get.attempts, 2);
+        let fold = metrics.task_snapshot(task);
+        assert_eq!(fold.billed().op(StoreOp::Get).retries, Count::Counted(1));
     }
 
     /// The test-support media upload and delete are the requests the GCS

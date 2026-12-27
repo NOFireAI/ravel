@@ -98,6 +98,9 @@ pub(crate) struct BilledMetrics {
     /// Attempts recorded as [`Sent::Unknown`]. While there is one, `retries`
     /// would be a lower bound, so it reads as not counted.
     undecided: AtomicU64,
+    cancelled: AtomicU64,
+    wire_sent: AtomicU64,
+    wire_received: AtomicU64,
 }
 
 impl BilledMetrics {
@@ -114,11 +117,29 @@ impl BilledMetrics {
         }
     }
 
+    /// One call dropped before it completed.
+    pub(crate) fn record_cancelled(&self) {
+        self.cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The body length of one request about to be sent.
+    pub(crate) fn record_wire_sent(&self, bytes: u64) {
+        self.wire_sent.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Bytes read off one response body.
+    pub(crate) fn record_wire_received(&self, bytes: u64) {
+        self.wire_received.fetch_add(bytes, Ordering::Relaxed);
+    }
+
     pub(crate) fn totals(&self) -> BilledTotals {
         BilledTotals {
             kinds: AttemptKind::ALL.map(|kind| self.kinds[kind.index()].load(Ordering::Relaxed)),
             retries: self.retries.load(Ordering::Relaxed),
             undecided: self.undecided.load(Ordering::Relaxed),
+            cancelled: self.cancelled.load(Ordering::Relaxed),
+            wire_sent: self.wire_sent.load(Ordering::Relaxed),
+            wire_received: self.wire_received.load(Ordering::Relaxed),
         }
     }
 }
@@ -129,6 +150,9 @@ pub(crate) struct BilledTotals {
     kinds: [u64; ATTEMPT_KIND_COUNT],
     retries: u64,
     undecided: u64,
+    cancelled: u64,
+    wire_sent: u64,
+    wire_received: u64,
 }
 
 impl BilledTotals {
@@ -144,12 +168,18 @@ impl BilledTotals {
             kinds,
             retries,
             undecided,
+            cancelled,
+            wire_sent,
+            wire_received,
         } = other;
         for (total, n) in self.kinds.iter_mut().zip(kinds) {
             *total += n;
         }
         self.retries += retries;
         self.undecided += undecided;
+        self.cancelled += cancelled;
+        self.wire_sent += wire_sent;
+        self.wire_received += wire_received;
     }
 }
 
@@ -157,6 +187,7 @@ impl BilledTotals {
 #[derive(Debug, Default)]
 pub(crate) struct Recorders {
     connector: AtomicBool,
+    decorator: AtomicBool,
 }
 
 impl Recorders {
@@ -165,9 +196,15 @@ impl Recorders {
         self.connector.store(true, Ordering::Relaxed);
     }
 
+    /// An [`InstrumentedStore`](crate::InstrumentedStore) records here.
+    pub(crate) fn add_decorator(&self) {
+        self.decorator.store(true, Ordering::Relaxed);
+    }
+
     pub(crate) fn present(&self) -> RecordersPresent {
         RecordersPresent {
             connector: self.connector.load(Ordering::Relaxed),
+            decorator: self.decorator.load(Ordering::Relaxed),
         }
     }
 }
@@ -176,6 +213,7 @@ impl Recorders {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RecordersPresent {
     connector: bool,
+    decorator: bool,
 }
 
 /// Point-in-time copy of the billed counts of every operation, for one task or
@@ -212,10 +250,16 @@ impl BilledSnapshot {
                 Count::NotCounted
             }
         };
-        let connector = self.recorders.connector;
+        let RecordersPresent {
+            connector,
+            decorator,
+        } = self.recorders;
         OpBilledSnapshot {
             attempts_by_kind: totals.kinds.map(|n| when(connector, n)),
             retries: when(connector && totals.undecided == 0, totals.retries),
+            cancelled: when(decorator, totals.cancelled),
+            wire_bytes_sent: when(connector, totals.wire_sent),
+            wire_bytes_received: when(connector, totals.wire_received),
         }
     }
 }
@@ -229,6 +273,12 @@ pub struct OpBilledSnapshot {
     /// Attempts that re-sent a request. Not counted once an attempt was
     /// recorded that could not be told from a retry.
     pub retries: Count,
+    /// Calls dropped before they completed.
+    pub cancelled: Count,
+    /// Request-body bytes, once per attempt that offered them.
+    pub wire_bytes_sent: Count,
+    /// Response-body bytes read off the connection, error bodies included.
+    pub wire_bytes_received: Count,
 }
 
 impl OpBilledSnapshot {
