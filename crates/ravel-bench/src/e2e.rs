@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use ravel_catalog::{Catalog, CatalogConfig};
 use ravel_ingest::{Clock, IngestConfig, IngestRouter, PendingAckBudget, SystemClock, WriteMode};
-use ravel_object_store::{InstrumentedStore, ObjectStoreBackend, list_all};
+use ravel_object_store::{ForTask, InstrumentedStore, ObjectStoreBackend, StoreTask, list_all};
 use ravel_promql::Value;
 use ravel_query::{EngineConfig, QueryEngine};
 use ravel_types::{Signal, TenantId, TimeRange};
@@ -222,7 +222,7 @@ pub struct VisibilityReport {
 }
 
 pub async fn run(config: &E2eConfig) -> Report {
-    let store = Arc::clone(&config.store);
+    let harness_store = config.store.for_task(StoreTask::Harness);
     // Unique per run, not a fixed literal: `bytes_written`/`write_amplification`
     // below list by tenant prefix, so a fixed tenant would let consecutive
     // local runs against the same bucket inflate each other's byte counts.
@@ -238,14 +238,14 @@ pub async fn run(config: &E2eConfig) -> Report {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let router = Arc::new(IngestRouter::new(
         ingest_config,
-        Arc::clone(&store),
+        config.store.for_task(StoreTask::Ingest),
         signal,
         Arc::clone(&clock),
         Arc::new(PendingAckBudget::new(0)),
     ));
     let catalog = Arc::new(
         Catalog::new(
-            Arc::clone(&store),
+            Arc::clone(&harness_store),
             CatalogConfig {
                 shard_count: config.shards,
                 ..CatalogConfig::default()
@@ -424,7 +424,7 @@ pub async fn run(config: &E2eConfig) -> Report {
     // pre-existing objects from other tenants/benches sharing the same
     // bucket would silently inflate bytes_written/write_amplification.
     let tenant_prefix = format!("t/{}/", tenant_hash.to_hex());
-    let objects = list_all(store.as_ref(), &tenant_prefix)
+    let objects = list_all(harness_store.as_ref(), &tenant_prefix)
         .await
         .expect("list tenant objects");
     let bytes_written: u64 = objects.iter().map(|o| o.size).sum();
@@ -443,7 +443,7 @@ pub async fn run(config: &E2eConfig) -> Report {
     // percentiles. Always "hot" -- there is no segment-footer cache in
     // `ravel-query` yet (a cold-state variant is future work). Only the query
     // phase is counted, so ingest PUTs never enter these GET/LIST totals.
-    let query_instrumented = Arc::new(InstrumentedStore::new(Arc::clone(&store)));
+    let query_instrumented = Arc::new(InstrumentedStore::new(config.store.for_query()));
     let query_metrics = query_instrumented.metrics();
     let query_store: Arc<dyn ObjectStoreBackend> = query_instrumented;
     let query_catalog = Arc::new(

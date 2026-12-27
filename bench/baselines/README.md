@@ -14,7 +14,9 @@ output stays gitignored. It holds two kinds of baseline:
   min and max of each compared figure over five of its runs. Summarised from
   the lane's own reports with `scripts/bench/s3-envelope.py` (below).
 
-Both comparisons are advisory (ADR-0070 decision 3 as amended 2026-09-19).
+Tier B is advisory (ADR-0070 decision 3 as amended 2026-09-19). The real-S3
+comparison fails the weekly job on its exact, count and byte figures and is
+advisory on latency (the same decision as amended 2026-12-27 by ADR-5559).
 
 ## What tier B compares
 
@@ -173,12 +175,15 @@ an `unexplained` list of what the runs show that nobody has explained yet.
 
 The weekly lane's "Compare against the committed real-S3 envelope" step runs
 `scripts/bench-s3-compare.py` against it after every run. Latency figures warn
-past the envelope max plus 25 percent; GET, LIST, the three billed attempt counts
-(`*_attempts`, what S3 charges on) and both byte counts past the max plus 10
-percent; PUT, accepted points and matched series must equal the
-envelope exactly. A pair whose environment differs is refused as not a
-comparison (exit 2). The step never fails the job; `--enforce` exits 1 on a
-figure outside its band, for a local run.
+past the envelope max plus 25 percent and never fail the job. GET, LIST, the
+three billed attempt counts (`*_attempts`, what S3 charges on) and both byte
+counts must not pass the max plus 10 percent, nor fall below the min by the
+same margin; PUT, accepted points and matched series must equal the envelope
+exactly. The min and max are measured; the margin on each side is a choice,
+not a measurement. One of these figures outside its band, missing or
+present twice fails the job (exit 1). A pair whose environment differs is
+refused as not a comparison (exit 2). The script takes no `--enforce` flag
+any more: the exit code is the same in the job and in a local run.
 
 To re-record it, take five runs of the lane at the same load point (five
 scheduled runs, or dispatch it five times), download each run's

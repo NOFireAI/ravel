@@ -20,7 +20,7 @@ use std::time::Duration;
 use clap::{Parser, ValueEnum};
 use ravel_catalog::{Catalog, CatalogConfig};
 use ravel_ingest::{Clock, IngestConfig, IngestRouter, PendingAckBudget, SystemClock, WriteMode};
-use ravel_object_store::{ObjectStoreBackend, list_all};
+use ravel_object_store::{ForTask, ObjectStoreBackend, StoreTask, list_all};
 use ravel_types::{Signal, TenantId, TimeRange};
 use serde::Serialize;
 
@@ -459,7 +459,7 @@ pub struct VisibilityReport {
 }
 
 pub async fn run(config: &IngestBenchConfig) -> Report {
-    let store = Arc::clone(&config.store);
+    let harness_store = config.store.for_task(StoreTask::Harness);
 
     let tenant = TenantId::new("bench-tenant");
     let tenant_hash = tenant.hash();
@@ -478,14 +478,14 @@ pub async fn run(config: &IngestBenchConfig) -> Report {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let router = Arc::new(IngestRouter::new(
         ingest_config,
-        Arc::clone(&store),
+        config.store.for_task(StoreTask::Ingest),
         signal,
         Arc::clone(&clock),
         Arc::new(PendingAckBudget::new(0)),
     ));
     let catalog = Arc::new(
         Catalog::new(
-            Arc::clone(&store),
+            Arc::clone(&harness_store),
             CatalogConfig {
                 shard_count: config.shards,
                 ..CatalogConfig::default()
@@ -754,7 +754,7 @@ pub async fn run(config: &IngestBenchConfig) -> Report {
     );
 
     let metrics = router.metrics().snapshot();
-    let objects = list_all(store.as_ref(), "")
+    let objects = list_all(harness_store.as_ref(), "")
         .await
         .expect("list all objects");
     let bytes_written: u64 = objects.iter().map(|o| o.size).sum();

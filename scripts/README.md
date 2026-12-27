@@ -157,6 +157,18 @@ connection, a pushed-but-broken main).
   A log cut off partway through still passes, with its later tests missing
   from the sums. Cases in
   `scripts/nextest-partition-sim.test.sh`, run by CI's `doc-scripts-rest`.
+- `scripts/bench-s3-compare.py --envelope FILE --report FILE`: compares one
+  `bench_report` run on real S3 with `bench/baselines/s3-envelope.json`, a
+  range over five runs. The weekly `bench-s3` job runs it, and its exit code
+  is the job's. Of its 17 figures, three must equal the envelope and seven
+  request and byte counts must lie between 10% below its min and 10% above its
+  max; one of these ten that is outside its band, zero, missing or present
+  twice exits 1 with an `::error::` line. The seven latency figures have an
+  upper limit only, and a finding on one is a `::warning::` line that leaves
+  the exit code alone. Exit 2 is not a comparison: the environments differ, or
+  an input is unreadable. Cases in `scripts/bench-s3-compare.test.sh`, run by
+  CI's `doc-scripts-rest`, and `scripts/test_bench_s3_compare.py`, which also
+  checks the committed envelope.
 - `scripts/fleet-result-inspect.sh <task-id>`: fetches a dispatched
   task's result branch and prints its commits and diff scope vs `main`,
   for review before merging. Never trust an executor's own "gates green"

@@ -655,8 +655,9 @@ Three things in it are unexplained and tracked as an open issue, named under
 
 The runs, the computed envelope and its provenance are in
 [bench/baselines/s3-envelope.json](../../bench/baselines/s3-envelope.json).
-Each weekly run is compared against it by `scripts/bench-s3-compare.py`, which
-warns and never fails the run.
+Each weekly run is compared against it by `scripts/bench-s3-compare.py`. The
+job fails when an exact, count or byte figure is outside its band, missing or
+present twice; the latency figures warn and never fail it.
 
 ## Background
 
