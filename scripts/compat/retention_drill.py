@@ -40,6 +40,10 @@ REFUSED = "ravel_maintain_count_index_list_refused_total"
 LAST_CYCLE = "ravel_maintain_last_cycle_completed_timestamp_seconds"
 PASS_DONE = "maintenance: retention + compaction pass complete"
 PASS_FAILED = "maintenance: retention/compaction pass failed"
+# The shard sweep, the idempotency-marker sweep and the unreferenced-catalog
+# sweep each log their failure with these words.
+SWEEP_FAILED = "sweep pass failed"
+SWEEP_DONE = "maintenance: sweep pass complete"
 KINDS = ("commit-records", "compaction-records", "data-objects", "parts")
 
 
@@ -231,9 +235,12 @@ def measure(leg, run, phases):
 
     def swept_partial():
         # `retired` counts every outcome of an expired bucket. Swept is the
-        # one that deletes the tombstone, and a blocked bucket has its own
-        # field, so past the horizon the rest is SweptPartial
-        # (crates/ravel-maintain/src/scan.rs, the match on RetentionOutcome).
+        # one that deletes the tombstone, and a bucket blocked by the
+        # pinned-query window has its own field, so past the horizon the rest
+        # is SweptPartial (crates/ravel-maintain/src/scan.rs, the match on
+        # RetentionOutcome). A bucket blocked by a catalog HEAD is also in
+        # `retired` and has no field in this line; the drill runs with
+        # --disable-fold, so there is no HEAD to block one.
         lines = [f for f, _ in log_lines(run, "refused", PASS_DONE) if f.get("tenant") == plain()]
         if not lines:
             raise Missing("refused.log has no completed pass of tenant %s" % plain())
@@ -243,7 +250,13 @@ def measure(leg, run, phases):
         return retired - blocked - len(gone(before, "phase-upgrade-refused"))
 
     def failed(names):
-        return sum(len(log_lines(run, n, PASS_FAILED)) for n in names)
+        return sum(len(log_lines(run, n, PASS_FAILED)) + len(log_lines(run, n, SWEEP_FAILED)) for n in names)
+
+    def swept_units(name):
+        # A sweep that fails before its cidx/ LIST counts no refusal, so a
+        # refusal count of 0 means nothing unless every shard's sweep finished.
+        lines = log_lines(run, name, SWEEP_DONE)
+        return len({(f.get("tenant"), f.get("shard")) for f, _ in lines if f.get("signal") == "Logs"})
 
     figures = {"admin-calls": lambda: admin_calls(read_steps(run))[0]}
     figures["admin-calls-after-jump"] = lambda: admin_calls(read_steps(run))[1]
@@ -280,6 +293,7 @@ def measure(leg, run, phases):
     figures["end-tombstones"] = lambda: left(final, "retire.tmb")
     figures["end-markers"] = lambda: left(final, "retire.unn")
     figures["new-failed-passes"] = lambda: failed(new)
+    figures["new-sweeps-complete"] = lambda: swept_units(new[-1])
 
     for name, fn in figures.items():
         try:

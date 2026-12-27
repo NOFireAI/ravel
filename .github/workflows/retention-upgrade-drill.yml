@@ -168,8 +168,9 @@ jobs:
         if: ${{ !cancelled() && steps.store.outcome == 'success' && steps.build.outcome == 'success' }}
         run: scripts/compat/retention-upgrade-drill.sh all --leg corrected
       - name: Upload the rows and the logs
-        # A job that runs out of time is cancelled, not failed.
-        if: ${{ failure() || cancelled() }}
+        # On every outcome: a green run is evidence too, and its rows can only
+        # be checked against the servers' own log lines if those are kept.
+        if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: retention-upgrade-drill
