@@ -64,14 +64,16 @@ use ravel_object_store::conformance::{
     ForeignKeySeeder, Property, run_conformance_suite_with_seeder,
 };
 use ravel_object_store::fault::{FaultPlan, FaultStore};
+use ravel_object_store::get_latency::{GetPhase, InGetPhase};
 use ravel_object_store::s3::{
     MULTIPART_PART_SIZE, MULTIPART_THRESHOLD, S3AuthMode, S3Config, S3HttpConfig, S3Store,
     UploadIntegrity,
 };
 use ravel_object_store::scheduling::{ClassedStore, SchedulerConfig};
 use ravel_object_store::{
-    GetRange, InstrumentedStore, KmsRoutingStore, ListPage, ObjectStoreBackend, Pin, PutOptions,
-    RequestTally, StoreError, StoreMetrics, StoreOp, is_addressable_key, list_all_reporting,
+    ForTask, GetRange, InstrumentedStore, KmsRoutingStore, ListPage, ObjectStoreBackend, Pin,
+    PutOptions, RequestTally, StoreError, StoreMetrics, StoreOp, StoreTask, is_addressable_key,
+    list_all_reporting,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
@@ -4665,6 +4667,124 @@ async fn attempts_exceed_calls_by_the_exact_retry_count() {
     assert_eq!(snap.put.attempts, 0, "no put was issued");
     assert_eq!(snap.head.attempts, 0, "no head was issued");
     assert_eq!(snap.delete.attempts, 0, "no delete was issued");
+}
+
+/// `(calls, attempts)` of `op` under each task that counted any.
+fn tasks_of(metrics: &StoreMetrics, op: StoreOp) -> Vec<(StoreTask, u64, u64)> {
+    StoreTask::ALL
+        .into_iter()
+        .map(|task| {
+            let block = *metrics.task_snapshot(task).op(op);
+            (task, block.calls, block.attempts)
+        })
+        .filter(|(_, calls, attempts)| calls + attempts > 0)
+        .collect()
+}
+
+/// Through the chain `ravel-server` builds under `--tenant-kms-config`, with
+/// the tag on the outside, a call and every attempt it makes count under the
+/// handle's task: a routed write that is retried twice, a whole-object read
+/// split into six concurrent requests, and one read retried once.
+#[tokio::test]
+async fn attempts_count_under_the_task_of_the_handle_that_made_the_call() {
+    let fake = FakeS3::start().await;
+    let http = small_chunk_http();
+    let metrics = Arc::new(StoreMetrics::default());
+    let kms = KmsRoutingStore::new(
+        Arc::new(fake.store_with_http_and_metrics(http.clone(), Arc::clone(&metrics))),
+        fake.config(),
+        http.clone(),
+        Arc::clone(&metrics),
+    );
+    kms.set_tenant_key("tenant".into(), "arn:aws:kms:test:key/1".into());
+    let chain = ClassedStore::scheduled(
+        Arc::new(InstrumentedStore::with_metrics(kms, Arc::clone(&metrics))),
+        SchedulerConfig::new(8, 2, 1),
+    )
+    .foreground();
+    let ingest = chain.for_task(StoreTask::Ingest);
+    let query = chain.for_query();
+
+    fake.script(Op::Put, [Fault::ServiceUnavailable, Fault::SlowDown]);
+    ingest
+        .put(
+            "t/tenant/routed",
+            Bytes::from_static(b"routed"),
+            PutOptions::default(),
+        )
+        .await
+        .expect("two throttles do not fail the put");
+    assert_eq!(fake.count(Op::Put), 3);
+
+    fake.seed(
+        "split",
+        &patterned(5 * http.effective_max_whole_read_bytes() + 123),
+    );
+    query
+        .get("split", GetRange::Full)
+        .in_get_phase(GetPhase::Scan)
+        .await
+        .expect("split read");
+    assert_eq!(gets_of(&fake, "split").len(), 6);
+
+    fake.seed("retried", b"0123456789");
+    fake.script(Op::Get, [Fault::ServiceUnavailable]);
+    query
+        .get("retried", GetRange::Range(0, 4))
+        .in_get_phase(GetPhase::Probe)
+        .await
+        .expect("one throttle does not fail the get");
+    assert_eq!(gets_of(&fake, "retried").len(), 2);
+    let faulted = |op| {
+        let requests = fake.requests(op);
+        requests.iter().filter(|seen| seen.fault.is_some()).count()
+    };
+    assert_eq!((faulted(Op::Put), faulted(Op::Get)), (2, 1));
+
+    assert_eq!(
+        tasks_of(&metrics, StoreOp::Put),
+        [(StoreTask::Ingest, 1, 3)]
+    );
+    assert_eq!(
+        tasks_of(&metrics, StoreOp::Get),
+        [(StoreTask::Probe, 1, 2), (StoreTask::Scan, 1, 6)]
+    );
+}
+
+/// The KMS routing store over a tagged handle keeps the tag. A routed write
+/// goes to a per-tenant store that is not reached through that handle, so the
+/// router has to carry the task across.
+#[tokio::test]
+async fn the_kms_routing_store_over_a_tagged_handle_keeps_its_task() {
+    let fake = FakeS3::start().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let tagged = Arc::new(fake.store_with_metrics(Arc::clone(&metrics))).for_task(StoreTask::Fold);
+    let kms = KmsRoutingStore::new(
+        tagged,
+        fake.config(),
+        S3HttpConfig::default(),
+        Arc::clone(&metrics),
+    );
+    kms.set_tenant_key("tenant".into(), "arn:aws:kms:test:key/1".into());
+    let store = InstrumentedStore::with_metrics(kms, Arc::clone(&metrics));
+
+    fake.script(Op::Put, [Fault::ServiceUnavailable]);
+    for key in ["t/tenant/routed", "sys/default"] {
+        store
+            .put(key, Bytes::from_static(b"x"), PutOptions::default())
+            .await
+            .expect("put");
+    }
+    store
+        .get("t/tenant/routed", GetRange::Full)
+        .await
+        .expect("get");
+
+    assert_eq!(fake.count(Op::Put), 3);
+    let puts = fake.requests(Op::Put);
+    assert_eq!(puts.iter().filter(|seen| seen.fault.is_some()).count(), 1);
+    assert_eq!(tasks_of(&metrics, StoreOp::Put), [(StoreTask::Fold, 2, 3)]);
+    assert_eq!(tasks_of(&metrics, StoreOp::Get), [(StoreTask::Fold, 1, 1)]);
 }
 
 /// With no fault injected, one logical call is exactly one billed request:

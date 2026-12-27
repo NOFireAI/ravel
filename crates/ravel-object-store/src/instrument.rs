@@ -14,16 +14,30 @@
 //!
 //! # What is recorded
 //!
-//! One [`OpMetrics`] block per [`StoreOp`] (`put`, `get`, `head`, `list`,
-//! `list_delimited`, `delete`), all flat `AtomicU64`s in a single
-//! [`StoreMetrics`] shared through an `Arc`, snapshot-able with
-//! [`StoreMetrics::snapshot`]. This mirrors `ravel_ingest::metrics`:
+//! One [`OpMetrics`] block per [`StoreTask`] and [`StoreOp`] (`put`, `get`,
+//! `head`, `list`, `list_delimited`, `delete`), all flat `AtomicU64`s in a
+//! single [`StoreMetrics`] shared through an `Arc`. [`StoreMetrics::snapshot`]
+//! reads the per-op totals, [`StoreMetrics::task_snapshot`] one task's share.
+//! This mirrors `ravel_ingest::metrics`:
 //! process-global monotonic totals, with no per-tenant and no per-key
 //! dimension (a key is unbounded cardinality, and tenant identity is not
 //! visible at this layer).
 //!
 //! Counting conventions, because the totals are easy to misread:
 //!
+//! - The task (ADR-5559 decision 1) says who issued the call. It is the tag of
+//!   the store handle the call was made through ([`crate::store_task`]): a
+//!   handle taken with [`ForTask::for_task`](crate::ForTask::for_task) counts
+//!   under that task, one taken with
+//!   [`ForTask::for_query`](crate::ForTask::for_query) under the read phase in
+//!   scope when the call is issued, and a handle nobody tagged, or a query
+//!   handle outside any phase, under [`StoreTask::Unattributed`]. Every count in
+//!   an [`OpMetrics`] block has the task dimension: `calls`, `ok`, `errors`,
+//!   `attempts`, `bytes` and both latency figures. The task changes the meaning
+//!   of none of them: each per-op figure of [`StoreMetrics::snapshot`] is the
+//!   sum over task and counts what it counted before there was one.
+//!   `get_unverified`, `list_unaddressable`, the control-plane block and
+//!   [`StoreMetrics::get_latency`] have no task.
 //! - `calls` counts every completed call; `ok` counts the ones that returned
 //!   `Ok`. `calls - ok` equals the sum over `errors`, so an error class is
 //!   never double counted and no call is missed. A call cancelled by drop
@@ -123,6 +137,7 @@ use std::time::Instant;
 use bytes::Bytes;
 
 use crate::get_latency::{self, GetLatencyRecorder};
+use crate::store_task::{STORE_TASK_COUNT, StoreTask, current_task, task_through};
 use crate::{
     Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
     ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError,
@@ -354,7 +369,7 @@ impl MonotonicClock for InstantClock {
     }
 }
 
-/// Counters for one operation kind. See the [module docs](self) for what each
+/// Counters for one operation kind of one [`StoreTask`]. See the [module docs](self) for what each
 /// one counts and, more importantly, what it does not.
 #[derive(Debug, Default)]
 pub struct OpMetrics {
@@ -444,6 +459,35 @@ pub struct OpMetricsSnapshot {
 }
 
 impl OpMetricsSnapshot {
+    /// Add every counter of `other`. Destructured without a rest pattern, so a
+    /// field added to the block does not compile until it is summed here.
+    fn add(&mut self, other: &OpMetricsSnapshot) {
+        let OpMetricsSnapshot {
+            calls,
+            ok,
+            errors,
+            bytes,
+            attempts,
+            latency_micros_buckets,
+            latency_nanos_total,
+        } = other;
+        self.calls += calls;
+        self.ok += ok;
+        for (total, n) in self.errors.iter_mut().zip(errors) {
+            *total += n;
+        }
+        self.bytes += bytes;
+        self.attempts += attempts;
+        for (total, n) in self
+            .latency_micros_buckets
+            .iter_mut()
+            .zip(latency_micros_buckets)
+        {
+            *total += n;
+        }
+        self.latency_nanos_total += latency_nanos_total;
+    }
+
     /// Failures in one class.
     pub fn error_count(&self, class: StoreErrorClass) -> u64 {
         self.errors[class.index()]
@@ -461,7 +505,10 @@ impl OpMetricsSnapshot {
 /// touching the store.
 #[derive(Debug, Default)]
 pub struct StoreMetrics {
-    ops: [OpMetrics; STORE_OP_COUNT],
+    /// One block per task and operation, indexed by [`StoreTask::index`] then
+    /// [`StoreOp::index`]. The only place a per-op count is kept: the per-op
+    /// totals of [`snapshot`](Self::snapshot) are summed from here.
+    ops: [[OpMetrics; STORE_OP_COUNT]; STORE_TASK_COUNT],
     /// `ravel_store_get_unverified_total`: full-object reads served without a
     /// checksum check (ADR-1696 decision 3). Store-wide rather than per-op:
     /// only `get` can move it, so a per-op block would be five permanent zeros.
@@ -501,14 +548,30 @@ pub struct ControlPlaneMetricsSnapshot {
 }
 
 impl StoreMetrics {
-    fn op(&self, op: StoreOp) -> &OpMetrics {
-        &self.ops[op.index()]
+    fn op(&self, task: StoreTask, op: StoreOp) -> &OpMetrics {
+        &self.ops[task.index()][op.index()]
     }
 
-    /// Record one completed call. `bytes` is the payload length for `put`, the
+    /// One operation's counters summed over every task.
+    fn op_total(&self, op: StoreOp) -> OpMetricsSnapshot {
+        let mut total = OpMetricsSnapshot::default();
+        for task in StoreTask::ALL {
+            total.add(&self.op(task, op).snapshot());
+        }
+        total
+    }
+
+    /// Record one completed call issued by `task`. `bytes` is the payload length for `put`, the
     /// returned data length for a successful `get`, and 0 otherwise.
-    fn record(&self, op: StoreOp, elapsed_nanos: u64, bytes: u64, err: Option<&StoreError>) {
-        self.op(op).record(elapsed_nanos, bytes, err);
+    pub(crate) fn record(
+        &self,
+        task: StoreTask,
+        op: StoreOp,
+        elapsed_nanos: u64,
+        bytes: u64,
+        err: Option<&StoreError>,
+    ) {
+        self.op(task, op).record(elapsed_nanos, bytes, err);
     }
 
     /// Record one billed HTTP request (an attempt, retries included) for `op`,
@@ -518,9 +581,11 @@ impl StoreMetrics {
     /// so `attempts` sees `object_store`'s internal retries that a completed
     /// `calls` never does (issue #928). It touches no other counter, so a caller
     /// that records attempts and a decorator that records completions never
-    /// contend on the same field. See the [module docs](self).
+    /// contend on the same field. The attempt counts under the task of the
+    /// tagged handle whose call is being polled on this `tokio` task, or under
+    /// [`StoreTask::Unattributed`]. See the [module docs](self).
     pub fn record_attempt(&self, op: StoreOp) {
-        self.op(op).record_attempt();
+        self.op(current_task(), op).record_attempt();
     }
 
     /// Record one full-object read served without verifying it against a
@@ -588,33 +653,58 @@ impl StoreMetrics {
     /// Record one completed call from outside this module, using the same
     /// accounting [`InstrumentedStore`] applies internally.
     ///
-    /// This is the seam the per-class request scheduler
-    /// ([`crate::scheduling::ClassedStore`], ADR-0070 decision 1) records
-    /// through: it holds one [`StoreMetrics`] per request class and calls this
-    /// with the class's block, so per-class metrics reuse this exact metric
-    /// family with a `{class}` dimension rather than a parallel one. `bytes`
-    /// follows the module conventions (payload length for `put`, returned data
-    /// length for a successful `get`, 0 otherwise); `elapsed_nanos` is measured
-    /// around the inner call only.
+    /// The call counts under the task of the tagged handle whose call is being
+    /// polled on this `tokio` task, or under [`StoreTask::Unattributed`].
+    /// `bytes` follows the module conventions (payload length for `put`,
+    /// returned data length for a successful `get`, 0 otherwise);
+    /// `elapsed_nanos` is measured around the inner call only.
     pub fn record_op(&self, op: StoreOp, elapsed_nanos: u64, bytes: u64, err: Option<&StoreError>) {
-        self.record(op, elapsed_nanos, bytes, err);
+        self.record(current_task(), op, elapsed_nanos, bytes, err);
     }
 
     /// Point-in-time copy of every counter. Not atomic across operation
     /// kinds: concurrent calls may land between two fields, so a snapshot can
     /// show `put` from a hair later than `get`. It is a scrape, not a
     /// consistent cut, and nothing correctness-bearing reads it.
+    ///
+    /// Each per-op block is the sum over every [`StoreTask`]; read one task's
+    /// share with [`task_snapshot`](Self::task_snapshot).
     pub fn snapshot(&self) -> StoreMetricsSnapshot {
         StoreMetricsSnapshot {
-            put: self.op(StoreOp::Put).snapshot(),
-            get: self.op(StoreOp::Get).snapshot(),
-            head: self.op(StoreOp::Head).snapshot(),
-            list: self.op(StoreOp::List).snapshot(),
-            list_delimited: self.op(StoreOp::ListDelimited).snapshot(),
-            delete: self.op(StoreOp::Delete).snapshot(),
+            put: self.op_total(StoreOp::Put),
+            get: self.op_total(StoreOp::Get),
+            head: self.op_total(StoreOp::Head),
+            list: self.op_total(StoreOp::List),
+            list_delimited: self.op_total(StoreOp::ListDelimited),
+            delete: self.op_total(StoreOp::Delete),
             get_unverified: self.get_unverified.load(Ordering::Relaxed),
             list_unaddressable: self.list_unaddressable.load(Ordering::Relaxed),
         }
+    }
+
+    /// Point-in-time copy of one task's per-op counters, with the same caveat
+    /// as [`snapshot`](Self::snapshot): it is a scrape, so totals read beside
+    /// it can differ from the sum over task by the calls that landed between
+    /// the two reads.
+    pub fn task_snapshot(&self, task: StoreTask) -> TaskMetricsSnapshot {
+        TaskMetricsSnapshot {
+            ops: StoreOp::ALL.map(|op| self.op(task, op).snapshot()),
+        }
+    }
+}
+
+/// Point-in-time copy of one [`StoreTask`]'s counters, one block per operation
+/// kind. The store-wide totals `get_unverified` and `list_unaddressable` have
+/// no task and are only in [`StoreMetricsSnapshot`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaskMetricsSnapshot {
+    ops: [OpMetricsSnapshot; STORE_OP_COUNT],
+}
+
+impl TaskMetricsSnapshot {
+    /// One operation's block, for iterating [`StoreOp::ALL`] in an exporter.
+    pub fn op(&self, op: StoreOp) -> &OpMetricsSnapshot {
+        &self.ops[op.index()]
     }
 }
 
@@ -723,8 +813,13 @@ impl<S: ObjectStoreBackend> InstrumentedStore<S> {
 
     fn record<T>(&self, op: StoreOp, start_nanos: u64, bytes: u64, result: &Result<T, StoreError>) {
         let elapsed = self.clock.now_nanos().saturating_sub(start_nanos);
-        self.metrics
-            .record(op, elapsed, bytes, result.as_ref().err());
+        self.metrics.record(
+            task_through(&self.inner),
+            op,
+            elapsed,
+            bytes,
+            result.as_ref().err(),
+        );
     }
 
     /// Time one GET: the per-op `get` block as every other op, plus its first
@@ -748,8 +843,13 @@ impl<S: ObjectStoreBackend> InstrumentedStore<S> {
         // Bytes actually handed back: a ranged read counts the range, not
         // `total_size`, and a failed read counts nothing.
         let bytes = result.as_ref().map_or(0, &returned);
-        self.metrics
-            .record(StoreOp::Get, total, bytes, result.as_ref().err());
+        self.metrics.record(
+            task_through(&self.inner),
+            StoreOp::Get,
+            total,
+            bytes,
+            result.as_ref().err(),
+        );
         let latency = self.metrics.get_latency();
         match &result {
             Ok(_) => {
@@ -919,6 +1019,10 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for InstrumentedStore<S> {
     fn observed_store_time_ns(&self) -> Option<i64> {
         self.inner.observed_store_time_ns()
     }
+
+    fn issuing_task(&self) -> Option<StoreTask> {
+        self.inner.issuing_task()
+    }
 }
 
 #[cfg(test)]
@@ -1042,9 +1146,9 @@ mod tests {
     #[test]
     fn recorded_calls_split_into_ok_and_error_classes() {
         let metrics = StoreMetrics::default();
-        metrics.record(StoreOp::Get, 50_000, 7, None);
-        metrics.record(StoreOp::Get, 50_000, 0, Some(&StoreError::NotFound));
-        metrics.record(
+        metrics.record_op(StoreOp::Get, 50_000, 7, None);
+        metrics.record_op(StoreOp::Get, 50_000, 0, Some(&StoreError::NotFound));
+        metrics.record_op(
             StoreOp::Get,
             50_000,
             0,
@@ -1072,7 +1176,7 @@ mod tests {
         metrics.record_attempt(StoreOp::Get);
         metrics.record_attempt(StoreOp::Get);
         metrics.record_attempt(StoreOp::Get);
-        metrics.record(StoreOp::Get, 10_000, 42, None);
+        metrics.record_op(StoreOp::Get, 10_000, 42, None);
 
         let snap = metrics.snapshot();
         assert_eq!(snap.get.attempts, 3, "three billed HTTP requests");
@@ -1098,7 +1202,7 @@ mod tests {
     #[test]
     fn get_unverified_is_store_wide_and_touches_no_op_counter() {
         let metrics = StoreMetrics::default();
-        metrics.record(StoreOp::Get, 10_000, 42, None);
+        metrics.record_op(StoreOp::Get, 10_000, 42, None);
         metrics.record_get_unverified();
         metrics.record_get_unverified();
 
@@ -1214,7 +1318,7 @@ mod tests {
         let metrics = StoreMetrics::default();
         for op in StoreOp::ALL {
             for _ in 0..=op.index() {
-                metrics.record(op, 1_000, 0, None);
+                metrics.record_op(op, 1_000, 0, None);
             }
         }
         let snap = metrics.snapshot();
@@ -1225,6 +1329,586 @@ mod tests {
                 "{} block mismatched",
                 op.name()
             );
+        }
+    }
+
+    use crate::fault::{FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault};
+    use crate::get_latency::{GetPhase, InGetPhase};
+    use crate::memory::MemoryStore;
+    use crate::store_task::ForTask;
+    use crate::{PutMode, UploadChecksum};
+
+    /// Every task's block for `op` other than those of `expected` is empty, and
+    /// those hold exactly `(calls, ok)`.
+    fn assert_calls(metrics: &StoreMetrics, op: StoreOp, expected: &[(StoreTask, u64, u64)]) {
+        for task in StoreTask::ALL {
+            let block = *metrics.task_snapshot(task).op(op);
+            match expected.iter().find(|(t, _, _)| *t == task) {
+                Some((_, calls, ok)) => assert_eq!(
+                    (block.calls, block.ok),
+                    (*calls, *ok),
+                    "{}.{}",
+                    task.name(),
+                    op.name()
+                ),
+                None => assert_eq!(
+                    block,
+                    OpMetricsSnapshot::default(),
+                    "{}.{}",
+                    task.name(),
+                    op.name()
+                ),
+            }
+        }
+    }
+
+    async fn put_bytes(store: &dyn ObjectStoreBackend, key: &str, data: &'static [u8]) {
+        store
+            .put(key, Bytes::from_static(data), PutOptions::default())
+            .await
+            .expect("put");
+    }
+
+    /// Success, failure and bytes all land in the handle's task, and in no
+    /// other, also when the handle is moved into a spawned task.
+    #[tokio::test]
+    async fn a_call_counts_under_the_task_of_its_handle() {
+        let faults = Arc::new(FaultStore::new(
+            MemoryStore::new(),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::Get, ScriptedFault::Timeout).with_occurrence(Occurrence::Nth(2)),
+            ),
+        ));
+        let store = Arc::new(InstrumentedStore::new(Arc::clone(&faults)));
+        let metrics = store.metrics();
+        let ingest = store.for_task(StoreTask::Ingest);
+
+        put_bytes(&ingest, "k", b"0123456789").await;
+        ingest.get("k", GetRange::Range(0, 4)).await.expect("get");
+        let spawned = tokio::spawn(async move { ingest.get("k", GetRange::Full).await })
+            .await
+            .expect("join");
+        assert!(matches!(spawned, Err(StoreError::Timeout)));
+        assert_eq!(faults.fault_count(Op::Get, FaultKind::Timeout), 1);
+
+        assert_calls(&metrics, StoreOp::Put, &[(StoreTask::Ingest, 1, 1)]);
+        assert_calls(&metrics, StoreOp::Get, &[(StoreTask::Ingest, 2, 1)]);
+        let ingest = metrics.task_snapshot(StoreTask::Ingest);
+        assert_eq!(ingest.op(StoreOp::Put).bytes, 10);
+        assert_eq!(ingest.op(StoreOp::Get).bytes, 4);
+        assert_eq!(
+            ingest
+                .op(StoreOp::Get)
+                .error_count(StoreErrorClass::Timeout),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_untagged_handle_counts_under_unattributed() {
+        let store = InstrumentedStore::new(MemoryStore::new());
+        put_bytes(&store, "k", b"abc").await;
+        store.head("absent").await.expect_err("absent");
+        // The phase in scope is read only through a query handle.
+        store
+            .get("k", GetRange::Full)
+            .in_get_phase(GetPhase::Scan)
+            .await
+            .expect("get");
+        store.metrics().record_attempt(StoreOp::Get);
+
+        let metrics = store.metrics();
+        assert_calls(&metrics, StoreOp::Put, &[(StoreTask::Unattributed, 1, 1)]);
+        assert_calls(&metrics, StoreOp::Head, &[(StoreTask::Unattributed, 1, 0)]);
+        assert_calls(&metrics, StoreOp::Get, &[(StoreTask::Unattributed, 1, 1)]);
+        let untagged = metrics.task_snapshot(StoreTask::Unattributed);
+        assert_eq!(untagged.op(StoreOp::Get).attempts, 1);
+    }
+
+    /// The handle is built inside one phase and used in every other, so a
+    /// handle that kept the phase it was built in would count all of these
+    /// under `plan`.
+    #[tokio::test]
+    async fn a_get_on_a_query_handle_counts_under_its_phase() {
+        let store = Arc::new(InstrumentedStore::new(MemoryStore::new()));
+        put_bytes(&store, "k", b"abc").await;
+        let query = async { store.for_query() }
+            .in_get_phase(GetPhase::Plan)
+            .await;
+
+        for (phase, gets) in [
+            (GetPhase::Resolve, 1),
+            (GetPhase::Plan, 2),
+            (GetPhase::Probe, 3),
+            (GetPhase::Scan, 4),
+        ] {
+            for _ in 0..gets {
+                query
+                    .get("k", GetRange::Full)
+                    .in_get_phase(phase)
+                    .await
+                    .expect("get");
+            }
+        }
+        for _ in 0..5 {
+            query.get("k", GetRange::Full).await.expect("get");
+        }
+        query
+            .list("", None)
+            .in_get_phase(GetPhase::Resolve)
+            .await
+            .expect("list");
+
+        let metrics = store.metrics();
+        assert_calls(
+            &metrics,
+            StoreOp::Get,
+            &[
+                (StoreTask::Resolve, 1, 1),
+                (StoreTask::Plan, 2, 2),
+                (StoreTask::Probe, 3, 3),
+                (StoreTask::Scan, 4, 4),
+                (StoreTask::Unattributed, 5, 5),
+            ],
+        );
+        assert_calls(&metrics, StoreOp::List, &[(StoreTask::Resolve, 1, 1)]);
+    }
+
+    /// Both handles exist before either is used and their calls alternate, so
+    /// a tag kept on the shared block would count everything under one task.
+    /// Tagging a tagged handle again replaces its task for the new handle only.
+    #[tokio::test]
+    async fn two_handles_of_one_store_count_under_their_own_tasks() {
+        let store = Arc::new(InstrumentedStore::new(MemoryStore::new()));
+        let compaction = store.for_task(StoreTask::Compaction);
+        let fold = store.for_task(StoreTask::Fold);
+        let retagged = fold.for_task(StoreTask::Harness);
+
+        put_bytes(&compaction, "a", b"1").await;
+        put_bytes(&fold, "b", b"22").await;
+        put_bytes(&compaction, "c", b"333").await;
+        put_bytes(&retagged, "d", b"4444").await;
+        tokio::join!(
+            put_bytes(&compaction, "e", b"55555"),
+            put_bytes(&fold, "f", b"666666"),
+        );
+        put_bytes(&store, "g", b"7777777").await;
+
+        let metrics = store.metrics();
+        assert_calls(
+            &metrics,
+            StoreOp::Put,
+            &[
+                (StoreTask::Compaction, 3, 3),
+                (StoreTask::Fold, 2, 2),
+                (StoreTask::Harness, 1, 1),
+                (StoreTask::Unattributed, 1, 1),
+            ],
+        );
+        for (task, bytes) in [
+            (StoreTask::Compaction, 9),
+            (StoreTask::Fold, 8),
+            (StoreTask::Harness, 4),
+            (StoreTask::Unattributed, 7),
+        ] {
+            assert_eq!(metrics.task_snapshot(task).op(StoreOp::Put).bytes, bytes);
+        }
+    }
+
+    /// A backend that records attempts the way the HTTP connector does, from
+    /// inside the call: two for a GET, one for anything else.
+    struct AttemptingStore {
+        inner: MemoryStore,
+        metrics: Arc<StoreMetrics>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStoreBackend for AttemptingStore {
+        async fn put(
+            &self,
+            key: &str,
+            data: Bytes,
+            opts: PutOptions,
+        ) -> Result<PutOutcome, StoreError> {
+            self.metrics.record_attempt(StoreOp::Put);
+            self.inner.put(key, data, opts).await
+        }
+
+        async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+            self.metrics.record_attempt(StoreOp::Get);
+            self.metrics.record_attempt(StoreOp::Get);
+            self.inner.get(key, range).await
+        }
+
+        async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+            self.metrics.record_attempt(StoreOp::Head);
+            self.inner.head(key).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+            page: Option<PageToken>,
+        ) -> Result<ListPage, StoreError> {
+            self.metrics.record_attempt(StoreOp::List);
+            self.inner.list(prefix, page).await
+        }
+
+        async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
+            self.metrics.record_attempt(StoreOp::ListDelimited);
+            self.inner.list_delimited(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), StoreError> {
+            self.metrics.record_attempt(StoreOp::Delete);
+            self.inner.delete(key).await
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    /// Reading `n` is `100us * n(n+1)/2`, so the `k`-th call (from 0), timed by
+    /// readings `2k` and `2k+1`, takes `(2k+1) * 100us`: every call has its own
+    /// latency.
+    #[derive(Default)]
+    struct WideningClock(AtomicU64);
+
+    impl MonotonicClock for WideningClock {
+        fn now_nanos(&self) -> u64 {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            n * (n + 1) / 2 * 100_000
+        }
+    }
+
+    /// 17 calls over every op: 9 succeed and 8 fail, 6 of those by injection.
+    /// `tagged` picks between a handle per task and the one untagged store.
+    async fn mixed_workload(tagged: bool) -> Arc<StoreMetrics> {
+        let metrics = Arc::new(StoreMetrics::default());
+        let fail = |op, key: &str, fault| Rule::new(op, fault).with_key_contains(key);
+        let faults = Arc::new(FaultStore::new(
+            AttemptingStore {
+                inner: MemoryStore::new(),
+                metrics: Arc::clone(&metrics),
+            },
+            FaultPlan::empty()
+                .with_rule(fail(
+                    Op::Put,
+                    "bad",
+                    ScriptedFault::Transient("injected".into()),
+                ))
+                .with_rule(fail(Op::Get, "bad", ScriptedFault::Timeout))
+                .with_rule(fail(
+                    Op::Head,
+                    "bad",
+                    ScriptedFault::Permanent("injected".into()),
+                ))
+                .with_rule(
+                    fail(
+                        Op::List,
+                        "bad",
+                        ScriptedFault::Throttled { retry_after_ms: 1 },
+                    )
+                    .with_occurrence(Occurrence::Always),
+                )
+                .with_rule(fail(Op::Delete, "bad", ScriptedFault::Timeout)),
+        ));
+        let store = Arc::new(InstrumentedStore::with_clock_and_metrics(
+            Arc::clone(&faults),
+            Arc::new(WideningClock::default()),
+            Arc::clone(&metrics),
+        ));
+        let untagged: Arc<dyn ObjectStoreBackend> = store.clone();
+        let handle = |task| {
+            if tagged {
+                store.for_task(task)
+            } else {
+                Arc::clone(&untagged)
+            }
+        };
+        let query = if tagged {
+            store.for_query()
+        } else {
+            Arc::clone(&untagged)
+        };
+
+        let ingest = handle(StoreTask::Ingest);
+        put_bytes(&ingest, "a", b"0123456789").await;
+        put_bytes(&ingest, "b", b"xyz").await;
+        ingest
+            .put(
+                "a",
+                Bytes::from_static(b"dup"),
+                PutOptions {
+                    mode: PutMode::CreateIfAbsent,
+                    ..PutOptions::default()
+                },
+            )
+            .await
+            .expect_err("exists");
+        let harness = handle(StoreTask::Harness);
+        harness
+            .put("bad", Bytes::from_static(b"lost"), PutOptions::default())
+            .await
+            .expect_err("injected");
+
+        let compaction = handle(StoreTask::Compaction);
+        compaction.get("a", GetRange::Full).await.expect("get");
+        compaction
+            .get("absent", GetRange::Full)
+            .await
+            .expect_err("absent");
+        query
+            .get("a", GetRange::Range(2, 6))
+            .in_get_phase(GetPhase::Probe)
+            .await
+            .expect("get");
+        query
+            .get("bad", GetRange::Full)
+            .in_get_phase(GetPhase::Scan)
+            .await
+            .expect_err("injected");
+
+        query
+            .head("a")
+            .in_get_phase(GetPhase::Plan)
+            .await
+            .expect("head");
+        let control = handle(StoreTask::Control);
+        control.head("bad").await.expect_err("injected");
+
+        query
+            .list("", None)
+            .in_get_phase(GetPhase::Resolve)
+            .await
+            .expect("list");
+        let fold = handle(StoreTask::Fold);
+        fold.list("bad", None).await.expect_err("injected");
+        fold.list_delimited("").await.expect("list_delimited");
+        fold.list_delimited("bad").await.expect_err("injected");
+
+        let maintenance = handle(StoreTask::Maintenance);
+        maintenance.delete("b").await.expect("delete");
+        maintenance.delete("bad").await.expect_err("injected");
+        untagged.delete("b").await.expect("delete is idempotent");
+
+        for (op, kind, fired) in [
+            (Op::Put, FaultKind::Transient, 1),
+            (Op::Get, FaultKind::Timeout, 1),
+            (Op::Head, FaultKind::Permanent, 1),
+            (Op::List, FaultKind::Throttled, 2),
+            (Op::Delete, FaultKind::Timeout, 1),
+        ] {
+            assert_eq!(faults.fault_count(op, kind), fired, "{op:?} {kind:?}");
+        }
+        metrics
+    }
+
+    /// The per-op snapshot that `/metrics` renders is the same whether or not
+    /// the handles are tagged, holds the exact figures of the workload, and
+    /// equals the sum over task in every field.
+    #[tokio::test]
+    async fn totals_over_task_equal_the_per_op_totals() {
+        let metrics = mixed_workload(true).await;
+        let snap = metrics.snapshot();
+        assert_eq!(snap, mixed_workload(false).await.snapshot());
+
+        // No rest pattern: a per-op field added to the snapshot has to be
+        // compared here too. The two store-wide totals have no task.
+        let StoreMetricsSnapshot {
+            put,
+            get,
+            head,
+            list,
+            list_delimited,
+            delete,
+            get_unverified: _,
+            list_unaddressable: _,
+        } = snap;
+        for (op, total) in [
+            (StoreOp::Put, put),
+            (StoreOp::Get, get),
+            (StoreOp::Head, head),
+            (StoreOp::List, list),
+            (StoreOp::ListDelimited, list_delimited),
+            (StoreOp::Delete, delete),
+        ] {
+            let blocks = StoreTask::ALL.map(|task| *metrics.task_snapshot(task).op(op));
+            let sum = |field: &dyn Fn(&OpMetricsSnapshot) -> u64| -> u64 {
+                blocks.iter().map(field).sum()
+            };
+            let OpMetricsSnapshot {
+                calls,
+                ok,
+                errors,
+                bytes,
+                attempts,
+                latency_micros_buckets,
+                latency_nanos_total,
+            } = total;
+            let name = op.name();
+            assert_eq!(calls, sum(&|b| b.calls), "{name}.calls");
+            assert_eq!(ok, sum(&|b| b.ok), "{name}.ok");
+            assert_eq!(bytes, sum(&|b| b.bytes), "{name}.bytes");
+            assert_eq!(attempts, sum(&|b| b.attempts), "{name}.attempts");
+            assert_eq!(
+                latency_nanos_total,
+                sum(&|b| b.latency_nanos_total),
+                "{name}.latency_nanos_total"
+            );
+            for class in StoreErrorClass::ALL {
+                assert_eq!(
+                    errors[class.index()],
+                    sum(&|b| b.error_count(class)),
+                    "{name}.errors[{}]",
+                    class.name()
+                );
+            }
+            for (bucket, count) in latency_micros_buckets.iter().enumerate() {
+                assert_eq!(
+                    *count,
+                    sum(&|b| b.latency_micros_buckets[bucket]),
+                    "{name}.latency_micros_buckets[{bucket}]"
+                );
+            }
+        }
+
+        // calls, ok, bytes, attempts. An injected failure never reaches the
+        // backend, so it has a call and no attempt.
+        let figures = |b: &OpMetricsSnapshot| (b.calls, b.ok, b.bytes, b.attempts);
+        assert_eq!(figures(&put), (4, 2, 20, 3));
+        assert_eq!(figures(&get), (4, 2, 14, 6));
+        assert_eq!(figures(&head), (2, 1, 0, 1));
+        assert_eq!(figures(&list), (2, 1, 0, 1));
+        assert_eq!(figures(&list_delimited), (2, 1, 0, 1));
+        assert_eq!(figures(&delete), (3, 2, 0, 2));
+        let latency: u64 = StoreOp::ALL
+            .map(|op| snap.op(op).latency_nanos_total)
+            .iter()
+            .sum();
+        assert_eq!(latency, 17 * 17 * 100_000);
+
+        // Where each figure went.
+        let block = |task, op| *metrics.task_snapshot(task).op(op);
+        let error = |task, op, class| block(task, op).error_count(class);
+        assert_eq!(
+            figures(&block(StoreTask::Ingest, StoreOp::Put)),
+            (3, 2, 16, 3)
+        );
+        assert_eq!(
+            figures(&block(StoreTask::Harness, StoreOp::Put)),
+            (1, 0, 4, 0)
+        );
+        assert_eq!(
+            figures(&block(StoreTask::Compaction, StoreOp::Get)),
+            (2, 1, 10, 4)
+        );
+        assert_eq!(
+            figures(&block(StoreTask::Probe, StoreOp::Get)),
+            (1, 1, 4, 2)
+        );
+        assert_eq!(figures(&block(StoreTask::Scan, StoreOp::Get)), (1, 0, 0, 0));
+        assert_eq!(
+            figures(&block(StoreTask::Plan, StoreOp::Head)),
+            (1, 1, 0, 1)
+        );
+        assert_eq!(
+            figures(&block(StoreTask::Control, StoreOp::Head)),
+            (1, 0, 0, 0)
+        );
+        assert_eq!(
+            figures(&block(StoreTask::Resolve, StoreOp::List)),
+            (1, 1, 0, 1)
+        );
+        assert_eq!(
+            figures(&block(StoreTask::Fold, StoreOp::List)),
+            (1, 0, 0, 0)
+        );
+        assert_eq!(
+            figures(&block(StoreTask::Fold, StoreOp::ListDelimited)),
+            (2, 1, 0, 1)
+        );
+        assert_eq!(
+            figures(&block(StoreTask::Maintenance, StoreOp::Delete)),
+            (2, 1, 0, 1)
+        );
+        assert_eq!(
+            figures(&block(StoreTask::Unattributed, StoreOp::Delete)),
+            (1, 1, 0, 1)
+        );
+        for (task, op, class) in [
+            (
+                StoreTask::Ingest,
+                StoreOp::Put,
+                StoreErrorClass::AlreadyExists,
+            ),
+            (StoreTask::Harness, StoreOp::Put, StoreErrorClass::Transient),
+            (
+                StoreTask::Compaction,
+                StoreOp::Get,
+                StoreErrorClass::NotFound,
+            ),
+            (StoreTask::Scan, StoreOp::Get, StoreErrorClass::Timeout),
+            (
+                StoreTask::Control,
+                StoreOp::Head,
+                StoreErrorClass::Permanent,
+            ),
+            (StoreTask::Fold, StoreOp::List, StoreErrorClass::Throttled),
+            (
+                StoreTask::Fold,
+                StoreOp::ListDelimited,
+                StoreErrorClass::Throttled,
+            ),
+            (
+                StoreTask::Maintenance,
+                StoreOp::Delete,
+                StoreErrorClass::Timeout,
+            ),
+        ] {
+            assert_eq!(error(task, op, class), 1, "{}.{}", task.name(), op.name());
+        }
+    }
+
+    /// A decorator over a tagged handle counts the calls it forwards under that
+    /// handle's task, for each decorator that counts calls or forwards them.
+    /// The parts of a multipart upload are counted by the scheduled handle
+    /// alone, and are issued after the call that opened the upload returned.
+    #[tokio::test]
+    async fn a_decorator_over_a_tagged_handle_keeps_its_task() {
+        use crate::scheduling::{ClassedStore, RequestClass, SchedulerConfig};
+
+        let memory = Arc::new(MemoryStore::new());
+        let tagged = memory.for_task(StoreTask::Compaction);
+
+        let forwarded: Arc<dyn ObjectStoreBackend> =
+            Arc::new(FaultStore::new(Arc::clone(&tagged), FaultPlan::empty()));
+        let counted = InstrumentedStore::new(Arc::new(InstrumentedStore::new(forwarded)));
+        put_bytes(&counted, "k", b"abc").await;
+        counted.get("k", GetRange::Full).await.expect("get");
+        for metrics in [counted.metrics(), counted.inner().metrics()] {
+            assert_calls(&metrics, StoreOp::Put, &[(StoreTask::Compaction, 1, 1)]);
+            assert_calls(&metrics, StoreOp::Get, &[(StoreTask::Compaction, 1, 1)]);
+        }
+
+        // Tagged below the scheduler, then above it.
+        let below = ClassedStore::scheduled(tagged, SchedulerConfig::new(2, 2, 1));
+        let above = ClassedStore::scheduled(memory, SchedulerConfig::new(2, 2, 1));
+        for (classed, handle) in [
+            (&below, below.background()),
+            (&above, above.background().for_task(StoreTask::Compaction)),
+        ] {
+            put_bytes(&handle, "k", b"abc").await;
+            let mut upload = handle.put_multipart("m").await.expect("open");
+            for checksum in [None, Some(UploadChecksum::Crc32c(0))] {
+                let _ = upload.put_part(Bytes::from_static(b"part"), checksum).await;
+            }
+            upload.abort().await.expect("abort");
+            let metrics = classed
+                .metrics(RequestClass::Background)
+                .expect("scheduled");
+            assert_calls(&metrics, StoreOp::Put, &[(StoreTask::Compaction, 3, 2)]);
         }
     }
 }

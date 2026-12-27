@@ -51,9 +51,10 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 
 use crate::s3::{S3Config, S3HttpConfig, S3Store};
+use crate::store_task::{TaggedUpload, as_task, task_through};
 use crate::{
     Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
-    ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError, StoreMetrics,
+    ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError, StoreMetrics, StoreTask,
 };
 
 /// Builds a per-tenant backend from a fully-configured [`S3Config`] (the
@@ -275,7 +276,9 @@ impl ObjectStoreBackend for KmsRoutingStore {
         opts: PutOptions,
     ) -> Result<PutOutcome, StoreError> {
         match self.routed_store(key)? {
-            Some(store) => store.put(key, data, opts).await,
+            // The per-tenant store is not reached through `default`, so a tag on
+            // `default` has to be carried across.
+            Some(store) => as_task(task_through(&self.default), store.put(key, data, opts)).await,
             None => self.default.put(key, data, opts).await,
         }
     }
@@ -289,7 +292,13 @@ impl ObjectStoreBackend for KmsRoutingStore {
         // under its key. The `&'static` cached store makes the returned handle
         // outlive this call trivially.
         match self.routed_store(key)? {
-            Some(store) => store.put_multipart(key).await,
+            Some(store) => {
+                let upload = as_task(task_through(&self.default), store.put_multipart(key)).await?;
+                Ok(Box::new(TaggedUpload {
+                    inner: upload,
+                    store: &self.default,
+                }))
+            }
             None => self.default.put_multipart(key).await,
         }
     }
@@ -355,6 +364,10 @@ impl ObjectStoreBackend for KmsRoutingStore {
     /// share.
     fn observed_store_time_ns(&self) -> Option<i64> {
         self.default.observed_store_time_ns()
+    }
+
+    fn issuing_task(&self) -> Option<StoreTask> {
+        self.default.issuing_task()
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -959,5 +972,42 @@ mod tests {
         assert_eq!(parse_tenant_hash("t//seg"), None);
         assert_eq!(parse_tenant_hash("t/onlyhash"), None);
         assert_eq!(parse_tenant_hash(""), None);
+    }
+
+    /// The parts of a routed multipart upload run under the tag of the default
+    /// store, though they are issued on the per-tenant store after the call
+    /// that opened the upload returned. The per-tenant store here is a
+    /// scheduled handle, which counts each part.
+    #[tokio::test]
+    async fn a_routed_multipart_upload_keeps_the_task_of_a_tagged_default() {
+        use crate::scheduling::{ClassedStore, RequestClass, SchedulerConfig};
+        use crate::{ForTask, StoreOp};
+
+        let tenant = Arc::new(ClassedStore::scheduled(
+            Arc::new(MemoryStore::new()),
+            SchedulerConfig::new(2, 2, 1),
+        ));
+        let metrics = tenant.metrics(RequestClass::Foreground).expect("scheduled");
+        let store = KmsRoutingStore::with_builder(
+            Arc::new(MemoryStore::new()).for_task(StoreTask::Compaction),
+            base_config(),
+            Box::new(move |_: &S3Config| {
+                Ok(Box::new(tenant.foreground()) as Box<dyn ObjectStoreBackend>)
+            }),
+        );
+        store.set_tenant_key("aa".into(), "arn:aws:kms:test:key/1".into());
+
+        let mut upload = store.put_multipart("t/aa/m").await.expect("open");
+        upload
+            .put_part(Bytes::from_static(b"part"), None)
+            .await
+            .expect("part");
+        upload.complete().await.expect("complete");
+
+        for task in StoreTask::ALL {
+            let expected = u64::from(task == StoreTask::Compaction);
+            let block = *metrics.task_snapshot(task).op(StoreOp::Put);
+            assert_eq!(block.calls, expected, "{}", task.name());
+        }
     }
 }
