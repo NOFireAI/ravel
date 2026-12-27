@@ -200,6 +200,12 @@ elif leg == "erasure":
     keys["phase-erasure"] = keys["completed"] - REPLACED - {REQ}
     NL, NR, NP, NI = bucket("20270118T04", 6)
     R4, RP4 = rewrite("20270118T04", "4" * 16)
+    # A request completes in a process that passes before and after a fold. From
+    # the steps, so that a changed drill changes the run.
+    at = {name: i for i, name in enumerate(" ".join(s) for s in steps)}
+    folds = [i for i, s in enumerate(steps) if s == ["fold-by-hand"]]
+    FOLDED = any(at["first-pass erasing"] < i < at["passes erasing 3"] for i in folds)
+    COMPLETE2 = any(at["one-pass missing-rewrite"] < i < at["remove-part split phase-erasure"] for i in folds)
     keys["split"] = keys["phase-erasure"] | NL | {NR, NP, R4, RP4, REQ2}
     keys["removed"] = keys["split"] - {RP4}
     keys["phase-missing-part"] = set(keys["removed"])
@@ -211,6 +217,16 @@ elif leg == "erasure":
     }
     files["fold.json"] = [json.dumps({"no_op": False, "refold_hours_relisted": 2, "refold_hours_not_named": 1})]
     files["erase-verify"] = ["0"]
+    if not FOLDED:
+        # Nothing completes, so nothing is replaced and the request stays.
+        del files["fold.json"]
+        files["erase-verify"] = ["5"]
+        heads["erased.plain"] = heads["old.plain"]
+        for name in ("completed", "erase-horizon"):
+            keys[name].discard(DONE)
+    if COMPLETE2:
+        for name in ("removed", "phase-missing-part"):
+            keys[name].add(DONE2)
     files["erase-status"] = ["store: s3", "%s: COMPLETED" % REQ[-41:-5],
                              "  per-bucket dropped counts (3 bucket(s), 3 record(s) total):"]
 
@@ -332,7 +348,7 @@ elif leg == "erasure":
         "erasing": IDLE + [erased(False, 3, 0), erased(False, applied=3), erased(False, applied=3), completed()],
         "erase-horizon": list(IDLE), "erase-window": list(IDLE),
         "missing-rewrite": [done(P, 1, 0, compacted=1)] + IDLE + [erased(False, 1, 0)],
-        "missing": IDLE + REFUSED + IDLE + REFUSED,
+        "missing": IDLE + IDLE if COMPLETE2 else IDLE + REFUSED + IDLE + REFUSED,
     }
     scrapes = {n + ".after": [last, {"retention": 0, "sweep": 0, "gc": 0}] for n in logs}
 else:
@@ -789,11 +805,6 @@ case_rows erasure "missing-removed" "the helper removed the compaction's part" "
 case_rows erasure "missing-request-left" "the request is gone" "keys['phase-missing-part'].discard(REQ2)"
 case_rows erasure "new-sweeps-complete" "one shard's sweep never finished" "logs['missing'] = [s for s in logs['missing'] if s != swept(H, 0)]"
 case_rows erasure "new-failed-passes" "the pass that publishes the rewrite failed" "logs['missing-rewrite'].append(sweep_failed(P, 0))"
-# The part of a rewrite whose request had completed: nothing is refused.
-case_rows erasure "missing-completions missing-passes missing-passes-deferred missing-pending missing-refusals missing-refused-first missing-refused-second" \
-  "the part removed is one of a completed rewrite" \
-  "keys['removed'].add(DONE2); keys['phase-missing-part'].add(DONE2); logs['missing'] = IDLE + IDLE"
-
 # The two ids are in the drill and in its judge.
 if [ "$(sed -n 's/^\(ERASE_ID\|MISSING_ID\) *= *"\{0,1\}\([0-9a-f-]*\)"\{0,1\}$/\1 \2/p' "$DRILL")" = \
   "$(sed -n 's/^\(ERASE_ID\|MISSING_ID\) *= *"\{0,1\}\([0-9a-f-]*\)"\{0,1\}$/\1 \2/p' "$JUDGE")" ]; then
@@ -869,6 +880,14 @@ mutated "s = s.replace('  activate didx 1\n', '')"
 case_rows walk "active-didx inert-index-puts-refused inert-unindexed-outputs" "steps: inert with didx never activated" "" "$TMP/moved.steps"
 mutated "s = s.replace('maintain_up index-build \"\$NEW\" new-maintain', 'maintain_up index-build \"\$NEW\" old-maintain')" walk-index
 case_rows walk-index "index-objects refused-index-objects" "steps: the index built under the old role" "" "$TMP/moved.steps"
+
+mutated "s = s.replace('  fold_by_hand\n', '')" erasure
+case_rows erasure "erase-done erase-folds erase-head-rewritten erase-head-superseded erase-relisted erase-verify-exit" \
+  "steps: the erasure without the fold" "" "$TMP/moved.steps"
+# The part of a rewrite whose request had completed: nothing is refused.
+mutated "s = s.replace('  remove_part split', '  maintain_up completing \"\$NEW\" new-maintain\n  first_pass completing\n  fold_by_hand\n  passes completing 3\n  remove_part split')" erasure
+case_rows erasure "missing-completions missing-passes missing-passes-deferred missing-pending missing-refusals missing-refused-first missing-refused-second" \
+  "steps: the part removed is one of a completed rewrite" "" "$TMP/moved.steps"
 
 # Every process that signs a request starts under the offset: the store, a
 # server, ravel-cli four times, the S3 helper and the writer.
