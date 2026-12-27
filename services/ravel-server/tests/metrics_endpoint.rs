@@ -3854,3 +3854,84 @@ async fn store_calls_are_attributed_to_their_task() {
     store.open();
     running.shutdown().await.expect("graceful shutdown");
 }
+
+/// The lines of `source` that hold a spawn, outside comments and outside the
+/// top-level items marked `#[cfg(test)]`. Such an item ends at the first
+/// unindented `}` or `;`, as rustfmt lays it out.
+fn spawn_lines(source: &str) -> Vec<(usize, &str)> {
+    let mut in_test_item = false;
+    let mut found = Vec::new();
+    for (i, line) in source.lines().enumerate() {
+        if in_test_item {
+            let ends = line.starts_with('}') || line.ends_with(';');
+            in_test_item = !ends || line.starts_with(char::is_whitespace);
+            continue;
+        }
+        if line == "#[cfg(test)]" {
+            in_test_item = true;
+            continue;
+        }
+        let code = line.split("//").next().unwrap_or_default();
+        if code.contains("spawn") || code.contains("JoinSet") {
+            found.push((i + 1, line));
+        }
+    }
+    found
+}
+
+/// `Catalog::with_fold_store` picks the fold's handle by a task-local, which a
+/// spawned task does not see: its calls would count under the task of the
+/// query handle. `Catalog::store`, which makes the choice, is private to
+/// `ravel-catalog`, so this reads that crate's source (ADR-5559 decision 1).
+#[test]
+fn the_catalog_spawns_no_task() {
+    let sample = "\
+// tokio::spawn in a comment
+#[cfg(test)]
+mod tests {
+    use x;
+    fn f() { tokio::spawn(g()); }
+}
+fn h() {
+    tokio::spawn(g());
+}
+fn i(set: JoinSet<()>) {}
+";
+    let lines: Vec<usize> = spawn_lines(sample).iter().map(|(line, _)| *line).collect();
+    assert_eq!(lines, [8, 10]);
+
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/ravel-catalog/src");
+    let mut dirs = vec![root];
+    let mut found = Vec::new();
+    let mut picks_the_handle = 0;
+    let mut enters_a_fold = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read the source directory") {
+            let path = entry.expect("directory entry").path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != "tests" {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            if !name.ends_with(".rs") || name.ends_with("tests.rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("read a source file");
+            picks_the_handle += source.matches("IN_FOLD.try_with(").count();
+            enters_a_fold += source.matches("as_fold(self").count();
+            for (line, text) in spawn_lines(&source) {
+                found.push(format!("{}:{line}: {}", path.display(), text.trim()));
+            }
+        }
+    }
+    // The scan reached the file that picks the handle and the one that folds.
+    assert_eq!((picks_the_handle, enters_a_fold), (1, 2));
+    assert_eq!(
+        found,
+        Vec::<String>::new(),
+        "a spawned task leaves the fold"
+    );
+}

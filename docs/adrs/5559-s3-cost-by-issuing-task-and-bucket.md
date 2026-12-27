@@ -92,7 +92,8 @@ A new `StoreTask` names who issued a call: `ingest`, `compaction`,
 `maintenance`, `fold`, `resolve`, `plan`, `probe`, `scan`, `harness`,
 `control`, and `unattributed`. `control` is the process's own housekeeping
 that serves no tenant request: startup checks, the store probe, the lifecycle
-refresh and the `sys/` records. A subsystem gets its handle already tagged
+refresh and the `sys/` records. (Exceptions: see the task-boundary correction
+below.) A subsystem gets its handle already tagged
 (`store.for_task(..)`), the way `RequestClass` is set per handle today. The
 query path keeps its task-local `GetPhase` and maps it onto the four query
 tasks.
@@ -100,6 +101,7 @@ tasks.
 The tag is on the handle and not in a task-local for the write and
 maintenance paths because a task-local does not cross a spawn, and a count
 that silently falls into `unattributed` is the failure this epic exists for.
+(The fold is an exception: see the task-boundary correction below.)
 
 `unattributed` is a real value with a rule: every bench and gate run asserts
 it is present exactly once and zero.
@@ -381,3 +383,41 @@ series), 8 request or byte counts and 7 latency percentiles. The rest of
 decision 5 stands: the exact, count and byte figures are blocking and the
 latency figures are advisory. Why PUT differs between runs is not explained,
 and #2686 tracks it.
+
+## Correction (2026-12-27): where the server's task boundaries differ from decision 1
+
+<!-- amendment-applies: sections="1. The task is a property of the store handle" pointer="task-boundary correction" -->
+
+#5594 tagged the server's handles. Five boundaries are not what decision 1
+says, or are not said by it:
+
+- **`control` also holds calls that a tenant's request or rule can cause.** The
+  Ravel Agents store, the query audit pipeline and the alert evaluator's
+  records are there. No task of decision 1 fits them, and they are not on the
+  ingest, query or maintenance path that the ledger ranks.
+- **Some calls on `sys/` records are under `maintenance`.** The late-write pass
+  and the certification of a compatibility tick take one store for `sys/compat`,
+  for the certify cursor and for the tenants' objects. Splitting them needs a
+  second store parameter on `late_write_pass` and `certify` in `ravel-maintain`.
+  The first read of `sys/compat` in the same tick is under `control`. The
+  maintenance loop's reap of dead query workers under `sys/query/workers/` is
+  under `maintenance` as well.
+- **`resolve` also holds writes of the SQL Parquet path.** That path has one
+  handle with the fixed tag `resolve` for manifests and grants. The manifest PUT
+  of a DDL statement, and the PUT and the DELETE of the probe that refuses
+  Ravel's own bucket, go through it.
+- **The scrubber's reads are under `maintenance`,** those of a snapshot's HEAD,
+  parts and postings included. `verify_seal_divergence` and
+  `load_covering_postings` read through the store they are passed; the catalog
+  only decodes.
+- **The fold handle is chosen by a task-local.** Decision 1 rules a task-local
+  out for the maintenance paths because it does not cross a spawn. One catalog
+  serves queries and folds, and both use its guarded reads, so
+  `Catalog::with_fold_store` picks the handle by a task-local that is set while
+  the fold is polled. That holds only while the fold path spawns nothing. The
+  test `the_catalog_spawns_no_task` in
+  `services/ravel-server/tests/metrics_endpoint.rs` fails if a spawn appears in
+  the non-test code of `ravel-catalog`, the only crate that can call
+  `Catalog::store`.
+
+The rest of decision 1 stands.

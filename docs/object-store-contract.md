@@ -2492,6 +2492,36 @@ tagged `compaction` (`CompactorConfig::compaction_store`). `unattributed` is
 expected to be zero in a server: a count there is a handle or a read that
 nobody named.
 
+Some calls count under a task whose name does not say so:
+
+- The Ravel Agents store, the query audit pipeline and the alert evaluator's
+  records count under `control`, although a tenant's request or rule can cause
+  them. No task of ADR-5559 fits them, and they are not on the ingest, query or
+  maintenance path that the cost ledger ranks.
+- The SQL Parquet path reads its table manifests and grants through one handle
+  with the fixed tag `resolve`, because it reads them outside any read phase.
+  DDL uses the same handle, so the manifest PUT of a statement, and the PUT and
+  the DELETE of the probe that refuses Ravel's own bucket as a table location,
+  count under `resolve` too.
+- The scrubber's reads count under `maintenance`, those of a snapshot's HEAD,
+  parts and postings included: `verify_seal_divergence` and
+  `load_covering_postings` read through the store they are passed, and the
+  catalog beside it only decodes.
+- The maintenance loop reads and writes its `sys/maintain/` heartbeats and memo
+  snapshots, and reads `sys/compat` at the start of a compatibility tick, under
+  `control`. The late-write pass and the certification of the same tick
+  (`run_family` in `services/ravel-server/src/compat_maintain.rs`) are an
+  exception: `late_write_pass` and `certify` in `ravel-maintain` take one store
+  for `sys/compat`, the certify cursor under `sys/maintain/certify/` and the
+  tenants' objects, so all of their calls count under `maintenance`. So do the
+  calls of the loop's reap of dead query workers under `sys/query/workers/`.
+
+The fold handle is chosen by a `tokio` task-local that is set while the fold is
+polled, so the choice holds only while the fold spawns nothing: a spawned task
+would issue its calls through the catalog's own handle. The test
+`the_catalog_spawns_no_task` in `services/ravel-server/tests/metrics_endpoint.rs`
+fails if a spawn appears in the non-test code of `ravel-catalog`.
+
 The tagged handle carries the tag across a `tokio::spawn`, and installs it in a
 task-local for the duration of each call, where `InstrumentedStore`, the
 scheduled `ClassedStore` handles and the HTTP connector read it. So the tag

@@ -777,7 +777,7 @@ split out; its wait is part of that GET's latency. The fetchers' GETs land in
 `plan`, `probe` and `scan`; for the logs fetcher they match
 `per_run_accounting`'s `wire_bytes_by_phase` request counts summed over runs
 (the smoke test asserts it). The catalog's
-commit-record reads carry no phase and are the `unattributed` row. Quantiles
+commit-record reads are the `resolve` row, and `unattributed` is zero. Quantiles
 come from a log-scale histogram with eight slots per power of two, so each
 can read up to 12.5% high and never reads low; `max` is exact. Null on the
 Flight lane, whose

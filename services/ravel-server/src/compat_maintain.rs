@@ -281,6 +281,11 @@ pub async fn run_tick(ctx: &CompatMaintainContext, live_set: &[Uuid]) -> CompatM
     report
 }
 
+/// One family's late-write pass and finalization.
+///
+/// Each takes one store for its `sys/` records and for the tenants' objects,
+/// so the `sys/` calls count under the maintenance task too
+/// (docs/object-store-contract.md, "Instrumentation decorator").
 async fn run_family(
     ctx: &CompatMaintainContext,
     family: &'static str,

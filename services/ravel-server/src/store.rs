@@ -310,7 +310,8 @@ pub(crate) struct TaskStores {
     /// The scheduled and the on-demand fold's calls around the catalog's.
     pub(crate) fold: Arc<dyn ObjectStoreBackend>,
     /// The maintenance loop and the scrubber. The loop derives the handles of
-    /// its compactions and of its `sys/` records from this one.
+    /// its compactions and of its `sys/maintain/` heartbeats and memo snapshots
+    /// from this one.
     pub(crate) maintenance: Arc<dyn ObjectStoreBackend>,
 }
 

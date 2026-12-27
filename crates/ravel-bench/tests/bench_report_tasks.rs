@@ -94,8 +94,10 @@ fn bench_report_writes_the_exact_split_per_task_and_op() {
     // Each group resolves through a catalog of its own. A token costs one GET
     // of its commit record, and a catalog reads the HEAD and the four commit
     // records once, unless batches checked at the same time each read them
-    // before any has cached them: 16 + 5 to 16 + 4 x 5. The poll names no
-    // token and its rounds follow each other.
+    // before any has cached them: 16 + 5 to 16 + 4 x 5. The binary checks each
+    // batch in a task of its own, so how many find the cache cold is up to the
+    // scheduler and the figure cannot be exact. The poll names no token and its
+    // rounds follow each other, so its figure is.
     let cold = FLUSHES + 1;
     let tokens = BATCHES * TOKENS_PER_RECEIPT;
     for group in ["per_token", "per_receipt"] {
@@ -116,7 +118,10 @@ fn bench_report_writes_the_exact_split_per_task_and_op() {
     // The provisioning record of the bench's one tenant.
     assert_eq!(calls(&report, "ingest", "get"), 1);
     // A build that evaluates the invariants looks for the data object of each
-    // commit and for the commit record of each acked token: 4 + 4 x 4.
+    // commit and for the commit record of each acked token: 4 + 4 x 4. Any
+    // other build sends no HEAD. Which of the two this is depends on features of
+    // `ravel-invariant`, which this crate does not depend on, so the test
+    // accepts either figure and nothing between them.
     let evidence = FLUSHES + BATCHES * TOKENS_PER_RECEIPT;
     let ingest_heads = calls(&report, "ingest", "head");
     assert!([0, evidence].contains(&ingest_heads), "{ingest_heads}");
