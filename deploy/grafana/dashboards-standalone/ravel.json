@@ -2047,7 +2047,7 @@
       "description": "Calls are logical operations; attempts are billed HTTP requests, so attempts above calls is expected (a multipart write or a ranged read issues several) and is not a retry count.",
       "gridPos": {
         "h": 8,
-        "w": 12,
+        "w": 8,
         "x": 0,
         "y": 109
       },
@@ -2101,14 +2101,47 @@
       ]
     },
     {
+      "id": 108,
+      "type": "timeseries",
+      "title": "Store attempts by task",
+      "description": "Billed HTTP requests by the part of the process that issued them. A request through a store handle that carries no task counts as unattributed.",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 109
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "{{task}}",
+          "expr": "sum by (task) (rate(ravel_store_attempts_total[$__rate_interval]))"
+        }
+      ]
+    },
+    {
       "id": 29,
       "type": "timeseries",
       "title": "Store bytes and mean latency",
       "description": "Bytes as transferred per operation, and the histogram's own mean. The denominator is floored at 1e-9, below any real rate, so an operation with no calls in the window reads 0 without understating a real mean.",
       "gridPos": {
         "h": 8,
-        "w": 12,
-        "x": 12,
+        "w": 8,
+        "x": 16,
         "y": 109
       },
       "datasource": {

@@ -177,7 +177,8 @@ async fn sql(client: &reqwest::Client, base: &str, base_ts_ns: i64, statement: &
     value
 }
 
-/// The `ravel_store_attempts_total{op="put"}` sample on a `/metrics` scrape.
+/// The `ravel_store_attempts_total{op="put"}` samples on a `/metrics` scrape,
+/// summed over issuing task and request kind.
 async fn put_attempts(client: &reqwest::Client, base: &str) -> u64 {
     let body = client
         .get(format!("{base}/metrics"))
@@ -199,8 +200,8 @@ async fn put_attempts(client: &reqwest::Client, base: &str) -> u64 {
                 .unwrap_or_else(|| panic!("unparseable sample: {line}"))
         })
         .collect();
-    assert_eq!(samples.len(), 1, "one put attempts sample: {body}");
-    samples[0]
+    assert!(!samples.is_empty(), "no put attempts sample: {body}");
+    samples.iter().sum()
 }
 
 /// FLIP: building a `MemoryStore` for `StoreKind::Azure` in `build_store`

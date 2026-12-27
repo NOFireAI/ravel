@@ -45,11 +45,11 @@ use ravel_catalog::{Catalog, CatalogConfig};
 use ravel_commit::publish::RetryPolicy;
 use ravel_commit::record::NewCommitRecord;
 use ravel_commit::{keys, publish, record};
+use ravel_object_store::ObjectStoreBackend;
 use ravel_object_store::fault::{
     FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault, Sequence,
 };
 use ravel_object_store::memory::MemoryStore;
-use ravel_object_store::{ObjectStoreBackend, StoreMetricsSnapshot};
 use ravel_query::{
     ALERT_DELIVERY_SLACK, EngineConfig, FOLD_LAST_SUCCESS_GAUGE, FOLD_STALL_ALERT_FOR, QueryEngine,
     QueryError, QueryPhase, REQUESTS_PER_UNSEALED_FLUSH, RequestBudgetParts, RequestLimit,
@@ -297,7 +297,7 @@ fn rendered_fold_last_success_secs(catalog: &Catalog) -> f64 {
     let snapshot = CatalogCountersSnapshot::from_catalog(catalog);
     let body = render(
         Mode::All,
-        &StoreMetricsSnapshot::default(),
+        &ravel_server::metrics::StoreFamilySnapshot::default(),
         &[],
         &snapshot,
         None,

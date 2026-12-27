@@ -14567,7 +14567,7 @@ mod tests {
         let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(safety, now_ns);
         crate::metrics::render(
             crate::config::Mode::Maintain,
-            &StoreMetricsSnapshot::default(),
+            &crate::metrics::StoreFamilySnapshot::default(),
             &[],
             &crate::metrics::CatalogCountersSnapshot::default(),
             None,
