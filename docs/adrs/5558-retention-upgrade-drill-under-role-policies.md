@@ -65,11 +65,13 @@ flowchart LR
 
 ### 1. A second drill, on the first one's library
 
-`scripts/compat/retention-upgrade-drill.sh` is a new script. It reuses
-`scripts/compat/drill-lib.sh` as it stands (`spawn`, `wait_ready`, `row`,
-`drill_rows_pass`, `drill_check_pin`, `drill_count_prefix`,
+`scripts/compat/retention-upgrade-drill.sh` is a new script. It reuses the
+helpers of `scripts/compat/drill-lib.sh` unchanged (`spawn`, `wait_ready`,
+`row`, `drill_rows_pass`, `drill_check_pin`, `drill_count_prefix`,
 `drill_check_figure`) and the verdict rule of the acknowledgement drill: each
-named row is present exactly once and passes, or the run fails.
+named row is present exactly once and passes, or the run fails. The policy
+helpers of decision 2 are added beside them. The two drills that use the
+library today keep passing unchanged.
 
 The old side is the published v0.39.0 `ravel-server` and `ravel-cli`, checked
 against sha256 pins in the script, as the acknowledgement drill pins 0.38.1.
@@ -77,8 +79,10 @@ against sha256 pins in the script, as the acknowledgement drill pins 0.38.1.
 ### 2. The store enforces the role files
 
 Each role runs as its own store user, and the policy attached to that user is
-the file from `deploy/iam`: the maintain role from the v0.39.0 tag for the
-old legs, from the tree under test for the corrected legs.
+the file from `deploy/iam`, with the bucket name substituted and the changes
+the store forces, which are listed below and nothing else: the maintain role
+from the v0.39.0 tag for the old legs, from the tree under test for the
+corrected legs.
 
 A preflight phase proves the store enforces them before any server starts.
 It issues, per role, calls the file allows and calls it denies, and writes one
@@ -114,54 +118,87 @@ needs a client; the first task pins one.
 
 ### 3. Four legs, and the old build's failure is shown first
 
-A leg is one run on one bucket. There are four:
+A leg is one run on one bucket of the store. Retention works on a time bucket
+in steps, and the legs are ordered around them:
 
-- `walk`, no index. The operator who copied the old role: every phase below,
-  in order. This is the upgrade the review describes.
-- `corrected`, no index. The operator who updated the role first: phases 1
-  and 2, then the build under test under the corrected role from its first
-  pass. Rows: the refusal counter stays 0, every expired, unheld object is
-  gone, the tombstone is gone.
-- `walk`, index present, and `corrected`, index present. The same two, with
-  `.cidx` objects in the expiring buckets.
+1. A pass that finds a sealed bucket expired writes its tombstone and deletes
+   nothing. A tombstoned bucket is never compacted again.
+2. Once the tombstone is older than the protection horizon, a pass starts the
+   physical sweep. Its first visit writes an unnamed-since marker and still
+   deletes nothing.
+3. Once the marker is older than the pinned-query window
+   (`max_query_duration + head_cache_ttl + 4 * clock_skew_allowance`), the
+   sweep lists `cidx/` and deletes.
 
-The index legs rest on three facts:
+So the old build's failure appears only at step 3, and a count index can
+exist only in a bucket that was compacted before step 1. The two legs without
+an index and the two with one therefore have different orders.
 
-- v0.39.0's server writes no `.cidx` object, so the index is built after the
-  upgrade, by the build under test with `--count-index-build`.
-- The build needs a keyed tenant (`--tenant-hash-key-file`) and `sys/compat`
-  with `didx` and `compaction-record` active. The drill activates them with
-  `ravel-cli compat activate` under the admin role, and a row states the
-  active versions.
-- The old maintain role cannot write `cidx/`. So in the `walk` index leg the
-  index is built under the corrected policy, and only then is the old file
-  attached to the maintain user. That order is constructed: it stands for a
-  role that lost the grant, not for the upgrade path. The no-index `walk` leg
-  is the one that follows a real upgrade.
-
-One more row, on the no-index `walk` leg: under the old role, with the count
-index build on by default, compaction completes and writes nothing under
-`cidx/`. That is #5464's "inert" claim, and nothing pins it end to end.
-
-Phases of a `walk` leg, in order:
+**`walk`, no index.** The operator who copied the old role. This is the
+upgrade the review describes.
 
 1. `preflight`: pins, versions, the policy probe of decision 2.
-2. `old`: v0.39.0 writes logs that will expire, logs that will not, and one
-   bucket that gets a legal hold (`ravel-cli hold set`).
-3. `old-retention`: v0.39.0's own maintain loop under the old role. Rows:
-   expired objects deleted is 0, and the pass reports the denial. This is the
-   defect, reproduced; without this row a green drill could not tell a fix
+2. `old`: v0.39.0 writes logs that will expire, logs that will not, and logs
+   that will expire under a legal hold (`ravel-cli hold set`).
+3. `old-retention`: v0.39.0's own maintain loop under the old role, taken
+   through the three steps. Rows: the tombstones are written; at step 3 the
+   pass reports the denied LIST; expired objects deleted is 0. This is the
+   defect, reproduced. Without these rows a green drill could not tell a fix
    from a store that never denied.
-4. `upgrade-refused`: the build under test under the old role. Rows: the
-   refusal counter rose by the exact number of passes times shards; the
-   outcome is `SweptPartial`; the tombstone is present; the shipped alert
-   rule is firing (decision 5).
-5. `access-returns`: the corrected policy replaces the old one on the same
-   user. After the protection horizon, rows: every expired, unheld object is
-   gone; the tombstone is gone; the counter did not rise again.
-6. `held`: objects deleted in the held bucket is 0, in every phase.
-7. `late-write`, `erasure`, `missing-part`: decision 4.
-8. `verdict`.
+4. `upgrade-refused`: the build under test under the old role. Rows:
+   - every expired, unheld commit record, data object and L1 part is gone, as
+     an exact count, and the tombstone and the unnamed-since marker remain.
+     This deletion is what the fix added, and no other row would notice its
+     loss;
+   - the outcome is `SweptPartial`;
+   - the refusal counter rose by a figure stated per `site`. The `retention`
+     site counts one per shard on each pass whose sweep reaches the LIST; the
+     unreferenced-part sweep counts under `site="sweep"` on its own;
+   - the alert expression read from the shipped rule file is firing
+     (decision 5).
+5. `inert`: #5464's claim that the old role leaves the count index build
+   inert, which nothing pins end to end. The families are activated
+   (`ravel-cli compat activate`, under the admin role: `compaction-record` 3,
+   `rewrite-record` 2, then `didx` 1) and the server is restarted, because
+   the build decides at startup whether it can publish an index. Rows: the
+   active versions; compaction of an unexpired bucket completes; an index PUT
+   was attempted and refused; nothing exists under `cidx/`.
+6. `access-returns`: the corrected policy replaces the old one on the same
+   user. Rows: the tombstone and the marker are gone; the counter did not
+   rise again.
+7. `held`: objects deleted under the hold is 0, in every phase.
+8. `late-write`, `erasure`, `missing-part`: decision 4.
+9. `verdict`.
+
+**`corrected`, no index.** The operator who updated the role first: phases 1
+and 2, then the build under test under the corrected role from its first
+pass. Rows: the refusal counter stays 0 at both sites, every expired, unheld
+object is gone, the tombstone and the marker are gone, the held objects
+remain.
+
+**The two legs with an index.** v0.39.0's server writes no `.cidx` object,
+and the old maintain role cannot write one. So these legs build the index
+after the upgrade, under the corrected policy, in buckets that are still
+unexpired:
+
+1. `preflight`, then `old`: v0.39.0 writes logs that are unexpired at the
+   upgrade, on a keyed tenant (`--tenant-hash-key-file`, the same file for
+   both builds).
+2. `index-built`: the families are activated as in `inert` and the build
+   under test, with `--count-index-build`, seals and compacts those buckets.
+   Rows: the active versions, and the exact number of `.cidx` objects.
+3. Then the legs part:
+   - `walk`: the old file is attached to the maintain user, and the clock is
+     moved until those buckets expire and reach step 3. Rows as in
+     `upgrade-refused`, plus: every `.cidx` object is still present. Then
+     `access-returns`: the `.cidx` objects, the tombstone and the marker are
+     gone.
+   - `corrected`: the role stays corrected. Rows: the counter stays 0, and
+     everything is gone, the `.cidx` objects included.
+
+The `walk` leg with an index is constructed. It stands for a role that lost
+the grant after an index existed, not for the upgrade path. The `walk` leg
+without one is the leg that follows a real upgrade.
 
 Every count is stated as an exact figure the fixture defines, not as "more
 than zero".
@@ -190,17 +227,23 @@ expression.
 
 ### 6. The clock is moved, and the drill proves it moved
 
-Retention expires a bucket when its newest event is older than `now - R`, and
-the floors are in hours: the retention window is at least ingest lag plus
-flush lifetime plus skew plus one hour, and the protection horizon at least
-1 h 20 min. In real time one leg takes about three hours.
+Retention's floors are in hours. The retention window is at least ingest lag
+plus flush lifetime plus skew plus one hour. The protection horizon is at
+least 1 h 20 min. The pinned-query window of decision 3's step 3 comes on top
+of both. In real time one leg takes hours.
 
-The drill moves the clock of the servers and of the store together, with
-libfaketime, as the Antithesis catalog-maintenance stack does. The store has
-to move too: requests are signed with the client's time, and a store refuses
-one more than 900 s away from its own.
+The drill moves the clock with libfaketime, as the Antithesis
+catalog-maintenance stack does, and it moves it once per step of decision 3:
+past the expiry, past the protection horizon, past the pinned-query window.
+One jump past the horizon deletes nothing.
 
-- The servers start through the checks of
+Every process that signs a request runs under the same offset: the servers,
+the store, `ravel-cli`, the drill's own S3 helper and the admin client. A
+request is signed with the sender's time, and the store refuses one more than
+900 s away from its own, so a helper left on the real clock could not even
+count objects after the first jump.
+
+- Each process starts through the checks of
   `antithesis/catalog-maintenance/ravel/faketime-run.sh`: the library is
   preloaded, a one-day offset moves `date` by one day, and the binary loads
   through the glibc loader. The release binaries are glibc builds. A process
@@ -214,12 +257,14 @@ RustFS enforces the role files (decision 2), and the `1.0.0-glibc` image
 does too, so the clock is moved, a leg takes minutes, and the drill runs on
 pull requests (decision 7).
 
-One kill criterion remains on the moved clock: retention's HEAD and
-unnamed-since gate compares against times the store stamps. If the jump makes
-that gate refuse or pass wrongly even with the store moved, or the store does
-not follow the jump, the drill runs in real time on the same store: about
-three hours a leg, on the weekly schedule only, and the pull-request trigger
-of decision 7 is dropped.
+One kill criterion remains. The tombstone and the unnamed-since marker are
+anchored on the writer's own clock, so they follow the jump with the server.
+A rule on this path that reads a store `last_modified` follows it only
+because the store moves too. The drill task lists every such rule the legs
+cross. If one of them refuses or passes wrongly under the moved clock, or the
+store does not follow the jump, the drill runs in real time on the same
+store, on the weekly schedule only, and the pull-request trigger of decision
+7 is dropped.
 
 ### 7. Where it runs
 
@@ -260,7 +305,7 @@ the rest.
 - **More legs on the acknowledgement drill.** A different old release, a
   different verdict and a different clock. Two behaviours in one script share
   every red run.
-- **Real time by choice.** About three hours a leg, twelve for the four. It
+- **Real time by choice.** Hours a leg. It
   would run weekly and never on the change that breaks it. It is the fallback
   of decision 6, not the plan.
 - **A clock flag on the server for tests.** A production flag that exists for
@@ -297,8 +342,8 @@ separate waves.
 - **R2, alert and panel** (low). [`deploy/prometheus/ravel.rules.yaml`, the
   maintenance dashboard, `shipped_rules_name_emitted_metrics.rs`,
   `docs/guides/observability.md`, changelog]
-- **R3, the drill: four legs, phases 1 to 6 and 8** (medium, after R1 and
-  R2). The reachability task: it drives the shipped server binaries. Carries
+- **R3, the drill: four legs, every phase but `late-write`, `erasure` and
+  `missing-part`** (medium, after R1 and R2). The reachability task: it drives the shipped server binaries. Carries
   the clock kill criterion. [new `scripts/compat/retention-upgrade-drill.sh`,
   `retention_drill.py`, `.test.sh`, new workflow, `ci.yml`,
   `scripts/ci-prose-gate.tsv`, `scripts/README.md`]
