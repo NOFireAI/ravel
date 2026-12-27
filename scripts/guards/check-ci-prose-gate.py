@@ -20,9 +20,9 @@ check-ci-prose-gate.test.sh.
 A document counts as read when a listed file names it outside a comment line, or
 when it lies in a directory that a row lists. A name with a wildcard or a
 variable in its last part fails the check, unless the row lists it with a
-leading `!` because the script never opens such a file. So does a variable in
-front of a name that several documents share, when one of them lies in a listed
-directory: the row says which one is meant with `NAME=DOCUMENT`, as in
+leading `!` because the script never opens such a file. So does a variable, a
+`..` or a `/` in front of a name that several documents share, when one of them
+lies in a listed directory: the row says which one is meant with `NAME=DOCUMENT`, as in
 `$KIT/README.md=bench/kit/README.md`. The scan reads names, not
 behaviour: a document reached through a directory walk, with no `.md` in the
 script, has to be covered by listing the directory.
@@ -41,6 +41,9 @@ DOC = re.compile(r"\.(md|svg)$")
 # formal/ is excluded: the TLA+ lane runs for it in any case.
 PROSE_LINE = re.compile(r"[AM]\t(?!formal/)[^\t]+\.(md|svg)")
 MENTION = re.compile(r"[\w./${}*+-]*\.(?:md|svg)(?!\w)")
+# A name that can point out of the directory of the file it is in: a variable,
+# `..`, or what is left of "$DIR"/a.md.
+ELSEWHERE = re.compile(r"[${}*]|^/|(^|/)\.\./")
 COMMENT = re.compile(r"\s*(#|//)")
 # In Rust a leading # opens an attribute, which can hold an include_str!.
 RUST_COMMENT = re.compile(r"\s*//")
@@ -224,9 +227,8 @@ def documents_named(name, docs, row):
     if len(found) > 1:
         # A name several documents share: the one in the row's own directory,
         # else the one at the root, else any of them, so all have to be listed.
-        # A variable in front can point out of the row's directory.
         if any(row.has_beside_it(d) for d in found):
-            return None if re.search(r"[${}*]", name) else []
+            return None if ELSEWHERE.search(name) else []
         return [d for d in found if d == tail] or found
     return found
 
