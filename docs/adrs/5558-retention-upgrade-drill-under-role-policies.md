@@ -380,6 +380,6 @@ that followed the list would stop there.
 The order is: `compaction-record` 2, then `compaction-record` 3, then
 `rewrite-record` 2, then `didx` 1, then the restart. That is the order
 `docs/guides/operations/maintenance.md` gives under "Activating the count
-index", and the test `didx_activate_refuses_before_record_versions` in
+index", and the test `didx_activate_inserts_entry_at_1` in
 `crates/ravel-maintain/src/compat_activate.rs` activates in it. Nothing else
 in decision 3 changes.
