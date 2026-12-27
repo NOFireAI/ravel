@@ -524,8 +524,9 @@ fn gc_seg_records(s: usize) -> Vec<LogRecord> {
 /// A predicate-free, full-window fixture with `GC_SEGMENTS` segments and
 /// `GC_SEGMENTS >= GC_PARTS`, which is exactly `LogsScanExec::
 /// whole_segment_fast_path`'s admission rule: each of the `GC_PARTS`
-/// partitions owns `GC_SEGMENTS / GC_PARTS` whole segments, assigned
-/// `segment j -> partition j % GC_PARTS`, opened in ascending ordinal order.
+/// partitions owns `GC_SEGMENTS / GC_PARTS` whole segments when a fetch limits
+/// the scan, dealt `j % GC_PARTS` over the segments in ascending
+/// `object_size`.
 async fn build_gc_fixture(store: &dyn ObjectStoreBackend) -> Snapshot {
     let mut segments = Vec::with_capacity(GC_SEGMENTS);
     for s in 0..GC_SEGMENTS {

@@ -28,7 +28,7 @@ use datafusion::physical_expr::expressions::IsNullExpr;
 ///
 /// The filter carries no sort direction, and a filter from an aggregate or a
 /// join can also lead with `ts`. So a kept filter starts unconfirmed and
-/// changes nothing: no skip, snapshot visit order, prefetch as without it.
+/// changes nothing: no skip, and the visit order and prefetch as without it.
 /// [`ConfirmTopKThreshold`] confirms it, with the direction its bound is read
 /// in, once it finds the `SortExec` that publishes it and that sort's leading
 /// key is one [`confirmed_direction`] accepts, and drops it otherwise.
@@ -292,8 +292,8 @@ fn topk_filter_options(sort: &SortExec) -> Option<(u64, SortOptions)> {
 /// which direction. This rule collects the filter id and leading-key options
 /// of every TopK, confirms a scan whose kept filter has one of those ids in
 /// the direction [`confirmed_direction`] gives, and drops any other kept
-/// filter, so a scan under `ORDER BY ts ASC NULLS FIRST LIMIT k` keeps its
-/// snapshot visit order and its prefetch. Appended after every rule that
+/// filter, so a scan under `ORDER BY ts ASC NULLS FIRST LIMIT k` keeps the
+/// visit order and prefetch it has without one. Appended after every rule that
 /// installs a filter: DataFusion's post-optimization filter pushdown and
 /// [`crate::late_materialization::TopKLateMaterialization`]. A session
 /// without this rule confirms nothing, so every scan skips nothing.

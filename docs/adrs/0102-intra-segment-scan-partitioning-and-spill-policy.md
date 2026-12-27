@@ -480,7 +480,8 @@ probe). The request count becomes exactly one whole-object read per relevant
 segment, zero suffix probes. A full drain, a scan with no fetch limit, no
 limit hint and no confirmed TopK, takes these whole segments from one
 shared queue, largest object first, instead of the `j % n` deal (see the
-#5335 amendment below).
+#5335 amendment below). A scan that a limit can end early is dealt smallest
+object first (see the size order amendment below).
 
 The four conjuncts, all decidable from the resolved snapshot with zero I/O (they
 reuse `plan_segment`'s own fast-path gate per segment):
@@ -902,7 +903,8 @@ does.
   predicate-free whole-segment fast path of the #693 part 3 amendment
   publishes no units and keeps its `j % n` deal over visit order, unchanged,
   except in a full drain, whose largest-first queue is never reversed and
-  counts nothing (see the #5335 amendment below).
+  counts nothing (see the #5335 amendment below). The size order amendment
+  below changes the visit order of a scan that a limit can end early.
 
 Costs: on a working set the cache holds, every object is resident whichever
 end a scan starts from, so the change costs nothing there. Two statements
@@ -1327,7 +1329,7 @@ and issues the same GETs per object as the static deal
 
 ## Amendment (2026-12-27, #5491): the size order, a fast-path scan that a limit can end early is dealt smallest object first
 
-<!-- amendment-applies: sections="Amendment (2026-12-19, #5335): a full-drain fast-path scan takes whole segments from one queue, largest first" pointer="size order amendment" -->
+<!-- amendment-applies: sections="Amendment (2026-08-26, #693 part 3): predicate-free full-window whole-segment assignment|Amendment (2026-10-23, #3192): a repeated scan alternates its publication direction|Amendment (2026-12-19, #5335): a full-drain fast-path scan takes whole segments from one queue, largest first" pointer="size order amendment" -->
 
 This is the size order amendment. It narrows one rule of the #5335
 amendment: that every fast-path scan with a fetch limit or a limit hint keeps
@@ -1339,5 +1341,9 @@ in the size order amendment of ADR-5480.
 What stays: the `j % n` deal over that order, one owner and one open a
 segment, the largest-first queue of a full drain, the visit order of a
 confirmed TopK, and the snapshot order of a scan whose limit is at least the
-rows its segments hold. The code lands with issue #5491. Until then the
-snapshot order is what runs.
+rows its segments hold. `crates/ravel-sql/tests/logs_limit_route.rs` pins the
+order (`a_limited_scan_opens_its_smallest_objects_first`), the scans that keep
+theirs (`a_scan_no_limit_can_end_early_keeps_its_order`) and the rows
+(`a_size_ordered_scan_returns_rows_of_the_full_scan`), and
+`crates/ravel-sql/src/logs_scan/plan.rs` pins the ties and the deal
+(`size_order_deals_smallest_first_ties_by_snapshot_index`).
