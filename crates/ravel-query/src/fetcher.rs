@@ -3833,6 +3833,7 @@ impl SegmentFetcher {
             &mut regions,
             accounting.probe(),
         )
+        .in_get_phase(QueryPhase::Probe.into())
         .await?;
         let stored = regions
             .slice(si_off, si_len)

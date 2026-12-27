@@ -3332,12 +3332,14 @@ async fn retries_and_wire_bytes_of_an_http_store_render_by_task() {
 /// The calls [`ParkedPasses`] holds back, by what issues them: every pass of
 /// the maintain loop that runs the interval work starts with the reap's LIST,
 /// every other pass of it and every tick of the three fold loops with the
-/// tenant discovery's, and a cycle of the store probe is one GET.
+/// tenant discovery's, a cycle of the store probe is one GET, and a flush of
+/// the metadata sink starts with the GET of a tenant's metadata record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PassStart {
     Reap,
     Discovery,
     Probe,
+    Metadata,
 }
 
 impl PassStart {
@@ -3346,6 +3348,7 @@ impl PassStart {
             ravel_fleet::query_workers::QUERY_WORKERS_PREFIX => Some(PassStart::Reap),
             "t/" => Some(PassStart::Discovery),
             ravel_server::tenancy::TENANCY_MARKER_KEY => Some(PassStart::Probe),
+            _ if key.starts_with("t/") && key.ends_with("/m/meta") => Some(PassStart::Metadata),
             _ => None,
         }
     }
@@ -3406,14 +3409,18 @@ impl ParkedPasses {
     }
 
     /// Wait until `passes` reap and discovery calls and `probes` probe calls
-    /// are parked.
+    /// are parked. A parked metadata flush is left out: whether the sink's
+    /// 30 s window has ended depends on the machine.
     async fn until_parked(&self, what: &str, passes: usize, probes: usize) {
         for _ in 0..2_400 {
             {
                 let parked = self.parked.lock().unwrap();
-                let probing = |(start, _): &&(PassStart, _)| *start == PassStart::Probe;
-                let probe_calls = parked.waiting.iter().filter(probing).count();
-                if (parked.waiting.len() - probe_calls, probe_calls) == (passes, probes) {
+                let count = |kinds: &[PassStart]| {
+                    let waiting = parked.waiting.iter();
+                    waiting.filter(|(start, _)| kinds.contains(start)).count()
+                };
+                let loops = count(&[PassStart::Reap, PassStart::Discovery]);
+                if (loops, count(&[PassStart::Probe])) == (passes, probes) {
                     return;
                 }
             }
@@ -3545,8 +3552,11 @@ async fn publish_log_inputs(store: &MemoryStore, tenant: &TenantHash, hour: u32,
 /// issued it (ADR-5559 decision 1), and none under `unattributed`: the exact
 /// calls of the start, of one strict write and its flush, of one maintain pass
 /// that retires one bucket and compacts another, of one tick of the three fold
-/// loops, and of one query. Every task has a call here but `harness`, which no
-/// server path uses.
+/// loops, of one query, and of one series listing. Every task has a call here
+/// but `harness`, which no server path uses.
+///
+/// The one flush of the metadata sink that can start here parks on its GET, so
+/// neither that GET nor the PUT after it is in any stage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn store_calls_are_attributed_to_their_task() {
     const NS_PER_HOUR: i64 = 3_600_000_000_000;
@@ -3557,6 +3567,9 @@ async fn store_calls_are_attributed_to_their_task() {
     /// and its catalog is past the footer read, so that the query probes and
     /// scans.
     const SERIES: usize = 8_192;
+
+    /// The token of the tenant the series listing reads.
+    const LISTED_TOKEN: &str = "listedtoken";
 
     let tenant = TenantId::new("acme").hash();
     let mem = MemoryStore::new();
@@ -3574,6 +3587,13 @@ async fn store_calls_are_attributed_to_their_task() {
     });
     let mut config = test_server_config(Mode::All, u64::MAX, true);
     config.fold_tenants = vec![tenant];
+    config.tenant_resolver = ravel_server::tenant::build_resolver(
+        HashMap::from([
+            (TOKEN.to_string(), TenantId::new("acme")),
+            (LISTED_TOKEN.to_string(), TenantId::new("listed")),
+        ]),
+        false,
+    );
     config.store_probe_interval = std::time::Duration::from_millis(200);
     config.admission_reconcile_interval = HOUR;
     config.fold.fold_interval = std::time::Duration::from_secs(1);
@@ -3656,31 +3676,33 @@ async fn store_calls_are_attributed_to_their_task() {
             ..Default::default()
         });
     }
-    let written = client
-        .post(format!("{base}/v1/metrics"))
-        .header("x-ravel-ingest-mode", "strict")
-        .header("authorization", format!("Bearer {TOKEN}"))
-        .header("content-type", "application/x-protobuf")
-        .body(export.encode_to_vec())
-        .send()
-        .await
-        .expect("export request completes");
-    assert_eq!(written.status(), 200);
-    stage(
-        "write and flush",
-        &[
-            // The provisioning record, before and after it is written.
-            ("ingest", "get", 2),
-            // A build that evaluates the invariants looks for the data object
-            // of the commit and for the commit record of the acked token.
-            ("ingest", "head", 2 * evaluates),
-            // Whether the tenant already has data: its objects, its commits.
-            ("ingest", "list_delimited", 2),
-            // The provisioning record, the data object, the commit record.
-            ("ingest", "put", 1 + 1 + 1),
-        ],
-    )
-    .await;
+    let export = export.encode_to_vec();
+    let write = async |token: &str| {
+        let written = client
+            .post(format!("{base}/v1/metrics"))
+            .header("x-ravel-ingest-mode", "strict")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/x-protobuf")
+            .body(export.clone())
+            .send()
+            .await
+            .expect("export request completes");
+        assert_eq!(written.status(), 200);
+    };
+    // The calls of the first write of a tenant.
+    let write_and_flush = [
+        // The provisioning record, before and after it is written.
+        ("ingest", "get", 2),
+        // A build that evaluates the invariants looks for the data object
+        // of the commit and for the commit record of the acked token.
+        ("ingest", "head", 2 * evaluates),
+        // Whether the tenant already has data: its objects, its commits.
+        ("ingest", "list_delimited", 2),
+        // The provisioning record, the data object, the commit record.
+        ("ingest", "put", 1 + 1 + 1),
+    ];
+    write(TOKEN).await;
+    stage("write and flush", &write_and_flush).await;
 
     // The maintain loop's discovery goes through with its reap; the three fold
     // loops stay parked on theirs. It is done when it parks on its next pass.
@@ -3782,6 +3804,47 @@ async fn store_calls_are_attributed_to_their_task() {
             ("resolve", "list", 1 + 1),
             // The pages of the one matching series.
             ("scan", "get", 1),
+        ],
+    )
+    .await;
+
+    // A tenant no request has read yet: the catalog holds a HEAD, or its
+    // absence, for 30 s, so a second read of `acme` would cost one GET more or
+    // less by how long the machine took.
+    write(LISTED_TOKEN).await;
+    stage("the listed tenant's write and flush", &write_and_flush).await;
+    // `/labels` and `/label/{name}/values` read through the same function.
+    let listed: serde_json::Value = client
+        .get(format!("{base}/api/v1/series"))
+        .header("authorization", format!("Bearer {LISTED_TOKEN}"))
+        .query(&[
+            ("match[]", "adm_series_0"),
+            ("start", &(now_ns / 1_000_000_000 - 3_600).to_string()),
+            ("end", time_s.as_str()),
+        ])
+        .send()
+        .await
+        .expect("series request completes")
+        .json()
+        .await
+        .expect("JSON body");
+    assert_eq!(
+        listed["data"].as_array().map(Vec::len),
+        Some(1),
+        "the listing finds the written series: {listed}"
+    );
+    stage(
+        "series",
+        &[
+            // The footer read of the one object.
+            ("plan", "get", 1),
+            // Its catalog sections, which the footer read does not reach.
+            ("probe", "get", 1),
+            // The provisioning record twice, the absent HEAD, and the commit
+            // record of the write.
+            ("resolve", "get", 2 + 1 + 1),
+            // The commits and the erasure requests.
+            ("resolve", "list", 1 + 1),
         ],
     )
     .await;
