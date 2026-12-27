@@ -80,20 +80,45 @@ impl Count {
     }
 }
 
+/// Which send of its request an attempt is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sent {
+    First,
+    /// The same request again, after an earlier send of it failed.
+    Retry,
+    /// The recorder cannot tell.
+    Unknown,
+}
+
 /// The counters of one task and operation.
 #[derive(Debug, Default)]
 pub(crate) struct BilledMetrics {
     kinds: [AtomicU64; ATTEMPT_KIND_COUNT],
+    retries: AtomicU64,
+    /// Attempts recorded as [`Sent::Unknown`]. While there is one, `retries`
+    /// would be a lower bound, so it reads as not counted.
+    undecided: AtomicU64,
 }
 
 impl BilledMetrics {
-    pub(crate) fn record_attempt(&self, kind: AttemptKind) {
+    pub(crate) fn record_attempt(&self, kind: AttemptKind, sent: Sent) {
         self.kinds[kind.index()].fetch_add(1, Ordering::Relaxed);
+        match sent {
+            Sent::First => {}
+            Sent::Retry => {
+                self.retries.fetch_add(1, Ordering::Relaxed);
+            }
+            Sent::Unknown => {
+                self.undecided.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     pub(crate) fn totals(&self) -> BilledTotals {
         BilledTotals {
             kinds: AttemptKind::ALL.map(|kind| self.kinds[kind.index()].load(Ordering::Relaxed)),
+            retries: self.retries.load(Ordering::Relaxed),
+            undecided: self.undecided.load(Ordering::Relaxed),
         }
     }
 }
@@ -102,6 +127,8 @@ impl BilledMetrics {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct BilledTotals {
     kinds: [u64; ATTEMPT_KIND_COUNT],
+    retries: u64,
+    undecided: u64,
 }
 
 impl BilledTotals {
@@ -113,10 +140,16 @@ impl BilledTotals {
     /// Destructured without a rest pattern, so a field added to the block does
     /// not compile until it is summed here.
     pub(crate) fn add(&mut self, other: &BilledTotals) {
-        let BilledTotals { kinds } = other;
+        let BilledTotals {
+            kinds,
+            retries,
+            undecided,
+        } = other;
         for (total, n) in self.kinds.iter_mut().zip(kinds) {
             *total += n;
         }
+        self.retries += retries;
+        self.undecided += undecided;
     }
 }
 
@@ -182,6 +215,7 @@ impl BilledSnapshot {
         let connector = self.recorders.connector;
         OpBilledSnapshot {
             attempts_by_kind: totals.kinds.map(|n| when(connector, n)),
+            retries: when(connector && totals.undecided == 0, totals.retries),
         }
     }
 }
@@ -192,6 +226,9 @@ impl BilledSnapshot {
 pub struct OpBilledSnapshot {
     /// Attempts by [`AttemptKind::index`].
     pub attempts_by_kind: [Count; ATTEMPT_KIND_COUNT],
+    /// Attempts that re-sent a request. Not counted once an attempt was
+    /// recorded that could not be told from a retry.
+    pub retries: Count,
 }
 
 impl OpBilledSnapshot {

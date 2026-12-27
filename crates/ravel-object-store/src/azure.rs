@@ -622,6 +622,18 @@ impl AzureStore {
         pin: Option<&Pin>,
         if_match: Option<&str>,
     ) -> Result<PinnedRead, StoreError> {
+        // Around the body too, since a continuation is a retry.
+        connector::one_request(self.send_get(key, path, range, pin, if_match)).await
+    }
+
+    async fn send_get(
+        &self,
+        key: &str,
+        path: &object_store::path::Path,
+        range: Option<std::ops::Range<u64>>,
+        pin: Option<&Pin>,
+        if_match: Option<&str>,
+    ) -> Result<PinnedRead, StoreError> {
         let full = range.is_none();
         let result = self
             .store
@@ -694,18 +706,12 @@ impl AzureStore {
                 version: None,
             }),
         };
-        let result = self
-            .store
-            .put_opts(
-                &path,
-                PutPayload::from(data),
-                OsPutOptions {
-                    mode: os_mode,
-                    ..Default::default()
-                },
-            )
-            .await;
-        match result {
+        let payload = PutPayload::from(data);
+        let os_opts = OsPutOptions {
+            mode: os_mode,
+            ..Default::default()
+        };
+        match connector::one_request(self.store.put_opts(&path, payload, os_opts)).await {
             Ok(result) => put_outcome(key, result),
             Err(e) => match map_put_error(e, &opts.mode) {
                 PutFailure::Mapped(error) => Err(error),

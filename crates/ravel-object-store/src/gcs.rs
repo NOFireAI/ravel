@@ -349,7 +349,18 @@ impl GcsStore {
         self.get_unverified.load(Ordering::Relaxed)
     }
 
+    /// Every read is one GET, its body included: a continuation of a body that
+    /// was cut is a retry of it.
     async fn get_inner(
+        &self,
+        key: &str,
+        range: GetRange,
+        pin: Option<&Pin>,
+    ) -> Result<PinnedRead, StoreError> {
+        connector::one_request(self.send_get(key, range, pin)).await
+    }
+
+    async fn send_get(
         &self,
         key: &str,
         range: GetRange,
@@ -417,7 +428,9 @@ impl GcsStore {
     async fn head_inner(&self, key: &str) -> Result<(ObjectMeta, Pin), StoreError> {
         let path = path_of(key)?;
         for _ in 0..HEAD_STAMP_ATTEMPTS {
-            let meta = self.store.head(&path).await.map_err(map_error_common)?;
+            let meta = connector::one_request(self.store.head(&path))
+                .await
+                .map_err(map_error_common)?;
             let name = meta.location.to_string();
             let etag = etag_of(key, meta.e_tag)?;
             let generation = generation_of(key, meta.version)?;
@@ -439,7 +452,9 @@ impl GcsStore {
                 pin,
             ));
         }
-        self.store.head(&path).await.map_err(map_error_common)?;
+        connector::one_request(self.store.head(&path))
+            .await
+            .map_err(map_error_common)?;
         Err(StoreError::Transient(format!(
             "head {key:?}: the object was replaced between its HEAD and its creation-time read \
              {HEAD_STAMP_ATTEMPTS} times"
@@ -593,16 +608,12 @@ impl ObjectStoreBackend for GcsStore {
                     })
                 }
             };
-            let result = self
-                .store
-                .put_opts(
-                    &path,
-                    PutPayload::from(data),
-                    OsPutOptions {
-                        mode: os_mode,
-                        ..Default::default()
-                    },
-                )
+            let payload = PutPayload::from(data);
+            let os_opts = OsPutOptions {
+                mode: os_mode,
+                ..Default::default()
+            };
+            let result = connector::one_request(self.store.put_opts(&path, payload, os_opts))
                 .await
                 .map_err(|e| map_put_error(e, &opts.mode))?;
             Ok(PutOutcome {
@@ -622,7 +633,8 @@ impl ObjectStoreBackend for GcsStore {
         key: &str,
     ) -> Result<Box<dyn MultipartUpload + 'a>, StoreError> {
         let path = path_of(key)?;
-        let upload = connector::scope(StoreOp::Put, self.store.put_multipart(&path))
+        let create = connector::one_request(self.store.put_multipart(&path));
+        let upload = connector::scope(StoreOp::Put, create)
             .await
             .map_err(map_error_common)?;
         Ok(Box::new(S3MultipartUpload::new(
@@ -694,7 +706,8 @@ impl ObjectStoreBackend for GcsStore {
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
         connector::scope(StoreOp::Delete, async move {
             let path = path_of(key)?;
-            match self.store.delete(&path).await.map_err(map_error_common) {
+            let deleted = connector::one_request(self.store.delete(&path)).await;
+            match deleted.map_err(map_error_common) {
                 // Idempotent per the contract: deleting a missing key succeeds.
                 Ok(()) | Err(StoreError::NotFound) => Ok(()),
                 Err(e) => Err(e),

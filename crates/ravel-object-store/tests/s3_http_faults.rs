@@ -71,7 +71,7 @@ use ravel_object_store::s3::{
 };
 use ravel_object_store::scheduling::{ClassedStore, SchedulerConfig};
 use ravel_object_store::{
-    ATTEMPT_KIND_COUNT, AttemptKind, ForTask, GetRange, InstrumentedStore, KmsRoutingStore,
+    ATTEMPT_KIND_COUNT, AttemptKind, Count, ForTask, GetRange, InstrumentedStore, KmsRoutingStore,
     ListPage, ObjectStoreBackend, Pin, PutOptions, RequestTally, StoreError, StoreMetrics, StoreOp,
     StoreTask, is_addressable_key, list_all_reporting,
 };
@@ -6313,6 +6313,56 @@ async fn a_ranged_read_is_a_get_attempt_of_kind_range() {
     let seen = gets_of(&fake, "kinds/split");
     assert_eq!((seen.len(), seen.iter().filter(ranged).count()), (8, 6));
     assert_eq!(metrics.snapshot().get.attempts, 8);
+}
+
+/// A whole read split in six is six first attempts. The same read with three
+/// faults (a refused first GET, a refused ranged one, a body cut in the middle)
+/// is six first attempts and three retries. The adapter's own listing loop and
+/// a retried part are told apart the same way.
+#[tokio::test]
+async fn a_retry_is_counted_apart_from_range_fan_out() {
+    let fake = FakeS3::start().await;
+    let (store, metrics, bound) = tallied_store(&fake);
+    let retries = |op| metrics.snapshot().billed.op(op).retries;
+    let object = patterned(5 * bound + 123);
+    fake.seed("retries/split", &object);
+
+    let read = async || {
+        let outcome = store.get("retries/split", GetRange::Full).await;
+        assert_eq!(&outcome.expect("whole read").data[..], &object[..]);
+    };
+    read().await;
+    assert_eq!(get_attempts(&metrics), 6);
+    assert_eq!(retries(StoreOp::Get), Count::Counted(0));
+
+    let faults = [
+        Fault::ServiceUnavailable,
+        Fault::Pass,
+        Fault::ServiceUnavailable,
+        Fault::CutGetBody,
+    ];
+    fake.script(Op::Get, faults);
+    read().await;
+    let gets = gets_of(&fake, "retries/split");
+    let fired = |fault| gets.iter().filter(|seen| seen.fault == Some(fault)).count();
+    assert_eq!(fired(Fault::ServiceUnavailable), 2);
+    assert_eq!(fired(Fault::CutGetBody), 1);
+    assert_eq!(get_attempts(&metrics), 6 + 6 + 3);
+    assert_eq!(retries(StoreOp::Get), Count::Counted(3));
+
+    fake.script(Op::List, [Fault::ServiceUnavailable]);
+    store.list("retries/", None).await.expect("list");
+    assert_eq!(fake.count(Op::List), 2);
+    assert_eq!(retries(StoreOp::List), Count::Counted(1));
+
+    fake.script(Op::UploadPart, [Fault::ServiceUnavailable]);
+    store
+        .put("retries/put", three_part_payload(), PutOptions::default())
+        .await
+        .expect("multipart put");
+    assert_eq!(fake.count(Op::UploadPart), 4);
+    assert_eq!(metrics.snapshot().put.attempts, 6);
+    assert_eq!(retries(StoreOp::Put), Count::Counted(1));
 }
 
 // ---------------------------------------------------------------------------

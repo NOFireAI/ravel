@@ -42,6 +42,15 @@
 //!
 //! [`SpawnedReqwestConnector`]: object_store::client::SpawnedReqwestConnector
 //!
+//! # Telling a retry from a first attempt
+//!
+//! A retry and one more request of a fan-out look the same from here, so the
+//! adapter says which sends are one request: it wraps each request it makes in
+//! [`one_request`], a second task-local, and every send after the first inside
+//! one is a retry. The adapters' own listing clients wrap their retry loops the
+//! same way. A send outside any [`one_request`] cannot be told either way and
+//! is recorded as such.
+//!
 //! # Tallying one call's requests
 //!
 //! Each request recorded as an attempt is also added to the
@@ -84,7 +93,7 @@
 use std::future::Future;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use async_trait::async_trait;
 use object_store::ClientOptions;
@@ -99,7 +108,7 @@ use tokio::task::JoinSet;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-use crate::billed::AttemptKind;
+use crate::billed::{AttemptKind, Sent};
 use crate::instrument::{StoreMetrics, StoreOp};
 use crate::s3::checksum::{self, ObservedChecksum};
 use crate::s3::http_date::parse_imf_fixdate_ns;
@@ -110,6 +119,10 @@ tokio::task_local! {
     /// [`S3HttpService`] to attribute each billed HTTP request. Unset outside a
     /// [`scope`].
     static CURRENT_OP: StoreOp;
+
+    /// Whether the request the adapter is currently making has been sent once
+    /// already. Unset outside a [`one_request`].
+    static REQUEST_SENT: AtomicBool;
 
     /// Where [`S3HttpService`] leaves what it saw on the current GET's
     /// response. Unset outside an [`observe_get`], which is every request that
@@ -132,6 +145,25 @@ pub(crate) struct GetObservation {
 /// request `object_store` issues while polling it is counted under `op`.
 pub(crate) async fn scope<F: Future>(op: StoreOp, fut: F) -> F::Output {
     CURRENT_OP.scope(op, fut).await
+}
+
+/// Run `fut`, which stands for one request and sends more only to re-send it,
+/// so the connector counts every send inside after the first as a retry.
+///
+/// For an `object_store` read `fut` has to include reading the body:
+/// `object_store` re-requests the rest of a body that was cut from there. A
+/// call that fans out wraps each of its requests, not the call.
+pub(crate) async fn one_request<F: Future>(fut: F) -> F::Output {
+    REQUEST_SENT.scope(AtomicBool::new(false), fut).await
+}
+
+/// Note one send in the [`one_request`] in scope.
+fn note_send() -> Sent {
+    match REQUEST_SENT.try_with(|sent| sent.swap(true, Ordering::Relaxed)) {
+        Ok(false) => Sent::First,
+        Ok(true) => Sent::Retry,
+        Err(_) => Sent::Unknown,
+    }
 }
 
 /// Run `fut` with a fresh observation slot installed, returning its output
@@ -324,7 +356,8 @@ impl HttpService for S3HttpService {
             // that no request escaped a scope.
             Err(_) => (StoreTask::Unattributed, op_of(&req)),
         };
-        self.metrics.record_request(task, op, kind_of(&req));
+        self.metrics
+            .record_request(task, op, kind_of(&req), note_send());
         crate::request_tally::tally_request();
         let response = self.inner.execute(req).await;
         if let Ok(response) = &response {

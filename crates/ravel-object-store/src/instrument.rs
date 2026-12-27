@@ -136,7 +136,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
-use crate::billed::{AttemptKind, BilledMetrics, BilledSnapshot, BilledTotals, Recorders};
+use crate::billed::{AttemptKind, BilledMetrics, BilledSnapshot, BilledTotals, Recorders, Sent};
 use crate::get_latency::{self, GetLatencyRecorder};
 use crate::store_task::{STORE_TASK_COUNT, StoreTask, current_task, task_through};
 use crate::{
@@ -572,8 +572,14 @@ impl StoreMetrics {
     }
 
     /// Record one HTTP request about to be sent.
-    pub(crate) fn record_request(&self, task: StoreTask, op: StoreOp, kind: AttemptKind) {
-        self.op(task, op).billed.record_attempt(kind);
+    pub(crate) fn record_request(
+        &self,
+        task: StoreTask,
+        op: StoreOp,
+        kind: AttemptKind,
+        sent: Sent,
+    ) {
+        self.op(task, op).billed.record_attempt(kind, sent);
     }
 
     /// Record one completed call issued by `task`. `bytes` is the payload length for `put`, the
@@ -593,12 +599,14 @@ impl StoreMetrics {
     /// [`AttemptKind::Whole`], into the same per-op block
     /// [`snapshot`](Self::snapshot) reads as `attempts`. For a store outside
     /// this crate that simulates requests; the adapters' HTTP connector
-    /// ([`crate::s3`]) records the kind it reads off each request. The attempt
+    /// ([`crate::s3`]) records the kind it reads off each request. It does not
+    /// say whether the attempt is a retry, so the operation's `retries` read as
+    /// not counted afterwards. The attempt
     /// counts under the task of the tagged handle whose call is being polled on
     /// this `tokio` task, or under [`StoreTask::Unattributed`]. See the
     /// [module docs](self).
     pub fn record_attempt(&self, op: StoreOp) {
-        self.record_request(current_task(), op, AttemptKind::Whole);
+        self.record_request(current_task(), op, AttemptKind::Whole, Sent::Unknown);
     }
 
     /// Record one full-object read served without verifying it against a
