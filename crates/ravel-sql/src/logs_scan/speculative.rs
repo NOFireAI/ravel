@@ -270,7 +270,8 @@ impl Admission {
         wakers.into_iter().for_each(Waker::wake);
     }
 
-    fn leave(&self, partition: usize) {
+    /// `partition` stops waiting: no later lift marks it as starting.
+    pub(super) fn leave(&self, partition: usize) {
         let mut state = self.lock();
         state.waiting.remove(&partition);
         state.unregister(partition);

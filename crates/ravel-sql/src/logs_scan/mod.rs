@@ -2745,10 +2745,11 @@ impl LogsScanExec {
     /// An exhaustive struct literal rather than a call through [`Self::build`]:
     /// every field of [`LogsScanExec`] is named here explicitly, so a field
     /// added to the struct later without a matching line here is a compile
-    /// error, not a silently-dropped one. `counts`, `units`, `prefetch_pool`
-    /// and `metrics` are shared with `self` rather than rebuilt: the optimizer
-    /// replaces `self` with the returned plan, so `self` is never executed and
-    /// nothing is double-counted or double-planned.
+    /// error, not a silently-dropped one. `counts`, `routes`, `units`,
+    /// `prefetch_pool`, `admissions` and `metrics` are shared with `self`
+    /// rather than rebuilt: the optimizer replaces `self` with the returned
+    /// plan, so `self` is never executed and nothing is double-counted or
+    /// double-planned.
     fn sibling(&self, fetch: Option<usize>, topk: Option<TopKThreshold>) -> Self {
         LogsScanExec {
             tenant_hash: self.tenant_hash,
