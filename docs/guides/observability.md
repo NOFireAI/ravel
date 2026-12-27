@@ -42,8 +42,8 @@ The renderer can attach only these label keys: `tenant_hash`, `signal`,
 `mode`, `op`, `error_kind`, `workload_class`, `level`, `reason`, `shard`,
 `cache`, `tier`, `intent`, `kind`, `outcome`, `allocator`, `stat`,
 `component`, `class`, `carrier`, `gate`, `site`, `worker`, `family`,
-`variant`, `phase`, `source`, `cause`, `stage`, and `ack_mode`, twenty-nine in
-all; a build with the `agents` feature adds `list` and `cap`, which the
+`variant`, `phase`, `source`, `cause`, `stage`, `ack_mode`, and `task`, thirty
+in all; a build with the `agents` feature adds `list` and `cap`, which the
 [Ravel Agents capacity](#ravel-agents-capacity) section names. Some keys
 split more than one family:
 
@@ -126,25 +126,39 @@ See `deploy/README.md` for where to import it.
 
 ### Object store (`ravel_store_*`)
 
-Labels on the per-operation families: `mode`, `op`, and `error_kind` on the
-error counter only.
+Labels on the per-operation families: `mode` and `op` on all of them; `task`
+on every one but the latency histogram; `kind` on the attempts counter only;
+`error_kind` on the error counter only.
 
 | Metric | Meaning |
 |---|---|
-| `ravel_store_calls_total` | Completed object-store calls, by operation. |
-| `ravel_store_attempts_total` | Billed HTTP requests, by operation. Greater than or equal to `ravel_store_calls_total` when every store shares this metrics handle: retries, multi-part writes, and chunked whole-object reads each issue multiple HTTP requests per logical call. Zero on non-HTTP backends. |
-| `ravel_store_ok_total` | Object-store calls that returned Ok, by operation. |
-| `ravel_store_errors_total` | Object-store call failures, by operation and error kind. |
-| `ravel_store_bytes_total` | Bytes returned by a successful get or offered by a put, by operation. |
-| `ravel_store_latency_seconds` | Object-store call latency histogram, by operation. |
+| `ravel_store_calls_total` | Completed object-store calls, by operation and task. |
+| `ravel_store_attempts_total` | Billed HTTP requests, by operation, task and kind. Greater than or equal to `ravel_store_calls_total` when every store shares this metrics handle: retries, multi-part writes, and chunked whole-object reads each issue multiple HTTP requests per logical call. Zero on non-HTTP backends. |
+| `ravel_store_ok_total` | Object-store calls that returned Ok, by operation and task. |
+| `ravel_store_errors_total` | Object-store call failures, by operation, task and error kind. |
+| `ravel_store_bytes_total` | Bytes returned by a successful get or offered by a put, by operation and task. |
+| `ravel_store_latency_seconds` | Object-store call latency histogram, by operation, summed over task. |
+| `ravel_store_retries_total` | HTTP requests sent because an earlier one of the same request failed, by operation and task. Read retries here, not from attempts minus calls: a chunked read and a multipart write also send more than one request for a call. No series for a store that does not count it. |
+| `ravel_store_cancelled_total` | Calls dropped before they completed, by operation and task. Not in `ravel_store_calls_total`: that counter plus this one is the calls issued. No series for a store that does not count it. |
+| `ravel_store_wire_bytes_sent_total` | Request-body bytes sent, by operation and task, once per attempt that offered them. Headers are not counted. No series for a store that does not count it. |
+| `ravel_store_wire_bytes_received_total` | Response-body bytes read, by operation and task, listing pages and error bodies included. Headers are not counted. No series for a store that does not count it. |
 
 The `op` label carries one value per object-store operation. The latency
 histogram renders one `_bucket` series per bound with an `le` label, plus a
 `_sum` and a `_count` series. The `+Inf` bucket equals the `_count`.
 
-These counters are process-global. They sum every caller, so an ingest get and
-a query get land in the same series. For per-query attribution, see
-[Per-query cost](#per-query-cost).
+The `task` label names what issued the call: `ingest`, `compaction`,
+`maintenance`, `fold`, `resolve`, `plan`, `probe`, `scan`, `harness`, `control`
+or `unattributed`. Every task renders from zero, so a query that selects a
+family without aggregating over `task` returns one series per task; use
+`sum by (mode, op) (...)` for the figure the family gave before the label
+existed. The `kind` label on `ravel_store_attempts_total` says what the request
+asked for: `whole` or `range` for a get; `whole`, `multipart_create`,
+`multipart_part`, `multipart_complete` or `multipart_abort` for a put; `whole`
+for the other operations.
+
+These counters are process-global: they sum over tenants and queries. For
+per-query attribution, see [Per-query cost](#per-query-cost).
 
 Four more store counters carry `mode` and no `op` label:
 
