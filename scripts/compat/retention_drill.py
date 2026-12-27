@@ -47,10 +47,14 @@ PASS_FAILED = "maintenance: retention/compaction pass failed"
 # sweep each log their failure with these words.
 SWEEP_FAILED = "sweep pass failed"
 SWEEP_DONE = "maintenance: sweep pass complete"
+# services/ravel-server/src/maintain.rs erasure_rewrite_pass: one bucket's
+# rewrite answered an error.
+ERASURE_FAILED = "maintenance: erasure rewrite of a bucket failed"
 # services/ravel-server/src/maintain.rs: other lines that say the loop left
-# out a cycle, a tenant, a signal, a shard's scope, a compaction or a sweep's
-# deletes. Not every failure the loop can log is here: the heartbeat, memo and
-# alert-signal lines are left out on purpose.
+# out a cycle, a tenant, a signal, a shard's scope, a compaction, a sweep's
+# deletes, an erasure rewrite or a request's completion. Not every failure the
+# loop can log is here: the heartbeat, memo and alert-signal lines are left out
+# on purpose.
 MAINTAIN_FAILED = (
     "maintenance: loop task panicked",
     "maintenance: loop task died",
@@ -68,7 +72,11 @@ MAINTAIN_FAILED = (
     "maintenance: alerts shard orphan sweep failed",
     "maintenance: orphan GC mass-orphan circuit breaker tripped",
     "maintenance: erasure rewrite could not list a shard's buckets",
-    "maintenance: erasure rewrite of a bucket failed",
+    ERASURE_FAILED,
+    "maintenance: pending erasure request listing failed",
+    "maintenance: erasure completion resolution failed",
+    "maintenance: erasure completion could not determine every",
+    "maintenance: erasure .done write failed",
 )
 FOLD_DONE = "catalog fold complete"
 # services/ravel-server/src/fold.rs: a tenant's fold failed, the cycle failed

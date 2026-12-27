@@ -438,7 +438,8 @@ case_rows corrected "new-sweeps-complete" "corrected: one shard's sweep never fi
 
 # The other lines the maintain loop logs for work it left out.
 failure_case() {
-  case_rows walk "new-failed-passes" "a failure line of the maintain loop: $1" "logs['refused'].append('ERROR ravel_server::maintain: maintenance: $1; x')"
+  echo "maintenance: $1; x" >> "$TMP/failure-lines"
+  case_rows walk "new-failed-passes" "a failure line of the maintain loop: $1" "logs['refused'].append(\"ERROR ravel_server::maintain: maintenance: $1; x\")"
 }
 failure_case "tenant discovery failed"
 failure_case "legal hold refresh failed"
@@ -453,6 +454,29 @@ failure_case "query-audit compaction pass failed"
 failure_case "query-audit input-cleanup sweep failed"
 failure_case "loop task panicked"
 failure_case "loop task died outside the cycle guard"
+failure_case "alerts shard orphan sweep failed"
+failure_case "orphan GC mass-orphan circuit breaker tripped"
+failure_case "erasure rewrite could not list a shard's buckets"
+failure_case "erasure rewrite of a bucket failed"
+failure_case "pending erasure request listing failed"
+failure_case "erasure completion resolution failed"
+failure_case "erasure completion could not determine every rewrite record"
+failure_case "erasure .done write failed"
+
+# Each string of the tuple has a case above that fails without it. failure_case
+# records the lines it was given; a string no line holds has no case.
+if python3 - "$HERE" "$TMP/failure-lines" << 'EOP'
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import retention_drill as d
+lines = open(sys.argv[2]).read().splitlines()
+hits = {m: sum(m in s for s in lines) for m in d.MAINTAIN_FAILED}
+alone = [s for s in lines if sum(m in s for m in (d.PASS_FAILED, d.SWEEP_FAILED, *d.MAINTAIN_FAILED, *d.FOLD_FAILED)) != 1]
+print("without a case: %s; matched by more or less than one string: %s" % ([m for m, n in hits.items() if n < 1], alone))
+sys.exit(1 if alone or not all(hits.values()) else 0)
+EOP
+then ok "every failure string of the judge has a case that only it matches"; else bad "a failure string of the judge has no case"; fi
 
 # --- inert -------------------------------------------------------------------
 
