@@ -41,6 +41,7 @@ use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, IF_MATCH};
 
 use crate::s3::SigningClock;
+use crate::s3::connector;
 use crate::s3::http_date::parse_imf_fixdate_ns;
 use crate::s3::list::{Backoff, read_body, status_retryable, transport_retryable};
 use crate::{DelimitedList, Etag, ListPage, ObjectMeta, PageToken, Pin, StoreError, Version};
@@ -490,6 +491,19 @@ impl AzureRestClient {
     /// Send one request under the retry rules and return the success
     /// response's headers and body. `context` opens every error message.
     async fn send(
+        &self,
+        context: &str,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        if_match: Option<&str>,
+        subject: Subject,
+    ) -> Result<(HeaderMap, Vec<u8>), StoreError> {
+        let sent = self.send_retrying(context, method, path, query, if_match, subject);
+        connector::one_request(sent).await
+    }
+
+    async fn send_retrying(
         &self,
         context: &str,
         method: Method,

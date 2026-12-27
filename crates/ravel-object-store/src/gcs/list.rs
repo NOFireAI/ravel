@@ -37,6 +37,7 @@ use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
 
+use crate::s3::connector;
 use crate::s3::list::{Backoff, read_body, status_retryable, transport_retryable};
 use crate::s3::parse_iso8601;
 use crate::{DelimitedList, Etag, ListPage, ObjectMeta, PageToken, StoreError, Version};
@@ -386,6 +387,17 @@ impl GcsListClient {
     /// `context` opens every error message; `not_found` says what a 404
     /// means for this request (ADR-3456 decision 4).
     async fn send(
+        &self,
+        context: &str,
+        method: Method,
+        url: &str,
+        body: Bytes,
+        not_found: NotFoundSubject,
+    ) -> Result<Vec<u8>, StoreError> {
+        connector::one_request(self.send_retrying(context, method, url, body, not_found)).await
+    }
+
+    async fn send_retrying(
         &self,
         context: &str,
         method: Method,

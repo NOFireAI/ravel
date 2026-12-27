@@ -1904,6 +1904,7 @@ dependencies = [
  "crc-fast",
  "crc32c",
  "futures",
+ "hyper",
  "object_store",
  "parking_lot",
  "quick-xml",

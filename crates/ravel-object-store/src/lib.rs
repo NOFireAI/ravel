@@ -6,6 +6,7 @@
 //! is the semantics oracle used by tests.
 
 pub mod azure;
+pub mod billed;
 pub mod conformance;
 pub mod external;
 pub mod fault;
@@ -23,6 +24,10 @@ pub mod store_task;
 use std::sync::Arc;
 
 use bytes::Bytes;
+
+/// The counts a request bill is explained with (ADR-5559 decision 2), each a
+/// [`Count`] that says whether anything records it.
+pub use billed::{ATTEMPT_KIND_COUNT, AttemptKind, BilledSnapshot, Count, OpBilledSnapshot};
 
 /// Per-operation counters, latency histogram, and byte totals for any backend
 /// ([`instrument`]). Observability only: never correctness-bearing, and

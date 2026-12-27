@@ -1,6 +1,6 @@
 //! The HTTP connector the S3 adapter installs below `object_store`'s retry
-//! loop, and the three things it observes there: billed requests (issue #928,
-//! ADR-0927 decision 8), the stored checksum a GET response carries
+//! loop, and what it observes there: billed requests and their body bytes
+//! (issue #928, ADR-0927 decision 8; ADR-5559 decision 2), the stored checksum a GET response carries
 //! (ADR-1696 decisions 2 to 4), and the store's own clock from each response's
 //! `Date` header (ADR-1685 decision 1). [`crate::gcs`] installs the same
 //! connector.
@@ -35,10 +35,21 @@
 //! default [`ReqwestConnector`] both run the request inline on the task that
 //! awaited the op (no [`SpawnedReqwestConnector`]), so the task-local is in
 //! scope for every attempt, including a whole-object read's concurrent ranged
-//! GETs. A request issued with no scope in effect (a credential-provider
-//! refresh, say) simply records nothing --- it is not an S3 data request.
+//! GETs. A request to the store issued with no scope in effect is counted under
+//! [`StoreTask::Unattributed`], whatever the task in scope, and under the
+//! operation its method names (`op_of`). The kind of an attempt is read off the
+//! request itself (`kind_of`), since one call sends requests of several kinds.
 //!
 //! [`SpawnedReqwestConnector`]: object_store::client::SpawnedReqwestConnector
+//!
+//! # Telling a retry from a first attempt
+//!
+//! A retry and one more request of a fan-out look the same from here, so the
+//! adapter says which sends are one request: it wraps each request it makes in
+//! [`one_request`], a second task-local, and every send after the first inside
+//! one is a retry. The adapters' own listing clients wrap their retry loops the
+//! same way. A send outside any [`one_request`] cannot be told either way and
+//! is recorded as such.
 //!
 //! # Tallying one call's requests
 //!
@@ -81,13 +92,18 @@
 
 use std::future::Future;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
+use bytes::Bytes;
+use hyper::body::{Body, Frame, SizeHint};
 use object_store::ClientOptions;
 use object_store::client::{
-    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
+    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpResponseBody, HttpService,
+    ReqwestConnector,
 };
 use parking_lot::Mutex;
 use rand::seq::SliceRandom;
@@ -97,15 +113,21 @@ use tokio::task::JoinSet;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+use crate::billed::{AttemptKind, Sent};
 use crate::instrument::{StoreMetrics, StoreOp};
 use crate::s3::checksum::{self, ObservedChecksum};
 use crate::s3::http_date::parse_imf_fixdate_ns;
+use crate::store_task::{StoreTask, current_task};
 
 tokio::task_local! {
     /// The [`StoreOp`] the S3 adapter is currently executing, read by
     /// [`S3HttpService`] to attribute each billed HTTP request. Unset outside a
     /// [`scope`].
     static CURRENT_OP: StoreOp;
+
+    /// Whether the request the adapter is currently making has been sent once
+    /// already. Unset outside a [`one_request`].
+    static REQUEST_SENT: AtomicBool;
 
     /// Where [`S3HttpService`] leaves what it saw on the current GET's
     /// response. Unset outside an [`observe_get`], which is every request that
@@ -128,6 +150,25 @@ pub(crate) struct GetObservation {
 /// request `object_store` issues while polling it is counted under `op`.
 pub(crate) async fn scope<F: Future>(op: StoreOp, fut: F) -> F::Output {
     CURRENT_OP.scope(op, fut).await
+}
+
+/// Run `fut`, which stands for one request and sends more only to re-send it,
+/// so the connector counts every send inside after the first as a retry.
+///
+/// For an `object_store` read `fut` has to include reading the body:
+/// `object_store` re-requests the rest of a body that was cut from there. A
+/// call that fans out wraps each of its requests, not the call.
+pub(crate) async fn one_request<F: Future>(fut: F) -> F::Output {
+    REQUEST_SENT.scope(AtomicBool::new(false), fut).await
+}
+
+/// Note one send in the [`one_request`] in scope.
+fn note_send() -> Sent {
+    match REQUEST_SENT.try_with(|sent| sent.swap(true, Ordering::Relaxed)) {
+        Ok(false) => Sent::First,
+        Ok(true) => Sent::Retry,
+        Err(_) => Sent::Unknown,
+    }
 }
 
 /// Run `fut` with a fresh observation slot installed, returning its output
@@ -196,7 +237,7 @@ impl Default for ObservedStoreTime {
 
 /// An [`HttpConnector`] that wraps the default [`ReqwestConnector`], counts
 /// every HTTP request the client it builds issues into a shared
-/// [`StoreMetrics`] via [`StoreMetrics::record_attempt`], records each GET
+/// [`StoreMetrics`], records each GET
 /// response's stored checksum into the [`observe_get`] slot in scope, and
 /// records every response's `Date` into the shared [`ObservedStoreTime`].
 #[derive(Debug)]
@@ -209,6 +250,7 @@ pub(crate) struct S3HttpConnector {
 
 impl S3HttpConnector {
     pub(crate) fn new(metrics: Arc<StoreMetrics>, store_time: Arc<ObservedStoreTime>) -> Self {
+        metrics.recorded_by_connector();
         S3HttpConnector {
             metrics,
             store_time,
@@ -287,11 +329,9 @@ impl HttpConnector for S3HttpConnector {
     }
 }
 
-/// The [`HttpService`] [`S3HttpConnector`] builds: record one attempt for the
-/// scoped [`StoreOp`] and add it to the caller's
-/// [`RequestTally`](crate::RequestTally), delegate the request unchanged, then
-/// record what the
-/// response said about the object's stored checksum and about the store's
+/// The [`HttpService`] [`S3HttpConnector`] builds: record one attempt and add
+/// it to the caller's [`RequestTally`](crate::RequestTally), delegate the
+/// request unchanged, then record what the response said about the object's stored checksum and about the store's
 /// clock. Delegation is byte-for-byte the default reqwest path, so no
 /// observation adds behaviour to the request itself.
 #[derive(Debug)]
@@ -314,13 +354,27 @@ impl HttpService for S3HttpService {
             return self.inner.execute(req).await;
         }
         // Count before dispatch: the request is about to go on the wire and be
-        // billed whether or not the response ever arrives. A request issued
-        // outside any `scope` (e.g. a credential refresh) records nothing.
-        if let Ok(op) = CURRENT_OP.try_with(|op| *op) {
-            self.metrics.record_attempt(op);
-            crate::request_tally::tally_request();
-        }
-        let response = self.inner.execute(req).await;
+        // billed whether or not the response ever arrives.
+        let (task, op) = match CURRENT_OP.try_with(|op| *op) {
+            Ok(op) => (current_task(), op),
+            // Whatever the task in scope: `unattributed` at zero has to mean
+            // that no request escaped a scope.
+            Err(_) => (StoreTask::Unattributed, op_of(&req)),
+        };
+        let body_bytes = req.body().content_length() as u64;
+        self.metrics
+            .record_request(task, op, kind_of(&req), note_send(), body_bytes);
+        crate::request_tally::tally_request();
+        let response = self.inner.execute(req).await.map(|response| {
+            response.map(|inner| {
+                HttpResponseBody::new(CountedBody {
+                    inner,
+                    metrics: Arc::clone(&self.metrics),
+                    task,
+                    op,
+                })
+            })
+        });
         if let Ok(response) = &response {
             if let Ok(slot) = GET_OBSERVATION.try_with(Arc::clone)
                 && let Some(observation) = observation_of(response)
@@ -335,6 +389,83 @@ impl HttpService for S3HttpService {
             }
         }
         response
+    }
+}
+
+/// A response body that records its bytes as they are read, under the task and
+/// operation of its request: whoever reads it may be outside their scopes.
+struct CountedBody {
+    inner: HttpResponseBody,
+    metrics: Arc<StoreMetrics>,
+    task: StoreTask,
+    op: StoreOp,
+}
+
+impl Body for CountedBody {
+    type Data = Bytes;
+    type Error = HttpError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, HttpError>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &polled
+            && let Some(data) = frame.data_ref()
+        {
+            self.metrics
+                .record_wire_received(self.task, self.op, data.len() as u64);
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// The value of `name` in the request's query, still percent-encoded; empty
+/// for a parameter without a value.
+fn query_param<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
+    req.uri().query()?.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (key == name).then_some(value)
+    })
+}
+
+/// What `req` asks for, read off the request and not off the call it belongs
+/// to: one whole-object `get` sends requests of two kinds. Multipart requests
+/// are told by their query, the S3 form (`uploads`, `uploadId`), which GCS's
+/// XML API shares, or Azure's (`comp=block`, `comp=blocklist`).
+fn kind_of(req: &HttpRequest) -> AttemptKind {
+    let has = |name| query_param(req, name).is_some();
+    match req.method().as_str() {
+        "GET" if req.headers().contains_key("range") => AttemptKind::Range,
+        "POST" if has("uploads") => AttemptKind::MultipartCreate,
+        "POST" if has("uploadId") => AttemptKind::MultipartComplete,
+        "PUT" if has("uploadId") => AttemptKind::MultipartPart,
+        "DELETE" if has("uploadId") => AttemptKind::MultipartAbort,
+        "PUT" => match query_param(req, "comp") {
+            Some("block") => AttemptKind::MultipartPart,
+            Some("blocklist") => AttemptKind::MultipartComplete,
+            _ => AttemptKind::Whole,
+        },
+        _ => AttemptKind::Whole,
+    }
+}
+
+/// The operation a request with no [`scope`] counts under, by its method: the
+/// tier a provider bills it in. A listing sent without a scope reads as `get`.
+fn op_of(req: &HttpRequest) -> StoreOp {
+    match (req.method().as_str(), kind_of(req)) {
+        (_, AttemptKind::MultipartAbort) | ("PUT" | "POST", _) => StoreOp::Put,
+        ("HEAD", _) => StoreOp::Head,
+        ("DELETE", _) => StoreOp::Delete,
+        _ => StoreOp::Get,
     }
 }
 

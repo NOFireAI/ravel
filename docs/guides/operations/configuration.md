@@ -386,8 +386,10 @@ written beneath an existing key, which Ravel's key layout does not rule out.
 
 The store uses the same request and connect timeouts as `--store s3` and
 reports into the same store metrics (`ravel_store_calls_total`,
-`ravel_store_attempts_total` and the rest). One difference shows in them:
-Azure answers a suffix range with the whole blob, so a read of the last `n`
+`ravel_store_attempts_total` and the rest). Two differences show in them.
+The account check above is one request at each start, counted as one `get`
+attempt that belongs to no `get` call.
+Azure also answers a suffix range with the whole blob, so a read of the last `n`
 bytes of an object is two requests, a HEAD for the length and ETag and then a
 ranged GET conditional on that ETag. It counts one `get` call and two
 attempts, more only when the blob is replaced during the read, at most three

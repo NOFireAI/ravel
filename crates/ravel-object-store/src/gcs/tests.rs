@@ -10,8 +10,9 @@ use super::{GcsConfig, GcsStore, is_generation, list_client, store_authority};
 use crate::conformance::{Property, run_conformance_suite_with_seeder};
 use crate::s3::connector::{self, ObservedStoreTime, S3HttpConnector};
 use crate::{
-    GetRange, InstrumentedStore, ObjectStoreBackend, PageToken, Pin, PutMode, PutOptions,
-    RequestTally, StoreError, StoreMetrics, StoreOp, Version,
+    ATTEMPT_KIND_COUNT, AttemptKind, Count, GetRange, InstrumentedStore, ObjectStoreBackend,
+    OpBilledSnapshot, PageToken, Pin, PutMode, PutOptions, RequestTally, StoreError, StoreMetrics,
+    StoreOp, Version,
 };
 
 const BUCKET: &str = "ravel-fake";
@@ -283,8 +284,57 @@ async fn attempts_and_observed_store_time_are_recorded() {
     assert_eq!(fake.requests().len(), 8, "every attempt counted, no more");
 }
 
+/// The adapter's connector records the kind, the retries and the wire bytes.
+/// `cancelled` is the decorator's: without one it is not counted, not zero.
 #[tokio::test]
-async fn multipart_requests_are_not_counted() {
+async fn the_gcs_adapter_records_every_billed_count_but_cancelled() {
+    let fake = fake().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = GcsStore::with_metrics(fake.config(), Arc::clone(&metrics)).expect("store");
+    let billed = |op| metrics.snapshot().billed.op(op);
+    for op in StoreOp::ALL {
+        let counted = Count::Counted(0);
+        let nothing_yet = OpBilledSnapshot {
+            attempts_by_kind: [counted; ATTEMPT_KIND_COUNT],
+            retries: counted,
+            cancelled: Count::NotCounted,
+            wire_bytes_sent: counted,
+            wire_bytes_received: counted,
+        };
+        assert_eq!(billed(op), nothing_yet, "{op:?}");
+    }
+
+    fake.fail_next(503, 1);
+    let data = Bytes::from_static(b"value");
+    store
+        .put("b/k", data, PutOptions::default())
+        .await
+        .expect("put");
+    fake.fail_next(503, 1);
+    store.get("b/k", GetRange::Range(1, 4)).await.expect("get");
+    fake.fail_next(503, 2);
+    store.list("b/", None).await.expect("list");
+    store.head("b/k").await.expect("head");
+    store.delete("b/k").await.expect("delete");
+
+    let retries = StoreOp::ALL.map(|op| billed(op).retries.counted());
+    assert_eq!(retries, [1, 1, 0, 2, 0, 0].map(Some));
+    assert_eq!(
+        billed(StoreOp::Get).attempts(AttemptKind::Range),
+        Count::Counted(2)
+    );
+    assert_eq!(
+        billed(StoreOp::Head).attempts(AttemptKind::Whole),
+        Count::Counted(2)
+    );
+    assert_eq!(billed(StoreOp::Put).wire_bytes_sent, Count::Counted(10));
+    let received = |op| billed(op).wire_bytes_received.counted().expect("counted");
+    assert!(received(StoreOp::Get) >= 3, "the range");
+    assert!(received(StoreOp::List) > 0, "the page");
+}
+
+#[tokio::test]
+async fn multipart_requests_are_put_attempts_of_no_call() {
     let fake = fake().await;
     let metrics = Arc::new(StoreMetrics::default());
     let store = InstrumentedStore::with_metrics(
@@ -298,12 +348,18 @@ async fn multipart_requests_are_not_counted() {
         .expect("part");
     upload.complete().await.expect("complete");
     assert_eq!(fake.requests().len(), 3, "initiate, one part, complete");
+    let mut upload = store.put_multipart("m/aborted").await.expect("open");
+    upload.abort().await.expect("abort");
+    assert_eq!(fake.requests().len(), 5, "initiate, abort");
 
     let snapshot = metrics.snapshot();
     for op in StoreOp::ALL {
-        assert_eq!(snapshot.op(op).attempts, 0, "{op:?}");
+        let attempts = if op == StoreOp::Put { 5 } else { 0 };
+        assert_eq!(snapshot.op(op).attempts, attempts, "{op:?}");
         assert_eq!(snapshot.op(op).calls, 0, "{op:?}");
     }
+    let kinds = snapshot.billed.op(StoreOp::Put).attempts_by_kind;
+    assert_eq!(kinds, [0, 0, 2, 1, 1, 1].map(Count::Counted));
 }
 
 #[tokio::test]
