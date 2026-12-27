@@ -61,6 +61,7 @@ use crate::logs_pushdown::{
 };
 use crate::logs_scan::{
     CountIndexSource, LogsKeyIndexRoute, LogsScanExec, RowFilters, ScanExecutions,
+    SpeculativeBudget,
 };
 use crate::logs_schema::{logs_schema, logs_schema_with_declared};
 use crate::logs_stats_prune::prune_segments_by_stats;
@@ -108,6 +109,9 @@ pub struct LogsTableProvider {
     /// per-segment scan timeline (`SqlConfig::segment_timing`). `false` by
     /// default, installed with [`Self::with_segment_timing`].
     segment_timing: bool,
+    /// The speculative budget of every `LogsScanExec` this provider builds,
+    /// installed with [`Self::with_speculative_opens`]. `None` by default.
+    speculative: Option<SpeculativeBudget>,
     /// Whether [`Self::build_scan`] skips segments by declared-column
     /// statistics (ADR-2121 D1). Always `true` outside tests, which turn it
     /// off to compare against the unpruned scan.
@@ -168,6 +172,7 @@ impl LogsTableProvider {
             #[cfg(feature = "flight-sql")]
             distributed: None,
             segment_timing: false,
+            speculative: None,
             stats_pruning: true,
             contains_pushdown: true,
             row_filter_pushdown: true,
@@ -343,6 +348,15 @@ impl LogsTableProvider {
         self
     }
 
+    /// Start every logs scan a `LIMIT` can end early with at most `requests`
+    /// unplanned objects and `bytes` of their catalog sizes open at once
+    /// (ADR-5480 decision 4). 0 `requests`, like a provider without this call,
+    /// bounds nothing.
+    pub fn with_speculative_opens(mut self, requests: usize, bytes: u64) -> Self {
+        self.speculative = SpeculativeBudget::new(requests, bytes);
+        self
+    }
+
     /// Hand every `LogsScanExec` this provider builds the executor's record of
     /// scan executions, so a repeated scan alternates its publication
     /// direction (issue #3192). A builder method for the same reason
@@ -465,6 +479,7 @@ impl LogsTableProvider {
         let scan = scan
             .with_column_stats(self.column_stats.clone())
             .with_segment_timing(self.segment_timing)
+            .with_speculative_budget(self.speculative)
             .with_segments_pruned_by_stats(pruned_by_stats)
             .with_key_equals(Arc::new(pushdown.key_equals.clone()))
             .with_key_in(pushdown.key_in.clone().map(Arc::new))

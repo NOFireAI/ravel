@@ -3322,6 +3322,38 @@ pub struct SqlArgs {
     pub sql_spill_merge: SqlSpillMergeArgs,
 }
 
+/// The speculative budget of a limited logs scan, flattened into
+/// [`QueryArgs`] so that its own parse frame does not grow.
+#[derive(Debug, clap::Args)]
+pub struct LogsSpeculativeArgs {
+    /// How many objects a SQL `logs` scan that a `LIMIT` can end early holds
+    /// open at once, of those it opens without a plan pass, until it has read
+    /// one to its end (ADR-5480 decisions 4 and 5). When the limit is not full
+    /// by then, every waiting partition starts. 0 turns the budget off: every
+    /// partition opens an object at the start. A scan with no `LIMIT` and an
+    /// `ORDER BY ts LIMIT` are not affected. Read at startup only. Meaningful
+    /// only in a build with the `sql` feature; inert otherwise.
+    #[arg(
+        long = "logs-speculative-open-requests",
+        env = "RAVEL_LOGS_SPECULATIVE_OPEN_REQUESTS",
+        value_name = "COUNT",
+        default_value_t = ravel_query::DEFAULT_LOGS_SPECULATIVE_OPEN_REQUESTS
+    )]
+    pub logs_speculative_open_requests: usize,
+
+    /// How many bytes of objects, by their size in the catalog, the opens of
+    /// `--logs-speculative-open-requests` may hold together. An object larger
+    /// than this is opened when the scan holds no other. Read at startup only.
+    /// Meaningful only in a build with the `sql` feature; inert otherwise.
+    #[arg(
+        long = "logs-speculative-open-bytes",
+        env = "RAVEL_LOGS_SPECULATIVE_OPEN_BYTES",
+        value_name = "BYTES",
+        default_value_t = ravel_query::DEFAULT_LOGS_SPECULATIVE_OPEN_BYTES
+    )]
+    pub logs_speculative_open_bytes: u64,
+}
+
 /// The read path: logs fetch policy, request fan-out and per-query series,
 /// sample and segment limits.
 #[derive(Debug, clap::Args)]
@@ -3451,6 +3483,9 @@ pub struct QueryArgs {
         action = clap::ArgAction::Set,
     )]
     pub logs_wanted_bytes_reads: bool,
+
+    #[command(flatten)]
+    pub logs_speculative: LogsSpeculativeArgs,
 
     /// Path to a TOML `StoreCostProfile` (ADR-0996 decision 1): this
     /// deployment's object-store prices, in integer nanodollars per request
@@ -5792,6 +5827,12 @@ pub struct QueryBudgets {
     /// Reaches `EngineConfig::logs_wanted_bytes_reads` and from there
     /// `LogSegmentFetcher::with_wanted_bytes_reads`.
     pub logs_wanted_bytes_reads: bool,
+    /// `--logs-speculative-open-requests` (ADR-5480 decision 4). Reaches
+    /// `EngineConfig::logs_speculative_open_requests`.
+    pub logs_speculative_open_requests: usize,
+    /// `--logs-speculative-open-bytes` (ADR-5480 decision 4). Reaches
+    /// `EngineConfig::logs_speculative_open_bytes`.
+    pub logs_speculative_open_bytes: u64,
     /// The active store cost profile (ADR-0996 decision 1), from
     /// `--store-cost-profile` or the reference profile. Read by the cost-based
     /// rate derivation and, as `EngineConfig::logs_wanted_request_cost`, by the
@@ -5900,6 +5941,8 @@ impl Default for QueryBudgets {
             logs_fetch_policy: ravel_query::LogsFetchPolicy::default(),
             logs_fetch_policy_source: LOGS_FETCH_POLICY_SOURCE_DEFAULT,
             logs_wanted_bytes_reads: false,
+            logs_speculative_open_requests: ravel_query::DEFAULT_LOGS_SPECULATIVE_OPEN_REQUESTS,
+            logs_speculative_open_bytes: ravel_query::DEFAULT_LOGS_SPECULATIVE_OPEN_BYTES,
             store_cost_profile: StoreCostProfile::reference(),
             logs_max_fetch_run_bytes: ravel_query::DEFAULT_LOG_MAX_FETCH_RUN_BYTES,
             cache_admission: ravel_query::CacheAdmission::All,
@@ -6010,6 +6053,8 @@ impl QueryBudgets {
             logs_projection_break_even_bytes: resolved.projection_break_even_bytes,
             logs_fetch_policy: self.logs_fetch_policy,
             logs_wanted_bytes_reads: self.logs_wanted_bytes_reads,
+            logs_speculative_open_requests: self.logs_speculative_open_requests,
+            logs_speculative_open_bytes: self.logs_speculative_open_bytes,
             logs_wanted_request_cost: Some(ravel_query::RequestCost::of_profile(
                 &self.store_cost_profile,
                 resolved.request_cost_bytes,
@@ -10154,6 +10199,11 @@ impl Cli {
             logs_fetch_policy: logs_fetch_policy.policy(),
             logs_fetch_policy_source,
             logs_wanted_bytes_reads: self.query.logs_wanted_bytes_reads,
+            logs_speculative_open_requests: self
+                .query
+                .logs_speculative
+                .logs_speculative_open_requests,
+            logs_speculative_open_bytes: self.query.logs_speculative.logs_speculative_open_bytes,
             store_cost_profile: self.resolve_store_cost_profile()?,
             logs_max_fetch_run_bytes: self.query.logs_max_fetch_run_bytes,
             cache_admission: self.cache.cache_admit.admission(),
@@ -20286,6 +20336,34 @@ mod tests {
             assert_eq!(stamp_from(&cli).wanted_bytes_reads, on, "{args:?}");
         }
         assert!(!QueryBudgets::default().logs_wanted_bytes_reads);
+    }
+
+    /// The speculative budget's two flags default to 8 opens and 64 MiB, take
+    /// a 0 request count, and reach the engine config `build_sql_state` reads.
+    #[test]
+    fn logs_speculative_open_flags_reach_the_engine_config() {
+        for (args, expected) in [
+            (&["ravel-server"][..], (8, 64 << 20)),
+            (
+                &["ravel-server", "--logs-speculative-open-requests", "0"],
+                (0, 64 << 20),
+            ),
+            (
+                &["ravel-server", "--logs-speculative-open-bytes", "1000"],
+                (8, 1000),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).expect("flag parses");
+            let engine = engine_from(&cli);
+            assert_eq!(
+                (
+                    engine.logs_speculative_open_requests,
+                    engine.logs_speculative_open_bytes
+                ),
+                expected,
+                "{args:?}"
+            );
+        }
     }
 
     /// ADR-0996 decision 2: a zero fetch bound is refused AT SERVER CONFIG
