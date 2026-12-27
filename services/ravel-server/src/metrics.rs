@@ -11,11 +11,13 @@
 //! # Label allowlist
 //!
 //! [`Label`] is the only way to attach a label to a rendered sample, and it
-//! renders exactly twenty-nine label keys:
+//! renders exactly thirty label keys (a build with the `agents` feature adds
+//! `list` and `cap`):
 //! `tenant_hash`, `signal`, `mode`, `op`, `error_kind`, `workload_class`,
 //! `level`, `reason`, `shard`, `cache`, `tier`, `intent`, `kind`, `outcome`,
 //! `allocator`, `stat`, `component`, `class`, `carrier`, `gate`, `site`,
-//! `worker`, `family`, `variant`, `phase`, `source`, `cause`, `stage`, and `ack_mode` (ADR-0044 section 4; `reason` added by ADR-0051 section 6 for the
+//! `worker`, `family`, `variant`, `phase`, `source`, `cause`, `stage`,
+//! `ack_mode`, and `task` (ADR-0044 section 4; `reason` added by ADR-0051 section 6 for the
 //! admission-rejection family and reused by ADR-0059 section 2 for the scrub
 //! seal-divergence family, `shard` added by ADR-1692 decision 2 as the ninth
 //! key for the per-shard ingest-skew family, `cache` to split the read-cache
@@ -24,7 +26,8 @@
 //! configured, `intent` to split the fetcher cache's RAM-tier hits and
 //! served bytes by the access intent the lookup carried (ADR-3072 decision
 //! 3a), `kind` added by ADR-0065 decision 4 to split the maintenance
-//! merge-memory gauge into its transient and total high-water marks,
+//! merge-memory gauge into its transient and total high-water marks and
+//! reused by ADR-5559 decision 2 for the object-store attempts counter,
 //! `outcome` added by #532 to split the alert-tick family by how one
 //! evaluation tick ended, `allocator`/`stat` added by #1170 for the process
 //! allocator gauges, `component` added by ADR-1170 decision 4 to split the
@@ -43,7 +46,7 @@
 //! issue #3653 for the provisioning read-failure counter, and `stage` added by
 //! issue #4819 for the PromQL stage histogram, and `ack_mode` added by ADR-5479
 //! decision 2 for the acknowledgement counter, and `task` added by ADR-5559
-//! decision 1 for the per-operation store families). The keys come from
+//! decision 1 for the per-operation store counters). The keys come from
 //! sixty-seven `Label` variants, seventy in a `sql` build (`DdlKind`,
 //! `DdlOutcome` and `DdlPhase`) and seventy-one in a `flight-sql` build,
 //! which enables `sql`, because some variants share a
@@ -1266,8 +1269,8 @@ impl Default for StoreFamilySnapshot {
     }
 }
 
-/// The kinds a request of `op` can have, the `kind` values
-/// `ravel_store_attempts_total` renders for it.
+/// The kinds a request of `op` can have, which `ravel_store_attempts_total`
+/// renders from zero.
 fn attempt_kinds(op: StoreOp) -> &'static [AttemptKind] {
     match op {
         StoreOp::Get => &[AttemptKind::Whole, AttemptKind::Range],
@@ -1293,6 +1296,16 @@ fn attempts_of_kind(row: &StoreTaskOpSnapshot, kind: AttemptKind) -> u64 {
         (Count::NotCounted, AttemptKind::Whole) => row.counts.attempts,
         (Count::NotCounted, _) => 0,
     }
+}
+
+/// The `ravel_store_attempts_total` samples of `row`: the kinds its operation
+/// can have, zeros included, and any other kind with a count, so that an
+/// attempt recorded under an unexpected kind still shows in the sum.
+fn rendered_attempts(row: &StoreTaskOpSnapshot) -> impl Iterator<Item = (AttemptKind, u64)> {
+    AttemptKind::ALL
+        .into_iter()
+        .map(|kind| (kind, attempts_of_kind(row, kind)))
+        .filter(|(kind, n)| *n > 0 || attempt_kinds(row.op).contains(kind))
 }
 
 /// One counter family with one sample per row, except the rows `value` has no
@@ -1337,7 +1350,8 @@ fn render_store_family(out: &mut String, mode: Mode, snapshot: &StoreFamilySnaps
         "Billed HTTP requests, by operation, issuing task and request kind (issue \
          #928). The kinds are whole and range for get; whole, multipart_create, \
          multipart_part, multipart_complete and multipart_abort for put; whole \
-         for every other operation. Summed over task and kind, >= \
+         for every other operation. Any other kind is rendered only once it has a \
+         count. Summed over task and kind, >= \
          ravel_store_calls_total when every store the call counter sees shares \
          this metrics handle, which the server wires up: the base S3 store and \
          every per-tenant KMS-routed store record attempts into one block. \
@@ -1348,7 +1362,7 @@ fn render_store_family(out: &mut String, mode: Mode, snapshot: &StoreFamilySnaps
         "counter",
     );
     for row in &snapshot.rows {
-        for &kind in attempt_kinds(row.op) {
+        for (kind, attempts) in rendered_attempts(row) {
             write_sample(
                 out,
                 "ravel_store_attempts_total",
@@ -1358,7 +1372,7 @@ fn render_store_family(out: &mut String, mode: Mode, snapshot: &StoreFamilySnaps
                     Label::StoreTask(row.task),
                     Label::AttemptKind(kind),
                 ],
-                attempts_of_kind(row, kind),
+                attempts,
             );
         }
     }
@@ -1442,12 +1456,22 @@ fn render_store_family(out: &mut String, mode: Mode, snapshot: &StoreFamilySnaps
     write_header(
         out,
         "ravel_store_latency_seconds",
-        "Object-store call latency, by operation and issuing task.",
+        "Object-store call latency, by operation.",
         "histogram",
     );
-    for row in &snapshot.rows {
-        let labels = store_labels(mode, row);
-        let cumulative = cumulative_buckets(&row.counts.latency_micros_buckets);
+    // Summed over task: a histogram per task would multiply the series by the
+    // number of tasks, and ADR-5559 decision 2 does not list this family.
+    for op in StoreOp::ALL {
+        let labels = [Label::Mode(mode), Label::Op(op)];
+        let mut buckets = [0u64; LATENCY_BUCKET_COUNT];
+        let mut nanos_total = 0;
+        for row in snapshot.rows.iter().filter(|row| row.op == op) {
+            for (total, n) in buckets.iter_mut().zip(&row.counts.latency_micros_buckets) {
+                *total += n;
+            }
+            nanos_total += row.counts.latency_nanos_total;
+        }
+        let cumulative = cumulative_buckets(&buckets);
         for (i, count) in cumulative.iter().enumerate() {
             write_histogram_bucket(
                 out,
@@ -1461,7 +1485,7 @@ fn render_store_family(out: &mut String, mode: Mode, snapshot: &StoreFamilySnaps
             out,
             "ravel_store_latency_seconds_sum",
             &labels,
-            row.counts.latency_nanos_total as f64 / 1_000_000_000.0,
+            nanos_total as f64 / 1_000_000_000.0,
         );
         // `_count` must equal the `+Inf` bucket, so it is read from the same
         // cumulative array rather than from `counts.calls`. A task snapshot
@@ -12791,9 +12815,9 @@ mod tests {
             .expect("a row per task and operation")
     }
 
-    /// Every `ravel_store_*` line of one task and operation, histogram buckets
-    /// apart, exactly: each count under its own family, the retries and wire
-    /// bytes a store records, and only the two kinds a get can have.
+    /// Every `ravel_store_*` line of one task and operation, exactly: each
+    /// count under its own family, the retries and wire bytes a store records,
+    /// only the two kinds a get can have, and no latency series.
     #[test]
     fn store_family_renders_the_exact_lines_of_one_task_and_op() {
         let mut body = String::new();
@@ -12801,7 +12825,6 @@ mod tests {
         let scan_get: Vec<&str> = body
             .lines()
             .filter(|line| line.contains("op=\"get\",task=\"scan\""))
-            .filter(|line| !line.contains("_bucket{"))
             .filter(|line| !line.contains("error_kind") || line.contains("not_found"))
             .collect();
         let labels = "mode=\"all\",op=\"get\",task=\"scan\"";
@@ -12818,11 +12841,118 @@ mod tests {
                 format!("ravel_store_ok_total{{{labels}}} 5"),
                 format!("ravel_store_errors_total{{{labels},error_kind=\"not_found\"}} 2"),
                 format!("ravel_store_bytes_total{{{labels}}} 4096"),
-                format!("ravel_store_latency_seconds_sum{{{labels}}} 0.0009"),
-                format!("ravel_store_latency_seconds_count{{{labels}}} 7"),
             ],
             "{body}"
         );
+    }
+
+    /// The latency histogram has one series set per operation, with no `task`
+    /// label, and its buckets, sum and count are the sums over task: here of a
+    /// tagged and an unattributed row whose figures differ.
+    #[test]
+    fn store_latency_renders_by_op_as_the_sum_over_task() {
+        let mut snapshot = populated_store_snapshot();
+        let row = store_row(&mut snapshot, StoreTask::Unattributed, StoreOp::Get);
+        row.counts.calls = 11;
+        row.counts.latency_micros_buckets[0] = 1;
+        row.counts.latency_micros_buckets[LATENCY_BUCKET_COUNT - 1] = 10;
+        row.counts.latency_nanos_total = 60_000_000_000;
+        let mut body = String::new();
+        render_store_family(&mut body, Mode::All, &snapshot);
+
+        let mut expected = Vec::new();
+        for op in StoreOp::ALL {
+            // Scan has 3 and 4 calls in the first and third bucket, and the
+            // unattributed row 1 and 10 in the first and the overflow bucket.
+            let (cumulative, sum) = if op == StoreOp::Get {
+                ([4, 4, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 18], "60.0009")
+            } else {
+                ([0; LATENCY_BUCKET_COUNT], "0")
+            };
+            let labels = format!("mode=\"all\",op=\"{}\"", op.name());
+            for (i, count) in cumulative.iter().enumerate() {
+                expected.push(format!(
+                    "ravel_store_latency_seconds_bucket{{{labels},le=\"{}\"}} {count}",
+                    bucket_le(i)
+                ));
+            }
+            expected.push(format!("ravel_store_latency_seconds_sum{{{labels}}} {sum}"));
+            expected.push(format!(
+                "ravel_store_latency_seconds_count{{{labels}}} {}",
+                cumulative[LATENCY_BUCKET_COUNT - 1]
+            ));
+        }
+        let rendered: Vec<&str> = body
+            .lines()
+            .filter(|line| line.starts_with("ravel_store_latency_seconds"))
+            .collect();
+        assert_eq!(rendered, expected);
+    }
+
+    /// An attempt counted under a kind its operation cannot have is rendered
+    /// beside the operation's own kinds, so the rendered kinds still sum to the
+    /// attempts; the unexpected kinds with no count stay absent.
+    #[test]
+    fn store_attempts_of_an_unexpected_kind_are_rendered_and_summed() {
+        let mut snapshot = StoreFamilySnapshot::default();
+        for (task, op, by_kind) in [
+            (StoreTask::Scan, StoreOp::Get, [3, 0, 0, 5, 0, 0]),
+            (StoreTask::Fold, StoreOp::Put, [1, 7, 0, 0, 0, 0]),
+            (StoreTask::Control, StoreOp::Head, [0, 0, 0, 0, 0, 9]),
+        ] {
+            let row = store_row(&mut snapshot, task, op);
+            row.counts.attempts = by_kind.iter().sum();
+            row.billed.attempts_by_kind = by_kind.map(Count::Counted);
+        }
+        let mut body = String::new();
+        render_store_family(&mut body, Mode::All, &snapshot);
+        let samples = family_samples(&body, "ravel_store_attempts_total");
+        for (task, op, expected) in [
+            (
+                "scan",
+                "get",
+                &[("whole", 3), ("range", 0), ("multipart_part", 5)][..],
+            ),
+            (
+                "fold",
+                "put",
+                &[
+                    ("whole", 1),
+                    ("range", 7),
+                    ("multipart_create", 0),
+                    ("multipart_part", 0),
+                    ("multipart_complete", 0),
+                    ("multipart_abort", 0),
+                ][..],
+            ),
+            (
+                "control",
+                "head",
+                &[("whole", 0), ("multipart_abort", 9)][..],
+            ),
+        ] {
+            let prefix = format!(
+                "ravel_store_attempts_total{{mode=\"all\",op=\"{op}\",task=\"{task}\",kind=\""
+            );
+            let rendered: Vec<(&str, u64)> = samples
+                .iter()
+                .filter_map(|line| line.strip_prefix(&prefix)?.split_once("\"} "))
+                .map(|(kind, value)| (kind, value.parse().expect("an integer")))
+                .collect();
+            assert_eq!(rendered, expected, "{prefix}");
+        }
+        for row in &snapshot.rows {
+            let labels = format!("op=\"{}\",task=\"{}\"", row.op.name(), row.task.name());
+            let sum: u64 = samples
+                .iter()
+                .filter(|line| line.contains(&labels))
+                .map(|line| {
+                    let (_, value) = line.rsplit_once(' ').expect("a value");
+                    value.parse::<u64>().expect("an integer")
+                })
+                .sum();
+            assert_eq!(sum, row.counts.attempts, "{labels}");
+        }
     }
 
     /// A count that reads [`Count::NotCounted`] has no sample, whatever the
@@ -12871,8 +13001,8 @@ mod tests {
         }
     }
 
-    /// The `kind` values rendered per operation are the ones it can have, for
-    /// every task, and they sum to the row's attempts whether or not the store
+    /// With no attempt of another kind, the `kind` values rendered per
+    /// operation are the ones it can have, for every task, and they sum to the row's attempts whether or not the store
     /// splits them by kind.
     #[test]
     fn store_attempts_render_the_kinds_each_op_can_have() {
@@ -13256,14 +13386,12 @@ mod tests {
             "missing bytes sample:\n{body}"
         );
         assert!(
-            body.contains(
-                "ravel_store_latency_seconds_count{mode=\"all\",op=\"get\",task=\"scan\"} 7"
-            ),
+            body.contains("ravel_store_latency_seconds_count{mode=\"all\",op=\"get\"} 7"),
             "missing histogram count sample:\n{body}"
         );
         assert!(
             body.contains(
-                "ravel_store_latency_seconds_bucket{mode=\"all\",op=\"get\",task=\"scan\",le=\"+Inf\"} 7"
+                "ravel_store_latency_seconds_bucket{mode=\"all\",op=\"get\",le=\"+Inf\"} 7"
             ),
             "overflow bucket must equal the count:\n{body}"
         );
@@ -18161,7 +18289,7 @@ mod tests {
         );
         assert!(
             body.contains(
-                "ravel_store_latency_seconds_bucket{mode=\"maintain\",op=\"get\",task=\"unattributed\",le=\"+Inf\"} 0"
+                "ravel_store_latency_seconds_bucket{mode=\"maintain\",op=\"get\",le=\"+Inf\"} 0"
             ),
             "zero histogram must still render every bucket:\n{body}"
         );
