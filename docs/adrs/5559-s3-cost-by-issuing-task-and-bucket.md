@@ -132,12 +132,20 @@ that matches a series exactly needs `sum by`. The changelog says so.
 A call counts when it is issued. `record_s3_request`'s doc and its catalog
 callers are brought to that rule (#3976).
 
-### 3. Ingest PUTs carry their flush reason
+### 3. Ingest PUTs carry their flush trigger
 
-Data PUTs under task `ingest` are also counted by `signal` and flush reason:
-timer, size, pressure, strict waiter, shutdown. No reason is counted in the
-tree today, and two parked review rows (timer-driven and size-driven PUTs)
-cannot be ranked without it. There is no tenant label on `/metrics`; the
+Flushes are counted today by what opened them: `/metrics` has one
+`ravel_ingest_flushes_by_*_total` family each for size, age, adaptive age,
+age floor and arrival, by signal, from the `FlushTrigger` enum, whose sixth
+value is `manual`. That is a count of flushes opened, including ones later
+abandoned. It is not a count of PUTs or of bytes.
+
+Data PUTs under task `ingest` are also counted, with their wire bytes, by
+`signal` and by the `FlushTrigger` of the flush that issued them. The three
+age triggers are the timer-driven PUTs of the review, `arrival` is a strict
+write, and `manual` covers an explicit flush and the shutdown drain, as the
+enum has it. Two parked review rows (timer-driven and size-driven PUTs)
+cannot be ranked without this. There is no tenant label on `/metrics`; the
 per-tenant split is in the ledger report of a run.
 
 ### 4. Worker reads keep their phase
@@ -287,7 +295,8 @@ Predicted crates in brackets. Tasks in one crate are separate waves.
   reachability test: one write, one compaction, one retention pass and one
   query through the server, with `unattributed` at zero. [`ravel-server`;
   queues behind #5479, #5480 and #5329]
-- **L3, flush reason** (low, after L1). [`ravel-ingest`]
+- **L3, PUTs by flush trigger** (low, after L2: the counter is rendered in
+  `ravel-server`). [`ravel-ingest`, `ravel-server`]
 - **L4, harness tag, per-receipt comparison, blocking bands** (low, after
   L1). [`ravel-bench`, `scripts/bench-s3-compare.py`, `bench-s3.yml`]
 - **L5, worker phases and the reconciliation fixture** (medium, after L2;
