@@ -7,7 +7,7 @@ usage:
   retention_drill.py clock   --step S --process P --url U --offset SECONDS
   retention_drill.py scrape  --url U --out F [--after-pass SECONDS | --after-fold SECONDS]
   retention_drill.py tenant  --keys F [--not HASH]
-  retention_drill.py measure --leg walk|corrected|walk-fold --run DIR --phases "P ..."
+  retention_drill.py measure --leg LEG --run DIR --phases "P ..."
   retention_drill.py clocks  --run DIR --want "STEP:PROCESS,... ..." --tolerance S
   retention_drill.py alert   --run DIR --rules F --name ALERT --scrapes "NAME ..."
 
@@ -29,6 +29,7 @@ alert    the same for the shipped alert, and its figure alert-scrapes.
 import argparse
 import email.utils
 import http.client
+import json
 import re
 import sys
 import time
@@ -46,6 +47,23 @@ PASS_FAILED = "maintenance: retention/compaction pass failed"
 # sweep each log their failure with these words.
 SWEEP_FAILED = "sweep pass failed"
 SWEEP_DONE = "maintenance: sweep pass complete"
+# services/ravel-server/src/maintain.rs: the other lines that say the loop left
+# out a cycle, a tenant, a signal, a shard's scope or a compaction.
+MAINTAIN_FAILED = (
+    "maintenance: loop task panicked",
+    "maintenance: loop task died",
+    "maintenance: tenant discovery failed",
+    "maintenance: legal hold refresh failed",
+    "maintenance: shard_count provisioning check failed",
+    "maintenance: shard-generation history read failed",
+    "maintenance: retention window read failed",
+    "maintenance: hour listing for a shard scanned elsewhere failed",
+    "maintenance: compaction conservation gate aborted a publish",
+    "maintenance: compaction claim renewal failed",
+    "maintenance: query-audit retention sweep failed",
+    "maintenance: query-audit compaction pass failed",
+    "maintenance: query-audit input-cleanup sweep failed",
+)
 FOLD_DONE = "catalog fold complete"
 # services/ravel-server/src/fold.rs: a tenant's fold failed, the cycle failed
 # before any tenant, the loop panicked or died; compat.rs fold_compat_gate: the
@@ -56,6 +74,10 @@ FOLD_FAILED = (
     "catalog fold: loop task",
     "catalog fold refused",
 )
+# crates/ravel-maintain/src/publish.rs: stage_count_index logs the first when
+# put_index answers an error, note_publication the second for the output.
+INDEX_PUT_FAILED = "count index PUT failed"
+UNINDEXED = "count index not published; the compaction record is published without it"
 KINDS = ("commit-records", "compaction-records", "data-objects", "parts")
 
 
@@ -193,6 +215,11 @@ def ending(listing, hash_, name):
     return {k for k in listing if k.startswith("t/%s/l/" % hash_) and k.endswith("/" + name)}
 
 
+def indexes(listing):
+    """The keys under any tenant's and signal's cidx/ prefix, .cidx or not."""
+    return {k for k in listing if re.match(r"t/[0-9a-f]{32}/[^/]+/cidx/", k)}
+
+
 def bucket_of(key):
     """(shard, hour) of a key under c/, l1/ or maint/unn/, or None."""
     m = re.fullmatch(r"t/[0-9a-f]{32}/l/(?:c|l1|maint/unn)/(\d+)/([^/]+)/[^/]+", key)
@@ -277,11 +304,16 @@ def measure(leg, run, phases):
     def held():
         return read(run + "/held.hash").strip()
 
+    index_leg = leg in ("walk-index", "corrected-index")
+
     def expiring():
-        return of_kind(keys(run, "expiring"), plain())
+        return of_kind(keys(run, "phase-index-built" if index_leg else "expiring"), plain())
 
     def kept():
-        return of_kind(keys(run, "phase-old"), plain()) - expiring()
+        # In a leg with an index the log that outlives the drill is written
+        # after the first retention step, between these two listings.
+        before, after = ("expiry", "kept") if index_leg else ("expiring", "phase-old")
+        return of_kind(keys(run, after), plain()) - of_kind(keys(run, before), plain())
 
     def gone(base, name):
         return base - keys(run, name)
@@ -310,25 +342,56 @@ def measure(leg, run, phases):
         # pinned-query window has its own field, so past the horizon the rest
         # is SweptPartial (crates/ravel-maintain/src/scan.rs, the match on
         # RetentionOutcome). A bucket blocked by a catalog HEAD is also in
-        # `retired` and has no field in this line; the walk leg runs with
-        # --disable-fold, so there is no HEAD to block one. The walk-fold leg
+        # `retired` and has no field in this line; the legs that
+        # use this figure run with --disable-fold, so no HEAD blocks one. The walk-fold leg
         # has a HEAD and does not use this figure: see emptied and unaccounted.
-        lines = [f for f, _ in log_lines(run, "refused", PASS_DONE) if f.get("tenant") == plain()]
+        lines = [f for f, _ in log_lines(run, refused, PASS_DONE) if f.get("tenant") == plain()]
         if not lines:
-            raise Missing("refused.log has no completed pass of tenant %s" % plain())
+            raise Missing("%s.log has no completed pass of tenant %s" % (refused, plain()))
         retired = sum(int(f["retired"]) for f in lines)
         blocked = sum(int(f["blocked_by_pinned_window"]) for f in lines)
-        before = ending(keys(run, "phase-old-retention"), plain(), "retire.tmb")
-        return retired - blocked - len(gone(before, "phase-upgrade-refused"))
+        before = ending(keys(run, "horizon" if index_leg else "phase-old-retention"), plain(), "retire.tmb")
+        return retired - blocked - len(gone(before, end))
 
     def failed(names):
-        return sum(len(log_lines(run, n, m)) for n in names for m in (PASS_FAILED, SWEEP_FAILED, *FOLD_FAILED))
+        messages = (PASS_FAILED, SWEEP_FAILED, *MAINTAIN_FAILED, *FOLD_FAILED)
+        lines = [s for n in names for s in read("%s/%s.log" % (run, n)).splitlines()]
+        return len([s for s in lines if any(m in s for m in messages)])
 
     def swept_units(name):
         # A sweep that fails before its cidx/ LIST counts no refusal, so a
         # refusal count of 0 means nothing unless every shard's sweep finished.
         lines = log_lines(run, name, SWEEP_DONE)
         return len({(f.get("tenant"), f.get("shard")) for f, _ in lines if f.get("signal") == "Logs"})
+
+    def active(family):
+        """The version `ravel-cli compat status --json` shows as active
+        (services/ravel-cli/src/compat.rs render_snapshot)."""
+        got = [f["active_write_version"] for f in json.loads(read(run + "/compat"))["families"] if f["family"] == family]
+        if len(got) != 1:
+            raise Missing("sys/compat lists family %s %d times" % (family, len(got)))
+        return got[0]
+
+    # The inert phase. What it added is counted from the listings around it,
+    # and the refused PUT from the lines of the build under test.
+
+    def added(what):
+        new = of_kind(keys(run, "phase-inert"), plain()) - of_kind(keys(run, "phase-upgrade-refused"), plain())
+        return len([k for k in new if kind(k) == what])
+
+    def compacted(process):
+        lines = [f for f, _ in log_lines(run, process, PASS_DONE) if f.get("tenant") == plain()]
+        if not lines:
+            raise Missing("%s.log has no completed pass of tenant %s" % (process, plain()))
+        return sum(int(f["compacted"]) for f in lines if f.get("signal") == "Logs")
+
+    def index_puts_refused(process):
+        prefix = " key=t/%s/l/cidx/" % plain()
+        return len([s for _, s in log_lines(run, process, INDEX_PUT_FAILED) if prefix in s and "access denied" in s])
+
+    def unindexed(process):
+        lines = [f for f, _ in log_lines(run, process, UNINDEXED)]
+        return len([f for f in lines if f.get("signal") == "Logs" and f.get("reason") == "put_failed"])
 
     # walk-fold. Source of each: the listings (emptied, blocked_deleted,
     # blocked_markers), the HEAD readings (named, head_buckets, parts_left), the
@@ -351,8 +414,9 @@ def measure(leg, run, phases):
         """Expired buckets the first pass of a process left alone for a reason
         its line does not name. `retired` counts every expired bucket, whatever
         came of it; one held by the pinned-query window has a field, and one
-        swept has lost its objects. Past the protection horizon what is left is
-        blocked by HEAD, named or unreadable."""
+        swept has lost its objects. Past the protection horizon what is left was
+        blocked by HEAD, named or unreadable, or swept in part. This count does
+        not tell the two apart; the marker and listing rows do."""
         first = {}
         for f, _ in log_lines(run, process, PASS_DONE):
             if f.get("tenant") == plain() and f.get("signal") == "Logs":
@@ -389,12 +453,26 @@ def measure(leg, run, phases):
         return len([k for k in keys(run, listing) for h in (plain(), held()) if k.startswith("t/%s/%s" % (h, rest))])
 
     fold = leg == "walk-fold"
+    # The process whose pass is refused the LIST past the pinned-query window.
+    refused = "window" if index_leg else "refused"
     figures = {"admin-calls": lambda: admin_calls(read_steps(run))[0]}
     figures["admin-calls-after-jump"] = lambda: admin_calls(read_steps(run))[1]
     for what in KINDS:
         figures["fixture-" + what] = lambda what=what: len([k for k in expiring() if kind(k) == what])
     figures["fixture-kept"] = lambda: len(kept())
     figures["fixture-held"] = lambda: len(of_kind(keys(run, "written"), held()))
+    if index_leg or leg == "walk":
+        for family in ("compaction-record", "rewrite-record", "didx"):
+            figures["active-" + family] = lambda family=family: active(family)
+    if index_leg:
+        figures["index-objects"] = lambda: len(indexes(keys(run, "phase-index-built")))
+    if leg == "walk":
+        for what in ("commit-records", "compaction-records", "parts"):
+            figures["inert-" + what] = lambda what=what: added(what)
+        figures["inert-compacted"] = lambda: compacted("inert")
+        figures["inert-index-puts-refused"] = lambda: index_puts_refused("inert")
+        figures["inert-unindexed-outputs"] = lambda: unindexed("inert")
+        figures["inert-index-objects"] = lambda: len(indexes(keys(run, "phase-inert")))
     if fold:
         figures["head-exists"] = lambda: under("phase-old", "catalog/l/HEAD")
         figures["head-names-expiring"] = lambda: len(named("old.plain", plain()) & expiring())
@@ -407,22 +485,31 @@ def measure(leg, run, phases):
     last = "phase-" + phases[-1]
     figures["kept-deleted"] = lambda: len(gone(kept(), last))
 
-    end = {"walk": "phase-upgrade-refused", "walk-fold": "phase-head-blocked"}.get(leg, "phase-corrected")
+    end = {
+        "walk": "phase-upgrade-refused",
+        "walk-fold": "phase-head-blocked",
+        "walk-index": "phase-index-refused",
+    }.get(leg, "phase-corrected")
     for what in KINDS:
         figures["deleted-" + what] = lambda what=what: deleted(end, what)
-    if leg != "corrected":
-        figures["old-denied-units"] = denied_units
-        figures["old-deleted"] = lambda: len(gone(expiring(), "phase-old-retention"))
+    if end != "phase-corrected":
+        if index_leg:
+            figures["refused-index-objects"] = lambda: len(indexes(keys(run, "phase-index-built")) & keys(run, end))
+        else:
+            figures["old-denied-units"] = denied_units
+            figures["old-deleted"] = lambda: len(gone(expiring(), "phase-old-retention"))
         figures["refused-tombstones"] = lambda: left(end, "retire.tmb")
         figures["refused-markers"] = lambda: left(end, "retire.unn")
         if not fold:
             figures["refused-swept-partial"] = swept_partial
         for site in ("retention", "sweep"):
             figures["refusals-" + site] = lambda site=site: (
-                refusals(run, "refused.after", site) - refusals(run, "refused.before", site)
+                refusals(run, refused + ".after", site) - refusals(run, refused + ".before", site)
             )
             figures["returns-refusals-" + site] = lambda site=site: refusals(run, "returns.after", site)
-        final, new = "phase-access-returns", ("refused", "returns")
+        final, new = "phase-access-returns", ("refused", "inert", "returns")
+        if index_leg:
+            new = ("index-build", "expiry", "horizon", "window", "returns")
         if fold:
             new = ("refused", "blocked", "blocked-window", "returns")
             figures["upgrade-head-buckets"] = lambda: len(head_buckets("upgrade.plain"))
@@ -442,10 +529,14 @@ def measure(leg, run, phases):
             figures["catalog-parts-left"] = lambda: parts_left(readings, final)
     else:
         final, new = end, ("expiry", "horizon", "window")
+        if index_leg:
+            new = ("index-build", *new)
         for site in ("retention", "sweep"):
             figures["refusals-" + site] = lambda site=site: sum(refusals(run, n + ".after", site) for n in new)
     figures["end-tombstones"] = lambda: left(final, "retire.tmb")
     figures["end-markers"] = lambda: left(final, "retire.unn")
+    if index_leg:
+        figures["end-index-objects"] = lambda: len(indexes(keys(run, final)))
     figures["new-failed-passes"] = lambda: failed(new)
     figures["new-sweeps-complete"] = lambda: swept_units(new[-1])
 
