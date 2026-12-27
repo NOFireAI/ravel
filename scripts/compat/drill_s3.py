@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
-"""Minimal SigV4 S3 client for the released-binary fence drill, standard
-library only: create a bucket, list every key of a bucket with its
-LastModified, and read the 16-byte trailer of a data object.
+"""Minimal SigV4 S3 client for the compat drills, standard library only:
+create a bucket, list every key of a bucket with its LastModified, read the
+16-byte trailer of a data object, and ask whether the store allows one call.
 
 usage:
   drill_s3.py mb BUCKET
   drill_s3.py ls BUCKET [PREFIX]    # one line per key: "<key>\t<LastModified>\t<size>"
   drill_s3.py trailer BUCKET KEY    # "<key>\t<magic>\t<version>\t<signal>"
   drill_s3.py trailer-file PATH     # the same, for a local file
+  drill_s3.py probe list|get|put|delete BUCKET KEY
+                                    # one call; KEY is the prefix of a list,
+                                    # "" for the whole bucket
+
+probe prints one outcome and exits 0 whichever it is:
+  allowed            the call succeeded, and a list returned a key
+  denied             403 with the code AccessDenied
+  empty              the list succeeded and returned no key
+  error <what>       anything else, a 403 with another code included
 
 Reads S3_ENDPOINT (http://host:port), AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
 and AWS_REGION (default us-east-1). Path-style requests only. A listing that
@@ -133,6 +142,26 @@ def trailer(bucket, key):
     print(trailer_line(key, tail))
 
 
+def probe(op, bucket, key):
+    try:
+        if op == "list":
+            query = {"list-type": "2", "max-keys": "1"}
+            if key:
+                query["prefix"] = key
+            root = ET.fromstring(request("GET", bucket, query))
+            return "allowed" if root.find(NS + "Contents") is not None else "empty"
+        request(op.upper(), bucket, {}, body=b"probe" if op == "put" else b"", key=key)
+        return "allowed"
+    except urllib.error.HTTPError as e:
+        try:
+            code = ET.fromstring(e.read()).findtext("Code")
+        except ET.ParseError:
+            code = None
+        return "denied" if (e.code, code) == (403, "AccessDenied") else "error %s %s" % (e.code, code)
+    except (OSError, ET.ParseError) as e:
+        return "error %s" % " ".join(str(e).split())
+
+
 def main(argv):
     try:
         if len(argv) == 3 and argv[1] == "mb":
@@ -148,6 +177,11 @@ def main(argv):
             with open(argv[2], "rb") as f:
                 print(trailer_line(argv[2], f.read()[-16:]))
             return 0
+        if len(argv) == 5 and argv[1] == "probe" and argv[2] in ("list", "get", "put", "delete"):
+            # Without a key the other calls would act on the bucket itself.
+            if argv[2] == "list" or argv[4]:
+                print(probe(*argv[2:]))
+                return 0
     except urllib.error.HTTPError as e:
         sys.stderr.write("drill_s3: %s %s\n" % (e.code, e.read()[:300]))
         return 1

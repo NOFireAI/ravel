@@ -320,6 +320,44 @@ connection, a pushed-but-broken main).
   runs both legs weekly and on a pull request that touches the drill;
   `scripts/compat/ack-upgrade-drill.test.sh` runs its cases in CI against
   canned records and a fake server.
+- `scripts/compat/drill_iam.py adapt ROLE_FILE BUCKET OUT`: turns a role file
+  of `deploy/iam` into the policy RustFS 1.0.0 loads (ADR-5558 decision 2,
+  issue #5568). It substitutes `BUCKET` for `my-ravel-bucket`, removes the
+  condition keys `s3:if-none-match` and `s3:if-match`, which that store
+  refuses, and drops a statement whose every action starts with `kms:`. Each
+  removal is one line on stdout: the statement's Sid, `condition-key` or
+  `statement`, and the key or `kms`. `s3:prefix` is the one condition key it
+  passes through. Any other is a refusal that names the statement and the
+  key, so that a new key in a role file is probed on a real store before a
+  drill relies on it. Exit 0 written, 1 refused with nothing written, 64 bad
+  usage.
+- `drill_iam_user` and `drill_iam_preflight` in `scripts/compat/drill-lib.sh`:
+  functions, not a command. `drill_iam_user DIR USER ROLE_FILE BUCKET` creates
+  a store user and attaches the adapted file. `drill_iam_preflight DIR BUCKET`
+  proves that a store enforces the role files, because a drill on a store
+  that ignores policy passes and proves nothing. `DIR` must not
+  exist and `BUCKET` must hold no object; it writes to the bucket, so a drill
+  uses another one for its own objects. It creates one user per role (the maintain role twice: the v0.39.0
+  file, a pinned copy under `scripts/compat/fixtures/iam-v0.39.0/`, and the
+  file of this checkout) and makes the calls listed in `DRILL_IAM_CALLS`. Its
+  rows, also in `DIR/verdict`, are one per removal, one per loaded policy and
+  one per call. It returns 1 when the pinned copy has another sha256, a file
+  is refused, or a row is missing, repeated, unexpected or failed; a removal
+  that is not in `DRILL_IAM_REMOVALS` stops it before it contacts the store.
+  A call counts as denied only on a 403 with the code `AccessDenied`.
+  Environment: `DRILL_S3_ENDPOINT`, `DRILL_S3_ACCESS_KEY` and
+  `DRILL_S3_SECRET_KEY` (the store's root credential, never a shared store),
+  and `DRILL_MC`, a MinIO client binary to run instead of the image pinned in
+  `DRILL_MC_IMAGE`, which needs docker.
+  `.github/workflows/retention-upgrade-drill.yml` runs the preflight against
+  RustFS 1.0.0 weekly and on a pull request that touches `deploy/iam/`,
+  `drill-lib.sh`, `drill_iam.py`, the pinned copy or the workflow (not
+  `drill_s3.py` alone), and uploads the rows and the store's log when the job
+  fails or is cancelled. `scripts/compat/drill-iam.test.sh` runs the cases in
+  CI on canned results and against a fake store. Its case
+  `the_old_fixture_differs_from_head_by_the_four_cidx_grants` fails on any
+  other change to `deploy/iam/maintain.json` too; update the expected
+  difference in the case then, not the pinned copy.
 - `scripts/compat/check-corpus-identity.sh RELEASE_DIR`: the release-time
   byte-identity check of a frozen corpus (ADR-4233 decision 9, issue
   #4399). `RELEASE_DIR` is a directory name under
