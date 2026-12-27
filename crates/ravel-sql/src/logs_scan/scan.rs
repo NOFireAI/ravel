@@ -3453,6 +3453,10 @@ mod coverage_verdict_tests;
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
+mod tests;
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
 mod fast_path_prefetch_tests {
     //! ADR-2414 decision A2: on the ranged whole-segment fast path a partition
     //! issues its next owned segments' opens while the current one opens and
@@ -3525,7 +3529,7 @@ mod fast_path_prefetch_tests {
         writer.finish().expect("finish")
     }
 
-    fn key(seq: usize) -> String {
+    pub(super) fn key(seq: usize) -> String {
         format!("t/pf{seq}.rlog")
     }
 
@@ -3544,7 +3548,7 @@ mod fast_path_prefetch_tests {
     }
 
     /// [`fixture_with_faults`] with `count` segments instead of `SEGMENTS`.
-    async fn fixture_of(
+    pub(super) async fn fixture_of(
         count: usize,
         overflow: Option<usize>,
         faults: FaultPlan,
@@ -3656,7 +3660,10 @@ mod fast_path_prefetch_tests {
 
     /// The fetcher [`exec`] scans with: `permits` GET permits, every segment
     /// routed ranged.
-    fn ranged_fetcher(store: &Arc<FaultStore<MemoryStore>>, permits: usize) -> LogSegmentFetcher {
+    pub(super) fn ranged_fetcher(
+        store: &Arc<FaultStore<MemoryStore>>,
+        permits: usize,
+    ) -> LogSegmentFetcher {
         let store = Arc::clone(store) as Arc<dyn ObjectStoreBackend>;
         LogSegmentFetcher::new(Arc::clone(&store))
             .with_block_range(
@@ -3669,7 +3676,7 @@ mod fast_path_prefetch_tests {
     }
 
     /// [`exec`] over a caller-built fetcher.
-    fn exec_with(
+    pub(super) fn exec_with(
         fetcher: LogSegmentFetcher,
         segments: &[SegmentRef],
         partitions: usize,
@@ -3694,7 +3701,7 @@ mod fast_path_prefetch_tests {
         .with_segment_timing(true)
     }
 
-    fn timestamps(batches: &[RecordBatch]) -> Vec<i64> {
+    pub(super) fn timestamps(batches: &[RecordBatch]) -> Vec<i64> {
         batches
             .iter()
             .flat_map(|b| {
@@ -3708,7 +3715,7 @@ mod fast_path_prefetch_tests {
             .collect()
     }
 
-    fn metric_total(plan: &dyn ExecutionPlan, name: &str) -> usize {
+    pub(super) fn metric_total(plan: &dyn ExecutionPlan, name: &str) -> usize {
         plan.metrics()
             .expect("metrics")
             .iter()
@@ -3746,7 +3753,7 @@ mod fast_path_prefetch_tests {
     }
 
     /// Releases every held call until the task it is spawned beside ends.
-    fn release_all(gate: GateHandle) -> tokio::task::JoinHandle<()> {
+    pub(super) fn release_all(gate: GateHandle) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             loop {
                 gate.wait_until_held(1).await;
@@ -4295,7 +4302,7 @@ mod fast_path_prefetch_tests {
     }
 
     /// The fixture's rows for `segments`, in that order.
-    fn rows_of(segments: &[usize]) -> Vec<i64> {
+    pub(super) fn rows_of(segments: &[usize]) -> Vec<i64> {
         segments
             .iter()
             .flat_map(|&s| (0..BLOCKS).map(move |j| s as i64 * SPAN + j))

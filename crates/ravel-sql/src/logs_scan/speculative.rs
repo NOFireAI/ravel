@@ -275,12 +275,6 @@ impl Admission {
         state.waiting.remove(&partition);
         state.unregister(partition);
     }
-
-    #[cfg(test)]
-    pub(super) fn held(&self) -> (usize, u64) {
-        let state = self.lock();
-        (state.units, state.bytes)
-    }
 }
 
 /// One unit's admission, for its first open and every reopen of it. Dropping
