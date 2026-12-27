@@ -160,7 +160,7 @@ for the other operations.
 These counters are process-global: they sum over tenants and queries. For
 per-query attribution, see [Per-query cost](#per-query-cost).
 
-Four more store counters carry `mode` and no `op` label:
+Five more store counters carry `mode` and no `op` label:
 
 | Metric | Meaning |
 |---|---|
@@ -236,7 +236,6 @@ never counts on `ravel_ingest_acks_ok_total`, which counts strict waiters only.
 | `ravel_ingest_abandoned_queue_deadline_total` | Flushes abandoned before any store call because their lifetime ran out while they were queued for a permit or waiting on the write gate. Their already-acknowledged buffered rows are dropped; see [the acknowledged-loss alert](#the-acknowledged-loss-alert). |
 | `ravel_ingest_abandoned_hour_bound_total` | Flushes abandoned at permit grant, before any store call, because the grant came after their pinned ingest hour's end plus `max_flush_lifetime`. The flush is not moved to a later hour, so a buffered flush queued behind a long stall drops its already-acknowledged rows here instead of publishing into an hour the catalog has sealed. Any increase means a shard's permits were held past an hour's bound, normally by a stall on the tenant's own prefix. |
 | `ravel_ingest_abandoned_input_rejected_total` | Flushes abandoned because the input could not build a durable object. |
-| `ravel_ingest_abandoned_queue_deadline_total` | Flushes abandoned by their flush-open deadline while queued for a permit or waiting on the write gate, before any store call, by signal. |
 | `ravel_ingest_flush_gate_faults_total` | Flushes whose write-gate encode panicked or was cancelled, failing their writes retryably with nothing stored, by signal. |
 | `ravel_ingest_buffered_bytes_total` | Bytes admitted into shard buffers at enqueue time. |
 | `ravel_ingest_buffered_items_total` | Samples, records, or spans admitted into shard buffers. |
