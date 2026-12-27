@@ -51,9 +51,10 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 
 use crate::s3::{S3Config, S3HttpConfig, S3Store};
+use crate::store_task::{TaggedUpload, as_task, task_through};
 use crate::{
     Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
-    ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError, StoreMetrics,
+    ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError, StoreMetrics, StoreTask,
 };
 
 /// Builds a per-tenant backend from a fully-configured [`S3Config`] (the
@@ -275,7 +276,9 @@ impl ObjectStoreBackend for KmsRoutingStore {
         opts: PutOptions,
     ) -> Result<PutOutcome, StoreError> {
         match self.routed_store(key)? {
-            Some(store) => store.put(key, data, opts).await,
+            // The per-tenant store is not reached through `default`, so a tag on
+            // `default` has to be carried across.
+            Some(store) => as_task(task_through(&self.default), store.put(key, data, opts)).await,
             None => self.default.put(key, data, opts).await,
         }
     }
@@ -289,7 +292,13 @@ impl ObjectStoreBackend for KmsRoutingStore {
         // under its key. The `&'static` cached store makes the returned handle
         // outlive this call trivially.
         match self.routed_store(key)? {
-            Some(store) => store.put_multipart(key).await,
+            Some(store) => {
+                let upload = as_task(task_through(&self.default), store.put_multipart(key)).await?;
+                Ok(Box::new(TaggedUpload {
+                    inner: upload,
+                    store: &self.default,
+                }))
+            }
             None => self.default.put_multipart(key).await,
         }
     }
@@ -355,6 +364,10 @@ impl ObjectStoreBackend for KmsRoutingStore {
     /// share.
     fn observed_store_time_ns(&self) -> Option<i64> {
         self.default.observed_store_time_ns()
+    }
+
+    fn issuing_task(&self) -> Option<StoreTask> {
+        self.default.issuing_task()
     }
 
     fn capabilities(&self) -> Capabilities {

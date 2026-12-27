@@ -108,9 +108,11 @@ use bytes::Bytes;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::instrument::{InstantClock, MonotonicClock, StoreMetrics, StoreOp};
+use crate::store_task::task_through;
 use crate::{
     Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
-    ObjectStoreBackend, PageToken, PutMode, PutOptions, PutOutcome, StoreError, UploadChecksum,
+    ObjectStoreBackend, PageToken, PutMode, PutOptions, PutOutcome, StoreError, StoreTask,
+    UploadChecksum,
 };
 
 tokio::task_local! {
@@ -648,8 +650,13 @@ struct ScheduledHandle {
 impl ScheduledHandle {
     fn record<T>(&self, op: StoreOp, start_nanos: u64, bytes: u64, result: &Result<T, StoreError>) {
         let elapsed = self.clock.now_nanos().saturating_sub(start_nanos);
-        self.metrics
-            .record_op(op, elapsed, bytes, result.as_ref().err());
+        self.metrics.record(
+            task_through(&self.inner),
+            op,
+            elapsed,
+            bytes,
+            result.as_ref().err(),
+        );
     }
 
     /// Run `op` under a request budget of `permits`, which it holds, along
@@ -765,6 +772,7 @@ impl ObjectStoreBackend for ScheduledHandle {
         let inner = self.inner.put_multipart(key).await?;
         Ok(Box::new(ScheduledMultipartUpload {
             inner,
+            store: &self.inner,
             scheduler: Arc::clone(&self.scheduler),
             class: self.class,
             metrics: Arc::clone(&self.metrics),
@@ -828,6 +836,10 @@ impl ObjectStoreBackend for ScheduledHandle {
     fn observed_store_time_ns(&self) -> Option<i64> {
         self.inner.observed_store_time_ns()
     }
+
+    fn issuing_task(&self) -> Option<StoreTask> {
+        self.inner.issuing_task()
+    }
 }
 
 /// The handle `ScheduledHandle::put_multipart` returns: each `put_part`,
@@ -843,6 +855,8 @@ impl ObjectStoreBackend for ScheduledHandle {
 /// global `put` blocks differ by design for this traffic.
 struct ScheduledMultipartUpload<'a> {
     inner: Box<dyn MultipartUpload + 'a>,
+    /// The store the upload was opened on, asked for the task of each part.
+    store: &'a dyn ObjectStoreBackend,
     scheduler: Arc<RequestScheduler>,
     class: RequestClass,
     metrics: Arc<StoreMetrics>,
@@ -861,8 +875,13 @@ impl MultipartUpload for ScheduledMultipartUpload<'_> {
         let start = self.clock.now_nanos();
         let result = self.inner.put_part(data, checksum).await;
         let elapsed = self.clock.now_nanos().saturating_sub(start);
-        self.metrics
-            .record_op(StoreOp::Put, elapsed, bytes, result.as_ref().err());
+        self.metrics.record(
+            task_through(self.store),
+            StoreOp::Put,
+            elapsed,
+            bytes,
+            result.as_ref().err(),
+        );
         result
     }
 
