@@ -602,6 +602,38 @@ groups:
             The guide states this condition with no duration, so no for: is
             set.
           runbook: docs/guides/operations/troubleshooting.md#maintenance-is-not-running-or-not-finishing
+      - alert: RavelMaintainCountIndexListRefused
+        # A refused pass adds one, and the pause between two passes is at most
+        # --maintain-interval-secs 300 (default_value_t in
+        # services/ravel-server/src/config.rs) plus 10% jitter (jittered in
+        # services/ravel-server/src/maintain.rs), 330s. The 30m window is more
+        # than five of those, so while each pass is refused the alert stays
+        # firing, unless a pass takes more than about 20 minutes. Widen the
+        # window if the flag is raised. A shard with no recent and no
+        # expired hour is listed only by the full sweep, every 6h by default
+        # (--maintain-interior-reverify); alone, it fires once per full sweep.
+        expr: |
+          sum by (signal, site) (increase(ravel_maintain_count_index_list_refused_total[30m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: >-
+            The object store refuses Ravel's maintain role the listing of
+            count indexes for the {{ $labels.signal }} signal
+            (site {{ $labels.site }})
+          description: >-
+            Expired data is still deleted. The retention tombstone of each
+            bucket whose listing is refused stays, and so does any count index
+            object under cidx/. The usual cause is a maintain role copied
+            before the four count-index grants were added: s3:ListBucket with
+            the s3:prefix entry t/*/l/cidx/*, and s3:GetObject, s3:PutObject
+            and s3:DeleteObject on t/*/l/cidx/*. Add them as in
+            deploy/iam/maintain.json; deploy/iam/README.md, "Count indexes",
+            lists the call behind each. No restart is needed.
+          as_documented: >-
+            The guide states this condition with no duration, so no for: is
+            set.
+          runbook: docs/guides/operations/maintenance.md#a-refused-count-index-listing
       - alert: RavelMaintainErasureRequestPastDeadline
         expr: |
           ravel_maintain_erasure_requests_past_deadline > 0

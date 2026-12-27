@@ -1738,7 +1738,7 @@
       "description": "Selective erasure requests the maintenance pass left pending: the age of the oldest by signal, and the count older than the fixed 72 h erasure_rewrite_deadline (right axis). Both gauges are per process over the (tenant, signal) pairs whose erasure pass it ran, so the age takes the max and the count the sum across replicas. A count above 0 fires RavelMaintainErasureRequestPastDeadline. A failed pending-request listing contributes nothing that cycle, so both can read low while it fails.",
       "gridPos": {
         "h": 8,
-        "w": 24,
+        "w": 12,
         "x": 0,
         "y": 92
       },
@@ -1791,6 +1791,39 @@
           },
           "legendFormat": "past deadline {{signal}}",
           "expr": "sum by (signal) (ravel_maintain_erasure_requests_past_deadline)"
+        }
+      ]
+    },
+    {
+      "id": 107,
+      "type": "timeseries",
+      "title": "Refused count-index listings",
+      "description": "Maintenance passes whose LIST of a cidx/ prefix the store refused with access denied, by signal and site, as the increase over 30 m that RavelMaintainCountIndexListRefused compares with zero. site retention is the retention sweep, site sweep the unreferenced-part sweep. Above 0, expired data is still deleted, but retention tombstones and any count index objects stay. The usual cause is a maintain role without the t/*/l/cidx/* grants; see deploy/iam/README.md.",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 92
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "refused {{signal}} {{site}}",
+          "expr": "sum by (signal, site) (increase(ravel_maintain_count_index_list_refused_total[30m]))"
         }
       ]
     },
