@@ -22,6 +22,9 @@
 //! full width once the first one is drained and the limit is not full. Those
 //! tests hold every data-object GET, so a width is a count of GETs in flight,
 //! not a time.
+//!
+//! The size order amendment follows from [`Sized`] on: on the whole-segment
+//! fast path such a scan is dealt its smallest objects first.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -51,7 +54,7 @@ use ravel_object_store::{
     PageToken, PutOptions, PutOutcome, StoreError,
 };
 use ravel_proto::commit::v1::{ErasurePredicateMatcher, ErasureRequest};
-use ravel_query::{EngineConfig, LogSegmentFetcher, SegmentFetcher};
+use ravel_query::{BlockRangeFetcher, EngineConfig, LogSegmentFetcher, SegmentFetcher};
 use ravel_sql::{
     DeclaredColumn, DeclaredType, SpanSegmentFetcher, SqlConfig, SqlError, SqlExecutor, SqlOutcome,
     SqlRequest, StaticDeclaredColumns, stats_json,
@@ -248,6 +251,13 @@ impl Fixture {
         fixture
     }
 
+    /// The data object keys, smallest object first, ties in snapshot order.
+    fn by_size(&self) -> Vec<String> {
+        let mut keys = self.keys.clone();
+        keys.sort_by_key(|key| self.objects[key]);
+        keys
+    }
+
     /// `sql` at `partitions` partitions, with a cold read cache.
     async fn run(&self, sql: &str, partitions: usize) -> Run {
         self.run_with(sql, &Setup::at(partitions)).await
@@ -283,7 +293,12 @@ impl Fixture {
         config.engine.sql_partition_count = Some(setup.partitions);
         config.engine.logs_speculative_open_requests = setup.requests;
         config.engine.logs_speculative_open_bytes = setup.bytes;
-        let mut logs = LogSegmentFetcher::new(Arc::clone(&backend))
+        let mut logs = LogSegmentFetcher::new(Arc::clone(&backend));
+        if let Some(probe) = setup.probe {
+            let ranges = BlockRangeFetcher::new(Arc::clone(&backend)).with_suffix_len(probe);
+            logs = logs.with_block_range(ranges.with_whole_object_threshold(BOUND));
+        }
+        logs = logs
             .with_block_range_threshold(BOUND)
             // More than any scan here has partitions, so only the scan
             // bounds the GETs in flight.
@@ -348,6 +363,8 @@ struct Setup {
     /// Whether a read cache is wired.
     cache: bool,
     memory: Option<Arc<MemoryBudget>>,
+    /// The bytes of a ranged open's footer probe, the fetcher's own unless set.
+    probe: Option<u64>,
 }
 
 impl Setup {
@@ -359,6 +376,7 @@ impl Setup {
             bytes: engine.logs_speculative_open_bytes,
             cache: true,
             memory: None,
+            probe: None,
         }
     }
 
@@ -821,7 +839,8 @@ enum Yield {
     OneSegmentInTwenty,
     AFewInEach,
     Nowhere,
-    /// One row fewer than the limit, all in the first segment.
+    /// One row fewer than the limit, all in the first segment of the size
+    /// order.
     FirstUnitAlmost,
 }
 
@@ -842,7 +861,10 @@ impl Yield {
             .map(|seg| {
                 (0..ROWS)
                     .map(|row| {
-                        let mut rec = record(seg, row, 16);
+                        // Shorter bodies keep segment 0 the smallest object
+                        // with the word in it.
+                        let first = matches!(self, Yield::FirstUnitAlmost) && seg == 0;
+                        let mut rec = record(seg, row, if first { 4 } else { 16 });
                         if self.matches(seg, row) {
                             rec.body = format!("needle {}", rec.body);
                         }
@@ -897,6 +919,10 @@ async fn low_yield_expands_and_matches_oracle() {
         ] {
             let segments = partitions * units;
             let fixture = yields.fixture(segments).await;
+            let smallest = fixture.by_size()[0].clone();
+            if matches!(yields, FirstUnitAlmost) {
+                assert_eq!(smallest, fixture.keys[0], "it holds the rows");
+            }
             for (sql, carried) in LOW_YIELD {
                 let case = format!("{yields:?}, {units} at {partitions}: {sql}");
                 let setup = Setup::at(partitions);
@@ -906,7 +932,7 @@ async fn low_yield_expands_and_matches_oracle() {
 
                 let first = held.in_flight().await;
                 assert_eq!(first.len(), partitions.min(8), "{case}");
-                assert_eq!(first[0], fixture.keys[0], "{case}");
+                assert_eq!(first[0], smallest, "{case}");
                 held.release(&first[0]);
                 let second = held.in_flight().await;
                 assert_eq!(second.len(), partitions.min(segments - 1), "{case}");
@@ -1059,14 +1085,15 @@ async fn an_object_over_the_byte_budget_is_read_alone_and_reopened_alone() {
     };
     let held = Held::start(&fixture, &no_match(), &setup, FaultPlan::empty());
     let first = held.in_flight().await;
-    assert_eq!(first, [fixture.keys[0].clone()], "one object, alone");
+    let smallest = fixture.by_size()[0].clone();
+    assert_eq!(first, [smallest.clone()], "one object, alone");
     held.release(&first[0]);
     assert_eq!(held.in_flight().await, first, "its reopen, alone");
     held.release(&first[0]);
     assert_eq!(held.in_flight().await.len(), 32, "the full width");
     let run = held.finish().await;
     assert!(run.rows.is_empty());
-    let size = fixture.objects[&fixture.keys[0]];
+    let size = fixture.objects[&smallest];
     assert_eq!(run.speculative(), [1, size, 31, 1]);
     assert_eq!(run.gets.len(), 80, "two reads of each object");
 }
@@ -1174,18 +1201,25 @@ async fn two_limited_scans_joined_in_one_statement_finish() {
 
 /// Rows of the first object of [`refusing`].
 const LARGE_ROWS: usize = 3_000;
+/// The footer probe of [`refusing`]'s opens.
+const PROBE: u64 = 4 << 10;
 
-/// A fixture whose first object is above [`BOUND`] with an incompressible
-/// `code`, so a `ts, code` scan opens it by a probe and then its column
-/// ranges, and the statement that needs every one of its objects: its limit is
-/// ten rows short of all of them.
+/// A fixture whose first object is the smallest and has an incompressible
+/// `code`, and the statement that needs every one of its objects: its limit is
+/// ten rows short of all of them. Every object is above [`BOUND`], so a
+/// `ts, code` scan opens it by a probe and then its column ranges. The others
+/// are large by their bodies, which the scan does not read.
 async fn refusing(segments: usize) -> (Fixture, String) {
     let records = (0..segments)
         .map(|seg| {
-            let rows = if seg == 0 { LARGE_ROWS } else { ROWS };
+            let (rows, body_len) = if seg == 0 {
+                (LARGE_ROWS, 0)
+            } else {
+                (ROWS, 24_000)
+            };
             (0..rows)
                 .map(|row| {
-                    let mut rec = record(seg, row, 64);
+                    let mut rec = record(seg, row, body_len);
                     if seg == 0 {
                         let noise = blake3::hash(&row.to_le_bytes());
                         let noise = noise.as_bytes().first_chunk::<8>().expect("8 bytes");
@@ -1200,21 +1234,23 @@ async fn refusing(segments: usize) -> (Fixture, String) {
         })
         .collect();
     let fixture = Fixture::of(records, RlogConfig::default()).await;
+    assert_eq!(fixture.by_size()[0], fixture.keys[0]);
+    assert!(fixture.objects[&fixture.keys[0]] > BOUND);
     let limit = LARGE_ROWS + ROWS * (segments - 1) - 10;
     (fixture, format!("SELECT ts, code FROM logs LIMIT {limit}"))
 }
 
-/// Leaves room in `memory` for the small objects of [`refusing`] and not for
-/// the columns of its first, whose probe is in flight, and lets that open run
-/// into the refusals: the open and its one retry. Returns the reservation and
-/// what is in flight once the first object is not.
+/// Leaves room in `memory` for the probes of the other objects of [`refusing`]
+/// and not for the columns of its first, whose probe is in flight, and lets
+/// that open run into the refusals: the open and its one retry. Returns the
+/// reservation and what is in flight once the first object is not.
 async fn refuse_the_first(
     held: &Held,
     fixture: &Fixture,
     memory: &Arc<MemoryBudget>,
 ) -> (ravel_memory::Reservation, Vec<String>) {
-    let (first, small) = (&fixture.keys[0], &fixture.keys[1]);
-    let room = 5 * fixture.objects[small];
+    let first = &fixture.keys[0];
+    let room = 5 * PROBE;
     let free = memory.limit() - memory.reserved();
     let taken = memory.reserve(free - room).expect("free");
     for _ in 0..8 {
@@ -1241,6 +1277,7 @@ async fn a_unit_refused_twice_while_others_wait_lifts_the_budget() {
     let setup = Setup {
         memory: Some(Arc::clone(&memory)),
         cache: false,
+        probe: Some(PROBE),
         ..Setup::at(4).budget(1, 64 << 20)
     };
     let held = Held::start(&fixture, &sql, &setup, FaultPlan::empty());
@@ -1274,17 +1311,26 @@ async fn a_narrowed_scan_reaches_full_width_after_the_lift() {
     let setup = Setup {
         memory: Some(Arc::clone(&memory)),
         cache: false,
+        probe: Some(PROBE),
         ..Setup::at(32).budget(2, 64 << 20)
     };
     let held = Held::start(&fixture, &sql, &setup, FaultPlan::empty());
-    assert_eq!(held.in_flight().await, fixture.keys[..2]);
+    let order = fixture.by_size();
+    assert_eq!(held.in_flight().await, order[..2]);
     let (taken, siblings) = refuse_the_first(&held, &fixture, &memory).await;
-    assert_eq!(siblings, [fixture.keys[1].clone()], "narrowed to one");
+    assert_eq!(siblings, [order[1].clone()], "narrowed to one");
     drop(taken);
-    held.release(&fixture.keys[1]);
-    let wide: BTreeSet<_> = held.in_flight().await.into_iter().collect();
+    let mut now = siblings;
+    for _ in 0..8 {
+        if !now.contains(&order[1]) {
+            break;
+        }
+        held.release(&order[1]);
+        now = held.in_flight().await;
+    }
+    let wide: BTreeSet<_> = now.into_iter().collect();
     assert_eq!(wide.len(), 32);
-    assert!(wide.contains(&fixture.keys[0]), "the refused unit too");
+    assert!(wide.contains(&order[0]), "the refused unit too");
     let run = held.finish().await;
     assert_eq!(run.rows.len(), LARGE_ROWS + 63 * ROWS - 10);
     let [opens, _, waits, lifted] = run.speculative();
@@ -1457,12 +1503,13 @@ async fn an_open_that_fails_while_partitions_wait_fails_the_statement() {
         cache: false,
         ..Setup::at(32).budget(1, 64 << 20)
     };
+    let smallest = fixture.by_size()[0].clone();
     let fault = Rule::new(Op::Get, ScriptedFault::Permanent("broken object".into()))
-        .with_key_contains(fixture.keys[0].clone())
+        .with_key_contains(smallest.clone())
         .with_occurrence(Occurrence::Always);
     let faults = FaultPlan::empty().with_rule(fault);
     let held = Held::start(&fixture, &no_match(), &setup, faults);
-    assert_eq!(held.in_flight().await, [fixture.keys[0].clone()]);
+    assert_eq!(held.in_flight().await, [smallest]);
     let (harness, outcome) = held.outcome().await;
     let error = outcome.expect_err("the statement fails").to_string();
     assert!(error.contains("broken object"), "{error}");
@@ -1507,4 +1554,232 @@ async fn a_drained_planned_unit_lifts_a_budget_it_does_not_draw_on() {
     assert_eq!(run.carried(), [1, 0, 0, 0]);
     let [opens, _, _, lifted] = run.speculative();
     assert_eq!([opens, lifted], [8, 1]);
+}
+
+/// One segment of a fixture whose object sizes and `ts` spans are chosen.
+struct Sized {
+    rows: usize,
+    body_len: usize,
+    /// The segment's place in `ts` order.
+    slot: usize,
+    /// Whether every second row holds the word [`LOW_YIELD`] looks for.
+    needle: bool,
+}
+
+impl Sized {
+    /// `count` segments, segment `seg` with the `rank(seg)`-th smallest
+    /// object. The smallest holds the most rows, in the shortest bodies.
+    fn ranked(count: usize, rank: impl Fn(usize) -> usize) -> Vec<Self> {
+        (0..count)
+            .map(|seg| {
+                let (rows, body_len) = match rank(seg) {
+                    0 => (2 * ROWS, 0),
+                    rank => (ROWS, 400 + 16 * rank),
+                };
+                Sized {
+                    rows,
+                    body_len,
+                    slot: seg,
+                    needle: false,
+                }
+            })
+            .collect()
+    }
+
+    async fn fixture(shapes: &[Self]) -> Fixture {
+        let segments = shapes
+            .iter()
+            .map(|shape| {
+                (0..shape.rows)
+                    .map(|row| {
+                        let mut rec = record(shape.slot, row, shape.body_len);
+                        if shape.needle && row % 2 == 0 {
+                            rec.body = format!("needle {}", rec.body);
+                        }
+                        rec
+                    })
+                    .collect()
+            })
+            .collect();
+        Fixture::of(segments, RlogConfig::default()).await
+    }
+}
+
+/// The segments of `fixture` whose object sizes run strictly against the
+/// snapshot order, as keys from the smallest object to the largest.
+fn against_the_snapshot(fixture: &Fixture) -> Vec<String> {
+    let sizes: Vec<u64> = fixture.keys.iter().map(|k| fixture.objects[k]).collect();
+    assert!(sizes.windows(2).all(|w| w[0] > w[1]), "{sizes:?}");
+    assert!(sizes[0] <= BOUND, "read whole: {sizes:?}");
+    let mut keys = fixture.keys.clone();
+    keys.reverse();
+    keys
+}
+
+fn set(keys: &[String]) -> BTreeSet<String> {
+    keys.iter().cloned().collect()
+}
+
+impl Run {
+    /// The data objects read, in the order of their first GET.
+    fn opened(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        for (key, _) in &self.gets {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        keys
+    }
+}
+
+/// 40 objects, the last the smallest, and a limit nothing fills. The first
+/// wave is the smallest objects, one a partition with the budget off and the
+/// first 8 of them with it on. Drained, the object of partition `p` is
+/// followed by object `p + n` of the size order. One partition opens all 40
+/// in that order.
+///
+/// Fails against the snapshot order, against largest first, against an order
+/// by row count, against the size order only under a budget, and against a
+/// shared queue, which gives the partition drained first object `n`.
+#[tokio::test]
+async fn a_limited_scan_opens_its_smallest_objects_first() {
+    const COUNT: usize = 40;
+    let fixture = Sized::fixture(&Sized::ranked(COUNT, |seg| COUNT - 1 - seg)).await;
+    let order = against_the_snapshot(&fixture);
+    for (sql, carried) in LOW_YIELD {
+        let sql = format!("{sql} LIMIT {LOW_LIMIT}");
+        for requests in [8, 0] {
+            for n in [4, 32] {
+                let case = format!("{sql} at {n}, budget {requests}");
+                let setup = Setup::at(n).budget(requests, 64 << 20);
+                let held = Held::start(&fixture, &sql, &setup, FaultPlan::empty());
+                let wave = if requests == 0 { n } else { n.min(requests) };
+                let first = held.in_flight().await;
+                assert_eq!(first.len(), wave, "{case}");
+                assert_eq!(set(&first), set(&order[..wave]), "{case}");
+
+                let mut expected = set(&order[..n]);
+                for p in (0..n.min(8)).rev() {
+                    held.release(&order[p]);
+                    expected.remove(&order[p]);
+                    expected.insert(order[p + n].clone());
+                    let now = held.in_flight().await;
+                    assert_eq!(set(&now), expected, "{case}: after partition {p}'s first");
+                }
+                let run = held.finish().await;
+                assert_eq!(run.carried(), carried, "{case}");
+                assert_eq!(run.objects_read_whole_once(), COUNT, "{case}");
+                assert!(run.rows.is_empty(), "{case}");
+            }
+            let setup = Setup::at(1).budget(requests, 64 << 20);
+            let run = fixture.run_with(&sql, &setup).await;
+            assert_eq!(run.opened(), order, "{sql}, budget {requests}");
+        }
+    }
+}
+
+/// 12 objects whose snapshot order, `ts` order and size order all differ. A
+/// full scan opens them largest first, a confirmed `ts` TopK newest first, and
+/// a limit of at least the scan's rows in snapshot order, with the budget on
+/// and off. One row less and the same statement opens them smallest first.
+///
+/// Fails against the size order under a TopK, and against it under a limit
+/// that needs every read.
+#[tokio::test]
+async fn a_scan_no_limit_can_end_early_keeps_its_order() {
+    const COUNT: usize = 12;
+    let mut shapes = Sized::ranked(COUNT, |seg| (seg * 5 + 2) % COUNT);
+    for (seg, shape) in shapes.iter_mut().enumerate() {
+        shape.slot = (seg * 7 + 4) % COUNT;
+    }
+    let fixture = Sized::fixture(&shapes).await;
+    let rows: usize = shapes.iter().map(|shape| shape.rows).sum();
+    let snapshot = fixture.keys.clone();
+    let smallest = fixture.by_size();
+    let sizes: BTreeSet<u64> = fixture.objects.values().copied().collect();
+    assert_eq!(sizes.len(), COUNT, "no two sizes are equal");
+    let largest: Vec<String> = smallest.iter().rev().cloned().collect();
+    let mut newest: Vec<usize> = (0..COUNT).collect();
+    newest.sort_by_key(|&seg| std::cmp::Reverse(shapes[seg].slot));
+    let newest: Vec<String> = newest.iter().map(|&seg| snapshot[seg].clone()).collect();
+    let oldest: Vec<String> = newest.iter().rev().cloned().collect();
+    // Four partitions' first waves differ too, not only the orders.
+    let orders = [&snapshot, &smallest, &largest, &newest, &oldest];
+    let waves: BTreeSet<_> = orders.iter().map(|order| set(&order[..4])).collect();
+    assert_eq!(waves.len(), orders.len(), "every order differs");
+
+    let all = "SELECT ts, code, body FROM logs";
+    let mut cases = vec![
+        (all.to_string(), [0, 0, 0, 1], &largest),
+        (
+            format!("{all} ORDER BY ts DESC LIMIT {}", rows - 1),
+            [0, 0, 0, 1],
+            &newest,
+        ),
+        (
+            format!("{all} ORDER BY ts LIMIT {}", rows - 1),
+            [0, 0, 0, 1],
+            &oldest,
+        ),
+    ];
+    for (sql, carried) in LOW_YIELD {
+        cases.push((format!("{sql} LIMIT {rows}"), carried, &snapshot));
+        cases.push((format!("{sql} LIMIT {}", rows + 1), carried, &snapshot));
+        cases.push((format!("{sql} LIMIT {}", rows - 1), carried, &smallest));
+    }
+    for (sql, carried, order) in cases {
+        for requests in [8, 0] {
+            let case = format!("{sql}, budget {requests}");
+            let alone = Setup::at(1).budget(requests, 64 << 20);
+            let run = fixture.run_with(&sql, &alone).await;
+            assert_eq!(run.carried(), carried, "{case}");
+            assert_eq!(run.opened(), *order, "{case}");
+
+            let four = Setup::at(4).budget(requests, 64 << 20);
+            let held = Held::start(&fixture, &sql, &four, FaultPlan::empty());
+            let first = held.in_flight().await;
+            assert_eq!(set(&first), set(&order[..4]), "{case}");
+            held.finish().await;
+        }
+    }
+}
+
+/// 70 objects and a word that only the two largest hold, only the two
+/// smallest, or none: a limit one object fills, one that takes both, and one
+/// above every match return rows of the full scan, as many as there are up to
+/// the limit, at every width with the budget on and off.
+#[tokio::test]
+async fn a_size_ordered_scan_returns_rows_of_the_full_scan() {
+    const COUNT: usize = 70;
+    // Segment 0 is the largest object, segment 69 the smallest.
+    for (matching, matches) in [
+        (vec![0, 1], 20),
+        (vec![COUNT - 2, COUNT - 1], 30),
+        (vec![], 0),
+    ] {
+        let mut shapes = Sized::ranked(COUNT, |seg| COUNT - 1 - seg);
+        for &seg in &matching {
+            shapes[seg].needle = true;
+        }
+        let fixture = Sized::fixture(&shapes).await;
+        against_the_snapshot(&fixture);
+        for (sql, carried) in LOW_YIELD {
+            let full = fixture.run(sql, 32).await;
+            assert_eq!(full.rows.len(), matches, "{matching:?}: {sql}");
+            for limit in [LOW_LIMIT, 15, 50] {
+                let limited = format!("{sql} LIMIT {limit}");
+                for partitions in [1, 16, 32, 64] {
+                    for requests in [8, 0] {
+                        let case =
+                            format!("{matching:?}: {limited} at {partitions}, budget {requests}");
+                        let setup = Setup::at(partitions).budget(requests, 64 << 20);
+                        let run = fixture.run_with(&limited, &setup).await;
+                        assert_eq!(run.carried(), carried, "{case}");
+                        assert_limited(&run, &full, limit, &case);
+                    }
+                }
+            }
+        }
+    }
 }

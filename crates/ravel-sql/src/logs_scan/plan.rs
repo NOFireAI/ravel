@@ -1948,8 +1948,8 @@ fn row_groups(indices: &[usize], page_dir: &PageDir) -> Vec<Vec<usize>> {
 }
 
 /// The predicate-free full-window whole-segment assignment (#693 part 3,
-/// deliverable 1), computed with NO plan phase at all. Relevant (ts-overlapping) segments in
-/// snapshot order are numbered `0..`, and segment `j` goes to partition `j % n`,
+/// deliverable 1), computed with NO plan phase at all. Relevant (ts-overlapping) segments
+/// are numbered `0..` in `order`, and segment `j` goes to partition `j % n`,
 /// which then drains the whole segment through [`open_segment_whole`]. `n` is the
 /// same `min(target_partitions, relevant)` the caller derives, so every
 /// partition gets whole segments and none is split.
@@ -1958,7 +1958,9 @@ fn row_groups(indices: &[usize], page_dir: &PageDir) -> Vec<Vec<usize>> {
 /// predicate-free before this runs (see [`LogsScanExec::whole_segment_fast_path`]),
 /// so every block survives and the block-index list is unused here.
 ///
-/// Segments are numbered in `order` (see [`visit_order`]).
+/// `order` holds snapshot indices: [`size_order`] for a scan a limit can end
+/// early, [`topk_visit_order`] for any other. A unit's ordinal is its snapshot
+/// index, not its place in `order`.
 ///
 /// Only a fast-path scan with a pushed fetch, a limit hint or a confirmed
 /// TopK is dealt this way, since each needs a fixed per-partition order or
@@ -2043,7 +2045,8 @@ pub(super) fn whole_segment_unit(seg: &SegmentRef, seg_idx: usize) -> OwnedSeg {
 
 /// The order a scan deals its segments to partitions in, as snapshot indices.
 ///
-/// Snapshot order without a confirmed TopK threshold. With an ascending one
+/// Snapshot order without a confirmed TopK threshold; on the fast path a scan
+/// a limit can end early takes [`size_order`] instead. With an ascending one
 /// (ADR-2677 decision 6, [`LogsScanExec::active_topk`]; a descending one is
 /// ordered by [`topk_visit_order`]),
 /// ascending `min_event_ts_ns`, ties broken by snapshot index: each partition
@@ -2063,6 +2066,19 @@ pub(super) fn visit_order(segments: &[SegmentRef], by_min_ts: bool) -> Vec<usize
         order.sort_by_key(|&i| (segments[i].min_event_ts_ns, i));
     }
     order
+}
+
+/// The order the fast path deals a scan that a limit can end early in, as
+/// snapshot indices: ascending `object_size`, ties by snapshot index
+/// (ADR-5480, size order amendment).
+pub(super) fn size_order(segments: &[SegmentRef]) -> Vec<usize> {
+    let mut keyed: Vec<(u64, usize)> = segments
+        .iter()
+        .enumerate()
+        .map(|(idx, seg)| (seg.object_size, idx))
+        .collect();
+    keyed.sort_unstable();
+    keyed.into_iter().map(|(_, idx)| idx).collect()
 }
 
 /// The publication order of the planned route: [`topk_visit_order`] in the
@@ -6257,7 +6273,9 @@ mod give_way_tests {
 mod full_drain_units_tests {
     //! Issue #5335: [`full_drain_units`] publishes every ts-relevant segment
     //! once, largest `object_size` first, ties by snapshot index, and the
-    //! shared [`UnitQueue`] hands them out in that order.
+    //! shared [`UnitQueue`] hands them out in that order. ADR-5480's size
+    //! order amendment: [`size_order`] is the reverse of that order in size,
+    //! with the same ties, and [`owned_whole_segments`] deals it.
 
     use super::*;
     use proptest::prelude::*;
@@ -6318,6 +6336,45 @@ mod full_drain_units_tests {
         assert!(queue.is_empty());
     }
 
+    /// Smallest `object_size` first, the equal sizes in snapshot order, and
+    /// the deal of it: relevant segment `j` of that order to partition
+    /// `j % n`, the segment outside the window dealt to none and not counted,
+    /// and every unit named by its snapshot index. The smallest object holds
+    /// the most rows.
+    ///
+    /// Fails against ties by descending index, against sorting by
+    /// `sample_count`, and against a unit named by its place in the order.
+    #[test]
+    fn size_order_deals_smallest_first_ties_by_snapshot_index() {
+        let mut segments = vec![
+            seg(0, 10, 0, 9),
+            seg(1, 40, 10, 19),
+            seg(2, 7, 1_000, 1_009),
+            seg(3, 20, 20, 29),
+            seg(4, 40, 30, 39),
+            seg(5, 5, 40, 49),
+        ];
+        segments[5].sample_count = 1_000;
+        let order = size_order(&segments);
+        assert_eq!(order, [5, 2, 0, 3, 1, 4]);
+        for (n, shares) in [
+            (1, vec![vec![5, 0, 3, 1, 4]]),
+            (2, vec![vec![5, 3, 4], vec![0, 1]]),
+            (3, vec![vec![5, 1], vec![0, 4], vec![3]]),
+        ] {
+            for (p, share) in shares.iter().enumerate() {
+                let units = owned_whole_segments(&segments, &order, 0, 100, p, n);
+                assert_eq!(ordinals(&units), *share, "partition {p} of {n}");
+                for unit in &units {
+                    assert_eq!(
+                        unit.seg.data_object_key, segments[unit.ordinal].data_object_key,
+                        "the ordinal is the snapshot index"
+                    );
+                }
+            }
+        }
+    }
+
     /// `take_next_if` takes the head only when the test accepts it, and a
     /// refused head stays for the next taker.
     #[test]
@@ -6365,9 +6422,9 @@ mod full_drain_units_tests {
     proptest! {
         /// Every relevant segment is published exactly once, in descending
         /// size with ties by snapshot index, and none outside the window,
-        /// whatever the sizes; and every partition count's static deal
-        /// covers the same segments, so the two assignments own the same
-        /// set of segments.
+        /// whatever the sizes; and every partition count's static deal, of
+        /// the snapshot order and of the size order, covers the same
+        /// segments, so the assignments own the same set of segments.
         #[test]
         fn every_relevant_segment_once_in_descending_size(
             spec in prop::collection::vec((0u64..8, 0i64..40, 0i64..8), 0..40),
@@ -6396,14 +6453,21 @@ mod full_drain_units_tests {
                     "{:?} before {:?}", pair[0], pair[1]
                 );
             }
-            let order: Vec<usize> = (0..segments.len()).collect();
-            let mut dealt: Vec<usize> = (0..n)
-                .flat_map(|p| {
-                    ordinals(&owned_whole_segments(&segments, &order, ts_min, ts_max, p, n))
-                })
-                .collect();
-            dealt.sort_unstable();
-            prop_assert_eq!(dealt, relevant, "the static deal owns the same set");
+            let snapshot: Vec<usize> = (0..segments.len()).collect();
+            let by_size = size_order(&segments);
+            for pair in by_size.windows(2) {
+                let key = |idx: usize| (segments[idx].object_size, idx);
+                prop_assert!(key(pair[0]) < key(pair[1]), "{:?}", pair);
+            }
+            for order in [snapshot, by_size] {
+                let mut dealt: Vec<usize> = (0..n)
+                    .flat_map(|p| {
+                        ordinals(&owned_whole_segments(&segments, &order, ts_min, ts_max, p, n))
+                    })
+                    .collect();
+                dealt.sort_unstable();
+                prop_assert_eq!(&dealt, &relevant, "the static deal owns the same set");
+            }
         }
     }
 }
