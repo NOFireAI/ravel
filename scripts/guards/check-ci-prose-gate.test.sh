@@ -33,6 +33,7 @@ not_ok() {
 # --- the throwaway repository ------------------------------------------------
 
 # fresh: a repository on which the check is clean.
+# shellcheck disable=SC2016 # fixture text
 fresh() {
   R="${TMP}/repo"
   rm -rf "${R}"
@@ -82,7 +83,7 @@ jobs:
 EOF
   printf '%s\t%s\t%s\t%s\n' \
     scripts/guard.test.sh - scripts/guard.sh "fixtures" \
-    bench/kit/kit.test.sh docs/runbook.md bench/kit/ "stub tools" \
+    bench/kit/kit.test.sh 'docs/runbook.md,$HERE/README.md=bench/kit/README.md' bench/kit/ "stub tools" \
     compat-tests - crates/ravel-segment/ "builds Rust" >"${R}/scripts/ci-prose-gate.tsv"
   echo 'echo hi' >"${R}/scripts/guard.sh"
   # shellcheck disable=SC2016 # fixture text
@@ -261,6 +262,22 @@ edit scripts/ci-prose-gate.tsv 's/^\(scripts.guard.test.sh\)\t-/\1\tdocs\/adrs\/
 check "a shared name with one of its documents listed" 1 "names docs/b/table.md"
 edit scripts/ci-prose-gate.tsv 's/docs.adrs.table.md/&,docs\/b\/table.md/'
 check "a shared name with all of its documents listed" 0
+# FLIP: return [] for a shared name with a variable in front.
+fresh
+# shellcheck disable=SC2016 # fixture text
+echo 'cat "$ADRS/README.md"' >>"${R}/bench/kit/kit.test.sh"
+# shellcheck disable=SC2016 # fixture text
+check "a shared name behind another variable" 1 '`$ADRS/README.md` does not say which document'
+# FLIP: drop the `=` part of an entry instead of reading the document.
+# shellcheck disable=SC2016 # fixture text
+edit scripts/ci-prose-gate.tsv 's/docs.runbook.md,/&$ADRS\/README.md=docs\/adrs\/README.md,/'
+check "a shared name the row says the document of" 0
+answer "a change to a document given that way" false 'M\tdocs/adrs/README.md'
+edit scripts/ci-prose-gate.tsv 's/=docs.adrs.README.md/=docs\/adrs\/gone.md/'
+check "a document given that way that is gone" 1 "lists docs/adrs/gone.md"
+fresh
+echo 'cat README.md' >>"${R}/bench/kit/kit.test.sh"
+check "a bare shared name in the suite's directory means that one" 0
 # FLIP: return [] for a name with a wildcard or a variable.
 # shellcheck disable=SC2016 # fixture text
 for name in 'docs/*.md' 'docs/$n.md' 'docs/${n}.md' '"$n".md'; do
@@ -330,6 +347,18 @@ for pair in scripts/check-tla.test.sh:formal/tla/commit/traceability.md \
     ok "a change to ${doc} runs everything"
   else
     not_ok "a change to ${doc} runs everything" "prose_only is not false"
+  fi
+done
+
+# Each Searchbench row covers what it uses of the ClickBench kit by itself.
+grep -v '^benchmarks/clickbench/kit/kit.test.sh' "${REAL}/scripts/ci-prose-gate.tsv" >"${TMP}/no-clickbench.tsv"
+for step in benchmarks/searchbench/searchbench.test.sh benchmarks/searchbench/kit/kit.test.sh; do
+  # FLIP: leave docs/internal/clickbench-aws-runbook.md out of the row.
+  grep "^${step}" "${TMP}/no-clickbench.tsv" >"${TMP}/one.tsv"
+  if [[ "$(printf 'M\tdocs/internal/clickbench-aws-runbook.md\n' | real --prose-only --list "${TMP}/one.tsv")" == false ]]; then
+    ok "${step} covers the ClickBench runbook"
+  else
+    not_ok "${step} covers the ClickBench runbook" "prose_only is not false"
   fi
 done
 
