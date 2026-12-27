@@ -656,7 +656,9 @@ impl Held {
     async fn in_flight(&self) -> Vec<String> {
         let mut last = (usize::MAX, usize::MAX);
         let mut unchanged = 0;
+        let started = std::time::Instant::now();
         while unchanged < 300 && !self.task.is_finished() {
+            assert!(started.elapsed() < HANG, "{} opens nothing", self.sql);
             tokio::task::yield_now().await;
             let now = (
                 self.gate.held_count(),
@@ -1456,4 +1458,34 @@ async fn an_open_that_fails_while_partitions_wait_fails_the_statement() {
     })
     .await
     .expect("every reservation is released");
+}
+
+/// A planned segment beside 60 unplanned ones, and no row that matches. The
+/// planned units take no admission: with their GETs in flight eight unplanned
+/// objects are too. Drained, they lift the budget all the same, with no
+/// unplanned object released.
+#[tokio::test]
+async fn a_drained_planned_unit_lifts_a_budget_it_does_not_draw_on() {
+    let mut shapes = vec![(ROWS, 16); 61];
+    shapes[0] = (600, 1 << 10);
+    let fixture = Fixture::new(&shapes).await;
+    let planned = &fixture.keys[0];
+    assert!(fixture.objects[planned] > BOUND);
+    let sql = format!("{I64_KEY} AND regexp_like(body, 'needle') LIMIT {LOW_LIMIT}");
+    let held = Held::start(&fixture, &sql, &Setup::at(32), FaultPlan::empty());
+    let mut widths = Vec::new();
+    for _ in 0..12 {
+        let mut now = held.in_flight().await;
+        let reading = now.contains(planned);
+        now.retain(|key| key != planned);
+        widths.push((reading, now.len()));
+        held.release(planned);
+    }
+    assert!(widths.contains(&(true, 8)), "{widths:?}");
+    assert_eq!(widths.last(), Some(&(false, 32)), "{widths:?}");
+    let run = held.finish().await;
+    assert!(run.rows.is_empty());
+    assert_eq!(run.carried(), [1, 0, 0, 0]);
+    let [opens, _, _, lifted] = run.speculative();
+    assert_eq!([opens, lifted], [8, 1]);
 }
