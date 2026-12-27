@@ -36,11 +36,11 @@ unset exits non-zero and names it (`sb_require` in `lib.sh`).
 | `RAVEL_SB_TENANT_HASH_KEY_FILE` | for the S3 verbs (`compat-setup`, `load-paced`, `start-maintain` and `stamps`, the verbs of the S3 section below) | The tenant-hash key file. Set, every `ravel-cli` and `ravel-server` invocation of every verb passes `--tenant-hash-key-file` with it (as an absolute path) instead of `--tenant-hash-unkeyed`; a file that is not readable fails the verb. Unset, every invocation passes `--tenant-hash-unkeyed`. A store's tenancy is fixed at its first write, and `compat init` refuses an unkeyed store, so the S3 sequence below needs it from `install` on |
 | `RAVEL_SB_SLICES` | for `load-paced` | Directory of pre-split `part_*.parquet` slices, loaded in name order |
 | `RAVEL_SB_SLICE_MARGIN_SECS` | no | Seconds past the hour boundary `load-paced` waits before the next slice (default 120, below 3600) |
-| `RAVEL_SB_MAINTAIN_KEY_FILE` | no | For `start-maintain`: the maintain key file (ADR-3130) the maintain server signs its registry record with. Unset, `start-maintain` writes a fresh key to `maintain.key` in the state directory. It must not be passed in `RAVEL_SB_SERVER_EXTRA_FLAGS`, which the count check's query server also reads |
+| `RAVEL_SB_MAINTAIN_KEY_FILE` | no | For `start-maintain`: the maintain key file (ADR-3130) the maintain server signs its registry record with. Unset, `start-maintain` writes a fresh key to `maintain.key` in the state directory. Setting it and also passing `--maintain-key-file` in `RAVEL_SB_SERVER_EXTRA_FLAGS` is refused |
 | `RAVEL_SB_MAINTAIN_WAIT` | no | Seconds `start-maintain` waits for every bucket to be sealed and compacted (default 21600) |
 | `RAVEL_SB_MIN_INDEXED_OUTPUTS` | no | The fewest compaction outputs that must publish a count index for `start-maintain` to pass (default 1). Set it to the pre-registered output count, so a run whose outputs built no index fails |
 | `RAVEL_SB_TEST_CLOCK` | no | Test hook: a file holding epoch seconds that `load-paced` and `start-maintain` read as the clock and add to instead of sleeping, and whose presence `stamps` records as `test_clock`. Never set it in a run |
-| `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log`. It must not carry a `--mode` other than `query`, a second `--mode`, `--disable-maintenance`, `--audit-mode`, `--alert-rules-file`, `--cache-max-bytes`, `--cache-admit`, `--decoded-cache-max-bytes`, `--disable-cache` or a newline: `start` refuses them. `start` also refuses a `RAVEL_AUDIT_MODE` other than `off` |
+| `RAVEL_SB_SERVER_EXTRA_FLAGS` | no | Extra `ravel-server` flags, split on whitespace, appended after the adapter's own and recorded in `stamps.log`. It must not carry a `--mode` other than `query`, a second `--mode`, `--disable-maintenance`, `--audit-mode`, `--alert-rules-file`, `--cache-max-bytes`, `--cache-admit`, `--decoded-cache-max-bytes`, `--disable-cache` or a newline: `start` refuses them. `start` also refuses a `RAVEL_AUDIT_MODE` other than `off`. `start-maintain` has its own rules for the mode and starts two servers; its step in the S3 section below says which flags each gets |
 | `RAVEL_SB_CACHE_MODE` | no | The cache flags `start` passes. `tail` (the default): `--cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0`, the cache ADR-5087 decision 2 sets for the ordinary driver's runs. `warm`: none, so the server runs at its own cache defaults. `cold`: `--cache-max-bytes 0 --decoded-cache-max-bytes 0`. Any other value is refused. The ordinary driver sets no mode and so gets `tail`; `rounds` sets `cold` or `warm` for each start |
 | `RAVEL_SB_COUNT_INDEX_READS` | no | `true` makes `start` pass `--count-index-reads`; `false` or unset passes `--count-index-reads=false`, because the server reads the index by default. Any other value is refused. `start` also refuses `--count-index-reads` in `RAVEL_SB_SERVER_EXTRA_FLAGS` and a non-empty `RAVEL_COUNT_INDEX_READS`, which the server would read itself |
 | `RAVEL_SB_ROUNDS` | no | Rounds that `rounds` runs (default 5) |
@@ -252,10 +252,8 @@ fresh bucket:
    one-process run shares the key with nobody, so `start-maintain` writes a
    fresh 64-hex-character key to `maintain.key`. The extra flags may carry
    `--mode maintain` or `--mode all`; `start-maintain` refuses any other
-   mode, `--disable-maintenance` and `--maintain-key-file` (the query server
-   it starts for the count check gets the same extra flags and would refuse
-   that one). It prints the server's startup `performance
-   default resolved` line for `rlog_l1_part_memory_target_bytes` and fails
+   mode and `--disable-maintenance`. It prints the server's startup
+   `performance default resolved` line for `rlog_l1_part_memory_target_bytes` and fails
    unless that line shows `count_index_build=true`. It polls `maintain
    backlog --json` every `RAVEL_SB_SEAL_POLL` seconds until every (shard,
    hour) bucket is sealed and has a winning compaction record with no
@@ -279,6 +277,22 @@ fresh bucket:
    no bucket, or any `late_rows`: late commits are counted apart from the
    eligible, unsealed and stranded rows, and no compactor takes them, so
    their rows would stay in L0.
+
+   Which extra flags reach which server: the maintain server gets
+   `RAVEL_SB_SERVER_EXTRA_FLAGS` whole. The query server for the count check
+   gets it without `--mode`, `--count-index-build` and `--maintain-key-file`,
+   each with its value, written `--flag value` or `--flag=value`; `start` adds
+   `--mode query`. Every other extra flag reaches both servers. One of those
+   three in the extra flags replaces the one `start-maintain` would pass,
+   because `ravel-server` refuses a repeated flag; a second copy is refused, as
+   is a `--maintain-key-file` that is not an absolute path of a readable file.
+   `start`'s other refusals (the cache flags `RAVEL_SB_CACHE_MODE` picks,
+   `--count-index-reads`, `--audit-mode`, `--alert-rules-file`) still apply to
+   the count check, which runs after the compaction, so leave those flags out.
+   Leave out, too, every other maintenance flag that `ravel-server` refuses in
+   `--mode query`, such as the `--maintain-scratch-*`, `--maintain-rlog-scatter`,
+   `--maintain-unit-cpu-*` and `--background-migrate` flags: they reach the
+   query server unchanged, and it refuses them at startup.
 5. `stamps before`, then the rounds twice on the same tenant, with the count
    index's reads on and then off, then `stamps after`, and `compare-all`
    between the two runs. The run with reads off is the reference:
