@@ -1616,6 +1616,14 @@ fn accumulate_block_counts(plan: &Arc<dyn ExecutionPlan>, counts: &mut BlockCoun
                 + sum(crate::logs_scan::METRIC_THRESHOLD_ROUTE_SCANS),
             fast_path_scans: counts.plan_route.fast_path_scans
                 + sum(crate::logs_scan::METRIC_FAST_PATH_SCANS),
+            speculative_opens: counts.plan_route.speculative_opens
+                + sum(crate::logs_scan::METRIC_SPECULATIVE_OPENS),
+            speculative_open_bytes: counts.plan_route.speculative_open_bytes
+                + sum(crate::logs_scan::METRIC_SPECULATIVE_OPEN_BYTES),
+            speculative_waits: counts.plan_route.speculative_waits
+                + sum(crate::logs_scan::METRIC_SPECULATIVE_WAITS),
+            speculative_budget_lifted: counts.plan_route.speculative_budget_lifted
+                + sum(crate::logs_scan::METRIC_SPECULATIVE_BUDGET_LIFTED),
         };
         counts.scan_wire = counts.scan_wire.saturating_add(&ScanWireSplit {
             threshold_unit_bytes: sum(crate::logs_scan::METRIC_THRESHOLD_UNIT_WIRE_BYTES),
@@ -1903,6 +1911,18 @@ pub struct LogsPlanRoute {
     pub threshold_route_scans: u64,
     /// Scans on the whole-segment fast path, which has no plan pass.
     pub fast_path_scans: u64,
+    /// Units, read-ahead included, admitted under the speculative budget of a
+    /// scan a `LIMIT` can end early (ADR-5480 decision 4). An open after the
+    /// lift is not one. A read-ahead a memory refusal dropped before the lift
+    /// counts again when it is admitted again.
+    pub speculative_opens: u64,
+    /// The summed catalog object sizes of `speculative_opens`, not bytes read.
+    pub speculative_open_bytes: u64,
+    /// Units a partition waited for an admission for. A read-ahead held back
+    /// is not one.
+    pub speculative_waits: u64,
+    /// Executions of a scan whose budget was lifted: 0 or 1 for each.
+    pub speculative_budget_lifted: u64,
 }
 
 /// The logs scans' share of a `scan` entry's GET wire bytes and GET calls,
@@ -4492,6 +4512,10 @@ impl SqlExecutor {
                         .with_key_index(key_index)
                         .with_column_stats(column_stats)
                         .with_segment_timing(config.segment_timing)
+                        .with_speculative_opens(
+                            config.engine.logs_speculative_open_requests,
+                            config.engine.logs_speculative_open_bytes,
+                        )
                         .with_scan_executions(Arc::clone(&self.scan_executions))
                         .with_scan_budget(phase_accounting.scan_budget(signal, &config.engine));
                         // Without parts (a resolve whose parts charge was
@@ -6327,7 +6351,11 @@ impl SqlExecutor {
                     PhaseAccounting::new(),
                 )
                 .with_declared_columns(declared.to_vec())
-                .with_segment_timing(self.config.segment_timing),
+                .with_segment_timing(self.config.segment_timing)
+                .with_speculative_opens(
+                    self.config.engine.logs_speculative_open_requests,
+                    self.config.engine.logs_speculative_open_bytes,
+                ),
             )),
             TargetSignal::Spans => SessionTable::Spans(Arc::new(SpansTableProvider::new(
                 empty_snapshot(),

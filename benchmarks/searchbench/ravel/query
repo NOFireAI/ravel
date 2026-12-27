@@ -93,14 +93,16 @@ stats_line() {
       # the scan entry gives its own GET wire bytes and the split of them by
       # kind of open, the plan entry its whole-object bytes.
       # The per-phase GET request counts (issue #5405) follow it too, and so
-      # do the plan route counters of a logs scan (issue #5496) and the figures
-      # of the wanted-bytes rule (issue #5466).
+      # do the plan route counters of a logs scan (issue #5496), the figures of its
+      # speculative budget (issue #5490) and those of the wanted-bytes rule
+      # (issue #5466).
       + (($s.pruning // {}) as $pr
          | [("segmentsSkippedByThreshold", "blocksSkippedByThreshold", "blocksSkippedBeforeFetch",
              "thresholdUnitsFetched", "thresholdUnitsDecoded", "unplannedSegmentsOpened",
              "blocksScanned",
              "subBoundSegments", "subBoundNeeded", "subBoundPlansSkipped", "subBoundPlansKept",
              "scansWithFetch", "scansWithLimitHint", "thresholdRouteScans", "fastPathScans",
+             "speculativeOpens", "speculativeOpenBytes", "speculativeWaits", "speculativeBudgetLifted",
              "probesDeclined", "wantedFraction", "measuredFirstByteMicros",
              "measuredThroughputBytesPerSecond")
             | select(($pr | type) == "object" and ($pr[.] | type) == "number") | {(.): $pr[.]}]

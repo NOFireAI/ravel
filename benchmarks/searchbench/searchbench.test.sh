@@ -353,20 +353,20 @@ check "query count: no pruning object writes no blocksScanned key" \
 # Issue #5496: the plan route counters of a logs scan (stats.pruning, issue
 # #5489). Catches: a copy that drops one, one that writes 0 for a counter the
 # response lacks, and one that swaps two of them (every value is distinct).
-ROUTE_KEYS='[.subBoundSegments, .subBoundNeeded, .subBoundPlansSkipped, .subBoundPlansKept, .scansWithFetch, .scansWithLimitHint, .thresholdRouteScans, .fastPathScans]'
-ROUTE_HAS='[has("subBoundSegments"), has("subBoundNeeded"), has("subBoundPlansSkipped"), has("subBoundPlansKept"), has("scansWithFetch"), has("scansWithLimitHint"), has("thresholdRouteScans"), has("fastPathScans")]'
-respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}],"pruning":{"subBoundSegments":29,"subBoundNeeded":32,"subBoundPlansSkipped":0,"subBoundPlansKept":1,"scansWithFetch":3,"scansWithLimitHint":5,"thresholdRouteScans":7,"fastPathScans":11}}}'
+ROUTE_KEYS='[.subBoundSegments, .subBoundNeeded, .subBoundPlansSkipped, .subBoundPlansKept, .scansWithFetch, .scansWithLimitHint, .thresholdRouteScans, .fastPathScans, .speculativeOpens, .speculativeOpenBytes, .speculativeWaits, .speculativeBudgetLifted]'
+ROUTE_HAS='[has("subBoundSegments"), has("subBoundNeeded"), has("subBoundPlansSkipped"), has("subBoundPlansKept"), has("scansWithFetch"), has("scansWithLimitHint"), has("thresholdRouteScans"), has("fastPathScans"), has("speculativeOpens"), has("speculativeOpenBytes"), has("speculativeWaits"), has("speculativeBudgetLifted")]'
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}],"pruning":{"subBoundSegments":29,"subBoundNeeded":32,"subBoundPlansSkipped":0,"subBoundPlansKept":1,"scansWithFetch":3,"scansWithLimitHint":5,"thresholdRouteScans":7,"fastPathScans":11,"speculativeOpens":13,"speculativeOpenBytes":17,"speculativeWaits":19,"speculativeBudgetLifted":23}}}'
 run_query "$q01"
 check "query count: stats line carries the plan route counters" \
-  eq "$(last_stats | jq -c "$ROUTE_KEYS")" '[29,32,0,1,3,5,7,11]'
-respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}],"pruning":{"subBoundSegments":29,"scansWithLimitHint":"5","fastPathScans":null}}}'
+  eq "$(last_stats | jq -c "$ROUTE_KEYS")" '[29,32,0,1,3,5,7,11,13,17,19,23]'
+respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}],"pruning":{"subBoundSegments":29,"scansWithLimitHint":"5","fastPathScans":null,"speculativeWaits":"19"}}}'
 run_query "$q01"
 check "query count: only a route counter the response carries as a number gets a key" \
-  eq "$(last_stats | jq -c "$ROUTE_HAS")" '[true,false,false,false,false,false,false,false]'
+  eq "$(last_stats | jq -c "$ROUTE_HAS")" '[true,false,false,false,false,false,false,false,false,false,false,false]'
 respond 200 '{"status":"success","data":{"columns":[{"name":"count(*)","type":"Int64"}],"rows":[[42]]},"stats":{"phases":[{"phase":"scan","s3GetRequests":2,"s3GetWireBytes":9}]}}'
 run_query "$q01"
 check "query count: no pruning object writes no route counter" \
-  eq "$(last_stats | jq -c "$ROUTE_HAS")" '[false,false,false,false,false,false,false,false]'
+  eq "$(last_stats | jq -c "$ROUTE_HAS")" '[false,false,false,false,false,false,false,false,false,false,false,false]'
 
 # Issue #5466: the figures of the wanted-bytes rule, from stats.pruning and the
 # scan entry. Catches: a copy that drops or swaps one (every value is distinct),
