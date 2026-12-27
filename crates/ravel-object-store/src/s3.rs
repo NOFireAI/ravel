@@ -2115,7 +2115,8 @@ impl MultipartUpload for S3MultipartUpload {
         // index is already spent, so a retry would land at a new index and
         // `complete` could never assemble a whole object. The first failure
         // surfaces the classified cause; later calls get the poison error.
-        match self.upload.put_part(PutPayload::from(data)).await {
+        let part = connector::one_request(self.upload.put_part(PutPayload::from(data)));
+        match connector::scope(StoreOp::Put, part).await {
             Ok(()) => Ok(()),
             Err(e) => {
                 let mapped = (self.map_error)(e);
@@ -2133,7 +2134,10 @@ impl MultipartUpload for S3MultipartUpload {
             return Err(multipart_poisoned(&self.key, cause));
         }
         self.sequence.finish(&self.key)?;
-        let result = self.upload.complete().await.map_err(self.map_error)?;
+        let completion = connector::one_request(self.upload.complete());
+        let result = connector::scope(StoreOp::Put, completion)
+            .await
+            .map_err(self.map_error)?;
         self.finished = true;
         (self.outcome)(&self.key, result)
     }
@@ -2147,7 +2151,10 @@ impl MultipartUpload for S3MultipartUpload {
         // an upload S3 never heard the abort for is orphaned parts (billed
         // until a lifecycle rule reaps them), never a visible object.
         self.finished = true;
-        self.upload.abort().await.map_err(self.map_error)
+        let abort = connector::one_request(self.upload.abort());
+        connector::scope(StoreOp::Put, abort)
+            .await
+            .map_err(self.map_error)
     }
 }
 
@@ -2205,7 +2212,7 @@ impl S3Store {
         upload: &mut Box<dyn OsMultipartUpload>,
         unreaped: &mut UnreapedGuard<'_>,
     ) {
-        match upload.abort().await {
+        match connector::one_request(upload.abort()).await {
             Ok(()) => unreaped.disarm(),
             Err(e) => {
                 self.multipart_abort_failures
@@ -2330,9 +2337,7 @@ impl S3Store {
             )));
         }
         let path = path_of(key)?;
-        let mut upload = self
-            .store
-            .put_multipart(&path)
+        let mut upload = connector::one_request(self.store.put_multipart(&path))
             .await
             .map_err(map_error_common)?;
 
@@ -2349,7 +2354,8 @@ impl S3Store {
         let mut offset = 0usize;
         while offset < data.len() {
             let end = (offset + MULTIPART_PART_SIZE).min(data.len());
-            pending.push(upload.put_part(PutPayload::from(data.slice(offset..end))));
+            let part = upload.put_part(PutPayload::from(data.slice(offset..end)));
+            pending.push(connector::one_request(part));
             offset = end;
         }
 
@@ -2377,7 +2383,7 @@ impl S3Store {
             return Err(e);
         }
 
-        match upload.complete().await {
+        match connector::one_request(upload.complete()).await {
             Ok(result) => {
                 unreaped.disarm();
                 outcome_of(key, result)
@@ -2444,6 +2450,17 @@ impl S3Store {
     /// returns the body's error when that response's ETag differs from the
     /// first one's. Nothing here retries or resumes a body.
     async fn get_one(
+        &self,
+        key: &str,
+        range: Option<OsGetRange>,
+        pin: Option<&Pin>,
+        body_limit: Option<usize>,
+    ) -> Result<GetChunk, StoreError> {
+        // Around the body too, since a continuation is a retry.
+        connector::one_request(self.send_get(key, range, pin, body_limit)).await
+    }
+
+    async fn send_get(
         &self,
         key: &str,
         range: Option<OsGetRange>,
@@ -2778,18 +2795,12 @@ impl ObjectStoreBackend for S3Store {
                 }),
             };
             let payload = PutPayload::from(data);
-            let result = match self
-                .store
-                .put_opts(
-                    &path,
-                    payload,
-                    OsPutOptions {
-                        mode: os_mode,
-                        ..Default::default()
-                    },
-                )
-                .await
-            {
+            let os_opts = OsPutOptions {
+                mode: os_mode,
+                ..Default::default()
+            };
+            let sent = connector::one_request(self.store.put_opts(&path, payload, os_opts)).await;
+            let result = match sent {
                 Ok(result) => result,
                 Err(e) => {
                     let mapped = map_put_error(e, &opts.mode);
@@ -2815,9 +2826,9 @@ impl ObjectStoreBackend for S3Store {
         &'a self,
         key: &str,
     ) -> Result<Box<dyn MultipartUpload + 'a>, StoreError> {
-        let upload = self
-            .store
-            .put_multipart(&path_of(key)?)
+        let path = path_of(key)?;
+        let create = connector::one_request(self.store.put_multipart(&path));
+        let upload = connector::scope(StoreOp::Put, create)
             .await
             .map_err(map_error_common)?;
         Ok(Box::new(S3MultipartUpload::new(key, upload, outcome_of)))
@@ -2854,7 +2865,9 @@ impl ObjectStoreBackend for S3Store {
     async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
         connector::scope(StoreOp::Head, async move {
             let path = path_of(key)?;
-            let meta = self.store.head(&path).await.map_err(map_error_common)?;
+            let meta = connector::one_request(self.store.head(&path))
+                .await
+                .map_err(map_error_common)?;
             map_meta(meta)
         })
         .await
@@ -2872,7 +2885,9 @@ impl ObjectStoreBackend for S3Store {
     async fn pin_of(&self, key: &str) -> Result<(ObjectMeta, Pin), StoreError> {
         connector::scope(StoreOp::Head, async move {
             let path = path_of(key)?;
-            let meta = self.store.head(&path).await.map_err(map_error_common)?;
+            let meta = connector::one_request(self.store.head(&path))
+                .await
+                .map_err(map_error_common)?;
             meta_to_pin(meta)
         })
         .await
@@ -2914,7 +2929,8 @@ impl ObjectStoreBackend for S3Store {
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
         connector::scope(StoreOp::Delete, async move {
             let path = path_of(key)?;
-            match self.store.delete(&path).await.map_err(map_delete_error) {
+            let deleted = connector::one_request(self.store.delete(&path)).await;
+            match deleted.map_err(map_delete_error) {
                 Ok(()) => Ok(()),
                 // Idempotent per the contract: deleting a missing key succeeds.
                 Err(StoreError::NotFound) => Ok(()),

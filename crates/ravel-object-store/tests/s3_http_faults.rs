@@ -71,9 +71,9 @@ use ravel_object_store::s3::{
 };
 use ravel_object_store::scheduling::{ClassedStore, SchedulerConfig};
 use ravel_object_store::{
-    ForTask, GetRange, InstrumentedStore, KmsRoutingStore, ListPage, ObjectStoreBackend, Pin,
-    PutOptions, RequestTally, StoreError, StoreMetrics, StoreOp, StoreTask, is_addressable_key,
-    list_all_reporting,
+    ATTEMPT_KIND_COUNT, AttemptKind, Count, ForTask, GetRange, InstrumentedStore, KmsRoutingStore,
+    ListPage, ObjectStoreBackend, OpBilledSnapshot, Pin, PutOptions, RequestTally, StoreError,
+    StoreMetrics, StoreOp, StoreTask, is_addressable_key, list_all_reporting,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
@@ -4601,11 +4601,11 @@ async fn slow_down_in_a_200_body_retries_complete_multipart() {
 // plays one layer up.
 
 /// A GET retried three times records four billed attempts but one completed
-/// call: `attempts - calls` is exactly the retry count, and it equals the
-/// requests the server saw, so the counter is the true billed-request count.
+/// call, and the attempts equal the requests the server saw. The read is one
+/// request, so here the difference is the retry count.
 ///
-/// To watch this assertion fail: change `record_attempt` in
-/// `crates/ravel-object-store/src/s3/attempts.rs` from firing once per
+/// To watch this assertion fail: change `record_request` in
+/// `crates/ravel-object-store/src/s3/connector.rs` from firing once per
 /// `HttpService::call` to firing once per `connect` (or delete the call
 /// entirely) and `attempts` collapses to 0 (or 1), so the
 /// `attempts - calls == 3` line below fails.
@@ -4790,8 +4790,8 @@ async fn the_kms_routing_store_over_a_tagged_handle_keeps_its_task() {
 /// With no fault injected, one logical call is exactly one billed request:
 /// `attempts == calls`, so the figure does not drift on a quiet path.
 ///
-/// To watch this assertion fail: make `AttemptCountingService::call` record two
-/// attempts per request (a stray double `record_attempt`) and the
+/// To watch this assertion fail: make `S3HttpService::call` record two
+/// attempts per request (a stray double `record_request`) and the
 /// `attempts == calls` lines below fail with 2 != 1.
 #[tokio::test]
 async fn attempts_equal_calls_with_no_faults() {
@@ -6124,11 +6124,10 @@ async fn a_put_settling_a_409_with_a_head_tallies_both_requests() {
     assert_eq!(fake.total_requests(), 2);
 }
 
-/// `put_multipart` and its upload's part and complete requests run under no
-/// operation scope, so the connector records none of them as an attempt and
-/// none reaches the tally, although the endpoint serves every one.
+/// `put_multipart` and its upload's part and complete requests are `put`
+/// attempts, so each reaches the tally.
 #[tokio::test]
-async fn a_multipart_upload_through_put_multipart_adds_nothing_to_the_tally() {
+async fn a_multipart_upload_through_put_multipart_tallies_each_request() {
     let fake = FakeS3::start().await;
     let (store, metrics, _) = tallied_store(&fake);
     let first = Bytes::from(patterned(ravel_object_store::MULTIPART_MIN_PART_SIZE));
@@ -6153,13 +6152,14 @@ async fn a_multipart_upload_through_put_multipart_adds_nothing_to_the_tally() {
         })
         .await;
 
-    assert_eq!(tally.requests(), 0);
+    assert_eq!(tally.requests(), 4);
     assert_eq!(fake.count(Op::CreateMultipart), 1);
     assert_eq!(fake.count(Op::UploadPart), 2);
     assert_eq!(fake.count(Op::CompleteMultipart), 1);
     assert_eq!(fake.total_requests(), 4);
     for op in StoreOp::ALL {
-        assert_eq!(metrics.snapshot().op(op).attempts, 0, "{op:?}");
+        let attempts = if op == StoreOp::Put { 4 } else { 0 };
+        assert_eq!(metrics.snapshot().op(op).attempts, attempts, "{op:?}");
     }
     let mut expected = first.to_vec();
     expected.extend_from_slice(&last);
@@ -6167,6 +6167,295 @@ async fn a_multipart_upload_through_put_multipart_adds_nothing_to_the_tally() {
         fake.object("tally/multipart").as_deref(),
         Some(&expected[..])
     );
+}
+
+// ---------------------------------------------------------------------------
+// The billed counts (ADR-5559 decision 2)
+// ---------------------------------------------------------------------------
+
+/// The attempts of `task` and `op` by kind, in [`AttemptKind::ALL`] order:
+/// whole, range, and multipart create, part, complete and abort.
+fn by_kind(metrics: &StoreMetrics, task: StoreTask, op: StoreOp) -> [u64; ATTEMPT_KIND_COUNT] {
+    let billed = metrics.task_snapshot(task).billed().op(op);
+    AttemptKind::ALL.map(|kind| {
+        billed
+            .attempts(kind)
+            .counted()
+            .expect("the S3 adapter records the kind")
+    })
+}
+
+/// A payload one byte above the threshold `put` switches to multipart at: two
+/// full parts and one of one byte.
+fn three_part_payload() -> Bytes {
+    assert_eq!(
+        (MULTIPART_THRESHOLD + 1).div_ceil(MULTIPART_PART_SIZE),
+        3,
+        "the tests' part counts are written against this"
+    );
+    Bytes::from(vec![5u8; MULTIPART_THRESHOLD + 1])
+}
+
+#[tokio::test]
+async fn multipart_create_part_and_complete_are_three_kinds_of_put_attempt() {
+    let fake = FakeS3::start().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = Arc::new(fake.store_with_metrics(Arc::clone(&metrics)));
+    let store = store.for_task(StoreTask::Compaction);
+
+    store
+        .put("kinds/large", three_part_payload(), PutOptions::default())
+        .await
+        .expect("multipart put");
+    store
+        .put(
+            "kinds/small",
+            Bytes::from_static(b"x"),
+            PutOptions::default(),
+        )
+        .await
+        .expect("single put");
+
+    assert_eq!(fake.count(Op::CreateMultipart), 1);
+    assert_eq!(fake.count(Op::UploadPart), 3);
+    assert_eq!(fake.count(Op::CompleteMultipart), 1);
+    assert_eq!(fake.count(Op::Put), 1);
+    assert_eq!(
+        by_kind(&metrics, StoreTask::Compaction, StoreOp::Put),
+        [1, 0, 1, 3, 1, 0]
+    );
+    assert_eq!(metrics.snapshot().put.attempts, 6);
+}
+
+#[tokio::test]
+async fn a_multipart_abort_is_its_own_kind() {
+    let fake = FakeS3::start().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = fake.store_with_metrics(Arc::clone(&metrics));
+    fake.script(Op::CompleteMultipart, [Fault::AccessDenied]);
+
+    store
+        .put("kinds/aborted", three_part_payload(), PutOptions::default())
+        .await
+        .expect_err("a refused complete fails the put");
+
+    let completes = fake.requests(Op::CompleteMultipart);
+    assert_eq!(completes.len(), 1);
+    assert_eq!(completes[0].fault, Some(Fault::AccessDenied));
+    assert_eq!(fake.count(Op::AbortMultipart), 1);
+    assert_eq!(
+        by_kind(&metrics, StoreTask::Unattributed, StoreOp::Put),
+        [0, 0, 1, 3, 1, 1]
+    );
+    assert_eq!(metrics.snapshot().put.attempts, 6);
+    assert_eq!(metrics.snapshot().delete.attempts, 0, "it keeps op put");
+}
+
+/// Every request of an upload the caller drives counts under the task of the
+/// handle that opened it, and the decorator above still counts no call.
+#[tokio::test]
+async fn an_explicit_multipart_upload_is_counted() {
+    let fake = FakeS3::start().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = Arc::new(InstrumentedStore::with_metrics(
+        fake.store_with_metrics(Arc::clone(&metrics)),
+        Arc::clone(&metrics),
+    ));
+    let compaction = store.for_task(StoreTask::Compaction);
+    let part = Bytes::from(vec![7u8; ravel_object_store::MULTIPART_MIN_PART_SIZE]);
+
+    let mut upload = compaction.put_multipart("explicit/k").await.expect("open");
+    for part in [part.clone(), Bytes::from_static(b"tail")] {
+        upload.put_part(part, None).await.expect("part");
+    }
+    upload.complete().await.expect("complete");
+    let mut upload = compaction.put_multipart("explicit/x").await.expect("open");
+    upload.put_part(part, None).await.expect("part");
+    upload.abort().await.expect("abort");
+
+    assert_eq!(fake.total_requests(), 7);
+    assert_eq!(
+        by_kind(&metrics, StoreTask::Compaction, StoreOp::Put),
+        [0, 0, 2, 3, 1, 1]
+    );
+    assert_eq!(metrics.snapshot().put.attempts, 7);
+    assert_eq!(metrics.snapshot().put.calls, 0);
+    let unattributed = metrics.task_snapshot(StoreTask::Unattributed);
+    assert_eq!(
+        unattributed,
+        StoreMetrics::default().task_snapshot(StoreTask::Unattributed)
+    );
+}
+
+/// The kind is the request's: a range the caller asked for is one ranged GET,
+/// and a whole-object read split in six is one unranged GET and five ranged
+/// ones under the one call.
+#[tokio::test]
+async fn a_ranged_read_is_a_get_attempt_of_kind_range() {
+    let fake = FakeS3::start().await;
+    let (store, metrics, bound) = tallied_store(&fake);
+    let kinds = || by_kind(&metrics, StoreTask::Unattributed, StoreOp::Get);
+    fake.seed("kinds/split", &patterned(5 * bound + 123));
+
+    for range in [GetRange::Range(2, 9), GetRange::Suffix(4)] {
+        store.get("kinds/split", range).await.expect("ranged read");
+    }
+    assert_eq!(kinds(), [0, 2, 0, 0, 0, 0]);
+
+    store
+        .get("kinds/split", GetRange::Full)
+        .await
+        .expect("whole read");
+    assert_eq!(kinds(), [1, 7, 0, 0, 0, 0]);
+
+    // The endpoint logs a range as a pair, so the suffix read shows as none.
+    let ranged = |seen: &&Seen| seen.range.is_some();
+    let seen = gets_of(&fake, "kinds/split");
+    assert_eq!((seen.len(), seen.iter().filter(ranged).count()), (8, 6));
+    assert_eq!(metrics.snapshot().get.attempts, 8);
+}
+
+/// A whole read split in six is six first attempts. The same read with three
+/// faults (a refused first GET, a refused ranged one, a body cut in the middle)
+/// is six first attempts and three retries. The adapter's own listing loop and
+/// a retried part are told apart the same way.
+#[tokio::test]
+async fn a_retry_is_counted_apart_from_range_fan_out() {
+    let fake = FakeS3::start().await;
+    let (store, metrics, bound) = tallied_store(&fake);
+    let store = InstrumentedStore::with_metrics(store, Arc::clone(&metrics));
+    let retries = |op| metrics.snapshot().billed.op(op).retries;
+    let object = patterned(5 * bound + 123);
+    fake.seed("retries/split", &object);
+
+    let read = async || {
+        let outcome = store.get("retries/split", GetRange::Full).await;
+        assert_eq!(&outcome.expect("whole read").data[..], &object[..]);
+    };
+    read().await;
+    assert_eq!(get_attempts(&metrics), 6);
+    assert_eq!(retries(StoreOp::Get), Count::Counted(0));
+
+    let faults = [
+        Fault::ServiceUnavailable,
+        Fault::Pass,
+        Fault::ServiceUnavailable,
+        Fault::CutGetBody,
+    ];
+    fake.script(Op::Get, faults);
+    read().await;
+    let gets = gets_of(&fake, "retries/split");
+    let fired = |fault| gets.iter().filter(|seen| seen.fault == Some(fault)).count();
+    assert_eq!(fired(Fault::ServiceUnavailable), 2);
+    assert_eq!(fired(Fault::CutGetBody), 1);
+    assert_eq!(get_attempts(&metrics), 6 + 6 + 3);
+    assert_eq!(retries(StoreOp::Get), Count::Counted(3));
+
+    fake.script(Op::List, [Fault::ServiceUnavailable]);
+    store.list("retries/", None).await.expect("list");
+    assert_eq!(fake.count(Op::List), 2);
+    assert_eq!(retries(StoreOp::List), Count::Counted(1));
+
+    fake.script(Op::UploadPart, [Fault::ServiceUnavailable]);
+    store
+        .put("retries/put", three_part_payload(), PutOptions::default())
+        .await
+        .expect("multipart put");
+    assert_eq!(fake.count(Op::UploadPart), 4);
+    assert_eq!(metrics.snapshot().put.attempts, 6);
+    assert_eq!(retries(StoreOp::Put), Count::Counted(1));
+}
+
+/// The adapter's connector records the kind, the retries and the wire bytes.
+/// `cancelled` is the decorator's: without one it is not counted, not zero,
+/// and with one it is a figure beside the connector's.
+#[tokio::test]
+async fn the_s3_adapter_records_every_billed_count_but_cancelled() {
+    let fake = FakeS3::start().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = fake.store_with_metrics(Arc::clone(&metrics));
+    let counted = Count::Counted(0);
+    let bare = OpBilledSnapshot {
+        attempts_by_kind: [counted; ATTEMPT_KIND_COUNT],
+        retries: counted,
+        cancelled: Count::NotCounted,
+        wire_bytes_sent: counted,
+        wire_bytes_received: counted,
+    };
+    for op in StoreOp::ALL {
+        assert_eq!(metrics.snapshot().billed.op(op), bare, "{op:?}");
+    }
+
+    let _decorated = InstrumentedStore::with_metrics(store, Arc::clone(&metrics));
+    let decorated = OpBilledSnapshot {
+        cancelled: counted,
+        ..bare
+    };
+    for op in StoreOp::ALL {
+        assert_eq!(metrics.snapshot().billed.op(op), decorated, "{op:?}");
+    }
+}
+
+/// Every request body offered and every response byte read, retries, error
+/// bodies and listings included, while `bytes` keeps the payload of the call.
+#[tokio::test]
+async fn wire_bytes_count_every_body_sent_and_read() {
+    let fake = FakeS3::start().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = InstrumentedStore::with_metrics(
+        fake.store_with_metrics(Arc::clone(&metrics)),
+        Arc::clone(&metrics),
+    );
+    let wire = |op| {
+        let billed = metrics.snapshot().billed.op(op);
+        let n = |count: Count| count.counted().expect("the connector counts bytes");
+        (n(billed.wire_bytes_sent), n(billed.wire_bytes_received))
+    };
+    let refused = s3_error_body("AccessDenied", "Access Denied by the fake endpoint.");
+    let refused = refused.len() as u64;
+    let object = patterned(100_000);
+
+    fake.script(Op::Put, [Fault::ServiceUnavailable]);
+    store
+        .put("wire/k", Bytes::from(object.clone()), PutOptions::default())
+        .await
+        .expect("one 503 is retried");
+    // `object_store` drops the body of a 503 it retries without reading it,
+    // and reads the one of a refusal it reports.
+    assert_eq!(wire(StoreOp::Put), (200_000, 0));
+    assert_eq!(metrics.snapshot().put.bytes, 100_000);
+    fake.script(Op::Put, [Fault::AccessDenied]);
+    store
+        .put("wire/k2", Bytes::from_static(b"abc"), PutOptions::default())
+        .await
+        .expect_err("refused");
+    assert_eq!(wire(StoreOp::Put), (200_003, refused));
+
+    // The cut body's first half and its continuation are the object once.
+    fake.script(Op::Get, [Fault::CutGetBody]);
+    store
+        .get("wire/k", GetRange::Full)
+        .await
+        .expect("whole read");
+    assert_eq!(gets_of(&fake, "wire/k").len(), 2);
+    assert_eq!(wire(StoreOp::Get), (0, 100_000));
+    store
+        .get("wire/k", GetRange::Range(10, 30))
+        .await
+        .expect("ranged read");
+    assert_eq!(wire(StoreOp::Get), (0, 100_020));
+    assert_eq!(metrics.snapshot().get.bytes, 100_020);
+
+    // The adapter's own listing loop reads the error body of every attempt.
+    let page = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+    let unavailable = s3_error_body("ServiceUnavailable", "Reduce your request rate.");
+    fake.script(Op::List, [Fault::ServiceUnavailable]);
+    fake.script_list([page.to_string()]);
+    store.list("wire/", None).await.expect("list");
+    assert_eq!(fake.count(Op::List), 2);
+    let received = (unavailable.len() + page.len()) as u64;
+    assert_eq!(wire(StoreOp::List), (0, received));
+    assert_eq!(metrics.snapshot().list.bytes, 0);
 }
 
 // ---------------------------------------------------------------------------

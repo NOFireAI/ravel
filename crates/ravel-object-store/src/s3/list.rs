@@ -31,6 +31,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use super::bucket_config::{
     self, ControlPlaneError, RequestTarget, SigningClock, SystemSigningClock, XmlElement,
 };
+use super::connector;
 use crate::{DelimitedList, Etag, ListPage, ObjectMeta, PageToken, StoreError, Version};
 
 /// Largest ListObjectsV2 response body read. A 1000-key response of 1024-byte
@@ -510,7 +511,8 @@ impl ListClient {
         prefix: &str,
         request: &ListRequest<'_>,
     ) -> Result<ListResponse, StoreError> {
-        let body = self.send(prefix, &request.query_pairs()).await?;
+        let query_pairs = request.query_pairs();
+        let body = connector::one_request(self.send(prefix, &query_pairs)).await?;
         parse_list_bucket_result(&body).map_err(|e| control_plane_error(prefix, e))
     }
 
