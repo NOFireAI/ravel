@@ -20,7 +20,7 @@ use ravel_object_store::{
 use ravel_query::BlockRangeFetcher;
 
 use super::fast_path_prefetch_tests::{
-    exec_with, fits_1, fixture_of, key, metric_total, ranged_fetcher, release_all, rows_of,
+    exec_with, fits_1, fixture_of, key, metric_total, object, ranged_fetcher, release_all, rows_of,
     timestamps,
 };
 use super::*;
@@ -257,7 +257,18 @@ async fn a_filled_fetch_hands_no_admission_on() {
 /// Fails against a held-back read-ahead that registers no waker.
 #[tokio::test]
 async fn the_lift_wakes_a_partition_whose_read_ahead_was_held_back() {
-    let (store, segments): (Store, _) = fixture_of(4, Some(1), FaultPlan::empty()).await;
+    let (store, mut segments): (Store, _) = fixture_of(4, Some(1), FaultPlan::empty()).await;
+    // Segments 2 and 3 reopen too, so that they are no smaller than segment 1
+    // and the size order is the snapshot order.
+    for seq in [2, 3] {
+        let bytes = bytes::Bytes::from(object(seq, true));
+        segments[seq].object_size = bytes.len() as u64;
+        store
+            .put(&key(seq), bytes, PutOptions::default())
+            .await
+            .expect("put");
+    }
+    assert_eq!(size_order(&segments), [0, 1, 2, 3]);
     let gate = store.hold(Op::Get, None, Occurrence::Always);
     let plan = limited(ranged_fetcher(&store, 8), &segments, 2, (3, u64::MAX), None);
     let release = |seq: usize| {

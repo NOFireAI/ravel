@@ -3519,7 +3519,7 @@ mod fast_path_prefetch_tests {
     /// `overflow_last`, the last block carries a second attribute past a
     /// one-column dynamic budget, so it alone has an `attrs_raw` page and the
     /// columnar drain falls back to one row-path reopen on it.
-    fn object(seq: usize, overflow_last: bool) -> Vec<u8> {
+    pub(super) fn object(seq: usize, overflow_last: bool) -> Vec<u8> {
         let cfg = RlogConfig {
             block_target_records: 1,
             max_dynamic_columns: 1,
@@ -5403,7 +5403,8 @@ mod fast_path_prefetch_tests {
     }
 
     /// Issue #5335: a fast-path scan with a pushed fetch, a limit hint or a
-    /// confirmed `ts` TopK keeps the static deal. Partition 0, polled to its
+    /// confirmed `ts` TopK keeps the static deal. The limits here are above
+    /// the scan's rows, so no scan is dealt in [`size_order`]. Partition 0, polled to its
     /// end before any other, opens exactly relevant segment `j` with
     /// `j % n == 0`, in snapshot order (which is also ascending minimum `ts`
     /// here, the TopK's visit order), and each other partition then opens
@@ -5454,6 +5455,74 @@ mod fast_path_prefetch_tests {
                         "{shape}, n {n}: partition {p} opens its static share"
                     );
                     assert_eq!(*rows, rows_of(&share), "{shape}, n {n}: partition {p}");
+                }
+            }
+        }
+    }
+
+    /// ADR-5480, size order amendment: a pushed fetch or a limit hint one row
+    /// below the scan's rows is dealt in [`size_order`], and the same fetch
+    /// beside a confirmed `ts` TopK, or one row more, is not. No speculative
+    /// budget is installed. Each partition drains its share in the order of
+    /// the deal, and reports each open under the segment's snapshot index.
+    ///
+    /// Fails against a unit that carries its place in the order as its
+    /// ordinal, and against a predicate that does not ask for a TopK.
+    #[tokio::test]
+    async fn a_limit_below_the_rows_is_dealt_smallest_first() {
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_plan::PhysicalExpr;
+        use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
+
+        use super::super::threshold::TopKDirection::Descending;
+
+        for n in [2usize, 3] {
+            let count = 2 * n + 1;
+            let (store, mut segments) = fixture_of(count, None, FaultPlan::empty()).await;
+            // The objects are written in `ts` order with sizes that differ by
+            // a few bytes. Rotated, the snapshot order is not that order.
+            segments.rotate_left(1);
+            let snapshot: Vec<usize> = (0..count).collect();
+            let by_size = size_order(&segments);
+            let slot = |idx: usize| (segments[idx].min_event_ts_ns / SPAN) as usize;
+            let by_ts = topk_visit_order(&segments, Some(Descending));
+            assert!(by_size != snapshot && by_ts != snapshot && by_ts != by_size);
+            let base = || exec(&store, &segments, n, 4, PhaseAccounting::new());
+            let ts: Arc<dyn PhysicalExpr> =
+                Arc::new(Column::new("ts", crate::logs_schema::LOG_COL_TS));
+            let topk = TopKThreshold {
+                filter: Arc::new(DynamicFilterPhysicalExpr::new(
+                    vec![ts],
+                    datafusion::physical_expr::expressions::lit(true),
+                )),
+                confirmed: Some(Descending),
+            };
+            let rows = count * BLOCKS as usize;
+            let fetch = |limit| base().sibling(Some(limit), None);
+            let shapes = [
+                ("fetch", fetch(rows - 1), &by_size),
+                (
+                    "limit hint",
+                    base().with_limit_hint(Some(rows - 1)),
+                    &by_size,
+                ),
+                ("fetch of every row", fetch(rows), &snapshot),
+                (
+                    "confirmed TopK and a fetch",
+                    base().sibling(Some(rows - 1), Some(topk)),
+                    &by_ts,
+                ),
+            ];
+            for (shape, scan, order) in shapes {
+                let plan: Arc<dyn ExecutionPlan> = Arc::new(scan);
+                let drained = drain_in_partition_order(&plan, n).await;
+                for (p, rows) in drained.iter().enumerate() {
+                    let case = format!("{shape}, partition {p} of {n}");
+                    let mut share: Vec<usize> = order.iter().copied().skip(p).step_by(n).collect();
+                    let slots: Vec<usize> = share.iter().map(|&idx| slot(idx)).collect();
+                    assert_eq!(*rows, rows_of(&slots), "{case}");
+                    share.sort_unstable();
+                    assert_eq!(opened_by(plan.as_ref(), p), share, "{case}");
                 }
             }
         }
