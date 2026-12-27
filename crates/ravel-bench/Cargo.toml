@@ -304,6 +304,9 @@ opentelemetry-proto = { workspace = true }
 anyhow = { workspace = true }
 ravel-memory = { workspace = true }
 rustix = { workspace = true, features = ["time"] }
+# test-util for `#[tokio::test(start_paused = true)]`: `range_get_probe`'s wall
+# and latency figures are pinned on a paused clock.
+tokio = { workspace = true, features = ["test-util"] }
 
 # The same bench runs under jemalloc, the allocator the shipped server binary
 # installs, since where a gated job allocates and frees is part of its cost.
@@ -476,6 +479,11 @@ bench = false
 [[bin]]
 name = "count_index_probe"
 path = "src/bin/count_index_probe.rs"
+bench = false
+
+[[bin]]
+name = "range_get_probe"
+path = "src/bin/range_get_probe.rs"
 bench = false
 
 [[bin]]
