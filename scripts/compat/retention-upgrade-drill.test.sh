@@ -38,6 +38,7 @@ has() {
 
 bash "$DRILL" plan --leg walk > "$TMP/walk.steps"
 bash "$DRILL" plan --leg corrected > "$TMP/corrected.steps"
+bash "$DRILL" plan --leg walk-fold > "$TMP/walk-fold.steps"
 
 # Canned records of a passing run, changed by EDIT, python run with:
 #   keys    {listing name: set of keys}
@@ -45,6 +46,8 @@ bash "$DRILL" plan --leg corrected > "$TMP/corrected.steps"
 #   logs    {server name: [line]}
 #   clock   [[step, process, offset, moved]]
 #   probe   what the store answered to the old role's LIST
+#   heads   {HEAD reading: {snapshot part: [data key]}, or None for no HEAD,
+#           or the lines themselves} (walk-fold)
 #   P, H    the hashes of the plain and the held tenant
 cat > "$TMP/canned.py" << 'EOP'
 import os, sys
@@ -76,18 +79,52 @@ keys = {"written": {X1, X2, XD1, XD2} | HELD, "expiring": OLDS | HELD, "phase-ol
 keys["expiry"] = keys["phase-old"] | TOMBS | {HT}
 keys["horizon"] = keys["expiry"] | MARKS | {HM}
 AFTER = {K, KD, HT, HM} | HELD
-if leg == "walk":
+heads = {}
+# walk-fold: hour 08 is the first bucket, hour 10 the later one.
+T1, T2 = sorted(TOMBS)
+M1, M2 = sorted(MARKS)
+FIRST, LATER = {XR, XP}, {Y, YD}
+
+
+def part(t, n):
+    return "t/%s/catalog/l/snap/%d.%016x.csnap" % (t, 500000 + n, n)
+
+
+if leg == "walk-fold":
+    HEADS = {"t/%s/catalog/l/HEAD" % t for t in (P, H)}
+    live = OLDS | {K, KD} | HELD | HEADS
+    keys["phase-old"] = live | {part(P, 1), part(P, 2), part(H, 2)}
+    keys["expiry"] = live | {T1, HT} | {part(P, 2), part(P, 3)}
+    keys["horizon"] = live | TOMBS | {M1, HT, HM} | {part(P, 3), part(P, 4)}
+    keys["phase-old-retention"] = set(keys["horizon"])
+    keys["phase-upgrade-refused"] = keys["horizon"] - FIRST
+    keys["blocked"] = set(keys["phase-upgrade-refused"])
+    keys["cleared"] = (keys["blocked"] | {M2, part(P, 5)}) - {part(P, 3), part(P, 4)}
+    keys["phase-head-blocked"] = AFTER | HEADS | TOMBS | MARKS | {part(P, 5), part(P, 6)}
+    keys["phase-access-returns"] = AFTER | HEADS | {part(P, 5), part(P, 6)}
+    heads = {
+        "superseded.plain": {part(P, 1): [XP, YD]},
+        "old.plain": {part(P, 2): [XP, YD]},
+        "old.held": {part(H, 2): [HD]},
+        "expiry.plain": {part(P, 3): [XP, YD, KD]},
+        "upgrade.plain": {part(P, 4): [YD, KD]},
+        "blocked.plain": {part(P, 4): [YD, KD]},
+        "cleared.plain": {part(P, 5): [KD]},
+        "end.plain": {part(P, 6): [KD]},
+    }
+elif leg == "walk":
     keys["phase-old-retention"] = set(keys["horizon"])
     keys["phase-upgrade-refused"] = AFTER | TOMBS | MARKS
     keys["phase-access-returns"] = set(AFTER)
 else:
     keys["phase-corrected"] = set(AFTER)
 
-clock, offset, last = [], 0, 0
+clock, offset, last, jumps = [], 0, 0, {}
 for s in steps:
     if s[0] == "jump":
         offset += int(s[2])
         last = T0 + offset
+        jumps[s[1]] = last
     elif s[0] == "proof":
         for process in ["store"] + s[2:]:
             clock.append([s[1], process, offset, offset])
@@ -115,11 +152,35 @@ def sweep_failed(tenant, shard):
     return line("WARN", "sweep pass failed; retried next tick", tenant, shard, "error=access denied: List")
 
 
+def folded(tenant, no_op="false", signal="Logs"):
+    return ("2027-01-19T00:00:00Z INFO ravel_server::fold: catalog fold complete tenant=%s signal=%s no_op=%s "
+            "rebuilt=false watermark_hour=Some(500002)" % (tenant, signal, no_op))
+
+
+def fold_failed(tenant):
+    return ("2027-01-19T00:00:00Z WARN ravel_server::fold: catalog fold failed; the index degrades to listing until "
+            "a later fold succeeds tenant=%s signal=Logs error=access denied: Put" % tenant)
+
+
 SWEPT = [swept(t, s) for t in (P, H) for s in (0, 1, 2)]
 
 
 probe = "denied"
-if leg == "walk":
+if leg == "walk-fold":
+    logs = {
+        "old-window": [denied(P, 1), denied(H, 1), done(P, 0, 0)],
+        "refused": [done(P, 0, 0), done(P, 1, 2), done(P, 2, 0), done(H, 1, 1)],
+        "blocked": [done(P, 0, 0), done(P, 1, 2), done(P, 2, 0), done(H, 1, 1), folded(P), folded(H),
+                    folded(P, signal="Metrics"), done(P, 0, 0), done(P, 1, 2, 1), done(P, 2, 0), folded(P, "true")],
+        "blocked-window": [folded(P), folded(H), done(P, 0, 0), done(P, 1, 2), done(P, 2, 0), done(H, 1, 1)],
+        "returns": [done(P, 1, 2), done(H, 1, 1)] + SWEPT,
+    }
+    scrapes = {
+        "refused.before": [jumps["window"] + 40, {"retention": 0, "sweep": 0, "gc": 0}],
+        "refused.after": [jumps["window"] + 62, {"retention": 2, "sweep": 6, "gc": 0}],
+        "returns.after": [last + 90, {"retention": 0, "sweep": 0, "gc": 0}],
+    }
+elif leg == "walk":
     logs = {
         "old-window": [denied(P, 1), denied(H, 1), done(P, 0, 0)],
         "refused": [done(P, 0, 0), done(P, 1, 2), done(P, 2, 0), done(H, 1, 1)],
@@ -150,11 +211,28 @@ save("stamps", stamps)
 save("steps", [" ".join(s) for s in steps])
 save("plain.hash", [P])
 save("held.hash", [H])
-save("last-jump", [str(last)])
+save("last-jump", [str(j) for j in jumps.values()])
 save("clock", [" ".join(map(str, c)) for c in clock])
 save("list-probe", [probe])
 for name, listing in keys.items():
     save("keys." + name, [k + "\t2027-01-15T08:00:00.000Z\t10" for k in sorted(listing)])
+for name, parts in heads.items():
+    if parts is None:
+        save("head." + name, ["HEAD at t/x/catalog/l/HEAD is absent or unreadable: not found"])
+        continue
+    if isinstance(parts, list):
+        save("head." + name, parts)
+        continue
+    lines = ["store: s3", "format_version: 1", "signal: logs (2)", "watermark_hour: 500002", "parts: %d" % len(parts)]
+    for i, (name_, named) in enumerate(parts.items()):
+        lines += [
+            "  part[%d] range=0..=500002 key=%s blake3=00 size=10 entry_count=%d" % (i, name_, len(named)),
+            "    column_stats (field 7): ABSENT",
+            "    entries (decoded): %d" % len(named),
+            "    stamps: entries=%d stamped=0" % len(named)]
+        lines += ["      entry[%d] level=0 shard=1 ingest_hour_bucket=499990 writer_id=ab writer_epoch=1 writer_seq=1 "
+                  "key=%s" % (n, k) for n, k in enumerate(named)]
+    save("head." + name, lines)
 for name, lines in logs.items():
     save(name + ".log", lines)
 for name, (at, counts) in scrapes.items():
@@ -194,6 +272,8 @@ case_rows walk "" "a good run passes every row" ""
 has "$TMP/o" "DRILL PASS leg=walk rows=46" "walk has 46 rows"
 case_rows corrected "" "a good run passes every row" ""
 has "$TMP/o" "DRILL PASS leg=corrected rows=32" "corrected has 32 rows"
+case_rows walk-fold "" "a good run passes every row" ""
+has "$TMP/o" "DRILL PASS leg=walk-fold rows=65" "walk-fold has 65 rows"
 
 # The figures and the function that compares them, from the drill itself.
 eval "$(grep -E '^(SHARDS|[A-Z]+_WRITES|TENANTS|[A-Z]+_BUCKETS|ADMIN_CALLS|PHASES_[A-Z]+)=' "$DRILL")"
@@ -202,9 +282,13 @@ eval "$(sed -n '/^stated_figures() {/,/^}/p; /^figure_rows() {/,/^}/p' "$DRILL")
 # figure row fails.
 every_figure() {
   local n failed
-  for LEG in walk corrected; do
+  for LEG in walk corrected walk-fold; do
     # shellcheck disable=SC2034  # read by stated_figures
-    if [ "$LEG" = walk ]; then PHASES=$PHASES_WALK; else PHASES=$PHASES_CORRECTED; fi
+    case "$LEG" in
+      walk) PHASES=$PHASES_WALK ;;
+      corrected) PHASES=$PHASES_CORRECTED ;;
+      walk-fold) PHASES=$PHASES_FOLD ;;
+    esac
     stated_figures | awk '{ print "figure " $0 }' | awk "$2" > "$TMP/report"
     n=$(stated_figures | wc -l)
     failed=$(figure_rows "$TMP/report" | grep -c ' FAIL ' || true)
@@ -264,6 +348,83 @@ case_rows walk "new-failed-passes" "access-returns: a sweep failed" "logs['retur
 case_rows walk "new-sweeps-complete" "access-returns: one shard's sweep never finished" "logs['returns'].remove(swept(P, 2))"
 case_rows corrected "new-failed-passes" "corrected: a sweep failed in the first of three passes" "logs['expiry'].append(sweep_failed(H, 0))"
 case_rows corrected "new-sweeps-complete" "corrected: one shard's sweep never finished" "logs['window'].remove(swept(H, 0))"
+
+# --- walk-fold: the catalog HEAD ---------------------------------------------
+
+NO_HEAD="keys['phase-old'] -= HEADS; heads.update({'old.plain': None, 'old.held': None})"
+case_rows walk-fold "catalog-parts-left head-exists head-names-expiring head-names-held" "precondition: no HEAD after v0.39.0" "$NO_HEAD"
+case_rows walk-fold "head-names-expiring" "precondition: HEAD is there and names no expiring object" "heads['old.plain'] = {part(P, 2): []}"
+case_rows walk-fold "head-names-expiring" "precondition: HEAD names one expiring object of two" "heads['old.plain'] = {part(P, 2): [XP]}"
+case_rows walk-fold "head-names-held" "precondition: the held tenant's HEAD names nothing" "heads['old.held'] = {part(H, 2): []}"
+case_rows walk-fold "head-names-held" "precondition: another tenant's HEAD is not the held tenant's" "heads['old.held'] = heads['old.plain']"
+case_rows walk-fold "blocked-head-buckets blocked-markers catalog-parts-left" "a HEAD reading that was not taken" "del heads['blocked.plain']"
+case_rows walk-fold "cleared-head-buckets" "a HEAD that is gone does not count as one that names nothing" "heads['cleared.plain'] = None"
+case_rows walk-fold "end-head-expired end-head-kept" "a HEAD reading that lacks a part it states" \
+  "heads['end.plain'] = ['parts: 2', '  part[0] range=0..=1 key=%s blake3=0' % part(P, 6), '    entries (decoded): 1', '      entry[0] level=0 key=%s' % KD]"
+case_rows walk-fold "end-head-expired end-head-kept" "a HEAD reading that lacks an entry it states" \
+  "heads['end.plain'] = ['parts: 1', '  part[0] range=0..=1 key=%s blake3=0' % part(P, 6), '    entries (decoded): 2', '      entry[0] level=0 key=%s' % KD]"
+case_rows walk-fold "upgrade-head-buckets" "v0.39.0's fold did not drop the first hour" "heads['upgrade.plain'][part(P, 4)].append(XP)"
+
+BLOCKED_END="[keys[n].update(LATER) for n in ('phase-head-blocked', 'phase-access-returns')]
+[heads.__setitem__(n, heads['blocked.plain']) for n in ('cleared.plain', 'end.plain')]"
+case_rows walk-fold "cleared-head-buckets deleted-commit-records deleted-data-objects end-head-expired last-blocked last-emptied" \
+  "blocked: HEAD names the later hour to the end, and it stays" "$BLOCKED_END"
+case_rows walk-fold "blocked-by-head blocked-head-buckets catalog-parts-left cleared-folds cleared-head-buckets cleared-markers deleted-commit-records deleted-compaction-records deleted-data-objects deleted-parts end-head-expired end-tombstones last-blocked last-emptied refused-emptied refused-markers upgrade-head-buckets" \
+  "blocked: HEAD names everything to the end and nothing was deleted" \
+  "[keys[n].update(OLDS | TOMBS | {part(P, 4)}) for n in keys if n.startswith('phase-') and n != 'phase-old' or n in ('blocked', 'cleared')]
+[keys[n].difference_update(MARKS) for n in keys if n not in ('horizon',)]
+[heads.__setitem__(n, {part(P, 4): [XP, YD, KD]}) for n in ('upgrade.plain', 'blocked.plain', 'cleared.plain', 'end.plain')]
+logs['blocked'] = [s for s in logs['blocked'] if 'no_op=false' not in s]"
+case_rows walk-fold "blocked-by-head" "blocked: the pass reports one bucket fewer" "logs['blocked'][1] = done(P, 1, 1)"
+case_rows walk-fold "blocked-by-head" "blocked: the pass reports one bucket more" "logs['blocked'][1] = done(P, 1, 3)"
+case_rows walk-fold "blocked-by-head" "blocked: the pinned-query window held the bucket, not HEAD" "logs['blocked'][1] = done(P, 1, 2, 1)"
+case_rows walk-fold "last-blocked" "blocked: one bucket is still blocked in the last pass" "logs['blocked-window'][3] = done(P, 1, 3)"
+case_rows walk-fold "blocked-by-head blocked-deleted" "blocked: the pass deleted what HEAD names" "keys['blocked'] -= LATER"
+case_rows walk-fold "blocked-markers" "blocked: a marker was written while HEAD names the bucket" "keys['blocked'].add(M2)"
+case_rows walk-fold "blocked-head-buckets" "blocked: HEAD had dropped the bucket before the pass" "heads['blocked.plain'] = heads['cleared.plain']"
+case_rows walk-fold "blocked-deleted refused-emptied" "upgrade-refused: a bucket kept whole is not one swept in part" "keys['phase-upgrade-refused'] |= FIRST"
+case_rows walk-fold "cleared-folds" "cleared: the build under test never folded" "logs['blocked'] = [s for s in logs['blocked'] if 'no_op=false' not in s]"
+case_rows walk-fold "cleared-markers" "cleared: no marker after the fold" "keys['cleared'] -= {M2}"
+case_rows walk-fold "new-failed-passes" "a fold of the build under test failed" "logs['refused'].append(fold_failed(P))"
+case_rows walk-fold "new-failed-passes" "a fold failed under the corrected role" "logs['returns'].append(fold_failed(H))"
+case_rows walk-fold "" "a failed fold of v0.39.0 is not the build under test's" "logs['old-window'].append(fold_failed(P))"
+case_rows walk-fold "end-head-kept" "HEAD lost a log that had not expired" "heads['end.plain'] = {part(P, 6): []}"
+case_rows walk-fold "catalog-parts-left" "a snapshot part that named an expired object is left" "keys['phase-access-returns'].add(part(P, 4))"
+case_rows walk-fold "tombstones-written" "the later hour got no tombstone" "keys['horizon'] -= {T2}"
+case_rows walk-fold "clock-blocked" "clock: the store did not follow the jump past the later horizon" \
+  "[c.__setitem__(3, c[3] - 86400) for c in clock if c[:2] == ['blocked', 'store']]"
+case_rows walk-fold "alert refusals-retention refusals-sweep" "alert: no refusal does not fire, two jumps later" \
+  "scrapes['refused.after'][1].update(retention=0, sweep=0)"
+
+# The arguments the maintain process is started with, from the drill's own
+# maintain_up, with everything it calls stubbed.
+eval "$(sed -n '/^fold_flags() {/,/^}/p; /^maintain_up() {/,/^}/p' "$DRILL")"
+# maintain_args LEG [INTERVAL]
+maintain_args() (
+  # shellcheck disable=SC2030,SC2034  # read by maintain_up
+  LEG=$1 D=$TMP JUDGE=true PORT=1 RETENTION_H=72 INTERVAL_S=20 MAINTAIN_URL=x
+  # shellcheck disable=SC2329  # called by maintain_up
+  step() { :; }
+  # shellcheck disable=SC2329
+  role_env() { :; }
+  # shellcheck disable=SC2329
+  python3() { :; }
+  # shellcheck disable=SC2329
+  start_server() { echo " $* "; }
+  maintain_up name bin user ${2:+"$2"}
+)
+# flags_case NAME WANT DENY LEG [INTERVAL]
+flags_case() {
+  local name=$1 want=$2 deny=$3 got
+  shift 3
+  got=$(maintain_args "$@")
+  if [[ $got == *" --mode maintain "* && $got == *"$want"* && $got != *"$deny"* ]]; then ok "$name"; else bad "$name: $got"; fi
+}
+flags_case "walk-fold: a maintain process folds" " --fold-interval-secs 10 " "--disable-fold" walk-fold 10
+flags_case "walk-fold: one with no interval folds at the default" " --retention-default 72h " "fold" walk-fold
+flags_case "walk: a maintain process does not fold" " --disable-fold " "--fold-interval-secs" walk 10
+flags_case "corrected: a maintain process does not fold" " --disable-fold " "--fold-interval-secs" corrected 10
+if grep -q -- '--disable-fold' "$TMP/walk-fold.steps"; then bad "walk-fold: a step has the fold off"; else ok "walk-fold: no step has the fold off"; fi
 
 # --- access-returns and corrected --------------------------------------------
 
@@ -342,12 +503,12 @@ mutated "s = s.replace(line, '')"
 case_rows walk "admin-calls" "steps: a user never created" "" "$TMP/moved.steps"
 
 # Every process that signs a request starts under the offset: the store, a
-# server, ravel-cli twice, the S3 helper and the writer.
+# server, ravel-cli three times, the S3 helper and the writer.
 grep -nE '"\$(OLD_CLI|STORE_BIN|bin)" -|"\$STORE_BIN" "|drill_s3\.py" "|\$JUDGE" write' "$DRILL" > "$TMP/starts"
-if [ "$(wc -l < "$TMP/starts")" -eq 6 ] && ! grep -qvF '"${CLOCKED[@]}"' "$TMP/starts"; then
+if [ "$(wc -l < "$TMP/starts")" -eq 7 ] && ! grep -qvF '"${CLOCKED[@]}"' "$TMP/starts"; then
   ok "steps: every process that signs a request starts under the offset"
 else
-  bad "steps: a start outside the offset, or not 6 of them: $(cat "$TMP/starts")"
+  bad "steps: a start outside the offset, or not 7 of them: $(cat "$TMP/starts")"
 fi
 
 # --- the pins and the clock wrapper ------------------------------------------
@@ -380,6 +541,9 @@ cat > "$TMP/fake.py" << 'EOP'
 import http.server, os, sys
 
 polls = [0]
+# (last pass, last fold) by poll of /late/metrics: the pass that runs while the
+# fold completes is 7, so the first that started after it is 8.
+LATE = [(5, 0), (6, 0), (6, 3), (7, 3), (7, 3), (8, 3)]
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -396,6 +560,13 @@ class H(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         polls[0] += self.path == "/metrics"
+        if self.path == "/late/metrics":
+            done, fold = LATE[min(polls[0], len(LATE) - 1)]
+            polls[0] += 1
+            self.answer(b'ravel_maintain_last_cycle_completed_timestamp_seconds{mode="maintain"} %d\n'
+                        b'ravel_catalog_fold_last_success_timestamp_seconds{mode="maintain",signal="metrics"} 3\n'
+                        b'ravel_catalog_fold_last_success_timestamp_seconds{mode="maintain",signal="logs"} %d\n' % (done, fold))
+            return
         n = 5 if polls[0] > 1 else 0
         self.answer(b'ravel_maintain_last_cycle_completed_timestamp_seconds{mode="maintain"} %d\n' % n)
 
@@ -420,6 +591,9 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 URL=$(cat "$TMP/url")
+
+python3 "$JUDGE" scrape --url "$URL/late" --out "$TMP/late" --after-fold 20
+has "$TMP/late" "} 8" "scrape: --after-fold waits for a pass that started after the logs fold"
 
 read -r at process offset moved < <(python3 "$JUDGE" clock --step window --process store --url "$URL/health" --offset 5130)
 if [ "$at $process $offset" = "window store 5130" ] && [ "${moved#-}" -le 2 ]; then

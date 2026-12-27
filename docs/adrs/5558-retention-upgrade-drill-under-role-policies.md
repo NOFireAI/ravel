@@ -127,7 +127,8 @@ in steps, and the legs are ordered around them:
    nothing. A tombstoned bucket is never compacted again.
 2. Once the tombstone is older than the protection horizon, a pass starts the
    physical sweep. Its first visit writes an unnamed-since marker and still
-   deletes nothing.
+   deletes nothing. (Only once no catalog HEAD names the bucket: see the
+   2026-12-27 fold-leg correction below.)
 3. Once the marker is older than the pinned-query window
    (`max_query_duration + head_cache_ttl + 4 * clock_skew_allowance`), the
    sweep lists `cidx/` and deletes.
@@ -285,9 +286,11 @@ store, on the weekly schedule only, and the pull-request trigger of decision
 Its own workflow: weekly, and, when the clock is moved (decision 6), on a
 pull request that touches `crates/ravel-maintain/src/retention.rs`,
 `count_index_gc.rs`, `deploy/iam/`, `deploy/prometheus/ravel.rules.yaml` or
-the drill's files. It is not a required check. Its case suite (`retention-upgrade-drill.test.sh`) is named
-in `ci.yml` and in `scripts/ci-prose-gate.tsv`, and the script has an entry
-in `scripts/README.md`.
+the drill's files (and `sweep.rs`: see the 2026-12-27 fold-leg correction
+below). It is not a required check. Its case suite
+(`retention-upgrade-drill.test.sh`) is named in `ci.yml` and in
+`scripts/ci-prose-gate.tsv`, and the script has an entry in
+`scripts/README.md`.
 
 ### 8. Operators get a check for a copied role
 
@@ -435,4 +438,68 @@ maintain process folds by default. Retention's HEAD blocker therefore never
 applies in the drill. The two legs do not show that expired data leaves a
 bucket whose catalog HEAD still names it, that the fold clears that blocker
 after the upgrade, or that an unreadable HEAD is handled. A leg with the fold
-on is owed (#5590).
+on is owed (#5590); it is the subject of the 2026-12-27 fold-leg correction
+below.
+
+## Correction (2026-12-27): a leg with the fold on, and what HEAD does to step 2
+
+<!-- amendment-applies: sections="3. Four legs, and the old build's failure is shown first|7. Where it runs|Correction (2026-12-27): access returns with another user, and the clock moves in `old` too" pointer="2026-12-27 fold-leg correction" -->
+
+**A third leg without a count index, `walk-fold` (#5598).** It is `walk` with
+the scheduled catalog fold on in v0.39.0 and in the build under test. `walk`
+and `corrected` stay as they are, with `--disable-fold`.
+
+**What decision 3 has wrong.** Step 2 says that the first visit past the
+protection horizon writes the unnamed-since marker. That holds only when the
+catalog HEAD does not name the bucket. While HEAD names it, `physical_sweep` in
+`crates/ravel-maintain/src/retention.rs` returns `BlockedBySnapshot`, writes no
+marker and deletes nothing. The marker is written by the first pass after a
+fold has dropped the tombstoned hour, and the pinned-query window starts there.
+So a bucket needs a fold between steps 1 and 2.
+
+It follows that a bucket for which v0.39.0's retention reported the denied
+LIST is one that HEAD does not name: the LIST comes after the HEAD check and
+the marker. The v0.39.0 tag has that order (`marker_gate` before the `cidx/`
+LIST in its `crates/ravel-maintain/src/retention.rs`), and the run's logs
+show the denial for the hour its HEAD no longer named. For those buckets
+the build under test waits for no fold. It meets the blocker on buckets that
+v0.39.0 had tombstoned and not yet folded away.
+
+**What the leg does.** The jumps of `walk-fold` differ from those of `walk`, so
+that the fixture's two expired hours are one step apart at the upgrade.
+
+- The rows before any retention row require a logs HEAD for both tenants, and
+  that it names the data object and the L1 part that will expire.
+- The first hour takes the path above: v0.39.0 folds it away and is refused the
+  LIST, and the first pass of the build under test deletes it.
+- The second hour is tombstoned and still named by HEAD at the upgrade. A new
+  phase, `head-blocked`, with two more jumps, takes the build under test through
+  it under the old role: a pass that is blocked and deletes nothing, its own
+  fold, a pass that writes the marker, and a pass that deletes.
+- At the end, HEAD names no expired object and still names the log that has not
+  expired, and no snapshot part that named an expired object is left.
+
+**What the leg adds to what the drill proves.** Its rows passed in the
+workflow with the real binaries (run 52147400843): expired data leaves a
+bucket whose catalog HEAD named it, under the old role, and the fold of the
+build under test clears the blocker. In the blocked pass the HEAD stops the
+unnamed-since marker from being written, not a delete: the bucket had no
+marker yet, so the rows that show the gate are the marker count of 0 and the
+blocked count of 1. A HEAD that names a bucket again after its marker has
+aged is not exercised.
+
+**What it does not prove.** An unreadable HEAD is not exercised. The order of
+fold and pass is arranged with `--fold-interval-secs`, so the leg does not show
+how long a bucket stays blocked at the shipped 300 s. It covers one replica.
+
+**The blocked count has no metric and no log field.** `MaintainReport` counts
+the buckets blocked by HEAD in `blocked_by_snapshot` and
+`blocked_by_unreadable_head` (`crates/ravel-maintain/src/scan.rs`), and the
+server's pass line logs neither. The leg derives the figure from the pass line's
+`retired` and `blocked_by_pinned_window` and from a listing, and reads HEAD
+itself beside it. It cannot tell a named HEAD from an unreadable one by the
+count alone; the HEAD reading does.
+
+**One more path in decision 7.** The pull-request filter also holds
+`crates/ravel-maintain/src/sweep.rs`: `list_cidx_scoped` there issues the LIST
+that the `site="sweep"` refusals count.

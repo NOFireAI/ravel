@@ -5,9 +5,9 @@
 usage:
   retention_drill.py write   --url U --token T --seq N
   retention_drill.py clock   --step S --process P --url U --offset SECONDS
-  retention_drill.py scrape  --url U --out F [--after-pass SECONDS]
+  retention_drill.py scrape  --url U --out F [--after-pass SECONDS | --after-fold SECONDS]
   retention_drill.py tenant  --keys F [--not HASH]
-  retention_drill.py measure --leg walk|corrected --run DIR --phases "P ..."
+  retention_drill.py measure --leg walk|corrected|walk-fold --run DIR --phases "P ..."
   retention_drill.py clocks  --run DIR --want "STEP:PROCESS,... ..." --tolerance S
   retention_drill.py alert   --run DIR --rules F --name ALERT --scrapes "NAME ..."
 
@@ -16,7 +16,8 @@ clock    prints "<step> <process> <offset> <moved>": moved is the Date header
          of U's answer minus this process's own time. Run it on the real clock.
 scrape   saves /metrics under a first line "# at <Date header, Unix time>".
          With --after-pass, first waits that long for the maintain loop to
-         stamp a completed pass.
+         stamp a completed pass. With --after-fold, for a completed fold of
+         the logs signal and then a pass that started after it.
 tenant   the one tenant hash with logs keys in a listing, HASH left out.
 measure  prints "figure <name> <value>" for everything the run recorded. It
          compares nothing: a figure it cannot measure is left out, with the
@@ -38,12 +39,23 @@ import drill_payload as pb  # noqa: E402
 
 REFUSED = "ravel_maintain_count_index_list_refused_total"
 LAST_CYCLE = "ravel_maintain_last_cycle_completed_timestamp_seconds"
+LAST_FOLD = "ravel_catalog_fold_last_success_timestamp_seconds"
 PASS_DONE = "maintenance: retention + compaction pass complete"
 PASS_FAILED = "maintenance: retention/compaction pass failed"
 # The shard sweep, the idempotency-marker sweep and the unreferenced-catalog
 # sweep each log their failure with these words.
 SWEEP_FAILED = "sweep pass failed"
 SWEEP_DONE = "maintenance: sweep pass complete"
+FOLD_DONE = "catalog fold complete"
+# services/ravel-server/src/fold.rs: a tenant's fold failed, the cycle failed
+# before any tenant, the loop panicked or died; compat.rs fold_compat_gate: the
+# fold was refused.
+FOLD_FAILED = (
+    "catalog fold failed",
+    "catalog fold: tenant discovery failed",
+    "catalog fold: loop task",
+    "catalog fold refused",
+)
 KINDS = ("commit-records", "compaction-records", "data-objects", "parts")
 
 
@@ -93,18 +105,28 @@ def clock(step, process, url, offset):
     print("%s %s %d %d" % (step, process, offset, round(theirs - ours)))
 
 
-def scrape(url, out, after_pass):
-    deadline = time.monotonic() + (after_pass or 0)
+def scrape(url, out, after_pass, after_fold=None):
+    wait = after_pass or after_fold or 0
+    deadline = time.monotonic() + wait
+    # The stamps of the passes seen since the fold. The pass that was running
+    # when it completed gives the second, so the third started after it.
+    cycles = set()
     while True:
         resp, body = call(url + "/metrics")
         if resp.status != 200:
             raise SystemExit("/metrics answered %d" % resp.status)
         text = body.decode()
         done = [v for labels, v in samples(text, LAST_CYCLE)]
-        if after_pass is None or (done and max(done) > 0):
+        if after_fold is not None:
+            folded = [v for labels, v in samples(text, LAST_FOLD) if labels.get("signal") == "logs"]
+            if done and folded and max(folded) > 0:
+                cycles.add(max(done))
+            if len(cycles) >= 3:
+                break
+        elif after_pass is None or (done and max(done) > 0):
             break
         if time.monotonic() > deadline:
-            raise SystemExit("no maintenance pass completed in %d s" % after_pass)
+            raise SystemExit("no maintenance pass%s completed in %d s" % (" after a fold" if after_fold else "", wait))
         time.sleep(1)
     with open(out, "w") as f:
         f.write("# at %d\n%s" % (date_of(resp, url), text))
@@ -169,6 +191,55 @@ def of_kind(listing, hash_, what=KINDS):
 
 def ending(listing, hash_, name):
     return {k for k in listing if k.startswith("t/%s/l/" % hash_) and k.endswith("/" + name)}
+
+
+def bucket_of(key):
+    """(shard, hour) of a key under c/, l1/ or maint/unn/, or None."""
+    m = re.fullmatch(r"t/[0-9a-f]{32}/l/(?:c|l1|maint/unn)/(\d+)/([^/]+)/[^/]+", key)
+    return (m[1], m[2]) if m else None
+
+
+def by_bucket(objects):
+    """{(shard, hour): its objects}. A data object's key holds no hour, so it
+    goes to the bucket of the commit record it shares its name with."""
+    found = {}
+    for k in objects:
+        if kind(k) != "data-objects":
+            found.setdefault(bucket_of(k), set()).add(k)
+    commits = {k.rsplit("/", 1)[-1][: -len(".cmt")]: bucket_of(k) for k in objects if kind(k) == "commit-records"}
+    for k in objects:
+        if kind(k) == "data-objects":
+            owner = [b for stem, b in commits.items() if k.rsplit("/", 1)[-1].startswith(stem + ".")]
+            if len(owner) != 1:
+                raise Missing("%d commit records name %s" % (len(owner), k))
+            found[owner[0]].add(k)
+    return found
+
+
+def head(run, name, hash_):
+    """{snapshot part: the data keys its entries name} of one HEAD reading, the
+    output of `ravel-cli catalog inspect --entries`
+    (services/ravel-cli/src/catalog.rs render_inspect_with_entries). An absent
+    HEAD, another tenant's, or fewer parts or entries than it states is Missing,
+    never a HEAD that names nothing."""
+    text = read("%s/head.%s" % (run, name))
+    count = re.search(r"^parts: (\d+)$", text, re.M)
+    if not count:
+        raise Missing("head.%s shows no HEAD: %s" % (name, " ".join(text.split())[:200]))
+    parts, stated, entries = {}, 0, None
+    for line in text.splitlines():
+        if m := re.match(r"\s*part\[\d+\] .*?\bkey=(\S+)", line):
+            entries = parts.setdefault(m[1], set())
+        elif m := re.match(r"\s*entries \(decoded\): (\d+)", line):
+            stated += int(m[1])
+        elif (m := re.match(r"\s*entry\[\d+\] .*?\bkey=(\S+)", line)) and entries is not None:
+            entries.add(m[1])
+    named = [k for keys_ in parts.values() for k in keys_]
+    if len(parts) != int(count[1]) or len(named) != stated:
+        raise Missing("head.%s: %d of %s parts, %d of %d entries" % (name, len(parts), count[1], len(named), stated))
+    if not all(k.startswith("t/%s/" % hash_) for k in [*parts, *named]):
+        raise Missing("head.%s names a key outside tenant %s" % (name, hash_))
+    return parts
 
 
 def log_lines(run, name, message):
@@ -239,8 +310,9 @@ def measure(leg, run, phases):
         # pinned-query window has its own field, so past the horizon the rest
         # is SweptPartial (crates/ravel-maintain/src/scan.rs, the match on
         # RetentionOutcome). A bucket blocked by a catalog HEAD is also in
-        # `retired` and has no field in this line; the drill runs with
-        # --disable-fold, so there is no HEAD to block one.
+        # `retired` and has no field in this line; the walk leg runs with
+        # --disable-fold, so there is no HEAD to block one. The walk-fold leg
+        # has a HEAD and does not use this figure: see emptied and unaccounted.
         lines = [f for f, _ in log_lines(run, "refused", PASS_DONE) if f.get("tenant") == plain()]
         if not lines:
             raise Missing("refused.log has no completed pass of tenant %s" % plain())
@@ -250,7 +322,7 @@ def measure(leg, run, phases):
         return retired - blocked - len(gone(before, "phase-upgrade-refused"))
 
     def failed(names):
-        return sum(len(log_lines(run, n, PASS_FAILED)) + len(log_lines(run, n, SWEEP_FAILED)) for n in names)
+        return sum(len(log_lines(run, n, m)) for n in names for m in (PASS_FAILED, SWEEP_FAILED, *FOLD_FAILED))
 
     def swept_units(name):
         # A sweep that fails before its cidx/ LIST counts no refusal, so a
@@ -258,34 +330,116 @@ def measure(leg, run, phases):
         lines = log_lines(run, name, SWEEP_DONE)
         return len({(f.get("tenant"), f.get("shard")) for f, _ in lines if f.get("signal") == "Logs"})
 
+    # walk-fold. Source of each: the listings (emptied, blocked_deleted,
+    # blocked_markers), the HEAD readings (named, head_buckets, parts_left), the
+    # pass line and a listing (unaccounted), the fold line (folds).
+
+    def named(name, hash_):
+        return set().union(*head(run, name, hash_).values())
+
+    def head_buckets(name):
+        got = named(name, plain())
+        return {b for b, objects in by_bucket(expiring()).items() if objects & got}
+
+    def emptied(name):
+        """Expired buckets whose tombstone is there and whose objects are gone."""
+        listing = keys(run, name)
+        tombs = {bucket_of(k) for k in ending(listing, plain(), "retire.tmb")}
+        return len([b for b, objects in by_bucket(expiring()).items() if b in tombs and not objects & listing])
+
+    def unaccounted(process, listing):
+        """Expired buckets the first pass of a process left alone for a reason
+        its line does not name. `retired` counts every expired bucket, whatever
+        came of it; one held by the pinned-query window has a field, and one
+        swept has lost its objects. Past the protection horizon what is left is
+        blocked by HEAD, named or unreadable."""
+        first = {}
+        for f, _ in log_lines(run, process, PASS_DONE):
+            if f.get("tenant") == plain() and f.get("signal") == "Logs":
+                first.setdefault(f["shard"], f)
+        if not first:
+            raise Missing("%s.log has no completed logs pass of tenant %s" % (process, plain()))
+        retired = sum(int(f["retired"]) for f in first.values())
+        pinned = sum(int(f["blocked_by_pinned_window"]) for f in first.values())
+        return retired - pinned - emptied(listing)
+
+    def blocked_deleted():
+        return len(expiring() & keys(run, "phase-upgrade-refused") - keys(run, "blocked"))
+
+    def blocked_markers():
+        marked = {bucket_of(k) for k in ending(keys(run, "blocked"), plain(), "retire.unn")}
+        return len(marked & head_buckets("blocked.plain"))
+
+    def folds(process):
+        lines = [f for f, _ in log_lines(run, process, FOLD_DONE) if f.get("tenant") == plain()]
+        return len([f for f in lines if f.get("signal") == "Logs" and f.get("no_op") == "false"])
+
+    def parts_left(readings, name):
+        stale = {
+            part
+            for r in readings
+            for part, objects in head(run, r + ".plain", plain()).items()
+            if objects & expiring()
+        }
+        if not stale:
+            raise Missing("no HEAD reading names an expired object")
+        return len(stale & keys(run, name))
+
+    def under(listing, rest):
+        return len([k for k in keys(run, listing) for h in (plain(), held()) if k.startswith("t/%s/%s" % (h, rest))])
+
+    fold = leg == "walk-fold"
     figures = {"admin-calls": lambda: admin_calls(read_steps(run))[0]}
     figures["admin-calls-after-jump"] = lambda: admin_calls(read_steps(run))[1]
     for what in KINDS:
         figures["fixture-" + what] = lambda what=what: len([k for k in expiring() if kind(k) == what])
     figures["fixture-kept"] = lambda: len(kept())
     figures["fixture-held"] = lambda: len(of_kind(keys(run, "written"), held()))
-    figures["tombstones-written"] = lambda: both("expiry", "retire.tmb")
+    if fold:
+        figures["head-exists"] = lambda: under("phase-old", "catalog/l/HEAD")
+        figures["head-names-expiring"] = lambda: len(named("old.plain", plain()) & expiring())
+        figures["head-names-held"] = lambda: len(named("old.held", held()) & keys(run, "written"))
+    # In walk-fold the last tombstone comes one step later.
+    figures["tombstones-written"] = lambda: both("horizon" if fold else "expiry", "retire.tmb")
     figures["markers-written"] = lambda: both("horizon", "retire.unn")
     for p in phases:
         figures["held-deleted-" + p] = lambda p=p: held_deleted("phase-" + p)
     last = "phase-" + phases[-1]
     figures["kept-deleted"] = lambda: len(gone(kept(), last))
 
-    end = "phase-upgrade-refused" if leg == "walk" else "phase-corrected"
+    end = {"walk": "phase-upgrade-refused", "walk-fold": "phase-head-blocked"}.get(leg, "phase-corrected")
     for what in KINDS:
         figures["deleted-" + what] = lambda what=what: deleted(end, what)
-    if leg == "walk":
+    if leg != "corrected":
         figures["old-denied-units"] = denied_units
         figures["old-deleted"] = lambda: len(gone(expiring(), "phase-old-retention"))
         figures["refused-tombstones"] = lambda: left(end, "retire.tmb")
         figures["refused-markers"] = lambda: left(end, "retire.unn")
-        figures["refused-swept-partial"] = swept_partial
+        if not fold:
+            figures["refused-swept-partial"] = swept_partial
         for site in ("retention", "sweep"):
             figures["refusals-" + site] = lambda site=site: (
                 refusals(run, "refused.after", site) - refusals(run, "refused.before", site)
             )
             figures["returns-refusals-" + site] = lambda site=site: refusals(run, "returns.after", site)
         final, new = "phase-access-returns", ("refused", "returns")
+        if fold:
+            new = ("refused", "blocked", "blocked-window", "returns")
+            figures["upgrade-head-buckets"] = lambda: len(head_buckets("upgrade.plain"))
+            figures["refused-emptied"] = lambda: emptied("phase-upgrade-refused")
+            figures["blocked-head-buckets"] = lambda: len(head_buckets("blocked.plain"))
+            figures["blocked-by-head"] = lambda: unaccounted("blocked", "blocked")
+            figures["blocked-deleted"] = blocked_deleted
+            figures["blocked-markers"] = blocked_markers
+            figures["cleared-folds"] = lambda: folds("blocked")
+            figures["cleared-head-buckets"] = lambda: len(head_buckets("cleared.plain"))
+            figures["cleared-markers"] = lambda: left("cleared", "retire.unn")
+            figures["last-emptied"] = lambda: emptied(end)
+            figures["last-blocked"] = lambda: unaccounted("blocked-window", end)
+            figures["end-head-expired"] = lambda: len(named("end.plain", plain()) & expiring())
+            figures["end-head-kept"] = lambda: len(named("end.plain", plain()) & kept())
+            readings = ("superseded", "old", "expiry", "upgrade", "blocked")
+            figures["catalog-parts-left"] = lambda: parts_left(readings, final)
     else:
         final, new = end, ("expiry", "horizon", "window")
         for site in ("retention", "sweep"):
@@ -399,7 +553,9 @@ def alert(run, rules, name, names):
         expr = rule_expr(read(rules), name)
         jumps = [int(s) for s in read(run + "/last-jump").split()]
         scrapes = [load_scrape(run, n) for n in names]
-        firing, groups, used = evaluate(expr, scrapes, jumps[-1])
+        # The last jump before the scrapes: a leg may move the clock after them.
+        newest = max((t for t, _ in scrapes), default=0)
+        firing, groups, used = evaluate(expr, scrapes, [j for j in jumps if j <= newest][-1])
     except (Missing, IndexError) as e:
         print("1\talert\t%s" % e)
         return
@@ -415,7 +571,7 @@ def main():
     for flag in ("url", "token", "step", "process", "out", "keys", "leg", "run", "phases", "want", "rules", "name", "scrapes"):
         p.add_argument("--" + flag)
     p.add_argument("--not", dest="other")
-    for flag in ("seq", "offset", "after-pass", "tolerance"):
+    for flag in ("seq", "offset", "after-pass", "after-fold", "tolerance"):
         p.add_argument("--" + flag, type=int)
     a = p.parse_args()
     if a.command == "write":
@@ -423,7 +579,7 @@ def main():
     elif a.command == "clock":
         clock(a.step, a.process, a.url, a.offset)
     elif a.command == "scrape":
-        scrape(a.url, a.out, a.after_pass)
+        scrape(a.url, a.out, a.after_pass, a.after_fold)
     elif a.command == "tenant":
         with open(a.keys) as f:
             print(tenant({line.split("\t")[0] for line in f}, a.other))
