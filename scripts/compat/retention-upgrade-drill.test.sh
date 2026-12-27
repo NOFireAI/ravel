@@ -36,7 +36,7 @@ has() {
   if grep -qF -- "$2" "$1"; then ok "$3"; else bad "$3: no '$2' in: $(cat "$1")"; fi
 }
 
-LEGS="walk corrected walk-fold walk-index corrected-index"
+LEGS="walk corrected walk-fold walk-index corrected-index late-write erasure"
 for LEG in $LEGS; do bash "$DRILL" plan --leg "$LEG" > "$TMP/$LEG.steps"; done
 
 # Canned records of a passing run, changed by EDIT, python run with:
@@ -48,6 +48,7 @@ for LEG in $LEGS; do bash "$DRILL" plan --leg "$LEG" > "$TMP/$LEG.steps"; done
 #   heads   {HEAD reading: {snapshot part: [data key]}, or None for no HEAD,
 #           or the lines themselves} (walk-fold)
 #   compat  {family: active version}, what `compat status --json` shows
+#   files   {name: [line]}: the other files of the run
 #   P, H    the hashes of the plain and the held tenant
 cat > "$TMP/canned.py" << 'EOP'
 import json, os, sys
@@ -162,6 +163,57 @@ elif leg in ("walk-index", "corrected-index"):
 elif leg == "corrected":
     keys["phase-corrected"] = set(AFTER)
 
+files = {}
+if leg == "late-write":
+    # The writes that land in hour 10: commit record and data object of each.
+    LATE = {name: {key(P, "c/0001/20270115T10/%s.cmt" % (U % n)), key(P, "l0/0001/%s.0123456789abcdef.rseg" % (U % n))}
+            for name, n in (("early", 6), ("mid", 7), ("after", 8))}
+    (TL,), (ML,) = ([k for k in marks if "/20270115T10/" in k] for marks in (TOMBS, MARKS))
+    files.update(("late." + name, sorted(k, reverse=True)) for name, k in LATE.items())
+    keys["landed-early"] = keys["expiry"] | LATE["early"]
+    keys["horizon"] |= LATE["early"]
+    keys["landed-mid"] = keys["horizon"] | LATE["mid"]
+    keys["window"] = set(AFTER)
+    keys["landed-after"] = AFTER | LATE["after"]
+    keys["late-retire"] = keys["landed-after"] | {TL}
+    keys["late-horizon"] = keys["late-retire"] | {ML}
+    keys["phase-late-write"] = set(AFTER)
+elif leg == "erasure":
+    HEADS = {"t/%s/catalog/l/HEAD" % t for t in (P, H)}
+    REQ, REQ2 = (key(P, "del/00005571-0000-4000-8000-00000000000%d.dreq" % n) for n in (1, 2))
+    DONE, DONE2 = (k.replace(".dreq", ".done") for k in (REQ, REQ2))
+
+    def rewrite(hour, h16):
+        return key(P, "c/0001/%s/rw.%s.cmt" % (hour, h16)), key(P, "l1/0001/%s/%s.0000.aaaaaaaaaaaaaaaa.rseg" % (hour, h16))
+
+    (R1, RP1), (R2, _), (R3, _) = (
+        rewrite(h, c * 16) for h, c in (("20270115T08", "1"), ("20270115T10", "2"), ("20270116T23", "3")))
+    REWRITTEN = {R1, RP1, R2, R3}
+    # What the rewrites replace, and the marker each waits on.
+    REPLACED = OLDS | {K, KD}
+    UNN = {key(P, "maint/unn/0001/%s/rw.x.unn" % h) for h in ("20270115T08", "20270115T10", "20270116T23")}
+    keys["phase-old"] |= HEADS
+    keys["submitted"] = keys["phase-old"] | {REQ}
+    keys["rewritten"] = keys["submitted"] | REWRITTEN
+    keys["completed"] = keys["rewritten"] | {DONE}
+    keys["erase-horizon"] = keys["completed"] | UNN
+    keys["phase-erasure"] = keys["completed"] - REPLACED - {REQ}
+    NL, NR, NP, NI = bucket("20270118T04", 6)
+    R4, RP4 = rewrite("20270118T04", "4" * 16)
+    keys["split"] = keys["phase-erasure"] | NL | {NR, NP, R4, RP4, REQ2}
+    keys["removed"] = keys["split"] - {RP4}
+    keys["phase-missing-part"] = set(keys["removed"])
+    heads = {
+        "superseded.plain": {part(P, 1): [XP, YD]},
+        "old.plain": {part(P, 2): [XP, YD]},
+        "old.held": {part(H, 2): [HD]},
+        "erased.plain": {part(P, 3): [RP1]},
+    }
+    files["fold.json"] = [json.dumps({"no_op": False, "refold_hours_relisted": 2, "refold_hours_not_named": 1})]
+    files["erase-verify"] = ["0"]
+    files["erase-status"] = ["store: s3", "%s: COMPLETED" % REQ[-41:-5],
+                             "  per-bucket dropped counts (3 bucket(s), 3 record(s) total):"]
+
 clock, offset, jumps = [], 0, {}
 for s in steps:
     if s[0] == "jump":
@@ -171,7 +223,7 @@ for s in steps:
         for process in ["store"] + s[2:]:
             clock.append([s[1], process, offset, offset])
 # The jump before the refused pass, or before the last one of corrected.
-last = jumps["window"]
+last = jumps.get("window", T0 + offset)
 
 
 def line(level, msg, tenant, shard, rest):
@@ -221,6 +273,28 @@ def fold_failed(tenant):
             "a later fold succeeds tenant=%s signal=Logs error=access denied: Put" % tenant)
 
 
+def refused_rewrite(record, gone):
+    """The WARN line of services/ravel-server/src/maintain.rs with the message
+    of RewriteLiveRecordPartMissing (crates/ravel-maintain/src/error.rs)."""
+    return line("WARN", "erasure rewrite of a bucket failed; no completion written this tick, retried next tick", P, 1,
+                'hour=500060 error=erasure rewrite of bucket "%s" found its live rewrite record "%s" naming at least one '
+                'pending erasure request, whether or not that request still overlaps the event times of the parts the '
+                'record kept, but part "%s", which that record names, is absent. Going on could let a request'
+                % (record.rsplit("/", 1)[0], record, gone))
+
+
+def erased(deferred, rewritten=0, applied=1):
+    return ("2027-01-19T00:00:00Z INFO ravel_server::maintain: maintenance: erasure rewrite pass complete tenant=%s "
+            "signal=Logs pending=1 rewritten=%d claim_backoffs=0 claims_lost=0 claims_acquired=0 already_applied=%d "
+            "out_of_scope=0 not_sealed=0 blocked_by_unwritable_object=0 deferred=%s catalog_blocked=0"
+            % (P, rewritten, applied, str(deferred).lower()))
+
+
+def completed():
+    return ("2027-01-19T00:00:00Z INFO ravel_server::maintain: maintenance: erasure request complete; .done written "
+            "tenant=%s signal=Logs request_id=x" % P)
+
+
 SWEPT = [swept(t, s) for t in (P, H) for s in (0, 1, 2)]
 
 
@@ -251,9 +325,20 @@ elif leg == "walk":
         "refused.after": [last + 62, {"retention": 2, "sweep": 6, "gc": 0}],
         "returns.after": [last + 90, {"retention": 0, "sweep": 0, "gc": 0}],
     }
+elif leg == "erasure":
+    IDLE = [done(P, 1, 0), done(H, 1, 0)] + SWEPT
+    REFUSED = [refused_rewrite(R4, RP4), erased(True, applied=0)]
+    logs = {
+        "erasing": IDLE + [erased(False, 3, 0), erased(False, applied=3), erased(False, applied=3), completed()],
+        "erase-horizon": list(IDLE), "erase-window": list(IDLE),
+        "missing-rewrite": [done(P, 1, 0, compacted=1)] + IDLE + [erased(False, 1, 0)],
+        "missing": IDLE + REFUSED + IDLE + REFUSED,
+    }
+    scrapes = {n + ".after": [last, {"retention": 0, "sweep": 0, "gc": 0}] for n in logs}
 else:
-    logs = {n: [done(P, 1, 2), done(H, 1, 1)] + SWEPT for n in ("expiry", "horizon", "window")}
-    if leg != "corrected":
+    names = ["expiry", "horizon", "window"] + ["late-retire", "late-horizon", "late-window"] * (leg == "late-write")
+    logs = {n: [done(P, 1, 2), done(H, 1, 1)] + SWEPT for n in names}
+    if leg.endswith("-index"):
         logs = {n: [done(P, 1, 4), done(H, 1, 1)] + SWEPT for n in logs}
         logs["index-build"] = index_lines("index-build") + [done(P, 1, 0, compacted=1), done(H, 1, 0)] + SWEPT
     scrapes = {n + ".after": [last, {"retention": 0, "sweep": 0, "gc": 0}] for n in logs}
@@ -306,6 +391,8 @@ for name, parts in heads.items():
         lines += ["      entry[%d] level=0 shard=1 ingest_hour_bucket=499990 writer_id=ab writer_epoch=1 writer_seq=1 "
                   "key=%s" % (n, k) for n, k in enumerate(named)]
     save("head." + name, lines)
+for name, lines in files.items():
+    save(name, lines)
 for name, lines in logs.items():
     save(name + ".log", lines)
 for name, (at, counts) in scrapes.items():
@@ -351,10 +438,14 @@ case_rows walk-index "" "a good run passes every row" ""
 has "$TMP/o" "DRILL PASS leg=walk-index rows=51" "walk-index has 51 rows"
 case_rows corrected-index "" "a good run passes every row" ""
 has "$TMP/o" "DRILL PASS leg=corrected-index rows=41" "corrected-index has 41 rows"
+case_rows late-write "" "a good run passes every row" ""
+has "$TMP/o" "DRILL PASS leg=late-write rows=49" "late-write has 49 rows"
+case_rows erasure "" "a good run passes every row" ""
+has "$TMP/o" "DRILL PASS leg=erasure rows=59" "erasure has 59 rows"
 
 # The figures and the function that compares them, from the drill itself.
 eval "$(grep -E '^(SHARDS|[A-Z]+_WRITES|TENANTS|[A-Z]+_BUCKETS|ADMIN_CALLS|PHASES_[A-Z]+)=' "$DRILL")"
-eval "$(sed -n '/^refused_leg() {/,/^}/p; /^stated_figures() {/,/^}/p; /^figure_rows() {/,/^}/p' "$DRILL")"
+eval "$(sed -n '/^refused_leg() {/,/^}/p; /^erasure_figures() {/,/^}/p; /^stated_figures() {/,/^}/p; /^figure_rows() {/,/^}/p' "$DRILL")"
 # every_figure NAME AWK: with every figure of the report changed by AWK, every
 # figure row fails.
 every_figure() {
@@ -367,6 +458,8 @@ every_figure() {
       walk-fold) PHASES=$PHASES_FOLD ;;
       walk-index) PHASES=$PHASES_WALKINDEX ;;
       corrected-index) PHASES=$PHASES_CORRECTEDINDEX ;;
+      late-write) PHASES=$PHASES_LATEWRITE ;;
+      erasure) PHASES=$PHASES_ERASURE ;;
     esac
     stated_figures | awk '{ print "figure " $0 }' | awk "$2" > "$TMP/report"
     n=$(stated_figures | wc -l)
@@ -600,6 +693,9 @@ flags_case "walk-fold: one with no interval folds at the default" " --retention-
 flags_case "walk: a maintain process does not fold" " --disable-fold " "--fold-interval-secs" walk 10
 flags_case "walk-index: a maintain process does not fold" " --disable-fold " "--fold-interval-secs" walk-index 10
 flags_case "corrected-index: a maintain process does not fold" " --disable-fold " "--fold-interval-secs" corrected-index 10
+flags_case "late-write: a maintain process does not fold" " --disable-fold " "--fold-interval-secs" late-write 10
+flags_case "erasure: a maintain process folds" " --fold-interval-secs 10 " "--disable-fold" erasure 10
+flags_case "erasure: one with no interval folds at the default" " --retention-default 72h " "fold" erasure
 flags_case "corrected: a maintain process does not fold" " --disable-fold " "--fold-interval-secs" corrected 10
 flags_case "a further flag reaches the server, last" " --maintain-interval-secs 20 --count-index-build " "--fold-interval-secs" walk-index "" --count-index-build
 if grep -q -- '--disable-fold' "$TMP/walk-fold.steps"; then bad "walk-fold: a step has the fold off"; else ok "walk-fold: no step has the fold off"; fi
@@ -618,6 +714,93 @@ case_rows walk "held-deleted-access-returns" "held: one held object deleted at t
 case_rows walk "held-deleted-upgrade-refused" "held: one held object absent after a middle phase and back at the end" \
   "keys['phase-upgrade-refused'] -= {HC}"
 case_rows corrected "held-deleted-corrected" "held: one held object deleted" "keys['phase-corrected'] -= {HC}"
+
+# --- late-write --------------------------------------------------------------
+
+case_rows late-write "late-early-kept" "early: deleted inside the horizon, when the rule keeps it" "keys['horizon'] -= LATE['early']"
+case_rows late-write "late-early-left" "early: kept when the bucket was due" "keys['window'] |= LATE['early']"
+case_rows late-write "late-mid-left" "mid: kept when the bucket was due" "keys['window'] |= LATE['mid']"
+case_rows late-write "late-after-kept" "after: deleted by the pass that writes its tombstone" "keys['late-retire'] -= LATE['after']"
+case_rows late-write "late-after-kept-horizon" "after: deleted by the pass that writes its marker" "keys['late-horizon'] -= LATE['after']"
+case_rows late-write "late-after-left" "after: kept when its bucket was due" "keys['phase-late-write'] |= LATE['after']"
+case_rows late-write "late-early-left" "early: one object of two left" "keys['window'].add(min(LATE['early']))"
+case_rows late-write "late-mid-left" "mid: one object of two left" "keys['window'].add(min(LATE['mid']))"
+case_rows late-write "late-after-left" "after: one object of two left" "keys['phase-late-write'].add(min(LATE['after']))"
+case_rows late-write "late-early-kept" "early: one object of two kept" "keys['horizon'].discard(min(LATE['early']))"
+case_rows late-write "late-after-landed late-early-landed late-mid-landed" "no write landed" \
+  "keys['landed-early'] -= LATE['early']; keys['landed-mid'] -= LATE['mid']; keys['landed-after'] -= LATE['after']"
+case_rows late-write "late-early-tombstone tombstones-written" "early: the write landed before the tombstone" "keys['expiry'].discard(TL)"
+case_rows late-write "end-tombstones late-window-tombstones" "a tombstone stayed after the window pass" \
+  "keys['window'].add(TL); keys['phase-late-write'].add(TL)"
+case_rows late-write "late-after-tombstones" "after: the next pass wrote no tombstone" "keys['late-retire'].discard(TL)"
+case_rows late-write "late-after-markers" "after: no marker past the horizon" "keys['late-horizon'].discard(ML)"
+case_rows late-write "fixture-kept kept-deleted late-withheld" "a withheld object was in the bucket all along" "keys['phase-old'].add(min(LATE['mid']))"
+case_rows late-write "deleted-data-objects" "the window pass left a data object of the fixture" "keys['window'].add(YD)"
+case_rows late-write "kept-deleted" "a log that had not expired is gone" "keys['phase-late-write'] -= {K}"
+case_rows late-write "new-failed-passes" "a sweep failed in the pass after the last landing" "logs['late-retire'].append(sweep_failed(P, 2))"
+case_rows late-write "refusals-retention" "one refusal in the last pass" "scrapes['late-window.after'][1].update(retention=1)"
+
+# --- erasure -----------------------------------------------------------------
+
+case_rows erasure "erase-verify-exit" "erase verify found an object still served" "files['erase-verify'] = ['4']"
+case_rows erasure "erase-verify-exit" "erase verify found the request pending" "files['erase-verify'] = ['5']"
+case_rows erasure "erase-folds" "the fold was a no-op" "files['fold.json'] = [files['fold.json'][0].replace('false', 'true')]"
+case_rows erasure "erase-relisted" "the fold re-listed one hour of two" "files['fold.json'] = [files['fold.json'][0].replace('relisted\": 2', 'relisted\": 1')]"
+case_rows erasure "erase-folds erase-relisted" "the fold left no report" "del files['fold.json']"
+case_rows erasure "erase-head-superseded" "HEAD still names one erased log" "heads['erased.plain'][part(P, 3)].append(YD)"
+case_rows erasure "erase-head-rewritten erase-head-superseded" "HEAD is the one from before the fold" "heads['erased.plain'] = heads['old.plain']"
+case_rows erasure "erase-head-rewritten" "HEAD lost the rewritten part" "heads['erased.plain'] = {part(P, 3): []}"
+case_rows erasure "erase-superseded-left" "one replaced object is left" "keys['phase-erasure'].add(KD)"
+case_rows erasure "erase-superseded-kept" "a replaced object went inside its window" "keys['erase-horizon'].discard(YD)"
+case_rows erasure "erase-requests-left" "the request was not swept" "keys['phase-erasure'].add(REQ)"
+case_rows erasure "erase-done" "no completion after the fold" "keys['completed'].discard(DONE)"
+case_rows erasure "erase-done-before-fold" "a completion before the fold" "keys['rewritten'].add(DONE)"
+case_rows erasure "erase-rewrites erase-rewrites-left" "one bucket was not rewritten" "[v.discard(R3) for v in keys.values()]"
+case_rows erasure "erase-dropped-rows" "one row fewer erased" "files['erase-status'][2] = files['erase-status'][2].replace('3 record', '2 record')"
+case_rows erasure "erase-requests" "no request" "keys['submitted'].discard(REQ)"
+case_rows erasure "head-names-expiring" "HEAD named one log of two before the request" "heads['old.plain'] = {part(P, 2): [XP]}"
+case_rows erasure "new-failed-passes" "the first pass could not rewrite a bucket" "logs['erasing'].insert(0, refused_rewrite(R1, RP1))"
+case_rows erasure "end-tombstones" "a bucket was retired" "keys['phase-missing-part'].add(sorted(TOMBS)[0])"
+case_rows erasure "held-deleted-erasure" "a held object is gone" "keys['phase-erasure'] -= {HD}"
+
+# --- missing-part ------------------------------------------------------------
+
+case_rows erasure "missing-passes-deferred missing-refusals missing-refused-second" "the refusal on the first pass only" \
+  "logs['missing'] = IDLE + REFUSED + IDLE + [erased(False)]"
+case_rows erasure "missing-passes missing-passes-deferred missing-refusals missing-refused-second" "one pass only" \
+  "logs['missing'] = IDLE + REFUSED"
+case_rows erasure "missing-refused-first missing-refused-second" "two refusals in one pass are not one in each" \
+  "logs['missing'] = IDLE + [erased(True)] + [REFUSED[0]] + REFUSED"
+case_rows erasure "missing-completions missing-passes-deferred missing-refusals missing-refused-first missing-refused-second" \
+  "the pass completed the request" "logs['missing'] = IDLE + [erased(False), completed(), erased(False)]"
+case_rows erasure "missing-completions" "a .done is there" "keys['phase-missing-part'].add(DONE2)"
+case_rows erasure "missing-other-failures missing-refused-first missing-refused-second" "the rewrite failed for another reason" \
+  "logs['missing'] = [s.replace('is absent', 'is unreadable') for s in logs['missing']]"
+case_rows erasure "missing-other-failures missing-refused-first missing-refused-second" "another part is the one that is absent" \
+  "logs['missing'] = [s.replace(RP4, NP) for s in logs['missing']]"
+case_rows erasure "missing-other-failures" "another failure line beside the refusal" "logs['missing'].append(sweep_failed(P, 2))"
+case_rows erasure "missing-other-failures" "a completion error beside the refusal" \
+  "logs['missing'].append(line('WARN', 'erasure completion resolution failed; no completion', P, 1, 'error=x'))"
+case_rows erasure "missing-other-failures missing-refusals" "a second bucket failed too" "logs['missing'].append(refused_rewrite(R1, RP1))"
+case_rows erasure "missing-other-deleted" "another object of the bucket was deleted" "keys['phase-missing-part'].discard(NP)"
+case_rows erasure "missing-other-deleted" "the rewrite record was deleted" "keys['phase-missing-part'].discard(R4)"
+case_rows erasure "missing-removed" "the part was still there" "[keys[n].add(RP4) for n in ('removed', 'phase-missing-part')]"
+case_rows erasure "missing-removed" "the helper removed the compaction's part" "keys['removed'] = keys['split'] - {NP}; keys['phase-missing-part'] = set(keys['removed'])"
+case_rows erasure "missing-request-left" "the request is gone" "keys['phase-missing-part'].discard(REQ2)"
+case_rows erasure "new-sweeps-complete" "one shard's sweep never finished" "logs['missing'] = [s for s in logs['missing'] if s != swept(H, 0)]"
+case_rows erasure "new-failed-passes" "the pass that publishes the rewrite failed" "logs['missing-rewrite'].append(sweep_failed(P, 0))"
+# The part of a rewrite whose request had completed: nothing is refused.
+case_rows erasure "missing-completions missing-passes missing-passes-deferred missing-pending missing-refusals missing-refused-first missing-refused-second" \
+  "the part removed is one of a completed rewrite" \
+  "keys['removed'].add(DONE2); keys['phase-missing-part'].add(DONE2); logs['missing'] = IDLE + IDLE"
+
+# The two ids are in the drill and in its judge.
+if [ "$(sed -n 's/^\(ERASE_ID\|MISSING_ID\) *= *"\{0,1\}\([0-9a-f-]*\)"\{0,1\}$/\1 \2/p' "$DRILL")" = \
+  "$(sed -n 's/^\(ERASE_ID\|MISSING_ID\) *= *"\{0,1\}\([0-9a-f-]*\)"\{0,1\}$/\1 \2/p' "$JUDGE")" ]; then
+  ok "erasure: the drill and its judge have the same request ids"
+else
+  bad "erasure: the request ids differ"
+fi
 
 # --- the clock ---------------------------------------------------------------
 
@@ -688,12 +871,12 @@ mutated "s = s.replace('maintain_up index-build \"\$NEW\" new-maintain', 'mainta
 case_rows walk-index "index-objects refused-index-objects" "steps: the index built under the old role" "" "$TMP/moved.steps"
 
 # Every process that signs a request starts under the offset: the store, a
-# server, ravel-cli three times, the S3 helper and the writer.
-grep -nE '"\$(OLD_CLI|STORE_BIN|bin)" -|"\$STORE_BIN" "|drill_s3\.py" "|\$JUDGE" write' "$DRILL" > "$TMP/starts"
-if [ "$(wc -l < "$TMP/starts")" -eq 7 ] && ! grep -qvF '"${CLOCKED[@]}"' "$TMP/starts"; then
+# server, ravel-cli four times, the S3 helper and the writer.
+grep -nE '"\$(OLD_CLI|NEW_CLI|cli|STORE_BIN|bin)" -|"\$STORE_BIN" "|drill_s3\.py" "|\$JUDGE" write' "$DRILL" > "$TMP/starts"
+if [ "$(wc -l < "$TMP/starts")" -eq 8 ] && ! grep -qvF '"${CLOCKED[@]}"' "$TMP/starts"; then
   ok "steps: every process that signs a request starts under the offset"
 else
-  bad "steps: a start outside the offset, or not 7 of them: $(cat "$TMP/starts")"
+  bad "steps: a start outside the offset, or not 8 of them: $(cat "$TMP/starts")"
 fi
 
 # --- the pins and the clock wrapper ------------------------------------------
@@ -726,6 +909,10 @@ cat > "$TMP/fake.py" << 'EOP'
 import http.server, os, sys
 
 polls = [0]
+# The last pass by poll of /passes/metrics.
+PASSES = [0, 0, 5, 5, 6, 6, 7]
+seen = []
+objects = {}
 # (last pass, last fold) by poll of /late/metrics: the pass that runs while the
 # fold completes is 7, so the first that started after it is 8.
 LATE = [(5, 0), (6, 0), (6, 3), (7, 3), (7, 3), (8, 3)]
@@ -752,8 +939,27 @@ class H(http.server.BaseHTTPRequestHandler):
                         b'ravel_catalog_fold_last_success_timestamp_seconds{mode="maintain",signal="metrics"} 3\n'
                         b'ravel_catalog_fold_last_success_timestamp_seconds{mode="maintain",signal="logs"} %d\n' % (done, fold))
             return
+        if self.path == "/passes/metrics":
+            seen.append(1)
+            self.answer(b'ravel_maintain_last_cycle_completed_timestamp_seconds{mode="maintain"} %d\n'
+                        % PASSES[min(len(seen), len(PASSES)) - 1])
+            return
+        if self.path.startswith("/b/"):
+            if self.path in objects:
+                self.answer(objects[self.path])
+            else:
+                self.send_error(404)
+            return
         n = 5 if polls[0] > 1 else 0
         self.answer(b'ravel_maintain_last_cycle_completed_timestamp_seconds{mode="maintain"} %d\n' % n)
+
+    def do_PUT(self):
+        objects[self.path] = self.rfile.read(int(self.headers["content-length"]))
+        self.answer()
+
+    def do_DELETE(self):
+        objects.pop(self.path, None)
+        self.answer()
 
     def do_POST(self):
         self.rfile.read(int(self.headers["content-length"]))
@@ -779,6 +985,58 @@ URL=$(cat "$TMP/url")
 
 python3 "$JUDGE" scrape --url "$URL/late" --out "$TMP/late" --after-fold 20
 has "$TMP/late" "} 8" "scrape: --after-fold waits for a pass that started after the logs fold"
+
+python3 "$JUDGE" scrape --url "$URL/passes" --out "$TMP/passes" --after-pass 20 --passes 2
+has "$TMP/passes" "} 6" "scrape: --passes 2 waits for the second completed pass"
+
+# s3 ARGS: the S3 helper against the fake server.
+s3() { S3_ENDPOINT=$URL AWS_ACCESS_KEY_ID=x AWS_SECRET_ACCESS_KEY=x python3 -B "$HERE/drill_s3.py" "$@"; }
+printf 'bytes\0of an object' > "$TMP/body"
+if s3 put b t/k "$TMP/body" && s3 get b t/k "$TMP/got" && cmp -s "$TMP/body" "$TMP/got"; then
+  ok "s3: an object is put and read back byte for byte"
+else
+  bad "s3: put or get"
+fi
+if s3 rm b t/k && ! s3 get b t/k "$TMP/got" 2> /dev/null; then ok "s3: an object is removed"; else bad "s3: rm"; fi
+CODE=0
+s3 rm b "" 2> /dev/null || CODE=$?
+if [ "$CODE" -eq 64 ]; then ok "s3: a removal without a key is refused"; else bad "s3: rm without a key: exit $CODE"; fi
+
+if python3 -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import drill_payload as pb
+plain, marked = pb.otlp_logs(1, 5), pb.otlp_logs(1, 5, "plain-1")
+sys.exit(b"subject" in plain or pb.f_bytes(6, pb.kv("subject", "plain-1")) not in marked)' "$HERE"; then
+  ok "write: the subject attribute is there only when it is asked for"
+else
+  bad "write: the subject attribute"
+fi
+
+# The keys the drill moves and removes, read off canned listings.
+for LEG in late-write erasure; do
+  mkdir "$TMP/keys-$LEG"
+  python3 "$TMP/canned.py" "$LEG" "$TMP/keys-$LEG" "$TMP/$LEG.steps" ""
+done
+P=$(cat "$TMP/keys-erasure/plain.hash")
+# judge_keys NAME WANT ARGS...: the output of the judge, its lines joined.
+judge_keys() {
+  local name=$1 want=$2 got
+  shift 2
+  got=$(python3 "$JUDGE" "$@" --tenant "$P" 2>&1 | paste -sd' ') || true
+  if [ "$got" = "$want" ]; then ok "$name"; else bad "$name: '$got', want '$want'"; fi
+}
+E="$TMP/keys-erasure" L="$TMP/keys-late-write"
+judge_keys "hours: the first and last expiring hour, for the fold" "$(($(date -ud '2027-01-15 08:00' +%s) / 3600)) $(($(date -ud '2027-01-15 10:00' +%s) / 3600))" \
+  hours --keys "$E/keys.expiring"
+judge_keys "written: the data object first, then its commit record" "$(paste -sd' ' "$L/late.mid")" \
+  written --keys "$L/keys.landed-mid" --before "$L/keys.horizon"
+judge_keys "written: two new writes are refused" "2 data objects and 2 commit records are new" \
+  written --keys "$L/keys.landed-mid" --before "$L/keys.expiry"
+judge_keys "rewritten: the part of the rewrite, not the compaction's" "t/$P/l/l1/0001/20270118T04/4444444444444444.0000.aaaaaaaaaaaaaaaa.rseg" \
+  rewritten --keys "$E/keys.split" --before "$E/keys.phase-erasure"
+judge_keys "rewritten: three rewrites are refused" "3 rewrite records are new, with 1 parts" \
+  rewritten --keys "$E/keys.rewritten" --before "$E/keys.phase-old"
 
 read -r at process offset moved < <(python3 "$JUDGE" clock --step window --process store --url "$URL/health" --offset 5130)
 if [ "$at $process $offset" = "window store 5130" ] && [ "${moved#-}" -le 2 ]; then
