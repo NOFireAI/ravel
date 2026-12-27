@@ -79,23 +79,35 @@ def _latest_report():
     return _report_from_run(doc, doc["runs"][-1])
 
 
-def _run(report, *extra):
+def _run(report):
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "report-s3.json")
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(report, fh)
         return subprocess.run(
-            [sys.executable, _TOOL, "--envelope", _ENVELOPE, "--report", path, *extra],
+            [sys.executable, _TOOL, "--envelope", _ENVELOPE, "--report", path],
             capture_output=True, text=True, check=False,
         )
 
 
+def _annotated(stdout, level):
+    return [line for line in stdout.splitlines() if line.startswith(f"::{level}::")]
+
+
 def _warned(stdout):
-    return [line for line in stdout.splitlines() if line.startswith("::warning::")]
+    return _annotated(stdout, "warning")
+
+
+def _figures(stdout, level):
+    return [line[len(f"::{level}::"):].split(" ", 1)[0] for line in _annotated(stdout, level)]
 
 
 def _warned_figures(stdout):
-    return [line[len("::warning::"):].split(" ", 1)[0] for line in _warned(stdout)]
+    return _figures(stdout, "warning")
+
+
+def _failed_figures(stdout):
+    return _figures(stdout, "error")
 
 
 class CommittedEnvelope(unittest.TestCase):
@@ -238,6 +250,7 @@ class Compare(unittest.TestCase):
         res = _run(_latest_report())
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(_warned(res.stdout), [])
+        self.assertEqual(_failed_figures(res.stdout), [])
         self._assert_each_figure_printed_once(res.stdout)
 
     def test_strict_ack_p99_past_max_plus_26_percent_warns_on_exactly_it(self):
@@ -249,31 +262,25 @@ class Compare(unittest.TestCase):
         self.assertEqual(_warned_figures(res.stdout), ["ingest.strict_ack_latency_ms.p99"])
         self._assert_each_figure_printed_once(res.stdout)
 
-    def test_enforce_turns_the_p99_case_into_exit_1(self):
-        report = _latest_report()
-        hi = _envelope_doc()["envelope"]["ingest.strict_ack_latency_ms.p99"]["max"]
-        report["ingest"]["strict_ack_latency_ms"]["p99"] = hi * 1.26
-        res = _run(report, "--enforce")
-        self.assertEqual(res.returncode, 1, res.stdout)
-        self.assertEqual(_warned_figures(res.stdout), ["ingest.strict_ack_latency_ms.p99"])
-
-    def test_get_past_max_plus_11_percent_warns_on_exactly_it(self):
+    def test_get_past_max_plus_11_percent_fails_on_exactly_it(self):
         report = _latest_report()
         hi = _envelope_doc()["envelope"]["s3_requests.get"]["max"]
         # get_attempts keeps the in-band value: the compare must read `get`.
         report["s3_requests"]["get"] = int(hi * 1.11)
         res = _run(report)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(_warned_figures(res.stdout), ["s3_requests.get"])
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertEqual(_failed_figures(res.stdout), ["s3_requests.get"])
+        self.assertEqual(_warned(res.stdout), [])
 
-    def test_a_retry_regression_warns_on_the_billed_attempts(self):
+    def test_a_retry_regression_fails_on_the_billed_attempts(self):
         report = _latest_report()
         hi = _envelope_doc()["envelope"]["s3_requests.get_attempts"]["max"]
         # Every GET retried: the call count stays in band, the billed count does not.
         report["s3_requests"]["get_attempts"] = int(hi * 1.11)
         res = _run(report)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(_warned_figures(res.stdout), ["s3_requests.get_attempts"])
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertEqual(_failed_figures(res.stdout), ["s3_requests.get_attempts"])
+        self.assertEqual(_warned(res.stdout), [])
 
     def test_every_run_records_its_toolchain_and_attempts(self):
         for run in _envelope_doc()["runs"]:
@@ -285,12 +292,11 @@ class Compare(unittest.TestCase):
         report = _latest_report()
         report[section][key] += 1
         res = _run(report)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(_warned_figures(res.stdout), [name])
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertEqual(_failed_figures(res.stdout), [name])
         line = [l for l in res.stdout.splitlines() if l.startswith(name + ":")][0]
         self.assertIn("OUTSIDE", line)
         self.assertIn("==", line)
-        self.assertEqual(_run(report, "--enforce").returncode, 1)
 
     def test_put_off_by_one_fails_its_exact_check(self):
         self._assert_exact_off_by_one("s3_requests", "put", "s3_requests.put")
@@ -308,7 +314,7 @@ class Compare(unittest.TestCase):
         self.assertEqual(res.returncode, 2)
         self.assertIn("not a comparison", res.stderr)
         self.assertIn("`region`", res.stderr)
-        self.assertIn("::warning::bench-s3-compare: not a comparison", res.stdout)
+        self.assertIn("::error::bench-s3-compare: not a comparison", res.stdout)
         self.assertIn("`region`", res.stdout)
 
     def test_a_different_workload_field_refuses_naming_it(self):
@@ -318,7 +324,7 @@ class Compare(unittest.TestCase):
         self.assertEqual(res.returncode, 2)
         self.assertIn("`workload.batch_size`", res.stderr)
 
-    def test_missing_cold_latency_fails_naming_it(self):
+    def test_missing_cold_latency_warns_naming_it(self):
         report = _latest_report()
         del report["query"]["cold_latency_ms"]
         res = _run(report)
@@ -326,7 +332,6 @@ class Compare(unittest.TestCase):
         self.assertEqual(len(_warned(res.stdout)), 1)
         self.assertIn("query.cold_latency_ms", _warned(res.stdout)[0])
         self._assert_each_figure_printed_once(res.stdout)
-        self.assertEqual(_run(report, "--enforce").returncode, 1)
 
 
 class GuideQuotesTheEnvelope(unittest.TestCase):

@@ -110,9 +110,10 @@ def build_document(environment, runs, runs_on, unexplained):
             "scope": SCOPE,
             "bands": (
                 "scripts/bench-s3-compare.py: latency figures warn past the max "
-                f"+{bench_s3_compare.LATENCY_BAND_PCT:g}%, GET, LIST, the three billed "
-                "attempt counts and bytes past "
-                f"the max +{bench_s3_compare.COUNT_BAND_PCT:g}%, PUT, accepted points "
+                f"+{bench_s3_compare.LATENCY_BAND_PCT:g}% and never fail the job; GET, "
+                "LIST, the three billed attempt counts and bytes fail it below the min "
+                f"-{bench_s3_compare.COUNT_LOWER_BAND_PCT:g}% or above the max "
+                f"+{bench_s3_compare.COUNT_BAND_PCT:g}%; PUT, accepted points "
                 "and matched series must equal the envelope exactly."
             ),
             "unexplained": list(unexplained),

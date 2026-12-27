@@ -28,7 +28,7 @@
     "max_flush_delay_ms": 500,
     "load_point": "bench_report --store s3 --shards 4 --target-series 1000 --points-per-sec 50000 --duration-secs 10",
     "scope": "This is the envelope at one load point on a shared hosted runner and is comparable only to runs of the same lane.",
-    "bands": "scripts/bench-s3-compare.py: latency figures warn past the max +25%, GET, LIST, the three billed attempt counts and bytes past the max +10%, PUT, accepted points and matched series must equal the envelope exactly.",
+    "bands": "scripts/bench-s3-compare.py: latency figures warn past the max +25% and never fail the job; GET, LIST, the three billed attempt counts and bytes fail it below the min -10% or above the max +10%; PUT, accepted points and matched series must equal the envelope exactly.",
     "unexplained": [
       "About 50,135 LIST requests for 128 PUTs on every run: not explained, tracked as issue #2686. Not expected behaviour.",
       "GET stepping from about 47,000 to about 78,000 between the 2026-09-21 and 2026-09-28 runs: not explained, tracked as issue #2686. Not expected behaviour.",

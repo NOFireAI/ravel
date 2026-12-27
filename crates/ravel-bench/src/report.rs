@@ -30,9 +30,24 @@
 //! away or emitting a misleading zero. A `MemoryStore` run is a valid schema
 //! and correctness substrate; only a *published* number needs the S3 backend,
 //! where `backend_bills_requests` is true.
+//!
+//! ## Who issued a request
+//!
+//! Every handle the run takes from its store is tagged with a
+//! [`StoreTask`](ravel_object_store::StoreTask), and `requests_by_task` splits
+//! the same counters by it (ADR-5559 decision 5). The harness's own checks are
+//! `harness`. The pipeline it drives uses the tasks the product uses:
+//! `ingest` for the router, and the read phase in scope for the query engine.
+//! The query's catalog sets no read phase, so its calls count under
+//! `unattributed` until the server wires one (#5575).
+//!
+//! Each strict receipt is checked for visibility twice, once per token and once
+//! for the whole receipt, and `verification` gives the requests of each. The
+//! difference between the two is a cost of this harness. It says nothing about
+//! what ingest or a query costs.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -40,7 +55,10 @@ use std::time::Duration;
 
 use ravel_catalog::{Catalog, CatalogConfig};
 use ravel_ingest::{Clock, IngestConfig, IngestRouter, PendingAckBudget, SystemClock, WriteMode};
-use ravel_object_store::{InstrumentedStore, ObjectStoreBackend, StoreMetricsSnapshot};
+use ravel_object_store::{
+    ForTask, InstrumentedStore, ObjectStoreBackend, StoreMetrics, StoreMetricsSnapshot, StoreOp,
+    StoreTask,
+};
 use ravel_promql::Value;
 use ravel_query::{EngineConfig, QueryEngine};
 use ravel_types::cost_profile::StoreCostProfile;
@@ -48,6 +66,10 @@ use ravel_types::{Signal, TenantId, TimeRange};
 use serde::{Deserialize, Serialize};
 
 use crate::generator::{BatchSizeDistribution, WorkloadConfig, generate_batches};
+use crate::visibility_check::{
+    CountedCatalog, Granularity, MissingVisibility, ResolveRequests, VisibilityChecker,
+    require_visible,
+};
 
 /// Bytes on the wire per logical sample: `ts_ns: i64` + `value: f64`. Same
 /// constant `ingest_bench`/`s3_e2e_bench` use for write amplification.
@@ -142,6 +164,16 @@ pub struct BenchReport {
     pub ingest: IngestSection,
     pub query: QuerySection,
     pub s3_requests: RequestCounts,
+    /// The requests of `s3_requests`, split by issuing task and operation.
+    /// Every [`StoreTask`] is a key, `unattributed` included, and every
+    /// [`StoreOp`] a key under it, a zero count included. Empty only on a
+    /// report written before the split existed.
+    #[serde(default)]
+    pub requests_by_task: RequestsByTask,
+    /// The harness's own visibility checks. Absent only on a report written
+    /// before the section existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<VerificationSection>,
     pub bytes: BytesSection,
     /// Modeled object-store cost of the whole workload at the stamped profile
     /// (ADR-0996 decision 3). Defaulted on read so a report written before it
@@ -149,6 +181,66 @@ pub struct BenchReport {
     /// a zero.
     #[serde(default)]
     pub modeled_cost: ModeledCost,
+}
+
+/// Task name, then operation name, to its counts.
+pub type RequestsByTask = BTreeMap<String, BTreeMap<String, TaskOpCounts>>;
+
+/// One operation's requests under one task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskOpCounts {
+    /// Completed calls.
+    pub calls: u64,
+    /// HTTP requests sent. `None`, and skipped in JSON, when the store has no
+    /// attempt source, as in [`RequestCounts`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u64>,
+}
+
+fn requests_by_task(metrics: &StoreMetrics, attempts_wired: bool) -> RequestsByTask {
+    StoreTask::ALL
+        .into_iter()
+        .map(|task| {
+            let snapshot = metrics.task_snapshot(task);
+            let ops = StoreOp::ALL
+                .into_iter()
+                .map(|op| {
+                    let counts = snapshot.op(op);
+                    (
+                        op.name().to_string(),
+                        TaskOpCounts {
+                            calls: counts.calls,
+                            attempts: attempts_wired.then_some(counts.attempts),
+                        },
+                    )
+                })
+                .collect();
+            (task.name().to_string(), ops)
+        })
+        .collect()
+}
+
+/// What the harness spent on checking that acknowledged data is visible. All
+/// of it counts under task `harness`, and none of it is product cost: the
+/// per-receipt check issues fewer LISTs than the per-token one because this
+/// harness asks fewer questions, not because the product does less work.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VerificationSection {
+    /// From the last acknowledgement until the last per-token or per-receipt
+    /// check finished. Checks of earlier acknowledgements run beside the
+    /// ingest, so this is the tail, not the time all checks took.
+    pub after_last_ack_secs: f64,
+    /// Strict receipts checked, each by both checks.
+    pub receipts: u64,
+    /// Commit tokens those receipts carried.
+    pub tokens: u64,
+    /// One resolve per token.
+    pub per_token: ResolveRequests,
+    /// One resolve per receipt, asking for all of its tokens.
+    pub per_receipt: ResolveRequests,
+    /// The periodic listing that looks for the acknowledged segments without
+    /// their tokens, for at most `VISIBILITY_POLL_MAX_ROUNDS` rounds.
+    pub listing_poll: ResolveRequests,
 }
 
 /// The provenance block. A number without this is not evidence.
@@ -258,7 +350,14 @@ pub struct IngestSection {
     /// ingest number.
     pub strict_ack_latency_ms: LatencyReport,
     pub accepted_points: u64,
+    /// Accepted points over `time_to_last_ack_secs`.
     pub accepted_points_per_sec: f64,
+    /// From the first dispatch to the last acknowledgement of an accepted
+    /// batch. The checks that follow it are in
+    /// [`VerificationSection::after_last_ack_secs`]. Absent, and skipped in
+    /// JSON, when no batch was accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_to_last_ack_secs: Option<f64>,
     pub write_amplification: f64,
 }
 
@@ -489,7 +588,10 @@ fn lock<'a, T>(m: &'a Mutex<T>, what: &str) -> MutexGuard<'a, T> {
 /// [`InstrumentedStore`](ravel_object_store::InstrumentedStore), so
 /// `s3_requests`/`bytes` reflect the entire workload, ingest and query
 /// together.
-pub async fn run(config: &ReportRunConfig) -> BenchReport {
+///
+/// Fails when an acknowledged commit token is not visible to the per-token or
+/// to the per-receipt check; there is no report then.
+pub async fn run(config: &ReportRunConfig) -> Result<BenchReport, MissingVisibility> {
     let instrumented = Arc::new(match &config.store_metrics {
         // The store's connector already records attempts into this handle;
         // the decorator records its calls into the SAME block, which is the
@@ -501,7 +603,7 @@ pub async fn run(config: &ReportRunConfig) -> BenchReport {
     });
     let metrics = instrumented.metrics();
     let attempts_wired = config.store_metrics.is_some();
-    let store: Arc<dyn ObjectStoreBackend> = instrumented;
+    let harness_store = instrumented.for_task(StoreTask::Harness);
     let w = &config.workload;
 
     // Unique tenant per run so consecutive runs against the same shared bucket
@@ -518,20 +620,23 @@ pub async fn run(config: &ReportRunConfig) -> BenchReport {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let router = Arc::new(IngestRouter::new(
         ingest_config,
-        Arc::clone(&store),
+        instrumented.for_task(StoreTask::Ingest),
         signal,
         Arc::clone(&clock),
         Arc::new(PendingAckBudget::new(0)),
     ));
-    let catalog = Arc::new(
-        Catalog::new(
-            Arc::clone(&store),
-            CatalogConfig {
-                shard_count: config.shards,
-                ..CatalogConfig::default()
-            },
-        )
-        .expect("catalog config"),
+    let catalog_config = CatalogConfig {
+        shard_count: config.shards,
+        ..CatalogConfig::default()
+    };
+    let checker = |granularity| {
+        VisibilityChecker::new(granularity, Arc::clone(&harness_store), catalog_config)
+            .expect("catalog config")
+    };
+    let per_token = Arc::new(checker(Granularity::PerToken));
+    let per_receipt = Arc::new(checker(Granularity::PerReceipt));
+    let listing_poll = Arc::new(
+        CountedCatalog::new(Arc::clone(&harness_store), catalog_config).expect("catalog config"),
     );
 
     let total_points = w.points_per_sec * w.duration_secs;
@@ -565,7 +670,7 @@ pub async fn run(config: &ReportRunConfig) -> BenchReport {
     let writes_done = Arc::new(AtomicBool::new(false));
 
     let poller = tokio::spawn({
-        let catalog = Arc::clone(&catalog);
+        let listing_poll = Arc::clone(&listing_poll);
         let clock = Arc::clone(&clock);
         let pending = Arc::clone(&pending);
         let writes_done = Arc::clone(&writes_done);
@@ -577,7 +682,7 @@ pub async fn run(config: &ReportRunConfig) -> BenchReport {
                     start_ns: run_start_ns,
                     end_ns: now_ns,
                 };
-                match catalog
+                match listing_poll
                     .resolve(&tenant_hash, signal, listing_range, &[], now_ns)
                     .await
                 {
@@ -606,7 +711,8 @@ pub async fn run(config: &ReportRunConfig) -> BenchReport {
         }
         let router = Arc::clone(&router);
         let clock = Arc::clone(&clock);
-        let catalog = Arc::clone(&catalog);
+        let per_token = Arc::clone(&per_token);
+        let per_receipt = Arc::clone(&per_receipt);
         let pending = Arc::clone(&pending);
         let tenant = tenant.clone();
         let batch_len = batch.len() as u64;
@@ -617,47 +723,55 @@ pub async fn run(config: &ReportRunConfig) -> BenchReport {
                 .await;
             let latency_ns = start.elapsed().as_nanos() as u64;
             let ack_wall_ns = clock.now_ns();
-            if let Ok(receipt) = &result {
-                for token in &receipt.tokens {
-                    let exact_range = TimeRange {
-                        start_ns: ack_wall_ns,
-                        end_ns: ack_wall_ns,
-                    };
-                    match catalog
-                        .resolve(
-                            &tenant_hash,
-                            signal,
-                            exact_range,
-                            std::slice::from_ref(token),
-                            ack_wall_ns,
-                        )
-                        .await
-                    {
-                        Ok(snapshot) => {
-                            let mut pending = lock(&pending, "pending");
-                            for seg in snapshot.segments {
-                                pending.entry(seg.data_object_key).or_insert(ack_wall_ns);
-                            }
-                        }
-                        Err(err) => eprintln!("visibility: min-token resolve failed: {err}"),
-                    }
+            let receipt = match result {
+                Ok(receipt) => receipt,
+                Err(err) => {
+                    eprintln!("write error: {err}");
+                    return (latency_ns, None);
+                }
+            };
+            let acked_at = start + Duration::from_nanos(latency_ns);
+            let visible = per_token
+                .check(&tenant_hash, signal, &receipt.tokens, ack_wall_ns)
+                .await;
+            {
+                let mut pending = lock(&pending, "pending");
+                for key in visible {
+                    pending.entry(key).or_insert(ack_wall_ns);
                 }
             }
-            (batch_len, latency_ns, result)
+            per_receipt
+                .check(&tenant_hash, signal, &receipt.tokens, ack_wall_ns)
+                .await;
+            let accepted = AcceptedBatch {
+                points: batch_len,
+                tokens: receipt.tokens.len() as u64,
+                acked_at,
+                checked_at: std::time::Instant::now(),
+            };
+            (latency_ns, Some(accepted))
         }));
     }
 
     let mut ack_latencies_ns = Vec::with_capacity(handles.len());
-    let mut accepted_points: u64 = 0;
+    let mut accepted = Vec::with_capacity(handles.len());
     for handle in handles {
-        let (batch_len, latency_ns, result) = handle.await.expect("join write task");
+        let (latency_ns, batch) = handle.await.expect("join write task");
         ack_latencies_ns.push(latency_ns);
-        match result {
-            Ok(_) => accepted_points += batch_len,
-            Err(err) => eprintln!("write error: {err}"),
-        }
+        accepted.extend(batch);
     }
-    let elapsed_secs = wall_start.elapsed().as_secs_f64().max(1e-9);
+    if let Err(missing) = require_visible(&[&per_token, &per_receipt]) {
+        poller.abort();
+        return Err(missing);
+    }
+    let accepted_points: u64 = accepted.iter().map(|batch| batch.points).sum();
+    let last_ack = accepted.iter().map(|batch| batch.acked_at).max();
+    let last_check = accepted.iter().map(|batch| batch.checked_at).max();
+    let time_to_last_ack_secs = last_ack.map(|at| (at - wall_start).as_secs_f64());
+    let after_last_ack_secs = match (last_ack, last_check) {
+        (Some(acked), Some(checked)) => (checked - acked).as_secs_f64(),
+        _ => 0.0,
+    };
 
     router.flush_all().await;
     writes_done.store(true, Ordering::Release);
@@ -670,16 +784,13 @@ pub async fn run(config: &ReportRunConfig) -> BenchReport {
     // warm. Both go through the same counter, so their GETs/LISTs are part of
     // the workload request totals.
     let query_catalog = Arc::new(
-        Catalog::new(
-            Arc::clone(&store),
-            CatalogConfig {
-                shard_count: config.shards,
-                ..CatalogConfig::default()
-            },
-        )
-        .expect("query catalog config"),
+        Catalog::new(instrumented.for_query(), catalog_config).expect("query catalog config"),
     );
-    let engine = QueryEngine::new(query_catalog, Arc::clone(&store), EngineConfig::default());
+    let engine = QueryEngine::new(
+        query_catalog,
+        instrumented.for_query(),
+        EngineConfig::default(),
+    );
     let query_t_ms = (run_start_ns + duration_ns) / 1_000_000;
     let query_now_ns = clock.now_ns();
     let query_deadline = Duration::from_secs(30);
@@ -735,7 +846,7 @@ pub async fn run(config: &ReportRunConfig) -> BenchReport {
         bytes_written as f64 / logical_bytes as f64
     };
 
-    BenchReport {
+    Ok(BenchReport {
         environment: Environment {
             store_backend: config.store_backend.clone(),
             region: config.region.clone(),
@@ -752,7 +863,9 @@ pub async fn run(config: &ReportRunConfig) -> BenchReport {
         ingest: IngestSection {
             strict_ack_latency_ms: latency_report(ack_latencies_ns),
             accepted_points,
-            accepted_points_per_sec: accepted_points as f64 / elapsed_secs,
+            accepted_points_per_sec: time_to_last_ack_secs
+                .map_or(0.0, |secs| accepted_points as f64 / secs.max(1e-9)),
+            time_to_last_ack_secs,
             write_amplification,
         },
         query: QuerySection {
@@ -761,17 +874,37 @@ pub async fn run(config: &ReportRunConfig) -> BenchReport {
             matched_series,
         },
         s3_requests: request_counts,
+        requests_by_task: requests_by_task(&metrics, attempts_wired),
+        verification: Some(VerificationSection {
+            after_last_ack_secs,
+            receipts: accepted.len() as u64,
+            tokens: accepted.iter().map(|batch| batch.tokens).sum(),
+            per_token: per_token.requests(),
+            per_receipt: per_receipt.requests(),
+            listing_poll: listing_poll.requests(),
+        }),
         bytes: BytesSection {
             written: bytes_written,
             read: bytes_read,
         },
         modeled_cost,
-    }
+    })
+}
+
+/// A batch the router accepted, once both checks of its receipt are done.
+struct AcceptedBatch {
+    points: u64,
+    tokens: u64,
+    acked_at: std::time::Instant,
+    checked_at: std::time::Instant,
 }
 
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use ravel_object_store::fault::{
+        FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+    };
     use ravel_object_store::memory::MemoryStore;
     use ravel_object_store::{GetRange, PutOptions, StoreOp};
 
@@ -1023,6 +1156,48 @@ mod tests {
         }
     }
 
+    /// One batch over two shards is one receipt of two tokens: resolves one and
+    /// two are the per-token check, resolve three the per-receipt check, and
+    /// each resolve lists `del/` once. Failing one of those LISTs hides the
+    /// tokens of that resolve from one check only, and the run fails either
+    /// way. The poll starts a second in, long after the third resolve.
+    #[tokio::test]
+    async fn a_token_missing_from_either_check_fails_the_run() {
+        for (failed_resolve, per_token, per_receipt) in [(1, 1, 0), (3, 0, 2)] {
+            let rule = Rule::new(Op::List, ScriptedFault::Permanent("hidden".to_string()))
+                .with_key_contains("/del/")
+                .with_occurrence(Occurrence::Nth(failed_resolve));
+            let store = Arc::new(FaultStore::new(
+                MemoryStore::new(),
+                FaultPlan::empty().with_rule(rule),
+            ));
+            let mut config = memory_config();
+            config.store = store.clone();
+            config.max_flush_delay_ms = 20;
+            config.workload.points_per_sec = 400;
+            config.workload.batch_size = 400;
+            let missing = run(&config).await.expect_err("a token is not visible");
+            assert_eq!(store.fault_count(Op::List, FaultKind::Permanent), 1);
+            assert_eq!(missing.count(Granularity::PerToken), per_token);
+            assert_eq!(missing.count(Granularity::PerReceipt), per_receipt);
+        }
+    }
+
+    /// Attempts are in the split exactly when the store has an attempt source,
+    /// and a count of zero is then a zero.
+    #[test]
+    fn the_split_carries_attempts_only_when_they_are_wired() {
+        let metrics = StoreMetrics::default();
+        metrics.record_attempt(StoreOp::Get);
+        metrics.record_attempt(StoreOp::Get);
+        let wired = requests_by_task(&metrics, true);
+        assert_eq!(wired.len(), StoreTask::ALL.len());
+        assert_eq!(wired["unattributed"]["get"].attempts, Some(2));
+        assert_eq!(wired["ingest"]["get"].attempts, Some(0));
+        let unwired = requests_by_task(&metrics, false);
+        assert_eq!(unwired["unattributed"]["get"].attempts, None);
+    }
+
     fn assert_latency_populated(l: &LatencyReport, what: &str) {
         assert!(l.count > 0, "{what}: latency count must be > 0");
         assert!(l.p50 > 0.0, "{what}: p50 must be > 0");
@@ -1041,7 +1216,7 @@ mod tests {
     /// the true (non-zero) call counts -- not a misleading zero.
     #[tokio::test]
     async fn structured_report_populates_every_field() {
-        let report = run(&memory_config()).await;
+        let report = run(&memory_config()).await.expect("every token visible");
 
         // Environment: every provenance field non-empty / non-zero.
         let env = &report.environment;
