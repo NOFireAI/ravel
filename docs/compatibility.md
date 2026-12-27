@@ -291,7 +291,7 @@ An upgrade from 0.39.0 or earlier also needs the `t/*/l/cidx/*` grants in
 the maintain and query roles. A role copied from an older template lacks
 them. [Checking a role that was copied before these
 grants](../deploy/iam/README.md#checking-a-role-that-was-copied-before-these-grants)
-lists the six grants and gives a command that answers for a deployed role.
+lists the six statements and gives a command that answers for a deployed role.
 
 Refused:
 

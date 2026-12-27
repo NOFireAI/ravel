@@ -397,20 +397,21 @@ built by `ravel_codec::didx::cidx_key`.
 
 ### Checking a role that was copied before these grants
 
-Six grants decide it. A maintain role needs the first four and a query role
-the last two:
+Six statements decide it. A maintain role needs the first four and a query
+role the last two:
 
 | Role | Action | On | Statement in the template |
 |---|---|---|---|
 | Maintain | `s3:ListBucket` | the bucket, with `s3:prefix` matching `t/*/l/cidx/*` | `MaintainList` |
 | Maintain | `s3:GetObject` | `arn:aws:s3:::<bucket>/t/*/l/cidx/*` | `MaintainRead` |
 | Maintain | `s3:PutObject` | `arn:aws:s3:::<bucket>/t/*/l/cidx/*` | `MaintainWrite` |
-| Maintain | `s3:DeleteObject` | `arn:aws:s3:::<bucket>/t/*/l/cidx/*` | `MaintainDelete` |
+| Maintain | `s3:DeleteObject` and `s3:DeleteObjectVersion` | `arn:aws:s3:::<bucket>/t/*/l/cidx/*` | `MaintainDelete` |
 | Query | `s3:ListBucket` | the bucket, with `s3:prefix` matching `t/*/l/cidx/*` | `QueryList` |
 | Query | `s3:GetObject` | `arn:aws:s3:::<bucket>/t/*/l/cidx/*` | `QueryRead` |
 
 On AWS, the IAM policy simulator answers for a deployed role. It evaluates
-the role's policies and sends nothing to the bucket. Any 32 hexadecimal
+the role's policies and sends nothing to the bucket. It does not read the
+bucket policy, so a deny there does not show. Any 32 hexadecimal
 characters serve as the tenant hash: the grants match every tenant. The
 caller needs `iam:SimulatePrincipalPolicy`.
 
@@ -428,7 +429,7 @@ aws iam simulate-principal-policy \
 
 aws iam simulate-principal-policy \
   --policy-source-arn "$ROLE" \
-  --action-names s3:GetObject s3:PutObject s3:DeleteObject \
+  --action-names s3:GetObject s3:PutObject s3:DeleteObject s3:DeleteObjectVersion \
   --resource-arns "arn:aws:s3:::$BUCKET/t/$TENANT/l/cidx/x.cidx" \
   --query 'EvaluationResults[].[EvalActionName,EvalDecision]' --output text
 ```
@@ -436,12 +437,12 @@ aws iam simulate-principal-policy \
 Each line of the output is an action and `allowed`, `implicitDeny` or
 `explicitDeny`. What a correct role prints:
 
-| Role | `s3:ListBucket` | `s3:GetObject` | `s3:PutObject` | `s3:DeleteObject` |
-|---|---|---|---|---|
-| Maintain | `allowed` | `allowed` | `allowed` | `allowed` |
-| Query | `allowed` | `allowed` | `implicitDeny` | `implicitDeny` |
+| Role | `s3:ListBucket` | `s3:GetObject` | `s3:PutObject` | `s3:DeleteObject` | `s3:DeleteObjectVersion` |
+|---|---|---|---|---|---|
+| Maintain | `allowed` | `allowed` | `allowed` | `allowed` | `allowed` |
+| Query | `allowed` | `allowed` | `implicitDeny` | `implicitDeny` | `implicitDeny` |
 
-A maintain role copied from 0.39.0 or earlier prints `implicitDeny` four
+A maintain role copied from 0.39.0 or earlier prints `implicitDeny` five
 times.
 
 To check a policy file before it is attached, `aws iam simulate-custom-policy`
@@ -451,12 +452,9 @@ place of `--policy-source-arn`. Pass the document as that one string:
 error. The templates in this directory were run through
 it whole on 2026-12-27, with `my-ravel-bucket` as the bucket: `maintain.json`
 and `query.json` print the table above, and `maintain.json` at tag `v0.39.0`
-prints `implicitDeny` four times.
+prints `implicitDeny` five times.
 
-What a role that fails the check costs is in the list above. With the
-Maintain list missing, a pass that is refused the listing logs a warning and
-adds to `ravel_maintain_count_index_list_refused_total`, and retention keeps
-the bucket's tombstone until the grant is added.
+What a role that fails the check costs is in the list above.
 
 ## Catalog objects: the scheduled fold runs under Maintain
 
