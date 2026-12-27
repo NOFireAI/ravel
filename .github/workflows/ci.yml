@@ -1472,6 +1472,8 @@ jobs:
         run: bash scripts/compat/ack-upgrade-drill.test.sh
       - name: "Role policy cases of the retention upgrade drill (issue #5568)"
         run: bash scripts/compat/drill-iam.test.sh
+      - name: "Retention upgrade drill cases (issue #5570)"
+        run: bash scripts/compat/retention-upgrade-drill.test.sh
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2

@@ -173,7 +173,8 @@ upgrade the review describes.
    versions; compaction of the new buckets completes; an index PUT was
    attempted and refused; nothing exists under `cidx/`.
 6. `access-returns`: the corrected policy replaces the old one on the same
-   user. Rows: the tombstone and the marker are gone; the counter did not
+   user (not on the same user: see the 2026-12-27 drill correction below).
+   Rows: the tombstone and the marker are gone; the counter did not
    rise again.
 7. `held`: objects deleted under the hold is 0, in every phase.
 8. `late-write`, `erasure`, `missing-part`: decision 4.
@@ -246,7 +247,9 @@ of both. In real time one leg takes hours.
 The drill moves the clock with libfaketime, as the Antithesis
 catalog-maintenance stack does, and it moves it once per step of decision 3:
 past the expiry, past the protection horizon, past the pinned-query window.
-One jump past the horizon deletes nothing.
+One jump past the horizon deletes nothing. (The first phase needs jumps of its
+own, and the admin client named below stays on the real clock: see the
+2026-12-27 drill correction below.)
 
 Every process that signs a request runs under the same offset: the servers,
 the store, `ravel-cli`, the drill's own S3 helper and the admin client. A
@@ -383,3 +386,41 @@ The order is: `compaction-record` 2, then `compaction-record` 3, then
 index", and the test `didx_activate_inserts_entry_at_1` in
 `crates/ravel-maintain/src/compat_activate.rs` activates in it. Nothing else
 in decision 3 changes.
+
+## Correction (2026-12-27): access returns with another user, and the clock moves in `old` too
+
+<!-- amendment-applies: sections="3. Four legs, and the old build's failure is shown first|6. The clock is moved, and the drill proves it moved" pointer="2026-12-27 drill correction" -->
+<!-- amendment-supersedes: phrase="the corrected policy replaces the old one on the same user" pointer="2026-12-27 drill correction" -->
+
+Building the two legs without a count index (#5570) showed three statements
+of decisions 3 and 6 that cannot hold.
+
+- **Access returns by a restart with other keys.** Decision 3's
+  `access-returns` attaches the corrected policy to the user the server
+  already runs as. That is a call of the admin client, after the clock has
+  moved, and the store refuses a request signed more than 900 s away from its
+  own time. The drill creates every user and policy before the first jump, one
+  user for the old maintain role and one for the corrected one, and restarts
+  the maintain process with the second user's keys. An operator who updates a
+  policy in place does not restart anything, so the drill does not show that a
+  running process recovers.
+- **The admin client is not under the offset.** Decision 6 lists it among the
+  processes that are. Its pinned image holds no libfaketime. The drill makes
+  no admin call after the first jump, and a row counts them.
+- **The clock moves in the `old` phase as well.** Decision 6 moves it once per
+  retention step. The fixture needs a compacted bucket, so that an L1 part
+  expires, and the superseded-input sweep runs before the LIST the old role is
+  denied (`sweep_shard_with_holds` in `crates/ravel-maintain/src/sweep.rs`).
+  Inputs still present at expiry would be deleted by v0.39.0 itself, and the
+  row "expired objects deleted is 0" would be false for a reason that is not
+  the defect. That order is read from this repository's `main`, not from the
+  v0.39.0 tag; the drill's fixture rows fail if v0.39.0 leaves the inputs. So the `old` phase moves the clock four
+  times: to five minutes past an hour, past the seal, past the inputs'
+  protection horizon and past their pinned-query window. A leg has seven
+  jumps, each with its own clock row.
+
+The store runs as a process of the drill, from the binary of the pinned
+`1.0.0-glibc` image and not in a container: each leg needs a store whose clock
+has not moved yet. The legs with a count index attach the old file to the
+maintain user after a jump (`walk`, step 3), so they need the same
+arrangement.

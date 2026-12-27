@@ -29,8 +29,8 @@
 # The objects under the hold are counted after every phase, not in one of
 # their own. The count-index legs of ADR-5558 decision 3 are not here yet.
 #
-# Exit: 0 passed, 1 refused or failed, 64 bad usage. A server or helper that
-# would not follow the moved clock ends with 70 in its own log.
+# Exit: 0 passed, 1 refused or failed, 64 bad usage. A process that would not
+# follow the moved clock is not started; a "faketime:" line says why.
 #
 # Environment (defaults in brackets):
 #   DRILL_STORE_BIN  the RustFS 1.0.0 glibc server binary, copied out of the
@@ -68,9 +68,11 @@
 #   superseded-window  past their pinned-query window: v0.39.0 deletes them
 #   expiry, horizon, window
 #                      the three retention steps of ADR-5558 decision 3
-# The middle three are here because v0.39.0 sweeps superseded inputs before
-# the LIST the role refuses, so inputs still there at expiry would be deleted
-# by v0.39.0 and "expired objects deleted" could not be 0.
+# The seal and superseded jumps are here because the superseded-input sweep
+# runs before the LIST the role refuses (sweep_shard_with_holds in
+# crates/ravel-maintain/src/sweep.rs), so v0.39.0 would delete inputs still
+# there at expiry, and "expired objects deleted" would not be 0. The
+# fixture-* rows fail if v0.39.0 did not delete them before that.
 #
 # Rules on the path of these two legs that read a store last_modified (they
 # hold only because the store is moved too; clock-* rows prove it was):
@@ -640,8 +642,18 @@ run_phase() {
   snapshot "phase-$1"
 }
 
+# One verdict row per stated figure: report $1 must hold it once, and exactly.
+figure_rows() {
+  local name want line c
+  while read -r name want; do
+    c=0
+    line=$(drill_check_figure "$1" "$name" "$want" "$want") || c=1
+    row "$c" "$name" "$line"
+  done < <(stated_figures)
+}
+
 phase_verdict() {
-  local name want code line detail got c=0 bad rows
+  local name code detail got c=0 bad rows
   need "$D/stamps" preflight
   need "$D/steps" preflight
   rm -f "$D/verdict" "$D/judged" "$D/report"
@@ -668,11 +680,7 @@ phase_verdict() {
       [ "$got" = denied ] || c=1
       row "$c" old-list-denied "LIST of cidx/ as the old maintain role: $got"
     fi
-    while read -r name want; do
-      c=0
-      line=$(drill_check_figure "$D/report" "$name" "$want" "$want") || c=1
-      row "$c" "$name" "$line"
-    done < <(stated_figures)
+    figure_rows "$D/report"
   } > "$D/verdict"
   cat "$D/stamps" "$D/verdict"
   mapfile -t rows < <(row_names)
@@ -701,7 +709,6 @@ case "$PHASE" in
   verdict) phase_verdict ;;
   stop) stop_all ;;
   figures) stated_figures ;;
-  rows) row_names ;;
   plan | all)
     phase_preflight
     for p in $PHASES; do run_phase "$p"; done
