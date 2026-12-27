@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Retention upgrade drill (issue #5570, ADR-5558).
+# Retention upgrade drill (issues #5570 and #5571, ADR-5558).
 #
 # v0.39.0's retention pass lists cidx/ before its first delete, and the
 # maintain role it shipped does not allow that, so under it expired logs stay
@@ -19,6 +19,10 @@
 #              path. Neither v0.39.0's server nor its maintain role can write one
 #   corrected-index
 #              the same index, and the role stays corrected (issue #5590)
+#   late-write corrected, with writes that land in an expired bucket after its
+#              tombstone, after its marker and after its deletion (issue #5571)
+#   erasure    the corrected role and the fold on: an erasure request to a
+#              verified completion, and a rewrite that lost a part (issue #5571)
 #
 # usage: retention-upgrade-drill.sh PHASE --leg LEG
 #   preflight        binary pins, versions, a store of this run's own, the role
@@ -42,6 +46,12 @@
 #                    corrected role's user
 #   corrected        (corrected, corrected-index) the build under test, corrected
 #                    role, the three retention steps
+#   late-write       (late-write) the three retention steps with a landing after
+#                    each, and the steps again for the last landing
+#   erasure          (erasure) a request, its rewrites, a fold by ravel-cli, the
+#                    completion, ravel-cli erase verify, and the deletes
+#   missing-part     (erasure) a second request; its rewrite loses a part before
+#                    completion, and one process runs two passes
 #   verdict          one row per rule; exit 1 when any failed or is missing
 #   all              every phase of the leg in order
 #   stop             stop whatever a phase left running
@@ -62,6 +72,8 @@
 #                    ravel-server-linux-<arch> and ravel-cli-linux-<arch>
 #   DRILL_NEW        ravel-server under test [debug/ravel-server in the cargo
 #                    target directory]
+#   DRILL_NEW_CLI    (erasure) ravel-cli under test [debug/ravel-cli in the same
+#                    directory]
 #   DRILL_NEW_SHA    the commit DRILL_NEW was built from [HEAD]; printed, not
 #                    checked, since the binary does not report it
 #   DRILL_RUN        state directory [.dd-tools/retention-upgrade]; one
@@ -84,11 +96,11 @@
 # The store, both servers, ravel-cli, the writer and the S3 helper read one
 # offset file and start through drill-faketime-run.sh. The admin client (mc)
 # is a Go program, which reads the clock without libc, so a preloaded library
-# does not move it. The store refuses a
-# signature 900 s off its own time, so every user and policy exists before the
-# first jump. curl on /readyz and the clock proof sign nothing and stay on the
-# real clock. Seven jumps in corrected, eight in walk, nine in the other legs, H
-# being the hour the first logs land in:
+# does not move it. The store refuses a signature 900 s off its own time, so
+# every user and policy exists before the first jump. curl on /readyz and the
+# clock proof sign nothing and stay on the real clock. Seven jumps in
+# corrected, eight in walk and erasure, nine in the other legs, H being the
+# hour the first logs land in:
 #   align              to H:05, so that no write straddles an hour
 #   seal               past H's seal: v0.39.0 compacts the first logs
 #   superseded         past the protection horizon of that compaction's inputs
@@ -101,13 +113,20 @@
 #   index-hour, index-seal
 #                      (walk-index, corrected-index) to an hour of its own for
 #                      the logs that get an index, and past that hour's seal
+#   late-horizon, late-window
+#                      (late-write) steps 2 and 3 again, for the last landing
+#   erase-seal, erase-horizon, erase-window
+#                      (erasure) past the seal of the hour the request was made
+#                      in, then the two waits of the objects its rewrites
+#                      superseded
+#   missing-seal       (erasure) past the seal of the logs of missing-part
 # The seal and superseded jumps are here because the superseded-input sweep
 # runs before the LIST the role refuses (sweep_shard_with_holds in
 # crates/ravel-maintain/src/sweep.rs), so v0.39.0 would delete inputs still
 # there at expiry, and "expired objects deleted" would not be 0. The
 # fixture-* rows fail if v0.39.0 did not delete them before that.
 #
-# The fold (walk-fold only). A maintain process folds its tenants every
+# The fold (walk-fold and erasure). A maintain process folds its tenants every
 # --fold-interval-secs and names the result in t/<tenant>/catalog/l/HEAD. An
 # hour is sealed for the fold once max_flush_lifetime 1 h + clock_skew_allowance
 # 5 min + fold_safety_margin 15 min = 1 h 20 min have passed since it ended:
@@ -182,6 +201,79 @@
 #   tenant, hours H, H+2, H+39 and H+40. The log that has to outlive these legs
 #   is written after the first retention step.
 #
+# Late writes (late-write). The sweep-rules table of docs/deletion-and-gc.md, row
+# "retention", says what goes and when:
+#   targets        "everything in a tombstoned bucket, every key a LIST of its
+#                  `cidx/<shard>/<ingest_hour>/` prefix finds included, named by a
+#                  record or not, tombstone deleted last"
+#   preconditions  "now >= tombstone.retired_at_ns + protection_horizon", and
+#                  "the bucket's unnamed-since marker matches the tombstone and
+#                  `observed_unix_ns + max_query_duration + head_cache_ttl +
+#                  4 * clock_skew_allowance <= now`"
+#   anchor         "tombstone retired_at_ns; for the window, the marker's
+#                  observed_unix_ns"
+# So a late write has no horizon of its own. It is kept until the bucket's
+# tombstone and marker have aged and goes with the bucket, whenever it landed.
+# Once the tombstone is gone the bucket is an expired one like any other. The leg
+# lands one write of hour H+2 at each of three times:
+#   early  after the expiry pass, inside the protection horizon: kept by the
+#          horizon pass, gone after the window pass
+#   mid    after the horizon pass, past the protection horizon and inside the
+#          pinned-query window: gone after the window pass, 1 h 25 min 30 s later
+#   after  after the window pass, when the bucket and its tombstone are gone: a
+#          new tombstone, a new marker 25 h 10 min later, gone 5130 s after that
+# How a write gets there. The gateway under test puts none there: a flush granted
+# its permit past its ingest hour's end plus max_flush_lifetime is abandoned
+# before any store call (abandon_hour_bound, crates/ravel-ingest/src/log_shard.rs), and the
+# hour expires RETENTION_H after it. v0.39.0's gateway therefore writes the three
+# logs in their own hour, the S3 helper takes each commit record and data object
+# out of the bucket under the root credential, and puts the same bytes back at the
+# landing, the data object first, the order a flush writes them in.
+#
+# The erasure (erasure). ADR-5558 decision 4 names a request, `ravel-cli catalog
+# fold` and `ravel-cli erase verify`. Those three alone end pending:
+#   A maintain pass has to rewrite the buckets before the fold, and one after it
+#   writes the .done. It is the same process: a request waits for a HEAD version
+#   other than the one that process read when it first listed the rewrite (the
+#   first-sight condition, run_erasure_pass in
+#   services/ravel-server/src/maintain.rs).
+#   The hour open at the request is in its scope in every shard, so it has to
+#   seal first (jump erase-seal).
+#   The fold re-lists DEFAULT_FOLD_RECONCILE_WINDOW_HOURS = 26 hours below its
+#   last watermark, H+37 here. Hours H and H+2 are below that, so it names them
+#   with --refold-from-hour and --refold-to-hour.
+#   It runs as store user new-maintain: the admin role may not write
+#   t/*/catalog/.
+# The maintain process keeps the shipped fold interval of 300 s and is stopped
+# after two or three passes, so the fold by ravel-cli comes before its own; were
+# it later, that fold would be a no-op and erase-folds would fail. The erase and
+# fold commands are the build under test's, as the servers of this phase are.
+# The request has no event window and matches subject=plain-1, an attribute the
+# writer adds in this leg only. The first log of each batch has it: of hour H
+# one row of two, of hours H+2 and H+39 the only row. Three buckets are
+# rewritten, and only hour H's rewrite has a part.
+#
+# The missing part (erasure). The request of missing-part takes the time of the
+# last jump as its window start, so only the two logs of hour H+68 are in its
+# scope. The first pass compacts them and rewrites the result; the request waits
+# for a newer HEAD, and no fold runs. Then the S3 helper removes the part the
+# rewrite record names, under the root credential, and one new process runs two
+# passes. A part of a rewrite whose request has completed would show nothing:
+# the parts are checked only while the live rewrite names a pending request
+# (erasure_rewrite_bucket, crates/ravel-maintain/src/erasure_rewrite.rs).
+# The signal is the WARN line "maintenance: erasure rewrite of a bucket failed",
+# whose error field holds the message of RewriteLiveRecordPartMissing
+# (crates/ravel-maintain/src/error.rs) with the part's key. The line does not
+# print the variant's name.
+#
+# Why these are two legs, and not phases of the five others. A late write in the
+# bucket of corrected or walk would change what their fixture-*, deleted-* and
+# refused-* rows count, and an erasure would rewrite the objects those rows
+# follow. In legs of their own the other five keep their steps and rows.
+# missing-part is a phase of the erasure leg: it needs the same writer attribute
+# and the same ravel-cli, its request leaves the older hours out, and no hour
+# expires on the way: hour H does at H+72:05 and the leg ends at H+70:20.
+#
 # Rules on the path of these legs that read a store last_modified (they
 # hold only because the store is moved too; clock-* rows prove it was):
 #   crates/ravel-maintain/src/read.rs is_late_stamp: a commit stamped after
@@ -200,13 +292,14 @@
 #   first write after the wait and is stopped at once, as are the gateways of the
 #   build under test; late_writes.rs (needs a certificate in sys/compat, and the
 #   drill certifies nothing), migrate.rs (an operator command), sweep.rs
-#   late_commit_buckets (needs an erasure request).
+#   late_commit_buckets (needs an erasure request; the erasure leg crosses it
+#   when the .dreq is due: a commit stamped after its hour's cutoff keeps it).
 #
 # Changed from a shipped deployment, and what the drill does not show for it:
-#   --disable-fold (every leg but walk-fold)  there is no catalog HEAD, so
-#     nothing about its delete blocker, nor about an index that HEAD names
-#   --fold-interval-secs 10 or 45 (walk-fold, some processes)  not how long a
-#     bucket stays blocked at the shipped 300 s; the order of fold and pass is
+#   --disable-fold (every leg but walk-fold and erasure)  there is no catalog
+#     HEAD, so nothing about its delete blocker, nor about an index that HEAD names
+#   --fold-interval-secs 10 or 45 (walk-fold and erasure, some processes)  not
+#     how long a bucket stays blocked at the shipped 300 s; the order of fold and pass is
 #     arranged, not met by chance
 #   --maintain-interval-secs 20  nothing about the pace of the shipped 300 s
 #   --retention-default 72h  nothing about another window, or a tenant's own
@@ -219,6 +312,15 @@
 #   --listen-http, --listen-grpc on loopback  nothing about TLS or a proxy
 #   compat init and activate by v0.39.0's ravel-cli  nothing about those commands
 #     in the build under test
+#   a fold by hand while the maintain process runs (erasure)  nothing about the
+#     re-fold that process queues for itself, which its next scheduled fold runs
+#   objects taken out and put back under the root credential (late-write)  not a
+#     flush that lands late: the object keeps its key and the creation time in its
+#     name, v0.39.0 wrote it, and only the store's modification time is late; with
+#     the fold off, nothing about a HEAD that names a late object
+#   a part removed under the root credential (erasure, missing-part)  nothing
+#     about how a part comes to be missing, nor about the sweep after the
+#     protection horizon, which deletes the inputs the rewrite replaced
 # --count-index-build in index-built is the shipped default, given by name.
 # The store is RustFS over plain HTTP with static keys (RAVEL_S3_*), so nothing
 # about AWS or instance roles. The version probe of the preflight phase runs
@@ -263,6 +365,17 @@ INDEX_JUMP_SEAL_S=$((2 * 3600 + 600))                   # H+42:35; hour H+40 sea
 INDEX_JUMP_EXPIRY_S=$((70 * 3600))                      # H+112:35; the indexed logs expire at H+112:25
 # The horizon and window jumps are walk's: H+137:45 and H+139:10. The kept logs
 # are written at H+112:35 and expire at H+184:35.
+# late-write: the kept logs are written later than in corrected, so that they
+# outlive two more steps. The horizon and window jumps are corrected's.
+LATE_JUMP_SUPERSEDED_WINDOW_S=$((33 * 3600))            # H+60:25
+LATE_JUMP_EXPIRY_S=$((15 * 3600))                       # H+75:25; the horizon jump ends at H+100:35, the window one at H+102:00
+LATE_JUMP_HORIZON_S=$((25 * 3600 + 600))                # H+127:10
+LATE_JUMP_WINDOW_S=$((4830 + 300))                      # H+128:36; the kept logs expire at H+132:25
+# erasure, after superseded-window at H+39:25.
+ERASE_JUMP_SEAL_S=$((2 * 3600 + 600))                   # H+41:35; a pass may plan hour H+39 from H+41:06, a fold seals it at H+41:20
+ERASE_JUMP_HORIZON_S=$((25 * 3600 + 600))               # H+66:45; past the protection horizon of the rewrites
+ERASE_JUMP_WINDOW_S=$((4830 + 300))                     # H+68:10
+MISSING_JUMP_SEAL_S=$((2 * 3600 + 600))                 # H+70:20; a pass may plan hour H+68 from H+70:06; hour H expires at H+72:05
 
 # The fixture. One stream, so one shard, per tenant.
 COMPACTED_WRITES=2    # the plain tenant, hour H: two commits, compacted into one part
@@ -277,6 +390,10 @@ LATER_BUCKETS=1       # of EXPIRED_BUCKETS, walk-fold: hour H+2, a step later
 INERT_WRITES=2        # walk, the plain tenant, hour H+102: compacted into one part, no index
 INDEXED_WRITES=2      # the index legs, the plain tenant, hour H+40: compacted into one part with its index
 INDEXED_BUCKETS=1     # the index legs: hour H+40; one compaction output, so one .cidx object
+LATE_WRITES=3         # late-write, the plain tenant, hour H+2: withheld in old, one put back at each landing
+ERASED_BUCKETS=3      # erasure, the plain tenant: hours H, H+2 and H+39, one matching row each
+HEAD_BUCKETS=2        # of ERASED_BUCKETS: hours H and H+2, which HEAD names before the erasure
+SPLIT_WRITES=2        # erasure, the plain tenant, hour H+68: one matching row, one other
 ADMIN_CALLS=5         # the policy preflight and four users
 
 OLD_VERSION=0.39.0
@@ -289,6 +406,12 @@ PHASES_CORRECTED="old corrected"
 PHASES_FOLD="old old-retention upgrade-refused head-blocked access-returns"
 PHASES_WALKINDEX="old index-built index-refused access-returns"
 PHASES_CORRECTEDINDEX="old index-built corrected"
+PHASES_LATEWRITE="old late-write"
+PHASES_ERASURE="old erasure missing-part"
+
+# The ids of the two erasure requests.
+ERASE_ID=00005571-0000-4000-8000-000000000001
+MISSING_ID=00005571-0000-4000-8000-000000000002
 
 # Which processes each clock-<step> row reads.
 CLOCK_OLD="align:store,maintain,gateway seal:store,maintain,gateway superseded:store,maintain superseded-window:store,maintain,gateway"
@@ -299,6 +422,8 @@ CLOCK_CORRECTED="$CLOCK_COMMON"
 CLOCK_FOLD="$CLOCK_COMMON refused:store,maintain blocked:store,maintain blocked-window:store,maintain returns:store,maintain"
 CLOCK_CORRECTEDINDEX="$CLOCK_OLD index-hour:store,gateway index-seal:store,maintain $CLOCK_STEPS kept:store,gateway"
 CLOCK_WALKINDEX="$CLOCK_CORRECTEDINDEX returns:store,maintain"
+CLOCK_LATEWRITE="$CLOCK_COMMON late-horizon:store,maintain late-window:store,maintain"
+CLOCK_ERASURE="$CLOCK_OLD erase-seal:store,maintain erase-horizon:store,maintain erase-window:store,maintain missing:store,gateway missing-seal:store,maintain"
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 HERE="$ROOT/scripts/compat"
@@ -325,14 +450,62 @@ case "$LEG" in
     ;;
   walk-index) PHASES=$PHASES_WALKINDEX CLOCK=$CLOCK_WALKINDEX JUMP_EXPIRY_S=$INDEX_JUMP_EXPIRY_S ;;
   corrected-index) PHASES=$PHASES_CORRECTEDINDEX CLOCK=$CLOCK_CORRECTEDINDEX JUMP_EXPIRY_S=$INDEX_JUMP_EXPIRY_S ;;
+  late-write)
+    PHASES=$PHASES_LATEWRITE CLOCK=$CLOCK_LATEWRITE
+    JUMP_SUPERSEDED_WINDOW_S=$LATE_JUMP_SUPERSEDED_WINDOW_S
+    JUMP_EXPIRY_S=$LATE_JUMP_EXPIRY_S
+    ;;
+  erasure) PHASES=$PHASES_ERASURE CLOCK=$CLOCK_ERASURE ;;
   *) usage ;;
 esac
 
 # Whether the leg has a pass of the build under test under the old role.
 refused_leg() {
   case "$LEG" in
-    corrected | corrected-index) return 1 ;;
+    corrected | corrected-index | late-write | erasure) return 1 ;;
   esac
+}
+
+# The figures of the erasure leg after its fixture: no object expires in it.
+erasure_figures() {
+  local p
+  echo "erase-requests 1"
+  echo "erase-rewrites $ERASED_BUCKETS"
+  echo "erase-rewritten-parts 1"                   # hour H keeps one row; the others keep none
+  echo "erase-done-before-fold 0"
+  echo "erase-folds 1"                             # the fold by ravel-cli was not a no-op
+  echo "erase-relisted $HEAD_BUCKETS"
+  echo "erase-done 1"
+  echo "erase-dropped-rows $ERASED_BUCKETS"        # one matching row a bucket
+  echo "erase-verify-exit 0"
+  echo "erase-head-superseded 0"
+  echo "erase-head-rewritten 1"                    # hour H's new part
+  # What the rewrites replaced: hour H's compaction record and part, and a commit
+  # record and a data object for each other log.
+  echo "erase-superseded-kept $((2 + (LONE_WRITES + KEPT_WRITES) * 2))"  # by the pass past the horizon
+  echo "erase-superseded-left 0"                   # after the pass past the window
+  echo "erase-rewrites-left $((ERASED_BUCKETS + 1))"  # one part and three records
+  echo "erase-requests-left 0"
+  echo "missing-rewrites 1"
+  echo "missing-parts 1"                           # one bucket, one row left
+  echo "missing-pending 1"                         # the request, when the part goes
+  echo "missing-removed 1"
+  echo "missing-passes 2"
+  echo "missing-refused-first 1"
+  echo "missing-refused-second 1"
+  echo "missing-refusals 2"
+  echo "missing-passes-deferred 2"                 # neither reports a completion
+  echo "missing-completions 0"
+  echo "missing-request-left 1"
+  echo "missing-other-deleted 0"
+  echo "missing-other-failures 0"
+  for p in $PHASES; do echo "held-deleted-$p 0"; done
+  echo "new-failed-passes 0"                       # every process but the one named missing
+  echo "new-sweeps-complete $((TENANTS * SHARDS))" # of the process named missing
+  echo "end-tombstones 0"
+  echo "end-markers 0"
+  echo "refusals-retention 0"
+  echo "refusals-sweep 0"
 }
 
 # The figures the verdict wants, "<name> <value>", from the fixture above.
@@ -356,7 +529,7 @@ stated_figures() {
   echo "fixture-held $((HELD_WRITES * 2))"
   echo "admin-calls $ADMIN_CALLS"
   echo "admin-calls-after-jump 0"
-  if [ "$LEG" = walk-fold ]; then
+  if [ "$LEG" = walk-fold ] || [ "$LEG" = erasure ]; then
     # The precondition: HEAD at the end of the old phase, before any tombstone.
     echo "head-exists $TENANTS"
     echo "head-names-expiring $((LONE_WRITES + 1))"  # a data object and a part
@@ -385,6 +558,28 @@ stated_figures() {
       echo "end-index-objects 0"
       ;;
   esac
+  if [ "$LEG" = erasure ]; then
+    erasure_figures
+    return
+  fi
+  if [ "$LEG" = late-write ]; then
+    # A write is two objects, its commit record and its data object.
+    echo "late-withheld $((LATE_WRITES * 2))"
+    echo "late-early-landed 2"
+    echo "late-early-tombstone 1"                  # there when the write lands
+    echo "late-early-kept 2"                       # by the horizon pass, 25 h 10 min after the tombstone
+    echo "late-early-left 0"                       # after the window pass
+    echo "late-mid-landed 2"
+    echo "late-mid-tombstone 1"
+    echo "late-mid-left 0"                         # after the window pass, 5130 s after it landed
+    echo "late-window-tombstones 0"                # the bucket is retired, both late writes with it
+    echo "late-after-landed 2"
+    echo "late-after-tombstones 1"                 # its own, from the next pass
+    echo "late-after-kept 2"                       # by that pass
+    echo "late-after-kept-horizon 2"
+    echo "late-after-markers 1"
+    echo "late-after-left 0"
+  fi
   # A hold stops the deletes, not the tombstone or the marker.
   echo "tombstones-written $((expired + HELD_BUCKETS))"
   if [ "$LEG" = walk-fold ]; then
@@ -469,6 +664,7 @@ OLD=$(realpath -m "${DRILL_OLD:-$ROOT/.dd-tools/v0390}")
 OLD_SERVER="$OLD/ravel-server-linux-$ARCH"
 OLD_CLI="$OLD/ravel-cli-linux-$ARCH"
 NEW=$(realpath -m "${DRILL_NEW:-${CARGO_TARGET_DIR:-$ROOT/target}/debug/ravel-server}")
+NEW_CLI=$(realpath -m "${DRILL_NEW_CLI:-${CARGO_TARGET_DIR:-$ROOT/target}/debug/ravel-cli}")
 D=$(realpath -m "${DRILL_RUN:-$ROOT/.dd-tools/retention-upgrade}")/$LEG
 RULES=${DRILL_RULES:-$ROOT/deploy/prometheus/ravel.rules.yaml}
 LIB=${DRILL_FAKETIME_LIB:-/usr/lib/$LIBDIR/faketime/libfaketimeMT.so.1}
@@ -635,17 +831,17 @@ stop_server() {
 }
 
 # The fold flags of a maintain process whose fold interval is $1, or the shipped
-# default when that is empty.
+# default when that is empty. Only walk-fold and erasure fold.
 fold_flags() {
-  if [ "$LEG" != walk-fold ]; then
+  if [ "$LEG" != walk-fold ] && [ "$LEG" != erasure ]; then
     echo --disable-fold
   elif [ -n "$1" ]; then
     echo "--fold-interval-secs $1"
   fi
 }
 
-# The maintain loop of binary $2 as store user $3, with fold interval $4 in
-# walk-fold and the further flags $5... Its counters are scraped before its first
+# The maintain loop of binary $2 as store user $3, with the fold flags of
+# interval $4 and the further flags $5... Its counters are scraped before its first
 # pass, which starts INTERVAL_S after it does.
 maintain_up() {
   local fold
@@ -680,6 +876,15 @@ first_pass() {
     || die "$1: no scrape after a pass (see $D/$1.log)"
 }
 
+# Waits until maintain process $1 has completed $2 passes, the last one that was
+# complete when the wait began included, scrapes and stops it.
+passes() {
+  step passes "$1" "$2" || return 0
+  python3 "$JUDGE" scrape --url "$MAINTAIN_URL" --out "$D/scrape.$1.after" --after-pass 300 --passes "$2" \
+    || die "$1: no scrape after $2 passes (see $D/$1.log)"
+  stop_server "$1"
+}
+
 # Waits until maintain process $1 has folded and then run a whole pass, scrapes
 # and stops it.
 pass_after_fold() {
@@ -704,12 +909,14 @@ gateway_up() {
   ) || exit 1
 }
 
-# $2 strict writes of tenant $1, one after the other, so one commit each.
+# $2 strict writes of tenant $1, one after the other, so one commit each. In the
+# erasure leg write N carries the attribute subject=$1-N.
 write_logs() {
   step write "$1" "$2" || return 0
-  local i
+  local i subject=()
   for i in $(seq 1 "$2"); do
-    "${CLOCKED[@]}" python3 "$JUDGE" write --url "$GATEWAY_URL" --token "$1-token" --seq "$i" >> "$D/tokens.$1" \
+    [ "$LEG" != erasure ] || subject=(--subject "$1-$i")
+    "${CLOCKED[@]}" python3 "$JUDGE" write --url "$GATEWAY_URL" --token "$1-token" --seq "$i" "${subject[@]}" >> "$D/tokens.$1" \
       || die "a write of tenant $1 failed"
   done
 }
@@ -768,14 +975,16 @@ compat_status() {
   keyed_cli "$D/compat" compat status --json
 }
 
-# walk-fold: what the logs HEAD of tenant $2 names now, as $D/head.$1.$2. One
-# that could not be read leaves no file, and its rows fail.
+# walk-fold and erasure: what the logs HEAD of tenant $2 names now, as
+# $D/head.$1.$2, read by ravel-cli $3 or v0.39.0's. One that could not be read
+# leaves no file, and its rows fail.
 read_head() {
-  [ "$LEG" = walk-fold ] || return 0
+  [ "$LEG" = walk-fold ] || [ "$LEG" = erasure ] || return 0
   step read-head "$1" "$2" || return 0
+  local cli=${3:-$OLD_CLI}
   (
     role_env admin
-    "${CLOCKED[@]}" "$OLD_CLI" --store s3 --tenant-hash-key-file "$D/tenant-hash.key" \
+    "${CLOCKED[@]}" "$cli" --store s3 --tenant-hash-key-file "$D/tenant-hash.key" \
       catalog inspect --tenant "$2" --signal logs --entries > "$D/head.$1.$2" 2>> "$D/cli.log"
   ) || {
     say "HEAD of tenant $2 was not read (see $D/cli.log)"
@@ -787,6 +996,89 @@ read_head() {
 snapshot() {
   step snapshot "$1" || return 0
   s3 root ls "$BUCKET" t/ > "$D/keys.$1" || die "could not list $BUCKET"
+}
+
+# ravel-cli of the build under test as store user $1, its standard output in $2.
+# Returns its exit code.
+new_cli() (
+  local out=$2
+  role_env "$1"
+  shift 2
+  "${CLOCKED[@]}" "$NEW_CLI" --store s3 --tenant-hash-key-file "$D/tenant-hash.key" "$@" > "$out" 2>> "$D/cli.log"
+)
+
+# Request $1 to erase the plain tenant's logs with subject=plain-1; with $2, only
+# those since the last jump.
+erase_submit() {
+  step erase-submit "$@" || return 0
+  local window=() from
+  if [ -n "${2:-}" ]; then
+    from=$(tail -n 1 "$D/last-jump")
+    window=(--window-start-ns "${from}000000000" --window-end-ns "$((from + 7200))000000000")
+  fi
+  new_cli admin "$D/erase-submit.$1" erase submit --tenant plain --signal logs --matcher subject=plain-1 \
+    --request-id "$1" "${window[@]}" || die "erase submit failed (see $D/cli.log)"
+}
+
+# The fold of decision 4, with the hours of the logs that HEAD names re-listed.
+# Exit 3 is hours it left as they were.
+fold_by_hand() {
+  step fold-by-hand || return 0
+  local from to
+  read -r from to < <(python3 "$JUDGE" hours --keys "$D/keys.expiring" --tenant "$(cat "$D/plain.hash")") \
+    || die "no hours in $D/keys.expiring"
+  new_cli new-maintain "$D/fold.json" catalog fold --tenant plain --shards "$SHARDS" --signal logs \
+    --retention-default "${RETENTION_H}h" --refold-from-hour "$from" --refold-to-hour "$to" --json \
+    || die "catalog fold failed (see $D/cli.log)"
+}
+
+# The exit code is a row, so it does not end the leg here.
+erase_verify() {
+  step erase-verify "$1" || return 0
+  local code=0
+  new_cli admin "$D/erase-verify.json" erase verify --tenant plain --signal logs --request-id "$1" \
+    --shards "$SHARDS" --json || code=$?
+  echo "$code" > "$D/erase-verify"
+  new_cli admin "$D/erase-status" erase status --tenant plain --signal logs --request-id "$1" \
+    || die "erase status failed (see $D/cli.log)"
+}
+
+# One log of the plain tenant, written by the gateway that is up and then taken
+# out of the bucket: its two keys in $D/late.$1, the data object first, and their
+# bytes in $D/late.$1.<n>.
+withhold() {
+  snapshot "before-$1"
+  write_logs plain 1
+  snapshot "with-$1"
+  step take-out "$1" || return 0
+  local key n=0
+  python3 "$JUDGE" written --keys "$D/keys.with-$1" --before "$D/keys.before-$1" --tenant "$(cat "$D/plain.hash")" \
+    > "$D/late.$1" || die "the write to withhold is not one commit record and one data object"
+  while read -r key; do
+    n=$((n + 1))
+    s3 root get "$BUCKET" "$key" "$D/late.$1.$n" < /dev/null || die "could not save $key"
+    s3 root rm "$BUCKET" "$key" < /dev/null || die "could not take out $key"
+  done < "$D/late.$1"
+}
+
+# Puts back what `withhold $1` took out.
+land() {
+  step land "$1" || return 0
+  local key n=0
+  while read -r key; do
+    n=$((n + 1))
+    s3 root put "$BUCKET" "$key" "$D/late.$1.$n" < /dev/null || die "could not put back $key"
+  done < "$D/late.$1"
+  [ "$n" -eq 2 ] || die "$n objects put back for $1, not 2"
+}
+
+# Removes the part of the rewrite published since listing $2, as listing $1 has it.
+remove_part() {
+  step remove-part "$1" "$2" || return 0
+  local key
+  key=$(python3 "$JUDGE" rewritten --keys "$D/keys.$1" --before "$D/keys.$2" --tenant "$(cat "$D/plain.hash")") \
+    || die "no single part of one new rewrite in $D/keys.$1"
+  s3 root rm "$BUCKET" "$key" || die "could not remove $key"
 }
 
 # Whether the store refuses the old role's LIST now, asked directly.
@@ -841,6 +1133,7 @@ prepare() {
   {
     echo "stamp old_version $old_v"
     echo "stamp new_version $new_v commit ${DRILL_NEW_SHA:-$(git -C "$ROOT" rev-parse HEAD)} $(sha256sum "$NEW" | cut -d' ' -f1)"
+    [ "$LEG" != erasure ] || echo "stamp new_cli $(sha256sum "$NEW_CLI" | cut -d' ' -f1)"
     echo "stamp store $(sha256sum "$STORE_BIN" | cut -d' ' -f1)"
     echo "stamp rules $(sha256sum "$RULES" | cut -d' ' -f1)"
   } >> "$D/stamps"
@@ -853,6 +1146,7 @@ phase_preflight() {
     # An assignment, so that a refusal inside stops the drill here.
     PINS=$(check_old_pins)
     [ -x "$NEW" ] || die "no ravel-server under test at $NEW"
+    [ "$LEG" != erasure ] || [ -x "$NEW_CLI" ] || die "no ravel-cli under test at $NEW_CLI"
     [ -x "$STORE_BIN" ] || die "no store binary at $STORE_BIN"
     [ -r "$LIB" ] || die "no libfaketime at $LIB: install it, or set DRILL_FAKETIME_LIB"
     mkdir -p "$(dirname "$D")"
@@ -892,6 +1186,11 @@ phase_old() {
   gateway_up old-gateway-2
   clock_proof seal maintain gateway
   write_logs plain "$LONE_WRITES"
+  if [ "$LEG" = late-write ]; then
+    withhold early
+    withhold mid
+    withhold after
+  fi
   server_down old-gateway-2
   one_pass old-seal
 
@@ -934,6 +1233,10 @@ retention_steps() {
   read_head expiry plain
   case "$LEG" in
     *-index) keep_logs ;;
+    late-write)
+      land early
+      snapshot landed-early
+      ;;
   esac
 
   jump horizon "$JUMP_HORIZON_S"
@@ -941,6 +1244,10 @@ retention_steps() {
   clock_proof horizon maintain
   one_pass "${prefix}horizon"
   snapshot horizon
+  if [ "$LEG" = late-write ]; then
+    land mid
+    snapshot landed-mid
+  fi
 
   jump window "$JUMP_WINDOW_S"
   maintain_up "${prefix}window" "$bin" "$user"
@@ -1042,6 +1349,76 @@ phase_corrected() {
   retention_steps "$NEW" new-maintain ""
 }
 
+phase_late_write() {
+  need "$D/keys.phase-old" old
+  retention_steps "$NEW" new-maintain ""
+  snapshot window
+  land after
+  snapshot landed-after
+  maintain_up late-retire "$NEW" new-maintain
+  one_pass late-retire
+  snapshot late-retire
+
+  jump late-horizon "$LATE_JUMP_HORIZON_S"
+  maintain_up late-horizon "$NEW" new-maintain
+  clock_proof late-horizon maintain
+  one_pass late-horizon
+  snapshot late-horizon
+
+  jump late-window "$LATE_JUMP_WINDOW_S"
+  maintain_up late-window "$NEW" new-maintain
+  clock_proof late-window maintain
+  one_pass late-window
+}
+
+phase_erasure() {
+  need "$D/keys.phase-old" old
+  erase_submit "$ERASE_ID"
+  snapshot submitted
+
+  jump erase-seal "$ERASE_JUMP_SEAL_S"
+  maintain_up erasing "$NEW" new-maintain
+  clock_proof erase-seal maintain
+  first_pass erasing
+  snapshot rewritten
+  fold_by_hand
+  # The pass that ran while the fold did, and one that started after it.
+  passes erasing 3
+  snapshot completed
+  erase_verify "$ERASE_ID"
+  read_head erased plain "$NEW_CLI"
+
+  jump erase-horizon "$ERASE_JUMP_HORIZON_S"
+  maintain_up erase-horizon "$NEW" new-maintain
+  clock_proof erase-horizon maintain
+  one_pass erase-horizon
+  snapshot erase-horizon
+
+  jump erase-window "$ERASE_JUMP_WINDOW_S"
+  maintain_up erase-window "$NEW" new-maintain
+  clock_proof erase-window maintain
+  one_pass erase-window
+}
+
+phase_missing_part() {
+  need "$D/keys.phase-erasure" erasure
+  gateway_up missing-gateway "$NEW"
+  clock_proof missing gateway
+  write_logs plain "$SPLIT_WRITES"
+  server_down missing-gateway
+  erase_submit "$MISSING_ID" since-last-jump
+
+  jump missing-seal "$MISSING_JUMP_SEAL_S"
+  maintain_up missing-rewrite "$NEW" new-maintain
+  clock_proof missing-seal maintain
+  one_pass missing-rewrite
+  snapshot split
+  remove_part split phase-erasure
+  snapshot removed
+  maintain_up missing "$NEW" new-maintain
+  passes missing 2
+}
+
 # Phase $1, then the listing its held-deleted row reads.
 run_phase() {
   case "$1" in
@@ -1054,6 +1431,9 @@ run_phase() {
     index-refused) phase_index_refused ;;
     access-returns) phase_access_returns ;;
     corrected) phase_corrected ;;
+    late-write) phase_late_write ;;
+    erasure) phase_erasure ;;
+    missing-part) phase_missing_part ;;
   esac
   snapshot "phase-$1"
 }

@@ -3,22 +3,34 @@
 (scripts/compat/retention-upgrade-drill.sh, ADR-5558). Standard library only.
 
 usage:
-  retention_drill.py write   --url U --token T --seq N
+  retention_drill.py write   --url U --token T --seq N [--subject S]
   retention_drill.py clock   --step S --process P --url U --offset SECONDS
-  retention_drill.py scrape  --url U --out F [--after-pass SECONDS | --after-fold SECONDS]
+  retention_drill.py scrape  --url U --out F [--after-pass SECONDS [--passes N] | --after-fold SECONDS]
   retention_drill.py tenant  --keys F [--not HASH]
+  retention_drill.py hours   --keys F --tenant HASH
+  retention_drill.py written --keys F --before F --tenant HASH
+  retention_drill.py rewritten --keys F --before F --tenant HASH
   retention_drill.py measure --leg LEG --run DIR --phases "P ..."
   retention_drill.py clocks  --run DIR --want "STEP:PROCESS,... ..." --tolerance S
   retention_drill.py alert   --run DIR --rules F --name ALERT --scrapes "NAME ..."
 
-write    one strict OTLP log record; prints the commit token.
+write    one strict OTLP log record, with the attribute subject=S when given;
+         prints the commit token.
 clock    prints "<step> <process> <offset> <moved>": moved is the Date header
          of U's answer minus this process's own time. Run it on the real clock.
 scrape   saves /metrics under a first line "# at <Date header, Unix time>".
          With --after-pass, first waits that long for the maintain loop to
-         stamp a completed pass. With --after-fold, for a completed fold of
+         stamp a completed pass, or with --passes for N different stamps, one
+         that is there when the wait begins included. With --after-fold, for a completed fold of
          the logs signal and then a pass that started after it.
 tenant   the one tenant hash with logs keys in a listing, HASH left out.
+hours    "<first> <last>": the ingest hours of a tenant's records in a listing,
+         in hours since the epoch.
+written  the data object and the commit record --keys has and --before has not;
+         exits 1 unless it is one of each.
+rewritten
+         the key of the one part of the one erasure rewrite --keys has and
+         --before has not; exits 1 when there is another number of either.
 measure  prints "figure <name> <value>" for everything the run recorded. It
          compares nothing: a figure it cannot measure is left out, with the
          reason on stderr.
@@ -27,6 +39,7 @@ alert    the same for the shipped alert, and its figure alert-scrapes.
 """
 
 import argparse
+import calendar
 import email.utils
 import http.client
 import json
@@ -47,10 +60,17 @@ PASS_FAILED = "maintenance: retention/compaction pass failed"
 # sweep each log their failure with these words.
 SWEEP_FAILED = "sweep pass failed"
 SWEEP_DONE = "maintenance: sweep pass complete"
+# services/ravel-server/src/maintain.rs erasure_rewrite_pass: one bucket's
+# rewrite answered an error.
+ERASURE_FAILED = "maintenance: erasure rewrite of a bucket failed"
 # services/ravel-server/src/maintain.rs: other lines that say the loop left
-# out a cycle, a tenant, a signal, a shard's scope, a compaction or a sweep's
-# deletes. Not every failure the loop can log is here: the heartbeat, memo and
-# alert-signal lines are left out on purpose.
+# out a cycle, a tenant, a signal, a shard's scope, a compaction, a sweep's
+# deletes, an erasure rewrite or a request's completion. Not every failure the
+# loop can log is here: the heartbeat, memo and alert-signal lines are left out
+# on purpose, and so is every warning that crates/ravel-maintain and the catalog
+# fold log below the loop (a sweep's skipped delete, a completion blocked by
+# HEAD, a compaction refusal). A count of 0 over these tuples means none of
+# their lines, not no warning; the listing rows are what catch the effect.
 MAINTAIN_FAILED = (
     "maintenance: loop task panicked",
     "maintenance: loop task died",
@@ -68,7 +88,11 @@ MAINTAIN_FAILED = (
     "maintenance: alerts shard orphan sweep failed",
     "maintenance: orphan GC mass-orphan circuit breaker tripped",
     "maintenance: erasure rewrite could not list a shard's buckets",
-    "maintenance: erasure rewrite of a bucket failed",
+    ERASURE_FAILED,
+    "maintenance: pending erasure request listing failed",
+    "maintenance: erasure completion resolution failed",
+    "maintenance: erasure completion could not determine every",
+    "maintenance: erasure .done write failed",
 )
 FOLD_DONE = "catalog fold complete"
 # services/ravel-server/src/fold.rs: a tenant's fold failed, the cycle failed
@@ -84,7 +108,23 @@ FOLD_FAILED = (
 # put_index answers an error, note_publication the second for the output.
 INDEX_PUT_FAILED = "count index PUT failed"
 UNINDEXED = "count index not published; the compaction record is published without it"
+# erasure_rewrite_pass logs the first at the end of each pass with a pending
+# request, run_erasure_pass the second for each request it completes.
+ERASURE_DONE = "maintenance: erasure rewrite pass complete"
+COMPLETED = "maintenance: erasure request complete; .done written"
+# crates/ravel-maintain/src/error.rs, RewriteLiveRecordPartMissing: the words
+# around the record's key and the part's.
+PART_MISSING = 'found its live rewrite record "%s" naming at least one pending erasure request'
+PART_ABSENT = 'but part "%s", which that record names, is absent'
+# The kinds the fixture and deleted rows count. A rewrite record is of none.
 KINDS = ("commit-records", "compaction-records", "data-objects", "parts")
+
+
+# As scripts/compat/retention-upgrade-drill.sh has them.
+ERASE_ID = "00005571-0000-4000-8000-000000000001"
+MISSING_ID = "00005571-0000-4000-8000-000000000002"
+LANDINGS = ("early", "mid", "after")
+COMMANDS = ["write", "clock", "scrape", "tenant", "hours", "written", "rewritten", "measure", "clocks", "alert"]
 
 
 class Missing(Exception):
@@ -112,13 +152,13 @@ def date_of(resp, url):
     return int(email.utils.parsedate_to_datetime(value).timestamp())
 
 
-def write(url, token, seq):
+def write(url, token, seq, subject=None):
     headers = {
         "authorization": "Bearer " + token,
         "content-type": "application/x-protobuf",
         "x-ravel-ingest-mode": "strict",
     }
-    resp, body = call(url + "/v1/logs", "POST", pb.otlp_logs(seq, time.time_ns()), headers)
+    resp, body = call(url + "/v1/logs", "POST", pb.otlp_logs(seq, time.time_ns(), subject), headers)
     commit = resp.getheader("x-ravel-commit-token")
     # A full OTLP success is an empty message.
     if resp.status != 200 or body or not commit:
@@ -133,10 +173,10 @@ def clock(step, process, url, offset):
     print("%s %s %d %d" % (step, process, offset, round(theirs - ours)))
 
 
-def scrape(url, out, after_pass, after_fold=None):
+def scrape(url, out, after_pass, after_fold=None, passes=1):
     wait = after_pass or after_fold or 0
     deadline = time.monotonic() + wait
-    # The stamps of the passes seen since the fold. The pass that was running
+    # The stamps of the passes seen, with --after-fold those since the fold. The pass that was running
     # when it completed gives the second, so the third started after it.
     cycles = set()
     while True:
@@ -151,8 +191,12 @@ def scrape(url, out, after_pass, after_fold=None):
                 cycles.add(max(done))
             if len(cycles) >= 3:
                 break
-        elif after_pass is None or (done and max(done) > 0):
+        elif after_pass is None:
             break
+        else:
+            cycles.update(v for v in done if v > 0)
+            if len(cycles) >= passes:
+                break
         if time.monotonic() > deadline:
             raise SystemExit("no maintenance pass%s completed in %d s" % (" after a fold" if after_fold else "", wait))
         time.sleep(1)
@@ -201,7 +245,7 @@ def tenant(listing, other):
 
 
 def kind(key):
-    """Which of KINDS a tenant's logs key is, or None."""
+    """Which of KINDS a tenant's logs key is, "rewrite-records", or None."""
     m = re.fullmatch(r"t/[0-9a-f]{32}/l/(c|l0|l1)/(.+)", key)
     if not m:
         return None
@@ -210,6 +254,8 @@ def kind(key):
     name = m[2].rsplit("/", 1)[-1]
     if not name.endswith(".cmt"):
         return None
+    if name.startswith("rw."):
+        return "rewrite-records"
     return "compaction-records" if name.startswith("l1.") else "commit-records"
 
 
@@ -230,6 +276,49 @@ def bucket_of(key):
     """(shard, hour) of a key under c/, l1/ or maint/unn/, or None."""
     m = re.fullmatch(r"t/[0-9a-f]{32}/l/(?:c|l1|maint/unn)/(\d+)/([^/]+)/[^/]+", key)
     return (m[1], m[2]) if m else None
+
+
+def new_of(listing, before, hash_, what):
+    return sorted(of_kind(listing, hash_, (what,)) - before)
+
+
+def written(listing, before, hash_):
+    """The data object and commit record of one new write, the data object
+    first: the order a flush writes them in."""
+    data, record = (new_of(listing, before, hash_, what) for what in ("data-objects", "commit-records"))
+    if len(data) != 1 or len(record) != 1:
+        raise Missing("%d data objects and %d commit records are new" % (len(data), len(record)))
+    return [data[0], record[0]]
+
+
+def parts_of(listing, records):
+    """The parts in a listing that rewrite records name. A part's key holds the
+    hash of its record's key, in the same shard and hour
+    (crates/ravel-commit/src/keys.rs, rewrite_record_key and part_key)."""
+    stems = {(k.split("/")[1], bucket_of(k), k.rsplit("/", 1)[-1].split(".")[1]) for k in records}
+    return sorted(
+        k
+        for k in listing
+        if kind(k) == "parts" and (k.split("/")[1], bucket_of(k), k.rsplit("/", 1)[-1].split(".")[0]) in stems
+    )
+
+
+def rewritten(listing, before, hash_):
+    """(record, part) of the one new rewrite."""
+    records = new_of(listing, before, hash_, "rewrite-records")
+    parts = parts_of(listing, records)
+    if len(records) != 1 or len(parts) != 1:
+        raise Missing("%d rewrite records are new, with %d parts" % (len(records), len(parts)))
+    return records[0], parts[0]
+
+
+def hours(listing, hash_):
+    """(first, last) ingest hour of the commit prefix, since the epoch."""
+    found = {bucket_of(k)[1] for k in listing if k.startswith("t/%s/l/c/" % hash_)}
+    if not found:
+        raise Missing("no record of tenant %s" % hash_)
+    at = sorted(calendar.timegm(time.strptime(h, "%Y%m%dT%H")) // 3600 for h in found)
+    return at[0], at[-1]
 
 
 def by_bucket(objects):
@@ -458,7 +547,93 @@ def measure(leg, run, phases):
     def under(listing, rest):
         return len([k for k in keys(run, listing) for h in (plain(), held()) if k.startswith("t/%s/%s" % (h, rest))])
 
+    # late-write. The keys of each landing are in late.NAME; what became of them
+    # is read from the listings.
+
+    def late(name):
+        found = set(read("%s/late.%s" % (run, name)).split())
+        if len(found) != 2:
+            raise Missing("late.%s names %d keys" % (name, len(found)))
+        return found
+
+    def late_in(name, listing):
+        return len(late(name) & keys(run, listing))
+
+    def late_marks(listing, file):
+        """Tombstones or markers of the bucket the late writes land in."""
+        (bucket,) = {bucket_of(k) for name in LANDINGS for k in late(name) if kind(k) == "commit-records"}
+        return len([k for k in ending(keys(run, listing), plain(), file) if bucket_of(k) == bucket])
+
+    # erasure and missing-part. The requests are told apart by id, the rewrites
+    # by the listings around them.
+
+    def request(listing, id_, suffix):
+        return len([k for k in keys(run, listing) if k == "t/%s/l/del/%s.%s" % (plain(), id_, suffix)])
+
+    def rewrites(name="rewritten"):
+        return set(new_of(keys(run, name), keys(run, "phase-old"), plain(), "rewrite-records"))
+
+    def replaced():
+        """What the rewrites of the first request took the place of: every
+        record and data object the plain tenant had before it."""
+        return of_kind(keys(run, "phase-old"), plain())
+
+    def fold_report():
+        return json.loads(read(run + "/fold.json"))
+
+    def dropped_rows():
+        """The total `ravel-cli erase status` prints of a completed request
+        (services/ravel-cli/src/erase.rs)."""
+        m = re.search(r"per-bucket dropped counts \(\d+ bucket\(s\), (\d+) record\(s\) total\)", read(run + "/erase-status"))
+        if not m:
+            raise Missing("erase status shows no dropped counts")
+        return int(m[1])
+
+    def split_rewrites():
+        return new_of(keys(run, "split"), keys(run, "phase-erasure"), plain(), "rewrite-records")
+
+    def split():
+        return rewritten(keys(run, "split"), keys(run, "phase-erasure"), plain())
+
+    def removed():
+        """The part of the live rewrite, when it is all that went between the
+        listings around its removal."""
+        lost = keys(run, "split") - keys(run, "removed")
+        if lost != {split()[1]}:
+            raise Missing("the removal took %s" % sorted(lost))
+        return len(lost)
+
+    def refused_passes():
+        """[(refusals, deferred)] of each erasure pass of the process that runs
+        with the part gone: the lines before each closing line."""
+        record, part = split()
+        passes, refused_ = [], 0
+        for s in read(run + "/missing.log").splitlines():
+            fields = dict(re.findall(r"(\w+)=(\S+)", s))
+            if fields.get("tenant") != plain() or fields.get("signal") != "Logs":
+                continue
+            if ERASURE_FAILED in s and PART_MISSING % record in s and PART_ABSENT % part in s:
+                refused_ += 1
+            elif ERASURE_DONE in s:
+                passes.append((refused_, fields.get("deferred") == "true"))
+                refused_ = 0
+        return passes
+
+    def refused_in(n):
+        passes = refused_passes()
+        if len(passes) <= n:
+            raise Missing("%d erasure passes" % len(passes))
+        return passes[n][0]
+
+    def data_gone():
+        """Records, data objects and parts of either tenant that the process
+        that ran with the part gone deleted."""
+        what = (*KINDS, "rewrite-records")
+        after = keys(run, "phase-missing-part")
+        return sum(len(of_kind(keys(run, "removed"), h, what) - after) for h in (plain(), held()))
+
     fold = leg == "walk-fold"
+    erasure = leg == "erasure"
     # The process whose pass is refused the LIST past the pinned-query window.
     refused = "window" if index_leg else "refused"
     figures = {"admin-calls": lambda: admin_calls(read_steps(run))[0]}
@@ -479,10 +654,59 @@ def measure(leg, run, phases):
         figures["inert-index-puts-refused"] = lambda: index_puts_refused("inert")
         figures["inert-unindexed-outputs"] = lambda: unindexed("inert")
         figures["inert-index-objects"] = lambda: len(indexes(keys(run, "phase-inert")))
-    if fold:
+    if fold or erasure:
         figures["head-exists"] = lambda: under("phase-old", "catalog/l/HEAD")
         figures["head-names-expiring"] = lambda: len(named("old.plain", plain()) & expiring())
         figures["head-names-held"] = lambda: len(named("old.held", held()) & keys(run, "written"))
+    if leg == "late-write":
+        figures["late-withheld"] = lambda: len(set().union(*map(late, LANDINGS)) - keys(run, "phase-old"))
+        for name, tomb in (("early", "expiry"), ("mid", "horizon")):
+            figures["late-%s-landed" % name] = lambda name=name: late_in(name, "landed-" + name)
+            figures["late-%s-tombstone" % name] = lambda tomb=tomb: late_marks(tomb, "retire.tmb")
+            figures["late-%s-left" % name] = lambda name=name: late_in(name, "window")
+        figures["late-early-kept"] = lambda: late_in("early", "horizon")
+        figures["late-window-tombstones"] = lambda: left("window", "retire.tmb")
+        figures["late-after-landed"] = lambda: late_in("after", "landed-after")
+        figures["late-after-tombstones"] = lambda: late_marks("late-retire", "retire.tmb")
+        figures["late-after-kept"] = lambda: late_in("after", "late-retire")
+        figures["late-after-kept-horizon"] = lambda: late_in("after", "late-horizon")
+        figures["late-after-markers"] = lambda: late_marks("late-horizon", "retire.unn")
+        figures["late-after-left"] = lambda: late_in("after", "phase-late-write")
+    if erasure:
+        figures["erase-requests"] = lambda: request("submitted", ERASE_ID, "dreq")
+        figures["erase-rewrites"] = lambda: len(rewrites())
+        figures["erase-rewritten-parts"] = lambda: len(parts_of(keys(run, "rewritten"), rewrites()))
+        figures["erase-done-before-fold"] = lambda: request("rewritten", ERASE_ID, "done")
+        figures["erase-folds"] = lambda: int(fold_report()["no_op"] is False)
+        figures["erase-relisted"] = lambda: fold_report()["refold_hours_relisted"]
+        figures["erase-done"] = lambda: request("completed", ERASE_ID, "done")
+        figures["erase-dropped-rows"] = dropped_rows
+        figures["erase-verify-exit"] = lambda: int(read(run + "/erase-verify"))
+        figures["erase-head-superseded"] = lambda: len(named("erased.plain", plain()) & replaced())
+        figures["erase-head-rewritten"] = lambda: len(
+            named("erased.plain", plain()) & set(parts_of(keys(run, "completed"), rewrites()))
+        )
+        figures["erase-superseded-kept"] = lambda: len(replaced() & keys(run, "erase-horizon"))
+        figures["erase-superseded-left"] = lambda: len(replaced() & keys(run, "phase-erasure"))
+        figures["erase-rewrites-left"] = lambda: len(
+            (rewrites() | set(parts_of(keys(run, "rewritten"), rewrites()))) & keys(run, "phase-erasure")
+        )
+        figures["erase-requests-left"] = lambda: request("phase-erasure", ERASE_ID, "dreq")
+        figures["missing-rewrites"] = lambda: len(split_rewrites())
+        figures["missing-parts"] = lambda: len(parts_of(keys(run, "split"), split_rewrites()))
+        figures["missing-pending"] = lambda: request("removed", MISSING_ID, "dreq") - request("removed", MISSING_ID, "done")
+        figures["missing-removed"] = removed
+        figures["missing-passes"] = lambda: len(refused_passes())
+        figures["missing-refused-first"] = lambda: refused_in(0)
+        figures["missing-refused-second"] = lambda: refused_in(1)
+        figures["missing-refusals"] = lambda: len(log_lines(run, "missing", ERASURE_FAILED))
+        figures["missing-passes-deferred"] = lambda: len([d for _, d in refused_passes() if d])
+        figures["missing-completions"] = lambda: (
+            request("phase-missing-part", MISSING_ID, "done") + len(log_lines(run, "missing", COMPLETED))
+        )
+        figures["missing-request-left"] = lambda: request("phase-missing-part", MISSING_ID, "dreq")
+        figures["missing-other-deleted"] = data_gone
+        figures["missing-other-failures"] = lambda: failed(["missing"]) - sum(n for n, _ in refused_passes())
     # In walk-fold the last tombstone comes one step later.
     figures["tombstones-written"] = lambda: both("horizon" if fold else "expiry", "retire.tmb")
     figures["markers-written"] = lambda: both("horizon", "retire.unn")
@@ -495,10 +719,12 @@ def measure(leg, run, phases):
         "walk": "phase-upgrade-refused",
         "walk-fold": "phase-head-blocked",
         "walk-index": "phase-index-refused",
+        "late-write": "window",
     }.get(leg, "phase-corrected")
     for what in KINDS:
         figures["deleted-" + what] = lambda what=what: deleted(end, what)
-    if end != "phase-corrected":
+    refusing = end not in ("phase-corrected", "window")
+    if refusing:
         if index_leg:
             figures["refused-index-objects"] = lambda: len(indexes(keys(run, "phase-index-built")) & keys(run, end))
         else:
@@ -534,7 +760,11 @@ def measure(leg, run, phases):
             readings = ("superseded", "old", "expiry", "upgrade", "blocked")
             figures["catalog-parts-left"] = lambda: parts_left(readings, final)
     else:
-        final, new = end, ("expiry", "horizon", "window")
+        final, new = last, ("expiry", "horizon", "window")
+        if leg == "late-write":
+            new = (*new, "late-retire", "late-horizon", "late-window")
+        if erasure:
+            new = ("erasing", "erase-horizon", "erase-window", "missing-rewrite", "missing")
         if index_leg:
             new = ("index-build", *new)
         for site in ("retention", "sweep"):
@@ -543,7 +773,8 @@ def measure(leg, run, phases):
     figures["end-markers"] = lambda: left(final, "retire.unn")
     if index_leg:
         figures["end-index-objects"] = lambda: len(indexes(keys(run, final)))
-    figures["new-failed-passes"] = lambda: failed(new)
+    # The one process whose pass has to fail has rows of its own.
+    figures["new-failed-passes"] = lambda: failed([n for n in new if n != "missing"])
     figures["new-sweeps-complete"] = lambda: swept_units(new[-1])
 
     for name, fn in figures.items():
@@ -664,22 +895,39 @@ def alert(run, rules, name, names):
 
 def main():
     p = argparse.ArgumentParser(usage=__doc__, add_help=False)
-    p.add_argument("command", choices=["write", "clock", "scrape", "tenant", "measure", "clocks", "alert"])
-    for flag in ("url", "token", "step", "process", "out", "keys", "leg", "run", "phases", "want", "rules", "name", "scrapes"):
+    p.add_argument("command", choices=COMMANDS)
+    for flag in ("url", "token", "subject", "step", "process", "out", "keys", "before", "tenant", "leg", "run", "phases"):
+        p.add_argument("--" + flag)
+    for flag in ("want", "rules", "name", "scrapes"):
         p.add_argument("--" + flag)
     p.add_argument("--not", dest="other")
     for flag in ("seq", "offset", "after-pass", "after-fold", "tolerance"):
         p.add_argument("--" + flag, type=int)
+    p.add_argument("--passes", type=int, default=1)
     a = p.parse_args()
+
+    def listing(path):
+        with open(path) as f:
+            return {line.split("\t")[0] for line in f.read().splitlines()}
+
     if a.command == "write":
-        write(a.url, a.token, a.seq)
+        write(a.url, a.token, a.seq, a.subject)
     elif a.command == "clock":
         clock(a.step, a.process, a.url, a.offset)
     elif a.command == "scrape":
-        scrape(a.url, a.out, a.after_pass, a.after_fold)
+        scrape(a.url, a.out, a.after_pass, a.after_fold, a.passes)
     elif a.command == "tenant":
-        with open(a.keys) as f:
-            print(tenant({line.split("\t")[0] for line in f}, a.other))
+        print(tenant(listing(a.keys), a.other))
+    elif a.command in ("hours", "written", "rewritten"):
+        try:
+            if a.command == "hours":
+                print("%d %d" % hours(listing(a.keys), a.tenant))
+            elif a.command == "written":
+                print("\n".join(written(listing(a.keys), listing(a.before), a.tenant)))
+            else:
+                print(rewritten(listing(a.keys), listing(a.before), a.tenant)[1])
+        except Missing as e:
+            raise SystemExit(str(e)) from None
     elif a.command == "measure":
         measure(a.leg, a.run, a.phases.split())
     elif a.command == "clocks":

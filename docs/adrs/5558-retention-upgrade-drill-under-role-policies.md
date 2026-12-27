@@ -230,6 +230,11 @@ than zero".
   the bucket. Completion is refused with `RewriteLiveRecordPartMissing` on
   that pass and on the next one (#5411).
 
+(A late write reaches the bucket through the drill's own helper, the second case
+needs two maintain passes beside its three commands, and the log prints the
+refusal's message and not its name: see the 2026-12-27 repeat-case correction
+below.)
+
 ### 5. The refusal has an alert, and the drill reads the shipped rule
 
 `deploy/prometheus/ravel.rules.yaml` gets one rule on an increase of
@@ -289,7 +294,8 @@ Its own workflow: weekly, and, when the clock is moved (decision 6), on a
 pull request that touches `crates/ravel-maintain/src/retention.rs`,
 `count_index_gc.rs`, `deploy/iam/`, `deploy/prometheus/ravel.rules.yaml` or
 the drill's files (and `sweep.rs`: see the 2026-12-27 fold-leg correction
-below; and `reachability.rs`: see the 2026-12-27 index-leg correction below). It
+below; and `reachability.rs`: see the 2026-12-27 index-leg correction below; and
+the files of the erasure path: see the 2026-12-27 repeat-case correction below). It
 is not a required check. Its case suite (`retention-upgrade-drill.test.sh`) is
 named in `ci.yml` and in `scripts/ci-prose-gate.tsv`, and the script has an entry
 in `scripts/README.md`.
@@ -553,4 +559,62 @@ whose refused index PUT and its two WARN lines the `inert` rows read.
 `crates/ravel-catalog/src/fold.rs`, which drops
 the bucket from HEAD, is left to the weekly run because it changes often. The
 five legs run in two jobs, the two with an index in the second, and each job
-builds the server.
+builds the server. (Two more legs run in a third job: see the 2026-12-27
+repeat-case correction below.)
+
+## Correction (2026-12-27): the three repeat cases need more than their commands
+
+<!-- amendment-applies: sections="4. The three repeat cases use the shipped commands|7. Where it runs|Correction (2026-12-27): the inert phase and the two legs with a count index" pointer="2026-12-27 repeat-case correction" -->
+
+Building the three cases of decision 4 (#5571) changed these points of it. The
+seven legs passed with the real binaries in run 52180985383.
+
+- **No shipped command lands a late write on demand.** The build under test
+  abandons a flush granted its permit past its ingest hour's end plus
+  `max_flush_lifetime`, before any store call (`abandon_hour_bound`,
+  `crates/ravel-ingest/src/log_shard.rs`), and the hour expires a retention
+  window after it. A writer paused inside its contract can still land an object
+  late (`crates/ravel-maintain/src/late_writes.rs`), and the drill cannot arrange
+  that pause. v0.39.0's gateway writes the logs in their own hour, the drill's S3
+  helper takes the commit records and data objects out of the bucket under the
+  root credential, and puts the same bytes back after the first pass of
+  retention. So the object that lands late keeps its original key and the
+  creation time in its name, was written by v0.39.0, and is late only by the
+  store's modification time. With the fold off, no catalog HEAD names it.
+- **The rule for a late write is the retention row of the sweep rules.**
+  `docs/deletion-and-gc.md` has no rule by that name for retention. The row
+  targets "everything in a tombstoned bucket" from the tombstone's
+  `retired_at_ns`, so a late write has no horizon of its own. The leg lands one
+  inside the horizon and one past it, which go with the bucket, and one after the
+  tombstone is gone, which gets a tombstone, a marker and the two waits anew.
+- **The request, the fold and the verification are not enough.** With those three
+  alone `ravel-cli erase verify` answers that the request is pending, exit 5. A
+  maintain pass has to rewrite the buckets before the fold, and a later pass of
+  the same process writes the completion, on a HEAD version other than the one
+  that process first read (ADR-4747). The hour open at the request has to seal
+  before either.
+- **The fold names its hours, and runs under the maintain role.** It re-lists 26
+  hours below its last watermark, and the fixture's first hours are older, so the
+  drill passes `--refold-from-hour` and `--refold-to-hour`. The admin role may not
+  write `t/*/catalog/`, so the fold runs with the maintain role's user, and the
+  request and its verification with the admin role's.
+- **`ravel-cli` is the build under test's in this case,** as the servers are. The
+  job builds it beside the server. The other legs run v0.39.0's only.
+- **The refusal is read by its message.** The maintain loop logs "erasure rewrite
+  of a bucket failed" with the text of `RewriteLiveRecordPartMissing`, which holds
+  the record's key and the part's but not the variant's name. The part is removed
+  while the request is pending: once no pending request is named by the live
+  rewrite, a pass does not check its parts.
+
+**Legs, jobs and paths.** The late writes are a leg of their own, `late-write`,
+with the fold off. The erasure and the missing part are two phases of the leg
+`erasure`, with the fold on. Both run the build under test under the corrected
+role, in a third job of the workflow. As phases of the five other legs they would
+change what those legs' rows count. The pull-request filter also holds
+`crates/ravel-maintain/src/erasure_rewrite.rs`,
+`crates/ravel-maintain/src/error.rs` and `services/ravel-cli/src/erase.rs`, whose
+behaviour and texts the rows of `erasure` read.
+`services/ravel-server/src/maintain.rs`, which logs the lines, is left to the
+weekly run: it holds the whole maintain loop. So is
+`services/ravel-cli/src/catalog.rs`, whose fold report and HEAD listing the rows
+of `erasure` read: it holds every catalog command.

@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Minimal SigV4 S3 client for the compat drills, standard library only:
 create a bucket, list every key of a bucket with its LastModified, read the
-16-byte trailer of a data object, and ask whether the store allows one call.
+16-byte trailer of a data object, move one object to a file and back, delete
+one, and ask whether the store allows one call.
 
 usage:
   drill_s3.py mb BUCKET
   drill_s3.py ls BUCKET [PREFIX]    # one line per key: "<key>\t<LastModified>\t<size>"
   drill_s3.py trailer BUCKET KEY    # "<key>\t<magic>\t<version>\t<signal>"
   drill_s3.py trailer-file PATH     # the same, for a local file
+  drill_s3.py get BUCKET KEY FILE   # the object's bytes into FILE
+  drill_s3.py put BUCKET KEY FILE   # FILE's bytes as the object
+  drill_s3.py rm BUCKET KEY         # deletes the object
   drill_s3.py probe list|get|put|delete BUCKET KEY
                                     # one call; KEY is the prefix of a list,
                                     # "" for the whole bucket
@@ -125,6 +129,17 @@ def list_bucket(bucket, prefix):
             raise SystemExit("listing truncated without a continuation token")
 
 
+def get_object(bucket, key, path):
+    body = request("GET", bucket, {}, key=key)
+    with open(path, "wb") as f:
+        f.write(body)
+
+
+def put_object(bucket, key, path):
+    with open(path, "rb") as f:
+        request("PUT", bucket, {}, body=f.read(), key=key)
+
+
 def trailer_line(key, tail):
     """The last 16 bytes of an RSEG/RLOG/RSPAN object: footer_len u32,
     footer_crc32c u32, version u16 LE, signal u8, reserved u8, magic [u8; 4]
@@ -176,6 +191,13 @@ def main(argv):
         if len(argv) == 3 and argv[1] == "trailer-file":
             with open(argv[2], "rb") as f:
                 print(trailer_line(argv[2], f.read()[-16:]))
+            return 0
+        # Without a key these would act on the bucket itself.
+        if len(argv) == 5 and argv[1] in ("get", "put") and argv[3]:
+            (get_object if argv[1] == "get" else put_object)(*argv[2:])
+            return 0
+        if len(argv) == 4 and argv[1] == "rm" and argv[3]:
+            request("DELETE", argv[2], {}, key=argv[3])
             return 0
         if len(argv) == 5 and argv[1] == "probe" and argv[2] in ("list", "get", "put", "delete"):
             # Without a key the other calls would act on the bucket itself.
