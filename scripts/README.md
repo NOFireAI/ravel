@@ -363,13 +363,53 @@ connection, a pushed-but-broken main).
   `DRILL_MC_IMAGE`, which needs docker.
   `.github/workflows/retention-upgrade-drill.yml` runs the preflight against
   RustFS 1.0.0 weekly and on a pull request that touches `deploy/iam/`,
-  `drill-lib.sh`, `drill_iam.py`, the pinned copy or the workflow (not
-  `drill_s3.py` alone), and uploads the rows and the store's log when the job
-  fails or is cancelled. `scripts/compat/drill-iam.test.sh` runs the cases in
+  `drill-lib.sh`, `drill_iam.py`, `drill_s3.py`, the pinned copy, the workflow
+  or another path of its filter, and uploads the rows and the store's log when
+  the job fails or is cancelled. `scripts/compat/drill-iam.test.sh` runs the cases in
   CI on canned results and against a fake store. Its case
   `the_old_fixture_differs_from_head_by_the_four_cidx_grants` fails on any
   other change to `deploy/iam/maintain.json` too; update the expected
   difference in the case then, not the pinned copy.
+- `scripts/compat/retention-upgrade-drill.sh <phase> --leg walk|corrected`: the
+  retention upgrade drill of ADR-5558 (issue #5570), the two legs without a
+  count index. It exists because v0.39.0 deletes no expired logs under the
+  maintain role it shipped: the unit tests inject that denial, and this shows
+  what a store does with the role files themselves. The `walk` leg takes v0.39.0
+  through the three retention steps under the old role, which has to end with
+  nothing deleted and the LIST denied, then runs the build under test under
+  the same role, then under the corrected one. The `corrected` leg runs the
+  build under test under the corrected role from its first pass. Phases:
+  `preflight`, `old`, then `old-retention`, `upgrade-refused` and
+  `access-returns` (`walk`) or `corrected` (`corrected`), `verdict`, `all` and
+  `stop`; `figures` prints what the verdict wants and `plan` the steps, and
+  both run nothing. Every figure is stated in the script from its fixture and
+  compared for equality; a row that is missing, repeated or unexpected fails.
+  The clock is moved with libfaketime through
+  `scripts/compat/drill-faketime-run.sh`, seven jumps a leg, and a `clock-*`
+  row per jump compares the store's and each server's `Date` header with the
+  offset, 5 s apart at most. The drill starts its own RustFS on an empty
+  directory from `DRILL_STORE_BIN` (required), a glibc build copied out of the
+  image the workflow pins. Other variables: `DRILL_OLD`, `DRILL_NEW`,
+  `DRILL_NEW_SHA`, `DRILL_RUN`, `DRILL_PORT`, `DRILL_FAKETIME_LIB`,
+  `DRILL_RULES`, `DRILL_MC` and `DRILL_ALLOW_UNPINNED_OLD=1`, which the
+  verdict prints; the script header has the defaults, the rules that read a
+  store's `last_modified`, and what differs from a shipped deployment. An
+  arm64 host needs the last one: only the amd64 binaries have a recorded
+  sha256. Exit 0 passed, 1 refused or any row failed, 64 bad usage.
+  `retention_drill.py` holds the writer, the clock reading and the judge,
+  which evaluates the expression of `RavelMaintainCountIndexListRefused` as
+  read from the shipped rule file and refuses any expression that is not
+  `sum by (labels) (increase(metric[window]))` compared with a number.
+  `.github/workflows/retention-upgrade-drill.yml` runs both legs weekly and on
+  a pull request that touches its path filter;
+  `scripts/compat/retention-upgrade-drill.test.sh` runs the cases in CI on
+  canned runs, with no store.
+- `scripts/compat/drill-faketime-run.sh PROGRAM [ARGS]`: runs a program under
+  libfaketime, or refuses. libfaketime fails open, so a program that misses
+  the jump would run on the real clock and say nothing. It exits 70 when
+  `LD_PRELOAD` is not a readable library, `FAKETIME_TIMESTAMP_FILE` is not
+  readable, a one-day offset does not move `date` by a day, or the program
+  does not load through the glibc loader; otherwise it becomes the program.
 - `scripts/compat/check-corpus-identity.sh RELEASE_DIR`: the release-time
   byte-identity check of a frozen corpus (ADR-4233 decision 9, issue
   #4399). `RELEASE_DIR` is a directory name under

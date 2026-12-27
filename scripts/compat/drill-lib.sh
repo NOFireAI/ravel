@@ -1,11 +1,12 @@
 # shellcheck shell=bash
-# Shared by the two compat drills, scripts/compat/released-binary-drill.sh and
-# scripts/compat/ack-upgrade-drill.sh, and by their case suites: the process
-# helpers both use, then the fence drill's decision logic, which reads files
-# and prints or returns, with no network and no state. The drill_iam_* part at
-# the end is for the retention upgrade drill (ADR-5558 decision 2): it runs
-# each Ravel role as its own store user. The job in
-# .github/workflows/retention-upgrade-drill.yml calls it.
+# Shared by the compat drills, scripts/compat/released-binary-drill.sh,
+# ack-upgrade-drill.sh and retention-upgrade-drill.sh, and by their case
+# suites: the process helpers, then the fence drill's decision logic, which
+# reads files and prints or returns, with no network and no state. The
+# drill_iam_* part at the end is for the retention upgrade drill (ADR-5558
+# decision 2): it runs each Ravel role as its own store user. The
+# policy-preflight job in .github/workflows/retention-upgrade-drill.yml calls
+# it on its own.
 
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() {
