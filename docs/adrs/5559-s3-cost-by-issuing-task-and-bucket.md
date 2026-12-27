@@ -115,9 +115,12 @@ The families that exist keep their meaning and gain the `task` label:
 
 - `calls`: completed calls. A call cancelled by drop records nothing, as
   today.
-- `ok`, and `errors` by class: as today. A failed precondition on a
-  conditional write is the `AlreadyExists` class, and the ledger reads
-  rejected requests from here.
+- `ok`, and `errors` by class: as today. They count failed calls, not
+  refused attempts. A lost conditional write is `AlreadyExists` for a
+  create-if-absent put and `PreconditionFailed` for a compare-and-swap, and
+  the ledger reports both in a line named "failed calls by class". An
+  attempt the store refuses and the client then retries is not a failed
+  call: it appears under `retries`.
 - `attempts`: HTTP requests sent, counted before dispatch. This is what the
   provider bills and what the ledger prices.
 - `bytes`: payload bytes, as today: the data a `get` returned and the payload
@@ -128,14 +131,23 @@ series exactly needs `sum by`, and the changelog says so. `op` keeps its six
 values (`put`, `get`, `head`, `list`, `list_delimited`, `delete`) and their
 meaning, so a reader that selects `op="get"` still sees ranged reads. Two
 such readers exist: the fold check in `deploy/metricsbench/run.sh` and
-`get_counters` in `crates/ravel-bench/src/metrics_ingest.rs`.
+`get_counters` in `crates/ravel-bench/src/metrics_ingest.rs`. Both sum over
+the labels they do not name. A third reader does not:
+`crates/ravel-bench/src/pending_ack_shed.rs` matches
+`ravel_store_calls_total` on an exact label set and would stop with an error
+once `task` is rendered. It is changed to sum the same way, before the label
+is rendered.
 
 What is new is counted beside them, in the same block. No count moves out of
 an existing series:
 
 - `attempts` gains a `kind` label: `whole`, `range`, `multipart_create`,
-  `multipart_part`, `multipart_complete`. Sums over `kind` equal the
-  `attempts` of that `op`.
+  `multipart_part`, `multipart_complete`, `multipart_abort`. Sums over
+  `kind` equal the `attempts` of that `op`. An abort is recorded under
+  `op="put"` today and is priced as the DELETE it is.
+- `cancelled`: calls dropped before they completed, counted by a drop guard
+  in the decorator, a family of its own. `calls` plus `cancelled` is the
+  number of calls issued.
 - `retries`: attempts caused by a retry, a family of its own. Today
   `attempts - calls` is read as the retry count, and range fan-out and
   multipart make that wrong.
@@ -155,8 +167,10 @@ too.
 (`record_s3_request`) is brought to the same rule: fetchers count at issue
 today and the catalog after return (#3976). The ledger and decision 4's
 fixture reconcile on requests issued, and the fixture states which side sees
-a retry. `calls` stays a count of completions, so a call cancelled by drop
-has attempts and no call, and the ledger gives that difference its own line.
+a retry. `calls` stays a count of completions. A call cancelled by drop may
+have issued attempts and is no `call`; the ledger reports `cancelled` as its
+own line. It does not derive that figure from `attempts` minus `calls`, which
+also holds retries, range fan-out and multipart requests.
 
 ### 3. Ingest PUTs carry their flush trigger
 
@@ -251,7 +265,8 @@ storage prices per GiB-month by storage class.
 A ledger command takes two `/metrics` scrapes (or a run's JSON), an
 inventory, and a price profile, and writes JSON and a Markdown summary:
 
-- per task and op: calls, attempts by kind, retries, errors by class, bytes, dollars;
+- per task and op: calls, cancelled calls, attempts by kind, retries, failed
+  calls by class, bytes, dollars;
 - dollars per billion committed rows, per 1,000 queries by workload class,
   and per retained GiB-month;
 - the profile it priced with, stamped in full.
@@ -298,7 +313,7 @@ them. Savings are ranked only after that run's residual is explained.
   `/metrics`. GCS and Azure get the task label on calls at once, and on
   attempts and retries where the backend records them.
 - `ravel_store_*` gains the `task` label, a `kind` label on attempts, and
-  families for retries and wire bytes. No existing series changes meaning.
+  families for retries, cancelled calls and wire bytes. No existing series changes meaning.
   Operators with exact-match selectors adjust them once.
 - The weekly S3 bench can fail where it passed with count figures out of
   band. Its latency figures stay advisory.
@@ -324,7 +339,8 @@ them. Savings are ranked only after that run's residual is explained.
 Predicted crates in brackets. Tasks in one crate are separate waves.
 
 - **L1, the task tag and the billed counts** (medium). `StoreTask`,
-  `for_task`, retries, the `kind` of an attempt, wire bytes. [`ravel-object-store`,
+  `for_task`, retries, cancelled calls, the `kind` of an attempt, wire
+  bytes. [`ravel-object-store`,
   `ravel-types`]
 - **L2, wire the tags and export them** (medium, after L1). Ingest,
   compaction, maintenance, fold, query and control handles, the store probe
@@ -335,7 +351,8 @@ Predicted crates in brackets. Tasks in one crate are separate waves.
 - **L3, PUTs by flush trigger** (low, after L2: the counter is rendered in
   `ravel-server`). [`ravel-ingest`, `ravel-server`]
 - **L4, harness tag, per-receipt comparison, blocking bands** (low, after
-  L1). [`ravel-bench`, `scripts/bench-s3-compare.py`, `bench-s3.yml`]
+  L1). Also makes `pending_ack_shed` sum over labels it does not name, which
+  is correct before and after L2 renders `task`. [`ravel-bench`, `scripts/bench-s3-compare.py`, `bench-s3.yml`]
 - **L5, worker phases and the reconciliation fixture** (medium, after L2;
   high and alone in its wave if it adds the `PhaseReport` fields).
   [`ravel-query`, `proto/ravel/queryfrag.proto` if needed; behind #5480]
