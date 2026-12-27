@@ -590,6 +590,239 @@ async fn an_answer_that_fails_after_its_statement_ran_is_not_recorded_as_ok() {
     running.shutdown().await.expect("server stops");
 }
 
+/// `query.receipt.unknown` on the record of a describe call that answered, when
+/// the server holds no token key: every field.
+const EMPTY_RECEIPT: &str = "budgets.enforced,budgets.exceeded,budgets.report,\
+     budgets.requested,cost.basis,coverage,erasure.count,erasure.digest,fingerprint,\
+     objects.count,objects.digest,objects.tables,outcome,result.digest,result.digest.rows,\
+     result.key_id,result.rows,result.state,result.unstable,strategy,strategy.count_index,\
+     window.basis";
+
+/// A later `ravel_describe_data` page whose cursor an erasure expired is
+/// refused after the catalog read that found the erasure, and its one record
+/// says what the caller got: status `error`, outcome `refused` for
+/// `cursor_pin`, and a `truncated` result of 0 rows. The same page before the
+/// erasure is answered, and its one record is `ok` with nothing in its receipt,
+/// as page one's is.
+///
+/// FLIP: submitting the record inside the service call, without
+/// `holding_describe_audit`, records the refused page as `ok`. Setting only the
+/// status in `DescribeAudit::answer_failed` (`src/service/describe.rs`) leaves
+/// the outcome, the refusal and the result unknown. Submitting there and again
+/// in `ServiceBackend::submit_held_audit` writes two records.
+#[tokio::test]
+async fn a_describe_page_refused_for_its_cursor_is_recorded_as_refused() {
+    const TOOL: &str = "ravel_describe_data";
+    let (store, metrics) = instrumented_memory();
+    seed_fixture(store.as_ref()).await;
+    let families: Vec<_> = (0..150)
+        .map(|index| ravel_catalog::MetricMetadataEntry {
+            family_name: format!("m_{index:03}"),
+            kind: ravel_catalog::MetricKind::Gauge,
+            help: String::new(),
+            unit: String::new(),
+            updated_unix_ns: 1,
+        })
+        .collect();
+    ravel_catalog::write_metrics_meta(store.as_ref(), &expected_tenant(), &families, None)
+        .await
+        .expect("metadata record written");
+    let running = start_with(server_config(), Arc::clone(&store), metrics).await;
+    let client = connect(&running).await;
+
+    let first = json!({"signal": "metrics"});
+    let before = query_audit_records(store.as_ref()).await;
+    let (is_error, one) = call(&client, TOOL, first.clone()).await;
+    assert_eq!(is_error, Some(false), "{one}");
+    let mut pages = vec![(
+        "None",
+        new_records(&before, query_audit_records(store.as_ref()).await),
+    )];
+    let mut later = first;
+    later["cursor"] = one["presentation"]["cursor"].clone();
+    assert!(later["cursor"].is_string(), "{one}");
+
+    let before = query_audit_records(store.as_ref()).await;
+    let (is_error, two) = call(&client, TOOL, later.clone()).await;
+    assert_eq!(is_error, Some(false), "{two}");
+    assert_eq!(two["data"]["rows"].as_array().map(Vec::len), Some(50));
+    pages.push((
+        "Some(\"m_099\")",
+        new_records(&before, query_audit_records(store.as_ref()).await),
+    ));
+    for (after, new) in &pages {
+        assert_eq!(new.len(), 1, "{after}: {new:?}");
+        assert_eq!(new[0].body, format!("mcp:{TOOL} query ok"));
+        let text = format!("describe_data signal=metrics after_name={after} limit=100");
+        for (name, want) in [
+            ("query.text", Some(text.as_str())),
+            ("query.status", Some("ok")),
+            ("query.outcome", None),
+            ("query.refusal", None),
+            ("query.result.state", None),
+            ("query.result.rows", None),
+            ("query.receipt.unknown", Some(EMPTY_RECEIPT)),
+        ] {
+            assert_eq!(audit_attr(&new[0], name), want, "{after}: {name}");
+        }
+    }
+
+    request_metrics_erasure(store.as_ref()).await;
+    let before = query_audit_records(store.as_ref()).await;
+    let (is_error, refused) = call(&client, TOOL, later).await;
+    assert_eq!(is_error, Some(true), "{refused}");
+    assert_eq!(refused["failure"]["class"], json!("cursor_expired"));
+    assert_eq!(refused["data"]["rows"], json!([]), "{refused}");
+    let new = new_records(&before, query_audit_records(store.as_ref()).await);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert_eq!(new[0].body, format!("mcp:{TOOL} query error"));
+    let query_id = envelope_query_id(TOOL, &refused);
+    let unknown = EMPTY_RECEIPT
+        .split(',')
+        .filter(|field| !["outcome", "result.rows", "result.state"].contains(field))
+        .collect::<Vec<_>>()
+        .join(",");
+    for (name, want) in [
+        ("query.id", Some(query_id.as_str())),
+        ("query.engine_language", Some("describe_data")),
+        (
+            "query.text",
+            Some("describe_data signal=metrics after_name=Some(\"m_099\") limit=100"),
+        ),
+        ("query.status", Some("error")),
+        ("query.outcome", Some("refused")),
+        ("query.refusal", Some("cursor_pin")),
+        ("query.result.state", Some("truncated")),
+        ("query.result.rows", Some("0")),
+        ("query.receipt.unknown", Some(unknown.as_str())),
+    ] {
+        assert_eq!(audit_attr(&new[0], name), want, "{name}");
+    }
+
+    client.cancel().await.expect("client stops");
+    running.shutdown().await.expect("server stops");
+}
+
+/// `ravel_search_logs` submits the record of its `describe_data` call before
+/// its statement reads any log data: with the statement's first read of a log
+/// object held in the store, that record is there and the statement's is not.
+///
+/// FLIP: a `ServiceBackend` that holds the describe record for this tool too
+/// has written nothing while the read is held.
+#[tokio::test]
+async fn a_search_writes_its_describe_record_before_its_statement_runs() {
+    let faults = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+    let store: Arc<dyn ObjectStoreBackend> = faults.clone();
+    seed_fixture(store.as_ref()).await;
+    let config = ravel_catalog::TenantConfig {
+        typed_attr_columns: Some(vec![ravel_catalog::DeclaredTypedColumn {
+            key: "attr_00".to_string(),
+            ty: ravel_catalog::DeclaredColumnType::Str,
+        }]),
+        ..ravel_catalog::TenantConfig::new(ravel_catalog::TenantLifecycleState::Active)
+    };
+    ravel_catalog::set_tenant_config(store.as_ref(), &expected_tenant(), &config, 1)
+        .await
+        .expect("tenant config written");
+    let running = start_with(
+        server_config(),
+        Arc::clone(&store),
+        Arc::new(StoreMetrics::default()),
+    )
+    .await;
+    let client = connect(&running).await;
+
+    let engines = |records: Vec<LogRecord>| {
+        let mut engines: Vec<String> = records
+            .iter()
+            .map(|record| audit_attr(record, "query.engine_language").expect("engine language"))
+            .map(str::to_string)
+            .collect();
+        engines.sort_unstable();
+        engines
+    };
+    let search = json!({
+        "time_range": window(),
+        "predicates": [{"key": "attr_00", "op": "exists"}],
+    });
+    let gate = faults.hold(Op::Get, Some("/l/l0/".to_string()), Occurrence::Nth(1));
+    let ((is_error, envelope), during) =
+        tokio::join!(call(&client, "ravel_search_logs", search), async {
+            tokio::time::timeout(Duration::from_secs(30), gate.wait_until_held(1))
+                .await
+                .expect("the statement reads a log object");
+            let during = engines(query_audit_records(store.as_ref()).await);
+            for id in gate.held() {
+                gate.release(id);
+            }
+            during
+        });
+    assert_eq!(is_error, Some(false), "{envelope}");
+    assert_eq!(during, ["describe_data"]);
+    let after = engines(query_audit_records(store.as_ref()).await);
+    assert_eq!(after, ["describe_data", "sql"]);
+
+    client.cancel().await.expect("client stops");
+    running.shutdown().await.expect("server stops");
+}
+
+/// A held describe record keeps its call's admission permit until it is
+/// written: with the write held in the store and a ceiling of one query, a
+/// second call is refused for the ceiling, and admitted once the first ended.
+///
+/// FLIP: a `DescribeAudit` (`src/service/describe.rs`) that does not carry the
+/// permit admits the second call, which then waits behind the first record.
+#[tokio::test]
+async fn a_held_describe_record_keeps_its_admission_permit() {
+    const TOOL: &str = "ravel_describe_data";
+    let faults = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+    let store: Arc<dyn ObjectStoreBackend> = faults.clone();
+    seed_fixture(store.as_ref()).await;
+    let mut config = server_config();
+    config.query_concurrency_limit = ravel_query::QueryConcurrencyLimit::Bounded(1);
+    let running = start_with(
+        config,
+        Arc::clone(&store),
+        Arc::new(StoreMetrics::default()),
+    )
+    .await;
+    let client = connect(&running).await;
+
+    let describe = || call(&client, TOOL, json!({"signal": "metrics"}));
+    let records = format!(
+        "t/{}/u/l0/{:04}/",
+        expected_tenant().to_hex(),
+        ravel_maintain::QUERY_AUDIT_SHARD
+    );
+    let gate = faults.hold(Op::Put, Some(records), Occurrence::Nth(1));
+    let ((is_error, first), second) = tokio::join!(describe(), async {
+        // Under the 30 s query deadline, so a second call that is admitted and
+        // waits fails here and not as the first call's deadline.
+        let limit = Duration::from_secs(10);
+        tokio::time::timeout(limit, gate.wait_until_held(1))
+            .await
+            .expect("the first call writes its record");
+        let second = tokio::time::timeout(limit, describe()).await;
+        for id in gate.held() {
+            gate.release(id);
+        }
+        second
+    });
+    assert_eq!(is_error, Some(false), "{first}");
+    let (is_error, second) = second.expect("the ceiling refuses the second call at once");
+    assert_eq!(is_error, Some(true), "{second}");
+    assert_eq!(
+        second["failure"]["message"],
+        json!("fleet query concurrency ceiling reached; retry"),
+        "{second}"
+    );
+    let (is_error, third) = describe().await;
+    assert_eq!(is_error, Some(false), "{third}");
+
+    client.cancel().await.expect("client stops");
+    running.shutdown().await.expect("server stops");
+}
+
 /// The tenant's data-object keys under `signal`'s prefix, in key order.
 async fn data_objects(store: &dyn ObjectStoreBackend, signal: &str) -> Vec<String> {
     let prefix = format!("t/{}/{signal}/l0/", expected_tenant().to_hex());
@@ -1153,7 +1386,8 @@ async fn every_sql_statement_of_a_tool_records_the_callers_budgets() {
 
 /// In `required` mode a record the MCP adapter held back and then could not
 /// make durable refuses the call, for each tool that holds one
-/// (`HELD_AUDIT_TOOLS` in `src/mcp/adapter.rs`): the result is an
+/// (`HELD_AUDIT_TOOLS` and `HELD_DESCRIBE_TOOL` in `src/mcp/adapter.rs`): the
+/// result is an
 /// `unavailable` error, no row is anywhere in it, and the audit prefix stays
 /// empty. The same calls over the same data with the fault gone return their
 /// rows and write one record each.
@@ -1165,17 +1399,27 @@ async fn every_sql_statement_of_a_tool_records_the_callers_budgets() {
 /// holds the rows, in place of `d4::refused`, leaves them in the result.
 #[tokio::test]
 async fn a_held_record_that_cannot_be_written_refuses_the_call() {
-    const ROW: &str = "disk timeout on node";
+    // Each call's text that only its rows hold.
+    const LINE: &str = "disk timeout on node";
     let calls = [
         (
             "ravel_query_sql",
             json!({"query": "SELECT ts, body FROM logs ORDER BY ts", "time_range": window()}),
             2,
+            LINE,
         ),
         (
             "ravel_search_logs",
             json!({"time_range": window(), "has_word": "timeout"}),
             1,
+            LINE,
+        ),
+        (
+            "ravel_describe_data",
+            json!({"signal": "metrics"}),
+            // The table and each of its columns.
+            1 + ravel_sql::public_schema().fields().len(),
+            "families_total",
         ),
     ];
     let memory = Arc::new(MemoryStore::new());
@@ -1200,7 +1444,7 @@ async fn a_held_record_that_cannot_be_written_refuses_the_call() {
     )
     .await;
     let client = connect(&running).await;
-    for (fired_before, (tool, arguments, _)) in calls.iter().enumerate() {
+    for (fired_before, (tool, arguments, _, row)) in calls.iter().enumerate() {
         let result = client
             .call_tool(
                 CallToolRequestParams::new(*tool)
@@ -1215,7 +1459,7 @@ async fn a_held_record_that_cannot_be_written_refuses_the_call() {
         );
         assert_eq!(result.is_error, Some(true), "{tool}: {result:?}");
         let whole = serde_json::to_string(&result).expect("a JSON result");
-        assert!(!whole.contains(ROW), "{tool}: {whole}");
+        assert!(!whole.contains(row), "{tool}: {whole}");
         let envelope = result.structured_content.expect("an envelope");
         assert_eq!(envelope["status"], json!("error"), "{tool}: {envelope}");
         assert_eq!(envelope["data"]["rows"], json!([]), "{tool}: {envelope}");
@@ -1244,7 +1488,7 @@ async fn a_held_record_that_cannot_be_written_refuses_the_call() {
     )
     .await;
     let client = connect(&running).await;
-    for (tool, arguments, rows) in calls {
+    for (tool, arguments, rows, row) in calls {
         let before = query_audit_records(memory.as_ref()).await;
         let (is_error, envelope) = call(&client, tool, arguments).await;
         assert_eq!(is_error, Some(false), "{tool}: {envelope}");
@@ -1253,7 +1497,7 @@ async fn a_held_record_that_cannot_be_written_refuses_the_call() {
             Some(rows),
             "{tool}: {envelope}"
         );
-        assert!(envelope.to_string().contains(ROW), "{tool}: {envelope}");
+        assert!(envelope.to_string().contains(row), "{tool}: {envelope}");
         let new = new_records(&before, query_audit_records(memory.as_ref()).await);
         assert_eq!(new.len(), 1, "{tool}: {new:?}");
         assert_eq!(

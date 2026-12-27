@@ -285,6 +285,8 @@ impl ServerHandler for RavelMcp {
                 .with_audit_call(&request.name, &query_id);
         if HELD_AUDIT_TOOLS.contains(&request.name.as_ref()) {
             backend = backend.holding_sql_audit();
+        } else if request.name == HELD_DESCRIBE_TOOL {
+            backend = backend.holding_describe_audit();
         }
 
         let agents = match &self.agents {
@@ -356,6 +358,12 @@ impl ServerHandler for RavelMcp {
 /// after it. `ravel_get_trace` runs its logs leg after its span lookup, so its
 /// records are submitted as each statement ends.
 const HELD_AUDIT_TOOLS: [&str; 2] = ["ravel_query_sql", "ravel_search_logs"];
+
+/// The tool whose `describe_data` record waits for the tool's cursor check,
+/// which reads what that call returned. It makes the one service call and
+/// awaits nothing after it. `ravel_search_logs` makes the same call before its
+/// statement, and that record is submitted before the statement runs.
+const HELD_DESCRIBE_TOOL: &str = "ravel_describe_data";
 
 /// The bound on an agents route's answer read back into a tool body. The
 /// route bounds its own bodies (a state is at most `--agents-max-state-bytes`

@@ -12,13 +12,18 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use ravel_catalog::{Catalog, MetricKind};
-use ravel_query::QueryError;
+#[cfg(feature = "mcp")]
+use ravel_maintain::receipt::{ReceiptResult, ResultState};
+use ravel_maintain::{QueryReceipt, QueryStatus};
 use ravel_query::erasure::{ErasurePredicate, snapshot_pending_erasure_predicates};
 use ravel_query::http::{LiveUsage, MetadataCache};
+use ravel_query::{QueryError, QueryPermit};
 use ravel_sql::{DeclaredColumnSource, KeyIndexDeclaration};
 use ravel_types::accounting::{QueryAccounting, QueryAccountingSnapshot};
 use ravel_types::{Signal, TenantHash, TimeRange};
 
+#[cfg(feature = "mcp")]
+use super::receipt;
 use super::{
     ApiError, LiveCost, QueryService, ServiceError, ServiceErrorKind, core, finish_usage,
     query_span, record_span_cost,
@@ -272,6 +277,39 @@ impl QueryService {
         tenant_hash: TenantHash,
         request: &DescribeDataRequest,
     ) -> Result<DescribeData, ServiceError> {
+        let (result, audit) = self.describe_run(tenant_hash, request).await?;
+        audit.submit().await?;
+        result
+    }
+
+    /// [`Self::describe_data`] up to the audit submission, which the caller
+    /// makes: for a tool that can still refuse the answer and records that it
+    /// did. The caller must submit the returned record, and must not release
+    /// the data when that fails. `Err` is a call that ended without an answer;
+    /// if it ran, its record is already submitted.
+    #[cfg(feature = "mcp")]
+    pub(crate) async fn describe_data_unsubmitted(
+        &self,
+        tenant_hash: TenantHash,
+        request: &DescribeDataRequest,
+    ) -> Result<(DescribeData, DescribeAudit), ServiceError> {
+        let (result, audit) = self.describe_run(tenant_hash, request).await?;
+        match result {
+            Ok(data) => Ok((data, audit)),
+            Err(err) => {
+                audit.submit().await?;
+                Err(err)
+            }
+        }
+    }
+
+    /// Run one call and build its audit record. `Err` is a call refused before
+    /// it ran, which has no record.
+    async fn describe_run(
+        &self,
+        tenant_hash: TenantHash,
+        request: &DescribeDataRequest,
+    ) -> Result<(Result<DescribeData, ServiceError>, DescribeAudit), ServiceError> {
         let state = self
             .describe
             .as_ref()
@@ -287,7 +325,7 @@ impl QueryService {
             Some(limit) => limit.min(MAX_FAMILIES_PER_PAGE),
         };
 
-        let _permit = self.controls.admit()?;
+        let permit = self.controls.admit()?;
         let deadline = self
             .controls
             .clamp_deadline(request.deadline, state.max_deadline);
@@ -325,23 +363,78 @@ impl QueryService {
             signal.name(),
             request.after_name
         );
-        self.controls
-            .audit(
-                tenant_hash,
-                request.caller_now_ns,
-                &text,
+        let audit = DescribeAudit {
+            service: self.clone(),
+            tenant_hash,
+            now_ns: request.caller_now_ns,
+            text,
+            status,
+            receipt: QueryReceipt::default(),
+            cost: result.as_ref().ok().map(|data| data.accounting),
+            span,
+            _permit: permit,
+        };
+        Ok((result, audit))
+    }
+}
+
+/// The audit record of one describe call that ran, not submitted yet. It holds
+/// the call's admission permit, so the call counts against the ceiling until
+/// its record is submitted.
+#[must_use = "a describe call that ran is audited only when its record is submitted"]
+pub(crate) struct DescribeAudit {
+    service: QueryService,
+    tenant_hash: TenantHash,
+    now_ns: i64,
+    text: String,
+    status: QueryStatus,
+    /// Empty, so the record names every field unknown, until
+    /// [`Self::answer_failed`] says how the call ended.
+    receipt: QueryReceipt,
+    /// What a call that returned an answer spent.
+    cost: Option<QueryAccountingSnapshot>,
+    span: tracing::Span,
+    _permit: QueryPermit,
+}
+
+impl DescribeAudit {
+    /// Records that the call was answered with a failure of `class` in place
+    /// of the data: the status is the caller's, not the run's, and the caller
+    /// got no rows. No digest is made of a description, so the record names
+    /// the digest fields unknown.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn answer_failed(&mut self, class: ravel_mcp::envelope::FailureClass) {
+        self.status = QueryStatus::Error;
+        self.receipt.result = Some(ReceiptResult {
+            state: ResultState::Truncated,
+            digest: None,
+            rows: Some(0),
+            unstable: None,
+        });
+        receipt::answer_failed(&mut self.receipt, class);
+    }
+
+    /// Submit the record and wait for it as the audit mode requires, then
+    /// record the call's cost. On an error the answer must not be released.
+    pub(crate) async fn submit(self) -> Result<(), ServiceError> {
+        let controls = &self.service.controls;
+        controls
+            .audit_with_receipt(
+                self.tenant_hash,
+                self.now_ns,
+                &self.text,
                 AUDIT_LANGUAGE,
-                (0, request.caller_now_ns),
-                status,
-                self.audit_subject.as_ref(),
+                (0, self.now_ns),
+                self.status,
+                self.service.audit_subject.as_ref(),
+                &self.receipt,
             )
             .await?;
-        let data = result?;
-
-        record_span_cost(&span, &data.accounting);
-        self.controls
-            .record_cost(tenant_hash, &data.accounting, &core::zero_estimate());
-        Ok(data)
+        if let Some(accounting) = &self.cost {
+            record_span_cost(&self.span, accounting);
+            controls.record_cost(self.tenant_hash, accounting, &core::zero_estimate());
+        }
+        Ok(())
     }
 }
 

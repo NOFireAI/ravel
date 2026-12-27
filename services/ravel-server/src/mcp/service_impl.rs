@@ -81,7 +81,9 @@ use rmcp::service::{Peer, RoleServer};
 use serde::Deserialize;
 
 use crate::analytics;
-use crate::service::describe::{DescribeColumn, DescribeDataRequest, IndexedKeysSource};
+use crate::service::describe::{
+    DescribeAudit, DescribeColumn, DescribeData, DescribeDataRequest, IndexedKeysSource,
+};
 use crate::service::{AnalyticsRequest, ExemplarsRequest, QueryService, ServiceError, SqlAudit};
 use crate::traces::TraceLookup;
 
@@ -105,10 +107,17 @@ pub struct ServiceBackend {
     progress: Option<ProgressReporter>,
     call_deadline: Option<tokio::time::Instant>,
     audit_call: Option<(String, String)>,
-    /// `Some` when the caller submits the SQL record itself
-    /// ([`Self::holding_sql_audit`]): the record of the statement that ran,
-    /// until [`Self::submit_held_audit`] takes it.
-    held_audit: Option<Mutex<Option<SqlAudit>>>,
+    /// `Some` when the caller submits one engine's record itself
+    /// ([`Self::holding_sql_audit`], [`Self::holding_describe_audit`]).
+    held_audit: Option<HeldAudit>,
+}
+
+/// The one engine whose record a backend holds back, and the record of the
+/// call that ran, until [`ServiceBackend::submit_held_audit`] takes it. The
+/// record of any other engine is submitted as its call ends.
+enum HeldAudit {
+    Sql(Mutex<Option<SqlAudit>>),
+    Describe(Mutex<Option<DescribeAudit>>),
 }
 
 impl ServiceBackend {
@@ -144,23 +153,49 @@ impl ServiceBackend {
     /// nothing after it: a call dropped at a later await would leave the
     /// statement unaudited.
     pub fn holding_sql_audit(mut self) -> Self {
-        self.held_audit = Some(Mutex::new(None));
+        self.held_audit = Some(HeldAudit::Sql(Mutex::new(None)));
         self
     }
 
-    /// Submit the record [`Self::holding_sql_audit`] kept back, if a statement
-    /// ran, for the call `envelope` answers. A record that cannot be made
-    /// durable refuses the answer, as it does inside the service.
+    /// Keep the audit record of [`QueryBackend::describe_data`] back until
+    /// [`Self::submit_held_audit`], so it can say that the tool then refused
+    /// the page over its cursor. The same rules as [`Self::holding_sql_audit`]
+    /// apply, and it takes that one's place: a backend holds one engine's
+    /// record.
+    pub fn holding_describe_audit(mut self) -> Self {
+        self.held_audit = Some(HeldAudit::Describe(Mutex::new(None)));
+        self
+    }
+
+    /// Submit the record [`Self::holding_sql_audit`] or
+    /// [`Self::holding_describe_audit`] kept back, if a call ran, for the
+    /// envelope that answers it. A record that cannot be made durable refuses
+    /// the answer, as it does inside the service.
     pub async fn submit_held_audit(&self, envelope: Envelope) -> Envelope {
-        let Some(mut audit) = self.held_audit.as_ref().and_then(|slot| lock(slot).take()) else {
-            return envelope;
+        let submitted = match &self.held_audit {
+            Some(HeldAudit::Sql(slot)) => {
+                let Some(mut audit) = lock(slot).take() else {
+                    return envelope;
+                };
+                if let Some(failure) = &envelope.failure {
+                    audit.answer_failed(failure.class);
+                } else if envelope.presentation.rows_omitted > 0 {
+                    audit.response_cut_to(envelope.data.rows.len() as u64);
+                }
+                audit.submit().await
+            }
+            Some(HeldAudit::Describe(slot)) => {
+                let Some(mut audit) = lock(slot).take() else {
+                    return envelope;
+                };
+                if let Some(failure) = &envelope.failure {
+                    audit.answer_failed(failure.class);
+                }
+                audit.submit().await
+            }
+            None => return envelope,
         };
-        if let Some(failure) = &envelope.failure {
-            audit.answer_failed(failure.class);
-        } else if envelope.presentation.rows_omitted > 0 {
-            audit.response_cut_to(envelope.data.rows.len() as u64);
-        }
-        match audit.submit().await {
+        match submitted {
             Ok(()) => envelope,
             Err(error) => d4::refused(failure(error), &self.budgets),
         }
@@ -174,7 +209,7 @@ impl ServiceBackend {
         resolve_at_ns: i64,
     ) -> Result<ravel_sql::SqlOutcome, ServiceError> {
         let service = self.audited(None);
-        let Some(slot) = &self.held_audit else {
+        let Some(HeldAudit::Sql(slot)) = &self.held_audit else {
             return service
                 .sql_execute_at(tenant_hash, request, resolve_at_ns)
                 .await;
@@ -186,6 +221,25 @@ impl ServiceBackend {
             earlier.submit().await?;
         }
         Ok(outcome)
+    }
+
+    /// Run one describe call, submitting its audit record or holding it back.
+    async fn run_describe(
+        &self,
+        tenant_hash: TenantHash,
+        request: &DescribeDataRequest,
+    ) -> Result<DescribeData, ServiceError> {
+        let service = self.audited(None);
+        let Some(HeldAudit::Describe(slot)) = &self.held_audit else {
+            return service.describe_data(tenant_hash, request).await;
+        };
+        let (data, audit) =
+            Box::pin(service.describe_data_unsubmitted(tenant_hash, request)).await?;
+        let earlier = lock(slot).replace(audit);
+        if let Some(earlier) = earlier {
+            earlier.submit().await?;
+        }
+        Ok(data)
     }
 
     /// Audit every service call this backend makes as one call of `tool`:
@@ -940,8 +994,7 @@ impl QueryBackend for ServiceBackend {
             }
         };
         let data = self
-            .audited(None)
-            .describe_data(
+            .run_describe(
                 tenant_hash,
                 &DescribeDataRequest {
                     signal: signal.to_string(),
@@ -1139,7 +1192,7 @@ impl ServiceBackend {
     }
 }
 
-fn lock(slot: &Mutex<Option<SqlAudit>>) -> MutexGuard<'_, Option<SqlAudit>> {
+fn lock<T>(slot: &Mutex<Option<T>>) -> MutexGuard<'_, Option<T>> {
     slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
