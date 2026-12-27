@@ -3497,7 +3497,7 @@ fn two_version_bucket() -> Responder {
 /// Every control-plane request lands in the store's control-plane block, not
 /// in a data-plane per-op block: `requests` and `calls` per GET served, and
 /// `response_bytes` as the body bytes the endpoint sent. The data plane's
-/// blocks stay exactly zero, so `attempts - calls` there still means retries.
+/// blocks stay exactly zero.
 #[tokio::test]
 async fn report_requests_are_counted_in_the_control_plane_block() {
     let (base, seen) = spawn_fake(two_version_bucket()).await;

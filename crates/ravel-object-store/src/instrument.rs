@@ -33,44 +33,67 @@
 //!   scope when the call is issued, and a handle nobody tagged, or a query
 //!   handle outside any phase, under [`StoreTask::Unattributed`]. Every count in
 //!   an [`OpMetrics`] block has the task dimension: `calls`, `ok`, `errors`,
-//!   `attempts`, `bytes` and both latency figures. The task changes the meaning
+//!   `attempts` and its kinds, `retries`, `cancelled`, `bytes`, the wire bytes
+//!   and both latency figures. The task changes the meaning
 //!   of none of them: each per-op figure of [`StoreMetrics::snapshot`] is the
 //!   sum over task and counts what it counted before there was one.
 //!   `get_unverified`, `list_unaddressable`, the control-plane block and
 //!   [`StoreMetrics::get_latency`] have no task.
 //! - `calls` counts every completed call; `ok` counts the ones that returned
 //!   `Ok`. `calls - ok` equals the sum over `errors`, so an error class is
-//!   never double counted and no call is missed. A call cancelled by drop
-//!   before the inner future resolves records nothing at all, so `calls` is
-//!   completions, not attempts.
-//! - `attempts` counts billed HTTP requests, retries included, and is the one
-//!   figure this decorator does **not** record itself: the retry loop it would
-//!   need to see runs *below* the [`ObjectStoreBackend`] boundary, inside
-//!   `object_store`'s S3 client (`RetryConfig`, default `max_retries = 10`), so
-//!   one `get()` that retried nine times is a single completed `calls`/`get`
-//!   here while the provider bills ten requests (issue #928, ADR-0927
-//!   decision 8). The gap is one-directional: the real bill is never below
-//!   `calls` and, under throttling, is strictly above it. `attempts` is filled
-//!   in from the layer that *can* see each retry --- the S3 adapter's counting
-//!   HTTP connector ([`crate::s3`]) records one attempt per HTTP request it
-//!   issues via [`StoreMetrics::record_attempt`], into the same per-op block, so
-//!   `attempts - calls` is the retry (billed) overhead. `attempts >= calls`
-//!   holds exactly when every store this decorator counts a `calls` on records
-//!   its attempts into the same handle: an [`InstrumentedStore::with_metrics`]
-//!   wrapping an [`S3Store`](crate::s3::S3Store) built with
-//!   [`S3Store::new`](crate::s3::S3Store::new) (no handle) would count
-//!   `calls` while recording no `attempts`, so the relation is a property of the
-//!   wiring, not a guarantee of this type. The server wires the whole S3 chain
-//!   --- the base store and, under `--tenant-kms-config`, every per-tenant
-//!   KMS-routed store (see [`crate::KmsRoutingStore::new`]) --- onto one handle,
-//!   so it holds there (issue #928). A backend that issues no HTTP requests (for example
-//!   [`crate::memory::MemoryStore`]) leaves `attempts` at zero: there is no bill
-//!   and nothing retried. Because a single logical read may fan a whole-object
-//!   `GetRange::Full` into an unranged GET cut at the per-request bound plus
-//!   ranged GETs for the rest, `attempts` can exceed `calls` for `get` even
-//!   with no retry at all; each of those requests is a real billed request. `attempts` for `put` likewise counts every request a
-//!   multipart upload issues (create, each part, complete), not one per logical
-//!   `put`.
+//!   never double counted and no call is missed.
+//! - `cancelled` counts the calls dropped before the backend's answer came
+//!   back. A dropped call adds to `cancelled` and to no other count of this
+//!   decorator, so `calls + cancelled` is the calls issued and since resolved
+//!   one way or the other. A call is issued when its future is first polled; one
+//!   that is never polled counts as neither. A guard in this decorator records
+//!   it, whether or not a request had gone out.
+//! - `attempts` counts billed HTTP requests. An attempt counts when it is
+//!   issued, before any response, so the requests of a cancelled or failed call
+//!   stay counted. This decorator does **not** record it: the retry loops it
+//!   would need to see run *below* the [`ObjectStoreBackend`] boundary (issue
+//!   #928, ADR-0927 decision 8). The adapters' HTTP connector records one per
+//!   request ([`crate::s3`], [`crate::gcs`], [`crate::azure`]), into the block
+//!   of the task and operation that issued it. So `attempts` and `calls` share
+//!   a block only when the adapter and this decorator are built on one handle
+//!   ([`InstrumentedStore::with_metrics`]); the server does that for the base
+//!   store and for every per-tenant KMS-routed store
+//!   ([`crate::KmsRoutingStore::new`]). A backend that sends no HTTP request
+//!   (for example [`crate::memory::MemoryStore`]) leaves `attempts` at zero.
+//! - `attempts` split by [`AttemptKind`] says what each request asked for:
+//!   `whole`, `range`, or one of the four multipart requests, read off the
+//!   request itself. The kinds of an operation sum to its `attempts`. The abort
+//!   of a multipart upload counts under `put`, as its other requests do. The
+//!   requests of an upload the caller drives through `put_multipart` count here
+//!   and add no `calls`.
+//! - `retries` counts the attempts that sent a request again because an earlier
+//!   send of it failed, including the ranged GET that fetches the rest of a body
+//!   that was cut. A call the caller makes again is a new call, and its requests
+//!   are first attempts. An adapter marks each request it makes
+//!   (`one_request` in `s3/connector.rs`) and the connector counts every send
+//!   after the first inside one mark. Where an attempt was recorded that cannot
+//!   be told either way ([`StoreMetrics::record_attempt`]), the operation's
+//!   `retries` read as not counted.
+//! - `cancelled` and `retries` are counts of their own, and neither can be
+//!   derived from `attempts - calls`. That difference also holds the ranged GETs
+//!   of a split read, the requests of a multipart upload, an adapter's extra
+//!   requests for one call (a settling HEAD, a second read for `head` on GCS),
+//!   and the attempts of cancelled calls; and a call refused before anything is
+//!   sent (an unaddressable key) takes one away.
+//! - `wire_bytes_sent` counts request-body bytes, once per attempt that offered
+//!   them, so a retried put counts its payload twice. `wire_bytes_received`
+//!   counts response-body bytes as they are read off the response, listing
+//!   pages and error bodies included. Neither counts header, TLS or framing
+//!   bytes. A body nobody reads adds nothing: `object_store` drops the error
+//!   body of an attempt it retries. Both are apart from `bytes`, the payload of
+//!   the call.
+//! - The counts by kind, `retries`, `cancelled` and the wire bytes are read
+//!   through [`StoreMetricsSnapshot::billed`] and
+//!   [`TaskMetricsSnapshot::billed`] as a [`Count`](crate::billed::Count): a
+//!   figure, or [`NotCounted`](crate::billed::Count::NotCounted). The S3, GCS and Azure
+//!   adapters supply all of them but `cancelled`, which a handle counts once an
+//!   [`InstrumentedStore`] records into it. So the memory store under this
+//!   decorator has `cancelled` and none of the others.
 //! - `get_unverified` (`ravel_store_get_unverified_total`) is a store-wide total,
 //!   not a per-op block: it counts full-object reads the S3 adapter served
 //!   without checking the body against a stored checksum, because the response
@@ -93,8 +116,8 @@
 //!   block, [`ControlPlaneMetricsSnapshot`], read with
 //!   [`StoreMetrics::control_plane`] and never through [`StoreOp`] or
 //!   [`StoreMetrics::snapshot`]. Its read-only GETs are not data-plane calls,
-//!   so counting them under `get` or `list` would add attempts with no
-//!   matching `calls` and break `attempts - calls` as the retry overhead.
+//!   so counting them under `get` or `list` would add attempts that belong to
+//!   no store operation.
 //!   `requests` counts every GET it sends, before dispatch; `calls` counts
 //!   those that got an HTTP response back, whatever its status, so
 //!   `requests - calls` is the GETs that got no response at all.
@@ -104,7 +127,10 @@
 //! - `errors[class]` is indexed by [`StoreErrorClass`], one slot per
 //!   [`StoreError`] variant. `AlreadyExists` under `CreateIfAbsent` is a
 //!   protocol signal rather than a failure (ADR-0002), so a healthy commit
-//!   path grows that slot; do not alert on `errors` in aggregate.
+//!   path grows that slot; do not alert on `errors` in aggregate. `errors`
+//!   counts failed calls, not refused attempts: a create-if-absent put that lost
+//!   is one `AlreadyExists`, a compare-and-swap that lost is one
+//!   `PreconditionFailed`, and a 503 that a retry got past is in no class.
 //! - `bytes` for `get` is the length of the data actually returned (a ranged
 //!   read counts the range, not the object), so a failed `get` adds zero. For
 //!   `put` it is the payload length of every attempt, failures included: the
@@ -444,10 +470,9 @@ pub struct OpMetricsSnapshot {
     pub errors: [u64; STORE_ERROR_CLASS_COUNT],
     /// Bytes returned (`get`) or offered (`put`); zero for every other op.
     pub bytes: u64,
-    /// Billed HTTP requests, retries included (issue #928). `>= calls` when
-    /// every store the decorator counts shares this handle (the wiring the
-    /// module docs describe); `attempts - calls` is then the retry (billed)
-    /// overhead `calls` alone hides. Zero for a non-HTTP backend. See the
+    /// Billed HTTP requests, retries included (issue #928), each counted when
+    /// it is issued. Zero for a non-HTTP backend. `attempts - calls` is not the
+    /// retry count: read `retries` in [`crate::billed`]. See the
     /// [module docs](self) for why this decorator does not record it itself.
     pub attempts: u64,
     /// Fixed histogram over [`LATENCY_BUCKET_BOUNDS_MICROS`] plus overflow.
@@ -1018,8 +1043,10 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for InstrumentedStore<S> {
     /// counting it here would mean wrapping the returned [`MultipartUpload`]
     /// and attributing its parts to some [`StoreOp`], and folding part bytes
     /// into `put` would make this decorator's `put.calls` disagree with the
-    /// number of `put()` calls a caller made. Explicit multipart traffic is
-    /// therefore invisible to these counters. `put()`'s own above-threshold
+    /// number of `put()` calls a caller made. Explicit multipart traffic
+    /// therefore adds to neither `calls` nor `cancelled`; its requests are
+    /// `put` attempts, which the adapter's connector records. `put()`'s own
+    /// above-threshold
     /// multipart path *is* counted, as one `put`, because that is what the
     /// caller invoked.
     ///
@@ -1254,8 +1281,7 @@ mod tests {
     fn attempts_are_separate_from_calls_and_do_not_touch_other_counters() {
         // A get() that the backend retried twice below the trait boundary: the
         // connector records three billed attempts, the decorator one completion.
-        // `attempts` must read 3 and `calls` 1, so `attempts - calls` is exactly
-        // the retry overhead #928 exists to expose, and no other counter moves.
+        // `attempts` must read 3 and `calls` 1, and no other counter moves.
         let metrics = StoreMetrics::default();
         metrics.record_attempt(StoreOp::Get);
         metrics.record_attempt(StoreOp::Get);

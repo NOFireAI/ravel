@@ -4601,11 +4601,11 @@ async fn slow_down_in_a_200_body_retries_complete_multipart() {
 // plays one layer up.
 
 /// A GET retried three times records four billed attempts but one completed
-/// call: `attempts - calls` is exactly the retry count, and it equals the
-/// requests the server saw, so the counter is the true billed-request count.
+/// call, and the attempts equal the requests the server saw. The read is one
+/// request, so here the difference is the retry count.
 ///
 /// To watch this assertion fail: change `record_attempt` in
-/// `crates/ravel-object-store/src/s3/attempts.rs` from firing once per
+/// `crates/ravel-object-store/src/s3/connector.rs` from firing once per
 /// `HttpService::call` to firing once per `connect` (or delete the call
 /// entirely) and `attempts` collapses to 0 (or 1), so the
 /// `attempts - calls == 3` line below fails.
@@ -4790,7 +4790,7 @@ async fn the_kms_routing_store_over_a_tagged_handle_keeps_its_task() {
 /// With no fault injected, one logical call is exactly one billed request:
 /// `attempts == calls`, so the figure does not drift on a quiet path.
 ///
-/// To watch this assertion fail: make `AttemptCountingService::call` record two
+/// To watch this assertion fail: make `S3HttpService::call` record two
 /// attempts per request (a stray double `record_attempt`) and the
 /// `attempts == calls` lines below fail with 2 != 1.
 #[tokio::test]
